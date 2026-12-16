@@ -36,6 +36,10 @@ Result: **passed** on the dev Mac (macOS 27.2.1, Apple silicon), run 2026-12-16 
 - `tree Mail` and `tree "Fin.er"` were both `policy_blocked`. The second one is the regex-lookalike case a security review flagged: before the fix to exact-name process lookup, `Fin.er` would have resolved to Finder while the policy saw a different string.
 - A second daemon on the same socket was refused (`already listening`).
 - Security review follow-up: a second review suggested `ps -c` might truncate names to 16 chars (policy/name mismatch). On macOS 27.2.1 it does not: `ps -axco pid=,comm=` returned names up to 56 chars. Not re-checked on older macOS; the assumption is documented in `find_pid`.
+### M2b: sessions, leases, audit log (daemon on Finder, read-only)
+- Real daemon (`--allow Finder`, audit log in a temp dir): `tree Finder` ok, `tree Mail` `policy_blocked`; `deskhand audit` showed 6 records with the sequence intact (session.open, tree/ok, session.close, session.open, tree/policy_blocked, session.close). Log file mode `-rw-------`.
+- Restarted the daemon on the same log: `deskhand audit` still reported 6 records, intact.
+- Lease conflicts, expiry, takeover and "connection dropped frees leases" are covered by tests with the fake backend and a manual clock, not yet exercised against a real app with two live agents.
 - Not tested: writes through the daemon on a real app; a daemon crash leaving a stale socket on a real run (covered by a unit test only).
 
 ## Findings that feed the plan

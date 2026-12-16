@@ -9,6 +9,7 @@ pub enum Target {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Daemon,
+    Audit,
     Doctor,
     Tree { app: String },
     Press { app: String, id: String },
@@ -29,6 +30,8 @@ pub struct Cli {
     pub daemon: bool,
     /// Use the in-memory fake backend (tests and demos; no real apps are touched).
     pub fake: bool,
+    /// Audit log path (daemon writes it; `audit` reads it).
+    pub audit: Option<String>,
 }
 
 impl Cli {
@@ -39,7 +42,8 @@ pub const USAGE: &str = "\
 deskhand: computer-use engine (M1.5)
 
 USAGE:
-  deskhand daemon [--socket <path>]
+  deskhand daemon [--socket <path>] [--audit <path>]
+  deskhand audit [--audit <path>]
   deskhand doctor
   deskhand tree <app> [--json]
   deskhand press <app> <element-id>
@@ -52,6 +56,7 @@ OPTIONS:
   --deny a,b       never touch these apps (wins over --allow)
   --daemon         send the command to the running daemon (default socket)
   --socket <path>  same, at this socket (also where `daemon` listens)
+  --audit <path>   audit log file (default: per-user state dir or $DESKHAND_AUDIT)
   --fake           in-memory fake backend; touches no real apps (tests, demos)
 
 The daemon owns the policy: pass --allow/--deny to `deskhand daemon`, not to
@@ -74,6 +79,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut socket = None;
     let mut daemon = false;
     let mut fake = false;
+    let mut audit = None;
     let mut pos: Vec<String> = vec![];
 
     let mut it = args.iter();
@@ -84,6 +90,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "-h" | "--help" => pos.insert(0, "help".into()),
             "--allow" => allow = Some(list(it.next().ok_or("--allow needs a value")?)),
             "--deny" => deny = list(it.next().ok_or("--deny needs a value")?),
+            "--audit" => audit = Some(it.next().ok_or("--audit needs a value")?.clone()),
             "--daemon" => daemon = true,
             "--fake" => fake = true,
             "--socket" => socket = Some(it.next().ok_or("--socket needs a value")?.clone()),
@@ -99,7 +106,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
 
     let command = match pos.first().map(String::as_str) {
         None | Some("help") => Command::Help,
-        Some("daemon") => { need(1, "deskhand daemon [--socket <path>]")?; Command::Daemon }
+        Some("daemon") => { need(1, "deskhand daemon [--socket <path>] [--audit <path>]")?; Command::Daemon }
+        Some("audit") => { need(1, "deskhand audit [--audit <path>]")?; Command::Audit }
         Some("doctor") => { need(1, "deskhand doctor")?; Command::Doctor }
         Some("tree") => { need(2, "deskhand tree <app> [--json]")?; Command::Tree { app: pos[1].clone() } }
         Some("press") => {
@@ -118,7 +126,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         },
         Some(other) => return Err(format!("unknown command {other}")),
     };
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
     }
@@ -185,6 +193,8 @@ mod tests {
         assert!(!c.remote() || c.socket.is_some());
         let c = p("tree TextEdit --daemon").unwrap();
         assert!(c.remote());
+        assert_eq!(p("audit --audit /tmp/a.jsonl").unwrap().audit.as_deref(), Some("/tmp/a.jsonl"));
+        assert_eq!(p("daemon --audit /tmp/a.jsonl").unwrap().command, Command::Daemon);
     }
 
     #[test]

@@ -3,22 +3,27 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
+static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn bin() -> Command { Command::new(env!("CARGO_BIN_EXE_deskhand")) }
 
-struct Daemon { child: Child, sock: PathBuf }
+struct Daemon { child: Child, sock: PathBuf, audit: PathBuf }
 
 impl Daemon {
     fn start(extra: &[&str]) -> Self {
-        let sock = std::env::temp_dir().join(format!("dh-e2e-{}-{}.sock", std::process::id(), extra.len()));
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst); // tests run in parallel: unique paths
+        let sock = std::env::temp_dir().join(format!("dh-e2e-{}-{n}.sock", std::process::id()));
         let _ = std::fs::remove_file(&sock);
+        let audit = std::env::temp_dir().join(format!("dh-e2e-{}-{n}.audit.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&audit);
         let mut child = bin()
-            .args(["daemon", "--fake", "--socket"]).arg(&sock).args(extra)
+            .args(["daemon", "--fake", "--socket"]).arg(&sock).arg("--audit").arg(&audit).args(extra)
             .stderr(Stdio::piped()).spawn().unwrap();
         // wait for the "listening" line so clients do not race the bind
         let mut line = String::new();
         BufReader::new(child.stderr.take().unwrap()).read_line(&mut line).unwrap();
         assert!(line.contains("listening"), "daemon said: {line}");
-        Daemon { child, sock }
+        Daemon { child, sock, audit }
     }
 
     fn cli(&self, args: &[&str]) -> (bool, String, String) {
@@ -32,6 +37,7 @@ impl Drop for Daemon {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_file(&self.sock);
+        let _ = std::fs::remove_file(&self.audit);
     }
 }
 
@@ -65,4 +71,36 @@ fn no_daemon_is_a_clear_error() {
     let o = bin().args(["tree", "TextEdit", "--socket", "/tmp/dh-definitely-not-here.sock"]).output().unwrap();
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("unavailable"));
+}
+
+#[test]
+fn the_daemon_writes_an_audit_log_the_cli_can_verify() {
+    let d = Daemon::start(&[]);
+    d.cli(&["append", "TextEdit", "--role", "AXTextArea", "top-secret"]);
+    // the CLI process exits, which closes its session; wait for the close record
+    let t0 = std::time::Instant::now();
+    loop {
+        let raw = std::fs::read_to_string(&d.audit).unwrap_or_default();
+        if raw.contains("session.close") { break; }
+        assert!(t0.elapsed().as_secs() < 3, "no session.close in log: {raw}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let o = bin().args(["audit", "--audit"]).arg(&d.audit).output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{out}");
+    assert!(out.contains("sequence intact") && out.contains("act.request"), "{out}");
+    assert!(out.contains("name=cli"), "{out}");
+    assert!(!out.contains("top-secret"), "appended text must never be logged: {out}");
+}
+
+#[test]
+fn a_damaged_audit_log_stops_the_daemon_from_starting() {
+    let audit = std::env::temp_dir().join(format!("dh-e2e-bad-{}.audit.jsonl", std::process::id()));
+    std::fs::write(&audit, "{\"seq\":5}\n").unwrap();
+    let sock = std::env::temp_dir().join(format!("dh-e2e-bad-{}.sock", std::process::id()));
+    let o = bin().args(["daemon", "--fake", "--socket"]).arg(&sock).arg("--audit").arg(&audit).output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("damaged"));
+    assert!(!sock.exists(), "must not have bound the socket");
+    let _ = std::fs::remove_file(&audit);
 }

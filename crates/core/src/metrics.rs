@@ -12,4 +12,6 @@ pub struct Metrics {
     pub verify_failures: u64,
     pub focus_steals: u64,
     pub policy_blocks: u64,
+    /// Audit entries that could not be written after the fact (the action had already run).
+    pub audit_failures: u64,
 }

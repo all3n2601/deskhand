@@ -1,5 +1,5 @@
-use crate::protocol::{handle_line, MAX_LINE};
-use deskhand_core::{Engine, Platform};
+use crate::protocol::{handle_line, ConnState, MAX_LINE};
+use deskhand_core::{Hub, Platform};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -37,19 +37,24 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
 }
 
 /// Accept connections until `stop` is set. One thread per connection; the
-/// engine is shared behind a mutex, so requests are handled one at a time.
+/// hub is shared behind a mutex, so requests are handled one at a time.
 pub fn serve<P: Platform + Send + 'static>(
     listener: UnixListener,
-    engine: Arc<Mutex<Engine<P>>>,
+    hub: Arc<Mutex<Hub<P>>>,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
-                let engine = Arc::clone(&engine);
+                let hub = Arc::clone(&hub);
                 std::thread::spawn(move || {
-                    let _ = connection(stream, &engine);
+                    let mut conn = ConnState::default();
+                    let _ = connection(stream, &hub, &mut conn);
+                    // however the connection ended, its session (and leases) end with it
+                    if let Some(sid) = conn.session.take() {
+                        hub.lock().unwrap_or_else(|p| p.into_inner()).close_session(&sid);
+                    }
                 });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
@@ -59,7 +64,7 @@ pub fn serve<P: Platform + Send + 'static>(
     Ok(())
 }
 
-fn connection<P: Platform>(stream: UnixStream, engine: &Mutex<Engine<P>>) -> io::Result<()> {
+fn connection<P: Platform>(stream: UnixStream, hub: &Mutex<Hub<P>>, conn: &mut ConnState) -> io::Result<()> {
     stream.set_nonblocking(false)?; // accepted sockets may inherit non-blocking
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
@@ -79,8 +84,8 @@ fn connection<P: Platform>(stream: UnixStream, engine: &Mutex<Engine<P>>) -> io:
             continue;
         }
         let reply = {
-            let mut e = engine.lock().unwrap_or_else(|p| p.into_inner());
-            handle_line(&mut *e, line)
+            let mut h = hub.lock().unwrap_or_else(|p| p.into_inner());
+            handle_line(&mut *h, conn, line)
         };
         if let Some(r) = reply {
             writeln!(writer, "{r}")?;

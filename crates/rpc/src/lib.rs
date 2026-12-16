@@ -5,10 +5,14 @@ pub mod protocol;
 #[cfg(unix)]
 mod client;
 #[cfg(unix)]
+mod filelog;
+#[cfg(unix)]
 mod server;
 
-pub use protocol::{handle_line, PROTOCOL_VERSION};
+pub use protocol::{handle_line, ConnState, PROTOCOL_VERSION};
 #[cfg(unix)]
 pub use client::Client;
+#[cfg(unix)]
+pub use filelog::{default_audit_path, verify as verify_audit, FileLog};
 #[cfg(unix)]
 pub use server::{bind, default_socket_path, serve};

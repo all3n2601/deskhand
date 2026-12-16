@@ -17,7 +17,7 @@ pub fn run<A: Api>(
     err: &mut dyn Write,
 ) -> Result<(), ErrorCode> {
     match &cli.command {
-        Command::Daemon => return Err(ErrorCode::InvalidInput), // handled in main
+        Command::Daemon | Command::Audit => return Err(ErrorCode::InvalidInput), // handled in main
         Command::Help => {
             writeln!(out, "{}", crate::args::USAGE).map_err(io_err)?;
         }

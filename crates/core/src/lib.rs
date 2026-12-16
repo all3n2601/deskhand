@@ -1,17 +1,23 @@
 //! deskhand-core: platform-neutral types and the engine. No OS calls.
 mod api;
+mod audit;
+mod clock;
 mod engine;
 mod error;
 mod fake;
+mod hub;
 mod metrics;
 mod outcome;
 mod policy;
 mod tree;
 
 pub use api::Api;
+pub use audit::{AuditRecord, AuditSink, MemoryLog, NewEntry};
+pub use clock::{Clock, ManualClock, SystemClock};
 pub use engine::Engine;
 pub use error::ErrorCode;
 pub use fake::FakePlatform;
+pub use hub::{Hub, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
 pub use metrics::Metrics;
 pub use outcome::{Check, Outcome};
 pub use policy::Policy;

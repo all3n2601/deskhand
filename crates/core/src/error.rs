@@ -13,6 +13,12 @@ pub enum ErrorCode {
     InvalidInput,
     /// The daemon (or backend) could not be reached.
     Unavailable,
+    /// Another live session holds the lease on this app.
+    Locked,
+    /// This session does not hold a live lease on the app (never took it, or it expired).
+    NoLease,
+    /// No open session on this connection.
+    NoSession,
 }
 
 impl ErrorCode {
@@ -26,6 +32,9 @@ impl ErrorCode {
             Self::VerifyFailed => "verify_failed",
             Self::InvalidInput => "invalid_input",
             Self::Unavailable => "unavailable",
+            Self::Locked => "locked",
+            Self::NoLease => "no_lease",
+            Self::NoSession => "no_session",
         }
     }
 
@@ -40,6 +49,9 @@ impl ErrorCode {
             "verify_failed" => Self::VerifyFailed,
             "invalid_input" => Self::InvalidInput,
             "unavailable" => Self::Unavailable,
+            "locked" => Self::Locked,
+            "no_lease" => Self::NoLease,
+            "no_session" => Self::NoSession,
             _ => return None,
         })
     }
@@ -62,7 +74,8 @@ mod tests {
         for c in [
             ErrorCode::PolicyBlocked, ErrorCode::PermissionDenied, ErrorCode::ForegroundRequired,
             ErrorCode::NotFound, ErrorCode::Unsupported, ErrorCode::VerifyFailed,
-            ErrorCode::InvalidInput, ErrorCode::Unavailable,
+            ErrorCode::InvalidInput, ErrorCode::Unavailable, ErrorCode::Locked, ErrorCode::NoLease,
+            ErrorCode::NoSession,
         ] {
             assert_eq!(ErrorCode::from_code(c.as_str()), Some(c));
         }
