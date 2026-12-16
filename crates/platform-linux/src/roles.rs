@@ -6,7 +6,8 @@ pub fn ax_role(role_name: &str, multi_line: bool) -> &'static str {
     match role_name {
         "application" => "AXApplication",
         "frame" | "window" | "dialog" | "alert" | "file chooser" | "color chooser" | "font chooser" => "AXWindow",
-        "push button" | "toggle button" => "AXButton",
+        // newer at-spi2 stacks say "button"; older ones "push button" (seen in CI against GTK3 on Ubuntu)
+        "button" | "push button" | "toggle button" => "AXButton",
         "check box" | "check menu item" => "AXCheckBox",
         "radio button" | "radio menu item" => "AXRadioButton",
         "entry" | "password text" | "spin button" => "AXTextField",
@@ -50,7 +51,7 @@ mod tests {
     #[test]
     fn common_roles_map_to_the_shared_vocabulary() {
         for (name, want) in [
-            ("push button", "AXButton"), ("toggle button", "AXButton"), ("check box", "AXCheckBox"), ("radio button", "AXRadioButton"),
+            ("push button", "AXButton"), ("button", "AXButton"), ("toggle button", "AXButton"), ("check box", "AXCheckBox"), ("radio button", "AXRadioButton"),
             ("entry", "AXTextField"), ("password text", "AXTextField"), ("frame", "AXWindow"), ("dialog", "AXWindow"),
             ("label", "AXStaticText"), ("link", "AXLink"), ("heading", "AXHeading"), ("combo box", "AXPopUpButton"),
             ("menu bar", "AXMenuBar"), ("menu item", "AXMenuItem"), ("application", "AXApplication"), ("scroll pane", "AXScrollArea"),

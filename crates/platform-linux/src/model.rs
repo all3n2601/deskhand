@@ -324,7 +324,7 @@ mod tests {
         // a chain 30 deep: only MAX_DEPTH levels are read
         let mut items = vec![Item { name: "Deep".into(), role: "application".into(), children: vec![1], ..Default::default() }];
         for i in 1..=30 { items.push(item(&format!("n{i}"), "panel", &[])); }
-        for i in 1..30 { items[i].children = vec![i + 1]; }
+        for i in 1..30 { items.get_mut(i).unwrap().children = vec![i + 1]; }
         let p = AtspiPlatform::new(Mock { items: Mutex::new(items), apps: vec![0], swallow_inserts: false, actions: Mutex::new(HashMap::new()) });
         let t = p.tree("Deep").unwrap();
         let mut depth = 0;
