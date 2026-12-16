@@ -11,6 +11,7 @@ pub enum Command {
     Daemon,
     Audit,
     Doctor,
+    Watch { app: String },
     Tree { app: String },
     Press { app: String, id: String },
     Append { app: String, target: Target, text: String },
@@ -32,6 +33,12 @@ pub struct Cli {
     pub fake: bool,
     /// Audit log path (daemon writes it; `audit` reads it).
     pub audit: Option<String>,
+    /// `watch`: only these event kinds (snake_case names).
+    pub kinds: Option<Vec<String>>,
+    /// `watch`: stop after this many events.
+    pub count: Option<u64>,
+    /// `watch`: stop after this many seconds.
+    pub for_secs: Option<u64>,
 }
 
 impl Cli {
@@ -46,11 +53,15 @@ USAGE:
   deskhand audit [--audit <path>]
   deskhand doctor
   deskhand tree <app> [--json]
+  deskhand watch <app> [--kinds k1,k2] [--count N] [--for SECONDS] [--json]
   deskhand press <app> <element-id>
   deskhand append <app> (<element-id> | --role <AXRole>) <text>
 
 OPTIONS:
   --json           machine-readable output
+  --kinds a,b      watch: value_changed, title_changed, focus_changed, window_created, element_destroyed
+  --count N        watch: exit after N events
+  --for SECONDS    watch: exit after this long
   --metrics        print counters (reads, bytes, focus steals ...) to stderr
   --allow a,b      only these apps may be touched
   --deny a,b       never touch these apps (wins over --allow)
@@ -80,6 +91,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut daemon = false;
     let mut fake = false;
     let mut audit = None;
+    let mut kinds = None;
+    let mut count = None;
+    let mut for_secs = None;
     let mut pos: Vec<String> = vec![];
 
     let mut it = args.iter();
@@ -90,6 +104,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "-h" | "--help" => pos.insert(0, "help".into()),
             "--allow" => allow = Some(list(it.next().ok_or("--allow needs a value")?)),
             "--deny" => deny = list(it.next().ok_or("--deny needs a value")?),
+            "--kinds" => kinds = Some(list(it.next().ok_or("--kinds needs a value")?)),
+            "--count" => count = Some(it.next().ok_or("--count needs a value")?.parse().map_err(|_| "--count needs a number")?),
+            "--for" => for_secs = Some(it.next().ok_or("--for needs a value")?.parse().map_err(|_| "--for needs a number of seconds")?),
             "--audit" => audit = Some(it.next().ok_or("--audit needs a value")?.clone()),
             "--daemon" => daemon = true,
             "--fake" => fake = true,
@@ -109,6 +126,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         Some("daemon") => { need(1, "deskhand daemon [--socket <path>] [--audit <path>]")?; Command::Daemon }
         Some("audit") => { need(1, "deskhand audit [--audit <path>]")?; Command::Audit }
         Some("doctor") => { need(1, "deskhand doctor")?; Command::Doctor }
+        Some("watch") => { need(2, "deskhand watch <app> [--kinds ..] [--count N] [--for SECONDS]")?; Command::Watch { app: pos[1].clone() } }
         Some("tree") => { need(2, "deskhand tree <app> [--json]")?; Command::Tree { app: pos[1].clone() } }
         Some("press") => {
             need(3, "deskhand press <app> <element-id>")?;
@@ -126,7 +144,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         },
         Some(other) => return Err(format!("unknown command {other}")),
     };
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, kinds, count, for_secs };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
     }
@@ -202,6 +220,16 @@ mod tests {
         assert!(p("tree TextEdit --daemon --deny Mail").is_err());
         assert!(p("tree TextEdit --socket /tmp/x --allow TextEdit").is_err());
         assert!(p("tree TextEdit --daemon --fake").is_err());
+    }
+
+    #[test]
+    fn watch_options() {
+        let c = p("watch TextEdit --kinds value_changed,title_changed --count 3 --for 10 --json").unwrap();
+        assert_eq!(c.command, Command::Watch { app: "TextEdit".into() });
+        assert_eq!(c.kinds, Some(vec!["value_changed".to_string(), "title_changed".to_string()]));
+        assert_eq!((c.count, c.for_secs, c.json), (Some(3), Some(10), true));
+        assert!(p("watch").is_err());
+        assert!(p("watch X --count many").is_err());
     }
 
     #[test]

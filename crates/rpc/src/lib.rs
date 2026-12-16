@@ -11,7 +11,7 @@ mod server;
 
 pub use protocol::{handle_line, ConnState, PROTOCOL_VERSION};
 #[cfg(unix)]
-pub use client::Client;
+pub use client::{Client, ClientEvent};
 #[cfg(unix)]
 pub use filelog::{default_audit_path, verify as verify_audit, FileLog};
 #[cfg(unix)]

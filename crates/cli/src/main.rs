@@ -1,5 +1,6 @@
 mod args;
 mod exec;
+mod watch;
 
 use args::{Cli, Command};
 use deskhand_core::{Engine, FakePlatform, Hub, Platform, SystemClock};
@@ -69,6 +70,25 @@ fn main() -> ExitCode {
     }
 
     let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+    if matches!(cli.command, Command::Watch { .. }) {
+        let r = if cli.remote() {
+            match Client::connect_named(&socket_path(&cli), "cli-watch") {
+                Ok(mut c) => watch::run_remote(&mut c, &cli, &mut out),
+                Err(code) => {
+                    eprintln!("error: {code} (is `deskhand daemon` running at {}?)", socket_path(&cli).display());
+                    return ExitCode::from(1);
+                }
+            }
+        } else if cli.fake {
+            watch::run_local(&mut Engine::new(FakePlatform::new("TextEdit"), exec::policy_for(&cli)), &cli, &mut out)
+        } else {
+            watch::run_local(&mut Engine::new(MacPlatform, exec::policy_for(&cli)), &cli, &mut out)
+        };
+        return match r {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => { eprintln!("error: {code}"); ExitCode::from(1) }
+        };
+    }
     let result = if cli.remote() {
         match Client::connect_named(&socket_path(&cli), "cli") {
             Ok(mut client) => exec::run(&mut client, &cli, &mut out, &mut err),

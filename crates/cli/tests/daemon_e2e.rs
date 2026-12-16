@@ -104,3 +104,32 @@ fn a_damaged_audit_log_stops_the_daemon_from_starting() {
     assert!(!sock.exists(), "must not have bound the socket");
     let _ = std::fs::remove_file(&audit);
 }
+
+#[test]
+fn watch_prints_a_change_another_cli_makes() {
+    let d = Daemon::start(&[]);
+    let watcher = bin()
+        .args(["watch", "TextEdit", "--kinds", "value_changed", "--count", "1", "--socket"]).arg(&d.sock)
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    // give the watcher time to subscribe, then change something from another process
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let (ok, _, err) = d.cli(&["append", "TextEdit", "--role", "AXTextArea", "ping"]);
+    assert!(ok, "{err}");
+    let out = watcher.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{} / {}", text, String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains("value_changed TextEdit [0.1]") && text.contains("\"ping\""), "{text}");
+}
+
+#[test]
+fn watch_stops_after_the_time_limit_and_rejects_bad_kinds() {
+    let d = Daemon::start(&[]);
+    let t0 = std::time::Instant::now();
+    let (ok, out, _) = d.cli(&["watch", "TextEdit", "--for", "1"]);
+    assert!(ok && out.is_empty());
+    assert!(t0.elapsed().as_secs() < 5);
+    let (ok, _, err) = d.cli(&["watch", "TextEdit", "--kinds", "bogus", "--for", "1"]);
+    assert!(!ok && err.contains("invalid_input"), "{err}");
+    let (ok, _, err) = d.cli(&["watch", "Mail", "--for", "1"]);
+    assert!(!ok && err.contains("not_found"), "{err}");
+}

@@ -1,8 +1,8 @@
 //! macOS Accessibility backend. Written from Apple's public AX docs.
 //! Element ids are child-index paths from the app root, e.g. "0.2.1".
-use deskhand_core::{Action, Check, ErrorCode, Node, Outcome, Platform};
+use deskhand_core::{Action, Check, ErrorCode, EventSink, Node, Outcome, Platform, Subscription};
 #[cfg(target_os = "macos")]
-use deskhand_core::{child_id, parse_path, snippet, ElementId};
+use deskhand_core::{child_id, parse_path, snippet, ElementId, Event, EventKind};
 
 /// Safety valve: stop walking after this many nodes (huge web views).
 #[cfg(target_os = "macos")]
@@ -21,6 +21,7 @@ mod ax {
     use std::os::raw::c_int;
 
     type Ref = *const c_void;
+    pub type ObserverCallback = extern "C" fn(observer: Ref, element: Ref, notification: Ref, refcon: *mut c_void);
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
         fn AXIsProcessTrusted() -> bool;
@@ -28,6 +29,9 @@ mod ax {
         fn AXUIElementCopyAttributeValue(el: Ref, attr: Ref, out: *mut Ref) -> i32;
         fn AXUIElementSetAttributeValue(el: Ref, attr: Ref, val: Ref) -> i32;
         fn AXUIElementPerformAction(el: Ref, action: Ref) -> i32;
+        fn AXObserverCreate(pid: c_int, cb: ObserverCallback, out: *mut Ref) -> i32;
+        fn AXObserverAddNotification(observer: Ref, el: Ref, notification: Ref, refcon: *mut c_void) -> i32;
+        fn AXObserverGetRunLoopSource(observer: Ref) -> Ref;
     }
 
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -69,6 +73,29 @@ mod ax {
         let act = CFString::new("AXPress");
         unsafe { AXUIElementPerformAction(el.as_CFTypeRef(), act.as_CFTypeRef()) == 0 }
     }
+
+    /// Notifications we ask the app to send. Registered on the application element.
+    pub const NOTIFICATIONS: [&str; 6] = [
+        "AXWindowCreated",
+        "AXFocusedUIElementChanged",
+        "AXFocusedWindowChanged",
+        "AXTitleChanged",
+        "AXValueChanged",
+        "AXUIElementDestroyed",
+    ];
+
+    pub fn create_observer(pid: i32, cb: ObserverCallback) -> Option<CFType> {
+        let mut out: Ref = std::ptr::null();
+        let err = unsafe { AXObserverCreate(pid, cb, &mut out) };
+        if err != 0 || out.is_null() { None } else { Some(unsafe { CFType::wrap_under_create_rule(out) }) }
+    }
+
+    pub fn add_notification(observer: &CFType, el: &CFType, name: &str, refcon: *mut c_void) -> bool {
+        let n = CFString::new(name);
+        unsafe { AXObserverAddNotification(observer.as_CFTypeRef(), el.as_CFTypeRef(), n.as_CFTypeRef(), refcon) == 0 }
+    }
+
+    pub fn run_loop_source(observer: &CFType) -> Ref { unsafe { AXObserverGetRunLoopSource(observer.as_CFTypeRef()) } }
 
     pub fn set_string(el: &CFType, name: &str, v: &str) -> bool {
         let key = CFString::new(name);
@@ -134,6 +161,111 @@ fn resolve(app: &str, path: &[usize]) -> Result<core_foundation::base::CFType, E
     Ok(el)
 }
 
+/// Path id ("0.2.1") of `el` under its application root, found by walking AXParent
+/// and locating each element among its parent's children. `None` if it cannot be placed
+/// (destroyed elements, or deeper than the tree walk goes).
+#[cfg(target_os = "macos")]
+fn element_path(el: &core_foundation::base::CFType) -> Option<String> {
+    let mut idx = vec![];
+    let mut cur = el.clone();
+    for _ in 0..=MAX_DEPTH {
+        let parent = ax::attr(&cur, "AXParent")?;
+        let i = ax::children(&parent).iter().position(|c| *c == cur)?;
+        idx.push(i);
+        let at_root = ax::string_attr(&parent, "AXRole").as_deref() == Some("AXApplication");
+        cur = parent;
+        if at_root {
+            idx.reverse();
+            return Some(idx.iter().fold(String::new(), |p, &i| child_id(&p, i)));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+struct ObserverCtx {
+    app: String,
+    sink: EventSink,
+}
+
+#[cfg(target_os = "macos")]
+fn kind_of(notification: &str) -> Option<EventKind> {
+    Some(match notification {
+        "AXWindowCreated" => EventKind::WindowCreated,
+        "AXFocusedUIElementChanged" | "AXFocusedWindowChanged" => EventKind::FocusChanged,
+        "AXTitleChanged" => EventKind::TitleChanged,
+        "AXValueChanged" => EventKind::ValueChanged,
+        "AXUIElementDestroyed" => EventKind::ElementDestroyed,
+        _ => return None,
+    })
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn on_notification(
+    _observer: *const std::ffi::c_void,
+    element: *const std::ffi::c_void,
+    notification: *const std::ffi::c_void,
+    refcon: *mut std::ffi::c_void,
+) {
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::string::{CFString, CFStringRef};
+    // A panic must not unwind across the C boundary.
+    let _ = std::panic::catch_unwind(|| {
+        if element.is_null() || notification.is_null() || refcon.is_null() { return; }
+        // SAFETY: refcon is the Box<ObserverCtx> leaked by `subscribe`, which stops and joins
+        // this run loop before freeing it. The element and notification are valid for the call.
+        let ctx = unsafe { &*(refcon as *const ObserverCtx) };
+        let name = unsafe { CFString::wrap_under_get_rule(notification as CFStringRef) }.to_string();
+        let Some(kind) = kind_of(&name) else { return };
+        let el = unsafe { CFType::wrap_under_get_rule(element) };
+        let mut ev = Event::new(&ctx.app, kind);
+        if kind != EventKind::ElementDestroyed {
+            ev.id = element_path(&el);
+            ev.role = ax::string_attr(&el, "AXRole");
+            ev.title = ax::string_attr(&el, "AXTitle").filter(|t| !t.is_empty());
+            if kind == EventKind::ValueChanged {
+                ev.value = ax::string_attr(&el, "AXValue").map(|v| snippet(&v, 80));
+            }
+        }
+        (ctx.sink)(ev);
+    });
+}
+
+/// `CFRunLoop` is not `Send`, but `CFRunLoopStop` is documented as thread-safe,
+/// and stopping is all we do with it from another thread.
+#[cfg(target_os = "macos")]
+struct StopHandle(core_foundation::runloop::CFRunLoop);
+#[cfg(target_os = "macos")]
+unsafe impl Send for StopHandle {}
+
+/// Body of the observer thread: register, report back, then run until stopped.
+#[cfg(target_os = "macos")]
+fn observer_thread(pid: i32, ctx: usize, ready: std::sync::mpsc::Sender<Result<StopHandle, ErrorCode>>) {
+    use core_foundation::base::TCFType;
+    use core_foundation::runloop::{kCFRunLoopDefaultMode, CFRunLoop, CFRunLoopSource, CFRunLoopSourceRef};
+    let setup = || -> Result<_, ErrorCode> {
+        let observer = ax::create_observer(pid, on_notification).ok_or(ErrorCode::Unsupported)?;
+        let app = ax::app_root(pid).ok_or(ErrorCode::NotFound)?;
+        let added = ax::NOTIFICATIONS.iter()
+            .filter(|n| ax::add_notification(&observer, &app, n, ctx as *mut std::ffi::c_void))
+            .count();
+        if added == 0 { return Err(ErrorCode::Unsupported); }
+        let src = ax::run_loop_source(&observer);
+        if src.is_null() { return Err(ErrorCode::Unsupported); }
+        let source = unsafe { CFRunLoopSource::wrap_under_get_rule(src as CFRunLoopSourceRef) };
+        let rl = CFRunLoop::get_current();
+        rl.add_source(&source, unsafe { kCFRunLoopDefaultMode });
+        Ok((observer, source, rl))
+    };
+    match setup() {
+        Ok((_observer, _source, rl)) => {
+            let _ = ready.send(Ok(StopHandle(rl)));
+            CFRunLoop::run_current(); // returns when `Subscription` drops and calls stop()
+        }
+        Err(e) => { let _ = ready.send(Err(e)); }
+    }
+}
+
 #[cfg(target_os = "macos")]
 impl Platform for MacPlatform {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
@@ -177,6 +309,24 @@ impl Platform for MacPlatform {
                     _ => Err(ErrorCode::VerifyFailed),
                 }
             }
+        }
+    }
+
+    fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
+        if !ax::trusted() { return Err(ErrorCode::PermissionDenied); }
+        let pid = pid_of(app).ok_or(ErrorCode::NotFound)?;
+        let ctx = Box::into_raw(Box::new(ObserverCtx { app: app.to_string(), sink })) as usize;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || observer_thread(pid, ctx, tx));
+        let free = move || drop(unsafe { Box::from_raw(ctx as *mut ObserverCtx) });
+        match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(Ok(stop)) => Ok(Subscription::new(move || {
+                stop.0.stop();
+                let _ = thread.join(); // after this no callback can run, so freeing ctx is safe
+                free();
+            })),
+            Ok(Err(e)) => { let _ = thread.join(); free(); Err(e) }
+            Err(_) => Err(ErrorCode::Unavailable), // thread never reported; leak ctx rather than risk a use-after-free
         }
     }
 

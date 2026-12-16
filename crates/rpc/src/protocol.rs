@@ -1,13 +1,21 @@
-use deskhand_core::{Action, ElementId, ErrorCode, Hub, Platform, Policy};
+use deskhand_core::{Action, ElementId, ErrorCode, Event, EventKind, EventQueue, Hub, Platform, Policy, Subscription};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Wire protocol version (semver). A client whose major differs is refused.
 /// 0.2.0: every call except `hello` needs a session (`session.open`); `act` needs a lease.
-pub const PROTOCOL_VERSION: &str = "0.2.0";
+/// 0.3.0: `subscribe`/`unsubscribe`; events arrive as `event` notifications (additive).
+pub const PROTOCOL_VERSION: &str = "0.3.0";
 
 /// Largest accepted request line, in bytes.
 pub const MAX_LINE: usize = 1 << 20;
+
+/// Events a connection may fall behind by before the overflow marker appears.
+pub const EVENT_QUEUE_CAP: usize = 1024;
+/// Subscriptions one connection may hold.
+pub const MAX_SUBSCRIPTIONS: usize = 16;
 
 // JSON-RPC 2.0 reserved codes, plus one for deskhand errors (details in `data.code`).
 pub const PARSE_ERROR: i64 = -32700;
@@ -63,9 +71,48 @@ struct LeaseParams {
 
 /// Per-connection state. The session belongs to the connection: when the
 /// connection drops the server closes the session and frees its leases.
-#[derive(Default)]
 pub struct ConnState {
     pub session: Option<String>,
+    /// Events for every subscription on this connection; the server drains it.
+    pub events: Arc<EventQueue<Delivery>>,
+    subs: HashMap<String, (String, Subscription)>,
+    next_sub: u64,
+}
+
+impl Default for ConnState {
+    fn default() -> Self {
+        Self { session: None, events: EventQueue::new(EVENT_QUEUE_CAP), subs: HashMap::new(), next_sub: 1 }
+    }
+}
+
+/// An event tagged with the subscription it belongs to ("" for overflow markers).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delivery {
+    pub subscription: String,
+    pub event: Event,
+}
+
+/// The `event` notification line the server sends for a delivery.
+pub fn event_notification(d: &Delivery) -> String {
+    json!({"jsonrpc": "2.0", "method": "event", "params": {"subscription": d.subscription, "event": d.event}}).to_string()
+}
+
+pub fn overflow_notification(dropped: u64) -> String {
+    let mut e = Event::new("", EventKind::Overflow);
+    e.dropped = Some(dropped);
+    event_notification(&Delivery { subscription: String::new(), event: e })
+}
+
+#[derive(Deserialize)]
+struct SubscribeParams {
+    app: String,
+    #[serde(default)]
+    kinds: Option<Vec<EventKind>>,
+}
+
+#[derive(Deserialize)]
+struct UnsubscribeParams {
+    subscription: String,
 }
 
 #[derive(Deserialize)]
@@ -160,11 +207,46 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
             }
             ok(id, json!({}))
         }
+        "subscribe" | "unsubscribe" if conn.session.is_some() => {
+            let sid = conn.session.clone().unwrap_or_default();
+            if method == "subscribe" {
+                let s = parse!(SubscribeParams);
+                if conn.subs.len() >= MAX_SUBSCRIPTIONS {
+                    return app_err(id, ErrorCode::Unavailable, "too many subscriptions on this connection");
+                }
+                let sub_id = format!("sub-{}", conn.next_sub);
+                let (queue, tag, kinds) = (Arc::clone(&conn.events), sub_id.clone(), s.kinds);
+                let sink: deskhand_core::EventSink = Arc::new(move |e: Event| {
+                    if kinds.as_ref().is_none_or(|k| k.contains(&e.kind)) {
+                        queue.push(Delivery { subscription: tag.clone(), event: e });
+                    }
+                });
+                match hub.subscribe(&sid, &s.app, sink) {
+                    Ok(guard) => {
+                        conn.next_sub += 1;
+                        conn.subs.insert(sub_id.clone(), (s.app, guard));
+                        ok(id, json!({"subscription": sub_id}))
+                    }
+                    Err(c) => app_err(id, c, c.as_str()),
+                }
+            } else {
+                let u = parse!(UnsubscribeParams);
+                match conn.subs.remove(&u.subscription) {
+                    Some((app, guard)) => {
+                        drop(guard);
+                        hub.note_unsubscribed(&sid, &app);
+                        ok(id, json!({}))
+                    }
+                    None => app_err(id, ErrorCode::NotFound, "no such subscription"),
+                }
+            }
+        }
         _ => {
             let Some(sid) = conn.session.clone() else {
                 // unknown methods are still "method not found", not "no session"
                 return match method {
-                    "tree" | "act" | "diagnostics" | "metrics" | "lease.acquire" | "lease.release" => {
+                    "tree" | "act" | "diagnostics" | "metrics" | "lease.acquire" | "lease.release" | "subscribe"
+                    | "unsubscribe" => {
                         app_err(id, ErrorCode::NoSession, "open a session first (session.open)")
                     }
                     _ => err(id, METHOD_NOT_FOUND, &format!("unknown method {method}"), None),
@@ -323,6 +405,56 @@ mod tests {
         let empty_name = r#"{"jsonrpc":"2.0","id":1,"method":"session.open","params":{"name":""}}"#;
         let (mut h2, mut c2) = (hub(), ConnState::default());
         assert_eq!(call(&mut h2, &mut c2, empty_name)["error"]["code"], INVALID_PARAMS);
+    }
+
+    #[test]
+    fn subscribe_streams_events_into_the_connection_queue() {
+        use deskhand_core::Item;
+        let (mut h, mut c) = opened();
+        let bus = h.platform().bus();
+        let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":1,"method":"subscribe","params":{"app":"TextEdit","kinds":["value_changed"]}}"#);
+        let sub = r["result"]["subscription"].as_str().unwrap().to_string();
+        bus.emit(Event::new("TextEdit", EventKind::TitleChanged)); // filtered out
+        bus.emit(Event::new("TextEdit", EventKind::ValueChanged).with_id("0.1").with_value("hi"));
+        let got = c.events.pop(std::time::Duration::from_millis(50));
+        let Some(Item::Event(d)) = got else { panic!("expected an event, got {got:?}") };
+        assert_eq!(d.subscription, sub);
+        assert_eq!(d.event.kind, EventKind::ValueChanged);
+        assert!(c.events.pop(std::time::Duration::from_millis(20)).is_none(), "the title event must be filtered");
+        let line: Value = serde_json::from_str(&event_notification(&d)).unwrap();
+        assert_eq!(line["method"], "event");
+        assert!(line.get("id").is_none(), "notifications carry no id");
+        assert_eq!(line["params"]["event"]["value"], "hi");
+
+        let r = call(&mut h, &mut c, &format!(r#"{{"jsonrpc":"2.0","id":2,"method":"unsubscribe","params":{{"subscription":"{sub}"}}}}"#));
+        assert!(r["result"].is_object());
+        bus.emit(Event::new("TextEdit", EventKind::ValueChanged));
+        assert!(c.events.pop(std::time::Duration::from_millis(20)).is_none());
+        let r = call(&mut h, &mut c, &format!(r#"{{"jsonrpc":"2.0","id":3,"method":"unsubscribe","params":{{"subscription":"{sub}"}}}}"#));
+        assert_eq!(r["error"]["data"]["code"], "not_found");
+    }
+
+    #[test]
+    fn subscribe_respects_policy_and_the_cap() {
+        let (mut h, mut c) = opened();
+        let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":1,"method":"subscribe","params":{"app":"Nope"}}"#);
+        assert_eq!(r["error"]["data"]["code"], "not_found");
+        for i in 0..MAX_SUBSCRIPTIONS {
+            let r = call(&mut h, &mut c, &format!(r#"{{"jsonrpc":"2.0","id":{i},"method":"subscribe","params":{{"app":"TextEdit"}}}}"#));
+            assert!(r["result"]["subscription"].is_string(), "{r}");
+        }
+        let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":99,"method":"subscribe","params":{"app":"TextEdit"}}"#);
+        assert_eq!(r["error"]["data"]["code"], "unavailable");
+    }
+
+    #[test]
+    fn dropping_the_connection_state_unsubscribes() {
+        let (mut h, mut c) = opened();
+        let bus = h.platform().bus();
+        call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":1,"method":"subscribe","params":{"app":"TextEdit"}}"#);
+        assert_eq!(bus.subscriber_count(), 1);
+        drop(c);
+        assert_eq!(bus.subscriber_count(), 0);
     }
 
     #[test]

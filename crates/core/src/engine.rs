@@ -14,7 +14,8 @@ impl<P: Platform> Engine<P> {
         Self { platform, policy, metrics: Metrics::default() }
     }
 
-    fn check(&mut self, app: &str) -> Result<(), ErrorCode> {
+    /// Daemon-level policy check (counts a block). Used by callers that go around `tree`/`act`.
+    pub fn check(&mut self, app: &str) -> Result<(), ErrorCode> {
         if self.policy.allows(app) {
             Ok(())
         } else {

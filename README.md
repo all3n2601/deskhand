@@ -23,6 +23,8 @@ Run it as a daemon and talk to it over a local socket:
 
 Each connection is a **session**: `act` needs a **lease** on the app (taken automatically by the CLI/client; one session holds it at a time, it expires after 30 s of inactivity and is freed when the connection closes), and every call is written to an append-only **audit log** (`deskhand audit` verifies and tails it; appended text is logged by length only). The daemon will not start if the log can't be opened.
 
+`deskhand watch <app>` streams change events (value, title, focus, window created/destroyed) as they happen instead of making you poll; over the daemon, clients `subscribe` and receive `event` notifications. If a subscriber falls behind, it gets an explicit `overflow` event with the count it missed.
+
 The protocol is JSON-RPC 2.0, one JSON message per line, over a unix socket with mode 0600 (default `$DESKHAND_SOCKET`, else `$XDG_RUNTIME_DIR/deskhand.sock`, else the temp dir). `--fake` swaps in an in-memory backend that touches no real apps.
 
 Flags: `--json`, `--metrics` (counters to stderr), `--allow a,b`, `--deny a,b`. Your terminal app needs Accessibility permission (System Settings > Privacy & Security > Accessibility).

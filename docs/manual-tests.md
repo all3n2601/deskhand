@@ -42,5 +42,15 @@ Result: **passed** on the dev Mac (macOS 27.2.1, Apple silicon), run 2026-12-16 
 - Lease conflicts, expiry, takeover and "connection dropped frees leases" are covered by tests with the fake backend and a manual clock, not yet exercised against a real app with two live agents.
 - Not tested: writes through the daemon on a real app; a daemon crash leaving a stale socket on a real run (covered by a unit test only).
 
+### M2c: AXObserver event stream on TextEdit (real app)
+- Setup: TextEdit launched in the background on `w1.txt`; `deskhand watch TextEdit --for 12` running; frontmost app was Google Chrome before and after (unchanged).
+- Actions, from separate `deskhand append` processes, then `open -g` of a second file. Events received, in order:
+  - `value_changed [0.0.0] AXTextArea = "one"`
+  - `value_changed [0.0.0] AXTextArea = "one two"`
+  - `focus_changed [1.0.0] AXTextArea`, `value_changed AXStaticText = "w2.txt"`, `focus_changed [0] AXWindow "w2.txt"`, `focus_changed [0.0.0] AXTextArea`, `window_created [0] AXWindow "w2.txt"`
+- Registering the six notifications on the application element was enough; no per-element registration was needed for value changes in TextEdit.
+- Not observed: `title_changed` (nothing I did renamed a window or element), `element_destroyed` (nothing was closed). Untested on other apps (Electron/web views may behave differently).
+- Observation: ids are positional. The new window's text area was `[1.0.0]` in one event and `[0.0.0]` once the new window became first. Consumers should treat ids as valid for the tree read that produced them, not as stable handles (self-heal, M6, is where stable references belong).
+
 ## Findings that feed the plan
 - Wire format: the text form is ~24% smaller than JSON on the Finder tree (one sample). Plan: text is the model-facing default, JSON stays for SDKs. Re-check on a web view and a dense app before locking it in.

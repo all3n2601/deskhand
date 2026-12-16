@@ -1,5 +1,5 @@
-use crate::protocol::{handle_line, ConnState, MAX_LINE};
-use deskhand_core::{Hub, Platform};
+use crate::protocol::{event_notification, handle_line, overflow_notification, ConnState, MAX_LINE};
+use deskhand_core::{Hub, Item, Platform};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -64,19 +64,57 @@ pub fn serve<P: Platform + Send + 'static>(
     Ok(())
 }
 
+/// Write one message as a single `write_all` under the connection's lock, so
+/// responses and event notifications never interleave mid-line.
+fn send(w: &Mutex<UnixStream>, line: &str) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(line.len() + 1);
+    buf.extend_from_slice(line.as_bytes());
+    buf.push(b'\n');
+    w.lock().unwrap_or_else(|p| p.into_inner()).write_all(&buf)
+}
+
 fn connection<P: Platform>(stream: UnixStream, hub: &Mutex<Hub<P>>, conn: &mut ConnState) -> io::Result<()> {
     stream.set_nonblocking(false)?; // accepted sockets may inherit non-blocking
-    let mut writer = stream.try_clone()?;
+    let writer = Arc::new(Mutex::new(stream.try_clone()?));
     let mut reader = BufReader::new(stream);
+
+    // Forward this connection's events as they arrive. Stops when the queue closes.
+    let forwarder = {
+        let (queue, w) = (Arc::clone(&conn.events), Arc::clone(&writer));
+        std::thread::spawn(move || {
+            while !queue.is_closed() {
+                let line = match queue.pop(Duration::from_millis(100)) {
+                    Some(Item::Event(d)) => event_notification(&d),
+                    Some(Item::Overflow(n)) => overflow_notification(n),
+                    None => continue,
+                };
+                if send(&w, &line).is_err() {
+                    queue.close();
+                }
+            }
+        })
+    };
+    let result = request_loop(&mut reader, &writer, hub, conn);
+    conn.events.close();
+    let _ = forwarder.join();
+    result
+}
+
+fn request_loop<P: Platform>(
+    reader: &mut BufReader<UnixStream>,
+    writer: &Arc<Mutex<UnixStream>>,
+    hub: &Mutex<Hub<P>>,
+    conn: &mut ConnState,
+) -> io::Result<()> {
     loop {
         let mut line = String::new();
-        let n = (&mut reader).take(MAX_LINE as u64 + 1).read_line(&mut line)?;
+        let n = reader.take(MAX_LINE as u64 + 1).read_line(&mut line)?;
         if n == 0 {
             return Ok(());
         }
         if line.len() > MAX_LINE {
             let r = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"request too large"}}"#;
-            writeln!(writer, "{r}")?;
+            send(writer, r)?;
             return Ok(()); // framing is lost after an oversize line; drop the connection
         }
         let line = line.trim();
@@ -88,7 +126,7 @@ fn connection<P: Platform>(stream: UnixStream, hub: &Mutex<Hub<P>>, conn: &mut C
             handle_line(&mut *h, conn, line)
         };
         if let Some(r) = reply {
-            writeln!(writer, "{r}")?;
+            send(writer, &r)?;
         }
     }
 }

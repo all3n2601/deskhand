@@ -1,15 +1,31 @@
 use crate::protocol::{wire_action, APP_ERROR, INVALID_PARAMS, PROTOCOL_VERSION};
-use deskhand_core::{Action, Api, Check, ErrorCode, Metrics, Node, Outcome};
+use deskhand_core::{Action, Api, Check, ErrorCode, Event, EventKind, Metrics, Node, Outcome};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::time::Duration;
+
+/// How long a call waits for its response before giving up.
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// An event received from a subscription.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientEvent {
+    /// Empty for overflow markers, which describe the whole connection.
+    pub subscription: String,
+    pub event: Event,
+}
 
 /// Blocking RPC client. Implements `Api`, so it can stand in for a local `Engine`.
 pub struct Client {
-    reader: BufReader<UnixStream>,
     writer: UnixStream,
+    /// Responses and events arrive interleaved on one socket; a reader thread splits them.
+    responses: Receiver<Value>,
+    events: Receiver<ClientEvent>,
     next_id: u64,
     /// Apps this client believes it holds a lease on (the server is the authority).
     held: HashSet<String>,
@@ -30,7 +46,23 @@ impl Client {
     pub fn connect_with(path: &Path, name: &str, allow: Option<&[String]>, deny: &[String]) -> Result<Self, ErrorCode> {
         let stream = UnixStream::connect(path).map_err(|_| ErrorCode::Unavailable)?;
         let writer = stream.try_clone().map_err(|_| ErrorCode::Unavailable)?;
-        let mut c = Self { reader: BufReader::new(stream), writer, next_id: 1, held: HashSet::new() };
+        let (resp_tx, responses) = channel();
+        let (ev_tx, events) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                if v["method"] == "event" {
+                    let sub = v["params"]["subscription"].as_str().unwrap_or("").to_string();
+                    if let Ok(event) = serde_json::from_value::<Event>(v["params"]["event"].clone()) {
+                        let _ = ev_tx.send(ClientEvent { subscription: sub, event });
+                    }
+                } else if resp_tx.send(v).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new() };
         c.call("hello", json!({"protocol_version": PROTOCOL_VERSION}))?;
         c.call("session.open", json!({"name": name, "allow": allow, "deny": deny}))?;
         Ok(c)
@@ -54,23 +86,47 @@ impl Client {
         self.next_id += 1;
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         writeln!(self.writer, "{req}").map_err(|_| ErrorCode::Unavailable)?;
-        let mut line = String::new();
-        if self.reader.read_line(&mut line).map_err(|_| ErrorCode::Unavailable)? == 0 {
-            return Err(ErrorCode::Unavailable);
-        }
-        let resp: Value = serde_json::from_str(&line).map_err(|_| ErrorCode::Unavailable)?;
-        if resp["id"] != json!(id) {
-            return Err(ErrorCode::Unavailable);
-        }
+        let resp = loop {
+            match self.responses.recv_timeout(CALL_TIMEOUT) {
+                Ok(v) if v["id"] == json!(id) => break v,
+                Ok(_) => continue, // a stale or unrelated response
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return Err(ErrorCode::Unavailable),
+            }
+        };
         if let Some(e) = resp.get("error") {
             return Err(decode_error(e));
         }
         resp.get("result").cloned().ok_or(ErrorCode::Unavailable)
     }
 
+    /// Subscribe to an app's change events (optionally only some kinds). Events are
+    /// read with `next_event`. Returns the subscription id.
+    pub fn subscribe(&mut self, app: &str, kinds: Option<&[EventKind]>) -> Result<String, ErrorCode> {
+        let v = self.call("subscribe", json!({"app": app, "kinds": kinds}))?;
+        v["subscription"].as_str().map(String::from).ok_or(ErrorCode::Unavailable)
+    }
+
+    pub fn unsubscribe(&mut self, subscription: &str) -> Result<(), ErrorCode> {
+        self.call("unsubscribe", json!({"subscription": subscription})).map(|_| ())
+    }
+
+    /// Wait up to `timeout` for the next event. `None` on timeout or if the connection closed.
+    pub fn next_event(&mut self, timeout: Duration) -> Option<ClientEvent> {
+        self.events.recv_timeout(timeout).ok()
+    }
+
     fn typed<T: serde::de::DeserializeOwned>(&mut self, method: &str, params: Value) -> Result<T, ErrorCode> {
         let v = self.call(method, params)?;
         serde_json::from_value(v).map_err(|_| ErrorCode::Unavailable)
+    }
+}
+
+impl Drop for Client {
+    /// The reader thread holds its own handle to the socket, so closing ours is not
+    /// enough: shut the connection down so the daemon sees the disconnect (and frees
+    /// this session's leases) and the reader thread exits.
+    fn drop(&mut self) {
+        let _ = self.writer.shutdown(Shutdown::Both);
     }
 }
 

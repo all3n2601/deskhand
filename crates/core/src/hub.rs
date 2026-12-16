@@ -1,5 +1,6 @@
 use crate::{
-    Action, AuditSink, Check, Clock, ElementId, Engine, ErrorCode, Metrics, NewEntry, Node, Outcome, Platform, Policy,
+    Action, AuditSink, Check, Clock, ElementId, Engine, ErrorCode, EventSink, Metrics, NewEntry, Node, Outcome, Platform,
+    Policy, Subscription,
 };
 use std::collections::HashMap;
 
@@ -149,6 +150,9 @@ impl<P: Platform> Hub<P> {
         }
     }
 
+    /// The underlying platform (read-only), e.g. to reach a `FakePlatform`'s bus in tests.
+    pub fn platform(&self) -> &P { &self.engine.platform }
+
     /// Who holds the lease on `app` right now, if anyone (for status and tests).
     pub fn lease_holder(&mut self, app: &str) -> Option<String> {
         self.drop_if_expired(app);
@@ -185,6 +189,22 @@ impl<P: Platform> Hub<P> {
         }
         self.log(sid, "act", Some(app), Some(what), code_of(&r));
         r
+    }
+
+    /// Start streaming `app`'s change events to `sink`. Read-only, so no lease is needed;
+    /// both the daemon's and the session's policy apply.
+    pub fn subscribe(&mut self, sid: &str, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
+        let r = self
+            .check_session_policy(sid, app)
+            .and_then(|()| self.engine.check(app))
+            .and_then(|()| self.engine.platform.subscribe(app, sink));
+        self.log(sid, "subscribe", Some(app), None, code_of(&r));
+        r
+    }
+
+    /// Record that a subscription ended (the guard itself is dropped by the caller).
+    pub fn note_unsubscribed(&mut self, sid: &str, app: &str) {
+        self.log(sid, "unsubscribe", Some(app), None, "ok");
     }
 
     pub fn diagnostics(&mut self, sid: &str) -> Result<Vec<Check>, ErrorCode> {
@@ -371,6 +391,30 @@ mod tests {
         let _ = h.tree(&a, "TextEdit"); // the read works; recording it fails
         log.set_failing(false);
         assert_eq!(h.metrics(&a).unwrap().audit_failures, 1);
+    }
+
+    #[test]
+    fn subscribe_is_policy_checked_audited_and_needs_no_lease() {
+        use crate::{Event, EventKind};
+        use std::sync::{Arc, Mutex};
+        let (mut h, _, log) = hub_with(Policy::deny(vec!["Mail".into()]));
+        let bus = h.platform().bus();
+        let a = open(&mut h, "a");
+        let seen = Arc::new(Mutex::new(vec![]));
+        let s2 = Arc::clone(&seen);
+        let sub = h.subscribe(&a, "TextEdit", Arc::new(move |e| s2.lock().unwrap().push(e))).unwrap();
+        bus.emit(Event::new("TextEdit", EventKind::TitleChanged).with_title("x"));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        drop(sub);
+        bus.emit(Event::new("TextEdit", EventKind::TitleChanged));
+        assert_eq!(seen.lock().unwrap().len(), 1, "no delivery after unsubscribe");
+
+        let sink: EventSink = Arc::new(|_| {});
+        assert_eq!(h.subscribe(&a, "Mail", Arc::clone(&sink)).err(), Some(ErrorCode::PolicyBlocked));
+        assert_eq!(h.subscribe("nope", "TextEdit", Arc::clone(&sink)).err(), Some(ErrorCode::NoSession));
+        let r = log.records();
+        assert!(r.iter().any(|x| x.event == "subscribe" && x.result == "ok"));
+        assert!(r.iter().any(|x| x.event == "subscribe" && x.result == "policy_blocked"));
     }
 
     #[test]

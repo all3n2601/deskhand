@@ -1,5 +1,7 @@
 //! End to end over a real unix socket, with the fake backend.
-use deskhand_core::{Action, Api, ElementId, Engine, ErrorCode, FakePlatform, Hub, MemoryLog, Policy, SystemClock};
+use deskhand_core::{
+    Action, Api, ElementId, Engine, ErrorCode, Event, EventKind, FakeBus, FakePlatform, Hub, MemoryLog, Policy, SystemClock,
+};
 use deskhand_rpc::{bind, serve, verify_audit, Client, FileLog};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -9,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 struct Daemon {
+    bus: FakeBus,
     path: PathBuf,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -23,12 +26,14 @@ impl Daemon {
         let path = std::env::temp_dir().join(format!("dh-{name}-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = bind(&path).unwrap();
-        let hub = Hub::new(Engine::new(FakePlatform::new("TextEdit"), policy), Box::new(SystemClock), audit);
+        let platform = FakePlatform::new("TextEdit");
+        let bus = platform.bus();
+        let hub = Hub::new(Engine::new(platform, policy), Box::new(SystemClock), audit);
         let hub = Arc::new(Mutex::new(hub));
         let stop = Arc::new(AtomicBool::new(false));
         let s = Arc::clone(&stop);
         let handle = std::thread::spawn(move || { serve(listener, hub, s).unwrap(); });
-        Daemon { path, stop, handle: Some(handle) }
+        Daemon { bus, path, stop, handle: Some(handle) }
     }
 }
 
@@ -267,4 +272,103 @@ fn the_audit_file_is_private() {
     let _f = FileLog::open(&log).unwrap();
     assert_eq!(std::fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
     let _ = std::fs::remove_file(&log);
+}
+
+const WAIT: Duration = Duration::from_secs(2);
+
+#[test]
+fn a_subscriber_hears_about_another_clients_change_without_polling() {
+    let d = Daemon::start("events", Policy::deny(vec![]));
+    let mut watcher = Client::connect_named(&d.path, "watcher").unwrap();
+    let mut actor = Client::connect_named(&d.path, "actor").unwrap();
+    let sub = watcher.subscribe("TextEdit", Some(&[EventKind::ValueChanged])).unwrap();
+
+    let t0 = Instant::now();
+    actor.act("TextEdit", &append("0.1", "hello")).unwrap();
+    let ev = watcher.next_event(WAIT).expect("an event");
+    let latency = t0.elapsed();
+
+    assert_eq!(ev.subscription, sub);
+    assert_eq!(ev.event.kind, EventKind::ValueChanged);
+    assert_eq!(ev.event.id.as_deref(), Some("0.1"));
+    assert_eq!(ev.event.value.as_deref(), Some("hello"));
+    assert!(latency < Duration::from_millis(500), "took {latency:?}");
+    // the actor did not subscribe, so it hears nothing
+    assert!(actor.next_event(Duration::from_millis(100)).is_none());
+}
+
+#[test]
+fn a_burst_within_capacity_loses_nothing_and_stays_in_order() {
+    let d = Daemon::start("burst", Policy::deny(vec![]));
+    let mut c = Client::connect(&d.path).unwrap();
+    c.subscribe("TextEdit", None).unwrap();
+    for i in 0..500 {
+        d.bus.emit(Event::new("TextEdit", EventKind::ValueChanged).with_value(i.to_string()));
+    }
+    let mut got = vec![];
+    while got.len() < 500 {
+        let e = c.next_event(WAIT).expect("event");
+        assert_ne!(e.event.kind, EventKind::Overflow, "no loss expected below capacity");
+        got.push(e.event.value.unwrap().parse::<u32>().unwrap());
+    }
+    assert_eq!(got, (0..500).collect::<Vec<_>>());
+}
+
+#[test]
+fn an_overloaded_subscriber_is_told_exactly_how_much_it_missed() {
+    let d = Daemon::start("overload", Policy::deny(vec![]));
+    let mut c = Client::connect(&d.path).unwrap();
+    c.subscribe("TextEdit", None).unwrap();
+    let total = 20_000u64;
+    for i in 0..total {
+        d.bus.emit(Event::new("TextEdit", EventKind::ValueChanged).with_value(i.to_string()));
+    }
+    // drain until quiet; every event is either delivered or counted in an overflow marker
+    let (mut delivered, mut dropped) = (0u64, 0u64);
+    let mut last: Option<u64> = None;
+    while let Some(e) = c.next_event(Duration::from_millis(500)) {
+        match e.event.kind {
+            EventKind::Overflow => dropped += e.event.dropped.unwrap(),
+            _ => {
+                delivered += 1;
+                let v: u64 = e.event.value.unwrap().parse().unwrap();
+                assert!(last.is_none_or(|l| v > l), "order must be preserved");
+                last = Some(v);
+            }
+        }
+    }
+    assert_eq!(delivered + dropped, total, "delivered {delivered} + dropped {dropped}");
+}
+
+#[test]
+fn unsubscribing_and_disconnecting_stop_delivery() {
+    let d = Daemon::start("unsub", Policy::deny(vec![]));
+    let mut c = Client::connect(&d.path).unwrap();
+    let s = c.subscribe("TextEdit", None).unwrap();
+    assert_eq!(d.bus.subscriber_count(), 1);
+    c.unsubscribe(&s).unwrap();
+    assert_eq!(d.bus.subscriber_count(), 0);
+    assert_eq!(c.unsubscribe(&s).unwrap_err(), ErrorCode::NotFound);
+
+    c.subscribe("TextEdit", None).unwrap();
+    assert_eq!(d.bus.subscriber_count(), 1);
+    drop(c);
+    eventually(|| (d.bus.subscriber_count() == 0).then_some(()));
+}
+
+#[test]
+fn subscribing_obeys_policy_and_responses_still_work_amid_events() {
+    let d = Daemon::start("subpol", Policy::deny(vec!["Mail".into()]));
+    let mut c = Client::connect(&d.path).unwrap();
+    assert_eq!(c.subscribe("Mail", None).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert_eq!(c.subscribe("Nope", None).unwrap_err(), ErrorCode::NotFound);
+
+    c.subscribe("TextEdit", None).unwrap();
+    for i in 0..200 {
+        d.bus.emit(Event::new("TextEdit", EventKind::TitleChanged).with_title(i.to_string()));
+    }
+    // calls made while events are streaming still get their own responses
+    for _ in 0..20 {
+        assert_eq!(c.tree("TextEdit").unwrap().role, "AXApplication");
+    }
 }
