@@ -25,3 +25,25 @@
 ## Open risks
 - Build host is Linux arm64 with no cargo. macOS code needs a Mac (Allen's) or CI macos runner.
 - Mozilla add-on signing needs an AMO account.
+
+## Goal: engine beats Munim, built as a platform (added)
+Core = small kernel; every feature = a capability built on it. New features need no core change.
+
+### Kernel primitives (the only things core owns)
+- **Sense**: element tree, screenshots, OCR, events/streams (window opened, text changed). Event stream is what Munim-style polling lacks.
+- **Act**: click/type/scroll/drag/keys by element id, background-first, every action verified (read-back) and reversible where possible.
+- **Session**: leases, isolation, per-session policy, audit log.
+- **Policy**: capabilities, app/site allowlists, secrets never exposed to the model.
+- **Record/Replay**: every session is a trace. Traces replay deterministically = tests, macros, regression suites.
+
+### Capability plugins (built on the kernel, out-of-process, JSON-RPC)
+- Workflows/macros: record once, replay, parameterize, schedule.
+- App adapters: semantic tools per app (Notes, Mail, Finder) over raw UI.
+- Watchers: "tell me when X changes" via the event stream.
+- Multi-agent: many agents, one desktop, locks per window.
+- Remote/headless: same API over a socket (phone, Hermes HQ, CI).
+- Eval harness: replay traces against agents, score success and cost.
+- Self-healing selectors: re-find an element when the UI shifts.
+
+### Measurable "better" (published with method, per M5)
+Latency and tokens per read, action success rate on a trace suite, recovery after UI change, zero focus steals.
