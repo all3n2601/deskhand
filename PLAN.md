@@ -7,7 +7,7 @@ A computer-use **engine** other things are built on. Native API first, MCP is on
 - `cargo test --workspace` passes locally (62 tests, macOS arm64, cargo 1.96); `cargo clippy --all-targets` is clean. CI runs macOS + Linux (Linux result for the new CLI crate not yet seen).
 - Built in M2a (branch `m2a-daemon-rpc`): `deskhand-rpc` crate (JSON-RPC 2.0, newline-delimited, over a 0600 unix socket; `hello` version negotiation, `tree`, `act`, `diagnostics`, `metrics`), `Api` trait implemented by both `Engine` and the RPC `Client`, `deskhand daemon` and `--daemon`/`--socket` client mode. The daemon owns policy; clients cannot override it. Process lookup now uses exact-name matching (a security review found `pgrep -x` treated names as regexes, letting `Fin.er` slip past a deny/allow list).
 - Built in M1.5 (branch `m1.5-cli-structured-tree`): structured `Node` tree, `Outcome`, allow+deny `Policy`, `Engine` with metrics and focus-steal detection, `FakePlatform`, the `deskhand` CLI (`doctor`, `tree`, `press`, `append`), README and NOTICE.
-- Verified on a real app: the AX tree read (Finder, 361 nodes) and `doctor`. **Not yet verified on a real app:** `append`, `press`, focus-steal detection. That is the M1.5 exit check, in `docs/manual-tests.md`.
+- Verified on a real app: the AX tree read (Finder, 361 nodes), `doctor`, and the M1.5 exit check: verified `append` into TextEdit with Hearth staying frontmost and `focus_steals: 0` (details and caveats in `docs/manual-tests.md`). **Not yet verified on a real app:** a focus steal actually being detected (unit-tested only), and `press` effects (by design unverified).
 - Still missing vs. this plan: site rules and per-session grants (M2b), the GitHub repo description reword (still says "clean-room"), screenshots.
 
 ## Sourcing and licensing
@@ -59,7 +59,7 @@ Each milestone has an **exit check**; "done" means the check passed and is recor
 
 - **M0 done:** workspace, types, fail-closed policy, CI (macOS + Linux). Gaps carried forward: structured tree, `Outcome`, allow-list policy.
 - **M1 built, unverified:** macOS AX tree, press, verified append. Compiles and unit tests pass. *Exit check moves to M1.5.*
-- **M1.5: first real run + hygiene. Code built; exit check pending.**
+- **M1.5: first real run + hygiene. Done; exit check passed (see `docs/manual-tests.md`).**
   - Replace `String` tree with a structured `Node` tree; add `Outcome`; add allow+deny `Policy`.
   - `deskhand` CLI: `tree`, `press`, `append`, `doctor` (checks Accessibility and Screen Recording permissions).
   - Metrics counters in core.

@@ -25,7 +25,6 @@ mod ax {
     extern "C" {
         fn AXIsProcessTrusted() -> bool;
         fn AXUIElementCreateApplication(pid: c_int) -> Ref;
-        fn AXUIElementCreateSystemWide() -> Ref;
         fn AXUIElementCopyAttributeValue(el: Ref, attr: Ref, out: *mut Ref) -> i32;
         fn AXUIElementSetAttributeValue(el: Ref, attr: Ref, val: Ref) -> i32;
         fn AXUIElementPerformAction(el: Ref, action: Ref) -> i32;
@@ -38,15 +37,6 @@ mod ax {
 
     pub fn trusted() -> bool { unsafe { AXIsProcessTrusted() } }
     pub fn screen_recording() -> bool { unsafe { CGPreflightScreenCaptureAccess() } }
-
-    /// Name of the app that has keyboard focus (needs Accessibility permission).
-    pub fn frontmost_app() -> Option<String> {
-        let r = unsafe { AXUIElementCreateSystemWide() };
-        if r.is_null() { return None; }
-        let sys = unsafe { CFType::wrap_under_create_rule(r) };
-        let app = attr(&sys, "AXFocusedApplication")?;
-        string_attr(&app, "AXTitle")
-    }
 
     pub fn app_root(pid: i32) -> Option<CFType> {
         let r = unsafe { AXUIElementCreateApplication(pid) };
@@ -85,6 +75,28 @@ mod ax {
         let val = CFString::new(v);
         unsafe { AXUIElementSetAttributeValue(el.as_CFTypeRef(), key.as_CFTypeRef(), val.as_CFTypeRef()) == 0 }
     }
+}
+
+/// Parse `lsappinfo info -only name <asn>` output, e.g. `"Hearth" ASN:0x0-0x3f4df4a: (in front)`,
+/// into `Hearth [ASN:0x0-0x3f4df4a:]`. The ASN is the identity (it is what makes two
+/// readings comparable); the name is for humans and may be `?`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_front(asn: &str, info: &str) -> Option<String> {
+    let asn = asn.trim();
+    if !asn.starts_with("ASN:") { return None; }
+    let name = info.trim_start().strip_prefix('"').and_then(|r| r.split_once('"')).map(|(n, _)| n).unwrap_or("?");
+    Some(format!("{name} [{asn}]"))
+}
+
+#[cfg(target_os = "macos")]
+fn frontmost_app() -> Option<String> {
+    let run = |args: &[&str]| {
+        let o = std::process::Command::new("lsappinfo").args(args).output().ok()?;
+        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let asn = run(&["front"])?;
+    let info = run(&["info", "-only", "name", asn.trim()]).unwrap_or_default();
+    parse_front(&asn, &info)
 }
 
 /// Find a process by exact executable name in `ps -axco pid=,comm=` output.
@@ -168,12 +180,13 @@ impl Platform for MacPlatform {
         }
     }
 
-    fn frontmost(&self) -> Option<String> { ax::frontmost_app() }
+    fn frontmost(&self) -> Option<String> { frontmost_app() }
 
     fn diagnostics(&self) -> Vec<Check> {
         let ax_ok = ax::trusted();
         let sr_ok = ax::screen_recording();
         let lookup = pid_of("Finder").is_some();
+        let front = frontmost_app();
         vec![
             Check::new("accessibility", ax_ok,
                 if ax_ok { "granted".into() } else {
@@ -182,6 +195,11 @@ impl Platform for MacPlatform {
             Check::new("screen recording", sr_ok,
                 if sr_ok { "granted".into() } else {
                     "not granted (only needed for screenshots, which arrive later): System Settings > Privacy & Security > Screen Recording".to_string()
+                }),
+            Check::new("focus detection", front.is_some(),
+                match &front {
+                    Some(name) => format!("frontmost app is {name:?}"),
+                    None => "could not read the frontmost app via lsappinfo; focus-steal counts would be blind".to_string(),
                 }),
             Check::new("process lookup (ps)", lookup,
                 if lookup { "ok".into() } else { "could not find Finder via ps".to_string() }),
@@ -213,6 +231,15 @@ mod tests {
         assert_eq!(find_pid(PS, ".*"), None);
         assert_eq!(find_pid(PS, "mail"), None); // case-sensitive, like Policy
         assert_eq!(find_pid(PS, "-f"), Some(1203)); // an option-looking name is just a name
+    }
+
+    #[test]
+    fn parse_front_uses_the_asn_as_identity() {
+        let info = "\"Hearth\" ASN:0x0-0x3f4df4a: (in front) \n    bundleID=[ NULL ]\n";
+        assert_eq!(parse_front("ASN:0x0-0x3f4df4a:\n", info).as_deref(), Some("Hearth [ASN:0x0-0x3f4df4a:]"));
+        assert_eq!(parse_front("ASN:0x0-0x1:", "").as_deref(), Some("? [ASN:0x0-0x1:]"));
+        assert_eq!(parse_front("", "x"), None);
+        assert_eq!(parse_front("garbage", "x"), None);
     }
 
     #[test]

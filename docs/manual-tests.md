@@ -2,7 +2,7 @@
 
 Things CI cannot check: real apps, real permissions. Each entry says what was run, on what, and what happened. Nothing is claimed beyond what is written here.
 
-## M1.5 exit check (not yet run)
+## M1.5 exit check (passed, with caveats below)
 
 > `deskhand append` writes text into TextEdit while another app stays frontmost; read-back confirms; focus-steal counter is 0.
 
@@ -13,7 +13,15 @@ Steps:
 4. Expect: `verified`, a before/after diff, no `FOCUS STOLEN`, and `focus_steals":0` in the metrics line. The text must be visible in the TextEdit window.
 5. Record the result below (date, macOS version, pass/fail, anything odd).
 
-Result: _pending_
+Result: **passed** on the dev Mac (macOS 27.2.1, Apple silicon), run 2026-12-16 by Claude via the CLI.
+
+- TextEdit was launched in the background (`open -g`) on a scratch `.txt`, so Hearth stayed frontmost throughout.
+- `deskhand append TextEdit --role AXTextArea "hello from deskhand" --metrics` -> `verified`, before `""`, after `"hello from deskhand"`, 25 ms. Metrics: `focus_steals":0`, `verify_failures":0`. A separate `deskhand tree` read the text back from the AX tree.
+- Frontmost app read `Hearth` before and after (via `lsappinfo`, independent of our code), so TextEdit did not take focus.
+- Caveat 1, a bug this run found: the first attempt used an AX-based frontmost check that silently returned nothing (the `doctor` check I then added showed `FAIL`), so that run's `focus_steals: 0` meant nothing. Focus detection now uses `lsappinfo` and `doctor` has a `focus detection` check; the result above is from the fixed build.
+- Caveat 2: the focus-steal *positive* case (counter goes to 1) is only covered by the `FakePlatform` unit test, not yet seen against a real app that steals focus.
+- Caveat 3: the text reached TextEdit's AX value; on disk the scratch file was only written once the document was saved/closed (autosave is asynchronous), so "verified" means the app reports the new value, not that it is saved.
+- Press: in the first run I pressed window button `0.1` without identifying it; it was the window's close button, so the document window closed (the scratch file was saved with the text). Harmless here, but `press` needs a known-safe target; I did not repeat it. `press` reports `NOT verified`, as designed.
 
 ## Log
 
