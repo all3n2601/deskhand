@@ -4,7 +4,7 @@ jobs:
   test:
     strategy:
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -22,3 +22,12 @@ jobs:
       - run: cargo build -p deskhand-cli
       - name: Drive the GTK fixture through the deskhand CLI
         run: dbus-run-session -- xvfb-run -a sh ci/linux-atspi-test.sh
+
+  # The real UI Automation backend, against a real WinForms window.
+  windows-uia:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build -p deskhand-cli
+      - name: Drive the WinForms fixture through the deskhand CLI
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ci/windows-uia-test.ps1

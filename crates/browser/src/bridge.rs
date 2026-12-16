@@ -5,8 +5,8 @@ use deskhand_core::{ErrorCode, Event, EventKind, EventSink, Subscription};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use deskhand_rpc::{Listener, Stream};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -41,7 +41,7 @@ type Pending = Result<Value, String>;
 /// One connected browser.
 pub struct Conn {
     pub name: String,
-    writer: Mutex<UnixStream>,
+    writer: Mutex<Stream>,
     pending: Mutex<HashMap<u64, Sender<Pending>>>,
     next: AtomicU64,
     sinks: Mutex<Vec<(u64, EventSink)>>,
@@ -204,11 +204,11 @@ impl BrowserBridge {
     }
 
     /// Accept host connections on `listener` until `stop` is set.
-    pub fn serve(&self, listener: UnixListener, stop: Arc<AtomicBool>) -> std::io::Result<()> {
+    pub fn serve(&self, listener: Listener, stop: Arc<AtomicBool>) -> std::io::Result<()> {
         listener.set_nonblocking(true)?;
         while !stop.load(Ordering::Relaxed) {
             match listener.accept() {
-                Ok((stream, _)) => {
+                Ok(stream) => {
                     let me = self.clone();
                     std::thread::spawn(move || me.connection(stream));
                 }
@@ -221,7 +221,7 @@ impl BrowserBridge {
 
     /// Hosts get a name from their hello. Names are a closed set: a host cannot register as
     /// anything else, so it cannot shadow a desktop app that is not a browser.
-    fn connection(&self, stream: UnixStream) {
+    fn connection(&self, stream: Stream) {
         let _ = stream.set_nonblocking(false);
         let Ok(writer) = stream.try_clone() else { return };
         let mut reader = BufReader::new(stream);

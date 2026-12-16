@@ -1,10 +1,10 @@
 use crate::protocol::{wire_action, APP_ERROR, INVALID_PARAMS, PROTOCOL_VERSION};
+use crate::transport::Stream;
 use deskhand_core::{Action, Api, Check, ErrorCode, Event, EventKind, Metrics, Node, Outcome};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::Duration;
@@ -22,7 +22,7 @@ pub struct ClientEvent {
 
 /// Blocking RPC client. Implements `Api`, so it can stand in for a local `Engine`.
 pub struct Client {
-    writer: UnixStream,
+    writer: Stream,
     /// Responses and events arrive interleaved on one socket; a reader thread splits them.
     responses: Receiver<Value>,
     events: Receiver<ClientEvent>,
@@ -44,7 +44,7 @@ impl Client {
 
     /// Open a session that is narrower than the daemon's policy.
     pub fn connect_with(path: &Path, name: &str, allow: Option<&[String]>, deny: &[String]) -> Result<Self, ErrorCode> {
-        let stream = UnixStream::connect(path).map_err(|_| ErrorCode::Unavailable)?;
+        let stream = Stream::connect(path).map_err(|_| ErrorCode::Unavailable)?;
         let writer = stream.try_clone().map_err(|_| ErrorCode::Unavailable)?;
         let (resp_tx, responses) = channel();
         let (ev_tx, events) = channel();

@@ -1,10 +1,9 @@
-//! End to end over a real unix socket, with the fake backend.
+//! End to end over a real local socket, with the fake backend.
 use deskhand_core::{
     Action, Api, ElementId, Engine, ErrorCode, Event, EventKind, FakeBus, FakePlatform, Hub, MemoryLog, Policy, SystemClock,
 };
-use deskhand_rpc::{bind, serve, verify_audit, Client, FileLog};
+use deskhand_rpc::{bind, is_owner_only, serve, verify_audit, Client, FileLog, Stream};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -133,7 +132,7 @@ fn errors_keep_their_code_across_the_wire() {
 #[test]
 fn raw_requests_need_a_session_and_garbage_does_not_kill_the_connection() {
     let d = Daemon::start("raw", Policy::deny(vec![]));
-    let s = UnixStream::connect(&d.path).unwrap();
+    let s = Stream::connect(&d.path).unwrap();
     let mut w = s.try_clone().unwrap();
     let mut r = BufReader::new(s);
     let mut line = String::new();
@@ -160,7 +159,7 @@ fn raw_requests_need_a_session_and_garbage_does_not_kill_the_connection() {
 #[test]
 fn oversize_request_is_rejected() {
     let d = Daemon::start("big", Policy::deny(vec![]));
-    let s = UnixStream::connect(&d.path).unwrap();
+    let s = Stream::connect(&d.path).unwrap();
     let mut w = s.try_clone().unwrap();
     let mut r = BufReader::new(s);
     let big = "x".repeat((1 << 20) + 10);
@@ -183,7 +182,8 @@ fn bind_refuses_live_daemon_and_non_sockets_but_replaces_stale() {
     std::fs::remove_file(&file).unwrap();
 
     let stale = std::env::temp_dir().join(format!("dh-stale-{}.sock", std::process::id()));
-    drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+    let stale_listener = bind(&stale).unwrap();
+    drop(stale_listener); // crash: the socket file stays, nothing is listening
     assert!(stale.exists());
     let l = bind(&stale).unwrap();
     drop(l);
@@ -267,10 +267,9 @@ fn a_damaged_audit_log_is_refused_not_extended() {
 
 #[test]
 fn the_audit_file_is_private() {
-    use std::os::unix::fs::PermissionsExt;
     let log = tmp_log("perm");
     let _f = FileLog::open(&log).unwrap();
-    assert_eq!(std::fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(is_owner_only(&log), "the audit log must be readable only by its owner");
     let _ = std::fs::remove_file(&log);
 }
 

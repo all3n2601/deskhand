@@ -33,7 +33,15 @@ impl Browser {
     fn is_chromium_family(self) -> bool { !matches!(self, Self::Firefox) }
 
     /// Where this browser looks for native-messaging manifests.
+    /// On Windows Chrome and Firefox read a registry value, not a directory; this is
+    /// only where we store the JSON file the registry points at.
     pub fn manifest_dir(self) -> Option<PathBuf> {
+        if cfg!(windows) {
+            let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).or_else(|| {
+                std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("AppData").join("Local"))
+            })?;
+            return Some(base.join("deskhand").join("NativeMessagingHosts"));
+        }
         let home = PathBuf::from(std::env::var_os("HOME")?);
         Some(if cfg!(target_os = "macos") {
             let base = home.join("Library/Application Support");
@@ -84,6 +92,12 @@ pub fn manifest(browser: Browser, host_path: &Path, extension_ids: &[String]) ->
 /// `~/Documents` or `~/Downloads`, so a host left in a build directory under one of those hangs
 /// forever waiting on a permission prompt nobody can see.)
 pub fn default_host_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).or_else(|| {
+            std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("AppData").join("Local"))
+        })?;
+        return Some(base.join("deskhand").join("bin"));
+    }
     let home = PathBuf::from(std::env::var_os("HOME")?);
     Some(if cfg!(target_os = "macos") {
         home.join("Library/Application Support/deskhand/bin")
@@ -95,13 +109,16 @@ pub fn default_host_dir() -> Option<PathBuf> {
 /// Copy `src` into `dest_dir` (replacing any earlier copy) and return the new path. The copy is
 /// written under a temporary name and renamed into place, so a browser never sees a half-written host.
 pub fn copy_host(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
-    use std::os::unix::fs::PermissionsExt;
     let name = src.file_name().ok_or("host path has no file name")?;
     std::fs::create_dir_all(dest_dir).map_err(|e| format!("cannot create {}: {e}", dest_dir.display()))?;
     let dest = dest_dir.join(name);
     let tmp = dest_dir.join(format!(".{}.tmp", name.to_string_lossy()));
     std::fs::copy(src, &tmp).map_err(|e| format!("cannot copy the host binary: {e}"))?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    }
     std::fs::rename(&tmp, &dest).map_err(|e| format!("cannot install the host binary: {e}"))?;
     Ok(dest)
 }
@@ -120,22 +137,96 @@ pub fn install(browser: Browser, host_path: &Path, extension_ids: &[String], dir
     let file = dir.join(format!("{HOST_NAME}.json"));
     std::fs::write(&file, serde_json::to_string_pretty(&m).unwrap_or_default() + "\n")
         .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+    #[cfg(windows)]
+    register_host(browser, &file)?;
     Ok(file)
 }
 
 /// Remove our manifest from `dir`. Only ever touches `dev.deskhand.engine.json`.
-pub fn uninstall(dir: &Path) -> Result<bool, String> {
+/// On Windows, also removes this browser's native-messaging registry value.
+pub fn uninstall(browser: Browser, dir: &Path) -> Result<bool, String> {
     let file = dir.join(format!("{HOST_NAME}.json"));
-    match std::fs::remove_file(&file) {
+    let file_removed = match std::fs::remove_file(&file) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("cannot remove {}: {e}", file.display())),
+    };
+    #[cfg(windows)]
+    let reg_removed = unregister_host(browser)?;
+    #[cfg(not(windows))]
+    let reg_removed = {
+        let _ = browser;
+        false
+    };
+    Ok(file_removed || reg_removed)
+}
+
+/// `HKCU\Software\<browser>\NativeMessagingHosts\dev.deskhand.engine`.
+#[cfg(windows)]
+fn registry_path(browser: Browser) -> String {
+    let root = match browser {
+        Browser::Chrome => r"Software\Google\Chrome\NativeMessagingHosts",
+        Browser::Chromium => r"Software\Chromium\NativeMessagingHosts",
+        Browser::Firefox => r"Software\Mozilla\NativeMessagingHosts",
+    };
+    format!(r"{root}\{HOST_NAME}")
+}
+
+/// Point the browser's native-messaging key at `manifest_file`. The value is the
+/// default (unnamed) `REG_SZ`, which is what Chrome and Firefox read.
+#[cfg(windows)]
+fn register_host(browser: Browser, manifest_file: &Path) -> Result<(), String> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let path = manifest_file.to_str().ok_or("manifest path is not valid UTF-8")?;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (key, _) = hkcu.create_subkey(registry_path(browser)).map_err(|e| format!("cannot create the native-messaging registry key: {e}"))?;
+    key.set_value("", &path).map_err(|e| format!("cannot set the native-messaging registry value: {e}"))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[cfg_attr(not(test), allow(dead_code))]
+fn registered_host(browser: Browser) -> Option<String> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu.open_subkey(registry_path(browser)).ok()?;
+    key.get_value("").ok()
+}
+
+/// Remove the key. `Ok(false)` when it was not there.
+#[cfg(windows)]
+fn unregister_host(browser: Browser) -> Result<bool, String> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    match hkcu.delete_subkey(registry_path(browser)) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("cannot remove {}: {e}", file.display())),
+        Err(e) => Err(format!("cannot remove the native-messaging registry key: {e}")),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Puts the Chrome native-messaging key back when the test is done.
+    #[cfg(windows)]
+    struct RegistryRestore {
+        previous: Option<String>,
+    }
+
+    #[cfg(windows)]
+    impl Drop for RegistryRestore {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(prev) => { let _ = register_host(Browser::Chrome, Path::new(&prev)); }
+                None => { let _ = unregister_host(Browser::Chrome); }
+            }
+        }
+    }
 
     fn tmpdir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("dh-install-{name}-{}", std::process::id()));
@@ -171,13 +262,20 @@ mod tests {
         let other = dir.join("dev.deskhand.desktop.json");
         std::fs::write(&other, "someone else's host").unwrap();
         let host = std::env::current_exe().unwrap();
+        // install() writes the real HKCU key on Windows; put back whatever was there.
+        #[cfg(windows)]
+        let _restore = RegistryRestore { previous: registered_host(Browser::Chrome) };
         let file = install(Browser::Chrome, &host, &["id".to_string()], &dir).unwrap();
         assert_eq!(file.file_name().unwrap(), "dev.deskhand.engine.json");
         let m: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(m["path"], host.to_str().unwrap());
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "someone else's host");
-        assert!(uninstall(&dir).unwrap());
-        assert!(!uninstall(&dir).unwrap(), "second uninstall is a no-op");
+        #[cfg(windows)]
+        assert_eq!(registered_host(Browser::Chrome).as_deref(), file.to_str());
+        assert!(uninstall(Browser::Chrome, &dir).unwrap());
+        assert!(!uninstall(Browser::Chrome, &dir).unwrap(), "second uninstall is a no-op");
+        #[cfg(windows)]
+        assert!(registered_host(Browser::Chrome).is_none(), "the registry value goes with the manifest");
         assert!(other.exists(), "must not touch other manifests");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -192,12 +290,15 @@ mod tests {
 
     #[test]
     fn copy_host_replaces_atomically_and_keeps_it_executable() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tmpdir("copy");
         let src = std::env::current_exe().unwrap();
         let a = copy_host(&src, &dir).unwrap();
         assert_eq!(a.file_name(), src.file_name());
-        assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o755);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o755);
+        }
         assert_eq!(std::fs::read(&a).unwrap().len(), std::fs::read(&src).unwrap().len());
         let b = copy_host(&src, &dir).unwrap(); // a second install replaces the first
         assert_eq!(a, b);

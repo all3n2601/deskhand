@@ -10,6 +10,11 @@ static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0
 
 fn bin() -> Command { Command::new(env!("CARGO_BIN_EXE_deskhand")) }
 
+fn host_bin() -> PathBuf {
+    let name = if cfg!(windows) { "deskhand-browser-host.exe" } else { "deskhand-browser-host" };
+    PathBuf::from(env!("CARGO_BIN_EXE_deskhand")).with_file_name(name)
+}
+
 struct Stack {
     daemon: Child,
     host: Option<Child>,
@@ -42,8 +47,7 @@ impl Stack {
 
     /// Launch the real host binary the way a browser would, and act as the extension on its stdio.
     fn attach_extension(&mut self) {
-        let host_bin = PathBuf::from(env!("CARGO_BIN_EXE_deskhand")).with_file_name("deskhand-browser-host");
-        let mut host = Command::new(host_bin)
+        let mut host = Command::new(host_bin())
             .arg("chrome-extension://fakedaknbclodkmheppfhhbnnobmlmhd/") // browsers pass the caller's origin
             .env("DESKHAND_BRIDGE", &self.bridge)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
@@ -165,7 +169,7 @@ fn closing_the_browser_detaches_it() {
 
 #[test]
 fn the_host_tells_the_extension_when_there_is_no_daemon() {
-    let host_bin = PathBuf::from(env!("CARGO_BIN_EXE_deskhand")).with_file_name("deskhand-browser-host");
+    let host_bin = host_bin();
     let o = Command::new(host_bin)
         .env("DESKHAND_BRIDGE", std::env::temp_dir().join("dh-no-such-bridge.sock"))
         .stdin(Stdio::null()).output().unwrap();
@@ -188,7 +192,7 @@ fn browser_install_writes_only_our_manifest_with_the_pinned_extension_id() {
     let m: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("dev.deskhand.engine.json")).unwrap()).unwrap();
     assert_eq!(m["name"], "dev.deskhand.engine");
     assert_eq!(m["allowed_origins"][0], "chrome-extension://fakedaknbclodkmheppfhhbnnobmlmhd/");
-    assert_eq!(m["path"].as_str().unwrap(), hostdir.join("deskhand-browser-host").to_str().unwrap(), "the manifest must point at the installed copy, not the build tree");
+    assert_eq!(m["path"].as_str().unwrap(), hostdir.join(host_bin().file_name().unwrap()).to_str().unwrap(), "the manifest must point at the installed copy, not the build tree");
     assert!(std::path::Path::new(m["path"].as_str().unwrap()).is_file(), "the host binary the manifest points at must exist");
     assert_eq!(std::fs::read_to_string(dir.join("dev.deskhand.desktop.json")).unwrap(), "other tool");
 

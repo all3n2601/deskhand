@@ -95,10 +95,15 @@ impl Manifest {
             return Err("command[0] is empty".into());
         }
         // A program with a path separator is a file inside the plugin directory and must stay there.
+        // On Windows a leading `\`, a drive prefix, or `..` would otherwise leave that directory.
         let mut command = raw.command.clone();
-        if program.contains('/') {
+        let has_sep = program.contains('/') || (cfg!(windows) && program.contains('\\'));
+        if has_sep {
             let p = Path::new(program);
-            if p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
+            let escapes = p.components().any(|c| {
+                matches!(c, Component::ParentDir | Component::RootDir) || is_prefix(&c)
+            });
+            if escapes {
                 return Err(format!("command {program:?} must be inside the plugin directory"));
             }
             command[0] = dir.join(p).to_string_lossy().into_owned();
@@ -113,6 +118,15 @@ impl Manifest {
         perms.dedup();
         Ok(Self { name: raw.name, version: raw.version, dir: dir.to_path_buf(), command, permissions: perms, apps: raw.apps, tools: raw.tools })
     }
+}
+
+#[cfg(windows)]
+fn is_prefix(c: &Component) -> bool {
+    matches!(c, Component::Prefix(_))
+}
+#[cfg(not(windows))]
+fn is_prefix(_c: &Component) -> bool {
+    false
 }
 
 /// Every subdirectory of `root` that holds a `plugin.json`, each either loaded or explained.
@@ -161,9 +175,14 @@ mod tests {
     fn relative_programs_resolve_inside_the_plugin_dir_and_cannot_escape() {
         let root = tmp("paths");
         let m = Manifest::load(&write(&root, "wc", &GOOD.replace("\"python3\"", "\"bin/run\""))).unwrap();
-        assert!(m.command[0].ends_with("/wc/bin/run"));
-        for bad in ["../x", "/bin/sh", "a/../../x"] {
-            let e = Manifest::load(&write(&root, "wc", &GOOD.replace("\"python3\"", &format!("\"{bad}\"")))).unwrap_err();
+        let program = m.command[0].replace('\\', "/");
+        assert!(program.ends_with("/wc/bin/run"), "{program}");
+        let mut bad = vec!["../x", "/bin/sh", "a/../../x"];
+        #[cfg(windows)]
+        bad.extend([r"..\x", r"\Windows\System32\cmd.exe"]);
+        for bad in bad {
+            let literal = bad.replace('\\', "\\\\");
+            let e = Manifest::load(&write(&root, "wc", &GOOD.replace("\"python3\"", &format!("\"{literal}\"")))).unwrap_err();
             assert!(e.contains("inside the plugin directory"), "{bad}: {e}");
         }
         let _ = std::fs::remove_dir_all(&root);

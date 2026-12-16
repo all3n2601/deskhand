@@ -1,41 +1,24 @@
 use crate::protocol::{app_err, event_notification, handle_line, ok, overflow_notification, ConnState, MAX_LINE};
+use crate::transport::{Listener, Stream};
 use deskhand_core::ErrorCode;
 use serde_json::Value;
 use deskhand_core::{Hub, Item, Platform};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// `$DESKHAND_SOCKET`, else `$XDG_RUNTIME_DIR/deskhand.sock`, else `<tmpdir>/deskhand.sock`.
 /// On macOS the tmpdir is private to the user; on shared `/tmp` prefer setting
-/// `DESKHAND_SOCKET` (real auth arrives with sessions in M2b).
+/// `DESKHAND_SOCKET`. On Windows the file is an `AF_UNIX` socket (at most 107
+/// bytes) whose ACL names only the current user.
 pub fn default_socket_path() -> PathBuf {
     if let Some(p) = std::env::var_os("DESKHAND_SOCKET") {
         return PathBuf::from(p);
     }
     let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     dir.join("deskhand.sock")
-}
-
-/// Bind the socket at `path` with mode 0600. Refuses to replace a live daemon
-/// or a path that is not a socket; removes a stale socket left by a crash.
-pub fn bind(path: &Path) -> io::Result<UnixListener> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if !meta.file_type().is_socket() {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} exists and is not a socket", path.display())));
-        }
-        if UnixStream::connect(path).is_ok() {
-            return Err(io::Error::new(io::ErrorKind::AddrInUse, format!("a daemon is already listening on {}", path.display())));
-        }
-        std::fs::remove_file(path)?;
-    }
-    let listener = UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
 }
 
 /// Methods the daemon does not implement itself but an add-on does (plugins). `call` runs
@@ -49,7 +32,7 @@ pub trait Extension: Send + Sync {
 /// Accept connections until `stop` is set. One thread per connection; the
 /// hub is shared behind a mutex, so requests are handled one at a time.
 pub fn serve<P: Platform + Send + 'static>(
-    listener: UnixListener,
+    listener: Listener,
     hub: Arc<Mutex<Hub<P>>>,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
@@ -58,7 +41,7 @@ pub fn serve<P: Platform + Send + 'static>(
 
 /// Like `serve`, with an `Extension` that answers extra methods.
 pub fn serve_with<P: Platform + Send + 'static>(
-    listener: UnixListener,
+    listener: Listener,
     hub: Arc<Mutex<Hub<P>>>,
     stop: Arc<AtomicBool>,
     ext: Option<Arc<dyn Extension>>,
@@ -66,7 +49,7 @@ pub fn serve_with<P: Platform + Send + 'static>(
     listener.set_nonblocking(true)?;
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok(stream) => {
                 let hub = Arc::clone(&hub);
                 let ext = ext.clone();
                 std::thread::spawn(move || {
@@ -87,14 +70,14 @@ pub fn serve_with<P: Platform + Send + 'static>(
 
 /// Write one message as a single `write_all` under the connection's lock, so
 /// responses and event notifications never interleave mid-line.
-fn send(w: &Mutex<UnixStream>, line: &str) -> io::Result<()> {
+fn send(w: &Mutex<Stream>, line: &str) -> io::Result<()> {
     let mut buf = Vec::with_capacity(line.len() + 1);
     buf.extend_from_slice(line.as_bytes());
     buf.push(b'\n');
     w.lock().unwrap_or_else(|p| p.into_inner()).write_all(&buf)
 }
 
-fn connection<P: Platform>(stream: UnixStream, hub: &Mutex<Hub<P>>, conn: &mut ConnState, ext: Option<&dyn Extension>) -> io::Result<()> {
+fn connection<P: Platform>(stream: Stream, hub: &Mutex<Hub<P>>, conn: &mut ConnState, ext: Option<&dyn Extension>) -> io::Result<()> {
     stream.set_nonblocking(false)?; // accepted sockets may inherit non-blocking
     let writer = Arc::new(Mutex::new(stream.try_clone()?));
     let mut reader = BufReader::new(stream);
@@ -122,8 +105,8 @@ fn connection<P: Platform>(stream: UnixStream, hub: &Mutex<Hub<P>>, conn: &mut C
 }
 
 fn request_loop<P: Platform>(
-    reader: &mut BufReader<UnixStream>,
-    writer: &Arc<Mutex<UnixStream>>,
+    reader: &mut BufReader<Stream>,
+    writer: &Arc<Mutex<Stream>>,
     hub: &Mutex<Hub<P>>,
     conn: &mut ConnState,
     ext: Option<&dyn Extension>,

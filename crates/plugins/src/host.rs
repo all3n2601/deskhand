@@ -206,6 +206,24 @@ impl<P: Platform + Send + 'static> Drop for Running<P> {
     }
 }
 
+/// The plugin sees `DESKHAND_PLUGIN` and `PATH`, and nothing else from our environment.
+/// Windows cannot spawn a process at all without `SystemRoot` (and `PATHEXT` to resolve
+/// `python.exe`), so those, plus the temp dir the runtime expects, are copied too.
+fn scrub_env(cmd: &mut Command, name: &str) {
+    cmd.env_clear().env("DESKHAND_PLUGIN", name);
+    for key in ["PATH"] {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
+        }
+    }
+    #[cfg(windows)]
+    for key in ["SystemRoot", "WINDIR", "PATHEXT", "COMSPEC", "SystemDrive", "TEMP", "TMP"] {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
+        }
+    }
+}
+
 /// Starts plugins and answers `plugin.list` / `plugin.call` for the daemon.
 pub struct PluginHost<P: Platform + Send + 'static> {
     hub: Arc<Mutex<Hub<P>>>,
@@ -240,11 +258,11 @@ impl<P: Platform + Send + 'static> PluginHost<P> {
         let granted: Vec<Permission> = grants.get(&m.name).map(|g| g.iter().copied().filter(|p| m.permissions.contains(p)).collect()).unwrap_or_default();
 
         let mut cmd = Command::new(&m.command[0]);
-        cmd.args(&m.command[1..]).current_dir(&m.dir).env_clear().env("DESKHAND_PLUGIN", &m.name)
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
-        if let Some(path) = std::env::var_os("PATH") { cmd.env("PATH", path); } // nothing else leaks in
-        // "Text file busy" (ETXTBSY, errno 26): the binary is still open for writing somewhere, e.g.
-        // an installer or a test that has just copied it. That clears in milliseconds, so wait for it.
+        cmd.args(&m.command[1..]).current_dir(&m.dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+        scrub_env(&mut cmd, &m.name);
+        // "Text file busy" (ETXTBSY, errno 26) is Linux-specific: the binary is still open for
+        // writing somewhere, e.g. an installer or a test that has just copied it. That clears in
+        // milliseconds, so wait for it. Windows has no equivalent here.
         let mut child = {
             let mut tries = 0;
             loop {

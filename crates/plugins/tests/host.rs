@@ -179,9 +179,16 @@ fn plugins_run_with_a_minimal_environment_in_their_own_directory() {
     let r = call(&host, &s, "envy", "t", json!({})).unwrap();
     let keys: Vec<String> = r["env"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
     assert!(keys.contains(&"PATH".to_string()) && keys.contains(&"DESKHAND_PLUGIN".to_string()));
+    #[cfg(windows)]
+    assert!(keys.contains(&"SystemRoot".to_string()), "Windows cannot start a process without SystemRoot: {keys:?}");
     assert!(!keys.contains(&"DESKHAND_TEST_SECRET".to_string()), "the daemon's environment must not leak: {keys:?}");
-    assert!(keys.iter().all(|k| ["PATH", "DESKHAND_PLUGIN", "LC_CTYPE", "__CF_USER_TEXT_ENCODING"].contains(&k.as_str())), "{keys:?}");
-    assert!(r["cwd"].as_str().unwrap().ends_with("/envy"));
+    let allowed = [
+        "PATH", "DESKHAND_PLUGIN", "LC_CTYPE", "__CF_USER_TEXT_ENCODING",
+        "SystemRoot", "WINDIR", "PATHEXT", "COMSPEC", "SystemDrive", "TEMP", "TMP",
+    ];
+    assert!(keys.iter().all(|k| allowed.contains(&k.as_str())), "{keys:?}");
+    let cwd = r["cwd"].as_str().unwrap().replace('\\', "/");
+    assert!(cwd.ends_with("/envy"), "{cwd}");
     host.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
