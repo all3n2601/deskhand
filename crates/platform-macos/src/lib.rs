@@ -49,10 +49,12 @@ mod ax {
     }
 
     pub fn children(el: &CFType) -> Vec<CFType> {
-        let Some(a) = attr(el, "AXChildren").and_then(|v| v.downcast_into::<CFArray<CFType>>()) else {
+        let Some(a) = attr(el, "AXChildren").and_then(|v| v.downcast_into::<CFArray>()) else {
             return vec![];
         };
-        (0..a.len()).filter_map(|i| a.get(i).map(|c| c.clone())).collect()
+        (0..a.len())
+            .filter_map(|i| a.get(i).map(|p| unsafe { CFType::wrap_under_get_rule(*p) }))
+            .collect()
     }
 
     pub fn press(el: &CFType) -> bool {
