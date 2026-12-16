@@ -126,6 +126,33 @@ fn frontmost_app() -> Option<String> {
     parse_front(&asn, &info)
 }
 
+/// Foreground app names from `lsappinfo list`: entries look like
+/// ` 3) "Finder" ASN:0x0-0x1001:` and carry `type="Foreground"` on a later line of the same entry.
+/// Background-only agents and UI-element helpers are not apps an agent can usefully read.
+fn parse_foreground_apps(list: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut current: Option<String> = None;
+    for line in list.lines() {
+        let t = line.trim_start();
+        let head = t.split_once(") \"").filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        if let Some((_, rest)) = head {
+            current = rest.split_once("\" ASN:").map(|(name, _)| name.to_string());
+        } else if t.contains("type=\"Foreground\"") {
+            if let Some(n) = current.take() { out.push(n); }
+        }
+    }
+    out
+}
+
+/// Names that are both foreground apps and exactly resolvable by `tree` (the process name can differ
+/// from the display name, e.g. for some Electron apps; those are left out rather than listed wrongly).
+fn list_apps(lsappinfo_list: &str, ps_output: &str) -> Vec<String> {
+    let mut names: Vec<String> = parse_foreground_apps(lsappinfo_list).into_iter().filter(|n| find_pid(ps_output, n).is_some()).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// Find a process by exact executable name in `ps -axco pid=,comm=` output.
 /// Names are compared as plain strings (never a regex or an option), so the
 /// name that `Policy` checked is the same name that gets resolved.
@@ -330,6 +357,16 @@ impl Platform for MacPlatform {
         }
     }
 
+    fn apps(&self) -> Result<Vec<String>, ErrorCode> {
+        let run = |cmd: &str, args: &[&str]| {
+            let o = std::process::Command::new(cmd).args(args).output().ok()?;
+            o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+        };
+        let list = run("lsappinfo", &["list"]).ok_or(ErrorCode::Unavailable)?;
+        let ps = run("ps", &["-axco", "pid=,comm="]).ok_or(ErrorCode::Unavailable)?;
+        Ok(list_apps(&list, &ps))
+    }
+
     fn frontmost(&self) -> Option<String> { frontmost_app() }
 
     fn diagnostics(&self) -> Vec<Check> {
@@ -371,6 +408,20 @@ mod tests {
     use super::*;
 
     const PS: &str = "    1 launchd\n  412 Mail\n  977 Google Chrome\n 1203 -f\n";
+
+    #[test]
+    fn only_foreground_apps_whose_name_resolves_exactly_are_listed() {
+        let list = concat!(
+            " 1) \"loginwindow\" ASN:0x0-0x4004: \n    pid = 422 token=[x] type=\"UIElement\" flavor=3\n",
+            " 2) \"Mail\" ASN:0x0-0x5005: \n    bundleID=\"com.apple.mail\"\n    pid = 412 token=[x] type=\"Foreground\" flavor=3\n",
+            " 3) \"Ghost App\" ASN:0x0-0x6006: \n    pid = 9 token=[x] type=\"Foreground\" flavor=3\n",
+            " 4) \"universalaccessd\" ASN:0x0-0xa00a: \n    pid = 627 token=[x] !signalled type=\"BackgroundOnly\" flavor=3\n",
+            "10) \"Google Chrome\" ASN:0x0-0x7007: \n    pid = 977 token=[x] type=\"Foreground\" flavor=3\n",
+        );
+        assert_eq!(parse_foreground_apps(list), ["Mail", "Ghost App", "Google Chrome"]);
+        // "Ghost App" has no process of that exact name, so `tree` could not open it: not offered
+        assert_eq!(list_apps(list, PS), ["Google Chrome", "Mail"]);
+    }
 
     #[test]
     fn find_pid_is_an_exact_match_not_a_pattern() {

@@ -7,7 +7,8 @@ use std::sync::Arc;
 /// Wire protocol version (semver). A client whose major differs is refused.
 /// 0.2.0: every call except `hello` needs a session (`session.open`); `act` needs a lease.
 /// 0.3.0: `subscribe`/`unsubscribe`; events arrive as `event` notifications (additive).
-pub const PROTOCOL_VERSION: &str = "0.3.0";
+/// 0.4.0: `apps` lists the running apps the policy allows (additive).
+pub const PROTOCOL_VERSION: &str = "0.4.0";
 
 /// Largest accepted request line, in bytes.
 pub const MAX_LINE: usize = 1 << 20;
@@ -245,7 +246,7 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
             let Some(sid) = conn.session.clone() else {
                 // unknown methods are still "method not found", not "no session"
                 return match method {
-                    "tree" | "act" | "diagnostics" | "metrics" | "lease.acquire" | "lease.release" | "subscribe"
+                    "tree" | "act" | "diagnostics" | "metrics" | "apps" | "lease.acquire" | "lease.release" | "subscribe"
                     | "unsubscribe" => {
                         app_err(id, ErrorCode::NoSession, "open a session first (session.open)")
                     }
@@ -293,6 +294,7 @@ fn session_method<P: Platform>(hub: &mut Hub<P>, sid: &str, id: Value, method: &
         }
         "diagnostics" => reply!(hub.diagnostics(sid)),
         "metrics" => reply!(hub.metrics(sid)),
+        "apps" => reply!(hub.apps(sid)),
         _ => err(id, METHOD_NOT_FOUND, &format!("unknown method {method}"), None),
     }
 }

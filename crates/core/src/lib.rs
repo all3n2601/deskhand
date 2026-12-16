@@ -49,6 +49,9 @@ pub trait Platform {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode>;
     /// Returns an `Outcome` with `elapsed_ms`/`focus_stolen` unset (the engine fills them).
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode>;
+    /// Names of the running apps this backend can read, each exactly as `tree`/`act` accept it.
+    /// Default: not supported.
+    fn apps(&self) -> Result<Vec<String>, ErrorCode> { Err(ErrorCode::Unsupported) }
     /// Name of the app that currently has focus, if the backend can tell.
     fn frontmost(&self) -> Option<String> { None }
     /// Start delivering this app's change events to `sink` until the `Subscription` is dropped.

@@ -7,4 +7,6 @@ pub trait Api {
     fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode>;
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode>;
     fn metrics(&mut self) -> Result<Metrics, ErrorCode>;
+    /// Running apps the policy allows, by the exact names `tree` and `act` accept.
+    fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { Err(ErrorCode::Unsupported) }
 }

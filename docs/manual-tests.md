@@ -89,3 +89,9 @@ Result: **passed** on the dev Mac (macOS 27.2.1, Apple silicon), run 2026-12-16 
 - Same environment plus `openbox` (started first; the fixture opens only once it is managing windows, otherwise the window is never focused). Checks, all in `ci/linux-atspi-test.sh`: `doctor` reports the fixture as the active window; `deskhand watch --json` prints a `value_changed` event with the Name field's tree id and new text while `append` edits it; six extra `watch` runs against a daemon leave its thread count unchanged.
 - Found along the way: the focus check failed once when the window opened before the window manager was ready (test setup race, fixed). The leak check was proven to bite: with the wake-up on cancel removed, the daemon went from 6 to 18 threads and CI failed.
 - Caveats: one Ubuntu image, one GTK3 app, X11 under Xvfb. Wayland compositors and other toolkits are untested. Whether an app emits events depends on it registering with AT-SPI.
+
+### Compatibility mode for `deskhand-mcp` (`mcp --legacy-names`)
+- Real run on macOS (read-only): the built binary served `list_apps` (Claude, Discord, Finder, Mail, Messages, Notes, ... only foreground apps) and `get_app_state` for Finder (menu bar and sidebar outline; the cap said how many elements it cut). With `--allow Finder` the list was just `Finder`.
+- Automated: 8 unit tests of the shim (advertised list, ids, click, type_text, stale ids refused, `return_state`, all refusals, policy, caps), 2 CLI end-to-end tests (stdio, and through the daemon with the audit log). Putting the stale-id check back to position-only makes the stale-id test fail.
+- Not run: any actual `deskhand-mcp` client agent; Linux or Windows desktops (the `apps` listing is covered by in-memory tests only there).
+

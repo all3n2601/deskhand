@@ -222,6 +222,18 @@ impl<P: Platform> Hub<P> {
         Ok(self.engine.platform.diagnostics())
     }
 
+    /// Running apps, minus whatever the daemon's policy or this session's policy blocks.
+    pub fn apps(&mut self, sid: &str) -> Result<Vec<String>, ErrorCode> {
+        self.session(sid)?;
+        let policy = self.session(sid)?.policy.clone();
+        let r = self.engine.apps().map(|mut names| {
+            names.retain(|n| policy.allows(n));
+            names
+        });
+        self.log(sid, "apps", None, None, code_of(&r));
+        r
+    }
+
     pub fn metrics(&mut self, sid: &str) -> Result<Metrics, ErrorCode> {
         self.session(sid)?;
         Ok(self.engine.metrics.clone())
@@ -401,6 +413,18 @@ mod tests {
         let _ = h.tree(&a, "TextEdit"); // the read works; recording it fails
         log.set_failing(false);
         assert_eq!(h.metrics(&a).unwrap().audit_failures, 1);
+    }
+
+    #[test]
+    fn apps_respects_both_policies_is_audited_and_counts_no_blocks() {
+        let (mut h, _, log) = hub_with(Policy::deny(vec!["Mail".into()]));
+        let a = open(&mut h, "a");
+        assert_eq!(h.apps(&a).unwrap(), ["TextEdit"]);
+        let b = h.open_session("b", Policy::deny(vec!["TextEdit".into()])).unwrap();
+        assert!(h.apps(&b).unwrap().is_empty(), "this session may not touch the only app");
+        assert_eq!(h.apps("nope").unwrap_err(), ErrorCode::NoSession);
+        assert_eq!(h.metrics(&a).unwrap().policy_blocks, 0);
+        assert!(log.records().iter().any(|x| x.event == "apps" && x.result == "ok"));
     }
 
     #[test]

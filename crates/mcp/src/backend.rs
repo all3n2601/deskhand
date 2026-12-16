@@ -1,6 +1,9 @@
+use crate::legacy::{self, LegacyState};
+use crate::tools::{self, ToolResult};
 use deskhand_core::{
     Action, Api, Check, Engine, ErrorCode, Event, EventKind, EventSink, Metrics, Node, Outcome, Platform,
 };
+use serde_json::Value;
 use deskhand_rpc::Client;
 use std::sync::mpsc::channel;
 use std::sync::Arc;
@@ -11,6 +14,44 @@ pub trait Backend: Api {
     /// Collect events for `app` until `max` arrive or `window` passes, whichever is first.
     fn watch(&mut self, app: &str, kinds: Option<Vec<EventKind>>, max: usize, window: Duration)
         -> Result<Vec<Event>, ErrorCode>;
+
+    /// The tools this server advertises. The engine's own set unless wrapped in `Legacy`.
+    fn tool_list(&self) -> Value { tools::list() }
+
+    /// Run a tool. `None` means no such tool.
+    fn tool_call(&mut self, name: &str, arguments: &Value) -> Option<ToolResult> where Self: Sized {
+        tools::call(self, name, arguments)
+    }
+}
+
+/// Speaks `deskhand-mcp`'s tool names and argument shapes for the few tools the engine can honour
+/// exactly (see `legacy.rs`); everything else it says is unsupported. Wraps any backend.
+pub struct Legacy<B: Backend> {
+    inner: B,
+    state: LegacyState,
+}
+
+impl<B: Backend> Legacy<B> {
+    pub fn new(inner: B) -> Self { Self { inner, state: LegacyState::default() } }
+}
+
+impl<B: Backend> Api for Legacy<B> {
+    fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { self.inner.tree(app) }
+    fn act(&mut self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> { self.inner.act(app, a) }
+    fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { self.inner.diagnostics() }
+    fn metrics(&mut self) -> Result<Metrics, ErrorCode> { self.inner.metrics() }
+    fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { self.inner.apps() }
+}
+
+impl<B: Backend> Backend for Legacy<B> {
+    fn watch(&mut self, app: &str, kinds: Option<Vec<EventKind>>, max: usize, window: Duration)
+        -> Result<Vec<Event>, ErrorCode> {
+        self.inner.watch(app, kinds, max, window)
+    }
+    fn tool_list(&self) -> Value { legacy::list() }
+    fn tool_call(&mut self, name: &str, arguments: &Value) -> Option<ToolResult> {
+        legacy::call(&mut self.inner, &mut self.state, name, arguments)
+    }
 }
 
 /// In-process backend: an `Engine` with no daemon (so no sessions, leases or audit log).
@@ -21,6 +62,7 @@ impl<P: Platform> Api for Local<P> {
     fn act(&mut self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> { self.0.act(app, a) }
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Ok(self.0.platform.diagnostics()) }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Ok(self.0.metrics.clone()) }
+    fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { self.0.apps() }
 }
 
 impl<P: Platform> Backend for Local<P> {

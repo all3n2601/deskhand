@@ -71,6 +71,8 @@ pub struct Cli {
     pub grants: Vec<(String, Vec<String>)>,
     /// Re-find an element when the UI moved since the agent read it (one extra read per action).
     pub self_heal: bool,
+    /// `mcp --legacy-names`: speak deskhand-mcp's tool names for the tools the engine can honour.
+    pub legacy_names: bool,
 }
 
 impl Cli {
@@ -88,7 +90,7 @@ USAGE:
   deskhand plugin call <plugin> <tool> [json-args] --daemon
   deskhand browser install --browser chrome|chromium|firefox|zen [--extension-id ID] [--dir D] [--host-dir D]
   deskhand browser uninstall --browser chrome|chromium|firefox|zen [--dir D]
-  deskhand mcp [--daemon | --socket <path>] [--allow a,b] [--deny a,b]
+  deskhand mcp [--daemon | --socket <path>] [--allow a,b] [--deny a,b] [--legacy-names]
   deskhand eval [--json] [--traces <dir>]
   deskhand replay <trace.jsonl>
   deskhand doctor
@@ -155,6 +157,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut plugins = None;
     let mut grants: Vec<(String, Vec<String>)> = vec![];
     let mut self_heal = false;
+    let mut legacy_names = false;
     let mut pos: Vec<String> = vec![];
 
     let mut it = args.iter();
@@ -173,6 +176,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--browser" => browser = Some(it.next().ok_or("--browser needs a value")?.clone()),
             "--extension-id" => extension_ids.push(it.next().ok_or("--extension-id needs a value")?.clone()),
             "--self-heal" => self_heal = true,
+            "--legacy-names" => legacy_names = true,
             "--plugins" => plugins = Some(it.next().ok_or("--plugins needs a value")?.clone()),
             "--grant" => {
                 let v = it.next().ok_or("--grant needs name=perm,perm")?;
@@ -237,6 +241,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         },
         Some(other) => return Err(format!("unknown command {other}")),
     };
+    if legacy_names && command != Command::Mcp {
+        return Err("--legacy-names only applies to `mcp`".into());
+    }
     if (plugins.is_some() || !grants.is_empty()) && !matches!(command, Command::Daemon | Command::Plugin { .. }) {
         return Err("--plugins/--grant only apply to `daemon` and `plugin`".into());
     }
@@ -252,7 +259,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, legacy_names };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
     }
@@ -338,6 +345,14 @@ mod tests {
         assert_eq!((c.count, c.for_secs, c.json), (Some(3), Some(10), true));
         assert!(p("watch").is_err());
         assert!(p("watch X --count many").is_err());
+    }
+
+    #[test]
+    fn legacy_names_flag_is_for_mcp_only() {
+        assert!(p("mcp --legacy-names").unwrap().legacy_names);
+        assert!(!p("mcp").unwrap().legacy_names);
+        assert!(p("tree X --legacy-names").is_err());
+        assert!(p("mcp --daemon --legacy-names").unwrap().legacy_names);
     }
 
     #[test]

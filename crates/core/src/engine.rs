@@ -157,6 +157,19 @@ impl<P: Platform> Api for Engine<P> {
     fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { Engine::act(self, app, action) }
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Ok(self.platform.diagnostics()) }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Ok(self.metrics.clone()) }
+    fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { Engine::apps(self) }
+}
+
+impl<P: Platform> Engine<P> {
+    /// The backend's running apps minus the ones the policy blocks, so an agent is never offered a
+    /// name it could not use.
+    pub fn apps(&mut self) -> Result<Vec<String>, ErrorCode> {
+        let mut names = self.platform.apps()?;
+        names.retain(|n| self.policy.allows(n)); // a listing is not an attempt, so no block is counted
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
 }
 
 #[cfg(test)]
@@ -338,6 +351,15 @@ mod tests {
     use crate::{ElementId, FakePlatform};
 
     fn append(id: &str, t: &str) -> Action { Action::AppendText(ElementId(id.into()), t.into()) }
+
+    #[test]
+    fn apps_lists_what_the_policy_allows_without_counting_blocks() {
+        let mut e = Engine::new(FakePlatform::new("TextEdit"), Policy::allow_only(vec!["TextEdit".into()]));
+        assert_eq!(e.apps().unwrap(), ["TextEdit"]);
+        let mut e = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec!["TextEdit".into()]));
+        assert!(e.apps().unwrap().is_empty(), "a denied app is not offered");
+        assert_eq!(e.metrics.policy_blocks, 0);
+    }
 
     #[test]
     fn policy_blocks_before_touching_platform() {

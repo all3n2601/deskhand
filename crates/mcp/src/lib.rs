@@ -5,8 +5,9 @@
 //! `_meta`). It adds no capabilities of its own: every tool is one call into the engine
 //! (in-process) or into a running daemon (sessions, leases, audit log).
 mod backend;
+mod legacy;
 mod protocol;
 mod tools;
 
-pub use backend::{Backend, Local};
+pub use backend::{Backend, Legacy, Local};
 pub use protocol::{handle, serve_stdio, SUPPORTED_VERSIONS};

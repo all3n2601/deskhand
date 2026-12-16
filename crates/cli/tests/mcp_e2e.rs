@@ -60,7 +60,7 @@ fn a_client_can_handshake_list_and_call_tools_over_stdio() {
     assert_eq!(r["result"]["protocolVersion"], "2025-11-25");
     m.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     let r = m.request("tools/list", json!({}));
-    assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 7);
 
     let (t, e) = m.tool("read_tree", json!({"app": "TextEdit"}));
     assert!(!e && t.contains("AXTextArea"), "{t}");
@@ -135,4 +135,37 @@ fn through_the_daemon_mcp_holds_a_lease_and_other_agents_are_kept_out() {
     let _ = daemon.kill();
     let _ = daemon.wait();
     let _ = (std::fs::remove_file(&sock), std::fs::remove_file(&audit));
+}
+
+#[test]
+fn legacy_names_mode_serves_the_four_honest_tools_over_stdio() {
+    let mut m = Mcp::start(&["--fake", "--legacy-names"]);
+    let r = m.request("tools/list", json!({}));
+    let names: Vec<&str> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["list_apps", "get_app_state", "click", "type_text"]);
+    assert_eq!(m.tool("list_apps", json!({})), ("TextEdit".to_string(), false));
+    let (state, err) = m.tool("get_app_state", json!({"app": "TextEdit"}));
+    assert!(!err && state.contains("[e2] AXTextArea"), "{state}");
+    let (out, err) = m.tool("type_text", json!({"text": "hi", "element_id": "e2"}));
+    assert!(!err && out.contains("verified"), "{out}");
+    let (out, err) = m.tool("set_value", json!({"element_id": "e2", "value": "x"}));
+    assert!(err && out.contains("deskhand-mcp"), "{out}");
+    m.finish();
+}
+
+#[test]
+fn legacy_names_work_through_the_daemon_with_its_policy_and_audit_log() {
+    let (mut daemon, sock, audit) = start_daemon("legacy");
+    let mut m = Mcp::start(&["--daemon", "--socket", sock.to_str().unwrap(), "--legacy-names"]);
+    assert_eq!(m.tool("list_apps", json!({})), ("TextEdit".to_string(), false));
+    let (state, _) = m.tool("get_app_state", json!({"app": "TextEdit"}));
+    assert!(state.contains("[e1] AXButton"), "{state}");
+    let (out, err) = m.tool("type_text", json!({"text": "via daemon", "element_id": "e2"}));
+    assert!(!err && out.contains("verified"), "{out}");
+    m.finish();
+    let log = std::fs::read_to_string(&audit).unwrap();
+    assert!(log.contains("\"event\":\"apps\""), "listing apps is audited: {log}");
+    assert!(!log.contains("via daemon"), "the typed text is never logged");
+    let _ = daemon.kill();
+    let _ = daemon.wait();
 }
