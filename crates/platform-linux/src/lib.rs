@@ -6,8 +6,8 @@
 //!   click and verified append written against that trait. Tested with an in-memory tree.
 //! - `bus`: the real `A11y` over D-Bus (zbus). Exercised in CI against a GTK app on a virtual display.
 //!
-//! Not built yet: change events (needs AT-SPI signal registration), frontmost-app detection (differs
-//! between X11 and Wayland), screenshots.
+//! Change events come from AT-SPI signals; the frontmost app is whichever has a window in the ACTIVE
+//! state (which needs a window manager). Not built yet: screenshots.
 pub mod bus;
 pub mod model;
 pub mod roles;

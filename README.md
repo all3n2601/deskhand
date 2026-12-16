@@ -9,7 +9,7 @@ A computer-use **engine** for AI agents: native API first, MCP as one adapter on
 | | desktop apps | web pages (extension) |
 | --- | --- | --- |
 | macOS | Accessibility API: tree, verified append, press, events, focus-steal detection | Chrome (verified); Firefox/Zen written, untested |
-| Linux | AT-SPI: tree, verified append, press (tested in CI against GTK3). No events or focus detection yet | not tested |
+| Linux | AT-SPI: tree, verified append, press, change events and focus-steal detection (tested in CI against GTK3 under openbox; focus needs a window manager) | not tested |
 | Windows | not started | not tested |
 
 ## Try it (macOS)

@@ -11,9 +11,17 @@ export NO_AT_BRIDGE=0 GNOME_ACCESSIBILITY=1 GTK_A11Y=atspi
 dbus-send --session --print-reply --dest=org.a11y.Bus /org/a11y/bus \
   org.freedesktop.DBus.Properties.Set string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 || true
 
+# a window manager, so a window can be "active" (without one nothing has focus and focus detection is blind)
+openbox >/dev/null 2>&1 &
+WM=$!
+# the window must open after the manager is running, or it is never managed and never gets focus
+for i in $(seq 1 20); do
+  xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q "window id" && break
+  sleep 0.5
+done
 python3 ci/linux/fixture.py &
 FIX=$!
-trap 'kill $FIX 2>/dev/null || true' EXIT
+trap 'kill $FIX $WM 2>/dev/null || true' EXIT
 
 up=0
 for i in $(seq 1 40); do
@@ -27,6 +35,16 @@ check() { # name, condition-command...
   name=$1; shift
   if "$@" >/dev/null 2>&1; then echo "ok   $name"; else echo "FAIL $name"; fail=1; fi
 }
+
+# focus detection: the fixture's window should be the active one
+DOC=""
+for i in $(seq 1 10); do
+  DOC=$($DH doctor 2>&1)
+  echo "$DOC" | grep -q "active window belongs to $APP" && break
+  sleep 1
+done
+echo "=== focus"; echo "$DOC" | grep -i "focus" || true
+check "the active window is the fixture's"     sh -c "echo '$DOC' | grep -q 'active window belongs to $APP'"
 
 # informational: what the toolkit itself calls each element (to keep roles.rs honest)
 python3 - <<'PY' 2>&1 | sed 's/^/atspi: /' || true
@@ -69,6 +87,20 @@ sleep 1
 TREE=$($DH tree $APP 2>&1)
 check "the click changed the label"            has 'AXStaticText "clicked"'
 
+# change events: watch while a field is edited
+NAMEID=$($DH tree $APP 2>&1 | grep -F 'AXTextField "Name"' | sed 's/^ *\[\([0-9.]*\)\].*/\1/')
+echo "=== the Name field is [$NAMEID]"
+EV=$(mktemp)
+$DH watch $APP --json --for 6 >"$EV" 2>&1 &
+W=$!
+sleep 2
+$DH append $APP --role AXTextField "Zed" >/dev/null 2>&1
+wait $W
+echo "=== events"; cat "$EV"
+check "a value_changed event arrived"          grep -q '"kind":"value_changed"' "$EV"
+check "it carries the field's new text"        grep -q 'Zed' "$EV"
+check "and the id the tree uses"               grep -q "\"id\":\"$NAMEID\"" "$EV"
+
 PWID=$(echo "$TREE" | grep -F 'AXTextField "Password"' | sed 's/^ *\[\([0-9.]*\)\].*/\1/')
 check "typing into the password field is refused"  sh -c "! $DH append $APP $PWID x"
 check "an unknown app is not_found"            sh -c "$DH tree NoSuchApp 2>&1 | grep -q not_found"
@@ -82,6 +114,16 @@ D=$!
 sleep 1
 OUT=$($DH append $APP --role AXTextArea " two" --socket "$SOCK" 2>&1); echo "=== via daemon: $OUT"
 check "append through the daemon is verified"  sh -c "echo '$OUT' | grep -q verified"
+
+# watching and stopping again and again must not leave a thread behind each time
+$DH watch $APP --socket "$SOCK" --for 1 >/dev/null 2>&1
+sleep 2
+T0=$(ls /proc/$D/task | wc -l)
+for i in 1 2 3 4 5 6; do $DH watch $APP --socket "$SOCK" --for 1 >/dev/null 2>&1; done
+sleep 3
+T1=$(ls /proc/$D/task | wc -l)
+echo "=== daemon threads: $T0 after one watch, $T1 after six more"
+check "stopped watches do not leak threads"    test "$T1" -le "$((T0 + 1))"
 kill $D 2>/dev/null || true
 check "the daemon wrote an audit log"          sh -c "grep -q act.request '$AUDIT'"
 check "and it never recorded the text"         sh -c "! grep -q 'line one' '$AUDIT'"
