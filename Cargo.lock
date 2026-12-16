@@ -23,8 +23,10 @@ name = "deskhand-cli"
 version = "0.0.1"
 dependencies = [
  "deskhand-core",
+ "deskhand-eval",
  "deskhand-platform-macos",
  "deskhand-rpc",
+ "deskhand-trace",
  "serde_json",
 ]
 
@@ -32,6 +34,16 @@ dependencies = [
 name = "deskhand-core"
 version = "0.0.1"
 dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "deskhand-eval"
+version = "0.0.1"
+dependencies = [
+ "deskhand-core",
+ "deskhand-trace",
  "serde",
  "serde_json",
 ]
@@ -46,6 +58,15 @@ dependencies = [
 
 [[package]]
 name = "deskhand-rpc"
+version = "0.0.1"
+dependencies = [
+ "deskhand-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "deskhand-trace"
 version = "0.0.1"
 dependencies = [
  "deskhand-core",

@@ -1,4 +1,5 @@
 mod args;
+mod evalcmd;
 mod exec;
 mod watch;
 
@@ -53,6 +54,14 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    if cli.command == Command::Eval || matches!(cli.command, Command::Replay { .. }) {
+        let r = if cli.command == Command::Eval { evalcmd::run_eval(&cli) } else { evalcmd::run_replay(&cli) };
+        return match r {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
+        };
+    }
 
     if cli.command == Command::Audit {
         return match run_audit(&cli) {

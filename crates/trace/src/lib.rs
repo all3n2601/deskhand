@@ -1,0 +1,288 @@
+//! deskhand-trace: the trace format, a recorder, and a replayer.
+//!
+//! A trace is JSON Lines. Line 1 is a [`Header`]; every following line is a [`Step`]:
+//! one call an agent made and exactly what it got back. Replaying a trace re-issues the
+//! calls against a backend and compares every result with the recorded one, so
+//! "the agent run is reproducible" becomes a checkable statement rather than a hope.
+use deskhand_core::{Action, Api, Check, ElementId, ErrorCode, Metrics, Node, Outcome};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::time::Instant;
+
+pub const FORMAT: &str = "deskhand-trace";
+pub const VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Header {
+    pub format: String,
+    pub version: u32,
+    /// Which backend produced it: `fake`, `macos`, ...
+    pub backend: String,
+    /// For fake traces, the scenario that must be loaded to replay it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario: Option<String>,
+    pub started_ms: u64,
+}
+
+impl Header {
+    pub fn new(backend: &str, scenario: Option<&str>, started_ms: u64) -> Self {
+        Self { format: FORMAT.into(), version: VERSION, backend: backend.into(), scenario: scenario.map(String::from), started_ms }
+    }
+}
+
+/// A recorded action. Mirrors `deskhand_core::Action` in a stable wire shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TraceAction {
+    Click { id: String },
+    AppendText { id: String, text: String },
+}
+
+impl From<&Action> for TraceAction {
+    fn from(a: &Action) -> Self {
+        match a {
+            Action::Click(ElementId(id)) => Self::Click { id: id.clone() },
+            Action::AppendText(ElementId(id), text) => Self::AppendText { id: id.clone(), text: text.clone() },
+        }
+    }
+}
+
+impl From<&TraceAction> for Action {
+    fn from(a: &TraceAction) -> Self {
+        match a {
+            TraceAction::Click { id } => Action::Click(ElementId(id.clone())),
+            TraceAction::AppendText { id, text } => Action::AppendText(ElementId(id.clone()), text.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Op {
+    Tree { app: String },
+    Act { app: String, action: TraceAction },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Res {
+    Ok(Value),
+    Err(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Step {
+    pub i: u64,
+    /// Milliseconds since the recording started. Timing is data, not identity: replay ignores it.
+    pub t_ms: u64,
+    #[serde(flatten)]
+    pub op: Op,
+    pub result: Res,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trace {
+    pub header: Header,
+    pub steps: Vec<Step>,
+}
+
+impl Trace {
+    pub fn to_jsonl(&self) -> String {
+        let mut out = serde_json::to_string(&self.header).unwrap_or_default();
+        out.push('\n');
+        for s in &self.steps {
+            out.push_str(&serde_json::to_string(s).unwrap_or_default());
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn from_jsonl(text: &str) -> Result<Self, String> {
+        let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+        let header: Header = serde_json::from_str(lines.next().ok_or("empty trace")?).map_err(|e| format!("header: {e}"))?;
+        if header.format != FORMAT {
+            return Err(format!("not a {FORMAT} file (format is {:?})", header.format));
+        }
+        if header.version != VERSION {
+            return Err(format!("unsupported trace version {} (this build reads {VERSION})", header.version));
+        }
+        let mut steps = vec![];
+        for (n, l) in lines.enumerate() {
+            let s: Step = serde_json::from_str(l).map_err(|e| format!("step {}: {e}", n + 1))?;
+            if s.i != n as u64 {
+                return Err(format!("step {}: index is {} (steps must run 0, 1, 2 ...)", n + 1, s.i));
+            }
+            steps.push(s);
+        }
+        Ok(Self { header, steps })
+    }
+}
+
+/// Zero the fields that measure the run rather than describe it (timings).
+fn normalize(mut v: Value) -> Value {
+    if let Some(o) = v.as_object_mut() {
+        if o.contains_key("elapsed_ms") {
+            o.insert("elapsed_ms".into(), Value::from(0));
+        }
+    }
+    v
+}
+
+fn to_res<T: Serialize>(r: &Result<T, ErrorCode>) -> Res {
+    match r {
+        Ok(v) => Res::Ok(normalize(serde_json::to_value(v).unwrap_or(Value::Null))),
+        Err(e) => Res::Err(e.as_str().to_string()),
+    }
+}
+
+/// Wraps any `Api` and records every `tree` and `act` call with its result.
+pub struct Recorder<A: Api> {
+    inner: A,
+    start: Instant,
+    steps: Vec<Step>,
+}
+
+impl<A: Api> Recorder<A> {
+    pub fn new(inner: A) -> Self { Self { inner, start: Instant::now(), steps: vec![] } }
+
+    pub fn steps(&self) -> &[Step] { &self.steps }
+
+    /// The wrapped backend, e.g. to inspect the app's final state after a run.
+    pub fn inner(&self) -> &A { &self.inner }
+
+    pub fn into_trace(self, header: Header) -> Trace { Trace { header, steps: self.steps } }
+
+    fn push(&mut self, op: Op, result: Res) {
+        let i = self.steps.len() as u64;
+        self.steps.push(Step { i, t_ms: self.start.elapsed().as_millis() as u64, op, result });
+    }
+}
+
+impl<A: Api> Api for Recorder<A> {
+    fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> {
+        let r = self.inner.tree(app);
+        self.push(Op::Tree { app: app.into() }, to_res(&r));
+        r
+    }
+
+    fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
+        let r = self.inner.act(app, action);
+        self.push(Op::Act { app: app.into(), action: action.into() }, to_res(&r));
+        r
+    }
+
+    // Not part of the observable agent<->app conversation, so not recorded.
+    fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { self.inner.diagnostics() }
+    fn metrics(&mut self) -> Result<Metrics, ErrorCode> { self.inner.metrics() }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mismatch {
+    pub step: u64,
+    pub expected: Res,
+    pub got: Res,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    pub steps: usize,
+    pub mismatches: Vec<Mismatch>,
+}
+
+impl Report {
+    pub fn identical(&self) -> bool { self.mismatches.is_empty() }
+}
+
+/// Re-issue every recorded call against `api` and compare each result with the recording.
+/// Never stops at the first difference: the report lists them all.
+pub fn replay<A: Api>(trace: &Trace, api: &mut A) -> Report {
+    let mut mismatches = vec![];
+    for s in &trace.steps {
+        let got = match &s.op {
+            Op::Tree { app } => to_res(&api.tree(app)),
+            Op::Act { app, action } => to_res(&api.act(app, &action.into())),
+        };
+        if got != s.result {
+            mismatches.push(Mismatch { step: s.i, expected: s.result.clone(), got });
+        }
+    }
+    Report { steps: trace.steps.len(), mismatches }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deskhand_core::{Engine, FakePlatform, Policy};
+
+    fn engine() -> Engine<FakePlatform> { Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![])) }
+
+    fn record_session() -> Trace {
+        let mut r = Recorder::new(engine());
+        r.tree("TextEdit").unwrap();
+        r.act("TextEdit", &Action::AppendText(ElementId("0.1".into()), "hello".into())).unwrap();
+        let _ = r.act("TextEdit", &Action::AppendText(ElementId("9.9".into()), "x".into())); // an error is data too
+        r.tree("TextEdit").unwrap();
+        r.into_trace(Header::new("fake", Some("default"), 0))
+    }
+
+    #[test]
+    fn records_calls_results_and_errors() {
+        let t = record_session();
+        assert_eq!(t.steps.len(), 4);
+        assert_eq!(t.steps[2].result, Res::Err("not_found".into()));
+        assert!(matches!(&t.steps[1].op, Op::Act { action: TraceAction::AppendText { text, .. }, .. } if text == "hello"));
+        assert_eq!(t.steps.iter().map(|s| s.i).collect::<Vec<_>>(), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn jsonl_round_trips_exactly() {
+        let t = record_session();
+        let text = t.to_jsonl();
+        assert_eq!(text.lines().count(), 5);
+        assert_eq!(Trace::from_jsonl(&text).unwrap(), t);
+    }
+
+    #[test]
+    fn replay_on_a_fresh_identical_backend_is_bit_for_bit() {
+        let t = record_session();
+        let report = replay(&t, &mut engine());
+        assert!(report.identical(), "{:?}", report.mismatches);
+        assert_eq!(report.steps, 4);
+    }
+
+    #[test]
+    fn two_recordings_of_the_same_run_are_identical_apart_from_timing() {
+        let strip = |t: &Trace| t.steps.iter().map(|s| (s.op.clone(), s.result.clone())).collect::<Vec<_>>();
+        assert_eq!(strip(&record_session()), strip(&record_session()));
+    }
+
+    #[test]
+    fn replay_reports_every_difference_not_just_the_first() {
+        let t = record_session();
+        let mut other = FakePlatform::new("TextEdit");
+        other.corrupt_writes = true; // a backend that behaves differently
+        let report = replay(&t, &mut Engine::new(other, Policy::deny(vec![])));
+        assert!(!report.identical());
+        let steps: Vec<_> = report.mismatches.iter().map(|m| m.step).collect();
+        assert!(steps.contains(&1), "the append now fails verification: {steps:?}");
+        assert!(steps.contains(&3), "and the final tree differs: {steps:?}");
+    }
+
+    #[test]
+    fn a_different_app_state_is_caught() {
+        let t = record_session();
+        let other = Engine::new(FakePlatform::with_tree("TextEdit", Node::new("", "AXApplication")), Policy::deny(vec![]));
+        assert!(!replay(&t, &mut { other }).identical());
+    }
+
+    #[test]
+    fn bad_files_are_rejected_clearly() {
+        assert!(Trace::from_jsonl("").unwrap_err().contains("empty"));
+        assert!(Trace::from_jsonl("{\"format\":\"other\",\"version\":1,\"backend\":\"x\",\"started_ms\":0}").unwrap_err().contains("not a"));
+        let t = record_session().to_jsonl().replace("\"version\":1", "\"version\":99");
+        assert!(Trace::from_jsonl(&t).unwrap_err().contains("unsupported trace version"));
+        let mut lines: Vec<_> = record_session().to_jsonl().lines().map(String::from).collect();
+        lines.swap(1, 2);
+        assert!(Trace::from_jsonl(&lines.join("\n")).unwrap_err().contains("index"));
+    }
+}

@@ -1,3 +1,3 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/platform-macos", "crates/rpc", "crates/cli"]
+members = ["crates/core", "crates/platform-macos", "crates/rpc", "crates/trace", "crates/eval", "crates/cli"]

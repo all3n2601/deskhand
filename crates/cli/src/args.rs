@@ -10,6 +10,8 @@ pub enum Target {
 pub enum Command {
     Daemon,
     Audit,
+    Eval,
+    Replay { file: String },
     Doctor,
     Watch { app: String },
     Tree { app: String },
@@ -39,6 +41,8 @@ pub struct Cli {
     pub count: Option<u64>,
     /// `watch`: stop after this many seconds.
     pub for_secs: Option<u64>,
+    /// `eval`: write each run's trace into this directory.
+    pub traces: Option<String>,
 }
 
 impl Cli {
@@ -51,6 +55,8 @@ deskhand: computer-use engine (M1.5)
 USAGE:
   deskhand daemon [--socket <path>] [--audit <path>]
   deskhand audit [--audit <path>]
+  deskhand eval [--json] [--traces <dir>]
+  deskhand replay <trace.jsonl>
   deskhand doctor
   deskhand tree <app> [--json]
   deskhand watch <app> [--kinds k1,k2] [--count N] [--for SECONDS] [--json]
@@ -68,6 +74,7 @@ OPTIONS:
   --daemon         send the command to the running daemon (default socket)
   --socket <path>  same, at this socket (also where `daemon` listens)
   --audit <path>   audit log file (default: per-user state dir or $DESKHAND_AUDIT)
+  --traces <dir>   eval: save every run's trace here
   --fake           in-memory fake backend; touches no real apps (tests, demos)
 
 The daemon owns the policy: pass --allow/--deny to `deskhand daemon`, not to
@@ -94,6 +101,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut kinds = None;
     let mut count = None;
     let mut for_secs = None;
+    let mut traces = None;
     let mut pos: Vec<String> = vec![];
 
     let mut it = args.iter();
@@ -107,6 +115,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--kinds" => kinds = Some(list(it.next().ok_or("--kinds needs a value")?)),
             "--count" => count = Some(it.next().ok_or("--count needs a value")?.parse().map_err(|_| "--count needs a number")?),
             "--for" => for_secs = Some(it.next().ok_or("--for needs a value")?.parse().map_err(|_| "--for needs a number of seconds")?),
+            "--traces" => traces = Some(it.next().ok_or("--traces needs a value")?.clone()),
             "--audit" => audit = Some(it.next().ok_or("--audit needs a value")?.clone()),
             "--daemon" => daemon = true,
             "--fake" => fake = true,
@@ -124,6 +133,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let command = match pos.first().map(String::as_str) {
         None | Some("help") => Command::Help,
         Some("daemon") => { need(1, "deskhand daemon [--socket <path>] [--audit <path>]")?; Command::Daemon }
+        Some("eval") => { need(1, "deskhand eval [--json] [--traces <dir>]")?; Command::Eval }
+        Some("replay") => { need(2, "deskhand replay <trace.jsonl>")?; Command::Replay { file: pos[1].clone() } }
         Some("audit") => { need(1, "deskhand audit [--audit <path>]")?; Command::Audit }
         Some("doctor") => { need(1, "deskhand doctor")?; Command::Doctor }
         Some("watch") => { need(2, "deskhand watch <app> [--kinds ..] [--count N] [--for SECONDS]")?; Command::Watch { app: pos[1].clone() } }
@@ -144,7 +155,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         },
         Some(other) => return Err(format!("unknown command {other}")),
     };
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, kinds, count, for_secs };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, kinds, count, for_secs, traces };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
     }
@@ -230,6 +241,16 @@ mod tests {
         assert_eq!((c.count, c.for_secs, c.json), (Some(3), Some(10), true));
         assert!(p("watch").is_err());
         assert!(p("watch X --count many").is_err());
+    }
+
+    #[test]
+    fn eval_and_replay_commands() {
+        let c = p("eval --json --traces /tmp/t").unwrap();
+        assert_eq!(c.command, Command::Eval);
+        assert!(c.json);
+        assert_eq!(c.traces.as_deref(), Some("/tmp/t"));
+        assert_eq!(p("replay run.jsonl").unwrap().command, Command::Replay { file: "run.jsonl".into() });
+        assert!(p("replay").is_err());
     }
 
     #[test]

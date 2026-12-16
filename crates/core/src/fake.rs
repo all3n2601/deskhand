@@ -33,6 +33,8 @@ pub struct FakePlatform {
     /// Simulate a control that ignores writes (read-back will not match).
     pub corrupt_writes: bool,
     bus: FakeBus,
+    /// Clicking `.0` appends `.2` to the text control `.1` (a scripted app behavior).
+    click_effects: Vec<(String, String, String)>,
 }
 
 impl FakePlatform {
@@ -50,7 +52,21 @@ impl FakePlatform {
             steal_focus: false,
             corrupt_writes: false,
             bus: FakeBus::default(),
+            click_effects: vec![],
         }
+    }
+
+    /// A fake app with your own tree (for scenarios and perturbation tests).
+    pub fn with_tree(app: &str, tree: Node) -> Self {
+        let mut p = Self::new(app);
+        p.tree = RefCell::new(tree);
+        p
+    }
+
+    /// Make clicking `button_id` append `text` to the text control `target_id`.
+    pub fn on_click(mut self, button_id: &str, target_id: &str, text: &str) -> Self {
+        self.click_effects.push((button_id.into(), target_id.into(), text.into()));
+        self
     }
 
     /// Handle for emitting events from outside the platform.
@@ -72,11 +88,19 @@ impl Platform for FakePlatform {
         match action {
             Action::Click(ElementId(id)) => {
                 tree.find_by_id(id).ok_or(ErrorCode::NotFound)?;
+                for (button, target, text) in self.click_effects.iter().filter(|(b, _, _)| b == id) {
+                    let _ = button;
+                    if let Some(n) = tree.find_by_id_mut(target) {
+                        let new = format!("{}{text}", n.value.clone().unwrap_or_default());
+                        n.value = Some(new.clone());
+                        self.bus.emit(Event::new(&self.app, EventKind::ValueChanged).with_id(target.clone()).with_value(snippet(&new, 80)));
+                    }
+                }
                 Ok(Outcome::new(format!("pressed {id}; effect not read back"), false))
             }
             Action::AppendText(ElementId(id), text) => {
                 let node = tree.find_by_id_mut(id).ok_or(ErrorCode::NotFound)?;
-                if node.role != "AXTextArea" { return Err(ErrorCode::Unsupported); }
+                if !matches!(node.role.as_str(), "AXTextArea" | "AXTextField") { return Err(ErrorCode::Unsupported); }
                 let old = node.value.clone().unwrap_or_default();
                 if !self.corrupt_writes {
                     node.value = Some(format!("{old}{text}"));

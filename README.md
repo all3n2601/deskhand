@@ -25,6 +25,8 @@ Each connection is a **session**: `act` needs a **lease** on the app (taken auto
 
 `deskhand watch <app>` streams change events (value, title, focus, window created/destroyed) as they happen instead of making you poll; over the daemon, clients `subscribe` and receive `event` notifications. If a subscriber falls behind, it gets an explicit `overflow` event with the count it missed.
 
+`deskhand eval` runs a 22-task suite against an in-memory fake app and scores two simple agents (success, cost, recovery when the UI shifts); every run is recorded as a trace and replayed to prove it reproduces. See [docs/eval.md](docs/eval.md) for what that does and does not show.
+
 The protocol is JSON-RPC 2.0, one JSON message per line, over a unix socket with mode 0600 (default `$DESKHAND_SOCKET`, else `$XDG_RUNTIME_DIR/deskhand.sock`, else the temp dir). `--fake` swaps in an in-memory backend that touches no real apps.
 
 Flags: `--json`, `--metrics` (counters to stderr), `--allow a,b`, `--deny a,b`. Your terminal app needs Accessibility permission (System Settings > Privacy & Security > Accessibility).
@@ -36,6 +38,8 @@ Flags: `--json`, `--metrics` (counters to stderr), `--allow a,b`, `--deny a,b`. 
 | `crates/core` | types, `Platform` trait, `Policy`, `Engine` (policy, timing, focus-steal detection, metrics), `FakePlatform` for tests |
 | `crates/platform-macos` | macOS Accessibility (AX) backend |
 | `crates/rpc` | JSON-RPC protocol, unix-socket server and client |
+| `crates/trace` | trace format (JSONL), recorder, replayer |
+| `crates/eval` | deterministic task suite, scenarios, agents, scoring |
 | `crates/cli` | the `deskhand` command |
 
 ## Credits

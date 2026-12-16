@@ -42,6 +42,26 @@ impl Node {
     pub fn with_value(mut self, v: impl Into<String>) -> Self { self.value = Some(v.into()); self }
     pub fn with_children(mut self, c: Vec<Node>) -> Self { self.children = c; self }
 
+    /// Set every id from its position (root "", then "0", "0.1", ...). Scenario builders use
+    /// this after inserting or reordering nodes, so ids always match positions.
+    pub fn assign_ids(&mut self) {
+        fn go(n: &mut Node, id: String) {
+            for (i, c) in n.children.iter_mut().enumerate() {
+                go(c, child_id(&id, i));
+            }
+            n.id = id;
+        }
+        go(self, String::new());
+    }
+
+    /// First node with this role and (when given) this exact title, pre-order.
+    pub fn find(&self, role: &str, title: Option<&str>) -> Option<&Node> {
+        if self.role == role && title.is_none_or(|t| self.title == t) {
+            return Some(self);
+        }
+        self.children.iter().find_map(|c| c.find(role, title))
+    }
+
     pub fn count(&self) -> usize {
         1 + self.children.iter().map(Node::count).sum::<usize>()
     }
@@ -126,6 +146,23 @@ mod tests {
         assert!(t.find_by_id("9").is_none());
         assert_eq!(t.find_by_id("").unwrap().role, "AXApplication");
         assert_eq!(t.count(), 4);
+    }
+
+    #[test]
+    fn assign_ids_follows_position_and_find_matches_title() {
+        let mut t = Node::new("x", "AXApplication").with_children(vec![
+            Node::new("x", "AXWindow").with_children(vec![
+                Node::new("x", "AXGroup"),
+                Node::new("x", "AXButton").with_title("OK"),
+                Node::new("x", "AXButton").with_title("Cancel"),
+            ]),
+        ]);
+        t.assign_ids();
+        assert_eq!(t.id, "");
+        assert_eq!(t.find("AXButton", Some("Cancel")).unwrap().id, "0.2");
+        assert_eq!(t.find("AXButton", None).unwrap().id, "0.1");
+        assert!(t.find("AXButton", Some("Nope")).is_none());
+        assert_eq!(t.count(), 5);
     }
 
     #[test]
