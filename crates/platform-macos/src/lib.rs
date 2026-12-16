@@ -1,12 +1,14 @@
 //! macOS Accessibility backend. Written from Apple's public AX docs.
 //! Element ids are child-index paths from the app root, e.g. "0.2.1".
-use deskhand_core::{Action, ElementId, ErrorCode, Platform};
+use deskhand_core::{Action, Check, ErrorCode, Node, Outcome, Platform};
+#[cfg(target_os = "macos")]
+use deskhand_core::{child_id, parse_path, snippet, ElementId};
 
-/// Parse "0.2.1" into [0,2,1]. Empty string = the app root.
-pub fn parse_path(id: &str) -> Option<Vec<usize>> {
-    if id.is_empty() { return Some(vec![]); }
-    id.split('.').map(|p| p.parse().ok()).collect()
-}
+/// Safety valve: stop walking after this many nodes (huge web views).
+#[cfg(target_os = "macos")]
+const MAX_NODES: usize = 2000;
+#[cfg(target_os = "macos")]
+const MAX_DEPTH: usize = 8;
 
 pub struct MacPlatform;
 
@@ -23,12 +25,28 @@ mod ax {
     extern "C" {
         fn AXIsProcessTrusted() -> bool;
         fn AXUIElementCreateApplication(pid: c_int) -> Ref;
+        fn AXUIElementCreateSystemWide() -> Ref;
         fn AXUIElementCopyAttributeValue(el: Ref, attr: Ref, out: *mut Ref) -> i32;
         fn AXUIElementSetAttributeValue(el: Ref, attr: Ref, val: Ref) -> i32;
         fn AXUIElementPerformAction(el: Ref, action: Ref) -> i32;
     }
 
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+    }
+
     pub fn trusted() -> bool { unsafe { AXIsProcessTrusted() } }
+    pub fn screen_recording() -> bool { unsafe { CGPreflightScreenCaptureAccess() } }
+
+    /// Name of the app that has keyboard focus (needs Accessibility permission).
+    pub fn frontmost_app() -> Option<String> {
+        let r = unsafe { AXUIElementCreateSystemWide() };
+        if r.is_null() { return None; }
+        let sys = unsafe { CFType::wrap_under_create_rule(r) };
+        let app = attr(&sys, "AXFocusedApplication")?;
+        string_attr(&app, "AXTitle")
+    }
 
     pub fn app_root(pid: i32) -> Option<CFType> {
         let r = unsafe { AXUIElementCreateApplication(pid) };
@@ -77,7 +95,7 @@ fn pid_of(app: &str) -> Option<i32> {
 
 #[cfg(target_os = "macos")]
 fn resolve(app: &str, path: &[usize]) -> Result<core_foundation::base::CFType, ErrorCode> {
-    if !ax::trusted() { return Err(ErrorCode::ForegroundRequired); } // ponytail: needs own code for "no permission"
+    if !ax::trusted() { return Err(ErrorCode::PermissionDenied); }
     let mut el = ax::app_root(pid_of(app).ok_or(ErrorCode::NotFound)?).ok_or(ErrorCode::NotFound)?;
     for &i in path {
         el = ax::children(&el).into_iter().nth(i).ok_or(ErrorCode::NotFound)?;
@@ -87,62 +105,92 @@ fn resolve(app: &str, path: &[usize]) -> Result<core_foundation::base::CFType, E
 
 #[cfg(target_os = "macos")]
 impl Platform for MacPlatform {
-    fn tree(&self, app: &str) -> Result<String, ErrorCode> {
-        fn walk(el: &core_foundation::base::CFType, path: String, depth: usize, out: &mut String) {
-            if depth > 8 { return; }
-            let role = ax::string_attr(el, "AXRole").unwrap_or_default();
-            let title = ax::string_attr(el, "AXTitle").unwrap_or_default();
-            out.push_str(&format!("{}[{}] {} {:?}\n", "  ".repeat(depth), path, role, title));
-            for (i, c) in ax::children(el).iter().enumerate() {
-                let p = if path.is_empty() { i.to_string() } else { format!("{path}.{i}") };
-                walk(c, p, depth + 1, out);
+    fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
+        fn walk(el: &core_foundation::base::CFType, id: String, depth: usize, budget: &mut usize) -> Node {
+            *budget = budget.saturating_sub(1);
+            let mut node = Node::new(id.clone(), ax::string_attr(el, "AXRole").unwrap_or_default());
+            node.title = ax::string_attr(el, "AXTitle").unwrap_or_default();
+            node.value = ax::string_attr(el, "AXValue");
+            if depth < MAX_DEPTH {
+                for (i, c) in ax::children(el).iter().enumerate() {
+                    if *budget == 0 { break; }
+                    node.children.push(walk(c, child_id(&id, i), depth + 1, budget));
+                }
             }
+            node
         }
         let root = resolve(app, &[])?;
-        let mut out = String::new();
-        walk(&root, String::new(), 0, &mut out);
-        Ok(out)
+        let mut budget = MAX_NODES;
+        Ok(walk(&root, String::new(), 0, &mut budget))
     }
 
-    fn act(&self, app: &str, action: &Action) -> Result<String, ErrorCode> {
+    fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         match action {
             Action::Click(ElementId(id)) => {
-                let el = resolve(app, &parse_path(id).ok_or(ErrorCode::NotFound)?)?;
-                if ax::press(&el) { Ok(format!("pressed {id}")) } else { Err(ErrorCode::Unsupported) }
+                let el = resolve(app, &parse_path(id).ok_or(ErrorCode::InvalidInput)?)?;
+                if ax::press(&el) {
+                    // AXPress reports acceptance only; there is no generic read-back of its effect.
+                    Ok(Outcome::new(format!("pressed {id}; effect not read back"), false))
+                } else {
+                    Err(ErrorCode::Unsupported)
+                }
             }
             Action::AppendText(ElementId(id), text) => {
-                let el = resolve(app, &parse_path(id).ok_or(ErrorCode::NotFound)?)?;
+                let el = resolve(app, &parse_path(id).ok_or(ErrorCode::InvalidInput)?)?;
                 let old = ax::string_attr(&el, "AXValue").unwrap_or_default();
                 let want = format!("{old}{text}");
                 if !ax::set_string(&el, "AXValue", &want) { return Err(ErrorCode::Unsupported); }
-                // verified: read back
                 match ax::string_attr(&el, "AXValue") {
-                    Some(v) if v == want => Ok(format!("appended to {id}; verified")),
-                    _ => Err(ErrorCode::Unsupported),
+                    Some(v) if v == want => Ok(Outcome::new(format!("appended to {id}; verified"), true)
+                        .with_diff(snippet(&old, 200), snippet(&v, 200))),
+                    _ => Err(ErrorCode::VerifyFailed),
                 }
             }
         }
+    }
+
+    fn frontmost(&self) -> Option<String> { ax::frontmost_app() }
+
+    fn diagnostics(&self) -> Vec<Check> {
+        let ax_ok = ax::trusted();
+        let sr_ok = ax::screen_recording();
+        let pgrep = std::process::Command::new("pgrep").arg("-x").arg("Finder").output()
+            .map(|o| o.status.success()).unwrap_or(false);
+        vec![
+            Check::new("accessibility", ax_ok,
+                if ax_ok { "granted".into() } else {
+                    "not granted: System Settings > Privacy & Security > Accessibility, add the app running deskhand".to_string()
+                }),
+            Check::new("screen recording", sr_ok,
+                if sr_ok { "granted".into() } else {
+                    "not granted (only needed for screenshots, which arrive later): System Settings > Privacy & Security > Screen Recording".to_string()
+                }),
+            Check::new("pgrep (process lookup)", pgrep,
+                if pgrep { "ok".into() } else { "pgrep missing or failed".to_string() }),
+        ]
     }
 }
 
 #[cfg(not(target_os = "macos"))]
 impl Platform for MacPlatform {
-    fn tree(&self, _: &str) -> Result<String, ErrorCode> { Err(ErrorCode::Unsupported) }
-    fn act(&self, _: &str, _: &Action) -> Result<String, ErrorCode> { Err(ErrorCode::Unsupported) }
+    fn tree(&self, _: &str) -> Result<Node, ErrorCode> { Err(ErrorCode::Unsupported) }
+    fn act(&self, _: &str, _: &Action) -> Result<Outcome, ErrorCode> { Err(ErrorCode::Unsupported) }
+    fn diagnostics(&self) -> Vec<Check> {
+        vec![Check::new("platform", false, "the macOS backend only runs on macOS")]
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn paths() {
-        assert_eq!(parse_path(""), Some(vec![]));
-        assert_eq!(parse_path("0.2.1"), Some(vec![0, 2, 1]));
-        assert_eq!(parse_path("a.1"), None);
+    fn unknown_app_is_an_error() {
+        assert!(MacPlatform.tree("NoSuchApp").is_err());
     }
+
     #[test]
-    fn non_mac_is_unsupported_or_not_found() {
-        let r = MacPlatform.tree("NoSuchApp");
-        assert!(r.is_err());
+    fn diagnostics_always_reports() {
+        assert!(!MacPlatform.diagnostics().is_empty());
     }
 }

@@ -1,0 +1,44 @@
+use serde::Serialize;
+
+/// Structured result of an action: what we did, whether read-back confirmed it,
+/// and the before/after state where there is one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Outcome {
+    pub summary: String,
+    /// True only when a read-back confirmed the intended change.
+    pub verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Filled in by the engine, not the platform.
+    pub elapsed_ms: u64,
+    /// Filled in by the engine: frontmost app changed during the action.
+    pub focus_stolen: bool,
+}
+
+impl Outcome {
+    pub fn new(summary: impl Into<String>, verified: bool) -> Self {
+        Self { summary: summary.into(), verified, before: None, after: None, elapsed_ms: 0, focus_stolen: false }
+    }
+
+    pub fn with_diff(mut self, before: impl Into<String>, after: impl Into<String>) -> Self {
+        self.before = Some(before.into());
+        self.after = Some(after.into());
+        self
+    }
+}
+
+/// One line of `deskhand doctor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+impl Check {
+    pub fn new(name: impl Into<String>, ok: bool, detail: impl Into<String>) -> Self {
+        Self { name: name.into(), ok, detail: detail.into() }
+    }
+}

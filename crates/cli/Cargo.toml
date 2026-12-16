@@ -1,0 +1,14 @@
+[package]
+name = "deskhand-cli"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+
+[[bin]]
+name = "deskhand"
+path = "src/main.rs"
+
+[dependencies]
+deskhand-core = { path = "../core" }
+deskhand-platform-macos = { path = "../platform-macos" }
+serde_json = "1.0"

@@ -1,50 +1,102 @@
-# deskhand: plan v2
+# deskhand: plan v3
 
 ## Positioning
-A computer-use **engine** other things are built on. Native API first, MCP is one adapter. Kernel stays small; features ship as capabilities.
+A computer-use **engine** other things are built on. Native API first, MCP is one adapter. The kernel stays small and exposes a few fixed extension points; features ship as capabilities.
 
-## Sourcing rule (updated)
-Reading Munim's code is allowed. Apache-2.0 lets us reuse or adapt it if we keep their LICENSE/NOTICE, mark changed files, and credit them in README. Default: write our own where our design differs (event stream, record/replay, plugins); borrow only for platform-quirk knowledge (private macOS APIs, native-messaging details) and cite it in the file header.
+## Status (honest, as of v3)
+- `cargo test --workspace` passes locally (32 tests, macOS arm64, cargo 1.96); `cargo clippy` is clean. CI runs macOS + Linux (Linux result for the new CLI crate not yet seen).
+- Built in M1.5 (branch `m1.5-cli-structured-tree`): structured `Node` tree, `Outcome`, allow+deny `Policy`, `Engine` with metrics and focus-steal detection, `FakePlatform`, the `deskhand` CLI (`doctor`, `tree`, `press`, `append`), README and NOTICE.
+- Verified on a real app: the AX tree read (Finder, 361 nodes) and `doctor`. **Not yet verified on a real app:** `append`, `press`, focus-steal detection. That is the M1.5 exit check, in `docs/manual-tests.md`.
+- Still missing vs. this plan: site rules and per-session grants (M2b), the GitHub repo description reword (still says "clean-room"), screenshots.
+
+## Sourcing and licensing
+- Reading Munim's code is allowed. Apache-2.0 lets us reuse or adapt it if we keep their LICENSE and NOTICE, mark changed files, and credit them in the README.
+- Default: write our own where our design differs (event stream, trace/replay, plugins). Borrow only platform-quirk knowledge (private macOS APIs, native-messaging details) and cite the source in the file header.
+- **Gate:** before the first borrowed line lands, the repo has a `README.md` crediting Munim, a `NOTICE`, and a header convention for borrowed or modified files. Until then, no borrowing.
+- The repo description says "clean-room"; reword it to match this rule (own design, credited borrowing).
 
 ## Kernel (core crate owns only these)
-1. **Sense**: element tree, screenshots, OCR, **event stream** (window/title/value/focus changes) so agents subscribe instead of poll.
-2. **Act**: click/type/scroll/drag/keys by element id, background-first, every action read-back verified, returns a structured `Outcome` (before/after diff).
-3. **Session**: leases, isolation, per-session policy, append-only audit log.
-4. **Policy**: capability grants, app/site allow+deny, fail closed, secrets never shown to the model.
-5. **Trace**: every session is a replayable trace (actions + observations + timings).
+1. **Sense**: structured element tree, screenshots, **event stream** (window, title, value, focus changes) so agents subscribe instead of poll. The kernel also owns the *fallback hook*: when the tree is empty or low-confidence it emits a typed `NoTree` signal and calls a registered `PixelProvider`. OCR and vision models are not in the kernel (see `vision-fallback`).
+2. **Act**: click, type, scroll, drag, keys by element id. Background-first. Every action is read-back verified and returns a structured `Outcome` (before/after diff, verification result, timings, focus-stolen flag).
+3. **Session**: leases, isolation, per-session policy, append-only audit log. The daemon is the single source of truth for leases.
+4. **Policy**: capability grants, app and site allow+deny, fail closed, secrets never shown to the model.
+5. **Trace**: every session is a replayable trace (actions, observations, timings).
+6. **Metrics**: latency, bytes/tokens per read, focus steals and verify failures are counted in the kernel from M1.5, so every benchmark claim has a data source from day one.
 
-## Capabilities (plugins, out-of-process, JSON-RPC, versioned)
-| Capability | What it unlocks |
-| --- | --- |
-| workflows | record once, replay, parameterize, schedule |
-| app-adapters | semantic tools per app (Notes, Mail, Finder, Calendar) over raw UI |
-| watchers | "tell me when X changes", triggers into other systems |
-| multi-agent | many agents, one desktop, window-level locks |
-| remote | same API over socket/TLS for phone, Hermes HQ, CI |
-| eval | replay traces vs agents, score success, cost, recovery |
-| self-heal | re-find an element by role/label/neighbors when UI shifts |
-| vision-fallback | screenshot+OCR only when the tree is empty (games, canvas, Electron) |
-| human-in-loop | pause for approval/secret entry, resume, hand tab to user |
+### Kernel extension points (in-process, trait-based, so the hot path pays no IPC)
+- `PixelProvider`: supplies pixels/OCR when the tree is empty.
+- `Resolver`: re-finds an element when its id no longer matches (self-heal plugs in here).
+- `Platform` backend: per-OS implementation of sense and act.
+- `FakePlatform` (ships in core): a scripted, deterministic backend used by tests, trace replay and the eval harness.
+
+## Capabilities (plugins, out-of-process, JSON-RPC)
+Capabilities that sit in the action loop (self-heal, vision-fallback) ship as in-process crates behind the extension points above. Everything else runs out-of-process.
+
+| Capability | Runs | What it unlocks |
+| --- | --- | --- |
+| workflows | out-of-process | record once, replay, parameterize, schedule |
+| app-adapters | out-of-process | semantic tools per app (Notes, Mail, Finder, Calendar) over raw UI |
+| watchers | out-of-process | "tell me when X changes", triggers into other systems |
+| multi-agent | kernel + plugin | many agents, one desktop, window-level locks (leases live in the kernel) |
+| remote | out-of-process | same API over socket/TLS for phone, Hermes HQ, CI |
+| eval | out-of-process | replay traces against agents, score success, cost, recovery |
+| self-heal | in-process (`Resolver`) | re-find an element by role/label/neighbors when UI shifts |
+| vision-fallback | in-process (`PixelProvider`) | screenshot + OCR only when the tree is empty (games, canvas, Electron) |
+| human-in-loop | out-of-process | pause for approval or secret entry, resume, hand tab to user |
+
+### Plugin contract (defined in M6, designed now)
+- **Protocol:** JSON-RPC 2.0 over stdio or unix socket. One `protocol_version` (semver). The daemon refuses a plugin whose major version it does not speak and tells it which versions it supports. Unknown fields are ignored; removed fields need a major bump.
+- **Manifest:** name, version, `requires` (kernel API range), `permissions` requested.
+- **Permissions:** a plugin gets only what the manifest asks for *and* the user grants, per session: `read_tree`, `act`, `screenshot`, `read_audit`, `subscribe_events`, `secrets` (never raw values; secret entry goes through human-in-loop). Everything fails closed. Plugins cannot see other sessions or edit the audit log.
+- **Failure:** a crashing or hung plugin never blocks the kernel; calls time out and the failure is logged in the trace.
 
 ## Surfaces
-Native JSON-RPC (primary) -> Rust SDK, Python SDK, TS SDK -> CLI -> MCP adapter (thin). Hermes plugin as first real consumer.
+Native JSON-RPC (primary) -> Rust SDK, Python SDK, TS SDK -> CLI -> MCP adapter (thin). Hermes plugin is the first real consumer.
 
 ## Milestones
-- M0 done: workspace, types, fail-closed policy, CI (macOS + Linux).
-- M1 done (compiles, CI green): macOS AX tree, press, verified append. **Untested on a real app.**
-- M1.5: `deskhand` CLI (`tree`, `press`, `append`, `doctor`); manual test on Allen's Mac vs TextEdit.
-- M2: event stream (AXObserver) + daemon + JSON-RPC + sessions/leases.
-- M3: trace record/replay + eval harness (our moat: deterministic tests for agents).
-- M4: MCP adapter + Hermes plugin.
-- M5: browser bridge (own extension + native host), Chrome then Firefox/Zen.
-- M6: plugin API (capabilities), first plugins: workflows, watchers.
-- M7: Linux (AT-SPI) then Windows (UIA); publish benchmarks with method.
+Each milestone has an **exit check**; "done" means the check passed and is recorded in the repo.
+
+- **M0 done:** workspace, types, fail-closed policy, CI (macOS + Linux). Gaps carried forward: structured tree, `Outcome`, allow-list policy.
+- **M1 built, unverified:** macOS AX tree, press, verified append. Compiles and unit tests pass. *Exit check moves to M1.5.*
+- **M1.5: first real run + hygiene. Code built; exit check pending.**
+  - Replace `String` tree with a structured `Node` tree; add `Outcome`; add allow+deny `Policy`.
+  - `deskhand` CLI: `tree`, `press`, `append`, `doctor` (checks Accessibility and Screen Recording permissions).
+  - Metrics counters in core.
+  - Add `README.md`, `NOTICE`, fix repo description.
+  - *Exit check:* on the dev Mac, `deskhand append` writes text into TextEdit while another app stays frontmost; read-back confirms; focus-steal counter is 0; result recorded in `docs/manual-tests.md`.
+- **M2a: daemon + JSON-RPC.** Long-running process, native RPC, `FakePlatform`, request/response only. *Exit:* CLI talks to the daemon; an integration test drives `FakePlatform` over RPC.
+- **M2b: sessions + leases + audit log.** Per-session policy, lease expiry, append-only log. *Exit:* two concurrent sessions cannot both hold the same window; log survives a daemon restart.
+- **M2c: event stream.** AXObserver on macOS, `subscribe` over RPC, backpressure rules. *Exit:* a title or value change reaches a subscriber without polling; no events lost under a scripted burst.
+- **M3: trace record/replay + eval harness.** Traces are recorded against any backend; replay runs against `FakePlatform` fixtures, which is what makes tests deterministic (live UIs are not). A small shared **trace suite** (~20 tasks) is the benchmark base. *Exit:* an agent run replays bit-for-bit on `FakePlatform`; the eval harness scores success, cost, recovery.
+- **M3.5: baseline.** Run the trace suite and the metrics against Munim and `deskhand-mcp` with a published method. *Exit:* a results table with commands to reproduce. No comparison is claimed before this exists.
+- **M4: MCP adapter + Hermes plugin.** Thin adapter over native RPC. Includes a **migration shim** so `deskhand-mcp` users can switch tool-for-tool. *Exit:* the Hermes plugin completes a trace-suite task end to end.
+- **M5: browser bridge.** Own extension + native host, Chrome first, then Firefox/Zen. Parity with `deskhand-mcp` browser tools is the goal; until M5 ships, `deskhand-mcp` stays the browser path. *Exit:* trace-suite browser tasks pass on Chrome.
+- **M6: plugin API + first plugins.** Freeze the contract above; ship `workflows` and `watchers`; in-process `self-heal` and `vision-fallback`. *Exit:* a third-party-style plugin is added with zero kernel edits (target: hours).
+- **M7: Linux then Windows.** Linux (AT-SPI) minimal backend is pulled forward to run CI traces and the `remote` capability on Linux hosts; full Linux and Windows (UIA) follow. Publish benchmarks with method.
 
 ## How "better than Munim" is measured
-Latency + tokens per read; action success on a shared trace suite; recovery after UI change; focus steals = 0; time to add a new capability (hours, not core edits). Publish method and numbers; no claims on unrun comparisons.
+Measured, not asserted, on the shared trace suite (M3.5 onward), same machine, same method, published with commands:
+
+| Metric | How |
+| --- | --- |
+| Latency per read and per action | kernel timers, p50/p95 |
+| Tokens per read | tokenizer count of the serialized tree sent to the model |
+| Action success | trace-suite pass rate |
+| Recovery after UI change | trace suite with perturbed fixtures; pass rate with and without self-heal |
+| Focus steals | kernel counter; target 0 |
+| Time to add a capability | hours from empty repo to working plugin, no core edits |
 
 ## Risks
-- Build host is Linux arm64, no cargo: CI is the compiler, Allen's Mac the only real test.
-- macOS permissions (Accessibility, Screen Recording) and notarization.
-- Mozilla add-on signing needs an AMO account.
-- Scope creep: kernel stays tiny, everything else is a plugin.
+- **macOS permissions and signing:** Accessibility and Screen Recording grants; notarization for distribution. Mitigation: `doctor` command in M1.5, notarization tracked before first release.
+- **Private macOS APIs break across OS releases.** Mitigation: isolate behind `platform-macos`, keep a compatibility note per OS version.
+- **Replay determinism** depends on `FakePlatform` fixtures staying faithful to real apps. Mitigation: record fixtures from real runs, re-verify periodically.
+- **Plugin security:** an over-permissioned plugin is a privilege escalation. Mitigation: explicit permission model, fail closed, tested in M6.
+- **Mozilla add-on signing** needs an AMO account (M5).
+- **Scope creep:** the kernel stays tiny; anything not in the list of six is a capability.
+- **Licensing slips:** borrowed code without a NOTICE/credit. Mitigation: the sourcing gate above.
+- **Single real test machine:** CI covers compilation and fake-backend tests; real-app checks are manual on the dev Mac, so each is recorded in `docs/manual-tests.md`.
+
+## Open decisions
+- Wire format for the structured tree: leaning to the compact text form for models (~24% fewer bytes than JSON on one Finder sample) and JSON for SDKs; confirm on more apps. Nested JSON vs. flat list with parent ids is still open.
+- Daemon-per-user vs. daemon-per-session.
+- Where the trace format is specified (core crate vs. its own crate) so SDKs and `eval` share it.

@@ -1,0 +1,35 @@
+# deskhand
+
+A computer-use **engine** for AI agents: native API first, MCP as one adapter on top. The kernel stays small (sense, act, session, policy, trace, metrics); everything else is a capability. See [PLAN.md](PLAN.md) for the architecture and milestones.
+
+**Status: early (M1.5).** macOS only. The accessibility tree read has run against a real app (Finder); verified writes have not yet run against a real app. See [docs/manual-tests.md](docs/manual-tests.md) for exactly what has and has not been checked.
+
+## Try it (macOS)
+
+```sh
+cargo build
+./target/debug/deskhand doctor                      # checks Accessibility / Screen Recording
+./target/debug/deskhand tree TextEdit               # element tree with ids
+./target/debug/deskhand append TextEdit --role AXTextArea "hello"
+./target/debug/deskhand press TextEdit 0.1.2        # id from `tree`
+```
+
+Flags: `--json`, `--metrics` (counters to stderr), `--allow a,b`, `--deny a,b`. Your terminal app needs Accessibility permission (System Settings > Privacy & Security > Accessibility).
+
+## Layout
+
+| Crate | Role |
+| --- | --- |
+| `crates/core` | types, `Platform` trait, `Policy`, `Engine` (policy, timing, focus-steal detection, metrics), `FakePlatform` for tests |
+| `crates/platform-macos` | macOS Accessibility (AX) backend |
+| `crates/cli` | the `deskhand` command |
+
+## Credits
+
+deskhand is a separate project with its own design. The product space and some platform behavior were informed by
+[munim-computer-use](https://github.com/munimtechnologies/munim-computer-use) by Munim Technologies (Apache-2.0).
+No code from that project is included yet. If any is added, it will keep their LICENSE and NOTICE, mark changed files, and be named in the file header and here. See "Sourcing and licensing" in PLAN.md.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
