@@ -19,9 +19,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
+name = "deskhand-browser"
+version = "0.0.1"
+dependencies = [
+ "deskhand-core",
+ "deskhand-rpc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "deskhand-cli"
 version = "0.0.1"
 dependencies = [
+ "deskhand-browser",
  "deskhand-core",
  "deskhand-eval",
  "deskhand-mcp",

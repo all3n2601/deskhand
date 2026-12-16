@@ -5,6 +5,8 @@ mod watch;
 
 use args::{Cli, Command};
 use deskhand_core::{Engine, FakePlatform, Hub, Platform, SystemClock};
+use deskhand_browser::install::{self as binstall, Browser};
+use deskhand_browser::{bridge_path, BrowserBridge, BrowserPlatform, Composite, SitePolicy};
 use deskhand_mcp::{serve_stdio, Local};
 use deskhand_platform_macos::MacPlatform;
 use deskhand_rpc::{bind, default_audit_path, default_socket_path, serve, verify_audit, Client, FileLog};
@@ -42,8 +44,58 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
     let log = FileLog::open(&log_path)?;
     let listener = bind(&path).map_err(|e| format!("cannot start daemon: {e}"))?;
     eprintln!("deskhand daemon listening on {} (audit log: {})", path.display(), log_path.display());
+    let stop = Arc::new(AtomicBool::new(false));
+
+    if cli.browser_bridge {
+        let bpath = cli.bridge.as_ref().map(PathBuf::from).unwrap_or_else(bridge_path);
+        let blistener = bind(&bpath).map_err(|e| format!("cannot open the browser bridge: {e}"))?;
+        eprintln!("browser bridge listening on {}", bpath.display());
+        let sites = if cli.allow_all_sites {
+            eprintln!("warning: every http(s) site is open to the agent (--allow-all-sites)");
+            SitePolicy::allow_all()
+        } else {
+            SitePolicy::new(cli.allow_sites.clone(), cli.deny_sites.clone())
+        };
+        let bridge = BrowserBridge::new(sites);
+        let (b, s) = (bridge.clone(), Arc::clone(&stop));
+        std::thread::spawn(move || { let _ = b.serve(blistener, s); });
+        let composite = Composite { inner: platform, browser: BrowserPlatform::new(bridge) };
+        let hub = Hub::new(Engine::new(composite, exec::policy_for(cli)), Box::new(SystemClock), Box::new(log));
+        return serve(listener, Arc::new(Mutex::new(hub)), stop).map_err(|e| format!("daemon stopped: {e}"));
+    }
     let hub = Hub::new(Engine::new(platform, exec::policy_for(cli)), Box::new(SystemClock), Box::new(log));
-    serve(listener, Arc::new(Mutex::new(hub)), Arc::new(AtomicBool::new(false))).map_err(|e| format!("daemon stopped: {e}"))
+    serve(listener, Arc::new(Mutex::new(hub)), stop).map_err(|e| format!("daemon stopped: {e}"))
+}
+
+/// `deskhand browser install|uninstall`: register (or remove) the native-messaging host manifest.
+fn run_browser(cli: &Cli, install: bool) -> Result<(), String> {
+    let name = cli.browser.as_deref().ok_or("--browser is required (chrome, chromium, firefox or zen)")?;
+    let browser = Browser::parse(name).ok_or_else(|| format!("unknown browser {name:?} (use chrome, chromium, firefox or zen)"))?;
+    let dir = match &cli.dir {
+        Some(d) => PathBuf::from(d),
+        None => browser.manifest_dir().ok_or("cannot work out the browser's manifest directory (HOME is not set); pass --dir")?,
+    };
+    if !install {
+        let removed = binstall::uninstall(&dir)?;
+        println!("{}", if removed { format!("removed {}/{}.json", dir.display(), binstall::HOST_NAME) } else { "nothing to remove".to_string() });
+        return Ok(());
+    }
+    let built = std::env::current_exe().map_err(|e| e.to_string())?
+        .parent().ok_or("cannot find the install directory")?.join("deskhand-browser-host");
+    let host_dir = match &cli.host_dir {
+        Some(d) => PathBuf::from(d),
+        None => binstall::default_host_dir().ok_or("cannot work out where to install the host (HOME is not set); pass --host-dir")?,
+    };
+    // Copy it out of the build tree: a stable path, and one the OS does not guard from the browser.
+    let host = binstall::copy_host(&built, &host_dir)?;
+    let ids = if cli.extension_ids.is_empty() { vec![browser.default_extension_id().to_string()] } else { cli.extension_ids.clone() };
+    let file = binstall::install(browser, &host, &ids, &dir)?;
+    println!("wrote {}", file.display());
+    println!("host: {} (copied from {}; re-run install after rebuilding)", host.display(), built.display());
+    println!("allowed extension(s): {}", ids.join(", "));
+    println!("next: load the extension (extension/build.sh {}), then run `deskhand daemon --browser-bridge`",
+        if matches!(browser, Browser::Firefox) { "firefox" } else { "chrome" });
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -55,6 +107,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    if let Command::Browser { install } = cli.command {
+        return match run_browser(&cli, install) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
+        };
+    }
 
     if cli.command == Command::Mcp {
         // stdout belongs to the protocol: every diagnostic goes to stderr

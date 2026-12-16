@@ -25,6 +25,8 @@ Each connection is a **session**: `act` needs a **lease** on the app (taken auto
 
 `deskhand watch <app>` streams change events (value, title, focus, window created/destroyed) as they happen instead of making you poll; over the daemon, clients `subscribe` and receive `event` notifications. If a subscriber falls behind, it gets an explicit `overflow` event with the count it missed.
 
+`deskhand daemon --browser-bridge --allow-sites example.com` also lets agents read and operate web pages in Chrome through a small extension (see [extension/README.md](extension/README.md)): the same `tree`, `append`, `press`, `watch`, policy, leases and audit log, with per-site allow/deny that has no default.
+
 `deskhand mcp` is a Model Context Protocol server over stdio, so any MCP client can use deskhand. For example, with Claude Code:
 
 ```sh
@@ -49,6 +51,9 @@ Flags: `--json`, `--metrics` (counters to stderr), `--allow a,b`, `--deny a,b`. 
 | `crates/rpc` | JSON-RPC protocol, unix-socket server and client |
 | `crates/trace` | trace format (JSONL), recorder, replayer |
 | `crates/eval` | deterministic task suite, scenarios, agents, scoring |
+| `crates/mcp` | MCP server (stdio) over the same engine |
+| `crates/browser` | browser bridge: extension protocol, native host relay, site policy |
+| `extension/` | the browser extension (page agent + service worker) |
 | `crates/cli` | the `deskhand` command |
 
 ## Credits

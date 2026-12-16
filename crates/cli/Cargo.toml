@@ -8,6 +8,10 @@ license = "Apache-2.0"
 name = "deskhand"
 path = "src/main.rs"
 
+[[bin]]
+name = "deskhand-browser-host"
+path = "src/bin/browser_host.rs"
+
 [dependencies]
 deskhand-core = { path = "../core" }
 deskhand-platform-macos = { path = "../platform-macos" }
@@ -15,4 +19,5 @@ deskhand-rpc = { path = "../rpc" }
 deskhand-trace = { path = "../trace" }
 deskhand-eval = { path = "../eval" }
 deskhand-mcp = { path = "../mcp" }
+deskhand-browser = { path = "../browser" }
 serde_json = "1.0"

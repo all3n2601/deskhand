@@ -52,5 +52,16 @@ Result: **passed** on the dev Mac (macOS 27.2.1, Apple silicon), run 2026-12-16 
 - Not observed: `title_changed` (nothing I did renamed a window or element), `element_destroyed` (nothing was closed). Untested on other apps (Electron/web views may behave differently).
 - Observation: ids are positional. The new window's text area was `[1.0.0]` in one event and `[0.0.0]` once the new window became first. Consumers should treat ids as valid for the tree read that produced them, not as stable handles (self-heal, M6, is where stable references belong).
 
+### M5: browser bridge in a real browser (Chrome for Testing, throwaway profile)
+- Setup: Chrome for Testing from Playwright's cache, `--load-extension` of `extension/dist/chrome` with a temporary `--user-data-dir`; native-messaging manifest written to that profile's `NativeMessagingHosts` (never to your real Chrome's); daemon with `--browser-bridge`; fixture page served from `127.0.0.1`. Your own Chrome and Zen were not touched, and no `dev.deskhand.engine.json` was installed there.
+- The extension loaded under its pinned id, the browser launched `deskhand-browser-host`, and the daemon reported `attached: Chrome` within 1 s.
+- `deskhand tree Chrome` returned the page (headings, links, form controls with names from `label[for]`/`aria-label`/placeholder, select value, checkbox state, contenteditable); the password field was listed with no value.
+- `append --role AXTextField "Ada Lovelace"` -> verified, then cumulative (`... the First`). The page's own `input` handlers recorded both (`name:Ada Lovelace`, `name:Ada Lovelace the First`), i.e. real input events, not just a changed value. `press` on "Create account" ran the page's click handler. A stale id gave `not_found`. Appending to the password field gave `unsupported` and the page's value stayed `hunter2-secret`.
+- `deskhand watch Chrome` printed both value changes with absolute ids (`[1.1.0.1] AXTextField "Full name" = "Ada Lovelace"`).
+- Site policy, daemon started with `--allow-sites 127.0.0.1`: the initial `file://` tab showed as `[blocked by site policy]`; appends on the allowed page worked; after navigating the same tab to `localhost` (not on the list) an action on the old ids returned `policy_blocked`, and a fresh read showed placeholders only.
+- **Bug found by this run:** the first attempt never attached. The host binary lived under `~/Desktop`, and macOS blocks a process the browser launches from reading there; it sat in `open()` inside dyld for over 45 s waiting on a privacy prompt nobody could see (confirmed by `sample`). Your everyday Chrome would hit the same. Fix: `browser install` now copies the host to `~/Library/Application Support/deskhand/bin/` and points the manifest at the copy.
+- `file://` pages cannot be scripted unless the extension is given "Allow access to file URLs"; the live run used HTTP.
+- Not tested: Firefox/Zen, a signed-in everyday Chrome, multiple windows, tab switching, iframes, long-lived service-worker restarts, the Chrome Web Store/AMO paths.
+
 ## Findings that feed the plan
 - Wire format: the text form is ~24% smaller than JSON on the Finder tree (one sample). Plan: text is the model-facing default, JSON stays for SDKs. Re-check on a web view and a dense app before locking it in.

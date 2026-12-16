@@ -12,6 +12,8 @@ pub enum Command {
     Audit,
     Eval,
     Mcp,
+    /// `browser install` / `browser uninstall`
+    Browser { install: bool },
     Replay { file: String },
     Doctor,
     Watch { app: String },
@@ -44,6 +46,23 @@ pub struct Cli {
     pub for_secs: Option<u64>,
     /// `eval`: write each run's trace into this directory.
     pub traces: Option<String>,
+    /// `daemon`: also accept browser extensions on the bridge socket.
+    pub browser_bridge: bool,
+    /// `browser install|uninstall`: chrome, chromium, firefox or zen.
+    pub browser: Option<String>,
+    /// `browser install`: extension id(s) allowed to use the host (default: this repo's own build).
+    pub extension_ids: Vec<String>,
+    /// `browser install|uninstall`: write to this directory instead of the browser's own.
+    pub dir: Option<String>,
+    /// `daemon --browser-bridge`: bridge socket path.
+    pub bridge: Option<String>,
+    /// `browser install`: copy the host binary here (default: the per-user data dir).
+    pub host_dir: Option<String>,
+    /// `daemon --browser-bridge`: websites the agent may use (and their subdomains).
+    pub allow_sites: Option<Vec<String>>,
+    pub deny_sites: Vec<String>,
+    /// `daemon --browser-bridge`: explicitly allow every http(s) site.
+    pub allow_all_sites: bool,
 }
 
 impl Cli {
@@ -56,6 +75,8 @@ deskhand: computer-use engine (M1.5)
 USAGE:
   deskhand daemon [--socket <path>] [--audit <path>]
   deskhand audit [--audit <path>]
+  deskhand browser install --browser chrome|chromium|firefox|zen [--extension-id ID] [--dir D] [--host-dir D]
+  deskhand browser uninstall --browser chrome|chromium|firefox|zen [--dir D]
   deskhand mcp [--daemon | --socket <path>] [--allow a,b] [--deny a,b]
   deskhand eval [--json] [--traces <dir>]
   deskhand replay <trace.jsonl>
@@ -76,6 +97,11 @@ OPTIONS:
   --daemon         send the command to the running daemon (default socket)
   --socket <path>  same, at this socket (also where `daemon` listens)
   --audit <path>   audit log file (default: per-user state dir or $DESKHAND_AUDIT)
+  --browser-bridge daemon: accept the browser extension (see extension/); needs one of:
+  --allow-sites a.com,b.org   daemon: sites the agent may use (and their subdomains)
+  --allow-all-sites           daemon: every http(s) site (an explicit choice, never the default)
+  --deny-sites x.com          daemon: never these sites (wins over the allow list)
+  --bridge <path>  daemon: bridge socket (default $DESKHAND_BRIDGE or the temp dir)
   --traces <dir>   eval: save every run's trace here
   --fake           in-memory fake backend; touches no real apps (tests, demos)
 
@@ -104,6 +130,15 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut count = None;
     let mut for_secs = None;
     let mut traces = None;
+    let mut browser_bridge = false;
+    let mut browser = None;
+    let mut extension_ids: Vec<String> = vec![];
+    let mut dir = None;
+    let mut bridge = None;
+    let mut host_dir = None;
+    let mut allow_sites = None;
+    let mut deny_sites = vec![];
+    let mut allow_all_sites = false;
     let mut pos: Vec<String> = vec![];
 
     let mut it = args.iter();
@@ -117,6 +152,15 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--kinds" => kinds = Some(list(it.next().ok_or("--kinds needs a value")?)),
             "--count" => count = Some(it.next().ok_or("--count needs a value")?.parse().map_err(|_| "--count needs a number")?),
             "--for" => for_secs = Some(it.next().ok_or("--for needs a value")?.parse().map_err(|_| "--for needs a number of seconds")?),
+            "--browser-bridge" => browser_bridge = true,
+            "--bridge" => bridge = Some(it.next().ok_or("--bridge needs a value")?.clone()),
+            "--browser" => browser = Some(it.next().ok_or("--browser needs a value")?.clone()),
+            "--extension-id" => extension_ids.push(it.next().ok_or("--extension-id needs a value")?.clone()),
+            "--allow-sites" => allow_sites = Some(list(it.next().ok_or("--allow-sites needs a value")?)),
+            "--deny-sites" => deny_sites = list(it.next().ok_or("--deny-sites needs a value")?),
+            "--allow-all-sites" => allow_all_sites = true,
+            "--host-dir" => host_dir = Some(it.next().ok_or("--host-dir needs a value")?.clone()),
+            "--dir" => dir = Some(it.next().ok_or("--dir needs a value")?.clone()),
             "--traces" => traces = Some(it.next().ok_or("--traces needs a value")?.clone()),
             "--audit" => audit = Some(it.next().ok_or("--audit needs a value")?.clone()),
             "--daemon" => daemon = true,
@@ -135,6 +179,11 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let command = match pos.first().map(String::as_str) {
         None | Some("help") => Command::Help,
         Some("daemon") => { need(1, "deskhand daemon [--socket <path>] [--audit <path>]")?; Command::Daemon }
+        Some("browser") => match pos.get(1).map(String::as_str) {
+            Some("install") if pos.len() == 2 => Command::Browser { install: true },
+            Some("uninstall") if pos.len() == 2 => Command::Browser { install: false },
+            _ => return Err("usage: deskhand browser install|uninstall --browser chrome|chromium|firefox|zen".into()),
+        },
         Some("mcp") => { need(1, "deskhand mcp [--daemon | --socket <path>]")?; Command::Mcp }
         Some("eval") => { need(1, "deskhand eval [--json] [--traces <dir>]")?; Command::Eval }
         Some("replay") => { need(2, "deskhand replay <trace.jsonl>")?; Command::Replay { file: pos[1].clone() } }
@@ -158,7 +207,19 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         },
         Some(other) => return Err(format!("unknown command {other}")),
     };
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, kinds, count, for_secs, traces };
+    if (allow_sites.is_some() || allow_all_sites || !deny_sites.is_empty()) && !browser_bridge {
+        return Err("--allow-sites/--allow-all-sites/--deny-sites only apply with `daemon --browser-bridge`".into());
+    }
+    if browser_bridge && command != Command::Daemon {
+        return Err("--browser-bridge is a `daemon` option".into());
+    }
+    if browser_bridge && allow_sites.is_none() && !allow_all_sites {
+        return Err("--browser-bridge needs --allow-sites a.com,b.org (or --allow-all-sites if you really mean every site): a browser holds your logged-in accounts, so there is no default".into());
+    }
+    if allow_sites.is_some() && allow_all_sites {
+        return Err("use --allow-sites or --allow-all-sites, not both".into());
+    }
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
     }
@@ -244,6 +305,31 @@ mod tests {
         assert_eq!((c.count, c.for_secs, c.json), (Some(3), Some(10), true));
         assert!(p("watch").is_err());
         assert!(p("watch X --count many").is_err());
+    }
+
+    #[test]
+    fn browser_commands() {
+        let c = p("browser install --browser chrome --extension-id abc --dir /tmp/x").unwrap();
+        assert_eq!(c.command, Command::Browser { install: true });
+        assert_eq!((c.browser.as_deref(), c.extension_ids.clone(), c.dir.as_deref()), (Some("chrome"), vec!["abc".to_string()], Some("/tmp/x")));
+        assert_eq!(p("browser uninstall --browser zen").unwrap().command, Command::Browser { install: false });
+        assert!(p("browser").is_err());
+        assert!(p("browser frobnicate").is_err());
+        let d = p("daemon --browser-bridge --allow-sites example.com,docs.rs --deny-sites bank.example.com --bridge /tmp/b.sock").unwrap();
+        assert!(d.browser_bridge);
+        assert_eq!(d.bridge.as_deref(), Some("/tmp/b.sock"));
+        assert_eq!(d.allow_sites, Some(vec!["example.com".to_string(), "docs.rs".to_string()]));
+        assert_eq!(d.deny_sites, vec!["bank.example.com".to_string()]);
+        assert!(p("daemon --browser-bridge --allow-all-sites").unwrap().allow_all_sites);
+    }
+
+    #[test]
+    fn the_browser_bridge_has_no_default_site_policy() {
+        assert!(p("daemon --browser-bridge").is_err(), "must name sites or opt in to all of them");
+        assert!(p("daemon --browser-bridge --deny-sites x.com").is_err(), "denying alone still allows everything else");
+        assert!(p("daemon --browser-bridge --allow-sites a.com --allow-all-sites").is_err());
+        assert!(p("daemon --allow-sites a.com").is_err(), "site flags need the bridge");
+        assert!(p("tree X --browser-bridge --allow-all-sites").is_err());
     }
 
     #[test]
