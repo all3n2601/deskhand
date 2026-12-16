@@ -24,6 +24,7 @@ version = "0.0.1"
 dependencies = [
  "deskhand-core",
  "deskhand-platform-macos",
+ "deskhand-rpc",
  "serde_json",
 ]
 
@@ -41,6 +42,15 @@ version = "0.0.1"
 dependencies = [
  "core-foundation",
  "deskhand-core",
+]
+
+[[package]]
+name = "deskhand-rpc"
+version = "0.0.1"
+dependencies = [
+ "deskhand-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,0 +1,68 @@
+//! Runs the real `deskhand` binary: a fake-backend daemon plus CLI clients.
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+
+fn bin() -> Command { Command::new(env!("CARGO_BIN_EXE_deskhand")) }
+
+struct Daemon { child: Child, sock: PathBuf }
+
+impl Daemon {
+    fn start(extra: &[&str]) -> Self {
+        let sock = std::env::temp_dir().join(format!("dh-e2e-{}-{}.sock", std::process::id(), extra.len()));
+        let _ = std::fs::remove_file(&sock);
+        let mut child = bin()
+            .args(["daemon", "--fake", "--socket"]).arg(&sock).args(extra)
+            .stderr(Stdio::piped()).spawn().unwrap();
+        // wait for the "listening" line so clients do not race the bind
+        let mut line = String::new();
+        BufReader::new(child.stderr.take().unwrap()).read_line(&mut line).unwrap();
+        assert!(line.contains("listening"), "daemon said: {line}");
+        Daemon { child, sock }
+    }
+
+    fn cli(&self, args: &[&str]) -> (bool, String, String) {
+        let o = bin().args(args).arg("--socket").arg(&self.sock).output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stdout).into(), String::from_utf8_lossy(&o.stderr).into())
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.sock);
+    }
+}
+
+#[test]
+fn cli_talks_to_the_daemon_and_state_persists() {
+    let d = Daemon::start(&[]);
+    let (ok, out, err) = d.cli(&["append", "TextEdit", "--role", "AXTextArea", "hello", "--metrics"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("verified") && out.contains("\"hello\""), "{out}");
+    assert!(err.contains("\"focus_steals\":0"), "{err}");
+
+    // a separate CLI process sees what the first one wrote: state lives in the daemon
+    let (ok, out, _) = d.cli(&["tree", "TextEdit"]);
+    assert!(ok);
+    assert!(out.contains("= \"hello\""), "{out}");
+
+    let (ok, out, _) = d.cli(&["doctor"]);
+    assert!(ok && out.contains("[ok]"), "{out}");
+}
+
+#[test]
+fn daemon_policy_applies_to_clients() {
+    let d = Daemon::start(&["--deny", "TextEdit"]);
+    let (ok, _, err) = d.cli(&["tree", "TextEdit"]);
+    assert!(!ok);
+    assert!(err.contains("policy_blocked"), "{err}");
+}
+
+#[test]
+fn no_daemon_is_a_clear_error() {
+    let o = bin().args(["tree", "TextEdit", "--socket", "/tmp/dh-definitely-not-here.sock"]).output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("unavailable"));
+}

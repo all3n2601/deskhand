@@ -1,4 +1,5 @@
 //! deskhand-core: platform-neutral types and the engine. No OS calls.
+mod api;
 mod engine;
 mod error;
 mod fake;
@@ -7,6 +8,7 @@ mod outcome;
 mod policy;
 mod tree;
 
+pub use api::Api;
 pub use engine::Engine;
 pub use error::ErrorCode;
 pub use fake::FakePlatform;

@@ -1,5 +1,5 @@
 use crate::args::{Cli, Command, Target};
-use deskhand_core::{Action, ElementId, Engine, ErrorCode, Platform, Policy};
+use deskhand_core::{Action, Api, ElementId, ErrorCode, Policy};
 use std::io::Write;
 
 pub fn policy_for(cli: &Cli) -> Policy {
@@ -10,18 +10,19 @@ pub fn policy_for(cli: &Cli) -> Policy {
 fn io_err(_: std::io::Error) -> ErrorCode { ErrorCode::Unsupported }
 
 /// Runs one command, writing results to `out` and counters to `err`.
-pub fn run<P: Platform>(
-    engine: &mut Engine<P>,
+pub fn run<A: Api>(
+    api: &mut A,
     cli: &Cli,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), ErrorCode> {
     match &cli.command {
+        Command::Daemon => return Err(ErrorCode::InvalidInput), // handled in main
         Command::Help => {
             writeln!(out, "{}", crate::args::USAGE).map_err(io_err)?;
         }
         Command::Doctor => {
-            let checks = engine.platform.diagnostics();
+            let checks = api.diagnostics()?;
             let mut all_ok = true;
             for c in &checks {
                 all_ok &= c.ok;
@@ -32,7 +33,7 @@ pub fn run<P: Platform>(
             }
         }
         Command::Tree { app } => {
-            let tree = engine.tree(app)?;
+            let tree = api.tree(app)?;
             let text = tree.render();
             let json = serde_json::to_string(&tree).unwrap_or_default();
             if cli.json {
@@ -47,23 +48,23 @@ pub fn run<P: Platform>(
             }
         }
         Command::Press { app, id } => {
-            let o = engine.act(app, &Action::Click(ElementId(id.clone())))?;
+            let o = api.act(app, &Action::Click(ElementId(id.clone())))?;
             writeln!(out, "{}", render_outcome(&o, cli.json)).map_err(io_err)?;
         }
         Command::Append { app, target, text } => {
             let id = match target {
                 Target::Id(id) => id.clone(),
                 Target::Role(role) => {
-                    let tree = engine.tree(app)?;
+                    let tree = api.tree(app)?;
                     tree.find_first_role(role).ok_or(ErrorCode::NotFound)?.id.clone()
                 }
             };
-            let o = engine.act(app, &Action::AppendText(ElementId(id), text.clone()))?;
+            let o = api.act(app, &Action::AppendText(ElementId(id), text.clone()))?;
             writeln!(out, "{}", render_outcome(&o, cli.json)).map_err(io_err)?;
         }
     }
     if cli.metrics {
-        let m = serde_json::to_string(&engine.metrics).unwrap_or_default();
+        let m = serde_json::to_string(&api.metrics()?).unwrap_or_default();
         writeln!(err, "metrics: {m}").map_err(io_err)?;
     }
     Ok(())
@@ -89,7 +90,7 @@ fn render_outcome(o: &deskhand_core::Outcome, json: bool) -> String {
 mod tests {
     use super::*;
     use crate::args::parse;
-    use deskhand_core::FakePlatform;
+    use deskhand_core::{Engine, FakePlatform};
 
     fn run_cmd(line: &str) -> (Result<(), ErrorCode>, String, String) {
         let cli = parse(&line.split_whitespace().map(String::from).collect::<Vec<_>>()).unwrap();

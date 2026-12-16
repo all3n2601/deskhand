@@ -11,4 +11,5 @@ path = "src/main.rs"
 [dependencies]
 deskhand-core = { path = "../core" }
 deskhand-platform-macos = { path = "../platform-macos" }
+deskhand-rpc = { path = "../rpc" }
 serde_json = "1.0"

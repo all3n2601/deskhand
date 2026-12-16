@@ -23,5 +23,11 @@ Result: _pending_
 - `deskhand tree Finder --metrics`: 361 nodes, text 16,635 bytes vs json 21,831 bytes, read in ~100 ms. Policy deny and unknown-app errors behaved as expected (`policy_blocked`, `not_found`, exit 1).
 - Not tested: any write action, `press`, focus-steal detection against a real app.
 
+### Daemon against Finder (read-only)
+- `deskhand daemon --allow Finder`, then `deskhand tree Finder --socket ...` returned the same 361-node tree as in-process mode. Socket file mode was `srw-------`.
+- `tree Mail` and `tree "Fin.er"` were both `policy_blocked`. The second one is the regex-lookalike case a security review flagged: before the fix to exact-name process lookup, `Fin.er` would have resolved to Finder while the policy saw a different string.
+- A second daemon on the same socket was refused (`already listening`).
+- Not tested: writes through the daemon on a real app; a daemon crash leaving a stale socket on a real run (covered by a unit test only).
+
 ## Findings that feed the plan
 - Wire format: the text form is ~24% smaller than JSON on the Finder tree (one sample). Plan: text is the model-facing default, JSON stays for SDKs. Re-check on a web view and a dense app before locking it in.

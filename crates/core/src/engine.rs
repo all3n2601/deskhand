@@ -1,4 +1,4 @@
-use crate::{Action, ErrorCode, Metrics, Node, Outcome, Platform, Policy};
+use crate::{Action, Api, Check, ErrorCode, Metrics, Node, Outcome, Platform, Policy};
 use std::time::Instant;
 
 /// Wraps a `Platform` with policy, timing, focus-steal detection and metrics.
@@ -64,6 +64,13 @@ impl<P: Platform> Engine<P> {
             }
         }
     }
+}
+
+impl<P: Platform> Api for Engine<P> {
+    fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { Engine::tree(self, app) }
+    fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { Engine::act(self, app, action) }
+    fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Ok(self.platform.diagnostics()) }
+    fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Ok(self.metrics.clone()) }
 }
 
 #[cfg(test)]

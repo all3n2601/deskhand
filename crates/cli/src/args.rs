@@ -8,6 +8,7 @@ pub enum Target {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
+    Daemon,
     Doctor,
     Tree { app: String },
     Press { app: String, id: String },
@@ -22,12 +23,23 @@ pub struct Cli {
     pub metrics: bool,
     pub allow: Option<Vec<String>>,
     pub deny: Vec<String>,
+    /// Talk to a running daemon at this socket instead of acting in-process.
+    pub socket: Option<String>,
+    /// Same, at the default socket path.
+    pub daemon: bool,
+    /// Use the in-memory fake backend (tests and demos; no real apps are touched).
+    pub fake: bool,
+}
+
+impl Cli {
+    pub fn remote(&self) -> bool { self.socket.is_some() || self.daemon }
 }
 
 pub const USAGE: &str = "\
 deskhand: computer-use engine (M1.5)
 
 USAGE:
+  deskhand daemon [--socket <path>]
   deskhand doctor
   deskhand tree <app> [--json]
   deskhand press <app> <element-id>
@@ -38,6 +50,13 @@ OPTIONS:
   --metrics        print counters (reads, bytes, focus steals ...) to stderr
   --allow a,b      only these apps may be touched
   --deny a,b       never touch these apps (wins over --allow)
+  --daemon         send the command to the running daemon (default socket)
+  --socket <path>  same, at this socket (also where `daemon` listens)
+  --fake           in-memory fake backend; touches no real apps (tests, demos)
+
+The daemon owns the policy: pass --allow/--deny to `deskhand daemon`, not to
+client commands (a client that tries is refused). Default socket:
+$DESKHAND_SOCKET, else $XDG_RUNTIME_DIR/deskhand.sock, else <tmpdir>/deskhand.sock.
 
 Element ids come from `deskhand tree`. `--role AXTextArea` picks the first
 element with that role instead of an id.";
@@ -52,6 +71,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut allow = None;
     let mut deny = vec![];
     let mut role = None;
+    let mut socket = None;
+    let mut daemon = false;
+    let mut fake = false;
     let mut pos: Vec<String> = vec![];
 
     let mut it = args.iter();
@@ -62,6 +84,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "-h" | "--help" => pos.insert(0, "help".into()),
             "--allow" => allow = Some(list(it.next().ok_or("--allow needs a value")?)),
             "--deny" => deny = list(it.next().ok_or("--deny needs a value")?),
+            "--daemon" => daemon = true,
+            "--fake" => fake = true,
+            "--socket" => socket = Some(it.next().ok_or("--socket needs a value")?.clone()),
             "--role" => role = Some(it.next().ok_or("--role needs a value")?.clone()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => pos.push(a.clone()),
@@ -74,6 +99,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
 
     let command = match pos.first().map(String::as_str) {
         None | Some("help") => Command::Help,
+        Some("daemon") => { need(1, "deskhand daemon [--socket <path>]")?; Command::Daemon }
         Some("doctor") => { need(1, "deskhand doctor")?; Command::Doctor }
         Some("tree") => { need(2, "deskhand tree <app> [--json]")?; Command::Tree { app: pos[1].clone() } }
         Some("press") => {
@@ -92,7 +118,14 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         },
         Some(other) => return Err(format!("unknown command {other}")),
     };
-    Ok(Cli { command, json, metrics, allow, deny })
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake };
+    if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
+        return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
+    }
+    if cli.remote() && cli.fake && cli.command != Command::Daemon {
+        return Err("--fake picks the daemon's backend: pass it to `deskhand daemon`".into());
+    }
+    Ok(cli)
 }
 
 #[cfg(test)]
@@ -141,6 +174,24 @@ mod tests {
         assert!(p("frobnicate").is_err());
         assert!(p("tree X --bogus").is_err());
         assert!(p("tree X --allow").is_err());
+    }
+
+    #[test]
+    fn daemon_and_remote_flags() {
+        let c = p("daemon --socket /tmp/x.sock --allow TextEdit --fake").unwrap();
+        assert_eq!(c.command, Command::Daemon);
+        assert_eq!(c.socket.as_deref(), Some("/tmp/x.sock"));
+        assert!(c.fake && c.allow.is_some());
+        assert!(!c.remote() || c.socket.is_some());
+        let c = p("tree TextEdit --daemon").unwrap();
+        assert!(c.remote());
+    }
+
+    #[test]
+    fn clients_cannot_set_policy_on_the_daemon() {
+        assert!(p("tree TextEdit --daemon --deny Mail").is_err());
+        assert!(p("tree TextEdit --socket /tmp/x --allow TextEdit").is_err());
+        assert!(p("tree TextEdit --daemon --fake").is_err());
     }
 
     #[test]

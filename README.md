@@ -14,6 +14,15 @@ cargo build
 ./target/debug/deskhand press TextEdit 0.1.2        # id from `tree`
 ```
 
+Run it as a daemon and talk to it over a local socket:
+
+```sh
+./target/debug/deskhand daemon --allow TextEdit,Notes &   # policy lives in the daemon
+./target/debug/deskhand tree TextEdit --daemon             # clients cannot override it
+```
+
+The protocol is JSON-RPC 2.0, one JSON message per line, over a unix socket with mode 0600 (default `$DESKHAND_SOCKET`, else `$XDG_RUNTIME_DIR/deskhand.sock`, else the temp dir). `--fake` swaps in an in-memory backend that touches no real apps.
+
 Flags: `--json`, `--metrics` (counters to stderr), `--allow a,b`, `--deny a,b`. Your terminal app needs Accessibility permission (System Settings > Privacy & Security > Accessibility).
 
 ## Layout
@@ -22,6 +31,7 @@ Flags: `--json`, `--metrics` (counters to stderr), `--allow a,b`, `--deny a,b`. 
 | --- | --- |
 | `crates/core` | types, `Platform` trait, `Policy`, `Engine` (policy, timing, focus-steal detection, metrics), `FakePlatform` for tests |
 | `crates/platform-macos` | macOS Accessibility (AX) backend |
+| `crates/rpc` | JSON-RPC protocol, unix-socket server and client |
 | `crates/cli` | the `deskhand` command |
 
 ## Credits

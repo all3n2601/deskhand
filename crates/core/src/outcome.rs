@@ -1,19 +1,21 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Structured result of an action: what we did, whether read-back confirmed it,
 /// and the before/after state where there is one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outcome {
     pub summary: String,
     /// True only when a read-back confirmed the intended change.
     pub verified: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
     /// Filled in by the engine, not the platform.
+    #[serde(default)]
     pub elapsed_ms: u64,
     /// Filled in by the engine: frontmost app changed during the action.
+    #[serde(default)]
     pub focus_stolen: bool,
 }
 
@@ -30,7 +32,7 @@ impl Outcome {
 }
 
 /// One line of `deskhand doctor`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Check {
     pub name: String,
     pub ok: bool,

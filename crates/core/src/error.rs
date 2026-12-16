@@ -11,6 +11,8 @@ pub enum ErrorCode {
     /// The action ran but the read-back did not match what we intended.
     VerifyFailed,
     InvalidInput,
+    /// The daemon (or backend) could not be reached.
+    Unavailable,
 }
 
 impl ErrorCode {
@@ -23,7 +25,23 @@ impl ErrorCode {
             Self::Unsupported => "unsupported",
             Self::VerifyFailed => "verify_failed",
             Self::InvalidInput => "invalid_input",
+            Self::Unavailable => "unavailable",
         }
+    }
+
+    /// Inverse of `as_str`, for decoding errors that crossed the wire.
+    pub fn from_code(s: &str) -> Option<Self> {
+        Some(match s {
+            "policy_blocked" => Self::PolicyBlocked,
+            "permission_denied" => Self::PermissionDenied,
+            "foreground_required" => Self::ForegroundRequired,
+            "not_found" => Self::NotFound,
+            "unsupported" => Self::Unsupported,
+            "verify_failed" => Self::VerifyFailed,
+            "invalid_input" => Self::InvalidInput,
+            "unavailable" => Self::Unavailable,
+            _ => return None,
+        })
     }
 }
 
@@ -34,3 +52,20 @@ impl fmt::Display for ErrorCode {
 }
 
 impl std::error::Error for ErrorCode {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_round_trip() {
+        for c in [
+            ErrorCode::PolicyBlocked, ErrorCode::PermissionDenied, ErrorCode::ForegroundRequired,
+            ErrorCode::NotFound, ErrorCode::Unsupported, ErrorCode::VerifyFailed,
+            ErrorCode::InvalidInput, ErrorCode::Unavailable,
+        ] {
+            assert_eq!(ErrorCode::from_code(c.as_str()), Some(c));
+        }
+        assert_eq!(ErrorCode::from_code("bogus"), None);
+    }
+}
