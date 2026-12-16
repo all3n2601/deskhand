@@ -109,6 +109,16 @@ D=$!
 sleep 1
 OUT=$($DH append $APP --role AXTextArea " two" --socket "$SOCK" 2>&1); echo "=== via daemon: $OUT"
 check "append through the daemon is verified"  sh -c "echo '$OUT' | grep -q verified"
+
+# watching and stopping again and again must not leave a thread behind each time
+$DH watch $APP --socket "$SOCK" --for 1 >/dev/null 2>&1
+sleep 2
+T0=$(ls /proc/$D/task | wc -l)
+for i in 1 2 3 4 5 6; do $DH watch $APP --socket "$SOCK" --for 1 >/dev/null 2>&1; done
+sleep 3
+T1=$(ls /proc/$D/task | wc -l)
+echo "=== daemon threads: $T0 after one watch, $T1 after six more"
+check "stopped watches do not leak threads"    test "$T1" -le "$((T0 + 1))"
 kill $D 2>/dev/null || true
 check "the daemon wrote an audit log"          sh -c "grep -q act.request '$AUDIT'"
 check "and it never recorded the text"         sh -c "! grep -q 'line one' '$AUDIT'"

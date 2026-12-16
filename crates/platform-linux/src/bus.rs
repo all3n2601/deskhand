@@ -55,6 +55,9 @@ pub struct Bus {
     address: String,
 }
 
+/// Interface of the signal a cancelled watch sends itself to end its reader thread.
+const WAKE_INTERFACE: &str = "dev.deskhand.Wake";
+
 /// The events we ask applications to emit. Toolkits only send what a client has registered for.
 const LISTENED: &[&str] = &[
     "object:text-changed:insert",
@@ -178,27 +181,38 @@ impl A11y for Bus {
         for e in LISTENED {
             register_event(&conn, e);
         }
-        let rule = MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .sender(app.0.as_str())
-            .map_err(unavailable)?
-            .build();
-        let events = MessageIterator::for_match_rule(rule, &conn, Some(256)).map_err(unavailable)?;
+        // Everything this connection receives, so that cancelling can wake the reader: a blocked read
+        // cannot be interrupted, but it can be sent a message. The bus routes a connection's own
+        // broadcasts back to it when it has a match rule for them.
+        let waker = conn.clone();
+        let events = MessageIterator::from(conn.clone());
+        let dbus = zbus::blocking::fdo::DBusProxy::new(&conn).map_err(unavailable)?;
+        let from_app = MatchRule::builder().msg_type(zbus::message::Type::Signal).sender(app.0.as_str()).map_err(unavailable)?.build();
+        let wake = MatchRule::builder().msg_type(zbus::message::Type::Signal).interface(WAKE_INTERFACE).map_err(unavailable)?.build();
+        dbus.add_match_rule(from_app).map_err(unavailable)?;
+        dbus.add_match_rule(wake).map_err(unavailable)?;
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
+        let app_name = app.0.clone();
         std::thread::spawn(move || {
             let _keep_alive = conn;
             for msg in events {
                 if flag.load(Ordering::Relaxed) {
-                    break;
+                    break; // cancelled: drop the connection, which also withdraws the event registrations
                 }
-                if let Some(raw) = msg.ok().as_ref().and_then(raw_event) {
-                    sink(raw);
+                let Ok(msg) = msg else { continue };
+                // only the app's own signals (the catch-all stream also carries replies and others' traffic)
+                if msg.header().sender().is_some_and(|s| s.as_str() == app_name) {
+                    if let Some(raw) = raw_event(&msg) {
+                        sink(raw);
+                    }
                 }
             }
         });
-        // A blocked read cannot be interrupted, so the thread notices on the app's next signal and ends then.
-        Ok(Box::new(move || stop.store(true, Ordering::Relaxed)))
+        Ok(Box::new(move || {
+            stop.store(true, Ordering::Relaxed);
+            let _ = waker.emit_signal(None::<&str>, "/dev/deskhand/wake", WAKE_INTERFACE, "Stop", &());
+        }))
     }
 
     fn diagnostics(&self) -> Vec<Check> {

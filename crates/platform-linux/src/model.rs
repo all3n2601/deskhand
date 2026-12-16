@@ -79,7 +79,7 @@ impl<B: A11y> AtspiPlatform<B> {
         // Anything not on screen (closed menus, hidden panes) is out of the agent's view. Some
         // toolkits report no state at all; then we cannot tell, and keep the element.
         let role_name = self.a11y.role_name(el).unwrap_or_default();
-        if !states.is_empty() && role_name != "application" && !has_state(&states, STATE_SHOWING) {
+        if !visible(&role_name, &states) {
             return None;
         }
         *budget = budget.saturating_sub(1);
@@ -88,12 +88,10 @@ impl<B: A11y> AtspiPlatform<B> {
         let mut node = Node::new(id.clone(), role);
         node.title = self.a11y.name(el).unwrap_or_default();
         node.value = match role_name.as_str() {
-            "password text" => None, // secrets never leave the app
             "check box" | "radio button" | "toggle button" | "check menu item" | "radio menu item" => {
                 Some(has_state(&states, STATE_CHECKED).to_string())
             }
-            _ if matches!(role, "AXTextField" | "AXTextArea") && ifaces.iter().any(|i| i == "Text") => self.a11y.text(el),
-            _ => None,
+            _ => readable_text(&*self.a11y, el, &role_name, role, &ifaces),
         };
         if depth < MAX_DEPTH {
             for (i, c) in self.a11y.children(el).unwrap_or_default().iter().enumerate() {
@@ -105,6 +103,23 @@ impl<B: A11y> AtspiPlatform<B> {
         }
         Some(node)
     }
+}
+
+/// Whether the tree would show this element. Anything not on screen is out of the agent's view;
+/// some toolkits report no state at all, and then we cannot tell and keep it. One rule for the tree
+/// and for events, so an event can never say more than a read would.
+fn visible(role_name: &str, states: &[u32]) -> bool {
+    states.is_empty() || role_name == "application" || has_state(states, STATE_SHOWING)
+}
+
+/// The text of an element the tree would show the text of: a text field or area that implements
+/// `Text`, and never a password. One rule for the tree and for events.
+fn readable_text<B: A11y>(a11y: &B, el: &El, role_name: &str, role: &str, ifaces: &[String]) -> Option<String> {
+    let texty = matches!(role, "AXTextField" | "AXTextArea") && ifaces.iter().any(|i| i == "Text");
+    if !texty || role_name == "password text" {
+        return None;
+    }
+    a11y.text(el)
 }
 
 /// Find `target` below `root` and name it the way `tree` would, so an event's id matches the id an
@@ -145,17 +160,22 @@ fn translate<B: A11y>(a11y: &B, root: &El, app: &str, raw: &RawEvent) -> Option<
         "object:state-changed:defunct" if raw.detail1 == 1 => return Some(Event::new(app, EventKind::ElementDestroyed)),
         _ => return None,
     };
-    let mut e = Event::new(app, kind);
+    let states = a11y.states(&raw.source);
+    let role_name = a11y.role_name(&raw.source).unwrap_or_default();
+    if kind != EventKind::WindowCreated && !visible(&role_name, &states) {
+        return None; // a read would not show it, so neither does an event
+    }
+    let role = ax_role(&role_name, has_state(&states, STATE_MULTI_LINE));
+    let mut e = Event::new(app, kind).with_role(role);
     if let Some(id) = id_of(a11y, root, &raw.source) {
         e = e.with_id(id);
     }
-    let role_name = a11y.role_name(&raw.source).unwrap_or_default();
-    e = e.with_role(ax_role(&role_name, has_state(&a11y.states(&raw.source), STATE_MULTI_LINE)));
     if let Some(name) = a11y.name(&raw.source).filter(|n| !n.is_empty()) {
         e = e.with_title(name);
     }
-    if kind == EventKind::ValueChanged && role_name != "password text" {
-        if let Some(text) = a11y.text(&raw.source) {
+    if kind == EventKind::ValueChanged {
+        let ifaces = a11y.interfaces(&raw.source);
+        if let Some(text) = readable_text(a11y, &raw.source, &role_name, role, &ifaces) {
             e = e.with_value(snippet(&text, 200));
         }
     }
@@ -498,6 +518,27 @@ mod tests {
         assert_eq!(got[0].kind, EventKind::ValueChanged);
         assert_eq!(got[0].value, None);
         assert!(!format!("{got:?}").contains("s3cret"));
+    }
+
+    #[test]
+    fn events_never_say_more_than_a_read_would() {
+        let p = platform();
+        {
+            // a text field that is not showing, holding text, and a label whose text is not a "value"
+            let mut items = p.a11y.items.lock().unwrap();
+            items[3] = Item { states: bits(&[STATE_EDITABLE]), ifaces: vec!["Text".into(), "EditableText".into()], text: Some("hidden secret".into()), ..item("Ghost", "text", &[]) };
+            items[6].text = Some("label text".into());
+            items[6].ifaces = vec!["Text".into()];
+        }
+        let (_sub, got) = collect(&p);
+        p.a11y.fire("object:text-changed:insert", 5, 3); // hidden field
+        p.a11y.fire("object:text-changed:insert", 5, 6); // a label: not a field
+        let got = got.lock().unwrap();
+        assert!(!format!("{got:?}").contains("hidden secret"), "{got:?}");
+        assert!(!format!("{got:?}").contains("Ghost"), "an element the tree hides is not announced: {got:?}");
+        assert!(!format!("{got:?}").contains("label text"), "{got:?}");
+        assert_eq!(got.len(), 1, "the label's change is reported, but without any text");
+        assert_eq!(got[0].value, None);
     }
 
     #[test]
