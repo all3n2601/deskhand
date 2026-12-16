@@ -1,15 +1,30 @@
 //! Walking and acting on an accessibility tree, written against the `A11y` trait so it can be tested
 //! with an in-memory tree and run for real over D-Bus (`bus.rs`).
-use crate::roles::{ax_role, has_state, STATE_CHECKED, STATE_EDITABLE, STATE_MULTI_LINE, STATE_SHOWING};
+use crate::roles::{ax_role, has_state, STATE_ACTIVE, STATE_CHECKED, STATE_EDITABLE, STATE_MULTI_LINE, STATE_SHOWING};
 use deskhand_core::{
-    child_id, parse_path, snippet, Action, Check, ElementId, ErrorCode, Node, Outcome, Platform,
+    child_id, parse_path, snippet, Action, Check, ElementId, ErrorCode, Event, EventKind, EventSink, Node, Outcome,
+    Platform, Subscription,
 };
+use std::sync::Arc;
 
 /// An element on the accessibility bus: (bus name, object path).
 pub type El = (String, String);
 
 const MAX_NODES: usize = 2000;
 const MAX_DEPTH: usize = 8;
+
+/// A change the accessibility bus reported, before we turn it into an `Event`.
+/// `kind` is AT-SPI's own spelling, e.g. `object:text-changed:insert`, `window:create`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawEvent {
+    pub kind: String,
+    /// AT-SPI's `detail1`; for `state-changed` it is 1 when the state was set and 0 when cleared.
+    pub detail1: i32,
+    pub source: El,
+}
+
+/// Called from the bus's own thread for every raw event of one application.
+pub type RawSink = Box<dyn Fn(RawEvent) + Send + Sync>;
 
 /// The questions we ask the accessibility bus. Everything is by element; failures to answer a
 /// question about one element (it vanished, the app is busy) come back as `None`/empty, not as a
@@ -30,14 +45,19 @@ pub trait A11y: Send + Sync {
     fn insert_text(&self, el: &El, at: i32, text: &str) -> Result<bool, ErrorCode>;
     fn do_action(&self, el: &El, index: i32) -> Result<bool, ErrorCode>;
     fn diagnostics(&self) -> Vec<Check>;
+    /// Deliver every event the application at `app` emits to `sink` until the returned function is
+    /// called. Default: not supported.
+    fn watch(&self, _app: &El, _sink: RawSink) -> Result<Box<dyn FnOnce() + Send>, ErrorCode> {
+        Err(ErrorCode::Unsupported)
+    }
 }
 
 pub struct AtspiPlatform<B: A11y> {
-    pub a11y: B,
+    pub a11y: Arc<B>,
 }
 
 impl<B: A11y> AtspiPlatform<B> {
-    pub fn new(a11y: B) -> Self { Self { a11y } }
+    pub fn new(a11y: B) -> Self { Self { a11y: Arc::new(a11y) } }
 
     /// The application named exactly `app`. Names are compared as plain strings, so the name the
     /// policy checked is the name that gets resolved.
@@ -87,7 +107,62 @@ impl<B: A11y> AtspiPlatform<B> {
     }
 }
 
-impl<B: A11y> Platform for AtspiPlatform<B> {
+/// Find `target` below `root` and name it the way `tree` would, so an event's id matches the id an
+/// agent saw in the last read. Bounded like `build`; `None` when it is out of reach.
+fn id_of<B: A11y>(a11y: &B, root: &El, target: &El) -> Option<String> {
+    fn go<B: A11y>(a: &B, el: &El, target: &El, id: String, depth: usize, budget: &mut usize) -> Option<String> {
+        if el == target {
+            return Some(id);
+        }
+        if depth >= MAX_DEPTH {
+            return None;
+        }
+        for (i, c) in a.children(el).unwrap_or_default().iter().enumerate() {
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            if let Some(found) = go(a, c, target, child_id(&id, i), depth + 1, budget) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let mut budget = MAX_NODES;
+    go(a11y, root, target, String::new(), 0, &mut budget)
+}
+
+/// Turn one raw AT-SPI event into ours, or `None` for the many kinds we do not report. Reads the
+/// source element *now*, so a value is whatever the field holds when we got around to asking.
+fn translate<B: A11y>(a11y: &B, root: &El, app: &str, raw: &RawEvent) -> Option<Event> {
+    let kind = match raw.kind.as_str() {
+        "window:create" => EventKind::WindowCreated,
+        "object:state-changed:focused" if raw.detail1 == 1 => EventKind::FocusChanged,
+        "object:text-changed:insert" | "object:text-changed:delete" => EventKind::ValueChanged,
+        "object:property-change:accessible-name" => EventKind::TitleChanged,
+        // the element is gone, so there is nothing left to name or find
+        "window:destroy" => return Some(Event::new(app, EventKind::ElementDestroyed)),
+        "object:state-changed:defunct" if raw.detail1 == 1 => return Some(Event::new(app, EventKind::ElementDestroyed)),
+        _ => return None,
+    };
+    let mut e = Event::new(app, kind);
+    if let Some(id) = id_of(a11y, root, &raw.source) {
+        e = e.with_id(id);
+    }
+    let role_name = a11y.role_name(&raw.source).unwrap_or_default();
+    e = e.with_role(ax_role(&role_name, has_state(&a11y.states(&raw.source), STATE_MULTI_LINE)));
+    if let Some(name) = a11y.name(&raw.source).filter(|n| !n.is_empty()) {
+        e = e.with_title(name);
+    }
+    if kind == EventKind::ValueChanged && role_name != "password text" {
+        if let Some(text) = a11y.text(&raw.source) {
+            e = e.with_value(snippet(&text, 200));
+        }
+    }
+    Some(e)
+}
+
+impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
         let root = self.app_root(app)?;
         let mut budget = MAX_NODES;
@@ -133,13 +208,43 @@ impl<B: A11y> Platform for AtspiPlatform<B> {
         }
     }
 
+    /// The app that owns the window the toolkit calls active. Needs a window manager (or compositor)
+    /// that gives windows focus; without one no window is active and this is `None`.
+    fn frontmost(&self) -> Option<String> {
+        for app in self.a11y.applications().ok()? {
+            let active = self.a11y.children(&app).unwrap_or_default().iter().any(|w| has_state(&self.a11y.states(w), STATE_ACTIVE));
+            if active {
+                return self.a11y.name(&app).filter(|n| !n.is_empty());
+            }
+        }
+        None
+    }
+
+    fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
+        let root = self.app_root(app)?;
+        let (a11y, name, r) = (Arc::clone(&self.a11y), app.to_string(), root.clone());
+        let cancel = self.a11y.watch(
+            &root,
+            Box::new(move |raw| {
+                if let Some(e) = translate(&*a11y, &r, &name, &raw) {
+                    sink(e);
+                }
+            }),
+        )?;
+        Ok(Subscription::new(cancel))
+    }
+
     fn diagnostics(&self) -> Vec<Check> {
         let mut d = self.a11y.diagnostics();
-        d.push(Check::new(
-            "focus detection",
-            true, // informational: a Linux limitation, not a misconfiguration
-            "not available on Linux yet: focus_steals will always read 0 (blind), and events are not supported",
-        ));
+        d.push(match self.frontmost() {
+            // informational either way: a missing window manager is a setup fact, not a failure
+            Some(app) => Check::new("focus detection", true, format!("active window belongs to {app}")),
+            None => Check::new(
+                "focus detection",
+                true,
+                "no window is active (a window manager is needed): focus_steals reads 0 (blind) until one is",
+            ),
+        });
         d
     }
 }
@@ -166,6 +271,20 @@ pub(crate) mod mock {
         /// Make `insert_text` pretend to work but change nothing.
         pub swallow_inserts: bool,
         pub actions: Mutex<HashMap<usize, u32>>,
+        /// Sinks handed to `watch`, so a test can fire raw events. `None` once cancelled.
+        pub watchers: Arc<Mutex<Vec<Option<RawSink>>>>,
+        /// Make `watch` fail, like a bus that refuses the subscription.
+        pub refuse_watch: bool,
+    }
+
+    impl Mock {
+        /// Deliver a raw event to every live watcher.
+        pub fn fire(&self, kind: &str, detail1: i32, source: usize) {
+            for w in self.watchers.lock().unwrap().iter().flatten() {
+                w(RawEvent { kind: kind.into(), detail1, source: el(source) });
+            }
+        }
+        pub fn live_watchers(&self) -> usize { self.watchers.lock().unwrap().iter().flatten().count() }
     }
 
     fn idx(el: &El) -> usize { el.1.trim_start_matches('/').parse().unwrap_or(usize::MAX) }
@@ -203,6 +322,14 @@ pub(crate) mod mock {
             Ok(true)
         }
         fn diagnostics(&self) -> Vec<Check> { vec![Check::new("mock bus", true, "in-memory")] }
+        fn watch(&self, app: &El, sink: RawSink) -> Result<Box<dyn FnOnce() + Send>, ErrorCode> {
+            if self.refuse_watch || self.item(app).is_none() {
+                return Err(ErrorCode::Unavailable);
+            }
+            let slot = { let mut w = self.watchers.lock().unwrap(); w.push(Some(sink)); w.len() - 1 };
+            let all = Arc::clone(&self.watchers);
+            Ok(Box::new(move || all.lock().unwrap()[slot] = None))
+        }
     }
 }
 
@@ -210,7 +337,7 @@ pub(crate) mod mock {
 mod tests {
     use super::mock::*;
     use super::*;
-    use crate::roles::{STATE_EDITABLE, STATE_MULTI_LINE, STATE_SHOWING};
+    use crate::roles::{STATE_ACTIVE, STATE_EDITABLE, STATE_MULTI_LINE, STATE_SHOWING};
     use std::collections::HashMap;
     use std::sync::Mutex;
 
@@ -231,7 +358,7 @@ mod tests {
         ];
         // an unrelated second app
         items.push(Item { name: "Other".into(), role: "application".into(), ..Default::default() });
-        Mock { items: Mutex::new(items), apps: vec![0, 7], swallow_inserts: false, actions: Mutex::new(HashMap::new()) }
+        Mock { items: Mutex::new(items), apps: vec![0, 7], swallow_inserts: false, actions: Mutex::new(HashMap::new()), watchers: Default::default(), refuse_watch: false }
     }
 
     fn platform() -> AtspiPlatform<Mock> { AtspiPlatform::new(app()) }
@@ -312,11 +439,89 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_say_plainly_what_linux_cannot_do_yet() {
+    fn diagnostics_say_plainly_when_focus_is_blind() {
         let d = platform().diagnostics();
         assert!(d.iter().any(|c| c.name == "focus detection" && c.detail.contains("blind")));
         assert!(d.iter().all(|c| c.ok), "limitations are reported, not failures");
-        assert!(platform().subscribe("Gedit", std::sync::Arc::new(|_| {})).is_err(), "events are not supported yet");
+    }
+
+    #[test]
+    fn frontmost_is_the_app_with_an_active_window() {
+        let p = platform();
+        assert_eq!(p.frontmost(), None, "no window is active, so we cannot tell");
+        p.a11y.items.lock().unwrap()[1].states = bits(&[STATE_SHOWING, STATE_ACTIVE]);
+        assert_eq!(p.frontmost().as_deref(), Some("Gedit"));
+        let d = p.diagnostics();
+        assert!(d.iter().any(|c| c.name == "focus detection" && c.detail.contains("Gedit")));
+        // a focused widget inside a window is not an active window; only top-level windows count
+        p.a11y.items.lock().unwrap()[1].states = bits(&[STATE_SHOWING]);
+        p.a11y.items.lock().unwrap()[2].states = bits(&[STATE_SHOWING, STATE_ACTIVE]);
+        assert_eq!(p.frontmost(), None);
+    }
+
+    fn collect(p: &AtspiPlatform<Mock>) -> (Subscription, Arc<Mutex<Vec<Event>>>) {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let g = Arc::clone(&got);
+        (p.subscribe("Gedit", Arc::new(move |e| g.lock().unwrap().push(e))).unwrap(), got)
+    }
+
+    #[test]
+    fn raw_events_become_ours_with_the_same_ids_the_tree_uses() {
+        let p = platform();
+        let (_sub, got) = collect(&p);
+        p.a11y.fire("object:text-changed:insert", 5, 4);
+        p.a11y.fire("object:state-changed:focused", 1, 2);
+        p.a11y.fire("object:property-change:accessible-name", 0, 6);
+        p.a11y.fire("window:create", 0, 1);
+        let got = got.lock().unwrap();
+        let kinds: Vec<_> = got.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, [EventKind::ValueChanged, EventKind::FocusChanged, EventKind::TitleChanged, EventKind::WindowCreated]);
+        let tree = p.tree("Gedit").unwrap();
+        let body = tree.find("AXTextArea", Some("Body")).unwrap();
+        assert_eq!((got[0].id.as_deref(), got[0].value.as_deref()), (Some(body.id.as_str()), Some("héllo")));
+        assert_eq!(got[0].role.as_deref(), Some("AXTextArea"), "same role the tree gives it");
+        assert_eq!(got[1].id.as_deref(), Some("0.0"), "the Save button");
+        assert_eq!(got[1].title.as_deref(), Some("Save"));
+        assert!(got.iter().all(|e| e.app == "Gedit"));
+    }
+
+    #[test]
+    fn passwords_never_leak_through_events_and_uninteresting_kinds_are_dropped() {
+        let p = platform();
+        let (_sub, got) = collect(&p);
+        p.a11y.fire("object:text-changed:insert", 6, 5); // the password field
+        p.a11y.fire("object:state-changed:focused", 0, 2); // focus *lost*: not a focus change to report
+        p.a11y.fire("object:bounds-changed", 0, 2);
+        p.a11y.fire("object:children-changed:add", 0, 1);
+        let got = got.lock().unwrap();
+        assert_eq!(got.len(), 1, "only the password edit is reported, and without its text: {got:?}");
+        assert_eq!(got[0].kind, EventKind::ValueChanged);
+        assert_eq!(got[0].value, None);
+        assert!(!format!("{got:?}").contains("s3cret"));
+    }
+
+    #[test]
+    fn destruction_is_reported_without_an_id_and_unsubscribing_stops_delivery() {
+        let p = platform();
+        let (sub, got) = collect(&p);
+        p.a11y.fire("object:state-changed:defunct", 1, 2);
+        p.a11y.fire("object:state-changed:defunct", 0, 2); // cleared: not destroyed
+        p.a11y.fire("window:destroy", 0, 1);
+        assert_eq!(got.lock().unwrap().iter().map(|e| (e.kind, e.id.clone())).collect::<Vec<_>>(), vec![(EventKind::ElementDestroyed, None), (EventKind::ElementDestroyed, None)]);
+        assert_eq!(p.a11y.live_watchers(), 1);
+        drop(sub);
+        assert_eq!(p.a11y.live_watchers(), 0, "dropping the subscription cancels the watch");
+        p.a11y.fire("window:create", 0, 1);
+        assert_eq!(got.lock().unwrap().len(), 2, "nothing after unsubscribe");
+    }
+
+    #[test]
+    fn subscribing_needs_a_real_app_and_a_bus_that_agrees() {
+        let p = platform();
+        assert_eq!(p.subscribe("Nope", Arc::new(|_| {})).err(), Some(ErrorCode::NotFound));
+        let mut m = app();
+        m.refuse_watch = true;
+        assert_eq!(AtspiPlatform::new(m).subscribe("Gedit", Arc::new(|_| {})).err(), Some(ErrorCode::Unavailable));
     }
 
     #[test]
@@ -325,7 +530,7 @@ mod tests {
         let mut items = vec![Item { name: "Deep".into(), role: "application".into(), children: vec![1], ..Default::default() }];
         for i in 1..=30 { items.push(item(&format!("n{i}"), "panel", &[])); }
         for i in 1..30 { items.get_mut(i).unwrap().children = vec![i + 1]; }
-        let p = AtspiPlatform::new(Mock { items: Mutex::new(items), apps: vec![0], swallow_inserts: false, actions: Mutex::new(HashMap::new()) });
+        let p = AtspiPlatform::new(Mock { items: Mutex::new(items), apps: vec![0], swallow_inserts: false, actions: Mutex::new(HashMap::new()), watchers: Default::default(), refuse_watch: false });
         let t = p.tree("Deep").unwrap();
         let mut depth = 0;
         let mut n = &t;

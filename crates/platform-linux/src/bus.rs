@@ -1,10 +1,13 @@
 //! The real accessibility bus: AT-SPI over D-Bus, with zbus's blocking API.
-use crate::model::{A11y, AtspiPlatform, El};
+use crate::model::{A11y, AtspiPlatform, El, RawEvent, RawSink};
 use deskhand_core::{Check, ErrorCode};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use zbus::blocking::{connection::Builder, Connection};
+use zbus::blocking::{connection::Builder, Connection, MessageIterator};
 use zbus::proxy;
-use zbus::zvariant::OwnedObjectPath;
+use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+use zbus::{MatchRule, Message};
 
 #[proxy(interface = "org.a11y.Bus", default_service = "org.a11y.Bus", default_path = "/org/a11y/bus")]
 trait A11yBus {
@@ -49,6 +52,58 @@ const REGISTRY: (&str, &str) = ("org.a11y.atspi.Registry", "/org/a11y/atspi/acce
 /// A live connection to the accessibility bus.
 pub struct Bus {
     conn: Connection,
+    address: String,
+}
+
+/// The events we ask applications to emit. Toolkits only send what a client has registered for.
+const LISTENED: &[&str] = &[
+    "object:text-changed:insert",
+    "object:text-changed:delete",
+    "object:state-changed:focused",
+    "object:state-changed:defunct",
+    "object:property-change:accessible-name",
+    "window:create",
+    "window:destroy",
+];
+
+/// AT-SPI's own spelling of an event: `("org.a11y.atspi.Event.Object", "TextChanged", "insert")`
+/// is `object:text-changed:insert`.
+pub fn event_kind(interface: &str, member: &str, detail: &str) -> String {
+    let class = interface.rsplit('.').next().unwrap_or_default().to_lowercase();
+    let mut m = String::new();
+    for (i, c) in member.chars().enumerate() {
+        if c.is_uppercase() && i > 0 {
+            m.push('-');
+        }
+        m.extend(c.to_lowercase());
+    }
+    if detail.is_empty() { format!("{class}:{m}") } else { format!("{class}:{m}:{detail}") }
+}
+
+/// Read an AT-SPI event signal: body `(siiva{sv})` = (detail, detail1, detail2, data, properties).
+fn raw_event(msg: &Message) -> Option<RawEvent> {
+    let h = msg.header();
+    let iface = h.interface()?.as_str();
+    if !iface.starts_with("org.a11y.atspi.Event.") {
+        return None;
+    }
+    let (detail, detail1, _detail2, _data, _props): (String, i32, i32, OwnedValue, HashMap<String, OwnedValue>) =
+        msg.body().deserialize().ok()?;
+    Some(RawEvent {
+        kind: event_kind(iface, h.member()?.as_str(), &detail),
+        detail1,
+        source: (h.sender()?.to_string(), h.path()?.to_string()),
+    })
+}
+
+/// Ask the registry to have applications emit `event`. The call grew arguments over the years
+/// (`s` then `s as s`), so try the new form and fall back to the old one. Failure is not fatal: newer
+/// stacks send everything a client has a match rule for.
+fn register_event(conn: &Connection, event: &str) {
+    let (dest, path) = ("org.a11y.atspi.Registry", "/org/a11y/atspi/registry");
+    if conn.call_method(Some(dest), path, Some(dest), "RegisterEvent", &(event, Vec::<&str>::new(), "")).is_err() {
+        let _ = conn.call_method(Some(dest), path, Some(dest), "RegisterEvent", &(event,));
+    }
 }
 
 fn unavailable<E>(_: E) -> ErrorCode { ErrorCode::Unavailable }
@@ -64,7 +119,7 @@ impl Bus {
             .map_err(|e| format!("bad accessibility bus address: {e}"))?
             .build()
             .map_err(|e| format!("cannot connect to the accessibility bus: {e}"))?;
-        Ok(Self { conn })
+        Ok(Self { conn, address })
     }
 
     fn accessible(&self, el: &El) -> Option<AccessibleProxyBlocking<'_>> {
@@ -117,6 +172,35 @@ impl A11y for Bus {
         a.do_action(index).map_err(unavailable)
     }
 
+    fn watch(&self, app: &El, sink: RawSink) -> Result<Box<dyn FnOnce() + Send>, ErrorCode> {
+        // Its own connection, so a flood of events never queues behind (or in front of) ordinary calls.
+        let conn = Builder::address(self.address.as_str()).map_err(unavailable)?.build().map_err(unavailable)?;
+        for e in LISTENED {
+            register_event(&conn, e);
+        }
+        let rule = MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender(app.0.as_str())
+            .map_err(unavailable)?
+            .build();
+        let events = MessageIterator::for_match_rule(rule, &conn, Some(256)).map_err(unavailable)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let _keep_alive = conn;
+            for msg in events {
+                if flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Some(raw) = msg.ok().as_ref().and_then(raw_event) {
+                    sink(raw);
+                }
+            }
+        });
+        // A blocked read cannot be interrupted, so the thread notices on the app's next signal and ends then.
+        Ok(Box::new(move || stop.store(true, Ordering::Relaxed)))
+    }
+
     fn diagnostics(&self) -> Vec<Check> {
         let enabled = Connection::session().ok().and_then(|s| A11yStatusProxyBlocking::new(&s).ok()).and_then(|p| p.is_enabled().ok());
         let apps = self.applications().map(|a| {
@@ -165,6 +249,7 @@ impl A11y for LazyBus {
     fn char_count(&self, el: &El) -> Option<i32> { self.bus().ok()?.char_count(el) }
     fn insert_text(&self, el: &El, at: i32, text: &str) -> Result<bool, ErrorCode> { self.bus()?.insert_text(el, at, text) }
     fn do_action(&self, el: &El, index: i32) -> Result<bool, ErrorCode> { self.bus()?.do_action(el, index) }
+    fn watch(&self, app: &El, sink: RawSink) -> Result<Box<dyn FnOnce() + Send>, ErrorCode> { self.bus()?.watch(app, sink) }
     fn diagnostics(&self) -> Vec<Check> {
         match Bus::connect() {
             Ok(b) => b.diagnostics(),
@@ -178,4 +263,18 @@ pub type LinuxPlatform = AtspiPlatform<LazyBus>;
 
 impl LinuxPlatform {
     pub fn connect_lazily() -> Self { AtspiPlatform::new(LazyBus::default()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::event_kind;
+
+    #[test]
+    fn event_names_follow_atspi_spelling() {
+        let k = |i, m, d| event_kind(i, m, d);
+        assert_eq!(k("org.a11y.atspi.Event.Object", "TextChanged", "insert"), "object:text-changed:insert");
+        assert_eq!(k("org.a11y.atspi.Event.Object", "StateChanged", "focused"), "object:state-changed:focused");
+        assert_eq!(k("org.a11y.atspi.Event.Object", "PropertyChange", "accessible-name"), "object:property-change:accessible-name");
+        assert_eq!(k("org.a11y.atspi.Event.Window", "Create", ""), "window:create");
+    }
 }

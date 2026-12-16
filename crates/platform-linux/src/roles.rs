@@ -39,6 +39,9 @@ pub fn has_state(words: &[u32], bit: u32) -> bool {
 }
 
 // Indices from the AT-SPI `StateType` enumeration.
+pub const STATE_ACTIVE: u32 = 1;
+pub const STATE_DEFUNCT: u32 = 6;
+pub const STATE_FOCUSED: u32 = 12;
 pub const STATE_MULTI_LINE: u32 = 17;
 pub const STATE_SHOWING: u32 = 25;
 pub const STATE_EDITABLE: u32 = 7;

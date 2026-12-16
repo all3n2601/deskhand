@@ -11,9 +11,12 @@ export NO_AT_BRIDGE=0 GNOME_ACCESSIBILITY=1 GTK_A11Y=atspi
 dbus-send --session --print-reply --dest=org.a11y.Bus /org/a11y/bus \
   org.freedesktop.DBus.Properties.Set string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 || true
 
+# a window manager, so a window can be "active" (without one nothing has focus and focus detection is blind)
+openbox >/dev/null 2>&1 &
+WM=$!
 python3 ci/linux/fixture.py &
 FIX=$!
-trap 'kill $FIX 2>/dev/null || true' EXIT
+trap 'kill $FIX $WM 2>/dev/null || true' EXIT
 
 up=0
 for i in $(seq 1 40); do
@@ -27,6 +30,30 @@ check() { # name, condition-command...
   name=$1; shift
   if "$@" >/dev/null 2>&1; then echo "ok   $name"; else echo "FAIL $name"; fail=1; fi
 }
+
+# focus detection: the fixture's window should be the active one
+DOC=""
+for i in $(seq 1 10); do
+  DOC=$($DH doctor 2>&1)
+  echo "$DOC" | grep -q "active window belongs to $APP" && break
+  sleep 1
+done
+echo "=== focus"; echo "$DOC" | grep -i "focus" || true
+check "the active window is the fixture's"     sh -c "echo '$DOC' | grep -q 'active window belongs to $APP'"
+
+# change events: watch while a field is edited
+NAMEID=$($DH tree $APP 2>&1 | grep -F 'AXTextField "Name"' | sed 's/^ *\[\([0-9.]*\)\].*/\1/')
+echo "=== the Name field is [$NAMEID]"
+EV=$(mktemp)
+$DH watch $APP --json --for 6 >"$EV" 2>&1 &
+W=$!
+sleep 2
+$DH append $APP --role AXTextField "Zed" >/dev/null 2>&1
+wait $W
+echo "=== events"; cat "$EV"
+check "a value_changed event arrived"          grep -q '"kind":"value_changed"' "$EV"
+check "it carries the field's new text"        grep -q 'Zed' "$EV"
+check "and the id the tree uses"               grep -q "\"id\":\"$NAMEID\"" "$EV"
 
 # informational: what the toolkit itself calls each element (to keep roles.rs honest)
 python3 - <<'PY' 2>&1 | sed 's/^/atspi: /' || true
