@@ -1,6 +1,6 @@
 # Windows UI Automation: handoff back
 
-Written on 2026-12-16 from Windows 11 Pro 10.0.26300, rustc 1.100.1, after doing the work described in `docs/WINDOWS.md` on `main` (commit `d18b36d`). This branch does not contain that file: `m8-windows-uia` is cut from `m7b-linux-events` at `542ac94`, and `main` is still the old M1 line. Nothing here is merged. GitHub Actions has not been observed running.
+Written on 2026-12-16 from Windows 11 Pro 10.0.26300, rustc 1.100.1, after doing the work described in `docs/WINDOWS.md` on `main` (commit `d18b36d`). This branch does not contain that file: `m8-windows-uia` is cut from `m7b-linux-events` at `542ac94`, and `main` is still the old M1 line. Nothing here is merged. Since this was written, the `windows-latest` test job and the `windows-uia` job have both run on GitHub Actions and passed (see "Follow-up" below).
 
 ## Where to look
 
@@ -44,7 +44,7 @@ The .NET Framework UI Automation client, dumped in the same script, called those
 
 ## What was not proven
 
-- The GitHub `windows-latest` test job and the `windows-uia` job. They are in the workflow. This machine is an interactive desktop; a hosted runner may be a non-interactive session where `Activate()` and foreground detection differ. Read the job log before calling it green.
+- (Resolved, see Follow-up.) The hosted runner results were not known when this was written.
 - WPF, WinUI, UWP, Qt, Electron. Only the WinForms fixture.
 - The browser extension against a real Chrome or Firefox on Windows. Registry install and the bridge end-to-end tests passed in `cargo test`. `extension/test/run.mjs` is allowed to skip (exit 77) when Node or Chromium is missing; a fast pass of `the_page_agent_works_in_a_real_browser` is not evidence that a browser ran.
 - A desktop where no window can take focus (`frontmost` would be `None` and `doctor` should say the reading is blind).
@@ -55,3 +55,10 @@ The .NET Framework UI Automation client, dumped in the same script, called those
 Keep a hard timeout around `deskhand watch`. The failure mode is a hung process, not a failed assertion. After a hang, stop `deskhand.exe` and `deskhand-fixture.exe`; the script's `finally` does not run if the process is killed from outside. Socket and audit leftovers land in `%TEMP%` (`dh-uia.sock`, `dh-uia-audit.jsonl`).
 
 `ci/windows-uia-test.ps1` uses `ErrorAction Continue` on purpose. Password refusal writes `error: unsupported` to stderr, and with `ErrorAction Stop` plus `2>&1` that becomes a terminating error and the script never reaches the daemon checks. `$events -match` returns an array; `Check` accepts that and treats a non-empty array as success.
+
+## Follow-up (hosted runner, 2026-12-16)
+
+- First hosted run: `windows-uia` passed; `test (windows-latest)` failed on one plugin test. The plugin reported its environment names upper-cased (`SYSTEMROOT`) and the test compared exactly. Fixed: case-insensitive on Windows only.
+- The duplicate `value_changed` and the `focus_changed` that came first as `AXGroup` were both reproduced on the hosted runner. Causes: (1) UI Automation and the WinEvent hook report the same change, so identical events within 150 ms are now delivered once; (2) the bus can only describe elements it has enumerated, and `translate` asked about the element before walking the tree, so a first-seen element had role 0 (`AXGroup`) and, worse, defaulted to visible and not a password. Events now resolve the element in the tree first and drop ones they cannot place. Both have mock tests that fail when the bug is put back.
+- The "FOCUS STOLEN" seen locally did not appear on the hosted runner. The script now waits for the fixture to be active before the first append and checks that the append did not steal focus.
+- Hosted run after the fixes: all five jobs green; `watch` printed one `focus_changed` (`AXTextField`) and one `value_changed`.

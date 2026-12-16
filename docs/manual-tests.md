@@ -70,7 +70,7 @@ Result: **passed** on the dev Mac (macOS 27.2.1, Apple silicon), run 2026-12-16 
 - Also found in CI: a Linux-only race ("text file busy") when a plugin binary is executed right after being written. The plugin host now retries briefly.
 - Not tested: Qt, GTK4, Electron, Wayland sessions, a real GNOME/KDE desktop, large trees (the walk makes several D-Bus calls per element; speed is unmeasured), `doctor` against a real desktop.
 
-### M8: Windows UI Automation (local WinForms, not yet seen in GitHub Actions)
+### M8: Windows UI Automation (local WinForms, and the hosted `windows-latest` runner)
 - Machine: Windows 11 Pro 10.0.26300, rustc 1.100.1. `cargo test --workspace` passed on that machine before the live run.
 - `ci/windows-uia-test.ps1` compiled `ci/windows/fixture.cs` with the .NET Framework `csc` into `deskhand-fixture.exe` and drove `target\debug\deskhand.exe`. Result: **ALL WINDOWS CHECKS PASSED**.
 - Tree roles matched the fixture: `AXTextField "Name"`, `AXTextField "Password"` with no value, `AXTextArea "Notes"`, `AXStaticText "idle"`, `AXButton "Save"`. The hidden Ghost button was absent. `hunter2` never appeared in our tree.
@@ -80,7 +80,7 @@ Result: **passed** on the dev Mac (macOS 27.2.1, Apple silicon), run 2026-12-16 
 - WinForms on .NET Framework does not raise UI Automation property-changed events (confirmed with the managed `UIAutomationClient` as well). The watch thread is an STA that pumps messages and also listens for WinEvents (`EVENT_OBJECT_VALUECHANGE` and the nearby object events). That is what produced the value event.
 - Through the daemon: the notes append was verified, six extra watches left the daemon at 12 threads, and the audit log had `act.request` and not the typed text.
 - The .NET UI Automation view of the same window called those controls `Pane` and exposed `hunter2` as a name. Our backend did not. Roles come from `IUIAutomationElement::CurrentControlType`, not from that managed view.
-- Not observed: the GitHub `windows-latest` test job or the `windows-uia` job (both are in `.github/workflows/ci.yml`; this run was local). Not tried: WPF, WinUI, Electron, a desktop where no window can take focus, or the browser native-messaging registry against a real Chrome/Firefox.
+- Hosted runner: the `windows-uia` job passed, including active-window detection, events and the thread count. The first `windows-latest` test run failed on a case-sensitive environment-name assertion (test bug, fixed). The duplicate event and the `AXGroup` first-event role were reproduced there and fixed; after the fixes all CI jobs passed. Not tried: WPF, WinUI, Electron, a desktop where no window can take focus, or the browser native-messaging registry against a real Chrome/Firefox.
 
 ## Findings that feed the plan
 - Wire format: the text form is ~24% smaller than JSON on the Finder tree (one sample). Plan: text is the model-facing default, JSON stays for SDKs. Re-check on a web view and a dense app before locking it in.
