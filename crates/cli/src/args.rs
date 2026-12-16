@@ -11,6 +11,7 @@ pub enum Command {
     Daemon,
     Audit,
     Eval,
+    Mcp,
     Replay { file: String },
     Doctor,
     Watch { app: String },
@@ -55,6 +56,7 @@ deskhand: computer-use engine (M1.5)
 USAGE:
   deskhand daemon [--socket <path>] [--audit <path>]
   deskhand audit [--audit <path>]
+  deskhand mcp [--daemon | --socket <path>] [--allow a,b] [--deny a,b]
   deskhand eval [--json] [--traces <dir>]
   deskhand replay <trace.jsonl>
   deskhand doctor
@@ -133,6 +135,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let command = match pos.first().map(String::as_str) {
         None | Some("help") => Command::Help,
         Some("daemon") => { need(1, "deskhand daemon [--socket <path>] [--audit <path>]")?; Command::Daemon }
+        Some("mcp") => { need(1, "deskhand mcp [--daemon | --socket <path>]")?; Command::Mcp }
         Some("eval") => { need(1, "deskhand eval [--json] [--traces <dir>]")?; Command::Eval }
         Some("replay") => { need(2, "deskhand replay <trace.jsonl>")?; Command::Replay { file: pos[1].clone() } }
         Some("audit") => { need(1, "deskhand audit [--audit <path>]")?; Command::Audit }
@@ -241,6 +244,16 @@ mod tests {
         assert_eq!((c.count, c.for_secs, c.json), (Some(3), Some(10), true));
         assert!(p("watch").is_err());
         assert!(p("watch X --count many").is_err());
+    }
+
+    #[test]
+    fn mcp_command_and_policy_rules() {
+        assert_eq!(p("mcp").unwrap().command, Command::Mcp);
+        assert_eq!(p("mcp --allow TextEdit --deny Mail").unwrap().allow, Some(vec!["TextEdit".to_string()]));
+        assert!(p("mcp --daemon").unwrap().remote());
+        // like any client, an MCP server attached to a daemon cannot set policy
+        assert!(p("mcp --daemon --allow TextEdit").is_err());
+        assert!(p("mcp stray").is_err());
     }
 
     #[test]

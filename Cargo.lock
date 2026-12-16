@@ -24,6 +24,7 @@ version = "0.0.1"
 dependencies = [
  "deskhand-core",
  "deskhand-eval",
+ "deskhand-mcp",
  "deskhand-platform-macos",
  "deskhand-rpc",
  "deskhand-trace",
@@ -44,6 +45,16 @@ version = "0.0.1"
 dependencies = [
  "deskhand-core",
  "deskhand-trace",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "deskhand-mcp"
+version = "0.0.1"
+dependencies = [
+ "deskhand-core",
+ "deskhand-rpc",
  "serde",
  "serde_json",
 ]

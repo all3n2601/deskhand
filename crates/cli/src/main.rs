@@ -5,6 +5,7 @@ mod watch;
 
 use args::{Cli, Command};
 use deskhand_core::{Engine, FakePlatform, Hub, Platform, SystemClock};
+use deskhand_mcp::{serve_stdio, Local};
 use deskhand_platform_macos::MacPlatform;
 use deskhand_rpc::{bind, default_audit_path, default_socket_path, serve, verify_audit, Client, FileLog};
 use std::path::PathBuf;
@@ -54,6 +55,28 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    if cli.command == Command::Mcp {
+        // stdout belongs to the protocol: every diagnostic goes to stderr
+        let stdin = std::io::stdin().lock();
+        let stdout = std::io::stdout().lock();
+        let r = if cli.remote() {
+            match Client::connect_named(&socket_path(&cli), "mcp") {
+                Ok(mut c) => serve_stdio(&mut c, stdin, stdout).map_err(|e| e.to_string()),
+                Err(code) => Err(format!("{code} (is `deskhand daemon` running at {}?)", socket_path(&cli).display())),
+            }
+        } else if cli.fake {
+            serve_stdio(&mut Local(Engine::new(FakePlatform::new("TextEdit"), exec::policy_for(&cli))), stdin, stdout)
+                .map_err(|e| e.to_string())
+        } else {
+            serve_stdio(&mut Local(Engine::new(MacPlatform, exec::policy_for(&cli))), stdin, stdout)
+                .map_err(|e| e.to_string())
+        };
+        return match r {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
+        };
+    }
 
     if cli.command == Command::Eval || matches!(cli.command, Command::Replay { .. }) {
         let r = if cli.command == Command::Eval { evalcmd::run_eval(&cli) } else { evalcmd::run_replay(&cli) };
