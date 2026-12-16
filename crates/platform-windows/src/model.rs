@@ -5,13 +5,16 @@ use deskhand_core::{
     child_id, parse_path, snippet, Action, Check, ElementId, ErrorCode, Event, EventKind, EventSink, Node, Outcome,
     Platform, Subscription,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// A UI Automation element. On the real bus this is the element's runtime id; in tests, an index.
 pub type El = String;
 
 const MAX_NODES: usize = 2000;
 const MAX_DEPTH: usize = 8;
+/// Two identical events closer together than this are one change seen by two listeners.
+const DUPLICATE_WINDOW: Duration = Duration::from_millis(150);
 
 /// A change UI Automation reported, before we turn it into an `Event`.
 /// `kind` is one of `value`, `name`, `focus`, `window_open`, `window_close`.
@@ -152,15 +155,22 @@ fn translate<B: Uia>(uia: &B, app: &str, raw: &RawEvent) -> Option<Event> {
         "name" => EventKind::TitleChanged,
         _ => return None,
     };
+    // Find the element in the tree *before* asking anything about it: the bus can only answer for
+    // elements it has enumerated, and an unanswered question reads as "visible, not a password,
+    // role unknown". An element we cannot place in the tree is one the agent could never address,
+    // so it is dropped rather than described from defaults.
+    let windows = uia.windows(app).unwrap_or_default();
+    let id = id_of(uia, &windows, &raw.source);
+    if id.is_none() && kind != EventKind::WindowCreated {
+        return None;
+    }
     if kind != EventKind::WindowCreated && !visible(uia.is_offscreen(&raw.source)) {
         return None;
     }
     let role = ax_role(uia.control_type(&raw.source), uia.is_multiline(&raw.source));
     let mut e = Event::new(app, kind).with_role(role);
-    if let Ok(windows) = uia.windows(app) {
-        if let Some(id) = id_of(uia, &windows, &raw.source) {
-            e = e.with_id(id);
-        }
+    if let Some(id) = id {
+        e = e.with_id(id);
     }
     if let Some(name) = uia.name(&raw.source).filter(|n| !n.is_empty()) {
         e = e.with_title(name);
@@ -231,12 +241,21 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
             return Err(ErrorCode::NotFound);
         }
         let (uia, name) = (Arc::clone(&self.uia), app.to_string());
+        // UI Automation and the WinEvent hook can both report the same change. An event identical to
+        // the one just delivered adds nothing (it describes the same state), so it is dropped.
+        let last: Mutex<Option<(Event, Instant)>> = Mutex::new(None);
         let cancel = self.uia.watch(
             app,
             Box::new(move |raw| {
-                if let Some(e) = translate(&*uia, &name, &raw) {
-                    sink(e);
+                let Some(e) = translate(&*uia, &name, &raw) else { return };
+                {
+                    let mut l = last.lock().unwrap_or_else(|p| p.into_inner());
+                    if l.as_ref().is_some_and(|(prev, at)| *prev == e && at.elapsed() < DUPLICATE_WINDOW) {
+                        return;
+                    }
+                    *l = Some((e.clone(), Instant::now()));
                 }
+                sink(e);
             }),
         )?;
         Ok(Subscription::new(cancel))
@@ -302,9 +321,19 @@ pub(crate) mod mock {
         pub invokes: Mutex<HashMap<usize, u32>>,
         pub watchers: Arc<Mutex<Vec<Option<RawSink>>>>,
         pub refuse_watch: bool,
+        /// Behave like the real bus: only elements that have been enumerated can be asked about; for
+        /// any other the attribute questions come back as their defaults.
+        pub cold: bool,
+        pub seen: Mutex<std::collections::HashSet<usize>>,
     }
 
     impl Mock {
+        fn known(&self, e: &El) -> bool {
+            !self.cold || self.seen.lock().unwrap().contains(&idx(e))
+        }
+        fn see(&self, e: &El) {
+            self.seen.lock().unwrap().insert(idx(e));
+        }
         pub fn fire(&self, kind: &str, source: usize) {
             for w in self.watchers.lock().unwrap().iter().flatten() {
                 w(RawEvent { kind: kind.into(), source: el(source) });
@@ -327,30 +356,38 @@ pub(crate) mod mock {
 
     impl Uia for Mock {
         fn windows(&self, app: &str) -> Result<Vec<El>, ErrorCode> {
-            Ok(self.apps.iter().find(|(n, _)| n == app).map(|(_, w)| w.iter().copied().map(el).collect()).unwrap_or_default())
+            let w: Vec<El> = self.apps.iter().find(|(n, _)| n == app).map(|(_, w)| w.iter().copied().map(el).collect()).unwrap_or_default();
+            w.iter().for_each(|e| self.see(e));
+            Ok(w)
         }
         fn app_names(&self) -> Result<Vec<String>, ErrorCode> {
             Ok(self.apps.iter().map(|(n, _)| n.clone()).collect())
         }
         fn name(&self, e: &El) -> Option<String> {
+            if !self.known(e) { return None; }
             self.item(idx(e)).map(|i| i.name)
         }
         fn control_type(&self, e: &El) -> u32 {
+            if !self.known(e) { return 0; }
             self.item(idx(e)).map(|i| i.control).unwrap_or(0)
         }
         fn is_offscreen(&self, e: &El) -> Option<bool> {
+            if !self.known(e) { return None; }
             self.item(idx(e)).and_then(|i| i.offscreen)
         }
         fn is_password(&self, e: &El) -> bool {
-            self.item(idx(e)).is_some_and(|i| i.password)
+            self.known(e) && self.item(idx(e)).is_some_and(|i| i.password)
         }
         fn is_multiline(&self, e: &El) -> bool {
-            self.item(idx(e)).is_some_and(|i| i.multiline)
+            self.known(e) && self.item(idx(e)).is_some_and(|i| i.multiline)
         }
         fn children(&self, e: &El) -> Result<Vec<El>, ErrorCode> {
-            Ok(self.item(idx(e)).ok_or(ErrorCode::NotFound)?.children.into_iter().map(el).collect())
+            let kids: Vec<El> = self.item(idx(e)).ok_or(ErrorCode::NotFound)?.children.into_iter().map(el).collect();
+            kids.iter().for_each(|k| self.see(k));
+            Ok(kids)
         }
         fn value(&self, e: &El) -> Option<String> {
+            if !self.known(e) { return None; }
             let i = self.item(idx(e))?;
             if i.password {
                 None
@@ -359,7 +396,7 @@ pub(crate) mod mock {
             }
         }
         fn can_value(&self, e: &El) -> bool {
-            self.item(idx(e)).is_some_and(|i| i.can_value)
+            self.known(e) && self.item(idx(e)).is_some_and(|i| i.can_value)
         }
         fn set_value(&self, e: &El, text: &str) -> Result<(), ErrorCode> {
             if self.swallow_sets {
@@ -438,6 +475,8 @@ mod tests {
             invokes: Mutex::new(std::collections::HashMap::new()),
             watchers: Default::default(),
             refuse_watch: false,
+            cold: false,
+            seen: Default::default(),
         }
     }
 
@@ -612,6 +651,67 @@ mod tests {
         assert_eq!(got[0].value, None);
     }
 
+    fn cold_platform() -> UiaPlatform<Mock> {
+        let mut m = app();
+        m.cold = true;
+        UiaPlatform::new(m)
+    }
+
+    #[test]
+    fn the_first_event_for_an_element_still_has_its_real_role_and_id() {
+        // the bus only knows elements it has enumerated; an event must not be described from defaults
+        let p = cold_platform();
+        let (_sub, got) = collect(&p);
+        p.uia.fire("focus", 3);
+        p.uia.fire("value", 1);
+        let got = got.lock().unwrap();
+        assert_eq!((got[0].role.as_deref(), got[0].id.as_deref()), (Some("AXTextArea"), Some("0.2")), "{got:?}");
+        assert_eq!((got[1].role.as_deref(), got[1].title.as_deref()), (Some("AXButton"), Some("Save")), "{got:?}");
+    }
+
+    #[test]
+    fn a_cold_bus_cannot_make_events_say_more_than_a_read_would() {
+        let p = cold_platform();
+        {
+            let mut items = p.uia.items.lock().unwrap();
+            items[2].control = EDIT; // the hidden one is a text field holding text
+            items[2].can_value = true;
+            items[2].value = Some("hidden secret".into());
+        }
+        let (_sub, got) = collect(&p);
+        p.uia.fire("value", 2); // hidden (offscreen)
+        p.uia.fire("value", 4); // the password
+        let got = got.lock().unwrap();
+        assert!(!format!("{got:?}").contains("hidden secret"), "{got:?}");
+        assert!(!format!("{got:?}").contains("s3cret"), "{got:?}");
+        assert!(got.iter().all(|e| e.value.is_none()), "{got:?}");
+        assert_eq!(got.len(), 1, "only the password edit is announced, without text: {got:?}");
+    }
+
+    #[test]
+    fn an_element_outside_the_tree_is_dropped_not_described() {
+        let p = platform();
+        let (_sub, got) = collect(&p);
+        p.uia.fire("value", 99);
+        assert!(got.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn one_change_seen_by_two_listeners_is_one_event_but_a_new_state_is_not_swallowed() {
+        let p = platform();
+        let (_sub, got) = collect(&p);
+        p.uia.fire("value", 3);
+        p.uia.fire("value", 3); // the second listener reporting the same change
+        assert_eq!(got.lock().unwrap().len(), 1);
+        p.uia.items.lock().unwrap()[3].value = Some("héllo!".into());
+        p.uia.fire("value", 3); // same element, new text, straight away: must come through
+        assert_eq!(got.lock().unwrap().len(), 2);
+        assert_eq!(got.lock().unwrap()[1].value.as_deref(), Some("héllo!"));
+        std::thread::sleep(DUPLICATE_WINDOW + Duration::from_millis(50));
+        p.uia.fire("value", 3); // identical state again, but later: a real second change event
+        assert_eq!(got.lock().unwrap().len(), 3);
+    }
+
     #[test]
     fn closing_is_reported_without_an_id_and_unsubscribing_stops_delivery() {
         let p = platform();
@@ -651,6 +751,8 @@ mod tests {
             invokes: Mutex::new(std::collections::HashMap::new()),
             watchers: Default::default(),
             refuse_watch: false,
+            cold: false,
+            seen: Default::default(),
         });
         let t = p.tree("Deep").unwrap();
         let mut depth = 0;

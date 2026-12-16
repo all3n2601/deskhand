@@ -66,9 +66,16 @@ try {
     Check "a never-shown widget is not listed" ($tree -notmatch "Ghost")
     Check "the password is never read" ($tree -notmatch "hunter2")
 
+    # let the fixture finish activating itself first, so "focus stolen" can only mean deskhand did it
+    for ($i = 0; $i -lt 15; $i++) {
+        $d = & $dh doctor 2>&1 | Out-String
+        if ($d -match "active window belongs to $app") { break }
+        Start-Sleep -Seconds 1
+    }
     $out = & $dh append $app --role AXTextField "Ada" 2>&1 | Out-String
     Write-Host "=== append name: $out"
     Check "append to the name field is verified" ($out -match "verified")
+    Check "the append did not steal focus" ($out -notmatch "FOCUS STOLEN")
     $out = & $dh append $app --role AXTextArea "line one" 2>&1 | Out-String
     Write-Host "=== append notes: $out"
     Check "append to the notes view is verified" ($out -match "verified")
