@@ -10,7 +10,21 @@ use deskhand_browser::{bridge_path, BrowserBridge, BrowserPlatform, Composite, S
 use deskhand_mcp::{serve_stdio, Local};
 use deskhand_plugins::{discover, Grants, Permission, PluginHost};
 use deskhand_rpc::{serve_with, Extension};
+#[cfg(not(target_os = "linux"))]
 use deskhand_platform_macos::MacPlatform;
+
+/// The backend for this OS: AT-SPI on Linux, the macOS Accessibility API otherwise.
+#[cfg(target_os = "linux")]
+type Desktop = deskhand_platform_linux::LinuxPlatform;
+#[cfg(not(target_os = "linux"))]
+type Desktop = MacPlatform;
+
+fn desktop() -> Desktop {
+    #[cfg(target_os = "linux")]
+    { deskhand_platform_linux::LinuxPlatform::connect_lazily() }
+    #[cfg(not(target_os = "linux"))]
+    { MacPlatform }
+}
 use deskhand_rpc::{bind, default_audit_path, default_socket_path, verify_audit, Client, FileLog};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -197,7 +211,7 @@ fn main() -> ExitCode {
             serve_stdio(&mut Local(exec::engine_for(FakePlatform::new("TextEdit"), &cli)), stdin, stdout)
                 .map_err(|e| e.to_string())
         } else {
-            serve_stdio(&mut Local(exec::engine_for(MacPlatform, &cli)), stdin, stdout)
+            serve_stdio(&mut Local(exec::engine_for(desktop(), &cli)), stdin, stdout)
                 .map_err(|e| e.to_string())
         };
         return match r {
@@ -222,7 +236,7 @@ fn main() -> ExitCode {
     }
 
     if cli.command == Command::Daemon {
-        let r = if cli.fake { run_daemon(FakePlatform::new("TextEdit"), &cli) } else { run_daemon(MacPlatform, &cli) };
+        let r = if cli.fake { run_daemon(FakePlatform::new("TextEdit"), &cli) } else { run_daemon(desktop(), &cli) };
         return match r {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
@@ -242,7 +256,7 @@ fn main() -> ExitCode {
         } else if cli.fake {
             watch::run_local(&mut exec::engine_for(FakePlatform::new("TextEdit"), &cli), &cli, &mut out)
         } else {
-            watch::run_local(&mut exec::engine_for(MacPlatform, &cli), &cli, &mut out)
+            watch::run_local(&mut exec::engine_for(desktop(), &cli), &cli, &mut out)
         };
         return match r {
             Ok(()) => ExitCode::SUCCESS,
@@ -260,7 +274,7 @@ fn main() -> ExitCode {
     } else if cli.fake {
         exec::run(&mut exec::engine_for(FakePlatform::new("TextEdit"), &cli), &cli, &mut out, &mut err)
     } else {
-        exec::run(&mut exec::engine_for(MacPlatform, &cli), &cli, &mut out, &mut err)
+        exec::run(&mut exec::engine_for(desktop(), &cli), &cli, &mut out, &mut err)
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -1,0 +1,181 @@
+//! The real accessibility bus: AT-SPI over D-Bus, with zbus's blocking API.
+use crate::model::{A11y, AtspiPlatform, El};
+use deskhand_core::{Check, ErrorCode};
+use std::sync::{Arc, Mutex};
+use zbus::blocking::{connection::Builder, Connection};
+use zbus::proxy;
+use zbus::zvariant::OwnedObjectPath;
+
+#[proxy(interface = "org.a11y.Bus", default_service = "org.a11y.Bus", default_path = "/org/a11y/bus")]
+trait A11yBus {
+    fn get_address(&self) -> zbus::Result<String>;
+}
+
+#[proxy(interface = "org.a11y.Status", default_service = "org.a11y.Bus", default_path = "/org/a11y/bus")]
+trait A11yStatus {
+    #[zbus(property)]
+    fn is_enabled(&self) -> zbus::Result<bool>;
+}
+
+#[proxy(interface = "org.a11y.atspi.Accessible", assume_defaults = false)]
+trait Accessible {
+    fn get_children(&self) -> zbus::Result<Vec<(String, OwnedObjectPath)>>;
+    fn get_role_name(&self) -> zbus::Result<String>;
+    fn get_state(&self) -> zbus::Result<Vec<u32>>;
+    fn get_interfaces(&self) -> zbus::Result<Vec<String>>;
+    #[zbus(property)]
+    fn name(&self) -> zbus::Result<String>;
+}
+
+#[proxy(interface = "org.a11y.atspi.Text", assume_defaults = false)]
+trait Text {
+    fn get_text(&self, start: i32, end: i32) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn character_count(&self) -> zbus::Result<i32>;
+}
+
+#[proxy(interface = "org.a11y.atspi.EditableText", assume_defaults = false)]
+trait EditableText {
+    fn insert_text(&self, position: i32, text: &str, length: i32) -> zbus::Result<bool>;
+}
+
+#[proxy(interface = "org.a11y.atspi.Action", assume_defaults = false)]
+trait ActionIface {
+    fn do_action(&self, index: i32) -> zbus::Result<bool>;
+}
+
+const REGISTRY: (&str, &str) = ("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root");
+
+/// A live connection to the accessibility bus.
+pub struct Bus {
+    conn: Connection,
+}
+
+fn unavailable<E>(_: E) -> ErrorCode { ErrorCode::Unavailable }
+
+impl Bus {
+    /// Find the accessibility bus through the session bus, as AT-SPI clients do, and connect to it.
+    pub fn connect() -> Result<Self, String> {
+        let session = Connection::session().map_err(|e| format!("no D-Bus session bus: {e}"))?;
+        let address = A11yBusProxyBlocking::new(&session)
+            .and_then(|p| p.get_address())
+            .map_err(|e| format!("no accessibility bus (is at-spi2-core running?): {e}"))?;
+        let conn = Builder::address(address.as_str())
+            .map_err(|e| format!("bad accessibility bus address: {e}"))?
+            .build()
+            .map_err(|e| format!("cannot connect to the accessibility bus: {e}"))?;
+        Ok(Self { conn })
+    }
+
+    fn accessible(&self, el: &El) -> Option<AccessibleProxyBlocking<'_>> {
+        AccessibleProxyBlocking::builder(&self.conn).destination(el.0.clone()).ok()?.path(el.1.clone()).ok()?.build().ok()
+    }
+}
+
+macro_rules! iface {
+    ($self:ident, $el:ident, $proxy:ident) => {
+        $proxy::builder(&$self.conn).destination($el.0.clone()).ok()?.path($el.1.clone()).ok()?.build().ok()?
+    };
+}
+
+impl A11y for Bus {
+    fn applications(&self) -> Result<Vec<El>, ErrorCode> {
+        let root = (REGISTRY.0.to_string(), REGISTRY.1.to_string());
+        self.children(&root)
+    }
+
+    fn name(&self, el: &El) -> Option<String> { self.accessible(el)?.name().ok() }
+    fn role_name(&self, el: &El) -> Option<String> { self.accessible(el)?.get_role_name().ok() }
+    fn states(&self, el: &El) -> Vec<u32> { self.accessible(el).and_then(|a| a.get_state().ok()).unwrap_or_default() }
+
+    fn interfaces(&self, el: &El) -> Vec<String> {
+        // "org.a11y.atspi.EditableText" -> "EditableText"
+        self.accessible(el).and_then(|a| a.get_interfaces().ok()).unwrap_or_default()
+            .into_iter().filter_map(|i| i.rsplit('.').next().map(String::from)).collect()
+    }
+
+    fn children(&self, el: &El) -> Result<Vec<El>, ErrorCode> {
+        let a = self.accessible(el).ok_or(ErrorCode::NotFound)?;
+        Ok(a.get_children().map_err(unavailable)?.into_iter().map(|(n, p)| (n, p.to_string())).collect())
+    }
+
+    fn text(&self, el: &El) -> Option<String> {
+        let t = iface!(self, el, TextProxyBlocking);
+        let n = t.character_count().ok()?;
+        t.get_text(0, n).ok()
+    }
+
+    fn char_count(&self, el: &El) -> Option<i32> { iface!(self, el, TextProxyBlocking).character_count().ok() }
+
+    fn insert_text(&self, el: &El, at: i32, text: &str) -> Result<bool, ErrorCode> {
+        let t = (|| Some(iface!(self, el, EditableTextProxyBlocking)))().ok_or(ErrorCode::NotFound)?;
+        t.insert_text(at, text, text.chars().count() as i32).map_err(unavailable)
+    }
+
+    fn do_action(&self, el: &El, index: i32) -> Result<bool, ErrorCode> {
+        let a = (|| Some(iface!(self, el, ActionIfaceProxyBlocking)))().ok_or(ErrorCode::NotFound)?;
+        a.do_action(index).map_err(unavailable)
+    }
+
+    fn diagnostics(&self) -> Vec<Check> {
+        let enabled = Connection::session().ok().and_then(|s| A11yStatusProxyBlocking::new(&s).ok()).and_then(|p| p.is_enabled().ok());
+        let apps = self.applications().map(|a| {
+            let names: Vec<String> = a.iter().map(|e| self.name(e).unwrap_or_else(|| "?".into())).collect();
+            format!("{}: {}", names.len(), names.join(", "))
+        });
+        vec![
+            Check::new("accessibility bus", true, "connected"),
+            Check::new(
+                "accessibility enabled",
+                enabled != Some(false),
+                match enabled { Some(true) => "yes".into(), Some(false) => "no: enable it in your desktop's accessibility settings".to_string(), None => "unknown".into() },
+            ),
+            Check::new("applications visible", apps.is_ok(), match apps { Ok(n) => n, Err(e) => e.to_string() }),
+        ]
+    }
+}
+
+/// Connects on first use (and again after a failure), so a daemon can start on a machine whose
+/// accessibility bus is not up yet.
+#[derive(Clone, Default)]
+pub struct LazyBus {
+    inner: Arc<Mutex<Option<Arc<Bus>>>>,
+}
+
+impl LazyBus {
+    fn bus(&self) -> Result<Arc<Bus>, ErrorCode> {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(b) = g.as_ref() {
+            return Ok(Arc::clone(b));
+        }
+        let b = Arc::new(Bus::connect().map_err(unavailable)?);
+        *g = Some(Arc::clone(&b));
+        Ok(b)
+    }
+}
+
+impl A11y for LazyBus {
+    fn applications(&self) -> Result<Vec<El>, ErrorCode> { self.bus()?.applications() }
+    fn name(&self, el: &El) -> Option<String> { self.bus().ok()?.name(el) }
+    fn role_name(&self, el: &El) -> Option<String> { self.bus().ok()?.role_name(el) }
+    fn states(&self, el: &El) -> Vec<u32> { self.bus().map(|b| b.states(el)).unwrap_or_default() }
+    fn interfaces(&self, el: &El) -> Vec<String> { self.bus().map(|b| b.interfaces(el)).unwrap_or_default() }
+    fn children(&self, el: &El) -> Result<Vec<El>, ErrorCode> { self.bus()?.children(el) }
+    fn text(&self, el: &El) -> Option<String> { self.bus().ok()?.text(el) }
+    fn char_count(&self, el: &El) -> Option<i32> { self.bus().ok()?.char_count(el) }
+    fn insert_text(&self, el: &El, at: i32, text: &str) -> Result<bool, ErrorCode> { self.bus()?.insert_text(el, at, text) }
+    fn do_action(&self, el: &El, index: i32) -> Result<bool, ErrorCode> { self.bus()?.do_action(el, index) }
+    fn diagnostics(&self) -> Vec<Check> {
+        match Bus::connect() {
+            Ok(b) => b.diagnostics(),
+            Err(e) => vec![Check::new("accessibility bus", false, e)],
+        }
+    }
+}
+
+/// The Linux desktop backend.
+pub type LinuxPlatform = AtspiPlatform<LazyBus>;
+
+impl LinuxPlatform {
+    pub fn connect_lazily() -> Self { AtspiPlatform::new(LazyBus::default()) }
+}

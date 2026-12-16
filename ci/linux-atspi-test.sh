@@ -1,0 +1,73 @@
+#!/bin/sh
+# Drives a real GTK3 app through the real `deskhand` CLI over AT-SPI.
+# Run inside:  dbus-run-session -- xvfb-run -a sh ci/linux-atspi-test.sh
+set -u
+DH=${DH:-./target/debug/deskhand}
+APP=deskhand-fixture
+fail=0
+
+export NO_AT_BRIDGE=0 GNOME_ACCESSIBILITY=1 GTK_A11Y=atspi
+# turn the accessibility stack on for this session (what a desktop's settings toggle does)
+dbus-send --session --print-reply --dest=org.a11y.Bus /org/a11y/bus \
+  org.freedesktop.DBus.Properties.Set string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 || true
+
+python3 ci/linux/fixture.py &
+FIX=$!
+trap 'kill $FIX 2>/dev/null || true' EXIT
+
+up=0
+for i in $(seq 1 40); do
+  if $DH doctor 2>&1 | grep -q "$APP"; then up=1; break; fi
+  sleep 1
+done
+echo "=== doctor"; $DH doctor 2>&1 || true
+if [ "$up" != 1 ]; then echo "FAIL: the fixture never appeared on the accessibility bus"; exit 1; fi
+
+check() { # name, condition-command...
+  name=$1; shift
+  if "$@" >/dev/null 2>&1; then echo "ok   $name"; else echo "FAIL $name"; fail=1; fi
+}
+
+TREE=$($DH tree $APP 2>&1); echo "=== tree"; echo "$TREE"
+has() { echo "$TREE" | grep -qF -- "$1"; }
+check "a button named Save is found"           has 'AXButton "Save"'
+check "the name field is a text field"         has 'AXTextField "Name"'
+check "the notes view is a text area"          has 'AXTextArea "Notes"'
+check "the label is static text"               has 'AXStaticText "idle"'
+check "a never-shown widget is not listed"     sh -c "! echo '$TREE' | grep -qF Ghost"
+check "the password is never read"             sh -c "! echo '$TREE' | grep -qF hunter2"
+
+OUT=$($DH append $APP --role AXTextField "Ada" 2>&1); echo "=== append name: $OUT"
+check "append to the name field is verified"   sh -c "echo '$OUT' | grep -q verified"
+OUT=$($DH append $APP --role AXTextArea "line one" 2>&1); echo "=== append notes: $OUT"
+check "append to the notes view is verified"   sh -c "echo '$OUT' | grep -q verified"
+TREE=$($DH tree $APP 2>&1)
+check "the name field now holds Ada"           has '"Name" = "Ada"'
+check "the notes view now holds the text"      has '"Notes" = "line one"'
+
+ID=$(echo "$TREE" | grep -F 'AXButton "Save"' | sed 's/^ *\[\([0-9.]*\)\].*/\1/')
+OUT=$($DH press $APP "$ID" 2>&1); echo "=== press Save ($ID): $OUT"
+check "pressing Save is accepted"              sh -c "echo '$OUT' | grep -q 'not read back'"
+sleep 1
+TREE=$($DH tree $APP 2>&1)
+check "the click changed the label"            has 'AXStaticText "clicked"'
+
+PWID=$(echo "$TREE" | grep -F 'AXTextField "Password"' | sed 's/^ *\[\([0-9.]*\)\].*/\1/')
+check "typing into the password field is refused"  sh -c "! $DH append $APP $PWID x"
+check "an unknown app is not_found"            sh -c "$DH tree NoSuchApp 2>&1 | grep -q not_found"
+check "policy blocks a denied app"             sh -c "$DH tree $APP --deny $APP 2>&1 | grep -q policy_blocked"
+
+# the same thing through the daemon: sessions, leases and the audit log
+SOCK=$(mktemp -u)
+AUDIT=$(mktemp -u)
+$DH daemon --socket "$SOCK" --audit "$AUDIT" 2>/dev/null &
+D=$!
+sleep 1
+OUT=$($DH append $APP --role AXTextArea " two" --socket "$SOCK" 2>&1); echo "=== via daemon: $OUT"
+check "append through the daemon is verified"  sh -c "echo '$OUT' | grep -q verified"
+kill $D 2>/dev/null || true
+check "the daemon wrote an audit log"          sh -c "grep -q act.request '$AUDIT'"
+check "and it never recorded the text"         sh -c "! grep -q 'line one' '$AUDIT'"
+
+if [ "$fail" = 0 ]; then echo "ALL LINUX CHECKS PASSED"; else echo "SOME LINUX CHECKS FAILED"; fi
+exit $fail
