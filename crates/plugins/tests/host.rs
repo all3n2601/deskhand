@@ -178,15 +178,18 @@ fn plugins_run_with_a_minimal_environment_in_their_own_directory() {
     let s = client(&h);
     let r = call(&host, &s, "envy", "t", json!({})).unwrap();
     let keys: Vec<String> = r["env"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
-    assert!(keys.contains(&"PATH".to_string()) && keys.contains(&"DESKHAND_PLUGIN".to_string()));
+    // Windows environment names are case-insensitive and Python reports them upper-cased (SYSTEMROOT)
+    let same = |a: &str, b: &str| if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b };
+    let has = |name: &str| keys.iter().any(|k| same(k, name));
+    assert!(has("PATH") && has("DESKHAND_PLUGIN"));
     #[cfg(windows)]
-    assert!(keys.contains(&"SystemRoot".to_string()), "Windows cannot start a process without SystemRoot: {keys:?}");
+    assert!(has("SystemRoot"), "Windows cannot start a process without SystemRoot: {keys:?}");
     assert!(!keys.contains(&"DESKHAND_TEST_SECRET".to_string()), "the daemon's environment must not leak: {keys:?}");
     let allowed = [
         "PATH", "DESKHAND_PLUGIN", "LC_CTYPE", "__CF_USER_TEXT_ENCODING",
         "SystemRoot", "WINDIR", "PATHEXT", "COMSPEC", "SystemDrive", "TEMP", "TMP",
     ];
-    assert!(keys.iter().all(|k| allowed.contains(&k.as_str())), "{keys:?}");
+    assert!(keys.iter().all(|k| allowed.iter().any(|a| same(a, k))), "{keys:?}");
     let cwd = r["cwd"].as_str().unwrap().replace('\\', "/");
     assert!(cwd.ends_with("/envy"), "{cwd}");
     host.shutdown();
