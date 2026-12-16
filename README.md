@@ -2,7 +2,7 @@
 
 A computer-use **engine** for AI agents: native API first, MCP as one adapter on top. The kernel stays small (sense, act, session, policy, trace, metrics); everything else is a capability. See [PLAN.md](PLAN.md) for the architecture and milestones.
 
-**Status: early (M1.5).** macOS only. The accessibility tree read has run against a real app (Finder); verified writes have not yet run against a real app. See [docs/manual-tests.md](docs/manual-tests.md) for exactly what has and has not been checked.
+**Status: early.** macOS and Linux have real-app evidence; Windows UI Automation has a local WinForms run and has not yet been seen in GitHub Actions. See [docs/manual-tests.md](docs/manual-tests.md) for exactly what has and has not been checked.
 
 ## Platforms
 
@@ -10,7 +10,7 @@ A computer-use **engine** for AI agents: native API first, MCP as one adapter on
 | --- | --- | --- |
 | macOS | Accessibility API: tree, verified append, press, events, focus-steal detection | Chrome (verified); Firefox/Zen written, untested |
 | Linux | AT-SPI: tree, verified append, press, change events and focus-steal detection (tested in CI against GTK3 under openbox; focus needs a window manager) | not tested |
-| Windows | not started | not tested |
+| Windows | UI Automation: tree, verified append, press, events, focus detection (local WinForms run; GitHub job not yet observed) | installer written, not tested in a browser |
 
 ## Try it (macOS)
 
@@ -50,7 +50,7 @@ Tools: `read_tree`, `press`, `append_text`, `watch_events`, `doctor`, `metrics`.
 
 `deskhand eval` runs a 22-task suite against an in-memory fake app and scores two simple agents (success, cost, recovery when the UI shifts); every run is recorded as a trace and replayed to prove it reproduces. See [docs/eval.md](docs/eval.md) for what that does and does not show.
 
-The protocol is JSON-RPC 2.0, one JSON message per line, over a unix socket with mode 0600 (default `$DESKHAND_SOCKET`, else `$XDG_RUNTIME_DIR/deskhand.sock`, else the temp dir). `--fake` swaps in an in-memory backend that touches no real apps.
+The protocol is JSON-RPC 2.0, one JSON message per line, over a local `AF_UNIX` socket private to the current user (mode 0600 on Unix, a user-only ACL on Windows). Default path: `$DESKHAND_SOCKET`, else `$XDG_RUNTIME_DIR/deskhand.sock`, else the temp dir. On Windows the path must be under 108 bytes. `--fake` swaps in an in-memory backend that touches no real apps.
 
 Flags: `--json`, `--metrics` (counters to stderr), `--allow a,b`, `--deny a,b`. Your terminal app needs Accessibility permission (System Settings > Privacy & Security > Accessibility).
 
@@ -61,7 +61,8 @@ Flags: `--json`, `--metrics` (counters to stderr), `--allow a,b`, `--deny a,b`. 
 | `crates/core` | types, `Platform` trait, `Policy`, `Engine` (policy, timing, focus-steal detection, metrics), `FakePlatform` for tests |
 | `crates/platform-macos` | macOS Accessibility (AX) backend |
 | `crates/platform-linux` | Linux AT-SPI backend |
-| `crates/rpc` | JSON-RPC protocol, unix-socket server and client |
+| `crates/platform-windows` | Windows UI Automation backend |
+| `crates/rpc` | JSON-RPC protocol, local-socket server and client (AF_UNIX; on Windows the file is private to the current user and the path must be under 108 bytes) |
 | `crates/trace` | trace format (JSONL), recorder, replayer |
 | `crates/eval` | deterministic task suite, scenarios, agents, scoring |
 | `crates/mcp` | MCP server (stdio) over the same engine |

@@ -120,6 +120,7 @@ OPTIONS:
 The daemon owns the policy: pass --allow/--deny to `deskhand daemon`, not to
 client commands (a client that tries is refused). Default socket:
 $DESKHAND_SOCKET, else $XDG_RUNTIME_DIR/deskhand.sock, else <tmpdir>/deskhand.sock.
+On Windows that file is an AF_UNIX socket private to the current user, and the path must be under 108 bytes.
 
 Element ids come from `deskhand tree`. `--role AXTextArea` picks the first
 element with that role instead of an id.";

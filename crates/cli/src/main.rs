@@ -9,20 +9,24 @@ use deskhand_browser::install::{self as binstall, Browser};
 use deskhand_browser::{bridge_path, BrowserBridge, BrowserPlatform, Composite, SitePolicy};
 use deskhand_mcp::{serve_stdio, Local};
 use deskhand_plugins::{discover, Grants, Permission, PluginHost};
-use deskhand_rpc::{serve_with, Extension};
-#[cfg(not(target_os = "linux"))]
+use deskhand_rpc::{serve_with, Extension, Listener};
+#[cfg(target_os = "macos")]
 use deskhand_platform_macos::MacPlatform;
 
-/// The backend for this OS: AT-SPI on Linux, the macOS Accessibility API otherwise.
+/// The backend for this OS: UI Automation on Windows, AT-SPI on Linux, Accessibility on macOS.
+#[cfg(target_os = "windows")]
+type Desktop = deskhand_platform_windows::WindowsPlatform;
 #[cfg(target_os = "linux")]
 type Desktop = deskhand_platform_linux::LinuxPlatform;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 type Desktop = MacPlatform;
 
 fn desktop() -> Desktop {
+    #[cfg(target_os = "windows")]
+    { deskhand_platform_windows::WindowsPlatform::connect() }
     #[cfg(target_os = "linux")]
     { deskhand_platform_linux::LinuxPlatform::connect_lazily() }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     { MacPlatform }
 }
 use deskhand_rpc::{bind, default_audit_path, default_socket_path, verify_audit, Client, FileLog};
@@ -84,7 +88,7 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
 }
 
 /// Start plugins (if asked) and serve until killed.
-fn finish<P: Platform + Send + 'static>(hub: Hub<P>, listener: std::os::unix::net::UnixListener, stop: Arc<AtomicBool>, cli: &Cli) -> Result<(), String> {
+fn finish<P: Platform + Send + 'static>(hub: Hub<P>, listener: Listener, stop: Arc<AtomicBool>, cli: &Cli) -> Result<(), String> {
     let hub = Arc::new(Mutex::new(hub));
     let mut ext: Option<Arc<dyn Extension>> = None;
     if let Some(dir) = &cli.plugins {
@@ -152,12 +156,13 @@ fn run_browser(cli: &Cli, install: bool) -> Result<(), String> {
         None => browser.manifest_dir().ok_or("cannot work out the browser's manifest directory (HOME is not set); pass --dir")?,
     };
     if !install {
-        let removed = binstall::uninstall(&dir)?;
+        let removed = binstall::uninstall(browser, &dir)?;
         println!("{}", if removed { format!("removed {}/{}.json", dir.display(), binstall::HOST_NAME) } else { "nothing to remove".to_string() });
         return Ok(());
     }
+    let host_name = if cfg!(windows) { "deskhand-browser-host.exe" } else { "deskhand-browser-host" };
     let built = std::env::current_exe().map_err(|e| e.to_string())?
-        .parent().ok_or("cannot find the install directory")?.join("deskhand-browser-host");
+        .parent().ok_or("cannot find the install directory")?.join(host_name);
     let host_dir = match &cli.host_dir {
         Some(d) => PathBuf::from(d),
         None => binstall::default_host_dir().ok_or("cannot work out where to install the host (HOME is not set); pass --host-dir")?,

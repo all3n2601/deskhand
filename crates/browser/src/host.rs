@@ -1,8 +1,8 @@
 //! The native-messaging host: a relay between the browser (length-prefixed JSON on stdio)
 //! and the daemon's bridge socket (one JSON message per line). It holds no state and makes no
 //! decisions: policy, leases and auditing all live in the daemon.
+use deskhand_rpc::Stream;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 /// Chrome refuses native-host messages over 1 MiB, and so do we in the other direction.
@@ -41,7 +41,7 @@ pub fn write_frame(w: &mut impl Write, body: &[u8]) -> io::Result<()> {
 pub fn relay(
     mut from_browser: impl Read + Send + 'static,
     mut to_browser: impl Write + Send + 'static,
-    daemon: UnixStream,
+    daemon: Stream,
 ) -> io::Result<()> {
     let mut to_daemon = daemon.try_clone()?;
     let shutdown = daemon.try_clone()?;
@@ -76,10 +76,10 @@ pub fn relay(
 }
 
 /// Connect to the daemon's bridge, retrying briefly so a browser started at the same time as the daemon works.
-pub fn connect(path: &Path, tries: u32) -> io::Result<UnixStream> {
+pub fn connect(path: &Path, tries: u32) -> io::Result<Stream> {
     let mut last = io::Error::new(io::ErrorKind::NotFound, "no attempts");
     for i in 0..tries {
-        match UnixStream::connect(path) {
+        match Stream::connect(path) {
             Ok(s) => return Ok(s),
             Err(e) => last = e,
         }
@@ -138,7 +138,7 @@ mod tests {
 
     #[test]
     fn relay_translates_framing_both_ways() {
-        let (daemon_end, host_end) = UnixStream::pair().unwrap();
+        let (daemon_end, host_end) = Stream::pair().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let out = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
         let h = std::thread::spawn({
@@ -175,7 +175,7 @@ mod tests {
 
     #[test]
     fn relay_rejects_a_browser_that_sends_non_json() {
-        let (_daemon_end, host_end) = UnixStream::pair().unwrap();
+        let (_daemon_end, host_end) = Stream::pair().unwrap();
         let mut bad = vec![];
         write_frame(&mut bad, b"not json").unwrap();
         assert!(relay(Cursor::new(bad), io::sink(), host_end).is_err());

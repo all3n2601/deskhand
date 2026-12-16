@@ -1,8 +1,8 @@
 //! macOS Accessibility backend. Written from Apple's public AX docs.
 //! Element ids are child-index paths from the app root, e.g. "0.2.1".
-use deskhand_core::{Action, Check, ErrorCode, EventSink, Node, Outcome, Platform, Subscription};
+use deskhand_core::{Action, Check, ErrorCode, Node, Outcome, Platform};
 #[cfg(target_os = "macos")]
-use deskhand_core::{child_id, parse_path, snippet, ElementId, Event, EventKind};
+use deskhand_core::{child_id, parse_path, snippet, ElementId, Event, EventKind, EventSink, Subscription};
 
 /// Safety valve: stop walking after this many nodes (huge web views).
 #[cfg(target_os = "macos")]

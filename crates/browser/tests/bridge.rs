@@ -4,8 +4,8 @@ use deskhand_core::{
     Action, ElementId, Engine, ErrorCode, Event, EventKind, EventSink, FakePlatform, Platform, Policy,
 };
 use serde_json::{json, Value};
+use deskhand_rpc::Stream;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
@@ -53,8 +53,8 @@ struct Page {
 
 /// Connect as a host, say hello, and answer commands until the socket closes.
 /// Returns a writer handle for pushing events, and the shared page state.
-fn fake_extension(rig: &Rig, browser: &str) -> (UnixStream, Arc<Page>) {
-    let s = UnixStream::connect(&rig.path).unwrap();
+fn fake_extension(rig: &Rig, browser: &str) -> (Stream, Arc<Page>) {
+    let s = Stream::connect(&rig.path).unwrap();
     let mut w = s.try_clone().unwrap();
     writeln!(w, "{}", json!({"type": "hello", "browser": browser})).unwrap();
     let page = Arc::new(Page {
@@ -201,11 +201,11 @@ fn a_closed_browser_stops_answering_and_pending_calls_fail_fast() {
 fn only_known_browsers_can_attach_and_a_newer_connection_replaces_an_older_one() {
     let rig = Rig::new("names");
     // a host may not register under a name of its choosing (it could shadow a desktop app)
-    let s = UnixStream::connect(&rig.path).unwrap();
+    let s = Stream::connect(&rig.path).unwrap();
     writeln!(&s, "{}", json!({"type": "hello", "browser": "Finder"})).unwrap();
     std::thread::sleep(Duration::from_millis(150));
     assert!(rig.bridge.names().is_empty());
-    let s2 = UnixStream::connect(&rig.path).unwrap();
+    let s2 = Stream::connect(&rig.path).unwrap();
     writeln!(&s2, "{}", json!({"type": "hello", "browser": "chrome", "name": "Finder"})).unwrap();
     wait_attached(&rig, "Chrome");
     assert_eq!(rig.bridge.names(), ["Chrome"], "the name comes from the closed list, not from the host");

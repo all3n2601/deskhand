@@ -1,6 +1,8 @@
 # Continuing deskhand on Windows
 
-Handoff for whoever picks up the Windows (UI Automation) work. Written on 2026-12-16 from a Mac, where none of the Windows code could be run or tested, so everything below about Windows is a plan, not a result.
+> **Status (2026-12-16): this work has been done.** The Windows backend, the `AF_UNIX` daemon socket with ACLs and the Windows CI jobs are in `main`. What was proven, what was not, and the decisions that are now load-bearing are in [WINDOWS-handback.md](WINDOWS-handback.md). The text below is the original plan; where it says something "does not compile on Windows yet", that is no longer true.
+
+Handoff for whoever picks up the Windows (UI Automation) work. Written on 2026-12-16 from a Mac, where none of the Windows code could be run or tested, so everything below about Windows was a plan, not a result when it was written.
 
 ## Start here: `main` is old
 
