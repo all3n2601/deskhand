@@ -14,6 +14,11 @@ dbus-send --session --print-reply --dest=org.a11y.Bus /org/a11y/bus \
 # a window manager, so a window can be "active" (without one nothing has focus and focus detection is blind)
 openbox >/dev/null 2>&1 &
 WM=$!
+# the window must open after the manager is running, or it is never managed and never gets focus
+for i in $(seq 1 20); do
+  xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q "window id" && break
+  sleep 0.5
+done
 python3 ci/linux/fixture.py &
 FIX=$!
 trap 'kill $FIX $WM 2>/dev/null || true' EXIT
