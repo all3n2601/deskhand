@@ -72,3 +72,8 @@ Result: **passed** on the dev Mac (macOS 27.2.1, Apple silicon), run 2026-12-16 
 
 ## Findings that feed the plan
 - Wire format: the text form is ~24% smaller than JSON on the Finder tree (one sample). Plan: text is the model-facing default, JSON stays for SDKs. Re-check on a web view and a dense app before locking it in.
+
+### M7b: Linux events and focus (in CI)
+- Same environment plus `openbox` (started first; the fixture opens only once it is managing windows, otherwise the window is never focused). Checks, all in `ci/linux-atspi-test.sh`: `doctor` reports the fixture as the active window; `deskhand watch --json` prints a `value_changed` event with the Name field's tree id and new text while `append` edits it; six extra `watch` runs against a daemon leave its thread count unchanged.
+- Found along the way: the focus check failed once when the window opened before the window manager was ready (test setup race, fixed). The leak check was proven to bite: with the wake-up on cancel removed, the daemon went from 6 to 18 threads and CI failed.
+- Caveats: one Ubuntu image, one GTK3 app, X11 under Xvfb. Wayland compositors and other toolkits are untested. Whether an app emits events depends on it registering with AT-SPI.
