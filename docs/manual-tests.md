@@ -63,5 +63,12 @@ Result: **passed** on the dev Mac (macOS 27.2.1, Apple silicon), run 2026-12-16 
 - `file://` pages cannot be scripted unless the extension is given "Allow access to file URLs"; the live run used HTTP.
 - Not tested: Firefox/Zen, a signed-in everyday Chrome, multiple windows, tab switching, iframes, long-lived service-worker restarts, the Chrome Web Store/AMO paths.
 
+### M7: Linux AT-SPI (in CI, not on a person's desktop)
+- Environment: GitHub `ubuntu-latest`, `at-spi2-core`, Xvfb, `dbus-run-session`, a Python GTK3 fixture (`ci/linux/fixture.py`: name field, password field, multi-line notes, a label, a Save button, an unshown button). Driven with the real `deskhand` CLI and daemon by `ci/linux-atspi-test.sh`.
+- Passing: the app appears on the accessibility bus; the tree has the right roles; **verified** append into a `GtkEntry` and a `GtkTextView`; the daemon path with its audit log (text never recorded); pressing Save changes the label; the password is neither read nor writable; a never-shown widget is absent; an unknown app is `not_found`; policy blocks a denied app.
+- Found by running it: GTK3 on current Ubuntu reports buttons with the role name `button`, not the `push button` I had assumed, so Save first showed up as a plain group. Fixed, and the CI job prints the toolkit's own role names so this stays checkable.
+- Also found in CI: a Linux-only race ("text file busy") when a plugin binary is executed right after being written. The plugin host now retries briefly.
+- Not tested: Qt, GTK4, Electron, Wayland sessions, a real GNOME/KDE desktop, large trees (the walk makes several D-Bus calls per element; speed is unmeasured), `doctor` against a real desktop.
+
 ## Findings that feed the plan
 - Wire format: the text form is ~24% smaller than JSON on the Finder tree (one sample). Plan: text is the model-facing default, JSON stays for SDKs. Re-check on a web view and a dense app before locking it in.

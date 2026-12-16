@@ -4,6 +4,14 @@ A computer-use **engine** for AI agents: native API first, MCP as one adapter on
 
 **Status: early (M1.5).** macOS only. The accessibility tree read has run against a real app (Finder); verified writes have not yet run against a real app. See [docs/manual-tests.md](docs/manual-tests.md) for exactly what has and has not been checked.
 
+## Platforms
+
+| | desktop apps | web pages (extension) |
+| --- | --- | --- |
+| macOS | Accessibility API: tree, verified append, press, events, focus-steal detection | Chrome (verified); Firefox/Zen written, untested |
+| Linux | AT-SPI: tree, verified append, press (tested in CI against GTK3). No events or focus detection yet | not tested |
+| Windows | not started | not tested |
+
 ## Try it (macOS)
 
 ```sh
@@ -52,6 +60,7 @@ Flags: `--json`, `--metrics` (counters to stderr), `--allow a,b`, `--deny a,b`. 
 | --- | --- |
 | `crates/core` | types, `Platform` trait, `Policy`, `Engine` (policy, timing, focus-steal detection, metrics), `FakePlatform` for tests |
 | `crates/platform-macos` | macOS Accessibility (AX) backend |
+| `crates/platform-linux` | Linux AT-SPI backend |
 | `crates/rpc` | JSON-RPC protocol, unix-socket server and client |
 | `crates/trace` | trace format (JSONL), recorder, replayer |
 | `crates/eval` | deterministic task suite, scenarios, agents, scoring |
