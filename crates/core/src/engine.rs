@@ -1,0 +1,408 @@
+use crate::{Action, Api, Check, ElementId, ErrorCode, Metrics, Node, Outcome, PixelProvider, Platform, Policy};
+use std::collections::HashMap;
+use std::time::Instant;
+
+/// Wraps a `Platform` with policy, timing, focus-steal detection and metrics.
+/// Every read and action goes through here, so the counters are honest.
+pub struct Engine<P: Platform> {
+    pub platform: P,
+    pub policy: Policy,
+    pub metrics: Metrics,
+    self_heal: bool,
+    /// The last tree this engine served for each app: what an id was *supposed* to mean.
+    served: HashMap<String, Node>,
+    pixels: Option<Box<dyn PixelProvider>>,
+}
+
+/// What an element looked like when it was read: enough to find it again.
+struct Expected {
+    role: String,
+    title: String,
+    /// Which one of the `count` look-alikes (same role and title), in tree order.
+    nth: usize,
+    count: usize,
+}
+
+impl<P: Platform> Engine<P> {
+    pub fn new(platform: P, policy: Policy) -> Self {
+        Self { platform, policy, metrics: Metrics::default(), self_heal: false, served: HashMap::new(), pixels: None }
+    }
+
+    /// Opt in to self-heal: before each element action, re-read the app and, if the element the
+    /// agent meant has moved, act on it where it is now. Costs one extra tree read per action.
+    /// Never guesses: if the element is gone or several candidates fit equally well, the action is refused.
+    pub fn with_self_heal(mut self, on: bool) -> Self { self.self_heal = on; self }
+
+    /// Register a fallback for apps whose accessibility tree comes back empty.
+    pub fn with_pixels(mut self, provider: Box<dyn PixelProvider>) -> Self { self.pixels = Some(provider); self }
+
+    fn expected(&self, app: &str, id: &str) -> Option<Expected> {
+        let tree = self.served.get(app)?;
+        let node = tree.find_by_id(id)?;
+        let all = tree.all_matching(&node.role, &node.title);
+        let nth = all.iter().position(|n| n.id == node.id)?;
+        Some(Expected { role: node.role.clone(), title: node.title.clone(), nth, count: all.len() })
+    }
+
+    /// Work out which id to act on. `Ok(None)` = unchanged; `Ok(Some(new))` = healed to `new`.
+    fn heal(&mut self, app: &str, id: &str) -> Result<Option<String>, ErrorCode> {
+        let Some(exp) = self.expected(app, id) else { return Ok(None) }; // never read through us: nothing to compare with
+        self.metrics.heal_reads += 1;
+        let fresh = self.platform.tree(app)?;
+        let found = fresh.all_matching(&exp.role, &exp.title);
+        let target = if found.len() == exp.count {
+            found.get(exp.nth).copied() // the same set of look-alikes: take the same one in order
+        } else if exp.count == 1 && found.len() == 1 {
+            found.first().copied() // it was unique and still is: wherever it went, it is this one
+        } else {
+            None // several candidates and no way to tell which: do not guess
+        };
+        let result = match target {
+            Some(n) if n.id == id => None,
+            Some(n) => Some(n.id.clone()),
+            None => {
+                self.metrics.heal_refusals += 1;
+                return Err(ErrorCode::NotFound);
+            }
+        };
+        // `served` is deliberately left alone: it is what the *agent* last saw, and the agent keeps
+        // using ids from that read until it reads again. Only a real `tree()` call moves that frame.
+        Ok(result)
+    }
+
+    /// Daemon-level policy check (counts a block). Used by callers that go around `tree`/`act`.
+    pub fn check(&mut self, app: &str) -> Result<(), ErrorCode> {
+        if self.policy.allows(app) {
+            Ok(())
+        } else {
+            self.metrics.policy_blocks += 1;
+            Err(ErrorCode::PolicyBlocked)
+        }
+    }
+
+    pub fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> {
+        self.check(app)?;
+        let t0 = Instant::now();
+        let mut node = self.platform.tree(app)?;
+        if node.children.is_empty() {
+            if let Some(pixels) = &self.pixels {
+                // the platform sees nothing: ask the fallback, and say clearly where the answer came from
+                let mut kids = pixels.read(app)?;
+                for k in &mut kids { k.id = String::new(); }
+                node.children = vec![Node::new("", "AXPixelRegion").with_title("read from pixels, read-only").with_children(kids)];
+                node.assign_ids();
+                self.metrics.pixel_fallbacks += 1;
+            }
+        }
+        if self.self_heal { self.served.insert(app.to_string(), node.clone()); }
+        self.metrics.reads += 1;
+        self.metrics.read_ms += t0.elapsed().as_millis() as u64;
+        self.metrics.read_bytes += node.render().len() as u64;
+        Ok(node)
+    }
+
+    pub fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
+        self.check(app)?;
+        let mut healed_from = None;
+        let mut action = action.clone();
+        if self.self_heal {
+            let id = match &action { Action::Click(ElementId(i)) | Action::AppendText(ElementId(i), _) => i.clone() };
+            if let Some(new) = self.heal(app, &id)? {
+                healed_from = Some(id);
+                self.metrics.heals += 1;
+                action = match action {
+                    Action::Click(_) => Action::Click(ElementId(new)),
+                    Action::AppendText(_, t) => Action::AppendText(ElementId(new), t),
+                };
+            }
+        }
+        let action = &action;
+        let before = self.platform.frontmost();
+        let t0 = Instant::now();
+        let result = self.platform.act(app, action);
+        let ms = t0.elapsed().as_millis() as u64;
+        let after = self.platform.frontmost();
+
+        self.metrics.actions += 1;
+        self.metrics.action_ms += ms;
+        let stolen = matches!((&before, &after), (Some(b), Some(a)) if a != b);
+        if stolen {
+            self.metrics.focus_steals += 1;
+        }
+        match result {
+            Ok(mut o) => {
+                o.elapsed_ms = ms;
+                o.focus_stolen = stolen;
+                if let Some(old) = healed_from {
+                    o.summary = format!("{} (healed from {old})", o.summary);
+                    o.healed_from = Some(old);
+                }
+                if !o.verified {
+                    self.metrics.unverified_actions += 1;
+                }
+                Ok(o)
+            }
+            Err(e) => {
+                if e == ErrorCode::VerifyFailed {
+                    self.metrics.verify_failures += 1;
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+impl<P: Platform> Api for Engine<P> {
+    fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { Engine::tree(self, app) }
+    fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { Engine::act(self, app, action) }
+    fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Ok(self.platform.diagnostics()) }
+    fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Ok(self.metrics.clone()) }
+}
+
+#[cfg(test)]
+mod heal_tests {
+    use super::*;
+    use crate::{FakePlatform, Node};
+
+    /// A window with a "Safe" button (appends "safe" to the log) and a log. After one action, an
+    /// "Ad" button appears at the top, so every id below it moves down by one.
+    fn app(extra_drift: bool) -> FakePlatform {
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_children(vec![
+            Node::new("", "AXButton").with_title("Safe"),
+            Node::new("", "AXTextArea").with_title("Log").with_value(""),
+        ])]);
+        t.assign_ids();
+        let p = FakePlatform::with_tree("App", t).on_click_named("Safe", "Log", "safe;").on_click_named("Ad", "Log", "AD;");
+        if extra_drift {
+            p.drift_after(1, |t| {
+                t.children[0].children.insert(0, Node::new("", "AXButton").with_title("Ad"));
+                t.assign_ids();
+            })
+        } else { p }
+    }
+
+    fn click(id: &str) -> Action { Action::Click(ElementId(id.into())) }
+    fn log(e: &mut Engine<FakePlatform>) -> String {
+        e.platform.tree("App").unwrap().find("AXTextArea", Some("Log")).unwrap().value.clone().unwrap_or_default()
+    }
+
+    #[test]
+    fn without_self_heal_a_stale_id_acts_on_the_wrong_element() {
+        let mut e = Engine::new(app(true), Policy::deny(vec![]));
+        let t = e.tree("App").unwrap();
+        let safe = t.find("AXButton", Some("Safe")).unwrap().id.clone();
+        assert_eq!(safe, "0.0");
+        e.act("App", &click(&safe)).unwrap(); // fine, and now the UI moves
+        let o = e.act("App", &click(&safe)).unwrap(); // the same id now names the Ad button
+        assert!(o.healed_from.is_none());
+        assert_eq!(log(&mut e), "safe;AD;", "the second click landed on the advert");
+    }
+
+    #[test]
+    fn with_self_heal_the_stale_id_is_redirected_to_the_element_that_was_meant() {
+        let mut e = Engine::new(app(true), Policy::deny(vec![])).with_self_heal(true);
+        let t = e.tree("App").unwrap();
+        let safe = t.find("AXButton", Some("Safe")).unwrap().id.clone();
+        let first = e.act("App", &click(&safe)).unwrap();
+        assert!(first.healed_from.is_none(), "nothing had moved yet");
+        let second = e.act("App", &click(&safe)).unwrap();
+        assert_eq!(second.healed_from.as_deref(), Some("0.0"));
+        assert!(second.summary.contains("healed from 0.0"), "{}", second.summary);
+        assert_eq!(log(&mut e), "safe;safe;", "it clicked Safe, where Safe is now");
+        assert_eq!((e.metrics.heals, e.metrics.heal_refusals, e.metrics.heal_reads), (1, 0, 2));
+    }
+
+    #[test]
+    fn an_element_that_is_gone_is_refused_not_replaced_by_its_neighbour() {
+        let mut e = Engine::new(app(false), Policy::deny(vec![])).with_self_heal(true);
+        e.tree("App").unwrap();
+        // the Safe button disappears
+        {
+            let mut t = e.platform.tree("App").unwrap();
+            t.children[0].children.remove(0);
+            t.assign_ids();
+            e.platform = FakePlatform::with_tree("App", t);
+        }
+        assert_eq!(e.act("App", &click("0.0")).unwrap_err(), ErrorCode::NotFound);
+        assert_eq!(e.metrics.heal_refusals, 1);
+        assert_eq!(log(&mut e), "", "and nothing else was clicked instead");
+    }
+
+    #[test]
+    fn look_alikes_that_changed_in_number_are_ambiguous_and_refused() {
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_children(vec![
+            Node::new("", "AXButton").with_title("Delete"),
+            Node::new("", "AXButton").with_title("Delete"),
+        ])]);
+        t.assign_ids();
+        let mut e = Engine::new(FakePlatform::with_tree("App", t.clone()), Policy::deny(vec![])).with_self_heal(true);
+        e.tree("App").unwrap(); // two Deletes; the agent means the second
+        t.children[0].children.remove(1); // now there is one, and it is the first: which was meant?
+        e.platform = FakePlatform::with_tree("App", t);
+        assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::NotFound);
+        assert_eq!(e.metrics.heal_refusals, 1);
+    }
+
+    #[test]
+    fn same_number_of_look_alikes_keeps_their_order() {
+        let mk = |banner: bool| {
+            let mut kids = vec![Node::new("", "AXButton").with_title("Row"), Node::new("", "AXButton").with_title("Row"), Node::new("", "AXTextArea").with_title("Log").with_value("")];
+            if banner { kids.insert(0, Node::new("", "AXGroup")); }
+            let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_children(kids)]);
+            t.assign_ids();
+            t
+        };
+        let mut e = Engine::new(FakePlatform::with_tree("App", mk(false)), Policy::deny(vec![])).with_self_heal(true);
+        e.tree("App").unwrap();
+        e.platform = FakePlatform::with_tree("App", mk(true));
+        let o = e.act("App", &click("0.1")).unwrap(); // the SECOND Row, which is now 0.2
+        assert_eq!(o.healed_from.as_deref(), Some("0.1"));
+        assert!(o.summary.contains("0.2"), "{}", o.summary);
+    }
+
+    #[test]
+    fn the_agents_own_read_stays_the_reference_across_several_healed_actions() {
+        // three buttons read once; the UI shifts after the first click; the 2nd and 3rd old ids must
+        // each still be matched against what the agent saw, not against the UI's new numbering
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_children(vec![
+            Node::new("", "AXButton").with_title("A"),
+            Node::new("", "AXButton").with_title("B"),
+            Node::new("", "AXButton").with_title("C"),
+            Node::new("", "AXTextArea").with_title("Log").with_value(""),
+        ])]);
+        t.assign_ids();
+        let p = FakePlatform::with_tree("App", t)
+            .on_click_named("A", "Log", "a;").on_click_named("B", "Log", "b;").on_click_named("C", "Log", "c;")
+            .drift_after(1, |t| { t.children[0].children.insert(0, Node::new("", "AXGroup")); t.assign_ids(); });
+        let mut e = Engine::new(p, Policy::deny(vec![])).with_self_heal(true);
+        let seen = e.tree("App").unwrap();
+        let ids: Vec<String> = ["A", "B", "C"].iter().map(|n| seen.find("AXButton", Some(n)).unwrap().id.clone()).collect();
+        for id in &ids { e.act("App", &click(id)).unwrap(); }
+        assert_eq!(log(&mut e), "a;b;c;");
+        assert_eq!(e.metrics.heals, 2, "the first click came before the drift");
+    }
+
+    #[test]
+    fn nothing_to_compare_with_means_no_healing_and_no_extra_reads() {
+        let mut e = Engine::new(app(false), Policy::deny(vec![])).with_self_heal(true);
+        e.act("App", &click("0.0")).unwrap(); // never read through this engine
+        assert_eq!((e.metrics.heal_reads, e.metrics.heals), (0, 0));
+    }
+
+    #[test]
+    fn it_is_off_by_default_and_costs_nothing_when_off() {
+        let mut e = Engine::new(app(false), Policy::deny(vec![]));
+        e.tree("App").unwrap();
+        e.act("App", &click("0.0")).unwrap();
+        assert_eq!((e.metrics.heal_reads, e.metrics.heals), (0, 0));
+    }
+
+    struct Words(Vec<&'static str>);
+    impl PixelProvider for Words {
+        fn read(&self, _app: &str) -> Result<Vec<Node>, ErrorCode> {
+            Ok(self.0.iter().map(|w| Node::new("", "AXStaticText").with_value(*w)).collect())
+        }
+    }
+    struct Boom;
+    impl PixelProvider for Boom {
+        fn read(&self, _: &str) -> Result<Vec<Node>, ErrorCode> { panic!("must not be called when the tree has content") }
+    }
+
+    #[test]
+    fn an_empty_tree_falls_back_to_the_pixel_provider_and_says_so() {
+        let empty = FakePlatform::with_tree("Game", Node::new("", "AXApplication"));
+        let mut e = Engine::new(empty, Policy::deny(vec![])).with_pixels(Box::new(Words(vec!["Start", "Quit"])));
+        let t = e.tree("Game").unwrap();
+        let region = &t.children[0];
+        assert_eq!((region.role.as_str(), region.id.as_str()), ("AXPixelRegion", "0"));
+        assert!(region.title.contains("read-only"));
+        assert_eq!(region.children[1].value.as_deref(), Some("Quit"));
+        assert_eq!(region.children[1].id, "0.1");
+        assert_eq!(e.metrics.pixel_fallbacks, 1);
+    }
+
+    #[test]
+    fn the_fallback_is_only_for_empty_trees() {
+        let mut e = Engine::new(FakePlatform::new("App"), Policy::deny(vec![])).with_pixels(Box::new(Boom));
+        assert!(e.tree("App").unwrap().find("AXTextArea", None).is_some());
+        assert_eq!(e.metrics.pixel_fallbacks, 0);
+        // and without a provider an empty tree stays empty (no invented content)
+        let mut e = Engine::new(FakePlatform::with_tree("Game", Node::new("", "AXApplication")), Policy::deny(vec![]));
+        assert!(e.tree("Game").unwrap().children.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ElementId, FakePlatform};
+
+    fn append(id: &str, t: &str) -> Action { Action::AppendText(ElementId(id.into()), t.into()) }
+
+    #[test]
+    fn policy_blocks_before_touching_platform() {
+        let mut e = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec!["TextEdit".into()]));
+        assert_eq!(e.tree("TextEdit").unwrap_err(), ErrorCode::PolicyBlocked);
+        assert_eq!(e.act("TextEdit", &append("0.1", "x")).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert_eq!(e.metrics.policy_blocks, 2);
+        assert_eq!(e.metrics.reads + e.metrics.actions, 0);
+    }
+
+    #[test]
+    fn broken_policy_blocks_everything() {
+        let mut e = Engine::new(FakePlatform::new("TextEdit"), Policy::broken());
+        assert_eq!(e.tree("TextEdit").unwrap_err(), ErrorCode::PolicyBlocked);
+    }
+
+    #[test]
+    fn verified_append_reports_diff_and_no_steal() {
+        let mut e = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![]));
+        let o = e.act("TextEdit", &append("0.1", "hello")).unwrap();
+        assert!(o.verified && !o.focus_stolen);
+        assert_eq!(o.before.as_deref(), Some(""));
+        assert_eq!(o.after.as_deref(), Some("hello"));
+        assert_eq!(e.metrics.focus_steals, 0);
+        assert_eq!(e.tree("TextEdit").unwrap().find_by_id("0.1").unwrap().value.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn focus_steal_is_counted() {
+        let mut p = FakePlatform::new("TextEdit");
+        p.steal_focus = true;
+        let mut e = Engine::new(p, Policy::deny(vec![]));
+        let o = e.act("TextEdit", &append("0.1", "x")).unwrap();
+        assert!(o.focus_stolen);
+        assert_eq!(e.metrics.focus_steals, 1);
+    }
+
+    #[test]
+    fn verify_failure_is_counted() {
+        let mut p = FakePlatform::new("TextEdit");
+        p.corrupt_writes = true;
+        let mut e = Engine::new(p, Policy::deny(vec![]));
+        assert_eq!(e.act("TextEdit", &append("0.1", "x")).unwrap_err(), ErrorCode::VerifyFailed);
+        assert_eq!(e.metrics.verify_failures, 1);
+    }
+
+    #[test]
+    fn click_is_counted_unverified() {
+        let mut e = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![]));
+        let o = e.act("TextEdit", &Action::Click(ElementId("0.0".into()))).unwrap();
+        assert!(!o.verified);
+        assert_eq!(e.metrics.unverified_actions, 1);
+    }
+
+    #[test]
+    fn missing_element_is_not_found() {
+        let mut e = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![]));
+        assert_eq!(e.act("TextEdit", &append("9.9", "x")).unwrap_err(), ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn reads_are_counted() {
+        let mut e = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![]));
+        e.tree("TextEdit").unwrap();
+        assert_eq!(e.metrics.reads, 1);
+        assert!(e.metrics.read_bytes > 0);
+    }
+}

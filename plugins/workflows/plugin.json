@@ -1,0 +1,14 @@
+{
+  "name": "workflows",
+  "version": "0.1.0",
+  "protocol": 1,
+  "command": ["./deskhand-plugin-workflows"],
+  "permissions": ["read_tree", "act"],
+  "tools": [
+    {"name": "from_trace", "description": "Turn a recorded trace into a saved workflow: {name, trace (JSONL text), params?: {literal: param}}"},
+    {"name": "list", "description": "Names of saved workflows"},
+    {"name": "get", "description": "A saved workflow: {name}"},
+    {"name": "delete", "description": "Delete a saved workflow: {name}"},
+    {"name": "run", "description": "Run a saved workflow: {name, params?: {param: value}}"}
+  ]
+}

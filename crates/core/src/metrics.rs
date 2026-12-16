@@ -1,0 +1,25 @@
+use serde::{Deserialize, Serialize};
+
+/// Counters the plan's benchmarks read from. Plain integers; the engine owns them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Metrics {
+    pub reads: u64,
+    pub read_bytes: u64,
+    pub read_ms: u64,
+    pub actions: u64,
+    pub action_ms: u64,
+    pub unverified_actions: u64,
+    pub verify_failures: u64,
+    pub focus_steals: u64,
+    pub policy_blocks: u64,
+    /// Audit entries that could not be written after the fact (the action had already run).
+    pub audit_failures: u64,
+    /// Actions redirected to a different element id by self-heal.
+    pub heals: u64,
+    /// Actions refused because the element could not be re-found unambiguously.
+    pub heal_refusals: u64,
+    /// Extra tree reads self-heal spent (the cost of the safety).
+    pub heal_reads: u64,
+    /// Trees served from a `PixelProvider` because the platform returned an empty one.
+    pub pixel_fallbacks: u64,
+}

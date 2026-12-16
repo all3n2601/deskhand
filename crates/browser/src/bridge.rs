@@ -1,0 +1,267 @@
+//! The daemon's end of the bridge: a socket that browser hosts connect to, and a per-browser
+//! connection that turns "ask the extension" into a blocking call with a timeout.
+use crate::site::SitePolicy;
+use deskhand_core::{ErrorCode, Event, EventKind, EventSink, Subscription};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// How long a command waits for the extension before we call the browser unavailable.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `$DESKHAND_BRIDGE`, else `deskhand-bridge.sock` beside the daemon socket's default directory.
+pub fn bridge_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("DESKHAND_BRIDGE") {
+        return PathBuf::from(p);
+    }
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    dir.join("deskhand-bridge.sock")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Tab {
+    pub tab: i64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub active: bool,
+}
+
+type Pending = Result<Value, String>;
+
+/// One connected browser.
+pub struct Conn {
+    pub name: String,
+    writer: Mutex<UnixStream>,
+    pending: Mutex<HashMap<u64, Sender<Pending>>>,
+    next: AtomicU64,
+    sinks: Mutex<Vec<(u64, EventSink)>>,
+    next_sink: AtomicU64,
+    tabs: Mutex<Vec<Tab>>,
+    alive: AtomicBool,
+    sites: SitePolicy,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|p| p.into_inner()) }
+
+impl Conn {
+    pub fn alive(&self) -> bool { self.alive.load(Ordering::SeqCst) }
+
+    /// Send a command and wait for its answer. `cmd` is an object; the request id is added here.
+    pub fn call(&self, mut cmd: Value) -> Result<Value, ErrorCode> {
+        if !self.alive() { return Err(ErrorCode::Unavailable); }
+        let id = self.next.fetch_add(1, Ordering::SeqCst);
+        cmd["id"] = json!(id);
+        let (tx, rx) = channel();
+        lock(&self.pending).insert(id, tx);
+        let line = format!("{cmd}\n");
+        if lock(&self.writer).write_all(line.as_bytes()).is_err() {
+            lock(&self.pending).remove(&id);
+            return Err(ErrorCode::Unavailable);
+        }
+        let r = rx.recv_timeout(CALL_TIMEOUT);
+        lock(&self.pending).remove(&id);
+        match r {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(code)) => Err(ErrorCode::from_code(&code).unwrap_or(ErrorCode::Unsupported)),
+            Err(_) => Err(ErrorCode::Unavailable),
+        }
+    }
+
+    /// Refresh and return the tab list. Event ids are mapped through the latest list.
+    pub fn tabs(&self) -> Result<Vec<Tab>, ErrorCode> {
+        let v = self.call(json!({"cmd": "tabs"}))?;
+        let tabs: Vec<Tab> = serde_json::from_value(v).map_err(|_| ErrorCode::Unavailable)?;
+        *lock(&self.tabs) = tabs.clone();
+        Ok(tabs)
+    }
+
+    /// The current tab list, without touching what element ids refer to. Used to re-check a tab's
+    /// address right before acting on it.
+    pub fn fetch_tabs(&self) -> Result<Vec<Tab>, ErrorCode> {
+        let v = self.call(json!({"cmd": "tabs"}))?;
+        serde_json::from_value(v).map_err(|_| ErrorCode::Unavailable)
+    }
+
+    pub fn sites(&self) -> &SitePolicy { &self.sites }
+
+    /// The tab list as of the last `tabs()` call (what element ids in the last tree refer to).
+    pub fn known_tabs(&self) -> Vec<Tab> { lock(&self.tabs).clone() }
+
+    /// Start forwarding page events to `sink` until the guard is dropped.
+    pub fn subscribe(self: &Arc<Self>, sink: EventSink) -> Result<Subscription, ErrorCode> {
+        let id = self.next_sink.fetch_add(1, Ordering::SeqCst);
+        let first = {
+            let mut s = lock(&self.sinks);
+            s.push((id, sink));
+            s.len() == 1
+        };
+        if first {
+            if let Err(e) = self.call(json!({"cmd": "watch", "on": true})) {
+                lock(&self.sinks).retain(|(i, _)| *i != id);
+                return Err(e);
+            }
+        }
+        let conn = Arc::clone(self);
+        Ok(Subscription::new(move || {
+            let last = {
+                let mut s = lock(&conn.sinks);
+                s.retain(|(i, _)| *i != id);
+                s.is_empty()
+            };
+            if last && conn.alive() {
+                let _ = conn.call(json!({"cmd": "watch", "on": false}));
+            }
+        }))
+    }
+
+    fn handle(&self, msg: Value) {
+        if let Some(id) = msg.get("id").and_then(Value::as_u64) {
+            if let Some(tx) = lock(&self.pending).remove(&id) {
+                let r = match msg.get("err").and_then(Value::as_str) {
+                    Some(code) => Err(code.to_string()),
+                    None => Ok(msg.get("ok").cloned().unwrap_or(Value::Null)),
+                };
+                let _ = tx.send(r);
+            }
+        } else if msg.get("type").and_then(Value::as_str) == Some("event") {
+            self.dispatch_event(&msg);
+        }
+    }
+
+    fn dispatch_event(&self, msg: &Value) {
+        #[derive(Deserialize)]
+        struct Raw {
+            kind: EventKind,
+            id: Option<String>,
+            role: Option<String>,
+            title: Option<String>,
+            value: Option<String>,
+        }
+        let Ok(raw) = serde_json::from_value::<Raw>(msg.get("event").cloned().unwrap_or(Value::Null)) else { return };
+        // Events from a page we may not look at are dropped, and so are events that do not say where they came from.
+        match msg.get("url").and_then(Value::as_str) {
+            Some(url) if self.sites.allows_url(url) => {}
+            _ => return,
+        }
+        let tab = msg.get("tab").and_then(Value::as_i64);
+        // the page reports an element id relative to its own root; ours is "<tab index>.<that>"
+        let id = match (&raw.id, tab) {
+            (Some(rel), Some(t)) => lock(&self.tabs).iter().position(|x| x.tab == t).map(|i| format!("{i}.{rel}")),
+            _ => None,
+        };
+        let mut ev = Event::new(&self.name, raw.kind);
+        ev.id = id;
+        ev.role = raw.role;
+        ev.title = raw.title;
+        ev.value = raw.value;
+        let sinks: Vec<EventSink> = lock(&self.sinks).iter().map(|(_, s)| Arc::clone(s)).collect();
+        for s in sinks { s(ev.clone()) }
+    }
+
+    fn close(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        // wake every waiter: dropping the senders makes recv_timeout fail immediately
+        lock(&self.pending).clear();
+        let _ = lock(&self.writer).shutdown(std::net::Shutdown::Both);
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    browsers: Mutex<HashMap<String, Arc<Conn>>>,
+}
+
+/// All browsers currently attached to this daemon. Cheap to clone.
+#[derive(Clone, Default)]
+pub struct BrowserBridge {
+    shared: Arc<Shared>,
+    sites: SitePolicy,
+}
+
+impl BrowserBridge {
+    /// A bridge that lets agents see and act only on pages `sites` allows. `Default` allows none.
+    pub fn new(sites: SitePolicy) -> Self { Self { shared: Arc::default(), sites } }
+
+    /// A live connection for this browser name ("Chrome", "Firefox", ...).
+    pub fn get(&self, name: &str) -> Option<Arc<Conn>> {
+        lock(&self.shared.browsers).get(name).filter(|c| c.alive()).cloned()
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        let mut v: Vec<_> = lock(&self.shared.browsers).iter().filter(|(_, c)| c.alive()).map(|(n, _)| n.clone()).collect();
+        v.sort();
+        v
+    }
+
+    /// Accept host connections on `listener` until `stop` is set.
+    pub fn serve(&self, listener: UnixListener, stop: Arc<AtomicBool>) -> std::io::Result<()> {
+        listener.set_nonblocking(true)?;
+        while !stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let me = self.clone();
+                    std::thread::spawn(move || me.connection(stream));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Hosts get a name from their hello. Names are a closed set: a host cannot register as
+    /// anything else, so it cannot shadow a desktop app that is not a browser.
+    fn connection(&self, stream: UnixStream) {
+        let _ = stream.set_nonblocking(false);
+        let Ok(writer) = stream.try_clone() else { return };
+        let mut reader = BufReader::new(stream);
+        let mut first = String::new();
+        if reader.read_line(&mut first).unwrap_or(0) == 0 { return; }
+        let Ok(hello) = serde_json::from_str::<Value>(&first) else { return };
+        if hello.get("type").and_then(Value::as_str) != Some("hello") { return; }
+        let name = match hello.get("browser").and_then(Value::as_str) {
+            Some("chrome") => "Chrome",
+            Some("chromium") => "Chromium",
+            Some("firefox") => "Firefox",
+            _ => return,
+        };
+        let conn = Arc::new(Conn {
+            name: name.to_string(),
+            writer: Mutex::new(writer),
+            pending: Mutex::new(HashMap::new()),
+            next: AtomicU64::new(1),
+            sinks: Mutex::new(vec![]),
+            next_sink: AtomicU64::new(1),
+            tabs: Mutex::new(vec![]),
+            alive: AtomicBool::new(true),
+            sites: self.sites.clone(),
+        });
+        // a newer connection replaces an older one for the same browser
+        if let Some(old) = lock(&self.shared.browsers).insert(name.to_string(), Arc::clone(&conn)) {
+            old.close();
+        }
+        let _ = writeln!(lock(&conn.writer), "{}", json!({"type": "ready"}));
+
+        for line in reader.lines() {
+            let Ok(line) = line else { break };
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                conn.handle(v);
+            }
+        }
+        conn.close();
+        let mut map = lock(&self.shared.browsers);
+        if map.get(name).is_some_and(|c| Arc::ptr_eq(c, &conn)) {
+            map.remove(name);
+        }
+    }
+}

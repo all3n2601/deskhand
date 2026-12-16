@@ -1,0 +1,415 @@
+//! Hand-rolled argument parsing: four commands do not need a framework.
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Target {
+    Id(String),
+    Role(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    Daemon,
+    Audit,
+    Eval,
+    Mcp,
+    /// `plugin list` / `plugin call <plugin> <tool> [json]`
+    Plugin { call: Option<(String, String, String)> },
+    /// `browser install` / `browser uninstall`
+    Browser { install: bool },
+    Replay { file: String },
+    Doctor,
+    Watch { app: String },
+    Tree { app: String },
+    Press { app: String, id: String },
+    Append { app: String, target: Target, text: String },
+    Help,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Cli {
+    pub command: Command,
+    pub json: bool,
+    pub metrics: bool,
+    pub allow: Option<Vec<String>>,
+    pub deny: Vec<String>,
+    /// Talk to a running daemon at this socket instead of acting in-process.
+    pub socket: Option<String>,
+    /// Same, at the default socket path.
+    pub daemon: bool,
+    /// Use the in-memory fake backend (tests and demos; no real apps are touched).
+    pub fake: bool,
+    /// Audit log path (daemon writes it; `audit` reads it).
+    pub audit: Option<String>,
+    /// `watch`: only these event kinds (snake_case names).
+    pub kinds: Option<Vec<String>>,
+    /// `watch`: stop after this many events.
+    pub count: Option<u64>,
+    /// `watch`: stop after this many seconds.
+    pub for_secs: Option<u64>,
+    /// `eval`: write each run's trace into this directory.
+    pub traces: Option<String>,
+    /// `daemon`: also accept browser extensions on the bridge socket.
+    pub browser_bridge: bool,
+    /// `browser install|uninstall`: chrome, chromium, firefox or zen.
+    pub browser: Option<String>,
+    /// `browser install`: extension id(s) allowed to use the host (default: this repo's own build).
+    pub extension_ids: Vec<String>,
+    /// `browser install|uninstall`: write to this directory instead of the browser's own.
+    pub dir: Option<String>,
+    /// `daemon --browser-bridge`: bridge socket path.
+    pub bridge: Option<String>,
+    /// `browser install`: copy the host binary here (default: the per-user data dir).
+    pub host_dir: Option<String>,
+    /// `daemon --browser-bridge`: websites the agent may use (and their subdomains).
+    pub allow_sites: Option<Vec<String>>,
+    pub deny_sites: Vec<String>,
+    /// `daemon --browser-bridge`: explicitly allow every http(s) site.
+    pub allow_all_sites: bool,
+    /// `daemon`: directory of plugins to start; `plugin list`: directory to inspect.
+    pub plugins: Option<String>,
+    /// `daemon`: `name=perm,perm` grants (repeatable). A plugin gets only what it requests AND is granted here.
+    pub grants: Vec<(String, Vec<String>)>,
+    /// Re-find an element when the UI moved since the agent read it (one extra read per action).
+    pub self_heal: bool,
+}
+
+impl Cli {
+    pub fn remote(&self) -> bool { self.socket.is_some() || self.daemon }
+}
+
+pub const USAGE: &str = "\
+deskhand: computer-use engine (M1.5)
+
+USAGE:
+  deskhand daemon [--socket <path>] [--audit <path>]
+  deskhand audit [--audit <path>]
+  deskhand daemon ... [--plugins <dir> [--grant name=read_tree,act]...]
+  deskhand plugin list [--plugins <dir> | --daemon]
+  deskhand plugin call <plugin> <tool> [json-args] --daemon
+  deskhand browser install --browser chrome|chromium|firefox|zen [--extension-id ID] [--dir D] [--host-dir D]
+  deskhand browser uninstall --browser chrome|chromium|firefox|zen [--dir D]
+  deskhand mcp [--daemon | --socket <path>] [--allow a,b] [--deny a,b]
+  deskhand eval [--json] [--traces <dir>]
+  deskhand replay <trace.jsonl>
+  deskhand doctor
+  deskhand tree <app> [--json]
+  deskhand watch <app> [--kinds k1,k2] [--count N] [--for SECONDS] [--json]
+  deskhand press <app> <element-id>
+  deskhand append <app> (<element-id> | --role <AXRole>) <text>
+
+OPTIONS:
+  --json           machine-readable output
+  --kinds a,b      watch: value_changed, title_changed, focus_changed, window_created, element_destroyed
+  --count N        watch: exit after N events
+  --for SECONDS    watch: exit after this long
+  --metrics        print counters (reads, bytes, focus steals ...) to stderr
+  --allow a,b      only these apps may be touched
+  --deny a,b       never touch these apps (wins over --allow)
+  --daemon         send the command to the running daemon (default socket)
+  --socket <path>  same, at this socket (also where `daemon` listens)
+  --audit <path>   audit log file (default: per-user state dir or $DESKHAND_AUDIT)
+  --browser-bridge daemon: accept the browser extension (see extension/); needs one of:
+  --allow-sites a.com,b.org   daemon: sites the agent may use (and their subdomains)
+  --allow-all-sites           daemon: every http(s) site (an explicit choice, never the default)
+  --deny-sites x.com          daemon: never these sites (wins over the allow list)
+  --bridge <path>  daemon: bridge socket (default $DESKHAND_BRIDGE or the temp dir)
+  --traces <dir>   eval: save every run's trace here
+  --self-heal      act on the element the agent meant even if the UI moved since it read it (refuses when unsure)
+  --fake           in-memory fake backend; touches no real apps (tests, demos)
+
+The daemon owns the policy: pass --allow/--deny to `deskhand daemon`, not to
+client commands (a client that tries is refused). Default socket:
+$DESKHAND_SOCKET, else $XDG_RUNTIME_DIR/deskhand.sock, else <tmpdir>/deskhand.sock.
+
+Element ids come from `deskhand tree`. `--role AXTextArea` picks the first
+element with that role instead of an id.";
+
+fn list(v: &str) -> Vec<String> {
+    v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
+}
+
+pub fn parse(args: &[String]) -> Result<Cli, String> {
+    let mut json = false;
+    let mut metrics = false;
+    let mut allow = None;
+    let mut deny = vec![];
+    let mut role = None;
+    let mut socket = None;
+    let mut daemon = false;
+    let mut fake = false;
+    let mut audit = None;
+    let mut kinds = None;
+    let mut count = None;
+    let mut for_secs = None;
+    let mut traces = None;
+    let mut browser_bridge = false;
+    let mut browser = None;
+    let mut extension_ids: Vec<String> = vec![];
+    let mut dir = None;
+    let mut bridge = None;
+    let mut host_dir = None;
+    let mut allow_sites = None;
+    let mut deny_sites = vec![];
+    let mut allow_all_sites = false;
+    let mut plugins = None;
+    let mut grants: Vec<(String, Vec<String>)> = vec![];
+    let mut self_heal = false;
+    let mut pos: Vec<String> = vec![];
+
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--json" => json = true,
+            "--metrics" => metrics = true,
+            "-h" | "--help" => pos.insert(0, "help".into()),
+            "--allow" => allow = Some(list(it.next().ok_or("--allow needs a value")?)),
+            "--deny" => deny = list(it.next().ok_or("--deny needs a value")?),
+            "--kinds" => kinds = Some(list(it.next().ok_or("--kinds needs a value")?)),
+            "--count" => count = Some(it.next().ok_or("--count needs a value")?.parse().map_err(|_| "--count needs a number")?),
+            "--for" => for_secs = Some(it.next().ok_or("--for needs a value")?.parse().map_err(|_| "--for needs a number of seconds")?),
+            "--browser-bridge" => browser_bridge = true,
+            "--bridge" => bridge = Some(it.next().ok_or("--bridge needs a value")?.clone()),
+            "--browser" => browser = Some(it.next().ok_or("--browser needs a value")?.clone()),
+            "--extension-id" => extension_ids.push(it.next().ok_or("--extension-id needs a value")?.clone()),
+            "--self-heal" => self_heal = true,
+            "--plugins" => plugins = Some(it.next().ok_or("--plugins needs a value")?.clone()),
+            "--grant" => {
+                let v = it.next().ok_or("--grant needs name=perm,perm")?;
+                let (n, p) = v.split_once('=').ok_or("--grant needs name=perm,perm")?;
+                grants.push((n.to_string(), list(p)));
+            }
+            "--allow-sites" => allow_sites = Some(list(it.next().ok_or("--allow-sites needs a value")?)),
+            "--deny-sites" => deny_sites = list(it.next().ok_or("--deny-sites needs a value")?),
+            "--allow-all-sites" => allow_all_sites = true,
+            "--host-dir" => host_dir = Some(it.next().ok_or("--host-dir needs a value")?.clone()),
+            "--dir" => dir = Some(it.next().ok_or("--dir needs a value")?.clone()),
+            "--traces" => traces = Some(it.next().ok_or("--traces needs a value")?.clone()),
+            "--audit" => audit = Some(it.next().ok_or("--audit needs a value")?.clone()),
+            "--daemon" => daemon = true,
+            "--fake" => fake = true,
+            "--socket" => socket = Some(it.next().ok_or("--socket needs a value")?.clone()),
+            "--role" => role = Some(it.next().ok_or("--role needs a value")?.clone()),
+            s if s.starts_with("--") => return Err(format!("unknown option {s}")),
+            _ => pos.push(a.clone()),
+        }
+    }
+
+    let need = |n: usize, what: &str| -> Result<(), String> {
+        if pos.len() == n { Ok(()) } else { Err(format!("usage: {what}")) }
+    };
+
+    let command = match pos.first().map(String::as_str) {
+        None | Some("help") => Command::Help,
+        Some("daemon") => { need(1, "deskhand daemon [--socket <path>] [--audit <path>]")?; Command::Daemon }
+        Some("plugin") => match pos.get(1).map(String::as_str) {
+            Some("list") if pos.len() == 2 => Command::Plugin { call: None },
+            Some("call") if (4..=5).contains(&pos.len()) => Command::Plugin {
+                call: Some((pos[2].clone(), pos[3].clone(), pos.get(4).cloned().unwrap_or_else(|| "{}".into()))),
+            },
+            _ => return Err("usage: deskhand plugin list | deskhand plugin call <plugin> <tool> [json-args]".into()),
+        },
+        Some("browser") => match pos.get(1).map(String::as_str) {
+            Some("install") if pos.len() == 2 => Command::Browser { install: true },
+            Some("uninstall") if pos.len() == 2 => Command::Browser { install: false },
+            _ => return Err("usage: deskhand browser install|uninstall --browser chrome|chromium|firefox|zen".into()),
+        },
+        Some("mcp") => { need(1, "deskhand mcp [--daemon | --socket <path>]")?; Command::Mcp }
+        Some("eval") => { need(1, "deskhand eval [--json] [--traces <dir>]")?; Command::Eval }
+        Some("replay") => { need(2, "deskhand replay <trace.jsonl>")?; Command::Replay { file: pos[1].clone() } }
+        Some("audit") => { need(1, "deskhand audit [--audit <path>]")?; Command::Audit }
+        Some("doctor") => { need(1, "deskhand doctor")?; Command::Doctor }
+        Some("watch") => { need(2, "deskhand watch <app> [--kinds ..] [--count N] [--for SECONDS]")?; Command::Watch { app: pos[1].clone() } }
+        Some("tree") => { need(2, "deskhand tree <app> [--json]")?; Command::Tree { app: pos[1].clone() } }
+        Some("press") => {
+            need(3, "deskhand press <app> <element-id>")?;
+            Command::Press { app: pos[1].clone(), id: pos[2].clone() }
+        }
+        Some("append") => match role {
+            Some(r) => {
+                need(3, "deskhand append <app> --role <AXRole> <text>")?;
+                Command::Append { app: pos[1].clone(), target: Target::Role(r), text: pos[2].clone() }
+            }
+            None => {
+                need(4, "deskhand append <app> <element-id> <text>")?;
+                Command::Append { app: pos[1].clone(), target: Target::Id(pos[2].clone()), text: pos[3].clone() }
+            }
+        },
+        Some(other) => return Err(format!("unknown command {other}")),
+    };
+    if (plugins.is_some() || !grants.is_empty()) && !matches!(command, Command::Daemon | Command::Plugin { .. }) {
+        return Err("--plugins/--grant only apply to `daemon` and `plugin`".into());
+    }
+    if (allow_sites.is_some() || allow_all_sites || !deny_sites.is_empty()) && !browser_bridge {
+        return Err("--allow-sites/--allow-all-sites/--deny-sites only apply with `daemon --browser-bridge`".into());
+    }
+    if browser_bridge && command != Command::Daemon {
+        return Err("--browser-bridge is a `daemon` option".into());
+    }
+    if browser_bridge && allow_sites.is_none() && !allow_all_sites {
+        return Err("--browser-bridge needs --allow-sites a.com,b.org (or --allow-all-sites if you really mean every site): a browser holds your logged-in accounts, so there is no default".into());
+    }
+    if allow_sites.is_some() && allow_all_sites {
+        return Err("use --allow-sites or --allow-all-sites, not both".into());
+    }
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal };
+    if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
+        return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
+    }
+    if cli.remote() && cli.fake && cli.command != Command::Daemon {
+        return Err("--fake picks the daemon's backend: pass it to `deskhand daemon`".into());
+    }
+    Ok(cli)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> Result<Cli, String> {
+        parse(&s.split_whitespace().map(String::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn parses_each_command() {
+        assert_eq!(p("doctor").unwrap().command, Command::Doctor);
+        assert_eq!(p("tree TextEdit").unwrap().command, Command::Tree { app: "TextEdit".into() });
+        assert_eq!(
+            p("press TextEdit 0.0").unwrap().command,
+            Command::Press { app: "TextEdit".into(), id: "0.0".into() }
+        );
+        assert_eq!(
+            p("append TextEdit 0.1 hi").unwrap().command,
+            Command::Append { app: "TextEdit".into(), target: Target::Id("0.1".into()), text: "hi".into() }
+        );
+    }
+
+    #[test]
+    fn append_by_role() {
+        let c = p("append TextEdit --role AXTextArea hi").unwrap();
+        assert_eq!(
+            c.command,
+            Command::Append { app: "TextEdit".into(), target: Target::Role("AXTextArea".into()), text: "hi".into() }
+        );
+    }
+
+    #[test]
+    fn options_parse_anywhere() {
+        let c = p("--json --metrics --allow TextEdit,Notes --deny Mail tree TextEdit").unwrap();
+        assert!(c.json && c.metrics);
+        assert_eq!(c.allow, Some(vec!["TextEdit".into(), "Notes".into()]));
+        assert_eq!(c.deny, vec!["Mail".to_string()]);
+    }
+
+    #[test]
+    fn bad_input_is_an_error_not_a_default() {
+        assert!(p("tree").is_err());
+        assert!(p("append TextEdit hi").is_err());
+        assert!(p("frobnicate").is_err());
+        assert!(p("tree X --bogus").is_err());
+        assert!(p("tree X --allow").is_err());
+    }
+
+    #[test]
+    fn daemon_and_remote_flags() {
+        let c = p("daemon --socket /tmp/x.sock --allow TextEdit --fake").unwrap();
+        assert_eq!(c.command, Command::Daemon);
+        assert_eq!(c.socket.as_deref(), Some("/tmp/x.sock"));
+        assert!(c.fake && c.allow.is_some());
+        assert!(!c.remote() || c.socket.is_some());
+        let c = p("tree TextEdit --daemon").unwrap();
+        assert!(c.remote());
+        assert_eq!(p("audit --audit /tmp/a.jsonl").unwrap().audit.as_deref(), Some("/tmp/a.jsonl"));
+        assert_eq!(p("daemon --audit /tmp/a.jsonl").unwrap().command, Command::Daemon);
+    }
+
+    #[test]
+    fn clients_cannot_set_policy_on_the_daemon() {
+        assert!(p("tree TextEdit --daemon --deny Mail").is_err());
+        assert!(p("tree TextEdit --socket /tmp/x --allow TextEdit").is_err());
+        assert!(p("tree TextEdit --daemon --fake").is_err());
+    }
+
+    #[test]
+    fn watch_options() {
+        let c = p("watch TextEdit --kinds value_changed,title_changed --count 3 --for 10 --json").unwrap();
+        assert_eq!(c.command, Command::Watch { app: "TextEdit".into() });
+        assert_eq!(c.kinds, Some(vec!["value_changed".to_string(), "title_changed".to_string()]));
+        assert_eq!((c.count, c.for_secs, c.json), (Some(3), Some(10), true));
+        assert!(p("watch").is_err());
+        assert!(p("watch X --count many").is_err());
+    }
+
+    #[test]
+    fn self_heal_flag() {
+        assert!(p("tree X --self-heal").unwrap().self_heal);
+        assert!(p("daemon --self-heal").unwrap().self_heal);
+        assert!(!p("tree X").unwrap().self_heal);
+        assert!(p("mcp --self-heal").unwrap().self_heal);
+    }
+
+    #[test]
+    fn plugin_commands_and_grants() {
+        let d = p("daemon --plugins /tmp/pl --grant wc=read_tree,act --grant other=act").unwrap();
+        assert_eq!(d.plugins.as_deref(), Some("/tmp/pl"));
+        assert_eq!(d.grants, vec![("wc".to_string(), vec!["read_tree".to_string(), "act".to_string()]), ("other".to_string(), vec!["act".to_string()])]);
+        assert_eq!(p("plugin list").unwrap().command, Command::Plugin { call: None });
+        assert_eq!(
+            p("plugin call wc count_words {\"app\":\"X\"} --daemon").unwrap().command,
+            Command::Plugin { call: Some(("wc".into(), "count_words".into(), "{\"app\":\"X\"}".into())) }
+        );
+        assert_eq!(p("plugin call wc t --daemon").unwrap().command, Command::Plugin { call: Some(("wc".into(), "t".into(), "{}".into())) });
+        assert!(p("plugin").is_err() && p("plugin call wc").is_err() && p("plugin list extra").is_err());
+        assert!(p("tree X --plugins /tmp").is_err(), "plugin flags are not for other commands");
+        assert!(p("daemon --grant noequals").is_err());
+    }
+
+    #[test]
+    fn browser_commands() {
+        let c = p("browser install --browser chrome --extension-id abc --dir /tmp/x").unwrap();
+        assert_eq!(c.command, Command::Browser { install: true });
+        assert_eq!((c.browser.as_deref(), c.extension_ids.clone(), c.dir.as_deref()), (Some("chrome"), vec!["abc".to_string()], Some("/tmp/x")));
+        assert_eq!(p("browser uninstall --browser zen").unwrap().command, Command::Browser { install: false });
+        assert!(p("browser").is_err());
+        assert!(p("browser frobnicate").is_err());
+        let d = p("daemon --browser-bridge --allow-sites example.com,docs.rs --deny-sites bank.example.com --bridge /tmp/b.sock").unwrap();
+        assert!(d.browser_bridge);
+        assert_eq!(d.bridge.as_deref(), Some("/tmp/b.sock"));
+        assert_eq!(d.allow_sites, Some(vec!["example.com".to_string(), "docs.rs".to_string()]));
+        assert_eq!(d.deny_sites, vec!["bank.example.com".to_string()]);
+        assert!(p("daemon --browser-bridge --allow-all-sites").unwrap().allow_all_sites);
+    }
+
+    #[test]
+    fn the_browser_bridge_has_no_default_site_policy() {
+        assert!(p("daemon --browser-bridge").is_err(), "must name sites or opt in to all of them");
+        assert!(p("daemon --browser-bridge --deny-sites x.com").is_err(), "denying alone still allows everything else");
+        assert!(p("daemon --browser-bridge --allow-sites a.com --allow-all-sites").is_err());
+        assert!(p("daemon --allow-sites a.com").is_err(), "site flags need the bridge");
+        assert!(p("tree X --browser-bridge --allow-all-sites").is_err());
+    }
+
+    #[test]
+    fn mcp_command_and_policy_rules() {
+        assert_eq!(p("mcp").unwrap().command, Command::Mcp);
+        assert_eq!(p("mcp --allow TextEdit --deny Mail").unwrap().allow, Some(vec!["TextEdit".to_string()]));
+        assert!(p("mcp --daemon").unwrap().remote());
+        // like any client, an MCP server attached to a daemon cannot set policy
+        assert!(p("mcp --daemon --allow TextEdit").is_err());
+        assert!(p("mcp stray").is_err());
+    }
+
+    #[test]
+    fn eval_and_replay_commands() {
+        let c = p("eval --json --traces /tmp/t").unwrap();
+        assert_eq!(c.command, Command::Eval);
+        assert!(c.json);
+        assert_eq!(c.traces.as_deref(), Some("/tmp/t"));
+        assert_eq!(p("replay run.jsonl").unwrap().command, Command::Replay { file: "run.jsonl".into() });
+        assert!(p("replay").is_err());
+    }
+
+    #[test]
+    fn no_args_is_help() {
+        assert_eq!(p("").unwrap().command, Command::Help);
+    }
+}

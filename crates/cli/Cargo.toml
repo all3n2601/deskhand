@@ -1,0 +1,27 @@
+[package]
+name = "deskhand-cli"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+
+[[bin]]
+name = "deskhand"
+path = "src/main.rs"
+
+[[bin]]
+name = "deskhand-browser-host"
+path = "src/bin/browser_host.rs"
+
+[dependencies]
+deskhand-core = { path = "../core" }
+deskhand-platform-macos = { path = "../platform-macos" }
+deskhand-rpc = { path = "../rpc" }
+deskhand-trace = { path = "../trace" }
+deskhand-eval = { path = "../eval" }
+deskhand-mcp = { path = "../mcp" }
+deskhand-browser = { path = "../browser" }
+deskhand-plugins = { path = "../plugins" }
+serde_json = "1.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+deskhand-platform-linux = { path = "../platform-linux" }

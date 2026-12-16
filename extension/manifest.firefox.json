@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "deskhand browser bridge",
+  "version": "0.1.0",
+  "description": "Lets a local deskhand daemon read and operate web pages in this browser. Does nothing unless the deskhand native host is installed and a daemon is running.",
+  "permissions": ["nativeMessaging", "scripting", "tabs"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "scripts": ["background.js"] },
+  "browser_specific_settings": { "gecko": { "id": "deskhand-bridge@deskhand.dev", "strict_min_version": "115.0" } }
+}

@@ -1,0 +1,38 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>deskhand fixture</title>
+<style>.gone{display:none}.invisible{visibility:hidden}</style></head>
+<body>
+  <header><h1>Sign up</h1><nav><a href="/home">Home</a> <a href="/help" aria-label="Get help">?</a></nav></header>
+  <main>
+    <div class="wrapper"><div class="inner">
+      <form id="f">
+        <label for="name">Full name</label><input id="name" type="text" value="">
+        <input id="email" type="email" aria-label="Email address" value="a@b.c">
+        <input id="pw" type="password" value="hunter2-secret" aria-label="Password">
+        <textarea id="bio" placeholder="Tell us about yourself"></textarea>
+        <select id="plan" aria-label="Plan"><option>Free</option><option selected>Pro</option></select>
+        <input id="agree" type="checkbox" aria-label="I agree">
+        <input id="num" type="number" aria-label="Seats" value="3">
+        <input id="locked" type="text" aria-label="Locked field" value="x" readonly>
+        <button id="submit" type="button">Create account</button>
+        <input id="go" type="submit" value="Go">
+        <div role="button" id="fake" aria-label="Fake button">press</div>
+      </form>
+      <div id="rich" contenteditable="true" aria-label="Notes">start</div>
+      <button id="hidden-btn" class="gone">Secret admin</button>
+      <button id="invisible-btn" class="invisible">Invisible</button>
+      <button id="aria-hidden-btn" aria-hidden="true">Aria hidden</button>
+      <div class="gone"><a href="/x">Hidden link</a></div>
+      <img src="data:," alt="Logo">
+      <p>Some plain text that is not interactive.</p>
+      <iframe srcdoc="<button>in a frame</button>"></iframe>
+    </div></div>
+  </main>
+  <script>
+    window.log = [];
+    document.getElementById('submit').addEventListener('click', () => window.log.push('submit'));
+    document.getElementById('name').addEventListener('input', e => window.log.push('name:' + e.target.value));
+    document.getElementById('bio').addEventListener('change', () => window.log.push('bio-change'));
+    document.getElementById('hidden-btn').addEventListener('click', () => window.log.push('HIDDEN CLICKED'));
+  </script>
+</body></html>

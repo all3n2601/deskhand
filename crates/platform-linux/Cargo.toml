@@ -1,0 +1,10 @@
+[package]
+name = "deskhand-platform-linux"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+deskhand-core = { path = "../core" }
+# zbus 6 dropped the blocking API this crate uses; stay on 5 until the backend moves to async.
+zbus = "5"

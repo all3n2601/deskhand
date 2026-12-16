@@ -1,0 +1,20 @@
+//! deskhand-browser: drive a web browser through our own extension.
+//!
+//! ```text
+//!   page <-> extension (content script + service worker)
+//!                 | Chrome native messaging (4-byte length + JSON on stdio)
+//!           `deskhand browser-host`   <- launched by the browser, not by us
+//!                 | unix socket, one JSON message per line
+//!           BrowserBridge inside the daemon  ->  BrowserPlatform (implements `Platform`)
+//! ```
+//! The element tree, actions and events look exactly like the desktop backends' (same `Node`,
+//! `Action`, `Event`), so policy, leases, audit, MCP and the eval harness work on web pages unchanged.
+pub mod bridge;
+pub mod host;
+pub mod install;
+mod platform;
+pub mod site;
+
+pub use bridge::{bridge_path, BrowserBridge};
+pub use platform::{BrowserPlatform, Composite};
+pub use site::SitePolicy;

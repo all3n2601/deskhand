@@ -1,0 +1,26 @@
+//! Runs the extension's JavaScript tests (real Chromium over CDP) when Node and a Chromium are
+//! available, and says so loudly when they are not.
+use std::path::PathBuf;
+use std::process::Command;
+
+fn root() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..") }
+
+fn node(script: &str) -> Option<std::process::Output> {
+    Command::new("node").arg(root().join(script)).output().ok()
+}
+
+#[test]
+fn the_extension_ids_match_their_manifests() {
+    let Some(o) = node("extension/test/id.mjs") else { eprintln!("SKIPPED: node is not installed"); return };
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+}
+
+#[test]
+fn the_page_agent_works_in_a_real_browser() {
+    let Some(o) = node("extension/test/run.mjs") else { eprintln!("SKIPPED: node is not installed"); return };
+    match o.status.code() {
+        Some(0) => {}
+        Some(77) => eprintln!("SKIPPED: {}", String::from_utf8_lossy(&o.stdout).trim()),
+        _ => panic!("{}", String::from_utf8_lossy(&o.stdout)),
+    }
+}

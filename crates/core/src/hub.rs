@@ -1,0 +1,436 @@
+use crate::{
+    Action, AuditSink, Check, Clock, ElementId, Engine, ErrorCode, EventSink, Metrics, NewEntry, Node, Outcome, Platform,
+    Policy, Subscription,
+};
+use std::collections::HashMap;
+
+pub const DEFAULT_LEASE_MS: u64 = 30_000;
+pub const MIN_LEASE_MS: u64 = 1_000;
+pub const MAX_LEASE_MS: u64 = 600_000;
+pub const MAX_SESSIONS: usize = 256;
+
+struct SessionState {
+    name: String,
+    /// Can only narrow the daemon's policy: an app must pass both.
+    policy: Policy,
+}
+
+struct Lease {
+    owner: String,
+    expires_ms: u64,
+}
+
+/// The daemon's shared state: one engine, plus sessions, leases and the audit log.
+///
+/// Leases are per app today (the Api has no window ids yet); window-level locks
+/// come with the multi-agent capability. A lease is held by exactly one session,
+/// expires unless renewed (every successful `act` renews it), and is dropped when
+/// its session closes.
+pub struct Hub<P: Platform> {
+    engine: Engine<P>,
+    clock: Box<dyn Clock>,
+    audit: Box<dyn AuditSink>,
+    boot_ms: u64,
+    next: u64,
+    sessions: HashMap<String, SessionState>,
+    leases: HashMap<String, Lease>,
+}
+
+fn describe(action: &Action) -> String {
+    match action {
+        Action::Click(ElementId(id)) => format!("click {id}"),
+        // never log the text itself, only its size
+        Action::AppendText(ElementId(id), t) => format!("append_text {id} ({} chars)", t.chars().count()),
+    }
+}
+
+fn code_of<T>(r: &Result<T, ErrorCode>) -> &'static str {
+    match r { Ok(_) => "ok", Err(e) => e.as_str() }
+}
+
+impl<P: Platform> Hub<P> {
+    pub fn new(engine: Engine<P>, clock: Box<dyn Clock>, audit: Box<dyn AuditSink>) -> Self {
+        let boot_ms = clock.now_ms();
+        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new() }
+    }
+
+    fn entry(&self, session: &str, event: &str, app: Option<&str>, detail: Option<String>, result: &str) -> NewEntry {
+        NewEntry {
+            ts_ms: self.clock.now_ms(),
+            session: session.to_string(),
+            event: event.to_string(),
+            app: app.map(String::from),
+            detail,
+            result: result.to_string(),
+        }
+    }
+
+    /// Log after the fact. The thing already happened, so a failure here is
+    /// counted rather than returned.
+    fn log(&mut self, session: &str, event: &str, app: Option<&str>, detail: Option<String>, result: &str) {
+        let e = self.entry(session, event, app, detail, result);
+        if self.audit.append(e).is_err() {
+            self.engine.metrics.audit_failures += 1;
+        }
+    }
+
+    fn session(&self, sid: &str) -> Result<&SessionState, ErrorCode> {
+        self.sessions.get(sid).ok_or(ErrorCode::NoSession)
+    }
+
+    fn check_session_policy(&mut self, sid: &str, app: &str) -> Result<(), ErrorCode> {
+        if self.session(sid)?.policy.allows(app) {
+            Ok(())
+        } else {
+            self.engine.metrics.policy_blocks += 1;
+            Err(ErrorCode::PolicyBlocked)
+        }
+    }
+
+    fn drop_if_expired(&mut self, app: &str) {
+        let now = self.clock.now_ms();
+        if self.leases.get(app).is_some_and(|l| l.expires_ms <= now) {
+            self.leases.remove(app);
+        }
+    }
+
+    /// Open a session. Fails closed: if the audit log cannot record it, no session exists.
+    pub fn open_session(&mut self, name: &str, policy: Policy) -> Result<String, ErrorCode> {
+        if self.sessions.len() >= MAX_SESSIONS {
+            return Err(ErrorCode::Unavailable);
+        }
+        let sid = format!("{:x}-{}", self.boot_ms, self.next);
+        let e = self.entry(&sid, "session.open", None, Some(format!("name={name}")), "ok");
+        self.audit.append(e)?;
+        self.next += 1;
+        self.sessions.insert(sid.clone(), SessionState { name: name.to_string(), policy });
+        Ok(sid)
+    }
+
+    /// Idempotent. Releases every lease the session holds.
+    pub fn close_session(&mut self, sid: &str) {
+        let Some(s) = self.sessions.remove(sid) else { return };
+        self.leases.retain(|_, l| l.owner != sid);
+        self.log(sid, "session.close", None, Some(format!("name={}", s.name)), "ok");
+    }
+
+    /// Take (or renew) the lease on `app`. Returns the lease length actually granted, in ms.
+    pub fn lease(&mut self, sid: &str, app: &str, ttl_ms: Option<u64>) -> Result<u64, ErrorCode> {
+        let r = self.lease_inner(sid, app, ttl_ms);
+        self.log(sid, "lease.acquire", Some(app), None, code_of(&r));
+        r
+    }
+
+    fn lease_inner(&mut self, sid: &str, app: &str, ttl_ms: Option<u64>) -> Result<u64, ErrorCode> {
+        self.check_session_policy(sid, app)?;
+        let ttl = ttl_ms.unwrap_or(DEFAULT_LEASE_MS).clamp(MIN_LEASE_MS, MAX_LEASE_MS);
+        self.drop_if_expired(app);
+        if let Some(l) = self.leases.get(app) {
+            if l.owner != sid {
+                return Err(ErrorCode::Locked);
+            }
+        }
+        let expires_ms = self.clock.now_ms() + ttl;
+        self.leases.insert(app.to_string(), Lease { owner: sid.to_string(), expires_ms });
+        Ok(ttl)
+    }
+
+    pub fn release(&mut self, sid: &str, app: &str) -> Result<(), ErrorCode> {
+        let r = self.release_inner(sid, app);
+        self.log(sid, "lease.release", Some(app), None, code_of(&r));
+        r
+    }
+
+    fn release_inner(&mut self, sid: &str, app: &str) -> Result<(), ErrorCode> {
+        self.session(sid)?;
+        self.drop_if_expired(app);
+        match self.leases.get(app) {
+            Some(l) if l.owner == sid => { self.leases.remove(app); Ok(()) }
+            _ => Err(ErrorCode::NoLease),
+        }
+    }
+
+    /// Add a line to the audit log on behalf of an extension (plugins). Counted, not returned,
+    /// if the write fails: whatever is being recorded has already happened.
+    pub fn record(&mut self, sid: &str, event: &str, app: Option<&str>, detail: Option<String>, result: &str) {
+        self.log(sid, event, app, detail, result);
+    }
+
+    /// The underlying platform (read-only), e.g. to reach a `FakePlatform`'s bus in tests.
+    pub fn platform(&self) -> &P { &self.engine.platform }
+
+    /// Who holds the lease on `app` right now, if anyone (for status and tests).
+    pub fn lease_holder(&mut self, app: &str) -> Option<String> {
+        self.drop_if_expired(app);
+        self.leases.get(app).map(|l| l.owner.clone())
+    }
+
+    pub fn tree(&mut self, sid: &str, app: &str) -> Result<Node, ErrorCode> {
+        let r = self.check_session_policy(sid, app).and_then(|()| self.engine.tree(app));
+        self.log(sid, "tree", Some(app), None, code_of(&r));
+        r
+    }
+
+    pub fn act(&mut self, sid: &str, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
+        self.session(sid)?;
+        let what = describe(action);
+        if let Err(e) = self.check_session_policy(sid, app) {
+            self.log(sid, "act", Some(app), Some(what), e.as_str());
+            return Err(e);
+        }
+        self.drop_if_expired(app);
+        if self.leases.get(app).is_none_or(|l| l.owner != sid) {
+            self.log(sid, "act", Some(app), Some(what), ErrorCode::NoLease.as_str());
+            return Err(ErrorCode::NoLease);
+        }
+        // Write the intent first: if we cannot record it, we do not act.
+        let intent = self.entry(sid, "act.request", Some(app), Some(what.clone()), "pending");
+        self.audit.append(intent)?;
+
+        let r = self.engine.act(app, action);
+        if r.is_ok() {
+            if let Some(l) = self.leases.get_mut(app) {
+                l.expires_ms = self.clock.now_ms() + DEFAULT_LEASE_MS; // activity renews
+            }
+        }
+        let detail = match &r {
+            Ok(o) if o.healed_from.is_some() => format!("{what} (self-heal: asked for {})", o.healed_from.as_deref().unwrap_or("?")),
+            _ => what,
+        };
+        self.log(sid, "act", Some(app), Some(detail), code_of(&r));
+        r
+    }
+
+    /// Start streaming `app`'s change events to `sink`. Read-only, so no lease is needed;
+    /// both the daemon's and the session's policy apply.
+    pub fn subscribe(&mut self, sid: &str, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
+        let r = self
+            .check_session_policy(sid, app)
+            .and_then(|()| self.engine.check(app))
+            .and_then(|()| self.engine.platform.subscribe(app, sink));
+        self.log(sid, "subscribe", Some(app), None, code_of(&r));
+        r
+    }
+
+    /// Record that a subscription ended (the guard itself is dropped by the caller).
+    pub fn note_unsubscribed(&mut self, sid: &str, app: &str) {
+        self.log(sid, "unsubscribe", Some(app), None, "ok");
+    }
+
+    pub fn diagnostics(&mut self, sid: &str) -> Result<Vec<Check>, ErrorCode> {
+        self.session(sid)?;
+        Ok(self.engine.platform.diagnostics())
+    }
+
+    pub fn metrics(&mut self, sid: &str) -> Result<Metrics, ErrorCode> {
+        self.session(sid)?;
+        Ok(self.engine.metrics.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FakePlatform, ManualClock, MemoryLog};
+
+    fn append(id: &str, t: &str) -> Action { Action::AppendText(ElementId(id.into()), t.into()) }
+
+    fn hub() -> (Hub<FakePlatform>, ManualClock, MemoryLog) {
+        hub_with(Policy::deny(vec![]))
+    }
+
+    fn hub_with(daemon_policy: Policy) -> (Hub<FakePlatform>, ManualClock, MemoryLog) {
+        let clock = ManualClock::new(1_000_000);
+        let log = MemoryLog::new();
+        let h = Hub::new(
+            Engine::new(FakePlatform::new("TextEdit"), daemon_policy),
+            Box::new(clock.clone()),
+            Box::new(log.clone()),
+        );
+        (h, clock, log)
+    }
+
+    fn open(h: &mut Hub<FakePlatform>, name: &str) -> String {
+        h.open_session(name, Policy::deny(vec![])).unwrap()
+    }
+
+    #[test]
+    fn calls_need_a_session() {
+        let (mut h, _, _) = hub();
+        assert_eq!(h.tree("nope", "TextEdit").unwrap_err(), ErrorCode::NoSession);
+        assert_eq!(h.act("nope", "TextEdit", &append("0.1", "x")).unwrap_err(), ErrorCode::NoSession);
+        assert_eq!(h.lease("nope", "TextEdit", None).unwrap_err(), ErrorCode::NoSession);
+        assert_eq!(h.metrics("nope").unwrap_err(), ErrorCode::NoSession);
+    }
+
+    #[test]
+    fn acting_needs_the_lease() {
+        let (mut h, _, _) = hub();
+        let a = open(&mut h, "a");
+        assert_eq!(h.act(&a, "TextEdit", &append("0.1", "x")).unwrap_err(), ErrorCode::NoLease);
+        h.lease(&a, "TextEdit", None).unwrap();
+        assert!(h.act(&a, "TextEdit", &append("0.1", "x")).unwrap().verified);
+    }
+
+    #[test]
+    fn two_sessions_cannot_hold_the_same_app() {
+        let (mut h, _, _) = hub();
+        let (a, b) = (open(&mut h, "a"), open(&mut h, "b"));
+        h.lease(&a, "TextEdit", None).unwrap();
+        assert_eq!(h.lease(&b, "TextEdit", None).unwrap_err(), ErrorCode::Locked);
+        assert_eq!(h.act(&b, "TextEdit", &append("0.1", "x")).unwrap_err(), ErrorCode::NoLease);
+        assert_eq!(h.lease_holder("TextEdit"), Some(a.clone()));
+        // reads do not need the lease
+        assert!(h.tree(&b, "TextEdit").is_ok());
+        // the owner can renew
+        assert!(h.lease(&a, "TextEdit", None).is_ok());
+    }
+
+    #[test]
+    fn leases_expire_and_can_be_taken_over() {
+        let (mut h, clock, _) = hub();
+        let (a, b) = (open(&mut h, "a"), open(&mut h, "b"));
+        h.lease(&a, "TextEdit", Some(5_000)).unwrap();
+        clock.advance(4_999);
+        assert_eq!(h.lease(&b, "TextEdit", None).unwrap_err(), ErrorCode::Locked);
+        clock.advance(1);
+        assert_eq!(h.lease_holder("TextEdit"), None);
+        h.lease(&b, "TextEdit", None).unwrap();
+        // a's lease is gone for good
+        assert_eq!(h.act(&a, "TextEdit", &append("0.1", "x")).unwrap_err(), ErrorCode::NoLease);
+        assert!(h.act(&b, "TextEdit", &append("0.1", "x")).is_ok());
+    }
+
+    #[test]
+    fn activity_renews_the_lease() {
+        let (mut h, clock, _) = hub();
+        let a = open(&mut h, "a");
+        h.lease(&a, "TextEdit", Some(MIN_LEASE_MS)).unwrap();
+        clock.advance(900);
+        h.act(&a, "TextEdit", &append("0.1", "x")).unwrap(); // renews to the default 30 s
+        clock.advance(5_000);
+        assert!(h.act(&a, "TextEdit", &append("0.1", "y")).is_ok());
+    }
+
+    #[test]
+    fn ttl_is_clamped() {
+        let (mut h, _, _) = hub();
+        let a = open(&mut h, "a");
+        assert_eq!(h.lease(&a, "TextEdit", Some(1)).unwrap(), MIN_LEASE_MS);
+        assert_eq!(h.lease(&a, "TextEdit", Some(u64::MAX)).unwrap(), MAX_LEASE_MS);
+    }
+
+    #[test]
+    fn closing_a_session_frees_its_leases() {
+        let (mut h, _, _) = hub();
+        let (a, b) = (open(&mut h, "a"), open(&mut h, "b"));
+        h.lease(&a, "TextEdit", None).unwrap();
+        h.close_session(&a);
+        h.close_session(&a); // idempotent
+        assert!(h.lease(&b, "TextEdit", None).is_ok());
+        assert_eq!(h.tree(&a, "TextEdit").unwrap_err(), ErrorCode::NoSession);
+    }
+
+    #[test]
+    fn release_only_works_for_the_owner() {
+        let (mut h, _, _) = hub();
+        let (a, b) = (open(&mut h, "a"), open(&mut h, "b"));
+        h.lease(&a, "TextEdit", None).unwrap();
+        assert_eq!(h.release(&b, "TextEdit").unwrap_err(), ErrorCode::NoLease);
+        h.release(&a, "TextEdit").unwrap();
+        assert!(h.lease(&b, "TextEdit", None).is_ok());
+    }
+
+    #[test]
+    fn session_policy_can_only_narrow() {
+        let (mut h, _, _) = hub_with(Policy::deny(vec!["Mail".into()]));
+        // session tries to allow Mail; the daemon still denies it
+        let s = h.open_session("wide", Policy::allow_only(vec!["Mail".into(), "TextEdit".into()])).unwrap();
+        assert_eq!(h.tree(&s, "Mail").unwrap_err(), ErrorCode::PolicyBlocked);
+        assert!(h.tree(&s, "TextEdit").is_ok());
+        // a narrower session cannot touch what the daemon allows
+        let n = h.open_session("narrow", Policy::allow_only(vec!["Notes".into()])).unwrap();
+        assert_eq!(h.tree(&n, "TextEdit").unwrap_err(), ErrorCode::PolicyBlocked);
+        assert_eq!(h.lease(&n, "TextEdit", None).unwrap_err(), ErrorCode::PolicyBlocked);
+    }
+
+    #[test]
+    fn audit_records_everything_and_never_the_text() {
+        let (mut h, _, log) = hub();
+        let a = open(&mut h, "agent-1");
+        h.lease(&a, "TextEdit", None).unwrap();
+        h.act(&a, "TextEdit", &append("0.1", "hunter2")).unwrap();
+        h.tree(&a, "Nope").unwrap_err();
+        h.close_session(&a);
+        let r = log.records();
+        let events: Vec<_> = r.iter().map(|x| x.event.as_str()).collect();
+        assert_eq!(
+            events,
+            ["session.open", "lease.acquire", "act.request", "act", "tree", "session.close"]
+        );
+        assert_eq!(r.iter().map(|x| x.seq).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(r[3].detail.as_deref(), Some("append_text 0.1 (7 chars)"));
+        assert_eq!(r[4].result, "not_found");
+        assert!(!format!("{r:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn if_the_log_cannot_record_intent_the_action_does_not_run() {
+        let (mut h, _, log) = hub();
+        let a = open(&mut h, "a");
+        h.lease(&a, "TextEdit", None).unwrap();
+        log.set_failing(true);
+        assert_eq!(h.act(&a, "TextEdit", &append("0.1", "x")).unwrap_err(), ErrorCode::Unavailable);
+        log.set_failing(false);
+        assert_eq!(h.tree(&a, "TextEdit").unwrap().find_by_id("0.1").unwrap().value.as_deref(), Some(""));
+        assert_eq!(h.metrics(&a).unwrap().actions, 0);
+    }
+
+    #[test]
+    fn opening_a_session_fails_closed_without_a_log() {
+        let (mut h, _, log) = hub();
+        log.set_failing(true);
+        assert_eq!(h.open_session("a", Policy::deny(vec![])).unwrap_err(), ErrorCode::Unavailable);
+    }
+
+    #[test]
+    fn late_log_failures_are_counted_not_hidden() {
+        let (mut h, _, log) = hub();
+        let a = open(&mut h, "a");
+        log.set_failing(true);
+        let _ = h.tree(&a, "TextEdit"); // the read works; recording it fails
+        log.set_failing(false);
+        assert_eq!(h.metrics(&a).unwrap().audit_failures, 1);
+    }
+
+    #[test]
+    fn subscribe_is_policy_checked_audited_and_needs_no_lease() {
+        use crate::{Event, EventKind};
+        use std::sync::{Arc, Mutex};
+        let (mut h, _, log) = hub_with(Policy::deny(vec!["Mail".into()]));
+        let bus = h.platform().bus();
+        let a = open(&mut h, "a");
+        let seen = Arc::new(Mutex::new(vec![]));
+        let s2 = Arc::clone(&seen);
+        let sub = h.subscribe(&a, "TextEdit", Arc::new(move |e| s2.lock().unwrap().push(e))).unwrap();
+        bus.emit(Event::new("TextEdit", EventKind::TitleChanged).with_title("x"));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        drop(sub);
+        bus.emit(Event::new("TextEdit", EventKind::TitleChanged));
+        assert_eq!(seen.lock().unwrap().len(), 1, "no delivery after unsubscribe");
+
+        let sink: EventSink = Arc::new(|_| {});
+        assert_eq!(h.subscribe(&a, "Mail", Arc::clone(&sink)).err(), Some(ErrorCode::PolicyBlocked));
+        assert_eq!(h.subscribe("nope", "TextEdit", Arc::clone(&sink)).err(), Some(ErrorCode::NoSession));
+        let r = log.records();
+        assert!(r.iter().any(|x| x.event == "subscribe" && x.result == "ok"));
+        assert!(r.iter().any(|x| x.event == "subscribe" && x.result == "policy_blocked"));
+    }
+
+    #[test]
+    fn session_count_is_capped() {
+        let (mut h, _, _) = hub();
+        for i in 0..MAX_SESSIONS { h.open_session(&format!("s{i}"), Policy::deny(vec![])).unwrap(); }
+        assert_eq!(h.open_session("one-too-many", Policy::deny(vec![])).unwrap_err(), ErrorCode::Unavailable);
+    }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "watchers",
+  "version": "0.1.0",
+  "protocol": 1,
+  "command": ["./deskhand-plugin-watchers"],
+  "permissions": ["subscribe_events", "read_tree", "act"],
+  "tools": [
+    {"name": "add", "description": "Add a rule: {rule: {name, app, kinds?, contains?, cooldown_ms?, then: {do: \"log\"} | {do: \"workflow\", workflow, params?}}}"},
+    {"name": "remove", "description": "Remove a rule: {name}"},
+    {"name": "list", "description": "Rules and how often each fired or was skipped"},
+    {"name": "log", "description": "The most recent trigger log entries: {limit?}"}
+  ]
+}

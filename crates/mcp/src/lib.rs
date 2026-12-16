@@ -1,0 +1,12 @@
+//! deskhand-mcp: a thin Model Context Protocol adapter over the native API.
+//!
+//! Speaks MCP over stdio (one JSON message per line), in both protocol eras: the older
+//! `initialize` handshake and the newer stateless form (`server/discover`, per-request
+//! `_meta`). It adds no capabilities of its own: every tool is one call into the engine
+//! (in-process) or into a running daemon (sessions, leases, audit log).
+mod backend;
+mod protocol;
+mod tools;
+
+pub use backend::{Backend, Local};
+pub use protocol::{handle, serve_stdio, SUPPORTED_VERSIONS};

@@ -1,50 +1,61 @@
-//! deskhand-core: platform-neutral types. No I/O.
-use std::fmt;
+//! deskhand-core: platform-neutral types and the engine. No OS calls.
+mod api;
+mod audit;
+mod clock;
+mod engine;
+mod error;
+mod events;
+mod fake;
+mod hub;
+mod metrics;
+mod outcome;
+mod policy;
+mod tree;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ErrorCode { PolicyBlocked, ForegroundRequired, NotFound, Unsupported }
-
-impl fmt::Display for ErrorCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            Self::PolicyBlocked => "policy_blocked",
-            Self::ForegroundRequired => "foreground_required",
-            Self::NotFound => "not_found",
-            Self::Unsupported => "unsupported",
-        };
-        f.write_str(s)
-    }
-}
+pub use api::Api;
+pub use audit::{AuditRecord, AuditSink, MemoryLog, NewEntry};
+pub use clock::{Clock, ManualClock, SystemClock};
+pub use engine::Engine;
+pub use error::ErrorCode;
+pub use events::{Event, EventKind, EventQueue, EventSink, Item, Subscription};
+pub use fake::{FakeBus, FakePlatform};
+pub use hub::{Hub, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
+pub use metrics::Metrics;
+pub use outcome::{Check, Outcome};
+pub use policy::Policy;
+pub use tree::{child_id, parse_path, snippet, Node};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElementId(pub String);
 
 #[derive(Debug, Clone)]
-pub enum Action { Click(ElementId), AppendText(ElementId, String) }
+pub enum Action {
+    Click(ElementId),
+    AppendText(ElementId, String),
+}
 
+/// Supplies elements for apps whose accessibility tree is empty (games, canvases, some Electron
+/// views), usually by reading pixels. The kernel only defines the hook: it calls the provider when
+/// the platform returns a tree with nothing in it, labels the result, and counts it. The provider
+/// (OCR, a vision model) is not part of the kernel. Provided nodes are read-only: there is no way to
+/// act on a region of pixels through this API.
+pub trait PixelProvider: Send {
+    fn read(&self, app: &str) -> Result<Vec<Node>, ErrorCode>;
+}
+
+/// A per-OS backend. Implementations do the OS work and the read-back; the
+/// `Engine` adds policy, timing, focus-steal detection and metrics.
 pub trait Platform {
-    fn tree(&self, app: &str) -> Result<String, ErrorCode>;
-    fn act(&self, app: &str, action: &Action) -> Result<String, ErrorCode>;
-}
-
-/// Fails closed: a broken policy blocks everything.
-pub struct Policy { blocked_apps: Option<Vec<String>> }
-impl Policy {
-    pub fn broken() -> Self { Self { blocked_apps: None } }
-    pub fn new(blocked: Vec<String>) -> Self { Self { blocked_apps: Some(blocked) } }
-    pub fn allows(&self, app: &str) -> bool {
-        match &self.blocked_apps { None => false, Some(v) => !v.iter().any(|a| a == app) }
+    fn tree(&self, app: &str) -> Result<Node, ErrorCode>;
+    /// Returns an `Outcome` with `elapsed_ms`/`focus_stolen` unset (the engine fills them).
+    fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode>;
+    /// Name of the app that currently has focus, if the backend can tell.
+    fn frontmost(&self) -> Option<String> { None }
+    /// Start delivering this app's change events to `sink` until the `Subscription` is dropped.
+    /// Backends call `sink` from their own thread. Default: not supported.
+    fn subscribe(&self, _app: &str, _sink: EventSink) -> Result<Subscription, ErrorCode> {
+        Err(ErrorCode::Unsupported)
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn broken_policy_blocks_all() { assert!(!Policy::broken().allows("Notes")); }
-    #[test]
-    fn blocked_app_denied() {
-        let p = Policy::new(vec!["Mail".into()]);
-        assert!(!p.allows("Mail") && p.allows("Notes"));
-    }
+    /// Permission and environment checks for `deskhand doctor`.
+    fn diagnostics(&self) -> Vec<Check> { vec![] }
 }

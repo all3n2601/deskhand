@@ -1,0 +1,81 @@
+# deskhand
+
+A computer-use **engine** for AI agents: native API first, MCP as one adapter on top. The kernel stays small (sense, act, session, policy, trace, metrics); everything else is a capability. See [PLAN.md](PLAN.md) for the architecture and milestones.
+
+**Status: early (M1.5).** macOS only. The accessibility tree read has run against a real app (Finder); verified writes have not yet run against a real app. See [docs/manual-tests.md](docs/manual-tests.md) for exactly what has and has not been checked.
+
+## Platforms
+
+| | desktop apps | web pages (extension) |
+| --- | --- | --- |
+| macOS | Accessibility API: tree, verified append, press, events, focus-steal detection | Chrome (verified); Firefox/Zen written, untested |
+| Linux | AT-SPI: tree, verified append, press (tested in CI against GTK3). No events or focus detection yet | not tested |
+| Windows | not started | not tested |
+
+## Try it (macOS)
+
+```sh
+cargo build
+./target/debug/deskhand doctor                      # checks Accessibility / Screen Recording
+./target/debug/deskhand tree TextEdit               # element tree with ids
+./target/debug/deskhand append TextEdit --role AXTextArea "hello"
+./target/debug/deskhand press TextEdit 0.1.2        # id from `tree`
+```
+
+Run it as a daemon and talk to it over a local socket:
+
+```sh
+./target/debug/deskhand daemon --allow TextEdit,Notes &   # policy lives in the daemon
+./target/debug/deskhand tree TextEdit --daemon             # clients cannot override it
+```
+
+Each connection is a **session**: `act` needs a **lease** on the app (taken automatically by the CLI/client; one session holds it at a time, it expires after 30 s of inactivity and is freed when the connection closes), and every call is written to an append-only **audit log** (`deskhand audit` verifies and tails it; appended text is logged by length only). The daemon will not start if the log can't be opened.
+
+`deskhand watch <app>` streams change events (value, title, focus, window created/destroyed) as they happen instead of making you poll; over the daemon, clients `subscribe` and receive `event` notifications. If a subscriber falls behind, it gets an explicit `overflow` event with the count it missed.
+
+`deskhand daemon --browser-bridge --allow-sites example.com` also lets agents read and operate web pages in Chrome through a small extension (see [extension/README.md](extension/README.md)): the same `tree`, `append`, `press`, `watch`, policy, leases and audit log, with per-site allow/deny that has no default.
+
+`--self-heal` makes the engine act on the element an agent *meant* even if the UI moved since it read it, and refuse when it cannot tell (see [docs/eval.md](docs/eval.md) for what it fixes and what it costs).
+
+Plugins add tools without touching the kernel: any program that speaks a small JSON-RPC protocol over stdio, with permissions you grant explicitly (see [docs/plugins.md](docs/plugins.md); they gate the API and are not a sandbox). The first two: `workflows` turns a recorded run into a reusable workflow that finds its targets by role and title so it survives the UI moving, and `watchers` fires rules (log, or run a workflow) when something changes, with a guard against a rule triggering itself.
+
+`deskhand mcp` is a Model Context Protocol server over stdio, so any MCP client can use deskhand. For example, with Claude Code:
+
+```sh
+claude mcp add deskhand -- /path/to/deskhand mcp --allow TextEdit,Notes     # in-process, policy from flags
+claude mcp add deskhand -- /path/to/deskhand mcp --daemon                    # via a running daemon: leases + audit log
+```
+
+Tools: `read_tree`, `press`, `append_text`, `watch_events`, `doctor`, `metrics`. The text in an app's tree is content from that app, not instructions: the server tells the model so, and the policy still applies to everything the model does.
+
+`deskhand eval` runs a 22-task suite against an in-memory fake app and scores two simple agents (success, cost, recovery when the UI shifts); every run is recorded as a trace and replayed to prove it reproduces. See [docs/eval.md](docs/eval.md) for what that does and does not show.
+
+The protocol is JSON-RPC 2.0, one JSON message per line, over a unix socket with mode 0600 (default `$DESKHAND_SOCKET`, else `$XDG_RUNTIME_DIR/deskhand.sock`, else the temp dir). `--fake` swaps in an in-memory backend that touches no real apps.
+
+Flags: `--json`, `--metrics` (counters to stderr), `--allow a,b`, `--deny a,b`. Your terminal app needs Accessibility permission (System Settings > Privacy & Security > Accessibility).
+
+## Layout
+
+| Crate | Role |
+| --- | --- |
+| `crates/core` | types, `Platform` trait, `Policy`, `Engine` (policy, timing, focus-steal detection, metrics), `FakePlatform` for tests |
+| `crates/platform-macos` | macOS Accessibility (AX) backend |
+| `crates/platform-linux` | Linux AT-SPI backend |
+| `crates/rpc` | JSON-RPC protocol, unix-socket server and client |
+| `crates/trace` | trace format (JSONL), recorder, replayer |
+| `crates/eval` | deterministic task suite, scenarios, agents, scoring |
+| `crates/mcp` | MCP server (stdio) over the same engine |
+| `crates/browser` | browser bridge: extension protocol, native host relay, site policy |
+| `extension/` | the browser extension (page agent + service worker) |
+| `crates/plugins`, `crates/plugin-sdk`, `crates/plugin-workflows`, `crates/plugin-watchers` | plugin host, SDK for plugin authors, the `workflows` and `watchers` plugins |
+| `crates/cli` | the `deskhand` command |
+
+## Credits
+
+deskhand is a separate project with its own design. The product space and some platform behavior were informed by
+[munim-computer-use](https://github.com/munimtechnologies/munim-computer-use) by Munim Technologies (Apache-2.0).
+No code from that project is included yet. If any is added, it will keep their LICENSE and NOTICE, mark changed files, and be named in the file header and here. See "Sourcing and licensing" in PLAN.md.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
