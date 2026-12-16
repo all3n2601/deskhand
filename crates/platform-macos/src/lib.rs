@@ -87,10 +87,23 @@ mod ax {
     }
 }
 
+/// Find a process by exact executable name in `ps -axco pid=,comm=` output.
+/// Names are compared as plain strings (never a regex or an option), so the
+/// name that `Policy` checked is the same name that gets resolved.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn find_pid(ps_output: &str, app: &str) -> Option<i32> {
+    ps_output.lines().find_map(|line| {
+        let line = line.trim_start();
+        let (pid, name) = line.split_once(char::is_whitespace)?;
+        if name.trim_start() == app { pid.parse().ok() } else { None }
+    })
+}
+
 #[cfg(target_os = "macos")]
 fn pid_of(app: &str) -> Option<i32> {
-    let out = std::process::Command::new("pgrep").args(["-x", app]).output().ok()?;
-    String::from_utf8_lossy(&out.stdout).lines().next()?.trim().parse().ok()
+    let out = std::process::Command::new("ps").args(["-axco", "pid=,comm="]).output().ok()?;
+    if !out.status.success() { return None; }
+    find_pid(&String::from_utf8_lossy(&out.stdout), app)
 }
 
 #[cfg(target_os = "macos")]
@@ -154,8 +167,7 @@ impl Platform for MacPlatform {
     fn diagnostics(&self) -> Vec<Check> {
         let ax_ok = ax::trusted();
         let sr_ok = ax::screen_recording();
-        let pgrep = std::process::Command::new("pgrep").arg("-x").arg("Finder").output()
-            .map(|o| o.status.success()).unwrap_or(false);
+        let lookup = pid_of("Finder").is_some();
         vec![
             Check::new("accessibility", ax_ok,
                 if ax_ok { "granted".into() } else {
@@ -165,8 +177,8 @@ impl Platform for MacPlatform {
                 if sr_ok { "granted".into() } else {
                     "not granted (only needed for screenshots, which arrive later): System Settings > Privacy & Security > Screen Recording".to_string()
                 }),
-            Check::new("pgrep (process lookup)", pgrep,
-                if pgrep { "ok".into() } else { "pgrep missing or failed".to_string() }),
+            Check::new("process lookup (ps)", lookup,
+                if lookup { "ok".into() } else { "could not find Finder via ps".to_string() }),
         ]
     }
 }
@@ -183,6 +195,19 @@ impl Platform for MacPlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PS: &str = "    1 launchd\n  412 Mail\n  977 Google Chrome\n 1203 -f\n";
+
+    #[test]
+    fn find_pid_is_an_exact_match_not_a_pattern() {
+        assert_eq!(find_pid(PS, "Mail"), Some(412));
+        assert_eq!(find_pid(PS, "Google Chrome"), Some(977));
+        assert_eq!(find_pid(PS, "Mai."), None); // regex dot must not match
+        assert_eq!(find_pid(PS, "Mai"), None); // no prefix match
+        assert_eq!(find_pid(PS, ".*"), None);
+        assert_eq!(find_pid(PS, "mail"), None); // case-sensitive, like Policy
+        assert_eq!(find_pid(PS, "-f"), Some(1203)); // an option-looking name is just a name
+    }
 
     #[test]
     fn unknown_app_is_an_error() {
