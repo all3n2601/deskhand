@@ -18,7 +18,7 @@ jobs:
       - name: Install the accessibility stack and a GTK3 test app runtime
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends at-spi2-core dbus-x11 xvfb python3-gi gir1.2-gtk-3.0 libatk-adaptor
+          sudo apt-get install -y --no-install-recommends at-spi2-core dbus-x11 xvfb python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 libatk-adaptor
       - run: cargo build -p deskhand-cli
       - name: Drive the GTK fixture through the deskhand CLI
         run: dbus-run-session -- xvfb-run -a sh ci/linux-atspi-test.sh

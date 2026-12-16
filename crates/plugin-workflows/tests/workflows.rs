@@ -207,7 +207,8 @@ fn without_the_act_grant_a_workflow_can_be_saved_but_not_run() {
     let host = PluginHost::new(Arc::clone(&hub));
     let mut g = Grants::new();
     g.insert("workflows".into(), vec![Permission::ReadTree]);
-    host.start_all(&root, &g);
+    let w = host.start_all(&root, &g);
+    assert!(w.is_empty(), "{w:?}");
     let sid = hub.lock().unwrap().open_session("client", Policy::deny(vec![])).unwrap();
     let call = |tool: &str, args: serde_json::Value| host.call(&sid, "plugin.call", json!({"plugin": "workflows", "tool": tool, "args": args}));
     call("from_trace", json!({"name": "note", "trace": record("notes-append").to_jsonl()})).unwrap();

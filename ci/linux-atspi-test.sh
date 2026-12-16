@@ -28,6 +28,23 @@ check() { # name, condition-command...
   if "$@" >/dev/null 2>&1; then echo "ok   $name"; else echo "FAIL $name"; fail=1; fi
 }
 
+# informational: what the toolkit itself calls each element (to keep roles.rs honest)
+python3 - <<'PY' 2>&1 | sed 's/^/atspi: /' || true
+import gi
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi
+desktop = Atspi.get_desktop(0)
+def walk(o, depth=0):
+    if depth > 6:
+        return
+    print("  " * depth + repr(o.get_role_name()) + " name=" + repr(o.get_name()))
+    for i in range(o.get_child_count()):
+        walk(o.get_child_at_index(i), depth + 1)
+for i in range(desktop.get_child_count()):
+    app = desktop.get_child_at_index(i)
+    if app.get_name() == "deskhand-fixture":
+        walk(app)
+PY
 TREE=$($DH tree $APP 2>&1); echo "=== tree"; echo "$TREE"
 has() { echo "$TREE" | grep -qF -- "$1"; }
 check "a button named Save is found"           has 'AXButton "Save"'

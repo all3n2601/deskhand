@@ -243,7 +243,21 @@ impl<P: Platform + Send + 'static> PluginHost<P> {
         cmd.args(&m.command[1..]).current_dir(&m.dir).env_clear().env("DESKHAND_PLUGIN", &m.name)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
         if let Some(path) = std::env::var_os("PATH") { cmd.env("PATH", path); } // nothing else leaks in
-        let mut child = cmd.spawn().map_err(|e| format!("cannot start {:?}: {e}", m.command[0]))?;
+        // "Text file busy" (ETXTBSY, errno 26): the binary is still open for writing somewhere, e.g.
+        // an installer or a test that has just copied it. That clears in milliseconds, so wait for it.
+        let mut child = {
+            let mut tries = 0;
+            loop {
+                match cmd.spawn() {
+                    Ok(c) => break c,
+                    Err(e) if e.raw_os_error() == Some(26) && tries < 40 => {
+                        tries += 1;
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(e) => return Err(format!("cannot start {:?}: {e}", m.command[0])),
+                }
+            }
+        };
         let (stdin, stdout) = (child.stdin.take().ok_or("no stdin")?, child.stdout.take().ok_or("no stdout")?);
 
         // A plugin is limited to its declared apps, and can never exceed the daemon's own policy.
