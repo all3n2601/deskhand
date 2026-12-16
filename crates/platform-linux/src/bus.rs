@@ -211,7 +211,7 @@ impl A11y for Bus {
         });
         Ok(Box::new(move || {
             stop.store(true, Ordering::Relaxed);
-            let _ = waker.emit_signal(None::<&str>, "/dev/deskhand/wake", WAKE_INTERFACE, "Stop", &());
+            let _ = &waker; // MUTATION: no wake-up
         }))
     }
 
