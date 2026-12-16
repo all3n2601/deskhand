@@ -90,6 +90,12 @@ mod ax {
 /// Find a process by exact executable name in `ps -axco pid=,comm=` output.
 /// Names are compared as plain strings (never a regex or an option), so the
 /// name that `Policy` checked is the same name that gets resolved.
+///
+/// `ps -c` prints the executable name untruncated on current macOS (checked on
+/// 27.2.1: names up to 56 chars). If a system ever truncated to 16 chars, a
+/// full-length name would simply not match (fail closed, `not_found`); the only
+/// risk would be a caller requesting the truncated form while the policy lists
+/// the full form, so re-check this assumption on older macOS before supporting it.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn find_pid(ps_output: &str, app: &str) -> Option<i32> {
     ps_output.lines().find_map(|line| {
