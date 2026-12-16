@@ -11,15 +11,17 @@ pub enum Permission {
     ReadTree,
     /// `kernel.act`: click and type (the kernel takes the lease, the audit log records it).
     Act,
+    /// `kernel.subscribe`: receive change events for an app as `event` notifications.
+    SubscribeEvents,
 }
 
 impl Permission {
     pub fn as_str(self) -> &'static str {
-        match self { Self::ReadTree => "read_tree", Self::Act => "act" }
+        match self { Self::ReadTree => "read_tree", Self::Act => "act", Self::SubscribeEvents => "subscribe_events" }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        match s { "read_tree" => Some(Self::ReadTree), "act" => Some(Self::Act), _ => None }
+        match s { "read_tree" => Some(Self::ReadTree), "act" => Some(Self::Act), "subscribe_events" => Some(Self::SubscribeEvents), _ => None }
     }
 }
 
@@ -206,7 +208,7 @@ mod tests {
 
     #[test]
     fn permission_names_round_trip() {
-        for p in [Permission::ReadTree, Permission::Act] {
+        for p in [Permission::ReadTree, Permission::Act, Permission::SubscribeEvents] {
             assert_eq!(Permission::parse(p.as_str()), Some(p));
         }
         assert_eq!(Permission::parse("exec"), None);

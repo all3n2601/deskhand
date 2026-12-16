@@ -7,8 +7,8 @@ mod agents;
 mod scenarios;
 mod suite;
 
-pub use agents::{Agent, AgentResult, RoleAgent, ScriptedAgent};
+pub use agents::{Agent, AgentResult, ReadOnceAgent, RoleAgent, ScriptedAgent};
 pub use scenarios::{build_platform, Variant};
 pub use suite::{
-    render, run_suite, run_task, tasks, AgentSummary, Goal, Intent, Sel, SuiteReport, Task, TaskResult,
+    drift_tasks, render, run_drift, run_suite, run_task, run_task_with, tasks, DriftRow, AgentSummary, Goal, Intent, Sel, SuiteReport, Task, TaskResult,
 };

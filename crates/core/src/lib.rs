@@ -34,6 +34,15 @@ pub enum Action {
     AppendText(ElementId, String),
 }
 
+/// Supplies elements for apps whose accessibility tree is empty (games, canvases, some Electron
+/// views), usually by reading pixels. The kernel only defines the hook: it calls the provider when
+/// the platform returns a tree with nothing in it, labels the result, and counts it. The provider
+/// (OCR, a vision model) is not part of the kernel. Provided nodes are read-only: there is no way to
+/// act on a region of pixels through this API.
+pub trait PixelProvider: Send {
+    fn read(&self, app: &str) -> Result<Vec<Node>, ErrorCode>;
+}
+
 /// A per-OS backend. Implementations do the OS work and the read-back; the
 /// `Engine` adds policy, timing, focus-steal detection and metrics.
 pub trait Platform {

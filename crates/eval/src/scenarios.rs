@@ -5,12 +5,15 @@ use deskhand_core::{FakePlatform, Node};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Variant {
     Normal,
+    /// The UI is different from the start.
     Shifted,
+    /// The UI is as expected until the agent's first action, then changes underneath it.
+    Drift,
 }
 
 impl Variant {
     pub fn name(self) -> &'static str {
-        match self { Variant::Normal => "normal", Variant::Shifted => "shifted" }
+        match self { Variant::Normal => "normal", Variant::Shifted => "shifted", Variant::Drift => "drift" }
     }
 }
 
@@ -31,7 +34,7 @@ pub fn build_platform(scenario: &str, variant: Variant) -> Option<FakePlatform> 
     let shifted = variant == Variant::Shifted;
     let banner = || group("Banner");
 
-    let (mut tree, effects): (Node, Vec<(Node, &str, &str)>) = match scenario {
+    let (mut tree, effects): (Node, Vec<(&str, &str, &str)>) = match scenario {
         // one window, one editor
         "notes" => {
             let mut kids = vec![editor()];
@@ -45,13 +48,13 @@ pub fn build_platform(scenario: &str, variant: Variant) -> Option<FakePlatform> 
             let mut kids = fields;
             kids.push(Node::new("", "AXTextArea").with_title("Status").with_value(""));
             kids.push(button("Submit"));
-            (app(vec![window("Sign up", kids)]), vec![(button("Submit"), "Status", "OK")])
+            (app(vec![window("Sign up", kids)]), vec![("Submit", "Status", "OK")])
         }
         // a toolbar; Stamp appends a marker to the editor
         "stamp" => {
             let mut bar = vec![button("Bold"), button("Italic"), button("Stamp")];
             if shifted { bar.insert(0, button("Undo")); }
-            (app(vec![window("Doc", vec![group("Toolbar").with_children(bar), editor()])]), vec![(button("Stamp"), "Body", "[stamp]")])
+            (app(vec![window("Doc", vec![group("Toolbar").with_children(bar), editor()])]), vec![("Stamp", "Body", "[stamp]")])
         }
         // two windows; the editor lives in the second
         "windows" => {
@@ -63,11 +66,21 @@ pub fn build_platform(scenario: &str, variant: Variant) -> Option<FakePlatform> 
     };
     tree.assign_ids();
 
-    let mut p = FakePlatform::with_tree(APP, tree.clone());
-    for (btn, target_title, text) in effects {
-        let b = tree.find(&btn.role, Some(&btn.title))?.id.clone();
-        let t = tree.find("AXTextArea", Some(target_title))?.id.clone();
-        p = p.on_click(&b, &t, text);
+    let mut p = FakePlatform::with_tree(APP, tree);
+    for (button, target, text) in effects {
+        p = p.on_click_named(button, target, text); // by title, so it still works when ids move
+    }
+    if variant == Variant::Drift {
+        // after the first action, extra chrome appears at the top and every id below it moves down
+        let windows = scenario == "windows";
+        p = p.drift_after(1, move |t| {
+            let extra = if windows { window("Palette", vec![button("Color")]) } else { group("Banner") };
+            match t.children.first_mut() {
+                Some(first) if !windows => first.children.insert(0, extra),
+                _ => t.children.insert(0, extra),
+            }
+            t.assign_ids();
+        });
     }
     Some(p)
 }
@@ -80,7 +93,7 @@ mod tests {
     #[test]
     fn every_scenario_builds_in_both_variants_with_consistent_ids() {
         for s in ["notes", "form", "stamp", "windows"] {
-            for v in [Variant::Normal, Variant::Shifted] {
+            for v in [Variant::Normal, Variant::Shifted, Variant::Drift] {
                 let p = build_platform(s, v).unwrap_or_else(|| panic!("{s}"));
                 let t = p.tree(APP).unwrap();
                 fn check(n: &Node, id: String) {

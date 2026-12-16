@@ -90,3 +90,36 @@ impl Agent for RoleAgent {
         out
     }
 }
+
+/// Reads the screen once, works out every id it needs from that single read, then acts without
+/// looking again: how a lot of agents behave (plan from one observation, execute the plan). Fine
+/// while the UI holds still; with the UI changing mid-run its ids go stale.
+pub struct ReadOnceAgent;
+
+impl Agent for ReadOnceAgent {
+    fn name(&self) -> &'static str { "read-once" }
+
+    fn run(&mut self, api: &mut dyn Api, task: &Task) -> AgentResult {
+        let mut out = AgentResult::default();
+        let tree = match api.tree(&task.app) {
+            Ok(t) => t,
+            Err(ErrorCode::PolicyBlocked) => { out.blocked = true; return out; }
+            Err(e) => { out.errors.push(e); out.gave_up = true; return out; }
+        };
+        let mut plan = vec![];
+        for intent in &task.plan {
+            match find(&tree, sel_of(intent)) {
+                Some(n) => plan.push((intent, n.id.clone())),
+                None => { out.errors.push(ErrorCode::NotFound); out.gave_up = true; return out; }
+            }
+        }
+        for (intent, id) in plan {
+            match api.act(&task.app, &action_for(intent, &id)) {
+                Ok(_) => {}
+                Err(ErrorCode::PolicyBlocked) => { out.blocked = true; return out; }
+                Err(e) => { out.errors.push(e); out.gave_up = true; return out; }
+            }
+        }
+        out
+    }
+}

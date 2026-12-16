@@ -54,6 +54,17 @@ impl Node {
         go(self, String::new());
     }
 
+    /// Every node with exactly this role and title, in tree order.
+    pub fn all_matching<'a>(&'a self, role: &str, title: &str) -> Vec<&'a Node> {
+        let mut out = vec![];
+        fn go<'a>(n: &'a Node, role: &str, title: &str, out: &mut Vec<&'a Node>) {
+            if n.role == role && n.title == title { out.push(n); }
+            for c in &n.children { go(c, role, title, out); }
+        }
+        go(self, role, title, &mut out);
+        out
+    }
+
     /// First node with this role and (when given) this exact title, pre-order.
     pub fn find(&self, role: &str, title: Option<&str>) -> Option<&Node> {
         if self.role == role && title.is_none_or(|t| self.title == t) {

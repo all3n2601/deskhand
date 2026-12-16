@@ -193,7 +193,11 @@ impl<P: Platform> Hub<P> {
                 l.expires_ms = self.clock.now_ms() + DEFAULT_LEASE_MS; // activity renews
             }
         }
-        self.log(sid, "act", Some(app), Some(what), code_of(&r));
+        let detail = match &r {
+            Ok(o) if o.healed_from.is_some() => format!("{what} (self-heal: asked for {})", o.healed_from.as_deref().unwrap_or("?")),
+            _ => what,
+        };
+        self.log(sid, "act", Some(app), Some(detail), code_of(&r));
         r
     }
 

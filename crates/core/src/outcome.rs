@@ -17,11 +17,14 @@ pub struct Outcome {
     /// Filled in by the engine: frontmost app changed during the action.
     #[serde(default)]
     pub focus_stolen: bool,
+    /// Set when self-heal acted on a different id than the one asked for: the id it was asked to use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healed_from: Option<String>,
 }
 
 impl Outcome {
     pub fn new(summary: impl Into<String>, verified: bool) -> Self {
-        Self { summary: summary.into(), verified, before: None, after: None, elapsed_ms: 0, focus_stolen: false }
+        Self { summary: summary.into(), verified, before: None, after: None, elapsed_ms: 0, focus_stolen: false, healed_from: None }
     }
 
     pub fn with_diff(mut self, before: impl Into<String>, after: impl Into<String>) -> Self {

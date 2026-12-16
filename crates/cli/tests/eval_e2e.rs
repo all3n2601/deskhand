@@ -24,6 +24,13 @@ fn eval_scores_both_agents_and_every_saved_trace_replays_identically() {
     assert_eq!(by("scripted")["pass_rate_shifted"], 0.0);
     assert!(sums.iter().all(|s| s["all_replays_identical"] == true));
 
+    // recovery when the UI changes under the agent, with and without the engine's self-heal
+    let drift = report["drift"].as_array().unwrap();
+    let row = |a: &str, h: bool| drift.iter().find(|d| d["agent"] == a && d["self_heal"] == h).unwrap().clone();
+    assert_eq!(row("read-once", false)["passed"], 0);
+    assert_eq!(row("read-once", true)["passed"], 4);
+    assert_eq!(row("role", false)["passed"], 4);
+
     // 44 traces on disk (22 tasks x 2 agents); replay each through the CLI
     let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
     assert_eq!(files.len(), 44);

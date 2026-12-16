@@ -4,7 +4,7 @@ mod exec;
 mod watch;
 
 use args::{Cli, Command};
-use deskhand_core::{Engine, FakePlatform, Hub, Platform, SystemClock};
+use deskhand_core::{FakePlatform, Hub, Platform, SystemClock};
 use deskhand_browser::install::{self as binstall, Browser};
 use deskhand_browser::{bridge_path, BrowserBridge, BrowserPlatform, Composite, SitePolicy};
 use deskhand_mcp::{serve_stdio, Local};
@@ -62,10 +62,10 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
         let (b, s) = (bridge.clone(), Arc::clone(&stop));
         std::thread::spawn(move || { let _ = b.serve(blistener, s); });
         let composite = Composite { inner: platform, browser: BrowserPlatform::new(bridge) };
-        let hub = Hub::new(Engine::new(composite, exec::policy_for(cli)), Box::new(SystemClock), Box::new(log));
+        let hub = Hub::new(exec::engine_for(composite, cli), Box::new(SystemClock), Box::new(log));
         return finish(hub, listener, stop, cli);
     }
-    let hub = Hub::new(Engine::new(platform, exec::policy_for(cli)), Box::new(SystemClock), Box::new(log));
+    let hub = Hub::new(exec::engine_for(platform, cli), Box::new(SystemClock), Box::new(log));
     finish(hub, listener, stop, cli)
 }
 
@@ -194,10 +194,10 @@ fn main() -> ExitCode {
                 Err(code) => Err(format!("{code} (is `deskhand daemon` running at {}?)", socket_path(&cli).display())),
             }
         } else if cli.fake {
-            serve_stdio(&mut Local(Engine::new(FakePlatform::new("TextEdit"), exec::policy_for(&cli))), stdin, stdout)
+            serve_stdio(&mut Local(exec::engine_for(FakePlatform::new("TextEdit"), &cli)), stdin, stdout)
                 .map_err(|e| e.to_string())
         } else {
-            serve_stdio(&mut Local(Engine::new(MacPlatform, exec::policy_for(&cli))), stdin, stdout)
+            serve_stdio(&mut Local(exec::engine_for(MacPlatform, &cli)), stdin, stdout)
                 .map_err(|e| e.to_string())
         };
         return match r {
@@ -240,9 +240,9 @@ fn main() -> ExitCode {
                 }
             }
         } else if cli.fake {
-            watch::run_local(&mut Engine::new(FakePlatform::new("TextEdit"), exec::policy_for(&cli)), &cli, &mut out)
+            watch::run_local(&mut exec::engine_for(FakePlatform::new("TextEdit"), &cli), &cli, &mut out)
         } else {
-            watch::run_local(&mut Engine::new(MacPlatform, exec::policy_for(&cli)), &cli, &mut out)
+            watch::run_local(&mut exec::engine_for(MacPlatform, &cli), &cli, &mut out)
         };
         return match r {
             Ok(()) => ExitCode::SUCCESS,
@@ -258,9 +258,9 @@ fn main() -> ExitCode {
             }
         }
     } else if cli.fake {
-        exec::run(&mut Engine::new(FakePlatform::new("TextEdit"), exec::policy_for(&cli)), &cli, &mut out, &mut err)
+        exec::run(&mut exec::engine_for(FakePlatform::new("TextEdit"), &cli), &cli, &mut out, &mut err)
     } else {
-        exec::run(&mut Engine::new(MacPlatform, exec::policy_for(&cli)), &cli, &mut out, &mut err)
+        exec::run(&mut exec::engine_for(MacPlatform, &cli), &cli, &mut out, &mut err)
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -89,6 +89,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "deskhand-plugin-watchers"
+version = "0.0.1"
+dependencies = [
+ "deskhand-core",
+ "deskhand-eval",
+ "deskhand-plugin-sdk",
+ "deskhand-plugin-workflows",
+ "deskhand-plugins",
+ "deskhand-rpc",
+ "deskhand-trace",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "deskhand-plugin-workflows"
 version = "0.0.1"
 dependencies = [

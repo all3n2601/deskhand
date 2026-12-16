@@ -14,4 +14,12 @@ pub struct Metrics {
     pub policy_blocks: u64,
     /// Audit entries that could not be written after the fact (the action had already run).
     pub audit_failures: u64,
+    /// Actions redirected to a different element id by self-heal.
+    pub heals: u64,
+    /// Actions refused because the element could not be re-found unambiguously.
+    pub heal_refusals: u64,
+    /// Extra tree reads self-heal spent (the cost of the safety).
+    pub heal_reads: u64,
+    /// Trees served from a `PixelProvider` because the platform returned an empty one.
+    pub pixel_fallbacks: u64,
 }

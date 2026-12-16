@@ -27,6 +27,18 @@ deskhand replay out/role.notes-append-shifted.jsonl
 - `scripted`: learns element ids once on the normal UI, then replays them blind. Cheap (reads nothing) and brittle.
 - `role`: reads the tree before each step and finds its target by role and title. Costs reads, survives the UI moving.
 
+## When the UI changes mid-run (and self-heal)
+
+The second table runs the four multi-step tasks again with the UI changing **after the agent's first action** (extra chrome appears at the top, so every id below moves). Three setups:
+
+| agent | self-heal | what it shows |
+| --- | --- | --- |
+| `role` | off | an agent that re-reads before each step is unaffected |
+| `read-once` | off | an agent that plans from one read and then acts on those ids: its ids go stale, so it fails (0 of 4), and a stale id can land on a *different* element |
+| `read-once` | on | with `--self-heal`, the engine remembers what each id meant when it was read (role, title, which of several look-alikes), re-reads before acting, and redirects the action to that element where it is now (4 of 4) |
+
+Self-heal **refuses rather than guesses**: if the element is gone, or there were several look-alikes and their number changed, the action fails with `not_found` and `heal_refusals` goes up. It is off by default because it costs one extra tree read per action (the "extra reads/task" column; those reads are not in `calls`, since the agent did not ask for them) and because redirecting an action is a decision worth opting into. Healed actions say so in the result and in the audit log. It cannot help an agent that never read the screen through the engine (a blind script): there is nothing to compare against.
+
 ## What this is not
 
 These are two simple agents *written for this suite*, and the "shifted" UI is a perturbation *chosen by us*. The results show that the harness distinguishes a brittle strategy from a robust one and that runs are reproducible. They are **not** a benchmark of deskhand against another product, and they say nothing yet about real apps or LLM agents. The cross-product comparison (M3.5) needs the same tasks run against Munim and `deskhand-mcp` with a published method, and has not been done.

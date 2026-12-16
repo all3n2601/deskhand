@@ -2,6 +2,9 @@ use crate::{snippet, Action, Check, ElementId, ErrorCode, Event, EventKind, Even
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
+/// A scripted UI change: run once after this many successful actions.
+type Drift = (usize, Box<dyn Fn(&mut Node) + Send>);
+
 /// Handle for pushing events into a `FakePlatform` from a test (or a scripted trace).
 #[derive(Clone, Default)]
 pub struct FakeBus {
@@ -35,6 +38,11 @@ pub struct FakePlatform {
     bus: FakeBus,
     /// Clicking `.0` appends `.2` to the text control `.1` (a scripted app behavior).
     click_effects: Vec<(String, String, String)>,
+    /// Like `click_effects` but found by title at click time, so they survive ids moving.
+    named_effects: Vec<(String, String, String)>,
+    /// After this many successful actions, change the UI once: (acts to wait for, change).
+    drift: RefCell<Option<Drift>>,
+    acts_done: std::cell::Cell<usize>,
 }
 
 impl FakePlatform {
@@ -53,6 +61,9 @@ impl FakePlatform {
             corrupt_writes: false,
             bus: FakeBus::default(),
             click_effects: vec![],
+            named_effects: vec![],
+            drift: RefCell::new(None),
+            acts_done: std::cell::Cell::new(0),
         }
     }
 
@@ -61,6 +72,19 @@ impl FakePlatform {
         let mut p = Self::new(app);
         p.tree = RefCell::new(tree);
         p
+    }
+
+    /// Clicking the button titled `button` appends `text` to the text area titled `target`.
+    pub fn on_click_named(mut self, button: &str, target: &str, text: &str) -> Self {
+        self.named_effects.push((button.into(), target.into(), text.into()));
+        self
+    }
+
+    /// After `n` successful actions, run `change` on the tree once (the UI moves under the agent).
+    /// The change should end with `assign_ids` if it moves nodes.
+    pub fn drift_after(self, n: usize, change: impl Fn(&mut Node) + Send + 'static) -> Self {
+        *self.drift.borrow_mut() = Some((n, Box::new(change)));
+        self
     }
 
     /// Make clicking `button_id` append `text` to the text control `target_id`.
@@ -80,6 +104,36 @@ impl Platform for FakePlatform {
     }
 
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
+        let r = self.act_inner(app, action);
+        if r.is_ok() {
+            self.acts_done.set(self.acts_done.get() + 1);
+            let due = self.drift.borrow().as_ref().is_some_and(|(n, _)| self.acts_done.get() >= *n);
+            if due {
+                if let Some((_, change)) = self.drift.borrow_mut().take() {
+                    change(&mut self.tree.borrow_mut());
+                }
+            }
+        }
+        r
+    }
+
+    fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
+        if app != self.app { return Err(ErrorCode::NotFound); }
+        let id = { let mut n = self.bus.next.lock().unwrap_or_else(|p| p.into_inner()); *n += 1; *n };
+        self.bus.sinks.lock().unwrap_or_else(|p| p.into_inner()).push((id, app.to_string(), sink));
+        let sinks = Arc::clone(&self.bus.sinks);
+        Ok(Subscription::new(move || {
+            sinks.lock().unwrap_or_else(|p| p.into_inner()).retain(|(i, _, _)| *i != id);
+        }))
+    }
+
+    fn frontmost(&self) -> Option<String> { self.frontmost.borrow().clone() }
+
+    fn diagnostics(&self) -> Vec<Check> { vec![Check::new("fake backend", true, "in-memory")] }
+}
+
+impl FakePlatform {
+    fn act_inner(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         if app != self.app { return Err(ErrorCode::NotFound); }
         if self.steal_focus {
             *self.frontmost.borrow_mut() = Some(self.app.clone());
@@ -88,6 +142,15 @@ impl Platform for FakePlatform {
         match action {
             Action::Click(ElementId(id)) => {
                 tree.find_by_id(id).ok_or(ErrorCode::NotFound)?;
+                let clicked_title = tree.find_by_id(id).map(|n| n.title.clone()).unwrap_or_default();
+                for (button, target, text) in self.named_effects.iter().filter(|(b, _, _)| *b == clicked_title) {
+                    let _ = button;
+                    let tid = tree.find("AXTextArea", Some(target)).map(|n| n.id.clone());
+                    if let Some(n) = tid.and_then(|t| tree.find_by_id_mut(&t)) {
+                        let new = format!("{}{text}", n.value.clone().unwrap_or_default());
+                        n.value = Some(new);
+                    }
+                }
                 for (button, target, text) in self.click_effects.iter().filter(|(b, _, _)| b == id) {
                     let _ = button;
                     if let Some(n) = tree.find_by_id_mut(target) {
@@ -114,17 +177,4 @@ impl Platform for FakePlatform {
         }
     }
 
-    fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
-        if app != self.app { return Err(ErrorCode::NotFound); }
-        let id = { let mut n = self.bus.next.lock().unwrap_or_else(|p| p.into_inner()); *n += 1; *n };
-        self.bus.sinks.lock().unwrap_or_else(|p| p.into_inner()).push((id, app.to_string(), sink));
-        let sinks = Arc::clone(&self.bus.sinks);
-        Ok(Subscription::new(move || {
-            sinks.lock().unwrap_or_else(|p| p.into_inner()).retain(|(i, _, _)| *i != id);
-        }))
-    }
-
-    fn frontmost(&self) -> Option<String> { self.frontmost.borrow().clone() }
-
-    fn diagnostics(&self) -> Vec<Check> { vec![Check::new("fake backend", true, "in-memory")] }
 }

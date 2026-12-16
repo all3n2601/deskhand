@@ -1,5 +1,5 @@
 use crate::manifest::{discover, Manifest, Permission, PROTOCOL_MAJOR};
-use deskhand_core::{ErrorCode, Hub, Platform, Policy};
+use deskhand_core::{ErrorCode, Event, EventKind, EventQueue, EventSink, Hub, Item, Platform, Policy, Subscription, SystemClock, Clock};
 use deskhand_rpc::{protocol::WireAction, Extension};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -44,7 +44,14 @@ struct Running<P: Platform + Send + 'static> {
     /// One tool call at a time per plugin, so a plugin can read its pipe without interleaving.
     call_lock: Mutex<()>,
     alive: AtomicBool,
+    /// Events for every subscription this plugin holds; one forwarder thread writes them out.
+    events: Arc<EventQueue<(String, Event, u64)>>,
+    subs: Mutex<HashMap<String, Subscription>>,
+    next_sub: AtomicU64,
 }
+
+/// A plugin may hold this many subscriptions.
+const MAX_SUBSCRIPTIONS: usize = 16;
 
 impl<P: Platform + Send + 'static> Running<P> {
     fn write(&self, v: &Value) -> bool {
@@ -104,12 +111,55 @@ impl<P: Platform + Send + 'static> Running<P> {
                 let o = hub.act(&self.session, &app, &wire.into()).map_err(|c| (c, c.as_str().to_string()))?;
                 Ok(serde_json::to_value(o).unwrap_or(Value::Null))
             }
+            "kernel.subscribe" => {
+                self.need(Permission::SubscribeEvents)?;
+                let app = app(&params)?;
+                let kinds: Option<Vec<EventKind>> = match params.get("kinds") {
+                    None | Some(Value::Null) => None,
+                    Some(k) => Some(serde_json::from_value(k.clone()).map_err(|e| (ErrorCode::InvalidInput, format!("kinds: {e}")))?),
+                };
+                if lock(&self.subs).len() >= MAX_SUBSCRIPTIONS {
+                    return Err((ErrorCode::Unavailable, "too many subscriptions".into()));
+                }
+                let id = format!("s{}", self.next_sub.fetch_add(1, Ordering::SeqCst));
+                let (q, tag) = (Arc::clone(&self.events), id.clone());
+                let sink: EventSink = Arc::new(move |e: Event| {
+                    if kinds.as_ref().is_none_or(|k| k.contains(&e.kind)) {
+                        q.push((tag.clone(), e, SystemClock.now_ms()));
+                    }
+                });
+                let guard = lock(&self.hub).subscribe(&self.session, &app, sink).map_err(|c| (c, c.as_str().to_string()))?;
+                lock(&self.subs).insert(id.clone(), guard);
+                Ok(json!({"subscription": id}))
+            }
+            "kernel.unsubscribe" => {
+                let id = params.get("subscription").and_then(Value::as_str).unwrap_or("");
+                match lock(&self.subs).remove(id) {
+                    Some(_guard) => Ok(json!({})),
+                    None => Err((ErrorCode::NotFound, "no such subscription".into())),
+                }
+            }
             other => Err((ErrorCode::Unsupported, format!("unknown kernel method {other}"))),
+        }
+    }
+
+    /// Write this plugin's events to it as `event` notifications, in order, from one thread so a
+    /// slow plugin can never block the backend that produced the event.
+    fn forward_events(self: Arc<Self>) {
+        while !self.events.is_closed() {
+            let msg = match self.events.pop(Duration::from_millis(100)) {
+                Some(Item::Event((sub, event, ts))) => json!({"jsonrpc": "2.0", "method": "event", "params": {"subscription": sub, "ts_ms": ts, "event": event}}),
+                Some(Item::Overflow(n)) => json!({"jsonrpc": "2.0", "method": "event", "params": {"subscription": "", "ts_ms": SystemClock.now_ms(), "event": {"app": "", "kind": "overflow", "dropped": n}}}),
+                None => continue,
+            };
+            if !self.write(&msg) { break; }
         }
     }
 
     fn stop(&self) {
         self.alive.store(false, Ordering::SeqCst);
+        self.events.close();
+        lock(&self.subs).clear();
         let mut child = lock(&self.child);
         let _ = child.kill();
         let _ = child.wait();
@@ -142,6 +192,8 @@ impl<P: Platform + Send + 'static> Running<P> {
         }
         // the plugin exited: free everything it held
         self.alive.store(false, Ordering::SeqCst);
+        self.events.close();
+        lock(&self.subs).clear();
         lock(&self.pending).clear();
         lock(&self.hub).close_session(&self.session);
     }
@@ -200,9 +252,12 @@ impl<P: Platform + Send + 'static> PluginHost<P> {
         let run = Arc::new(Running {
             manifest: m, granted, session, hub: Arc::clone(&self.hub), child: Mutex::new(child), stdin: Mutex::new(stdin),
             pending: Mutex::new(HashMap::new()), next: AtomicU64::new(1), call_lock: Mutex::new(()), alive: AtomicBool::new(true),
+            events: EventQueue::new(1024), subs: Mutex::new(HashMap::new()), next_sub: AtomicU64::new(1),
         });
         let r = Arc::clone(&run);
         std::thread::spawn(move || r.reader(stdout));
+        let f = Arc::clone(&run);
+        std::thread::spawn(move || f.forward_events());
 
         let hello = run.request("hello", json!({
             "protocol_version": format!("{PROTOCOL_MAJOR}.0.0"),

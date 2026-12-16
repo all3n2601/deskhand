@@ -1,6 +1,11 @@
 use crate::args::{Cli, Command, Target};
-use deskhand_core::{Action, Api, ElementId, ErrorCode, Policy};
+use deskhand_core::{Action, Api, ElementId, Engine, ErrorCode, Policy};
 use std::io::Write;
+
+/// The engine every in-process command and the daemon use, with the flags applied.
+pub fn engine_for<P: deskhand_core::Platform>(platform: P, cli: &Cli) -> Engine<P> {
+    Engine::new(platform, policy_for(cli)).with_self_heal(cli.self_heal)
+}
 
 pub fn policy_for(cli: &Cli) -> Policy {
     Policy::new(cli.allow.clone(), cli.deny.clone())
@@ -90,7 +95,7 @@ fn render_outcome(o: &deskhand_core::Outcome, json: bool) -> String {
 mod tests {
     use super::*;
     use crate::args::parse;
-    use deskhand_core::{Engine, FakePlatform};
+    use deskhand_core::FakePlatform;
 
     fn run_cmd(line: &str) -> (Result<(), ErrorCode>, String, String) {
         let cli = parse(&line.split_whitespace().map(String::from).collect::<Vec<_>>()).unwrap();

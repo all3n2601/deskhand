@@ -1,4 +1,4 @@
-use crate::agents::{Agent, AgentResult, RoleAgent, ScriptedAgent};
+use crate::agents::{Agent, AgentResult, ReadOnceAgent, RoleAgent, ScriptedAgent};
 use crate::scenarios::{build_platform, Variant, APP};
 use deskhand_core::{Api, Engine, Platform, Policy};
 use deskhand_trace::{replay, Header, Recorder, Trace};
@@ -140,6 +140,8 @@ pub struct TaskResult {
     pub calls: u64,
     /// bytes of tree text read (a stand-in for tokens; roughly bytes / 4)
     pub read_bytes: u64,
+    /// Extra tree reads the engine made for self-heal. Not in `calls` (the agent did not ask for them), but they cost time.
+    pub heal_reads: u64,
     pub elapsed_ms: u64,
     pub errors: Vec<String>,
     /// The recorded run replays identically on a fresh copy of the same app.
@@ -163,8 +165,13 @@ fn goal_met(goal: &Goal, tree: &deskhand_core::Node, untouched: bool, r: &AgentR
 /// Run one task with one agent. The engine is wrapped in a recorder, and the finished trace is
 /// replayed on a fresh copy of the app to check it reproduces exactly.
 pub fn run_task(task: &Task, agent: &mut dyn Agent) -> TaskResult {
+    run_task_with(task, agent, false)
+}
+
+/// Like `run_task`, with the engine's self-heal switched on or off.
+pub fn run_task_with(task: &Task, agent: &mut dyn Agent, self_heal: bool) -> TaskResult {
     let initial = task.platform().tree(&task.app).ok();
-    let mut rec = Recorder::new(Engine::new(task.platform(), task.policy.clone()));
+    let mut rec = Recorder::new(Engine::new(task.platform(), task.policy.clone()).with_self_heal(self_heal));
     let t0 = std::time::Instant::now();
     let result = agent.run(&mut rec, task);
     let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -182,7 +189,7 @@ pub fn run_task(task: &Task, agent: &mut dyn Agent) -> TaskResult {
     let untouched = initial == final_tree;
     let success = final_tree.as_ref().is_some_and(|t| goal_met(&task.goal, t, untouched, &result));
 
-    let mut fresh = Engine::new(task.platform(), task.policy.clone());
+    let mut fresh = Engine::new(task.platform(), task.policy.clone()).with_self_heal(self_heal);
     let replay_identical = replay(&trace, &mut fresh).identical();
 
     TaskResult {
@@ -192,11 +199,61 @@ pub fn run_task(task: &Task, agent: &mut dyn Agent) -> TaskResult {
         success,
         calls,
         read_bytes: metrics.read_bytes,
+        heal_reads: metrics.heal_reads,
         elapsed_ms,
         errors: result.errors.iter().map(|e| e.as_str().to_string()).collect(),
         replay_identical,
         trace: Some(trace),
     }
+}
+
+/// The multi-step tasks again, with the UI changing under the agent after its first action.
+pub fn drift_tasks() -> Vec<Task> {
+    bases().into_iter().filter(|b| b.both && b.plan.len() >= 2).map(|b| Task {
+        id: format!("{}@drift", b.id),
+        description: b.description,
+        scenario: b.scenario,
+        variant: Variant::Drift,
+        app: APP.into(),
+        plan: b.plan.clone(),
+        goal: b.goal.clone(),
+        policy: (b.policy)(),
+    }).collect()
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DriftRow {
+    pub agent: String,
+    pub self_heal: bool,
+    pub passed: usize,
+    pub total: usize,
+    pub mean_calls: f64,
+    /// Extra reads per task the engine made for self-heal: the price of the safety.
+    pub mean_heal_reads: f64,
+    pub all_replays_identical: bool,
+}
+
+/// Recovery after the UI changes mid-run, with and without the engine's self-heal.
+pub fn run_drift() -> Vec<DriftRow> {
+    let all = drift_tasks();
+    let mut rows = vec![];
+    for (agent_name, heal) in [("role", false), ("read-once", false), ("read-once", true)] {
+        let mut results = vec![];
+        for t in &all {
+            let mut agent: Box<dyn Agent> = if agent_name == "role" { Box::new(RoleAgent) } else { Box::new(ReadOnceAgent) };
+            results.push(run_task_with(t, agent.as_mut(), heal));
+        }
+        rows.push(DriftRow {
+            agent: agent_name.into(),
+            self_heal: heal,
+            passed: results.iter().filter(|r| r.success).count(),
+            total: results.len(),
+            mean_calls: mean(results.iter().map(|r| r.calls), results.len()),
+            mean_heal_reads: mean(results.iter().map(|r| r.heal_reads), results.len()),
+            all_replays_identical: results.iter().all(|r| r.replay_identical),
+        });
+    }
+    rows
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -216,6 +273,8 @@ pub struct AgentSummary {
 pub struct SuiteReport {
     pub results: Vec<TaskResult>,
     pub summaries: Vec<AgentSummary>,
+    /// Recovery when the UI changes mid-run (see `run_drift`).
+    pub drift: Vec<DriftRow>,
 }
 
 fn rate(rs: &[&TaskResult]) -> f64 {
@@ -262,7 +321,7 @@ pub fn run_suite() -> SuiteReport {
             all_replays_identical: mine.iter().all(|r| r.replay_identical),
         });
     }
-    SuiteReport { results, summaries }
+    SuiteReport { results, summaries, drift: run_drift() }
 }
 
 /// Plain-text table for the terminal.
@@ -274,6 +333,11 @@ pub fn render(r: &SuiteReport) -> String {
         s.push_str(&format!("{:<10} {:>5} {:>7} {:>8.0}% {:>9.0}% {:>10.1} {:>12.0} {:>9}\n",
             a.agent, a.tasks, a.passed, a.pass_rate_normal * 100.0, a.pass_rate_shifted * 100.0,
             a.mean_calls, a.mean_read_bytes, if a.all_replays_identical { "identical" } else { "DIFFER" }));
+    }
+    s.push_str(&format!("\nUI changes under the agent after its first action ({} multi-step tasks):\n", r.drift.first().map(|d| d.total).unwrap_or(0)));
+    s.push_str(&format!("{:<10} {:>10} {:>8} {:>11} {:>16}\n", "agent", "self-heal", "passed", "calls/task", "extra reads/task"));
+    for d in &r.drift {
+        s.push_str(&format!("{:<10} {:>10} {:>5}/{:<2} {:>11.1} {:>16.1}\n", d.agent, if d.self_heal { "on" } else { "off" }, d.passed, d.total, d.mean_calls, d.mean_heal_reads));
     }
     let failed: Vec<_> = r.results.iter().filter(|x| !x.success).collect();
     if !failed.is_empty() {
@@ -333,6 +397,39 @@ mod tests {
         let again = run_suite();
         let key = |r: &SuiteReport| r.results.iter().map(|x| (x.task.clone(), x.agent.clone(), x.success, x.calls, x.read_bytes)).collect::<Vec<_>>();
         assert_eq!(key(&r), key(&again));
+    }
+
+    #[test]
+    fn drift_tasks_are_the_four_multi_step_ones() {
+        let d = drift_tasks();
+        let mut ids: Vec<_> = d.iter().map(|t| t.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, ["form-both@drift", "form-submit@drift", "notes-append-twice@drift", "stamp-twice@drift"]);
+    }
+
+    #[test]
+    fn a_read_once_agent_breaks_when_the_ui_drifts_and_self_heal_repairs_it() {
+        let rows = run_drift();
+        let row = |a: &str, h: bool| rows.iter().find(|r| r.agent == a && r.self_heal == h).unwrap();
+        // the re-reading agent does not need help
+        assert_eq!((row("role", false).passed, row("role", false).total), (4, 4));
+        // the read-once agent's ids go stale after the first action
+        assert_eq!(row("read-once", false).passed, 0, "{rows:?}");
+        // self-heal redirects them, at the price of an extra read per action
+        assert_eq!(row("read-once", true).passed, 4, "{rows:?}");
+        assert!(rows.iter().all(|r| r.all_replays_identical), "{rows:?}");
+        // the safety is not free: one extra read per action, only when switched on
+        assert_eq!(row("read-once", false).mean_heal_reads, 0.0);
+        assert!(row("read-once", true).mean_heal_reads >= 2.0, "{rows:?}");
+    }
+
+    #[test]
+    fn the_read_once_agent_is_fine_when_nothing_moves() {
+        let mut ok = 0;
+        for t in tasks().iter().filter(|t| t.variant == Variant::Normal && matches!(t.goal, Goal::Values(_))) {
+            ok += usize::from(run_task(t, &mut crate::agents::ReadOnceAgent).success);
+        }
+        assert_eq!(ok, 10, "drift, not the agent, is what breaks it");
     }
 
     #[test]
