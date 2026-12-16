@@ -41,20 +41,6 @@ done
 echo "=== focus"; echo "$DOC" | grep -i "focus" || true
 check "the active window is the fixture's"     sh -c "echo '$DOC' | grep -q 'active window belongs to $APP'"
 
-# change events: watch while a field is edited
-NAMEID=$($DH tree $APP 2>&1 | grep -F 'AXTextField "Name"' | sed 's/^ *\[\([0-9.]*\)\].*/\1/')
-echo "=== the Name field is [$NAMEID]"
-EV=$(mktemp)
-$DH watch $APP --json --for 6 >"$EV" 2>&1 &
-W=$!
-sleep 2
-$DH append $APP --role AXTextField "Zed" >/dev/null 2>&1
-wait $W
-echo "=== events"; cat "$EV"
-check "a value_changed event arrived"          grep -q '"kind":"value_changed"' "$EV"
-check "it carries the field's new text"        grep -q 'Zed' "$EV"
-check "and the id the tree uses"               grep -q "\"id\":\"$NAMEID\"" "$EV"
-
 # informational: what the toolkit itself calls each element (to keep roles.rs honest)
 python3 - <<'PY' 2>&1 | sed 's/^/atspi: /' || true
 import gi
@@ -95,6 +81,20 @@ check "pressing Save is accepted"              sh -c "echo '$OUT' | grep -q 'not
 sleep 1
 TREE=$($DH tree $APP 2>&1)
 check "the click changed the label"            has 'AXStaticText "clicked"'
+
+# change events: watch while a field is edited
+NAMEID=$($DH tree $APP 2>&1 | grep -F 'AXTextField "Name"' | sed 's/^ *\[\([0-9.]*\)\].*/\1/')
+echo "=== the Name field is [$NAMEID]"
+EV=$(mktemp)
+$DH watch $APP --json --for 6 >"$EV" 2>&1 &
+W=$!
+sleep 2
+$DH append $APP --role AXTextField "Zed" >/dev/null 2>&1
+wait $W
+echo "=== events"; cat "$EV"
+check "a value_changed event arrived"          grep -q '"kind":"value_changed"' "$EV"
+check "it carries the field's new text"        grep -q 'Zed' "$EV"
+check "and the id the tree uses"               grep -q "\"id\":\"$NAMEID\"" "$EV"
 
 PWID=$(echo "$TREE" | grep -F 'AXTextField "Password"' | sed 's/^ *\[\([0-9.]*\)\].*/\1/')
 check "typing into the password field is refused"  sh -c "! $DH append $APP $PWID x"
