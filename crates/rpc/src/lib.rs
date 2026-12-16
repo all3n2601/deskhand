@@ -15,4 +15,4 @@ pub use client::{Client, ClientEvent};
 #[cfg(unix)]
 pub use filelog::{default_audit_path, verify as verify_audit, FileLog};
 #[cfg(unix)]
-pub use server::{bind, default_socket_path, serve};
+pub use server::{bind, default_socket_path, serve, serve_with, Extension};

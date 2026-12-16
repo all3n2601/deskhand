@@ -12,6 +12,8 @@ pub enum Command {
     Audit,
     Eval,
     Mcp,
+    /// `plugin list` / `plugin call <plugin> <tool> [json]`
+    Plugin { call: Option<(String, String, String)> },
     /// `browser install` / `browser uninstall`
     Browser { install: bool },
     Replay { file: String },
@@ -63,6 +65,10 @@ pub struct Cli {
     pub deny_sites: Vec<String>,
     /// `daemon --browser-bridge`: explicitly allow every http(s) site.
     pub allow_all_sites: bool,
+    /// `daemon`: directory of plugins to start; `plugin list`: directory to inspect.
+    pub plugins: Option<String>,
+    /// `daemon`: `name=perm,perm` grants (repeatable). A plugin gets only what it requests AND is granted here.
+    pub grants: Vec<(String, Vec<String>)>,
 }
 
 impl Cli {
@@ -75,6 +81,9 @@ deskhand: computer-use engine (M1.5)
 USAGE:
   deskhand daemon [--socket <path>] [--audit <path>]
   deskhand audit [--audit <path>]
+  deskhand daemon ... [--plugins <dir> [--grant name=read_tree,act]...]
+  deskhand plugin list [--plugins <dir> | --daemon]
+  deskhand plugin call <plugin> <tool> [json-args] --daemon
   deskhand browser install --browser chrome|chromium|firefox|zen [--extension-id ID] [--dir D] [--host-dir D]
   deskhand browser uninstall --browser chrome|chromium|firefox|zen [--dir D]
   deskhand mcp [--daemon | --socket <path>] [--allow a,b] [--deny a,b]
@@ -139,6 +148,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut allow_sites = None;
     let mut deny_sites = vec![];
     let mut allow_all_sites = false;
+    let mut plugins = None;
+    let mut grants: Vec<(String, Vec<String>)> = vec![];
     let mut pos: Vec<String> = vec![];
 
     let mut it = args.iter();
@@ -156,6 +167,12 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--bridge" => bridge = Some(it.next().ok_or("--bridge needs a value")?.clone()),
             "--browser" => browser = Some(it.next().ok_or("--browser needs a value")?.clone()),
             "--extension-id" => extension_ids.push(it.next().ok_or("--extension-id needs a value")?.clone()),
+            "--plugins" => plugins = Some(it.next().ok_or("--plugins needs a value")?.clone()),
+            "--grant" => {
+                let v = it.next().ok_or("--grant needs name=perm,perm")?;
+                let (n, p) = v.split_once('=').ok_or("--grant needs name=perm,perm")?;
+                grants.push((n.to_string(), list(p)));
+            }
             "--allow-sites" => allow_sites = Some(list(it.next().ok_or("--allow-sites needs a value")?)),
             "--deny-sites" => deny_sites = list(it.next().ok_or("--deny-sites needs a value")?),
             "--allow-all-sites" => allow_all_sites = true,
@@ -179,6 +196,13 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let command = match pos.first().map(String::as_str) {
         None | Some("help") => Command::Help,
         Some("daemon") => { need(1, "deskhand daemon [--socket <path>] [--audit <path>]")?; Command::Daemon }
+        Some("plugin") => match pos.get(1).map(String::as_str) {
+            Some("list") if pos.len() == 2 => Command::Plugin { call: None },
+            Some("call") if (4..=5).contains(&pos.len()) => Command::Plugin {
+                call: Some((pos[2].clone(), pos[3].clone(), pos.get(4).cloned().unwrap_or_else(|| "{}".into()))),
+            },
+            _ => return Err("usage: deskhand plugin list | deskhand plugin call <plugin> <tool> [json-args]".into()),
+        },
         Some("browser") => match pos.get(1).map(String::as_str) {
             Some("install") if pos.len() == 2 => Command::Browser { install: true },
             Some("uninstall") if pos.len() == 2 => Command::Browser { install: false },
@@ -207,6 +231,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         },
         Some(other) => return Err(format!("unknown command {other}")),
     };
+    if (plugins.is_some() || !grants.is_empty()) && !matches!(command, Command::Daemon | Command::Plugin { .. }) {
+        return Err("--plugins/--grant only apply to `daemon` and `plugin`".into());
+    }
     if (allow_sites.is_some() || allow_all_sites || !deny_sites.is_empty()) && !browser_bridge {
         return Err("--allow-sites/--allow-all-sites/--deny-sites only apply with `daemon --browser-bridge`".into());
     }
@@ -219,7 +246,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
     }
@@ -305,6 +332,22 @@ mod tests {
         assert_eq!((c.count, c.for_secs, c.json), (Some(3), Some(10), true));
         assert!(p("watch").is_err());
         assert!(p("watch X --count many").is_err());
+    }
+
+    #[test]
+    fn plugin_commands_and_grants() {
+        let d = p("daemon --plugins /tmp/pl --grant wc=read_tree,act --grant other=act").unwrap();
+        assert_eq!(d.plugins.as_deref(), Some("/tmp/pl"));
+        assert_eq!(d.grants, vec![("wc".to_string(), vec!["read_tree".to_string(), "act".to_string()]), ("other".to_string(), vec!["act".to_string()])]);
+        assert_eq!(p("plugin list").unwrap().command, Command::Plugin { call: None });
+        assert_eq!(
+            p("plugin call wc count_words {\"app\":\"X\"} --daemon").unwrap().command,
+            Command::Plugin { call: Some(("wc".into(), "count_words".into(), "{\"app\":\"X\"}".into())) }
+        );
+        assert_eq!(p("plugin call wc t --daemon").unwrap().command, Command::Plugin { call: Some(("wc".into(), "t".into(), "{}".into())) });
+        assert!(p("plugin").is_err() && p("plugin call wc").is_err() && p("plugin list extra").is_err());
+        assert!(p("tree X --plugins /tmp").is_err(), "plugin flags are not for other commands");
+        assert!(p("daemon --grant noequals").is_err());
     }
 
     #[test]

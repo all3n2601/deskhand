@@ -81,22 +81,32 @@ impl Client {
         self.call("lease.release", json!({"app": app})).map(|_| ())
     }
 
+    /// Like `call`, keeping the server's message (plugin errors carry useful ones).
+    pub fn call_detailed(&mut self, method: &str, params: Value) -> Result<Value, (ErrorCode, String)> {
+        self.call_inner(method, params).map_err(|(c, m)| (c, m.unwrap_or_else(|| c.as_str().to_string())))
+    }
+
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, ErrorCode> {
+        self.call_inner(method, params).map_err(|(c, _)| c)
+    }
+
+    fn call_inner(&mut self, method: &str, params: Value) -> Result<Value, (ErrorCode, Option<String>)> {
+        let unavailable = (ErrorCode::Unavailable, None);
         let id = self.next_id;
         self.next_id += 1;
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        writeln!(self.writer, "{req}").map_err(|_| ErrorCode::Unavailable)?;
+        writeln!(self.writer, "{req}").map_err(|_| unavailable.clone())?;
         let resp = loop {
             match self.responses.recv_timeout(CALL_TIMEOUT) {
                 Ok(v) if v["id"] == json!(id) => break v,
                 Ok(_) => continue, // a stale or unrelated response
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return Err(ErrorCode::Unavailable),
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return Err(unavailable.clone()),
             }
         };
         if let Some(e) = resp.get("error") {
-            return Err(decode_error(e));
+            return Err((decode_error(e), e["message"].as_str().map(String::from)));
         }
-        resp.get("result").cloned().ok_or(ErrorCode::Unavailable)
+        resp.get("result").cloned().ok_or(unavailable)
     }
 
     /// Subscribe to an app's change events (optionally only some kinds). Events are

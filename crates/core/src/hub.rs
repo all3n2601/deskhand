@@ -150,6 +150,12 @@ impl<P: Platform> Hub<P> {
         }
     }
 
+    /// Add a line to the audit log on behalf of an extension (plugins). Counted, not returned,
+    /// if the write fails: whatever is being recorded has already happened.
+    pub fn record(&mut self, sid: &str, event: &str, app: Option<&str>, detail: Option<String>, result: &str) {
+        self.log(sid, event, app, detail, result);
+    }
+
     /// The underlying platform (read-only), e.g. to reach a `FakePlatform`'s bus in tests.
     pub fn platform(&self) -> &P { &self.engine.platform }
 

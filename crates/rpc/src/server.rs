@@ -1,4 +1,6 @@
-use crate::protocol::{event_notification, handle_line, overflow_notification, ConnState, MAX_LINE};
+use crate::protocol::{app_err, event_notification, handle_line, ok, overflow_notification, ConnState, MAX_LINE};
+use deskhand_core::ErrorCode;
+use serde_json::Value;
 use deskhand_core::{Hub, Item, Platform};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -36,6 +38,14 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
+/// Methods the daemon does not implement itself but an add-on does (plugins). `call` runs
+/// **without** the hub lock held, because a plugin answering a call may call back into the hub.
+/// Only reached on a connection that has an open session.
+pub trait Extension: Send + Sync {
+    fn handles(&self, method: &str) -> bool;
+    fn call(&self, session: &str, method: &str, params: Value) -> Result<Value, (ErrorCode, String)>;
+}
+
 /// Accept connections until `stop` is set. One thread per connection; the
 /// hub is shared behind a mutex, so requests are handled one at a time.
 pub fn serve<P: Platform + Send + 'static>(
@@ -43,14 +53,25 @@ pub fn serve<P: Platform + Send + 'static>(
     hub: Arc<Mutex<Hub<P>>>,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
+    serve_with(listener, hub, stop, None)
+}
+
+/// Like `serve`, with an `Extension` that answers extra methods.
+pub fn serve_with<P: Platform + Send + 'static>(
+    listener: UnixListener,
+    hub: Arc<Mutex<Hub<P>>>,
+    stop: Arc<AtomicBool>,
+    ext: Option<Arc<dyn Extension>>,
+) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
                 let hub = Arc::clone(&hub);
+                let ext = ext.clone();
                 std::thread::spawn(move || {
                     let mut conn = ConnState::default();
-                    let _ = connection(stream, &hub, &mut conn);
+                    let _ = connection(stream, &hub, &mut conn, ext.as_deref());
                     // however the connection ended, its session (and leases) end with it
                     if let Some(sid) = conn.session.take() {
                         hub.lock().unwrap_or_else(|p| p.into_inner()).close_session(&sid);
@@ -73,7 +94,7 @@ fn send(w: &Mutex<UnixStream>, line: &str) -> io::Result<()> {
     w.lock().unwrap_or_else(|p| p.into_inner()).write_all(&buf)
 }
 
-fn connection<P: Platform>(stream: UnixStream, hub: &Mutex<Hub<P>>, conn: &mut ConnState) -> io::Result<()> {
+fn connection<P: Platform>(stream: UnixStream, hub: &Mutex<Hub<P>>, conn: &mut ConnState, ext: Option<&dyn Extension>) -> io::Result<()> {
     stream.set_nonblocking(false)?; // accepted sockets may inherit non-blocking
     let writer = Arc::new(Mutex::new(stream.try_clone()?));
     let mut reader = BufReader::new(stream);
@@ -94,7 +115,7 @@ fn connection<P: Platform>(stream: UnixStream, hub: &Mutex<Hub<P>>, conn: &mut C
             }
         })
     };
-    let result = request_loop(&mut reader, &writer, hub, conn);
+    let result = request_loop(&mut reader, &writer, hub, conn, ext);
     conn.events.close();
     let _ = forwarder.join();
     result
@@ -105,6 +126,7 @@ fn request_loop<P: Platform>(
     writer: &Arc<Mutex<UnixStream>>,
     hub: &Mutex<Hub<P>>,
     conn: &mut ConnState,
+    ext: Option<&dyn Extension>,
 ) -> io::Result<()> {
     loop {
         let mut line = String::new();
@@ -121,6 +143,12 @@ fn request_loop<P: Platform>(
         if line.is_empty() {
             continue;
         }
+        if let Some(ext) = ext {
+            if let Some(reply) = extension_reply(ext, conn, line) {
+                send(writer, &reply)?;
+                continue;
+            }
+        }
         let reply = {
             let mut h = hub.lock().unwrap_or_else(|p| p.into_inner());
             handle_line(&mut *h, conn, line)
@@ -129,4 +157,23 @@ fn request_loop<P: Platform>(
             send(writer, &r)?;
         }
     }
+}
+
+/// If `line` is a request for a method the extension handles, answer it (outside the hub lock).
+/// `None` means "not ours": carry on with the normal protocol.
+fn extension_reply(ext: &dyn Extension, conn: &ConnState, line: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    let method = v.get("method")?.as_str()?;
+    if !ext.handles(method) {
+        return None;
+    }
+    let id = v.get("id").cloned()?; // a notification gets no answer
+    let Some(sid) = conn.session.as_deref() else {
+        return Some(app_err(id, ErrorCode::NoSession, "open a session first (session.open)").to_string());
+    };
+    let params = v.get("params").cloned().unwrap_or(Value::Null);
+    Some(match ext.call(sid, method, params) {
+        Ok(r) => ok(id, r),
+        Err((code, msg)) => app_err(id, code, &msg),
+    }.to_string())
 }

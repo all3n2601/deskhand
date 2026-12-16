@@ -37,6 +37,7 @@ dependencies = [
  "deskhand-eval",
  "deskhand-mcp",
  "deskhand-platform-macos",
+ "deskhand-plugins",
  "deskhand-rpc",
  "deskhand-trace",
  "serde_json",
@@ -76,6 +77,39 @@ version = "0.0.1"
 dependencies = [
  "core-foundation",
  "deskhand-core",
+]
+
+[[package]]
+name = "deskhand-plugin-sdk"
+version = "0.0.1"
+dependencies = [
+ "deskhand-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "deskhand-plugin-workflows"
+version = "0.0.1"
+dependencies = [
+ "deskhand-core",
+ "deskhand-eval",
+ "deskhand-plugin-sdk",
+ "deskhand-plugins",
+ "deskhand-rpc",
+ "deskhand-trace",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "deskhand-plugins"
+version = "0.0.1"
+dependencies = [
+ "deskhand-core",
+ "deskhand-rpc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

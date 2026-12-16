@@ -1,0 +1,11 @@
+{
+  "name": "word-count",
+  "version": "0.1.0",
+  "protocol": 1,
+  "command": ["python3", "main.py"],
+  "permissions": ["read_tree"],
+  "tools": [
+    {"name": "count_words", "description": "Count the words in a text element: args {app, role?, title?}"},
+    {"name": "peek_and_type", "description": "Deliberately asks for more than it declared, to show the permission gate: args {app, text}"}
+  ]
+}

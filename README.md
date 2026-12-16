@@ -27,6 +27,8 @@ Each connection is a **session**: `act` needs a **lease** on the app (taken auto
 
 `deskhand daemon --browser-bridge --allow-sites example.com` also lets agents read and operate web pages in Chrome through a small extension (see [extension/README.md](extension/README.md)): the same `tree`, `append`, `press`, `watch`, policy, leases and audit log, with per-site allow/deny that has no default.
 
+Plugins add tools without touching the kernel: any program that speaks a small JSON-RPC protocol over stdio, with permissions you grant explicitly (see [docs/plugins.md](docs/plugins.md); they gate the API and are not a sandbox). The first one, `workflows`, turns a recorded run into a reusable workflow that finds its targets by role and title so it survives the UI moving.
+
 `deskhand mcp` is a Model Context Protocol server over stdio, so any MCP client can use deskhand. For example, with Claude Code:
 
 ```sh
@@ -54,6 +56,7 @@ Flags: `--json`, `--metrics` (counters to stderr), `--allow a,b`, `--deny a,b`. 
 | `crates/mcp` | MCP server (stdio) over the same engine |
 | `crates/browser` | browser bridge: extension protocol, native host relay, site policy |
 | `extension/` | the browser extension (page agent + service worker) |
+| `crates/plugins`, `crates/plugin-sdk`, `crates/plugin-workflows` | plugin host, SDK for plugin authors, the `workflows` plugin |
 | `crates/cli` | the `deskhand` command |
 
 ## Credits

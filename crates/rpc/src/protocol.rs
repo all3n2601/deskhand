@@ -120,7 +120,7 @@ struct HelloParams { protocol_version: String }
 
 fn major(v: &str) -> Option<u64> { v.split('.').next()?.parse().ok() }
 
-fn ok(id: Value, result: Value) -> Value { json!({"jsonrpc": "2.0", "id": id, "result": result}) }
+pub(crate) fn ok(id: Value, result: Value) -> Value { json!({"jsonrpc": "2.0", "id": id, "result": result}) }
 
 fn err(id: Value, code: i64, message: &str, data: Option<Value>) -> Value {
     let mut e = json!({"code": code, "message": message});
@@ -128,7 +128,7 @@ fn err(id: Value, code: i64, message: &str, data: Option<Value>) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": e})
 }
 
-fn app_err(id: Value, code: ErrorCode, message: &str) -> Value {
+pub(crate) fn app_err(id: Value, code: ErrorCode, message: &str) -> Value {
     err(id, APP_ERROR, message, Some(json!({"code": code.as_str()})))
 }
 

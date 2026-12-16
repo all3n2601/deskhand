@@ -20,4 +20,5 @@ deskhand-trace = { path = "../trace" }
 deskhand-eval = { path = "../eval" }
 deskhand-mcp = { path = "../mcp" }
 deskhand-browser = { path = "../browser" }
+deskhand-plugins = { path = "../plugins" }
 serde_json = "1.0"

@@ -8,8 +8,10 @@ use deskhand_core::{Engine, FakePlatform, Hub, Platform, SystemClock};
 use deskhand_browser::install::{self as binstall, Browser};
 use deskhand_browser::{bridge_path, BrowserBridge, BrowserPlatform, Composite, SitePolicy};
 use deskhand_mcp::{serve_stdio, Local};
+use deskhand_plugins::{discover, Grants, Permission, PluginHost};
+use deskhand_rpc::{serve_with, Extension};
 use deskhand_platform_macos::MacPlatform;
-use deskhand_rpc::{bind, default_audit_path, default_socket_path, serve, verify_audit, Client, FileLog};
+use deskhand_rpc::{bind, default_audit_path, default_socket_path, verify_audit, Client, FileLog};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
@@ -61,10 +63,70 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
         std::thread::spawn(move || { let _ = b.serve(blistener, s); });
         let composite = Composite { inner: platform, browser: BrowserPlatform::new(bridge) };
         let hub = Hub::new(Engine::new(composite, exec::policy_for(cli)), Box::new(SystemClock), Box::new(log));
-        return serve(listener, Arc::new(Mutex::new(hub)), stop).map_err(|e| format!("daemon stopped: {e}"));
+        return finish(hub, listener, stop, cli);
     }
     let hub = Hub::new(Engine::new(platform, exec::policy_for(cli)), Box::new(SystemClock), Box::new(log));
-    serve(listener, Arc::new(Mutex::new(hub)), stop).map_err(|e| format!("daemon stopped: {e}"))
+    finish(hub, listener, stop, cli)
+}
+
+/// Start plugins (if asked) and serve until killed.
+fn finish<P: Platform + Send + 'static>(hub: Hub<P>, listener: std::os::unix::net::UnixListener, stop: Arc<AtomicBool>, cli: &Cli) -> Result<(), String> {
+    let hub = Arc::new(Mutex::new(hub));
+    let mut ext: Option<Arc<dyn Extension>> = None;
+    if let Some(dir) = &cli.plugins {
+        let mut grants = Grants::new();
+        for (name, perms) in &cli.grants {
+            let ps = perms.iter().map(|p| Permission::parse(p).ok_or_else(|| format!("unknown permission {p:?} in --grant {name} (use read_tree, act)")))
+                .collect::<Result<Vec<_>, _>>()?;
+            grants.entry(name.clone()).or_default().extend(ps);
+        }
+        let host = Arc::new(PluginHost::new(Arc::clone(&hub)));
+        for w in host.start_all(std::path::Path::new(dir), &grants) {
+            eprintln!("warning: {w}");
+        }
+        for s in host.status() {
+            eprintln!("plugin {} {}: requested [{}], granted [{}]", s.name, s.version, s.requested.join(","), s.granted.join(","));
+        }
+        ext = Some(host);
+    }
+    serve_with(listener, hub, stop, ext).map_err(|e| format!("daemon stopped: {e}"))
+}
+
+/// `deskhand plugin list|call`.
+fn run_plugin(cli: &Cli, call: &Option<(String, String, String)>) -> Result<(), String> {
+    match call {
+        None if !cli.remote() => {
+            let dir = cli.plugins.as_deref().ok_or("give --plugins <dir> to inspect manifests, or --daemon to ask the running daemon")?;
+            let found = discover(std::path::Path::new(dir));
+            if found.is_empty() { println!("no plugins in {dir}"); }
+            for (path, m) in found {
+                match m {
+                    Ok(m) => println!("{} {} wants [{}] tools [{}]", m.name, m.version,
+                        m.permissions.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(","),
+                        m.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(",")),
+                    Err(e) => println!("INVALID {}: {e}", path.display()),
+                }
+            }
+            Ok(())
+        }
+        None => {
+            let mut c = Client::connect_named(&socket_path(cli), "cli").map_err(|e| format!("{e} (is `deskhand daemon` running?)"))?;
+            let v = c.call_detailed("plugin.list", serde_json::Value::Null).map_err(|(_, m)| m)?;
+            for p in v.as_array().into_iter().flatten() {
+                println!("{} {} running={} requested={} granted={} tools={}", p["name"].as_str().unwrap_or("?"), p["version"].as_str().unwrap_or("?"),
+                    p["running"], p["requested"], p["granted"], p["tools"]);
+            }
+            Ok(())
+        }
+        Some((plugin, tool, args)) => {
+            if !cli.remote() { return Err("`plugin call` needs the daemon: add --daemon (or --socket)".into()); }
+            let args: serde_json::Value = serde_json::from_str(args).map_err(|e| format!("args are not valid JSON: {e}"))?;
+            let mut c = Client::connect_named(&socket_path(cli), "cli").map_err(|e| format!("{e} (is `deskhand daemon` running?)"))?;
+            let v = c.call_detailed("plugin.call", serde_json::json!({"plugin": plugin, "tool": tool, "args": args})).map_err(|(code, m)| format!("{code}: {m}"))?;
+            println!("{}", if cli.json { v.to_string() } else { serde_json::to_string_pretty(&v).unwrap_or_default() });
+            Ok(())
+        }
+    }
 }
 
 /// `deskhand browser install|uninstall`: register (or remove) the native-messaging host manifest.
@@ -107,6 +169,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    if let Command::Plugin { call } = &cli.command {
+        return match run_plugin(&cli, call) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
+        };
+    }
 
     if let Command::Browser { install } = cli.command {
         return match run_browser(&cli, install) {
