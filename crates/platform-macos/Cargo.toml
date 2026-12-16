@@ -1,0 +1,11 @@
+[package]
+name = "deskhand-platform-macos"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+deskhand-core = { path = "../core" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
