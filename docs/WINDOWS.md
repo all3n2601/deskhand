@@ -1,64 +1,122 @@
-# Windows UI Automation: handoff back
+# Continuing deskhand on Windows
 
-Written on 2026-12-16 from Windows 11 Pro 10.0.26300, rustc 1.100.1, after doing the work described in `docs/WINDOWS.md` on `main` (commit `d18b36d`). This branch does not contain that file: `m8-windows-uia` is cut from `m7b-linux-events` at `542ac94`, and `main` is still the old M1 line. Nothing here is merged. Since this was written, the `windows-latest` test job and the `windows-uia` job have both run on GitHub Actions and passed (see "Follow-up" below).
+> **Status (2026-12-16): this work has been done.** The Windows backend, the `AF_UNIX` daemon socket with ACLs and the Windows CI jobs are in `main`. What was proven, what was not, and the decisions that are now load-bearing are in [WINDOWS-handback.md](WINDOWS-handback.md). The text below is the original plan; where it says something "does not compile on Windows yet", that is no longer true.
 
-## Where to look
+Handoff for whoever picks up the Windows (UI Automation) work. Written on 2026-12-16 from a Mac, where none of the Windows code could be run or tested, so everything below about Windows was a plan, not a result when it was written.
 
-| What | Where |
-|---|---|
-| Backend | `crates/platform-windows` (`roles.rs`, `model.rs`, `bus.rs`) |
-| Daemon socket, ACLs | `crates/rpc/src/transport.rs` |
-| CLI picks the backend | `Desktop` / `desktop()` in `crates/cli/src/main.rs` |
-| Real-app script | `ci/windows-uia-test.ps1`, fixture `ci/windows/fixture.cs` |
-| CI | `.github/workflows/ci.yml`: `windows-latest` is in the `test` matrix, plus a `windows-uia` job |
-| Evidence | `docs/manual-tests.md` (section M8), platform row in `README.md`, status in `PLAN.md` |
+## Start here: `main` is old
 
-## What passed on this machine
+`main` only has milestone M1 and plan v2. All later work is in two open pull requests and is **not merged**:
 
-`cargo test --workspace --offline` passed.
+| PR | Branch | Contents |
+|---|---|---|
+| #1 | `m7-linux-atspi` | M1.5 to M7: CLI, daemon, sessions/leases/audit, events, trace/eval, MCP, browser bridge, plugins, self-heal, watchers, Linux backend |
+| #2 | `m7b-linux-events` | Linux change events and active-window detection (stacked on #1) |
 
-`powershell -NoProfile -ExecutionPolicy Bypass -File ci\windows-uia-test.ps1` printed **ALL WINDOWS CHECKS PASSED** against a real WinForms `deskhand-fixture.exe` driven by `target\debug\deskhand.exe`:
+Do your work on a branch cut from `m7b-linux-events` (or from `main` once the PRs are merged):
 
-- Tree roles: Name `AXTextField`, Password `AXTextField` with no value, Notes `AXTextArea`, label `AXStaticText`, Save `AXButton`. The hidden Ghost button was absent. `hunter2` never appeared in our tree.
-- Verified append into the single-line field and the multiline field. Pressing Save was not read back and the label became `clicked`.
-- Password append returned `unsupported`. Unknown app was `not_found`. `--deny` was `policy_blocked`.
-- `doctor` named the foreground process. The first append reported **FOCUS STOLEN** (the window had been Cursor's); afterwards the fixture was the active window.
-- `watch --json` printed `value_changed` for id `0.0` with value `AdaZed`. The same event was printed twice. A `focus_changed` for that id arrived first as `AXGroup`, then as `AXTextField`.
-- Through the daemon: notes append verified, six extra watches left the daemon at 12 threads, audit log had the request and not the typed text.
+```
+git clone https://github.com/all3n2601/deskhand
+cd deskhand
+git checkout m7b-linux-events
+git checkout -b m8-windows-uia
+```
 
-The .NET Framework UI Automation client, dumped in the same script, called those controls `Pane` and exposed `hunter2` as a name. Our walker uses `IUIAutomationElement::CurrentControlType` and did not.
+Read `PLAN.md` (its "Status" section is honest about what is and is not done), `README.md`, and `docs/manual-tests.md` (the evidence log; it shows how each claim was checked).
 
-## Decisions that are now load-bearing
+## Goal
 
-- **Socket is `AF_UNIX`, not a named pipe.** `crates/rpc/src/transport.rs` uses `windows-sys`. The socket file's DACL names only the current user (`PROTECTED_DACL`). A test replaces that DACL with `BUILTIN\Guests` and the connect fails, so Windows really does enforce the ACL. Paths must be under 108 bytes (`sun_path`). Dropping a listener does not unlink the file; a stale socket is detected by reparse tag `IO_REPARSE_TAG_AF_UNIX` (`0x80000023`) and replaced.
-- **`try_clone` duplicates the socket** (`WSADuplicateSocketW` + `WSASocketW`). Sharing one `SOCKET` deadlocks the browser relay: a blocking recv on a handle blocks send on that same handle. `connect` must `mem::forget` the temporary owner or `Drop` closes the live socket.
-- **`shutdown` does not wake a recv that has already completed once.** `read` polls `WSAPoll` (50 ms) and a `closed` flag; once closed, a nonblocking recv that would block is treated as EOF. That is what lets `Client` drop and the relay finish. Do not remove the poll loop.
-- **`pair()` overlaps connect and accept.** A Windows `AF_UNIX` connect blocks until accept. The listener is nonblocking, connect runs on another thread, accept is polled with a 2 second timeout, then both ends go back to blocking.
-- **App names are the process image without `.exe`**, exact match (`notepad`, not `notepad.exe`). `doctor` lists those names.
-- **Click** is Invoke, then Toggle, then SelectionItem. No mouse input. **Append** reads `ValuePattern`, `SetValue(before + text)` (SetValue replaces), reads back, and returns `VerifyFailed` if it did not stick. Passwords are `CurrentIsPassword`. Hidden is `CurrentIsOffscreen == true`; an error or `None` keeps the element. Multiline is a Document control, or an Edit whose window style has `ES_MULTILINE`.
-- **WinForms does not raise UI Automation property-changed events.** Confirmed with the managed API as well (zero hits). The watch thread is an STA (`COINIT_APARTMENTTHREADED`) with a message pump, creates its own `CUIAutomation` (the interface is not `Send`), installs UIA handlers for WPF/WinUI, and also sets a WinEvent hook from `EVENT_OBJECT_CREATE` through `EVENT_OBJECT_VALUECHANGE`, filtered to the app's pid. `window_close` is emitted with an empty id. Duplicates are acceptable when both sources fire.
-- **Signal ready before the pump.** `WatchStart::run` sends on the ready channel immediately after `SetWinEventHook`. Sending after the pump deadlocks: the caller is blocked on that channel in order to set the stop flag, so the pump never sees the stop. A run that did this was killed with an empty event log and then `unavailable` on the daemon socket.
-- **Audit log** is `%LOCALAPPDATA%\deskhand\audit.jsonl`, user-only ACL, and the daemon still refuses to start without it.
-- **Plugins.** The scrubbed environment on Windows also keeps `SystemRoot`, `WINDIR`, `PATHEXT`, `COMSPEC`, `SystemDrive`, `TEMP`, `TMP`. A command whose path contains `\` must stay inside the plugin directory (`ParentDir`, `RootDir`, and a drive `Prefix` are rejected). `python3` is still the example command.
-- **Browser host.** Manifests go in `%LOCALAPPDATA%\deskhand\NativeMessagingHosts`. The registry value (HKCU, `dev.deskhand.engine`) is the absolute path of that JSON, for Chrome, Chromium, and Firefox. The host binary is copied to `%LOCALAPPDATA%\deskhand\bin\deskhand-browser-host.exe`. Chrome will not append `.exe` for you.
+A Windows backend that implements the same `Platform` trait as macOS and Linux, so every surface (CLI, daemon, MCP, plugins, eval) works on Windows without changes to the kernel. The bar is the one Linux met:
 
-## What was not proven
+1. unit tests against an in-memory tree on any OS,
+2. a CI job on `windows-latest` that drives a **real** app through the **real** `deskhand` CLI and daemon,
+3. the evidence and the caveats written into `docs/manual-tests.md`.
 
-- (Resolved, see Follow-up.) The hosted runner results were not known when this was written.
-- WPF, WinUI, UWP, Qt, Electron. Only the WinForms fixture.
-- The browser extension against a real Chrome or Firefox on Windows. Registry install and the bridge end-to-end tests passed in `cargo test`. `extension/test/run.mjs` is allowed to skip (exit 77) when Node or Chromium is missing; a fast pass of `the_page_agent_works_in_a_real_browser` is not evidence that a browser ran.
-- A desktop where no window can take focus (`frontmost` would be `None` and `doctor` should say the reading is blind).
-- Screenshots, Munim (M3.5), the `deskhand-mcp` migration shim, Hermes, a real vision provider, workflow scheduling, Firefox/Zen in a browser, tab switching and iframes. Unchanged from `PLAN.md`.
+## What a backend must provide
 
-## If you change the watch path
+The trait lives in `crates/core/src/lib.rs`:
 
-Keep a hard timeout around `deskhand watch`. The failure mode is a hung process, not a failed assertion. After a hang, stop `deskhand.exe` and `deskhand-fixture.exe`; the script's `finally` does not run if the process is killed from outside. Socket and audit leftovers land in `%TEMP%` (`dh-uia.sock`, `dh-uia-audit.jsonl`).
+- `tree(app) -> Node`: element tree. Roles use the shared AX-style vocabulary (`AXButton`, `AXTextField`, ...). Ids are positional paths (`0.1.2`).
+- `act(app, Action)`: `Click(id)` and `AppendText(id, text)`. Append must be **verified by reading the value back** and return `VerifyFailed` if it did not stick. Click is reported unverified unless a read-back exists.
+- `frontmost() -> Option<String>`: used for focus-steal detection (`None` means blind, and `doctor` says so).
+- `subscribe(app, sink) -> Subscription`: change events pushed from the backend's thread. Dropping the `Subscription` must really stop delivery and free the thread.
+- `diagnostics()`: checks shown by `deskhand doctor`.
 
-`ci/windows-uia-test.ps1` uses `ErrorAction Continue` on purpose. Password refusal writes `error: unsupported` to stderr, and with `ErrorAction Stop` plus `2>&1` that becomes a terminating error and the script never reaches the daemon checks. `$events -match` returns an array; `Check` accepts that and treats a non-empty array as success.
+Rules every backend has kept (and tests enforce):
 
-## Follow-up (hosted runner, 2026-12-16)
+- **App names match exactly**, as plain strings. Never regex or substring. A prefix like `Fin.er` must not reach `Finder`.
+- **Passwords are never read or written.** The tree gives them no value; append refuses them; events carry no text for them.
+- **Hidden elements are invisible** (off-screen, collapsed). Ids still count them by position so ids stay stable.
+- **One visibility/text rule for tree and events** (see `visible()` and `readable_text()` in `crates/platform-linux/src/model.rs`). An event must never say more than a read would.
+- Cap depth and node count (the Linux backend uses depth 8 and 2000 nodes).
+- Background first: do not steal focus to act. Report it if it happened (`focus_steals`).
 
-- First hosted run: `windows-uia` passed; `test (windows-latest)` failed on one plugin test. The plugin reported its environment names upper-cased (`SYSTEMROOT`) and the test compared exactly. Fixed: case-insensitive on Windows only.
-- The duplicate `value_changed` and the `focus_changed` that came first as `AXGroup` were both reproduced on the hosted runner. Causes: (1) UI Automation and the WinEvent hook report the same change, so identical events within 150 ms are now delivered once; (2) the bus can only describe elements it has enumerated, and `translate` asked about the element before walking the tree, so a first-seen element had role 0 (`AXGroup`) and, worse, defaulted to visible and not a password. Events now resolve the element in the tree first and drop ones they cannot place. Both have mock tests that fail when the bug is put back.
-- The "FOCUS STOLEN" seen locally did not appear on the hosted runner. The script now waits for the fixture to be active before the first append and checks that the append did not steal focus.
-- Hosted run after the fixes: all five jobs green; `watch` printed one `focus_changed` (`AXTextField`) and one `value_changed`.
+## Suggested design: copy the Linux split
+
+`crates/platform-linux` is the template:
+
+- `roles.rs`: map the platform's role names/ids to the shared roles. Pure, unit-tested.
+- `model.rs`: an `A11y`-style trait (the questions you ask the accessibility tree) plus tree walking, id resolution, click, verified append, event translation, `frontmost`. Written against the trait, tested with an in-memory mock, no OS needed.
+- `bus.rs`: the thin real transport. On Windows this is UI Automation through the `windows` crate (`IUIAutomation`, `IUIAutomationElement`, `ValuePattern`, `InvokePattern`, `TextPattern`, `IUIAutomationEventHandler`/property-changed handlers).
+
+Create `crates/platform-windows` the same way and gate the transport with `#[cfg(windows)]` so the model and its tests still run on macOS and Linux.
+
+UIA notes to check against current docs before relying on them:
+
+- Click: prefer `InvokePattern`; fall back to `TogglePattern`/`SelectionItemPattern` for checkboxes and radios. Do not synthesize mouse input; that moves the user's cursor.
+- Append: `ValuePattern.SetValue` replaces the whole value, so read the current value, set `before + text`, read back, compare. Prefer `TextPattern` insertion only if you can verify it.
+- Passwords: `IsPassword` property on the element.
+- Hidden: `IsOffscreen` property; some toolkits report nothing, so keep the element when the property is unavailable (same as Linux).
+- Active window: `GetForegroundWindow` plus the process name is simpler and more reliable than walking UIA for focus. Compare the foreground window's process to the app name.
+- App lookup: match the process name (without `.exe`) or the top-level window's process exactly. Decide and document which names `list`/`doctor` show.
+- COM: initialize per thread (`CoInitializeEx`), and keep UIA calls off the event-handler thread where possible.
+- Event handlers must be removed on unsubscribe, and the thread must end (the Linux version had a leaked-thread bug that CI now checks by counting daemon threads; do the equivalent).
+
+## Things that do not compile or work on Windows yet
+
+These use Unix-only APIs today. Fixing them is a prerequisite for `cargo test --workspace` on Windows, and should probably be its own first PR:
+
+| Area | Where | Problem |
+|---|---|---|
+| Daemon transport | `crates/rpc/src/{server,client}.rs`, `crates/rpc/src/lib.rs` (`#[cfg(unix)]`) | `UnixListener`/`UnixStream` and `0600` socket permissions. Windows 10+ supports `AF_UNIX`, but `std::os::unix` is not available; options are the `uds_windows` crate or named pipes. File permissions become ACLs: restrict the socket/pipe to the current user and test that another user cannot connect. |
+| CLI daemon | `crates/cli/src/main.rs` (`finish`, `UnixListener`) | Same listener type. |
+| Browser bridge | `crates/browser/src/{bridge,host,install}.rs` | Unix sockets, `PermissionsExt`, and the native-messaging install. On Windows, Chrome finds native hosts through the **registry** (`HKCU\Software\Google\Chrome\NativeMessagingHosts\<name>` pointing at the manifest), not a folder. The host binary must also be run outside protected folders (on macOS it is copied to a per-user dir because of privacy rules; check whether Windows needs anything similar). |
+| Audit log | `crates/rpc/src/filelog.rs` | Opens with mode `0600`; needs an ACL equivalent. The daemon refuses to start without a working audit log, keep that. |
+| Plugins | `crates/plugins/`, `crates/plugin-sdk/` | Spawning with a near-empty environment: Windows needs a few variables (`SystemRoot`, `PATH`) to start processes at all. Retry logic for "text file busy" is Linux-specific. The example plugin is Python; decide how plugins are launched (`.exe`, `python`). |
+| Paths and names | `crates/cli`, `crates/browser/src/install.rs` | `~/Library/...` and `$HOME` assumptions. Use per-user data dirs. |
+| macOS-only helpers | `crates/platform-macos` | `ps`/`lsappinfo` live only there; do not copy them. |
+
+`crates/core`, `trace`, `eval`, `mcp`, `plugin-workflows`, `plugin-watchers` are expected to be portable (they ran on both macOS and Ubuntu in CI). Confirm on a Windows runner rather than assuming.
+
+## CI plan
+
+1. Add `windows-latest` to the `test` matrix in `.github/workflows/ci.yml` once the Unix-only pieces above are fixed or gated.
+2. Add a `windows-uia` job modelled on `linux-atspi` (`ci/linux-atspi-test.sh`, `ci/linux/fixture.py`):
+   - Start a small real app with a name field, a password field, a multi-line text box, a label, a Save button, and a never-shown control. A PowerShell + WinForms script is dependency-free; a Python Tk/Qt fixture also works.
+   - Drive it with `target\debug\deskhand.exe`: tree roles, verified append (single and multi-line), press, password never read or written, hidden control absent, unknown app `not_found`, policy blocks a denied app, daemon path writes an audit log that never records the typed text.
+   - Events: run `deskhand watch --json` while a field is edited; expect a `value_changed` event with the field's tree id and new text.
+   - Focus: the fixture window should be reported as active.
+   - Leak check: run `watch` repeatedly against a daemon and compare its thread count before and after.
+   - Print the toolkit's own control types/names in the log. On Linux the first run failed because GTK called buttons `button`, not `push button`; seeing real names in CI is how that was found.
+3. Expect to iterate on CI: GitHub's Windows runners may run in a non-interactive session where windows and focus behave differently. Record what you actually observed.
+
+## Suggested order of work
+
+1. **Portability PR:** make `rpc`, `cli`, audit log and plugins build and pass tests on Windows (named pipes or `AF_UNIX`, ACLs, env, paths). Add Windows to the CI test matrix. Nothing UIA yet.
+2. **UIA model + mock tests** in `crates/platform-windows` (roles, tree, ids, append, click, password/hidden rules, events, frontmost). Runs on any OS.
+3. **UIA transport** with the `windows` crate, behind `#[cfg(windows)]`; the CLI picks it on Windows (see `Desktop` / `desktop()` in `crates/cli/src/main.rs`).
+4. **`windows-uia` CI job** and the evidence entry in `docs/manual-tests.md`.
+5. **Browser bridge on Windows** (registry install, pipe/socket host), then run the page-agent tests in `extension/test/`.
+6. Update the platform table in `README.md` and the status in `PLAN.md`. Say what was tested, on what, and what was not.
+
+## Working rules this project follows
+
+- Report results honestly. If something was not run, say so. Do not claim a platform works from unit tests with a mock.
+- Prove a new guard bites: break it on purpose, watch the test fail, then fix it back.
+- Run any test that can hang under a hard timeout.
+- Policy and passwords fail closed. Plugin permissions gate the API; they are not an OS sandbox, and the docs must keep saying so.
+- Reading another project's code is allowed under its license; keep `LICENSE`/`NOTICE` and credit it.
+
+## Open items elsewhere (not Windows-specific)
+
+Munim benchmark comparison (M3.5), `deskhand-mcp` migration shim, Hermes plugin, a real OCR/vision provider, workflow scheduling, Firefox/Zen testing, tab switching and iframes in the browser bridge, Linux on Wayland/Qt/GTK4/Electron. See `PLAN.md`.
