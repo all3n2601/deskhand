@@ -57,6 +57,7 @@ pub struct FakePlatform {
     aliases: Vec<String>,
     /// A name the app only goes by once launched (like a process name that differs from the name asked for).
     launch_alias: Option<String>,
+    own_name: Option<String>,
     launched: std::cell::Cell<bool>,
 }
 
@@ -83,6 +84,7 @@ impl FakePlatform {
             acts_done: std::cell::Cell::new(0),
             aliases: vec![],
             launch_alias: None,
+            own_name: None,
             launched: std::cell::Cell::new(false),
             focus_script: RefCell::new(vec![]),
             focus_calls: RefCell::new(vec![]),
@@ -96,6 +98,7 @@ impl FakePlatform {
 
     /// The app is also known by this name (as `Microsoft Teams` is for the process `MSTeams`).
     pub fn with_launch_alias(mut self, alias: &str) -> Self { self.launch_alias = Some(alias.to_string()); self }
+    pub fn with_own_name(mut self, n: &str) -> Self { self.own_name = Some(n.to_string()); self }
     pub fn with_alias(mut self, alias: &str) -> Self { self.aliases.push(alias.to_string()); self }
 
     /// A fake app with your own tree (for scenarios and perturbation tests).
@@ -135,6 +138,11 @@ impl Platform for FakePlatform {
     fn focus_end(&self) { self.focus_ends.set(self.focus_ends.get() + 1); }
     fn focus_events(&self) -> Vec<FocusEvent> { std::mem::take(&mut *self.focus_script.borrow_mut()) }
     fn set_focus_restore(&self, on: bool) { self.focus_restore_set.set(Some(on)); }
+
+    fn own_name(&self, app: &str) -> Option<String> {
+        if app != self.app { return None; }
+        self.own_name.clone().or_else(|| self.aliases(app).last().cloned())
+    }
 
     fn aliases(&self, app: &str) -> Vec<String> {
         if app != self.app { return vec![]; }

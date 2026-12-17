@@ -494,6 +494,12 @@ fn enable_web_accessibility(pid: i32, root: &core_foundation::base::CFType) -> b
     electron && ax::set_bool(root, "AXManualAccessibility", true)
 }
 
+/// The name of the innermost app bundle around an executable: what the app calls itself. A helper inside
+/// `Zen.app` is `Zen Helper`; this never returns the outer `Zen`, so an allow-list entry for the outer app
+/// does not reach its helpers.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn own_bundle_name(exe: &str) -> Option<String> { bundle_names(exe).pop() }
+
 /// The frontmost app as `name [pid N]`, read in-process in about 0.2 ms. `lsappinfo` (two subprocesses,
 /// about 8 ms) is the fallback if that call fails.
 #[cfg(target_os = "macos")]
@@ -1362,6 +1368,10 @@ impl Platform for MacPlatform {
         exe_name(pid).into_iter().chain(bundle_names(&path)).filter(|n| n != app).collect()
     }
 
+    fn own_name(&self, app: &str) -> Option<String> {
+        own_bundle_name(&exe_path(running_pid(app)?)?)
+    }
+
     fn diagnostics(&self) -> Vec<Check> {
         let ax_ok = ax::trusted();
         let sr_ok = ax::screen_recording();
@@ -1446,6 +1456,14 @@ mod tests {
         assert_eq!(launch_guard_step(Some(launched), launched, previous, None), Some(true), "idle unreadable: act as the focus guard does");
         assert_eq!(launch_guard_step(Some(launched), launched, previous, Some(0.2)), Some(false), "the person is using the machine");
         assert_eq!(launch_guard_step(Some(other), launched, previous, Some(9.0)), Some(false), "the person went to a third app");
+    }
+
+    #[test]
+    fn an_apps_own_name_is_its_innermost_bundle_never_an_outer_one() {
+        assert_eq!(own_bundle_name("/Applications/Zen.app/Contents/MacOS/zen").as_deref(), Some("Zen"));
+        assert_eq!(own_bundle_name("/Applications/Zen.app/Contents/Frameworks/Zen Helper.app/Contents/MacOS/Zen Helper").as_deref(), Some("Zen Helper"));
+        assert_eq!(own_bundle_name("/Applications/Visual Studio Code.app/Contents/MacOS/Code").as_deref(), Some("Visual Studio Code"), "not the process name Code");
+        assert_eq!(own_bundle_name("/usr/bin/true"), None);
     }
 
     #[test]

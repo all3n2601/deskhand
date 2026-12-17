@@ -1,6 +1,6 @@
 # Parity: Munim Computer Use vs deskhand-mcp vs deskhand
 
-The first column is Munim's tool list at release 0.18.0 (`docs/parity/munim-0.18.0-tools.txt`, read from his `windows-linux/src/tools.rs`; 42 tools, 21 desktop and 21 browser). The second says whether `deskhand-mcp` (our Swift fork, 56 tools) has an equivalent, judged by name. The third is this engine (the native MCP tools are `list_apps`, `read_tree`, `press`, `append_text`, `set_value`, `launch_app`, `activate_app`, `type_text`, `press_key`, `perform`, `watch_events`, `doctor`, `metrics`; `--legacy-names` serves four `deskhand-mcp` names).
+The first column is Munim's tool list at release 0.18.0 (`docs/parity/munim-0.18.0-tools.txt`, read from his `windows-linux/src/tools.rs`; 42 tools, 21 desktop and 21 browser). The second says whether `deskhand-mcp` (our Swift fork, 56 tools) has an equivalent, judged by name. The third is this engine (the native MCP tools are `list_apps`, `read_tree`, `press`, `append_text`, `set_value`, `run_steps`, `launch_app`, `activate_app`, `type_text`, `press_key`, `perform`, `watch_events`, `doctor`, `metrics`; `--legacy-names` serves four `deskhand-mcp` names).
 
 Two tests keep this page honest: every Munim tool and every native deskhand tool must appear in it (`crates/mcp/tests/parity.rs`), and our tool list is snapshotted so its text cannot change unnoticed. The ids in the last column are work packages in [roadmap.md](roadmap.md).
 
@@ -26,7 +26,7 @@ Status: **have** = equivalent, **partial** = part of it, **missing** = nothing y
 | `hover` | yes | missing |  | R1.3 |
 | `point_at` | no | not planned | a visual pointer overlay; low value for task success | R7 (P3) |
 | `wait` | yes | missing |  | R3.1, R3.2 |
-| `run_steps` | yes | missing |  | R3.4 |
+| `run_steps` | yes | have | `run_steps`: at most 20 steps, all validated before any runs, stops at the first failure (platform-independent). Not yet: rollback, one trace segment | R3.4 |
 | `select_text` | yes | partial | `perform select` with a character range, read back (macOS). Not on Windows or Linux | R1.5 |
 | `clipboard_read` | yes | missing |  | R3.7 |
 | `clipboard_write` | yes | missing |  | R3.7 |
@@ -58,7 +58,7 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 | `browser_close_all_tabs` | yes | missing |  | R6.1 |
 | `browser_navigate` | yes | missing |  | R6.1 |
 
-**Tally against Munim's 42:** 6 have, 11 partial, 24 missing, 1 not planned.
+**Tally against Munim's 42:** 7 have, 11 partial, 23 missing, 1 not planned.
 
 ## What deskhand has that Munim's tool list does not
 | deskhand | What it is |

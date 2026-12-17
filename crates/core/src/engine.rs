@@ -205,7 +205,8 @@ impl<P: Platform> Engine<P> {
         let aliases = self.platform.aliases(app);
         let deny: Vec<&str> = std::iter::once(app).chain(aliases.iter().map(String::as_str)).collect();
         // an allow reaches the name asked for and the app's own bundle name, not an outer app's or a helper's
-        let allow: Vec<&str> = std::iter::once(app).chain(aliases.last().map(String::as_str)).collect();
+        let own = self.platform.own_name(app);
+        let allow: Vec<&str> = std::iter::once(app).chain(own.as_deref()).collect();
         policy.allows_names(&deny, &allow)
     }
 
@@ -505,6 +506,22 @@ mod heal_tests {
         e.platform.queue_focus_event(stolen(1, 0));
         assert_eq!(e.metrics_now().focus_steals, 1, "the same steal, counted once");
         assert_eq!(e.metrics.late_focus_steals, 0);
+    }
+
+    #[test]
+    fn an_allow_for_an_outer_app_does_not_reach_its_helper() {
+        // `Zen Helper` runs inside `Zen.app`: its aliases hold the outer name, its own name is its own
+        let helper = || FakePlatform::new("Zen Helper").with_alias("Zen");
+        let mut e = Engine::new(helper().with_own_name("Zen Helper"), Policy::allow_only(vec!["Zen".into()]));
+        assert_eq!(e.tree("Zen Helper").unwrap_err(), ErrorCode::PolicyBlocked);
+        let mut e = Engine::new(helper().with_own_name("Zen Helper"), Policy::allow_only(vec!["Zen Helper".into()]));
+        assert!(e.tree("Zen Helper").is_ok());
+        // an app asked for by its process name is allowed by its own (bundle) name
+        let mut e = Engine::new(FakePlatform::new("zen").with_alias("Zen").with_own_name("Zen"), Policy::allow_only(vec!["Zen".into()]));
+        assert!(e.tree("zen").is_ok());
+        // a process name that is not the app's own name does not become an allow identity
+        let mut e = Engine::new(FakePlatform::new("Visual Studio Code").with_alias("Code").with_own_name("Visual Studio Code"), Policy::allow_only(vec!["Code".into()]));
+        assert_eq!(e.tree("Visual Studio Code").unwrap_err(), ErrorCode::PolicyBlocked);
     }
 
     #[test]
