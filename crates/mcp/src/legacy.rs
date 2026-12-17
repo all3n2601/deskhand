@@ -143,6 +143,30 @@ fn outline(tree: &Node, max_depth: usize, max_elements: usize, query: Option<&st
     struct Walk { above: Vec<(String, String)>, ids: HashMap<String, Entry>, lines: Vec<String>, n: usize, max_depth: usize, query: Option<String>, cut: usize, max: usize }
     fn go(w: &mut Walk, node: &Node, depth: usize, shown: usize) {
         if depth > w.max_depth { w.cut += 1 + node.children.iter().map(Node::count).sum::<usize>(); return; }
+        // A list or table row of plain cells reads on one line, like `deskhand-mcp` prints it. Every
+        // interactive cell still gets its `eN`, numbered in the same order as without folding.
+        if node.foldable() {
+            let mut row_above = w.above.clone();
+            row_above.push((node.role.clone(), node.title.clone()));
+            let segs = node.row_segments(&mut |n, chain| {
+                if !INTERACTIVE_ROLES.contains(&n.role.as_str()) { return None; }
+                w.n += 1;
+                let e = format!("e{}", w.n);
+                let mut above = row_above.clone();
+                above.extend(chain.iter().map(|a| (a.role.clone(), a.title.clone())));
+                w.ids.insert(e.clone(), Entry { id: n.id.clone(), role: n.role.clone(), title: n.title.clone(), above });
+                Some(format!("[{e}]"))
+            });
+            if node.informative() || !segs.is_empty() {
+                let mut text = line(node, shown, None);
+                if !segs.is_empty() { text.push_str(": "); text.push_str(&segs.join(", ")); }
+                let hit = w.query.as_ref().is_none_or(|q| text.to_lowercase().contains(q));
+                if hit {
+                    if w.lines.len() < w.max { w.lines.push(text); } else { w.cut += 1; }
+                }
+            }
+            return;
+        }
         // ids are handed out to every interactive element in the snapshot, shown or not, so a query
         // never changes which id means which element
         let eid = INTERACTIVE_ROLES.contains(&node.role.as_str()).then(|| { w.n += 1; format!("e{}", w.n) });
@@ -294,6 +318,31 @@ mod tests {
     fn tool(b: &mut Legacy<Local<FakePlatform>>, name: &str, args: Value) -> (bool, String) {
         let r = rpc(b, "tools/call", json!({"name": name, "arguments": args}));
         (r["result"]["isError"].as_bool().unwrap_or(false), r["result"]["content"][0]["text"].as_str().unwrap_or("").to_string())
+    }
+
+    #[test]
+    fn a_list_row_reads_on_one_line_and_its_cells_keep_working_ids_in_order() {
+        let row = |name: &str| Node::new("", "AXRow").with_children(vec![Node::new("", "AXCell").with_children(vec![
+            Node::new("", "AXTextField").with_value(name),
+            Node::new("", "AXStaticText").with_value("9 KB"),
+        ])]);
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_children(vec![
+            Node::new("", "AXButton").with_title("Go"),
+            Node::new("", "AXOutline").with_children(vec![row("a.txt"), row("b.txt")]),
+            Node::new("", "AXButton").with_title("Done"),
+        ])]);
+        t.assign_ids();
+        let mut b = legacy_with(FakePlatform::with_tree("TextEdit", t), Policy::deny(vec![]));
+        let (err, state) = tool(&mut b, "get_app_state", json!({"app": "TextEdit"}));
+        assert!(!err, "{state}");
+        assert!(state.contains("AXRow: [e2] AXTextField = \"a.txt\", \"9 KB\""), "{state}");
+        assert!(state.contains("AXRow: [e3] AXTextField = \"b.txt\", \"9 KB\""), "{state}");
+        assert!(!state.contains("AXCell"), "{state}");
+        // numbering is the same as it would be unfolded: Go=e1, the two fields e2 and e3, Done=e4
+        assert!(state.contains("[e4] AXButton \"Done\""), "{state}");
+        // and a folded cell can be acted on: type into the second row's field
+        let (err, out) = tool(&mut b, "type_text", json!({"element_id": "e3", "text": "x"}));
+        assert!(!err, "{out}");
     }
 
     #[test]

@@ -50,7 +50,8 @@ pub trait PixelProvider: Send {
 /// `Engine` adds policy, timing, focus-steal detection and metrics.
 pub trait Platform {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode>;
-    /// The tree with menus closed unless `menus`. The default reads everything and closes them
+    /// The compact tree unless `menus` (which asks for everything): menus closed and, where the backend
+    /// can tell, elements scrolled out of view left out. The default reads everything and closes menus
     /// afterwards; a backend that can skip reading them (macOS) overrides this and saves the time.
     fn tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
         let t = self.tree(app)?;

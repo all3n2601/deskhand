@@ -75,7 +75,7 @@ pub struct Cli {
     pub no_self_heal: bool,
     /// `mcp --legacy-names`: speak deskhand-mcp's tool names for the tools the engine can honour.
     pub legacy_names: bool,
-    /// `tree`: show closed menus in full (they are collapsed by default; ids are the same either way).
+    /// `tree`: show everything (closed menus and elements scrolled out of view are left out by default; ids are the same either way).
     pub full: bool,
 }
 
@@ -129,7 +129,7 @@ OPTIONS:
   --traces <dir>   eval: save every run's trace here
   --self-heal      act on the element the agent meant even if the UI moved since it read it (refuses when unsure).
                    On by default for `mcp` and `daemon`; `--no-self-heal` turns it off
-  --full           `tree`: show closed menus and every line, not the compact view
+  --full           `tree`: show closed menus, elements scrolled out of view and every line, not the compact view
   --fake           use the in-memory fake backend (tests and demos; no real apps are touched)
   --fake           in-memory fake backend; touches no real apps (tests, demos)
 

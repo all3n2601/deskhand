@@ -12,6 +12,52 @@ const MAX_DEPTH: usize = 12;
 
 pub struct MacPlatform;
 
+/// A screen rectangle, for deciding what is scrolled out of view.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Rect { x: f64, y: f64, w: f64, h: f64 }
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl Rect {
+    fn has_area(&self) -> bool { self.w > 0.0 && self.h > 0.0 }
+
+    /// Whether the two overlap by more than an edge.
+    fn overlaps(&self, o: &Rect) -> bool {
+        self.x < o.x + o.w && o.x < self.x + self.w && self.y < o.y + o.h && o.y < self.y + self.h
+    }
+
+    fn intersection(&self, o: &Rect) -> Rect {
+        let (x, y) = (self.x.max(o.x), self.y.max(o.y));
+        let (r, b) = ((self.x + self.w).min(o.x + o.w), (self.y + self.h).min(o.y + o.h));
+        Rect { x, y, w: (r - x).max(0.0), h: (b - y).max(0.0) }
+    }
+}
+
+/// Roles whose own frame is the visible viewport of what they hold (a scroll area, not the list inside it,
+/// whose frame is its full content height).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const CLIPPING: [&str; 1] = ["AXScrollArea"];
+
+/// Whether an element is scrolled out of view: it has a real frame, there is a visible area to compare
+/// with, and the two do not overlap. An element with no frame, or a zero-size one (web content overflows
+/// zero-size wrappers), is never judged off-screen.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn off_screen(frame: Option<Rect>, clip: Option<Rect>) -> bool {
+    matches!((frame, clip), (Some(f), Some(c)) if f.has_area() && !f.overlaps(&c))
+}
+
+/// The visible area for the children of an element: the window's own frame, narrowed by every scroll
+/// area on the way down.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn clip_for_children(depth: usize, role: &str, frame: Option<Rect>, clip: Option<Rect>) -> Option<Rect> {
+    let Some(f) = frame.filter(Rect::has_area) else { return clip };
+    if depth == 1 || CLIPPING.contains(&role) {
+        Some(clip.map_or(f, |c| c.intersection(&f)))
+    } else {
+        clip
+    }
+}
+
 /// What an attribute value looked like before we turned it into text.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq)]
@@ -78,6 +124,7 @@ mod ax {
         fn AXValueGetTypeID() -> usize;
         fn AXValueGetType(v: Ref) -> u32;
         fn AXValueCreate(kind: u32, value: *const c_void) -> Ref;
+        fn AXValueGetValue(v: Ref, kind: u32, out: *mut c_void) -> bool;
         fn AXUIElementCopyAttributeValue(el: Ref, attr: Ref, out: *mut Ref) -> i32;
         fn AXUIElementSetAttributeValue(el: Ref, attr: Ref, val: Ref) -> i32;
         fn AXUIElementPerformAction(el: Ref, action: Ref) -> i32;
@@ -138,9 +185,18 @@ mod ax {
         pub description: Option<String>,
         pub value: Option<super::RawValue>,
         pub children: Vec<CFType>,
+        pub frame: Option<super::Rect>,
     }
 
-    const FACT_ATTRS: [&str; 6] = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXChildren"];
+    const FACT_ATTRS: [&str; 8] = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXChildren", "AXPosition", "AXSize"];
+
+    /// A point or size stored in an `AXValue` (kAXValueCGPointType = 1, kAXValueCGSizeType = 2).
+    fn pair(v: &Option<CFType>, kind: u32) -> Option<(f64, f64)> {
+        let v = v.as_ref()?;
+        if v.type_of() != unsafe { AXValueGetTypeID() } { return None; }
+        let mut out = [0f64; 2];
+        unsafe { AXValueGetValue(v.as_CFTypeRef(), kind, out.as_mut_ptr().cast()) }.then_some((out[0], out[1]))
+    }
 
     /// An attribute the element lacks comes back as an `AXValue` holding an error, not as null.
     fn is_ax_error(v: &CFType) -> bool {
@@ -177,6 +233,7 @@ mod ax {
             description: text(&got[3]),
             value: got[4].as_ref().and_then(raw_value),
             children,
+            frame: pair(&got[6], 1).zip(pair(&got[7], 2)).map(|((x, y), (w, h))| super::Rect { x, y, w, h }),
         }
     }
 
@@ -484,9 +541,13 @@ impl Platform for MacPlatform {
     /// With `menus` false a menu is not read at all (its children are only counted), which is most of
     /// a typical app's nodes and most of the time a read takes.
     fn tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
-        fn walk(el: &core_foundation::base::CFType, id: String, depth: usize, budget: &mut usize, menus: bool) -> Node {
-            *budget = budget.saturating_sub(1);
+        /// `None` when the element is scrolled out of view (only judged in the compact view): the caller counts it.
+        fn walk(el: &core_foundation::base::CFType, id: String, depth: usize, budget: &mut usize, menus: bool, clip: Option<Rect>) -> Option<Node> {
             let f = ax::facts(el);
+            // the windows themselves are never skipped; below them, what is outside the visible area is
+            if !menus && depth > 1 && off_screen(f.frame, clip) { return None; }
+            *budget = budget.saturating_sub(1);
+            let child_clip = if menus { None } else { clip_for_children(depth, &f.role, f.frame, clip) };
             let mut node = Node::new(id.clone(), f.role.clone());
             node.title = pick_label(f.title, f.description);
             node.value = value_text(&f.role, f.subrole.as_deref(), f.value);
@@ -499,14 +560,17 @@ impl Platform for MacPlatform {
                         node.collapsed += f.children.len() - i; // siblings cut by the node budget
                         break;
                     }
-                    node.children.push(walk(c, child_id(&id, i), depth + 1, budget, menus));
+                    match walk(c, child_id(&id, i), depth + 1, budget, menus, child_clip) {
+                        Some(n) => node.children.push(n),
+                        None => node.collapsed += 1, // scrolled out of view
+                    }
                 }
             }
-            node
+            Some(node)
         }
         let root = resolve(app, &[])?;
         let mut budget = MAX_NODES;
-        Ok(walk(&root, String::new(), 0, &mut budget, menus))
+        walk(&root, String::new(), 0, &mut budget, menus, None).ok_or(ErrorCode::NotFound)
     }
 
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
@@ -675,6 +739,37 @@ mod tests {
         assert!(bundle_names("/usr/bin/true").is_empty());
         assert!(bundle_names("/tmp/.app/x").is_empty(), "an empty name is not a name");
         assert_eq!(bundle_names("/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"), ["Finder"]);
+    }
+
+    #[test]
+    fn only_what_is_clear_of_the_visible_area_counts_as_scrolled_out() {
+        let win = Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 };
+        let r = |y: f64, h: f64| Some(Rect { x: 10.0, y, w: 100.0, h });
+        assert!(!off_screen(r(100.0, 20.0), Some(win)), "inside");
+        assert!(!off_screen(r(590.0, 40.0), Some(win)), "half in view is in view");
+        assert!(off_screen(r(700.0, 20.0), Some(win)), "below the window");
+        assert!(off_screen(r(600.0, 20.0), Some(win)), "touching an edge is not overlapping");
+        assert!(!off_screen(r(700.0, 0.0), Some(win)), "zero-size wrappers are never judged");
+        assert!(!off_screen(None, Some(win)), "no frame, no verdict");
+        assert!(!off_screen(r(700.0, 20.0), None), "nothing to compare with");
+    }
+
+    #[test]
+    fn the_visible_area_narrows_through_the_window_and_scroll_areas_only() {
+        let win = Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 };
+        let scroll = Rect { x: 0.0, y: 50.0, w: 400.0, h: 300.0 };
+        let content = Rect { x: 0.0, y: -2000.0, w: 400.0, h: 6000.0 };
+        let in_window = clip_for_children(1, "AXWindow", Some(win), None);
+        assert_eq!(in_window, Some(win));
+        let in_scroll = clip_for_children(3, "AXScrollArea", Some(scroll), in_window);
+        assert_eq!(in_scroll, Some(scroll));
+        // the list inside a scroll area is as tall as its whole content: it must not widen the view
+        assert_eq!(clip_for_children(4, "AXOutline", Some(content), in_scroll), in_scroll);
+        // a group with no frame leaves the area alone
+        assert_eq!(clip_for_children(5, "AXGroup", None, in_scroll), in_scroll);
+        // a scroll area larger than the window is cut to the window
+        let big = Rect { x: -50.0, y: -50.0, w: 2000.0, h: 2000.0 };
+        assert_eq!(clip_for_children(2, "AXScrollArea", Some(big), in_window), Some(win));
     }
 
     #[test]

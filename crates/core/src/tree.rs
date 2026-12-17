@@ -213,7 +213,63 @@ impl Node {
         out
     }
 
+    /// Roles that make a row too structured to fold onto one line (a row holding a list or a table).
+    const NOT_IN_A_ROW: &'static [&'static str] = &["AXRow", "AXOutline", "AXTable", "AXList", "AXScrollArea", "AXBrowser"];
+
+    /// A list or table row whose contents are a few plain cells can be read on one line, like a person
+    /// reads it. Not when something below it was cut (`collapsed`), when it holds more structure, or
+    /// when it is too large to be one line.
+    pub fn foldable(&self) -> bool {
+        fn plain(n: &Node, informative: &mut usize) -> bool {
+            n.children.iter().all(|c| {
+                if c.collapsed > 0 || Node::NOT_IN_A_ROW.contains(&c.role.as_str()) { return false; }
+                if c.informative() { *informative += 1; }
+                plain(c, informative)
+            })
+        }
+        let mut informative = 0;
+        self.role == "AXRow" && self.collapsed == 0 && !self.children.is_empty() && plain(self, &mut informative) && informative <= 24
+    }
+
+    /// The row's contents as short segments, in tree order: a cell's text on its own (`"Today at 1:10"`),
+    /// anything else as `Role "title" = "value"`, with the id in front for what can be acted on.
+    /// `id_of` names an element given the nodes between the row and it (it may have side effects, such as
+    /// numbering, and is called in tree order, once for each element that has a segment).
+    pub fn row_segments(&self, id_of: &mut dyn FnMut(&Node, &[&Node]) -> Option<String>) -> Vec<String> {
+        fn go<'a>(n: &'a Node, chain: &mut Vec<&'a Node>, id_of: &mut dyn FnMut(&Node, &[&Node]) -> Option<String>, out: &mut Vec<String>) {
+            for c in &n.children {
+                if c.informative() {
+                    out.push(if c.role == "AXStaticText" && c.title.is_empty() && c.value.is_some() {
+                        quote(&snippet(c.value.as_deref().unwrap_or_default(), 120))
+                    } else {
+                        let mut s = id_of(c, chain).map(|i| format!("{i} ")).unwrap_or_default();
+                        s.push_str(&c.role);
+                        if !c.title.is_empty() { s.push(' '); s.push_str(&quote(&c.title)); }
+                        if let Some(v) = &c.value { s.push_str(" = "); s.push_str(&quote(&snippet(v, 80))); }
+                        s
+                    });
+                }
+                chain.push(c);
+                go(c, chain, id_of, out);
+                chain.pop();
+            }
+        }
+        let mut out = vec![];
+        go(self, &mut vec![], id_of, &mut out);
+        out
+    }
+
     fn view_into(&self, depth: usize, root: bool, out: &mut String) {
+        if self.foldable() {
+            let segs = self.row_segments(&mut |n, _| INTERACTIVE_ROLES.contains(&n.role.as_str()).then(|| format!("[{}]", n.id)));
+            if root || self.informative() || !segs.is_empty() {
+                out.push_str(&"  ".repeat(depth));
+                out.push_str(&self.line());
+                if !segs.is_empty() { out.push_str(": "); out.push_str(&segs.join(", ")); }
+                out.push('\n');
+            }
+            return;
+        }
         let show = root || self.informative();
         if show {
             out.push_str(&"  ".repeat(depth));
@@ -371,6 +427,41 @@ mod tests {
         let v = t.render_view();
         assert_eq!(v, "[] AXApplication\n  [0.0.0.0] AXButton \"Go\"\n  [0.0.0.1] AXStaticText = \"hello\"\n");
         assert_eq!(t.render().lines().count(), 7, "the full render is unchanged");
+    }
+
+    fn sidebar_row(i: usize, name: &str) -> Node {
+        Node::new("", "AXRow").with_children(vec![Node::new("", "AXCell").with_children(vec![
+            Node::new("", "AXStaticText").with_value(name),
+            Node::new("", "AXImage").with_title(format!("icon {i}")),
+        ])])
+    }
+
+    #[test]
+    fn a_row_of_plain_cells_reads_on_one_line_and_keeps_the_ids_of_what_can_be_acted_on() {
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXOutline").with_children(vec![
+            sidebar_row(0, "Shared"),
+            Node::new("", "AXRow").with_children(vec![Node::new("", "AXCell").with_children(vec![
+                Node::new("", "AXTextField").with_value("a.png"),
+                Node::new("", "AXStaticText").with_value("335 KB"),
+            ])]),
+        ])]);
+        t.assign_ids();
+        let v = t.render_view();
+        assert!(v.contains("[0.0] AXRow: \"Shared\", AXImage \"icon 0\"\n"), "{v}");
+        assert!(v.contains("[0.1] AXRow: [0.1.0.0] AXTextField = \"a.png\", \"335 KB\"\n"), "the field keeps its id: {v}");
+        assert!(!v.contains("AXCell"), "{v}");
+        assert!(t.render().contains("[0.0.0.0] AXStaticText"), "the full render is unchanged");
+    }
+
+    #[test]
+    fn rows_that_hold_structure_or_were_cut_are_not_folded() {
+        let nested = Node::new("", "AXRow").with_children(vec![Node::new("", "AXOutline").with_children(vec![sidebar_row(0, "x")])]);
+        assert!(!nested.foldable());
+        let mut cut = sidebar_row(0, "x");
+        cut.children[0].children[1].collapsed = 3;
+        assert!(!cut.foldable(), "a hidden marker must stay visible");
+        assert!(!Node::new("", "AXGroup").foldable());
+        assert!(!Node::new("", "AXRow").foldable(), "an empty row has nothing to fold");
     }
 
     #[test]
