@@ -253,6 +253,18 @@ impl<P: Platform> Hub<P> {
         r
     }
 
+    /// Clipboard and screenshots for a session: the daemon's clipboard mode and policy, and this session's
+    /// own policy for a screenshot's app. Audited by kind and size, never by content.
+    pub fn capability(&mut self, sid: &str, req: &crate::Capability) -> Result<crate::CapResult, ErrorCode> {
+        let policy = self.session(sid)?.policy.clone();
+        if let Some(app) = req.app() {
+            if !self.engine.permits(&policy, app) { self.log(sid, "capability", Some(app), Some(req.describe()), "policy_blocked"); return Err(ErrorCode::PolicyBlocked); }
+        }
+        let r = self.engine.capability(req);
+        self.log(sid, "capability", req.app(), Some(req.describe()), code_of(&r));
+        r
+    }
+
     pub fn metrics(&mut self, sid: &str) -> Result<Metrics, ErrorCode> {
         self.session(sid)?;
         Ok(self.engine.metrics_now())

@@ -85,7 +85,11 @@ fn handle_value<B: Backend>(b: &mut B, line: &str) -> Option<Value> {
             let empty = json!({});
             let arguments = params.get("arguments").unwrap_or(&empty);
             match b.tool_call(name, arguments) {
-                Some(r) => ok(id, done(json!({"content": [{"type": "text", "text": r.text}], "isError": r.is_error}))),
+                Some(r) => {
+                    let mut content = vec![json!({"type": "text", "text": r.text})];
+                    content.extend(r.images.iter().map(|(mime, data)| json!({"type": "image", "data": data, "mimeType": mime})));
+                    ok(id, done(json!({"content": content, "isError": r.is_error})))
+                }
                 None => err(id, -32602, &format!("unknown tool {name:?}"), None),
             }
         }
@@ -129,6 +133,48 @@ mod tests {
     fn area(b: &mut Local<FakePlatform>) -> String {
         let (t, _) = tool(b, "read_tree", json!({"app": "TextEdit", "query": "AXTextArea"}));
         t
+    }
+
+    fn clip_backend(mode: deskhand_core::ClipboardMode) -> Local<FakePlatform> {
+        Local(Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec!["Mail".into()])).with_clipboard(mode))
+    }
+
+    #[test]
+    fn the_clipboard_is_off_by_default_and_each_direction_is_gated_separately() {
+        use deskhand_core::ClipboardMode as M;
+        let mut off = clip_backend(M::Off);
+        let (t, e) = tool(&mut off, "clipboard_read", json!({}));
+        assert!(e && t.contains("switched off") && t.contains("--clipboard"), "{t}");
+        assert!(tool(&mut off, "clipboard_write", json!({"text": "x"})).1);
+        let mut w = clip_backend(M::Write);
+        assert!(tool(&mut w, "clipboard_read", json!({})).1, "write-only must not read");
+        let (t, e) = tool(&mut w, "clipboard_write", json!({"text": "secret\nline"}));
+        assert!(!e && t.contains("copied 11 characters") && t.contains("verified"), "{t}");
+        let mut r = clip_backend(M::Read);
+        assert!(tool(&mut r, "clipboard_write", json!({"text": "x"})).1, "read-only must not write");
+        let mut both = clip_backend(M::ReadWrite);
+        tool(&mut both, "clipboard_write", json!({"text": "a\nb"}));
+        let (t, e) = tool(&mut both, "clipboard_read", json!({}));
+        assert!(!e && t.contains("3 characters") && t.contains(r#""a\nb""#), "newlines are escaped so clipboard text cannot fake extra lines: {t}");
+        let m = both.0.metrics_now();
+        assert_eq!((m.clipboard_reads, m.clipboard_writes), (1, 1));
+    }
+
+    #[test]
+    fn a_screenshot_returns_text_with_geometry_and_an_image_and_respects_the_policy() {
+        let mut b = clip_backend(deskhand_core::ClipboardMode::Off);
+        let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "screenshot", "arguments": {"app": "TextEdit"}}});
+        let r = call(&mut b, &req.to_string());
+        let c = r["result"]["content"].as_array().unwrap();
+        assert_eq!(c.len(), 2, "{r}");
+        assert!(c[0]["text"].as_str().unwrap().contains("pixels per point"), "{r}");
+        assert_eq!((c[1]["type"].as_str(), c[1]["mimeType"].as_str()), (Some("image"), Some("image/png")));
+        assert!(c[1]["data"].as_str().unwrap().starts_with("iVBOR"));
+        let (t, e) = tool(&mut b, "screenshot", json!({"app": "Nope"}));
+        assert!(e, "{t}");
+        let mut denied = Local(Engine::new(FakePlatform::new("Mail"), Policy::deny(vec!["Mail".into()])));
+        let (t, e) = tool(&mut denied, "screenshot", json!({"app": "Mail"}));
+        assert!(e && t.contains("policy"), "a denied app cannot be photographed: {t}");
     }
 
     #[test]
@@ -270,7 +316,7 @@ mod tests {
         let r = call(&mut b, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
         let tools = r["result"]["tools"].as_array().unwrap();
         let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["list_apps", "read_tree", "press", "append_text", "set_value", "find", "read_text", "run_steps", "launch_app", "activate_app", "type_text", "press_key", "perform", "watch_events", "doctor", "metrics"]);
+        assert_eq!(names, ["list_apps", "read_tree", "press", "append_text", "set_value", "screenshot", "clipboard_read", "clipboard_write", "find", "read_text", "run_steps", "launch_app", "activate_app", "type_text", "press_key", "perform", "watch_events", "doctor", "metrics"]);
         for t in tools {
             assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
             assert!(t["description"].as_str().unwrap().len() > 20);

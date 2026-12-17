@@ -7,6 +7,7 @@ pub fn engine_for<P: deskhand_core::Platform>(platform: P, cli: &Cli) -> Engine<
     Engine::new(platform, policy_for(cli)).with_self_heal(cli.heals())
         .with_focus_settle(std::time::Duration::from_millis(cli.focus_settle_ms))
         .with_focus_restore(cli.restores())
+        .with_clipboard(cli.clipboard)
 }
 
 pub fn policy_for(cli: &Cli) -> Policy {

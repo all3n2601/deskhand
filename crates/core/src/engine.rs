@@ -1,4 +1,4 @@
-use crate::{Action, Api, Check, ElementId, ErrorCode, FocusEvent, Metrics, Node, Outcome, PixelProvider, Platform, Policy};
+use crate::{Action, Api, CapResult, Capability, Check, ClipboardMode, ElementId, ErrorCode, FocusEvent, Metrics, Node, Outcome, PixelProvider, Platform, Policy};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,7 @@ pub struct Engine<P: Platform> {
     /// session's read is never the reference for another's ids.
     actor: String,
     pixels: Option<Box<dyn PixelProvider>>,
+    clipboard: ClipboardMode,
 }
 
 /// What an element looked like when it was read: enough to find it again.
@@ -55,7 +56,7 @@ fn look_alikes<'a>(tree: &'a Node, role: &str, title: &str) -> Vec<(&'a Node, Ve
 
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
-        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, served: HashMap::new(), actor: String::new(), pixels: None }
+        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, served: HashMap::new(), actor: String::new(), pixels: None, clipboard: ClipboardMode::Off }
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -145,6 +146,29 @@ impl<P: Platform> Engine<P> {
     /// would say "no steal". Costs this much extra on every press (value writes never wait), so it is off
     /// by default; no late steal has been seen yet in the apps tried (TextEdit, Finder).
     pub fn with_focus_settle(mut self, wait: Duration) -> Self { self.focus_settle = wait; self }
+
+    /// Let this engine's callers use the clipboard (default: not at all).
+    pub fn with_clipboard(mut self, mode: ClipboardMode) -> Self { self.clipboard = mode; self }
+
+    /// Clipboard and screenshot requests, after the checks that belong to the engine: the clipboard mode,
+    /// a size limit on what is written, and the app policy for a screenshot.
+    pub fn capability(&mut self, req: &Capability) -> Result<CapResult, ErrorCode> {
+        const MAX_CLIPBOARD_WRITE: usize = 1_000_000;
+        match req {
+            Capability::ClipboardRead if !self.clipboard.can_read() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
+            Capability::ClipboardWrite { .. } if !self.clipboard.can_write() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
+            Capability::ClipboardWrite { text } if text.len() > MAX_CLIPBOARD_WRITE => return Err(ErrorCode::InvalidInput),
+            Capability::Screenshot { app, .. } => self.check(app)?,
+            _ => {}
+        }
+        let r = self.platform.capability(req)?;
+        match req {
+            Capability::ClipboardRead => self.metrics.clipboard_reads += 1,
+            Capability::ClipboardWrite { .. } => self.metrics.clipboard_writes += 1,
+            Capability::Screenshot { .. } => self.metrics.screenshots += 1,
+        }
+        Ok(r)
+    }
 
     /// Register a fallback for apps whose accessibility tree comes back empty.
     pub fn with_pixels(mut self, provider: Box<dyn PixelProvider>) -> Self { self.pixels = Some(provider); self }
@@ -325,6 +349,7 @@ impl<P: Platform> Api for Engine<P> {
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Ok(self.platform.diagnostics()) }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Ok(self.metrics_now()) }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { Engine::apps(self) }
+    fn capability(&mut self, req: &Capability) -> Result<CapResult, ErrorCode> { Engine::capability(self, req) }
 }
 
 impl<P: Platform> Engine<P> {

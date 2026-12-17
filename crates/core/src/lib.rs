@@ -1,5 +1,6 @@
 //! deskhand-core: platform-neutral types and the engine. No OS calls.
 mod api;
+mod capability;
 mod audit;
 mod clock;
 mod engine;
@@ -24,6 +25,7 @@ pub use fake::{FakeBus, FakePlatform};
 pub use focus::{FocusCommand, FocusEvent, FocusWatch, GRACE as FOCUS_GRACE};
 pub use hub::{Hub, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
 pub use metrics::Metrics;
+pub use capability::{base64, CapResult, Capability, ClipboardMode, Image};
 pub use keys::{parse_chord, Chord, Key, Mods, Named};
 pub use outcome::{Check, Outcome};
 pub use policy::Policy;
@@ -130,6 +132,9 @@ pub trait Platform {
     /// Other names the same app goes by (e.g. the names on the `.app` bundles around its executable,
     /// outermost first, so the LAST is the app's own). A deny is checked against all of them; an allow
     /// only against the last. Default: none known.
+    /// A clipboard or screenshot request (see `Capability`). The engine has already checked the policy.
+    /// Default: not supported.
+    fn capability(&self, _req: &Capability) -> Result<CapResult, ErrorCode> { Err(ErrorCode::Unsupported) }
     fn aliases(&self, _app: &str) -> Vec<String> { vec![] }
     /// The app's own name, the only other name an allow-list may be compared with: the innermost bundle
     /// around the process, never an outer app's (a helper inside `Zen.app` is `Zen Helper`, not `Zen`) and

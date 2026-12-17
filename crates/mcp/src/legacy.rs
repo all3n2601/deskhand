@@ -279,7 +279,7 @@ fn act_on<B: Backend>(b: &mut B, st: &mut LegacyState, eid: &str, return_state: 
     };
     if return_state == Some(true) {
         let after = read_state(b, st, &app, None, None, state_query);
-        return ToolResult { text: format!("{}\n\n{}", r.text, after.text), is_error: r.is_error || after.is_error };
+        return ToolResult { text: format!("{}\n\n{}", r.text, after.text), is_error: r.is_error || after.is_error, images: vec![] };
     }
     r
 }

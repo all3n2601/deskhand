@@ -31,4 +31,8 @@ pub struct Metrics {
     pub pixel_fallbacks: u64,
     /// Reads cut down to an open dialog or sheet.
     pub dialog_scoped: u64,
+    /// Clipboard reads, clipboard writes and screenshots served.
+    pub clipboard_reads: u64,
+    pub clipboard_writes: u64,
+    pub screenshots: u64,
 }
