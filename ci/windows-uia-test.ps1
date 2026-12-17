@@ -144,8 +144,14 @@ try {
     Start-Sleep -Seconds 2
     $t0 = (Get-Process -Id $daemon.Id).Threads.Count
     foreach ($i in 1..6) { & $dh watch $app --socket $sock --for 1 | Out-Null }
-    Start-Sleep -Seconds 3
-    $t1 = (Get-Process -Id $daemon.Id).Threads.Count
+    # Connection threads end a moment after the client goes: wait for the count to settle (up to 10 s)
+    # instead of sampling once. A leak (one thread per watch) never settles back, so it still fails.
+    $t1 = 0
+    foreach ($try in 1..10) {
+        Start-Sleep -Seconds 1
+        $t1 = (Get-Process -Id $daemon.Id).Threads.Count
+        if ($t1 -le ($t0 + 1)) { break }
+    }
     Write-Host "=== daemon threads: $t0 after one watch, $t1 after six more"
     Check "stopped watches do not leak threads" ($t1 -le ($t0 + 1))
     Stop-Process -Id $daemon.Id -Force -ErrorAction SilentlyContinue
