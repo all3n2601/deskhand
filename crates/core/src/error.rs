@@ -19,6 +19,8 @@ pub enum ErrorCode {
     NoLease,
     /// No open session on this connection.
     NoSession,
+    /// The daemon did not answer in time. An action may or may not have happened: read the app before retrying.
+    Timeout,
 }
 
 impl ErrorCode {
@@ -35,6 +37,7 @@ impl ErrorCode {
             Self::Locked => "locked",
             Self::NoLease => "no_lease",
             Self::NoSession => "no_session",
+            Self::Timeout => "timeout",
         }
     }
 
@@ -52,6 +55,7 @@ impl ErrorCode {
             "locked" => Self::Locked,
             "no_lease" => Self::NoLease,
             "no_session" => Self::NoSession,
+            "timeout" => Self::Timeout,
             _ => return None,
         })
     }

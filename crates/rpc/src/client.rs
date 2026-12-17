@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::Duration;
 
@@ -29,7 +29,19 @@ pub struct Client {
     next_id: u64,
     /// Apps this client believes it holds a lease on (the server is the authority).
     held: HashSet<String>,
+    /// How to open the session again if the daemon goes away (set once the first connection works).
+    target: Option<Target>,
+    /// The connection died: the next call opens a new one first.
+    broken: bool,
+    /// Set by a reconnect. The new session has read nothing, so the engine has no earlier read to check
+    /// an element id against (self-heal has nothing to compare with): until this client has read an app
+    /// again, it will not act on it. Otherwise a stale id from before the break would be used as it is.
+    reconnected: bool,
+    read_since_reconnect: HashSet<String>,
 }
+
+#[derive(Clone)]
+struct Target { path: PathBuf, name: String, allow: Option<Vec<String>>, deny: Vec<String> }
 
 impl Client {
     /// Connect, negotiate the protocol version and open a session named "client".
@@ -44,6 +56,12 @@ impl Client {
 
     /// Open a session that is narrower than the daemon's policy.
     pub fn connect_with(path: &Path, name: &str, allow: Option<&[String]>, deny: &[String]) -> Result<Self, ErrorCode> {
+        let mut c = Self::open(path, name, allow, deny)?;
+        c.target = Some(Target { path: path.to_path_buf(), name: name.to_string(), allow: allow.map(<[String]>::to_vec), deny: deny.to_vec() });
+        Ok(c)
+    }
+
+    fn open(path: &Path, name: &str, allow: Option<&[String]>, deny: &[String]) -> Result<Self, ErrorCode> {
         let stream = Stream::connect(path).map_err(|_| ErrorCode::Unavailable)?;
         let writer = stream.try_clone().map_err(|_| ErrorCode::Unavailable)?;
         let (resp_tx, responses) = channel();
@@ -62,7 +80,7 @@ impl Client {
                 }
             }
         });
-        let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new() };
+        let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new(), target: None, broken: false, reconnected: false, read_since_reconnect: HashSet::new() };
         c.call("hello", json!({"protocol_version": PROTOCOL_VERSION}))?;
         c.call("session.open", json!({"name": name, "allow": allow, "deny": deny}))?;
         Ok(c)
@@ -90,17 +108,47 @@ impl Client {
         self.call_inner(method, params).map_err(|(c, _)| c)
     }
 
+    /// Open a new connection and session in place of a dead one. Leases are gone with the old session
+    /// (the first action takes them again); subscriptions are not carried over.
+    fn reconnect(&mut self) -> Result<(), ErrorCode> {
+        let Some(t) = self.target.clone() else { return Err(ErrorCode::Unavailable) };
+        let mut fresh = Self::open(&t.path, &t.name, t.allow.as_deref(), &t.deny)?;
+        // swap the connections: `fresh` now holds the dead one, and dropping it shuts that socket down
+        std::mem::swap(&mut self.writer, &mut fresh.writer);
+        std::mem::swap(&mut self.responses, &mut fresh.responses);
+        std::mem::swap(&mut self.events, &mut fresh.events);
+        self.next_id = fresh.next_id;
+        self.held.clear();
+        self.broken = false;
+        self.reconnected = true;
+        self.read_since_reconnect.clear();
+        Ok(())
+    }
+
     fn call_inner(&mut self, method: &str, params: Value) -> Result<Value, (ErrorCode, Option<String>)> {
         let unavailable = (ErrorCode::Unavailable, None);
-        let id = self.next_id;
+        if self.broken { self.reconnect().map_err(|c| (c, None))?; }
+        let mut id = self.next_id;
         self.next_id += 1;
-        let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        writeln!(self.writer, "{req}").map_err(|_| unavailable.clone())?;
+        let mut req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params.clone()});
+        if writeln!(self.writer, "{req}").is_err() {
+            // nothing reached the daemon, so it is safe to open a new connection and send it again
+            self.broken = true;
+            self.reconnect().map_err(|c| (c, None))?;
+            id = self.next_id;
+            self.next_id += 1;
+            req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+            writeln!(self.writer, "{req}").map_err(|_| unavailable.clone())?;
+        }
         let resp = loop {
             match self.responses.recv_timeout(CALL_TIMEOUT) {
                 Ok(v) if v["id"] == json!(id) => break v,
                 Ok(_) => continue, // a stale or unrelated response
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return Err(unavailable.clone()),
+                // no answer in time: the daemon may still be working, and an action may yet happen
+                Err(RecvTimeoutError::Timeout) => return Err((ErrorCode::Timeout, None)),
+                // the connection closed after the request went out: whether it was handled is unknown,
+                // so say so, but connect afresh on the next call
+                Err(RecvTimeoutError::Disconnected) => { self.broken = true; return Err(unavailable.clone()); }
             }
         };
         if let Some(e) = resp.get("error") {
@@ -152,10 +200,15 @@ fn decode_error(e: &Value) -> ErrorCode {
 }
 
 impl Api for Client {
-    fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { self.typed("tree", json!({"app": app})) }
+    fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> {
+        let t = self.typed("tree", json!({"app": app}))?;
+        self.read_since_reconnect.insert(app.to_string());
+        Ok(t)
+    }
 
     fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
         let t: Node = self.typed("tree", json!({"app": app, "menus": menus}))?;
+        self.read_since_reconnect.insert(app.to_string());
         // a daemon older than 0.5.0 ignores `menus` and sends everything: close them here
         Ok(if menus { t } else { t.compact() })
     }
@@ -163,6 +216,10 @@ impl Api for Client {
     /// Takes the lease on first use and retakes it once if it expired. The lease
     /// is held until `release` or until this client disconnects.
     fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
+        if self.broken { self.reconnect()?; } // so the check below sees the new session, not the dead one
+        if self.reconnected && !self.read_since_reconnect.contains(app) {
+            return Err(ErrorCode::NotFound); // the connection was re-made: read the app again to get current ids
+        }
         if !self.held.contains(app) {
             self.lease(app, None)?;
         }

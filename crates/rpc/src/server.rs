@@ -5,9 +5,9 @@ use serde_json::Value;
 use deskhand_core::{Hub, Item, Platform};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// `$DESKHAND_SOCKET`, else `$XDG_RUNTIME_DIR/deskhand.sock`, else `<tmpdir>/deskhand.sock`.
 /// On macOS the tmpdir is private to the user; on shared `/tmp` prefer setting
@@ -29,6 +29,12 @@ pub trait Extension: Send + Sync {
     fn call(&self, session: &str, method: &str, params: Value) -> Result<Value, (ErrorCode, String)>;
 }
 
+/// Connections served at once. Sessions are capped separately; this bounds threads from connections
+/// that never open one.
+const MAX_CONNECTIONS: usize = 64;
+/// After an accept, keep polling fast for this long.
+const BUSY_FOR: Duration = Duration::from_millis(500);
+
 /// Accept connections until `stop` is set. One thread per connection; the
 /// hub is shared behind a mutex, so requests are handled one at a time.
 pub fn serve<P: Platform + Send + 'static>(
@@ -47,11 +53,20 @@ pub fn serve_with<P: Platform + Send + 'static>(
     ext: Option<Arc<dyn Extension>>,
 ) -> io::Result<()> {
     listener.set_nonblocking(true)?;
+    let open = Arc::new(AtomicUsize::new(0));
+    // Poll quickly while connections are arriving (a script makes several in a row) and slowly when idle.
+    let mut last_accept = Instant::now() - BUSY_FOR;
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok(stream) => {
+                last_accept = Instant::now();
+                if open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    open.fetch_sub(1, Ordering::SeqCst);
+                    continue; // over the cap: closed without being served (dropping `stream` hangs up)
+                }
                 let hub = Arc::clone(&hub);
                 let ext = ext.clone();
+                let open = Arc::clone(&open);
                 std::thread::spawn(move || {
                     let mut conn = ConnState::default();
                     let _ = connection(stream, &hub, &mut conn, ext.as_deref());
@@ -59,9 +74,13 @@ pub fn serve_with<P: Platform + Send + 'static>(
                     if let Some(sid) = conn.session.take() {
                         hub.lock().unwrap_or_else(|p| p.into_inner()).close_session(&sid);
                     }
+                    open.fetch_sub(1, Ordering::SeqCst);
                 });
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let busy = last_accept.elapsed() < BUSY_FOR;
+                std::thread::sleep(Duration::from_millis(if busy { 1 } else { 20 }));
+            }
             Err(e) => return Err(e),
         }
     }

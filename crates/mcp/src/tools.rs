@@ -103,6 +103,7 @@ pub(crate) fn explain(code: ErrorCode, app: Option<&str>) -> String {
         ErrorCode::InvalidInput => "the arguments were not valid".to_string(),
         ErrorCode::Unavailable => "the deskhand daemon or backend could not be reached".to_string(),
         ErrorCode::ForegroundRequired => "this needs the app in the foreground, which deskhand will not force".to_string(),
+        ErrorCode::Timeout => "the daemon did not answer in time. If you were acting, the action may or may not have happened: read the app and check before trying again".to_string(),
         ErrorCode::NoSession => "no session is open on the daemon".to_string(),
     };
     format!("error: {code}: {hint}")
@@ -201,7 +202,7 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
             let a: AppendArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
             let id = match (a.id, a.role) {
                 (Some(id), _) => id,
-                (None, Some(role)) => match b.tree(&a.app) {
+                (None, Some(role)) => match b.tree_view(&a.app, false) {
                     Ok(t) => match t.find(&role, a.title.as_deref()) {
                         Some(n) => n.id.clone(),
                         None => return Some(ToolResult::err(explain(ErrorCode::NotFound, Some(&a.app)))),
