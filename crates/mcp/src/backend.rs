@@ -1,7 +1,7 @@
 use crate::legacy::{self, LegacyState};
 use crate::tools::{self, ToolResult};
 use deskhand_core::{
-    Action, Api, Check, Engine, ErrorCode, Event, EventKind, EventSink, Metrics, Node, Outcome, Platform,
+    Action, Api, CapResult, Capability, Check, Engine, ErrorCode, Event, EventKind, EventSink, Metrics, Node, Outcome, Platform,
 };
 use serde_json::Value;
 use deskhand_rpc::Client;
@@ -45,6 +45,7 @@ impl<B: Backend> Api for Legacy<B> {
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { self.inner.diagnostics() }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { self.inner.metrics() }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { self.inner.apps() }
+    fn capability(&mut self, r: &Capability) -> Result<CapResult, ErrorCode> { self.inner.capability(r) }
 }
 
 impl<B: Backend> Backend for Legacy<B> {
@@ -69,6 +70,7 @@ impl<P: Platform> Api for Local<P> {
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Ok(self.0.platform.diagnostics()) }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Ok(self.0.metrics_now()) }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { self.0.apps() }
+    fn capability(&mut self, r: &Capability) -> Result<CapResult, ErrorCode> { self.0.capability(r) }
 }
 
 impl<P: Platform> Backend for Local<P> {

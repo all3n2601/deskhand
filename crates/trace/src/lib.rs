@@ -249,6 +249,11 @@ impl<A: Api> Api for Recorder<A> {
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> {
         self.inner.apps()
     }
+
+    /// Clipboard text and screenshots are private and not part of trace format v1: passed through, never recorded.
+    fn capability(&mut self, r: &deskhand_core::Capability) -> Result<deskhand_core::CapResult, ErrorCode> {
+        self.inner.capability(r)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

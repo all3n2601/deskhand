@@ -80,6 +80,8 @@ pub struct Cli {
     pub no_restore_focus: bool,
     /// `mcp --legacy-names`: speak deskhand-mcp's tool names for the tools the engine can honour.
     pub legacy_names: bool,
+    /// `mcp` / `daemon`: whether callers may use the clipboard (default off).
+    pub clipboard: deskhand_core::ClipboardMode,
     /// `tree`: show everything (closed menus and elements scrolled out of view are left out by default; ids are the same either way).
     pub full: bool,
 }
@@ -111,7 +113,7 @@ USAGE:
   deskhand plugin call <plugin> <tool> [json-args] --daemon
   deskhand browser install --browser chrome|chromium|firefox|zen [--extension-id ID] [--dir D] [--host-dir D]
   deskhand browser uninstall --browser chrome|chromium|firefox|zen [--dir D]
-  deskhand mcp [--daemon | --socket <path>] [--allow a,b] [--deny a,b] [--legacy-names]
+  deskhand mcp [--daemon | --socket <path>] [--allow a,b] [--deny a,b] [--legacy-names] [--clipboard read|write|both]
   deskhand eval [--json] [--traces <dir>]
   deskhand replay <trace.jsonl>
   deskhand doctor
@@ -128,6 +130,7 @@ OPTIONS:
   --metrics        print counters (reads, bytes, focus steals ...) to stderr
   --allow a,b      only these apps may be touched
   --deny a,b       never touch these apps (wins over --allow)
+  --clipboard m    let the agent use the clipboard: read, write or both (default: not at all; the daemon owns it)
   --daemon         send the command to the running daemon (default socket)
   --socket <path>  same, at this socket (also where `daemon` listens)
   --audit <path>   audit log file (default: per-user state dir or $DESKHAND_AUDIT)
@@ -191,6 +194,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut focus_settle_ms = 0u64;
     let mut restore_focus = false;
     let mut no_restore_focus = false;
+    let mut clipboard = deskhand_core::ClipboardMode::Off;
     let mut legacy_names = false;
     let mut full = false;
     let mut pos: Vec<String> = vec![];
@@ -212,6 +216,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--extension-id" => extension_ids.push(it.next().ok_or("--extension-id needs a value")?.clone()),
             "--self-heal" => self_heal = true,
             "--no-self-heal" => no_self_heal = true,
+            "--clipboard" => clipboard = deskhand_core::ClipboardMode::parse(it.next().ok_or("--clipboard needs a value")?).ok_or("--clipboard takes read, write, both or off")?,
             "--restore-focus" => restore_focus = true,
             "--no-restore-focus" => no_restore_focus = true,
             "--focus-settle-ms" => focus_settle_ms = it.next().ok_or("--focus-settle-ms needs a value")?.parse().map_err(|_| "--focus-settle-ms needs a number of milliseconds")?,
@@ -284,6 +289,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if full && !matches!(command, Command::Tree { .. }) {
         return Err("--full only applies to `tree`".into());
     }
+    if clipboard != deskhand_core::ClipboardMode::Off && !matches!(command, Command::Mcp | Command::Daemon) {
+        return Err("--clipboard only applies to `mcp` and `daemon`".into());
+    }
     if legacy_names && command != Command::Mcp {
         return Err("--legacy-names only applies to `mcp`".into());
     }
@@ -302,7 +310,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, full };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, full };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
     }
@@ -318,6 +326,15 @@ mod tests {
 
     fn p(s: &str) -> Result<Cli, String> {
         parse(&s.split_whitespace().map(String::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn the_clipboard_is_off_unless_asked_for_and_only_for_servers() {
+        assert_eq!(p("mcp").unwrap().clipboard, deskhand_core::ClipboardMode::Off);
+        assert_eq!(p("mcp --clipboard read").unwrap().clipboard, deskhand_core::ClipboardMode::Read);
+        assert_eq!(p("daemon --clipboard both").unwrap().clipboard, deskhand_core::ClipboardMode::ReadWrite);
+        assert!(p("mcp --clipboard sometimes").is_err());
+        assert!(p("doctor --clipboard read").is_err());
     }
 
     #[test]

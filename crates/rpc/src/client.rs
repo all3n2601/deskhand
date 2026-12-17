@@ -238,4 +238,7 @@ impl Api for Client {
 
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { self.typed("metrics", Value::Null) }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { self.typed("apps", Value::Null) }
+    fn capability(&mut self, req: &deskhand_core::Capability) -> Result<deskhand_core::CapResult, ErrorCode> {
+        self.typed("capability", serde_json::to_value(req).map_err(|_| ErrorCode::InvalidInput)?)
+    }
 }

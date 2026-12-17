@@ -2,7 +2,7 @@
 //! Element ids are child-index paths from the app root, e.g. "0.2.1".
 use deskhand_core::{Action, Check, ErrorCode, Key, Mods, Named, Node, Outcome, Platform};
 #[cfg(target_os = "macos")]
-use deskhand_core::{child_id, parse_path, snippet, ElementId, Event, EventKind, EventSink, FocusEvent, Subscription, Verb};
+use deskhand_core::{child_id, parse_path, snippet, CapResult, Capability, Image, ElementId, Event, EventKind, EventSink, FocusEvent, Subscription, Verb};
 
 /// Safety valve: stop walking after this many nodes (huge web views).
 #[cfg(target_os = "macos")]
@@ -840,6 +840,127 @@ fn is_main_process_of(exe: &str, name: &str) -> bool {
     !rest.contains('/') && bundle.rsplit('/').next() == Some(name)
 }
 
+/// A window of an app as the window server lists it.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct Win { id: u32, layer: i32, x: f64, y: f64, w: f64, h: f64, title: String }
+
+/// The window to photograph for an app: an ordinary window (layer 0, not a sliver) with the most area.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn pick_window(wins: &[Win]) -> Option<&Win> {
+    wins.iter().filter(|w| w.layer == 0 && w.w >= 50.0 && w.h >= 50.0)
+        .max_by(|a, b| (a.w * a.h).partial_cmp(&(b.w * b.h)).unwrap_or(std::cmp::Ordering::Equal))
+}
+
+/// Width and height of a PNG, from its header, so a picture never has to be decoded.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn png_size(b: &[u8]) -> Option<(u32, u32)> {
+    if b.len() < 24 || &b[..8] != b"\x89PNG\r\n\x1a\n" || &b[12..16] != b"IHDR" { return None; }
+    Some((u32::from_be_bytes(b[16..20].try_into().ok()?), u32::from_be_bytes(b[20..24].try_into().ok()?)))
+}
+
+#[cfg(target_os = "macos")]
+mod cgwin {
+    use super::Win;
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+    use core_foundation::number::CFNumber;
+    use core_foundation::string::CFString;
+    use std::ffi::c_void;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" { fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> *const c_void; }
+
+    fn num(d: &CFDictionary<CFString, CFType>, key: &str) -> Option<f64> {
+        d.find(CFString::new(key))?.downcast::<CFNumber>()?.to_f64()
+    }
+
+    /// On-screen windows owned by `pid` (a window on another Space, or minimized, is not listed).
+    pub fn windows_of(pid: i32) -> Vec<Win> {
+        const ON_SCREEN_ONLY: u32 = 1;
+        const EXCLUDE_DESKTOP: u32 = 1 << 4;
+        // SAFETY: the call returns an owned CFArray of CFDictionary, or null.
+        let raw = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0) };
+        if raw.is_null() { return vec![]; }
+        let arr = unsafe { core_foundation::array::CFArray::<*const c_void>::wrap_under_create_rule(raw as _) };
+        let mut out = vec![];
+        for item in arr.iter() {
+            // SAFETY: each element of the array is a CFDictionary that the array keeps alive.
+            let d = unsafe { CFDictionary::<CFString, CFType>::wrap_under_get_rule(*item as CFDictionaryRef) };
+            if num(&d, "kCGWindowOwnerPID") != Some(f64::from(pid)) { continue; }
+            let Some(bounds) = d.find(CFString::new("kCGWindowBounds")) else { continue };
+            // SAFETY: kCGWindowBounds is a CFDictionary of numbers.
+            let b = unsafe { CFDictionary::<CFString, CFType>::wrap_under_get_rule(bounds.as_CFTypeRef() as CFDictionaryRef) };
+            let title = d.find(CFString::new("kCGWindowName")).and_then(|v| v.downcast::<CFString>()).map(|s| s.to_string()).unwrap_or_default();
+            out.push(Win {
+                id: num(&d, "kCGWindowNumber").unwrap_or(0.0) as u32,
+                layer: num(&d, "kCGWindowLayer").unwrap_or(0.0) as i32,
+                x: num(&b, "X").unwrap_or(0.0), y: num(&b, "Y").unwrap_or(0.0),
+                w: num(&b, "Width").unwrap_or(0.0), h: num(&b, "Height").unwrap_or(0.0),
+                title,
+            });
+        }
+        out
+    }
+}
+
+/// Photograph one window of an app, by its window id, so nothing in front of it or behind it is in the
+/// picture and the app need not be in front. Shrunk (by `sips`) so the longer side is at most `max_side`
+/// pixels, because a full retina window costs a model far more than it can use.
+#[cfg(target_os = "macos")]
+fn screenshot_window(app: &str, max_side: Option<u32>) -> Result<Image, ErrorCode> {
+    use std::process::{Command, Stdio};
+    if !ax::screen_recording() { return Err(ErrorCode::PermissionDenied); }
+    let pid = running_pid(app).ok_or(ErrorCode::NotFound)?;
+    let wins = cgwin::windows_of(pid);
+    let win = pick_window(&wins).ok_or(ErrorCode::NotFound)?.clone();
+    let max_side = max_side.unwrap_or(1568).clamp(64, 4096);
+    let dir = std::env::temp_dir().join(format!("deskhand-shot-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
+    std::fs::create_dir(&dir).map_err(|_| ErrorCode::Unavailable)?;
+    let path = dir.join("w.png");
+    let run = |cmd: &mut Command| cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+    let result = (|| {
+        // -x no sound, -o no shadow, -l one window by id
+        if !run(Command::new("screencapture").args(["-x", "-o", "-t", "png", "-l", &win.id.to_string()]).arg(&path)) { return Err(ErrorCode::Unavailable); }
+        let (mut w, mut h) = png_size(&std::fs::read(&path).map_err(|_| ErrorCode::Unavailable)?).ok_or(ErrorCode::Unavailable)?;
+        if w.max(h) > max_side && !run(Command::new("sips").args(["-Z", &max_side.to_string()]).arg(&path)) {
+            return Err(ErrorCode::Unavailable);
+        }
+        let bytes = std::fs::read(&path).map_err(|_| ErrorCode::Unavailable)?;
+        (w, h) = png_size(&bytes).ok_or(ErrorCode::Unavailable)?;
+        Ok(Image {
+            width_px: w, height_px: h, origin_x: win.x, origin_y: win.y, width_pt: win.w, height_pt: win.h,
+            scale: f64::from(w) / win.w, title: win.title.clone(), png_b64: deskhand_core::base64(&bytes),
+        })
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+/// Clipboard text through the system's own tools (no extra dependency, the same data every app sees).
+#[cfg(target_os = "macos")]
+fn clipboard_capability(req: &Capability) -> Result<CapResult, ErrorCode> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let read = || -> Result<String, ErrorCode> {
+        let o = Command::new("pbpaste").args(["-Prefer", "txt"]).stdin(Stdio::null()).stderr(Stdio::null()).output().map_err(|_| ErrorCode::Unavailable)?;
+        if !o.status.success() { return Err(ErrorCode::Unavailable); }
+        Ok(String::from_utf8_lossy(&o.stdout[..o.stdout.len().min(1_000_000)]).into_owned())
+    };
+    match req {
+        Capability::ClipboardRead => Ok(CapResult::Text { text: read()? }),
+        Capability::ClipboardWrite { text } => {
+            let mut c = Command::new("pbcopy").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|_| ErrorCode::Unavailable)?;
+            c.stdin.take().ok_or(ErrorCode::Unavailable)?.write_all(text.as_bytes()).map_err(|_| ErrorCode::Unavailable)?;
+            if !c.wait().map(|s| s.success()).unwrap_or(false) { return Err(ErrorCode::Unavailable); }
+            let back = read()?;
+            if back == *text { Ok(CapResult::Done { summary: format!("copied {} characters; read back and matches", text.chars().count()), verified: true }) }
+            else { Err(ErrorCode::VerifyFailed) }
+        }
+        Capability::Screenshot { .. } => Err(ErrorCode::Unsupported),
+    }
+}
+
 /// An app name `open -a` may be given: something a person would call an app, never an option or a path.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn launchable_name(name: &str) -> bool {
@@ -1368,6 +1489,13 @@ impl Platform for MacPlatform {
         exe_name(pid).into_iter().chain(bundle_names(&path)).filter(|n| n != app).collect()
     }
 
+    fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
+        match req {
+            Capability::Screenshot { app, max_side } => screenshot_window(app, *max_side).map(CapResult::Image),
+            _ => clipboard_capability(req),
+        }
+    }
+
     fn own_name(&self, app: &str) -> Option<String> {
         own_bundle_name(&exe_path(running_pid(app)?)?)
     }
@@ -1464,6 +1592,25 @@ mod tests {
         assert_eq!(own_bundle_name("/Applications/Zen.app/Contents/Frameworks/Zen Helper.app/Contents/MacOS/Zen Helper").as_deref(), Some("Zen Helper"));
         assert_eq!(own_bundle_name("/Applications/Visual Studio Code.app/Contents/MacOS/Code").as_deref(), Some("Visual Studio Code"), "not the process name Code");
         assert_eq!(own_bundle_name("/usr/bin/true"), None);
+    }
+
+    #[test]
+    fn the_window_to_photograph_is_the_biggest_ordinary_one() {
+        let w = |id, layer, w, h| Win { id, layer, x: 0.0, y: 0.0, w, h, title: String::new() };
+        let wins = [w(1, 25, 3000.0, 30.0), w(2, 0, 800.0, 600.0), w(3, 0, 1200.0, 900.0), w(4, 0, 20.0, 20.0), w(5, 3, 5000.0, 5000.0)];
+        assert_eq!(pick_window(&wins).map(|x| x.id), Some(3), "not the menu bar strip, the sliver or a floating layer");
+        assert_eq!(pick_window(&[w(1, 25, 3000.0, 30.0)]), None);
+        assert_eq!(pick_window(&[]), None);
+    }
+
+    #[test]
+    fn png_size_reads_the_header_and_refuses_anything_else() {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        b.extend_from_slice(&640u32.to_be_bytes());
+        b.extend_from_slice(&480u32.to_be_bytes());
+        assert_eq!(png_size(&b), Some((640, 480)));
+        assert_eq!(png_size(&b[..20]), None);
+        assert_eq!(png_size(b"GIF89a................................"), None);
     }
 
     #[test]

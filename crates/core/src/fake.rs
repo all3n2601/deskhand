@@ -58,6 +58,7 @@ pub struct FakePlatform {
     /// A name the app only goes by once launched (like a process name that differs from the name asked for).
     launch_alias: Option<String>,
     own_name: Option<String>,
+    clipboard: RefCell<String>,
     launched: std::cell::Cell<bool>,
 }
 
@@ -85,6 +86,7 @@ impl FakePlatform {
             aliases: vec![],
             launch_alias: None,
             own_name: None,
+            clipboard: RefCell::new(String::new()),
             launched: std::cell::Cell::new(false),
             focus_script: RefCell::new(vec![]),
             focus_calls: RefCell::new(vec![]),
@@ -138,6 +140,23 @@ impl Platform for FakePlatform {
     fn focus_end(&self) { self.focus_ends.set(self.focus_ends.get() + 1); }
     fn focus_events(&self) -> Vec<FocusEvent> { std::mem::take(&mut *self.focus_script.borrow_mut()) }
     fn set_focus_restore(&self, on: bool) { self.focus_restore_set.set(Some(on)); }
+
+    fn capability(&self, req: &crate::Capability) -> Result<crate::CapResult, ErrorCode> {
+        use crate::{CapResult, Capability, Image};
+        match req {
+            Capability::ClipboardRead => Ok(CapResult::Text { text: self.clipboard.borrow().clone() }),
+            Capability::ClipboardWrite { text } => {
+                *self.clipboard.borrow_mut() = text.clone();
+                Ok(CapResult::Done { summary: format!("copied {} characters", text.chars().count()), verified: true })
+            }
+            Capability::Screenshot { app, .. } => {
+                if *app != self.app { return Err(ErrorCode::NotFound); }
+                // a 1x1 transparent PNG
+                Ok(CapResult::Image(Image { width_px: 1, height_px: 1, origin_x: 10.0, origin_y: 20.0, width_pt: 400.0, height_pt: 300.0, scale: 1.0, title: "fake".into(),
+                    png_b64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==".into() }))
+            }
+        }
+    }
 
     fn own_name(&self, app: &str) -> Option<String> {
         if app != self.app { return None; }

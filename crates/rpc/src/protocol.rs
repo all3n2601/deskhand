@@ -15,8 +15,9 @@ use std::sync::Arc;
 /// 0.8.0: `act` accepts `{"type":"perform","id","verb"}` (verbs: scroll_to_visible, focus, show_menu, increment,
 /// decrement, select:START:LEN) and an outcome may carry `delivery` (additive).
 /// 0.9.0: `act` accepts `{"type":"type_text","text"}` and `{"type":"key","key"}`; error code `user_active` (additive).
+/// 0.11.0: method `capability` (clipboard and window screenshots; additive).
 /// 0.10.0: `act` accepts `{"type":"launch","activate"}` and `{"type":"activate"}` (additive).
-pub const PROTOCOL_VERSION: &str = "0.10.0";
+pub const PROTOCOL_VERSION: &str = "0.11.0";
 
 /// Largest accepted request line, in bytes.
 pub const MAX_LINE: usize = 1 << 20;
@@ -276,7 +277,7 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
             let Some(sid) = conn.session.clone() else {
                 // unknown methods are still "method not found", not "no session"
                 return match method {
-                    "tree" | "act" | "diagnostics" | "metrics" | "apps" | "lease.acquire" | "lease.release" | "subscribe"
+                    "tree" | "act" | "diagnostics" | "metrics" | "apps" | "capability" | "lease.acquire" | "lease.release" | "subscribe"
                     | "unsubscribe" => {
                         app_err(id, ErrorCode::NoSession, "open a session first (session.open)")
                     }
@@ -329,6 +330,10 @@ fn session_method<P: Platform>(hub: &mut Hub<P>, sid: &str, id: Value, method: &
         "diagnostics" => reply!(hub.diagnostics(sid)),
         "metrics" => reply!(hub.metrics(sid)),
         "apps" => reply!(hub.apps(sid)),
+        "capability" => {
+            let req = parse!(deskhand_core::Capability);
+            reply!(hub.capability(sid, &req))
+        }
         _ => err(id, METHOD_NOT_FOUND, &format!("unknown method {method}"), None),
     }
 }
@@ -402,6 +407,27 @@ mod tests {
         assert!(node.find_by_id("0.0.0.0").is_none());
         assert_eq!(node.find_by_id("0.0.0").unwrap().collapsed, 2);
         assert_eq!(node.find_by_id("1.0").unwrap().title, "Go", "ids are unchanged");
+    }
+
+    #[test]
+    fn capability_goes_over_the_wire_gated_by_clipboard_mode_and_session_policy() {
+        let (mut h, mut c) = opened();
+        let req = |body: &str| format!(r#"{{"jsonrpc":"2.0","id":9,"method":"capability","params":{body}}}"#);
+        // the clipboard is off by default
+        assert_eq!(call(&mut h, &mut c, &req(r#"{"type":"clipboard_read"}"#))["error"]["data"]["code"], "policy_blocked");
+        // a screenshot is an image with geometry
+        let r = call(&mut h, &mut c, &req(r#"{"type":"screenshot","app":"TextEdit"}"#));
+        assert_eq!(r["result"]["type"], "image", "{r}");
+        assert!(r["result"]["png_b64"].as_str().unwrap().starts_with("iVBOR") && r["result"]["scale"].is_number());
+        // nonsense is invalid params; no session is refused
+        assert_eq!(call(&mut h, &mut c, &req(r#"{"type":"dance"}"#))["error"]["code"], INVALID_PARAMS);
+        let mut fresh = ConnState::default();
+        assert_eq!(call(&mut h, &mut fresh, &req(r#"{"type":"clipboard_read"}"#))["error"]["data"]["code"], "no_session");
+        // a session that may not touch the app may not photograph it
+        let narrow = r#"{"jsonrpc":"2.0","id":1,"method":"session.open","params":{"name":"n","deny":["TextEdit"]}}"#;
+        let mut c2 = ConnState::default();
+        assert!(call(&mut h, &mut c2, narrow)["result"]["session"].is_string());
+        assert_eq!(call(&mut h, &mut c2, &req(r#"{"type":"screenshot","app":"TextEdit"}"#))["error"]["data"]["code"], "policy_blocked");
     }
 
     #[test]

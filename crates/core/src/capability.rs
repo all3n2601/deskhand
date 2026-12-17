@@ -1,0 +1,133 @@
+//! Requests that are not an action on one element and answer with text or a picture instead of an
+//! `Outcome`: the clipboard and window screenshots. One call (`Api::capability`) carries them all, so a
+//! new kind of request does not need a new method on every layer.
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Capability {
+    ClipboardRead,
+    ClipboardWrite { text: String },
+    /// The main window of `app`, captured on its own (what is in front of it, or behind it, is not in the
+    /// picture), scaled so its longer side is at most `max_side` pixels.
+    Screenshot { app: String, max_side: Option<u32> },
+}
+
+impl Capability {
+    /// The app a request is about, for the policy; the clipboard belongs to no app.
+    pub fn app(&self) -> Option<&str> {
+        match self { Capability::Screenshot { app, .. } => Some(app), _ => None }
+    }
+
+    /// A line for the audit log. Never the text itself.
+    pub fn describe(&self) -> String {
+        match self {
+            Capability::ClipboardRead => "clipboard_read".into(),
+            Capability::ClipboardWrite { text } => format!("clipboard_write ({} chars)", text.chars().count()),
+            Capability::Screenshot { max_side, .. } => format!("screenshot (max side {})", max_side.map_or("default".to_string(), |m| m.to_string())),
+        }
+    }
+}
+
+/// A picture of a window, with what is needed to turn a position in it back into a screen position:
+/// `origin` is the window's top-left corner and `width_pt`/`height_pt` its size in screen points (the unit
+/// accessibility positions use); `scale` is picture pixels per point (after any shrinking).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Image {
+    pub width_px: u32,
+    pub height_px: u32,
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub width_pt: f64,
+    pub height_pt: f64,
+    pub scale: f64,
+    pub title: String,
+    /// PNG, base64.
+    pub png_b64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CapResult {
+    Text { text: String },
+    Done { summary: String, verified: bool },
+    Image(Image),
+}
+
+/// Who may use the clipboard through this engine. Off unless the person who started it says otherwise,
+/// because the clipboard holds whatever was last copied, from any app, passwords included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClipboardMode {
+    #[default]
+    Off,
+    Read,
+    Write,
+    ReadWrite,
+}
+
+impl ClipboardMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "off" => Self::Off,
+            "read" => Self::Read,
+            "write" => Self::Write,
+            "both" | "read,write" | "readwrite" => Self::ReadWrite,
+            _ => return None,
+        })
+    }
+    pub fn can_read(self) -> bool { matches!(self, Self::Read | Self::ReadWrite) }
+    pub fn can_write(self) -> bool { matches!(self, Self::Write | Self::ReadWrite) }
+}
+
+/// Standard base64 (RFC 4648, with padding).
+pub fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_the_rfc_vectors() {
+        for (i, o) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")] {
+            assert_eq!(base64(i.as_bytes()), o, "{i:?}");
+        }
+        assert_eq!(base64(&[0xff, 0xfe, 0xfd]), "//79");
+        assert_eq!(base64(&[0, 0, 0, 0]), "AAAAAA==");
+    }
+
+    #[test]
+    fn clipboard_modes() {
+        assert!(!ClipboardMode::default().can_read() && !ClipboardMode::default().can_write());
+        assert!(ClipboardMode::Read.can_read() && !ClipboardMode::Read.can_write());
+        assert!(!ClipboardMode::Write.can_read() && ClipboardMode::Write.can_write());
+        assert!(ClipboardMode::ReadWrite.can_read() && ClipboardMode::ReadWrite.can_write());
+        assert_eq!(ClipboardMode::parse("both"), Some(ClipboardMode::ReadWrite));
+        assert_eq!(ClipboardMode::parse("sometimes"), None);
+    }
+
+    #[test]
+    fn the_audit_line_never_holds_the_text() {
+        let c = Capability::ClipboardWrite { text: "hunter2".into() };
+        assert!(!c.describe().contains("hunter2") && c.describe().contains("7 chars"));
+        assert_eq!(Capability::Screenshot { app: "A".into(), max_side: None }.app(), Some("A"));
+        assert_eq!(Capability::ClipboardRead.app(), None);
+    }
+
+    #[test]
+    fn wire_shape_is_stable() {
+        let j = serde_json::to_string(&Capability::Screenshot { app: "TextEdit".into(), max_side: Some(800) }).unwrap();
+        assert_eq!(j, r#"{"type":"screenshot","app":"TextEdit","max_side":800}"#);
+        assert_eq!(serde_json::from_str::<Capability>(r#"{"type":"clipboard_read"}"#).unwrap(), Capability::ClipboardRead);
+    }
+}
