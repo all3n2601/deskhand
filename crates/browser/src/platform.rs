@@ -44,8 +44,10 @@ fn split_id(id: &str) -> Result<(usize, String), ErrorCode> {
 /// The tab an id refers to, re-checked right now: it must still exist, still be on the page the
 /// ids were read from, and that page must be allowed. (The extension checks the address again at
 /// the moment it acts, so the page we checked is the page that gets the action.)
-fn tab_for(conn: &Conn, index: usize) -> Result<Tab, ErrorCode> {
+fn tab_for(conn: &Conn, session: &str, index: usize) -> Result<Tab, ErrorCode> {
     let known = conn.known_tabs().get(index).cloned().ok_or(ErrorCode::NotFound)?; // never read, or the list changed
+    // wave2/browser: whatever way an id got here, a tab another session owns is not this session's to act on
+    if conn.owned_by_other(session, known.tab) { return Err(ErrorCode::NotFound); }
     let now = conn.fetch_tabs()?.into_iter().find(|t| t.tab == known.tab).ok_or(ErrorCode::NotFound)?;
     if !conn.sites().allows_url(&now.url) {
         return Err(ErrorCode::PolicyBlocked);
@@ -62,7 +64,9 @@ impl Platform for BrowserPlatform {
         let tabs = conn.tabs()?;
         conn.prune(&tabs);
         // the tab the agent chose (opened or selected) if it still exists, else the one the person is looking at
-        let reading = conn.current_tab(&self.session()).or_else(|| tabs.iter().find(|t| t.active).map(|t| t.tab));
+        let session = self.session();
+        // the person's active tab is the fallback, unless another session owns it: then nothing is read for this one
+        let reading = conn.current_tab(&session).or_else(|| tabs.iter().find(|t| t.active && !conn.owned_by_other(&session, t.tab)).map(|t| t.tab));
         let mut root = Node::new("", "AXApplication").with_title(app);
         for t in &tabs {
             // A tab the site policy forbids is shown as a placeholder: no title, no address, no content.
@@ -92,20 +96,20 @@ impl Platform for BrowserPlatform {
         match action {
             Action::Click(ElementId(id)) => {
                 let (i, el) = split_id(id)?;
-                let tab = tab_for(&conn, i)?;
+                let tab = tab_for(&conn, &self.session(), i)?;
                 conn.call(json!({"cmd": "click", "tab": tab.tab, "el": el, "expect_url": tab.url}))?;
                 // a click's effect (navigation, a dialog, a toggle) is not generically readable back
                 Ok(Outcome::new(format!("clicked {id}; effect not read back"), false))
             }
             // wave2/browser: fill (replace, verified), a key press, focus and hover; the rest has no meaning in a page
-            Action::SetValue(ElementId(id), text) => set_value(&conn, id, text),
+            Action::SetValue(ElementId(id), text) => set_value(&conn, &self.session(), id, text),
             Action::Key(spec) => press_key(&conn, &self.session(), spec),
-            Action::Perform(ElementId(id), verb) => perform(&conn, id, verb),
-            Action::Pointer(Pointer::Hover { at: Spot::Element(ElementId(id)) }) => hover(&conn, id),
+            Action::Perform(ElementId(id), verb) => perform(&conn, &self.session(), id, verb),
+            Action::Pointer(Pointer::Hover { at: Spot::Element(ElementId(id)) }) => hover(&conn, &self.session(), id),
             Action::Pointer(_) | Action::TypeText(_) | Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo => Err(ErrorCode::Unsupported),
             Action::AppendText(ElementId(id), text) => {
                 let (i, el) = split_id(id)?;
-                let tab = tab_for(&conn, i)?;
+                let tab = tab_for(&conn, &self.session(), i)?;
                 let r = conn.call(json!({"cmd": "append", "tab": tab.tab, "el": el, "text": text, "expect_url": tab.url}))?;
                 let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
                 if r.get("verified").and_then(Value::as_bool) != Some(true) {
@@ -206,10 +210,10 @@ fn str_of(r: &Value, k: &str) -> String { r.get(k).and_then(Value::as_str).unwra
 
 /// Replace a field's value (text, textarea, rich text, a checkbox as "true"/"false", a select by its
 /// visible label or value) and read it back. Password fields are refused by the page agent.
-fn set_value(conn: &Conn, id: &str, text: &str) -> Result<Outcome, ErrorCode> {
+fn set_value(conn: &Conn, session: &str, id: &str, text: &str) -> Result<Outcome, ErrorCode> {
     if text.chars().count() > MAX_FILL_CHARS { return Err(ErrorCode::InvalidInput); }
     let (i, el) = split_id(id)?;
-    let tab = tab_for(conn, i)?;
+    let tab = tab_for(conn, session, i)?;
     let r = conn.call(json!({"cmd": "set", "tab": tab.tab, "el": el, "value": text, "expect_url": tab.url}))?;
     if r.get("verified").and_then(Value::as_bool) != Some(true) {
         return Err(ErrorCode::VerifyFailed);
@@ -222,7 +226,7 @@ fn set_value(conn: &Conn, id: &str, text: &str) -> Result<Outcome, ErrorCode> {
 /// address read fresh and judged now. Returns the tab and the address that was judged.
 fn working_tab(conn: &Conn, session: &str) -> Result<Tab, ErrorCode> {
     let tabs = conn.fetch_tabs()?;
-    let t = conn.current_tab(session).and_then(|c| tabs.iter().find(|t| t.tab == c)).or_else(|| tabs.iter().find(|t| t.active)).cloned().ok_or(ErrorCode::NotFound)?;
+    let t = conn.current_tab(session).and_then(|c| tabs.iter().find(|t| t.tab == c)).or_else(|| tabs.iter().find(|t| t.active && !conn.owned_by_other(session, t.tab))).cloned().ok_or(ErrorCode::NotFound)?;
     if !conn.sites().allows_url(&t.url) { return Err(ErrorCode::PolicyBlocked); }
     Ok(t)
 }
@@ -245,18 +249,18 @@ fn press_key(conn: &Conn, session: &str, spec: &str) -> Result<Outcome, ErrorCod
     ))
 }
 
-fn perform(conn: &Conn, id: &str, verb: &Verb) -> Result<Outcome, ErrorCode> {
+fn perform(conn: &Conn, session: &str, id: &str, verb: &Verb) -> Result<Outcome, ErrorCode> {
     let cmd = match verb { Verb::Focus => "focus", Verb::ScrollToVisible => "scroll", _ => return Err(ErrorCode::Unsupported) };
     let (i, el) = split_id(id)?;
-    let tab = tab_for(conn, i)?;
+    let tab = tab_for(conn, session, i)?;
     let r = conn.call(json!({"cmd": cmd, "tab": tab.tab, "el": el, "expect_url": tab.url}))?;
     let verified = r.get("verified").and_then(Value::as_bool) == Some(true);
     Ok(Outcome::new(format!("{} {id}{}", verb.label(), if verified { "; verified" } else { "; effect not read back" }), verified))
 }
 
-fn hover(conn: &Conn, id: &str) -> Result<Outcome, ErrorCode> {
+fn hover(conn: &Conn, session: &str, id: &str) -> Result<Outcome, ErrorCode> {
     let (i, el) = split_id(id)?;
-    let tab = tab_for(conn, i)?;
+    let tab = tab_for(conn, session, i)?;
     conn.call(json!({"cmd": "hover", "tab": tab.tab, "el": el, "expect_url": tab.url}))?;
     Ok(Outcome::new(format!("sent pointer and mouse move events over {id} (synthetic, isTrusted false: scripted hover handlers run, the CSS :hover state does not change); effect not read back"), false))
 }

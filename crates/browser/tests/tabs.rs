@@ -780,3 +780,69 @@ fn a_lapsed_lease_clears_that_sessions_current_tab_but_not_its_ownership() {
     let t0 = Instant::now();
     while s.br.has(a_tab) { assert!(t0.elapsed() < Duration::from_secs(2)); std::thread::sleep(Duration::from_millis(5)); }
 }
+
+#[test]
+fn a_session_with_no_current_tab_is_never_pointed_at_another_sessions_active_tab() {
+    let s = setup("two-active", SitePolicy::allow_all());
+    let (mut hub, _, _, a, b) = two_sessions(&s);
+    hub.lease(&a, "Chrome", None).unwrap();
+    let a_tab = opened(&mut hub, &a, "https://a-made.test/");
+    hub.capability(&a, &cap_req(BrowserOp::SelectTab { tab: a_tab })).unwrap(); // now A's tab is the active one
+    hub.release(&a, "Chrome").unwrap(); // A's current is gone, its tab is still A's and still active
+    hub.lease(&b, "Chrome", None).unwrap(); // B has no current tab: the fallback is the browser's active tab
+    let snapshots = s.br.cmds("snapshot").len();
+
+    // read: A's tab is not read for B (and the person's other tabs are not read in its place)
+    let tree = hub.tree(&b, "Chrome").unwrap();
+    assert_eq!(s.br.cmds("snapshot").len(), snapshots, "no page of A's was read for B");
+    let area = tree.children.iter().find(|c| c.value.as_deref() == Some("https://a-made.test/")).unwrap();
+    assert!(area.children.is_empty());
+    let idx = tree.children.iter().position(|c| c.value.as_deref() == Some("https://a-made.test/")).unwrap();
+    let el = format!("{idx}.0");
+
+    let before = s.br.log.lock().unwrap().len();
+    let refused = |r: Result<deskhand_core::Outcome, ErrorCode>, what: &str| assert_eq!(r.unwrap_err(), ErrorCode::NotFound, "{what}");
+    refused(hub.act(&b, "Chrome", &Action::SetValue(id(&el), "pwned".into())), "set_value / fill");
+    refused(hub.act(&b, "Chrome", &Action::Click(id(&el))), "click");
+    refused(hub.act(&b, "Chrome", &Action::AppendText(id(&el), "x".into())), "append");
+    refused(hub.act(&b, "Chrome", &Action::Perform(id(&el), Verb::Focus)), "perform");
+    refused(hub.act(&b, "Chrome", &Action::Pointer(Pointer::Hover { at: Spot::Element(id(&el)) })), "hover");
+    refused(hub.act(&b, "Chrome", &Action::Key("Enter".into())), "press_key");
+    assert_eq!(hub.capability(&b, &cap_req(BrowserOp::Screenshot { max_side: None })).unwrap_err(), ErrorCode::NotFound, "picture");
+    let sent: Vec<String> = s.br.log.lock().unwrap()[before..].iter().map(|c| c["cmd"].as_str().unwrap().to_string()).collect();
+    assert!(sent.iter().all(|c| c == "tabs"), "nothing but tab lists reached the extension: {sent:?}");
+
+    // the person's own (unowned) active tab is still readable and usable by B, as before
+    s.br.tabs.lock().unwrap().iter_mut().for_each(|t| t.active = t.id == s.mine);
+    let tree = hub.tree(&b, "Chrome").unwrap();
+    let mine = tree.children.iter().find(|c| c.value.as_deref() == Some("https://a.test/home")).unwrap();
+    assert!(!mine.children.is_empty());
+    assert!(hub.act(&b, "Chrome", &Action::SetValue(id(&format!("{}.0", mine.id)), "ok".into())).is_ok());
+    assert!(hub.act(&b, "Chrome", &Action::Key("Escape".into())).is_ok());
+}
+
+#[test]
+fn the_owning_session_still_reads_and_acts_on_its_own_active_tab() {
+    let s = setup("two-active-own", SitePolicy::allow_all());
+    let (mut hub, _, _, a, b) = two_sessions(&s);
+    hub.lease(&a, "Chrome", None).unwrap();
+    let a_tab = opened(&mut hub, &a, "https://a-made.test/");
+    hub.capability(&a, &cap_req(BrowserOp::SelectTab { tab: a_tab })).unwrap();
+    // A's own current tab
+    let tree = hub.tree(&a, "Chrome").unwrap();
+    let area = tree.children.iter().find(|c| c.value.as_deref() == Some("https://a-made.test/")).unwrap();
+    assert!(!area.children.is_empty());
+    let el = format!("{}.0", area.id);
+    assert!(hub.act(&a, "Chrome", &Action::SetValue(id(&el), "mine".into())).unwrap().verified);
+    assert!(hub.act(&a, "Chrome", &Action::Pointer(Pointer::Hover { at: Spot::Element(id(&el)) })).is_ok());
+    assert!(hub.act(&a, "Chrome", &Action::Perform(id(&el), Verb::Focus)).is_ok());
+    assert!(hub.act(&a, "Chrome", &Action::Key("Enter".into())).is_ok());
+    assert!(matches!(hub.capability(&a, &cap_req(BrowserOp::Screenshot { max_side: None })), Ok(CapResult::Image(_))));
+    // and still after its lease lapsed and the tab is the active one it owns (the fallback finds it, and it is A's)
+    hub.release(&a, "Chrome").unwrap();
+    hub.lease(&a, "Chrome", None).unwrap();
+    let tree = hub.tree(&a, "Chrome").unwrap();
+    let area = tree.children.iter().find(|c| c.value.as_deref() == Some("https://a-made.test/")).unwrap();
+    assert!(!area.children.is_empty(), "the active tab is A's own: readable by A");
+    let _ = b;
+}
