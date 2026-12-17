@@ -35,7 +35,7 @@ Each connection is a **session**: `act` needs a **lease** on the app (taken auto
 
 `deskhand daemon --browser-bridge --allow-sites example.com` also lets agents read and operate web pages in Chrome through a small extension (see [extension/README.md](extension/README.md)): the same `tree`, `append`, `press`, `watch`, policy, leases and audit log, with per-site allow/deny that has no default.
 
-`--self-heal` makes the engine act on the element an agent *meant* even if the UI moved since it read it, and refuse when it cannot tell (see [docs/eval.md](docs/eval.md) for what it fixes and what it costs).
+Self-heal makes the engine act on the element an agent *meant* even if the UI moved since it read it (same role, title and ancestors), and refuse when it cannot tell (see [docs/eval.md](docs/eval.md) for what it fixes and what it costs). It is **on by default for `mcp` and `daemon`** (`--no-self-heal` turns it off) and opt-in (`--self-heal`) for one-shot commands, which have no earlier read to compare with.
 
 Plugins add tools without touching the kernel: any program that speaks a small JSON-RPC protocol over stdio, with permissions you grant explicitly (see [docs/plugins.md](docs/plugins.md); they gate the API and are not a sandbox). The first two: `workflows` turns a recorded run into a reusable workflow that finds its targets by role and title so it survives the UI moving, and `watchers` fires rules (log, or run a workflow) when something changes, with a guard against a rule triggering itself.
 

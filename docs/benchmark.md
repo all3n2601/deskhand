@@ -1,39 +1,54 @@
-# Benchmark: deskhand-mcp vs this engine (macOS, one machine, one afternoon)
+# Benchmark: deskhand-mcp vs this engine (macOS, one machine)
 
 Reproduce: `cargo build --release -p deskhand-cli`, then
 `python3 bench/bench.py --theirs <path to deskhand-mcp's release binary> --ours ./target/release/deskhand`.
-Raw numbers from the run below: [`bench/results.json`](../bench/results.json).
+Raw numbers from the latest run: [`bench/results.json`](../bench/results.json).
 
 ## Method
-- Each server runs as its own stdio process (deskhand-mcp's binary directly, not through its broker; `COMPUTER_USE_BACKGROUND_ONLY=1`). Ours runs three ways: `mcp --legacy-names` (the same four tools and arguments as deskhand-mcp), `mcp` (native tools) and `mcp --self-heal`.
-- Read test: `Finder`, read-only, 1 warm-up then 10 timed reads, median. Finder had no windows open.
+- Each server runs as its own stdio process (deskhand-mcp's binary directly, not through its broker; `COMPUTER_USE_BACKGROUND_ONLY=1`). Ours runs three ways: `mcp --legacy-names` (the same four tools and arguments as deskhand-mcp), `mcp` (native tools) and `mcp --self-heal` (which is now the default for `mcp`, so the last two rows measure the same thing).
+- Read test: `Finder`, read-only, 1 warm-up then 10 timed reads, median.
 - Write test: a scratch TextEdit document the script creates and closes without saving; type `bench-text` into its text area, 5 times. The result is checked by AppleScript (`text of document 1`), which is independent of both servers. The frontmost app is compared before and after.
 - Stale-id test: read TextEdit, then open a second document (a new window in front), then act with the id from the old read. One scenario, run once per server.
 - Bytes are the text the model would read; tokens are roughly bytes / 4. No tokenizer was run.
 
-## Results (macOS, Apple silicon, 2026-12-16)
+## Latest run (2026-12-17, after the audit fixes, PRs #7 to #12)
+Finder had **one window open** this time. That is a heavier state than the first run below (no windows), so read sizes are not comparable between the two runs.
+
 | | deskhand-mcp | engine `--legacy-names` | engine native | native `--self-heal` |
 |---|---|---|---|---|
 | Start-up to `initialize` (median of 5) | 45 ms | 5 ms | 4 ms | 4 ms |
-| Tools advertised | 56 | 4 | 7 | 7 |
-| `tools/list` size | 91,006 B | 3,498 B | 4,197 B | 4,197 B |
-| Finder read: size | 688 B, 20 lines | 1,000 B, 36 lines | 1,214 B, 36 lines | 1,214 B, 36 lines |
-| Finder read: median time | 16 ms | 51 ms | 48 ms | 50 ms |
+| Tools advertised | 56 | 4 | 8 | 8 |
+| `tools/list` size | 91,006 B | 3,498 B | 5,693 B | 5,693 B |
+| Finder read: size | 3,212 B, 74 lines | 3,833 B, 117 lines | 5,092 B, 117 lines | 5,092 B, 117 lines |
+| Finder read: median time | 21 ms | 26 ms | 26 ms | 25 ms |
 | Verified write, correct (5 runs) | 5/5 | 5/5 | 5/5 | 5/5 |
-| Write: median time (read + write) | 325 ms | 158 ms | 156 ms | 200 ms |
+| Write: median time (read + write) | 310 ms | 53 ms | 49 ms | 53 ms |
 | Frontmost app changed | 0 of 5 | 0 of 5 | 0 of 5 | 0 of 5 |
-| UI shifted between read and act | wrote nothing; reply said "typed 6 characters" plus a warning that the field's value did not change | refused (`stale_element`) | **wrote into the wrong document** | refused (`not_found`) |
+| UI shifted between read and act | wrote nothing; reply said "typed 6 characters" plus a warning that the field's value did not change | refused (`stale_element`) | **wrote into the document that was read** (healed `0.0.0` to `1.0.0`, verified) | same |
+
+The same Finder state read by the build before the audit fixes took about 133 ms and 7.9 KB (the audit's own measurement), so on this state the read is about 5x faster and 35% smaller.
+
+## First run (before the audit fixes; Finder had no windows open)
+| | deskhand-mcp | engine `--legacy-names` | engine native | native `--self-heal` |
+|---|---|---|---|---|
+| Start-up (median of 5) | 45 ms | 5 ms | 4 ms | 4 ms |
+| `tools/list` size | 91,006 B | 3,498 B | 4,197 B | 4,197 B |
+| Finder read | 688 B, 16 ms | 1,000 B, 51 ms | 1,214 B, 48 ms | 1,214 B, 50 ms |
+| Write: median time | 325 ms | 158 ms | 156 ms | 200 ms |
+| UI shifted between read and act | wrote nothing, with a warning | refused | **wrote into the wrong document** | refused |
+
+The first version of the shim wrote into the wrong window here too; the benchmark found that and the ancestor check in `crates/mcp/src/legacy.rs` fixed it.
 
 ## What this says
-- **We are not better on reads.** On Finder our read is about 1.5-1.8x larger and about 3x slower than deskhand-mcp's. Closing menus (PR #5) took it from 16.5 KB to about 1 KB; the remaining gap is mostly off-screen filtering, which our nodes cannot do yet (no geometry), and per-read time, which has not been profiled.
-- **Schema size is not like for like.** deskhand-mcp advertises 56 tools (about 22K tokens); we advertise 4 or 7 because we do far less (no pointer input, screenshots, browser tabs, and so on). The size difference is the price of the smaller feature set as much as a design advantage.
-- **Writes:** both verify and neither moved focus. Ours sets the value through accessibility and reads it back (about 160 ms including the read); theirs sends keystrokes and warns when the value did not change.
-- **Stale ids:** this test found a real bug in our compatibility mode (first run: it wrote into the new window). The shim only compared the element's own role and title, and an untitled text area in another window matches. It now also compares each ancestor's role and title (test in `crates/mcp/src/legacy.rs`, fails if the ancestor check is removed). Our native tools still act on whatever is at an id unless `--self-heal` is on: that is the documented behaviour, and this run is the evidence for turning self-heal on by default for agents.
+- **Reads:** we are still a little bigger and slower than deskhand-mcp (about 1.2x slower, 1.2x to 1.6x larger on this state), but no longer 3x. The remaining size gap is mostly what they skip and we do not: off-screen elements (our nodes have no geometry), list rows outside the visible area, and rows folded onto one line. What closed most of the time gap: no `ps` or `lsappinfo` subprocesses, one batched Accessibility call per element, and not reading closed menus at all.
+- **Writes:** about 6x faster than deskhand-mcp here. Ours sets the value through accessibility and reads it back; theirs sends keystrokes and warns when the value did not change. Both verified, neither moved focus.
+- **Schema size is not like for like.** deskhand-mcp advertises 56 tools (about 22K tokens); we advertise 4 or 8 because we do far less (no pointer input, screenshots, browser tabs, key presses or menus). Our own schema grew from 4,197 B to 5,693 B with `set_value`, `query`, `include_menus` and `return_state`.
+- **Stale ids:** with self-heal now the default for `mcp` and `daemon`, a shifted UI is handled by re-finding the element (same role, title and ancestors) or refusing, instead of acting on whatever sits at the old id. `--no-self-heal` restores the old behaviour.
 - deskhand-mcp did not write to the wrong place. It reported success with a warning and wrote nothing.
 
 ## Not measured
 - The Munim engine named in PLAN.md. Only deskhand-mcp was run.
 - A real tokenizer; real LLM agent runs; the trace-suite success rates.
-- Any app other than Finder (reads) and TextEdit (writes); Windows and Linux; browsers.
-- p95 latency, concurrent sessions, and other kinds of UI change. The stale-id result is one scenario, run once.
-- Variation between runs: `engine --legacy-names` write bytes were 1,656 in one run and 2,799 in another (the TextEdit tree differed), so treat sizes as approximate.
+- Any app other than Finder (reads) and TextEdit (writes); Windows and Linux (their timings are untested here; CI checks only that they still work); browsers.
+- p95 latency, concurrent sessions, and other kinds of UI change. The stale-id result is one scenario, run once per build.
+- Variation between runs: `engine --legacy-names` write bytes were 1,656 and 2,799 in two earlier runs (the TextEdit tree differed), so treat sizes as approximate.
