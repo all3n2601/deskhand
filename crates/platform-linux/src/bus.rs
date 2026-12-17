@@ -1,6 +1,6 @@
 //! The real accessibility bus: AT-SPI over D-Bus, with zbus's blocking API.
 use crate::model::{A11y, AtspiPlatform, El, RawEvent, RawSink};
-use deskhand_core::{Check, ErrorCode};
+use deskhand_core::{Bounds, Check, ErrorCode};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -47,6 +47,15 @@ trait EditableText {
 trait ActionIface {
     fn do_action(&self, index: i32) -> zbus::Result<bool>;
 }
+
+#[proxy(interface = "org.a11y.atspi.Component", assume_defaults = false)]
+trait Component {
+    /// `coord_type` 0 is `ATSPI_COORD_TYPE_SCREEN`; the answer is (x, y, width, height).
+    fn get_extents(&self, coord_type: u32) -> zbus::Result<(i32, i32, i32, i32)>;
+}
+
+/// `ATSPI_COORD_TYPE_SCREEN`: relative to the top-left of the screen, not to the window.
+const COORD_SCREEN: u32 = 0;
 
 const REGISTRY: (&str, &str) = ("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root");
 
@@ -185,6 +194,15 @@ impl A11y for Bus {
         a.do_action(index).map_err(unavailable)
     }
 
+    // NOT verified outside CI: the wire call below is the AT-SPI `Component.GetExtents(u) -> (iiii)` and is
+    // exercised only by the `linux-atspi` job's real session.
+    fn bounds(&self, el: &El) -> Option<Bounds> {
+        let (x, y, w, h) = iface!(self, el, ComponentProxyBlocking).get_extents(COORD_SCREEN).ok()?;
+        // 0x0 (a toolkit that cannot place it, or Wayland's lack of global coordinates) and the -1x-1 some
+        // toolkits use for "unknown" say nothing about where it is
+        (w > 0 && h > 0).then(|| Bounds::new(x, y, w, h))
+    }
+
     fn watch(&self, app: &El, sink: RawSink) -> Result<Box<dyn FnOnce() + Send>, ErrorCode> {
         // Its own connection, so a flood of events never queues behind (or in front of) ordinary calls.
         let conn = Builder::address(self.address.as_str()).map_err(unavailable)?.method_timeout(CALL_TIMEOUT).build().map_err(unavailable)?;
@@ -237,8 +255,10 @@ impl A11y for Bus {
                 "accessibility enabled",
                 enabled != Some(false),
                 match enabled { Some(true) => "yes".into(), Some(false) => "no: enable it in your desktop's accessibility settings".to_string(), None => "unknown".into() },
-            ),
-            Check::new("applications visible", apps.is_ok(), match apps { Ok(n) => n, Err(e) => e.to_string() }),
+            )
+            .with_fix("run `gsettings set org.gnome.desktop.interface toolkit-accessibility true` (GNOME), or turn on screen reader / accessibility support in your desktop's settings, then restart the apps you want to drive"),
+            Check::new("applications visible", apps.is_ok(), match apps { Ok(n) => n, Err(e) => e.to_string() })
+                .with_fix("start the app after accessibility is enabled; GTK apps need the `libatk-adaptor` (GTK_MODULES=gail:atk-bridge) bridge and Qt apps `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`"),
         ]
     }
 }
@@ -273,11 +293,13 @@ impl A11y for LazyBus {
     fn char_count(&self, el: &El) -> Option<i32> { self.bus().ok()?.char_count(el) }
     fn insert_text(&self, el: &El, at: i32, text: &str) -> Result<bool, ErrorCode> { self.bus()?.insert_text(el, at, text) }
     fn do_action(&self, el: &El, index: i32) -> Result<bool, ErrorCode> { self.bus()?.do_action(el, index) }
+    fn bounds(&self, el: &El) -> Option<Bounds> { self.bus().ok()?.bounds(el) }
     fn watch(&self, app: &El, sink: RawSink) -> Result<Box<dyn FnOnce() + Send>, ErrorCode> { self.bus()?.watch(app, sink) }
     fn diagnostics(&self) -> Vec<Check> {
         match Bus::connect() {
             Ok(b) => b.diagnostics(),
-            Err(e) => vec![Check::new("accessibility bus", false, e)],
+            Err(e) => vec![Check::new("accessibility bus", false, e)
+                .with_fix("deskhand needs a desktop session with the AT-SPI bus: install `at-spi2-core`, run deskhand inside the graphical session (check `echo $DBUS_SESSION_BUS_ADDRESS` is set), or start it under `dbus-run-session`")],
         }
     }
 }

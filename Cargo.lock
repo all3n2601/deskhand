@@ -236,6 +236,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "deskhand-conformance"
+version = "0.0.1"
+dependencies = [
+ "deskhand-core",
+ "deskhand-platform-linux",
+ "deskhand-platform-windows",
+]
+
+[[package]]
 name = "deskhand-core"
 version = "0.0.1"
 dependencies = [

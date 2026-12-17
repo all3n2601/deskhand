@@ -17,7 +17,8 @@ pub enum Command {
     /// `browser install` / `browser uninstall`
     Browser { install: bool },
     Replay { file: String },
-    Doctor,
+    /// `doctor [--fix]`: `--fix` opens the System Settings pane for each failing permission (macOS).
+    Doctor { fix: bool },
     /// Lift a user stop (Escape twice) on the running daemon.
     Resume,
     Watch { app: String },
@@ -42,6 +43,14 @@ pub struct Cli {
     pub fake: bool,
     /// Audit log path (daemon writes it; `audit` reads it).
     pub audit: Option<String>,
+    /// `daemon`: rotate the audit log when it would pass this many bytes (0 = never).
+    pub audit_max_bytes: Option<u64>,
+    /// `daemon`: previous audit files to keep when rotating.
+    pub audit_keep: Option<usize>,
+    /// `audit`: stream new records as they are written.
+    pub follow: bool,
+    /// `audit`: check the whole chain (all rotated files) and exit non-zero if it is broken.
+    pub verify: bool,
     /// `watch`: only these event kinds (snake_case names).
     pub kinds: Option<Vec<String>>,
     /// `watch`: stop after this many events.
@@ -113,7 +122,7 @@ deskhand: computer-use engine (M1.5)
 
 USAGE:
   deskhand daemon [--socket <path>] [--audit <path>]
-  deskhand audit [--audit <path>]
+  deskhand audit [--audit <path>] [--follow | --verify]
   deskhand daemon ... [--plugins <dir> [--grant name=read_tree,act]...]
   deskhand plugin list [--plugins <dir> | --daemon]
   deskhand plugin call <plugin> <tool> [json-args] --daemon
@@ -123,7 +132,7 @@ USAGE:
                [--risky deny] [--max-actions-per-minute N] [--max-read-bytes-per-minute N] [--max-focus-steals N]
   deskhand eval [--json] [--traces <dir>]
   deskhand replay <trace.jsonl>
-  deskhand doctor
+  deskhand doctor [--fix]
   deskhand resume (--daemon | --socket <path>)
   deskhand tree <app> [--json]
   deskhand watch <app> [--kinds k1,k2] [--count N] [--for SECONDS] [--json]
@@ -135,6 +144,7 @@ OPTIONS:
   --kinds a,b      watch: value_changed, title_changed, focus_changed, window_created, element_destroyed
   --count N        watch: exit after N events
   --for SECONDS    watch: exit after this long
+  --fix            doctor: open System Settings at each permission that is missing (macOS)
   --metrics        print counters (reads, bytes, focus steals ...) to stderr
   --allow a,b      only these apps may be touched
   --deny a,b       never touch these apps (wins over --allow)
@@ -147,6 +157,10 @@ OPTIONS:
   --daemon         send the command to the running daemon (default socket)
   --socket <path>  same, at this socket (also where `daemon` listens)
   --audit <path>   audit log file (default: per-user state dir or $DESKHAND_AUDIT)
+  --audit-max-bytes N  daemon: rotate the audit log at N bytes (default 10485760; 0 never)
+  --audit-keep N   daemon: previous audit files to keep (default 5, at least 1)
+  --follow         audit: print the newest records, then each new one as it is written
+  --verify         audit: check the hash chain across all rotated files; exit 1 if it is broken
   --browser-bridge daemon: accept the browser extension (see extension/); needs one of:
   --allow-sites a.com,b.org   daemon: sites the agent may use (and their subdomains)
   --allow-all-sites           daemon: every http(s) site (an explicit choice, never the default)
@@ -187,6 +201,7 @@ fn list(v: &str) -> Vec<String> {
 pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut json = false;
     let mut metrics = false;
+    let mut fix = false;
     let mut allow = None;
     let mut deny = vec![];
     let mut role = None;
@@ -194,6 +209,10 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut daemon = false;
     let mut fake = false;
     let mut audit = None;
+    let mut audit_max_bytes = None;
+    let mut audit_keep = None;
+    let mut follow = false;
+    let mut verify = false;
     let mut kinds = None;
     let mut count = None;
     let mut for_secs = None;
@@ -226,6 +245,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         match a.as_str() {
             "--json" => json = true,
             "--metrics" => metrics = true,
+            "--fix" => fix = true,
             "-h" | "--help" => pos.insert(0, "help".into()),
             "--allow" => allow = Some(list(it.next().ok_or("--allow needs a value")?)),
             "--deny" => deny = list(it.next().ok_or("--deny needs a value")?),
@@ -268,6 +288,10 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--dir" => dir = Some(it.next().ok_or("--dir needs a value")?.clone()),
             "--traces" => traces = Some(it.next().ok_or("--traces needs a value")?.clone()),
             "--audit" => audit = Some(it.next().ok_or("--audit needs a value")?.clone()),
+            "--audit-max-bytes" => audit_max_bytes = Some(it.next().ok_or("--audit-max-bytes needs a value")?.parse().map_err(|_| "--audit-max-bytes needs a number of bytes (0 turns rotation off)")?),
+            "--audit-keep" => audit_keep = Some(it.next().ok_or("--audit-keep needs a value")?.parse().map_err(|_| "--audit-keep needs a number of files")?),
+            "--follow" => follow = true,
+            "--verify" => verify = true,
             "--daemon" => daemon = true,
             "--fake" => fake = true,
             "--socket" => socket = Some(it.next().ok_or("--socket needs a value")?.clone()),
@@ -299,8 +323,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         Some("mcp") => { need(1, "deskhand mcp [--daemon | --socket <path>]")?; Command::Mcp }
         Some("eval") => { need(1, "deskhand eval [--json] [--traces <dir>]")?; Command::Eval }
         Some("replay") => { need(2, "deskhand replay <trace.jsonl>")?; Command::Replay { file: pos[1].clone() } }
-        Some("audit") => { need(1, "deskhand audit [--audit <path>]")?; Command::Audit }
-        Some("doctor") => { need(1, "deskhand doctor")?; Command::Doctor }
+        Some("audit") => { need(1, "deskhand audit [--audit <path>] [--follow | --verify]")?; Command::Audit }
+        Some("doctor") => { need(1, "deskhand doctor [--fix]")?; Command::Doctor { fix } }
         Some("resume") => { need(1, "deskhand resume (--daemon | --socket <path>)")?; Command::Resume }
         Some("watch") => { need(2, "deskhand watch <app> [--kinds ..] [--count N] [--for SECONDS]")?; Command::Watch { app: pos[1].clone() } }
         Some("tree") => { need(2, "deskhand tree <app> [--json] [--full]")?; Command::Tree { app: pos[1].clone() } }
@@ -320,6 +344,18 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         },
         Some(other) => return Err(format!("unknown command {other}")),
     };
+    if fix && !matches!(command, Command::Doctor { .. }) {
+        return Err("--fix only applies to `doctor`".into());
+    }
+    if (follow || verify) && command != Command::Audit {
+        return Err("--follow and --verify only apply to `audit`".into());
+    }
+    if follow && verify {
+        return Err("use --follow or --verify, not both".into());
+    }
+    if (audit_max_bytes.is_some() || audit_keep.is_some()) && command != Command::Daemon {
+        return Err("--audit-max-bytes/--audit-keep only apply to `daemon`".into());
+    }
     if full && !matches!(command, Command::Tree { .. }) {
         return Err("--full only applies to `tree`".into());
     }
@@ -351,7 +387,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
     }
@@ -413,7 +449,9 @@ mod tests {
 
     #[test]
     fn parses_each_command() {
-        assert_eq!(p("doctor").unwrap().command, Command::Doctor);
+        assert_eq!(p("doctor").unwrap().command, Command::Doctor { fix: false });
+        assert_eq!(p("doctor --fix").unwrap().command, Command::Doctor { fix: true });
+        assert!(p("tree TextEdit --fix").is_err(), "--fix belongs to doctor");
         assert_eq!(p("tree TextEdit").unwrap().command, Command::Tree { app: "TextEdit".into() });
         assert_eq!(
             p("press TextEdit 0.0").unwrap().command,
@@ -462,6 +500,12 @@ mod tests {
         assert!(c.remote());
         assert_eq!(p("audit --audit /tmp/a.jsonl").unwrap().audit.as_deref(), Some("/tmp/a.jsonl"));
         assert_eq!(p("daemon --audit /tmp/a.jsonl").unwrap().command, Command::Daemon);
+        let c = p("daemon --audit-max-bytes 1000 --audit-keep 3").unwrap();
+        assert_eq!((c.audit_max_bytes, c.audit_keep), (Some(1000), Some(3)));
+        assert!(p("audit --follow").unwrap().follow && p("audit --verify").unwrap().verify);
+        assert!(p("audit --follow --verify").is_err());
+        assert!(p("doctor --follow").is_err() && p("tree TextEdit --verify").is_err());
+        assert!(p("audit --audit-max-bytes 5").is_err() && p("daemon --audit-max-bytes lots").is_err());
     }
 
     #[test]

@@ -12,7 +12,7 @@
 //! - there is no `set_value`, coordinate click, double click, key press, or "type into focus".
 use crate::backend::Backend;
 use crate::tools::{explain, explain_with, ToolResult};
-use deskhand_core::{quote, snippet, Action, ElementId, Node, INTERACTIVE_ROLES};
+use deskhand_core::{one_line, quote, quote_title, shown, snippet, token, Action, ElementId, Node, INTERACTIVE_ROLES};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -134,11 +134,11 @@ fn args<T: for<'de> Deserialize<'de>>(v: &Value) -> Result<T, ToolResult> {
 fn outline(tree: &Node, max_depth: usize, max_elements: usize, query: Option<&str>) -> (String, HashMap<String, Entry>, usize) {
     fn line(n: &Node, depth: usize, eid: Option<&str>) -> String {
         let mut s = format!("{}{}", "  ".repeat(depth), eid.map(|e| format!("[{e}] ")).unwrap_or_default());
-        s.push_str(&n.role);
-        if !n.title.is_empty() { s.push(' '); s.push_str(&quote(&n.title)); }
+        s.push_str(&token(&n.role));
+        if !n.title.is_empty() { s.push(' '); s.push_str(&quote_title(&n.title)); }
         if let Some(v) = &n.value { s.push_str(" = "); s.push_str(&quote(&snippet(v, 80))); }
         if n.collapsed > 0 { s.push_str(&format!(" (+{} hidden)", n.collapsed)); }
-        if let Some(note) = &n.note { s.push_str(&format!(" -- {note}")); }
+        if let Some(note) = &n.note { s.push_str(&format!(" -- {}", one_line(note))); }
         s
     }
     struct Walk { above: Vec<(String, String)>, ids: HashMap<String, Entry>, lines: Vec<String>, n: usize, max_depth: usize, query: Option<String>, cut: usize, max: usize }
@@ -203,7 +203,7 @@ pub fn call<B: Backend>(b: &mut B, st: &mut LegacyState, name: &str, arguments: 
     Some(match name {
         "list_apps" => match b.apps() {
             Ok(a) if a.is_empty() => ToolResult::ok("no apps are available to this session".into()),
-            Ok(a) => ToolResult::ok(a.join("\n")),
+            Ok(a) => ToolResult::ok(a.iter().map(|n| shown(n)).collect::<Vec<_>>().join("\n")),
             Err(c) => ToolResult::err(explain(c, None)),
         },
         "get_app_state" => {
@@ -258,7 +258,7 @@ fn act_on<B: Backend>(b: &mut B, st: &mut LegacyState, eid: &str, return_state: 
         return ToolResult::err("error: invalid_input: call get_app_state first; element ids come from it".into());
     };
     let Some(entry) = st.ids.get(eid).cloned() else {
-        return ToolResult::err(format!("error: not_found: {eid} is not an id from the latest get_app_state of {app}; read the app again"));
+        return ToolResult::err(format!("error: not_found: {} is not an id from the latest get_app_state of {}; read the app again", shown(eid), shown(&app)));
     };
     let fresh = match b.tree_view(&app, false) {
         Ok(t) => t,
@@ -266,11 +266,11 @@ fn act_on<B: Backend>(b: &mut B, st: &mut LegacyState, eid: &str, return_state: 
     };
     let same = find_with_ancestors(&fresh, &entry.id).is_some_and(|(n, above)| n.role == entry.role && n.title == entry.title && above == entry.above);
     if !same {
-        return ToolResult::err(format!("error: stale_element: {eid} ({} {:?}) is gone or has changed since the snapshot; read the app again with get_app_state", entry.role, entry.title));
+        return ToolResult::err(format!("error: stale_element: {} ({} {}) is gone or has changed since the snapshot; read the app again with get_app_state", shown(eid), token(&entry.role), quote_title(&entry.title)));
     }
     let r = match b.act(&app, &make(entry.id)) {
         Ok(o) => {
-            let mut s = format!("{} ({} ms, {}", o.summary, o.elapsed_ms, if o.verified { "verified" } else { "NOT verified" });
+            let mut s = format!("{} ({} ms, {}", one_line(&o.summary), o.elapsed_ms, if o.verified { "verified" } else { "NOT verified" });
             if o.focus_stolen { s.push_str(", focus was stolen"); }
             s.push(')');
             ToolResult::ok(s)

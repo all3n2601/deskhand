@@ -40,6 +40,8 @@ pub struct FakePlatform {
     late_phase: std::cell::Cell<u8>,
     /// Simulate a control that ignores writes (read-back will not match).
     pub corrupt_writes: bool,
+    /// Simulate a backend that cannot deliver events (`subscribe` says unsupported).
+    pub no_events: bool,
     bus: FakeBus,
     /// Clicking `.0` appends `.2` to the text control `.1` (a scripted app behavior).
     click_effects: Vec<(String, String, String)>,
@@ -47,6 +49,10 @@ pub struct FakePlatform {
     named_effects: Vec<(String, String, String)>,
     /// After this many successful actions, change the UI once: (acts to wait for, change).
     drift: RefCell<Option<Drift>>,
+    /// Like `drift`, but counted in tree reads: the change happens as the n-th read is served (so that
+    /// read already shows it). For tests of waiting on a UI that changes by itself.
+    read_drift: RefCell<Option<Drift>>,
+    reads_done: std::cell::Cell<usize>,
     acts_done: std::cell::Cell<usize>,
     /// Focus events the fake will report, and what the engine told it (for tests).
     focus_script: RefCell<Vec<FocusEvent>>,
@@ -80,10 +86,13 @@ impl FakePlatform {
             late_steal_focus: false,
             late_phase: std::cell::Cell::new(0),
             corrupt_writes: false,
+            no_events: false,
             bus: FakeBus::default(),
             click_effects: vec![],
             named_effects: vec![],
             drift: RefCell::new(None),
+            read_drift: RefCell::new(None),
+            reads_done: std::cell::Cell::new(0),
             acts_done: std::cell::Cell::new(0),
             aliases: vec![],
             launch_alias: None,
@@ -132,6 +141,12 @@ impl FakePlatform {
         self
     }
 
+    /// When the `n`-th tree read is served, run `change` on the tree once (the UI changes while an agent waits).
+    pub fn drift_on_read(self, n: usize, change: impl Fn(&mut Node) + Send + 'static) -> Self {
+        *self.read_drift.borrow_mut() = Some((n, Box::new(change)));
+        self
+    }
+
     /// Make clicking `button_id` append `text` to the text control `target_id`.
     pub fn on_click(mut self, button_id: &str, target_id: &str, text: &str) -> Self {
         self.click_effects.push((button_id.into(), target_id.into(), text.into()));
@@ -140,6 +155,10 @@ impl FakePlatform {
 
     /// Handle for emitting events from outside the platform.
     pub fn bus(&self) -> FakeBus { self.bus.clone() }
+
+    /// Change the UI now, as if the app did it on its own (the conformance suite moves things under an
+    /// agent this way). End with `assign_ids` if the change moves nodes.
+    pub fn edit_tree(&self, change: impl FnOnce(&mut Node)) { change(&mut self.tree.borrow_mut()); }
 }
 
 impl Platform for FakePlatform {
@@ -182,6 +201,11 @@ impl Platform for FakePlatform {
 
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
         if app != self.app { return Err(ErrorCode::NotFound); }
+        self.reads_done.set(self.reads_done.get() + 1);
+        let due = self.read_drift.borrow().as_ref().is_some_and(|(n, _)| self.reads_done.get() >= *n);
+        if due {
+            if let Some((_, change)) = self.read_drift.borrow_mut().take() { change(&mut self.tree.borrow_mut()); }
+        }
         Ok(self.tree.borrow().clone())
     }
 
@@ -201,6 +225,7 @@ impl Platform for FakePlatform {
 
     fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
         if app != self.app { return Err(ErrorCode::NotFound); }
+        if self.no_events { return Err(ErrorCode::Unsupported); }
         let id = { let mut n = self.bus.next.lock().unwrap_or_else(|p| p.into_inner()); *n += 1; *n };
         self.bus.sinks.lock().unwrap_or_else(|p| p.into_inner()).push((id, app.to_string(), sink));
         let sinks = Arc::clone(&self.bus.sinks);
@@ -239,6 +264,12 @@ impl FakePlatform {
         match action {
             Action::Click(ElementId(id)) => {
                 tree.find_by_id(id).ok_or(ErrorCode::NotFound)?;
+                // a checkbox with a "true"/"false" value flips, and the fake reads it back, like macOS does
+                if let Some(n) = tree.find_by_id_mut(id).filter(|n| n.role == "AXCheckBox" && matches!(n.value.as_deref(), Some("true" | "false"))) {
+                    let (was, now) = if n.value.as_deref() == Some("true") { ("true", "false") } else { ("false", "true") };
+                    n.value = Some(now.to_string());
+                    return Ok(Outcome::new(format!("pressed {id}; value {was:?} -> {now:?}; verified"), true).with_diff(was, now));
+                }
                 let clicked_title = tree.find_by_id(id).map(|n| n.title.clone()).unwrap_or_default();
                 for (button, target, text) in self.named_effects.iter().filter(|(b, _, _)| *b == clicked_title) {
                     let _ = button;

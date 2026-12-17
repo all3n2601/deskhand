@@ -21,6 +21,8 @@ pub struct Metrics {
     pub policy_blocks: u64,
     /// Audit entries that could not be written after the fact (the action had already run).
     pub audit_failures: u64,
+    /// The audit log's hash chain was found broken when it was opened (see `doctor` for where).
+    pub audit_chain_broken: bool,
     /// Actions redirected to a different element id by self-heal.
     pub heals: u64,
     /// Actions refused because the element could not be re-found unambiguously.

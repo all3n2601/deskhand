@@ -1,4 +1,4 @@
-use deskhand_core::{Action, ElementId, ErrorCode, Event, EventKind, EventQueue, Hub, Platform, Policy, Subscription};
+use deskhand_core::{Action, Base, TreeReadWire, ElementId, ErrorCode, Event, EventKind, EventQueue, Hub, Platform, Policy, Subscription};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -81,7 +81,16 @@ pub fn wire_action(a: &Action) -> Value {
 }
 
 #[derive(Deserialize)]
-struct TreeParams { app: String, menus: Option<bool> }
+struct TreeParams {
+    app: String,
+    menus: Option<bool>,
+    /// Answer as `{version, full}` or `{version, base, delta}` instead of the bare tree.
+    versioned: Option<bool>,
+    /// Only what changed since this version of the app that this session was given (implies `versioned`).
+    since: Option<u64>,
+    /// Only what changed since this session's most recent read of the app (implies `versioned`).
+    since_latest: Option<bool>,
+}
 
 #[derive(Deserialize)]
 struct ActParams { app: String, action: WireAction }
@@ -243,6 +252,18 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
                 Err(c) => app_err(id, c, c.as_str()),
             }
         }
+        // Lifting the person's stop is the person's call. An agent's MCP bridge always opens a session before
+        // anything else, so `resume` is accepted only on a connection that has none (the CLI connects that way)
+        // and refused, and logged, on one that does. Anyone who can reach the socket as this user can still
+        // connect bare: that is the person's own account, not the agent's tool list.
+        "resume" => {
+            if let Some(sid) = conn.session.clone() {
+                hub.note_resume_refused(&sid);
+                return app_err(id, ErrorCode::PolicyBlocked, "resume is the person's: refused on a connection with an open session");
+            }
+            hub.resume_by_person();
+            ok(id, json!({}))
+        }
         "session.close" => {
             if let Some(sid) = conn.session.take() {
                 hub.close_session(&sid);
@@ -287,7 +308,7 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
             let Some(sid) = conn.session.clone() else {
                 // unknown methods are still "method not found", not "no session"
                 return match method {
-                    "tree" | "act" | "diagnostics" | "metrics" | "apps" | "capability" | "resume" | "lease.acquire" | "lease.release" | "subscribe"
+                    "tree" | "act" | "diagnostics" | "metrics" | "apps" | "capability" | "lease.acquire" | "lease.release" | "subscribe"
                     | "unsubscribe" => {
                         app_err(id, ErrorCode::NoSession, "open a session first (session.open)")
                     }
@@ -319,7 +340,17 @@ fn session_method<P: Platform>(hub: &mut Hub<P>, sid: &str, id: Value, method: &
     match method {
         "tree" => {
             let a = parse!(TreeParams);
-            reply!(hub.tree_view(sid, &a.app, a.menus.unwrap_or(true)))
+            let menus = a.menus.unwrap_or(true);
+            let since = match (a.since, a.since_latest) {
+                (Some(v), _) => Some(Base::Version(v)),
+                (None, Some(true)) => Some(Base::Latest),
+                _ => None,
+            };
+            if a.versioned == Some(true) || since.is_some() {
+                reply!(hub.tree_read(sid, &a.app, menus, since).map(TreeReadWire::from))
+            } else {
+                reply!(hub.tree_view(sid, &a.app, menus))
+            }
         }
         "act" => {
             let a = parse!(ActParams);
@@ -338,7 +369,6 @@ fn session_method<P: Platform>(hub: &mut Hub<P>, sid: &str, id: Value, method: &
             reply!(hub.release(sid, &l.app).map(|()| json!({})))
         }
         "diagnostics" => reply!(hub.diagnostics(sid)),
-        "resume" => reply!(hub.resume(sid).map(|()| json!({}))),
         "metrics" => reply!(hub.metrics(sid)),
         "apps" => reply!(hub.apps(sid)),
         "capability" => {
@@ -389,7 +419,7 @@ mod tests {
     #[test]
     fn calls_before_session_open_are_refused() {
         let (mut h, mut c) = (hub(), ConnState::default());
-        for m in ["tree", "act", "metrics", "diagnostics", "resume", "lease.acquire", "lease.release"] {
+        for m in ["tree", "act", "metrics", "diagnostics", "lease.acquire", "lease.release"] {
             let r = call(&mut h, &mut c, &format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{m}","params":{{"app":"TextEdit"}}}}"#));
             assert_eq!(r["error"]["data"]["code"], "no_session", "{m}");
         }
@@ -418,6 +448,97 @@ mod tests {
         assert!(node.find_by_id("0.0.0.0").is_none());
         assert_eq!(node.find_by_id("0.0.0").unwrap().collapsed, 2);
         assert_eq!(node.find_by_id("1.0").unwrap().title, "Go", "ids are unchanged");
+    }
+
+    fn form_hub() -> Hub<FakePlatform> {
+        use deskhand_core::Node;
+        let rows: Vec<Node> = (0..30).map(|i| Node::new("", "AXTextField").with_title(format!("Field number {i}")).with_value(format!("v{i}"))).collect();
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_title("Form").with_children(rows)]);
+        t.assign_ids();
+        Hub::new(Engine::new(FakePlatform::with_tree("TextEdit", t), Policy::deny(vec![])), Box::new(ManualClock::new(1_000)), Box::new(MemoryLog::new()))
+    }
+
+    fn open(h: &mut Hub<FakePlatform>, name: &str) -> ConnState {
+        let mut c = ConnState::default();
+        call(h, &mut c, &format!(r#"{{"jsonrpc":"2.0","id":0,"method":"session.open","params":{{"name":"{name}"}}}}"#));
+        c
+    }
+
+    fn tree_call(h: &mut Hub<FakePlatform>, c: &mut ConnState, params: &str) -> Value {
+        call(h, c, &format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tree","params":{params}}}"#))
+    }
+
+    #[test]
+    fn tree_without_the_new_params_is_the_bare_tree_as_before() {
+        let mut h = form_hub();
+        let mut c = open(&mut h, "a");
+        let r = tree_call(&mut h, &mut c, r#"{"app":"TextEdit"}"#);
+        assert_eq!(r["result"]["role"], "AXApplication");
+        assert!(r["result"].get("version").is_none() && r["result"].get("full").is_none(), "{r}");
+    }
+
+    #[test]
+    fn a_versioned_tree_says_its_version_and_since_returns_only_the_change() {
+        let mut h = form_hub();
+        let mut c = open(&mut h, "a");
+        call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":4,"method":"lease.acquire","params":{"app":"TextEdit","ttl_ms":5000}}"#);
+        let r = tree_call(&mut h, &mut c, r#"{"app":"TextEdit","versioned":true}"#);
+        assert_eq!(r["result"]["version"], 1);
+        assert_eq!(r["result"]["full"]["role"], "AXApplication");
+        let set = r#"{"jsonrpc":"2.0","id":3,"method":"act","params":{"app":"TextEdit","action":{"type":"set_value","id":"0.4","text":"changed"}}}"#;
+        assert_eq!(call(&mut h, &mut c, set)["result"]["verified"], true);
+        let r = tree_call(&mut h, &mut c, r#"{"app":"TextEdit","since":1}"#);
+        assert_eq!((r["result"]["version"].clone(), r["result"]["base"].clone()), (json!(2), json!(1)), "{r}");
+        assert_eq!(r["result"]["delta"]["changed"][0]["id"], "0.4");
+        assert_eq!(r["result"]["delta"]["changed"].as_array().unwrap().len(), 1);
+        assert!(r["result"].get("full").is_none());
+        // "latest" means this session's own last read
+        let r = tree_call(&mut h, &mut c, r#"{"app":"TextEdit","since_latest":true}"#);
+        assert_eq!(r["result"]["base"], 2, "{r}");
+        assert_eq!(r["result"]["delta"]["changed"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn another_connection_cannot_read_a_delta_against_a_read_it_did_not_make() {
+        let mut h = form_hub();
+        let mut alice = open(&mut h, "alice");
+        tree_call(&mut h, &mut alice, r#"{"app":"TextEdit","versioned":true}"#);
+        for (i, p) in [r#"{"app":"TextEdit","since":1}"#, r#"{"app":"TextEdit","since_latest":true}"#].into_iter().enumerate() {
+            let mut bob = open(&mut h, &format!("bob{i}")); // a fresh session each: his first read becomes a base for himself
+            let r = tree_call(&mut h, &mut bob, p);
+            assert!(r["result"]["full"].is_object() && r["result"].get("delta").is_none(), "bob gets the whole tree: {r}");
+        }
+        // a closed session's numbers are gone, and a new session starts again
+        call(&mut h, &mut alice, r#"{"jsonrpc":"2.0","id":2,"method":"session.close"}"#);
+        let mut carol = open(&mut h, "carol");
+        let r = tree_call(&mut h, &mut carol, r#"{"app":"TextEdit","since":1}"#);
+        assert!(r["result"]["full"].is_object(), "{r}");
+    }
+
+    #[test]
+    fn a_session_that_may_not_see_an_app_gets_no_delta_of_it() {
+        let mut h = form_hub();
+        let mut c = ConnState::default();
+        call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":1,"method":"session.open","params":{"name":"narrow","allow":["Notes"]}}"#);
+        for p in [r#"{"app":"TextEdit","versioned":true}"#, r#"{"app":"TextEdit","since":1}"#, r#"{"app":"TextEdit","since_latest":true}"#] {
+            assert_eq!(tree_call(&mut h, &mut c, p)["error"]["data"]["code"], "policy_blocked", "{p}");
+        }
+    }
+
+    #[test]
+    fn a_connection_without_a_session_cannot_ask_for_a_delta() {
+        let mut h = form_hub();
+        let mut c = ConnState::default();
+        assert_eq!(tree_call(&mut h, &mut c, r#"{"app":"TextEdit","since":1}"#)["error"]["data"]["code"], "no_session");
+    }
+
+    #[test]
+    fn bad_since_params_are_invalid_params() {
+        let mut h = form_hub();
+        let mut c = open(&mut h, "a");
+        for p in [r#"{"app":"TextEdit","since":"one"}"#, r#"{"app":"TextEdit","since":-1}"#, r#"{"app":"TextEdit","versioned":"yes"}"#] {
+            assert_eq!(tree_call(&mut h, &mut c, p)["error"]["code"], INVALID_PARAMS, "{p}");
+        }
     }
 
     #[test]
@@ -454,10 +575,16 @@ mod tests {
         assert!(call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":6,"method":"tree","params":{"app":"TextEdit"}}"#)["result"]["role"].is_string());
         let d = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":7,"method":"diagnostics"}"#);
         assert!(d["result"].as_array().unwrap().iter().any(|c| c["name"] == "user stop" && c["ok"] == false), "{d}");
-        assert_eq!(call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":8,"method":"resume"}"#)["result"], json!({}));
+        // an agent's connection (it has a session) cannot lift the stop, and nothing changes
+        let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":8,"method":"resume"}"#);
+        assert_eq!(r["error"]["data"]["code"], "policy_blocked", "{r}");
+        assert_eq!(call(&mut h, &mut c, act)["error"]["data"]["code"], "stopped", "still stopped");
+        // a connection with no session (the person's `deskhand resume`) can
+        let mut bare = ConnState::default();
+        assert_eq!(call(&mut h, &mut bare, r#"{"jsonrpc":"2.0","id":8,"method":"resume"}"#)["result"], json!({}));
         assert!(call(&mut h, &mut c, act)["result"]["verified"].as_bool().unwrap());
         let m = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":9,"method":"metrics"}"#);
-        assert_eq!((m["result"]["user_stops"].as_u64(), m["result"]["resumes"].as_u64(), m["result"]["stopped_refusals"].as_u64()), (Some(1), Some(1), Some(1)));
+        assert_eq!((m["result"]["user_stops"].as_u64(), m["result"]["resumes"].as_u64(), m["result"]["stopped_refusals"].as_u64()), (Some(1), Some(1), Some(2)));
     }
 
     #[test]

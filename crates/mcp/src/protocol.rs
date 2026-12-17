@@ -161,7 +161,7 @@ mod tests {
     }
 
     #[test]
-    fn stopped_risky_and_rate_limited_tell_the_model_what_to_do_and_resume_works() {
+    fn stopped_risky_and_rate_limited_tell_the_model_what_to_do_and_there_is_no_tool_to_resume() {
         let mut t = deskhand_core::Node::new("", "AXApplication").with_children(vec![deskhand_core::Node::new("", "AXWindow").with_children(vec![
             deskhand_core::Node::new("", "AXButton").with_title("Send"), deskhand_core::Node::new("", "AXButton").with_title("Save"),
         ])]);
@@ -177,15 +177,19 @@ mod tests {
         assert!(!tool(&mut b, "press", json!({"app": "TextEdit", "id": "0.1"})).1);
         let (t, e) = tool(&mut b, "press", json!({"app": "TextEdit", "id": "0.1"}));
         assert!(e && t.contains("error: rate_limited") && t.contains("retry after") , "{t}");
-        // the person presses Escape twice: nothing acts, and the model is told not to resume itself
+        // the person presses Escape twice: nothing acts, and the model is told only the person can continue
         b.0.platform.press_escape_twice();
         let (t, e) = tool(&mut b, "press", json!({"app": "TextEdit", "id": "0.1"}));
-        assert!(e && t.starts_with("error: stopped:") && t.contains("do not call `resume` yourself"), "{t}");
+        assert!(e && t.starts_with("error: stopped:") && t.contains("there is no tool to continue"), "{t}");
         assert!(!tool(&mut b, "read_tree", json!({"app": "TextEdit"})).1, "reads still work");
-        let (t, e) = tool(&mut b, "resume", json!({}));
-        assert!(!e && t.contains("resumed"), "{t}");
+        // an agent cannot lift the stop: no `resume` tool is listed, and calling one is not a tool at all
+        let listed = call(&mut b, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        assert!(!listed["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "resume"), "{listed}");
+        let r = call(&mut b, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"resume","arguments":{}}}"#);
+        assert!(r["error"].is_object(), "{r}");
+        assert!(tool(&mut b, "press", json!({"app": "TextEdit", "id": "0.1"})).0.starts_with("error: stopped:"), "still stopped");
         let (t, _) = tool(&mut b, "metrics", json!({}));
-        assert!(t.contains("\"user_stops\": 1") && t.contains("\"resumes\": 1") && t.contains("\"risky_blocks\": 1") && t.contains("\"rate_limited\": 1"), "{t}");
+        assert!(t.contains("\"user_stops\": 1") && t.contains("\"risky_blocks\": 1") && t.contains("\"rate_limited\": 1"), "{t}");
     }
 
     #[test]
@@ -364,7 +368,7 @@ mod tests {
         let r = call(&mut b, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
         let tools = r["result"]["tools"].as_array().unwrap();
         let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["list_apps", "read_tree", "press", "append_text", "set_value", "element_at", "screenshot", "clipboard_read", "clipboard_write", "find", "read_text", "run_steps", "launch_app", "activate_app", "type_text", "press_key", "perform", "watch_events", "doctor", "resume", "metrics"]);
+        assert_eq!(names, ["list_apps", "read_tree", "press", "append_text", "set_value", "element_at", "screenshot", "clipboard_read", "clipboard_write", "find", "read_text", "run_steps", "launch_app", "activate_app", "type_text", "press_key", "perform", "watch_events", "wait_for", "doctor", "metrics"]);
         for t in tools {
             assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
             assert!(t["description"].as_str().unwrap().len() > 20);
@@ -461,7 +465,8 @@ mod tests {
         assert!(!err, "{out}");
         assert!(out.contains("[0.0] AXButton \"Save\"") && out.contains("[0.2] AXButton \"Save as\""), "{out}");
         assert!(!out.contains("Cancel"), "{out}");
-        assert!(out.starts_with("[] AXApplication"), "the app line stays: {out}");
+        assert!(out.starts_with("version "), "the version leads: {out}");
+        assert_eq!(out.lines().nth(1), Some("[] AXApplication"), "the app line stays: {out}");
         assert!(out.contains("1 lines not shown"), "{out}");
     }
 

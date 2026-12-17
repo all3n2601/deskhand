@@ -35,12 +35,15 @@ pub fn run<A: Api>(
             api.resume()?;
             writeln!(out, "resumed: actions are accepted again").map_err(io_err)?;
         }
-        Command::Doctor => {
+        Command::Doctor { fix } => {
             let checks = api.diagnostics()?;
             let mut all_ok = true;
             for c in &checks {
                 all_ok &= c.ok;
-                writeln!(out, "[{}] {}: {}", if c.ok { "ok" } else { "FAIL" }, c.name, c.detail).map_err(io_err)?;
+                writeln!(out, "{}", c.line()).map_err(io_err)?;
+            }
+            if *fix {
+                crate::fix::run_fix(&checks, out, &mut crate::fix::open_url);
             }
             if !all_ok {
                 return Err(ErrorCode::PermissionDenied);
@@ -162,5 +165,13 @@ mod tests {
         let (r, out, _) = run_cmd("doctor");
         assert!(r.is_ok());
         assert!(out.contains("[ok]"));
+    }
+
+    #[test]
+    fn doctor_fix_on_a_healthy_backend_opens_nothing() {
+        // the fake backend passes every check, so `--fix` has nothing to open (and so spawns nothing here)
+        let (r, out, _) = run_cmd("doctor --fix");
+        assert!(r.is_ok());
+        assert!(out.contains("nothing to fix"), "{out}");
     }
 }

@@ -1,6 +1,6 @@
 use crate::{
-    Action, AuditSink, Check, Clock, ElementId, Engine, ErrorCode, EventSink, Metrics, NewEntry, Node, Outcome, Platform,
-    Policy, Subscription,
+    Action, AuditSink, Base, Check, Clock, ElementId, Engine, ErrorCode, EventSink, Metrics, NewEntry, Node, Outcome, Platform,
+    Policy, Subscription, TreeRead,
 };
 use std::collections::HashMap;
 
@@ -186,6 +186,14 @@ impl<P: Platform> Hub<P> {
         r
     }
 
+    /// `tree_view`, numbered, with only what changed since an earlier read by this session when asked.
+    pub fn tree_read(&mut self, sid: &str, app: &str, menus: bool, since: Option<Base>) -> Result<TreeRead, ErrorCode> {
+        self.engine.set_actor(sid);
+        let r = self.check_session_policy(sid, app).and_then(|()| self.engine.tree_read(app, menus, since));
+        self.log(sid, "tree", Some(app), None, code_of(&r));
+        r
+    }
+
     pub fn act(&mut self, sid: &str, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         self.session(sid)?;
         self.engine.clear_detail();
@@ -242,16 +250,25 @@ impl<P: Platform> Hub<P> {
 
     pub fn diagnostics(&mut self, sid: &str) -> Result<Vec<Check>, ErrorCode> {
         self.session(sid)?;
-        Ok(self.engine.diagnostics_now())
+        let mut checks = self.engine.diagnostics_now();
+        checks.push(match self.audit.chain_break() {
+            None => Check::new("audit chain", true, "intact"),
+            Some(why) => Check::new("audit chain", false, why),
+        });
+        Ok(checks)
     }
 
-    /// Lift a user stop (Escape twice) so actions are accepted again. Any session may: the audit log says
-    /// which one did. (An agent that can call this can undo the person's stop; see the docs.)
-    pub fn resume(&mut self, sid: &str) -> Result<(), ErrorCode> {
-        self.session(sid)?;
+    /// Lift a user stop (Escape twice) so actions are accepted again. This is the person's call, not an
+    /// agent's: the RPC layer only reaches it from a connection that has not opened a session (what an
+    /// agent's MCP bridge always does), so there is no session to name and the log says `person`.
+    pub fn resume_by_person(&mut self) {
         let was = self.engine.resume();
-        self.log(sid, "resume", None, Some(format!("was_stopped={was}")), "ok");
-        Ok(())
+        self.log("person", "resume", None, Some(format!("was_stopped={was}")), "ok");
+    }
+
+    /// Record that a session tried to resume and was refused.
+    pub fn note_resume_refused(&mut self, sid: &str) {
+        self.log(sid, "resume", None, None, ErrorCode::PolicyBlocked.as_str());
     }
 
     /// What the last refused call can add to its error code, once.
@@ -285,7 +302,9 @@ impl<P: Platform> Hub<P> {
 
     pub fn metrics(&mut self, sid: &str) -> Result<Metrics, ErrorCode> {
         self.session(sid)?;
-        Ok(self.engine.metrics_now())
+        let mut m = self.engine.metrics_now();
+        m.audit_chain_broken = self.audit.chain_break().is_some();
+        Ok(m)
     }
 }
 
@@ -407,7 +426,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_refuses_every_session_audits_it_and_any_session_can_resume() {
+    fn a_stop_refuses_every_session_audits_it_and_only_the_person_resumes() {
         let (mut h, _, log) = hub();
         let (a, b) = (open(&mut h, "a"), open(&mut h, "b"));
         h.lease(&a, "TextEdit", None).unwrap();
@@ -416,11 +435,10 @@ mod tests {
         assert!(h.tree(&b, "TextEdit").is_ok(), "reads still work for everyone");
         assert!(h.diagnostics(&b).unwrap().iter().any(|c| c.name == "user stop" && !c.ok));
         assert!(log.records().iter().any(|r| r.event == "act" && r.result == "stopped"), "the refusal is in the log");
-        assert_eq!(h.resume("nope").unwrap_err(), ErrorCode::NoSession);
-        h.resume(&b).unwrap();
+        h.resume_by_person();
         assert!(h.act(&a, "TextEdit", &append("0.1", "x")).is_ok());
         let r = log.records().into_iter().find(|r| r.event == "resume").expect("resume is audited");
-        assert_eq!((r.session.as_str(), r.detail.as_deref()), (b.as_str(), Some("was_stopped=true")));
+        assert_eq!((r.session.as_str(), r.detail.as_deref()), ("person", Some("was_stopped=true")));
         assert_eq!(h.metrics(&a).unwrap().resumes, 1);
     }
 
@@ -553,6 +571,29 @@ mod tests {
         let _ = h.tree(&a, "TextEdit"); // the read works; recording it fails
         log.set_failing(false);
         assert_eq!(h.metrics(&a).unwrap().audit_failures, 1);
+    }
+
+    /// A sink whose hash chain was found broken at open.
+    struct BrokenChain(MemoryLog);
+    impl AuditSink for BrokenChain {
+        fn append(&mut self, e: NewEntry) -> Result<u64, ErrorCode> { self.0.append(e) }
+        fn chain_break(&self) -> Option<String> { Some("broken at line 7".into()) }
+    }
+
+    #[test]
+    fn a_broken_audit_chain_shows_in_doctor_and_metrics_but_does_not_stop_anything() {
+        let (mut h, _c, _l) = hub();
+        let a = open(&mut h, "a");
+        assert!(h.diagnostics(&a).unwrap().iter().any(|c| c.name == "audit chain" && c.ok && c.detail == "intact"));
+        assert!(!h.metrics(&a).unwrap().audit_chain_broken);
+
+        let mut h = Hub::new(Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![])), Box::new(ManualClock::new(1)), Box::new(BrokenChain(MemoryLog::new())));
+        let a = open(&mut h, "a");
+        let checks = h.diagnostics(&a).unwrap();
+        let c = checks.iter().find(|c| c.name == "audit chain").unwrap();
+        assert!(!c.ok && c.detail == "broken at line 7");
+        assert!(h.metrics(&a).unwrap().audit_chain_broken);
+        assert!(h.tree(&a, "TextEdit").is_ok(), "reporting only: the daemon keeps working");
     }
 
     #[test]
