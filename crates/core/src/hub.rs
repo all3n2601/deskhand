@@ -165,8 +165,10 @@ impl<P: Platform> Hub<P> {
         self.leases.get(app).map(|l| l.owner.clone())
     }
 
-    pub fn tree(&mut self, sid: &str, app: &str) -> Result<Node, ErrorCode> {
-        let r = self.check_session_policy(sid, app).and_then(|()| self.engine.tree(app));
+    pub fn tree(&mut self, sid: &str, app: &str) -> Result<Node, ErrorCode> { self.tree_view(sid, app, true) }
+
+    pub fn tree_view(&mut self, sid: &str, app: &str, menus: bool) -> Result<Node, ErrorCode> {
+        let r = self.check_session_policy(sid, app).and_then(|()| self.engine.tree_view(app, menus));
         self.log(sid, "tree", Some(app), None, code_of(&r));
         r
     }

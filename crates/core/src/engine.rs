@@ -10,7 +10,7 @@ pub struct Engine<P: Platform> {
     pub metrics: Metrics,
     self_heal: bool,
     /// The last tree this engine served for each app: what an id was *supposed* to mean.
-    served: HashMap<String, Node>,
+    served: HashMap<String, (Node, bool)>,
     pixels: Option<Box<dyn PixelProvider>>,
 }
 
@@ -37,7 +37,7 @@ impl<P: Platform> Engine<P> {
     pub fn with_pixels(mut self, provider: Box<dyn PixelProvider>) -> Self { self.pixels = Some(provider); self }
 
     fn expected(&self, app: &str, id: &str) -> Option<Expected> {
-        let tree = self.served.get(app)?;
+        let (tree, _) = self.served.get(app)?;
         let node = tree.find_by_id(id)?;
         let all = tree.all_matching(&node.role, &node.title);
         let nth = all.iter().position(|n| n.id == node.id)?;
@@ -48,7 +48,9 @@ impl<P: Platform> Engine<P> {
     fn heal(&mut self, app: &str, id: &str) -> Result<Option<String>, ErrorCode> {
         let Some(exp) = self.expected(app, id) else { return Ok(None) }; // never read through us: nothing to compare with
         self.metrics.heal_reads += 1;
-        let fresh = self.platform.tree(app)?;
+        // read it the way it was served, so the look-alike counts are comparable
+        let menus = self.served.get(app).is_none_or(|(_, m)| *m);
+        let fresh = self.platform.tree_view(app, menus)?;
         let found = fresh.all_matching(&exp.role, &exp.title);
         let target = if found.len() == exp.count {
             found.get(exp.nth).copied() // the same set of look-alikes: take the same one in order
@@ -80,10 +82,13 @@ impl<P: Platform> Engine<P> {
         }
     }
 
-    pub fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> {
+    pub fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { self.tree_view(app, true) }
+
+    /// The tree with menus closed unless `menus`.
+    pub fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
         self.check(app)?;
         let t0 = Instant::now();
-        let mut node = self.platform.tree(app)?;
+        let mut node = self.platform.tree_view(app, menus)?;
         if node.children.is_empty() {
             if let Some(pixels) = &self.pixels {
                 // the platform sees nothing: ask the fallback, and say clearly where the answer came from
@@ -94,7 +99,7 @@ impl<P: Platform> Engine<P> {
                 self.metrics.pixel_fallbacks += 1;
             }
         }
-        if self.self_heal { self.served.insert(app.to_string(), node.clone()); }
+        if self.self_heal { self.served.insert(app.to_string(), (node.clone(), menus)); }
         self.metrics.reads += 1;
         self.metrics.read_ms += t0.elapsed().as_millis() as u64;
         self.metrics.read_bytes += node.render().len() as u64;
@@ -154,6 +159,7 @@ impl<P: Platform> Engine<P> {
 
 impl<P: Platform> Api for Engine<P> {
     fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { Engine::tree(self, app) }
+    fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> { Engine::tree_view(self, app, menus) }
     fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { Engine::act(self, app, action) }
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Ok(self.platform.diagnostics()) }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Ok(self.metrics.clone()) }
@@ -209,6 +215,24 @@ mod heal_tests {
         let o = e.act("App", &click(&safe)).unwrap(); // the same id now names the Ad button
         assert!(o.healed_from.is_none());
         assert_eq!(log(&mut e), "safe;AD;", "the second click landed on the advert");
+    }
+
+    #[test]
+    fn self_heal_compares_like_with_like_when_the_tree_was_served_with_menus_closed() {
+        // a menu item titled like a window button must not make the look-alike counts differ
+        let mut t = Node::new("", "AXApplication").with_children(vec![
+            Node::new("", "AXMenuBar").with_children(vec![Node::new("", "AXMenuBarItem").with_title("File").with_children(vec![
+                Node::new("", "AXMenu").with_children(vec![Node::new("", "AXButton").with_title("Safe")]),
+            ])]),
+            Node::new("", "AXWindow").with_children(vec![Node::new("", "AXButton").with_title("Safe")]),
+        ]);
+        t.assign_ids();
+        let mut e = Engine::new(FakePlatform::with_tree("App", t), Policy::deny(vec![])).with_self_heal(true);
+        let view = e.tree_view("App", false).unwrap();
+        assert_eq!(view.all_matching("AXButton", "Safe").len(), 1, "the menu's copy is not in the view");
+        let o = e.act("App", &click("1.0")).unwrap();
+        assert!(o.healed_from.is_none(), "unique before and after: unchanged, not refused");
+        assert_eq!(e.metrics.heal_refusals, 0);
     }
 
     #[test]

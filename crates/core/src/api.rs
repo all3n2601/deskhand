@@ -4,6 +4,12 @@ use crate::{Action, Check, ErrorCode, Metrics, Node, Outcome};
 /// and by the RPC client, so the CLI (and later the SDKs) are written once.
 pub trait Api {
     fn tree(&mut self, app: &str) -> Result<Node, ErrorCode>;
+    /// The tree with menus closed unless `menus` (see `Node::compact`). Callers that show a tree to a
+    /// model use this; implementations that can read less override it.
+    fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
+        let t = self.tree(app)?;
+        Ok(if menus { t } else { t.compact() })
+    }
     fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode>;
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode>;
     fn metrics(&mut self) -> Result<Metrics, ErrorCode>;

@@ -1,5 +1,5 @@
 use crate::backend::Backend;
-use deskhand_core::{Action, Check, ElementId, ErrorCode, Event, EventKind, Node, Outcome};
+use deskhand_core::{quote, Action, Check, ElementId, ErrorCode, Event, EventKind, Node, Outcome};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -25,6 +25,7 @@ pub fn list() -> Value {
                 "app": app,
                 "max_depth": {"type": "integer", "minimum": 0, "description": "Only show elements this many levels below the app root"},
                 "max_lines": {"type": "integer", "minimum": 1, "description": "Cut the output after this many lines (default 400)"},
+                "query": {"type": "string", "description": "Only show lines containing this text (case-insensitive). Ids are the same as in a full read."},
                 "include_menus": {"type": "boolean", "description": "Show the contents of menus. By default each menu is closed and shown as `AXMenu (+N hidden)`, which is most of a typical tree; its id still works, and this reads the items."}
             }, "required": ["app"]},
             "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false}
@@ -111,19 +112,30 @@ fn args<T: for<'de> Deserialize<'de>>(v: &Value) -> Result<T, ToolResult> {
     serde_json::from_value(v.clone()).map_err(|e| ToolResult::err(format!("error: invalid_input: {e}")))
 }
 
-/// Render a tree, optionally cut to a depth and a line budget, saying so when it cuts.
-pub fn render_tree(tree: &Node, max_depth: Option<usize>, max_lines: usize) -> String {
-    let full = tree.render();
+/// Render a tree for a model: lines that say nothing are left out (ids are explicit, so none change),
+/// optionally cut to a depth, filtered by `query`, and cut to a line budget, saying so when it cuts.
+pub fn render_tree(tree: &Node, max_depth: Option<usize>, max_lines: usize, query: Option<&str>) -> String {
+    let limited;
+    let shown = match max_depth {
+        Some(d) => { limited = tree.limited(d); &limited }
+        None => tree,
+    };
+    let omitted_depth = tree.count() - shown.count();
+    let text = shown.render_view();
+    let q = query.map(str::to_lowercase).filter(|q| !q.is_empty());
+    let mut unmatched = 0usize;
     let mut lines: Vec<&str> = vec![];
-    let mut omitted_depth = 0usize;
-    for l in full.lines() {
-        let depth = (l.len() - l.trim_start().len()) / 2;
-        if max_depth.is_some_and(|d| depth > d) { omitted_depth += 1 } else { lines.push(l) }
+    for (i, l) in text.lines().enumerate() {
+        // the first line is the app itself: always kept, so the reader knows what it is looking at
+        if i > 0 && q.as_ref().is_some_and(|q| !l.to_lowercase().contains(q)) { unmatched += 1 } else { lines.push(l) }
     }
     let over = lines.len().saturating_sub(max_lines);
     lines.truncate(max_lines);
     let mut out = lines.join("\n");
     out.push('\n');
+    if unmatched > 0 {
+        out.push_str(&format!("({unmatched} lines not shown: they do not contain the query)\n"));
+    }
     if omitted_depth > 0 {
         out.push_str(&format!("({omitted_depth} deeper elements hidden by max_depth)\n"));
     }
@@ -138,7 +150,7 @@ fn outcome_text(o: &Outcome) -> String {
     if o.focus_stolen { s.push_str(", focus was stolen"); }
     s.push(')');
     if let (Some(b), Some(a)) = (&o.before, &o.after) {
-        s.push_str(&format!("\nbefore: {b:?}\nafter:  {a:?}"));
+        s.push_str(&format!("\nbefore: {}\nafter:  {}", quote(b), quote(a)));
     }
     s
 }
@@ -151,8 +163,8 @@ fn event_line(e: &Event) -> String {
     let mut s = kind;
     if let Some(id) = &e.id { s.push_str(&format!(" [{id}]")); }
     if let Some(r) = &e.role { s.push_str(&format!(" {r}")); }
-    if let Some(t) = &e.title { s.push_str(&format!(" {t:?}")); }
-    if let Some(v) = &e.value { s.push_str(&format!(" = {v:?}")); }
+    if let Some(t) = &e.title { s.push_str(&format!(" {}", quote(t))); }
+    if let Some(v) = &e.value { s.push_str(&format!(" = {}", quote(v))); }
     s
 }
 
@@ -161,7 +173,7 @@ fn checks_text(cs: &[Check]) -> String {
 }
 
 #[derive(Deserialize)]
-struct TreeArgs { app: String, max_depth: Option<usize>, max_lines: Option<usize>, include_menus: Option<bool> }
+struct TreeArgs { app: String, max_depth: Option<usize>, max_lines: Option<usize>, include_menus: Option<bool>, query: Option<String> }
 #[derive(Deserialize)]
 struct PressArgs { app: String, id: String }
 #[derive(Deserialize)]
@@ -173,8 +185,8 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
     Some(match name {
         "read_tree" => {
             let a: TreeArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
-            match b.tree(&a.app) {
-                Ok(t) => ToolResult::ok(render_tree(&if a.include_menus == Some(true) { t } else { t.compact() }, a.max_depth, a.max_lines.unwrap_or(DEFAULT_MAX_LINES))),
+            match b.tree_view(&a.app, a.include_menus == Some(true)) {
+                Ok(t) => ToolResult::ok(render_tree(&t, a.max_depth, a.max_lines.unwrap_or(DEFAULT_MAX_LINES), a.query.as_deref())),
                 Err(c) => ToolResult::err(explain(c, Some(&a.app))),
             }
         }

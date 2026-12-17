@@ -15,6 +15,9 @@ pub trait Backend: Api {
     fn watch(&mut self, app: &str, kinds: Option<Vec<EventKind>>, max: usize, window: Duration)
         -> Result<Vec<Event>, ErrorCode>;
 
+    /// What the server tells the model about how to use its tools.
+    fn instructions(&self) -> &'static str { crate::protocol::INSTRUCTIONS }
+
     /// The tools this server advertises. The engine's own set unless wrapped in `Legacy`.
     fn tool_list(&self) -> Value { tools::list() }
 
@@ -37,6 +40,7 @@ impl<B: Backend> Legacy<B> {
 
 impl<B: Backend> Api for Legacy<B> {
     fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { self.inner.tree(app) }
+    fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> { self.inner.tree_view(app, menus) }
     fn act(&mut self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> { self.inner.act(app, a) }
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { self.inner.diagnostics() }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { self.inner.metrics() }
@@ -48,6 +52,7 @@ impl<B: Backend> Backend for Legacy<B> {
         -> Result<Vec<Event>, ErrorCode> {
         self.inner.watch(app, kinds, max, window)
     }
+    fn instructions(&self) -> &'static str { legacy::INSTRUCTIONS }
     fn tool_list(&self) -> Value { legacy::list() }
     fn tool_call(&mut self, name: &str, arguments: &Value) -> Option<ToolResult> {
         legacy::call(&mut self.inner, &mut self.state, name, arguments)
@@ -59,6 +64,7 @@ pub struct Local<P: Platform>(pub Engine<P>);
 
 impl<P: Platform> Api for Local<P> {
     fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { self.0.tree(app) }
+    fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> { self.0.tree_view(app, menus) }
     fn act(&mut self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> { self.0.act(app, a) }
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Ok(self.0.platform.diagnostics()) }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Ok(self.0.metrics.clone()) }

@@ -12,12 +12,51 @@ pub struct Node {
     pub value: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<Node>,
-    /// How many descendants `compact` left out below this node (0 = none were). Never set by a platform.
+    /// Descendants left out below this node, at least this many (0 = none were): a closed menu, a
+    /// subtree past the depth limit, or siblings cut by the node budget.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub collapsed: usize,
 }
 
 fn is_zero(n: &usize) -> bool { *n == 0 }
+
+/// Roles an agent can act on. Everything else is structure, shown only when it carries a label or a value.
+pub const INTERACTIVE_ROLES: &[&str] = &[
+    "AXButton", "AXTextField", "AXTextArea", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXSlider",
+    "AXLink", "AXMenuItem", "AXMenuBarItem", "AXMenuButton", "AXComboBox",
+];
+
+/// Characters that are not printable but are harmless to show as they are: the space separators
+/// (a narrow no-break space is common in macOS file names) and combining accents (macOS file names
+/// are often stored decomposed).
+fn benign(c: char) -> bool {
+    matches!(c, '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{300}'..='\u{36f}')
+}
+
+/// `s` in double quotes, escaping `"`, `\`, control characters and anything that is not printable:
+/// bidi overrides, zero-width characters, line and paragraph separators, the BOM, private-use and
+/// unassigned code points. Titles come from the app (it may be hostile), and those characters can
+/// reorder, hide or fake text in what the model reads. Ordinary text, including accents, CJK, emoji
+/// and the space separators in `benign`, is left as it is, so an agent can copy a title back exactly.
+pub fn quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() || (!benign(c) && !c.escape_debug().eq(std::iter::once(c))) => {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
 
 /// Id of the `index`th child of `parent`.
 pub fn child_id(parent: &str, index: usize) -> String {
@@ -134,22 +173,74 @@ impl Node {
         out
     }
 
-    fn render_into(&self, depth: usize, out: &mut String) {
-        out.push_str(&"  ".repeat(depth));
-        out.push_str(&format!("[{}] {}", self.id, self.role));
+    /// One node as a line, without indentation or newline: `[id] role "title" = "value" (+N hidden)`.
+    fn line(&self) -> String {
+        let mut s = format!("[{}] {}", self.id, self.role);
         if !self.title.is_empty() {
-            out.push_str(&format!(" {:?}", self.title));
+            s.push(' ');
+            s.push_str(&quote(&self.title));
         }
         if let Some(v) = &self.value {
-            out.push_str(&format!(" = {:?}", snippet(v, 80)));
+            s.push_str(" = ");
+            s.push_str(&quote(&snippet(v, 80)));
         }
         if self.collapsed > 0 {
-            out.push_str(&format!(" (+{} hidden)", self.collapsed));
+            s.push_str(&format!(" (+{} hidden)", self.collapsed));
         }
+        s
+    }
+
+    fn render_into(&self, depth: usize, out: &mut String) {
+        out.push_str(&"  ".repeat(depth));
+        out.push_str(&self.line());
         out.push('\n');
         for c in &self.children {
             c.render_into(depth + 1, out);
         }
+    }
+
+    /// Worth a line of its own: something to act on, text to read, or a note that content is hidden here.
+    pub fn informative(&self) -> bool {
+        !self.title.is_empty() || self.value.is_some() || self.collapsed > 0 || INTERACTIVE_ROLES.contains(&self.role.as_str())
+    }
+
+    /// What a model should read: `render` without the lines that say nothing (unlabelled groups, scroll
+    /// areas, cells). Ids are explicit paths, so leaving a line out changes no id; its children are
+    /// shown one level up. The root is always shown.
+    pub fn render_view(&self) -> String {
+        let mut out = String::new();
+        self.view_into(0, true, &mut out);
+        out
+    }
+
+    fn view_into(&self, depth: usize, root: bool, out: &mut String) {
+        let show = root || self.informative();
+        if show {
+            out.push_str(&"  ".repeat(depth));
+            out.push_str(&self.line());
+            out.push('\n');
+        }
+        for c in &self.children {
+            c.view_into(if show { depth + 1 } else { depth }, false, out);
+        }
+    }
+
+    /// A copy cut to `max` levels below this node; the cut nodes say how many children they lost.
+    pub fn limited(&self, max: usize) -> Node {
+        let mut n = self.clone();
+        n.cut_below(max);
+        n
+    }
+
+    fn cut_below(&mut self, levels: usize) {
+        if levels == 0 {
+            if !self.children.is_empty() {
+                self.collapsed += self.children.iter().map(Node::count).sum::<usize>();
+                self.children.clear();
+            }
+            return;
+        }
+        for c in &mut self.children { c.cut_below(levels - 1); }
     }
 }
 
@@ -261,6 +352,60 @@ mod tests {
     fn collapsed_is_not_sent_when_zero() {
         assert!(!serde_json::to_string(&sample()).unwrap().contains("collapsed"));
         assert!(serde_json::to_string(&with_menus().compact()).unwrap().contains(r#""collapsed":4"#));
+    }
+
+    #[test]
+    fn view_drops_lines_that_say_nothing_but_keeps_every_id() {
+        let mut t = Node::new("", "AXApplication").with_children(vec![
+            Node::new("", "AXWindow").with_children(vec![
+                Node::new("", "AXScrollArea").with_children(vec![
+                    Node::new("", "AXGroup").with_children(vec![
+                        Node::new("", "AXButton").with_title("Go"),
+                        Node::new("", "AXStaticText").with_value("hello"),
+                        Node::new("", "AXImage"),
+                    ]),
+                ]),
+            ]),
+        ]);
+        t.assign_ids();
+        let v = t.render_view();
+        assert_eq!(v, "[] AXApplication\n  [0.0.0.0] AXButton \"Go\"\n  [0.0.0.1] AXStaticText = \"hello\"\n");
+        assert_eq!(t.render().lines().count(), 7, "the full render is unchanged");
+    }
+
+    #[test]
+    fn view_keeps_a_hidden_marker_even_on_an_unlabelled_node() {
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXMenu")]);
+        t.children[0].collapsed = 3;
+        t.assign_ids();
+        assert!(t.render_view().contains("[0] AXMenu (+3 hidden)"));
+    }
+
+    #[test]
+    fn limited_says_how_much_it_cut() {
+        let mut t = with_menus();
+        t.assign_ids();
+        let l = t.limited(1);
+        assert_eq!(l.find_by_id("0").unwrap().collapsed, 6, "the menu bar's six descendants");
+        assert_eq!(l.count() + l.children.iter().map(|c| c.collapsed).sum::<usize>(), t.count());
+    }
+
+    #[test]
+    fn quote_escapes_only_what_breaks_a_line() {
+        assert_eq!(quote("a b"), "\"a b\"");
+        assert_eq!(quote("say \"hi\""), "\"say \\\"hi\\\"\"");
+        assert_eq!(quote("a\\b"), "\"a\\\\b\"");
+        assert_eq!(quote("l1\nl2\t"), "\"l1\\nl2\\t\"");
+        assert_eq!(quote("Screenshot 11.47.08\u{202f}PM"), "\"Screenshot 11.47.08\u{202f}PM\"", "unicode stays as it is");
+        assert_eq!(quote("\u{7}"), "\"\\u{7}\"");
+        // characters that hide or reorder text are shown as what they are
+        assert_eq!(quote("a\u{202e}b"), "\"a\\u{202e}b\"", "bidi override");
+        assert_eq!(quote("a\u{2028}b"), "\"a\\u{2028}b\"", "line separator");
+        assert_eq!(quote("a\u{200b}b"), "\"a\\u{200b}b\"", "zero-width space");
+        assert_eq!(quote("\u{feff}x"), "\"\\u{feff}x\"", "byte order mark");
+        assert_eq!(quote("a\u{e000}"), "\"a\\u{e000}\"", "private use");
+        // and ordinary text is not
+        assert_eq!(quote("e\u{301} \u{65e5}\u{672c} \u{1f600}"), "\"e\u{301} \u{65e5}\u{672c} \u{1f600}\"");
     }
 
     #[test]
