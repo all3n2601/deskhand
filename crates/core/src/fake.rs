@@ -131,6 +131,10 @@ impl FakePlatform {
 
     /// Handle for emitting events from outside the platform.
     pub fn bus(&self) -> FakeBus { self.bus.clone() }
+
+    /// Change the UI now, as if the app did it on its own (the conformance suite moves things under an
+    /// agent this way). End with `assign_ids` if the change moves nodes.
+    pub fn edit_tree(&self, change: impl FnOnce(&mut Node)) { change(&mut self.tree.borrow_mut()); }
 }
 
 impl Platform for FakePlatform {
@@ -229,6 +233,12 @@ impl FakePlatform {
         match action {
             Action::Click(ElementId(id)) => {
                 tree.find_by_id(id).ok_or(ErrorCode::NotFound)?;
+                // a checkbox with a "true"/"false" value flips, and the fake reads it back, like macOS does
+                if let Some(n) = tree.find_by_id_mut(id).filter(|n| n.role == "AXCheckBox" && matches!(n.value.as_deref(), Some("true" | "false"))) {
+                    let (was, now) = if n.value.as_deref() == Some("true") { ("true", "false") } else { ("false", "true") };
+                    n.value = Some(now.to_string());
+                    return Ok(Outcome::new(format!("pressed {id}; value {was:?} -> {now:?}; verified"), true).with_diff(was, now));
+                }
                 let clicked_title = tree.find_by_id(id).map(|n| n.title.clone()).unwrap_or_default();
                 for (button, target, text) in self.named_effects.iter().filter(|(b, _, _)| *b == clicked_title) {
                     let _ = button;

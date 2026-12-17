@@ -8,3 +8,7 @@ license = "Apache-2.0"
 deskhand-core = { path = "../core" }
 # zbus 6 dropped the blocking API this crate uses; stay on 5 until the backend moves to async.
 zbus = "5"
+
+[features]
+# Exposes `model::mock`, the in-memory accessibility tree, to the conformance suite. Not for production.
+testing = []

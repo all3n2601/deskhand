@@ -1,0 +1,48 @@
+//! The backends the suite runs against. To add one, write a rig like these (a fixture in the backend's own
+//! terms, a `Caps`, and the two app-side hooks) and list it in `tests/conformance.rs`.
+mod fake;
+mod linux;
+mod windows;
+
+pub use fake::Fake;
+pub use linux::Linux;
+pub use windows::Windows;
+
+use crate::{Opts, Subject};
+use deskhand_core::{Action, Api, Capability, CapResult, Check, Engine, ErrorCode, Metrics, Node, Outcome, Platform};
+
+/// An `Engine` over any platform, with the two hooks that change the app behind the platform's back.
+pub struct Rig<P: Platform> {
+    pub engine: Engine<P>,
+    pub shift: fn(&P),
+    pub dialog: fn(&P),
+}
+
+impl<P: Platform> Rig<P> {
+    pub fn boxed(engine: Engine<P>, shift: fn(&P), dialog: fn(&P)) -> Box<dyn Subject>
+    where
+        P: 'static,
+    {
+        Box::new(Self { engine, shift, dialog })
+    }
+}
+
+/// The engine the rigs wrap every platform in.
+pub fn engine<P: Platform>(platform: P, opts: &Opts) -> Engine<P> {
+    Engine::new(platform, opts.policy.clone()).with_self_heal(opts.self_heal)
+}
+
+impl<P: Platform> Api for Rig<P> {
+    fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { Api::tree(&mut self.engine, app) }
+    fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> { Api::tree_view(&mut self.engine, app, menus) }
+    fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { Api::act(&mut self.engine, app, action) }
+    fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Api::diagnostics(&mut self.engine) }
+    fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Api::metrics(&mut self.engine) }
+    fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { Api::apps(&mut self.engine) }
+    fn capability(&mut self, req: &Capability) -> Result<CapResult, ErrorCode> { Api::capability(&mut self.engine, req) }
+}
+
+impl<P: Platform> Subject for Rig<P> {
+    fn shift_ui(&mut self) { (self.shift)(&self.engine.platform) }
+    fn open_dialog(&mut self) { (self.dialog)(&self.engine.platform) }
+}
