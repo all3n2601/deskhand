@@ -37,6 +37,51 @@ pub enum Action {
     /// Replace the element's whole value, then read it back to check. Where a backend cannot, it says
     /// `Unsupported` rather than approximating.
     SetValue(ElementId, String),
+    /// An accessibility action that moves no pointer and presses no key: scroll into view, focus, and
+    /// so on. See `Verb`.
+    Perform(ElementId, Verb),
+}
+
+/// What `Action::Perform` does to an element. Every one is delivered through the accessibility API
+/// (no pointer, no key events), so none of them can land on the wrong window or interleave with what
+/// the person is typing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verb {
+    ScrollToVisible,
+    Focus,
+    ShowMenu,
+    Increment,
+    Decrement,
+    /// Select `len` characters from character offset `start` (`len` 0 puts the caret there).
+    Select { start: usize, len: usize },
+}
+
+impl Verb {
+    /// The wire and trace spelling: `focus`, `scroll_to_visible`, `select:3:5`.
+    pub fn label(&self) -> String {
+        match self {
+            Verb::ScrollToVisible => "scroll_to_visible".into(),
+            Verb::Focus => "focus".into(),
+            Verb::ShowMenu => "show_menu".into(),
+            Verb::Increment => "increment".into(),
+            Verb::Decrement => "decrement".into(),
+            Verb::Select { start, len } => format!("select:{start}:{len}"),
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Verb> {
+        Some(match s {
+            "scroll_to_visible" => Verb::ScrollToVisible,
+            "focus" => Verb::Focus,
+            "show_menu" => Verb::ShowMenu,
+            "increment" => Verb::Increment,
+            "decrement" => Verb::Decrement,
+            _ => {
+                let mut p = s.strip_prefix("select:")?.splitn(2, ':');
+                Verb::Select { start: p.next()?.parse().ok()?, len: p.next()?.parse().ok()? }
+            }
+        })
+    }
 }
 
 /// Supplies elements for apps whose accessibility tree is empty (games, canvases, some Electron
@@ -86,4 +131,23 @@ pub trait Platform {
     }
     /// Permission and environment checks for `deskhand doctor`.
     fn diagnostics(&self) -> Vec<Check> { vec![] }
+}
+
+#[cfg(test)]
+mod verb_tests {
+    use super::Verb;
+
+    #[test]
+    fn every_verb_round_trips_through_its_label() {
+        for v in [Verb::ScrollToVisible, Verb::Focus, Verb::ShowMenu, Verb::Increment, Verb::Decrement, Verb::Select { start: 3, len: 5 }, Verb::Select { start: 0, len: 0 }] {
+            assert_eq!(Verb::parse(&v.label()), Some(v));
+        }
+    }
+
+    #[test]
+    fn nonsense_is_not_a_verb() {
+        for s in ["", "press", "select", "select:1", "select:a:b", "select:1:2:3", "select:-1:2", "Focus"] {
+            assert_eq!(Verb::parse(s), None, "{s:?}");
+        }
+    }
 }

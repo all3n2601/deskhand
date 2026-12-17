@@ -225,6 +225,10 @@ impl FakePlatform {
                 Ok(Outcome::new(format!("appended to {id}; verified"), true)
                     .with_diff(snippet(&old, 200), snippet(&new, 200)))
             }
+            Action::Perform(ElementId(id), verb) => {
+                tree.find_by_id(id).ok_or(ErrorCode::NotFound)?;
+                Ok(Outcome::new(format!("{} {id}; effect not read back", verb.label()), false).with_delivery("ax"))
+            }
             Action::SetValue(ElementId(id), text) => {
                 let node = tree.find_by_id_mut(id).ok_or(ErrorCode::NotFound)?;
                 if !matches!(node.role.as_str(), "AXTextArea" | "AXTextField") { return Err(ErrorCode::Unsupported); }

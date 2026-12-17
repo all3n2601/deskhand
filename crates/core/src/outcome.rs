@@ -20,11 +20,20 @@ pub struct Outcome {
     /// Set when self-heal acted on a different id than the one asked for: the id it was asked to use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub healed_from: Option<String>,
+    /// How the action reached the app, as the backend states it: `ax` (accessibility API, no pointer or
+    /// keys), later `event` (synthetic input). Absent where a backend does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<String>,
 }
 
 impl Outcome {
     pub fn new(summary: impl Into<String>, verified: bool) -> Self {
-        Self { summary: summary.into(), verified, before: None, after: None, elapsed_ms: 0, focus_stolen: false, healed_from: None }
+        Self { summary: summary.into(), verified, before: None, after: None, elapsed_ms: 0, focus_stolen: false, healed_from: None, delivery: None }
+    }
+
+    pub fn with_delivery(mut self, d: impl Into<String>) -> Self {
+        self.delivery = Some(d.into());
+        self
     }
 
     pub fn with_diff(mut self, before: impl Into<String>, after: impl Into<String>) -> Self {

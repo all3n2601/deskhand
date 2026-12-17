@@ -37,6 +37,7 @@ pub enum TraceAction {
     Click { id: String },
     AppendText { id: String, text: String },
     SetValue { id: String, text: String },
+    Perform { id: String, verb: String },
 }
 
 impl From<&Action> for TraceAction {
@@ -45,17 +46,21 @@ impl From<&Action> for TraceAction {
             Action::Click(ElementId(id)) => Self::Click { id: id.clone() },
             Action::AppendText(ElementId(id), text) => Self::AppendText { id: id.clone(), text: text.clone() },
             Action::SetValue(ElementId(id), text) => Self::SetValue { id: id.clone(), text: text.clone() },
+            Action::Perform(ElementId(id), v) => Self::Perform { id: id.clone(), verb: v.label() },
         }
     }
 }
 
-impl From<&TraceAction> for Action {
-    fn from(a: &TraceAction) -> Self {
-        match a {
+/// Fails only for a `Perform` verb this build does not know (a trace written by a newer one).
+impl TryFrom<&TraceAction> for Action {
+    type Error = ();
+    fn try_from(a: &TraceAction) -> Result<Self, ()> {
+        Ok(match a {
             TraceAction::Click { id } => Action::Click(ElementId(id.clone())),
             TraceAction::AppendText { id, text } => Action::AppendText(ElementId(id.clone()), text.clone()),
             TraceAction::SetValue { id, text } => Action::SetValue(ElementId(id.clone()), text.clone()),
-        }
+            TraceAction::Perform { id, verb } => Action::Perform(ElementId(id.clone()), deskhand_core::Verb::parse(verb).ok_or(())?),
+        })
     }
 }
 
@@ -254,7 +259,10 @@ pub fn replay<A: Api>(trace: &Trace, api: &mut A) -> Report {
     for s in &trace.steps {
         let got = match &s.op {
             Op::Tree { app } => to_res(&api.tree(app)),
-            Op::Act { app, action } => to_res(&api.act(app, &action.into())),
+            Op::Act { app, action } => match Action::try_from(action) {
+                Ok(a) => to_res(&api.act(app, &a)),
+                Err(()) => Res::Err("unsupported".into()),
+            },
         };
         if got != s.result {
             mismatches.push(Mismatch { step: s.i, expected: s.result.clone(), got });

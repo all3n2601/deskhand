@@ -1,6 +1,6 @@
 # Parity: Munim Computer Use vs deskhand-mcp vs deskhand
 
-The first column is Munim's tool list at release 0.18.0 (`docs/parity/munim-0.18.0-tools.txt`, read from his `windows-linux/src/tools.rs`; 42 tools, 21 desktop and 21 browser). The second says whether `deskhand-mcp` (our Swift fork, 56 tools) has an equivalent, judged by name. The third is this engine (the native MCP tools are `list_apps`, `read_tree`, `press`, `append_text`, `set_value`, `watch_events`, `doctor`, `metrics`; `--legacy-names` serves four `deskhand-mcp` names).
+The first column is Munim's tool list at release 0.18.0 (`docs/parity/munim-0.18.0-tools.txt`, read from his `windows-linux/src/tools.rs`; 42 tools, 21 desktop and 21 browser). The second says whether `deskhand-mcp` (our Swift fork, 56 tools) has an equivalent, judged by name. The third is this engine (the native MCP tools are `list_apps`, `read_tree`, `press`, `append_text`, `set_value`, `perform`, `watch_events`, `doctor`, `metrics`; `--legacy-names` serves four `deskhand-mcp` names).
 
 Two tests keep this page honest: every Munim tool and every native deskhand tool must appear in it (`crates/mcp/tests/parity.rs`), and our tool list is snapshotted so its text cannot change unnoticed. The ids in the last column are work packages in [roadmap.md](roadmap.md).
 
@@ -14,12 +14,12 @@ Status: **have** = equivalent, **partial** = part of it, **missing** = nothing y
 | `click` | yes | partial | `press` by id (accessibility). No coordinate click, double click | R1.3 |
 | `type_text` | yes | partial | `append_text` and `set_value` (verified). No typing at the caret | R1.2 |
 | `press_key` | yes | missing |  | R1.2 |
-| `scroll` | yes | missing |  | R1.1, R1.3 |
+| `scroll` | yes | partial | `perform scroll_to_visible` brings an element into view (macOS, accessibility only). No scrolling by amount | R1.3 |
 | `activate_app` | yes | missing |  | R3.5 |
 | `launch_app` | yes (as `open_app`) | missing |  | R3.5 |
 | `screenshot` | yes | missing |  | R2.5 |
 | `list_displays` | yes | missing |  | R3.6 |
-| `right_click` | yes | missing |  | R1.1, R1.3 |
+| `right_click` | yes | partial | `perform show_menu` opens an element's context menu through accessibility (macOS). No pointer right click | R1.3 |
 | `drag` | yes | missing |  | R1.3 |
 | `set_value` | yes | have | `set_value`: replace and read back (macOS, Windows; Linux and the browser say unsupported) | R1.5 |
 | `zoom` | yes | missing |  | R2.5 |
@@ -27,7 +27,7 @@ Status: **have** = equivalent, **partial** = part of it, **missing** = nothing y
 | `point_at` | no | not planned | a visual pointer overlay; low value for task success | R7 (P3) |
 | `wait` | yes | missing |  | R3.1, R3.2 |
 | `run_steps` | yes | missing |  | R3.4 |
-| `select_text` | yes | missing |  | R1.1 |
+| `select_text` | yes | partial | `perform select` with a character range, read back (macOS). Not on Windows or Linux | R1.5 |
 | `clipboard_read` | yes | missing |  | R3.7 |
 | `clipboard_write` | yes | missing |  | R3.7 |
 
@@ -58,7 +58,7 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 | `browser_close_all_tabs` | yes | missing |  | R6.1 |
 | `browser_navigate` | yes | missing |  | R6.1 |
 
-**Tally against Munim's 42:** 2 have, 8 partial, 31 missing, 1 not planned.
+**Tally against Munim's 42:** 2 have, 11 partial, 28 missing, 1 not planned.
 
 ## What deskhand has that Munim's tool list does not
 | deskhand | What it is |

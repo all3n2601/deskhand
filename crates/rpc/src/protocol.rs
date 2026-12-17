@@ -12,7 +12,9 @@ use std::sync::Arc;
 /// 0.5.0: `tree` takes an optional `menus` (default true, the old behaviour); false closes menus on the
 /// server, so they are neither read (macOS) nor sent (additive).
 /// 0.7.0: a tree node may carry `note` (set when a view is cut down to an open dialog; additive).
-pub const PROTOCOL_VERSION: &str = "0.7.0";
+/// 0.8.0: `act` accepts `{"type":"perform","id","verb"}` (verbs: scroll_to_visible, focus, show_menu, increment,
+/// decrement, select:START:LEN) and an outcome may carry `delivery` (additive).
+pub const PROTOCOL_VERSION: &str = "0.8.0";
 
 /// Largest accepted request line, in bytes.
 pub const MAX_LINE: usize = 1 << 20;
@@ -35,15 +37,21 @@ pub enum WireAction {
     Click { id: String },
     AppendText { id: String, text: String },
     SetValue { id: String, text: String },
+    Perform { id: String, verb: String },
 }
 
-impl From<WireAction> for Action {
-    fn from(a: WireAction) -> Self {
-        match a {
+impl TryFrom<WireAction> for Action {
+    type Error = String;
+    fn try_from(a: WireAction) -> Result<Self, String> {
+        Ok(match a {
             WireAction::Click { id } => Action::Click(ElementId(id)),
             WireAction::AppendText { id, text } => Action::AppendText(ElementId(id), text),
             WireAction::SetValue { id, text } => Action::SetValue(ElementId(id), text),
-        }
+            WireAction::Perform { id, verb } => Action::Perform(
+                ElementId(id),
+                deskhand_core::Verb::parse(&verb).ok_or_else(|| format!("unknown verb {verb:?}"))?,
+            ),
+        })
     }
 }
 
@@ -52,6 +60,7 @@ pub fn wire_action(a: &Action) -> Value {
         Action::Click(ElementId(id)) => json!({"type": "click", "id": id}),
         Action::AppendText(ElementId(id), text) => json!({"type": "append_text", "id": id, "text": text}),
         Action::SetValue(ElementId(id), text) => json!({"type": "set_value", "id": id, "text": text}),
+        Action::Perform(ElementId(id), v) => json!({"type": "perform", "id": id, "verb": v.label()}),
     }
 }
 
@@ -289,7 +298,11 @@ fn session_method<P: Platform>(hub: &mut Hub<P>, sid: &str, id: Value, method: &
         }
         "act" => {
             let a = parse!(ActParams);
-            reply!(hub.act(sid, &a.app, &a.action.into()))
+            let action = match Action::try_from(a.action) {
+                Ok(x) => x,
+                Err(m) => return err(id, INVALID_PARAMS, &format!("invalid params: {m}"), None),
+            };
+            reply!(hub.act(sid, &a.app, &action))
         }
         "lease.acquire" => {
             let l = parse!(LeaseParams);
@@ -375,6 +388,20 @@ mod tests {
         assert!(node.find_by_id("0.0.0.0").is_none());
         assert_eq!(node.find_by_id("0.0.0").unwrap().collapsed, 2);
         assert_eq!(node.find_by_id("1.0").unwrap().title, "Go", "ids are unchanged");
+    }
+
+    #[test]
+    fn perform_goes_over_the_wire_and_a_bad_verb_is_invalid_params() {
+        let (mut h, mut c) = opened();
+        call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":4,"method":"lease.acquire","params":{"app":"TextEdit","ttl_ms":5000}}"#);
+        let act = |verb: &str| format!(r#"{{"jsonrpc":"2.0","id":3,"method":"act","params":{{"app":"TextEdit","action":{{"type":"perform","id":"0.1","verb":"{verb}"}}}}}}"#);
+        let r = call(&mut h, &mut c, &act("focus"));
+        assert_eq!(r["result"]["delivery"], "ax", "{r}");
+        assert_eq!(r["result"]["verified"], false);
+        let r = call(&mut h, &mut c, &act("select:1:2"));
+        assert!(r["result"].is_object(), "{r}");
+        assert_eq!(call(&mut h, &mut c, &act("teleport"))["error"]["code"], INVALID_PARAMS);
+        assert_eq!(call(&mut h, &mut c, &act("select:x:1"))["error"]["code"], INVALID_PARAMS);
     }
 
     #[test]

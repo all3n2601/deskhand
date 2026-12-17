@@ -1,5 +1,5 @@
 use crate::backend::Backend;
-use deskhand_core::{quote, Action, Check, ElementId, ErrorCode, Event, EventKind, Node, Outcome};
+use deskhand_core::{quote, Action, Check, ElementId, ErrorCode, Event, EventKind, Node, Outcome, Verb};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -65,6 +65,20 @@ pub fn list() -> Value {
                 "return_state": {"type": "boolean", "description": "After acting, also return a fresh read of the app (menus closed), so one call both acts and shows the result."}
             }, "required": ["app", "text"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "perform",
+            "title": "Do an accessibility action on an element",
+            "description": "Do something to an element through the accessibility API, which moves no pointer, presses no keys and does not bring the app forward: `scroll_to_visible` (bring it into view), `focus` (give it keyboard focus, read back), `show_menu` (open its context menu), `increment` / `decrement` (sliders, steppers; the new value is read back), `select` (select `length` characters from character offset `start` of a text field; length 0 puts the caret there). The result says whether a read-back confirmed it.",
+            "inputSchema": {"type": "object", "properties": {
+                "app": app,
+                "id": {"type": "string", "description": "Element id from read_tree"},
+                "verb": {"type": "string", "enum": ["scroll_to_visible", "focus", "show_menu", "increment", "decrement", "select"]},
+                "start": {"type": "integer", "minimum": 0, "description": "With select: character offset where the selection starts"},
+                "length": {"type": "integer", "minimum": 0, "description": "With select: how many characters (0 = just the caret)"},
+                "return_state": {"type": "boolean", "description": "After acting, also return a fresh read of the app (menus closed), so one call both acts and shows the result."}
+            }, "required": ["app", "id", "verb"]},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}
         },
         {
             "name": "watch_events",
@@ -193,6 +207,7 @@ fn run_action<B: Backend>(b: &mut B, app: &str, action: Action, return_state: bo
 
 fn outcome_text(o: &Outcome) -> String {
     let mut s = format!("{} ({} ms, {}", o.summary, o.elapsed_ms, if o.verified { "verified" } else { "NOT verified" });
+    if let Some(d) = &o.delivery { s.push_str(&format!(", via {d}")); }
     if o.focus_stolen { s.push_str(", focus was stolen"); }
     s.push(')');
     if let (Some(b), Some(a)) = (&o.before, &o.after) {
@@ -223,6 +238,8 @@ struct TreeArgs { app: String, max_depth: Option<usize>, max_lines: Option<usize
 #[derive(Deserialize)]
 struct PressArgs { app: String, id: String, return_state: Option<bool> }
 #[derive(Deserialize)]
+struct PerformArgs { app: String, id: String, verb: String, start: Option<usize>, length: Option<usize>, return_state: Option<bool> }
+#[derive(Deserialize)]
 struct AppendArgs { app: String, text: String, id: Option<String>, role: Option<String>, title: Option<String>, return_state: Option<bool> }
 #[derive(Deserialize)]
 struct WatchArgs { app: String, seconds: Option<u64>, max_events: Option<usize>, kinds: Option<Vec<EventKind>> }
@@ -245,6 +262,17 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
             let id = match target_id(b, &a.app, a.id, a.role, a.title.as_deref()) { Ok(id) => id, Err(e) => return Some(e) };
             let action = if name == "set_value" { Action::SetValue(ElementId(id), a.text) } else { Action::AppendText(ElementId(id), a.text) };
             run_action(b, &a.app, action, a.return_state == Some(true))
+        }
+        "perform" => {
+            let a: PerformArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
+            let spelled = if a.verb == "select" { format!("select:{}:{}", a.start.unwrap_or(0), a.length.unwrap_or(0)) } else { a.verb.clone() };
+            let Some(verb) = Verb::parse(&spelled) else {
+                return Some(ToolResult::err(format!("error: invalid_input: unknown verb {:?}", a.verb)));
+            };
+            if a.verb == "select" && a.start.is_none() {
+                return Some(ToolResult::err("error: invalid_input: select needs `start` (and usually `length`)".into()));
+            }
+            run_action(b, &a.app, Action::Perform(ElementId(a.id), verb), a.return_state == Some(true))
         }
         "watch_events" => {
             let a: WatchArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };

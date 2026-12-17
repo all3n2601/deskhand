@@ -89,7 +89,7 @@ impl Platform for BrowserPlatform {
                 Ok(Outcome::new(format!("clicked {id}; effect not read back"), false))
             }
             // the extension has an append command only; replacing would be an approximation
-            Action::SetValue(..) => Err(ErrorCode::Unsupported),
+            Action::SetValue(..) | Action::Perform(..) => Err(ErrorCode::Unsupported),
             Action::AppendText(ElementId(id), text) => {
                 let (i, el) = split_id(id)?;
                 let tab = tab_for(&conn, i)?;
