@@ -15,9 +15,10 @@ use std::sync::Arc;
 /// 0.8.0: `act` accepts `{"type":"perform","id","verb"}` (verbs: scroll_to_visible, focus, show_menu, increment,
 /// decrement, select:START:LEN) and an outcome may carry `delivery` (additive).
 /// 0.9.0: `act` accepts `{"type":"type_text","text"}` and `{"type":"key","key"}`; error code `user_active` (additive).
+/// 0.12.0: tree nodes may carry `bounds` {x,y,w,h} in screen points (additive).
 /// 0.11.0: method `capability` (clipboard and window screenshots; additive).
 /// 0.10.0: `act` accepts `{"type":"launch","activate"}` and `{"type":"activate"}` (additive).
-pub const PROTOCOL_VERSION: &str = "0.11.0";
+pub const PROTOCOL_VERSION: &str = "0.12.0";
 
 /// Largest accepted request line, in bytes.
 pub const MAX_LINE: usize = 1 << 20;

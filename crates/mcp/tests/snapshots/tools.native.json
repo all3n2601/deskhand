@@ -26,6 +26,10 @@
           "description": "App name exactly as the OS shows it, e.g. \"TextEdit\"",
           "type": "string"
         },
+        "include_bounds": {
+          "description": "Add each element's place on screen to its line, ` @x,y wxh` in screen points (top-left corner and size). Costs more text; use it to relate the tree to a screenshot or to click by position.",
+          "type": "boolean"
+        },
         "include_menus": {
           "description": "Show everything: the contents of menus and elements scrolled out of view. By default each menu is closed (`AXMenu (+N hidden)`) and what is off-screen is left out, with a `(+N hidden)` on its parent; ids are the same either way.",
           "type": "boolean"
@@ -170,6 +174,36 @@
     },
     "name": "set_value",
     "title": "Replace the value of a text control"
+  },
+  {
+    "annotations": {
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "The smallest element whose bounds hold the screen point (x, y) in points, with its id, role, title and bounds. Use it to turn a spot in a `screenshot` (screen point = origin + pixel / scale) into an element you can act on. Only elements whose backend reports bounds can be found (macOS does).",
+    "inputSchema": {
+      "properties": {
+        "app": {
+          "description": "App name exactly as the OS shows it, e.g. \"TextEdit\"",
+          "type": "string"
+        },
+        "x": {
+          "type": "integer"
+        },
+        "y": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "app",
+        "x",
+        "y"
+      ],
+      "type": "object"
+    },
+    "name": "element_at",
+    "title": "What is at a screen position"
   },
   {
     "annotations": {

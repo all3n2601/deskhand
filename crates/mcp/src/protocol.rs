@@ -178,6 +178,26 @@ mod tests {
     }
 
     #[test]
+    fn element_at_and_bounds_work_on_a_tree_that_has_them() {
+        let mut win = deskhand_core::Node::new("0", "AXWindow").with_title("Doc");
+        win.bounds = Some(deskhand_core::Bounds::new(0, 0, 400, 300));
+        let mut btn = deskhand_core::Node::new("0.0", "AXButton").with_title("Go");
+        btn.bounds = Some(deskhand_core::Bounds::new(10, 10, 50, 20));
+        win.children = vec![btn];
+        let root = deskhand_core::Node::new("", "AXApplication").with_title("TextEdit").with_children(vec![win]);
+        let mut b = Local(Engine::new(FakePlatform::with_tree("TextEdit", root), Policy::deny(vec![])));
+        let (t, e) = tool(&mut b, "element_at", json!({"app": "TextEdit", "x": 20, "y": 15}));
+        assert!(!e && t == "[0.0] AXButton \"Go\" @10,10 50x20", "{t}");
+        let (t, _) = tool(&mut b, "element_at", json!({"app": "TextEdit", "x": 300, "y": 250}));
+        assert!(t.starts_with("[0] AXWindow"), "{t}");
+        assert!(tool(&mut b, "element_at", json!({"app": "TextEdit", "x": 900, "y": 900})).0.starts_with("nothing in TextEdit"));
+        let (plain, _) = tool(&mut b, "read_tree", json!({"app": "TextEdit"}));
+        assert!(!plain.contains('@'));
+        let (with, _) = tool(&mut b, "read_tree", json!({"app": "TextEdit", "include_bounds": true}));
+        assert!(with.contains("AXButton \"Go\" @10,10 50x20"), "{with}");
+    }
+
+    #[test]
     fn find_locates_elements_by_text_or_role_and_needs_a_question() {
         let mut b = backend();
         tool(&mut b, "set_value", json!({"app": "TextEdit", "role": "AXTextArea", "text": "Dear Alex, the invoice is attached."}));
@@ -316,7 +336,7 @@ mod tests {
         let r = call(&mut b, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
         let tools = r["result"]["tools"].as_array().unwrap();
         let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["list_apps", "read_tree", "press", "append_text", "set_value", "screenshot", "clipboard_read", "clipboard_write", "find", "read_text", "run_steps", "launch_app", "activate_app", "type_text", "press_key", "perform", "watch_events", "doctor", "metrics"]);
+        assert_eq!(names, ["list_apps", "read_tree", "press", "append_text", "set_value", "element_at", "screenshot", "clipboard_read", "clipboard_write", "find", "read_text", "run_steps", "launch_app", "activate_app", "type_text", "press_key", "perform", "watch_events", "doctor", "metrics"]);
         for t in tools {
             assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
             assert!(t["description"].as_str().unwrap().len() > 20);

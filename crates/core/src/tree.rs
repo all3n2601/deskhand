@@ -16,12 +16,35 @@ pub struct Node {
     /// subtree past the depth limit, or siblings cut by the node budget.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub collapsed: usize,
+    /// Where the element is on screen, in points, when the backend knows. Not shown in the text unless asked
+    /// for (it would cost a model a lot and rarely matters); it is what a click by position or a picture
+    /// needs, and lets any reader tell what is inside a window or a scrolled area.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<Bounds>,
     /// Something the reader must know about how this node was shown (set by `dialog_scoped`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
 
 fn is_zero(n: &usize) -> bool { *n == 0 }
+
+/// A rectangle in screen points: top-left corner and size, rounded to whole points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bounds {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Bounds {
+    pub fn new(x: i32, y: i32, w: i32, h: i32) -> Self { Self { x, y, w, h } }
+    /// The middle, which is where a click on this element belongs.
+    pub fn center(&self) -> (i32, i32) { (self.x + self.w / 2, self.y + self.h / 2) }
+    pub fn contains(&self, px: i32, py: i32) -> bool { px >= self.x && py >= self.y && px < self.x + self.w && py < self.y + self.h }
+    /// Whether any part of the two rectangles is shared.
+    pub fn overlaps(&self, o: &Bounds) -> bool { self.x < o.x + o.w && o.x < self.x + self.w && self.y < o.y + o.h && o.y < self.y + self.h }
+}
 
 /// Roles an agent can act on. Everything else is structure, shown only when it carries a label or a value.
 pub const INTERACTIVE_ROLES: &[&str] = &[
@@ -85,7 +108,7 @@ pub fn snippet(s: &str, max: usize) -> String {
 
 impl Node {
     pub fn new(id: impl Into<String>, role: impl Into<String>) -> Self {
-        Self { id: id.into(), role: role.into(), title: String::new(), value: None, children: vec![], collapsed: 0, note: None }
+        Self { id: id.into(), role: role.into(), title: String::new(), value: None, children: vec![], collapsed: 0, bounds: None, note: None }
     }
 
     pub fn with_title(mut self, t: impl Into<String>) -> Self { self.title = t.into(); self }
@@ -123,6 +146,20 @@ impl Node {
         }
         go(self, &needle, role, "", limit, &mut hits, &mut extra);
         (hits, extra)
+    }
+
+    /// The smallest element that holds this screen point and has bounds, with the chain of ancestors
+    /// that also hold it (outermost first). Elements without bounds are passed through, so a backend that
+    /// only knows some bounds still answers with what it knows. `None` if nothing holds the point.
+    pub fn at_point(&self, x: i32, y: i32) -> Option<&Node> {
+        fn go(n: &Node, x: i32, y: i32) -> Option<&Node> {
+            let inside = n.bounds.is_none_or(|b| b.contains(x, y));
+            if !inside { return None; }
+            let deeper = n.children.iter().filter_map(|c| go(c, x, y))
+                .min_by_key(|c| c.bounds.map_or(i64::MAX, |b| i64::from(b.w) * i64::from(b.h)));
+            deeper.or(n.bounds.is_some().then_some(n))
+        }
+        go(self, x, y)
     }
 
     /// Every node with exactly this role and title, in tree order.
@@ -231,7 +268,10 @@ impl Node {
     }
 
     /// One node as a line, without indentation or newline: `[id] role "title" = "value" (+N hidden)`.
-    fn line(&self) -> String {
+    fn line(&self) -> String { self.line_with(false) }
+
+    /// `line`, and with `bounds` the element's place on screen: ` @x,y wxh`.
+    fn line_with(&self, bounds: bool) -> String {
         let mut s = format!("[{}] {}", self.id, self.role);
         if !self.title.is_empty() {
             s.push(' ');
@@ -244,6 +284,7 @@ impl Node {
         if self.collapsed > 0 {
             s.push_str(&format!(" (+{} hidden)", self.collapsed));
         }
+        if let (true, Some(b)) = (bounds, &self.bounds) { s.push_str(&format!(" @{},{} {}x{}", b.x, b.y, b.w, b.h)); }
         if let Some(n) = &self.note { s.push_str(&format!(" -- {n}")); }
         s
     }
@@ -265,9 +306,12 @@ impl Node {
     /// What a model should read: `render` without the lines that say nothing (unlabelled groups, scroll
     /// areas, cells). Ids are explicit paths, so leaving a line out changes no id; its children are
     /// shown one level up. The root is always shown.
-    pub fn render_view(&self) -> String {
+    pub fn render_view(&self) -> String { self.render_view_with(false) }
+
+    /// `render_view`, with each element's bounds on its line when `bounds` is set.
+    pub fn render_view_with(&self, bounds: bool) -> String {
         let mut out = String::new();
-        self.view_into(0, true, &mut out);
+        self.view_into(0, true, bounds, &mut out);
         out
     }
 
@@ -317,12 +361,12 @@ impl Node {
         out
     }
 
-    fn view_into(&self, depth: usize, root: bool, out: &mut String) {
+    fn view_into(&self, depth: usize, root: bool, bounds: bool, out: &mut String) {
         if self.foldable() {
             let segs = self.row_segments(&mut |n, _| INTERACTIVE_ROLES.contains(&n.role.as_str()).then(|| format!("[{}]", n.id)));
             if root || self.informative() || !segs.is_empty() {
                 out.push_str(&"  ".repeat(depth));
-                out.push_str(&self.line());
+                out.push_str(&self.line_with(bounds));
                 if !segs.is_empty() { out.push_str(": "); out.push_str(&segs.join(", ")); }
                 out.push('\n');
             }
@@ -331,11 +375,11 @@ impl Node {
         let show = root || self.informative();
         if show {
             out.push_str(&"  ".repeat(depth));
-            out.push_str(&self.line());
+            out.push_str(&self.line_with(bounds));
             out.push('\n');
         }
         for c in &self.children {
-            c.view_into(if show { depth + 1 } else { depth }, false, out);
+            c.view_into(if show { depth + 1 } else { depth }, false, bounds, out);
         }
     }
 
@@ -440,6 +484,46 @@ mod tests {
         assert!(t.search(Some("zzz"), None, 5).0.is_empty());
         let mut v = Node::new("0", "AXTextArea"); v.value = Some("Hello World".into());
         assert_eq!(Node::new("", "AXApplication").with_children(vec![v]).search(Some("world"), None, 5).0.len(), 1, "values are searched too");
+    }
+
+    fn placed() -> Node {
+        let b = |x, y, w, h| Bounds::new(x, y, w, h);
+        let mut win = Node::new("0", "AXWindow").with_title("Doc");
+        win.bounds = Some(b(100, 100, 600, 400));
+        let mut ok = Node::new("0.0", "AXButton").with_title("OK"); ok.bounds = Some(b(600, 450, 80, 30));
+        let mut area = Node::new("0.1", "AXScrollArea"); area.bounds = Some(b(110, 140, 580, 300));
+        let mut text = Node::new("0.1.0", "AXTextArea"); text.bounds = Some(b(110, 140, 560, 300));
+        area.children = vec![text];
+        win.children = vec![ok, area];
+        Node::new("", "AXApplication").with_children(vec![win])
+    }
+
+    #[test]
+    fn bounds_helpers() {
+        let b = Bounds::new(10, 20, 100, 50);
+        assert_eq!(b.center(), (60, 45));
+        assert!(b.contains(10, 20) && b.contains(109, 69) && !b.contains(110, 20) && !b.contains(9, 20));
+        assert!(b.overlaps(&Bounds::new(100, 60, 50, 50)) && !b.overlaps(&Bounds::new(110, 20, 5, 5)), "touching edges do not overlap");
+    }
+
+    #[test]
+    fn at_point_finds_the_smallest_element_there() {
+        let t = placed();
+        assert_eq!(t.at_point(620, 460).unwrap().id, "0.0", "the button");
+        assert_eq!(t.at_point(200, 200).unwrap().id, "0.1.0", "the text area inside the scroll area");
+        assert_eq!(t.at_point(685, 200).unwrap().id, "0.1", "the scroll area's own strip");
+        assert_eq!(t.at_point(105, 105).unwrap().id, "0", "the window's frame");
+        assert!(t.at_point(5, 5).is_none(), "outside everything");
+        assert!(Node::new("", "AXApplication").at_point(1, 1).is_none(), "no bounds anywhere, no answer");
+    }
+
+    #[test]
+    fn bounds_show_only_when_asked_and_are_not_sent_when_absent() {
+        let t = placed();
+        assert!(!t.render_view().contains('@'));
+        assert!(t.render_view_with(true).contains("[0.0] AXButton \"OK\" @600,450 80x30"), "{}", t.render_view_with(true));
+        assert!(!serde_json::to_string(&sample()).unwrap().contains("bounds"));
+        assert!(serde_json::to_string(&t).unwrap().contains(r#""bounds":{"x":100"#));
     }
 
     fn with_sheet() -> Node {

@@ -2,7 +2,7 @@
 //! Element ids are child-index paths from the app root, e.g. "0.2.1".
 use deskhand_core::{Action, Check, ErrorCode, Key, Mods, Named, Node, Outcome, Platform};
 #[cfg(target_os = "macos")]
-use deskhand_core::{child_id, parse_path, snippet, CapResult, Capability, Image, ElementId, Event, EventKind, EventSink, FocusEvent, Subscription, Verb};
+use deskhand_core::{child_id, parse_path, snippet, Bounds, CapResult, Capability, Image, ElementId, Event, EventKind, EventSink, FocusEvent, Subscription, Verb};
 
 /// Safety valve: stop walking after this many nodes (huge web views).
 #[cfg(target_os = "macos")]
@@ -1394,6 +1394,7 @@ impl Platform for MacPlatform {
             *budget = budget.saturating_sub(1);
             let child_clip = if menus { None } else { clip_for_children(depth, &f.role, f.frame, clip) };
             let mut node = Node::new(id.clone(), f.role.clone());
+            node.bounds = f.frame.map(|r| Bounds::new(r.x.round() as i32, r.y.round() as i32, r.w.round() as i32, r.h.round() as i32));
             node.title = pick_label(f.title, f.description);
             node.value = value_text(&f.role, f.subrole.as_deref(), f.value);
             let skip = (!menus && f.role == "AXMenu") || depth >= MAX_DEPTH;
