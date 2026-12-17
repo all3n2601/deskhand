@@ -196,7 +196,10 @@ impl<P: Platform> Hub<P> {
         self.audit.append(intent)?;
 
         self.engine.set_actor(sid);
+        let policy = self.session(sid)?.policy.clone();
+        self.engine.set_actor_policy(Some(policy)); // names in a focus note follow this session's policy
         let r = self.engine.act(app, action);
+        self.engine.set_actor_policy(None);
         if r.is_ok() {
             if let Some(l) = self.leases.get_mut(app) {
                 // activity renews: for as long as was asked if that is longer than the default, else the default
@@ -343,6 +346,28 @@ mod tests {
         h.act(&a, "TextEdit", &append("0.1", "x")).unwrap();
         clock.advance(5 * 60_000); // far beyond the 30 s default
         assert!(h.act(&a, "TextEdit", &append("0.1", "y")).is_ok(), "the 10-minute lease is still held");
+    }
+
+    #[test]
+    fn a_sessions_focus_note_follows_that_sessions_policy_and_is_not_shown_to_other_sessions() {
+        use crate::FocusEvent;
+        let (mut h, _, _) = hub();
+        let a = h.open_session("a", Policy::deny(vec!["Zen".into()])).unwrap();
+        let b = h.open_session("b", Policy::deny(vec![])).unwrap();
+        h.lease(&a, "TextEdit", None).unwrap();
+        h.act(&a, "TextEdit", &append("0.1", "x")).unwrap(); // action 1, by a
+        h.platform().queue_focus_event(FocusEvent::Stolen { seq: 1, app: "TextEdit".into(), from: "Notes [pid 5]".into(), to: "Zen [pid 9]".into(), after_ms: 90 });
+        // b cannot take a's lease, but it can ask about its own: nothing of a's is in what b is told
+        assert_eq!(h.metrics(&b).unwrap().focus_steals, 1, "counted for the daemon");
+        h.release(&a, "TextEdit").unwrap();
+        h.lease(&b, "TextEdit", None).unwrap();
+        let ob = h.act(&b, "TextEdit", &append("0.1", "y")).unwrap();
+        assert!(!ob.summary.contains("[focus:"), "{}", ob.summary);
+        h.release(&b, "TextEdit").unwrap();
+        h.lease(&a, "TextEdit", None).unwrap();
+        let oa = h.act(&a, "TextEdit", &append("0.1", "z")).unwrap();
+        assert!(oa.summary.contains("another app came to the front 90 ms after the previous action (it had been Notes)"), "{}", oa.summary);
+        assert!(!oa.summary.contains("Zen"), "{}", oa.summary);
     }
 
     #[test]

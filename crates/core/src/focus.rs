@@ -147,14 +147,20 @@ impl FocusWatch {
         None
     }
 
-    /// The backend tried the restore. A refusal is reported at once; a success is confirmed by a later
-    /// `sample` that sees the old app in front again.
+    /// The backend tried the restore and says whether the old app is now in front (it must check, not just
+    /// report that the request was accepted). Reported at once either way: a restore can take longer than
+    /// the window, and must not then be called a failure.
     pub fn restore_result(&mut self, ok: bool) {
-        if ok { return; }
         if let Some(a) = self.active.as_mut() {
             if a.restoring {
                 a.restoring = false;
-                if let Some(b) = a.before.clone() { self.events.push(FocusEvent::RestoreFailed { seq: a.seq, to: b }); }
+                let Some(to) = a.before.clone() else { return };
+                if ok {
+                    a.reported = None; // a second steal after this one is a new event
+                    self.events.push(FocusEvent::Restored { seq: a.seq, to });
+                } else {
+                    self.events.push(FocusEvent::RestoreFailed { seq: a.seq, to });
+                }
             }
         }
     }
@@ -199,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_hands_the_front_back_once_and_confirms_when_it_took_effect() {
+    fn restore_hands_the_front_back_once_and_records_the_result_the_backend_verified() {
         let (mut w, t0) = watch(true);
         w.end(t0 + MS(20));
         let cmd = w.sample(t0 + MS(100), Some("Zen"), Some(MS(60_000)));
@@ -211,6 +217,7 @@ mod tests {
         let ev = w.take_events();
         assert!(matches!(ev[0], FocusEvent::Stolen { after_ms: 80, .. }), "{ev:?}");
         assert_eq!(ev[1], FocusEvent::Restored { seq: 7, to: "Notes".into() });
+        assert_eq!(ev.len(), 2, "one steal, one restore, nothing counted twice: {ev:?}");
     }
 
     #[test]
@@ -276,13 +283,25 @@ mod tests {
         assert!(w.sample(t0 + MS(100), Some("Zen"), idle).is_some());
         w.restore_result(false);
         assert!(w.take_events().contains(&FocusEvent::RestoreFailed { seq: 7, to: "Notes".into() }));
-        // asked, said yes, but the front never came back
+        // asked, and the backend never answered (its thread died): when the window closes it is a failure
         let (mut w, t0) = watch(true);
         w.end(t0 + MS(20));
         assert!(w.sample(t0 + MS(100), Some("Zen"), idle).is_some());
-        w.restore_result(true);
         w.sample(t0 + MS(20) + GRACE + MS(10), Some("Zen"), idle);
         assert!(w.take_events().contains(&FocusEvent::RestoreFailed { seq: 7, to: "Notes".into() }));
+    }
+
+    #[test]
+    fn a_restore_that_succeeds_after_the_window_closed_is_still_a_success() {
+        let (mut w, t0) = watch(true);
+        w.end(t0 + MS(20));
+        let idle = Some(MS(60_000));
+        assert!(w.sample(t0 + MS(400), Some("Zen"), idle).is_some());
+        // the backend took 1.2 s to bring it back, so the window has closed by the time it answers
+        w.restore_result(true);
+        let ev = w.take_events();
+        assert_eq!(ev.last(), Some(&FocusEvent::Restored { seq: 7, to: "Notes".into() }), "{ev:?}");
+        assert!(!ev.iter().any(|e| matches!(e, FocusEvent::RestoreFailed { .. })));
     }
 
     #[test]

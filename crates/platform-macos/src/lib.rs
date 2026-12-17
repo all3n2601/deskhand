@@ -112,13 +112,28 @@ mod ax {
     use std::os::raw::c_int;
 
     type Ref = *const c_void;
+
+    #[repr(C)]
+    struct ProcessSerialNumber { high: u32, low: u32 }
+
+    /// Pid of the frontmost app, from the same Launch Services record `lsappinfo front` prints, in about
+    /// 0.2 ms and with no subprocess. (The classic Process Manager call: deprecated, still the one that is
+    /// always right. The system-wide accessibility read of the focused app fails for Electron apps, and the
+    /// topmost window is the wrong answer when the front app has no window on this Space.)
+    pub fn front_pid() -> Option<i32> {
+        let mut psn = ProcessSerialNumber { high: 0, low: 0 };
+        let mut pid: c_int = 0;
+        // SAFETY: both calls only write into the values we pass.
+        let ok = unsafe { GetFrontProcess(&mut psn) == 0 && GetProcessPID(&psn, &mut pid) == 0 };
+        (ok && pid > 0).then_some(pid)
+    }
     pub type ObserverCallback = extern "C" fn(observer: Ref, element: Ref, notification: Ref, refcon: *mut c_void);
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
         fn AXIsProcessTrusted() -> bool;
         fn AXUIElementCreateApplication(pid: c_int) -> Ref;
-        fn AXUIElementCreateSystemWide() -> Ref;
-        fn AXUIElementGetPid(el: Ref, pid: *mut c_int) -> i32;
+        fn GetFrontProcess(psn: *mut ProcessSerialNumber) -> i32;
+        fn GetProcessPID(psn: *const ProcessSerialNumber, pid: *mut c_int) -> i32;
         fn AXUIElementSetMessagingTimeout(el: Ref, seconds: f32) -> i32;
         fn AXUIElementCopyMultipleAttributeValues(el: Ref, names: Ref, options: u32, values: *mut Ref) -> i32;
         fn AXValueGetTypeID() -> usize;
@@ -137,7 +152,6 @@ mod ax {
     extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
         fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
-        fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> Ref;
     }
 
     /// Seconds since the user last touched the keyboard or mouse (any input event, as the hardware
@@ -148,29 +162,6 @@ mod ax {
         const ANY_INPUT_EVENT: u32 = u32::MAX;
         let s = unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, ANY_INPUT_EVENT) };
         (s.is_finite() && s >= 0.0).then_some(s)
-    }
-
-    /// Owner of the topmost ordinary window on screen: the app a person would say is in front. The
-    /// system-wide accessibility read above fails for some apps (error -25204 with an Electron app in
-    /// front), and this works for them. About 1 ms; needs no permission for owner pids.
-    pub fn front_window_owner_pid() -> Option<i32> {
-        use core_foundation::dictionary::CFDictionary;
-        use core_foundation::number::CFNumber;
-        const ON_SCREEN_ONLY: u32 = 1;
-        const EXCLUDE_DESKTOP_ELEMENTS: u32 = 16;
-        let list = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP_ELEMENTS, 0) };
-        if list.is_null() { return None; }
-        let list = unsafe { CFArray::<*const c_void>::wrap_under_create_rule(list as _) };
-        let (k_layer, k_pid) = (CFString::new("kCGWindowLayer"), CFString::new("kCGWindowOwnerPID"));
-        let number = |d: &CFDictionary<*const c_void, *const c_void>, k: &CFString| -> Option<i32> {
-            let v = d.find(k.as_concrete_TypeRef() as *const c_void)?;
-            unsafe { CFNumber::wrap_under_get_rule(*v as _) }.to_i32()
-        };
-        for i in 0..list.len() {
-            let d = unsafe { CFDictionary::<*const c_void, *const c_void>::wrap_under_get_rule(*list.get(i)? as _) };
-            if number(&d, &k_layer) == Some(0) { return number(&d, &k_pid).filter(|p| *p > 0); }
-        }
-        None
     }
 
     pub fn set_bool(el: &CFType, name: &str, v: bool) -> bool {
@@ -193,16 +184,6 @@ mod ax {
         // Set on the application element, this applies to every element reached from it.
         unsafe { AXUIElementSetMessagingTimeout(r, MESSAGING_TIMEOUT_SECS) };
         Some(unsafe { CFType::wrap_under_create_rule(r) })
-    }
-
-    /// Pid of the app that has keyboard focus, read from the accessibility server (no subprocess).
-    pub fn focused_app_pid() -> Option<i32> {
-        let sys = unsafe { AXUIElementCreateSystemWide() };
-        if sys.is_null() { return None; }
-        let sys = unsafe { CFType::wrap_under_create_rule(sys) };
-        let app = attr(&sys, "AXFocusedApplication")?;
-        let mut pid: c_int = 0;
-        (unsafe { AXUIElementGetPid(app.as_CFTypeRef(), &mut pid) } == 0 && pid > 0).then_some(pid)
     }
 
     /// An attribute that holds a number, text or boolean, as what it is.
@@ -391,13 +372,12 @@ fn bundle_names(path: &str) -> Vec<String> {
     path.split('/').filter_map(|c| c.strip_suffix(".app")).filter(|n| !n.is_empty()).map(String::from).collect()
 }
 
-/// The frontmost app as `name [pid N]`, read from the accessibility server in well under a millisecond.
-/// `lsappinfo` (two subprocesses, about 8 ms) is the fallback when that read is refused.
+/// The frontmost app as `name [pid N]`, read in-process in about 0.2 ms. `lsappinfo` (two subprocesses,
+/// about 8 ms) is the fallback if that call fails.
 #[cfg(target_os = "macos")]
 fn frontmost_app() -> Option<String> {
-    // fast to slow: the accessibility server, the window list (for apps whose accessibility read fails),
-    // then `lsappinfo`
-    if let Some(pid) = ax::focused_app_pid().or_else(ax::front_window_owner_pid) {
+    // Launch Services in-process (0.2 ms), else the same data through `lsappinfo`
+    if let Some(pid) = ax::front_pid() {
         return Some(format!("{} [pid {pid}]", exe_name(pid).unwrap_or_else(|| "?".into())));
     }
     frontmost_via_lsappinfo()
@@ -410,12 +390,70 @@ fn pid_from_identity(identity: &str) -> Option<i32> {
     identity.rsplit_once(" [pid ")?.1.strip_suffix(']')?.parse().ok().filter(|p| *p > 0)
 }
 
-/// Bring the app named by a frontmost identity back to the front, through its accessibility `AXFrontmost`
-/// attribute (no subprocess, no extra framework). True if the app accepted.
+/// Ask Cocoa to activate a process (`NSRunningApplication activateWithOptions:`), the way deskhand-mcp
+/// does, through the Objective-C runtime directly so no extra crate is needed. Some apps ignore
+/// `AXFrontmost` (it is accepted and nothing happens; seen with Chrome) and honour this one.
+#[cfg(target_os = "macos")]
+mod cocoa {
+    use std::ffi::{c_char, c_void};
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {}
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    /// `NSApplicationActivateIgnoringOtherApps`: needed from a process that is not itself in front.
+    const IGNORING_OTHER_APPS: usize = 1 << 1;
+
+    /// True if the app was found and the request was accepted (not that it took effect).
+    pub fn activate(pid: i32) -> bool {
+        // SAFETY: standard objc_msgSend calls with the argument types the selectors take; the pool
+        // frees the autoreleased NSRunningApplication on this thread.
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let found = (|| {
+                let cls = objc_getClass(c"NSRunningApplication".as_ptr());
+                if cls.is_null() { return false; }
+                let find: extern "C" fn(*mut c_void, *mut c_void, i32) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+                let app = find(cls, sel_registerName(c"runningApplicationWithProcessIdentifier:".as_ptr()), pid);
+                if app.is_null() { return false; }
+                let go: extern "C" fn(*mut c_void, *mut c_void, usize) -> bool = std::mem::transmute(objc_msgSend as *const ());
+                go(app, sel_registerName(c"activateWithOptions:".as_ptr()), IGNORING_OTHER_APPS)
+            })();
+            objc_autoreleasePoolPop(pool);
+            found
+        }
+    }
+}
+
+/// Wait up to `ms` for `pid` to be the frontmost app.
+#[cfg(target_os = "macos")]
+fn wait_for_front(pid: i32, ms: u64) -> bool {
+    let t = std::time::Instant::now();
+    loop {
+        if ax::front_pid() == Some(pid) { return true; }
+        if t.elapsed().as_millis() as u64 >= ms { return false; }
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+}
+
+/// Bring the app named by a frontmost identity back to the front, and say whether it actually is. First the
+/// accessibility `AXFrontmost` attribute (about 12 ms when it works), then Cocoa's activate for the apps
+/// that accept the first and ignore it. Each is judged by looking at who is in front afterwards, not by
+/// what the call returned.
 #[cfg(target_os = "macos")]
 fn bring_to_front(identity: &str) -> bool {
     let Some(pid) = pid_from_identity(identity) else { return false };
-    ax::app_root(pid).is_some_and(|app| ax::set_bool(&app, "AXFrontmost", true))
+    if ax::app_root(pid).is_some_and(|app| ax::set_bool(&app, "AXFrontmost", true)) && wait_for_front(pid, 60) {
+        return true;
+    }
+    cocoa::activate(pid) && wait_for_front(pid, 400)
 }
 
 /// The thread that watches the front app while an action's window is open, and acts on the `FocusWatch`'s
@@ -942,6 +980,28 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    /// The front app we report must be the one Launch Services reports. A window-based guess passed
+    /// every other test and was wrong whenever the front app had no window on the current Space.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_front_app_is_the_one_launch_services_names() {
+        let ls_pid = || -> Option<i32> {
+            let o = std::process::Command::new("lsappinfo").arg("front").output().ok()?;
+            let asn = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if !asn.starts_with("ASN:") { return None; }
+            let i = std::process::Command::new("lsappinfo").args(["info", "-only", "pid", &asn]).output().ok()?;
+            let t = String::from_utf8_lossy(&i.stdout).to_string();
+            t.split_once("pid = ")?.1.split_whitespace().next()?.parse().ok()
+        };
+        // the user may switch apps between the two reads: agree once in a few tries
+        let agreed = (0..6).any(|_| {
+            let (a, b) = (ls_pid(), frontmost_app().as_deref().and_then(pid_from_identity));
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            a.is_none() || a == b // no GUI session (CI): nothing to compare
+        });
+        assert!(agreed, "our front app disagrees with Launch Services");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn user_idle_time_is_readable() {

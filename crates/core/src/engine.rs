@@ -15,8 +15,12 @@ pub struct Engine<P: Platform> {
     act_seq: u64,
     /// Actions whose steal was already counted when the action returned (so a later event is not a second one).
     counted_steals: Vec<u64>,
-    /// What the focus watch saw since the last result, to be told with the next one.
-    focus_notes: Vec<String>,
+    /// Which actor started each recent action, so a focus event is told to that actor and nobody else.
+    seq_actor: Vec<(u64, String)>,
+    /// Focus events not yet told: (the actor whose action they belong to, the event).
+    focus_pending: Vec<(String, FocusEvent)>,
+    /// The acting session's own policy (set by the daemon per call), applied to the names in a note.
+    actor_policy: Option<Policy>,
     /// The last tree this engine served for each app: what an id was *supposed* to mean.
     served: HashMap<(String, String), (Node, bool)>,
     /// Whose reads `served` keeps apart: the daemon sets this to the session before each call, so one
@@ -51,7 +55,7 @@ fn look_alikes<'a>(tree: &'a Node, role: &str, title: &str) -> Vec<(&'a Node, Ve
 
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
-        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], focus_notes: vec![], served: HashMap::new(), actor: String::new(), pixels: None }
+        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, served: HashMap::new(), actor: String::new(), pixels: None }
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -61,8 +65,16 @@ impl<P: Platform> Engine<P> {
 
     fn key(&self, app: &str) -> (String, String) { (self.actor.clone(), app.to_string()) }
 
-    /// Forget what a session last read (it closed).
-    pub fn forget_actor(&mut self, who: &str) { self.served.retain(|(a, _), _| a != who); }
+    /// Forget what a session last read and any focus note it was owed (it closed).
+    pub fn forget_actor(&mut self, who: &str) {
+        self.served.retain(|(a, _), _| a != who);
+        self.focus_pending.retain(|(a, _)| a != who);
+        self.seq_actor.retain(|(_, a)| a != who);
+    }
+
+    /// The policy of whoever is calling now, beyond the engine's own: a note about the front app names
+    /// only apps this policy allows. `None` = no extra narrowing.
+    pub fn set_actor_policy(&mut self, p: Option<Policy>) { self.actor_policy = p; }
 
     /// Opt in to self-heal: before each element action, re-read the app and, if the element the
     /// agent meant has moved, act on it where it is now. Costs one extra tree read per action.
@@ -77,31 +89,55 @@ impl<P: Platform> Engine<P> {
         self
     }
 
-    /// Collect what the platform's focus watch saw since last time: count it, and keep a note to say.
+    /// Collect what the platform's focus watch saw since last time: count it, and queue it for the actor
+    /// whose action it belongs to.
     fn absorb_focus(&mut self) {
-        let plain = |s: &str| s.split_once(" [").map_or(s, |(n, _)| n).to_string();
         for e in self.platform.focus_events() {
-            match e {
-                FocusEvent::Stolen { seq, from, to, after_ms, .. } => {
+            let seq = match &e {
+                FocusEvent::Stolen { seq, .. } | FocusEvent::Restored { seq, .. }
+                | FocusEvent::RestoreFailed { seq, .. } | FocusEvent::UserTookOver { seq } => *seq,
+            };
+            match &e {
+                FocusEvent::Stolen { after_ms, .. } => {
                     if !self.counted_steals.contains(&seq) {
                         self.metrics.focus_steals += 1;
-                        if after_ms > 0 { self.metrics.late_focus_steals += 1; }
+                        if *after_ms > 0 { self.metrics.late_focus_steals += 1; }
                         self.counted_steals.push(seq);
                         if self.counted_steals.len() > 64 { self.counted_steals.remove(0); }
                     }
-                    self.focus_notes.push(format!("{} came to the front {after_ms} ms after the previous action (it had been {})", plain(&to), plain(&from)));
                 }
-                FocusEvent::Restored { to, .. } => {
-                    self.metrics.focus_restored += 1;
-                    self.focus_notes.push(format!("the front was handed back to {}", plain(&to)));
-                }
-                FocusEvent::RestoreFailed { to, .. } => {
-                    self.metrics.focus_restore_failures += 1;
-                    self.focus_notes.push(format!("could not hand the front back to {}", plain(&to)));
-                }
-                FocusEvent::UserTookOver { .. } => {}
+                FocusEvent::Restored { .. } => self.metrics.focus_restored += 1,
+                FocusEvent::RestoreFailed { .. } => self.metrics.focus_restore_failures += 1,
+                FocusEvent::UserTookOver { .. } => continue,
+            }
+            // an event whose action is no longer remembered (or whose actor left) has nobody to tell
+            if let Some((_, who)) = self.seq_actor.iter().find(|(s, _)| *s == seq) {
+                self.focus_pending.push((who.clone(), e));
             }
         }
+    }
+
+    /// An app's name for a note, or "another app" if the actor is not allowed to know about it. The names a
+    /// note carries are the front app's, which the actor could not otherwise see.
+    fn visible_name(&self, identity: &str) -> String {
+        let name = identity.split_once(" [").map_or(identity, |(n, _)| n);
+        let allowed = self.permits(&self.policy, name) && self.actor_policy.as_ref().is_none_or(|p| self.permits(p, name));
+        if allowed { name.to_string() } else { "another app".to_string() }
+    }
+
+    /// The notes owed to the current actor, taken out of the queue; other actors' stay for them.
+    fn take_focus_notes(&mut self) -> Vec<String> {
+        let me = self.actor.clone();
+        let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.focus_pending).into_iter().partition(|(a, _)| *a == me);
+        self.focus_pending = others;
+        mine.into_iter().filter_map(|(_, e)| match e {
+            FocusEvent::Stolen { from, to, after_ms, .. } => Some(format!(
+                "{} came to the front {after_ms} ms after the previous action (it had been {})",
+                self.visible_name(&to), self.visible_name(&from))),
+            FocusEvent::Restored { to, .. } => Some(format!("the front was handed back to {}", self.visible_name(&to))),
+            FocusEvent::RestoreFailed { to, .. } => Some(format!("could not hand the front back to {}", self.visible_name(&to))),
+            FocusEvent::UserTookOver { .. } => None,
+        }).collect()
     }
 
     /// After a press that did not visibly change which app is in front, wait this long and look once more.
@@ -218,6 +254,8 @@ impl<P: Platform> Engine<P> {
         let before = self.platform.frontmost();
         self.act_seq += 1;
         let seq = self.act_seq;
+        self.seq_actor.push((seq, self.actor.clone()));
+        if self.seq_actor.len() > 64 { self.seq_actor.remove(0); }
         self.platform.focus_begin(app, seq, before.as_deref());
         let t0 = Instant::now();
         let result = self.platform.act(app, action);
@@ -236,7 +274,7 @@ impl<P: Platform> Engine<P> {
             self.metrics.focus_steals += 1;
             self.counted_steals.push(seq);
         }
-        let notes = std::mem::take(&mut self.focus_notes);
+        let notes = self.take_focus_notes();
         match result {
             Ok(mut o) => {
                 o.elapsed_ms = ms;
@@ -454,10 +492,52 @@ mod heal_tests {
     }
 
     #[test]
+    fn a_focus_note_goes_to_the_session_whose_action_it_belongs_to_and_to_nobody_else() {
+        let mut e = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![]));
+        e.set_actor("a");
+        e.act("TextEdit", &click("0.0")).unwrap(); // action 1, by a
+        e.platform.queue_focus_event(stolen(1, 200));
+        e.set_actor("b");
+        let b = e.act("TextEdit", &click("0.0")).unwrap(); // action 2, by b
+        assert!(!b.summary.contains("[focus:"), "b must not learn what happened to a's action: {}", b.summary);
+        assert_eq!(e.metrics.focus_steals, 1, "but it is still counted");
+        e.set_actor("a");
+        let a = e.act("TextEdit", &click("0.0")).unwrap();
+        assert!(a.summary.contains("Zen came to the front 200 ms"), "a is told: {}", a.summary);
+        // a session that left is owed nothing, and its queue is dropped
+        e.platform.queue_focus_event(stolen(3, 50)); // belongs to a's action 3
+        e.forget_actor("a");
+        e.set_actor("a");
+        assert!(!e.act("TextEdit", &click("0.0")).unwrap().summary.contains("[focus:"));
+    }
+
+    #[test]
+    fn a_focus_note_names_only_apps_the_session_may_know_about() {
+        // Zen is blocked for this session, and Notes is not
+        let mut e = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![]));
+        e.set_actor("a");
+        e.set_actor_policy(Some(Policy::deny(vec!["Zen".into()])));
+        e.act("TextEdit", &click("0.0")).unwrap();
+        e.platform.queue_focus_event(stolen(1, 120)); // Zen came forward, it had been Notes
+        e.platform.queue_focus_event(FocusEvent::Restored { seq: 1, to: "Zen [pid 9]".into() });
+        let o = e.act("TextEdit", &click("0.0")).unwrap();
+        assert!(!o.summary.contains("Zen"), "a blocked app's name must not reach the session: {}", o.summary);
+        assert!(o.summary.contains("another app came to the front 120 ms after the previous action (it had been Notes)"), "{}", o.summary);
+        assert!(o.summary.contains("the front was handed back to another app"), "{}", o.summary);
+        // the daemon's own policy applies too, whoever is asking
+        let mut e = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec!["Notes".into()]));
+        e.act("TextEdit", &click("0.0")).unwrap();
+        e.platform.queue_focus_event(stolen(1, 10));
+        let o = e.act("TextEdit", &click("0.0")).unwrap();
+        assert!(o.summary.contains("(it had been another app)") && o.summary.contains("Zen came to the front"), "{}", o.summary);
+    }
+
+    #[test]
     fn failed_restores_are_counted_and_a_user_takeover_is_silent() {
         let mut e = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![]));
+        e.act("TextEdit", &click("0.0")).unwrap(); // action 1
         e.platform.queue_focus_event(FocusEvent::RestoreFailed { seq: 1, to: "Notes".into() });
-        e.platform.queue_focus_event(FocusEvent::UserTookOver { seq: 2 });
+        e.platform.queue_focus_event(FocusEvent::UserTookOver { seq: 1 });
         let m = e.metrics_now();
         assert_eq!((m.focus_restore_failures, m.focus_steals), (1, 0));
         let o = e.act("TextEdit", &click("0.0")).unwrap();
