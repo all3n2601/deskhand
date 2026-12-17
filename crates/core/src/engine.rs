@@ -101,6 +101,22 @@ fn risky_target(action: &Action) -> Option<&str> {
     }
 }
 
+/// Whether what an action returned to the model carries text the app wrote: the values before and after a
+/// change, or the title of a menu item it chose. (Taint guard: anything model-visible that came from an
+/// app's text counts as reading that app.)
+fn outcome_shows_app_text(action: &Action, o: &Outcome) -> bool {
+    o.before.is_some() || o.after.is_some() || matches!(action, Action::Menu { .. })
+}
+
+/// Whether a plan shows the model labels, values or menu titles from the app it read.
+fn plan_shows_app_text(action: &Action, p: &Plan) -> bool {
+    match action {
+        Action::Menu { .. } => true,
+        Action::Undo => !p.summary.starts_with("nothing to undo"),
+        _ => p.target.is_some(),
+    }
+}
+
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
         Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels: None, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, guards: Guards::default() }
@@ -315,6 +331,7 @@ impl<P: Platform> Engine<P> {
             None => Ok(()),
             Some(h) => {
                 self.metrics.risky_blocks += 1;
+                self.note_app_text(app); // the refusal quotes the control's label: the app's text
                 self.last_detail = Some(if by_taint {
                     format!("{}. Pressing it was refused because this session read content from {} and the taint guard (--taint-guard enforce) raised the risky-action gate to deny; ask the person to do it, or to lift the guard with --taint-guard off or by starting a new session", h.explain(), self.guards.state.cross_names(&self.actor))
                 } else {
@@ -535,6 +552,7 @@ impl<P: Platform> Engine<P> {
                 self.metrics.risky_reads += reads;
                 if let Ok(Some(h)) = hit {
                     self.metrics.taint_warnings += 1;
+                    self.note_app_text(app); // the warning quotes the label
                     warnings.push(format!("taint warning: this session read content from {}, and --taint-guard enforce would have refused this press: {}", self.guards.state.cross_names(&self.actor), h.explain()));
                 }
             }
@@ -598,6 +616,8 @@ impl<P: Platform> Engine<P> {
                     self.metrics.unverified_actions += 1;
                 }
                 if !warnings.is_empty() { o.summary = format!("{} [{}]", o.summary, warnings.join("; ")); }
+                // what the outcome shows the model (the value it changed, the menu title it chose) is the app's text
+                if outcome_shows_app_text(action, &o) { self.note_app_text(app); }
                 Ok(o)
             }
             Err(e) => {
@@ -716,6 +736,12 @@ impl<P: Platform> Engine<P> {
         if !self.guards.shadow.is_off() { self.shadow_policy(app, "read"); }
     }
 
+    /// The session was shown text the app wrote, by something other than a read tool.
+    fn note_app_text(&mut self, app: &str) {
+        let names = self.names_of(app);
+        self.note_read(Source::App(names));
+    }
+
     /// The session was shown content from `src`: the guard (and the shadow guard, with its own state) note it.
     fn note_read(&mut self, src: Source) {
         let actor = self.actor.clone();
@@ -823,21 +849,25 @@ impl<P: Platform> Engine<P> {
     /// reading anything, a press the raised risky gate would refuse is a refused plan (`risky_blocked`), and
     /// in warn mode either is a note. The same checks `act` makes, nothing is changed.
     pub fn plan(&mut self, app: &str, action: &Action) -> Result<Plan, ErrorCode> {
-        if !self.guards.tracks() || !self.permits(&self.policy, app) { return self.plan_base(app, action); }
+        let guarded = self.guards.tracks() && self.permits(&self.policy, app);
         let mode = self.guards.taint.mode;
         let mut note = None;
-        if let Some(c) = self.guards.state.check_act(&self.actor, &self.names_of(app)) {
-            let doing = format!("{} in {}", action_verb(action), shown(app));
-            if mode == TaintMode::Enforce {
-                let mut p = Plan::refused(app, action, ErrorCode::Tainted, format!("this session read content from {}, so it may not act anywhere else for the rest of the session; nothing was read or done", c.names()));
-                p.notes.push("the person can lift this with --taint-guard off, or by starting a new session".into());
-                return Ok(p);
+        if guarded {
+            if let Some(c) = self.guards.state.check_act(&self.actor, &self.names_of(app)) {
+                let doing = format!("{} in {}", action_verb(action), shown(app));
+                if mode == TaintMode::Enforce {
+                    let mut p = Plan::refused(app, action, ErrorCode::Tainted, format!("this session read content from {}, so it may not act anywhere else for the rest of the session; nothing was read or done", c.names()));
+                    p.notes.push("the person can lift this with --taint-guard off, or by starting a new session".into());
+                    return Ok(p);
+                }
+                note = Some(format!("taint warning: this session read content from {}; to {doing} would be refused by --taint-guard enforce", c.names()));
             }
-            note = Some(format!("taint warning: this session read content from {}; to {doing} would be refused by --taint-guard enforce", c.names()));
         }
         let mut p = self.plan_base(app, action)?;
+        // a plan shows labels and values from the app it read: that is a read of the app, however it ends
+        let shows = plan_shows_app_text(action, &p); // (a refused plan names no element, so a blocked app shows nothing)
         if let Some(n) = note { p.notes.push(n); }
-        if p.verdict != crate::PlanVerdict::Refused && self.guards.state.is_tainted(&self.actor) {
+        if guarded && p.verdict != crate::PlanVerdict::Refused && self.guards.state.is_tainted(&self.actor) {
             if let Some(meant) = risky_target(action) {
                 let target = p.healed_to.clone().unwrap_or_else(|| meant.to_string());
                 let (hit, reads) = self.risky_lookup(app, Some(meant), &target);
@@ -846,12 +876,14 @@ impl<P: Platform> Engine<P> {
                     if mode == TaintMode::Enforce {
                         let mut r = Plan::refused(app, action, ErrorCode::RiskyBlocked, format!("{}: the taint guard raised the risky-action gate to deny because this session read content from {}", h.explain(), self.guards.state.cross_names(&self.actor)));
                         r.target = p.target.take();
-                        return Ok(r);
+                        p = r;
+                    } else {
+                        p.notes.push(format!("taint warning: --taint-guard enforce would refuse this press: {}", h.explain()));
                     }
-                    p.notes.push(format!("taint warning: --taint-guard enforce would refuse this press: {}", h.explain()));
                 }
             }
         }
+        if shows { self.note_app_text(app); }
         Ok(p)
     }
 }

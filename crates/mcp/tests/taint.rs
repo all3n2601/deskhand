@@ -53,6 +53,13 @@ fn reads() -> Vec<(&'static str, &'static str, Value)> {
         ("wait_for an element", "wait_for", json!({"app": "Mail", "condition": "element_appears", "role": "AXButton", "title": "Archive", "timeout_seconds": 1})),
         ("wait_for a window count", "wait_for", json!({"app": "Mail", "condition": "window_count", "count": 1, "timeout_seconds": 1})),
         ("menu_list", "menu_list", json!({"app": "Mail"})),
+        ("append_text: the result shows before and after", "append_text", json!({"app": "Mail", "id": "0.1", "text": " reply"})),
+        ("set_value: the result shows before and after", "set_value", json!({"app": "Mail", "id": "0.1", "text": "reply"})),
+        ("menu_action: the result names the menu item", "menu_action", json!({"app": "Mail", "path": ["File", "Save"]})),
+        ("a dry run of press shows the element's label", "press", json!({"app": "Mail", "id": "0.2", "dry_run": true})),
+        ("a dry run of menu_action shows the menu path", "menu_action", json!({"app": "Mail", "path": ["File", "Save"], "dry_run": true})),
+        ("run_steps dry run shows each label", "run_steps", json!({"dry_run": true, "steps": [{"tool": "press", "app": "Mail", "id": "0.2"}]})),
+        ("run_steps whose steps show values", "run_steps", json!({"steps": [{"tool": "append_text", "app": "Mail", "id": "0.1", "text": "x"}]})),
         ("press with return_state", "press", json!({"app": "Mail", "id": "0.2", "return_state": true})),
         ("press with state_mode delta", "press", json!({"app": "Mail", "id": "0.2", "return_state": true, "state_mode": "delta"})),
         ("press with expect", "press", json!({"app": "Mail", "id": "0.2", "expect": {"element_exists": {"role": "AXButton", "title": "Archive"}}})),
@@ -80,7 +87,11 @@ fn things_that_show_no_content_taint_nothing() {
         ("doctor", "doctor", json!({})),
         ("read of a neutral app", "read_tree", json!({"app": "TextEdit"})),
         ("clipboard write", "clipboard_write", json!({"text": "x"})),
-        ("a dry run in Mail", "press", json!({"app": "Mail", "id": "0.2", "dry_run": true})),
+        ("launch_app returns no app text", "launch_app", json!({"app": "Mail"})),
+        ("activate_app returns no app text", "activate_app", json!({"app": "Mail"})),
+        ("press_key returns no app text", "press_key", json!({"app": "Mail", "key": "return"})),
+        ("a press that reports nothing back", "press", json!({"app": "Mail", "id": "0.2"})),
+        ("a dry run of type_text names no element", "type_text", json!({"app": "Mail", "text": "x", "dry_run": true})),
     ] {
         let mut b = backend(TaintMode::Enforce);
         call(&mut b, tool, args);

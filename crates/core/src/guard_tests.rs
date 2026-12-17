@@ -16,7 +16,7 @@ fn mail_tree() -> Node {
 
 fn desk() -> FakeDesktop {
     FakeDesktop::new()
-        .with("Mail", FakePlatform::with_tree("Mail", mail_tree()))
+        .with("Mail", FakePlatform::with_tree("Mail", mail_tree()).with_menus(vec![FakeMenu::menu("File", vec![FakeMenu::item("Save")])]))
         .with("Safari", FakePlatform::new("Safari"))
         .with("Terminal", FakePlatform::new("Terminal"))
         .with("TextEdit", FakePlatform::new("TextEdit"))
@@ -127,8 +127,9 @@ fn which_reads_taint_a_session() {
         ("a screenshot of a neutral app", Box::new(|e| { e.capability(&Capability::Screenshot { app: "TextEdit".into(), max_side: None }).unwrap(); }), false),
         ("the list of apps", Box::new(|e| { e.apps().unwrap(); }), false),
         ("a read of an app that is not there", Box::new(|e| assert_eq!(e.tree("Safari2").unwrap_err(), ErrorCode::NotFound)), false),
-        ("a plan", Box::new(|e| { e.plan("Mail", &click("0.2")).unwrap(); }), false),
-        ("an action in the app (its outcome is not a read of the page)", Box::new(|e| { e.act("Mail", &click("0.2")).unwrap(); }), false),
+        ("a plan that names an element (its label is the app's text)", Box::new(|e| { e.plan("Mail", &click("0.2")).unwrap(); }), true),
+        ("a plan that names no element", Box::new(|e| { e.plan("Mail", &type_text("x")).unwrap(); }), false),
+        ("a press whose outcome carries no app text", Box::new(|e| { e.act("Mail", &click("0.2")).unwrap(); }), false),
     ];
     for (name, read, taints) in reads {
         let mut e = engine(TaintMode::Enforce);
@@ -277,6 +278,137 @@ fn a_refused_action_is_not_waited_for_when_a_settle_was_asked() {
     assert!(t0.elapsed() < std::time::Duration::from_millis(50), "refused before the baseline listen: {:?}", t0.elapsed());
     assert_eq!(e.platform.app("Terminal").unwrap().bus().subscriber_count(), 0);
     assert_eq!(e.metrics.taint_refusals, 1, "counted once");
+}
+
+
+// ---------------------------------------------------------------- anything model-visible that came from an app counts as a read
+
+/// Whether `run` (done in an untainted session) taints it: the next action in another app is refused.
+fn taints(setup: impl FnOnce() -> Engine<FakeDesktop>, run: impl FnOnce(&mut Engine<FakeDesktop>)) -> bool {
+    let mut e = setup();
+    run(&mut e);
+    e.act("Terminal", &type_text("x")) == Err(ErrorCode::Tainted)
+}
+
+fn mail_with_checkbox() -> FakeDesktop {
+    let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_title("Inbox").with_children(vec![
+        Node::new("", "AXCheckBox").with_title("Unread").with_value("true"),
+        Node::new("", "AXTextArea").with_value(""),
+        Node::new("", "AXButton").with_title("Send"),
+    ])]);
+    t.assign_ids();
+    FakeDesktop::new().with("Mail", FakePlatform::with_tree("Mail", t)).with("Terminal", FakePlatform::new("Terminal"))
+}
+
+#[test]
+fn an_action_outcome_that_carries_the_apps_values_is_a_read_of_that_app() {
+    let in_mail = |a: Action| move |e: &mut Engine<FakeDesktop>| { e.act("Mail", &a).unwrap(); };
+    let append = Action::AppendText(ElementId("0.1".into()), " reply".into());
+    let set = Action::SetValue(ElementId("0.1".into()), "reply".into());
+    assert!(taints(|| engine(TaintMode::Enforce), in_mail(append.clone())), "append_text: before and after are the app's text");
+    assert!(taints(|| engine(TaintMode::Enforce), in_mail(set)), "set_value");
+    assert!(taints(|| Engine::new(mail_with_checkbox(), Policy::deny(vec![])).with_taint(taint(TaintMode::Enforce)), in_mail(click("0.0"))), "a press that reports the value it flipped");
+    assert!(taints(|| engine(TaintMode::Enforce), in_mail(Action::Menu { path: vec!["File".into(), "Save".into()] })), "menu_action echoes the menu title it chose");
+    // undo: its own outcome carries the restored value (counted again: a read each time)
+    let mut e = engine(TaintMode::Enforce);
+    e.act("Mail", &append).unwrap();
+    let before = e.metrics.taint_reads;
+    e.act("Mail", &Action::Undo).unwrap();
+    assert_eq!(e.metrics.taint_reads, before + 1, "undo");
+}
+
+#[test]
+fn an_action_outcome_with_no_app_text_is_not_a_read() {
+    for (name, a) in [
+        ("launch", Action::Launch { activate: false }),
+        ("activate", Action::Activate),
+        ("press_key", Action::Key("return".into())),
+        ("a press that reports nothing back", click("0.2")),
+        ("perform focus", Action::Perform(ElementId("0.1".into()), Verb::Focus)),
+        ("hover", Action::Pointer(Pointer::Hover { at: Spot::Element(ElementId("0.0".into())) })),
+    ] {
+        assert!(!taints(|| engine(TaintMode::Enforce), |e| { e.act("Mail", &a).unwrap(); }), "{name}");
+    }
+}
+
+#[test]
+fn the_action_that_returned_the_text_is_not_refused_but_the_next_one_elsewhere_is() {
+    let mut e = engine(TaintMode::Enforce);
+    assert!(e.act("Mail", &Action::AppendText(ElementId("0.1".into()), "x".into())).is_ok());
+    assert_eq!(e.act("Terminal", &type_text("x")).unwrap_err(), ErrorCode::Tainted);
+    assert!(e.act("Mail", &click("0.2")).is_ok(), "inside the app it read");
+}
+
+#[test]
+fn a_refusal_that_quotes_a_label_is_a_read_of_that_app() {
+    // a plain `--risky deny` refusal names the label of the control: that is the app's text
+    let mut e = Engine::new(desk(), Policy::deny(vec![])).with_taint(taint(TaintMode::Enforce)).with_risky(RiskyMode::Deny);
+    assert_eq!(e.act("Mail", &click("0.0")).unwrap_err(), ErrorCode::RiskyBlocked);
+    assert!(e.take_detail().unwrap().contains("\"Send\""), "the label reached the caller");
+    assert_eq!(e.act("Terminal", &type_text("x")).unwrap_err(), ErrorCode::Tainted);
+    // a harmless refusal that quotes nothing of the app does not: a policy block
+    let mut p = Engine::new(desk(), Policy::deny(vec!["Mail".into()])).with_taint(taint(TaintMode::Enforce));
+    assert_eq!(p.act("Mail", &click("0.0")).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(p.act("Terminal", &type_text("x")).is_ok());
+}
+
+#[test]
+fn a_plan_that_shows_the_apps_labels_or_values_is_a_read_of_that_app() {
+    let plan_in_mail = |a: Action| move |e: &mut Engine<FakeDesktop>| { e.plan("Mail", &a).unwrap(); };
+    for (name, a) in [
+        ("press", click("0.2")),
+        ("append_text", Action::AppendText(ElementId("0.1".into()), "x".into())),
+        ("set_value", Action::SetValue(ElementId("0.1".into()), "x".into())),
+        ("perform", Action::Perform(ElementId("0.2".into()), Verb::Focus)),
+        ("menu_action (the menu path it would choose)", Action::Menu { path: vec!["File".into(), "Save".into()] }),
+        ("a press the raised gate would refuse (the label is quoted)", click("0.0")),
+    ] {
+        assert!(taints(|| engine(TaintMode::Enforce), plan_in_mail(a)), "{name}");
+    }
+    for (name, a) in [("type_text", type_text("x")), ("press_key", Action::Key("return".into())), ("launch", Action::Launch { activate: false }), ("an element that is not there", click("9.9")), ("an undo with nothing to undo", Action::Undo)] {
+        assert!(!taints(|| engine(TaintMode::Enforce), plan_in_mail(a)), "{name}");
+    }
+    // an undo plan that shows the title and the values it would restore
+    let mut e = engine(TaintMode::Enforce);
+    e.act("Mail", &Action::AppendText(ElementId("0.1".into()), "x".into())).unwrap();
+    let before = e.metrics.taint_reads;
+    e.plan("Mail", &Action::Undo).unwrap();
+    assert_eq!(e.metrics.taint_reads, before + 1, "undo plan");
+    // a plan that was refused before anything was read shows nothing
+    let mut r = Engine::new(desk(), Policy::deny(vec!["Mail".into()])).with_taint(taint(TaintMode::Enforce));
+    assert_eq!(r.plan("Mail", &click("0.2")).unwrap().code.as_deref(), Some("policy_blocked"));
+    assert!(r.act("Terminal", &type_text("x")).is_ok());
+    let mut t = engine(TaintMode::Enforce);
+    t.tree("Safari").unwrap();
+    let reads = t.metrics.taint_reads;
+    assert_eq!(t.plan("Mail", &click("0.2")).unwrap().code.as_deref(), Some("tainted"));
+    assert_eq!(t.metrics.taint_reads, reads, "a tainted refusal reads and shows nothing");
+}
+
+#[test]
+fn in_warn_mode_a_warning_that_quotes_another_apps_label_is_a_read_of_that_app_too() {
+    let mut e = engine(TaintMode::Warn);
+    e.tree("Safari").unwrap();
+    let before = e.metrics.taint_reads;
+    let o = e.act("Mail", &click("0.0")).unwrap(); // Send, in an app the session has not read
+    assert!(o.summary.contains("\"Send\""), "{}", o.summary);
+    assert_eq!(e.metrics.taint_reads, before + 1);
+    e.act("Safari", &click("0.0")).unwrap();
+    assert!(e.platform.tree("Terminal").is_ok());
+    // Mail is now one of the apps it read: acting in Safari alone is no longer "inside"
+    assert!(e.act("Safari", &click("0.0")).unwrap().summary.contains("taint warning"));
+}
+
+#[test]
+fn the_shadow_taint_rule_counts_the_same_paths() {
+    let mut e = shadowed(|e| e, taint_only());
+    e.act("Mail", &Action::AppendText(ElementId("0.1".into()), "x".into())).unwrap();
+    e.act("Terminal", &type_text("hi")).unwrap();
+    assert_eq!(e.take_shadow_hits()[0].what, "type text in Terminal after reading Mail");
+    let mut p = shadowed(|e| e, taint_only());
+    p.plan("Mail", &click("0.2")).unwrap();
+    p.act("Terminal", &type_text("hi")).unwrap();
+    assert_eq!(p.take_shadow_hits().len(), 1);
 }
 
 // ---------------------------------------------------------------- warn mode
