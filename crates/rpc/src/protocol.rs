@@ -14,7 +14,8 @@ use std::sync::Arc;
 /// 0.7.0: a tree node may carry `note` (set when a view is cut down to an open dialog; additive).
 /// 0.8.0: `act` accepts `{"type":"perform","id","verb"}` (verbs: scroll_to_visible, focus, show_menu, increment,
 /// decrement, select:START:LEN) and an outcome may carry `delivery` (additive).
-pub const PROTOCOL_VERSION: &str = "0.8.0";
+/// 0.9.0: `act` accepts `{"type":"type_text","text"}` and `{"type":"key","key"}`; error code `user_active` (additive).
+pub const PROTOCOL_VERSION: &str = "0.9.0";
 
 /// Largest accepted request line, in bytes.
 pub const MAX_LINE: usize = 1 << 20;
@@ -38,6 +39,8 @@ pub enum WireAction {
     AppendText { id: String, text: String },
     SetValue { id: String, text: String },
     Perform { id: String, verb: String },
+    TypeText { text: String },
+    Key { key: String },
 }
 
 impl TryFrom<WireAction> for Action {
@@ -51,6 +54,8 @@ impl TryFrom<WireAction> for Action {
                 ElementId(id),
                 deskhand_core::Verb::parse(&verb).ok_or_else(|| format!("unknown verb {verb:?}"))?,
             ),
+            WireAction::TypeText { text } => Action::TypeText(text),
+            WireAction::Key { key } => Action::Key(key),
         })
     }
 }
@@ -61,6 +66,8 @@ pub fn wire_action(a: &Action) -> Value {
         Action::AppendText(ElementId(id), text) => json!({"type": "append_text", "id": id, "text": text}),
         Action::SetValue(ElementId(id), text) => json!({"type": "set_value", "id": id, "text": text}),
         Action::Perform(ElementId(id), v) => json!({"type": "perform", "id": id, "verb": v.label()}),
+        Action::TypeText(text) => json!({"type": "type_text", "text": text}),
+        Action::Key(key) => json!({"type": "key", "key": key}),
     }
 }
 

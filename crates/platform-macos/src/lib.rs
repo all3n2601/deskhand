@@ -1,6 +1,6 @@
 //! macOS Accessibility backend. Written from Apple's public AX docs.
 //! Element ids are child-index paths from the app root, e.g. "0.2.1".
-use deskhand_core::{Action, Check, ErrorCode, Node, Outcome, Platform};
+use deskhand_core::{Action, Check, ErrorCode, Key, Mods, Named, Node, Outcome, Platform};
 #[cfg(target_os = "macos")]
 use deskhand_core::{child_id, parse_path, snippet, ElementId, Event, EventKind, EventSink, FocusEvent, Subscription, Verb};
 
@@ -170,6 +170,45 @@ mod ax {
     extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
         fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+        fn CGEventSourceCreate(state: i32) -> Ref;
+        fn CGEventCreateKeyboardEvent(source: Ref, keycode: u16, down: bool) -> Ref;
+        fn CGEventSetFlags(event: Ref, flags: u64);
+        fn CGEventKeyboardSetUnicodeString(event: Ref, len: usize, s: *const u16);
+        fn CGEventPostToPid(pid: c_int, event: Ref);
+    }
+
+    /// One key press (down then up) delivered to a process, not to whoever is in front. `unicode` makes the
+    /// event type exactly those characters whatever the keyboard layout; otherwise `keycode` is pressed.
+    /// Returns false if the event could not be made.
+    pub fn post_key(pid: i32, keycode: u16, flags: u64, unicode: Option<&[u16]>) -> bool {
+        const HID_SYSTEM_STATE: i32 = 1;
+        // SAFETY: every ref comes from a Create call and is released by the wrapper; the string buffer
+        // outlives the calls that read it.
+        unsafe {
+            let src = CGEventSourceCreate(HID_SYSTEM_STATE);
+            let src = if src.is_null() { None } else { Some(CFType::wrap_under_create_rule(src)) };
+            let sref = src.as_ref().map_or(std::ptr::null(), |s| s.as_CFTypeRef());
+            for down in [true, false] {
+                let ev = CGEventCreateKeyboardEvent(sref, keycode, down);
+                if ev.is_null() { return false; }
+                let ev = CFType::wrap_under_create_rule(ev);
+                CGEventSetFlags(ev.as_CFTypeRef(), flags);
+                if let Some(u) = unicode { CGEventKeyboardSetUnicodeString(ev.as_CFTypeRef(), u.len(), u.as_ptr()); }
+                CGEventPostToPid(pid, ev.as_CFTypeRef());
+            }
+        }
+        true
+    }
+
+    /// The selection of a text element as (location, length) in UTF-16 units.
+    pub fn selected_range(el: &CFType) -> Option<(usize, usize)> {
+        #[repr(C)] #[derive(Default)] struct Range { location: isize, length: isize }
+        const CF_RANGE: u32 = 4;
+        let v = attr(el, "AXSelectedTextRange")?;
+        let mut r = Range::default();
+        // SAFETY: `v` is a live AXValue and `r` has the layout of a CFRange.
+        let ok = unsafe { AXValueGetValue(v.as_CFTypeRef(), CF_RANGE, &mut r as *mut Range as *mut c_void) };
+        (ok && r.location >= 0 && r.length >= 0).then_some((r.location as usize, r.length as usize))
     }
 
     /// Seconds since the user last touched the keyboard or mouse (any input event, as the hardware
@@ -786,6 +825,187 @@ fn utf16_range(text: &str, start: usize, len: usize) -> Option<(isize, isize, St
     Some((before as isize, picked.encode_utf16().count() as isize, picked))
 }
 
+/// `text` with `len` UTF-16 units from `at` replaced by `ins`: what a text field holds after an insert at
+/// its caret. `None` if the range is outside the text or cuts a character in half.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn splice_utf16(old: &str, at: usize, len: usize, ins: &str) -> Option<String> {
+    let u: Vec<u16> = old.encode_utf16().collect();
+    let end = at.checked_add(len)?;
+    if end > u.len() { return None; }
+    let mut out: Vec<u16> = u[..at].to_vec();
+    out.extend(ins.encode_utf16());
+    out.extend_from_slice(&u[end..]);
+    String::from_utf16(&out).ok().filter(|_| String::from_utf16(&u[..at]).is_ok() && String::from_utf16(&u[end..]).is_ok())
+}
+
+/// How recently the person must have been idle before we send input, and how long we wait for that.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const YIELD_IDLE_SECS: f64 = 0.35;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const YIELD_MAX_WAIT_MS: u64 = 5000;
+
+/// Whether input may go out now given how long the person has been idle. If the idle time cannot be read
+/// we go ahead (nothing to compare with); the focus guard has the same rule.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn idle_enough(idle: Option<f64>) -> bool { idle.is_none_or(|s| s >= YIELD_IDLE_SECS) }
+
+/// Hold until the person has stopped using the keyboard and mouse, for at most `YIELD_MAX_WAIT_MS`.
+/// Input from us must never be mixed into their keystrokes (it would land in the wrong place or turn their
+/// shortcut into something else), so after the wait we give up and send nothing.
+#[cfg(target_os = "macos")]
+fn yield_to_human() -> Result<(), ErrorCode> {
+    let start = std::time::Instant::now();
+    loop {
+        if idle_enough(ax::user_idle_secs()) { return Ok(()); }
+        if start.elapsed().as_millis() as u64 >= YIELD_MAX_WAIT_MS { return Err(ErrorCode::UserActive); }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// US-layout key codes (the codes are positions on the keyboard, so a shortcut on another layout may
+/// press a different letter; plain text does not depend on this because it goes as characters).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mac_keycode(key: Key) -> Option<u16> {
+    Some(match key {
+        Key::Named(n) => match n {
+            Named::Return => 36, Named::Tab => 48, Named::Space => 49, Named::Backspace => 51, Named::Escape => 53,
+            Named::Delete => 117, Named::Home => 115, Named::End => 119, Named::PageUp => 116, Named::PageDown => 121,
+            Named::Left => 123, Named::Right => 124, Named::Down => 125, Named::Up => 126,
+            Named::F(n) => *[122u16, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111].get(usize::from(n).checked_sub(1)?)?,
+        },
+        Key::Char(c) => match c {
+            'a' => 0, 's' => 1, 'd' => 2, 'f' => 3, 'h' => 4, 'g' => 5, 'z' => 6, 'x' => 7, 'c' => 8, 'v' => 9,
+            'b' => 11, 'q' => 12, 'w' => 13, 'e' => 14, 'r' => 15, 'y' => 16, 't' => 17,
+            '1' => 18, '2' => 19, '3' => 20, '4' => 21, '6' => 22, '5' => 23, '=' => 24, '9' => 25, '7' => 26,
+            '-' => 27, '8' => 28, '0' => 29, ']' => 30, 'o' => 31, 'u' => 32, '[' => 33, 'i' => 34, 'p' => 35,
+            'l' => 37, 'j' => 38, '\'' => 39, 'k' => 40, ';' => 41, '\\' => 42, ',' => 43, '/' => 44,
+            'n' => 45, 'm' => 46, '.' => 47, '`' => 50,
+            _ => return None,
+        },
+    })
+}
+
+/// Whether a chord only works when its app is in front: command shortcuts, which go through the menu bar.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn needs_front(m: Mods) -> bool { m.cmd }
+
+/// CGEvent modifier flags.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mac_flags(m: Mods) -> u64 {
+    (if m.cmd { 0x100000 } else { 0 }) | (if m.shift { 0x20000 } else { 0 }) | (if m.ctrl { 0x40000 } else { 0 }) | (if m.alt { 0x80000 } else { 0 })
+}
+
+/// The element that has the keyboard focus in an app.
+#[cfg(target_os = "macos")]
+fn focused_element(app: &str) -> Result<(i32, core_foundation::base::CFType), ErrorCode> {
+    if !ax::trusted() { return Err(ErrorCode::PermissionDenied); }
+    let pid = pid_of(app).ok_or(ErrorCode::NotFound)?;
+    let root = ax::app_root(pid).ok_or(ErrorCode::NotFound)?;
+    let el = ax::attr(&root, "AXFocusedUIElement").ok_or(ErrorCode::NotFound)?;
+    Ok((pid, el))
+}
+
+/// Insert text at the caret of the app's focused control. First through accessibility (replaces the
+/// selection, keeps undo and rich text, read back exactly); if the control refuses, as key events typed
+/// as characters. Held back while the person is using the keyboard or mouse.
+#[cfg(target_os = "macos")]
+fn type_at_caret(app: &str, text: &str) -> Result<Outcome, ErrorCode> {
+    if text.is_empty() { return Err(ErrorCode::InvalidInput); }
+    let (pid, el) = focused_element(app)?;
+    let f = ax::facts(&el);
+    if is_secure(&f.role, f.subrole.as_deref()) { return Err(ErrorCode::Unsupported); } // passwords are for the human
+    yield_to_human()?;
+    let old = ax::string_attr(&el, "AXValue");
+    // tier 1: accessibility insert, when the control exposes its value and its selection
+    if let (Some(old), Some((at, len))) = (old.as_deref(), ax::selected_range(&el)) {
+        if let Some(want) = splice_utf16(old, at, len, text) {
+            if ax::set_string(&el, "AXSelectedText", text) {
+                match ax::string_attr(&el, "AXValue") {
+                    Some(v) if v == want => {
+                        return Ok(Outcome::new(format!("typed {} characters at the caret; verified", text.chars().count()), true)
+                            .with_diff(snippet(old, 200), snippet(&v, 200)).with_delivery("ax"));
+                    }
+                    Some(v) if v != old => return Err(ErrorCode::VerifyFailed), // it changed, but not as asked
+                    _ => {} // ignored: fall through to events
+                }
+            }
+        }
+    }
+    // tier 2: key events carrying the characters; a newline is the Return key
+    let mut chunk: Vec<u16> = vec![];
+    let flush = |chunk: &mut Vec<u16>| -> Result<(), ErrorCode> {
+        if chunk.is_empty() { return Ok(()); }
+        yield_to_human()?;
+        if !ax::post_key(pid, 0, 0, Some(chunk)) { return Err(ErrorCode::Unavailable); }
+        chunk.clear();
+        std::thread::sleep(std::time::Duration::from_millis(4));
+        Ok(())
+    };
+    for c in text.chars() {
+        if c == '\n' || c == '\r' {
+            flush(&mut chunk)?;
+            yield_to_human()?;
+            if !ax::post_key(pid, 36, 0, None) { return Err(ErrorCode::Unavailable); }
+        } else {
+            let mut b = [0u16; 2];
+            if chunk.len() + c.encode_utf16(&mut b).len() > 16 { flush(&mut chunk)?; }
+            chunk.extend_from_slice(c.encode_utf16(&mut b));
+        }
+    }
+    flush(&mut chunk)?;
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    let new = ax::string_attr(&el, "AXValue");
+    let n = text.chars().count();
+    match (old, new) {
+        (Some(o), Some(v)) if v != o && v.contains(text.trim_end_matches(['\n', '\r'])) =>
+            Ok(Outcome::new(format!("typed {n} characters as key events; the value now contains them; verified"), true).with_diff(snippet(&o, 200), snippet(&v, 200)).with_delivery("event")),
+        (Some(_), Some(_)) => Ok(Outcome::new(format!("typed {n} characters as key events; the value does not show them (the app may have ignored background input)"), false).with_delivery("event")),
+        _ => Ok(Outcome::new(format!("typed {n} characters as key events; the control has no readable value, so not read back"), false).with_delivery("event")),
+    }
+}
+
+/// Press one key or chord in an app without bringing it forward. Plain characters are refused in password
+/// fields. The effect of a key cannot be read back in general, so the result says so; if the focused
+/// control's value changed it says that.
+#[cfg(target_os = "macos")]
+fn press_chord(app: &str, spec: &str) -> Result<Outcome, ErrorCode> {
+    let chord = deskhand_core::parse_chord(spec).ok_or(ErrorCode::InvalidInput)?;
+    let (pid, el) = focused_element(app).map(|(p, e)| (p, Some(e))).or_else(|e| {
+        // a key with no text in it (Escape, Return, an arrow) can go to an app with nothing focused
+        if chord.types_text() { Err(e) } else { pid_of(app).map(|p| (p, None)).ok_or(e) }
+    })?;
+    if chord.types_text() {
+        let f = ax::facts(el.as_ref().ok_or(ErrorCode::NotFound)?);
+        if is_secure(&f.role, f.subrole.as_deref()) { return Err(ErrorCode::Unsupported); }
+    }
+    // Command shortcuts are looked up in the menu bar of the app that is in front, so posted to an app
+    // in the background they do nothing (measured: cmd+a and cmd+z were ignored by a background TextEdit,
+    // while plain keys and arrows worked). Say so instead of claiming a press.
+    if needs_front(chord.mods) && ax::front_pid() != Some(pid) { return Err(ErrorCode::ForegroundRequired); }
+    let flags = mac_flags(chord.mods);
+    let (code, unicode): (u16, Option<Vec<u16>>) = match mac_keycode(chord.key) {
+        Some(c) => (c, None),
+        // a character with no key on a US keyboard can still be typed, but not as a shortcut
+        None => match chord.key {
+            Key::Char(c) if !chord.mods.is_shortcut() => (0, Some(c.to_string().encode_utf16().collect())),
+            _ => return Err(ErrorCode::Unsupported),
+        },
+    };
+    yield_to_human()?;
+    let before = el.as_ref().and_then(|e| ax::string_attr(e, "AXValue"));
+    if !ax::post_key(pid, code, flags, unicode.as_deref()) { return Err(ErrorCode::Unavailable); }
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    let after = el.as_ref().and_then(|e| ax::string_attr(e, "AXValue"));
+    let changed = matches!((&before, &after), (Some(b), Some(a)) if a != b);
+    let mut o = Outcome::new(
+        if changed { format!("pressed {spec}; the focused control's value changed; effect otherwise not read back") }
+        else { format!("pressed {spec}; effect not read back") },
+        false,
+    ).with_delivery("event");
+    if let (true, Some(b), Some(a)) = (changed, before, after) { o = o.with_diff(snippet(&b, 200), snippet(&a, 200)); }
+    Ok(o)
+}
+
 /// The AX-only verbs of `Action::Perform`. Each says plainly what it could and could not read back.
 #[cfg(target_os = "macos")]
 fn perform_verb(el: &core_foundation::base::CFType, id: &str, verb: &Verb) -> Result<Outcome, ErrorCode> {
@@ -881,6 +1101,8 @@ fn act_ax(app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
                 _ => Err(ErrorCode::VerifyFailed),
             }
         }
+        Action::TypeText(text) => type_at_caret(app, text),
+        Action::Key(spec) => press_chord(app, spec),
         Action::Perform(ElementId(id), verb) => {
             let el = resolve(app, &parse_path(id).ok_or(ErrorCode::InvalidInput)?)?;
             perform_verb(&el, id, verb)
@@ -1078,6 +1300,52 @@ mod tests {
         assert_eq!(parse_front("ASN:0x0-0x1:", "").as_deref(), Some("? [ASN:0x0-0x1:]"));
         assert_eq!(parse_front("", "x"), None);
         assert_eq!(parse_front("garbage", "x"), None);
+    }
+
+    #[test]
+    fn splice_replaces_the_selection_in_utf16_units() {
+        assert_eq!(splice_utf16("hello", 5, 0, "!").as_deref(), Some("hello!"));
+        assert_eq!(splice_utf16("hello", 1, 3, "ipp").as_deref(), Some("hippo"));
+        assert_eq!(splice_utf16("a\u{1F600}b", 3, 0, "-").as_deref(), Some("a\u{1F600}-b"), "after the emoji's two units");
+        assert_eq!(splice_utf16("a\u{1F600}b", 2, 0, "-"), None, "inside the emoji");
+        assert_eq!(splice_utf16("abc", 2, 5, "x"), None, "past the end");
+    }
+
+    #[test]
+    fn only_command_chords_need_the_app_in_front() {
+        let chord = |s: &str| deskhand_core::parse_chord(s).unwrap().mods;
+        assert!(needs_front(chord("cmd+a")));
+        assert!(needs_front(chord("cmd+shift+z")));
+        assert!(!needs_front(chord("a")));
+        assert!(!needs_front(chord("ctrl+a")));
+        assert!(!needs_front(chord("Left")));
+        assert!(!needs_front(chord("alt+Left")));
+    }
+
+    #[test]
+    fn the_person_must_be_idle_before_we_send_input() {
+        assert!(!idle_enough(Some(0.0)));
+        assert!(!idle_enough(Some(0.34)));
+        assert!(idle_enough(Some(0.35)));
+        assert!(idle_enough(Some(30.0)));
+        assert!(idle_enough(None), "unreadable idle time: nothing to compare with");
+    }
+
+    #[test]
+    fn keycodes_follow_the_us_layout_and_flags_combine() {
+        assert_eq!(mac_keycode(Key::Char('a')), Some(0));
+        assert_eq!(mac_keycode(Key::Char('v')), Some(9));
+        assert_eq!(mac_keycode(Key::Char('0')), Some(29));
+        assert_eq!(mac_keycode(Key::Named(Named::Return)), Some(36));
+        assert_eq!(mac_keycode(Key::Named(Named::F(1))), Some(122));
+        assert_eq!(mac_keycode(Key::Named(Named::F(12))), Some(111));
+        assert_eq!(mac_keycode(Key::Char('\u{e9}')), None);
+        let all = Mods { cmd: true, ctrl: true, alt: true, shift: true };
+        assert_eq!(mac_flags(all), 0x100000 | 0x40000 | 0x80000 | 0x20000);
+        assert_eq!(mac_flags(Mods::default()), 0);
+        // every letter and digit has a distinct code
+        let mut seen = std::collections::HashSet::new();
+        for c in ('a'..='z').chain('0'..='9') { assert!(seen.insert(mac_keycode(Key::Char(c)).unwrap()), "{c}"); }
     }
 
     #[test]

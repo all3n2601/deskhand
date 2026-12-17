@@ -8,6 +8,7 @@ mod events;
 mod fake;
 mod focus;
 mod hub;
+mod keys;
 mod metrics;
 mod outcome;
 mod policy;
@@ -23,6 +24,7 @@ pub use fake::{FakeBus, FakePlatform};
 pub use focus::{FocusCommand, FocusEvent, FocusWatch, GRACE as FOCUS_GRACE};
 pub use hub::{Hub, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
 pub use metrics::Metrics;
+pub use keys::{parse_chord, Chord, Key, Mods, Named};
 pub use outcome::{Check, Outcome};
 pub use policy::Policy;
 pub use tree::{child_id, parse_path, quote, snippet, Node, INTERACTIVE_ROLES};
@@ -40,6 +42,11 @@ pub enum Action {
     /// An accessibility action that moves no pointer and presses no key: scroll into view, focus, and
     /// so on. See `Verb`.
     Perform(ElementId, Verb),
+    /// Insert text where the app's caret is, as if typed. Read back where the focused control's value
+    /// can be read. Password fields are refused.
+    TypeText(String),
+    /// Press a key or chord (`Return`, `cmd+a`), in the format `parse_chord` reads.
+    Key(String),
 }
 
 /// What `Action::Perform` does to an element. Every one is delivered through the accessibility API

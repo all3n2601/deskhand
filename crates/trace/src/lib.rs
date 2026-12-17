@@ -38,6 +38,8 @@ pub enum TraceAction {
     AppendText { id: String, text: String },
     SetValue { id: String, text: String },
     Perform { id: String, verb: String },
+    TypeText { text: String },
+    Key { key: String },
 }
 
 impl From<&Action> for TraceAction {
@@ -47,6 +49,8 @@ impl From<&Action> for TraceAction {
             Action::AppendText(ElementId(id), text) => Self::AppendText { id: id.clone(), text: text.clone() },
             Action::SetValue(ElementId(id), text) => Self::SetValue { id: id.clone(), text: text.clone() },
             Action::Perform(ElementId(id), v) => Self::Perform { id: id.clone(), verb: v.label() },
+            Action::TypeText(text) => Self::TypeText { text: text.clone() },
+            Action::Key(key) => Self::Key { key: key.clone() },
         }
     }
 }
@@ -59,6 +63,8 @@ impl TryFrom<&TraceAction> for Action {
             TraceAction::Click { id } => Action::Click(ElementId(id.clone())),
             TraceAction::AppendText { id, text } => Action::AppendText(ElementId(id.clone()), text.clone()),
             TraceAction::SetValue { id, text } => Action::SetValue(ElementId(id.clone()), text.clone()),
+            TraceAction::TypeText { text } => Action::TypeText(text.clone()),
+            TraceAction::Key { key } => Action::Key(key.clone()),
             TraceAction::Perform { id, verb } => Action::Perform(ElementId(id.clone()), deskhand_core::Verb::parse(verb).ok_or(())?),
         })
     }
@@ -119,8 +125,12 @@ impl Trace {
     pub fn redacted(&self) -> Trace {
         let steps = self.steps.iter().map(|s| {
             let mut s = s.clone();
-            if let Op::Act { action: TraceAction::AppendText { text, .. } | TraceAction::SetValue { text, .. }, .. } = &mut s.op {
+            if let Op::Act { action: TraceAction::AppendText { text, .. } | TraceAction::SetValue { text, .. } | TraceAction::TypeText { text }, .. } = &mut s.op {
                 *text = format!("<redacted: {} chars>", text.chars().count());
+            }
+            // one key at a time can spell anything, so a bare character is as private as typed text
+            if let Op::Act { action: TraceAction::Key { key }, .. } = &mut s.op {
+                if key.chars().count() == 1 { *key = "<redacted: 1 char>".into(); }
             }
             if let Res::Ok(v) = &mut s.result { redact_json(v); }
             s
@@ -311,6 +321,24 @@ mod tests {
         let _ = r.act("TextEdit", &Action::AppendText(ElementId("9.9".into()), "x".into())); // an error is data too
         r.tree("TextEdit").unwrap();
         r.into_trace(Header::new("fake", Some("default"), 0))
+    }
+
+    #[test]
+    fn typed_text_and_single_keys_are_redacted_and_chords_are_not() {
+        let mut r = Recorder::new(engine());
+        r.tree("TextEdit").unwrap();
+        r.act("TextEdit", &Action::TypeText("hunter2".into())).unwrap();
+        r.act("TextEdit", &Action::Key("h".into())).unwrap();
+        r.act("TextEdit", &Action::Key("cmd+a".into())).unwrap();
+        r.act("TextEdit", &Action::Key("Return".into())).unwrap();
+        let t = r.into_trace(Header::new("fake", Some("default"), 0));
+        // the recording keeps everything (it is for replay) and replays exactly
+        assert!(t.to_jsonl().contains("hunter2"));
+        let red = t.redacted().to_jsonl();
+        assert!(!red.contains("hunter2"), "{red}");
+        assert!(red.contains("<redacted: 7 chars>"));
+        assert!(!red.contains(r#""key":"h""#), "a lone character is as private as typed text");
+        assert!(red.contains("cmd+a") && red.contains("Return"), "shortcuts say nothing private");
     }
 
     #[test]

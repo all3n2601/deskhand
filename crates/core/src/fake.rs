@@ -225,6 +225,19 @@ impl FakePlatform {
                 Ok(Outcome::new(format!("appended to {id}; verified"), true)
                     .with_diff(snippet(&old, 200), snippet(&new, 200)))
             }
+            Action::TypeText(text) => {
+                // the fake's "caret" is the end of the first text area
+                let id = tree.find_first_role("AXTextArea").map(|n| n.id.clone()).ok_or(ErrorCode::NotFound)?;
+                let node = tree.find_by_id_mut(&id).ok_or(ErrorCode::NotFound)?;
+                let old = node.value.clone().unwrap_or_default();
+                node.value = Some(format!("{old}{text}"));
+                self.bus.emit(Event::new(&self.app, EventKind::ValueChanged).with_id(id.clone()).with_role("AXTextArea").with_value(snippet(&format!("{old}{text}"), 80)));
+                Ok(Outcome::new(format!("typed {} characters at the caret; verified", text.chars().count()), true).with_delivery("ax"))
+            }
+            Action::Key(spec) => {
+                crate::parse_chord(spec).ok_or(ErrorCode::InvalidInput)?;
+                Ok(Outcome::new(format!("pressed {spec}; effect not read back"), false).with_delivery("event"))
+            }
             Action::Perform(ElementId(id), verb) => {
                 tree.find_by_id(id).ok_or(ErrorCode::NotFound)?;
                 Ok(Outcome::new(format!("{} {id}; effect not read back", verb.label()), false).with_delivery("ax"))

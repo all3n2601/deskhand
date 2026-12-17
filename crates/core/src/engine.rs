@@ -240,8 +240,12 @@ impl<P: Platform> Engine<P> {
         let mut healed_from = None;
         let mut action = action.clone();
         if self.self_heal {
-            let id = match &action { Action::Click(ElementId(i)) | Action::AppendText(ElementId(i), _) | Action::SetValue(ElementId(i), _) | Action::Perform(ElementId(i), _) => i.clone() };
-            if let Some(new) = self.heal(app, &id)? {
+            let id = match &action {
+                Action::Click(ElementId(i)) | Action::AppendText(ElementId(i), _) | Action::SetValue(ElementId(i), _) | Action::Perform(ElementId(i), _) => Some(i.clone()),
+                Action::TypeText(_) | Action::Key(_) => None, // aimed at wherever the caret is, not at an element
+            };
+            let healed = match &id { Some(id) => self.heal(app, id)?, None => None };
+            if let (Some(new), Some(id)) = (healed, id) {
                 healed_from = Some(id);
                 self.metrics.heals += 1;
                 action = match action {
@@ -249,6 +253,7 @@ impl<P: Platform> Engine<P> {
                     Action::AppendText(_, t) => Action::AppendText(ElementId(new), t),
                     Action::SetValue(_, t) => Action::SetValue(ElementId(new), t),
                     Action::Perform(_, v) => Action::Perform(ElementId(new), v),
+                    other @ (Action::TypeText(_) | Action::Key(_)) => other,
                 };
             }
         }

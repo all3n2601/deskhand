@@ -80,6 +80,8 @@ impl Kernel<'_> {
             Action::AppendText(ElementId(id), text) => json!({"type": "append_text", "id": id, "text": text}),
             Action::SetValue(ElementId(id), text) => json!({"type": "set_value", "id": id, "text": text}),
             Action::Perform(ElementId(id), v) => json!({"type": "perform", "id": id, "verb": v.label()}),
+            Action::TypeText(text) => json!({"type": "type_text", "text": text}),
+            Action::Key(key) => json!({"type": "key", "key": key}),
         };
         let v = self.call("kernel.act", json!({"app": app, "action": wire}))?;
         serde_json::from_value(v).map_err(|e| PluginError::new("unavailable", e.to_string()))
