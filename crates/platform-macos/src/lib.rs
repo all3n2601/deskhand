@@ -12,6 +12,51 @@ const MAX_DEPTH: usize = 8;
 
 pub struct MacPlatform;
 
+/// What an attribute value looked like before we turned it into text.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq)]
+enum RawValue {
+    Text(String),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+}
+
+/// The text a person would call an element by: its title, else its description (many buttons,
+/// images and groups are labelled only by `AXDescription`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn pick_label(title: Option<String>, description: Option<String>) -> String {
+    [title, description].into_iter().flatten().find(|t| !t.is_empty()).unwrap_or_default()
+}
+
+/// A password field: its value is never read out, and nothing is typed into it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_secure(role: &str, subrole: Option<&str>) -> bool {
+    subrole == Some("AXSecureTextField") || role == "AXSecureTextField"
+}
+
+/// Roles whose numeric `AXValue` is noise (scroll positions, ruler ticks), not state.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const NUMERIC_NOISE: [&str; 3] = ["AXScrollBar", "AXValueIndicator", "AXRulerMarker"];
+
+/// Roles whose value changes when they are pressed, so a press can be checked by reading it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const TOGGLES: [&str; 4] = ["AXCheckBox", "AXRadioButton", "AXSwitch", "AXDisclosureTriangle"];
+
+/// The value to show for an element, or `None`. Text is shown as is; numbers (checkbox 0/1, sliders)
+/// as plain numbers except where they are noise; a password's value is never shown.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn value_text(role: &str, subrole: Option<&str>, raw: Option<RawValue>) -> Option<String> {
+    if is_secure(role, subrole) { return None; }
+    match raw? {
+        RawValue::Text(t) => (!t.is_empty()).then_some(t),
+        _ if NUMERIC_NOISE.contains(&role) => None,
+        RawValue::Int(n) => Some(n.to_string()),
+        RawValue::Float(f) => Some(format!("{f:.3}").trim_end_matches('0').trim_end_matches('.').to_string()),
+        RawValue::Bool(b) => Some(if b { "1" } else { "0" }.to_string()),
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod ax {
     use core_foundation::array::CFArray;
@@ -26,6 +71,13 @@ mod ax {
     extern "C" {
         fn AXIsProcessTrusted() -> bool;
         fn AXUIElementCreateApplication(pid: c_int) -> Ref;
+        fn AXUIElementCreateSystemWide() -> Ref;
+        fn AXUIElementGetPid(el: Ref, pid: *mut c_int) -> i32;
+        fn AXUIElementSetMessagingTimeout(el: Ref, seconds: f32) -> i32;
+        fn AXUIElementCopyMultipleAttributeValues(el: Ref, names: Ref, options: u32, values: *mut Ref) -> i32;
+        fn AXValueGetTypeID() -> usize;
+        fn AXValueGetType(v: Ref) -> u32;
+        fn AXValueCreate(kind: u32, value: *const c_void) -> Ref;
         fn AXUIElementCopyAttributeValue(el: Ref, attr: Ref, out: *mut Ref) -> i32;
         fn AXUIElementSetAttributeValue(el: Ref, attr: Ref, val: Ref) -> i32;
         fn AXUIElementPerformAction(el: Ref, action: Ref) -> i32;
@@ -42,9 +94,102 @@ mod ax {
     pub fn trusted() -> bool { unsafe { AXIsProcessTrusted() } }
     pub fn screen_recording() -> bool { unsafe { CGPreflightScreenCaptureAccess() } }
 
+    /// How long one AX call may wait for an app that does not answer. The system default is about six
+    /// seconds per call, and a tree read makes hundreds of calls, so a hung app would stall for minutes.
+    pub const MESSAGING_TIMEOUT_SECS: f32 = 2.0;
+
     pub fn app_root(pid: i32) -> Option<CFType> {
         let r = unsafe { AXUIElementCreateApplication(pid) };
-        if r.is_null() { None } else { Some(unsafe { CFType::wrap_under_create_rule(r) }) }
+        if r.is_null() { return None; }
+        // Set on the application element, this applies to every element reached from it.
+        unsafe { AXUIElementSetMessagingTimeout(r, MESSAGING_TIMEOUT_SECS) };
+        Some(unsafe { CFType::wrap_under_create_rule(r) })
+    }
+
+    /// Pid of the app that has keyboard focus, read from the accessibility server (no subprocess).
+    pub fn focused_app_pid() -> Option<i32> {
+        let sys = unsafe { AXUIElementCreateSystemWide() };
+        if sys.is_null() { return None; }
+        let sys = unsafe { CFType::wrap_under_create_rule(sys) };
+        let app = attr(&sys, "AXFocusedApplication")?;
+        let mut pid: c_int = 0;
+        (unsafe { AXUIElementGetPid(app.as_CFTypeRef(), &mut pid) } == 0 && pid > 0).then_some(pid)
+    }
+
+    /// An attribute that holds a number, text or boolean, as what it is.
+    pub fn raw_value(v: &CFType) -> Option<super::RawValue> {
+        use super::RawValue;
+        use core_foundation::boolean::CFBoolean;
+        use core_foundation::number::CFNumber;
+        if let Some(s) = v.downcast::<CFString>() { return Some(RawValue::Text(s.to_string())); }
+        if let Some(b) = v.downcast::<CFBoolean>() { return Some(RawValue::Bool(b.into())); }
+        if let Some(n) = v.downcast::<CFNumber>() {
+            return n.to_i64().map(RawValue::Int).or_else(|| n.to_f64().map(RawValue::Float));
+        }
+        None
+    }
+
+    /// What the tree needs to know about one element, read in one cross-process call instead of one
+    /// per attribute.
+    pub struct Facts {
+        pub role: String,
+        pub subrole: Option<String>,
+        pub title: Option<String>,
+        pub description: Option<String>,
+        pub value: Option<super::RawValue>,
+        pub children: Vec<CFType>,
+    }
+
+    const FACT_ATTRS: [&str; 6] = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXChildren"];
+
+    /// An attribute the element lacks comes back as an `AXValue` holding an error, not as null.
+    fn is_ax_error(v: &CFType) -> bool {
+        const AX_ERROR: u32 = 5;
+        v.type_of() == unsafe { AXValueGetTypeID() } && unsafe { AXValueGetType(v.as_CFTypeRef()) } == AX_ERROR
+    }
+
+    pub fn facts(el: &CFType) -> Facts {
+        let names: Vec<CFString> = FACT_ATTRS.iter().map(|n| CFString::new(n)).collect();
+        let arr = CFArray::from_CFTypes(&names);
+        let mut out: Ref = std::ptr::null();
+        let err = unsafe { AXUIElementCopyMultipleAttributeValues(el.as_CFTypeRef(), arr.as_CFTypeRef(), 0, &mut out) };
+        let mut got: Vec<Option<CFType>> = vec![None; FACT_ATTRS.len()];
+        if err == 0 && !out.is_null() {
+            let a = unsafe { CFArray::<*const c_void>::wrap_under_create_rule(out as _) };
+            if a.len() as usize == FACT_ATTRS.len() {
+                for (i, slot) in got.iter_mut().enumerate() {
+                    let item = a.get(i as _).map(|p| unsafe { CFType::wrap_under_get_rule(*p) });
+                    *slot = item.filter(|v| !is_ax_error(v));
+                }
+            }
+        } else {
+            // the app refuses batch reads: one read per attribute, as before
+            for (i, slot) in got.iter_mut().enumerate() { *slot = attr(el, FACT_ATTRS[i]); }
+        }
+        let text = |v: &Option<CFType>| v.as_ref().and_then(|v| v.downcast::<CFString>()).map(|s| s.to_string());
+        let children = got[5].as_ref().and_then(|v| v.downcast::<CFArray>()).map(|a| {
+            (0..a.len()).filter_map(|i| a.get(i).map(|p| unsafe { CFType::wrap_under_get_rule(*p) })).collect()
+        }).unwrap_or_default();
+        Facts {
+            role: text(&got[0]).unwrap_or_default(),
+            subrole: text(&got[1]),
+            title: text(&got[2]),
+            description: text(&got[3]),
+            value: got[4].as_ref().and_then(raw_value),
+            children,
+        }
+    }
+
+    /// Put the caret at the end of a text element (a zero-length selection at `at` UTF-16 units).
+    pub fn select_end(el: &CFType, at: isize) -> bool {
+        #[repr(C)] struct Range { location: isize, length: isize }
+        const CF_RANGE: u32 = 4;
+        let r = Range { location: at, length: 0 };
+        let v = unsafe { AXValueCreate(CF_RANGE, &r as *const Range as *const c_void) };
+        if v.is_null() { return false; }
+        let v = unsafe { CFType::wrap_under_create_rule(v) };
+        let key = CFString::new("AXSelectedTextRange");
+        unsafe { AXUIElementSetAttributeValue(el.as_CFTypeRef(), key.as_CFTypeRef(), v.as_CFTypeRef()) == 0 }
     }
 
     pub fn attr(el: &CFType, name: &str) -> Option<CFType> {
@@ -115,8 +260,32 @@ fn parse_front(asn: &str, info: &str) -> Option<String> {
     Some(format!("{name} [{asn}]"))
 }
 
+/// Executable name of a process, from its path (what `ps -c` prints, without starting `ps`).
+#[cfg(target_os = "macos")]
+fn exe_name(pid: i32) -> Option<String> {
+    extern "C" {
+        fn proc_pidpath(pid: std::ffi::c_int, buffer: *mut std::ffi::c_void, buffersize: u32) -> std::ffi::c_int;
+    }
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: proc_pidpath writes at most `buffersize` bytes into `buf`.
+    let n = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if n <= 0 { return None; }
+    let path = std::str::from_utf8(&buf[..n as usize]).ok()?;
+    std::path::Path::new(path).file_name().map(|f| f.to_string_lossy().into_owned())
+}
+
+/// The frontmost app as `name [pid N]`, read from the accessibility server in well under a millisecond.
+/// `lsappinfo` (two subprocesses, about 8 ms) is the fallback when that read is refused.
 #[cfg(target_os = "macos")]
 fn frontmost_app() -> Option<String> {
+    if let Some(pid) = ax::focused_app_pid() {
+        return Some(format!("{} [pid {pid}]", exe_name(pid).unwrap_or_else(|| "?".into())));
+    }
+    frontmost_via_lsappinfo()
+}
+
+#[cfg(target_os = "macos")]
+fn frontmost_via_lsappinfo() -> Option<String> {
     let run = |args: &[&str]| {
         let o = std::process::Command::new("lsappinfo").args(args).output().ok()?;
         o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
@@ -146,36 +315,34 @@ fn parse_foreground_apps(list: &str) -> Vec<String> {
 
 /// Names that are both foreground apps and exactly resolvable by `tree` (the process name can differ
 /// from the display name, e.g. for some Electron apps; those are left out rather than listed wrongly).
-fn list_apps(lsappinfo_list: &str, ps_output: &str) -> Vec<String> {
-    let mut names: Vec<String> = parse_foreground_apps(lsappinfo_list).into_iter().filter(|n| find_pid(ps_output, n).is_some()).collect();
+fn list_apps(lsappinfo_list: &str, resolves: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut names: Vec<String> = parse_foreground_apps(lsappinfo_list).into_iter().filter(|n| resolves(n)).collect();
     names.sort();
     names.dedup();
     names
 }
 
-/// Find a process by exact executable name in `ps -axco pid=,comm=` output.
-/// Names are compared as plain strings (never a regex or an option), so the
-/// name that `Policy` checked is the same name that gets resolved.
-///
-/// `ps -c` prints the executable name untruncated on current macOS (checked on
-/// 27.2.1: names up to 56 chars). If a system ever truncated to 16 chars, a
-/// full-length name would simply not match (fail closed, `not_found`); the only
-/// risk would be a caller requesting the truncated form while the policy lists
-/// the full form, so re-check this assumption on older macOS before supporting it.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn find_pid(ps_output: &str, app: &str) -> Option<i32> {
-    ps_output.lines().find_map(|line| {
-        let line = line.trim_start();
-        let (pid, name) = line.split_once(char::is_whitespace)?;
-        if name.trim_start() == app { pid.parse().ok() } else { None }
-    })
-}
-
+/// Pid of the lowest-numbered process whose executable has exactly this name. Names are compared as
+/// plain strings (never a pattern or an option), so the name `Policy` checked is the name resolved.
+/// Done in-process: a `ps` subprocess here cost about 24 ms on every read and every action.
 #[cfg(target_os = "macos")]
 fn pid_of(app: &str) -> Option<i32> {
-    let out = std::process::Command::new("ps").args(["-axco", "pid=,comm="]).output().ok()?;
-    if !out.status.success() { return None; }
-    find_pid(&String::from_utf8_lossy(&out.stdout), app)
+    use std::ffi::c_int;
+    extern "C" {
+        fn proc_listallpids(buffer: *mut std::ffi::c_void, buffersize: c_int) -> c_int;
+    }
+    // SAFETY: the call writes only inside the buffer, whose size in bytes we pass.
+    let mut pids: Vec<c_int> = unsafe {
+        let n = proc_listallpids(std::ptr::null_mut(), 0);
+        if n <= 0 { return None; }
+        let mut v = vec![0 as c_int; n as usize + 64];
+        let got = proc_listallpids(v.as_mut_ptr().cast(), (v.len() * std::mem::size_of::<c_int>()) as c_int);
+        if got <= 0 { return None; }
+        v.truncate(got as usize);
+        v
+    };
+    pids.sort_unstable(); // `ps` lists by pid: keep the same first match when two processes share a name
+    pids.into_iter().filter(|&p| p > 0).find(|&p| exe_name(p).as_deref() == Some(app))
 }
 
 #[cfg(target_os = "macos")]
@@ -248,11 +415,13 @@ extern "C" fn on_notification(
         let mut ev = Event::new(&ctx.app, kind);
         if kind != EventKind::ElementDestroyed {
             ev.id = element_path(&el);
-            ev.role = ax::string_attr(&el, "AXRole");
-            ev.title = ax::string_attr(&el, "AXTitle").filter(|t| !t.is_empty());
+            let f = ax::facts(&el);
+            ev.title = Some(pick_label(f.title, f.description)).filter(|t| !t.is_empty());
             if kind == EventKind::ValueChanged {
-                ev.value = ax::string_attr(&el, "AXValue").map(|v| snippet(&v, 80));
+                // the same rule as the tree: a password's value is never reported
+                ev.value = value_text(&f.role, f.subrole.as_deref(), f.value).map(|v| snippet(&v, 80));
             }
+            ev.role = Some(f.role);
         }
         (ctx.sink)(ev);
     });
@@ -298,11 +467,12 @@ impl Platform for MacPlatform {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
         fn walk(el: &core_foundation::base::CFType, id: String, depth: usize, budget: &mut usize) -> Node {
             *budget = budget.saturating_sub(1);
-            let mut node = Node::new(id.clone(), ax::string_attr(el, "AXRole").unwrap_or_default());
-            node.title = ax::string_attr(el, "AXTitle").unwrap_or_default();
-            node.value = ax::string_attr(el, "AXValue");
+            let f = ax::facts(el);
+            let mut node = Node::new(id.clone(), f.role.clone());
+            node.title = pick_label(f.title, f.description);
+            node.value = value_text(&f.role, f.subrole.as_deref(), f.value);
             if depth < MAX_DEPTH {
-                for (i, c) in ax::children(el).iter().enumerate() {
+                for (i, c) in f.children.iter().enumerate() {
                     if *budget == 0 { break; }
                     node.children.push(walk(c, child_id(&id, i), depth + 1, budget));
                 }
@@ -318,18 +488,39 @@ impl Platform for MacPlatform {
         match action {
             Action::Click(ElementId(id)) => {
                 let el = resolve(app, &parse_path(id).ok_or(ErrorCode::InvalidInput)?)?;
-                if ax::press(&el) {
-                    // AXPress reports acceptance only; there is no generic read-back of its effect.
-                    Ok(Outcome::new(format!("pressed {id}; effect not read back"), false))
-                } else {
-                    Err(ErrorCode::Unsupported)
+                let before = ax::facts(&el);
+                let toggle = TOGGLES.contains(&before.role.as_str());
+                if !ax::press(&el) { return Err(ErrorCode::Unsupported); }
+                if toggle {
+                    // a checkbox or radio button has a value we can read back: wait briefly for it to change
+                    let was = value_text(&before.role, None, before.value);
+                    for _ in 0..4 {
+                        std::thread::sleep(std::time::Duration::from_millis(40));
+                        let now = value_text(&before.role, None, ax::facts(&el).value);
+                        if now != was {
+                            let (w, n) = (was.clone().unwrap_or_default(), now.unwrap_or_default());
+                            return Ok(Outcome::new(format!("pressed {id}; value {w:?} -> {n:?}; verified"), true).with_diff(w, n));
+                        }
+                    }
                 }
+                // AXPress reports acceptance only; for other roles there is no generic read-back of its effect.
+                Ok(Outcome::new(format!("pressed {id}; effect not read back"), false))
             }
             Action::AppendText(ElementId(id), text) => {
                 let el = resolve(app, &parse_path(id).ok_or(ErrorCode::InvalidInput)?)?;
+                let f = ax::facts(&el);
+                if is_secure(&f.role, f.subrole.as_deref()) {
+                    return Err(ErrorCode::Unsupported); // passwords are for the human, not the model
+                }
                 let old = ax::string_attr(&el, "AXValue").unwrap_or_default();
                 let want = format!("{old}{text}");
-                if !ax::set_string(&el, "AXValue", &want) { return Err(ErrorCode::Unsupported); }
+                // Insert at the end through the selection, which keeps rich text, undo and the caret
+                // intact and does not rewrite the whole document. Some controls ignore that: then, and
+                // only then (value unchanged), fall back to replacing the whole value.
+                let inserted = ax::select_end(&el, old.encode_utf16().count() as isize)
+                    && ax::set_string(&el, "AXSelectedText", text)
+                    && ax::string_attr(&el, "AXValue").as_deref() != Some(old.as_str());
+                if !inserted && !ax::set_string(&el, "AXValue", &want) { return Err(ErrorCode::Unsupported); }
                 match ax::string_attr(&el, "AXValue") {
                     Some(v) if v == want => Ok(Outcome::new(format!("appended to {id}; verified"), true)
                         .with_diff(snippet(&old, 200), snippet(&v, 200))),
@@ -358,13 +549,9 @@ impl Platform for MacPlatform {
     }
 
     fn apps(&self) -> Result<Vec<String>, ErrorCode> {
-        let run = |cmd: &str, args: &[&str]| {
-            let o = std::process::Command::new(cmd).args(args).output().ok()?;
-            o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
-        };
-        let list = run("lsappinfo", &["list"]).ok_or(ErrorCode::Unavailable)?;
-        let ps = run("ps", &["-axco", "pid=,comm="]).ok_or(ErrorCode::Unavailable)?;
-        Ok(list_apps(&list, &ps))
+        let o = std::process::Command::new("lsappinfo").arg("list").output().map_err(|_| ErrorCode::Unavailable)?;
+        if !o.status.success() { return Err(ErrorCode::Unavailable); }
+        Ok(list_apps(&String::from_utf8_lossy(&o.stdout), |n| pid_of(n).is_some()))
     }
 
     fn frontmost(&self) -> Option<String> { frontmost_app() }
@@ -386,10 +573,10 @@ impl Platform for MacPlatform {
             Check::new("focus detection", front.is_some(),
                 match &front {
                     Some(name) => format!("frontmost app is {name:?}"),
-                    None => "could not read the frontmost app via lsappinfo; focus-steal counts would be blind".to_string(),
+                    None => "could not read the frontmost app; focus-steal counts would be blind".to_string(),
                 }),
-            Check::new("process lookup (ps)", lookup,
-                if lookup { "ok".into() } else { "could not find Finder via ps".to_string() }),
+            Check::new("process lookup", lookup,
+                if lookup { "ok".into() } else { "could not find a Finder process".to_string() }),
         ]
     }
 }
@@ -407,7 +594,7 @@ impl Platform for MacPlatform {
 mod tests {
     use super::*;
 
-    const PS: &str = "    1 launchd\n  412 Mail\n  977 Google Chrome\n 1203 -f\n";
+    const RUNNING: [&str; 4] = ["launchd", "Mail", "Google Chrome", "-f"];
 
     #[test]
     fn only_foreground_apps_whose_name_resolves_exactly_are_listed() {
@@ -420,18 +607,7 @@ mod tests {
         );
         assert_eq!(parse_foreground_apps(list), ["Mail", "Ghost App", "Google Chrome"]);
         // "Ghost App" has no process of that exact name, so `tree` could not open it: not offered
-        assert_eq!(list_apps(list, PS), ["Google Chrome", "Mail"]);
-    }
-
-    #[test]
-    fn find_pid_is_an_exact_match_not_a_pattern() {
-        assert_eq!(find_pid(PS, "Mail"), Some(412));
-        assert_eq!(find_pid(PS, "Google Chrome"), Some(977));
-        assert_eq!(find_pid(PS, "Mai."), None); // regex dot must not match
-        assert_eq!(find_pid(PS, "Mai"), None); // no prefix match
-        assert_eq!(find_pid(PS, ".*"), None);
-        assert_eq!(find_pid(PS, "mail"), None); // case-sensitive, like Policy
-        assert_eq!(find_pid(PS, "-f"), Some(1203)); // an option-looking name is just a name
+        assert_eq!(list_apps(list, |n| RUNNING.contains(&n)), ["Google Chrome", "Mail"]);
     }
 
     #[test]
@@ -441,6 +617,51 @@ mod tests {
         assert_eq!(parse_front("ASN:0x0-0x1:", "").as_deref(), Some("? [ASN:0x0-0x1:]"));
         assert_eq!(parse_front("", "x"), None);
         assert_eq!(parse_front("garbage", "x"), None);
+    }
+
+    #[test]
+    fn labels_fall_back_from_title_to_description() {
+        assert_eq!(pick_label(Some("OK".into()), Some("confirm".into())), "OK");
+        assert_eq!(pick_label(None, Some("Back".into())), "Back");
+        assert_eq!(pick_label(Some(String::new()), Some("Back".into())), "Back");
+        assert_eq!(pick_label(None, None), "");
+    }
+
+    #[test]
+    fn values_show_state_but_never_a_password_and_not_scroll_noise() {
+        let v = |role, sub: Option<&str>, raw| value_text(role, sub, Some(raw));
+        assert_eq!(v("AXTextField", None, RawValue::Text("hi".into())).as_deref(), Some("hi"));
+        assert_eq!(v("AXTextField", None, RawValue::Text(String::new())), None);
+        assert_eq!(v("AXCheckBox", None, RawValue::Int(1)).as_deref(), Some("1"));
+        assert_eq!(v("AXSlider", None, RawValue::Float(0.5)).as_deref(), Some("0.5"));
+        assert_eq!(v("AXSlider", None, RawValue::Float(2.0)).as_deref(), Some("2"));
+        assert_eq!(v("AXCheckBox", None, RawValue::Bool(true)).as_deref(), Some("1"));
+        assert_eq!(v("AXScrollBar", None, RawValue::Float(0.18)), None);
+        assert_eq!(v("AXRulerMarker", None, RawValue::Int(8)), None);
+        // a password's text is never shown, whichever way it is marked
+        assert_eq!(v("AXTextField", Some("AXSecureTextField"), RawValue::Text("hunter2".into())), None);
+        assert_eq!(v("AXSecureTextField", None, RawValue::Text("hunter2".into())), None);
+        assert_eq!(value_text("AXTextField", None, None), None);
+    }
+
+    #[test]
+    fn password_fields_are_recognised_by_subrole_or_role() {
+        assert!(is_secure("AXTextField", Some("AXSecureTextField")));
+        assert!(is_secure("AXSecureTextField", None));
+        assert!(!is_secure("AXTextField", Some("AXSearchField")));
+        assert!(!is_secure("AXTextField", None));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn process_lookup_works_without_ps() {
+        let me = std::process::id() as i32;
+        let name = exe_name(me).expect("own executable name");
+        assert_eq!(std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy(), name);
+        assert_eq!(pid_of(&name), Some(me));
+        assert_eq!(pid_of("no such process name xyzzy"), None);
+        assert_eq!(pid_of(".*"), None); // never a pattern
+        assert!(pid_of("launchd") == Some(1));
     }
 
     #[test]
