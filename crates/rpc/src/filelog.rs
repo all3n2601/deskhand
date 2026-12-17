@@ -421,6 +421,35 @@ fn seq_of(line: &[u8]) -> Option<u64> {
     serde_json::from_slice::<S>(line).ok().map(|s| s.seq)
 }
 
+/// First complete line's `seq` in `path`, if readable.
+#[cfg(not(unix))]
+fn first_seq_of(path: &Path) -> Option<u64> {
+    let f = File::open(path).ok()?;
+    let mut line = Vec::new();
+    let n = BufReader::new(f).read_until(b'\n', &mut line).ok()?;
+    if n == 0 || !line.ends_with(b"\n") { return None; }
+    seq_of(&line)
+}
+
+/// Whether `path` now names a different file than the open handle (`me`, `pos`, `first_seq`).
+/// On Windows, NTFS creation-time tunneling can give a newly created replacement the same `created()`
+/// timestamp as the file that was just renamed away, so size shrinkage and a changed starting `seq`
+/// are also checked.
+fn rotated_away(path: &Path, me: (u64, u64), pos: u64, first_seq: Option<u64>) -> bool {
+    let Ok(m) = std::fs::metadata(path) else { return false };
+    if identity(&m) != me { return true; }
+    #[cfg(not(unix))]
+    {
+        if m.len() < pos { return true; }
+        if let (Some(want), Some(got)) = (first_seq, first_seq_of(path)) {
+            if got != want { return true; }
+        }
+    }
+    #[cfg(unix)]
+    let _ = (pos, first_seq);
+    false
+}
+
 /// Write the whole lines in `bytes` that are newer than `*last_seq`; returns how many bytes were whole lines.
 fn print_newer(bytes: &[u8], last_seq: &mut u64, out: &mut dyn Write) -> std::io::Result<usize> {
     let complete = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
@@ -458,44 +487,49 @@ pub fn follow(path: &Path, last: usize, out: &mut dyn Write, stop: &AtomicBool, 
     for l in &lines[lines.len().saturating_sub(last)..] { out.write_all(l)?; }
     out.flush()?;
     let mut last_seq = lines.last().and_then(|l| seq_of(l)).unwrap_or(0);
+    let mut first_seq = lines.first().and_then(|l| seq_of(l));
     let mut me = identity(&file.metadata()?);
     let mut reader = BufReader::new(file);
     // a partly written last line is read again once it is complete
-    std::io::Seek::seek(&mut reader, std::io::SeekFrom::Start(complete as u64))?;
+    let mut pos = complete as u64;
+    std::io::Seek::seek(&mut reader, std::io::SeekFrom::Start(pos))?;
     let mut buf = Vec::new();
     let mut switching = false;
     while !stop.load(Ordering::Relaxed) {
         let n = reader.read_until(b'\n', &mut buf)?;
         if n > 0 && buf.last() == Some(&b'\n') {
+            pos += buf.len() as u64;
+            if first_seq.is_none() { first_seq = seq_of(&buf); }
             print_newer(&buf, &mut last_seq, out)?;
             out.flush()?;
             buf.clear();
             continue;
         }
         // at the end of what is written so far
-        match std::fs::metadata(path) {
-            Ok(m) if identity(&m) != me => {
-                if !switching { switching = true; continue; } // read what was written just before the move once more
-                // catch up from the files that are now behind the active one, oldest first
-                let mut older: Vec<PathBuf> = archive_numbers(path).into_iter().map(|n| rotated(path, n)).collect();
-                older.reverse();
-                for f in older {
-                    if let Ok(bytes) = std::fs::read(&f) { print_newer(&bytes, &mut last_seq, out)?; }
-                }
-                if let Ok(mut f) = File::open(path) {
-                    me = identity(&f.metadata()?);
-                    let mut bytes = Vec::new();
-                    std::io::Read::read_to_end(&mut f, &mut bytes)?;
-                    let whole = print_newer(&bytes, &mut last_seq, out)?;
-                    out.flush()?;
-                    reader = BufReader::new(f);
-                    std::io::Seek::seek(&mut reader, std::io::SeekFrom::Start(whole as u64))?;
-                    buf.clear();
-                    switching = false;
-                    continue;
-                }
+        if rotated_away(path, me, pos, first_seq) {
+            if !switching { switching = true; continue; } // read what was written just before the move once more
+            // catch up from the files that are now behind the active one, oldest first
+            let mut older: Vec<PathBuf> = archive_numbers(path).into_iter().map(|n| rotated(path, n)).collect();
+            older.reverse();
+            for f in older {
+                if let Ok(bytes) = std::fs::read(&f) { print_newer(&bytes, &mut last_seq, out)?; }
             }
-            _ => switching = false,
+            if let Ok(mut f) = File::open(path) {
+                me = identity(&f.metadata()?);
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut f, &mut bytes)?;
+                let whole = print_newer(&bytes, &mut last_seq, out)?;
+                first_seq = bytes[..whole].split_inclusive(|&b| b == b'\n').next().and_then(seq_of);
+                out.flush()?;
+                pos = whole as u64;
+                reader = BufReader::new(f);
+                std::io::Seek::seek(&mut reader, std::io::SeekFrom::Start(pos))?;
+                buf.clear();
+                switching = false;
+                continue;
+            }
+        } else {
+            switching = false;
         }
         sleep(stop);
     }
