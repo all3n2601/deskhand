@@ -131,6 +131,11 @@ pub trait Platform {
     /// outermost first, so the LAST is the app's own). A deny is checked against all of them; an allow
     /// only against the last. Default: none known.
     fn aliases(&self, _app: &str) -> Vec<String> { vec![] }
+    /// The app's own name, the only other name an allow-list may be compared with: the innermost bundle
+    /// around the process, never an outer app's (a helper inside `Zen.app` is `Zen Helper`, not `Zen`) and
+    /// never a process name that merely differs. Default: the last alias, for backends whose aliases end
+    /// with it.
+    fn own_name(&self, app: &str) -> Option<String> { self.aliases(app).last().cloned() }
     /// Focus protection. A backend that can watch the front app cheaply keeps a `FocusWatch`: the engine
     /// says when an action starts (`focus_begin`, with who is in front) and when it returns (`focus_end`),
     /// the backend samples the front for a while after and may hand it back, and the engine collects
