@@ -75,6 +75,9 @@ pub struct Cli {
     pub no_self_heal: bool,
     /// Wait this many ms after a press and look at the frontmost app once more (0 = off).
     pub focus_settle_ms: u64,
+    /// Bring the previous app back after an action pulls another to the front (see `restores`).
+    pub restore_focus: bool,
+    pub no_restore_focus: bool,
     /// `mcp --legacy-names`: speak deskhand-mcp's tool names for the tools the engine can honour.
     pub legacy_names: bool,
     /// `tree`: show everything (closed menus and elements scrolled out of view are left out by default; ids are the same either way).
@@ -82,6 +85,11 @@ pub struct Cli {
 }
 
 impl Cli {
+    /// Whether a focus steal is undone. Long-lived servers default to yes; they are the ones that outlive an action.
+    pub fn restores(&self) -> bool {
+        self.restore_focus || (matches!(self.command, Command::Mcp | Command::Daemon) && !self.no_restore_focus)
+    }
+
     /// Whether the engine re-finds the element an id meant if the UI moved. Long-lived servers
     /// (`mcp`, `daemon`) default to yes: their ids come from an earlier read, and without it a stale
     /// id acts on whatever is now at that position (found by the benchmark, in TextEdit).
@@ -131,6 +139,10 @@ OPTIONS:
   --traces <dir>   eval: save every run's trace here
   --self-heal      act on the element the agent meant even if the UI moved since it read it (refuses when unsure).
                    On by default for `mcp` and `daemon`; `--no-self-heal` turns it off
+  --restore-focus  after an action pulls another app to the front, bring the previous one back (only if you have not
+                   touched the keyboard or mouse since the action began). On by default for `mcp` and `daemon`;
+                   `--no-restore-focus` turns it off. One-shot commands exit before a late steal, so they only see
+                   steals that happen while the action runs
   --focus-settle-ms N  after a press, wait N ms and check once more whether the app pulled itself to the front
                    (off by default: it adds N ms to every press, and no late steal has been seen yet)
   --full           `tree`: show closed menus, elements scrolled out of view and every line, not the compact view
@@ -177,6 +189,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut self_heal = false;
     let mut no_self_heal = false;
     let mut focus_settle_ms = 0u64;
+    let mut restore_focus = false;
+    let mut no_restore_focus = false;
     let mut legacy_names = false;
     let mut full = false;
     let mut pos: Vec<String> = vec![];
@@ -198,6 +212,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--extension-id" => extension_ids.push(it.next().ok_or("--extension-id needs a value")?.clone()),
             "--self-heal" => self_heal = true,
             "--no-self-heal" => no_self_heal = true,
+            "--restore-focus" => restore_focus = true,
+            "--no-restore-focus" => no_restore_focus = true,
             "--focus-settle-ms" => focus_settle_ms = it.next().ok_or("--focus-settle-ms needs a value")?.parse().map_err(|_| "--focus-settle-ms needs a number of milliseconds")?,
             "--legacy-names" => legacy_names = true,
             "--full" => full = true,
@@ -286,7 +302,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, legacy_names, full };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, full };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
     }
@@ -396,6 +412,15 @@ mod tests {
         assert!(!p("mcp --no-self-heal").unwrap().heals());
         assert!(!p("tree X").unwrap().heals(), "a one-shot read has no earlier read to heal against");
         assert!(p("tree X --self-heal").unwrap().heals());
+    }
+
+    #[test]
+    fn focus_is_handed_back_by_default_only_for_the_long_lived_servers() {
+        assert!(p("mcp").unwrap().restores());
+        assert!(p("daemon").unwrap().restores());
+        assert!(!p("mcp --no-restore-focus").unwrap().restores());
+        assert!(!p("tree X").unwrap().restores());
+        assert!(p("press X 0 --restore-focus").unwrap().restores());
     }
 
     #[test]

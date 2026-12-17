@@ -2,7 +2,7 @@
 //! Element ids are child-index paths from the app root, e.g. "0.2.1".
 use deskhand_core::{Action, Check, ErrorCode, Node, Outcome, Platform};
 #[cfg(target_os = "macos")]
-use deskhand_core::{child_id, parse_path, snippet, ElementId, Event, EventKind, EventSink, Subscription};
+use deskhand_core::{child_id, parse_path, snippet, ElementId, Event, EventKind, EventSink, FocusEvent, Subscription};
 
 /// Safety valve: stop walking after this many nodes (huge web views).
 #[cfg(target_os = "macos")]
@@ -112,13 +112,28 @@ mod ax {
     use std::os::raw::c_int;
 
     type Ref = *const c_void;
+
+    #[repr(C)]
+    struct ProcessSerialNumber { high: u32, low: u32 }
+
+    /// Pid of the frontmost app, from the same Launch Services record `lsappinfo front` prints, in about
+    /// 0.2 ms and with no subprocess. (The classic Process Manager call: deprecated, still the one that is
+    /// always right. The system-wide accessibility read of the focused app fails for Electron apps, and the
+    /// topmost window is the wrong answer when the front app has no window on this Space.)
+    pub fn front_pid() -> Option<i32> {
+        let mut psn = ProcessSerialNumber { high: 0, low: 0 };
+        let mut pid: c_int = 0;
+        // SAFETY: both calls only write into the values we pass.
+        let ok = unsafe { GetFrontProcess(&mut psn) == 0 && GetProcessPID(&psn, &mut pid) == 0 };
+        (ok && pid > 0).then_some(pid)
+    }
     pub type ObserverCallback = extern "C" fn(observer: Ref, element: Ref, notification: Ref, refcon: *mut c_void);
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
         fn AXIsProcessTrusted() -> bool;
         fn AXUIElementCreateApplication(pid: c_int) -> Ref;
-        fn AXUIElementCreateSystemWide() -> Ref;
-        fn AXUIElementGetPid(el: Ref, pid: *mut c_int) -> i32;
+        fn GetFrontProcess(psn: *mut ProcessSerialNumber) -> i32;
+        fn GetProcessPID(psn: *const ProcessSerialNumber, pid: *mut c_int) -> i32;
         fn AXUIElementSetMessagingTimeout(el: Ref, seconds: f32) -> i32;
         fn AXUIElementCopyMultipleAttributeValues(el: Ref, names: Ref, options: u32, values: *mut Ref) -> i32;
         fn AXValueGetTypeID() -> usize;
@@ -136,6 +151,24 @@ mod ax {
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+    }
+
+    /// Seconds since the user last touched the keyboard or mouse (any input event, as the hardware
+    /// reports it). Accessibility actions are not input events and do not reset it: measured, 0 resets
+    /// in 12 actions against 0 in 12 samples with no action.
+    pub fn user_idle_secs() -> Option<f64> {
+        const HID_SYSTEM_STATE: i32 = 1;
+        const ANY_INPUT_EVENT: u32 = u32::MAX;
+        let s = unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, ANY_INPUT_EVENT) };
+        (s.is_finite() && s >= 0.0).then_some(s)
+    }
+
+    pub fn set_bool(el: &CFType, name: &str, v: bool) -> bool {
+        use core_foundation::boolean::CFBoolean;
+        let key = CFString::new(name);
+        let val = if v { CFBoolean::true_value() } else { CFBoolean::false_value() };
+        unsafe { AXUIElementSetAttributeValue(el.as_CFTypeRef(), key.as_CFTypeRef(), val.as_CFTypeRef()) == 0 }
     }
 
     pub fn trusted() -> bool { unsafe { AXIsProcessTrusted() } }
@@ -151,16 +184,6 @@ mod ax {
         // Set on the application element, this applies to every element reached from it.
         unsafe { AXUIElementSetMessagingTimeout(r, MESSAGING_TIMEOUT_SECS) };
         Some(unsafe { CFType::wrap_under_create_rule(r) })
-    }
-
-    /// Pid of the app that has keyboard focus, read from the accessibility server (no subprocess).
-    pub fn focused_app_pid() -> Option<i32> {
-        let sys = unsafe { AXUIElementCreateSystemWide() };
-        if sys.is_null() { return None; }
-        let sys = unsafe { CFType::wrap_under_create_rule(sys) };
-        let app = attr(&sys, "AXFocusedApplication")?;
-        let mut pid: c_int = 0;
-        (unsafe { AXUIElementGetPid(app.as_CFTypeRef(), &mut pid) } == 0 && pid > 0).then_some(pid)
     }
 
     /// An attribute that holds a number, text or boolean, as what it is.
@@ -306,15 +329,20 @@ mod ax {
     }
 }
 
-/// Parse `lsappinfo info -only name <asn>` output, e.g. `"Hearth" ASN:0x0-0x3f4df4a: (in front)`,
-/// into `Hearth [ASN:0x0-0x3f4df4a:]`. The ASN is the identity (it is what makes two
-/// readings comparable); the name is for humans and may be `?`.
+/// Parse `lsappinfo info -only name -only pid <asn>` output, e.g.
+/// `"Hearth" ASN:0x0-0x3f4df4a: (in front) ... pid = 412 ...`, into `Hearth [pid 412]`, the same form the
+/// faster paths give. Without a pid it falls back to `Hearth [ASN:0x0-0x3f4df4a:]`, which still tells two
+/// readings apart but cannot be brought back to the front. The name is for humans and may be `?`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_front(asn: &str, info: &str) -> Option<String> {
     let asn = asn.trim();
     if !asn.starts_with("ASN:") { return None; }
     let name = info.trim_start().strip_prefix('"').and_then(|r| r.split_once('"')).map(|(n, _)| n).unwrap_or("?");
-    Some(format!("{name} [{asn}]"))
+    let pid = info.split_once("pid = ").and_then(|(_, r)| r.split_whitespace().next()).and_then(|p| p.parse::<i32>().ok()).filter(|p| *p > 0);
+    Some(match pid {
+        Some(p) => format!("{name} [pid {p}]"),
+        None => format!("{name} [{asn}]"),
+    })
 }
 
 /// Full path of a process's executable.
@@ -344,14 +372,144 @@ fn bundle_names(path: &str) -> Vec<String> {
     path.split('/').filter_map(|c| c.strip_suffix(".app")).filter(|n| !n.is_empty()).map(String::from).collect()
 }
 
-/// The frontmost app as `name [pid N]`, read from the accessibility server in well under a millisecond.
-/// `lsappinfo` (two subprocesses, about 8 ms) is the fallback when that read is refused.
+/// The frontmost app as `name [pid N]`, read in-process in about 0.2 ms. `lsappinfo` (two subprocesses,
+/// about 8 ms) is the fallback if that call fails.
 #[cfg(target_os = "macos")]
 fn frontmost_app() -> Option<String> {
-    if let Some(pid) = ax::focused_app_pid() {
+    // Launch Services in-process (0.2 ms), else the same data through `lsappinfo`
+    if let Some(pid) = ax::front_pid() {
         return Some(format!("{} [pid {pid}]", exe_name(pid).unwrap_or_else(|| "?".into())));
     }
     frontmost_via_lsappinfo()
+}
+
+/// The pid in a `name [pid N]` identity, as `frontmost_app` writes it (the `lsappinfo` fallback names an
+/// ASN instead, which cannot be brought forward this way).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn pid_from_identity(identity: &str) -> Option<i32> {
+    identity.rsplit_once(" [pid ")?.1.strip_suffix(']')?.parse().ok().filter(|p| *p > 0)
+}
+
+/// Ask Cocoa to activate a process (`NSRunningApplication activateWithOptions:`), the way deskhand-mcp
+/// does, through the Objective-C runtime directly so no extra crate is needed. Some apps ignore
+/// `AXFrontmost` (it is accepted and nothing happens; seen with Chrome) and honour this one.
+#[cfg(target_os = "macos")]
+mod cocoa {
+    use std::ffi::{c_char, c_void};
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {}
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    /// `NSApplicationActivateIgnoringOtherApps`: needed from a process that is not itself in front.
+    const IGNORING_OTHER_APPS: usize = 1 << 1;
+
+    /// True if the app was found and the request was accepted (not that it took effect).
+    pub fn activate(pid: i32) -> bool {
+        // SAFETY: standard objc_msgSend calls with the argument types the selectors take; the pool
+        // frees the autoreleased NSRunningApplication on this thread.
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let found = (|| {
+                let cls = objc_getClass(c"NSRunningApplication".as_ptr());
+                if cls.is_null() { return false; }
+                let find: extern "C" fn(*mut c_void, *mut c_void, i32) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+                let app = find(cls, sel_registerName(c"runningApplicationWithProcessIdentifier:".as_ptr()), pid);
+                if app.is_null() { return false; }
+                let go: extern "C" fn(*mut c_void, *mut c_void, usize) -> bool = std::mem::transmute(objc_msgSend as *const ());
+                go(app, sel_registerName(c"activateWithOptions:".as_ptr()), IGNORING_OTHER_APPS)
+            })();
+            objc_autoreleasePoolPop(pool);
+            found
+        }
+    }
+}
+
+/// Wait up to `ms` for `pid` to be the frontmost app.
+#[cfg(target_os = "macos")]
+fn wait_for_front(pid: i32, ms: u64) -> bool {
+    let t = std::time::Instant::now();
+    loop {
+        if ax::front_pid() == Some(pid) { return true; }
+        if t.elapsed().as_millis() as u64 >= ms { return false; }
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+}
+
+/// Bring the app named by a frontmost identity back to the front, and say whether it actually is. First the
+/// accessibility `AXFrontmost` attribute (about 12 ms when it works), then Cocoa's activate for the apps
+/// that accept the first and ignore it. Each is judged by looking at who is in front afterwards, not by
+/// what the call returned.
+#[cfg(target_os = "macos")]
+fn bring_to_front(identity: &str) -> bool {
+    let Some(pid) = pid_from_identity(identity) else { return false };
+    if ax::app_root(pid).is_some_and(|app| ax::set_bool(&app, "AXFrontmost", true)) && wait_for_front(pid, 60) {
+        return true;
+    }
+    cocoa::activate(pid) && wait_for_front(pid, 400)
+}
+
+/// The thread that watches the front app while an action's window is open, and acts on the `FocusWatch`'s
+/// commands. It sleeps until an action begins and goes back to sleep when the window closes, so an idle
+/// daemon spends nothing on it.
+#[cfg(target_os = "macos")]
+mod focus_monitor {
+    use super::{bring_to_front, frontmost_app, ax};
+    use deskhand_core::{FocusCommand, FocusWatch};
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+    use std::time::{Duration, Instant};
+
+    /// How often the front app is read while a window is open. Each read is a sub-millisecond in-process call.
+    const SAMPLE: Duration = Duration::from_millis(15);
+
+    pub struct Monitor {
+        pub watch: Mutex<FocusWatch>,
+        cv: Condvar,
+    }
+
+    static MONITOR: OnceLock<Arc<Monitor>> = OnceLock::new();
+
+    pub fn get() -> &'static Arc<Monitor> {
+        MONITOR.get_or_init(|| {
+            let m = Arc::new(Monitor { watch: Mutex::new(FocusWatch::new(false)), cv: Condvar::new() });
+            let t = Arc::clone(&m);
+            let _ = std::thread::Builder::new().name("deskhand-focus".into()).spawn(move || run(t));
+            m
+        })
+    }
+
+    pub fn existing() -> Option<&'static Arc<Monitor>> { MONITOR.get() }
+
+    impl Monitor {
+        pub fn lock(&self) -> MutexGuard<'_, FocusWatch> { self.watch.lock().unwrap_or_else(|p| p.into_inner()) }
+        pub fn wake(&self) { self.cv.notify_all(); }
+    }
+
+    fn run(m: Arc<Monitor>) {
+        loop {
+            {
+                let mut g = m.lock();
+                while !g.is_active(Instant::now()) {
+                    g = m.cv.wait(g).unwrap_or_else(|p| p.into_inner());
+                }
+            }
+            std::thread::sleep(SAMPLE);
+            let front = frontmost_app();
+            let idle = ax::user_idle_secs().map(Duration::from_secs_f64);
+            let cmd = m.lock().sample(Instant::now(), front.as_deref(), idle);
+            if let Some(FocusCommand::Restore(who)) = cmd {
+                let ok = bring_to_front(&who);
+                m.lock().restore_result(ok);
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -361,7 +519,7 @@ fn frontmost_via_lsappinfo() -> Option<String> {
         o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
     };
     let asn = run(&["front"])?;
-    let info = run(&["info", "-only", "name", asn.trim()]).unwrap_or_default();
+    let info = run(&["info", "-only", "name", "-only", "pid", asn.trim()]).unwrap_or_default();
     parse_front(&asn, &info)
 }
 
@@ -659,6 +817,22 @@ impl Platform for MacPlatform {
 
     fn frontmost(&self) -> Option<String> { frontmost_app() }
 
+    fn focus_begin(&self, app: &str, seq: u64, before: Option<&str>) {
+        let m = focus_monitor::get();
+        m.lock().begin(seq, app, before, std::time::Instant::now());
+        m.wake();
+    }
+
+    fn focus_end(&self) {
+        if let Some(m) = focus_monitor::existing() { m.lock().end(std::time::Instant::now()); }
+    }
+
+    fn focus_events(&self) -> Vec<FocusEvent> {
+        focus_monitor::existing().map(|m| m.lock().take_events()).unwrap_or_default()
+    }
+
+    fn set_focus_restore(&self, on: bool) { focus_monitor::get().lock().set_restore(on); }
+
     /// The names on the app's bundle, so a rule written with the name a person uses also covers the
     /// process (a deny on `Microsoft Teams` must stop `MSTeams`).
     fn aliases(&self, app: &str) -> Vec<String> {
@@ -721,9 +895,11 @@ mod tests {
     }
 
     #[test]
-    fn parse_front_uses_the_asn_as_identity() {
-        let info = "\"Hearth\" ASN:0x0-0x3f4df4a: (in front) \n    bundleID=[ NULL ]\n";
-        assert_eq!(parse_front("ASN:0x0-0x3f4df4a:\n", info).as_deref(), Some("Hearth [ASN:0x0-0x3f4df4a:]"));
+    fn parse_front_gives_name_and_pid_and_falls_back_to_the_asn() {
+        let info = "\"Hearth\" ASN:0x0-0x3f4df4a: (in front) \n    bundleID=[ NULL ]\n    pid = 412 !cgsConnection type=[ NULL ]\n";
+        assert_eq!(parse_front("ASN:0x0-0x3f4df4a:\n", info).as_deref(), Some("Hearth [pid 412]"), "same form as the fast paths");
+        let no_pid = "\"Hearth\" ASN:0x0-0x3f4df4a: (in front) \n    bundleID=[ NULL ]\n";
+        assert_eq!(parse_front("ASN:0x0-0x3f4df4a:\n", no_pid).as_deref(), Some("Hearth [ASN:0x0-0x3f4df4a:]"));
         assert_eq!(parse_front("ASN:0x0-0x1:", "").as_deref(), Some("? [ASN:0x0-0x1:]"));
         assert_eq!(parse_front("", "x"), None);
         assert_eq!(parse_front("garbage", "x"), None);
@@ -770,6 +946,67 @@ mod tests {
         // a scroll area larger than the window is cut to the window
         let big = Rect { x: -50.0, y: -50.0, w: 2000.0, h: 2000.0 };
         assert_eq!(clip_for_children(2, "AXScrollArea", Some(big), in_window), Some(win));
+    }
+
+    #[test]
+    fn the_pid_comes_out_of_a_frontmost_identity_and_nothing_else_does() {
+        assert_eq!(pid_from_identity("Notes [pid 412]"), Some(412));
+        assert_eq!(pid_from_identity("Google Chrome [pid 977]"), Some(977));
+        assert_eq!(pid_from_identity("Weird [pid 1] name [pid 55]"), Some(55));
+        assert_eq!(pid_from_identity("Hearth [ASN:0x0-0x3f4df4a:]"), None, "the lsappinfo form cannot be brought forward");
+        assert_eq!(pid_from_identity("Notes [pid 0]"), None);
+        assert_eq!(pid_from_identity("Notes [pid x]"), None);
+        assert_eq!(pid_from_identity("Notes"), None);
+    }
+
+    /// Manual: pulls Finder in front of whatever is there, then brings that back through `AXFrontmost`,
+    /// printing how long each step takes. Visible on screen, so not part of a normal run:
+    /// `cargo test -p deskhand-platform-macos -- --ignored --nocapture bring_back`
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn bring_back_the_previous_app_through_axfrontmost() {
+        let original = frontmost_app().expect("a frontmost app");
+        eprintln!("front now: {original}");
+        let _ = std::process::Command::new("osascript").args(["-e", "tell application \"Finder\" to activate"]).status();
+        let t = std::time::Instant::now();
+        while frontmost_app().as_deref() == Some(original.as_str()) && t.elapsed().as_secs() < 3 { std::thread::sleep(std::time::Duration::from_millis(10)); }
+        eprintln!("Finder in front after {} ms: {:?}", t.elapsed().as_millis(), frontmost_app());
+        let t = std::time::Instant::now();
+        let accepted = bring_to_front(&original);
+        eprintln!("bring_to_front returned {accepted} after {} ms", t.elapsed().as_millis());
+        while frontmost_app().as_deref() != Some(original.as_str()) && t.elapsed().as_secs() < 4 { std::thread::sleep(std::time::Duration::from_millis(10)); }
+        eprintln!("front is {:?} after {} ms", frontmost_app(), t.elapsed().as_millis());
+    }
+
+    #[cfg(target_os = "macos")]
+    /// The front app we report must be the one Launch Services reports. A window-based guess passed
+    /// every other test and was wrong whenever the front app had no window on the current Space.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_front_app_is_the_one_launch_services_names() {
+        let ls_pid = || -> Option<i32> {
+            let o = std::process::Command::new("lsappinfo").arg("front").output().ok()?;
+            let asn = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if !asn.starts_with("ASN:") { return None; }
+            let i = std::process::Command::new("lsappinfo").args(["info", "-only", "pid", &asn]).output().ok()?;
+            let t = String::from_utf8_lossy(&i.stdout).to_string();
+            t.split_once("pid = ")?.1.split_whitespace().next()?.parse().ok()
+        };
+        // the user may switch apps between the two reads: agree once in a few tries
+        let agreed = (0..6).any(|_| {
+            let (a, b) = (ls_pid(), frontmost_app().as_deref().and_then(pid_from_identity));
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            a.is_none() || a == b // no GUI session (CI): nothing to compare
+        });
+        assert!(agreed, "our front app disagrees with Launch Services");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn user_idle_time_is_readable() {
+        let s = ax::user_idle_secs().expect("the HID idle time");
+        assert!((0.0..10.0 * 365.0 * 86_400.0).contains(&s));
     }
 
     #[test]

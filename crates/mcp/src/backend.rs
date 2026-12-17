@@ -67,7 +67,7 @@ impl<P: Platform> Api for Local<P> {
     fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> { self.0.tree_view(app, menus) }
     fn act(&mut self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> { self.0.act(app, a) }
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Ok(self.0.platform.diagnostics()) }
-    fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Ok(self.0.metrics.clone()) }
+    fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Ok(self.0.metrics_now()) }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { self.0.apps() }
 }
 
