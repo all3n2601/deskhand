@@ -67,6 +67,17 @@ pub fn list() -> Value {
             "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}
         },
         {
+            "name": "run_steps",
+            "title": "Run several actions in one call",
+            "description": "Run up to 20 actions in order in one call. Every step is checked first (known tool, valid arguments, valid key and verb); if any is wrong nothing runs and the error names the step. Then they run one after another and stop at the first one that fails, saying which; steps that already ran are not undone. Each step is `{\"tool\": ..., ...that tool's arguments}`; `app` may be given once at the top level instead of in every step. Allowed tools: press, append_text, set_value, type_text, press_key, perform, launch_app, activate_app. Element ids in later steps must be ones that stay valid after the earlier steps, so target by `role`/`title` where the UI will change, or batch only steps that do not move things. A step's own `return_state` is ignored; use the top-level one to read the app once at the end.",
+            "inputSchema": {"type": "object", "properties": {
+                "app": {"type": "string", "description": "Default app for steps that do not name one"},
+                "steps": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"type": "object", "properties": {"tool": {"type": "string", "enum": ["press", "append_text", "set_value", "type_text", "press_key", "perform", "launch_app", "activate_app"]}}, "required": ["tool"], "additionalProperties": true}},
+                "return_state": {"type": "boolean", "description": "After the last step, also return a fresh read of the app (menus closed)."}
+            }, "required": ["steps"]},
+            "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false}
+        },
+        {
             "name": "launch_app",
             "title": "Start an app",
             "description": "Start an app by its name (as a person would say it, e.g. \"TextEdit\" or \"Visual Studio Code\"). By default it starts in the background and, if it comes to the front by itself while the person is not using the machine, the front is handed back. The result gives the exact name to use for the app in every other tool (it can differ, e.g. `Code`). With `activate` it is brought to the front on purpose. Starting an app that is already running just reports it.",
@@ -292,8 +303,83 @@ struct AppendArgs { app: String, text: String, id: Option<String>, role: Option<
 #[derive(Deserialize)]
 struct WatchArgs { app: String, seconds: Option<u64>, max_events: Option<usize>, kinds: Option<Vec<EventKind>> }
 
+const MAX_STEPS: usize = 20;
+const STEP_TOOLS: [&str; 8] = ["press", "append_text", "set_value", "type_text", "press_key", "perform", "launch_app", "activate_app"];
+
+#[derive(Deserialize)]
+struct StepsArgs { app: Option<String>, steps: Vec<Value>, return_state: Option<bool> }
+
+/// One step as the arguments of its tool: the step's own `app`, else the batch's, and never a per-step
+/// `return_state`.
+fn step_arguments(step: &Value, default_app: Option<&str>) -> Result<(String, Value), String> {
+    let obj = step.as_object().ok_or("is not an object")?;
+    let tool = obj.get("tool").and_then(Value::as_str).ok_or("has no `tool`")?;
+    if !STEP_TOOLS.contains(&tool) { return Err(format!("`{tool}` cannot be used in run_steps (allowed: {})", STEP_TOOLS.join(", "))); }
+    let mut a = obj.clone();
+    a.remove("tool");
+    a.remove("return_state");
+    if !a.contains_key("app") {
+        match default_app { Some(d) => { a.insert("app".into(), Value::String(d.into())); } None => return Err("names no `app` and the batch has none".into()) }
+    }
+    let a = Value::Object(a);
+    // parse with the same argument types the tool itself uses, so "valid here" means "valid there"
+    let ok: Result<(), String> = match tool {
+        "press" => serde_json::from_value::<PressArgs>(a.clone()).map(|_| ()).map_err(|e| e.to_string()),
+        "append_text" | "set_value" => serde_json::from_value::<AppendArgs>(a.clone()).map_err(|e| e.to_string())
+            .and_then(|t| if t.id.is_none() && t.role.is_none() { Err("needs an `id`, or a `role`".into()) } else { Ok(()) }),
+        "type_text" => serde_json::from_value::<TypeArgs>(a.clone()).map(|_| ()).map_err(|e| e.to_string()),
+        "press_key" => serde_json::from_value::<KeyArgs>(a.clone()).map_err(|e| e.to_string())
+            .and_then(|k| if deskhand_core::parse_chord(&k.key).is_some() { Ok(()) } else { Err(format!("{:?} is not a key", k.key)) }),
+        "perform" => serde_json::from_value::<PerformArgs>(a.clone()).map_err(|e| e.to_string()).and_then(|p| {
+            let spelled = if p.verb == "select" { format!("select:{}:{}", p.start.unwrap_or(0), p.length.unwrap_or(0)) } else { p.verb.clone() };
+            if Verb::parse(&spelled).is_none() { Err(format!("unknown verb {:?}", p.verb)) }
+            else if p.verb == "select" && p.start.is_none() { Err("select needs `start`".into()) } else { Ok(()) }
+        }),
+        "launch_app" => serde_json::from_value::<LaunchArgs>(a.clone()).map(|_| ()).map_err(|e| e.to_string()),
+        _ => serde_json::from_value::<AppOnly>(a.clone()).map(|_| ()).map_err(|e| e.to_string()),
+    };
+    ok.map(|_| (tool.to_string(), a))
+}
+
+/// Check every step, then run them in order, stopping at the first failure.
+fn run_steps<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
+    let a: StepsArgs = match args(arguments) { Ok(a) => a, Err(e) => return e };
+    if a.steps.is_empty() || a.steps.len() > MAX_STEPS {
+        return ToolResult::err(format!("error: invalid_input: give between 1 and {MAX_STEPS} steps (got {})", a.steps.len()));
+    }
+    let mut plan = vec![];
+    for (i, s) in a.steps.iter().enumerate() {
+        match step_arguments(s, a.app.as_deref()) {
+            Ok(p) => plan.push(p),
+            Err(m) => return ToolResult::err(format!("error: invalid_input: step {} {m}. Nothing was run.", i + 1)),
+        }
+    }
+    let mut lines = vec![];
+    let last_app = plan.last().and_then(|(_, v)| v.get("app").and_then(Value::as_str)).map(String::from);
+    for (i, (tool, step)) in plan.iter().enumerate() {
+        let r = call(b, tool, step).unwrap_or_else(|| ToolResult::err("error: unsupported".into()));
+        if r.is_error {
+            lines.push(format!("{}. {tool}: FAILED {}", i + 1, r.text));
+            lines.push(format!("stopped at step {} of {}; the {} step(s) before it ran and were not undone", i + 1, plan.len(), i));
+            return ToolResult::err(lines.join("\n"));
+        }
+        lines.push(format!("{}. {tool}: {}", i + 1, r.text.lines().next().unwrap_or("")));
+    }
+    let mut text = format!("ran all {} steps\n{}", plan.len(), lines.join("\n"));
+    if a.return_state == Some(true) {
+        if let Some(app) = last_app {
+            match b.tree_view(&app, false) {
+                Ok(t) => { text.push_str("\n\n"); text.push_str(&render_tree(&t, None, DEFAULT_MAX_LINES, None)); }
+                Err(c) => text.push_str(&format!("\n\n(could not re-read {app}: {c})")),
+            }
+        }
+    }
+    ToolResult::ok(text)
+}
+
 pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<ToolResult> {
     Some(match name {
+        "run_steps" => run_steps(b, arguments),
         "read_tree" => {
             let a: TreeArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
             match b.tree_view(&a.app, a.include_menus == Some(true)) {

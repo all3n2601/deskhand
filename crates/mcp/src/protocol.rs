@@ -126,6 +126,75 @@ mod tests {
         (c["content"][0]["text"].as_str().unwrap_or_default().to_string(), c["isError"].as_bool().unwrap())
     }
 
+    fn area(b: &mut Local<FakePlatform>) -> String {
+        let (t, _) = tool(b, "read_tree", json!({"app": "TextEdit", "query": "AXTextArea"}));
+        t
+    }
+
+    #[test]
+    fn run_steps_runs_every_step_in_order_and_reports_each() {
+        let mut b = backend();
+        let (t, e) = tool(&mut b, "run_steps", json!({"app": "TextEdit", "steps": [
+            {"tool": "set_value", "role": "AXTextArea", "text": "one"},
+            {"tool": "type_text", "text": " two"},
+            {"tool": "press_key", "key": "Return"},
+        ], "return_state": true}));
+        assert!(!e, "{t}");
+        assert!(t.starts_with("ran all 3 steps"), "{t}");
+        assert!(t.contains("1. set_value") && t.contains("2. type_text") && t.contains("3. press_key"), "{t}");
+        assert!(area(&mut b).contains("one two"), "the steps ran in order");
+        assert!(t.contains("AXTextArea"), "return_state read the app once at the end: {t}");
+    }
+
+    #[test]
+    fn run_steps_checks_everything_before_running_anything() {
+        let mut b = backend();
+        let before = area(&mut b);
+        for (bad, why) in [
+            (json!({"tool": "type_text"}), "no text"),
+            (json!({"tool": "press_key", "key": "hyper+x"}), "not a key"),
+            (json!({"tool": "perform", "id": "0.1", "verb": "teleport"}), "unknown verb"),
+            (json!({"tool": "perform", "id": "0.1", "verb": "select"}), "select without start"),
+            (json!({"tool": "run_steps", "steps": []}), "nested"),
+            (json!({"tool": "read_tree"}), "not allowed"),
+            (json!({"text": "x"}), "no tool"),
+            (json!({"tool": "append_text", "text": "x"}), "no target"),
+        ] {
+            let (t, e) = tool(&mut b, "run_steps", json!({"app": "TextEdit", "steps": [{"tool": "set_value", "role": "AXTextArea", "text": "SHOULD NOT RUN"}, bad]}));
+            assert!(e && t.contains("step 2") && t.contains("Nothing was run"), "{why}: {t}");
+        }
+        assert_eq!(area(&mut b), before, "the valid first step must not have run");
+        let (t, e) = tool(&mut b, "run_steps", json!({"steps": [{"tool": "type_text", "text": "x"}]}));
+        assert!(e && t.contains("step 1") && t.contains("no `app`"), "{t}");
+    }
+
+    #[test]
+    fn run_steps_stops_at_the_first_failure_and_says_what_did_not_run() {
+        let mut b = backend();
+        let (t, e) = tool(&mut b, "run_steps", json!({"app": "TextEdit", "steps": [
+            {"tool": "set_value", "role": "AXTextArea", "text": "kept"},
+            {"tool": "press", "id": "9.9"},
+            {"tool": "set_value", "role": "AXTextArea", "text": "never"},
+        ]}));
+        assert!(e, "{t}");
+        assert!(t.contains("2. press: FAILED") && t.contains("stopped at step 2 of 3") && t.contains("not undone"), "{t}");
+        assert!(!t.contains("3. "), "{t}");
+        let a = area(&mut b);
+        assert!(a.contains("kept") && !a.contains("never"), "{a}");
+    }
+
+    #[test]
+    fn run_steps_takes_between_one_and_twenty_steps() {
+        let mut b = backend();
+        let step = json!({"tool": "press_key", "key": "Left"});
+        let (t, e) = tool(&mut b, "run_steps", json!({"app": "TextEdit", "steps": vec![step.clone(); 21]}));
+        assert!(e && t.contains("between 1 and 20"), "{t}");
+        let (t, e) = tool(&mut b, "run_steps", json!({"app": "TextEdit", "steps": Vec::<Value>::new()}));
+        assert!(e && t.contains("between 1 and 20"), "{t}");
+        let (t, e) = tool(&mut b, "run_steps", json!({"app": "TextEdit", "steps": vec![step; 20]}));
+        assert!(!e && t.starts_with("ran all 20 steps"), "{t}");
+    }
+
     #[test]
     fn legacy_handshake() {
         let mut b = backend();
@@ -167,7 +236,7 @@ mod tests {
         let r = call(&mut b, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
         let tools = r["result"]["tools"].as_array().unwrap();
         let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["list_apps", "read_tree", "press", "append_text", "set_value", "launch_app", "activate_app", "type_text", "press_key", "perform", "watch_events", "doctor", "metrics"]);
+        assert_eq!(names, ["list_apps", "read_tree", "press", "append_text", "set_value", "run_steps", "launch_app", "activate_app", "type_text", "press_key", "perform", "watch_events", "doctor", "metrics"]);
         for t in tools {
             assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
             assert!(t["description"].as_str().unwrap().len() > 20);

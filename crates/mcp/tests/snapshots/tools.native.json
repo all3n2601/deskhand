@@ -173,6 +173,60 @@
   },
   {
     "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Run up to 20 actions in order in one call. Every step is checked first (known tool, valid arguments, valid key and verb); if any is wrong nothing runs and the error names the step. Then they run one after another and stop at the first one that fails, saying which; steps that already ran are not undone. Each step is `{\"tool\": ..., ...that tool's arguments}`; `app` may be given once at the top level instead of in every step. Allowed tools: press, append_text, set_value, type_text, press_key, perform, launch_app, activate_app. Element ids in later steps must be ones that stay valid after the earlier steps, so target by `role`/`title` where the UI will change, or batch only steps that do not move things. A step's own `return_state` is ignored; use the top-level one to read the app once at the end.",
+    "inputSchema": {
+      "properties": {
+        "app": {
+          "description": "Default app for steps that do not name one",
+          "type": "string"
+        },
+        "return_state": {
+          "description": "After the last step, also return a fresh read of the app (menus closed).",
+          "type": "boolean"
+        },
+        "steps": {
+          "items": {
+            "additionalProperties": true,
+            "properties": {
+              "tool": {
+                "enum": [
+                  "press",
+                  "append_text",
+                  "set_value",
+                  "type_text",
+                  "press_key",
+                  "perform",
+                  "launch_app",
+                  "activate_app"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "tool"
+            ],
+            "type": "object"
+          },
+          "maxItems": 20,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "steps"
+      ],
+      "type": "object"
+    },
+    "name": "run_steps",
+    "title": "Run several actions in one call"
+  },
+  {
+    "annotations": {
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
