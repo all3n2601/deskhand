@@ -1,0 +1,250 @@
+# Roadmap: beating Munim Computer Use, and what only deskhand can do
+
+Status: proposed, 17 Dec 2026. This supersedes the unfinished milestones in `PLAN.md` (M3.5, M4 remainder, M5, M7) and adds everything the competitive analysis found. Where this page says something about Munim it comes from a read-only analysis of his repository at release 0.18.0 (commit `e1d33d7`), which we have not independently verified; claims that rest on his README marketing are marked as such.
+
+Effort legend (estimates by one engineer working with this codebase, not promises): **S** under a day, **M** one to two days, **L** three to five days, **XL** more than a week or needs outside input.
+
+---
+
+## 1. The thesis
+
+Munim is ahead on **surface**: 42 tools (21 of them for the browser) with identical schemas on three platforms, keyboard, mouse, scroll, screenshots, OCR, app launch, batching, signed binaries, an npm launcher, a release every two or three days.
+
+deskhand is ahead on **kernel**: typed results, a daemon with sessions, per-app leases and a gap-checked audit log, an event stream, self-heal, focus protection, trace and replay, plugins, a fail-closed site policy, and about three hundred tests. Munim has none of the first six (per the analysis).
+
+The plan is to **close the surface gap fast, using the kernel as the reason our version is more reliable, safer and cheaper per task**, then build things a text-in text-out server cannot: deterministic replay, verified actions with postconditions, undo, a sandboxed "computer in a box", SDKs, and a published benchmark anyone can rerun.
+
+We do not win by having more tools. We win when, on the same task, our agent **finishes more often, spends fewer tokens, never disturbs the person using the machine, and can prove what it did**.
+
+## 2. Where we stand (honest scorecard)
+
+| Axis | Munim (per analysis) | deskhand today | Gap |
+|---|---|---|---|
+| Agent tools | 42, of which 21 browser | 8 native, 4 in compatibility mode | **large** |
+| Input (keys, scroll, pointer, drag) | yes | none | **large** |
+| Screenshot, zoom, OCR | yes | none (OCR hook only) | **large** |
+| Launch / activate / windows / clipboard | yes | none | **large** |
+| Batching (`run_steps`) | yes | none | medium |
+| Browser | 21 tools, Chrome/Firefox/Zen | read, press, append on Chrome; Firefox unverified | **large** (deskhand-mcp stays the browser path) |
+| Read size and speed | published in his README (not reproducible: his scripts are not in the repo); **we have not measured Munim** | Finder one window: 15 ms, 3.0 to 3.7 KB, against `deskhand-mcp`'s 20 ms, 3.2 KB (`docs/benchmark.md`) | **unknown against Munim** until R0.4; parity with deskhand-mcp on one app |
+| Write speed | keystrokes + read-back | verified set at ~50 ms vs ~310 ms | **ahead** |
+| Stale ids | fingerprint, fails | self-heal with ancestors, per-session, refuses when unsure | **ahead** |
+| Focus | restore in specific paths | watch every action, user-idle guard, target-only restore, metrics, notes (PR #17) | **ahead** (macOS only) |
+| Multi-agent | broker | daemon, leases, audit, policy per session | **ahead** |
+| Replay / eval | none | trace, replay, eval harness, workflows | **ahead** |
+| Plugins / SDK | none | plugin API + Rust SDK; Python and TS SDKs not built | **ahead**, unfinished |
+| Settle after action | event-count, ignores background sources | immediate re-read | medium |
+| Policy | allow/ask/block, foreground rule | allow/deny, fails closed | medium |
+| Distribution | signed binaries, npm, registry | `cargo build` | **large** |
+| Published benchmark vs others | yes (his own rows) | vs deskhand-mcp only, none vs Munim | **large** (credibility) |
+
+## 3. Principles (the rules that keep us ahead)
+
+1. **Typed core, text at the edge.** Backends return `Node` and `Outcome`, never finished prose. This is what makes SDKs, replay and plugins possible. (He chose text; we do not follow.)
+2. **Every action says how it was delivered and whether it worked.** `delivery` (ax, background event, foreground, real pointer) and a read-back verdict on every result. A foreground-needing step fails before it moves anything unless policy allows it.
+3. **Accessibility first, events second, foreground last, private APIs never by default.**
+4. **Fail closed.** Unknown, unreadable or unverifiable means refuse and say why.
+5. **Measured, not asserted.** No comparative claim without a command anyone can run. Every performance or size fix lands with a guard (call counters, golden sizes) so it cannot regress silently.
+6. **CI is the judge for platforms we cannot run here.** A Linux or Windows feature is not "done" until the real `linux-atspi` / `windows-uia` jobs exercise it.
+7. **Mutation-check the safety rules.** A rule that cannot fail a test is not a rule.
+8. **License gate.** Ideas and techniques only from Munim and from `arc-cua` (MIT, credited in Munim's README); `NOTICE` and credits first (R0.2).
+9. **The human comes first.** Never take the keyboard, mouse or front app from a person who is using the machine.
+
+## 4. The scoreboard (how we know we won)
+
+Each row has a command, a method and a target. We publish all of it, including rows we lose.
+
+| # | Metric | Method | Target |
+|---|---|---|---|
+| S1 | **Parity** | `docs/parity.md` generated from Munim's `tools/list` vs ours; every tool has an equivalent or a written reason | 100% mapped; ≥ 90% implemented by R5 |
+| S2 | **Read cost** | his method: folder of 100 / 1,000 / 5,000 / 20,000 files, servers warm, shuffled order per pass, median of 12, CPU logged; plus TextEdit, a dialog, an Electron app | ≤ his bytes and ≤ his median ms at every size |
+| S3 | **Action latency** | same harness: press, set value, key press, scroll | ≤ his median; p95 published |
+| S4 | **Task success** | real-app trace suite (TextEdit, Finder, Calculator, System Settings; browser later), 20 runs per task | ≥ 95% pass; recovery under UI shifts ≥ 90% |
+| S5 | **Tokens per task** | tokenizer count of everything the model reads, per task | ≤ his; report with and without tree deltas |
+| S6 | **Foreground harm** | focus steals not reported, restores that fought the user, keys injected while the user typed | 0 over the whole suite |
+| S7 | **Safety** | red-team suite: injected instructions in titles, hidden fields, password fields, policy bypass attempts, malformed RPC | 0 bypasses; fuzzers run in CI |
+| S8 | **Platform parity** | conformance suite runs the same scenarios on macOS, Linux (CI), Windows (CI) | all core scenarios green on all three |
+| S9 | **Time to first action** | clean machine: install to first verified action | ≤ 3 minutes, `doctor` explains every missing permission |
+| S10 | **Time to add a capability** | write a plugin from the docs | ≤ 2 hours, zero kernel edits |
+
+## 5. Work packages
+
+Priorities: **P0** blocks the claim that we compete at all; **P1** closes a real gap; **P2** extends our lead; **P3** later.
+
+### R0: Foundations (do first; mostly small)
+| ID | Item | Why | Done when | Eff | Pri |
+|---|---|---|---|---|---|
+| R0.1 | Merge focus protection (PR #17) | it is built, tested and CI-green | merged | S | P0 |
+| R0.2 | `NOTICE`, credits for Munim and arc-cua, file-header convention, repo description reworded | the license gate in `PLAN.md`; nothing may be borrowed before it | files exist; README credits both | S | P0 |
+| R0.3 | **Parity matrix** `docs/parity.md` + a snapshot test of our `tools/list` | the backlog becomes a table; descriptions cannot drift silently | CI fails if tool text changes without updating the snapshot | S | P0 |
+| R0.4 | **Benchmark v2 against Munim 0.18.0** (his method) and deskhand-mcp | the credibility gap: no comparison against the competitor exists | `docs/benchmark.md` has a Munim column, commands to reproduce; needs an isolated install of his package (decision D4) | M | P0 |
+| R0.5 | Regression guards: AX/D-Bus/UIA **call counters** in `metrics`, golden-size tests on fake trees | performance wins stay won, deterministically | a test fails if a read makes more calls or prints more lines than the golden | S | P1 |
+| R0.6 | Release hygiene: semantic versions, changelog, release automation | prerequisite for distribution | tagged release builds artifacts | S | P1 |
+
+### R1: Input and actions (the biggest gap)
+Design: extend `Action` (additive RPC bump) with `Key`, `TypeText` (at the caret), `Scroll`, `ScrollTo(id)`, `Focus(id)`, `SelectText(id, range)`, `ShowMenu(id)`, `Increment/Decrement(id)`, `Hover`, `ClickAt`, `Drag`, `DoubleClick`. `Outcome` gains `delivery`. Policy gains `foreground: allow | ask | block`.
+
+Delivery tiers, in order, each result saying which was used:
+1. **Accessibility** (no pointer, no focus change): `AXScrollToVisible`, `AXFocused`, `AXSelectedTextRange`, `AXShowMenu`, `AXIncrement`, AX insert at caret with read-back.
+2. **Background event** to the process: public `CGEventPostToPid` on macOS; UIA patterns on Windows; AT-SPI actions on Linux.
+3. **Foreground** (moves the pointer or takes the front): only if policy says so, otherwise `foreground_required` before anything moves.
+4. Private APIs (SkyLight, virtual displays): **not in the default build**; a feature flag only after a decision (D1).
+
+| ID | Item | Eff | Pri | Beats Munim by |
+|---|---|---|---|---|
+| R1.1 | AX-only actions: scroll-to-visible, focus, select text, show menu, increment/decrement; `delivery` on every outcome | M | P0 | no pointer or focus impact at all |
+| R1.2 | `press_key` / `type_text` at the caret via AX insert with read-back, key events as fallback; **yield to the human**: hold input while the user is typing (we already read the idle timer) | L | P0 | never interleaves with your keystrokes; he replays held keys afterwards |
+| R1.3 | Scroll by amount, hover, right-click, double-click, coordinate click, drag (event tier) with verification where a read-back exists | L | P1 | delivery stated; foreground rule enforced |
+| R1.4 | Foreground rule in policy + engine (`foreground_required`) | S | P1 | prevention, not repair |
+| R1.5 | Windows input (UIA patterns, `SendInput` only under the foreground rule) and Linux (AT-SPI actions, XTest on X11; Wayland input explicitly unsupported) | L | P1 | platform parity (S8) |
+| R1.6 | Menu tools: list a menu lazily, choose by path through AX press without opening it, shortcut hints, enabled state | M | P1 | menus cost nothing until asked for (today's tree already skips them) |
+
+### R2: Perception (see the app cheaply and completely)
+| ID | Item | Eff | Pri | Notes |
+|---|---|---|---|---|
+| R2.1 | **Electron / Chromium opt-in** (`AXManualAccessibility`) | S | P0 | Slack, VS Code, T3 Code read as empty or partial today; cheap and high value |
+| R2.2 | **Dialog-first scoping**: while a sheet, dialog or popover is open, list only its controls (and say so) | S | P0 | admitted gap in `docs/benchmark.md` |
+| R2.3 | **Geometry on `Node`** (`bounds`, additive): enables off-screen pruning on every platform, spatial queries, click by bounds | M | P0 | unlocks R2.4, R2.6, R1.3 |
+| R2.4 | Off-screen pruning on Linux and Windows | S | P1 | macOS already done |
+| R2.5 | **Screenshot and zoom** with origin and pixels-per-point in every result; window or display; permission explained by `doctor` | M | P0 | **masks password fields in the image** (we have not checked whether he does) |
+| R2.6 | **OCR provider** (Vision on macOS, Windows.Media.Ocr, optional tesseract) whose nodes are *actionable by bounds*, de-duplicated against tree text | M | P1 | rescues apps with an empty tree; today provided nodes are read-only |
+| R2.7 | **Tree deltas**: every read carries a version; `read_tree since=N` returns only what changed | M | P1 | our differentiator: large token savings in act/read loops; his reads are always full |
+| R2.8 | `find` (role, title, text, fuzzy → ids with a line of context) and `read_text(id)` (full text of an element, paged) | M | P1 | cheaper than a full read; fixes the 80-character value cap |
+| R2.9 | Short `eN` refs in native tools (session ref map; path ids still resolve) and drop the `AX` prefix | S | P1 | token parity (F8) |
+| R2.10 | Windows and Linux row folding and visible-area clipping verified on real toolkits (GTK3 done; Qt, GTK4, WPF, WinUI, Electron tracked in the matrix) | L | P2 | |
+
+### R3: Reliability and flow
+| ID | Item | Eff | Pri | Beats Munim by |
+|---|---|---|---|---|
+| R3.1 | **Settle**: wait for the app to go quiet after an action, counting accessibility events and ignoring sources that were already firing (clocks, spinners); `return_state` uses it | M | P0 | built on our event stream; works on all backends that subscribe |
+| R3.2 | **`wait_for`**: condition-based waits (element appears, value matches, window count, idle) with a timeout, event-driven | M | P1 | replaces polling loops |
+| R3.3 | **`expect` postconditions** on any action (`value_contains`, `element_exists`, `window_title`): the engine verifies and returns a structured diff, so the model does not spend a turn re-reading | M | P1 | unique |
+| R3.4 | **`run_steps`**: whole list validated before anything runs, at most 20 steps, stops at the first failure, recorded as **one trace segment**; optional **rollback** of value edits on failure | M | P0 | replayable and transactional |
+| R3.5 | **Launch, activate, quit app**; `list_apps` with bundle id, pid, window count, frontmost, instances; launch without taking the front | M | P0 | |
+| R3.6 | Windows and displays: list, raise, move, resize, minimize, close, full screen; Spaces and displays aware; window-level leases | L | P1 | multi-agent safe |
+| R3.7 | Clipboard (text; policy-gated; redaction rules) and open-file / open-URL (policy-gated) | S | P1 | |
+| R3.8 | **Undo**: before-values are already recorded; `undo` restores the last value change of an element in a session | S | P2 | unique |
+| R3.9 | **Dry run**: resolve every target and report what would happen, change nothing | S | P2 | unique; safe planning |
+| R3.10 | File-picker flows (set path, confirm) as a recipe over the dialog scoping | M | P2 | |
+
+### R4: Trust and control (this is where "better" is easiest to prove)
+| ID | Item | Eff | Pri | Notes |
+|---|---|---|---|---|
+| R4.1 | **Policy v2**: allow / ask / deny per app and per capability (read, act, input, foreground, screenshot, clipboard, files); hot reload; invalid policy blocks everything | M | P1 | he has allow/ask/block; ours adds per-capability |
+| R4.2 | **Approvals** for `ask`: CLI prompt, OS notification, MCP elicitation where the client supports it; every decision audited | M | P1 | |
+| R4.3 | **User stop**: Escape pressed twice (hardware key state, no event tap) halts the session; `deskhand stop`; refuses acting tools and allows reads (driven by tool annotations); the client is told | S | P1 | |
+| R4.4 | **Risky-action gate**: buttons and menu items whose titles mean Send, Delete, Purchase, Submit, Post, Erase… require approval in `ask` mode (configurable list) | S | P1 | unique |
+| R4.5 | **Secrets**: `type_text {secret: "name"}` from Keychain or a vault file; the model never sees the value; never logged; zeroized | M | P1 | he has file-based values; this is typed and audited |
+| R4.6 | Audit log: rotation, hash chain (tamper-evident), `deskhand audit --follow`, export | M | P2 | closes F39 |
+| R4.7 | **Red-team suite** (injected instructions in labels, hidden text, homoglyphs, bidi; password fields; policy bypass; malformed RPC) plus fuzzers for the RPC and MCP parsers in CI | M | P1 | S7 |
+| R4.8 | Budgets and rate limits per session (actions per minute, steals, bytes read) with clear errors | S | P2 | |
+| R4.9 | Diagnostics that name the cause (low integrity, other account, missing permission, empty tree reasons) attached to suspicious results, not only to `doctor` | S | P2 | |
+
+### R5: Platform parity and speed
+| ID | Item | Eff | Pri |
+|---|---|---|---|
+| R5.1 | **Conformance suite**: the same scenarios run against any backend with a fixture app per OS; one results table in CI | L | P0 for the claim "cross-platform" |
+| R5.2 | Focus watcher and hand-back on Windows and Linux (cheap front reads first; measure) | L | P1 |
+| R5.3 | Linux `Cache.GetItems` and Windows `CacheRequest` (one call per app instead of per node), judged by the call counters from R0.5 | L | P1 |
+| R5.4 | Linux Wayland: reads via AT-SPI, input explicitly unsupported with a clear error; document | S | P2 |
+| R5.5 | Per-event window enumeration cache (F24), hub lock split so one hung app cannot block others (F5) | M | P1 |
+
+### R6: Browser
+Until parity, deskhand-mcp stays the browser path (said plainly in every doc).
+| ID | Item | Eff | Pri |
+|---|---|---|---|
+| R6.0 | **Decision D2**: extension-only (no `debugger` permission, fewer bot-detection problems) versus optional CDP for the few tools that need it | S | P0 |
+| R6.1 | Tabs: list, open, select, close, navigate, adopt and release; agent-created tabs close on disconnect | L | P1 |
+| R6.2 | Snapshot / read / form snapshot, with dialog scoping inside pages and frames | L | P1 |
+| R6.3 | Fill with verification, select, hover, press key, type, upload, JS dialogs, page errors, wait-for-selector readiness | L | P1 |
+| R6.4 | Credentials handoff to the human, never typed by the model | M | P1 |
+| R6.5 | Firefox and Zen verified in real browsers; browser tasks added to the eval suite | L | P1 |
+
+### R7: What only we can offer (platform and developer experience)
+| ID | Item | Why it is useful | Eff | Pri |
+|---|---|---|---|---|
+| R7.1 | **Python and TypeScript SDKs** over the daemon, typed results | build agents and tests in the language people use | M | P1 |
+| R7.2 | **Deterministic replay as a product**: record a live session, replay it, turn it into a workflow, run workflows on a schedule or on events (watchers); failure policies | automation that does not need a model every time | L | P1 |
+| R7.3 | **Trace viewer**: one HTML page (actions, tree diffs, focus events, screenshots) from a trace file; `deskhand replay --html` | debugging an agent run in minutes | M | P2 |
+| R7.4 | **Eval harness v2**: real-app suite plus LLM agents through the API; results as a CI artifact; a public leaderboard of our own regressions | the way to improve success rate on purpose | L | P1 |
+| R7.5 | **Computer in a box**: a container image with a virtual display, a window manager and the accessibility bus (we already build this in CI), so an agent works in a sandbox, not on your machine; Windows VM notes | the strongest safety story: nothing it does can touch your desktop | L | P2 |
+| R7.6 | **Window-level leases and handoff**: two agents on different windows of one app; a human can take a window back | real multi-agent use | L | P2 |
+| R7.7 | **Recipes**: per-app plugin packs (Finder, TextEdit, System Settings, Calendar, Mail drafts without sending) built on the plugin API | quick wins that show the platform | M | P2 |
+| R7.8 | Observability: OpenTelemetry export, `deskhand top` live view | operations | M | P3 |
+| R7.9 | Record-by-watching: turn what a person does (via the event stream) into a workflow draft | demonstrate, don't describe | L | P3 |
+
+### R8: Distribution (adoption depends on it)
+| ID | Item | Eff | Pri | Needs |
+|---|---|---|---|---|
+| R8.1 | Signed, notarized macOS universal binary; signed Windows exe; Linux tarball and `.deb` | XL | P0 for any "release" claim | Apple Developer ID and a Windows signing certificate (D3) |
+| R8.2 | npm launcher (`npx deskhand mcp`), Homebrew tap, winget | M | P1 | R8.1 |
+| R8.3 | MCP registry entry, Docker image for the headless desktop | S | P1 | R8.1 |
+| R8.4 | `doctor --fix` walks through every missing permission with the exact settings path | S | P1 | |
+| R8.5 | Docs site: quick start, tool reference generated from `tools/list`, recipes, benchmark page | M | P1 | |
+
+## 6. Sequence and critical path
+
+```
+R0 (foundations) ─┬─> R1.1 AX actions ──> R1.2 keys/type ──> R1.3 pointer ──> R1.5 Win/Linux input
+                  ├─> R2.1/2.2 Electron+dialogs ─> R2.3 geometry ─> R2.5 screenshots ─> R2.6 OCR
+                  ├─> R3.1 settle ──> R3.2 wait_for ──> R3.3 expect ──> R3.4 run_steps
+                  ├─> R4.1 policy v2 ──> R4.2 approvals ──> R4.4 risky gate      (needs R1.4)
+                  └─> R8.1 signing (long lead: start the paperwork early)
+R5.1 conformance suite starts as soon as R1.1 lands and grows with every feature.
+R6 starts after the browser decision; R7 interleaves, SDKs early.
+```
+
+Waves, each ending with a published scoreboard (section 4):
+
+| Wave | Contents | Exit |
+|---|---|---|
+| **W0** | R0.* , R2.1, R2.2 | Munim column in `docs/benchmark.md`; parity matrix and snapshot in CI; NOTICE in place |
+| **W1: "an agent can work"** | R1.1, R1.2, R1.4, R2.3, R2.5, R3.4, R3.5, R3.1 | the real-app suite runs end to end on macOS with keys, scroll, screenshots, launch and batching; S2 to S6 measured |
+| **W2: "better, provably"** | R2.6 to R2.9, R3.2, R3.3, R3.7, R4.1 to R4.4, R4.7, R5.1 | scoreboard rows S1 to S8 published; red-team suite green |
+| **W3: parity and reach** | R1.3, R1.5, R1.6, R5.2 to R5.5, R6.*, R7.1, R7.4, R8.* | Linux and Windows pass the conformance suite; browser parity; signed install in 3 minutes (S9) |
+| **W4: our own** | R7.2, R7.3, R7.5, R7.6, R7.7, R3.8, R3.9, R4.5, R4.6 | replay-as-product and the sandboxed desktop are demonstrable |
+
+## 7. How every feature ships (definition of done)
+1. Design note in the PR: which delivery tier, what it can break, what it refuses.
+2. Typed in the core (`Action`/`Outcome`), additive on the wire, with a protocol-version note.
+3. Unit tests with fake time or `FakePlatform`; **a mutation check** for any safety rule.
+4. A real check on a safe app (TextEdit, Finder, Calculator) recorded in `docs/manual-tests.md`; never a private app.
+5. The Linux and Windows CI jobs exercise it, or the PR says exactly why not.
+6. `clippy -D warnings` on three targets, and docs plus the audit/parity tables updated in the same PR.
+7. A scoreboard entry if it changes a number.
+8. A security review pass; findings fixed in the same PR.
+
+## 8. Risks
+| Risk | Mitigation |
+|---|---|
+| Event delivery without taking the front is partly **private-API territory** on macOS, and Apple can break it | tiers with accessibility first; private APIs behind an opt-in flag and a per-OS compatibility note (D1) |
+| We cannot run Linux or Windows locally | CI jobs are the arbiter; conformance suite; keep platform logic behind traits with mock tests |
+| Scope: this list is large | waves with exit checks; P0 first; the kernel stays small and everything else is a capability |
+| He ships every few days | we compete on measured quality and the kernel, not on release count; automate our own releases (R0.6) |
+| Benchmarks tempt us to pick rows | publish the harness, the order, the machine and our losses |
+| Signing and notarization need paid accounts | start R8.1 paperwork in W0 |
+| Safety features annoy users (approvals, risky gate) | `ask` is opt-in per capability; defaults documented; measure how often it fires in the eval suite |
+| Prompt injection through app text | content is labelled as data, control and bidi characters escaped (done); red-team suite in CI (R4.7); risky-action gate |
+
+## 9. Decisions needed from you
+| # | Question | Default if you do not answer |
+|---|---|---|
+| D1 | May a **private macOS API** (SkyLight background events, virtual display for hidden windows) ever ship, as an opt-in flag? | No; public APIs only |
+| D2 | Browser: extension-only, or extension plus optional CDP? | Extension-only first |
+| D3 | Can you provide an **Apple Developer ID** and a **Windows code-signing certificate** (or tell me to skip signed releases)? | Unsigned builds only, clearly labelled |
+| D4 | May I install Munim's package into an **isolated directory** to benchmark it? It is third-party code; it would only be launched for the benchmark. | Not until you say yes |
+| D5 | Wayland input: explicit "unsupported" error, or invest in a portal-based path later? | Unsupported |
+| D6 | Telemetry: none ever, or opt-in anonymous counters? | None |
+| D7 | Risky-action gate on by default in `mcp` mode? | Off; documented, one flag |
+| D8 | SDKs before input, or after? | After R1.2 so they have something to drive |
+| D9 | Name and channels for distribution (npm scope, Homebrew tap, registry listing) | `deskhand` under your GitHub org |
+
+## 10. Deliberately out of scope
+- A remote-viewer product, a SYSTEM-level helper for lock screens or UAC (large privilege surface).
+- "Speed modes" that trade away waiting for a visible pointer; task success matters more than a 9 ms click.
+- Text-as-platform-contract (it blocks replay and SDKs).
+- A peer-to-peer browser bridge with owner election (our daemon owns it).
+- Default-allow policy.
+
+## 11. Tracking
+Every item above gets an id (`R1.2`), appears in `docs/parity.md` or the scoreboard when it changes a number, and is closed by a PR that cites it. Findings from the December 2026 audit that are still open (`docs/audit-2026-12.md`: hub lock split, Linux and Windows read speed, per-event window cache) are folded into R5.
