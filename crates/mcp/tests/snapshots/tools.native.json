@@ -629,11 +629,26 @@
   },
   {
     "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Accept actions again after the person stopped you by pressing Escape twice (every action says `stopped` until then). Only the person decides that: call this only when they have told you in so many words to continue, never to get past a `stopped` error on your own. Does nothing if not stopped. The call is recorded in the audit log.",
+    "inputSchema": {
+      "properties": {},
+      "type": "object"
+    },
+    "name": "resume",
+    "title": "Resume after the person stopped you"
+  },
+  {
+    "annotations": {
       "idempotentHint": true,
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Counters for this engine: reads, bytes read, actions, unverified actions, verify failures, focus steals, policy blocks.",
+    "description": "Counters for this engine: reads, bytes read, actions, unverified actions, verify failures, focus steals, policy blocks, user stops, risky-action blocks, rate limits.",
     "inputSchema": {
       "properties": {},
       "type": "object"

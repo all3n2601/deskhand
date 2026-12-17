@@ -35,4 +35,13 @@ pub struct Metrics {
     pub clipboard_reads: u64,
     pub clipboard_writes: u64,
     pub screenshots: u64,
+    /// Times the person stopped the session (Escape twice), actions refused while stopped, and resumes.
+    pub user_stops: u64,
+    pub stopped_refusals: u64,
+    pub resumes: u64,
+    /// Presses refused by the risky-action gate, and the extra tree reads the gate spent.
+    pub risky_blocks: u64,
+    pub risky_reads: u64,
+    /// Calls refused by a per-session budget.
+    pub rate_limited: u64,
 }

@@ -11,7 +11,7 @@
 //! - `type_text` appends at the end of the field and verifies by read-back (legacy inserts at the caret);
 //! - there is no `set_value`, coordinate click, double click, key press, or "type into focus".
 use crate::backend::Backend;
-use crate::tools::{explain, ToolResult};
+use crate::tools::{explain, explain_with, ToolResult};
 use deskhand_core::{quote, snippet, Action, ElementId, Node, INTERACTIVE_ROLES};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -275,7 +275,7 @@ fn act_on<B: Backend>(b: &mut B, st: &mut LegacyState, eid: &str, return_state: 
             s.push(')');
             ToolResult::ok(s)
         }
-        Err(c) => return ToolResult::err(explain(c, Some(&app))),
+        Err(c) => { let d = b.error_detail(); return ToolResult::err(explain_with(c, Some(&app), d)) }
     };
     if return_state == Some(true) {
         let after = read_state(b, st, &app, None, None, state_query);

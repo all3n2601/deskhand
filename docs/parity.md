@@ -66,6 +66,8 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 | `watch_events` | wait for accessibility change events instead of polling |
 | `metrics` | counters: reads, bytes, actions, verify failures, focus steals, heals, restores |
 | `doctor` | permissions and environment checks |
+| `resume` | lift a user stop: Escape twice halts every action (`stopped`) until the person resumes; reads still work. Also `deskhand resume`. See [trust.md](trust.md) |
+| risky-action gate (`--risky deny`), per-session budgets (`--max-actions-per-minute` and others) | `risky_blocked` and `rate_limited` errors that say why; off by default. See [trust.md](trust.md) |
 | daemon: sessions, leases, audit log, per-session policy | several agents on one desktop without colliding, and a record of what each did |
 | self-heal | a stale id is re-found by role, title and ancestors, or refused |
 | focus protection | late steals detected, told to the session, handed back when safe ([focus.md](focus.md)) |

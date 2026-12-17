@@ -46,6 +46,8 @@ impl<B: Backend> Api for Legacy<B> {
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { self.inner.metrics() }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { self.inner.apps() }
     fn capability(&mut self, r: &Capability) -> Result<CapResult, ErrorCode> { self.inner.capability(r) }
+    fn resume(&mut self) -> Result<(), ErrorCode> { self.inner.resume() }
+    fn error_detail(&mut self) -> Option<String> { self.inner.error_detail() }
 }
 
 impl<B: Backend> Backend for Legacy<B> {
@@ -67,10 +69,12 @@ impl<P: Platform> Api for Local<P> {
     fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { self.0.tree(app) }
     fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> { self.0.tree_view(app, menus) }
     fn act(&mut self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> { self.0.act(app, a) }
-    fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Ok(self.0.platform.diagnostics()) }
+    fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Ok(self.0.diagnostics_now()) }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Ok(self.0.metrics_now()) }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { self.0.apps() }
     fn capability(&mut self, r: &Capability) -> Result<CapResult, ErrorCode> { self.0.capability(r) }
+    fn resume(&mut self) -> Result<(), ErrorCode> { self.0.resume(); Ok(()) }
+    fn error_detail(&mut self) -> Option<String> { self.0.take_detail() }
 }
 
 impl<P: Platform> Backend for Local<P> {

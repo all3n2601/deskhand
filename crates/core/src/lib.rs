@@ -2,6 +2,7 @@
 mod api;
 mod capability;
 mod audit;
+mod budget;
 mod clock;
 mod engine;
 mod error;
@@ -13,10 +14,13 @@ mod keys;
 mod metrics;
 mod outcome;
 mod policy;
+mod risky;
+mod stop;
 mod tree;
 
 pub use api::Api;
 pub use audit::{AuditRecord, AuditSink, MemoryLog, NewEntry};
+pub use budget::{Budgets, Refusal, SessionBudget, TokenBucket};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use engine::Engine;
 pub use error::ErrorCode;
@@ -29,6 +33,8 @@ pub use capability::{base64, CapResult, Capability, ClipboardMode, Image};
 pub use keys::{parse_chord, Chord, Key, Mods, Named};
 pub use outcome::{Check, Outcome};
 pub use policy::Policy;
+pub use risky::{risky_label, risky_node, RiskyHit, RiskyMode};
+pub use stop::{StopDetector, BOUNCE as STOP_BOUNCE, MAX_TAP as STOP_MAX_TAP, WINDOW as STOP_WINDOW};
 pub use tree::{child_id, Bounds, parse_path, quote, snippet, Node, INTERACTIVE_ROLES};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +163,10 @@ pub trait Platform {
     fn subscribe(&self, _app: &str, _sink: EventSink) -> Result<Subscription, ErrorCode> {
         Err(ErrorCode::Unsupported)
     }
+    /// Whether the person asked to stop (Escape twice) since the last call, which clears it. A backend that
+    /// can read the keyboard state without an event tap keeps a `StopDetector` and answers; the default
+    /// never reports a stop, so a backend that cannot is unaffected.
+    fn take_user_stop(&self) -> bool { false }
     /// Permission and environment checks for `deskhand doctor`.
     fn diagnostics(&self) -> Vec<Check> { vec![] }
 }

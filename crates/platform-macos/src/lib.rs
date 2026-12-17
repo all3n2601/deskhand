@@ -170,6 +170,7 @@ mod ax {
     extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
         fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+        fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
         fn CGEventSourceCreate(state: i32) -> Ref;
         fn CGEventCreateKeyboardEvent(source: Ref, keycode: u16, down: bool) -> Ref;
         fn CGEventSetFlags(event: Ref, flags: u64);
@@ -219,6 +220,14 @@ mod ax {
         const ANY_INPUT_EVENT: u32 = u32::MAX;
         let s = unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, ANY_INPUT_EVENT) };
         (s.is_finite() && s >= 0.0).then_some(s)
+    }
+
+    /// Whether Escape is physically down right now (virtual key 0x35), as the HID system state reports it.
+    /// A poll of a key's state, not an event tap: nothing is listened to, and no event is generated.
+    pub fn escape_down() -> bool {
+        const HID_SYSTEM_STATE: i32 = 1;
+        const KVK_ESCAPE: u16 = 0x35;
+        unsafe { CGEventSourceKeyState(HID_SYSTEM_STATE, KVK_ESCAPE) }
     }
 
     pub fn set_bool(el: &CFType, name: &str, v: bool) -> bool {
@@ -638,6 +647,62 @@ mod focus_monitor {
             }
         }
     }
+}
+
+/// The thread that watches for the person pressing Escape twice. It starts the first time the engine asks
+/// whether a stop happened (so a process that only ever reads never runs it), polls the key's state every
+/// 20 ms, and feeds the samples to the `StopDetector`, which decides. A stop is latched until taken.
+#[cfg(target_os = "macos")]
+mod stop_monitor {
+    use super::ax;
+    use deskhand_core::StopDetector;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    const SAMPLE: Duration = Duration::from_millis(20);
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    static STARTED: OnceLock<()> = OnceLock::new();
+
+    /// Whether a stop happened since the last call (clears it), starting the watcher if it is not running.
+    pub fn take() -> bool {
+        STARTED.get_or_init(|| { let _ = std::thread::Builder::new().name("deskhand-stop".into()).spawn(run); });
+        PENDING.swap(false, Ordering::SeqCst)
+    }
+
+    fn run() {
+        let mut detector = StopDetector::new();
+        loop {
+            std::thread::sleep(SAMPLE);
+            if detector.sample(Instant::now(), ax::escape_down()) {
+                PENDING.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// Whether the account running deskhand is the one logged in at the console. Accessibility and app lookup
+/// are per login session: a process of another account reads nothing, with a permission error that does not say why.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn console_user_check(mine: Option<u32>, console: Option<u32>) -> Check {
+    match (mine, console) {
+        (Some(m), Some(c)) if m != c => Check::new("user", false,
+            format!("running as uid {m}, but the desktop belongs to uid {c}: Accessibility and app lookup are per user, so apps on that desktop cannot be read from here; run deskhand as the logged-in user")),
+        (Some(m), Some(_)) => Check::new("user", true, format!("running as uid {m}, the logged-in desktop user")),
+        _ => Check::new("user", true, "could not tell which account owns the desktop (no console, or the lookup failed)"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn current_uid() -> Option<u32> {
+    let o = std::process::Command::new("/usr/bin/id").arg("-u").output().ok()?;
+    String::from_utf8_lossy(&o.stdout).trim().parse().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn console_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/dev/console").ok().map(|m| m.uid())
 }
 
 #[cfg(target_os = "macos")]
@@ -1479,6 +1544,8 @@ impl Platform for MacPlatform {
 
     fn set_focus_restore(&self, on: bool) { focus_monitor::get().lock().set_restore(on); }
 
+    fn take_user_stop(&self) -> bool { stop_monitor::take() }
+
     /// The names on the app's bundle, so a rule written with the name a person uses also covers the
     /// process (a deny on `Microsoft Teams` must stop `MSTeams`).
     fn aliases(&self, app: &str) -> Vec<String> {
@@ -1522,6 +1589,8 @@ impl Platform for MacPlatform {
                 }),
             Check::new("process lookup", lookup,
                 if lookup { "ok".into() } else { "could not find a Finder process".to_string() }),
+            console_user_check(current_uid(), console_uid()),
+            Check::new("user stop", true, "armed: pressing Escape twice quickly stops every action until `deskhand resume` (the key's state is polled; no event tap)"),
         ]
     }
 }
@@ -1859,6 +1928,32 @@ mod tests {
     #[test]
     fn unknown_app_is_an_error() {
         assert!(MacPlatform.tree("NoSuchApp").is_err());
+    }
+
+    #[test]
+    fn a_different_account_is_named_as_the_cause() {
+        let c = console_user_check(Some(502), Some(501));
+        assert!(!c.ok && c.name == "user" && c.detail.contains("502") && c.detail.contains("501") && c.detail.contains("per user"), "{c:?}");
+        assert!(console_user_check(Some(501), Some(501)).ok);
+        // not knowing is not a failure: only a known mismatch is reported
+        assert!(console_user_check(None, Some(501)).ok);
+        assert!(console_user_check(Some(501), None).ok);
+        assert!(console_user_check(None, None).ok);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_escape_key_state_can_be_read_without_sending_anything() {
+        // a poll of the key's state: it may be anything (the person's hand is theirs), it must not crash
+        let _ = ax::escape_down();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_stop_watcher_starts_and_reports_nothing_without_a_double_press() {
+        assert!(!stop_monitor::take());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!stop_monitor::take());
     }
 
     #[test]

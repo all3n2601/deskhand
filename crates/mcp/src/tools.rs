@@ -207,9 +207,16 @@ pub fn list() -> Value {
             "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false}
         },
         {
+            "name": "resume",
+            "title": "Resume after the person stopped you",
+            "description": "Accept actions again after the person stopped you by pressing Escape twice (every action says `stopped` until then). Only the person decides that: call this only when they have told you in so many words to continue, never to get past a `stopped` error on your own. Does nothing if not stopped. The call is recorded in the audit log.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+        },
+        {
             "name": "metrics",
             "title": "Read engine counters",
-            "description": "Counters for this engine: reads, bytes read, actions, unverified actions, verify failures, focus steals, policy blocks.",
+            "description": "Counters for this engine: reads, bytes read, actions, unverified actions, verify failures, focus steals, policy blocks, user stops, risky-action blocks, rate limits.",
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false}
         }
@@ -246,8 +253,20 @@ pub(crate) fn explain(code: ErrorCode, app: Option<&str>) -> String {
         ErrorCode::UserActive => "the person is using the keyboard or mouse, so nothing was typed or pressed. Nothing was sent; try again in a moment, or ask them to pause".to_string(),
         ErrorCode::Timeout => "the daemon did not answer in time. If you were acting, the action may or may not have happened: read the app and check before trying again".to_string(),
         ErrorCode::NoSession => "no session is open on the daemon".to_string(),
+        ErrorCode::Stopped => "the person pressed Escape twice to stop you. Nothing was done. Do not retry, do not look for another way to do it, and do not call `resume` yourself: tell the person you were stopped and wait for them to say to continue (reads still work)".to_string(),
+        ErrorCode::RiskyBlocked => "the person has not allowed pressing controls like Send, Delete, Buy or Submit. Nothing was done. Do not retry or look for another way to press it: tell the person what you wanted to press and why, and let them do it or allow it".to_string(),
+        ErrorCode::RateLimited => "this session is over a limit the person set (actions or bytes read per minute, or focus steals). Nothing was done. Follow the retry hint if there is one; otherwise stop and tell the person".to_string(),
     };
     format!("error: {code}: {hint}")
+}
+
+/// `explain`, plus what the engine can add about this refusal (which rule matched, when to retry).
+pub(crate) fn explain_with(code: ErrorCode, app: Option<&str>, detail: Option<String>) -> String {
+    let base = explain(code, app);
+    match detail {
+        Some(d) => format!("{base}. Detail: {d}"),
+        None => base,
+    }
 }
 
 fn args<T: for<'de> Deserialize<'de>>(v: &Value) -> Result<T, ToolResult> {
@@ -317,7 +336,7 @@ fn run_action<B: Backend>(b: &mut B, app: &str, action: Action, return_state: bo
             }
             ToolResult::ok(text)
         }
-        Err(c) => ToolResult::err(explain(c, Some(app))),
+        Err(c) => { let d = b.error_detail(); ToolResult::err(explain_with(c, Some(app), d)) }
     }
 }
 
@@ -612,6 +631,10 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
         },
         "doctor" => match b.diagnostics() {
             Ok(cs) => ToolResult::ok(checks_text(&cs)),
+            Err(c) => ToolResult::err(explain(c, None)),
+        },
+        "resume" => match b.resume() {
+            Ok(()) => ToolResult::ok("resumed: actions are accepted again".into()),
             Err(c) => ToolResult::err(explain(c, None)),
         },
         "metrics" => match b.metrics() {

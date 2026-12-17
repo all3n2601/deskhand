@@ -179,6 +179,7 @@ impl<P: Platform> Hub<P> {
     pub fn tree(&mut self, sid: &str, app: &str) -> Result<Node, ErrorCode> { self.tree_view(sid, app, true) }
 
     pub fn tree_view(&mut self, sid: &str, app: &str, menus: bool) -> Result<Node, ErrorCode> {
+        self.engine.clear_detail();
         self.engine.set_actor(sid);
         let r = self.check_session_policy(sid, app).and_then(|()| self.engine.tree_view(app, menus));
         self.log(sid, "tree", Some(app), None, code_of(&r));
@@ -187,6 +188,7 @@ impl<P: Platform> Hub<P> {
 
     pub fn act(&mut self, sid: &str, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         self.session(sid)?;
+        self.engine.clear_detail();
         let what = describe(action);
         if let Err(e) = self.check_session_policy(sid, app) {
             self.log(sid, "act", Some(app), Some(what), e.as_str());
@@ -214,6 +216,8 @@ impl<P: Platform> Hub<P> {
         }
         let detail = match &r {
             Ok(o) if o.healed_from.is_some() => format!("{what} (self-heal: asked for {})", o.healed_from.as_deref().unwrap_or("?")),
+            // why it was refused (the gate's rule, a budget's retry time): the label in it is escaped, never typed text
+            Err(ErrorCode::RiskyBlocked | ErrorCode::RateLimited) => match self.engine.peek_detail() { Some(d) => format!("{what} ({d})"), None => what },
             _ => what,
         };
         self.log(sid, "act", Some(app), Some(detail), code_of(&r));
@@ -238,8 +242,20 @@ impl<P: Platform> Hub<P> {
 
     pub fn diagnostics(&mut self, sid: &str) -> Result<Vec<Check>, ErrorCode> {
         self.session(sid)?;
-        Ok(self.engine.platform.diagnostics())
+        Ok(self.engine.diagnostics_now())
     }
+
+    /// Lift a user stop (Escape twice) so actions are accepted again. Any session may: the audit log says
+    /// which one did. (An agent that can call this can undo the person's stop; see the docs.)
+    pub fn resume(&mut self, sid: &str) -> Result<(), ErrorCode> {
+        self.session(sid)?;
+        let was = self.engine.resume();
+        self.log(sid, "resume", None, Some(format!("was_stopped={was}")), "ok");
+        Ok(())
+    }
+
+    /// What the last refused call can add to its error code, once.
+    pub fn take_detail(&mut self) -> Option<String> { self.engine.take_detail() }
 
     /// Running apps, minus whatever the daemon's policy or this session's policy blocks.
     pub fn apps(&mut self, sid: &str) -> Result<Vec<String>, ErrorCode> {
@@ -257,6 +273,8 @@ impl<P: Platform> Hub<P> {
     /// own policy for a screenshot's app. Audited by kind and size, never by content.
     pub fn capability(&mut self, sid: &str, req: &crate::Capability) -> Result<crate::CapResult, ErrorCode> {
         let policy = self.session(sid)?.policy.clone();
+        self.engine.clear_detail();
+        self.engine.set_actor(sid);
         if let Some(app) = req.app() {
             if !self.engine.permits(&policy, app) { self.log(sid, "capability", Some(app), Some(req.describe()), "policy_blocked"); return Err(ErrorCode::PolicyBlocked); }
         }
@@ -386,6 +404,64 @@ mod tests {
         let oa = h.act(&a, "TextEdit", &append("0.1", "z")).unwrap();
         assert!(oa.summary.contains("another app came to the front 90 ms after the previous action (it had been Notes)"), "{}", oa.summary);
         assert!(!oa.summary.contains("Zen"), "{}", oa.summary);
+    }
+
+    #[test]
+    fn a_stop_refuses_every_session_audits_it_and_any_session_can_resume() {
+        let (mut h, _, log) = hub();
+        let (a, b) = (open(&mut h, "a"), open(&mut h, "b"));
+        h.lease(&a, "TextEdit", None).unwrap();
+        h.platform().press_escape_twice();
+        assert_eq!(h.act(&a, "TextEdit", &append("0.1", "x")).unwrap_err(), ErrorCode::Stopped);
+        assert!(h.tree(&b, "TextEdit").is_ok(), "reads still work for everyone");
+        assert!(h.diagnostics(&b).unwrap().iter().any(|c| c.name == "user stop" && !c.ok));
+        assert!(log.records().iter().any(|r| r.event == "act" && r.result == "stopped"), "the refusal is in the log");
+        assert_eq!(h.resume("nope").unwrap_err(), ErrorCode::NoSession);
+        h.resume(&b).unwrap();
+        assert!(h.act(&a, "TextEdit", &append("0.1", "x")).is_ok());
+        let r = log.records().into_iter().find(|r| r.event == "resume").expect("resume is audited");
+        assert_eq!((r.session.as_str(), r.detail.as_deref()), (b.as_str(), Some("was_stopped=true")));
+        assert_eq!(h.metrics(&a).unwrap().resumes, 1);
+    }
+
+    #[test]
+    fn a_budget_is_per_session_and_the_audit_log_records_why_a_call_was_refused() {
+        let clock = ManualClock::new(1_000_000);
+        let log = MemoryLog::new();
+        let engine = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![]))
+            .with_budgets(crate::Budgets { actions_per_minute: Some(1), ..Default::default() }).with_clock(Box::new(clock.clone()));
+        let mut h = Hub::new(engine, Box::new(clock.clone()), Box::new(log.clone()));
+        let (a, b) = (open(&mut h, "a"), open(&mut h, "b"));
+        h.lease(&a, "TextEdit", None).unwrap();
+        h.act(&a, "TextEdit", &append("0.1", "x")).unwrap();
+        assert_eq!(h.act(&a, "TextEdit", &append("0.1", "x")).unwrap_err(), ErrorCode::RateLimited);
+        let why = h.take_detail().unwrap();
+        assert!(why.contains("retry after 60000 ms"), "{why}");
+        assert_eq!(h.take_detail(), None);
+        let rec = log.records().into_iter().rev().find(|r| r.event == "act").unwrap();
+        assert_eq!(rec.result, "rate_limited");
+        assert!(rec.detail.unwrap().contains("retry after 60000 ms"));
+        // b is a different session with its own allowance
+        h.release(&a, "TextEdit").unwrap();
+        h.lease(&b, "TextEdit", None).unwrap();
+        assert!(h.act(&b, "TextEdit", &append("0.1", "y")).is_ok());
+    }
+
+    #[test]
+    fn the_risky_gate_refusal_is_audited_with_the_rule_and_carries_a_detail() {
+        let clock = ManualClock::new(1_000_000);
+        let log = MemoryLog::new();
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_children(vec![Node::new("", "AXButton").with_title("Delete all")])]);
+        t.assign_ids();
+        let engine = Engine::new(FakePlatform::with_tree("TextEdit", t), Policy::deny(vec![])).with_risky(crate::RiskyMode::Deny);
+        let mut h = Hub::new(engine, Box::new(clock), Box::new(log.clone()));
+        let a = open(&mut h, "a");
+        h.lease(&a, "TextEdit", None).unwrap();
+        assert_eq!(h.act(&a, "TextEdit", &Action::Click(ElementId("0.0".into()))).unwrap_err(), ErrorCode::RiskyBlocked);
+        assert!(h.take_detail().unwrap().contains("\"delete\""));
+        let rec = log.records().into_iter().rev().find(|r| r.event == "act").unwrap();
+        assert_eq!(rec.result, "risky_blocked");
+        assert!(rec.detail.unwrap().contains("\"Delete all\""));
     }
 
     #[test]

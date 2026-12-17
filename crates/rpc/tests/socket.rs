@@ -464,3 +464,39 @@ fn connections_past_the_cap_are_turned_away_and_the_slot_frees_when_one_closes()
     drop(held);
     eventually(|| Client::connect(&d.path).ok());
 }
+
+#[test]
+fn a_client_sees_stopped_and_rate_limited_with_their_detail_and_can_resume() {
+    let path = std::env::temp_dir().join(format!("dh-trust-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let listener = bind(&path).unwrap();
+    let engine = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![]))
+        .with_budgets(deskhand_core::Budgets { actions_per_minute: Some(2), ..Default::default() });
+    let hub = Arc::new(Mutex::new(Hub::new(engine, Box::new(SystemClock), Box::new(MemoryLog::new()))));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (h2, s2) = (Arc::clone(&hub), Arc::clone(&stop));
+    let handle = std::thread::spawn(move || { serve(listener, h2, s2).unwrap(); });
+    let mut c = Client::connect(&path).unwrap();
+
+    c.act("TextEdit", &append("0.1", "a")).unwrap();
+    // the person presses Escape twice
+    hub.lock().unwrap().platform().press_escape_twice();
+    assert_eq!(c.act("TextEdit", &append("0.1", "b")).unwrap_err(), ErrorCode::Stopped);
+    assert_eq!(c.error_detail(), None, "a stop has nothing to add");
+    assert!(c.tree("TextEdit").is_ok(), "reads still work");
+    c.resume().unwrap();
+    c.act("TextEdit", &append("0.1", "c")).unwrap();
+    // two actions a minute: the third is over
+    assert_eq!(c.act("TextEdit", &append("0.1", "d")).unwrap_err(), ErrorCode::RateLimited);
+    let why = c.error_detail().expect("a retry hint");
+    assert!(why.contains("2 actions per minute") && why.contains("retry after"), "{why}");
+    assert_eq!(c.error_detail(), None, "told once");
+    // the next, unrelated failure does not inherit it
+    assert_eq!(c.tree("Nope").unwrap_err(), ErrorCode::NotFound);
+    assert_eq!(c.error_detail(), None);
+
+    drop(c);
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = std::fs::remove_file(&path);
+}

@@ -1,4 +1,4 @@
-use crate::{Action, Api, CapResult, Capability, Check, ClipboardMode, ElementId, ErrorCode, FocusEvent, Metrics, Node, Outcome, PixelProvider, Platform, Policy};
+use crate::{risky_node, Action, Api, Budgets, CapResult, Capability, Check, Clock, ClipboardMode, ElementId, ErrorCode, FocusEvent, Metrics, Node, Outcome, PixelProvider, Platform, Policy, Refusal, RiskyMode, SessionBudget, SystemClock};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,15 @@ pub struct Engine<P: Platform> {
     actor: String,
     pixels: Option<Box<dyn PixelProvider>>,
     clipboard: ClipboardMode,
+    /// The person pressed Escape twice (or `stop` was called): actions are refused until `resume`.
+    stopped: bool,
+    risky: RiskyMode,
+    budgets: Budgets,
+    /// One budget per actor (session), made when it first acts or reads.
+    budget_state: HashMap<String, SessionBudget>,
+    clock: Box<dyn Clock>,
+    /// What the last refusal can add to its error code (see `Api::error_detail`).
+    last_detail: Option<String>,
 }
 
 /// What an element looked like when it was read: enough to find it again.
@@ -54,9 +63,17 @@ fn look_alikes<'a>(tree: &'a Node, role: &str, title: &str) -> Vec<(&'a Node, Ve
     out
 }
 
+/// The element a press or perform is aimed at: the ones the risky-action gate judges.
+fn risky_target(action: &Action) -> Option<&str> {
+    match action {
+        Action::Click(ElementId(i)) | Action::Perform(ElementId(i), _) => Some(i),
+        _ => None,
+    }
+}
+
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
-        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, served: HashMap::new(), actor: String::new(), pixels: None, clipboard: ClipboardMode::Off }
+        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, served: HashMap::new(), actor: String::new(), pixels: None, clipboard: ClipboardMode::Off, stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None }
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -69,6 +86,7 @@ impl<P: Platform> Engine<P> {
     /// Forget what a session last read and any focus note it was owed (it closed).
     pub fn forget_actor(&mut self, who: &str) {
         self.served.retain(|(a, _), _| a != who);
+        self.budget_state.remove(who); // a new session starts with a full budget (the daemon cannot tell it is the same agent)
         self.focus_pending.retain(|(a, _)| a != who);
         self.seq_actor.retain(|(_, a)| a != who);
     }
@@ -150,10 +168,124 @@ impl<P: Platform> Engine<P> {
     /// Let this engine's callers use the clipboard (default: not at all).
     pub fn with_clipboard(mut self, mode: ClipboardMode) -> Self { self.clipboard = mode; self }
 
+    /// Refuse a press or perform on an element whose label means Send, Delete, Buy ... (default: allow).
+    /// A heuristic on the label, not a security boundary: see `risky`.
+    pub fn with_risky(mut self, mode: RiskyMode) -> Self { self.risky = mode; self }
+
+    /// Limits per session (default: none). Each session (actor) has its own buckets.
+    pub fn with_budgets(mut self, budgets: Budgets) -> Self { self.budgets = budgets; self }
+
+    /// The clock budgets run on (default: the system's). Tests move it by hand.
+    pub fn with_clock(mut self, clock: Box<dyn Clock>) -> Self { self.clock = clock; self }
+
+    /// Whether the session is stopped: the person pressed Escape twice (the platform's key sampler) or
+    /// `stop` was called, and nobody has resumed since. Reads still work; every action is refused.
+    pub fn is_stopped(&mut self) -> bool {
+        self.poll_stop();
+        self.stopped
+    }
+
+    /// Stop acting, as if the person had pressed Escape twice.
+    pub fn stop(&mut self) {
+        if !self.stopped { self.metrics.user_stops += 1; }
+        self.stopped = true;
+    }
+
+    /// Accept actions again. A stop the platform saw but nobody has noticed yet is registered first, so it
+    /// is counted, and then lifted with the rest. Returns whether the engine was stopped.
+    pub fn resume(&mut self) -> bool {
+        self.poll_stop();
+        let was = std::mem::replace(&mut self.stopped, false);
+        if was { self.metrics.resumes += 1; }
+        was
+    }
+
+    fn poll_stop(&mut self) {
+        if self.platform.take_user_stop() {
+            self.metrics.user_stops += 1;
+            self.stopped = true;
+        }
+    }
+
+    /// Refuse if stopped. Called first by everything that acts.
+    fn refuse_if_stopped(&mut self) -> Result<(), ErrorCode> {
+        if self.is_stopped() {
+            self.metrics.stopped_refusals += 1;
+            Err(ErrorCode::Stopped)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// What the last refusal can add to its error code, once (taken, so it cannot leak into a later error).
+    pub fn take_detail(&mut self) -> Option<String> { self.last_detail.take() }
+    pub fn clear_detail(&mut self) { self.last_detail = None; }
+    pub fn peek_detail(&self) -> Option<&str> { self.last_detail.as_deref() }
+
+    fn session_budget(&mut self) -> Option<&mut SessionBudget> {
+        if self.budgets.is_unlimited() { return None; }
+        let limits = self.budgets;
+        Some(self.budget_state.entry(self.actor.clone()).or_insert_with(|| SessionBudget::new(limits)))
+    }
+
+    fn rate_limited(&mut self, r: Refusal) -> ErrorCode {
+        self.metrics.rate_limited += 1;
+        self.last_detail = Some(r.explain());
+        ErrorCode::RateLimited
+    }
+
+    fn spend_action(&mut self) -> Result<(), ErrorCode> {
+        let now = self.clock.now_ms();
+        match self.session_budget().map(|b| b.before_action(now)) {
+            Some(Err(r)) => Err(self.rate_limited(r)),
+            _ => Ok(()),
+        }
+    }
+
+    fn check_read_budget(&mut self) -> Result<(), ErrorCode> {
+        let now = self.clock.now_ms();
+        match self.session_budget().map(|b| b.before_read(now)) {
+            Some(Err(r)) => Err(self.rate_limited(r)),
+            _ => Ok(()),
+        }
+    }
+
+    fn charge_read(&mut self, bytes: usize) {
+        let now = self.clock.now_ms();
+        if let Some(b) = self.session_budget() { b.after_read(now, bytes as u64); }
+    }
+
+    /// Whether `id`'s element, as it is now and as the agent last read it, has a label the gate refuses.
+    /// The element the agent *meant* (from what it last read, when this engine served that read) and the
+    /// element that will actually be hit (from a fresh read, one extra tree read: ids are positions, so the
+    /// tree the agent saw can have changed under it) are both judged. A read that fails refuses the action.
+    fn risky_gate(&mut self, app: &str, intended: Option<&str>, target: &str) -> Result<(), ErrorCode> {
+        let mut hit = intended.and_then(|id| {
+            let (tree, _) = self.served.get(&self.key(app))?;
+            risky_node(tree.find_by_id(id)?)
+        });
+        if hit.is_none() {
+            self.metrics.risky_reads += 1;
+            let fresh = self.platform.tree(app)?;
+            hit = fresh.find_by_id(target).and_then(risky_node);
+        }
+        match hit {
+            None => Ok(()),
+            Some(h) => {
+                self.metrics.risky_blocks += 1;
+                self.last_detail = Some(format!("{}. Pressing it was refused because the person turned the risky-action gate on (--risky deny); ask them to do it or to allow it", h.explain()));
+                Err(ErrorCode::RiskyBlocked)
+            }
+        }
+    }
+
     /// Clipboard and screenshot requests, after the checks that belong to the engine: the clipboard mode,
     /// a size limit on what is written, and the app policy for a screenshot.
     pub fn capability(&mut self, req: &Capability) -> Result<CapResult, ErrorCode> {
         const MAX_CLIPBOARD_WRITE: usize = 1_000_000;
+        self.last_detail = None;
+        // writing the clipboard changes what a later paste does, so it is an action; reading it and taking a picture are reads
+        if matches!(req, Capability::ClipboardWrite { .. }) { self.refuse_if_stopped()?; }
         match req {
             Capability::ClipboardRead if !self.clipboard.can_read() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
             Capability::ClipboardWrite { .. } if !self.clipboard.can_write() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
@@ -161,11 +293,20 @@ impl<P: Platform> Engine<P> {
             Capability::Screenshot { app, .. } => self.check(app)?,
             _ => {}
         }
+        match req {
+            Capability::ClipboardWrite { .. } => self.spend_action()?,
+            Capability::ClipboardRead | Capability::Screenshot { .. } => self.check_read_budget()?,
+        }
         let r = self.platform.capability(req)?;
         match req {
             Capability::ClipboardRead => self.metrics.clipboard_reads += 1,
             Capability::ClipboardWrite { .. } => self.metrics.clipboard_writes += 1,
             Capability::Screenshot { .. } => self.metrics.screenshots += 1,
+        }
+        match &r {
+            CapResult::Text { text } if matches!(req, Capability::ClipboardRead) => self.charge_read(text.len()),
+            CapResult::Image(i) => self.charge_read(i.png_b64.len()),
+            _ => {}
         }
         Ok(r)
     }
@@ -238,7 +379,9 @@ impl<P: Platform> Engine<P> {
 
     /// The tree with menus closed unless `menus`.
     pub fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
+        self.last_detail = None;
         self.check(app)?;
+        self.check_read_budget()?;
         let t0 = Instant::now();
         let mut node = self.platform.tree_view(app, menus)?;
         // reading with menus asks for everything; the compact view is the one that follows the dialog
@@ -253,15 +396,22 @@ impl<P: Platform> Engine<P> {
                 self.metrics.pixel_fallbacks += 1;
             }
         }
-        if self.self_heal { let k = self.key(app); self.served.insert(k, (node.clone(), menus)); }
+        if self.self_heal || self.risky == RiskyMode::Deny { let k = self.key(app); self.served.insert(k, (node.clone(), menus)); }
+        let bytes = node.render().len();
         self.metrics.reads += 1;
         self.metrics.read_ms += t0.elapsed().as_millis() as u64;
-        self.metrics.read_bytes += node.render().len() as u64;
+        self.metrics.read_bytes += bytes as u64;
+        self.charge_read(bytes);
         Ok(node)
     }
 
     pub fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
+        self.last_detail = None;
+        self.refuse_if_stopped()?;
         self.check(app)?;
+        self.spend_action()?;
+        // the element the agent meant, before self-heal moves it: the gate judges that one as well as the one hit
+        let intended = if self.risky == RiskyMode::Deny { risky_target(action).map(String::from) } else { None };
         let mut healed_from = None;
         let mut action = action.clone();
         if self.self_heal {
@@ -284,6 +434,11 @@ impl<P: Platform> Engine<P> {
             }
         }
         let action = &action;
+        if self.risky == RiskyMode::Deny {
+            if let Some(target) = risky_target(action).map(String::from) {
+                self.risky_gate(app, intended.as_deref(), &target)?;
+            }
+        }
         self.absorb_focus(); // what the last action's window saw, now that it is over
         let before = self.platform.frontmost();
         self.act_seq += 1;
@@ -308,6 +463,7 @@ impl<P: Platform> Engine<P> {
         if stolen {
             self.metrics.focus_steals += 1;
             self.counted_steals.push(seq);
+            if let Some(b) = self.session_budget() { b.note_steal(); }
         }
         let notes = self.take_focus_notes();
         // A name that was not running could not be resolved before launching (and `open -a` takes names the
@@ -346,13 +502,25 @@ impl<P: Platform> Api for Engine<P> {
     fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { Engine::tree(self, app) }
     fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> { Engine::tree_view(self, app, menus) }
     fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { Engine::act(self, app, action) }
-    fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Ok(self.platform.diagnostics()) }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Ok(self.metrics_now()) }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { Engine::apps(self) }
     fn capability(&mut self, req: &Capability) -> Result<CapResult, ErrorCode> { Engine::capability(self, req) }
+    fn resume(&mut self) -> Result<(), ErrorCode> { Engine::resume(self); Ok(()) }
+    fn error_detail(&mut self) -> Option<String> { self.take_detail() }
+    fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Ok(self.diagnostics_now()) }
 }
 
 impl<P: Platform> Engine<P> {
+    /// The platform's checks, plus the engine's own: a stop the person asked for is a failing check, since
+    /// nothing will act until they resume, and the usual first question when "nothing works" is why.
+    pub fn diagnostics_now(&mut self) -> Vec<Check> {
+        let mut checks = self.platform.diagnostics();
+        if self.is_stopped() {
+            checks.push(Check::new("user stop", false, "stopped (Escape was pressed twice): actions are refused until `deskhand resume`; reads still work"));
+        }
+        checks
+    }
+
     /// The counters, including focus events that arrived since the last call.
     pub fn metrics_now(&mut self) -> Metrics {
         self.absorb_focus();
@@ -879,5 +1047,313 @@ mod tests {
         e.tree("TextEdit").unwrap();
         assert_eq!(e.metrics.reads, 1);
         assert!(e.metrics.read_bytes > 0);
+    }
+}
+
+#[cfg(test)]
+mod trust_tests {
+    use super::*;
+    use crate::{FakePlatform, ManualClock, Verb};
+
+    fn click(id: &str) -> Action { Action::Click(ElementId(id.into())) }
+    fn append(id: &str, t: &str) -> Action { Action::AppendText(ElementId(id.into()), t.into()) }
+
+    /// Window: Send (0.0), Save (0.1), a text area "Log" (0.2). Clicking either button logs it.
+    fn mail() -> FakePlatform {
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_children(vec![
+            Node::new("", "AXButton").with_title("Send"),
+            Node::new("", "AXButton").with_title("Save"),
+            Node::new("", "AXTextArea").with_title("Log").with_value(""),
+        ])]);
+        t.assign_ids();
+        FakePlatform::with_tree("App", t).on_click_named("Send", "Log", "sent;").on_click_named("Save", "Log", "saved;")
+    }
+
+    fn log(e: &Engine<FakePlatform>) -> String {
+        e.platform.tree("App").unwrap().find("AXTextArea", Some("Log")).unwrap().value.clone().unwrap_or_default()
+    }
+
+    // ---- user stop (R4.3) ----
+
+    #[test]
+    fn after_a_stop_every_kind_of_action_is_refused_and_nothing_reaches_the_platform() {
+        let mut e = Engine::new(mail(), Policy::deny(vec![]));
+        e.act("App", &click("0.1")).unwrap();
+        e.platform.press_escape_twice();
+        for a in [
+            click("0.1"), append("0.2", "x"), Action::SetValue(ElementId("0.2".into()), "x".into()), Action::Perform(ElementId("0.1".into()), Verb::Focus),
+            Action::TypeText("x".into()), Action::Key("Return".into()), Action::Launch { activate: false }, Action::Activate,
+        ] {
+            assert_eq!(e.act("App", &a).unwrap_err(), ErrorCode::Stopped, "{a:?}");
+        }
+        assert_eq!(log(&e), "saved;", "nothing after the stop was delivered");
+        assert_eq!((e.metrics.user_stops, e.metrics.stopped_refusals, e.metrics.actions), (1, 8, 1));
+    }
+
+    #[test]
+    fn reads_still_work_while_stopped_and_the_clipboard_write_does_not() {
+        let mut e = Engine::new(mail(), Policy::deny(vec![])).with_clipboard(ClipboardMode::ReadWrite);
+        e.platform.press_escape_twice();
+        assert!(e.tree("App").is_ok(), "the person can still be told what is on screen");
+        assert!(e.capability(&Capability::ClipboardRead).is_ok());
+        assert!(e.capability(&Capability::Screenshot { app: "App".into(), max_side: None }).is_ok());
+        assert_eq!(e.capability(&Capability::ClipboardWrite { text: "x".into() }).unwrap_err(), ErrorCode::Stopped);
+        assert_eq!(e.platform.capability(&Capability::ClipboardRead).unwrap(), CapResult::Text { text: String::new() }, "nothing was written");
+    }
+
+    #[test]
+    fn resume_accepts_actions_again_and_a_second_stop_needs_a_second_double_press() {
+        let mut e = Engine::new(mail(), Policy::deny(vec![]));
+        e.platform.press_escape_twice();
+        assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::Stopped);
+        assert!(e.is_stopped());
+        assert!(e.resume());
+        assert!(!e.is_stopped());
+        assert!(e.act("App", &click("0.1")).is_ok());
+        assert_eq!(e.metrics.resumes, 1);
+        assert!(!e.resume(), "resuming when not stopped says so and counts nothing");
+        assert_eq!(e.metrics.resumes, 1);
+        e.platform.press_escape_twice();
+        assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::Stopped);
+        assert_eq!(e.metrics.user_stops, 2);
+    }
+
+    #[test]
+    fn a_stop_the_platform_saw_but_no_action_has_noticed_is_registered_before_a_resume_lifts_it() {
+        let mut e = Engine::new(mail(), Policy::deny(vec![]));
+        e.platform.press_escape_twice();
+        assert!(e.resume(), "it was stopped");
+        assert_eq!((e.metrics.user_stops, e.metrics.resumes), (1, 1));
+        assert!(e.act("App", &click("0.1")).is_ok(), "and the flag is not left behind to stop the next action");
+    }
+
+    #[test]
+    fn the_stop_is_checked_before_the_policy_and_the_budget_so_a_stopped_call_costs_nothing() {
+        let mut e = Engine::new(mail(), Policy::deny(vec!["App".into()])).with_budgets(Budgets { actions_per_minute: Some(1), ..Budgets::default() });
+        e.stop();
+        assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::Stopped);
+        assert_eq!(e.metrics.policy_blocks, 0);
+        e.resume();
+        assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::PolicyBlocked);
+        let mut e = Engine::new(mail(), Policy::deny(vec![])).with_budgets(Budgets { actions_per_minute: Some(1), ..Budgets::default() });
+        e.stop();
+        for _ in 0..5 { assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::Stopped); }
+        e.resume();
+        assert!(e.act("App", &click("0.1")).is_ok(), "the refused calls spent none of the one action a minute");
+    }
+
+    #[test]
+    fn doctor_says_when_stopped() {
+        let mut e = Engine::new(mail(), Policy::deny(vec![]));
+        assert!(e.diagnostics_now().iter().all(|c| c.ok));
+        e.platform.press_escape_twice();
+        let c = e.diagnostics_now();
+        let stop = c.iter().find(|c| c.name == "user stop").expect("a stop check");
+        assert!(!stop.ok && stop.detail.contains("deskhand resume"), "{stop:?}");
+    }
+
+    // ---- risky-action gate (R4.4) ----
+
+    #[test]
+    fn it_is_off_by_default_and_presses_send() {
+        let mut e = Engine::new(mail(), Policy::deny(vec![]));
+        e.tree("App").unwrap();
+        e.act("App", &click("0.0")).unwrap();
+        assert_eq!(log(&e), "sent;");
+        assert_eq!((e.metrics.risky_blocks, e.metrics.risky_reads), (0, 0), "off costs nothing: no extra read");
+    }
+
+    #[test]
+    fn deny_refuses_send_names_the_rule_and_never_reaches_the_platform() {
+        let mut e = Engine::new(mail(), Policy::deny(vec![])).with_risky(RiskyMode::Deny);
+        e.tree("App").unwrap();
+        assert_eq!(e.act("App", &click("0.0")).unwrap_err(), ErrorCode::RiskyBlocked);
+        let d = e.take_detail().unwrap();
+        assert!(d.contains("\"Send\"") && d.contains("\"send\"") && d.contains("--risky deny"), "{d}");
+        assert_eq!(e.take_detail(), None, "told once");
+        assert_eq!(log(&e), "", "the button was not pressed");
+        assert_eq!(e.metrics.risky_blocks, 1);
+        // a harmless button in the same window is pressed as usual
+        assert!(e.act("App", &click("0.1")).is_ok());
+        assert_eq!(log(&e), "saved;");
+        assert_eq!(e.metrics.actions, 1, "the refused press is not an action that ran");
+    }
+
+    #[test]
+    fn perform_is_gated_too_but_other_actions_are_not() {
+        let mut e = Engine::new(mail(), Policy::deny(vec![])).with_risky(RiskyMode::Deny);
+        e.tree("App").unwrap();
+        assert_eq!(e.act("App", &Action::Perform(ElementId("0.0".into()), Verb::Focus)).unwrap_err(), ErrorCode::RiskyBlocked);
+        assert!(e.act("App", &Action::Perform(ElementId("0.1".into()), Verb::Focus)).is_ok());
+        // typing and keys have no element to judge: documented as outside the gate
+        assert!(e.act("App", &Action::TypeText("hi".into())).is_ok());
+        assert!(e.act("App", &Action::Key("Return".into())).is_ok());
+    }
+
+    #[test]
+    fn an_id_never_read_through_this_engine_is_judged_on_a_fresh_read() {
+        // no `tree` call first: nothing was served, so the gate reads the app itself
+        let mut e = Engine::new(mail(), Policy::deny(vec![])).with_risky(RiskyMode::Deny);
+        assert_eq!(e.act("App", &click("0.0")).unwrap_err(), ErrorCode::RiskyBlocked);
+        assert_eq!(e.metrics.risky_reads, 1);
+        assert!(e.act("App", &click("0.1")).is_ok());
+    }
+
+    #[test]
+    fn the_ui_moving_under_the_agent_cannot_walk_it_onto_send() {
+        // the agent read "Save" at 0.0; then a Send button was inserted above, so id 0.0 is now Send
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_children(vec![
+            Node::new("", "AXButton").with_title("Save"),
+            Node::new("", "AXTextArea").with_title("Log").with_value(""),
+        ])]);
+        t.assign_ids();
+        let p = FakePlatform::with_tree("App", t).on_click_named("Send", "Log", "sent;")
+            .drift_after(0, |t| { t.children[0].children.insert(0, Node::new("", "AXButton").with_title("Send")); t.assign_ids(); });
+        let mut e = Engine::new(p, Policy::deny(vec![])).with_risky(RiskyMode::Deny);
+        e.tree("App").unwrap(); // served: 0.0 is Save
+        // the drift is scripted to run after the first successful action: do one harmless thing
+        e.act("App", &Action::Key("Return".into())).unwrap();
+        assert_eq!(e.act("App", &click("0.0")).unwrap_err(), ErrorCode::RiskyBlocked, "0.0 is Send now, whatever it was when read");
+        assert_eq!(log(&e), "");
+    }
+
+    #[test]
+    fn what_the_agent_meant_is_judged_even_if_the_element_has_since_changed() {
+        // the agent read "Send" at 0.0; the UI now shows "Save" there. It meant to send: refuse (it can re-read).
+        let mut e = Engine::new(mail(), Policy::deny(vec![])).with_risky(RiskyMode::Deny);
+        e.tree("App").unwrap();
+        let mut t = e.platform.tree("App").unwrap();
+        t.children[0].children[0].title = "Save".into();
+        e.platform = FakePlatform::with_tree("App", t);
+        assert_eq!(e.act("App", &click("0.0")).unwrap_err(), ErrorCode::RiskyBlocked);
+    }
+
+    #[test]
+    fn with_self_heal_the_element_actually_hit_is_judged_not_the_stale_id() {
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_children(vec![
+            Node::new("", "AXButton").with_title("Save"),
+            Node::new("", "AXButton").with_title("Send"),
+            Node::new("", "AXTextArea").with_title("Log").with_value(""),
+        ])]);
+        t.assign_ids();
+        let p = FakePlatform::with_tree("App", t).on_click_named("Send", "Log", "sent;").on_click_named("Save", "Log", "saved;")
+            .drift_after(1, |t| { t.children[0].children.insert(0, Node::new("", "AXGroup")); t.assign_ids(); });
+        let mut e = Engine::new(p, Policy::deny(vec![])).with_self_heal(true).with_risky(RiskyMode::Deny);
+        e.tree("App").unwrap();
+        e.act("App", &click("0.0")).unwrap(); // Save; then a group is inserted: Send is now 0.2
+        assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::RiskyBlocked, "0.1 was Send when read, and heals to 0.2");
+        assert_eq!(log(&e), "saved;");
+    }
+
+    #[test]
+    fn an_element_that_does_not_exist_is_left_to_the_platform_to_report() {
+        let mut e = Engine::new(mail(), Policy::deny(vec![])).with_risky(RiskyMode::Deny);
+        assert_eq!(e.act("App", &click("9.9")).unwrap_err(), ErrorCode::NotFound, "nothing to judge: the platform says it is not there");
+    }
+
+    #[test]
+    fn a_read_the_gate_cannot_make_refuses_the_press() {
+        let mut e = Engine::new(mail(), Policy::deny(vec![])).with_risky(RiskyMode::Deny);
+        // the app is not the one the fake serves: the gate's read fails, and so does the press
+        assert_eq!(e.act("Other", &click("0.1")).unwrap_err(), ErrorCode::NotFound);
+        assert_eq!(e.metrics.actions, 0);
+    }
+
+    // ---- budgets (R4.8) ----
+
+    fn limited(b: Budgets) -> (Engine<FakePlatform>, ManualClock) {
+        let clock = ManualClock::new(1_000_000);
+        (Engine::new(mail(), Policy::deny(vec![])).with_budgets(b).with_clock(Box::new(clock.clone())), clock)
+    }
+
+    #[test]
+    fn actions_per_minute_refuse_with_a_retry_hint_and_recover() {
+        let (mut e, clock) = limited(Budgets { actions_per_minute: Some(2), ..Budgets::default() });
+        e.act("App", &click("0.1")).unwrap();
+        e.act("App", &click("0.1")).unwrap();
+        assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::RateLimited);
+        let d = e.take_detail().unwrap();
+        assert!(d.contains("2 actions per minute") && d.contains("retry after 30000 ms"), "{d}");
+        assert_eq!(log(&e), "saved;saved;");
+        assert_eq!(e.metrics.rate_limited, 1);
+        clock.advance(29_999);
+        assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::RateLimited);
+        clock.advance(1);
+        assert!(e.act("App", &click("0.1")).is_ok());
+    }
+
+    #[test]
+    fn each_session_has_its_own_budget() {
+        let (mut e, _) = limited(Budgets { actions_per_minute: Some(1), ..Budgets::default() });
+        e.set_actor("a");
+        e.act("App", &click("0.1")).unwrap();
+        assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::RateLimited);
+        e.set_actor("b");
+        assert!(e.act("App", &click("0.1")).is_ok(), "b has not acted");
+        e.set_actor("a");
+        assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::RateLimited);
+        e.forget_actor("a"); // a closed its session and opened another
+        e.set_actor("a");
+        assert!(e.act("App", &click("0.1")).is_ok(), "a new session starts with a full budget");
+    }
+
+    #[test]
+    fn a_policy_block_does_not_spend_a_token() {
+        let clock = ManualClock::new(0);
+        let mut e = Engine::new(mail(), Policy::deny(vec!["Nope".into()])).with_budgets(Budgets { actions_per_minute: Some(1), ..Budgets::default() }).with_clock(Box::new(clock));
+        let mut blocked = Engine::new(FakePlatform::new("Nope"), Policy::deny(vec!["Nope".into()]));
+        assert_eq!(blocked.act("Nope", &click("0.0")).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert!(e.act("App", &click("0.1")).is_ok());
+    }
+
+    #[test]
+    fn bytes_read_per_minute_let_one_big_read_through_then_make_the_next_wait() {
+        let (mut e, clock) = limited(Budgets { read_bytes_per_minute: Some(50), ..Budgets::default() });
+        let size = e.tree("App").unwrap().render().len() as u64;
+        assert!(size > 50, "the fixture read is larger than the allowance ({size})");
+        assert_eq!(e.tree("App").unwrap_err(), ErrorCode::RateLimited);
+        let d = e.take_detail().unwrap();
+        assert!(d.contains("50 bytes read per minute") && d.contains("retry after"), "{d}");
+        assert_eq!(e.metrics.reads, 1);
+        // actions are not reads, and are not held up by the read debt
+        assert!(e.act("App", &click("0.1")).is_ok());
+        clock.advance(60_000 * size / 50 + 60_000);
+        assert!(e.tree("App").is_ok());
+    }
+
+    #[test]
+    fn clipboard_reads_and_screenshots_are_reads_and_a_clipboard_write_is_an_action() {
+        let clock = ManualClock::new(0);
+        let mut e = Engine::new(mail(), Policy::deny(vec![])).with_clipboard(ClipboardMode::ReadWrite)
+            .with_budgets(Budgets { actions_per_minute: Some(1), read_bytes_per_minute: Some(10), ..Budgets::default() }).with_clock(Box::new(clock));
+        e.capability(&Capability::ClipboardWrite { text: "x".into() }).unwrap();
+        assert_eq!(e.capability(&Capability::ClipboardWrite { text: "y".into() }).unwrap_err(), ErrorCode::RateLimited);
+        e.capability(&Capability::Screenshot { app: "App".into(), max_side: None }).unwrap(); // charges its size: in debt
+        assert_eq!(e.capability(&Capability::ClipboardRead).unwrap_err(), ErrorCode::RateLimited);
+    }
+
+    #[test]
+    fn focus_steals_per_session_end_in_a_refusal_that_says_waiting_does_not_help() {
+        let clock = ManualClock::new(0);
+        let mut p = mail();
+        p.steal_focus = true;
+        let mut e = Engine::new(p, Policy::deny(vec![])).with_budgets(Budgets { max_focus_steals: Some(2), ..Budgets::default() }).with_clock(Box::new(clock.clone()));
+        e.set_actor("a");
+        assert!(e.act("App", &click("0.1")).unwrap().focus_stolen);
+        e.platform.set_frontmost("Terminal"); // the person switched back, so the next action steals again
+        assert!(e.act("App", &click("0.1")).unwrap().focus_stolen);
+        clock.advance(10_000_000);
+        assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::RateLimited);
+        assert!(e.take_detail().unwrap().contains("waiting will not help"));
+        e.set_actor("b");
+        assert!(e.act("App", &click("0.1")).is_ok(), "b has caused none");
+    }
+
+    #[test]
+    fn no_budgets_means_no_state_and_no_refusals() {
+        let mut e = Engine::new(mail(), Policy::deny(vec![]));
+        for _ in 0..200 { e.act("App", &click("0.1")).unwrap(); e.tree("App").unwrap(); }
+        assert!(e.budget_state.is_empty());
+        assert_eq!(e.metrics.rate_limited, 0);
     }
 }

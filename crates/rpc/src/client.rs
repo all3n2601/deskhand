@@ -38,6 +38,8 @@ pub struct Client {
     /// again, it will not act on it. Otherwise a stale id from before the break would be used as it is.
     reconnected: bool,
     read_since_reconnect: HashSet<String>,
+    /// `error.data.detail` of the last failed call (see `Api::error_detail`).
+    last_detail: Option<String>,
 }
 
 #[derive(Clone)]
@@ -80,7 +82,7 @@ impl Client {
                 }
             }
         });
-        let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new(), target: None, broken: false, reconnected: false, read_since_reconnect: HashSet::new() };
+        let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new(), target: None, broken: false, reconnected: false, read_since_reconnect: HashSet::new(), last_detail: None };
         c.call("hello", json!({"protocol_version": PROTOCOL_VERSION}))?;
         c.call("session.open", json!({"name": name, "allow": allow, "deny": deny}))?;
         Ok(c)
@@ -127,6 +129,7 @@ impl Client {
 
     fn call_inner(&mut self, method: &str, params: Value) -> Result<Value, (ErrorCode, Option<String>)> {
         let unavailable = (ErrorCode::Unavailable, None);
+        self.last_detail = None;
         if self.broken { self.reconnect().map_err(|c| (c, None))?; }
         let mut id = self.next_id;
         self.next_id += 1;
@@ -152,6 +155,7 @@ impl Client {
             }
         };
         if let Some(e) = resp.get("error") {
+            self.last_detail = e["data"]["detail"].as_str().map(String::from);
             return Err((decode_error(e), e["message"].as_str().map(String::from)));
         }
         resp.get("result").cloned().ok_or(unavailable)
@@ -235,6 +239,8 @@ impl Api for Client {
     }
 
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { self.typed("diagnostics", Value::Null) }
+    fn resume(&mut self) -> Result<(), ErrorCode> { self.call("resume", Value::Null).map(|_| ()) }
+    fn error_detail(&mut self) -> Option<String> { self.last_detail.take() }
 
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { self.typed("metrics", Value::Null) }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { self.typed("apps", Value::Null) }

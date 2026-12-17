@@ -60,6 +60,8 @@ pub struct FakePlatform {
     own_name: Option<String>,
     clipboard: RefCell<String>,
     launched: std::cell::Cell<bool>,
+    /// What `take_user_stop` will report next: the person pressed Escape twice.
+    stop_pending: std::cell::Cell<bool>,
 }
 
 impl FakePlatform {
@@ -88,12 +90,19 @@ impl FakePlatform {
             own_name: None,
             clipboard: RefCell::new(String::new()),
             launched: std::cell::Cell::new(false),
+            stop_pending: std::cell::Cell::new(false),
             focus_script: RefCell::new(vec![]),
             focus_calls: RefCell::new(vec![]),
             focus_ends: std::cell::Cell::new(0),
             focus_restore_set: std::cell::Cell::new(None),
         }
     }
+
+    /// Put `name` in front (as the person switching apps would).
+    pub fn set_frontmost(&self, name: &str) { *self.frontmost.borrow_mut() = Some(name.to_string()); }
+
+    /// Make the next `take_user_stop` say the person pressed Escape twice.
+    pub fn press_escape_twice(&self) { self.stop_pending.set(true); }
 
     /// Have the fake's focus watch report this the next time the engine asks.
     pub fn queue_focus_event(&self, e: FocusEvent) { self.focus_script.borrow_mut().push(e); }
@@ -140,6 +149,7 @@ impl Platform for FakePlatform {
     fn focus_end(&self) { self.focus_ends.set(self.focus_ends.get() + 1); }
     fn focus_events(&self) -> Vec<FocusEvent> { std::mem::take(&mut *self.focus_script.borrow_mut()) }
     fn set_focus_restore(&self, on: bool) { self.focus_restore_set.set(Some(on)); }
+    fn take_user_stop(&self) -> bool { self.stop_pending.replace(false) }
 
     fn capability(&self, req: &crate::Capability) -> Result<crate::CapResult, ErrorCode> {
         use crate::{CapResult, Capability, Image};
