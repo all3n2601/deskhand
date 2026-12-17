@@ -73,6 +73,8 @@ pub struct Cli {
     pub self_heal: bool,
     /// `mcp` and `daemon` turn self-heal on by default; this turns it off.
     pub no_self_heal: bool,
+    /// Wait this many ms after a press and look at the frontmost app once more (0 = off).
+    pub focus_settle_ms: u64,
     /// `mcp --legacy-names`: speak deskhand-mcp's tool names for the tools the engine can honour.
     pub legacy_names: bool,
     /// `tree`: show everything (closed menus and elements scrolled out of view are left out by default; ids are the same either way).
@@ -129,6 +131,8 @@ OPTIONS:
   --traces <dir>   eval: save every run's trace here
   --self-heal      act on the element the agent meant even if the UI moved since it read it (refuses when unsure).
                    On by default for `mcp` and `daemon`; `--no-self-heal` turns it off
+  --focus-settle-ms N  after a press, wait N ms and check once more whether the app pulled itself to the front
+                   (off by default: it adds N ms to every press, and no late steal has been seen yet)
   --full           `tree`: show closed menus, elements scrolled out of view and every line, not the compact view
   --fake           use the in-memory fake backend (tests and demos; no real apps are touched)
   --fake           in-memory fake backend; touches no real apps (tests, demos)
@@ -172,6 +176,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut grants: Vec<(String, Vec<String>)> = vec![];
     let mut self_heal = false;
     let mut no_self_heal = false;
+    let mut focus_settle_ms = 0u64;
     let mut legacy_names = false;
     let mut full = false;
     let mut pos: Vec<String> = vec![];
@@ -193,6 +198,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--extension-id" => extension_ids.push(it.next().ok_or("--extension-id needs a value")?.clone()),
             "--self-heal" => self_heal = true,
             "--no-self-heal" => no_self_heal = true,
+            "--focus-settle-ms" => focus_settle_ms = it.next().ok_or("--focus-settle-ms needs a value")?.parse().map_err(|_| "--focus-settle-ms needs a number of milliseconds")?,
             "--legacy-names" => legacy_names = true,
             "--full" => full = true,
             "--plugins" => plugins = Some(it.next().ok_or("--plugins needs a value")?.clone()),
@@ -280,7 +286,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, legacy_names, full };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, legacy_names, full };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
     }
@@ -390,6 +396,14 @@ mod tests {
         assert!(!p("mcp --no-self-heal").unwrap().heals());
         assert!(!p("tree X").unwrap().heals(), "a one-shot read has no earlier read to heal against");
         assert!(p("tree X --self-heal").unwrap().heals());
+    }
+
+    #[test]
+    fn focus_settle_flag_takes_milliseconds() {
+        assert_eq!(p("mcp --focus-settle-ms 150").unwrap().focus_settle_ms, 150);
+        assert_eq!(p("mcp").unwrap().focus_settle_ms, 0);
+        assert!(p("mcp --focus-settle-ms soon").is_err());
+        assert!(p("mcp --focus-settle-ms").is_err());
     }
 
     #[test]

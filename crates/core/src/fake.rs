@@ -33,6 +33,11 @@ pub struct FakePlatform {
     frontmost: RefCell<Option<String>>,
     /// Simulate an action that pulls the app to the front.
     pub steal_focus: bool,
+    /// Simulate an app that pulls itself to the front only after a click has returned: a check made
+    /// right after the click sees nothing, a later one does.
+    pub late_steal_focus: bool,
+    /// 0 = nothing pending; 1 = a click just returned; 2 = the app is about to take focus on the next look.
+    late_phase: std::cell::Cell<u8>,
     /// Simulate a control that ignores writes (read-back will not match).
     pub corrupt_writes: bool,
     bus: FakeBus,
@@ -60,6 +65,8 @@ impl FakePlatform {
             tree: RefCell::new(tree),
             frontmost: RefCell::new(Some("Terminal".to_string())),
             steal_focus: false,
+            late_steal_focus: false,
+            late_phase: std::cell::Cell::new(0),
             corrupt_writes: false,
             bus: FakeBus::default(),
             click_effects: vec![],
@@ -139,7 +146,17 @@ impl Platform for FakePlatform {
 
     fn apps(&self) -> Result<Vec<String>, ErrorCode> { Ok(vec![self.app.clone()]) }
 
-    fn frontmost(&self) -> Option<String> { self.frontmost.borrow().clone() }
+    fn frontmost(&self) -> Option<String> {
+        match self.late_phase.get() {
+            1 => self.late_phase.set(2), // the look right after the click: still the old app in front
+            2 => {
+                self.late_phase.set(0);
+                *self.frontmost.borrow_mut() = Some(self.app.clone());
+            }
+            _ => {}
+        }
+        self.frontmost.borrow().clone()
+    }
 
     fn diagnostics(&self) -> Vec<Check> { vec![Check::new("fake backend", true, "in-memory")] }
 }
@@ -149,6 +166,9 @@ impl FakePlatform {
         if app != self.app { return Err(ErrorCode::NotFound); }
         if self.steal_focus {
             *self.frontmost.borrow_mut() = Some(self.app.clone());
+        }
+        if self.late_steal_focus && matches!(action, Action::Click(_)) {
+            self.late_phase.set(1);
         }
         let mut tree = self.tree.borrow_mut();
         match action {
