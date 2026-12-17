@@ -7,8 +7,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// How many previous files `verify_chain` looks for.
-const MAX_SCANNED: usize = 1000;
 /// The `prev` of the very first record in a log: 64 zeros.
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 /// Rotate once the file would grow past this many bytes (10 MB).
@@ -31,6 +29,19 @@ impl Default for Options {
 }
 
 /// `audit.jsonl.3` for `audit.jsonl` and 3.
+/// The numbers of the archives beside `path` (`name.1`, `name.2`, ...), found by listing the directory so
+/// there is no cap on how many there are; ascending.
+fn archive_numbers(path: &Path) -> Vec<usize> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().map(|n| n.to_string_lossy().into_owned())) else { return vec![] };
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let prefix = format!("{name}.");
+    let mut v: Vec<usize> = std::fs::read_dir(dir).into_iter().flatten().flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().strip_prefix(&prefix).and_then(|r| r.parse::<usize>().ok()))
+        .filter(|&n| n > 0).collect();
+    v.sort_unstable();
+    v
+}
+
 fn rotated(path: &Path, n: usize) -> PathBuf {
     let mut s = path.as_os_str().to_os_string();
     s.push(format!(".{n}"));
@@ -180,7 +191,7 @@ pub fn verify(path: &Path) -> Result<u64, String> {
 /// with the hash chain followed across the joins. Reports the first broken link.
 pub fn verify_chain(path: &Path) -> Result<Report, String> {
     // not stopping at a gap in the numbering: a removed file in the middle shows up as a jump in seq
-    let mut files: Vec<PathBuf> = (1..=MAX_SCANNED).map(|n| rotated(path, n)).filter(|p| p.exists()).collect();
+    let mut files: Vec<PathBuf> = archive_numbers(path).into_iter().map(|n| rotated(path, n)).collect();
     files.reverse();
     if path.exists() { files.push(path.to_path_buf()); }
     let mut rep = Report::default();
@@ -333,12 +344,16 @@ impl FileLog {
     /// after it, `detached` makes the next append try to create the new file first.
     fn rotate(&mut self) -> Result<(), ()> {
         // keep == 0 archives: every file shifts up one and nothing is removed
-        let keep = if self.opts.keep == 0 { (1..=MAX_SCANNED).take_while(|&n| rotated(&self.path, n).exists()).last().map_or(1, |n| n + 1) } else { self.opts.keep };
+        let keep = if self.opts.keep == 0 { archive_numbers(&self.path).last().map_or(1, |n| n + 1) } else { self.opts.keep };
         if self.opts.keep > 0 { let _ = std::fs::remove_file(rotated(&self.path, keep)); }
         for i in (1..keep).rev() {
             let from = rotated(&self.path, i);
-            if from.exists() { std::fs::rename(&from, rotated(&self.path, i + 1)).map_err(|_| ())?; }
+            let to = rotated(&self.path, i + 1);
+            // never replace an archive: refusing to rotate keeps writing to the active file instead
+            if to.exists() { return Err(()); }
+            if from.exists() { std::fs::rename(&from, to).map_err(|_| ())?; }
         }
+        if rotated(&self.path, 1).exists() { return Err(()); }
         std::fs::rename(&self.path, rotated(&self.path, 1)).map_err(|_| ())?;
         self.detached = true;
         self.reopen()
@@ -462,7 +477,7 @@ pub fn follow(path: &Path, last: usize, out: &mut dyn Write, stop: &AtomicBool, 
             Ok(m) if identity(&m) != me => {
                 if !switching { switching = true; continue; } // read what was written just before the move once more
                 // catch up from the files that are now behind the active one, oldest first
-                let mut older: Vec<PathBuf> = (1..=MAX_SCANNED).map(|n| rotated(path, n)).filter(|p| p.exists()).collect();
+                let mut older: Vec<PathBuf> = archive_numbers(path).into_iter().map(|n| rotated(path, n)).collect();
                 older.reverse();
                 for f in older {
                     if let Ok(bytes) = std::fs::read(&f) { print_newer(&bytes, &mut last_seq, out)?; }

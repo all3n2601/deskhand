@@ -9,8 +9,8 @@ use deskhand_core::{Engine, FakePlatform, Node, Policy};
 use deskhand_mcp::{handle, Backend, Local};
 use serde_json::{json, Value};
 
-/// Measured when written (compact JSON, what goes over the wire): 20 tools, 17,161 bytes.
-const TOOL_LIST_BYTES_MAX: usize = 31_500;
+/// Measured across 28 tools (with menus, undo, dry_run and pointer tools): 37,054 bytes (~10% headroom).
+const TOOL_LIST_BYTES_MAX: usize = 40_800;
 /// Measured when written: the read below is 2,245 bytes in 57 lines.
 const READ_TREE_BYTES_MAX: usize = 2_470;
 const READ_TREE_LINES_MAX: usize = 63;

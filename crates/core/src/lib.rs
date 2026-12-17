@@ -2,6 +2,7 @@
 mod api;
 mod capability;
 mod audit;
+mod budget;
 mod clip;
 mod clock;
 mod delta;
@@ -17,8 +18,11 @@ pub mod menu;
 mod metrics;
 mod outcome;
 mod plan;
+mod pointer;
 mod policy;
+mod risky;
 mod settle;
+mod stop;
 mod tree;
 mod undo;
 mod views;
@@ -26,6 +30,7 @@ mod views;
 pub use api::Api;
 pub use clip::{clip_for_children, off_screen};
 pub use audit::{AuditRecord, AuditSink, MemoryLog, NewEntry};
+pub use budget::{Budgets, Refusal, SessionBudget, TokenBucket};
 pub use delta::{diff, Gone, Moved, TreeDelta};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use condition::{Cmp, Condition, Spec, Verdict, View};
@@ -42,7 +47,10 @@ pub use menu::{MenuError, MenuItem};
 pub use plan::{Facts as PlanFacts, Foreground, Heal, Plan, Verdict as PlanVerdict};
 pub use undo::{UndoRecord, MAX_DEPTH as UNDO_DEPTH};
 pub use outcome::{settings_url, Check, Outcome};
+pub use pointer::{Button, Pointer, PointerArgs, ScrollUnit, Spot, MAX_COORD, MAX_SCROLL_LINES, MAX_SCROLL_PIXELS};
 pub use policy::Policy;
+pub use risky::{risky_label, risky_node, RiskyHit, RiskyMode};
+pub use stop::{StopDetector, BOUNCE as STOP_BOUNCE, MAX_TAP as STOP_MAX_TAP, WINDOW as STOP_WINDOW};
 pub use views::{Base, TreeRead, TreeReadWire, KEPT_VIEWS};
 pub use settle::{Recv, SettleConfig, SettleEnd, SettleReport, Settler, DEFAULT_CAP_MS, DEFAULT_QUIET_MS, EVENT_BUFFER, MAX_QUIET_MS};
 pub use tree::{child_id, Bounds, one_line, parse_path, quote, quote_title, shown, snippet, token, Node, INTERACTIVE_ROLES, MAX_TITLE_CHARS};
@@ -78,6 +86,10 @@ pub enum Action {
     /// Put back the last value change (set, append, typing) this session made in the app, if the element
     /// still holds exactly what that change left. See `undo`.
     Undo,
+    /// Click, hover, drag or scroll at a screen point or an element's centre (see `Pointer`). The one
+    /// action that can land somewhere other than on a named element, so a backend checks the point is in
+    /// the app's own window, and where it needs the app in front it says `foreground_required`.
+    Pointer(Pointer),
 }
 
 impl Action {
@@ -185,6 +197,10 @@ pub trait Platform {
     fn subscribe(&self, _app: &str, _sink: EventSink) -> Result<Subscription, ErrorCode> {
         Err(ErrorCode::Unsupported)
     }
+    /// Whether the person asked to stop (Escape twice) since the last call, which clears it. A backend that
+    /// can read the keyboard state without an event tap keeps a `StopDetector` and answers; the default
+    /// never reports a stop, so a backend that cannot is unaffected.
+    fn take_user_stop(&self) -> bool { false }
     /// Permission and environment checks for `deskhand doctor`.
     fn diagnostics(&self) -> Vec<Check> { vec![] }
 }

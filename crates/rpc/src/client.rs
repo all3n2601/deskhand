@@ -38,6 +38,8 @@ pub struct Client {
     /// again, it will not act on it. Otherwise a stale id from before the break would be used as it is.
     reconnected: bool,
     read_since_reconnect: HashSet<String>,
+    /// `error.data.detail` of the last failed call (see `Api::error_detail`).
+    last_detail: Option<String>,
 }
 
 #[derive(Clone)]
@@ -61,7 +63,18 @@ impl Client {
         Ok(c)
     }
 
+    /// Connect without opening a session, for the one call that is the person's rather than an agent's:
+    /// `resume` (lifting a stop). The daemon refuses it on a connection that has a session, which is how an
+    /// agent's MCP bridge always connects. Every other call on this connection says `no_session`.
+    pub fn connect_bare(path: &Path) -> Result<Self, ErrorCode> {
+        Self::open_inner(path, "", None, &[], false)
+    }
+
     fn open(path: &Path, name: &str, allow: Option<&[String]>, deny: &[String]) -> Result<Self, ErrorCode> {
+        Self::open_inner(path, name, allow, deny, true)
+    }
+
+    fn open_inner(path: &Path, name: &str, allow: Option<&[String]>, deny: &[String], session: bool) -> Result<Self, ErrorCode> {
         let stream = Stream::connect(path).map_err(|_| ErrorCode::Unavailable)?;
         let writer = stream.try_clone().map_err(|_| ErrorCode::Unavailable)?;
         let (resp_tx, responses) = channel();
@@ -80,9 +93,9 @@ impl Client {
                 }
             }
         });
-        let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new(), target: None, broken: false, reconnected: false, read_since_reconnect: HashSet::new() };
+        let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new(), target: None, broken: false, reconnected: false, read_since_reconnect: HashSet::new(), last_detail: None };
         c.call("hello", json!({"protocol_version": PROTOCOL_VERSION}))?;
-        c.call("session.open", json!({"name": name, "allow": allow, "deny": deny}))?;
+        if session { c.call("session.open", json!({"name": name, "allow": allow, "deny": deny}))?; }
         Ok(c)
     }
 
@@ -127,6 +140,7 @@ impl Client {
 
     fn call_inner(&mut self, method: &str, params: Value) -> Result<Value, (ErrorCode, Option<String>)> {
         let unavailable = (ErrorCode::Unavailable, None);
+        self.last_detail = None;
         if self.broken { self.reconnect().map_err(|c| (c, None))?; }
         let mut id = self.next_id;
         self.next_id += 1;
@@ -152,6 +166,7 @@ impl Client {
             }
         };
         if let Some(e) = resp.get("error") {
+            self.last_detail = e["data"]["detail"].as_str().map(String::from);
             return Err((decode_error(e), e["message"].as_str().map(String::from)));
         }
         resp.get("result").cloned().ok_or(unavailable)
@@ -307,6 +322,8 @@ impl Api for Client {
     }
 
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { self.typed("diagnostics", Value::Null) }
+    fn resume(&mut self) -> Result<(), ErrorCode> { self.call("resume", Value::Null).map(|_| ()) }
+    fn error_detail(&mut self) -> Option<String> { self.last_detail.take() }
 
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { self.typed("metrics", Value::Null) }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { self.typed("apps", Value::Null) }

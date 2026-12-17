@@ -125,6 +125,9 @@ pub fn target_of(a: &Action) -> Option<&str> {
 /// The plan for an action that is not a menu choice or an undo (those need the menu and the undo stack:
 /// see `menu_plan` and `undo_plan`).
 pub fn plan(app: &str, tree: &Node, action: &Action, f: &Facts) -> Plan {
+    if let Action::Pointer(p) = action {
+        return plan_pointer(app, tree, action, p, f);
+    }
     let Some(raw_id) = target_of(action) else { return plan_untargeted(app, action, f) };
     // ids and roles come from the app: shown as words, never as structure
     let id = token(raw_id).to_string();
@@ -213,6 +216,27 @@ fn plan_verb(app: &str, action: &Action, n: &Node, verb: &Verb) -> Plan {
             if TEXT_ROLES.contains(&n.role.as_str()) { p } else { p.doubtful(format!("{} is not a text control", token(&n.role))) }
         }
     }
+}
+
+fn plan_pointer(app: &str, tree: &Node, action: &Action, p: &crate::Pointer, f: &Facts) -> Plan {
+    for s in p.spots() {
+        if let crate::Spot::Element(ElementId(id)) = s {
+            if tree.find_by_id(id).is_none() {
+                return Plan::refused(app, action, ErrorCode::NotFound, format!("no element with id {}", token(id)))
+                    .with_note("read the app again for current ids");
+            }
+        }
+    }
+    let app_s = shown(app);
+    let mut plan = Plan::would(app, action, format!("{}; the effect cannot be read back in general", p.describe()));
+    match f.foreground {
+        Foreground::NotNeeded => {}
+        Foreground::NotInFront => return Plan::refused(app, action, ErrorCode::ForegroundRequired, format!("pointer actions require {app_s} in front"))
+            .with_note("activate_app would bring it forward (that interrupts the person)"),
+        Foreground::InFront => plan = plan.with_note(format!("{app_s} is in front")),
+        Foreground::Unknown => plan = plan.doubtful(format!("pointer actions need {app_s} in front, and a dry run cannot tell whether it is")),
+    }
+    plan.with_note("held back, with nothing sent, while the person is using the keyboard or mouse")
 }
 
 fn plan_untargeted(raw_app: &str, action: &Action, f: &Facts) -> Plan {
@@ -432,5 +456,18 @@ mod tests {
         assert_eq!(p.code.as_deref(), Some("not_found"));
         let p = undo_plan("App", &a, None, Ok(()));
         assert_eq!((p.verdict, p.code.as_deref()), (Verdict::Refused, Some("not_found")));
+    }
+
+    #[test]
+    fn a_pointer_plan_checks_elements_and_foreground() {
+        use crate::{Button, Pointer, Spot};
+        let t = tree();
+        let a = Action::Pointer(Pointer::Click { at: Spot::Element(ElementId("0.0".into())), button: Button::Left, count: 1 });
+        let f = |foreground| Facts { foreground, ..facts() };
+        assert_eq!(plan("App", &t, &a, &f(Foreground::InFront)).verdict, Verdict::Would);
+        let p = plan("App", &t, &a, &f(Foreground::NotInFront));
+        assert_eq!((p.verdict, p.code.as_deref()), (Verdict::Refused, Some("foreground_required")));
+        let missing = Action::Pointer(Pointer::Drag { from: Spot::Element(ElementId("0.0".into())), to: Spot::Element(ElementId("0.99".into())) });
+        assert_eq!(plan("App", &t, &missing, &f(Foreground::InFront)).code.as_deref(), Some("not_found"));
     }
 }

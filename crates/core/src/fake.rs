@@ -92,6 +92,8 @@ pub struct FakePlatform {
     pub chosen_menus: RefCell<Vec<Vec<String>>>,
     /// The title paths `Action::Menu` was asked for, as given (a refused one too).
     pub menu_requests: RefCell<Vec<Vec<String>>>,
+    /// What `take_user_stop` will report next: the person pressed Escape twice.
+    stop_pending: std::cell::Cell<bool>,
 }
 
 impl FakePlatform {
@@ -127,12 +129,19 @@ impl FakePlatform {
             menu_reads: RefCell::new(vec![]),
             chosen_menus: RefCell::new(vec![]),
             menu_requests: RefCell::new(vec![]),
+            stop_pending: std::cell::Cell::new(false),
             focus_script: RefCell::new(vec![]),
             focus_calls: RefCell::new(vec![]),
             focus_ends: std::cell::Cell::new(0),
             focus_restore_set: std::cell::Cell::new(None),
         }
     }
+
+    /// Put `name` in front (as the person switching apps would).
+    pub fn set_frontmost(&self, name: &str) { *self.frontmost.borrow_mut() = Some(name.to_string()); }
+
+    /// Make the next `take_user_stop` say the person pressed Escape twice.
+    pub fn press_escape_twice(&self) { self.stop_pending.set(true); }
 
     /// Have the fake's focus watch report this the next time the engine asks.
     pub fn queue_focus_event(&self, e: FocusEvent) { self.focus_script.borrow_mut().push(e); }
@@ -201,6 +210,7 @@ impl Platform for FakePlatform {
     fn focus_end(&self) { self.focus_ends.set(self.focus_ends.get() + 1); }
     fn focus_events(&self) -> Vec<FocusEvent> { std::mem::take(&mut *self.focus_script.borrow_mut()) }
     fn set_focus_restore(&self, on: bool) { self.focus_restore_set.set(Some(on)); }
+    fn take_user_stop(&self) -> bool { self.stop_pending.replace(false) }
 
     fn capability(&self, req: &crate::Capability) -> Result<crate::CapResult, ErrorCode> {
         use crate::{CapResult, Capability, Image};
@@ -229,6 +239,9 @@ impl Platform for FakePlatform {
     fn foreground(&self, app: &str, action: &Action) -> Foreground {
         match action {
             Action::Key(spec) if crate::parse_chord(spec).is_some_and(|c| c.mods.cmd) => {
+                if self.frontmost.borrow().as_deref() == Some(app) { Foreground::InFront } else { Foreground::NotInFront }
+            }
+            Action::Pointer(_) => {
                 if self.frontmost.borrow().as_deref() == Some(app) { Foreground::InFront } else { Foreground::NotInFront }
             }
             _ => Foreground::NotNeeded,
@@ -378,6 +391,12 @@ impl FakePlatform {
             }
             // the engine turns an undo into a write before it reaches a backend
             Action::Undo => Err(ErrorCode::Unsupported),
+            Action::Pointer(p) => {
+                for s in p.spots() {
+                    if let crate::Spot::Element(ElementId(id)) = s { tree.find_by_id(id).ok_or(ErrorCode::NotFound)?; }
+                }
+                Ok(Outcome::new(format!("{}; effect not read back", p.describe()), false).with_delivery("event"))
+            }
             Action::Perform(ElementId(id), verb) => {
                 tree.find_by_id(id).ok_or(ErrorCode::NotFound)?;
                 Ok(Outcome::new(format!("{} {id}; effect not read back", verb.label()), false).with_delivery("ax"))

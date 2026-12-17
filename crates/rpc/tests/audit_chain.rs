@@ -332,6 +332,25 @@ fn editing_or_removing_a_rotated_file_is_seen() {
 }
 
 #[test]
+fn rotation_never_replaces_an_archive_however_many_there_are() {
+    let d = dir("many");
+    let log = d.join("a.jsonl");
+    // one small valid log, then 1,200 archives that are copies of it (more than any fixed scan limit)
+    fill(&log, 2, AuditOptions { max_bytes: 0, keep: 0 });
+    let one = std::fs::read(&log).unwrap();
+    std::fs::remove_file(&log).unwrap();
+    for n in 1..=1200 { std::fs::write(d.join(format!("a.jsonl.{n}")), &one).unwrap(); }
+    let count = |d: &Path| std::fs::read_dir(d).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("a.jsonl.")).count();
+    assert_eq!(count(&d), 1200);
+    fill(&log, 12, AuditOptions { max_bytes: 700, keep: 0 }); // rotates a few times
+    let after = count(&d);
+    assert!(after > 1200, "rotation added archives: {after}");
+    // contiguous: nothing was replaced and nothing skipped
+    for n in 1..=after { assert!(d.join(format!("a.jsonl.{n}")).exists(), "archive {n} is missing"); }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn keep_zero_archives_every_rotated_file_and_the_chain_covers_them_all() {
     let d = dir("keep0");
     let log = d.join("a.jsonl");

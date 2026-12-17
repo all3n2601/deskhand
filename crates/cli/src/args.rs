@@ -19,6 +19,8 @@ pub enum Command {
     Replay { file: String },
     /// `doctor [--fix]`: `--fix` opens the System Settings pane for each failing permission (macOS).
     Doctor { fix: bool },
+    /// Lift a user stop (Escape twice) on the running daemon.
+    Resume,
     Watch { app: String },
     Tree { app: String },
     Press { app: String, id: String },
@@ -91,6 +93,10 @@ pub struct Cli {
     pub legacy_names: bool,
     /// `mcp` / `daemon`: whether callers may use the clipboard (default off).
     pub clipboard: deskhand_core::ClipboardMode,
+    /// `mcp` / `daemon`: refuse presses on Send, Delete, Buy ... (default: allow, i.e. no gate).
+    pub risky: deskhand_core::RiskyMode,
+    /// `mcp` / `daemon`: per-session limits (default: none).
+    pub budgets: deskhand_core::Budgets,
     /// `tree`: show everything (closed menus and elements scrolled out of view are left out by default; ids are the same either way).
     pub full: bool,
 }
@@ -123,9 +129,11 @@ USAGE:
   deskhand browser install --browser chrome|chromium|firefox|zen [--extension-id ID] [--dir D] [--host-dir D]
   deskhand browser uninstall --browser chrome|chromium|firefox|zen [--dir D]
   deskhand mcp [--daemon | --socket <path>] [--allow a,b] [--deny a,b] [--legacy-names] [--clipboard read|write|both]
+               [--risky deny] [--max-actions-per-minute N] [--max-read-bytes-per-minute N] [--max-focus-steals N]
   deskhand eval [--json] [--traces <dir>]
   deskhand replay <trace.jsonl>
   deskhand doctor [--fix]
+  deskhand resume (--daemon | --socket <path>)
   deskhand tree <app> [--json]
   deskhand watch <app> [--kinds k1,k2] [--count N] [--for SECONDS] [--json]
   deskhand press <app> <element-id>
@@ -141,6 +149,11 @@ OPTIONS:
   --allow a,b      only these apps may be touched
   --deny a,b       never touch these apps (wins over --allow)
   --clipboard m    let the agent use the clipboard: read, write or both (default: not at all; the daemon owns it)
+  --risky m        `mcp`/`daemon`: deny = refuse a press or perform on a control labelled Send, Delete, Buy, Pay,
+                   Submit, Post, Transfer, Erase ... (`risky_blocked`); allow = no gate (default). A heuristic on the
+                   label, not a security boundary. There is no `ask` until approvals exist.
+  --max-actions-per-minute N, --max-read-bytes-per-minute N, --max-focus-steals N
+                   `mcp`/`daemon`: per-session limits (off by default). Over one: `rate_limited`, with a retry hint.
   --daemon         send the command to the running daemon (default socket)
   --socket <path>  same, at this socket (also where `daemon` listens)
   --audit <path>   audit log file (default: per-user state dir or $DESKHAND_AUDIT)
@@ -173,6 +186,13 @@ On Windows that file is an AF_UNIX socket private to the current user, and the p
 
 Element ids come from `deskhand tree`. `--role AXTextArea` picks the first
 element with that role instead of an id.";
+
+/// A whole number of at least 1: a limit of 0 would refuse everything, which `--deny` says better.
+fn positive<T: std::str::FromStr + PartialEq + Default>(v: Option<&String>, flag: &str) -> Result<T, String> {
+    let n: T = v.ok_or(format!("{flag} needs a value"))?.parse().map_err(|_| format!("{flag} needs a whole number"))?;
+    if n == T::default() { return Err(format!("{flag} must be at least 1")); }
+    Ok(n)
+}
 
 fn list(v: &str) -> Vec<String> {
     v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
@@ -215,6 +235,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut no_restore_focus = false;
     let mut clipboard = deskhand_core::ClipboardMode::Off;
     let mut legacy_names = false;
+    let mut risky = deskhand_core::RiskyMode::Allow;
+    let mut budgets = deskhand_core::Budgets::default();
     let mut full = false;
     let mut pos: Vec<String> = vec![];
 
@@ -237,6 +259,17 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--self-heal" => self_heal = true,
             "--no-self-heal" => no_self_heal = true,
             "--clipboard" => clipboard = deskhand_core::ClipboardMode::parse(it.next().ok_or("--clipboard needs a value")?).ok_or("--clipboard takes read, write, both or off")?,
+            "--risky" => {
+                let v = it.next().ok_or("--risky needs allow or deny")?;
+                risky = deskhand_core::RiskyMode::parse(v).ok_or_else(|| if v == "ask" {
+                    "--risky ask is not available yet (approvals do not exist): use deny, or allow".to_string()
+                } else {
+                    "--risky takes deny or allow".to_string()
+                })?;
+            }
+            "--max-actions-per-minute" => budgets.actions_per_minute = Some(positive(it.next(), "--max-actions-per-minute")?),
+            "--max-read-bytes-per-minute" => budgets.read_bytes_per_minute = Some(positive(it.next(), "--max-read-bytes-per-minute")?),
+            "--max-focus-steals" => budgets.max_focus_steals = Some(positive(it.next(), "--max-focus-steals")?),
             "--restore-focus" => restore_focus = true,
             "--no-restore-focus" => no_restore_focus = true,
             "--focus-settle-ms" => focus_settle_ms = it.next().ok_or("--focus-settle-ms needs a value")?.parse().map_err(|_| "--focus-settle-ms needs a number of milliseconds")?,
@@ -292,6 +325,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         Some("replay") => { need(2, "deskhand replay <trace.jsonl>")?; Command::Replay { file: pos[1].clone() } }
         Some("audit") => { need(1, "deskhand audit [--audit <path>] [--follow | --verify]")?; Command::Audit }
         Some("doctor") => { need(1, "deskhand doctor [--fix]")?; Command::Doctor { fix } }
+        Some("resume") => { need(1, "deskhand resume (--daemon | --socket <path>)")?; Command::Resume }
         Some("watch") => { need(2, "deskhand watch <app> [--kinds ..] [--count N] [--for SECONDS]")?; Command::Watch { app: pos[1].clone() } }
         Some("tree") => { need(2, "deskhand tree <app> [--json] [--full]")?; Command::Tree { app: pos[1].clone() } }
         Some("press") => {
@@ -328,6 +362,13 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if clipboard != deskhand_core::ClipboardMode::Off && !matches!(command, Command::Mcp | Command::Daemon) {
         return Err("--clipboard only applies to `mcp` and `daemon`".into());
     }
+    let limited = !budgets.is_unlimited();
+    if (risky != deskhand_core::RiskyMode::Allow || limited) && !matches!(command, Command::Mcp | Command::Daemon) {
+        return Err("--risky and the --max-* limits only apply to `mcp` and `daemon`".into());
+    }
+    if command == Command::Resume && !(daemon || socket.is_some() || fake) {
+        return Err("`resume` lifts a stop held by a running daemon: pass --daemon or --socket <path>".into());
+    }
     if legacy_names && command != Command::Mcp {
         return Err("--legacy-names only applies to `mcp`".into());
     }
@@ -346,7 +387,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, full };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
     }
@@ -371,6 +412,39 @@ mod tests {
         assert_eq!(p("daemon --clipboard both").unwrap().clipboard, deskhand_core::ClipboardMode::ReadWrite);
         assert!(p("mcp --clipboard sometimes").is_err());
         assert!(p("doctor --clipboard read").is_err());
+    }
+
+    #[test]
+    fn the_risky_gate_and_budgets_are_off_unless_asked_for_and_only_for_servers() {
+        let c = p("mcp").unwrap();
+        assert_eq!((c.risky, c.budgets), (deskhand_core::RiskyMode::Allow, deskhand_core::Budgets::default()));
+        let c = p("daemon --risky deny --max-actions-per-minute 30 --max-read-bytes-per-minute 200000 --max-focus-steals 3").unwrap();
+        assert_eq!(c.risky, deskhand_core::RiskyMode::Deny);
+        assert_eq!(c.budgets, deskhand_core::Budgets { actions_per_minute: Some(30), read_bytes_per_minute: Some(200_000), max_focus_steals: Some(3) });
+        assert_eq!(p("mcp --risky allow").unwrap().risky, deskhand_core::RiskyMode::Allow);
+        assert!(p("mcp --max-actions-per-minute 5").unwrap().budgets.actions_per_minute == Some(5));
+        // not for client commands: they would be ignored, which hides a mistake
+        assert!(p("doctor --risky deny").is_err());
+        assert!(p("tree TextEdit --max-focus-steals 1").is_err());
+    }
+
+    #[test]
+    fn risky_ask_is_refused_with_the_reason_and_bad_limits_are_errors() {
+        let e = p("mcp --risky ask").unwrap_err();
+        assert!(e.contains("approvals"), "{e}");
+        assert!(p("mcp --risky sometimes").is_err());
+        assert!(p("mcp --risky").is_err());
+        for bad in ["--max-actions-per-minute 0", "--max-actions-per-minute -1", "--max-actions-per-minute lots", "--max-read-bytes-per-minute 0", "--max-focus-steals 0", "--max-focus-steals"] {
+            assert!(p(&format!("mcp {bad}")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn resume_needs_a_daemon_to_talk_to() {
+        assert_eq!(p("resume --daemon").unwrap().command, Command::Resume);
+        assert_eq!(p("resume --socket /tmp/x.sock").unwrap().command, Command::Resume);
+        assert!(p("resume").is_err(), "a stop lives in a running server, not in a fresh process");
+        assert!(p("resume now --daemon").is_err());
     }
 
     #[test]
