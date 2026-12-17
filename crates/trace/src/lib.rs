@@ -260,6 +260,10 @@ impl<A: Api> Api for Recorder<A> {
         self.inner.apps()
     }
 
+    /// A stop is not an action to replay, and the detail of an error is not part of trace format v1: passed through.
+    fn resume(&mut self) -> Result<(), ErrorCode> { self.inner.resume() }
+    fn error_detail(&mut self) -> Option<String> { self.inner.error_detail() }
+
     /// Clipboard text and screenshots are private and not part of trace format v1: passed through, never recorded.
     fn capability(&mut self, r: &deskhand_core::Capability) -> Result<deskhand_core::CapResult, ErrorCode> {
         self.inner.capability(r)

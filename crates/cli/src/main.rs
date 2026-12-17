@@ -295,6 +295,14 @@ fn main() -> ExitCode {
             Err(code) => { eprintln!("error: {code}"); ExitCode::from(1) }
         };
     }
+    if cli.command == Command::Resume && cli.remote() {
+        // the person's call: a connection with no session, which the daemon accepts and an agent's never is
+        let r = Client::connect_bare(&socket_path(&cli)).and_then(|mut c| deskhand_core::Api::resume(&mut c));
+        return match r {
+            Ok(()) => { println!("resumed: actions are accepted again"); ExitCode::SUCCESS }
+            Err(code) => { eprintln!("error: {code} (is `deskhand daemon` running at {}?)", socket_path(&cli).display()); ExitCode::from(1) }
+        };
+    }
     let result = if cli.remote() {
         match Client::connect_named(&socket_path(&cli), "cli") {
             Ok(mut client) => exec::run(&mut client, &cli, &mut out, &mut err),

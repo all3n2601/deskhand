@@ -1140,7 +1140,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Counters for this engine: reads, bytes read, actions, unverified actions, verify failures, focus steals, policy blocks.",
+    "description": "Counters for this engine: reads, bytes read, actions, unverified actions, verify failures, focus steals, policy blocks, user stops, risky-action blocks, rate limits.",
     "inputSchema": {
       "properties": {},
       "type": "object"

@@ -251,7 +251,7 @@ pub fn list() -> Value {
         {
             "name": "metrics",
             "title": "Read engine counters",
-            "description": "Counters for this engine: reads, bytes read, actions, unverified actions, verify failures, focus steals, policy blocks.",
+            "description": "Counters for this engine: reads, bytes read, actions, unverified actions, verify failures, focus steals, policy blocks, user stops, risky-action blocks, rate limits.",
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false}
         }
@@ -309,8 +309,20 @@ pub(crate) fn explain(code: ErrorCode, app: Option<&str>) -> String {
         ErrorCode::UserActive => "the person is using the keyboard or mouse, so nothing was typed or pressed. Nothing was sent; try again in a moment, or ask them to pause".to_string(),
         ErrorCode::Timeout => "the daemon did not answer in time. If you were acting, the action may or may not have happened: read the app and check before trying again".to_string(),
         ErrorCode::NoSession => "no session is open on the daemon".to_string(),
+        ErrorCode::Stopped => "the person pressed Escape twice to stop you. Nothing was done. Do not retry and do not look for another way to do it: there is no tool to continue, only the person can (`deskhand resume`). Tell the person you were stopped and wait for them to say to continue (reads still work)".to_string(),
+        ErrorCode::RiskyBlocked => "the person has not allowed pressing controls like Send, Delete, Buy or Submit. Nothing was done. Do not retry or look for another way to press it: tell the person what you wanted to press and why, and let them do it or allow it".to_string(),
+        ErrorCode::RateLimited => "this session is over a limit the person set (actions or bytes read per minute, or focus steals). Nothing was done. Follow the retry hint if there is one; otherwise stop and tell the person".to_string(),
     };
     format!("error: {code}: {hint}")
+}
+
+/// `explain`, plus what the engine can add about this refusal (which rule matched, when to retry).
+pub(crate) fn explain_with(code: ErrorCode, app: Option<&str>, detail: Option<String>) -> String {
+    let base = explain(code, app);
+    match detail {
+        Some(d) => format!("{base}. Detail: {d}"),
+        None => base,
+    }
 }
 
 pub(crate) fn args<T: for<'de> Deserialize<'de>>(v: &Value) -> Result<T, ToolResult> {
@@ -450,7 +462,7 @@ fn run_action<B: Backend>(b: &mut B, app: &str, action: Action, after: &After) -
             }
             if failed { ToolResult::err(text) } else { ToolResult::ok(text) }
         }
-        Err(c) => ToolResult::err(explain(c, Some(app))),
+        Err(c) => { let d = b.error_detail(); ToolResult::err(explain_with(c, Some(app), d)) }
     }
 }
 

@@ -8,6 +8,8 @@ pub fn engine_for<P: deskhand_core::Platform>(platform: P, cli: &Cli) -> Engine<
         .with_focus_settle(std::time::Duration::from_millis(cli.focus_settle_ms))
         .with_focus_restore(cli.restores())
         .with_clipboard(cli.clipboard)
+        .with_risky(cli.risky)
+        .with_budgets(cli.budgets)
 }
 
 pub fn policy_for(cli: &Cli) -> Policy {
@@ -28,6 +30,10 @@ pub fn run<A: Api>(
         Command::Daemon | Command::Audit | Command::Eval | Command::Mcp | Command::Plugin { .. } | Command::Browser { .. } | Command::Replay { .. } | Command::Watch { .. } => return Err(ErrorCode::InvalidInput), // handled in main
         Command::Help => {
             writeln!(out, "{}", crate::args::USAGE).map_err(io_err)?;
+        }
+        Command::Resume => {
+            api.resume()?;
+            writeln!(out, "resumed: actions are accepted again").map_err(io_err)?;
         }
         Command::Doctor { fix } => {
             let checks = api.diagnostics()?;

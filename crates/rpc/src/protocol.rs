@@ -174,6 +174,15 @@ pub(crate) fn app_err(id: Value, code: ErrorCode, message: &str) -> Value {
     err(id, APP_ERROR, message, Some(json!({"code": code.as_str()})))
 }
 
+/// An app error that also says why, in `error.data.detail`: which rule the risky-action gate matched, when a
+/// rate limit lifts. Additive: a client that does not know the field ignores it.
+fn app_err_detail(id: Value, code: ErrorCode, detail: Option<String>) -> Value {
+    match detail {
+        Some(d) => err(id, APP_ERROR, code.as_str(), Some(json!({"code": code.as_str(), "detail": d}))),
+        None => app_err(id, code, code.as_str()),
+    }
+}
+
 fn params<T: serde::de::DeserializeOwned>(p: Option<Value>) -> Result<T, String> {
     serde_json::from_value(p.unwrap_or(Value::Null)).map_err(|e| e.to_string())
 }
@@ -242,6 +251,18 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
                 }
                 Err(c) => app_err(id, c, c.as_str()),
             }
+        }
+        // Lifting the person's stop is the person's call. An agent's MCP bridge always opens a session before
+        // anything else, so `resume` is accepted only on a connection that has none (the CLI connects that way)
+        // and refused, and logged, on one that does. Anyone who can reach the socket as this user can still
+        // connect bare: that is the person's own account, not the agent's tool list.
+        "resume" => {
+            if let Some(sid) = conn.session.clone() {
+                hub.note_resume_refused(&sid);
+                return app_err(id, ErrorCode::PolicyBlocked, "resume is the person's: refused on a connection with an open session");
+            }
+            hub.resume_by_person();
+            ok(id, json!({}))
         }
         "session.close" => {
             if let Some(sid) = conn.session.take() {
@@ -312,7 +333,7 @@ fn session_method<P: Platform>(hub: &mut Hub<P>, sid: &str, id: Value, method: &
         ($r:expr) => {
             match $r {
                 Ok(v) => ok(id, serde_json::to_value(v).unwrap_or(Value::Null)),
-                Err(c) => app_err(id, c, c.as_str()),
+                Err(c) => app_err_detail(id, c, hub.take_detail()),
             }
         };
     }
@@ -539,6 +560,50 @@ mod tests {
         let mut c2 = ConnState::default();
         assert!(call(&mut h, &mut c2, narrow)["result"]["session"].is_string());
         assert_eq!(call(&mut h, &mut c2, &req(r#"{"type":"screenshot","app":"TextEdit"}"#))["error"]["data"]["code"], "policy_blocked");
+    }
+
+    #[test]
+    fn a_user_stop_is_refused_over_the_wire_until_resume_and_resume_is_audited() {
+        let (mut h, mut c) = opened();
+        let act = r#"{"jsonrpc":"2.0","id":5,"method":"act","params":{"app":"TextEdit","action":{"type":"append_text","id":"0.1","text":"x"}}}"#;
+        call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":2,"method":"lease.acquire","params":{"app":"TextEdit"}}"#);
+        assert!(call(&mut h, &mut c, act)["result"]["verified"].as_bool().unwrap());
+        h.platform().press_escape_twice();
+        let r = call(&mut h, &mut c, act);
+        assert_eq!(r["error"]["data"]["code"], "stopped", "{r}");
+        // reads are still served, and doctor says why nothing acts
+        assert!(call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":6,"method":"tree","params":{"app":"TextEdit"}}"#)["result"]["role"].is_string());
+        let d = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":7,"method":"diagnostics"}"#);
+        assert!(d["result"].as_array().unwrap().iter().any(|c| c["name"] == "user stop" && c["ok"] == false), "{d}");
+        // an agent's connection (it has a session) cannot lift the stop, and nothing changes
+        let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":8,"method":"resume"}"#);
+        assert_eq!(r["error"]["data"]["code"], "policy_blocked", "{r}");
+        assert_eq!(call(&mut h, &mut c, act)["error"]["data"]["code"], "stopped", "still stopped");
+        // a connection with no session (the person's `deskhand resume`) can
+        let mut bare = ConnState::default();
+        assert_eq!(call(&mut h, &mut bare, r#"{"jsonrpc":"2.0","id":8,"method":"resume"}"#)["result"], json!({}));
+        assert!(call(&mut h, &mut c, act)["result"]["verified"].as_bool().unwrap());
+        let m = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":9,"method":"metrics"}"#);
+        assert_eq!((m["result"]["user_stops"].as_u64(), m["result"]["resumes"].as_u64(), m["result"]["stopped_refusals"].as_u64()), (Some(1), Some(1), Some(2)));
+    }
+
+    #[test]
+    fn a_rate_limit_carries_its_retry_hint_in_error_data() {
+        let engine = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![]))
+            .with_budgets(deskhand_core::Budgets { actions_per_minute: Some(1), ..Default::default() })
+            .with_clock(Box::new(ManualClock::new(1_000)));
+        let mut h = Hub::new(engine, Box::new(ManualClock::new(1_000)), Box::new(MemoryLog::new()));
+        let mut c = ConnState::default();
+        call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":0,"method":"session.open","params":{"name":"t"}}"#);
+        call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":2,"method":"lease.acquire","params":{"app":"TextEdit"}}"#);
+        let act = r#"{"jsonrpc":"2.0","id":5,"method":"act","params":{"app":"TextEdit","action":{"type":"append_text","id":"0.1","text":"x"}}}"#;
+        assert!(call(&mut h, &mut c, act)["result"].is_object());
+        let r = call(&mut h, &mut c, act);
+        assert_eq!(r["error"]["data"]["code"], "rate_limited");
+        assert!(r["error"]["data"]["detail"].as_str().unwrap().contains("retry after 60000 ms"), "{r}");
+        // an error with nothing to add has no detail, and the next error does not inherit this one's
+        let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":6,"method":"lease.release","params":{"app":"Nope"}}"#);
+        assert!(r["error"]["data"].get("detail").is_none(), "{r}");
     }
 
     #[test]
