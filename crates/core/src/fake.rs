@@ -55,6 +55,9 @@ pub struct FakePlatform {
     pub focus_restore_set: std::cell::Cell<Option<bool>>,
     /// Other names the app goes by (the name on its bundle, say).
     aliases: Vec<String>,
+    /// A name the app only goes by once launched (like a process name that differs from the name asked for).
+    launch_alias: Option<String>,
+    launched: std::cell::Cell<bool>,
 }
 
 impl FakePlatform {
@@ -79,6 +82,8 @@ impl FakePlatform {
             drift: RefCell::new(None),
             acts_done: std::cell::Cell::new(0),
             aliases: vec![],
+            launch_alias: None,
+            launched: std::cell::Cell::new(false),
             focus_script: RefCell::new(vec![]),
             focus_calls: RefCell::new(vec![]),
             focus_ends: std::cell::Cell::new(0),
@@ -90,6 +95,7 @@ impl FakePlatform {
     pub fn queue_focus_event(&self, e: FocusEvent) { self.focus_script.borrow_mut().push(e); }
 
     /// The app is also known by this name (as `Microsoft Teams` is for the process `MSTeams`).
+    pub fn with_launch_alias(mut self, alias: &str) -> Self { self.launch_alias = Some(alias.to_string()); self }
     pub fn with_alias(mut self, alias: &str) -> Self { self.aliases.push(alias.to_string()); self }
 
     /// A fake app with your own tree (for scenarios and perturbation tests).
@@ -131,7 +137,10 @@ impl Platform for FakePlatform {
     fn set_focus_restore(&self, on: bool) { self.focus_restore_set.set(Some(on)); }
 
     fn aliases(&self, app: &str) -> Vec<String> {
-        if app == self.app { self.aliases.clone() } else { vec![] }
+        if app != self.app { return vec![]; }
+        let mut v = self.aliases.clone();
+        if self.launched.get() { v.extend(self.launch_alias.clone()); }
+        v
     }
 
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
@@ -225,7 +234,7 @@ impl FakePlatform {
                 Ok(Outcome::new(format!("appended to {id}; verified"), true)
                     .with_diff(snippet(&old, 200), snippet(&new, 200)))
             }
-            Action::Launch { activate } => Ok(Outcome::new(format!("{} is running{}", self.app, if *activate { "; in front" } else { "" }), true).with_delivery("os")),
+            Action::Launch { activate } => { self.launched.set(true); Ok(Outcome::new(format!("{} is running{}", self.app, if *activate { "; in front" } else { "" }), true).with_delivery("os")) }
             Action::Activate => {
                 *self.frontmost.borrow_mut() = Some(self.app.clone());
                 Ok(Outcome::new(format!("{} is in front", self.app), true).with_delivery("os"))

@@ -35,7 +35,9 @@ impl Policy {
     /// user wrote. Denying is generous and allowing is strict: both fail closed.
     pub fn allows_names(&self, deny_against: &[&str], allow_against: &[&str]) -> bool {
         let Some(r) = &self.rules else { return false };
-        if deny_against.iter().any(|n| r.deny.iter().any(|a| a == n)) {
+        // A deny also catches the spellings the system itself accepts for the same app: `open -a textedit`
+        // and `TextEdit.app` both start TextEdit. An allow stays exact (allowing is strict).
+        if deny_against.iter().any(|n| r.deny.iter().any(|a| folded(a) == folded(n))) {
             return false;
         }
         match &r.allow {
@@ -43,6 +45,13 @@ impl Policy {
             Some(list) => allow_against.iter().any(|n| list.iter().any(|a| a == n)),
         }
     }
+}
+
+/// A name as the system compares app names when launching: ignoring case and a trailing `.app`.
+fn folded(name: &str) -> String {
+    let n = name.trim();
+    let n = if n.len() > 4 && n.is_char_boundary(n.len() - 4) && n[n.len() - 4..].eq_ignore_ascii_case(".app") { &n[..n.len() - 4] } else { n };
+    n.to_lowercase()
 }
 
 #[cfg(test)]
@@ -66,6 +75,18 @@ mod tests {
     fn allow_list_blocks_everything_else() {
         let p = Policy::allow_only(s(&["TextEdit"]));
         assert!(p.allows("TextEdit") && !p.allows("Mail"));
+    }
+
+    #[test]
+    fn a_deny_catches_other_spellings_of_the_same_app_but_an_allow_stays_exact() {
+        let d = Policy::deny(s(&["TextEdit"]));
+        for name in ["textedit", "TEXTEDIT", "TextEdit.app", "textedit.APP", " TextEdit "] {
+            assert!(!d.allows(name), "{name:?}");
+        }
+        assert!(d.allows("TextEdit2") && d.allows("Edit") && d.allows(".app"));
+        let a = Policy::allow_only(s(&["TextEdit"]));
+        assert!(a.allows("TextEdit") && !a.allows("textedit") && !a.allows("TextEdit.app"), "allowing is strict");
+        assert!(!Policy::deny(s(&["Mail.app"])).allows("mail"), "a deny written with .app also covers the plain name");
     }
 
     #[test]

@@ -884,6 +884,10 @@ fn launch_app(app: &str, activate: bool) -> Result<Outcome, ErrorCode> {
     let exe = exe_name(pid).unwrap_or_else(|| app.to_string());
     let how = if was_running.is_some() { "was already running" } else { "started" };
     if activate {
+        // never pull the front from under someone who is typing; the app is started either way
+        if yield_to_human().is_err() {
+            return Ok(Outcome::new(format!("{app} {how} as `{exe}` (pid {pid}); NOT brought forward because you are using the keyboard or mouse; use `{exe}` as the app name afterwards"), false).with_delivery("os"));
+        }
         let front = bring_to_front(&format!("{exe} [pid {pid}]"));
         return Ok(Outcome::new(format!("{app} {how} as `{exe}` (pid {pid}); {}", if front { "in front; verified" } else { "could not be brought to the front" }), front).with_delivery("os"));
     }
@@ -932,6 +936,7 @@ fn activate_app(app: &str) -> Result<Outcome, ErrorCode> {
     if !ax::trusted() { return Err(ErrorCode::PermissionDenied); }
     let pid = running_pid(app).ok_or(ErrorCode::NotFound)?;
     let exe = exe_name(pid).unwrap_or_default();
+    yield_to_human()?; // taking the front while the person is typing would send their keystrokes elsewhere
     if bring_to_front(&format!("{exe} [pid {pid}]")) {
         Ok(Outcome::new(format!("{app} is in front; verified"), true).with_delivery("os"))
     } else {
@@ -1349,8 +1354,12 @@ impl Platform for MacPlatform {
     /// The names on the app's bundle, so a rule written with the name a person uses also covers the
     /// process (a deny on `Microsoft Teams` must stop `MSTeams`).
     fn aliases(&self, app: &str) -> Vec<String> {
-        let Some(path) = pid_of(app).and_then(exe_path) else { return vec![] };
-        bundle_names(&path).into_iter().filter(|n| n != app).collect()
+        // resolved the way launch and activate resolve a name, so the policy sees the same process they act on
+        let Some(pid) = running_pid(app) else { return vec![] };
+        let Some(path) = exe_path(pid) else { return vec![] };
+        // the process name first, then the bundle names outermost first: the last is the app's own, which is
+        // what an allow-list is compared with
+        exe_name(pid).into_iter().chain(bundle_names(&path)).filter(|n| n != app).collect()
     }
 
     fn diagnostics(&self) -> Vec<Check> {

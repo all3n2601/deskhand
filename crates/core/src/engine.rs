@@ -285,6 +285,12 @@ impl<P: Platform> Engine<P> {
             self.counted_steals.push(seq);
         }
         let notes = self.take_focus_notes();
+        // A name that was not running could not be resolved before launching (and `open -a` takes names the
+        // policy may spell differently). Now that it runs, ask again with every name it goes by.
+        let result = match (&result, action) {
+            (Ok(_), Action::Launch { .. }) => self.check(app).and(result),
+            _ => result,
+        };
         match result {
             Ok(mut o) => {
                 o.elapsed_ms = ms;
@@ -499,6 +505,18 @@ mod heal_tests {
         e.platform.queue_focus_event(stolen(1, 0));
         assert_eq!(e.metrics_now().focus_steals, 1, "the same steal, counted once");
         assert_eq!(e.metrics.late_focus_steals, 0);
+    }
+
+    #[test]
+    fn a_launch_is_checked_again_once_the_app_runs_under_its_real_name() {
+        // denied by its process name, which only becomes known after it starts
+        let p = FakePlatform::new("Visual Studio Code").with_launch_alias("Code");
+        let mut e = Engine::new(p, Policy::deny(vec!["Code".into()]));
+        assert_eq!(e.act("Visual Studio Code", &Action::Launch { activate: false }).unwrap_err(), ErrorCode::PolicyBlocked);
+        // and from then on every action on it is refused too, under either name
+        assert_eq!(e.act("Visual Studio Code", &Action::Activate).unwrap_err(), ErrorCode::PolicyBlocked);
+        let mut ok = Engine::new(FakePlatform::new("Visual Studio Code").with_launch_alias("Code"), Policy::deny(vec!["Mail".into()]));
+        assert!(ok.act("Visual Studio Code", &Action::Launch { activate: false }).is_ok());
     }
 
     #[test]
