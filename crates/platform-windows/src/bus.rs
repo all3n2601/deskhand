@@ -3,7 +3,7 @@
 mod live {
     use crate::model::{El, RawEvent, RawSink, Uia, UiaPlatform};
     use crate::roles::{self, process_app_name, WINDOW};
-    use deskhand_core::{Check, ErrorCode};
+    use deskhand_core::{Bounds, Check, ErrorCode};
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -243,6 +243,14 @@ mod live {
                 Ok(v) => Some(v.as_bool()),
                 Err(_) => None,
             }
+        }
+
+        // NOT verified outside CI: only the `windows-uia` job's real session exercises this read.
+        fn bounds(&self, el: &El) -> Option<Bounds> {
+            let r = unsafe { self.element(el)?.CurrentBoundingRectangle() }.ok()?;
+            // an empty rectangle is what UI Automation says for "no position" (and for off-screen elements)
+            let (w, h) = (r.right.checked_sub(r.left)?, r.bottom.checked_sub(r.top)?);
+            (w > 0 && h > 0).then(|| Bounds::new(r.left, r.top, w, h))
         }
 
         fn is_password(&self, el: &El) -> bool {
@@ -629,6 +637,7 @@ mod live {
         fn name(&self, el: &El) -> Option<String> { self.bus().ok()?.name(el) }
         fn control_type(&self, el: &El) -> u32 { self.bus().map(|b| b.control_type(el)).unwrap_or(0) }
         fn is_offscreen(&self, el: &El) -> Option<bool> { self.bus().ok()?.is_offscreen(el) }
+        fn bounds(&self, el: &El) -> Option<Bounds> { self.bus().ok()?.bounds(el) }
         fn is_password(&self, el: &El) -> bool { self.bus().ok().is_some_and(|b| b.is_password(el)) }
         fn is_multiline(&self, el: &El) -> bool { self.bus().ok().is_some_and(|b| b.is_multiline(el)) }
         fn children(&self, el: &El) -> Result<Vec<El>, ErrorCode> { self.bus()?.children(el) }

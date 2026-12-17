@@ -2,6 +2,7 @@
 mod api;
 mod capability;
 mod audit;
+mod clip;
 mod clock;
 mod engine;
 mod error;
@@ -16,6 +17,7 @@ mod policy;
 mod tree;
 
 pub use api::Api;
+pub use clip::{clip_for_children, off_screen};
 pub use audit::{AuditRecord, AuditSink, MemoryLog, NewEntry};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use engine::Engine;

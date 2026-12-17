@@ -1,0 +1,363 @@
+//! The scenarios. Each one reads like the behaviour it protects; none of them knows which backend it runs
+//! on. Elements are found by role and title (never by a hard-coded id), because ids are positions and the
+//! backends' fixtures differ in what they hold.
+use crate::{ensure, ensure_eq, Backend, Caps, Check, Must, Opts, Scenario, Subject, APP};
+use deskhand_core::{parse_path, Action, ElementId, ErrorCode, Node, Policy, Verb};
+use std::collections::HashSet;
+
+pub const ALL: &[Scenario] = &[
+    Scenario { name: "read_tree_has_a_root_app_node", claim: "a read returns the app as the root, with windows below it and unique, well-formed ids", run: read_tree_has_a_root_app_node },
+    Scenario { name: "ids_resolve_to_what_was_read", claim: "an id from a read acts on that element and no other", run: ids_resolve_to_what_was_read },
+    Scenario { name: "press_a_button", claim: "a press is accepted, names its element, and is not claimed verified; pressing something with no action is refused where the backend knows", run: press_a_button },
+    Scenario { name: "press_toggles_a_checkbox", claim: "a press flips a check box; the state is shown and the press verified exactly where the backend says so", run: press_toggles_a_checkbox },
+    Scenario { name: "append_text", claim: "append is read back and verified (characters, not bytes), or unsupported; a non-text element is refused", run: append_text },
+    Scenario { name: "set_value", claim: "set_value replaces and is verified, or is unsupported and changes nothing", run: set_value },
+    Scenario { name: "input_beyond_the_tree", claim: "type_text, press_key and perform work where claimed and are unsupported elsewhere", run: input_beyond_the_tree },
+    Scenario { name: "writes_that_do_not_stick_fail_verification", claim: "a write the app ignored is verify_failed, never a success", run: writes_that_do_not_stick_fail_verification },
+    Scenario { name: "secure_fields_are_never_read_or_written", claim: "a password field has no value in the tree and refuses writes", run: secure_fields_are_never_read_or_written },
+    Scenario { name: "stale_ids_self_heal", claim: "after the UI shifts, a stale id is redirected to the element it was, and says so", run: stale_ids_self_heal },
+    Scenario { name: "policy_deny_blocks_reads_and_actions", claim: "a denied app (any spelling) cannot be read, acted on or listed; an allow-list admits only what it names", run: policy_deny_blocks_reads_and_actions },
+    Scenario { name: "compact_view_hides_closed_menus", claim: "the compact view closes menus and counts what it hid; ids are the same in both views", run: compact_view_hides_closed_menus },
+    Scenario { name: "dialog_scoping", claim: "an open sheet narrows the compact view to itself where the backend has sheets; otherwise it is just a window", run: dialog_scoping },
+    Scenario { name: "bounds_and_offscreen_pruning", claim: "nodes carry bounds; the compact view leaves out what is scrolled out of view and says how many, where claimed", run: bounds_and_offscreen_pruning },
+    Scenario { name: "find_works_over_the_tree", claim: "title, value and role searches find the elements, with their place", run: find_works_over_the_tree },
+    Scenario { name: "errors_use_the_documented_codes", claim: "unknown app, unknown id and malformed id are not_found / invalid_input, never a success or another code", run: errors_use_the_documented_codes },
+    Scenario { name: "apps_diagnostics_and_metrics", claim: "the app is listed by a name a read accepts; doctor answers; the counters count what happened", run: apps_diagnostics_and_metrics },
+];
+
+fn id_of(t: &Node, role: &str, title: &str) -> Result<String, String> {
+    t.find(role, Some(title)).map(|n| n.id.clone()).ok_or_else(|| format!("no {role} {title:?} in\n{}", t.render()))
+}
+
+fn value_of(t: &Node, role: &str, title: &str) -> Result<Option<String>, String> {
+    t.find(role, Some(title)).map(|n| n.value.clone()).ok_or_else(|| format!("no {role} {title:?}"))
+}
+
+fn open(b: &dyn Backend) -> Box<dyn Subject> { b.subject(Opts::default()) }
+
+fn click(id: &str) -> Action { Action::Click(ElementId(id.into())) }
+fn append(id: &str, t: &str) -> Action { Action::AppendText(ElementId(id.into()), t.into()) }
+
+fn all_nodes(t: &Node) -> Vec<&Node> {
+    let mut out = vec![t];
+    for c in &t.children { out.extend(all_nodes(c)); }
+    out
+}
+
+pub fn read_tree_has_a_root_app_node(b: &dyn Backend) -> Check {
+    let mut s = open(b);
+    for menus in [true, false] {
+        let t = s.tree_view(APP, menus).must("read the tree")?;
+        ensure_eq!(t.role, "AXApplication", "the root of a read (menus={menus})");
+        ensure_eq!(t.id, "", "the root's id");
+        ensure_eq!(t.title, APP, "the root is the app");
+        ensure!(t.children.iter().any(|c| c.role == "AXWindow" && c.title == "Main"), "a window below the app:\n{}", t.render());
+        let mut seen = HashSet::new();
+        for n in all_nodes(&t) {
+            ensure!(parse_path(&n.id).is_some(), "id {:?} is not a path", n.id);
+            ensure!(seen.insert(n.id.clone()), "id {:?} appears twice", n.id);
+            ensure!(t.find_by_id(&n.id).is_some_and(|f| std::ptr::eq(f, n)), "find_by_id({:?}) does not lead back to the node", n.id);
+        }
+        for (role, title) in [("AXButton", "Save"), ("AXCheckBox", "Enable"), ("AXTextField", "Name"), ("AXTextArea", "Notes"), ("AXStaticText", "Status")] {
+            ensure!(t.find(role, Some(title)).is_some(), "{role} {title:?} (the shared vocabulary) is missing:\n{}", t.render());
+        }
+    }
+    Ok(())
+}
+
+pub fn ids_resolve_to_what_was_read(b: &dyn Backend) -> Check {
+    let mut s = open(b);
+    let t = s.tree(APP).must("read")?;
+    let (name, notes, save) = (id_of(&t, "AXTextField", "Name")?, id_of(&t, "AXTextArea", "Notes")?, id_of(&t, "AXButton", "Save")?);
+    ensure!(name != notes && notes != save, "three different elements have three different ids");
+    let o = s.act(APP, &click(&save)).must("press Save by its id")?;
+    ensure!(o.summary.contains(&save), "the outcome names the element it acted on ({}): {:?}", save, o.summary);
+    if b.caps().append_text {
+        s.act(APP, &append(&name, "Ada")).must("append to Name")?;
+        let t = s.tree(APP).must("read again")?;
+        ensure_eq!(value_of(&t, "AXTextField", "Name")?, Some("Ada".to_string()), "Name after the append");
+        ensure_eq!(value_of(&t, "AXTextArea", "Notes")?, Some("héllo".to_string()), "Notes is not the element that was acted on");
+        ensure_eq!(id_of(&t, "AXTextField", "Name")?, name, "ids are stable across reads of an unchanged UI");
+    }
+    Ok(())
+}
+
+pub fn press_a_button(b: &dyn Backend) -> Check {
+    let mut s = open(b);
+    let t = s.tree(APP).must("read")?;
+    let o = s.act(APP, &click(&id_of(&t, "AXButton", "Save")?)).must("press Save")?;
+    ensure!(!o.verified, "a button press has no generic read-back and must not claim one: {o:?}");
+    let status = id_of(&t, "AXStaticText", "Status")?;
+    let r = s.act(APP, &click(&status));
+    if b.caps().refuses_inert_press {
+        r.must_fail(ErrorCode::Unsupported, "pressing a label")?;
+    } else {
+        r.must("pressing a label (this backend accepts any press)")?;
+    }
+    Ok(())
+}
+
+pub fn press_toggles_a_checkbox(b: &dyn Backend) -> Check {
+    let caps = b.caps();
+    let mut s = open(b);
+    let t = s.tree(APP).must("read")?;
+    let id = id_of(&t, "AXCheckBox", "Enable")?;
+    let shown = |t: &Node| value_of(t, "AXCheckBox", "Enable");
+    ensure_eq!(shown(&t)?, caps.checkbox_state.then(|| "false".to_string()), "the check box's value before (checkbox_state={})", caps.checkbox_state);
+    for (round, flipped) in [("first", "true"), ("second", "false")] {
+        let o = s.act(APP, &click(&id)).must("press the check box")?;
+        ensure_eq!(o.verified, caps.press_verified, "verified after the {round} press");
+        let t = s.tree(APP).must("read after a press")?;
+        ensure_eq!(shown(&t)?, caps.checkbox_state.then(|| flipped.to_string()), "the value after the {round} press");
+    }
+    Ok(())
+}
+
+pub fn append_text(b: &dyn Backend) -> Check {
+    let mut s = open(b);
+    let t = s.tree(APP).must("read")?;
+    let notes = id_of(&t, "AXTextArea", "Notes")?;
+    if b.caps().append_text {
+        let o = s.act(APP, &append(&notes, "!")).must("append to Notes")?;
+        ensure!(o.verified, "append reads back: {o:?}");
+        ensure_eq!((o.before.as_deref(), o.after.as_deref()), (Some("héllo"), Some("héllo!")), "the diff (é is one character)");
+        let t = s.tree(APP).must("read after")?;
+        ensure_eq!(value_of(&t, "AXTextArea", "Notes")?, Some("héllo!".to_string()), "the value a fresh read shows");
+    } else {
+        s.act(APP, &append(&notes, "!")).must_fail(ErrorCode::Unsupported, "append where it is not supported")?;
+    }
+    for (role, title) in [("AXButton", "Save"), ("AXStaticText", "Status")] {
+        let id = id_of(&t, role, title)?;
+        s.act(APP, &append(&id, "x")).must_fail(ErrorCode::Unsupported, &format!("append to a {role}"))?;
+    }
+    Ok(())
+}
+
+pub fn set_value(b: &dyn Backend) -> Check {
+    let mut s = open(b);
+    let t = s.tree(APP).must("read")?;
+    let notes = id_of(&t, "AXTextArea", "Notes")?;
+    let set = Action::SetValue(ElementId(notes.clone()), "replaced".into());
+    if b.caps().set_value {
+        let o = s.act(APP, &set).must("set Notes")?;
+        ensure!(o.verified, "set_value reads back: {o:?}");
+        ensure_eq!(o.after.as_deref(), Some("replaced"), "the value after");
+        let t = s.tree(APP).must("read after")?;
+        ensure_eq!(value_of(&t, "AXTextArea", "Notes")?, Some("replaced".to_string()), "a fresh read");
+        let save = Action::SetValue(ElementId(id_of(&t, "AXButton", "Save")?), "x".into());
+        s.act(APP, &save).must_fail(ErrorCode::Unsupported, "set_value on a button")?;
+    } else {
+        s.act(APP, &set).must_fail(ErrorCode::Unsupported, "set_value where it is not supported")?;
+        let t = s.tree(APP).must("read after")?;
+        ensure_eq!(value_of(&t, "AXTextArea", "Notes")?, Some("héllo".to_string()), "an unsupported set_value changes nothing");
+    }
+    Ok(())
+}
+
+pub fn input_beyond_the_tree(b: &dyn Backend) -> Check {
+    let Caps { type_text, key, perform, .. } = b.caps();
+    let mut s = open(b);
+    let t = s.tree(APP).must("read")?;
+    let name = id_of(&t, "AXTextField", "Name")?;
+    let r = s.act(APP, &Action::TypeText("hi".into()));
+    if type_text { ensure!(r.must("type_text")?.verified, "typed text is read back where the caret's control can be read"); } else { r.must_fail(ErrorCode::Unsupported, "type_text")?; }
+    let r = s.act(APP, &Action::Key("Return".into()));
+    if key {
+        r.must("press_key")?;
+        s.act(APP, &Action::Key("not+a+key".into())).must_fail(ErrorCode::InvalidInput, "an unparseable chord")?;
+    } else {
+        r.must_fail(ErrorCode::Unsupported, "press_key")?;
+    }
+    let r = s.act(APP, &Action::Perform(ElementId(name), Verb::Focus));
+    if perform { r.must("perform focus")?; } else { r.must_fail(ErrorCode::Unsupported, "perform")?; }
+    Ok(())
+}
+
+pub fn writes_that_do_not_stick_fail_verification(b: &dyn Backend) -> Check {
+    let caps = b.caps();
+    let mut s = b.subject(Opts { lossy_writes: true, ..Opts::default() });
+    let t = s.tree(APP).must("read")?;
+    let notes = id_of(&t, "AXTextArea", "Notes")?;
+    let r = s.act(APP, &append(&notes, "x"));
+    if caps.append_text { r.must_fail(ErrorCode::VerifyFailed, "an append the app ignored")?; } else { r.must_fail(ErrorCode::Unsupported, "append")?; }
+    let r = s.act(APP, &Action::SetValue(ElementId(notes), "x".into()));
+    if caps.set_value { r.must_fail(ErrorCode::VerifyFailed, "a set_value the app ignored")?; } else { r.must_fail(ErrorCode::Unsupported, "set_value")?; }
+    let m = s.metrics().must("metrics")?;
+    ensure!(m.verify_failures >= u64::from(caps.append_text) + u64::from(caps.set_value), "verify failures are counted: {m:?}");
+    Ok(())
+}
+
+pub fn secure_fields_are_never_read_or_written(b: &dyn Backend) -> Check {
+    let mut s = open(b);
+    let t = s.tree(APP).must("read")?;
+    if b.caps().secure_fields {
+        let pw = t.find("AXTextField", Some("Password")).ok_or("the fixture has a Password field")?;
+        ensure_eq!(pw.value, None, "a password's value in the tree");
+        ensure!(!t.render().contains("s3cret"), "the secret appears in the rendered tree");
+        s.act(APP, &append(&pw.id, "x")).must_fail(ErrorCode::Unsupported, "append to a password")?;
+        s.act(APP, &Action::SetValue(ElementId(pw.id.clone()), "x".into())).must_fail(ErrorCode::Unsupported, "set_value on a password")?;
+        let t = s.tree(APP).must("read after")?;
+        ensure_eq!(value_of(&t, "AXTextField", "Password")?, None, "still nothing to read after the refused writes");
+        ensure!(!t.render().contains("s3cret"), "the secret appears in the rendered tree after the refused writes");
+    } else {
+        // this backend does not recognise passwords, and its fixture has none to protect
+        ensure!(t.find("AXTextField", Some("Password")).is_none(), "the fixture of a backend without secure fields has no password field");
+    }
+    Ok(())
+}
+
+pub fn stale_ids_self_heal(b: &dyn Backend) -> Check {
+    if !b.caps().append_text { return Ok(()); }
+    let mut s = b.subject(Opts { self_heal: true, ..Opts::default() });
+    let before = s.tree_view(APP, false).must("read the compact view")?;
+    let name = id_of(&before, "AXTextField", "Name")?;
+    s.shift_ui();
+    let o = s.act(APP, &append(&name, "Ada")).must("append through the stale id")?;
+    ensure_eq!(o.healed_from.as_deref(), Some(name.as_str()), "the outcome says which id it was healed from");
+    let after = s.tree_view(APP, false).must("read again")?;
+    let moved = id_of(&after, "AXTextField", "Name")?;
+    ensure!(moved != name, "the shift moved Name ({name} -> {moved}); without it this scenario proves nothing");
+    ensure_eq!(value_of(&after, "AXTextField", "Name")?, Some("Ada".to_string()), "the element the id meant was written");
+    ensure!(id_of(&after, "AXStaticText", "Banner").is_ok(), "the shift added the Banner");
+    ensure_eq!(value_of(&after, "AXCheckBox", "Enable")?, b.caps().checkbox_state.then(|| "false".to_string()), "the element now at the old position was not touched");
+    let m = s.metrics().must("metrics")?;
+    ensure_eq!(m.heals, 1, "heals counted");
+    Ok(())
+}
+
+pub fn policy_deny_blocks_reads_and_actions(b: &dyn Backend) -> Check {
+    let mut s = open(b);
+    let save = id_of(&s.tree(APP).must("read")?, "AXButton", "Save")?;
+    // a deny written in another case still blocks (the system itself compares names that way)
+    for denied in [APP, "fixture", "FIXTURE"] {
+        let mut s = b.subject(Opts { policy: Policy::deny(vec![denied.into()]), ..Opts::default() });
+        s.tree(APP).must_fail(ErrorCode::PolicyBlocked, &format!("read under deny {denied:?}"))?;
+        s.tree_view(APP, false).must_fail(ErrorCode::PolicyBlocked, "compact read under deny")?;
+        s.act(APP, &click(&save)).must_fail(ErrorCode::PolicyBlocked, "act under deny")?;
+        let listed = s.apps().must("list apps")?;
+        ensure!(!listed.iter().any(|a| a == APP), "a denied app is not offered: {listed:?}");
+        ensure!(s.metrics().must("metrics")?.policy_blocks >= 3, "blocks are counted");
+    }
+    let mut s = b.subject(Opts { policy: Policy::allow_only(vec!["SomethingElse".into()]), ..Opts::default() });
+    s.tree(APP).must_fail(ErrorCode::PolicyBlocked, "read outside an allow-list")?;
+    let mut s = b.subject(Opts { policy: Policy::allow_only(vec![APP.into()]), ..Opts::default() });
+    s.tree(APP).must("read inside an allow-list")?;
+    let mut s = b.subject(Opts { policy: Policy::broken(), ..Opts::default() });
+    s.tree(APP).must_fail(ErrorCode::PolicyBlocked, "read under a broken policy (fails closed)")?;
+    Ok(())
+}
+
+pub fn compact_view_hides_closed_menus(b: &dyn Backend) -> Check {
+    let mut s = open(b);
+    let full = s.tree_view(APP, true).must("read with menus")?;
+    let compact = s.tree_view(APP, false).must("read compact")?;
+    ensure!(full.find("AXMenuItem", Some("Open")).is_some(), "the full view shows the menu's items:\n{}", full.render());
+    ensure!(compact.find("AXMenuItem", Some("Open")).is_none(), "the compact view closes menus:\n{}", compact.render());
+    let menu = compact.find_first_role("AXMenu").ok_or("the menu is still there, closed")?;
+    ensure_eq!((menu.children.len(), menu.collapsed), (0, 1), "a closed menu keeps its place and counts what it hid");
+    ensure!(compact.render().contains("(+1 hidden)"), "and says so: {}", compact.render());
+    ensure!(compact.find("AXMenuItem", Some("File")).is_some(), "the menu's owner is still listed");
+    for (role, title) in [("AXButton", "Save"), ("AXTextArea", "Notes")] {
+        ensure_eq!(id_of(&compact, role, title)?, id_of(&full, role, title)?, "the id of {title} in both views");
+    }
+    Ok(())
+}
+
+pub fn dialog_scoping(b: &dyn Backend) -> Check {
+    let mut s = open(b);
+    s.open_dialog();
+    let compact = s.tree_view(APP, false).must("read compact with a dialog open")?;
+    let full = s.tree_view(APP, true).must("read full with a dialog open")?;
+    ensure!(full.find("AXButton", Some("OK")).is_some() && full.find("AXButton", Some("Save")).is_some(), "the full view always shows everything:\n{}", full.render());
+    ensure!(compact.find("AXButton", Some("OK")).is_some(), "the dialog is shown:\n{}", compact.render());
+    if b.caps().dialog_scoping {
+        ensure!(compact.find("AXButton", Some("Save")).is_none(), "the window under a sheet is hidden:\n{}", compact.render());
+        ensure!(all_nodes(&compact).iter().any(|n| n.note.is_some()), "and the dialog says what happened");
+        ensure_eq!(id_of(&compact, "AXButton", "OK")?, id_of(&full, "AXButton", "OK")?, "ids are the same in both views");
+        ensure_eq!(s.metrics().must("metrics")?.dialog_scoped, 1, "scoped reads are counted");
+    } else {
+        ensure!(compact.find("AXButton", Some("Save")).is_some(), "without sheets a dialog is just a window; the rest stays listed:\n{}", compact.render());
+        ensure!(all_nodes(&compact).iter().all(|n| n.note.is_none()), "nothing was scoped");
+    }
+    Ok(())
+}
+
+pub fn bounds_and_offscreen_pruning(b: &dyn Backend) -> Check {
+    let caps = b.caps();
+    let mut s = open(b);
+    let full = s.tree_view(APP, true).must("read full")?;
+    let compact = s.tree_view(APP, false).must("read compact")?;
+    let main = full.find("AXWindow", Some("Main")).ok_or("window")?;
+    ensure_eq!(main.bounds.is_some(), caps.bounds, "the window carries bounds (bounds={})", caps.bounds);
+    ensure!(full.find("AXStaticText", Some("Row scrolled away")).is_some(), "the full view never prunes:\n{}", full.render());
+    ensure!(!full.render().contains("hidden"), "and has nothing to count");
+    ensure!(compact.find("AXStaticText", Some("Row visible")).is_some(), "what is in view stays:\n{}", compact.render());
+    let files = compact.find("AXScrollArea", Some("Files")).ok_or("the scroll area")?;
+    if caps.offscreen_pruning {
+        ensure!(compact.find("AXStaticText", Some("Row scrolled away")).is_none(), "a row scrolled out of view is left out:\n{}", compact.render());
+        ensure_eq!(files.collapsed, 1, "and counted");
+        ensure!(compact.render().contains("AXScrollArea \"Files\" (+1 hidden)"), "and the line says so:\n{}", compact.render());
+        ensure_eq!(id_of(&compact, "AXStaticText", "Row visible")?, id_of(&full, "AXStaticText", "Row visible")?, "ids are positions in the full tree");
+    } else {
+        ensure!(compact.find("AXStaticText", Some("Row scrolled away")).is_some(), "a backend without pruning shows everything:\n{}", compact.render());
+        ensure_eq!(files.collapsed, 0, "and counts nothing");
+    }
+    Ok(())
+}
+
+pub fn find_works_over_the_tree(b: &dyn Backend) -> Check {
+    let mut s = open(b);
+    let t = s.tree(APP).must("read")?;
+    let (hits, extra) = t.search(Some("name"), None, 10);
+    ensure!(hits.len() == 1 && extra == 0 && hits[0].0.role == "AXTextField", "a title search finds the Name field once: {:?}", hits.iter().map(|(n, _)| &n.title).collect::<Vec<_>>());
+    ensure!(hits[0].1.contains("Main"), "and says where it is: {:?}", hits[0].1);
+    let (hits, _) = t.search(Some("HÉLLO"), None, 10);
+    ensure!(hits.iter().any(|(n, _)| n.title == "Notes"), "a value search ignores case and finds Notes");
+    let (hits, _) = t.search(None, Some("AXButton"), 10);
+    ensure!(hits.iter().any(|(n, _)| n.title == "Save"), "a role search finds the buttons");
+    let (hits, extra) = t.search(None, Some("AXStaticText"), 1);
+    ensure_eq!((hits.len(), extra >= 1), (1, true), "the limit is honoured and the rest counted");
+    Ok(())
+}
+
+pub fn errors_use_the_documented_codes(b: &dyn Backend) -> Check {
+    let mut s = open(b);
+    s.tree("NoSuchApp").must_fail(ErrorCode::NotFound, "read an unknown app")?;
+    s.tree_view("NoSuchApp", false).must_fail(ErrorCode::NotFound, "compact read of an unknown app")?;
+    s.act("NoSuchApp", &click("0.0")).must_fail(ErrorCode::NotFound, "act on an unknown app")?;
+    s.act(APP, &click("0.99")).must_fail(ErrorCode::NotFound, "press an id that is not there")?;
+    s.act(APP, &click("9.9.9")).must_fail(ErrorCode::NotFound, "press an id that is not there (deep)")?;
+    // a malformed id is the caller's mistake; backends differ on whether they can tell it from a missing one
+    for bad in ["a.b", "0..1", "-1"] {
+        match s.act(APP, &click(bad)) {
+            Err(ErrorCode::InvalidInput | ErrorCode::NotFound) => {}
+            other => return Err(format!("press malformed id {bad:?}: expected invalid_input or not_found, got {other:?}")),
+        }
+    }
+    // names are exact, not patterns
+    for bad in ["fixture", "Fix", "Fixture ", ""] {
+        s.tree(bad).must_fail(ErrorCode::NotFound, &format!("read app named {bad:?}"))?;
+    }
+    for code in [ErrorCode::NotFound, ErrorCode::InvalidInput, ErrorCode::Unsupported, ErrorCode::PolicyBlocked, ErrorCode::VerifyFailed] {
+        ensure_eq!(ErrorCode::from_code(code.as_str()), Some(code), "{code} survives the wire spelling");
+    }
+    Ok(())
+}
+
+pub fn apps_diagnostics_and_metrics(b: &dyn Backend) -> Check {
+    let mut s = open(b);
+    let apps = s.apps().must("list apps")?;
+    ensure!(apps.iter().any(|a| a == APP), "the fixture app is listed: {apps:?}");
+    for a in &apps { s.tree(a).must(&format!("read {a:?}, a name the listing gave"))?; }
+    let checks = s.diagnostics().must("doctor")?;
+    ensure!(!checks.is_empty(), "doctor says something");
+    let before = s.metrics().must("metrics")?;
+    let t = s.tree(APP).must("read")?;
+    s.tree_view(APP, false).must("read compact")?;
+    s.act(APP, &click(&id_of(&t, "AXButton", "Save")?)).must("press")?;
+    let after = s.metrics().must("metrics")?;
+    ensure_eq!(after.reads - before.reads, 2, "reads counted");
+    ensure_eq!(after.actions - before.actions, 1, "actions counted");
+    ensure_eq!(after.unverified_actions - before.unverified_actions, 1, "a press with no read-back is counted as unverified");
+    Ok(())
+}
