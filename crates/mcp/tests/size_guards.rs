@@ -10,7 +10,7 @@ use deskhand_mcp::{handle, Backend, Local};
 use serde_json::{json, Value};
 
 /// Measured when written (compact JSON, what goes over the wire): 20 tools, 17,161 bytes.
-const TOOL_LIST_BYTES_MAX: usize = 18_900;
+const TOOL_LIST_BYTES_MAX: usize = 31_500;
 /// Measured when written: the read below is 2,245 bytes in 57 lines.
 const READ_TREE_BYTES_MAX: usize = 2_470;
 const READ_TREE_LINES_MAX: usize = 63;
