@@ -186,6 +186,18 @@ impl FakePlatform {
                 Ok(Outcome::new(format!("appended to {id}; verified"), true)
                     .with_diff(snippet(&old, 200), snippet(&new, 200)))
             }
+            Action::SetValue(ElementId(id), text) => {
+                let node = tree.find_by_id_mut(id).ok_or(ErrorCode::NotFound)?;
+                if !matches!(node.role.as_str(), "AXTextArea" | "AXTextField") { return Err(ErrorCode::Unsupported); }
+                let old = node.value.clone().unwrap_or_default();
+                if !self.corrupt_writes {
+                    node.value = Some(text.clone());
+                }
+                let new = node.value.clone().unwrap_or_default();
+                if new != *text { return Err(ErrorCode::VerifyFailed); }
+                self.bus.emit(Event::new(&self.app, EventKind::ValueChanged).with_id(id.clone()).with_role("AXTextArea").with_value(snippet(&new, 80)));
+                Ok(Outcome::new(format!("set {id}; verified"), true).with_diff(snippet(&old, 200), snippet(&new, 200)))
+            }
         }
     }
 

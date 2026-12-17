@@ -153,13 +153,14 @@ impl<P: Platform> Engine<P> {
         let mut healed_from = None;
         let mut action = action.clone();
         if self.self_heal {
-            let id = match &action { Action::Click(ElementId(i)) | Action::AppendText(ElementId(i), _) => i.clone() };
+            let id = match &action { Action::Click(ElementId(i)) | Action::AppendText(ElementId(i), _) | Action::SetValue(ElementId(i), _) => i.clone() };
             if let Some(new) = self.heal(app, &id)? {
                 healed_from = Some(id);
                 self.metrics.heals += 1;
                 action = match action {
                     Action::Click(_) => Action::Click(ElementId(new)),
                     Action::AppendText(_, t) => Action::AppendText(ElementId(new), t),
+                    Action::SetValue(_, t) => Action::SetValue(ElementId(new), t),
                 };
             }
         }

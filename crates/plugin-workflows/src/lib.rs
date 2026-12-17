@@ -29,6 +29,8 @@ pub enum Step {
     Click { app: String, target: Selector },
     /// `text` may contain `{{name}}` placeholders, filled in when the workflow runs.
     AppendText { app: String, target: Selector, text: String },
+    /// Replace the element's whole value; `text` may contain `{{name}}` placeholders too.
+    SetValue { app: String, target: Selector, text: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,11 +96,11 @@ pub fn from_trace(name: &str, trace: &Trace, params: &BTreeMap<String, String>) 
             }
             (Op::Act { app, action }, Res::Ok(_)) => {
                 let tree = screens.get(app).ok_or_else(|| format!("step {}: acts on {app} before the trace ever read it", s.i))?;
-                let id = match action { TraceAction::Click { id } | TraceAction::AppendText { id, .. } => id };
+                let id = match action { TraceAction::Click { id } | TraceAction::AppendText { id, .. } | TraceAction::SetValue { id, .. } => id };
                 let target = selector_for(tree, id).ok_or_else(|| format!("step {}: element {id} is not in the last tree read", s.i))?;
                 steps.push(match action {
                     TraceAction::Click { .. } => Step::Click { app: app.clone(), target },
-                    TraceAction::AppendText { text, .. } => {
+                    TraceAction::AppendText { text, .. } | TraceAction::SetValue { text, .. } => {
                         let mut t = text.clone();
                         for (literal, p) in params {
                             if !literal.is_empty() && t.contains(literal.as_str()) {
@@ -106,7 +108,11 @@ pub fn from_trace(name: &str, trace: &Trace, params: &BTreeMap<String, String>) 
                                 declared.insert(p.clone());
                             }
                         }
-                        Step::AppendText { app: app.clone(), target, text: t }
+                        if matches!(action, TraceAction::SetValue { .. }) {
+                            Step::SetValue { app: app.clone(), target, text: t }
+                        } else {
+                            Step::AppendText { app: app.clone(), target, text: t }
+                        }
                     }
                 });
             }
@@ -176,7 +182,7 @@ pub fn run(w: &Workflow, args: &BTreeMap<String, String>, api: &mut dyn Api) -> 
     }
     // judge the template, not the filled text: values are data
     for step in &w.steps {
-        if let Step::AppendText { text, .. } = step {
+        if let Step::AppendText { text, .. } | Step::SetValue { text, .. } = step {
             if let Some(unknown) = placeholders(text).into_iter().find(|p| !w.params.contains(p)) {
                 return Err(bad(format!("the workflow refers to {{{{{unknown}}}}} but declares no such parameter")));
             }
@@ -184,7 +190,7 @@ pub fn run(w: &Workflow, args: &BTreeMap<String, String>, api: &mut dyn Api) -> 
     }
     let mut results = vec![];
     for (i, step) in w.steps.iter().enumerate() {
-        let (app, target) = match step { Step::Click { app, target } | Step::AppendText { app, target, .. } => (app, target) };
+        let (app, target) = match step { Step::Click { app, target } | Step::AppendText { app, target, .. } | Step::SetValue { app, target, .. } => (app, target) };
         let fail = |results: &mut Vec<StepResult>, detail: String| {
             results.push(StepResult { step: i, ok: false, detail });
         };
@@ -209,12 +215,13 @@ pub fn run(w: &Workflow, args: &BTreeMap<String, String>, api: &mut dyn Api) -> 
         let action = match step {
             Step::Click { .. } => Action::Click(ElementId(node.id.clone())),
             Step::AppendText { text, .. } => Action::AppendText(ElementId(node.id.clone()), fill(text, args)),
+            Step::SetValue { text, .. } => Action::SetValue(ElementId(node.id.clone()), fill(text, args)),
         };
         match api.act(app, &action) {
             Ok(o) => results.push(StepResult { step: i, ok: true, detail: o.summary }),
             Err(e) if refusal(e) => return Err((e, format!("step {i}: {e}"))),
             Err(e) => {
-                fail(&mut results, format!("{}: {e}", match step { Step::Click { .. } => "click", Step::AppendText { .. } => "append" }));
+                fail(&mut results, format!("{}: {e}", match step { Step::Click { .. } => "click", Step::AppendText { .. } => "append", Step::SetValue { .. } => "set value" }));
                 return Ok(RunReport { completed: false, results });
             }
         }

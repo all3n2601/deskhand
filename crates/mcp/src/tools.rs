@@ -34,7 +34,8 @@ pub fn list() -> Value {
             "name": "press",
             "title": "Press a control",
             "description": "Press (click) the element with this id. The engine reports the press was accepted but cannot read back its effect, so check with read_tree afterwards.",
-            "inputSchema": {"type": "object", "properties": {"app": app, "id": {"type": "string", "description": "Element id from read_tree"}}, "required": ["app", "id"]},
+            "inputSchema": {"type": "object", "properties": {"app": app, "id": {"type": "string", "description": "Element id from read_tree"},
+                "return_state": {"type": "boolean", "description": "After acting, also return a fresh read of the app (menus closed), so one call both acts and shows the result."}}, "required": ["app", "id"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": true, "openWorldHint": false}
         },
         {
@@ -46,9 +47,24 @@ pub fn list() -> Value {
                 "text": {"type": "string"},
                 "id": {"type": "string", "description": "Element id from read_tree"},
                 "role": {"type": "string", "description": "Alternative to id, e.g. AXTextArea"},
-                "title": {"type": "string", "description": "With role: exact title of the element"}
+                "title": {"type": "string", "description": "With role: exact title of the element"},
+                "return_state": {"type": "boolean", "description": "After acting, also return a fresh read of the app (menus closed), so one call both acts and shows the result."}
             }, "required": ["app", "text"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}
+        },
+        {
+            "name": "set_value",
+            "title": "Replace the value of a text control",
+            "description": "Replace the whole value of a text field or text area (not append), then read it back to confirm. Target it by `id`, or by `role` (and optionally `title`). Password fields are refused. Not every platform can do this: an unsupported platform says so.",
+            "inputSchema": {"type": "object", "properties": {
+                "app": app,
+                "text": {"type": "string", "description": "The new value"},
+                "id": {"type": "string", "description": "Element id from read_tree"},
+                "role": {"type": "string", "description": "Alternative to id, e.g. AXTextField"},
+                "title": {"type": "string", "description": "With role: exact title of the element"},
+                "return_state": {"type": "boolean", "description": "After acting, also return a fresh read of the app (menus closed), so one call both acts and shows the result."}
+            }, "required": ["app", "text"]},
+            "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}
         },
         {
             "name": "watch_events",
@@ -146,6 +162,35 @@ pub fn render_tree(tree: &Node, max_depth: Option<usize>, max_lines: usize, quer
     out
 }
 
+/// The element to act on: the `id` given, else the first one with this role (and title).
+fn target_id<B: Backend>(b: &mut B, app: &str, id: Option<String>, role: Option<String>, title: Option<&str>) -> Result<String, ToolResult> {
+    match (id, role) {
+        (Some(id), _) => Ok(id),
+        (None, Some(role)) => match b.tree_view(app, false) {
+            Ok(t) => t.find(&role, title).map(|n| n.id.clone()).ok_or_else(|| ToolResult::err(explain(ErrorCode::NotFound, Some(app)))),
+            Err(c) => Err(ToolResult::err(explain(c, Some(app)))),
+        },
+        (None, None) => Err(ToolResult::err("error: invalid_input: give an `id`, or a `role` (and optionally `title`)".into())),
+    }
+}
+
+/// Act, say what happened, and (if asked) append a fresh read so the model need not make a second call.
+fn run_action<B: Backend>(b: &mut B, app: &str, action: Action, return_state: bool) -> ToolResult {
+    match b.act(app, &action) {
+        Ok(o) => {
+            let mut text = outcome_text(&o);
+            if return_state {
+                match b.tree_view(app, false) {
+                    Ok(t) => { text.push_str("\n\n"); text.push_str(&render_tree(&t, None, DEFAULT_MAX_LINES, None)); }
+                    Err(c) => text.push_str(&format!("\n\n(could not re-read {app}: {c})")),
+                }
+            }
+            ToolResult::ok(text)
+        }
+        Err(c) => ToolResult::err(explain(c, Some(app))),
+    }
+}
+
 fn outcome_text(o: &Outcome) -> String {
     let mut s = format!("{} ({} ms, {}", o.summary, o.elapsed_ms, if o.verified { "verified" } else { "NOT verified" });
     if o.focus_stolen { s.push_str(", focus was stolen"); }
@@ -176,9 +221,9 @@ fn checks_text(cs: &[Check]) -> String {
 #[derive(Deserialize)]
 struct TreeArgs { app: String, max_depth: Option<usize>, max_lines: Option<usize>, include_menus: Option<bool>, query: Option<String> }
 #[derive(Deserialize)]
-struct PressArgs { app: String, id: String }
+struct PressArgs { app: String, id: String, return_state: Option<bool> }
 #[derive(Deserialize)]
-struct AppendArgs { app: String, text: String, id: Option<String>, role: Option<String>, title: Option<String> }
+struct AppendArgs { app: String, text: String, id: Option<String>, role: Option<String>, title: Option<String>, return_state: Option<bool> }
 #[derive(Deserialize)]
 struct WatchArgs { app: String, seconds: Option<u64>, max_events: Option<usize>, kinds: Option<Vec<EventKind>> }
 
@@ -193,28 +238,13 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
         }
         "press" => {
             let a: PressArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
-            match b.act(&a.app, &Action::Click(ElementId(a.id))) {
-                Ok(o) => ToolResult::ok(outcome_text(&o)),
-                Err(c) => ToolResult::err(explain(c, Some(&a.app))),
-            }
+            run_action(b, &a.app, Action::Click(ElementId(a.id)), a.return_state == Some(true))
         }
-        "append_text" => {
+        "append_text" | "set_value" => {
             let a: AppendArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
-            let id = match (a.id, a.role) {
-                (Some(id), _) => id,
-                (None, Some(role)) => match b.tree_view(&a.app, false) {
-                    Ok(t) => match t.find(&role, a.title.as_deref()) {
-                        Some(n) => n.id.clone(),
-                        None => return Some(ToolResult::err(explain(ErrorCode::NotFound, Some(&a.app)))),
-                    },
-                    Err(c) => return Some(ToolResult::err(explain(c, Some(&a.app)))),
-                },
-                (None, None) => return Some(ToolResult::err("error: invalid_input: give an `id`, or a `role` (and optionally `title`)".into())),
-            };
-            match b.act(&a.app, &Action::AppendText(ElementId(id), a.text)) {
-                Ok(o) => ToolResult::ok(outcome_text(&o)),
-                Err(c) => ToolResult::err(explain(c, Some(&a.app))),
-            }
+            let id = match target_id(b, &a.app, a.id, a.role, a.title.as_deref()) { Ok(id) => id, Err(e) => return Some(e) };
+            let action = if name == "set_value" { Action::SetValue(ElementId(id), a.text) } else { Action::AppendText(ElementId(id), a.text) };
+            run_action(b, &a.app, action, a.return_state == Some(true))
         }
         "watch_events" => {
             let a: WatchArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };

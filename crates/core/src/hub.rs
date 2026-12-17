@@ -43,6 +43,7 @@ fn describe(action: &Action) -> String {
         Action::Click(ElementId(id)) => format!("click {id}"),
         // never log the text itself, only its size
         Action::AppendText(ElementId(id), t) => format!("append_text {id} ({} chars)", t.chars().count()),
+        Action::SetValue(ElementId(id), t) => format!("set_value {id} ({} chars)", t.chars().count()),
     }
 }
 

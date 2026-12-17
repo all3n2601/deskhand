@@ -531,6 +531,20 @@ impl Platform for MacPlatform {
                 // AXPress reports acceptance only; for other roles there is no generic read-back of its effect.
                 Ok(Outcome::new(format!("pressed {id}; effect not read back"), false))
             }
+            Action::SetValue(ElementId(id), text) => {
+                let el = resolve(app, &parse_path(id).ok_or(ErrorCode::InvalidInput)?)?;
+                let f = ax::facts(&el);
+                if is_secure(&f.role, f.subrole.as_deref()) {
+                    return Err(ErrorCode::Unsupported); // passwords are for the human, not the model
+                }
+                let old = ax::string_attr(&el, "AXValue").unwrap_or_default();
+                if !ax::set_string(&el, "AXValue", text) { return Err(ErrorCode::Unsupported); }
+                match ax::string_attr(&el, "AXValue") {
+                    Some(v) if v == *text => Ok(Outcome::new(format!("set {id}; verified"), true)
+                        .with_diff(snippet(&old, 200), snippet(&v, 200))),
+                    _ => Err(ErrorCode::VerifyFailed),
+                }
+            }
             Action::AppendText(ElementId(id), text) => {
                 let el = resolve(app, &parse_path(id).ok_or(ErrorCode::InvalidInput)?)?;
                 let f = ax::facts(&el);

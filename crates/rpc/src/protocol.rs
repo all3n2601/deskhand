@@ -8,9 +8,10 @@ use std::sync::Arc;
 /// 0.2.0: every call except `hello` needs a session (`session.open`); `act` needs a lease.
 /// 0.3.0: `subscribe`/`unsubscribe`; events arrive as `event` notifications (additive).
 /// 0.4.0: `apps` lists the running apps the policy allows (additive).
+/// 0.6.0: `act` accepts `{"type":"set_value","id","text"}` (additive).
 /// 0.5.0: `tree` takes an optional `menus` (default true, the old behaviour); false closes menus on the
 /// server, so they are neither read (macOS) nor sent (additive).
-pub const PROTOCOL_VERSION: &str = "0.5.0";
+pub const PROTOCOL_VERSION: &str = "0.6.0";
 
 /// Largest accepted request line, in bytes.
 pub const MAX_LINE: usize = 1 << 20;
@@ -32,6 +33,7 @@ pub const APP_ERROR: i64 = -32000;
 pub enum WireAction {
     Click { id: String },
     AppendText { id: String, text: String },
+    SetValue { id: String, text: String },
 }
 
 impl From<WireAction> for Action {
@@ -39,6 +41,7 @@ impl From<WireAction> for Action {
         match a {
             WireAction::Click { id } => Action::Click(ElementId(id)),
             WireAction::AppendText { id, text } => Action::AppendText(ElementId(id), text),
+            WireAction::SetValue { id, text } => Action::SetValue(ElementId(id), text),
         }
     }
 }
@@ -47,6 +50,7 @@ pub fn wire_action(a: &Action) -> Value {
     match a {
         Action::Click(ElementId(id)) => json!({"type": "click", "id": id}),
         Action::AppendText(ElementId(id), text) => json!({"type": "append_text", "id": id, "text": text}),
+        Action::SetValue(ElementId(id), text) => json!({"type": "set_value", "id": id, "text": text}),
     }
 }
 
