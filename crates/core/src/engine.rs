@@ -1,6 +1,6 @@
 use crate::{Action, Api, Check, ElementId, ErrorCode, Metrics, Node, Outcome, PixelProvider, Platform, Policy};
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Wraps a `Platform` with policy, timing, focus-steal detection and metrics.
 /// Every read and action goes through here, so the counters are honest.
@@ -9,6 +9,8 @@ pub struct Engine<P: Platform> {
     pub policy: Policy,
     pub metrics: Metrics,
     self_heal: bool,
+    /// How long to wait after a press before looking at the frontmost app once more (0 = do not).
+    focus_settle: Duration,
     /// The last tree this engine served for each app: what an id was *supposed* to mean.
     served: HashMap<(String, String), (Node, bool)>,
     /// Whose reads `served` keeps apart: the daemon sets this to the session before each call, so one
@@ -43,7 +45,7 @@ fn look_alikes<'a>(tree: &'a Node, role: &str, title: &str) -> Vec<(&'a Node, Ve
 
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
-        Self { platform, policy, metrics: Metrics::default(), self_heal: false, served: HashMap::new(), actor: String::new(), pixels: None }
+        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, served: HashMap::new(), actor: String::new(), pixels: None }
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -60,6 +62,12 @@ impl<P: Platform> Engine<P> {
     /// agent meant has moved, act on it where it is now. Costs one extra tree read per action.
     /// Never guesses: if the element is gone or several candidates fit equally well, the action is refused.
     pub fn with_self_heal(mut self, on: bool) -> Self { self.self_heal = on; self }
+
+    /// After a press that did not visibly change which app is in front, wait this long and look once more.
+    /// Some apps pull themselves forward a moment after the press returns, and the check made right away
+    /// would say "no steal". Costs this much extra on every press (value writes never wait), so it is off
+    /// by default; no late steal has been seen yet in the apps tried (TextEdit, Finder).
+    pub fn with_focus_settle(mut self, wait: Duration) -> Self { self.focus_settle = wait; self }
 
     /// Register a fallback for apps whose accessibility tree comes back empty.
     pub fn with_pixels(mut self, provider: Box<dyn PixelProvider>) -> Self { self.pixels = Some(provider); self }
@@ -169,7 +177,11 @@ impl<P: Platform> Engine<P> {
         let t0 = Instant::now();
         let result = self.platform.act(app, action);
         let ms = t0.elapsed().as_millis() as u64;
-        let after = self.platform.frontmost();
+        let mut after = self.platform.frontmost();
+        if !self.focus_settle.is_zero() && matches!(action, Action::Click(_)) && after == before {
+            std::thread::sleep(self.focus_settle);
+            after = self.platform.frontmost();
+        }
 
         self.metrics.actions += 1;
         self.metrics.action_ms += ms;
@@ -341,6 +353,40 @@ mod heal_tests {
         let p = FakePlatform::new("Zen Helper").with_alias("Zen").with_alias("Zen Helper");
         let mut e = Engine::new(p, Policy::deny(vec!["Zen".into()]));
         assert_eq!(e.tree("Zen Helper").unwrap_err(), ErrorCode::PolicyBlocked);
+    }
+
+    #[test]
+    fn a_late_focus_steal_is_missed_by_default_and_caught_with_a_settle_time() {
+        let late = || { let mut p = FakePlatform::new("TextEdit"); p.late_steal_focus = true; p };
+        // default: the look right after the press sees nothing, which is the documented limit
+        let mut e = Engine::new(late(), Policy::deny(vec![]));
+        let o = e.act("TextEdit", &click("0.0")).unwrap();
+        assert!(!o.focus_stolen);
+        assert_eq!(e.metrics.focus_steals, 0);
+        // with a settle time the second look catches it
+        let mut e = Engine::new(late(), Policy::deny(vec![])).with_focus_settle(Duration::from_millis(5));
+        let o = e.act("TextEdit", &click("0.0")).unwrap();
+        assert!(o.focus_stolen, "the app came to the front after the press returned");
+        assert_eq!(e.metrics.focus_steals, 1);
+    }
+
+    #[test]
+    fn the_settle_wait_applies_to_presses_only_and_is_not_paid_when_a_steal_was_already_seen() {
+        let wait = Duration::from_millis(300);
+        let mut e = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![])).with_focus_settle(wait);
+        let t = Instant::now();
+        e.act("TextEdit", &Action::AppendText(ElementId("0.1".into()), "x".into())).unwrap();
+        assert!(t.elapsed() < wait, "a value write does not wait");
+        let mut p = FakePlatform::new("TextEdit");
+        p.steal_focus = true;
+        let mut e = Engine::new(p, Policy::deny(vec![])).with_focus_settle(wait);
+        let t = Instant::now();
+        assert!(e.act("TextEdit", &click("0.0")).unwrap().focus_stolen);
+        assert!(t.elapsed() < wait, "already seen: no reason to wait");
+        let t = Instant::now();
+        let mut e = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![])).with_focus_settle(wait);
+        e.act("TextEdit", &click("0.0")).unwrap();
+        assert!(t.elapsed() >= wait, "a press with nothing seen yet does wait");
     }
 
     #[test]
