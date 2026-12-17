@@ -825,6 +825,120 @@ fn utf16_range(text: &str, start: usize, len: usize) -> Option<(isize, isize, St
     Some((before as isize, picked.encode_utf16().count() as isize, picked))
 }
 
+/// Whether an executable path is the main process of the app bundle called `name`: the innermost
+/// `.app` folder around it is `name.app` and it sits in `Contents/MacOS` (so `Foo.app/.../Foo Helper.app`
+/// helpers are not it).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_main_process_of(exe: &str, name: &str) -> bool {
+    let Some((bundle, rest)) = exe.rsplit_once(".app/Contents/MacOS/") else { return false };
+    !rest.contains('/') && bundle.rsplit('/').next() == Some(name)
+}
+
+/// An app name `open -a` may be given: something a person would call an app, never an option or a path.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn launchable_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 128 && !name.starts_with('-') && !name.contains('/') && !name.chars().any(char::is_control)
+}
+
+/// The running process for an app called `name`: its process name, else the main process of the bundle
+/// with that name (they differ: "Visual Studio Code" runs as `Code`).
+#[cfg(target_os = "macos")]
+fn running_pid(name: &str) -> Option<i32> {
+    if let Some(p) = pid_of(name) { return Some(p); }
+    extern "C" { fn proc_listallpids(buffer: *mut std::ffi::c_void, buffersize: std::ffi::c_int) -> std::ffi::c_int; }
+    // SAFETY: as in `pid_of`.
+    let mut pids: Vec<std::ffi::c_int> = unsafe {
+        let n = proc_listallpids(std::ptr::null_mut(), 0);
+        if n <= 0 { return None; }
+        let mut v = vec![0 as std::ffi::c_int; n as usize + 64];
+        let got = proc_listallpids(v.as_mut_ptr().cast(), (v.len() * std::mem::size_of::<std::ffi::c_int>()) as std::ffi::c_int);
+        if got <= 0 { return None; }
+        v.truncate(got as usize);
+        v
+    };
+    pids.sort_unstable();
+    pids.into_iter().filter(|&p| p > 0).find(|&p| exe_path(p).is_some_and(|e| is_main_process_of(&e, name)))
+}
+
+/// Start an app. Quietly by default: `open -g` asks not to activate it, and if it takes the front anyway
+/// (some do, a second or two later) and the person has not touched the input, the front goes back to
+/// what had it. With `activate` it is brought forward on purpose.
+#[cfg(target_os = "macos")]
+fn launch_app(app: &str, activate: bool) -> Result<Outcome, ErrorCode> {
+    if !launchable_name(app) { return Err(ErrorCode::InvalidInput); }
+    let previous = ax::front_pid();
+    let was_running = running_pid(app);
+    if was_running.is_none() {
+        // the name is a value of `-a`, never parsed as an option (checked by `launchable_name`)
+        let ok = std::process::Command::new("open").args(["-g", "-a", app]).stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+        if !ok { return Err(ErrorCode::NotFound); } // `open` says no app has that name
+    }
+    let mut pid = was_running;
+    for _ in 0..100 {
+        if pid.is_some() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        pid = running_pid(app);
+    }
+    let pid = pid.ok_or(ErrorCode::Timeout)?;
+    let exe = exe_name(pid).unwrap_or_else(|| app.to_string());
+    let how = if was_running.is_some() { "was already running" } else { "started" };
+    if activate {
+        let front = bring_to_front(&format!("{exe} [pid {pid}]"));
+        return Ok(Outcome::new(format!("{app} {how} as `{exe}` (pid {pid}); {}", if front { "in front; verified" } else { "could not be brought to the front" }), front).with_delivery("os"));
+    }
+    // Quiet start. Some apps show themselves a few seconds after they start (VS Code took 3 to 6 s), long
+    // after this call would return, so a short guard thread watches for a while and undoes it only if the
+    // person is not using the machine and has not gone somewhere else on their own.
+    let guarded = was_running.is_none() && previous.is_some_and(|p| p != pid);
+    if guarded { guard_quiet_launch(pid, previous.unwrap_or_default()); }
+    let note = if guarded { format!("; if it comes forward by itself in the next {LAUNCH_GUARD_SECS} s the front goes back to what had it, unless you have used the keyboard or mouse") } else { String::new() };
+    Ok(Outcome::new(format!("{app} {how} as `{exe}` (pid {pid}); use `{exe}` as the app name afterwards{note}"), true).with_delivery("os"))
+}
+
+/// How long a quietly started app is watched for coming forward on its own.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const LAUNCH_GUARD_SECS: u64 = 12;
+
+/// What the guard does when it looks at the front: `Some(true)` hand the front back, `Some(false)` stop
+/// watching (the person went somewhere else, or is using the machine), `None` keep watching.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn launch_guard_step(front: Option<i32>, launched: i32, previous: i32, idle: Option<f64>) -> Option<bool> {
+    match front {
+        Some(f) if f == launched => Some(idle.is_none_or(|s| s >= 1.0)),
+        Some(f) if f != previous => Some(false), // the person moved to a third app: theirs to keep
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn guard_quiet_launch(launched: i32, previous: i32) {
+    std::thread::spawn(move || {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(LAUNCH_GUARD_SECS);
+        while std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            match launch_guard_step(ax::front_pid(), launched, previous, ax::user_idle_secs()) {
+                Some(true) => { let _ = bring_to_front(&format!("{} [pid {previous}]", exe_name(previous).unwrap_or_default())); return; }
+                Some(false) => return,
+                None => {}
+            }
+        }
+    });
+}
+
+/// Bring an app to the front on purpose, and check that it is there.
+#[cfg(target_os = "macos")]
+fn activate_app(app: &str) -> Result<Outcome, ErrorCode> {
+    if !ax::trusted() { return Err(ErrorCode::PermissionDenied); }
+    let pid = running_pid(app).ok_or(ErrorCode::NotFound)?;
+    let exe = exe_name(pid).unwrap_or_default();
+    if bring_to_front(&format!("{exe} [pid {pid}]")) {
+        Ok(Outcome::new(format!("{app} is in front; verified"), true).with_delivery("os"))
+    } else {
+        Err(ErrorCode::VerifyFailed)
+    }
+}
+
 /// `text` with `len` UTF-16 units from `at` replaced by `ins`: what a text field holds after an insert at
 /// its caret. `None` if the range is outside the text or cuts a character in half.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -1101,6 +1215,8 @@ fn act_ax(app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
                 _ => Err(ErrorCode::VerifyFailed),
             }
         }
+        Action::Launch { activate } => launch_app(app, *activate),
+        Action::Activate => activate_app(app),
         Action::TypeText(text) => type_at_caret(app, text),
         Action::Key(spec) => press_chord(app, spec),
         Action::Perform(ElementId(id), verb) => {
@@ -1300,6 +1416,36 @@ mod tests {
         assert_eq!(parse_front("ASN:0x0-0x1:", "").as_deref(), Some("? [ASN:0x0-0x1:]"));
         assert_eq!(parse_front("", "x"), None);
         assert_eq!(parse_front("garbage", "x"), None);
+    }
+
+    #[test]
+    fn main_process_is_the_innermost_bundle_in_contents_macos() {
+        assert!(is_main_process_of("/Applications/Visual Studio Code.app/Contents/MacOS/Code", "Visual Studio Code"));
+        assert!(is_main_process_of("/System/Applications/TextEdit.app/Contents/MacOS/TextEdit", "TextEdit"));
+        assert!(!is_main_process_of("/Applications/Slack.app/Contents/Frameworks/Slack Helper.app/Contents/MacOS/Slack Helper", "Slack"), "a helper is not the app");
+        assert!(is_main_process_of("/Applications/Slack.app/Contents/Frameworks/Slack Helper.app/Contents/MacOS/Slack Helper", "Slack Helper"));
+        assert!(!is_main_process_of("/usr/bin/true", "true"));
+        assert!(!is_main_process_of("/Applications/Foo.app/Contents/MacOS/sub/Foo", "Foo"));
+    }
+
+    #[test]
+    fn the_launch_guard_hands_back_only_when_it_is_safe_to() {
+        let (launched, previous, other) = (10, 20, 30);
+        assert_eq!(launch_guard_step(Some(previous), launched, previous, Some(9.0)), None, "nothing happened yet");
+        assert_eq!(launch_guard_step(None, launched, previous, Some(9.0)), None);
+        assert_eq!(launch_guard_step(Some(launched), launched, previous, Some(9.0)), Some(true), "it came forward and the person is idle");
+        assert_eq!(launch_guard_step(Some(launched), launched, previous, None), Some(true), "idle unreadable: act as the focus guard does");
+        assert_eq!(launch_guard_step(Some(launched), launched, previous, Some(0.2)), Some(false), "the person is using the machine");
+        assert_eq!(launch_guard_step(Some(other), launched, previous, Some(9.0)), Some(false), "the person went to a third app");
+    }
+
+    #[test]
+    fn only_app_names_can_be_launched() {
+        assert!(launchable_name("TextEdit"));
+        assert!(launchable_name("Visual Studio Code"));
+        for bad in ["", "-a", "--args", "/Applications/Evil.app", "../x", "a\nb", &"x".repeat(129)] {
+            assert!(!launchable_name(bad), "{bad:?}");
+        }
     }
 
     #[test]

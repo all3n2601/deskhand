@@ -47,6 +47,17 @@ pub enum Action {
     TypeText(String),
     /// Press a key or chord (`Return`, `cmd+a`), in the format `parse_chord` reads.
     Key(String),
+    /// Start the app if it is not running. Without `activate` it is started in the background and, if it
+    /// comes forward by itself, the front is handed back to the app that had it.
+    Launch { activate: bool },
+    /// Bring the app to the front. The one action that asks for the front on purpose.
+    Activate,
+}
+
+impl Action {
+    /// Whether this action is meant to put its app in front, so the focus guard must not call that a
+    /// steal or undo it.
+    pub fn wants_front(&self) -> bool { matches!(self, Action::Activate | Action::Launch { activate: true }) }
 }
 
 /// What `Action::Perform` does to an element. Every one is delivered through the accessibility API

@@ -40,6 +40,8 @@ pub enum TraceAction {
     Perform { id: String, verb: String },
     TypeText { text: String },
     Key { key: String },
+    Launch { activate: bool },
+    Activate,
 }
 
 impl From<&Action> for TraceAction {
@@ -51,6 +53,8 @@ impl From<&Action> for TraceAction {
             Action::Perform(ElementId(id), v) => Self::Perform { id: id.clone(), verb: v.label() },
             Action::TypeText(text) => Self::TypeText { text: text.clone() },
             Action::Key(key) => Self::Key { key: key.clone() },
+            Action::Launch { activate } => Self::Launch { activate: *activate },
+            Action::Activate => Self::Activate,
         }
     }
 }
@@ -65,6 +69,8 @@ impl TryFrom<&TraceAction> for Action {
             TraceAction::SetValue { id, text } => Action::SetValue(ElementId(id.clone()), text.clone()),
             TraceAction::TypeText { text } => Action::TypeText(text.clone()),
             TraceAction::Key { key } => Action::Key(key.clone()),
+            TraceAction::Launch { activate } => Action::Launch { activate: *activate },
+            TraceAction::Activate => Action::Activate,
             TraceAction::Perform { id, verb } => Action::Perform(ElementId(id.clone()), deskhand_core::Verb::parse(verb).ok_or(())?),
         })
     }

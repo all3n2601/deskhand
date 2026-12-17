@@ -225,6 +225,11 @@ impl FakePlatform {
                 Ok(Outcome::new(format!("appended to {id}; verified"), true)
                     .with_diff(snippet(&old, 200), snippet(&new, 200)))
             }
+            Action::Launch { activate } => Ok(Outcome::new(format!("{} is running{}", self.app, if *activate { "; in front" } else { "" }), true).with_delivery("os")),
+            Action::Activate => {
+                *self.frontmost.borrow_mut() = Some(self.app.clone());
+                Ok(Outcome::new(format!("{} is in front", self.app), true).with_delivery("os"))
+            }
             Action::TypeText(text) => {
                 // the fake's "caret" is the end of the first text area
                 let id = tree.find_first_role("AXTextArea").map(|n| n.id.clone()).ok_or(ErrorCode::NotFound)?;

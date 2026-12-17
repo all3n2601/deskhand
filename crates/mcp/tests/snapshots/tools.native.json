@@ -173,6 +173,56 @@
   },
   {
     "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Start an app by its name (as a person would say it, e.g. \"TextEdit\" or \"Visual Studio Code\"). By default it starts in the background and, if it comes to the front by itself while the person is not using the machine, the front is handed back. The result gives the exact name to use for the app in every other tool (it can differ, e.g. `Code`). With `activate` it is brought to the front on purpose. Starting an app that is already running just reports it.",
+    "inputSchema": {
+      "properties": {
+        "activate": {
+          "description": "Also bring it to the front (default false)",
+          "type": "boolean"
+        },
+        "app": {
+          "description": "App name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "app"
+      ],
+      "type": "object"
+    },
+    "name": "launch_app",
+    "title": "Start an app"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Bring a running app to the front and check that it is there. The only tool that takes the front on purpose: use it when a key shortcut such as cmd+a needs the app in front, not otherwise, because it interrupts what the person is looking at.",
+    "inputSchema": {
+      "properties": {
+        "app": {
+          "description": "App name exactly as the OS shows it, e.g. \"TextEdit\"",
+          "type": "string"
+        }
+      },
+      "required": [
+        "app"
+      ],
+      "type": "object"
+    },
+    "name": "activate_app",
+    "title": "Bring an app to the front"
+  },
+  {
+    "annotations": {
       "destructiveHint": true,
       "idempotentHint": false,
       "openWorldHint": false,
