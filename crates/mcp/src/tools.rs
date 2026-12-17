@@ -67,6 +67,28 @@ pub fn list() -> Value {
             "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}
         },
         {
+            "name": "type_text",
+            "title": "Type text at the caret",
+            "description": "Insert text where the app's caret is (replacing any selection), as if typed, in whichever control has keyboard focus: first through accessibility, which keeps undo and is read back exactly, else as key events. Use `perform` with `focus` first to choose the control, and `perform` with `select` to place the caret. Newlines press Return. Held back while the person is using the keyboard or mouse (then it sends nothing and says `user_active`). Password fields are refused. The app does not need to be in front, but a few apps ignore input to a background window: the result says whether it was read back.",
+            "inputSchema": {"type": "object", "properties": {
+                "app": app,
+                "text": {"type": "string", "description": "What to type"},
+                "return_state": {"type": "boolean", "description": "After acting, also return a fresh read of the app (menus closed), so one call both acts and shows the result."}
+            }, "required": ["app", "text"]},
+            "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false}
+        },
+        {
+            "name": "press_key",
+            "title": "Press a key or shortcut",
+            "description": "Press a key or chord in the app without bringing it forward: `Return`, `Escape`, `Tab`, `Left`, `F5`, `cmd+a`, `cmd+shift+z`. Modifiers: cmd, ctrl, alt (option), shift. Shortcuts use US-layout key positions. `cmd` shortcuts are handled by the front app's menu bar, so they are refused (`foreground_required`) unless the app is already in front; the other keys work on a background app. Held back while the person is using the keyboard or mouse (then it sends nothing and says `user_active`). Plain characters are refused in password fields. The effect of a key cannot be read back in general, so the result says what was and was not checked; read the app afterwards.",
+            "inputSchema": {"type": "object", "properties": {
+                "app": app,
+                "key": {"type": "string", "description": "e.g. Return, cmd+a, ctrl+alt+Left"},
+                "return_state": {"type": "boolean", "description": "After acting, also return a fresh read of the app (menus closed), so one call both acts and shows the result."}
+            }, "required": ["app", "key"]},
+            "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false}
+        },
+        {
             "name": "perform",
             "title": "Do an accessibility action on an element",
             "description": "Do something to an element through the accessibility API, which moves no pointer, presses no keys and does not bring the app forward: `scroll_to_visible` (bring it into view), `focus` (give it keyboard focus, read back), `show_menu` (open its context menu), `increment` / `decrement` (sliders, steppers; the new value is read back), `select` (select `length` characters from character offset `start` of a text field; length 0 puts the caret there). The result says whether a read-back confirmed it.",
@@ -133,6 +155,7 @@ pub(crate) fn explain(code: ErrorCode, app: Option<&str>) -> String {
         ErrorCode::InvalidInput => "the arguments were not valid".to_string(),
         ErrorCode::Unavailable => "the deskhand daemon or backend could not be reached".to_string(),
         ErrorCode::ForegroundRequired => "this needs the app in the foreground, which deskhand will not force".to_string(),
+        ErrorCode::UserActive => "the person is using the keyboard or mouse, so nothing was typed or pressed. Nothing was sent; try again in a moment, or ask them to pause".to_string(),
         ErrorCode::Timeout => "the daemon did not answer in time. If you were acting, the action may or may not have happened: read the app and check before trying again".to_string(),
         ErrorCode::NoSession => "no session is open on the daemon".to_string(),
     };
@@ -238,6 +261,10 @@ struct TreeArgs { app: String, max_depth: Option<usize>, max_lines: Option<usize
 #[derive(Deserialize)]
 struct PressArgs { app: String, id: String, return_state: Option<bool> }
 #[derive(Deserialize)]
+struct TypeArgs { app: String, text: String, return_state: Option<bool> }
+#[derive(Deserialize)]
+struct KeyArgs { app: String, key: String, return_state: Option<bool> }
+#[derive(Deserialize)]
 struct PerformArgs { app: String, id: String, verb: String, start: Option<usize>, length: Option<usize>, return_state: Option<bool> }
 #[derive(Deserialize)]
 struct AppendArgs { app: String, text: String, id: Option<String>, role: Option<String>, title: Option<String>, return_state: Option<bool> }
@@ -262,6 +289,17 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
             let id = match target_id(b, &a.app, a.id, a.role, a.title.as_deref()) { Ok(id) => id, Err(e) => return Some(e) };
             let action = if name == "set_value" { Action::SetValue(ElementId(id), a.text) } else { Action::AppendText(ElementId(id), a.text) };
             run_action(b, &a.app, action, a.return_state == Some(true))
+        }
+        "type_text" => {
+            let a: TypeArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
+            run_action(b, &a.app, Action::TypeText(a.text), a.return_state == Some(true))
+        }
+        "press_key" => {
+            let a: KeyArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
+            if deskhand_core::parse_chord(&a.key).is_none() {
+                return Some(ToolResult::err(format!("error: invalid_input: {:?} is not a key; use names like Return, Escape, Tab, Left, F5 or chords like cmd+a", a.key)));
+            }
+            run_action(b, &a.app, Action::Key(a.key), a.return_state == Some(true))
         }
         "perform" => {
             let a: PerformArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };

@@ -21,6 +21,9 @@ pub enum ErrorCode {
     NoSession,
     /// The daemon did not answer in time. An action may or may not have happened: read the app before retrying.
     Timeout,
+    /// The person is using the keyboard or mouse, so input was held back and then given up on rather than
+    /// interleaved with theirs. Nothing was sent.
+    UserActive,
 }
 
 impl ErrorCode {
@@ -38,6 +41,7 @@ impl ErrorCode {
             Self::NoLease => "no_lease",
             Self::NoSession => "no_session",
             Self::Timeout => "timeout",
+            Self::UserActive => "user_active",
         }
     }
 
@@ -56,6 +60,7 @@ impl ErrorCode {
             "no_lease" => Self::NoLease,
             "no_session" => Self::NoSession,
             "timeout" => Self::Timeout,
+            "user_active" => Self::UserActive,
             _ => return None,
         })
     }
@@ -79,7 +84,7 @@ mod tests {
             ErrorCode::PolicyBlocked, ErrorCode::PermissionDenied, ErrorCode::ForegroundRequired,
             ErrorCode::NotFound, ErrorCode::Unsupported, ErrorCode::VerifyFailed,
             ErrorCode::InvalidInput, ErrorCode::Unavailable, ErrorCode::Locked, ErrorCode::NoLease,
-            ErrorCode::NoSession,
+            ErrorCode::NoSession, ErrorCode::Timeout, ErrorCode::UserActive,
         ] {
             assert_eq!(ErrorCode::from_code(c.as_str()), Some(c));
         }

@@ -173,6 +173,70 @@
   },
   {
     "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Insert text where the app's caret is (replacing any selection), as if typed, in whichever control has keyboard focus: first through accessibility, which keeps undo and is read back exactly, else as key events. Use `perform` with `focus` first to choose the control, and `perform` with `select` to place the caret. Newlines press Return. Held back while the person is using the keyboard or mouse (then it sends nothing and says `user_active`). Password fields are refused. The app does not need to be in front, but a few apps ignore input to a background window: the result says whether it was read back.",
+    "inputSchema": {
+      "properties": {
+        "app": {
+          "description": "App name exactly as the OS shows it, e.g. \"TextEdit\"",
+          "type": "string"
+        },
+        "return_state": {
+          "description": "After acting, also return a fresh read of the app (menus closed), so one call both acts and shows the result.",
+          "type": "boolean"
+        },
+        "text": {
+          "description": "What to type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "app",
+        "text"
+      ],
+      "type": "object"
+    },
+    "name": "type_text",
+    "title": "Type text at the caret"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Press a key or chord in the app without bringing it forward: `Return`, `Escape`, `Tab`, `Left`, `F5`, `cmd+a`, `cmd+shift+z`. Modifiers: cmd, ctrl, alt (option), shift. Shortcuts use US-layout key positions. `cmd` shortcuts are handled by the front app's menu bar, so they are refused (`foreground_required`) unless the app is already in front; the other keys work on a background app. Held back while the person is using the keyboard or mouse (then it sends nothing and says `user_active`). Plain characters are refused in password fields. The effect of a key cannot be read back in general, so the result says what was and was not checked; read the app afterwards.",
+    "inputSchema": {
+      "properties": {
+        "app": {
+          "description": "App name exactly as the OS shows it, e.g. \"TextEdit\"",
+          "type": "string"
+        },
+        "key": {
+          "description": "e.g. Return, cmd+a, ctrl+alt+Left",
+          "type": "string"
+        },
+        "return_state": {
+          "description": "After acting, also return a fresh read of the app (menus closed), so one call both acts and shows the result.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "app",
+        "key"
+      ],
+      "type": "object"
+    },
+    "name": "press_key",
+    "title": "Press a key or shortcut"
+  },
+  {
+    "annotations": {
       "destructiveHint": false,
       "idempotentHint": false,
       "openWorldHint": false,
