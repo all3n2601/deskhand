@@ -1669,6 +1669,8 @@ fn window_stack() -> Vec<StackWin> { cgwin::stack() }
 fn spot_point(app: &str, s: &Spot) -> Result<((f64, f64), Option<core_foundation::base::CFType>), ErrorCode> {
     match s {
         Spot::Point { x, y } => Ok(((f64::from(*x), f64::from(*y)), None)),
+        // the engine turns an anchor into a point from the element's bounds when it acts; one that gets this far was not
+        Spot::Anchor(_) => Err(ErrorCode::InvalidInput),
         Spot::Element(ElementId(id)) => {
             let el = resolve(app, &parse_path(id).ok_or(ErrorCode::InvalidInput)?)?;
             let f = ax::facts(&el).frame.filter(Rect::has_area).ok_or(ErrorCode::Unsupported)?; // no geometry: nothing to aim at
@@ -2047,6 +2049,14 @@ impl Platform for MacPlatform {
     }
 
     fn frontmost(&self) -> Option<String> { frontmost_app() }
+
+    // --- app fingerprints: the shipped table was measured on this platform
+    fn shipped_app_hints(&self) -> bool { true }
+
+    // the same test the accessibility opt-in uses, answered without switching anything on
+    fn is_electron(&self, app: &str) -> bool {
+        pid_of(app).and_then(exe_path).and_then(|e| electron_framework_path(&e)).is_some_and(|f| std::path::Path::new(&f).is_dir())
+    }
 
     fn foreground(&self, app: &str, action: &Action) -> Foreground {
         match action {

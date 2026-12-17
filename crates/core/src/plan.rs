@@ -56,6 +56,8 @@ impl Plan {
     }
 
     fn with_note(mut self, n: impl Into<String>) -> Self { self.notes.push(n.into()); self }
+    /// `with_note` for the engine, which builds refusals of its own.
+    pub(crate) fn with_note_pub(self, n: impl Into<String>) -> Self { self.with_note(n) }
     fn doubtful(mut self, why: impl Into<String>) -> Self { if self.verdict == Verdict::Would { self.verdict = Verdict::Doubtful; } self.notes.push(why.into()); self }
 
     /// For a model: the verdict first, then one line per note. Nothing here ran anything.
@@ -220,15 +222,25 @@ fn plan_verb(app: &str, action: &Action, n: &Node, verb: &Verb) -> Plan {
 
 fn plan_pointer(app: &str, tree: &Node, action: &Action, p: &crate::Pointer, f: &Facts) -> Plan {
     for s in p.spots() {
-        if let crate::Spot::Element(ElementId(id)) = s {
+        if let Some(id) = s.element_id() {
             if tree.find_by_id(id).is_none() {
                 return Plan::refused(app, action, ErrorCode::NotFound, format!("no element with id {}", token(id)))
                     .with_note("read the app again for current ids");
             }
         }
     }
+    // an anchor is worked out against the bounds in this read, exactly as the engine does when it acts
+    let mut aimed = vec![];
+    if let Err(e) = p.resolve_anchors(|a| {
+        let at = a.resolve(tree.find_by_id(&a.id.0).and_then(|n| n.bounds));
+        if let Ok((x, y)) = at { aimed.push(format!("{} -> ({x}, {y})", a.describe())); }
+        at
+    }) {
+        return Plan::refused(app, action, e.code(), e.explain());
+    }
     let app_s = shown(app);
-    let mut plan = Plan::would(app, action, format!("{}; the effect cannot be read back in general", p.describe()));
+    let anchors = if aimed.is_empty() { String::new() } else { format!("; anchor {}", aimed.join("; anchor ")) };
+    let mut plan = Plan::would(app, action, format!("{}{anchors}; the effect cannot be read back in general", p.describe()));
     match f.foreground {
         Foreground::NotNeeded => {}
         Foreground::NotInFront => return Plan::refused(app, action, ErrorCode::ForegroundRequired, format!("pointer actions require {app_s} in front"))

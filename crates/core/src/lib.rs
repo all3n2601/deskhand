@@ -11,6 +11,7 @@ mod engine;
 mod error;
 mod events;
 mod fake;
+mod fingerprint;
 mod focus;
 mod hub;
 mod keys;
@@ -38,6 +39,7 @@ pub use engine::Engine;
 pub use error::ErrorCode;
 pub use events::{Event, EventKind, EventQueue, EventSink, Item, Subscription};
 pub use fake::{FakeBus, FakeMenu, FakePlatform};
+pub use fingerprint::{defaults_for as app_defaults, lesson as app_lesson, Fingerprints, Lesson, Traits as AppTraits, MAX_HINT_CHARS};
 pub use focus::{FocusCommand, FocusEvent, FocusWatch, GRACE as FOCUS_GRACE};
 pub use hub::{Hub, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
 pub use metrics::Metrics;
@@ -47,7 +49,7 @@ pub use menu::{MenuError, MenuItem};
 pub use plan::{Facts as PlanFacts, Foreground, Heal, Plan, Verdict as PlanVerdict};
 pub use undo::{UndoRecord, MAX_DEPTH as UNDO_DEPTH};
 pub use outcome::{settings_url, Check, Outcome};
-pub use pointer::{Button, Pointer, PointerArgs, ScrollUnit, Spot, MAX_COORD, MAX_SCROLL_LINES, MAX_SCROLL_PIXELS};
+pub use pointer::{Anchor, AnchorError, Button, Fraction, Pointer, PointerArgs, ScrollUnit, Spot, MAX_COORD, MAX_MARGIN, MAX_SCROLL_LINES, MAX_SCROLL_PIXELS};
 pub use policy::Policy;
 pub use risky::{risky_label, risky_node, RiskyHit, RiskyMode};
 pub use stop::{StopDetector, BOUNCE as STOP_BOUNCE, MAX_TAP as STOP_MAX_TAP, WINDOW as STOP_WINDOW};
@@ -203,6 +205,14 @@ pub trait Platform {
     fn take_user_stop(&self) -> bool { false }
     /// Permission and environment checks for `deskhand doctor`.
     fn diagnostics(&self) -> Vec<Check> { vec![] }
+    // --- app fingerprints: begin
+    /// Whether the app ships the Electron framework (so its accessibility tree needs the opt-in). Asked once
+    /// per app per process, for the hint on its first read. Default: not known, so no.
+    fn is_electron(&self, _app: &str) -> bool { false }
+    /// Whether the table of shipped app facts (`fingerprint`) applies on this platform. It holds behaviour that
+    /// was measured on macOS, so only that backend says yes; elsewhere a hint is built from what was learned.
+    fn shipped_app_hints(&self) -> bool { false }
+    // --- app fingerprints: end
 }
 
 #[cfg(test)]
