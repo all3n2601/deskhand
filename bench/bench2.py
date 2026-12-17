@@ -63,7 +63,30 @@ class Server:
 
 
 def osa(script):
-    return subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=60).stdout.strip()
+    r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        # an earlier version swallowed this and leaked a Finder window per size, which skewed the results
+        print(f"warning: AppleScript failed: {r.stderr.strip()[:200]}", file=sys.stderr)
+    return r.stdout.strip()
+
+
+def close_bench_windows(*names):
+    """Close, one at a time, the Finder windows with exactly these names (Finder's `close` rejects 'every
+    window whose ...'). Names are unique to this script, so a person's own windows are never matched."""
+    cond = " or ".join(f'wname is "{n}"' for n in names)
+    return osa(f'''tell application "Finder"
+  repeat with i from (count of windows) to 1 by -1
+    try
+      set wname to (name of window i) as text
+      if {cond} then close window i
+    end try
+  end repeat
+  return count of windows
+end tell''')
+
+
+def finder_window_count():
+    return int(osa('tell application "Finder" to count of windows') or 0)
 
 
 def med(xs): return statistics.median(xs) if xs else float("nan")
@@ -78,6 +101,8 @@ def finder_reads(servers, sizes, passes):
     shutil.rmtree(base, ignore_errors=True); os.makedirs(base)
     out = {}
     opened = []
+    before = finder_window_count()
+    print(f"Finder windows before: {before}", file=sys.stderr)
     try:
         for n in sizes:
             d = f"{base}/dhbench_n{n}"; os.makedirs(d)
@@ -90,13 +115,14 @@ def finder_reads(servers, sizes, passes):
                     text, err, ms = read_call(s, "Finder")
                     if p > 0: rows[s.name].append((ms, len(text.encode()), text.count("\n") + 1, err))
             out[n] = rows
-            osa(f'tell application "Finder" to close (every window whose name is "dhbench_n{n}")')
+            close_bench_windows(f"dhbench_n{n}")  # one benchmark window open at a time, so sizes do not pile up
     finally:
         # exactly the windows this run opened, by their unique names (AppleScript string tests are case-insensitive,
         # so a looser pattern could close one of the user's own windows)
-        for name in opened:
-            osa(f'tell application "Finder" to close (every window whose name is "{name}")')
+        close_bench_windows(*opened)
         shutil.rmtree(base, ignore_errors=True)
+        after = finder_window_count()
+        print(f"Finder windows after: {after}" + ("" if after == before else "  <-- NOT back to where it started"), file=sys.stderr)
     return out
 
 
