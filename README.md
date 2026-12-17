@@ -17,7 +17,7 @@ A computer-use **engine** for AI agents: native API first, MCP as one adapter on
 ```sh
 cargo build
 ./target/debug/deskhand doctor                      # checks Accessibility / Screen Recording
-./target/debug/deskhand tree TextEdit               # element tree with ids
+./target/debug/deskhand tree TextEdit               # element tree with ids (closed menus collapsed; --full shows them)
 ./target/debug/deskhand append TextEdit --role AXTextArea "hello"
 ./target/debug/deskhand press TextEdit 0.1.2        # id from `tree`
 ```

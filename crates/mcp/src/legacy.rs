@@ -133,6 +133,7 @@ fn outline(tree: &Node, max_depth: usize, max_elements: usize, query: Option<&st
         s.push_str(&n.role);
         if !n.title.is_empty() { s.push_str(&format!(" {:?}", n.title)); }
         if let Some(v) = &n.value { s.push_str(&format!(" = {v:?}")); }
+        if n.collapsed > 0 { s.push_str(&format!(" (+{} hidden)", n.collapsed)); }
         s
     }
     struct Walk { ids: HashMap<String, Entry>, lines: Vec<String>, n: usize, max_depth: usize, query: Option<String>, cut: usize, max: usize }
@@ -204,7 +205,8 @@ fn read_state<B: Backend>(b: &mut B, st: &mut LegacyState, app: &str, depth: Opt
     }
     match b.tree(app) {
         Ok(t) => {
-            let (text, ids, _) = outline(&t, depth.unwrap_or(DEFAULT_DEPTH), max.unwrap_or(DEFAULT_ELEMENTS), query);
+            // menus closed, as deskhand-mcp omits them: no ids are spent on items nobody can see
+            let (text, ids, _) = outline(&t.compact(), depth.unwrap_or(DEFAULT_DEPTH), max.unwrap_or(DEFAULT_ELEMENTS), query);
             st.app = Some(app.to_string());
             st.ids = ids;
             ToolResult::ok(text)
@@ -271,6 +273,35 @@ mod tests {
     fn tool(b: &mut Legacy<Local<FakePlatform>>, name: &str, args: Value) -> (bool, String) {
         let r = rpc(b, "tools/call", json!({"name": name, "arguments": args}));
         (r["result"]["isError"].as_bool().unwrap_or(false), r["result"]["content"][0]["text"].as_str().unwrap_or("").to_string())
+    }
+
+    #[test]
+    fn closed_menus_are_left_out_and_cost_no_ids() {
+        let mut t = Node::new("", "AXApplication").with_children(vec![
+            Node::new("", "AXMenuBar").with_children(vec![
+                Node::new("", "AXMenuBarItem").with_title("File").with_children(vec![
+                    Node::new("", "AXMenu").with_children(vec![
+                        Node::new("", "AXMenuItem").with_title("Open"),
+                        Node::new("", "AXMenuItem").with_title("Close"),
+                    ]),
+                ]),
+            ]),
+            Node::new("", "AXWindow").with_children(vec![
+                Node::new("", "AXButton").with_title("Go"),
+                Node::new("", "AXTextArea"),
+            ]),
+        ]);
+        t.assign_ids();
+        let mut b = legacy_with(FakePlatform::with_tree("TextEdit", t), Policy::deny(vec![]));
+        let (err, state) = tool(&mut b, "get_app_state", json!({"app": "TextEdit"}));
+        assert!(!err, "{state}");
+        assert!(!state.contains("Open") && !state.contains("AXMenuItem"), "{state}");
+        assert!(state.contains("AXMenuBarItem \"File\""), "{state}");
+        assert!(state.contains("AXMenu (+2 hidden)"), "the agent must be told there is something there: {state}");
+        // the menu bar item is e1 and the window's button e2: menu items did not take ids
+        assert!(state.contains("[e2] AXButton \"Go\""), "{state}");
+        let (err, out) = tool(&mut b, "click", json!({"element_id": "e2"}));
+        assert!(!err, "{out}");
     }
 
     #[test]

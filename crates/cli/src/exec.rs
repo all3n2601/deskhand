@@ -39,6 +39,8 @@ pub fn run<A: Api>(
         }
         Command::Tree { app } => {
             let tree = api.tree(app)?;
+            // closed menus are most of a typical tree; `--full` keeps them. Ids are the same either way.
+            let tree = if cli.full { tree } else { tree.compact() };
             let text = tree.render();
             let json = serde_json::to_string(&tree).unwrap_or_default();
             if cli.json {
