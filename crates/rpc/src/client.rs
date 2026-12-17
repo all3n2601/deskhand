@@ -1,6 +1,6 @@
 use crate::protocol::{wire_action, APP_ERROR, INVALID_PARAMS, PROTOCOL_VERSION};
 use crate::transport::Stream;
-use deskhand_core::{Action, Api, Check, ErrorCode, Event, EventKind, Metrics, Node, Outcome};
+use deskhand_core::{Action, Api, Base, Check, ErrorCode, Event, EventKind, Metrics, Node, Outcome, TreeRead, TreeReadWire};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
@@ -211,6 +211,24 @@ impl Api for Client {
         self.read_since_reconnect.insert(app.to_string());
         // a daemon older than 0.5.0 ignores `menus` and sends everything: close them here
         Ok(if menus { t } else { t.compact() })
+    }
+
+    fn tree_read(&mut self, app: &str, menus: bool, since: Option<Base>) -> Result<TreeRead, ErrorCode> {
+        let mut params = json!({"app": app, "menus": menus, "versioned": true});
+        match since {
+            Some(Base::Version(v)) => params["since"] = json!(v),
+            Some(Base::Latest) => params["since_latest"] = json!(true),
+            None => {}
+        }
+        let v = self.call("tree", params)?;
+        self.read_since_reconnect.insert(app.to_string());
+        // a daemon older than this one ignores the extra params and sends the bare tree: no numbers, no deltas
+        if v.get("role").is_some() {
+            let t: Node = serde_json::from_value(v).map_err(|_| ErrorCode::Unavailable)?;
+            return Ok(TreeRead::Full { version: None, tree: if menus { t } else { t.compact() } });
+        }
+        let wire: TreeReadWire = serde_json::from_value(v).map_err(|_| ErrorCode::Unavailable)?;
+        wire.into_read().ok_or(ErrorCode::Unavailable)
     }
 
     /// Takes the lease on first use and retakes it once if it expired. The lease

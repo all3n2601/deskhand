@@ -3,6 +3,7 @@ mod api;
 mod capability;
 mod audit;
 mod clock;
+mod delta;
 mod engine;
 mod error;
 mod events;
@@ -14,9 +15,11 @@ mod metrics;
 mod outcome;
 mod policy;
 mod tree;
+mod views;
 
 pub use api::Api;
 pub use audit::{AuditRecord, AuditSink, MemoryLog, NewEntry};
+pub use delta::{diff, Gone, Moved, TreeDelta};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use engine::Engine;
 pub use error::ErrorCode;
@@ -29,6 +32,7 @@ pub use capability::{base64, CapResult, Capability, ClipboardMode, Image};
 pub use keys::{parse_chord, Chord, Key, Mods, Named};
 pub use outcome::{Check, Outcome};
 pub use policy::Policy;
+pub use views::{Base, TreeRead, TreeReadWire, KEPT_VIEWS};
 pub use tree::{child_id, Bounds, parse_path, quote, snippet, Node, INTERACTIVE_ROLES};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

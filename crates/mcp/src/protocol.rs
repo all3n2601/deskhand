@@ -433,7 +433,8 @@ mod tests {
         assert!(!err, "{out}");
         assert!(out.contains("[0.0] AXButton \"Save\"") && out.contains("[0.2] AXButton \"Save as\""), "{out}");
         assert!(!out.contains("Cancel"), "{out}");
-        assert!(out.starts_with("[] AXApplication"), "the app line stays: {out}");
+        assert!(out.starts_with("version "), "the version leads: {out}");
+        assert_eq!(out.lines().nth(1), Some("[] AXApplication"), "the app line stays: {out}");
         assert!(out.contains("1 lines not shown"), "{out}");
     }
 

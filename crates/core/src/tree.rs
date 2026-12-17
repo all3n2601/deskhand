@@ -268,7 +268,7 @@ impl Node {
     }
 
     /// One node as a line, without indentation or newline: `[id] role "title" = "value" (+N hidden)`.
-    fn line(&self) -> String { self.line_with(false) }
+    pub(crate) fn line(&self) -> String { self.line_with(false) }
 
     /// `line`, and with `bounds` the element's place on screen: ` @x,y wxh`.
     fn line_with(&self, bounds: bool) -> String {
