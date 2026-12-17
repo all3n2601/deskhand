@@ -88,10 +88,12 @@ fn heal_target<'a>(fresh: &'a Node, exp: &Expected) -> Option<&'a Node> {
     }
 }
 
-/// The element a press or perform is aimed at: the ones the risky-action gate judges.
+/// The element a press or perform is aimed at: the ones the risky-action gate judges. A pointer click is a
+/// press by another road, so a left click on an element counts (a right click only opens a menu).
 fn risky_target(action: &Action) -> Option<&str> {
     match action {
         Action::Click(ElementId(i)) | Action::Perform(ElementId(i), _) => Some(i),
+        Action::Pointer(crate::Pointer::Click { at: Spot::Element(ElementId(i)), button: crate::Button::Left, .. }) => Some(i),
         _ => None,
     }
 }
@@ -298,11 +300,37 @@ impl<P: Platform> Engine<P> {
         }
         match hit {
             None => Ok(()),
-            Some(h) => {
-                self.metrics.risky_blocks += 1;
-                self.last_detail = Some(format!("{}. Pressing it was refused because the person turned the risky-action gate on (--risky deny); ask them to do it or to allow it", h.explain()));
-                Err(ErrorCode::RiskyBlocked)
+            Some(h) => Err(self.risky_refusal(&format!("{}. Pressing it was refused", h.explain()))),
+        }
+    }
+
+    /// The refusal, counted, with `why` and what the person can do about it as its detail.
+    fn risky_refusal(&mut self, why: &str) -> ErrorCode {
+        self.metrics.risky_blocks += 1;
+        self.last_detail = Some(format!("{why} because the person turned the risky-action gate on (--risky deny); ask them to do it or to allow it"));
+        ErrorCode::RiskyBlocked
+    }
+
+    /// The gate for everything that can press: a press or perform or element click (`risky_gate`), a menu
+    /// choice (judged by its title, which needs no read), and a click at a screen point (judged by what a
+    /// fresh read says is there; a read with no positions cannot say, so the click is refused).
+    fn risky_check(&mut self, app: &str, action: &Action, intended: Option<&str>) -> Result<(), ErrorCode> {
+        if let Some(target) = risky_target(action).map(String::from) { return self.risky_gate(app, intended, &target); }
+        match action {
+            Action::Menu { path } => match path.last().and_then(|t| crate::risky_title(t)) {
+                Some(h) => Err(self.risky_refusal(&format!("{}. Choosing it was refused", h.explain()))),
+                None => Ok(()),
+            },
+            Action::Pointer(crate::Pointer::Click { at: Spot::Point { x, y }, button: crate::Button::Left, .. }) => {
+                self.metrics.risky_reads += 1;
+                let fresh = self.platform.tree(app)?;
+                match crate::risky_at_point(&fresh, *x, *y) {
+                    crate::PointRisk::Clear => Ok(()),
+                    crate::PointRisk::Risky(h) => Err(self.risky_refusal(&format!("a click at ({x}, {y}) lands on a control: {}. The click was refused", h.explain()))),
+                    crate::PointRisk::Unplaced => Err(self.risky_refusal(&format!("the app reports no positions, so deskhand cannot tell what a click at ({x}, {y}) would press. The click was refused"))),
+                }
             }
+            _ => Ok(()),
         }
     }
 
@@ -379,6 +407,16 @@ impl<P: Platform> Engine<P> {
     /// Daemon-level policy check (counts a block). Used by callers that go around `tree`/`act`.
     pub fn check(&mut self, app: &str) -> Result<(), ErrorCode> {
         if self.permits(&self.policy, app) {
+            Ok(())
+        } else {
+            self.metrics.policy_blocks += 1;
+            Err(ErrorCode::PolicyBlocked)
+        }
+    }
+
+    /// The acting session's own policy (set by the daemon per call), on every name the app goes by now.
+    fn check_actor(&mut self, app: &str) -> Result<(), ErrorCode> {
+        if self.actor_policy.as_ref().is_none_or(|p| self.permits(p, app)) {
             Ok(())
         } else {
             self.metrics.policy_blocks += 1;
@@ -488,11 +526,7 @@ impl<P: Platform> Engine<P> {
             }
         }
         let action = &action;
-        if self.risky == RiskyMode::Deny {
-            if let Some(target) = risky_target(action).map(String::from) {
-                self.risky_gate(app, intended.as_deref(), &target)?;
-            }
-        }
+        if self.risky == RiskyMode::Deny { self.risky_check(app, action, intended.as_deref())?; }
         self.absorb_focus(); // what the last action's window saw, now that it is over
         let before = self.platform.frontmost();
         self.act_seq += 1;
@@ -523,7 +557,7 @@ impl<P: Platform> Engine<P> {
         // A name that was not running could not be resolved before launching (and `open -a` takes names the
         // policy may spell differently). Now that it runs, ask again with every name it goes by.
         let result = match (&result, action) {
-            (Ok(_), Action::Launch { .. }) => self.check(app).and(result),
+            (Ok(_), Action::Launch { .. }) => self.check(app).and_then(|()| self.check_actor(app)).and(result),
             _ => result,
         };
         match result {
@@ -609,12 +643,25 @@ impl<P: Platform> Engine<P> {
     /// before, and the answer is a `Plan`. Nothing is written, pressed, typed or started. A blocked app is a
     /// refused plan, not an error, and is never read.
     pub fn plan(&mut self, app: &str, action: &Action) -> Result<Plan, ErrorCode> {
+        self.last_detail = None; // an earlier refusal's hint must not be attached to this call's error
         if !self.permits(&self.policy, app) {
             self.metrics.policy_blocks += 1;
             return Ok(Plan::refused(app, action, ErrorCode::PolicyBlocked, "the policy does not allow this app; it was not read"));
         }
+        // what the real call would answer before it looked at anything: a stop, a limit on reads
+        if self.is_stopped() {
+            return Ok(Plan::refused(app, action, ErrorCode::Stopped, "the person pressed Escape twice: every action is refused until they resume (`deskhand resume`); reads still work"));
+        }
+        self.check_read_budget()?;
         match action {
-            Action::Menu { path } => return Ok(plan::menu_plan(app, action, self.menu_walk(app, path, Goal::Choose))),
+            Action::Menu { path } => {
+                if self.risky == RiskyMode::Deny {
+                    if let Some(h) = path.last().and_then(|t| crate::risky_title(t)) {
+                        return Ok(Plan::refused(app, action, ErrorCode::RiskyBlocked, format!("{}; the risky-action gate (--risky deny) would refuse choosing it", h.explain())));
+                    }
+                }
+                return Ok(plan::menu_plan(app, action, self.menu_walk(app, path, Goal::Choose)));
+            }
             Action::Undo => {
                 let key = self.key(app);
                 let Some(rec) = self.undo.last(&key).cloned() else { return Ok(plan::undo_plan(app, action, None, Ok(()))) };
@@ -625,7 +672,14 @@ impl<P: Platform> Engine<P> {
             _ => {}
         }
         let id = plan::target_of(action);
-        let tree = self.read_for(app, id)?;
+        // a launch starts the app, so there may be nothing to read yet
+        let tree = if matches!(action, Action::Launch { .. }) {
+            Node::new("", "AXApplication")
+        } else {
+            let t = self.read_for(app, id)?;
+            self.charge_read(t.render().len());
+            t
+        };
         let heal = match id.and_then(|id| self.expected(app, id).map(|e| (id, e))) {
             None => Heal::Unchecked,
             Some((id, exp)) => match heal_target(&tree, &exp) {
@@ -634,8 +688,29 @@ impl<P: Platform> Engine<P> {
                 None => Heal::Gone,
             },
         };
+        if self.risky == RiskyMode::Deny {
+            if let Some(why) = self.risky_forecast(app, &tree, action, &heal) {
+                return Ok(Plan::refused(app, action, ErrorCode::RiskyBlocked, format!("{why}; the risky-action gate (--risky deny) would refuse it")));
+            }
+        }
         let facts = Facts { self_heal: self.self_heal, heal, foreground: self.platform.foreground(app, action) };
         Ok(plan::plan(app, &tree, action, &facts))
+    }
+
+    /// What the risky gate would say about `action` on this read, without reading again or counting anything:
+    /// the element it would hit (after self-heal) and the one the agent meant are both judged, as `act` does.
+    fn risky_forecast(&self, app: &str, tree: &Node, action: &Action, heal: &Heal) -> Option<String> {
+        if let Action::Pointer(crate::Pointer::Click { at: Spot::Point { x, y }, button: crate::Button::Left, .. }) = action {
+            return match crate::risky_at_point(tree, *x, *y) {
+                crate::PointRisk::Risky(h) => Some(format!("a click at ({x}, {y}) lands on a control: {}", h.explain())),
+                crate::PointRisk::Unplaced => Some(format!("the app reports no positions, so a click at ({x}, {y}) cannot be judged")),
+                crate::PointRisk::Clear => None,
+            };
+        }
+        let meant = risky_target(action)?;
+        let aimed = match heal { Heal::Moved(new) if self.self_heal => new.as_str(), _ => meant };
+        let meant_hit = self.served.get(&self.key(app)).and_then(|(t, _)| risky_node(t.find_by_id(meant)?));
+        meant_hit.or_else(|| tree.find_by_id(aimed).and_then(risky_node)).map(|h| h.explain())
     }
 }
 
@@ -696,6 +771,7 @@ impl<P: Platform> Engine<P> {
     /// and the report says so; the action's own result and errors are unchanged.
     pub fn act_settled(&mut self, app: &str, action: &Action, cfg: &SettleConfig) -> Result<(Outcome, SettleReport), ErrorCode> {
         if cfg.is_off() { return self.act(app, action).map(|o| (o, SettleReport::off())); }
+        self.refuse_if_stopped()?; // nothing will be done, so there is nothing to listen for
         self.check(app)?; // a blocked app is never subscribed to
         let Some(l) = self.listen(app) else {
             return self.act(app, action).map(|o| (o, SettleReport::unsupported(cfg)));
@@ -2146,5 +2222,186 @@ mod settle_tests {
         let mut e = engine();
         let r = e.settle("App", &quick()).unwrap();
         assert_eq!((r.end, r.events), (SettleEnd::Quiet, 0));
+    }
+}
+
+/// How the features meet: the risky gate on every path that can press, the dry run next to the gate and the
+/// stop, a launch next to a session's own policy. Added by the integration review of the merged branches.
+#[cfg(test)]
+mod integration_tests {
+    use super::*;
+    use crate::{Bounds, Button, FakeMenu, FakePlatform, Pointer, Spot};
+
+    /// A window with a Send button (0.0) and a Save button (0.1) side by side, each with a place on screen.
+    fn placed() -> FakePlatform {
+        let mut win = Node::new("", "AXWindow").with_title("Mail");
+        win.bounds = Some(Bounds::new(0, 0, 400, 300));
+        let mut send = Node::new("", "AXButton").with_title("Send");
+        send.bounds = Some(Bounds::new(10, 10, 80, 30));
+        let mut save = Node::new("", "AXButton").with_title("Save");
+        save.bounds = Some(Bounds::new(110, 10, 80, 30));
+        win.children = vec![send, save];
+        let mut t = Node::new("", "AXApplication").with_children(vec![win]);
+        t.assign_ids();
+        FakePlatform::with_tree("App", t)
+    }
+
+    fn pointer_click(at: Spot) -> Action { Action::Pointer(Pointer::Click { at, button: Button::Left, count: 1 }) }
+    fn el(id: &str) -> Spot { Spot::Element(ElementId(id.into())) }
+    fn pt(x: i32, y: i32) -> Spot { Spot::Point { x, y } }
+
+    fn guarded(p: FakePlatform) -> Engine<FakePlatform> {
+        p.set_frontmost("App"); // pointer actions only go to the app in front
+        Engine::new(p, Policy::deny(vec![])).with_risky(RiskyMode::Deny)
+    }
+
+    // ---- the risky gate must not be bypassed by the other ways to press ----
+
+    #[test]
+    fn a_pointer_click_on_send_is_refused_by_element_and_by_position() {
+        let mut e = guarded(placed());
+        e.tree("App").unwrap();
+        assert_eq!(e.act("App", &pointer_click(el("0.0"))).unwrap_err(), ErrorCode::RiskyBlocked, "by element id");
+        assert!(e.take_detail().unwrap().contains("\"Send\""));
+        assert_eq!(e.act("App", &pointer_click(pt(20, 20))).unwrap_err(), ErrorCode::RiskyBlocked, "by screen position over the Send button");
+        assert_eq!(e.act("App", &Action::Pointer(Pointer::Click { at: pt(20, 20), button: Button::Left, count: 2 })).unwrap_err(), ErrorCode::RiskyBlocked, "a double click is a press too");
+        assert_eq!(e.metrics.risky_blocks, 3);
+        assert_eq!(e.metrics.actions, 0, "nothing reached the platform");
+        // the same clicks on Save, and everything that only moves or looks, still work
+        assert!(e.act("App", &pointer_click(el("0.1"))).is_ok());
+        assert!(e.act("App", &pointer_click(pt(120, 20))).is_ok());
+        assert!(e.act("App", &Action::Pointer(Pointer::Hover { at: pt(20, 20) })).is_ok());
+        assert!(e.act("App", &Action::Pointer(Pointer::Click { at: pt(20, 20), button: Button::Right, count: 1 })).is_ok(), "a right click opens a menu, it does not press");
+    }
+
+    #[test]
+    fn a_point_the_gate_cannot_place_is_refused_rather_than_guessed() {
+        // a backend that gives no positions at all: the gate cannot tell what is under (20, 20)
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_children(vec![Node::new("", "AXButton").with_title("Send")])]);
+        t.assign_ids();
+        let mut e = guarded(FakePlatform::with_tree("App", t));
+        assert_eq!(e.act("App", &pointer_click(pt(20, 20))).unwrap_err(), ErrorCode::RiskyBlocked);
+        assert!(e.take_detail().unwrap().contains("cannot tell"), "the model is told why");
+        // with the gate off the click goes through, as before
+        let mut off = Engine::new(placed(), Policy::deny(vec![]));
+        off.platform.set_frontmost("App");
+        assert!(off.act("App", &pointer_click(pt(20, 20))).is_ok());
+        assert_eq!(off.metrics.risky_reads, 0);
+    }
+
+    #[test]
+    fn a_menu_choice_that_means_delete_is_refused_and_a_save_is_not() {
+        let menus = vec![FakeMenu::menu("File", vec![FakeMenu::item("Save"), FakeMenu::item("Empty Trash…")]), FakeMenu::menu("Edit", vec![FakeMenu::item("Delete")])];
+        let mut e = guarded(FakePlatform::new("App").with_menus(menus));
+        for path in [["File", "Empty Trash…"], ["Edit", "Delete"]] {
+            let a = Action::Menu { path: path.iter().map(|s| s.to_string()).collect() };
+            assert_eq!(e.act("App", &a).unwrap_err(), ErrorCode::RiskyBlocked, "{path:?}");
+            assert!(e.take_detail().is_some());
+        }
+        assert!(e.platform.chosen_menus.borrow().is_empty(), "nothing was chosen");
+        assert!(e.act("App", &Action::Menu { path: vec!["File".into(), "Save".into()] }).is_ok());
+        assert_eq!(e.metrics.risky_blocks, 2);
+        // gate off: allowed
+        let mut off = Engine::new(FakePlatform::new("App").with_menus(vec![FakeMenu::menu("Edit", vec![FakeMenu::item("Delete")])]), Policy::deny(vec![]));
+        assert!(off.act("App", &Action::Menu { path: vec!["Edit".into(), "Delete".into()] }).is_ok());
+    }
+
+    // ---- a dry run says what the real call would say ----
+
+    fn click(id: &str) -> Action { Action::Click(ElementId(id.into())) }
+
+    #[test]
+    fn a_dry_run_forecasts_the_risky_gate_for_every_way_to_press() {
+        let menus = vec![FakeMenu::menu("Edit", vec![FakeMenu::item("Delete"), FakeMenu::item("Copy")])];
+        let mut e = guarded(placed().with_menus(menus));
+        e.tree("App").unwrap();
+        for (a, why) in [
+            (click("0.0"), "press by id"),
+            (Action::Perform(ElementId("0.0".into()), crate::Verb::Focus), "perform"),
+            (pointer_click(el("0.0")), "pointer click by id"),
+            (pointer_click(pt(20, 20)), "pointer click by position"),
+            (Action::Menu { path: vec!["Edit".into(), "Delete".into()] }, "menu"),
+        ] {
+            let p = e.plan("App", &a).unwrap();
+            assert_eq!((p.verdict, p.code.as_deref()), (crate::PlanVerdict::Refused, Some("risky_blocked")), "{why}: {p:?}");
+        }
+        // what would be let through is forecast as such
+        for a in [click("0.1"), pointer_click(pt(120, 20)), Action::Menu { path: vec!["Edit".into(), "Copy".into()] }] {
+            assert_eq!(e.plan("App", &a).unwrap().verdict, crate::PlanVerdict::Would, "{a:?}");
+        }
+        assert_eq!(e.metrics.risky_blocks, 0, "a forecast is not a refusal: nothing is counted");
+        assert_eq!(e.metrics.actions, 0);
+        // with the gate off the same press is forecast as fine
+        let mut off = Engine::new(placed(), Policy::deny(vec![]));
+        assert_eq!(off.plan("App", &click("0.0")).unwrap().verdict, crate::PlanVerdict::Would);
+    }
+
+    #[test]
+    fn a_dry_run_while_stopped_says_stopped() {
+        let mut e = Engine::new(placed(), Policy::deny(vec![]));
+        e.stop();
+        let p = e.plan("App", &click("0.1")).unwrap();
+        assert_eq!((p.verdict, p.code.as_deref()), (crate::PlanVerdict::Refused, Some("stopped")), "{p:?}");
+        assert!(p.render().contains("resume"), "{}", p.render());
+        assert_eq!(e.metrics.stopped_refusals, 0, "a forecast is not a refused action");
+        e.resume();
+        assert_eq!(e.plan("App", &click("0.1")).unwrap().verdict, crate::PlanVerdict::Would);
+    }
+
+    #[test]
+    fn a_dry_run_of_a_launch_does_not_need_the_app_to_be_running() {
+        // "Mail" is not running (the fake only has App): a launch plan must not try to read it
+        let mut e = Engine::new(FakePlatform::new("App"), Policy::deny(vec![]));
+        let p = e.plan("Mail", &Action::Launch { activate: false }).unwrap();
+        assert_eq!(p.verdict, crate::PlanVerdict::Would, "{p:?}");
+        // and a policy block is still a refused plan that was never read
+        let mut e = Engine::new(FakePlatform::new("App"), Policy::deny(vec!["Mail".into()]));
+        assert_eq!(e.plan("Mail", &Action::Launch { activate: false }).unwrap().code.as_deref(), Some("policy_blocked"));
+    }
+
+    #[test]
+    fn a_dry_run_reads_the_app_and_so_counts_against_the_read_budget() {
+        let mut e = Engine::new(placed(), Policy::deny(vec![])).with_budgets(Budgets { read_bytes_per_minute: Some(10), ..Budgets::default() });
+        assert!(e.plan("App", &click("0.1")).is_ok(), "the first read goes through and puts the session in debt");
+        assert_eq!(e.plan("App", &click("0.1")).unwrap_err(), ErrorCode::RateLimited, "a loop of dry runs cannot read without limit");
+        assert!(e.take_detail().unwrap().contains("retry after"));
+    }
+
+    // ---- a launch next to the session's own policy ----
+
+    #[test]
+    fn a_launch_is_checked_against_the_sessions_own_policy_once_it_runs_under_its_real_name() {
+        // the session denies `Code`; it asks for `Visual Studio Code`, which only becomes `Code` once started
+        let p = FakePlatform::new("Visual Studio Code").with_launch_alias("Code");
+        let mut e = Engine::new(p, Policy::deny(vec![]));
+        e.set_actor_policy(Some(Policy::deny(vec!["Code".into()])));
+        assert_eq!(e.act("Visual Studio Code", &Action::Launch { activate: false }).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert_eq!(e.metrics.policy_blocks, 1);
+        // a session with no such deny launches as usual
+        let mut ok = Engine::new(FakePlatform::new("Visual Studio Code").with_launch_alias("Code"), Policy::deny(vec![]));
+        ok.set_actor_policy(Some(Policy::deny(vec!["Mail".into()])));
+        assert!(ok.act("Visual Studio Code", &Action::Launch { activate: false }).is_ok());
+    }
+
+    // ---- the stop next to a settled action ----
+
+    #[test]
+    fn a_stopped_settled_action_is_refused_at_once_without_waiting_to_listen() {
+        let mut e = Engine::new(placed(), Policy::deny(vec![]));
+        e.stop();
+        let t0 = Instant::now();
+        let r = e.act_settled("App", &click("0.1"), &SettleConfig::quiet(2000));
+        assert_eq!(r.err(), Some(ErrorCode::Stopped));
+        assert!(t0.elapsed() < Duration::from_millis(50), "refused before the baseline listen: {:?}", t0.elapsed());
+        assert_eq!(e.metrics.stopped_refusals, 1, "counted once");
+        assert_eq!(e.platform.bus().subscriber_count(), 0);
+    }
+
+    #[test]
+    fn a_refusal_detail_nobody_took_is_not_attached_to_a_later_dry_runs_error() {
+        let mut e = Engine::new(placed(), Policy::deny(vec![]));
+        e.last_detail = Some("retry after 5 ms".into()); // what a read that was refused left behind, unread
+        assert_eq!(e.plan("Nope", &click("0.1")).unwrap_err(), ErrorCode::NotFound);
+        assert_eq!(e.peek_detail(), None, "a dry run starts with no detail of its own");
     }
 }

@@ -199,6 +199,47 @@ pub fn risky_node(n: &Node) -> Option<RiskyHit> {
     })
 }
 
+/// A menu choice, judged by the title of the item chosen (a submenu is never chosen, only opened).
+pub fn risky_title(title: &str) -> Option<RiskyHit> {
+    risky_label(title).map(|rule| RiskyHit { rule, label: title.chars().take(60).collect() })
+}
+
+/// What is under a screen point, as far as the gate can tell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PointRisk {
+    /// The element there (or the control around it) is risky.
+    Risky(RiskyHit),
+    /// Something is there, or nothing is, and none of it is risky.
+    Clear,
+    /// The read has no positions at all, so there is no way to say what a click at the point would press.
+    Unplaced,
+}
+
+/// The elements holding the point, outermost first, ending at the smallest one (as `Node::at_point` picks it).
+fn chain_at(n: &Node, x: i32, y: i32) -> Option<Vec<&Node>> {
+    if !n.bounds.is_none_or(|b| b.contains(x, y)) { return None; }
+    let area = |c: &Vec<&Node>| c.last().and_then(|l| l.bounds).map_or(i64::MAX, |b| i64::from(b.w) * i64::from(b.h));
+    let deeper = n.children.iter().filter_map(|c| chain_at(c, x, y)).min_by_key(area);
+    match deeper {
+        Some(mut d) => { if n.bounds.is_some() { d.insert(0, n); } Some(d) }
+        None => n.bounds.is_some().then(|| vec![n]),
+    }
+}
+
+fn any_bounds(n: &Node) -> bool { n.bounds.is_some() || n.children.iter().any(any_bounds) }
+
+/// Whether a click at a screen point would press something risky: the smallest element there is judged, and
+/// so is each control around it (a button's label can sit in a text child that is what the point lands on).
+pub fn risky_at_point(tree: &Node, x: i32, y: i32) -> PointRisk {
+    if !any_bounds(tree) { return PointRisk::Unplaced; }
+    let Some(chain) = chain_at(tree, x, y) else { return PointRisk::Clear };
+    let last = chain.len() - 1;
+    chain.iter().enumerate().rev()
+        .filter(|(i, n)| *i == last || crate::INTERACTIVE_ROLES.contains(&n.role.as_str()))
+        .find_map(|(_, n)| risky_node(n))
+        .map_or(PointRisk::Clear, PointRisk::Risky)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,5 +376,46 @@ mod tests {
         assert_eq!(RiskyMode::parse("ask"), None);
         assert_eq!(RiskyMode::parse("Deny"), None);
         assert_eq!(RiskyMode::default(), RiskyMode::Allow);
+    }
+
+    // ---- a menu choice, and a click at a point ----
+
+    fn placed(n: Node, x: i32, y: i32, w: i32, h: i32) -> Node { let mut n = n; n.bounds = Some(crate::Bounds::new(x, y, w, h)); n }
+
+    #[test]
+    fn a_menu_choice_is_judged_by_its_title() {
+        assert_eq!(risky_title("Empty Trash…").unwrap().rule, "empty trash");
+        assert_eq!(risky_title("Delete").unwrap().label, "Delete");
+        assert!(risky_title("Save As…").is_none() && risky_title("").is_none());
+        assert_eq!(risky_title(&format!("Send {}", "x".repeat(200))).unwrap().label.chars().count(), 60);
+    }
+
+    #[test]
+    fn a_point_is_judged_by_the_smallest_element_there_and_the_controls_around_it() {
+        // a Send button whose label is a text child, and a Save button beside it
+        let send = placed(Node::new("0.0", "AXButton").with_title("Send"), 10, 10, 80, 30);
+        let unlabelled = placed(Node::new("0.1", "AXButton"), 100, 10, 80, 30)
+            .with_children(vec![placed(Node::new("0.1.0", "AXStaticText").with_value("Delete"), 110, 15, 40, 20)]);
+        let save = placed(Node::new("0.2", "AXButton").with_title("Save"), 200, 10, 80, 30);
+        let icon_in_send = placed(Node::new("0.3", "AXButton").with_title("Post"), 300, 10, 80, 30)
+            .with_children(vec![placed(Node::new("0.3.0", "AXImage"), 310, 15, 10, 10)]);
+        let win = placed(Node::new("0", "AXWindow").with_title("Mail"), 0, 0, 500, 100).with_children(vec![send, unlabelled, save, icon_in_send]);
+        let tree = Node::new("", "AXApplication").with_children(vec![win]);
+        let rule = |x, y| match risky_at_point(&tree, x, y) { PointRisk::Risky(h) => Some(h.rule), _ => None };
+        assert_eq!(rule(20, 20), Some("send"));
+        assert_eq!(rule(120, 20), Some("delete"), "the point lands on the text child, which is the label");
+        assert_eq!(rule(315, 20), Some("post"), "the point lands on an unlabelled image: the button around it is judged");
+        assert_eq!(risky_at_point(&tree, 220, 20), PointRisk::Clear, "Save");
+        assert_eq!(risky_at_point(&tree, 450, 90), PointRisk::Clear, "the window's own empty strip");
+        assert_eq!(risky_at_point(&tree, 900, 900), PointRisk::Clear, "outside everything");
+        // the window titled "Send Message" is structure, not a press
+        let titled = Node::new("", "AXApplication").with_children(vec![placed(Node::new("0", "AXWindow").with_title("Send Message"), 0, 0, 100, 100)]);
+        assert_eq!(risky_at_point(&titled, 5, 5), PointRisk::Clear);
+    }
+
+    #[test]
+    fn a_tree_with_no_positions_cannot_say_what_is_at_a_point() {
+        let tree = Node::new("", "AXApplication").with_children(vec![Node::new("0", "AXWindow").with_children(vec![button("Send")])]);
+        assert_eq!(risky_at_point(&tree, 1, 1), PointRisk::Unplaced);
     }
 }

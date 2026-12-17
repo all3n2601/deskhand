@@ -149,9 +149,10 @@ OPTIONS:
   --allow a,b      only these apps may be touched
   --deny a,b       never touch these apps (wins over --allow)
   --clipboard m    let the agent use the clipboard: read, write or both (default: not at all; the daemon owns it)
-  --risky m        `mcp`/`daemon`: deny = refuse a press or perform on a control labelled Send, Delete, Buy, Pay,
-                   Submit, Post, Transfer, Erase ... (`risky_blocked`); allow = no gate (default). A heuristic on the
-                   label, not a security boundary. There is no `ask` until approvals exist.
+  --risky m        `mcp`/`daemon`: deny = refuse a press, perform, pointer click or menu choice on a control labelled
+                   Send, Delete, Buy, Pay, Submit, Post, Transfer, Erase ... (`risky_blocked`); allow = no gate
+                   (default). A heuristic on the label, not a security boundary. There is no `ask` until approvals
+                   exist. A client of a daemon cannot set it: pass it to `deskhand daemon`.
   --max-actions-per-minute N, --max-read-bytes-per-minute N, --max-focus-steals N
                    `mcp`/`daemon`: per-session limits (off by default). Over one: `rate_limited`, with a retry hint.
   --daemon         send the command to the running daemon (default socket)
@@ -391,6 +392,11 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
     }
+    // these are the daemon's own settings: a client that sent them would be ignored, and the person would
+    // believe a gate was on that is not
+    if cli.remote() && cli.command != Command::Daemon && (cli.risky != deskhand_core::RiskyMode::Allow || !cli.budgets.is_unlimited() || cli.clipboard != deskhand_core::ClipboardMode::Off) {
+        return Err("--risky, the --max-* limits and --clipboard are set by the daemon: pass them to `deskhand daemon`, not to a client of it".into());
+    }
     if cli.remote() && cli.fake && cli.command != Command::Daemon {
         return Err("--fake picks the daemon's backend: pass it to `deskhand daemon`".into());
     }
@@ -412,6 +418,23 @@ mod tests {
         assert_eq!(p("daemon --clipboard both").unwrap().clipboard, deskhand_core::ClipboardMode::ReadWrite);
         assert!(p("mcp --clipboard sometimes").is_err());
         assert!(p("doctor --clipboard read").is_err());
+    }
+
+    #[test]
+    fn a_client_of_the_daemon_cannot_ask_for_a_gate_the_daemon_would_not_apply() {
+        // the daemon owns these: `mcp --daemon --risky deny` would silently run with no gate at all
+        for line in [
+            "mcp --daemon --risky deny", "mcp --socket /tmp/s --risky deny", "mcp --daemon --max-actions-per-minute 5",
+            "mcp --daemon --max-read-bytes-per-minute 1000", "mcp --daemon --max-focus-steals 2", "mcp --daemon --clipboard read",
+        ] {
+            let e = p(line).unwrap_err();
+            assert!(e.contains("daemon"), "{line}: {e}");
+        }
+        // asked of the daemon itself, or of an in-process server, they are fine; and a client without them is
+        assert!(p("daemon --risky deny --max-actions-per-minute 5 --clipboard both").is_ok());
+        assert!(p("mcp --risky deny --clipboard read").is_ok());
+        assert!(p("mcp --daemon").is_ok());
+        assert!(p("daemon --socket /tmp/s --risky deny").is_ok());
     }
 
     #[test]

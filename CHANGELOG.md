@@ -46,6 +46,7 @@ No version has been tagged yet: every crate is still `0.0.1` and the wire protoc
 - The Windows CI job waits for daemon threads to settle before judging a leak ([#14](https://github.com/all3n2601/deskhand/pull/14)).
 
 ### Security
+- Integration review of the merged trust, pointer, menu and dry-run branches: the risky-action gate now also covers pointer clicks (by element id and at a screen point) and menu choices, which bypassed it; `dry_run` forecasts the gate and a stop and counts against the read budget; a launch is re-checked against the session's own policy under the app's real name; `mcp --daemon --risky/--max-*/--clipboard` is refused instead of being silently ignored; text sent as a "key" is not written to the audit log; the Python and TypeScript SDKs know the `conflict`, `stopped`, `risky_blocked` and `rate_limited` codes. After a reconnect only actions that name an element need a fresh read, a read refused by a budget says when to retry, and a dry run of `launch_app` no longer needs the app to be running.
 - The release signing step treats the build job's output as untrusted: strict version pattern, only the two expected binaries as plain Mach-O files, stale archives removed ([#31](https://github.com/all3n2601/deskhand/pull/31)).
 
 [Unreleased]: https://github.com/all3n2601/deskhand/commits/main

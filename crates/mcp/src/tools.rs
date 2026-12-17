@@ -425,6 +425,14 @@ pub(crate) fn explain_with(code: ErrorCode, app: Option<&str>, detail: Option<St
     }
 }
 
+/// A failed call as a tool error, with what the engine can add (when a rate limit lifts, which rule matched).
+/// Every path that can be refused for a reason beyond its code uses this, so a read in debt says when to retry
+/// as plainly as an action does.
+pub(crate) fn fail<B: Backend>(b: &mut B, code: ErrorCode, app: Option<&str>) -> ToolResult {
+    let detail = b.error_detail();
+    ToolResult::err(explain_with(code, app, detail))
+}
+
 pub(crate) fn args<T: for<'de> Deserialize<'de>>(v: &Value) -> Result<T, ToolResult> {
     serde_json::from_value(v.clone()).map_err(|e| ToolResult::err(format!("error: invalid_input: {e}")))
 }
@@ -473,7 +481,7 @@ fn target_id<B: Backend>(b: &mut B, app: &str, id: Option<String>, role: Option<
         (Some(id), _) => Ok(id),
         (None, Some(role)) => match b.tree_view(app, false) {
             Ok(t) => t.find(&role, title).map(|n| n.id.clone()).ok_or_else(|| ToolResult::err(explain(ErrorCode::NotFound, Some(app)))),
-            Err(c) => Err(ToolResult::err(explain(c, Some(app)))),
+            Err(c) => Err(fail(b, c, Some(app))),
         },
         (None, None) => Err(ToolResult::err("error: invalid_input: give an `id`, or a `role` (and optionally `title`)".into())),
     }
@@ -534,7 +542,7 @@ fn dry_run<B: Backend>(b: &mut B, app: &str, action: &Action, ignored: bool) -> 
             ToolResult::ok(text)
         }
         Err(ErrorCode::Unsupported) => ToolResult::err("error: unsupported: this backend cannot do a dry run".into()),
-        Err(c) => ToolResult::err(explain(c, Some(app))),
+        Err(c) => fail(b, c, Some(app)),
     }
 }
 
@@ -763,11 +771,12 @@ fn menu_list<B: Backend>(b: &mut B, app: &str, path: Vec<String>) -> ToolResult 
         // the platform's answer is only a code: walk the path again to say which title failed and what there is
         Err(c @ (ErrorCode::NotFound | ErrorCode::InvalidInput)) => {
             match menu::list(&path, |h: Option<&Vec<String>>| api_menu_level(b, app, h)) {
+                Err(MenuError::Read(c)) => fail(b, c, Some(app)),
                 Err(e) => ToolResult::err(menu_error_text(e, app)),
                 Ok(_) => ToolResult::err(explain(c, Some(app))),
             }
         }
-        Err(c) => ToolResult::err(explain(c, Some(app))),
+        Err(c) => fail(b, c, Some(app)),
     }
 }
 
@@ -778,6 +787,7 @@ fn menu_action<B: Backend>(b: &mut B, app: &str, path: Vec<String>, after: &Afte
     let found = menu::walk(&path, menu::Goal::Choose, |h: Option<&Vec<String>>| api_menu_level(b, app, h));
     match found {
         Ok(f) => run_action(b, app, Action::Menu { path: f.path }, after),
+        Err(MenuError::Read(c)) => fail(b, c, Some(app)),
         Err(e) => ToolResult::err(menu_error_text(e, app)),
     }
 }
@@ -911,6 +921,10 @@ fn run_steps<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
 }
 
 pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<ToolResult> {
+    // an `expect` that nothing will check must not be taken for one that passed (run_steps says the same of a step)
+    if matches!(name, "menu_action" | "undo" | "launch_app" | "activate_app" | "click_at" | "hover" | "drag" | "scroll") && arguments.get("expect").is_some() {
+        return Some(ToolResult::err(format!("error: invalid_input: `expect` cannot be used with `{name}`: check the result with wait_for, or read the app afterwards")));
+    }
     Some(match name {
         "run_steps" => run_steps(b, arguments),
         "wait_for" => conditions::wait_for(b, arguments),
@@ -927,7 +941,7 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
                     }
                     None => ToolResult::ok(format!("nothing in {} at ({}, {}) (the window may be elsewhere, or off this view: try include_menus on read_tree)", shown(&a.app), a.x, a.y)),
                 },
-                Err(c) => ToolResult::err(explain(c, Some(&a.app))),
+                Err(c) => fail(b, c, Some(&a.app)),
             }
         }
         "screenshot" => {
@@ -941,7 +955,7 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
                     r
                 }
                 Ok(_) => ToolResult::err("error: unsupported: unexpected answer".into()),
-                Err(c) => ToolResult::err(explain(c, Some(&a.app))),
+                Err(c) => fail(b, c, Some(&a.app)),
             }
         }
         "clipboard_read" => match b.capability(&deskhand_core::Capability::ClipboardRead) {
@@ -952,14 +966,14 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
                 ToolResult::ok(format!("clipboard, {total} characters{cut}\n{}", quote(&shown)))
             }
             Ok(_) => ToolResult::err("error: unsupported: unexpected answer".into()),
-            Err(c) => ToolResult::err(explain(c, None)),
+            Err(c) => fail(b, c, None),
         },
         "clipboard_write" => {
             let a: ClipWriteArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
             match b.capability(&deskhand_core::Capability::ClipboardWrite { text: a.text }) {
                 Ok(deskhand_core::CapResult::Done { summary, verified }) => ToolResult::ok(format!("{summary} ({})", if verified { "verified" } else { "NOT verified" })),
                 Ok(_) => ToolResult::err("error: unsupported: unexpected answer".into()),
-                Err(c) => ToolResult::err(explain(c, None)),
+                Err(c) => fail(b, c, None),
             }
         }
         "find" => {
@@ -982,7 +996,7 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
                     if more > 0 { out.push(format!("(+{more} more matches; narrow the search or raise limit)")); }
                     ToolResult::ok(out.join("\n"))
                 }
-                Err(c) => ToolResult::err(explain(c, Some(&a.app))),
+                Err(c) => fail(b, c, Some(&a.app)),
             }
         }
         "read_text" => {
@@ -1004,7 +1018,7 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
                     let tail = if end < total { format!("; next offset {end}") } else { "; end of text".to_string() };
                     ToolResult::ok(format!("{} {} characters {off}..{end} of {total}{tail}\n{}", token(&n.role), token(&a.id), quote(&page)))
                 }
-                Err(c) => ToolResult::err(explain(c, Some(&a.app))),
+                Err(c) => fail(b, c, Some(&a.app)),
             }
         }
         "read_tree" => {
@@ -1027,7 +1041,7 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
                     };
                     ToolResult::ok(format!("{head}{body}"))
                 }
-                Err(c) => ToolResult::err(explain(c, Some(&a.app))),
+                Err(c) => fail(b, c, Some(&a.app)),
             }
         }
         "press" => {

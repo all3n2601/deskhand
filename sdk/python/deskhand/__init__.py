@@ -1,9 +1,9 @@
 """Python client for the deskhand daemon. Standard library only."""
 from .client import DEFAULT_CALL_TIMEOUT, MAX_LINE, PROTOCOL_VERSION, Client, Subscription, connect, default_socket_path
 from .errors import (
-    CallTimeoutError, DeskhandError, ErrorCode, ForegroundRequiredError, InvalidInputError, LockedError,
+    CallTimeoutError, ConflictError, DeskhandError, ErrorCode, ForegroundRequiredError, InvalidInputError, LockedError,
     NoLeaseError, NoSessionError, NotFoundError, PermissionDeniedError, PolicyBlockedError, ProtocolError,
-    ProtocolVersionError, UnavailableError, UnsupportedError, UserActiveError, VerifyFailedError,
+    ProtocolVersionError, RateLimitedError, RiskyBlockedError, StoppedError, UnavailableError, UnsupportedError, UserActiveError, VerifyFailedError,
 )
 from .types import Bounds, Check, Done, Event, EventKind, Image, Metrics, Node, Outcome, ServerInfo
 
@@ -15,5 +15,6 @@ __all__ = [
     "ErrorCode", "DeskhandError", "PolicyBlockedError", "PermissionDeniedError", "ForegroundRequiredError",
     "NotFoundError", "UnsupportedError", "VerifyFailedError", "InvalidInputError", "UnavailableError",
     "LockedError", "NoLeaseError", "NoSessionError", "CallTimeoutError", "UserActiveError",
+    "ConflictError", "StoppedError", "RiskyBlockedError", "RateLimitedError",
     "ProtocolVersionError", "ProtocolError",
 ]

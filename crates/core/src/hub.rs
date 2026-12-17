@@ -51,8 +51,10 @@ pub(crate) fn describe(action: &Action) -> String {
         Action::Menu { path } => format!("menu {}", crate::menu::join(&path.iter().map(|t| crate::snippet(t, 60)).collect::<Vec<_>>())),
         Action::Undo => "undo".into(),
         Action::TypeText(t) => format!("type_text ({} chars)", t.chars().count()),
-        // a single character may be part of something typed one key at a time, so it is not written out
-        Action::Key(k) => if k.chars().count() > 1 { format!("key {k}") } else { "key (1 char)".into() },
+        // a single character may be part of something typed one key at a time, so it is not written out; nor is
+        // anything that is not a key name or a chord at all (a caller that sent a password as a "key" over the
+        // wire, where nothing has checked it yet)
+        Action::Key(k) => if k.chars().count() > 1 && crate::parse_chord(k).is_some() { format!("key {k}") } else if k.chars().count() == 1 { "key (1 char)".into() } else { format!("key ({} chars)", k.chars().count()) },
         Action::Pointer(p) => p.describe(),
     }
 }
@@ -576,6 +578,19 @@ mod tests {
     }
 
     #[test]
+    fn a_key_is_audited_by_name_but_text_sent_as_a_key_is_not() {
+        let (mut h, _, log) = hub();
+        let a = open(&mut h, "agent-1");
+        h.lease(&a, "TextEdit", None).unwrap();
+        for k in ["cmd+a", "Return", "h", "hunter2", "correct horse battery staple"] {
+            let _ = h.act(&a, "TextEdit", &Action::Key(k.into()));
+        }
+        let d: Vec<String> = log.records().iter().filter(|r| r.event == "act").filter_map(|r| r.detail.clone()).collect();
+        assert_eq!(d, ["key cmd+a", "key Return", "key (1 char)", "key (7 chars)", "key (28 chars)"]);
+        assert!(!format!("{:?}", log.records()).contains("hunter2"));
+    }
+
+    #[test]
     fn if_the_log_cannot_record_intent_the_action_does_not_run() {
         let (mut h, _, log) = hub();
         let a = open(&mut h, "a");
@@ -739,5 +754,77 @@ mod tests {
         let (mut h, _, _) = hub();
         for i in 0..MAX_SESSIONS { h.open_session(&format!("s{i}"), Policy::deny(vec![])).unwrap(); }
         assert_eq!(h.open_session("one-too-many", Policy::deny(vec![])).unwrap_err(), ErrorCode::Unavailable);
+    }
+
+    // ---- sessions next to the newer features (added by the integration review) ----
+
+    #[test]
+    fn one_sessions_undo_cannot_reach_anothers_change_and_a_closed_session_leaves_none() {
+        let (mut h, _, _) = hub();
+        let (a, b) = (open(&mut h, "a"), open(&mut h, "b"));
+        h.lease(&a, "TextEdit", None).unwrap();
+        h.act(&a, "TextEdit", &append("0.1", "mine")).unwrap();
+        h.release(&a, "TextEdit").unwrap();
+        h.lease(&b, "TextEdit", None).unwrap();
+        assert_eq!(h.act(&b, "TextEdit", &Action::Undo).unwrap_err(), ErrorCode::NotFound, "b has changed nothing in this app");
+        assert_eq!(h.tree(&b, "TextEdit").unwrap().find_by_id("0.1").unwrap().value.as_deref(), Some("mine"));
+        h.release(&b, "TextEdit").unwrap();
+        h.lease(&a, "TextEdit", None).unwrap();
+        assert!(h.act(&a, "TextEdit", &Action::Undo).is_ok(), "a's own change is still a's to undo");
+        // a session that closes takes its undo stack with it: a new one under the same name starts empty
+        h.act(&a, "TextEdit", &append("0.1", "again")).unwrap();
+        h.close_session(&a);
+        let a2 = open(&mut h, "a");
+        h.lease(&a2, "TextEdit", None).unwrap();
+        assert_eq!(h.act(&a2, "TextEdit", &Action::Undo).unwrap_err(), ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn a_launch_that_turns_out_to_be_an_app_the_session_may_not_use_is_refused_by_the_session_policy() {
+        let p = FakePlatform::new("Visual Studio Code").with_launch_alias("Code");
+        let mut h = Hub::new(Engine::new(p, Policy::deny(vec![])), Box::new(ManualClock::new(1_000_000)), Box::new(MemoryLog::new()));
+        let a = h.open_session("a", Policy::deny(vec!["Code".into()])).unwrap();
+        h.lease(&a, "Visual Studio Code", None).unwrap();
+        assert_eq!(h.act(&a, "Visual Studio Code", &Action::Launch { activate: false }).unwrap_err(), ErrorCode::PolicyBlocked);
+        // and the name it now answers to is refused for everything after
+        assert_eq!(h.tree(&a, "Visual Studio Code").unwrap_err(), ErrorCode::PolicyBlocked);
+    }
+
+    #[test]
+    fn a_read_budget_is_per_session_on_every_read_path_and_the_dry_run_is_one_of_them() {
+        use crate::{Budgets, Capability};
+        let clock = ManualClock::new(1_000_000);
+        let engine = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![]))
+            .with_budgets(Budgets { read_bytes_per_minute: Some(10), ..Default::default() }).with_clock(Box::new(clock.clone()));
+        let mut h = Hub::new(engine, Box::new(clock), Box::new(MemoryLog::new()));
+        let (a, b) = (open(&mut h, "a"), open(&mut h, "b"));
+        let shot = Capability::Screenshot { app: "TextEdit".into(), max_side: None };
+        let click = Action::Click(ElementId("0.0".into()));
+        // a goes into debt by a versioned read, and is then refused on each other way to read
+        h.tree_read(&a, "TextEdit", false, None).unwrap();
+        assert_eq!(h.tree_view(&a, "TextEdit", false).unwrap_err(), ErrorCode::RateLimited);
+        assert_eq!(h.tree_read(&a, "TextEdit", false, None).unwrap_err(), ErrorCode::RateLimited);
+        assert_eq!(h.plan(&a, "TextEdit", &click).unwrap_err(), ErrorCode::RateLimited);
+        assert_eq!(h.capability(&a, &shot).unwrap_err(), ErrorCode::RateLimited);
+        // others are untouched on all of them (each read puts its own session in debt, so one session each)
+        let (b2, b3) = (open(&mut h, "b2"), open(&mut h, "b3"));
+        assert!(h.plan(&b, "TextEdit", &click).is_ok(), "b's dry run is its own read");
+        assert!(h.capability(&b2, &shot).is_ok());
+        assert!(h.tree_read(&b3, "TextEdit", false, None).is_ok());
+    }
+
+    #[test]
+    fn a_dry_run_is_audited_as_a_plan_and_never_as_an_act_even_when_it_is_refused() {
+        let log = MemoryLog::new();
+        let engine = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![])).with_risky(crate::RiskyMode::Deny);
+        let mut h = Hub::new(engine, Box::new(ManualClock::new(1_000_000)), Box::new(log.clone()));
+        let a = open(&mut h, "a");
+        h.platform().press_escape_twice();
+        let p = h.plan(&a, "TextEdit", &append("0.1", "private text")).unwrap();
+        assert_eq!(p.code.as_deref(), Some("stopped"));
+        let recs = log.records();
+        assert!(recs.iter().any(|r| r.event == "plan" && r.result == "ok"));
+        assert!(!recs.iter().any(|r| r.event == "act" || r.event == "act.request"), "a forecast is not an act");
+        assert!(!recs.iter().any(|r| r.detail.as_deref().is_some_and(|d| d.contains("private"))), "never the text");
     }
 }

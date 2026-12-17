@@ -22,6 +22,10 @@ class ErrorCode(str, enum.Enum):
     NO_SESSION = "no_session"
     TIMEOUT = "timeout"
     USER_ACTIVE = "user_active"
+    CONFLICT = "conflict"
+    STOPPED = "stopped"
+    RISKY_BLOCKED = "risky_blocked"
+    RATE_LIMITED = "rate_limited"
 
 
 class DeskhandError(Exception):
@@ -101,6 +105,30 @@ class UserActiveError(DeskhandError):
     code = ErrorCode.USER_ACTIVE
 
 
+class ConflictError(DeskhandError):
+    """The app's state does not allow this right now (a disabled menu item, or a value that changed since the
+    change being undone). Nothing was changed."""
+    code = ErrorCode.CONFLICT
+
+
+class StoppedError(DeskhandError):
+    """The person pressed Escape twice: every action is refused until they resume (``deskhand resume``).
+    Reads still work. Do not retry: only the person can lift it."""
+    code = ErrorCode.STOPPED
+
+
+class RiskyBlockedError(DeskhandError):
+    """The daemon's risky-action gate refused a control labelled Send, Delete, Buy and the like. ``data["detail"]``
+    names the rule. Nothing was done; do not look for another way to press it."""
+    code = ErrorCode.RISKY_BLOCKED
+
+
+class RateLimitedError(DeskhandError):
+    """This session is over a budget the person set. ``data["detail"]`` says when to retry, or that waiting
+    will not help. Nothing was done."""
+    code = ErrorCode.RATE_LIMITED
+
+
 class ProtocolVersionError(UnsupportedError):
     """The daemon speaks a protocol major version this SDK does not."""
 
@@ -118,7 +146,7 @@ _BY_CODE: Dict[str, Type[DeskhandError]] = {
     for cls in (
         PolicyBlockedError, PermissionDeniedError, ForegroundRequiredError, NotFoundError, UnsupportedError,
         VerifyFailedError, InvalidInputError, UnavailableError, LockedError, NoLeaseError, NoSessionError,
-        CallTimeoutError, UserActiveError,
+        CallTimeoutError, UserActiveError, ConflictError, StoppedError, RiskyBlockedError, RateLimitedError,
     )
 }
 
