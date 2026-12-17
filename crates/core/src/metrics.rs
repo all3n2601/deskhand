@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 /// Counters the plan's benchmarks read from. Plain integers; the engine owns them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Metrics {
     pub reads: u64,
     pub read_bytes: u64,
@@ -11,6 +12,12 @@ pub struct Metrics {
     pub unverified_actions: u64,
     pub verify_failures: u64,
     pub focus_steals: u64,
+    /// Of `focus_steals`, those noticed only after the action had returned (the app came forward later).
+    pub late_focus_steals: u64,
+    /// Times the previous app was brought back to the front after a steal.
+    pub focus_restored: u64,
+    /// Times bringing it back did not work.
+    pub focus_restore_failures: u64,
     pub policy_blocks: u64,
     /// Audit entries that could not be written after the fact (the action had already run).
     pub audit_failures: u64,

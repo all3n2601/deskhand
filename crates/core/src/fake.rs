@@ -1,4 +1,4 @@
-use crate::{snippet, Action, Check, ElementId, ErrorCode, Event, EventKind, EventSink, Node, Outcome, Platform, Subscription};
+use crate::{snippet, Action, Check, ElementId, ErrorCode, Event, EventKind, EventSink, FocusEvent, Node, Outcome, Platform, Subscription};
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
@@ -48,6 +48,11 @@ pub struct FakePlatform {
     /// After this many successful actions, change the UI once: (acts to wait for, change).
     drift: RefCell<Option<Drift>>,
     acts_done: std::cell::Cell<usize>,
+    /// Focus events the fake will report, and what the engine told it (for tests).
+    focus_script: RefCell<Vec<FocusEvent>>,
+    pub focus_calls: RefCell<Vec<(u64, Option<String>)>>,
+    pub focus_ends: std::cell::Cell<usize>,
+    pub focus_restore_set: std::cell::Cell<Option<bool>>,
     /// Other names the app goes by (the name on its bundle, say).
     aliases: Vec<String>,
 }
@@ -74,8 +79,15 @@ impl FakePlatform {
             drift: RefCell::new(None),
             acts_done: std::cell::Cell::new(0),
             aliases: vec![],
+            focus_script: RefCell::new(vec![]),
+            focus_calls: RefCell::new(vec![]),
+            focus_ends: std::cell::Cell::new(0),
+            focus_restore_set: std::cell::Cell::new(None),
         }
     }
+
+    /// Have the fake's focus watch report this the next time the engine asks.
+    pub fn queue_focus_event(&self, e: FocusEvent) { self.focus_script.borrow_mut().push(e); }
 
     /// The app is also known by this name (as `Microsoft Teams` is for the process `MSTeams`).
     pub fn with_alias(mut self, alias: &str) -> Self { self.aliases.push(alias.to_string()); self }
@@ -111,6 +123,13 @@ impl FakePlatform {
 }
 
 impl Platform for FakePlatform {
+    fn focus_begin(&self, _app: &str, seq: u64, before: Option<&str>) {
+        self.focus_calls.borrow_mut().push((seq, before.map(String::from)));
+    }
+    fn focus_end(&self) { self.focus_ends.set(self.focus_ends.get() + 1); }
+    fn focus_events(&self) -> Vec<FocusEvent> { std::mem::take(&mut *self.focus_script.borrow_mut()) }
+    fn set_focus_restore(&self, on: bool) { self.focus_restore_set.set(Some(on)); }
+
     fn aliases(&self, app: &str) -> Vec<String> {
         if app == self.app { self.aliases.clone() } else { vec![] }
     }

@@ -246,7 +246,7 @@ impl<P: Platform> Hub<P> {
 
     pub fn metrics(&mut self, sid: &str) -> Result<Metrics, ErrorCode> {
         self.session(sid)?;
-        Ok(self.engine.metrics.clone())
+        Ok(self.engine.metrics_now())
     }
 }
 

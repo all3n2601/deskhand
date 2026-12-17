@@ -2,7 +2,7 @@
 //! Element ids are child-index paths from the app root, e.g. "0.2.1".
 use deskhand_core::{Action, Check, ErrorCode, Node, Outcome, Platform};
 #[cfg(target_os = "macos")]
-use deskhand_core::{child_id, parse_path, snippet, ElementId, Event, EventKind, EventSink, Subscription};
+use deskhand_core::{child_id, parse_path, snippet, ElementId, Event, EventKind, EventSink, FocusEvent, Subscription};
 
 /// Safety valve: stop walking after this many nodes (huge web views).
 #[cfg(target_os = "macos")]
@@ -136,6 +136,48 @@ mod ax {
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> Ref;
+    }
+
+    /// Seconds since the user last touched the keyboard or mouse (any input event, as the hardware
+    /// reports it). Accessibility actions are not input events and do not reset it: measured, 0 resets
+    /// in 12 actions against 0 in 12 samples with no action.
+    pub fn user_idle_secs() -> Option<f64> {
+        const HID_SYSTEM_STATE: i32 = 1;
+        const ANY_INPUT_EVENT: u32 = u32::MAX;
+        let s = unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, ANY_INPUT_EVENT) };
+        (s.is_finite() && s >= 0.0).then_some(s)
+    }
+
+    /// Owner of the topmost ordinary window on screen: the app a person would say is in front. The
+    /// system-wide accessibility read above fails for some apps (error -25204 with an Electron app in
+    /// front), and this works for them. About 1 ms; needs no permission for owner pids.
+    pub fn front_window_owner_pid() -> Option<i32> {
+        use core_foundation::dictionary::CFDictionary;
+        use core_foundation::number::CFNumber;
+        const ON_SCREEN_ONLY: u32 = 1;
+        const EXCLUDE_DESKTOP_ELEMENTS: u32 = 16;
+        let list = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP_ELEMENTS, 0) };
+        if list.is_null() { return None; }
+        let list = unsafe { CFArray::<*const c_void>::wrap_under_create_rule(list as _) };
+        let (k_layer, k_pid) = (CFString::new("kCGWindowLayer"), CFString::new("kCGWindowOwnerPID"));
+        let number = |d: &CFDictionary<*const c_void, *const c_void>, k: &CFString| -> Option<i32> {
+            let v = d.find(k.as_concrete_TypeRef() as *const c_void)?;
+            unsafe { CFNumber::wrap_under_get_rule(*v as _) }.to_i32()
+        };
+        for i in 0..list.len() {
+            let d = unsafe { CFDictionary::<*const c_void, *const c_void>::wrap_under_get_rule(*list.get(i)? as _) };
+            if number(&d, &k_layer) == Some(0) { return number(&d, &k_pid).filter(|p| *p > 0); }
+        }
+        None
+    }
+
+    pub fn set_bool(el: &CFType, name: &str, v: bool) -> bool {
+        use core_foundation::boolean::CFBoolean;
+        let key = CFString::new(name);
+        let val = if v { CFBoolean::true_value() } else { CFBoolean::false_value() };
+        unsafe { AXUIElementSetAttributeValue(el.as_CFTypeRef(), key.as_CFTypeRef(), val.as_CFTypeRef()) == 0 }
     }
 
     pub fn trusted() -> bool { unsafe { AXIsProcessTrusted() } }
@@ -306,15 +348,20 @@ mod ax {
     }
 }
 
-/// Parse `lsappinfo info -only name <asn>` output, e.g. `"Hearth" ASN:0x0-0x3f4df4a: (in front)`,
-/// into `Hearth [ASN:0x0-0x3f4df4a:]`. The ASN is the identity (it is what makes two
-/// readings comparable); the name is for humans and may be `?`.
+/// Parse `lsappinfo info -only name -only pid <asn>` output, e.g.
+/// `"Hearth" ASN:0x0-0x3f4df4a: (in front) ... pid = 412 ...`, into `Hearth [pid 412]`, the same form the
+/// faster paths give. Without a pid it falls back to `Hearth [ASN:0x0-0x3f4df4a:]`, which still tells two
+/// readings apart but cannot be brought back to the front. The name is for humans and may be `?`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_front(asn: &str, info: &str) -> Option<String> {
     let asn = asn.trim();
     if !asn.starts_with("ASN:") { return None; }
     let name = info.trim_start().strip_prefix('"').and_then(|r| r.split_once('"')).map(|(n, _)| n).unwrap_or("?");
-    Some(format!("{name} [{asn}]"))
+    let pid = info.split_once("pid = ").and_then(|(_, r)| r.split_whitespace().next()).and_then(|p| p.parse::<i32>().ok()).filter(|p| *p > 0);
+    Some(match pid {
+        Some(p) => format!("{name} [pid {p}]"),
+        None => format!("{name} [{asn}]"),
+    })
 }
 
 /// Full path of a process's executable.
@@ -348,10 +395,83 @@ fn bundle_names(path: &str) -> Vec<String> {
 /// `lsappinfo` (two subprocesses, about 8 ms) is the fallback when that read is refused.
 #[cfg(target_os = "macos")]
 fn frontmost_app() -> Option<String> {
-    if let Some(pid) = ax::focused_app_pid() {
+    // fast to slow: the accessibility server, the window list (for apps whose accessibility read fails),
+    // then `lsappinfo`
+    if let Some(pid) = ax::focused_app_pid().or_else(ax::front_window_owner_pid) {
         return Some(format!("{} [pid {pid}]", exe_name(pid).unwrap_or_else(|| "?".into())));
     }
     frontmost_via_lsappinfo()
+}
+
+/// The pid in a `name [pid N]` identity, as `frontmost_app` writes it (the `lsappinfo` fallback names an
+/// ASN instead, which cannot be brought forward this way).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn pid_from_identity(identity: &str) -> Option<i32> {
+    identity.rsplit_once(" [pid ")?.1.strip_suffix(']')?.parse().ok().filter(|p| *p > 0)
+}
+
+/// Bring the app named by a frontmost identity back to the front, through its accessibility `AXFrontmost`
+/// attribute (no subprocess, no extra framework). True if the app accepted.
+#[cfg(target_os = "macos")]
+fn bring_to_front(identity: &str) -> bool {
+    let Some(pid) = pid_from_identity(identity) else { return false };
+    ax::app_root(pid).is_some_and(|app| ax::set_bool(&app, "AXFrontmost", true))
+}
+
+/// The thread that watches the front app while an action's window is open, and acts on the `FocusWatch`'s
+/// commands. It sleeps until an action begins and goes back to sleep when the window closes, so an idle
+/// daemon spends nothing on it.
+#[cfg(target_os = "macos")]
+mod focus_monitor {
+    use super::{bring_to_front, frontmost_app, ax};
+    use deskhand_core::{FocusCommand, FocusWatch};
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+    use std::time::{Duration, Instant};
+
+    /// How often the front app is read while a window is open. Each read is a sub-millisecond in-process call.
+    const SAMPLE: Duration = Duration::from_millis(15);
+
+    pub struct Monitor {
+        pub watch: Mutex<FocusWatch>,
+        cv: Condvar,
+    }
+
+    static MONITOR: OnceLock<Arc<Monitor>> = OnceLock::new();
+
+    pub fn get() -> &'static Arc<Monitor> {
+        MONITOR.get_or_init(|| {
+            let m = Arc::new(Monitor { watch: Mutex::new(FocusWatch::new(false)), cv: Condvar::new() });
+            let t = Arc::clone(&m);
+            let _ = std::thread::Builder::new().name("deskhand-focus".into()).spawn(move || run(t));
+            m
+        })
+    }
+
+    pub fn existing() -> Option<&'static Arc<Monitor>> { MONITOR.get() }
+
+    impl Monitor {
+        pub fn lock(&self) -> MutexGuard<'_, FocusWatch> { self.watch.lock().unwrap_or_else(|p| p.into_inner()) }
+        pub fn wake(&self) { self.cv.notify_all(); }
+    }
+
+    fn run(m: Arc<Monitor>) {
+        loop {
+            {
+                let mut g = m.lock();
+                while !g.is_active(Instant::now()) {
+                    g = m.cv.wait(g).unwrap_or_else(|p| p.into_inner());
+                }
+            }
+            std::thread::sleep(SAMPLE);
+            let front = frontmost_app();
+            let idle = ax::user_idle_secs().map(Duration::from_secs_f64);
+            let cmd = m.lock().sample(Instant::now(), front.as_deref(), idle);
+            if let Some(FocusCommand::Restore(who)) = cmd {
+                let ok = bring_to_front(&who);
+                m.lock().restore_result(ok);
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -361,7 +481,7 @@ fn frontmost_via_lsappinfo() -> Option<String> {
         o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
     };
     let asn = run(&["front"])?;
-    let info = run(&["info", "-only", "name", asn.trim()]).unwrap_or_default();
+    let info = run(&["info", "-only", "name", "-only", "pid", asn.trim()]).unwrap_or_default();
     parse_front(&asn, &info)
 }
 
@@ -659,6 +779,22 @@ impl Platform for MacPlatform {
 
     fn frontmost(&self) -> Option<String> { frontmost_app() }
 
+    fn focus_begin(&self, app: &str, seq: u64, before: Option<&str>) {
+        let m = focus_monitor::get();
+        m.lock().begin(seq, app, before, std::time::Instant::now());
+        m.wake();
+    }
+
+    fn focus_end(&self) {
+        if let Some(m) = focus_monitor::existing() { m.lock().end(std::time::Instant::now()); }
+    }
+
+    fn focus_events(&self) -> Vec<FocusEvent> {
+        focus_monitor::existing().map(|m| m.lock().take_events()).unwrap_or_default()
+    }
+
+    fn set_focus_restore(&self, on: bool) { focus_monitor::get().lock().set_restore(on); }
+
     /// The names on the app's bundle, so a rule written with the name a person uses also covers the
     /// process (a deny on `Microsoft Teams` must stop `MSTeams`).
     fn aliases(&self, app: &str) -> Vec<String> {
@@ -721,9 +857,11 @@ mod tests {
     }
 
     #[test]
-    fn parse_front_uses_the_asn_as_identity() {
-        let info = "\"Hearth\" ASN:0x0-0x3f4df4a: (in front) \n    bundleID=[ NULL ]\n";
-        assert_eq!(parse_front("ASN:0x0-0x3f4df4a:\n", info).as_deref(), Some("Hearth [ASN:0x0-0x3f4df4a:]"));
+    fn parse_front_gives_name_and_pid_and_falls_back_to_the_asn() {
+        let info = "\"Hearth\" ASN:0x0-0x3f4df4a: (in front) \n    bundleID=[ NULL ]\n    pid = 412 !cgsConnection type=[ NULL ]\n";
+        assert_eq!(parse_front("ASN:0x0-0x3f4df4a:\n", info).as_deref(), Some("Hearth [pid 412]"), "same form as the fast paths");
+        let no_pid = "\"Hearth\" ASN:0x0-0x3f4df4a: (in front) \n    bundleID=[ NULL ]\n";
+        assert_eq!(parse_front("ASN:0x0-0x3f4df4a:\n", no_pid).as_deref(), Some("Hearth [ASN:0x0-0x3f4df4a:]"));
         assert_eq!(parse_front("ASN:0x0-0x1:", "").as_deref(), Some("? [ASN:0x0-0x1:]"));
         assert_eq!(parse_front("", "x"), None);
         assert_eq!(parse_front("garbage", "x"), None);
@@ -770,6 +908,45 @@ mod tests {
         // a scroll area larger than the window is cut to the window
         let big = Rect { x: -50.0, y: -50.0, w: 2000.0, h: 2000.0 };
         assert_eq!(clip_for_children(2, "AXScrollArea", Some(big), in_window), Some(win));
+    }
+
+    #[test]
+    fn the_pid_comes_out_of_a_frontmost_identity_and_nothing_else_does() {
+        assert_eq!(pid_from_identity("Notes [pid 412]"), Some(412));
+        assert_eq!(pid_from_identity("Google Chrome [pid 977]"), Some(977));
+        assert_eq!(pid_from_identity("Weird [pid 1] name [pid 55]"), Some(55));
+        assert_eq!(pid_from_identity("Hearth [ASN:0x0-0x3f4df4a:]"), None, "the lsappinfo form cannot be brought forward");
+        assert_eq!(pid_from_identity("Notes [pid 0]"), None);
+        assert_eq!(pid_from_identity("Notes [pid x]"), None);
+        assert_eq!(pid_from_identity("Notes"), None);
+    }
+
+    /// Manual: pulls Finder in front of whatever is there, then brings that back through `AXFrontmost`,
+    /// printing how long each step takes. Visible on screen, so not part of a normal run:
+    /// `cargo test -p deskhand-platform-macos -- --ignored --nocapture bring_back`
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn bring_back_the_previous_app_through_axfrontmost() {
+        let original = frontmost_app().expect("a frontmost app");
+        eprintln!("front now: {original}");
+        let _ = std::process::Command::new("osascript").args(["-e", "tell application \"Finder\" to activate"]).status();
+        let t = std::time::Instant::now();
+        while frontmost_app().as_deref() == Some(original.as_str()) && t.elapsed().as_secs() < 3 { std::thread::sleep(std::time::Duration::from_millis(10)); }
+        eprintln!("Finder in front after {} ms: {:?}", t.elapsed().as_millis(), frontmost_app());
+        let t = std::time::Instant::now();
+        let accepted = bring_to_front(&original);
+        eprintln!("bring_to_front returned {accepted} after {} ms", t.elapsed().as_millis());
+        while frontmost_app().as_deref() != Some(original.as_str()) && t.elapsed().as_secs() < 4 { std::thread::sleep(std::time::Duration::from_millis(10)); }
+        eprintln!("front is {:?} after {} ms", frontmost_app(), t.elapsed().as_millis());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn user_idle_time_is_readable() {
+        let s = ax::user_idle_secs().expect("the HID idle time");
+        assert!((0.0..10.0 * 365.0 * 86_400.0).contains(&s));
     }
 
     #[test]

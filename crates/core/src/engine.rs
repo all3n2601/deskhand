@@ -1,4 +1,4 @@
-use crate::{Action, Api, Check, ElementId, ErrorCode, Metrics, Node, Outcome, PixelProvider, Platform, Policy};
+use crate::{Action, Api, Check, ElementId, ErrorCode, FocusEvent, Metrics, Node, Outcome, PixelProvider, Platform, Policy};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -11,6 +11,12 @@ pub struct Engine<P: Platform> {
     self_heal: bool,
     /// How long to wait after a press before looking at the frontmost app once more (0 = do not).
     focus_settle: Duration,
+    /// Numbers actions, so the platform can say which one a focus event belongs to.
+    act_seq: u64,
+    /// Actions whose steal was already counted when the action returned (so a later event is not a second one).
+    counted_steals: Vec<u64>,
+    /// What the focus watch saw since the last result, to be told with the next one.
+    focus_notes: Vec<String>,
     /// The last tree this engine served for each app: what an id was *supposed* to mean.
     served: HashMap<(String, String), (Node, bool)>,
     /// Whose reads `served` keeps apart: the daemon sets this to the session before each call, so one
@@ -45,7 +51,7 @@ fn look_alikes<'a>(tree: &'a Node, role: &str, title: &str) -> Vec<(&'a Node, Ve
 
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
-        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, served: HashMap::new(), actor: String::new(), pixels: None }
+        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], focus_notes: vec![], served: HashMap::new(), actor: String::new(), pixels: None }
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -62,6 +68,41 @@ impl<P: Platform> Engine<P> {
     /// agent meant has moved, act on it where it is now. Costs one extra tree read per action.
     /// Never guesses: if the element is gone or several candidates fit equally well, the action is refused.
     pub fn with_self_heal(mut self, on: bool) -> Self { self.self_heal = on; self }
+
+    /// Turn focus restore on or off: after an action pulls another app to the front, bring the previous
+    /// one back (only if the user has not touched the keyboard or mouse since). Backends that cannot
+    /// watch the front ignore it.
+    pub fn with_focus_restore(self, on: bool) -> Self {
+        if on { self.platform.set_focus_restore(true); }
+        self
+    }
+
+    /// Collect what the platform's focus watch saw since last time: count it, and keep a note to say.
+    fn absorb_focus(&mut self) {
+        let plain = |s: &str| s.split_once(" [").map_or(s, |(n, _)| n).to_string();
+        for e in self.platform.focus_events() {
+            match e {
+                FocusEvent::Stolen { seq, from, to, after_ms, .. } => {
+                    if !self.counted_steals.contains(&seq) {
+                        self.metrics.focus_steals += 1;
+                        if after_ms > 0 { self.metrics.late_focus_steals += 1; }
+                        self.counted_steals.push(seq);
+                        if self.counted_steals.len() > 64 { self.counted_steals.remove(0); }
+                    }
+                    self.focus_notes.push(format!("{} came to the front {after_ms} ms after the previous action (it had been {})", plain(&to), plain(&from)));
+                }
+                FocusEvent::Restored { to, .. } => {
+                    self.metrics.focus_restored += 1;
+                    self.focus_notes.push(format!("the front was handed back to {}", plain(&to)));
+                }
+                FocusEvent::RestoreFailed { to, .. } => {
+                    self.metrics.focus_restore_failures += 1;
+                    self.focus_notes.push(format!("could not hand the front back to {}", plain(&to)));
+                }
+                FocusEvent::UserTookOver { .. } => {}
+            }
+        }
+    }
 
     /// After a press that did not visibly change which app is in front, wait this long and look once more.
     /// Some apps pull themselves forward a moment after the press returns, and the check made right away
@@ -173,7 +214,11 @@ impl<P: Platform> Engine<P> {
             }
         }
         let action = &action;
+        self.absorb_focus(); // what the last action's window saw, now that it is over
         let before = self.platform.frontmost();
+        self.act_seq += 1;
+        let seq = self.act_seq;
+        self.platform.focus_begin(app, seq, before.as_deref());
         let t0 = Instant::now();
         let result = self.platform.act(app, action);
         let ms = t0.elapsed().as_millis() as u64;
@@ -182,17 +227,23 @@ impl<P: Platform> Engine<P> {
             std::thread::sleep(self.focus_settle);
             after = self.platform.frontmost();
         }
+        self.platform.focus_end();
 
         self.metrics.actions += 1;
         self.metrics.action_ms += ms;
         let stolen = matches!((&before, &after), (Some(b), Some(a)) if a != b);
         if stolen {
             self.metrics.focus_steals += 1;
+            self.counted_steals.push(seq);
         }
+        let notes = std::mem::take(&mut self.focus_notes);
         match result {
             Ok(mut o) => {
                 o.elapsed_ms = ms;
                 o.focus_stolen = stolen;
+                if !notes.is_empty() {
+                    o.summary = format!("{} [focus: {}]", o.summary, notes.join("; "));
+                }
                 if let Some(old) = healed_from {
                     o.summary = format!("{} (healed from {old})", o.summary);
                     o.healed_from = Some(old);
@@ -217,11 +268,17 @@ impl<P: Platform> Api for Engine<P> {
     fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> { Engine::tree_view(self, app, menus) }
     fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { Engine::act(self, app, action) }
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Ok(self.platform.diagnostics()) }
-    fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Ok(self.metrics.clone()) }
+    fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Ok(self.metrics_now()) }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { Engine::apps(self) }
 }
 
 impl<P: Platform> Engine<P> {
+    /// The counters, including focus events that arrived since the last call.
+    pub fn metrics_now(&mut self) -> Metrics {
+        self.absorb_focus();
+        self.metrics.clone()
+    }
+
     /// The backend's running apps minus the ones the policy blocks, so an agent is never offered a
     /// name it could not use.
     pub fn apps(&mut self) -> Result<Vec<String>, ErrorCode> {
@@ -353,6 +410,59 @@ mod heal_tests {
         let p = FakePlatform::new("Zen Helper").with_alias("Zen").with_alias("Zen Helper");
         let mut e = Engine::new(p, Policy::deny(vec!["Zen".into()]));
         assert_eq!(e.tree("Zen Helper").unwrap_err(), ErrorCode::PolicyBlocked);
+    }
+
+    fn stolen(seq: u64, after_ms: u64) -> FocusEvent {
+        FocusEvent::Stolen { seq, app: "Zen".into(), from: "Notes [pid 5]".into(), to: "Zen [pid 9]".into(), after_ms }
+    }
+
+    #[test]
+    fn the_engine_tells_the_platform_when_an_action_starts_and_ends_and_who_was_in_front() {
+        let mut e = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![]));
+        e.act("TextEdit", &click("0.0")).unwrap();
+        e.act("TextEdit", &click("0.0")).unwrap();
+        assert_eq!(*e.platform.focus_calls.borrow(), vec![(1, Some("Terminal".to_string())), (2, Some("Terminal".to_string()))]);
+        assert_eq!(e.platform.focus_ends.get(), 2);
+        let e = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![])).with_focus_restore(true);
+        assert_eq!(e.platform.focus_restore_set.get(), Some(true));
+    }
+
+    #[test]
+    fn a_late_steal_the_platform_saw_is_counted_once_and_told_with_the_next_result() {
+        let mut e = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![]));
+        let first = e.act("TextEdit", &click("0.0")).unwrap();
+        assert!(!first.summary.contains("[focus:"), "{}", first.summary);
+        e.platform.queue_focus_event(stolen(1, 140));
+        e.platform.queue_focus_event(FocusEvent::Restored { seq: 1, to: "Notes [pid 5]".into() });
+        let second = e.act("TextEdit", &click("0.0")).unwrap();
+        assert!(second.summary.contains("[focus: Zen came to the front 140 ms after the previous action (it had been Notes); the front was handed back to Notes]"), "{}", second.summary);
+        assert_eq!((e.metrics.focus_steals, e.metrics.late_focus_steals, e.metrics.focus_restored), (1, 1, 1));
+        // told once, not on every result after
+        assert!(!e.act("TextEdit", &click("0.0")).unwrap().summary.contains("[focus:"));
+    }
+
+    #[test]
+    fn a_steal_seen_when_the_action_returned_is_not_counted_again_when_the_platform_reports_it() {
+        let mut p = FakePlatform::new("TextEdit");
+        p.steal_focus = true;
+        let mut e = Engine::new(p, Policy::deny(vec![]));
+        assert!(e.act("TextEdit", &click("0.0")).unwrap().focus_stolen);
+        assert_eq!(e.metrics.focus_steals, 1);
+        e.platform.queue_focus_event(stolen(1, 0));
+        assert_eq!(e.metrics_now().focus_steals, 1, "the same steal, counted once");
+        assert_eq!(e.metrics.late_focus_steals, 0);
+    }
+
+    #[test]
+    fn failed_restores_are_counted_and_a_user_takeover_is_silent() {
+        let mut e = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![]));
+        e.platform.queue_focus_event(FocusEvent::RestoreFailed { seq: 1, to: "Notes".into() });
+        e.platform.queue_focus_event(FocusEvent::UserTookOver { seq: 2 });
+        let m = e.metrics_now();
+        assert_eq!((m.focus_restore_failures, m.focus_steals), (1, 0));
+        let o = e.act("TextEdit", &click("0.0")).unwrap();
+        assert!(o.summary.contains("could not hand the front back to Notes"), "{}", o.summary);
+        assert!(!o.summary.contains("user"), "{}", o.summary);
     }
 
     #[test]

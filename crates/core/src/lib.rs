@@ -6,6 +6,7 @@ mod engine;
 mod error;
 mod events;
 mod fake;
+mod focus;
 mod hub;
 mod metrics;
 mod outcome;
@@ -19,6 +20,7 @@ pub use engine::Engine;
 pub use error::ErrorCode;
 pub use events::{Event, EventKind, EventQueue, EventSink, Item, Subscription};
 pub use fake::{FakeBus, FakePlatform};
+pub use focus::{FocusCommand, FocusEvent, FocusWatch, GRACE as FOCUS_GRACE};
 pub use hub::{Hub, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
 pub use metrics::Metrics;
 pub use outcome::{Check, Outcome};
@@ -66,6 +68,15 @@ pub trait Platform {
     /// outermost first, so the LAST is the app's own). A deny is checked against all of them; an allow
     /// only against the last. Default: none known.
     fn aliases(&self, _app: &str) -> Vec<String> { vec![] }
+    /// Focus protection. A backend that can watch the front app cheaply keeps a `FocusWatch`: the engine
+    /// says when an action starts (`focus_begin`, with who is in front) and when it returns (`focus_end`),
+    /// the backend samples the front for a while after and may hand it back, and the engine collects
+    /// what happened with `focus_events`. Defaults do nothing, so a backend that cannot is unaffected.
+    fn focus_begin(&self, _app: &str, _seq: u64, _before: Option<&str>) {}
+    fn focus_end(&self) {}
+    fn focus_events(&self) -> Vec<FocusEvent> { vec![] }
+    /// Whether to bring the previous app back after a steal (default: only report).
+    fn set_focus_restore(&self, _on: bool) {}
     /// Name of the app that currently has focus, if the backend can tell.
     fn frontmost(&self) -> Option<String> { None }
     /// Start delivering this app's change events to `sink` until the `Subscription` is dropped.
