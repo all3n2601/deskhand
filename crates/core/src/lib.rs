@@ -32,6 +32,9 @@ pub struct ElementId(pub String);
 pub enum Action {
     Click(ElementId),
     AppendText(ElementId, String),
+    /// Replace the element's whole value, then read it back to check. Where a backend cannot, it says
+    /// `Unsupported` rather than approximating.
+    SetValue(ElementId, String),
 }
 
 /// Supplies elements for apps whose accessibility tree is empty (games, canvases, some Electron

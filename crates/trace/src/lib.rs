@@ -36,6 +36,7 @@ impl Header {
 pub enum TraceAction {
     Click { id: String },
     AppendText { id: String, text: String },
+    SetValue { id: String, text: String },
 }
 
 impl From<&Action> for TraceAction {
@@ -43,6 +44,7 @@ impl From<&Action> for TraceAction {
         match a {
             Action::Click(ElementId(id)) => Self::Click { id: id.clone() },
             Action::AppendText(ElementId(id), text) => Self::AppendText { id: id.clone(), text: text.clone() },
+            Action::SetValue(ElementId(id), text) => Self::SetValue { id: id.clone(), text: text.clone() },
         }
     }
 }
@@ -52,6 +54,7 @@ impl From<&TraceAction> for Action {
         match a {
             TraceAction::Click { id } => Action::Click(ElementId(id.clone())),
             TraceAction::AppendText { id, text } => Action::AppendText(ElementId(id.clone()), text.clone()),
+            TraceAction::SetValue { id, text } => Action::SetValue(ElementId(id.clone()), text.clone()),
         }
     }
 }
@@ -111,7 +114,7 @@ impl Trace {
     pub fn redacted(&self) -> Trace {
         let steps = self.steps.iter().map(|s| {
             let mut s = s.clone();
-            if let Op::Act { action: TraceAction::AppendText { text, .. }, .. } = &mut s.op {
+            if let Op::Act { action: TraceAction::AppendText { text, .. } | TraceAction::SetValue { text, .. }, .. } = &mut s.op {
                 *text = format!("<redacted: {} chars>", text.chars().count());
             }
             if let Res::Ok(v) = &mut s.result { redact_json(v); }

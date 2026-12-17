@@ -233,6 +233,20 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
                     Err(ErrorCode::VerifyFailed)
                 }
             }
+            Action::SetValue(ElementId(id), text) => {
+                let el = self.resolve(app, id)?;
+                if !self.uia.can_value(&el) || self.uia.is_password(&el) {
+                    return Err(ErrorCode::Unsupported);
+                }
+                let before = self.uia.value(&el).unwrap_or_default();
+                self.uia.set_value(&el, text)?;
+                let after = self.uia.value(&el).unwrap_or_default();
+                if after == *text {
+                    Ok(Outcome::new(format!("set {id}; verified"), true).with_diff(snippet(&before, 200), snippet(&after, 200)))
+                } else {
+                    Err(ErrorCode::VerifyFailed)
+                }
+            }
         }
     }
 
