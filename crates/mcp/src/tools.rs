@@ -354,6 +354,9 @@ pub fn list() -> Value {
         }
     ]);
     tools.as_array_mut().unwrap().extend(rest.as_array().unwrap().iter().cloned());
+    // ---- wave2/browser: tabs, navigation, forms, keys and pictures (see browser_tools.rs) ----
+    tools.as_array_mut().unwrap().extend(crate::browser_tools::list().as_array().unwrap().iter().cloned());
+    // ---- end wave2/browser ----
     tools
 }
 
@@ -590,6 +593,13 @@ fn run_action<B: Backend>(b: &mut B, app: &str, action: Action, after: &After) -
         }
         Err(c) => { let d = b.error_detail(); let why = (after.why)(c, Some(app)); ToolResult::err(match d { Some(d) => format!("{why}. Detail: {d}"), None => why }) }
     }
+}
+
+/// wave2/browser: `run_action` with nothing after it but the outcome, and its own words for a refusal.
+pub(crate) fn run_action_plain<B: Backend>(b: &mut B, app: &str, action: Action, why: fn(ErrorCode, Option<&str>) -> String) -> ToolResult {
+    let mut after = After::none();
+    after.why = why;
+    run_action(b, app, action, &after)
 }
 
 /// `run_action`, or with `dry` only the plan of it: nothing is waited for or checked either.
@@ -912,6 +922,7 @@ fn run_steps<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
 
 pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<ToolResult> {
     Some(match name {
+        n if crate::browser_tools::NAMES.contains(&n) => return crate::browser_tools::call(b, n, arguments), // wave2/browser
         "run_steps" => run_steps(b, arguments),
         "wait_for" => conditions::wait_for(b, arguments),
         "element_at" => {

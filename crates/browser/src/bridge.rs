@@ -1,10 +1,10 @@
 //! The daemon's end of the bridge: a socket that browser hosts connect to, and a per-browser
 //! connection that turns "ask the extension" into a blocking call with a timeout.
 use crate::site::SitePolicy;
-use deskhand_core::{ErrorCode, Event, EventKind, EventSink, Subscription};
+use deskhand_core::{ErrorCode, Event, EventKind, EventSink, Subscription, TabOwner};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use deskhand_rpc::{Listener, Stream};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -38,6 +38,15 @@ pub struct Tab {
 
 type Pending = Result<Value, String>;
 
+/// The tabs the agent works in (wave2/browser). A tab it opened is `created`; a tab of the person's that it
+/// took over with `select_tab` is `adopted`. `current` is the one `tree` reads and keys and navigation go to.
+#[derive(Default)]
+struct Agent {
+    created: HashSet<i64>,
+    adopted: HashSet<i64>,
+    current: Option<i64>,
+}
+
 /// One connected browser.
 pub struct Conn {
     pub name: String,
@@ -49,6 +58,7 @@ pub struct Conn {
     tabs: Mutex<Vec<Tab>>,
     alive: AtomicBool,
     sites: SitePolicy,
+    agent: Mutex<Agent>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|p| p.into_inner()) }
@@ -93,6 +103,54 @@ impl Conn {
     }
 
     pub fn sites(&self) -> &SitePolicy { &self.sites }
+
+    /// Send a command without waiting for the answer (which is then ignored): for cleanup while a lock is
+    /// held, where the browser being slow must not hold everything else up.
+    pub fn notify(&self, mut cmd: Value) {
+        if !self.alive() { return; }
+        cmd["id"] = json!(self.next.fetch_add(1, Ordering::SeqCst));
+        let _ = lock(&self.writer).write_all(format!("{cmd}\n").as_bytes());
+    }
+
+    // ---- wave2/browser: which tabs are the agent's ----
+
+    /// Who opened `tab`, if it is one of the agent's.
+    pub fn owner_of(&self, tab: i64) -> Option<TabOwner> {
+        let a = lock(&self.agent);
+        if a.created.contains(&tab) { Some(TabOwner::Created) } else if a.adopted.contains(&tab) { Some(TabOwner::Adopted) } else { None }
+    }
+
+    /// Record `tab` as the agent's. A tab it created stays created even if it is selected later.
+    pub fn claim(&self, tab: i64, owner: TabOwner) {
+        let mut a = lock(&self.agent);
+        match owner {
+            TabOwner::Created => { a.adopted.remove(&tab); a.created.insert(tab); }
+            TabOwner::Adopted => if !a.created.contains(&tab) { a.adopted.insert(tab); },
+        }
+    }
+
+    /// Forget `tab` (closed, released, or reverted).
+    pub fn forget(&self, tab: i64) {
+        let mut a = lock(&self.agent);
+        a.created.remove(&tab);
+        a.adopted.remove(&tab);
+        if a.current == Some(tab) { a.current = None; }
+    }
+
+    /// The tab the agent is working in, if one is chosen.
+    pub fn current_tab(&self) -> Option<i64> { lock(&self.agent).current }
+
+    pub fn set_current(&self, tab: i64) { lock(&self.agent).current = Some(tab); }
+
+    /// Drop tabs the browser no longer has (the person closed them), so a reused id is never mistaken
+    /// for one of ours.
+    pub fn prune(&self, tabs: &[Tab]) {
+        let mut a = lock(&self.agent);
+        let live = |id: &i64| tabs.iter().any(|t| t.tab == *id);
+        a.created.retain(live);
+        a.adopted.retain(live);
+        if a.current.is_some_and(|c| !live(&c)) { a.current = None; }
+    }
 
     /// The tab list as of the last `tabs()` call (what element ids in the last tree refer to).
     pub fn known_tabs(&self) -> Vec<Tab> { lock(&self.tabs).clone() }
@@ -245,6 +303,7 @@ impl BrowserBridge {
             tabs: Mutex::new(vec![]),
             alive: AtomicBool::new(true),
             sites: self.sites.clone(),
+            agent: Mutex::new(Agent::default()),
         });
         // a newer connection replaces an older one for the same browser
         if let Some(old) = lock(&self.shared.browsers).insert(name.to_string(), Arc::clone(&conn)) {

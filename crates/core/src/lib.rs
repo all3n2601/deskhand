@@ -2,6 +2,7 @@
 mod api;
 mod capability;
 mod audit;
+mod browser;
 mod budget;
 mod clip;
 mod clock;
@@ -30,6 +31,7 @@ mod views;
 pub use api::Api;
 pub use clip::{clip_for_children, off_screen};
 pub use audit::{AuditRecord, AuditSink, MemoryLog, NewEntry};
+pub use browser::{origin_for_log, BrowserOp, TabInfo, TabOwner};
 pub use budget::{Budgets, Refusal, SessionBudget, TokenBucket};
 pub use delta::{diff, Gone, Moved, TreeDelta};
 pub use clock::{Clock, ManualClock, SystemClock};

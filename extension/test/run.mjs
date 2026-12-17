@@ -67,7 +67,7 @@ await evaluate(`globalThis.__sent = []; (globalThis.chrome ??= {}).runtime = { s
 await evaluate(`delete globalThis.__deskhand; true`);
 await evaluate(readFileSync(resolve(here, "../content.js"), "utf8"));
 
-const run = (cmd) => evaluate(`JSON.stringify(__deskhand.run(${JSON.stringify(cmd)}))`).then(JSON.parse);
+const run = (cmd) => evaluate(`Promise.resolve(__deskhand.run(${JSON.stringify(cmd)})).then(JSON.stringify)`).then(JSON.parse);
 const findNode = (n, role, title) => (n.role === role && (title === undefined || n.title === title)) ? n : (n.children ?? []).map((c) => findNode(c, role, title)).find(Boolean);
 const all = (n) => [n, ...(n.children ?? []).flatMap(all)];
 
@@ -158,6 +158,119 @@ await evaluate("__sent.length = 0; document.title = 'again'; true");
 await new Promise((r) => setTimeout(r, 100));
 check("watch(false) stops events", (await evaluate("__sent.length")) === 0);
 check("an unknown command is unsupported", (await run({ cmd: "format_disk" })).err === "unsupported");
+
+
+// ---- fill, select, checkboxes, hover, focus, keys ----
+const snap3 = (await run({ cmd: "snapshot" })).ok;
+const id3 = (role, title) => findNode(snap3, role, title).id;
+const pageLog = async () => JSON.parse(await evaluate("JSON.stringify(window.log)"));
+const valueOfId = (domId) => evaluate(`document.getElementById(${JSON.stringify(domId)}).value`);
+const set = (role, title, value, extra = {}) => run({ cmd: "set", el: id3(role, title), value, ...extra });
+
+// text input: replace, not append
+await run({ cmd: "append", el: id3("AXTextField", "Mail field"), text: "first@x.test" });
+r = await set("AXTextField", "Mail field", "second@x.test");
+check("fill replaces the old value and reads it back", r.ok?.before === "first@x.test" && r.ok?.after === "second@x.test" && r.ok?.verified === true && r.ok?.kind === "text", JSON.stringify(r));
+check("fill leaves exactly the new value in the page", (await valueOfId("mail")) === "second@x.test");
+check("fill fires input (not just sets the value)", (await pageLog()).includes("mail-input:insertReplacementText"));
+r = await set("AXTextField", "Mail field", "");
+check("fill with empty text clears the field, verified", r.ok?.after === "" && r.ok?.verified === true, JSON.stringify(r));
+r = await set("AXTextField", "Mail field", "not an address\nwith a newline");
+check("a value the field sanitises is reported as not verified", r.ok?.verified === false, JSON.stringify(r));
+r = await set("AXTextField", "Seats", "abc");
+check("a number field that rejects the text is not verified", r.ok?.verified === false && r.ok?.after === "", JSON.stringify(r));
+r = await set("AXTextField", "Seats", "12");
+check("a number field takes a number", r.ok?.verified === true && (await valueOfId("num")) === "12", JSON.stringify(r));
+r = await set("AXTextField", "Reverting field", "changed");
+check("a field that reverts the value inside its input handler is not verified", r.ok?.verified === false && r.ok?.after === "orig", JSON.stringify(r));
+r = await set("AXTextField", "Late reverting field", "changed");
+check("a field that reverts a few ms later is caught by the second read", r.ok?.verified === false && r.ok?.after === "orig", JSON.stringify(r));
+check("a multi-line textarea is replaced whole", (await set("AXTextArea", "Notes area", "new text\nline two")).ok?.after === "new text\nline two" && (await valueOfId("area")) === "new text\nline two");
+r = await set("AXTextArea", "Notes", "rich replaced");
+check("fill replaces a contenteditable", r.ok?.after === "rich replaced" && r.ok?.verified === true && r.ok?.kind === "rich text", JSON.stringify(r));
+r = await set("AXTextField", "Locked field", "x");
+check("fill refuses a read-only field", r.err === "unsupported");
+r = await set("AXTextField", "Disabled field", "x");
+check("fill refuses a disabled field and changes nothing", r.err === "unsupported" && (await valueOfId("disabled-in")) === "d");
+const pw3 = findNode(snap3, "AXTextField", "Password");
+check("fill refuses a password field and leaves it alone", (await run({ cmd: "set", el: pw3.id, value: "x" })).err === "unsupported" && (await valueOfId("pw")) === "hunter2-secret");
+check("fill refuses the second password field too", (await set("AXTextField", "Second password", "x")).err === "unsupported" && (await valueOfId("pw2")) === "");
+check("fill on a button is unsupported", (await set("AXButton", "Fake button", "x")).err === "unsupported");
+check("fill on a stale id is not_found", (await run({ cmd: "set", el: "99.99", value: "x" })).err === "not_found");
+const nameBefore = await valueOfId("name");
+check("fill meant for another address is refused and writes nothing", (await set("AXTextField", "Full name", "ZZZ", { expect_url: "https://other.test/" })).err === "not_found" && (await valueOfId("name")) === nameBefore);
+
+// checkboxes and radios
+r = await set("AXCheckBox", "I agree", "true");
+check("fill checks an unchecked box, verified", r.ok?.before === "false" && r.ok?.after === "true" && r.ok?.verified === true && r.ok?.kind === "checkbox", JSON.stringify(r));
+r = await set("AXCheckBox", "I agree", "true");
+check("filling true on a checked box changes nothing and is still verified", r.ok?.after === "true" && r.ok?.verified === true);
+r = await set("AXCheckBox", "Newsletter", "false");
+check("fill unchecks a checked box and the page sees the change event", r.ok?.after === "false" && r.ok?.verified === true && (await pageLog()).includes("news:false"), JSON.stringify(r));
+r = await set("AXCheckBox", "Newsletter", "False ");
+check("true and false are read without regard to case or spaces", r.ok?.verified === true && r.ok?.after === "false");
+check("a checkbox only takes true or false", (await set("AXCheckBox", "Newsletter", "maybe")).err === "invalid_input");
+r = await set("AXCheckBox", "Blocked box", "true");
+check("a box whose click the page cancels is not verified", r.ok?.verified === false && r.ok?.after === "false", JSON.stringify(r));
+r = await set("AXRadioButton", "Radio A", "true");
+check("fill chooses a radio button", r.ok?.verified === true && (await evaluate("document.getElementById('ra').checked && !document.getElementById('rb').checked")), JSON.stringify(r));
+check("a radio cannot be unchecked", (await set("AXRadioButton", "Radio A", "false")).err === "unsupported");
+
+// selects
+r = await set("AXPopUpButton", "Plan", "Free");
+check("select by visible label, read back", r.ok?.before === "Pro" && r.ok?.after === "Free" && r.ok?.verified === true && r.ok?.kind === "select", JSON.stringify(r));
+check("select fires change", (await evaluate("document.getElementById('plan').value")) === "Free");
+r = await set("AXPopUpButton", "Duplicates", "d");
+check("select by option value when no label matches", r.ok?.after === "Unique" && r.ok?.verified === true && (await pageLog()).includes("sel:dup:d"), JSON.stringify(r));
+check("a label shared by two options is ambiguous, not guessed", (await set("AXPopUpButton", "Duplicates", "Same")).err === "invalid_input");
+check("an option that does not exist is invalid_input", (await set("AXPopUpButton", "Duplicates", "Nope")).err === "invalid_input");
+check("a disabled option is refused", (await set("AXPopUpButton", "Duplicates", "Off")).err === "unsupported");
+check("a multiple select is unsupported", (await set("AXPopUpButton", "Multi", "x")).err === "unsupported");
+check("the refused selects were left as they were", (await evaluate("document.getElementById('dup').value")) === "d");
+
+// hover
+const hovTarget = id3("AXButton", "Hover target");
+const beforeHover = (await pageLog()).length;
+r = await run({ cmd: "hover", el: hovTarget });
+const hovLog = (await pageLog()).slice(beforeHover).filter((x) => x.startsWith("hov:"));
+check("hover dispatches pointer and mouse over/enter/move events", ["pointerover", "pointerenter", "mouseover", "mouseenter", "pointermove", "mousemove"].every((t) => hovLog.some((x) => x.startsWith(`hov:${t}:`))), JSON.stringify(hovLog));
+check("hover events are honestly untrusted and never click", hovLog.every((x) => x.endsWith(":false")) && !hovLog.some((x) => x.startsWith("hov:click")), JSON.stringify(hovLog));
+check("hover on a stale id is not_found", (await run({ cmd: "hover", el: "99.99" })).err === "not_found");
+
+// focus and keys
+r = await run({ cmd: "focus", el: id3("AXTextField", "Key sink") });
+check("focus moves focus and says so", r.ok?.verified === true && (await evaluate("document.activeElement.id")) === "keys", JSON.stringify(r));
+const keyStart = (await pageLog()).length;
+const press = (key, code, key_code, mods = {}, text_key = false) => run({ cmd: "key", key: { key, code, key_code, ...mods }, text_key });
+r = await press("a", "KeyA", 65, {}, true);
+let keyLog = (await pageLog()).slice(keyStart);
+check("a character key sends keydown, keypress, keyup to the focused element, all untrusted", ["keydown:a:KeyA:65::false", "keypress:a:KeyA:97::false", "keyup:a:KeyA:65::false"].every((x) => keyLog.includes(x)), JSON.stringify(keyLog));
+check("and types nothing (a synthetic key has no default action)", (await valueOfId("keys")) === "" && r.ok?.default_prevented === false, JSON.stringify(r));
+check("the answer names the focused element but not its value", /AXTextField Key sink/.test(r.ok?.target ?? ""), JSON.stringify(r));
+const k2 = (await pageLog()).length;
+await press("Enter", "Enter", 13);
+await press("ArrowLeft", "ArrowLeft", 37, { ctrl: true, shift: true });
+keyLog = (await pageLog()).slice(k2);
+check("Enter sends keypress too, an arrow key does not", keyLog.includes("keypress:Enter:Enter:13::false") && !keyLog.some((x) => x.startsWith("keypress:ArrowLeft")), JSON.stringify(keyLog));
+check("modifiers are set on the event", keyLog.includes("keydown:ArrowLeft:ArrowLeft:37:cs:false"), JSON.stringify(keyLog));
+await press("c", "KeyC", 67, { meta: true });
+check("a shortcut with cmd sends no keypress", !(await pageLog()).slice(k2).some((x) => x.startsWith("keypress:c")) && (await pageLog()).includes("keydown:c:KeyC:67:m:false"));
+check("Enter in a text field does not submit its form (no default action)", !(await pageLog()).includes("f2-submit"));
+await run({ cmd: "focus", el: id3("AXTextField", "Key refuser") });
+const k3 = (await pageLog()).length;
+r = await press("x", "KeyX", 88, {}, true);
+keyLog = (await pageLog()).slice(k3);
+check("a handler that cancels keydown stops keypress, and the answer says so", keyLog.includes("nk-keydown:x") && !keyLog.includes("nk-keypress:x") && keyLog.includes("nk-keyup:x") && r.ok?.default_prevented === true, JSON.stringify([keyLog, r]));
+await run({ cmd: "focus", el: id3("AXTextField", "Second password") });
+const k4 = (await pageLog()).length;
+check("a character is refused when a password field has focus, and no event reaches it", (await press("p", "KeyP", 80, {}, true)).err === "unsupported" && !(await pageLog()).slice(k4).some((x) => x.startsWith("pw-")));
+check("a non-text key (Escape) is allowed in a password field", (await press("Escape", "Escape", 27)).ok !== undefined && (await pageLog()).slice(k4).includes("pw-keydown"));
+check("a key with no name is invalid_input", (await run({ cmd: "key", key: {} })).err === "invalid_input");
+check("a key meant for another address is refused", (await run({ cmd: "key", key: { key: "a", code: "KeyA", key_code: 65 }, expect_url: "https://other.test/" })).err === "not_found");
+await evaluate("document.activeElement.blur(); true");
+check("with nothing focused, the key goes to the page body", (await press("Escape", "Escape", 27)).ok?.target === "body");
+r = await run({ cmd: "scroll", el: id3("AXButton", "Hover target") });
+check("scroll into view is accepted and says it is not read back", r.ok?.verified === false, JSON.stringify(r));
 
 // ---- size guard ----
 await evaluate(`document.body.insertAdjacentHTML('beforeend', '<ul id="big">' + Array.from({length: 5000}, (_, i) => '<li><a href="/p' + i + '">link number ' + i + ' with some words</a></li>').join('') + '</ul>'); true`);

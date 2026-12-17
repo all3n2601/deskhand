@@ -313,14 +313,18 @@ impl<P: Platform> Engine<P> {
         self.last_detail = None;
         // writing the clipboard changes what a later paste does, so it is an action; reading it and taking a picture are reads
         if matches!(req, Capability::ClipboardWrite { .. }) { self.refuse_if_stopped()?; }
+        // wave2/browser: opening, closing, selecting a tab or navigating changes the browser, so a user stop holds it back too
+        if matches!(req, Capability::Browser { op, .. } if op.is_write()) { self.refuse_if_stopped()?; }
         match req {
             Capability::ClipboardRead if !self.clipboard.can_read() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
             Capability::ClipboardWrite { .. } if !self.clipboard.can_write() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
             Capability::ClipboardWrite { text } if text.len() > MAX_CLIPBOARD_WRITE => return Err(ErrorCode::InvalidInput),
-            Capability::Screenshot { app, .. } | Capability::MenuList { app, .. } => self.check(app)?,
+            Capability::Screenshot { app, .. } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } => self.check(app)?,
             _ => {}
         }
         match req {
+            Capability::Browser { op, .. } if op.is_write() => self.spend_action()?, // wave2/browser
+            Capability::Browser { .. } => self.check_read_budget()?, // wave2/browser
             Capability::ClipboardWrite { .. } => self.spend_action()?,
             Capability::ClipboardRead | Capability::Screenshot { .. } | Capability::MenuList { .. } => self.check_read_budget()?,
         }
@@ -330,11 +334,15 @@ impl<P: Platform> Engine<P> {
             Capability::ClipboardWrite { .. } => self.metrics.clipboard_writes += 1,
             Capability::Screenshot { .. } => self.metrics.screenshots += 1,
             Capability::MenuList { .. } => {}
+            Capability::Browser { op, .. } => { // wave2/browser
+                if matches!(op, crate::BrowserOp::Screenshot { .. }) { self.metrics.screenshots += 1; }
+            }
         }
         match &r {
             CapResult::Text { text } if matches!(req, Capability::ClipboardRead) => self.charge_read(text.len()),
             CapResult::Image(i) => self.charge_read(i.png_b64.len()),
             CapResult::Menu { path, items } => self.charge_read(menu::render(path, items).len()),
+            CapResult::Tabs { tabs } => self.charge_read(tabs.iter().map(|t| 40 + t.title.as_ref().map_or(0, String::len) + t.url.as_ref().map_or(0, String::len)).sum()), // wave2/browser
             _ => {}
         }
         Ok(r)
