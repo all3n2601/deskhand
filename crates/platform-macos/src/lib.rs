@@ -311,6 +311,7 @@ fn frontmost_via_lsappinfo() -> Option<String> {
 /// Foreground app names from `lsappinfo list`: entries look like
 /// ` 3) "Finder" ASN:0x0-0x1001:` and carry `type="Foreground"` on a later line of the same entry.
 /// Background-only agents and UI-element helpers are not apps an agent can usefully read.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_foreground_apps(list: &str) -> Vec<String> {
     let mut out = vec![];
     let mut current: Option<String> = None;
@@ -328,6 +329,7 @@ fn parse_foreground_apps(list: &str) -> Vec<String> {
 
 /// Names that are both foreground apps and exactly resolvable by `tree` (the process name can differ
 /// from the display name, e.g. for some Electron apps; those are left out rather than listed wrongly).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn list_apps(lsappinfo_list: &str, resolves: impl Fn(&str) -> bool) -> Vec<String> {
     let mut names: Vec<String> = parse_foreground_apps(lsappinfo_list).into_iter().filter(|n| resolves(n)).collect();
     names.sort();

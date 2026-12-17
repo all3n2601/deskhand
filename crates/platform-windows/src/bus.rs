@@ -8,7 +8,7 @@ mod live {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
-    use windows::core::{implement, BSTR, Ref};
+    use windows::core::{implement, Interface, BSTR, Ref};
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
@@ -17,6 +17,7 @@ mod live {
     use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Accessibility::{
+        IUIAutomation2,
         CUIAutomation, HWINEVENTHOOK, IUIAutomation, IUIAutomationElement, IUIAutomationEventHandler, IUIAutomationEventHandler_Impl,
         SetWinEventHook, UnhookWinEvent,
         IUIAutomationFocusChangedEventHandler, IUIAutomationFocusChangedEventHandler_Impl, IUIAutomationInvokePattern,
@@ -104,6 +105,11 @@ mod live {
         }
     }
 
+    const CONNECTION_TIMEOUT_MS: u32 = 2000;
+    const TRANSACTION_TIMEOUT_MS: u32 = 3000;
+    /// Elements remembered before the cache is emptied (a full read is at most 2,000).
+    const MAX_CACHED: usize = 10_000;
+
     struct Bus {
         auto: IUIAutomation,
         cache: Mutex<HashMap<String, IUIAutomationElement>>,
@@ -123,7 +129,24 @@ mod live {
             ensure_com();
             let auto: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
                 .map_err(|e| format!("UI Automation is not available: {e}"))?;
+            // The defaults are 2 s to connect and 20 s per call: one hung app would stall a whole read.
+            if let Ok(a2) = auto.cast::<IUIAutomation2>() {
+                unsafe {
+                    let _ = a2.SetConnectionTimeout(CONNECTION_TIMEOUT_MS);
+                    let _ = a2.SetTransactionTimeout(TRANSACTION_TIMEOUT_MS);
+                }
+            }
             Ok(Self { auto, cache: Mutex::new(HashMap::new()) })
+        }
+
+        /// Forget elements read earlier, once there are many. Every element ever seen would otherwise
+        /// stay alive (and a stale COM object with it) for as long as the daemon runs. Done only at the
+        /// start of a walk, which re-reads from the windows down, so no walk loses what it just read.
+        fn trim_cache(&self) {
+            let mut c = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            if c.len() > MAX_CACHED {
+                c.clear();
+            }
         }
 
         fn intern(&self, el: &IUIAutomationElement) -> Option<El> {
@@ -167,6 +190,7 @@ mod live {
 
     impl Uia for Bus {
         fn windows(&self, app: &str) -> Result<Vec<El>, ErrorCode> {
+            self.trim_cache();
             let mut out = vec![];
             for el in self.root_children() {
                 let pid = unsafe { el.CurrentProcessId() }.unwrap_or(0);
