@@ -336,7 +336,7 @@ mod tests {
         let r = call(&mut b, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
         let tools = r["result"]["tools"].as_array().unwrap();
         let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["list_apps", "read_tree", "press", "append_text", "set_value", "element_at", "screenshot", "clipboard_read", "clipboard_write", "find", "read_text", "run_steps", "launch_app", "activate_app", "type_text", "press_key", "perform", "click_at", "hover", "drag", "scroll", "watch_events", "doctor", "metrics"]);
+        assert_eq!(names, ["list_apps", "read_tree", "press", "append_text", "set_value", "element_at", "screenshot", "clipboard_read", "clipboard_write", "find", "read_text", "run_steps", "launch_app", "activate_app", "type_text", "press_key", "perform", "click_at", "hover", "drag", "scroll", "watch_events", "wait_for", "doctor", "metrics"]);
         for t in tools {
             assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
             assert!(t["description"].as_str().unwrap().len() > 20);
@@ -433,7 +433,8 @@ mod tests {
         assert!(!err, "{out}");
         assert!(out.contains("[0.0] AXButton \"Save\"") && out.contains("[0.2] AXButton \"Save as\""), "{out}");
         assert!(!out.contains("Cancel"), "{out}");
-        assert!(out.starts_with("[] AXApplication"), "the app line stays: {out}");
+        assert!(out.starts_with("version "), "the version leads: {out}");
+        assert_eq!(out.lines().nth(1), Some("[] AXApplication"), "the app line stays: {out}");
         assert!(out.contains("1 lines not shown"), "{out}");
     }
 

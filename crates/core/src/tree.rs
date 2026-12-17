@@ -62,6 +62,14 @@ fn benign(c: char) -> bool {
     matches!(c, '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{300}'..='\u{36f}')
 }
 
+/// Characters that print as nothing (or as a blank) and are not covered by `escape_debug`: the
+/// combining grapheme joiner, the Hangul fillers, the Braille blank, the interlinear annotation marks
+/// and the object replacement character. They carry no text, so there is
+/// no reason for a model to read them where a person sees an empty space.
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffc}')
+}
+
 /// `s` in double quotes, escaping `"`, `\`, control characters and anything that is not printable:
 /// bidi overrides, zero-width characters, line and paragraph separators, the BOM, private-use and
 /// unassigned code points. Titles come from the app (it may be hostile), and those characters can
@@ -77,7 +85,7 @@ pub fn quote(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
-            c if c.is_control() || (!benign(c) && !c.escape_debug().eq(std::iter::once(c))) => {
+            c if c.is_control() || invisible(c) || (!benign(c) && !c.escape_debug().eq(std::iter::once(c))) => {
                 out.push_str(&format!("\\u{{{:x}}}", c as u32));
             }
             c => out.push(c),
@@ -85,6 +93,55 @@ pub fn quote(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// The longest title shown whole. A title is a label, not a document: one that runs on is cut so that a
+/// single element (or a hostile app) cannot fill a model's context.
+pub const MAX_TITLE_CHARS: usize = 300;
+
+/// `title` quoted like `quote`, cut to `MAX_TITLE_CHARS` characters, with the count of what was cut.
+pub fn quote_title(title: &str) -> String {
+    let n = title.chars().count();
+    if n <= MAX_TITLE_CHARS { return quote(title); }
+    let head: String = title.chars().take(MAX_TITLE_CHARS).collect();
+    format!("{}…\" (title cut: {} more characters)", &quote(&head)[..quote(&head).len() - 1], n - MAX_TITLE_CHARS)
+}
+
+/// A role or id as a bare word, when it is one (`AXButton`, `0.2.1`, `e12`, or nothing, the root's id);
+/// anything else, such as a string with spaces, brackets or line breaks, is quoted, so a role chosen by
+/// an app cannot add structure (`[id]`, a title, a new line) to the line it is on.
+pub fn token(s: &str) -> String {
+    let plain = s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-' | '/'));
+    if plain { s.to_string() } else { quote(&cut_chars(s, 64)) }
+}
+
+/// A name (an app's, a process's) as it is, when it can be shown as it is: no quote, backslash, control
+/// or invisible character. Otherwise quoted, so a name with a line break in it stays on one line.
+pub fn shown(s: &str) -> String {
+    let q = quote(&cut_chars(s, 200));
+    if q.len() == s.len() + 2 && q[1..q.len() - 1] == *s { s.to_string() } else { q }
+}
+
+/// `s` on one line: control characters and line breaks written as escapes, nothing else touched (for
+/// text that is mostly ours, such as a summary, with a name from the app inside).
+pub fn one_line(s: &str) -> String {
+    let q = quote(s);
+    // quote escapes `"` and `\` too; those are text here, not syntax
+    let mut out = String::with_capacity(s.len());
+    let mut chars = q[1..q.len() - 1].chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' { out.push(c); continue; }
+        match chars.peek() {
+            Some('"') => { chars.next(); out.push('"'); }
+            Some('\\') => { chars.next(); out.push('\\'); }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn cut_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max { s.to_string() } else { format!("{}…", s.chars().take(max).collect::<String>()) }
 }
 
 /// Id of the `index`th child of `parent`.
@@ -141,7 +198,7 @@ impl Node {
             if (needle.is_some() || role.is_some()) && by_text && by_role {
                 if hits.len() < limit { hits.push((n, ctx.to_string())); } else { *extra += 1; }
             }
-            let own = if n.title.is_empty() { ctx.to_string() } else { format!("in {} {}", n.role, quote(&n.title)) };
+            let own = if n.title.is_empty() { ctx.to_string() } else { format!("in {} {}", token(&n.role), quote_title(&n.title)) };
             for c in &n.children { go(c, needle, role, &own, limit, hits, extra); }
         }
         go(self, &needle, role, "", limit, &mut hits, &mut extra);
@@ -268,14 +325,14 @@ impl Node {
     }
 
     /// One node as a line, without indentation or newline: `[id] role "title" = "value" (+N hidden)`.
-    fn line(&self) -> String { self.line_with(false) }
+    pub(crate) fn line(&self) -> String { self.line_with(false) }
 
     /// `line`, and with `bounds` the element's place on screen: ` @x,y wxh`.
     fn line_with(&self, bounds: bool) -> String {
-        let mut s = format!("[{}] {}", self.id, self.role);
+        let mut s = format!("[{}] {}", token(&self.id), token(&self.role));
         if !self.title.is_empty() {
             s.push(' ');
-            s.push_str(&quote(&self.title));
+            s.push_str(&quote_title(&self.title));
         }
         if let Some(v) = &self.value {
             s.push_str(" = ");
@@ -285,7 +342,7 @@ impl Node {
             s.push_str(&format!(" (+{} hidden)", self.collapsed));
         }
         if let (true, Some(b)) = (bounds, &self.bounds) { s.push_str(&format!(" @{},{} {}x{}", b.x, b.y, b.w, b.h)); }
-        if let Some(n) = &self.note { s.push_str(&format!(" -- {n}")); }
+        if let Some(n) = &self.note { s.push_str(&format!(" -- {}", one_line(n))); }
         s
     }
 
@@ -345,8 +402,8 @@ impl Node {
                         quote(&snippet(c.value.as_deref().unwrap_or_default(), 120))
                     } else {
                         let mut s = id_of(c, chain).map(|i| format!("{i} ")).unwrap_or_default();
-                        s.push_str(&c.role);
-                        if !c.title.is_empty() { s.push(' '); s.push_str(&quote(&c.title)); }
+                        s.push_str(&token(&c.role));
+                        if !c.title.is_empty() { s.push(' '); s.push_str(&quote_title(&c.title)); }
                         if let Some(v) = &c.value { s.push_str(" = "); s.push_str(&quote(&snippet(v, 80))); }
                         s
                     });
@@ -363,7 +420,7 @@ impl Node {
 
     fn view_into(&self, depth: usize, root: bool, bounds: bool, out: &mut String) {
         if self.foldable() {
-            let segs = self.row_segments(&mut |n, _| INTERACTIVE_ROLES.contains(&n.role.as_str()).then(|| format!("[{}]", n.id)));
+            let segs = self.row_segments(&mut |n, _| INTERACTIVE_ROLES.contains(&n.role.as_str()).then(|| format!("[{}]", token(&n.id))));
             if root || self.informative() || !segs.is_empty() {
                 out.push_str(&"  ".repeat(depth));
                 out.push_str(&self.line_with(bounds));

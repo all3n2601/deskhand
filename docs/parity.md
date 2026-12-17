@@ -1,6 +1,6 @@
 # Parity: Munim Computer Use vs deskhand-mcp vs deskhand
 
-The first column is Munim's tool list at release 0.18.0 (`docs/parity/munim-0.18.0-tools.txt`, read from his `windows-linux/src/tools.rs`; 42 tools, 21 desktop and 21 browser). The second says whether `deskhand-mcp` (our Swift fork, 56 tools) has an equivalent, judged by name. The third is this engine (the native MCP tools are `list_apps`, `read_tree`, `press`, `append_text`, `set_value`, `element_at`, `screenshot`, `clipboard_read`, `clipboard_write`, `find`, `read_text`, `run_steps`, `launch_app`, `activate_app`, `type_text`, `press_key`, `perform`, `watch_events`, `doctor`, `metrics`; `--legacy-names` serves four `deskhand-mcp` names).
+The first column is Munim's tool list at release 0.18.0 (`docs/parity/munim-0.18.0-tools.txt`, read from his `windows-linux/src/tools.rs`; 42 tools, 21 desktop and 21 browser). The second says whether `deskhand-mcp` (our Swift fork, 56 tools) has an equivalent, judged by name. The third is this engine (the native MCP tools are `list_apps`, `read_tree`, `press`, `append_text`, `set_value`, `element_at`, `screenshot`, `clipboard_read`, `clipboard_write`, `find`, `read_text`, `run_steps`, `launch_app`, `activate_app`, `type_text`, `press_key`, `perform`, `watch_events`, `wait_for`, `doctor`, `metrics`; `--legacy-names` serves four `deskhand-mcp` names).
 
 Two tests keep this page honest: every Munim tool and every native deskhand tool must appear in it (`crates/mcp/tests/parity.rs`), and our tool list is snapshotted so its text cannot change unnoticed. The ids in the last column are work packages in [roadmap.md](roadmap.md).
 
@@ -64,11 +64,14 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 | deskhand | What it is |
 |---|---|
 | `watch_events` | wait for accessibility change events instead of polling |
+| `wait_for` | wait until an element appears or disappears, a value equals or contains text, a window count holds, or the app is idle (no change but what was already firing); woken by change events, with a bounded polling fallback; times out with the size of what the app shows (R3.2). Covers the condition waits of Munim's `wait`, not a fixed sleep |
+| `expect`, `settle_ms` on actions | after an action (and a settle that ignores clocks and spinners) the engine checks `value_contains`, `element_exists`, `element_absent` and reports pass or fail with the found value; a failed check fails the step in `run_steps`. `return_state` now reads after the app settles (R3.1, R3.3) |
 | `metrics` | counters: reads, bytes, actions, verify failures, focus steals, heals, restores |
 | `doctor` | permissions and environment checks |
 | daemon: sessions, leases, audit log, per-session policy | several agents on one desktop without colliding, and a record of what each did |
 | self-heal | a stale id is re-found by role, title and ancestors, or refused |
 | focus protection | late steals detected, told to the session, handed back when safe ([focus.md](focus.md)) |
 | trace, replay, eval, workflows, watchers, plugins | deterministic replay and an extension point (see [plugins.md](plugins.md), [eval.md](eval.md)) |
+| `read_tree since`, `state_mode: delta` | every read says its `version N`; `since=N` (or `state_mode: delta` on an action's `return_state`) returns only the elements changed, added, removed or moved, by current id, per session ([R2.7](roadmap.md)) |
 | typed results (`Node`, `Outcome`) | the text a model reads is rendered at the edge; SDKs and replay use the types |
 

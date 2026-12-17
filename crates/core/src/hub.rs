@@ -1,6 +1,6 @@
 use crate::{
-    Action, AuditSink, Check, Clock, ElementId, Engine, ErrorCode, EventSink, Metrics, NewEntry, Node, Outcome, Platform,
-    Policy, Subscription,
+    Action, AuditSink, Base, Check, Clock, ElementId, Engine, ErrorCode, EventSink, Metrics, NewEntry, Node, Outcome, Platform,
+    Policy, Subscription, TreeRead,
 };
 use std::collections::HashMap;
 
@@ -186,6 +186,14 @@ impl<P: Platform> Hub<P> {
         r
     }
 
+    /// `tree_view`, numbered, with only what changed since an earlier read by this session when asked.
+    pub fn tree_read(&mut self, sid: &str, app: &str, menus: bool, since: Option<Base>) -> Result<TreeRead, ErrorCode> {
+        self.engine.set_actor(sid);
+        let r = self.check_session_policy(sid, app).and_then(|()| self.engine.tree_read(app, menus, since));
+        self.log(sid, "tree", Some(app), None, code_of(&r));
+        r
+    }
+
     pub fn act(&mut self, sid: &str, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         self.session(sid)?;
         let what = describe(action);
@@ -239,7 +247,12 @@ impl<P: Platform> Hub<P> {
 
     pub fn diagnostics(&mut self, sid: &str) -> Result<Vec<Check>, ErrorCode> {
         self.session(sid)?;
-        Ok(self.engine.platform.diagnostics())
+        let mut checks = self.engine.platform.diagnostics();
+        checks.push(match self.audit.chain_break() {
+            None => Check::new("audit chain", true, "intact"),
+            Some(why) => Check::new("audit chain", false, why),
+        });
+        Ok(checks)
     }
 
     /// Running apps, minus whatever the daemon's policy or this session's policy blocks.
@@ -268,7 +281,9 @@ impl<P: Platform> Hub<P> {
 
     pub fn metrics(&mut self, sid: &str) -> Result<Metrics, ErrorCode> {
         self.session(sid)?;
-        Ok(self.engine.metrics_now())
+        let mut m = self.engine.metrics_now();
+        m.audit_chain_broken = self.audit.chain_break().is_some();
+        Ok(m)
     }
 }
 
@@ -478,6 +493,29 @@ mod tests {
         let _ = h.tree(&a, "TextEdit"); // the read works; recording it fails
         log.set_failing(false);
         assert_eq!(h.metrics(&a).unwrap().audit_failures, 1);
+    }
+
+    /// A sink whose hash chain was found broken at open.
+    struct BrokenChain(MemoryLog);
+    impl AuditSink for BrokenChain {
+        fn append(&mut self, e: NewEntry) -> Result<u64, ErrorCode> { self.0.append(e) }
+        fn chain_break(&self) -> Option<String> { Some("broken at line 7".into()) }
+    }
+
+    #[test]
+    fn a_broken_audit_chain_shows_in_doctor_and_metrics_but_does_not_stop_anything() {
+        let (mut h, _c, _l) = hub();
+        let a = open(&mut h, "a");
+        assert!(h.diagnostics(&a).unwrap().iter().any(|c| c.name == "audit chain" && c.ok && c.detail == "intact"));
+        assert!(!h.metrics(&a).unwrap().audit_chain_broken);
+
+        let mut h = Hub::new(Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![])), Box::new(ManualClock::new(1)), Box::new(BrokenChain(MemoryLog::new())));
+        let a = open(&mut h, "a");
+        let checks = h.diagnostics(&a).unwrap();
+        let c = checks.iter().find(|c| c.name == "audit chain").unwrap();
+        assert!(!c.ok && c.detail == "broken at line 7");
+        assert!(h.metrics(&a).unwrap().audit_chain_broken);
+        assert!(h.tree(&a, "TextEdit").is_ok(), "reporting only: the daemon keeps working");
     }
 
     #[test]

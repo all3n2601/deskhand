@@ -17,6 +17,10 @@ pub struct AuditRecord {
     pub detail: Option<String>,
     /// `ok` or an `ErrorCode` string.
     pub result: String,
+    /// Hex SHA-256 of the previous record's line (the bytes as written, without the newline), or all
+    /// zeros for the very first record. Absent on records written before the hash chain existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev: Option<String>,
 }
 
 /// What the caller supplies; the sink assigns `seq`.
@@ -35,6 +39,10 @@ pub struct NewEntry {
 pub trait AuditSink: Send {
     /// Persist the entry and return its sequence number.
     fn append(&mut self, entry: NewEntry) -> Result<u64, ErrorCode>;
+
+    /// If the log's hash chain was found broken when it was opened, a one-line description of the first
+    /// broken link. Reported by `doctor` and the metrics; never a reason to refuse to run.
+    fn chain_break(&self) -> Option<String> { None }
 }
 
 /// In-memory sink for tests. Clone it to keep a handle for inspection.
@@ -64,7 +72,7 @@ impl AuditSink for MemoryLog {
         }
         let mut v = self.records.lock().unwrap_or_else(|p| p.into_inner());
         let seq = v.len() as u64 + 1;
-        v.push(AuditRecord { seq, ts_ms: e.ts_ms, session: e.session, event: e.event, app: e.app, detail: e.detail, result: e.result });
+        v.push(AuditRecord { seq, ts_ms: e.ts_ms, session: e.session, event: e.event, app: e.app, detail: e.detail, result: e.result, prev: None });
         Ok(seq)
     }
 }

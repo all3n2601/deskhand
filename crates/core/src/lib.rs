@@ -2,7 +2,10 @@
 mod api;
 mod capability;
 mod audit;
+mod clip;
 mod clock;
+mod delta;
+mod condition;
 mod engine;
 mod error;
 mod events;
@@ -14,11 +17,16 @@ mod metrics;
 mod outcome;
 mod pointer;
 mod policy;
+mod settle;
 mod tree;
+mod views;
 
 pub use api::Api;
+pub use clip::{clip_for_children, off_screen};
 pub use audit::{AuditRecord, AuditSink, MemoryLog, NewEntry};
+pub use delta::{diff, Gone, Moved, TreeDelta};
 pub use clock::{Clock, ManualClock, SystemClock};
+pub use condition::{Cmp, Condition, Spec, Verdict, View};
 pub use engine::Engine;
 pub use error::ErrorCode;
 pub use events::{Event, EventKind, EventQueue, EventSink, Item, Subscription};
@@ -28,10 +36,12 @@ pub use hub::{Hub, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
 pub use metrics::Metrics;
 pub use capability::{base64, CapResult, Capability, ClipboardMode, Image};
 pub use keys::{parse_chord, Chord, Key, Mods, Named};
-pub use outcome::{Check, Outcome};
+pub use outcome::{settings_url, Check, Outcome};
 pub use pointer::{Button, Pointer, PointerArgs, ScrollUnit, Spot, MAX_COORD, MAX_SCROLL_LINES, MAX_SCROLL_PIXELS};
 pub use policy::Policy;
-pub use tree::{child_id, Bounds, parse_path, quote, snippet, Node, INTERACTIVE_ROLES};
+pub use views::{Base, TreeRead, TreeReadWire, KEPT_VIEWS};
+pub use settle::{Recv, SettleConfig, SettleEnd, SettleReport, Settler, DEFAULT_CAP_MS, DEFAULT_QUIET_MS, EVENT_BUFFER, MAX_QUIET_MS};
+pub use tree::{child_id, Bounds, one_line, parse_path, quote, quote_title, shown, snippet, token, Node, INTERACTIVE_ROLES, MAX_TITLE_CHARS};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElementId(pub String);
