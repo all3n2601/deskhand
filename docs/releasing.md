@@ -14,7 +14,7 @@ DESKHAND_SIGN_IDENTITY="Developer ID Application: Your Name (Y95S4NY8AF)" \
 DESKHAND_NOTARY_PROFILE=deskhand-notary \
 scripts/release-macos.sh
 ```
-This builds arm64 and x86_64, joins them into one universal file, signs with the hardened runtime and a secure timestamp, zips, submits to Apple, waits for the verdict and writes `dist/deskhand-<version>-macos.zip` and its `.sha256`.
+`scripts/release-macos.sh` with no argument builds and signs; `build` and `sign` run the halves separately, which is what CI does. It builds arm64 and x86_64, joins them into one universal file, signs with the hardened runtime and a secure timestamp, zips, submits to Apple, waits for the verdict and writes `dist/deskhand-<version>-macos.zip` and its `.sha256`.
 
 Without `DESKHAND_NOTARY_PROFILE` it signs but does not notarize. With `DESKHAND_SIGN_IDENTITY=-` it signs ad hoc, which only proves the script runs.
 
@@ -30,6 +30,8 @@ Push a tag (`git tag v0.1.0 && git push origin v0.1.0`). `.github/workflows/rele
 | `APPLE_API_KEY_ID`, `APPLE_API_ISSUER_ID` | from App Store Connect |
 
 If the secrets are missing the workflow stops with an error; it never publishes an unsigned build.
+
+The workflow has three jobs so that each holds only what it needs. **build** compiles (build scripts and dependency code run there) and has no secrets. **sign** holds the certificate and the notarization key, runs no build tooling, and deletes the temporary keychain at the end. **publish** may write to the repository and has no signing secrets. Actions are pinned to full commit SHAs. (A security review of the first version found the build and the key in the same job.)
 
 ## What was and was not tested
 - The script was run here with the `Apple Development` certificate and `DESKHAND_UNIVERSAL=0`: it builds, signs with the hardened runtime (`flags=0x10000(runtime)`), timestamps, reports the team id, zips, and the signed binary runs (`doctor` passes).
