@@ -71,6 +71,8 @@ pub struct Cli {
     pub grants: Vec<(String, Vec<String>)>,
     /// Re-find an element when the UI moved since the agent read it (one extra read per action).
     pub self_heal: bool,
+    /// `mcp` and `daemon` turn self-heal on by default; this turns it off.
+    pub no_self_heal: bool,
     /// `mcp --legacy-names`: speak deskhand-mcp's tool names for the tools the engine can honour.
     pub legacy_names: bool,
     /// `tree`: show closed menus in full (they are collapsed by default; ids are the same either way).
@@ -78,6 +80,13 @@ pub struct Cli {
 }
 
 impl Cli {
+    /// Whether the engine re-finds the element an id meant if the UI moved. Long-lived servers
+    /// (`mcp`, `daemon`) default to yes: their ids come from an earlier read, and without it a stale
+    /// id acts on whatever is now at that position (found by the benchmark, in TextEdit).
+    pub fn heals(&self) -> bool {
+        self.self_heal || (matches!(self.command, Command::Mcp | Command::Daemon) && !self.no_self_heal)
+    }
+
     pub fn remote(&self) -> bool { self.socket.is_some() || self.daemon }
 }
 
@@ -118,7 +127,10 @@ OPTIONS:
   --deny-sites x.com          daemon: never these sites (wins over the allow list)
   --bridge <path>  daemon: bridge socket (default $DESKHAND_BRIDGE or the temp dir)
   --traces <dir>   eval: save every run's trace here
-  --self-heal      act on the element the agent meant even if the UI moved since it read it (refuses when unsure)
+  --self-heal      act on the element the agent meant even if the UI moved since it read it (refuses when unsure).
+                   On by default for `mcp` and `daemon`; `--no-self-heal` turns it off
+  --full           `tree`: show closed menus and every line, not the compact view
+  --fake           use the in-memory fake backend (tests and demos; no real apps are touched)
   --fake           in-memory fake backend; touches no real apps (tests, demos)
 
 The daemon owns the policy: pass --allow/--deny to `deskhand daemon`, not to
@@ -159,6 +171,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut plugins = None;
     let mut grants: Vec<(String, Vec<String>)> = vec![];
     let mut self_heal = false;
+    let mut no_self_heal = false;
     let mut legacy_names = false;
     let mut full = false;
     let mut pos: Vec<String> = vec![];
@@ -179,6 +192,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--browser" => browser = Some(it.next().ok_or("--browser needs a value")?.clone()),
             "--extension-id" => extension_ids.push(it.next().ok_or("--extension-id needs a value")?.clone()),
             "--self-heal" => self_heal = true,
+            "--no-self-heal" => no_self_heal = true,
             "--legacy-names" => legacy_names = true,
             "--full" => full = true,
             "--plugins" => plugins = Some(it.next().ok_or("--plugins needs a value")?.clone()),
@@ -266,7 +280,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, legacy_names, full };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, legacy_names, full };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
     }
@@ -367,6 +381,15 @@ mod tests {
         assert!(!p("mcp").unwrap().legacy_names);
         assert!(p("tree X --legacy-names").is_err());
         assert!(p("mcp --daemon --legacy-names").unwrap().legacy_names);
+    }
+
+    #[test]
+    fn self_heal_is_on_for_mcp_and_daemon_unless_turned_off() {
+        assert!(p("mcp").unwrap().heals());
+        assert!(p("daemon").unwrap().heals());
+        assert!(!p("mcp --no-self-heal").unwrap().heals());
+        assert!(!p("tree X").unwrap().heals(), "a one-shot read has no earlier read to heal against");
+        assert!(p("tree X --self-heal").unwrap().heals());
     }
 
     #[test]

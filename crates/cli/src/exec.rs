@@ -4,7 +4,7 @@ use std::io::Write;
 
 /// The engine every in-process command and the daemon use, with the flags applied.
 pub fn engine_for<P: deskhand_core::Platform>(platform: P, cli: &Cli) -> Engine<P> {
-    Engine::new(platform, policy_for(cli)).with_self_heal(cli.self_heal)
+    Engine::new(platform, policy_for(cli)).with_self_heal(cli.heals())
 }
 
 pub fn policy_for(cli: &Cli) -> Policy {
@@ -62,7 +62,7 @@ pub fn run<A: Api>(
             let id = match target {
                 Target::Id(id) => id.clone(),
                 Target::Role(role) => {
-                    let tree = api.tree(app)?;
+                    let tree = api.tree_view(app, false)?; // a role is never a menu item here, so closed menus need not be read
                     tree.find_first_role(role).ok_or(ErrorCode::NotFound)?.id.clone()
                 }
             };

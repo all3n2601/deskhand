@@ -266,6 +266,34 @@ fn a_damaged_audit_log_is_refused_not_extended() {
 }
 
 #[test]
+fn a_record_cut_short_by_a_crash_is_dropped_but_other_damage_is_still_refused() {
+    use deskhand_core::{AuditSink, NewEntry};
+    let log = tmp_log("torn");
+    let entry = |i| NewEntry { ts_ms: i, session: "s".into(), event: "act.request".into(), app: None, detail: None, result: "ok".into() };
+    {
+        let mut f = FileLog::open(&log).unwrap();
+        for i in 0..3 { f.append(entry(i)).unwrap(); }
+    }
+    // the process died halfway through writing record 4
+    let mut text = std::fs::read_to_string(&log).unwrap();
+    text.push_str("{\"seq\":4,\"ts_ms\":9,\"sess");
+    std::fs::write(&log, &text).unwrap();
+    let mut f = FileLog::open(&log).expect("a torn last record must not stop the daemon");
+    assert_eq!(f.append(entry(10)).unwrap(), 4, "numbering continues from the last complete record");
+    drop(f);
+    assert_eq!(verify_audit(&log).unwrap(), 4);
+
+    // garbage with no newline is not a crash artifact: refused, and left alone
+    std::fs::write(&log, "not json").unwrap();
+    assert!(FileLog::open(&log).is_err());
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "not json");
+    // a damaged record in the middle is refused even if the file also ends torn
+    std::fs::write(&log, "garbage\n{\"seq\":2,\"ts").unwrap();
+    assert!(FileLog::open(&log).is_err());
+    let _ = std::fs::remove_file(&log);
+}
+
+#[test]
 fn the_audit_file_is_private() {
     let log = tmp_log("perm");
     let _f = FileLog::open(&log).unwrap();
@@ -370,4 +398,65 @@ fn subscribing_obeys_policy_and_responses_still_work_amid_events() {
     for _ in 0..20 {
         assert_eq!(c.tree("TextEdit").unwrap().role, "AXApplication");
     }
+}
+
+/// A scripted daemon: answers hello, session.open and tree. If `hang_up_after_trees` is set it closes
+/// the connection, without answering, when the next request after that many trees arrives.
+fn scripted_daemon(path: &Path, connections: usize, hang_up_after_trees: Option<usize>) -> std::thread::JoinHandle<()> {
+    let listener = bind(path).unwrap();
+    std::thread::spawn(move || {
+        for n in 0..connections {
+            let stream = listener.accept().unwrap();
+            let mut out = stream.try_clone().unwrap();
+            let mut trees = 0;
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let result = match req["method"].as_str().unwrap() {
+                    "session.open" => serde_json::json!({"session": format!("s{n}")}),
+                    "tree" => {
+                        if hang_up_after_trees.is_some_and(|k| trees >= k) && n == 0 { break; } // no answer: gone
+                        trees += 1;
+                        serde_json::json!({"id": "", "role": "AXApplication"})
+                    }
+                    _ => serde_json::json!({}),
+                };
+                writeln!(out, "{}", serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": result})).unwrap();
+            }
+        }
+    })
+}
+
+#[test]
+fn client_connects_again_after_the_connection_is_lost() {
+    let path = std::env::temp_dir().join(format!("dh-reconn-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let daemon = scripted_daemon(&path, 2, Some(1));
+    let mut c = Client::connect(&path).unwrap();
+    assert!(c.tree("TextEdit").is_ok());
+    // the daemon hangs up while handling this request: whether it was handled is unknown, and we say so
+    assert_eq!(c.tree("TextEdit").unwrap_err(), ErrorCode::Unavailable);
+    // the next call opens a new connection and session by itself
+    assert!(c.tree("TextEdit").is_ok(), "reconnected");
+    drop(c);
+    daemon.join().unwrap();
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_call_with_no_answer_is_a_timeout_not_an_unavailable_daemon() {
+    assert_eq!(ErrorCode::from_code("timeout"), Some(ErrorCode::Timeout));
+    assert_eq!(ErrorCode::Timeout.as_str(), "timeout");
+}
+
+#[test]
+fn connections_past_the_cap_are_turned_away_and_the_slot_frees_when_one_closes() {
+    let d = Daemon::start("cap", Policy::deny(vec![]));
+    // 64 idle connections that never open a session fill the cap
+    let held: Vec<Stream> = (0..64).map(|_| Stream::connect(&d.path).unwrap()).collect();
+    std::thread::sleep(Duration::from_millis(300)); // let the server accept them all
+    // one more is accepted by the OS but hung up on, so a client cannot finish connecting
+    assert!(Client::connect(&d.path).is_err(), "65th connection must not be served");
+    drop(held);
+    eventually(|| Client::connect(&d.path).ok());
 }

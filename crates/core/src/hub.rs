@@ -18,6 +18,8 @@ struct SessionState {
 struct Lease {
     owner: String,
     expires_ms: u64,
+    /// The TTL the session asked for: activity renews for this long, not for the default.
+    ttl_ms: u64,
 }
 
 /// The daemon's shared state: one engine, plus sessions, leases and the audit log.
@@ -111,6 +113,7 @@ impl<P: Platform> Hub<P> {
     pub fn close_session(&mut self, sid: &str) {
         let Some(s) = self.sessions.remove(sid) else { return };
         self.leases.retain(|_, l| l.owner != sid);
+        self.engine.forget_actor(sid);
         self.log(sid, "session.close", None, Some(format!("name={}", s.name)), "ok");
     }
 
@@ -131,7 +134,7 @@ impl<P: Platform> Hub<P> {
             }
         }
         let expires_ms = self.clock.now_ms() + ttl;
-        self.leases.insert(app.to_string(), Lease { owner: sid.to_string(), expires_ms });
+        self.leases.insert(app.to_string(), Lease { owner: sid.to_string(), expires_ms, ttl_ms: ttl });
         Ok(ttl)
     }
 
@@ -168,6 +171,7 @@ impl<P: Platform> Hub<P> {
     pub fn tree(&mut self, sid: &str, app: &str) -> Result<Node, ErrorCode> { self.tree_view(sid, app, true) }
 
     pub fn tree_view(&mut self, sid: &str, app: &str, menus: bool) -> Result<Node, ErrorCode> {
+        self.engine.set_actor(sid);
         let r = self.check_session_policy(sid, app).and_then(|()| self.engine.tree_view(app, menus));
         self.log(sid, "tree", Some(app), None, code_of(&r));
         r
@@ -189,10 +193,12 @@ impl<P: Platform> Hub<P> {
         let intent = self.entry(sid, "act.request", Some(app), Some(what.clone()), "pending");
         self.audit.append(intent)?;
 
+        self.engine.set_actor(sid);
         let r = self.engine.act(app, action);
         if r.is_ok() {
             if let Some(l) = self.leases.get_mut(app) {
-                l.expires_ms = self.clock.now_ms() + DEFAULT_LEASE_MS; // activity renews
+                // activity renews: for as long as was asked if that is longer than the default, else the default
+                l.expires_ms = self.clock.now_ms() + l.ttl_ms.max(DEFAULT_LEASE_MS);
             }
         }
         let detail = match &r {
@@ -324,6 +330,17 @@ mod tests {
         h.act(&a, "TextEdit", &append("0.1", "x")).unwrap(); // renews to the default 30 s
         clock.advance(5_000);
         assert!(h.act(&a, "TextEdit", &append("0.1", "y")).is_ok());
+    }
+
+    #[test]
+    fn a_long_lease_is_not_cut_short_by_the_first_action() {
+        let (mut h, clock, _) = hub();
+        let a = open(&mut h, "a");
+        let granted = h.lease(&a, "TextEdit", Some(10 * 60_000)).unwrap();
+        assert_eq!(granted, 10 * 60_000);
+        h.act(&a, "TextEdit", &append("0.1", "x")).unwrap();
+        clock.advance(5 * 60_000); // far beyond the 30 s default
+        assert!(h.act(&a, "TextEdit", &append("0.1", "y")).is_ok(), "the 10-minute lease is still held");
     }
 
     #[test]

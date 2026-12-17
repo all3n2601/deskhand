@@ -10,7 +10,10 @@ pub struct Engine<P: Platform> {
     pub metrics: Metrics,
     self_heal: bool,
     /// The last tree this engine served for each app: what an id was *supposed* to mean.
-    served: HashMap<String, (Node, bool)>,
+    served: HashMap<(String, String), (Node, bool)>,
+    /// Whose reads `served` keeps apart: the daemon sets this to the session before each call, so one
+    /// session's read is never the reference for another's ids.
+    actor: String,
     pixels: Option<Box<dyn PixelProvider>>,
 }
 
@@ -18,15 +21,40 @@ pub struct Engine<P: Platform> {
 struct Expected {
     role: String,
     title: String,
-    /// Which one of the `count` look-alikes (same role and title), in tree order.
+    /// (role, title) of each ancestor, root first. A look-alike in another window is not the element.
+    above: Vec<(String, String)>,
+    /// Which one of the `count` look-alikes (same role, title and ancestors), in tree order.
     nth: usize,
     count: usize,
 }
 
+/// Every node with this role and title, in tree order, each with the (role, title) of its ancestors.
+fn look_alikes<'a>(tree: &'a Node, role: &str, title: &str) -> Vec<(&'a Node, Vec<(String, String)>)> {
+    fn go<'a>(n: &'a Node, role: &str, title: &str, above: &mut Vec<(String, String)>, out: &mut Vec<(&'a Node, Vec<(String, String)>)>) {
+        if n.role == role && n.title == title { out.push((n, above.clone())); }
+        above.push((n.role.clone(), n.title.clone()));
+        for c in &n.children { go(c, role, title, above, out); }
+        above.pop();
+    }
+    let mut out = vec![];
+    go(tree, role, title, &mut vec![], &mut out);
+    out
+}
+
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
-        Self { platform, policy, metrics: Metrics::default(), self_heal: false, served: HashMap::new(), pixels: None }
+        Self { platform, policy, metrics: Metrics::default(), self_heal: false, served: HashMap::new(), actor: String::new(), pixels: None }
     }
+
+    /// Whose calls follow. Keeps each session's last read separate for self-heal.
+    pub fn set_actor(&mut self, who: &str) {
+        if self.actor != who { self.actor = who.to_string(); }
+    }
+
+    fn key(&self, app: &str) -> (String, String) { (self.actor.clone(), app.to_string()) }
+
+    /// Forget what a session last read (it closed).
+    pub fn forget_actor(&mut self, who: &str) { self.served.retain(|(a, _), _| a != who); }
 
     /// Opt in to self-heal: before each element action, re-read the app and, if the element the
     /// agent meant has moved, act on it where it is now. Costs one extra tree read per action.
@@ -37,11 +65,13 @@ impl<P: Platform> Engine<P> {
     pub fn with_pixels(mut self, provider: Box<dyn PixelProvider>) -> Self { self.pixels = Some(provider); self }
 
     fn expected(&self, app: &str, id: &str) -> Option<Expected> {
-        let (tree, _) = self.served.get(app)?;
+        let (tree, _) = self.served.get(&self.key(app))?;
         let node = tree.find_by_id(id)?;
-        let all = tree.all_matching(&node.role, &node.title);
-        let nth = all.iter().position(|n| n.id == node.id)?;
-        Some(Expected { role: node.role.clone(), title: node.title.clone(), nth, count: all.len() })
+        let all = look_alikes(tree, &node.role, &node.title);
+        let above = all.iter().find(|(n, _)| n.id == node.id)?.1.clone();
+        let same: Vec<_> = all.iter().filter(|(_, a)| *a == above).collect();
+        let nth = same.iter().position(|(n, _)| n.id == node.id)?;
+        Some(Expected { role: node.role.clone(), title: node.title.clone(), above, nth, count: same.len() })
     }
 
     /// Work out which id to act on. `Ok(None)` = unchanged; `Ok(Some(new))` = healed to `new`.
@@ -49,13 +79,16 @@ impl<P: Platform> Engine<P> {
         let Some(exp) = self.expected(app, id) else { return Ok(None) }; // never read through us: nothing to compare with
         self.metrics.heal_reads += 1;
         // read it the way it was served, so the look-alike counts are comparable
-        let menus = self.served.get(app).is_none_or(|(_, m)| *m);
+        let menus = self.served.get(&self.key(app)).is_none_or(|(_, m)| *m);
         let fresh = self.platform.tree_view(app, menus)?;
-        let found = fresh.all_matching(&exp.role, &exp.title);
+        // only look-alikes under the same ancestors count: the same title in another window or
+        // dialog is a different element
+        let found: Vec<&Node> = look_alikes(&fresh, &exp.role, &exp.title)
+            .into_iter().filter(|(_, a)| *a == exp.above).map(|(n, _)| n).collect();
         let target = if found.len() == exp.count {
             found.get(exp.nth).copied() // the same set of look-alikes: take the same one in order
         } else if exp.count == 1 && found.len() == 1 {
-            found.first().copied() // it was unique and still is: wherever it went, it is this one
+            found.first().copied() // it was unique and still is: wherever it went within its parent, it is this one
         } else {
             None // several candidates and no way to tell which: do not guess
         };
@@ -99,7 +132,7 @@ impl<P: Platform> Engine<P> {
                 self.metrics.pixel_fallbacks += 1;
             }
         }
-        if self.self_heal { self.served.insert(app.to_string(), (node.clone(), menus)); }
+        if self.self_heal { let k = self.key(app); self.served.insert(k, (node.clone(), menus)); }
         self.metrics.reads += 1;
         self.metrics.read_ms += t0.elapsed().as_millis() as u64;
         self.metrics.read_bytes += node.render().len() as u64;
@@ -233,6 +266,40 @@ mod heal_tests {
         let o = e.act("App", &click("1.0")).unwrap();
         assert!(o.healed_from.is_none(), "unique before and after: unchanged, not refused");
         assert_eq!(e.metrics.heal_refusals, 0);
+    }
+
+    #[test]
+    fn the_same_title_under_a_different_window_is_not_the_element_that_was_read() {
+        let window = |title: &str| Node::new("", "AXWindow").with_title(title).with_children(vec![Node::new("", "AXButton").with_title("OK")]);
+        let mut before = Node::new("", "AXApplication").with_children(vec![window("Settings")]);
+        before.assign_ids();
+        let mut after = Node::new("", "AXApplication").with_children(vec![window("Delete everything?")]);
+        after.assign_ids();
+        let mut e = Engine::new(FakePlatform::with_tree("App", before).drift_after(1, move |t| *t = after.clone()), Policy::deny(vec![])).with_self_heal(true);
+        e.tree("App").unwrap();
+        e.act("App", &click("0.0")).unwrap(); // nothing has moved yet; after this the settings window is replaced
+        // "OK" was unique before and is unique now, but it is in another window: not the same button
+        assert_eq!(e.act("App", &click("0.0")).unwrap_err(), ErrorCode::NotFound);
+        assert_eq!(e.metrics.heal_refusals, 1);
+    }
+
+    #[test]
+    fn one_sessions_read_is_not_the_reference_for_anothers_ids() {
+        let mut e = Engine::new(app(true), Policy::deny(vec![])).with_self_heal(true);
+        e.set_actor("a");
+        e.tree("App").unwrap();
+        e.set_actor("b");
+        // b never read the app: nothing to compare with, so its id is used as given (and not healed from a's read)
+        let o = e.act("App", &click("0.0")).unwrap();
+        assert!(o.healed_from.is_none());
+        assert_eq!(e.metrics.heal_reads, 0);
+        e.set_actor("a");
+        e.act("App", &click("0.0")).unwrap();
+        assert_eq!(e.metrics.heal_reads, 1, "a's own read is still its reference");
+        e.forget_actor("a");
+        e.set_actor("a");
+        e.act("App", &click("0.0")).unwrap();
+        assert_eq!(e.metrics.heal_reads, 1, "forgotten when the session closed");
     }
 
     #[test]
