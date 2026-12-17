@@ -44,6 +44,9 @@ struct Entry {
     id: String,
     role: String,
     title: String,
+    /// (role, title) of every ancestor, root first. An untitled text area in another window has the
+    /// same role and title as the one that was read; its window does not.
+    above: Vec<(String, String)>,
 }
 
 /// What the last `get_app_state` handed out, so `e12` means one specific element until the next read.
@@ -136,23 +139,25 @@ fn outline(tree: &Node, max_depth: usize, max_elements: usize, query: Option<&st
         if n.collapsed > 0 { s.push_str(&format!(" (+{} hidden)", n.collapsed)); }
         s
     }
-    struct Walk { ids: HashMap<String, Entry>, lines: Vec<String>, n: usize, max_depth: usize, query: Option<String>, cut: usize, max: usize }
+    struct Walk { above: Vec<(String, String)>, ids: HashMap<String, Entry>, lines: Vec<String>, n: usize, max_depth: usize, query: Option<String>, cut: usize, max: usize }
     fn go(w: &mut Walk, node: &Node, depth: usize) {
         if depth > w.max_depth { w.cut += 1 + node.children.iter().map(Node::count).sum::<usize>(); return; }
         // ids are handed out to every interactive element in the snapshot, shown or not, so a query
         // never changes which id means which element
         let eid = INTERACTIVE.contains(&node.role.as_str()).then(|| { w.n += 1; format!("e{}", w.n) });
         if let Some(e) = &eid {
-            w.ids.insert(e.clone(), Entry { id: node.id.clone(), role: node.role.clone(), title: node.title.clone() });
+            w.ids.insert(e.clone(), Entry { id: node.id.clone(), role: node.role.clone(), title: node.title.clone(), above: w.above.clone() });
         }
         let text = line(node, depth, eid.as_deref());
         let hit = w.query.as_ref().is_none_or(|q| text.to_lowercase().contains(q));
         if hit {
             if w.lines.len() < w.max { w.lines.push(text); } else { w.cut += 1; }
         }
+        w.above.push((node.role.clone(), node.title.clone()));
         for c in &node.children { go(w, c, depth + 1); }
+        w.above.pop();
     }
-    let mut w = Walk { ids: HashMap::new(), lines: vec![], n: 0, max_depth, query: query.map(str::to_lowercase), cut: 0, max: max_elements };
+    let mut w = Walk { above: vec![], ids: HashMap::new(), lines: vec![], n: 0, max_depth, query: query.map(str::to_lowercase), cut: 0, max: max_elements };
     go(&mut w, tree, 0);
     let mut text = w.lines.join("\n");
     text.push('\n');
@@ -228,7 +233,7 @@ fn act_on<B: Backend>(b: &mut B, st: &mut LegacyState, eid: &str, return_state: 
         Ok(t) => t,
         Err(c) => return ToolResult::err(explain(c, Some(&app))),
     };
-    let same = find_by_id(&fresh, &entry.id).is_some_and(|n| n.role == entry.role && n.title == entry.title);
+    let same = find_with_ancestors(&fresh, &entry.id).is_some_and(|(n, above)| n.role == entry.role && n.title == entry.title && above == entry.above);
     if !same {
         return ToolResult::err(format!("error: stale_element: {eid} ({} {:?}) is gone or has changed since the snapshot; read the app again with get_app_state", entry.role, entry.title));
     }
@@ -248,9 +253,19 @@ fn act_on<B: Backend>(b: &mut B, st: &mut LegacyState, eid: &str, return_state: 
     r
 }
 
-fn find_by_id<'a>(t: &'a Node, id: &str) -> Option<&'a Node> {
-    if t.id == id { return Some(t); }
-    t.children.iter().find_map(|c| find_by_id(c, id))
+/// The node with this id and the (role, title) of each of its ancestors, root first.
+fn find_with_ancestors<'a>(t: &'a Node, id: &str) -> Option<(&'a Node, Vec<(String, String)>)> {
+    fn go<'a>(n: &'a Node, id: &str, above: &mut Vec<(String, String)>) -> Option<&'a Node> {
+        if n.id == id { return Some(n); }
+        above.push((n.role.clone(), n.title.clone()));
+        for c in &n.children {
+            if let Some(f) = go(c, id, above) { return Some(f); }
+        }
+        above.pop();
+        None
+    }
+    let mut above = vec![];
+    go(t, id, &mut above).map(|n| (n, above))
 }
 
 #[cfg(test)]
@@ -361,6 +376,29 @@ mod tests {
         let (err, out) = tool(&mut b, "click", json!({"element_id": "e1"}));
         assert!(err && out.contains("stale_element"), "{out}");
         assert_eq!(b.metrics().unwrap().actions, 1, "nothing was pressed");
+    }
+
+    #[test]
+    fn an_identical_untitled_field_in_another_window_is_not_the_one_that_was_read() {
+        // Found by bench/bench.py on real TextEdit: a new window opens in front, so the old id's
+        // position now holds an untitled text area with the same role and title, in another window.
+        let doc = |title: &str| Node::new("", "AXWindow").with_title(title).with_children(vec![
+            Node::new("", "AXButton").with_title("Go"),
+            Node::new("", "AXTextArea"),
+        ]);
+        let mut tree = Node::new("", "AXApplication").with_children(vec![doc("Untitled 1")]);
+        tree.assign_ids();
+        let fake = FakePlatform::with_tree("TextEdit", tree).drift_after(1, move |t| {
+            t.children.insert(0, doc("Untitled 2"));
+            t.assign_ids();
+        });
+        let mut b = legacy_with(fake, Policy::deny(vec![]));
+        tool(&mut b, "get_app_state", json!({"app": "TextEdit"}));
+        let (err, _) = tool(&mut b, "click", json!({"element_id": "e1"}));
+        assert!(!err, "the first action goes through");
+        let (err, out) = tool(&mut b, "type_text", json!({"text": "x", "element_id": "e2"}));
+        assert!(err && out.contains("stale_element"), "must not write into the other window: {out}");
+        assert_eq!(b.metrics().unwrap().actions, 1, "nothing was typed");
     }
 
     #[test]
