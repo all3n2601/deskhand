@@ -25,7 +25,7 @@ Status: **have** = equivalent, **partial** = part of it, **missing** = nothing y
 | `zoom` | yes | missing |  | R2.5 |
 | `hover` | yes | partial | `hover` moves the app's pointer to a point or element (macOS; same rules; not yet checked live; effect not read back) | R1.3 |
 | `point_at` | no | not planned | a visual pointer overlay; low value for task success | R7 (P3) |
-| `wait` | yes | missing |  | R3.1, R3.2 |
+| `wait` | yes | have | `wait_for` (element appears or disappears, value matches, window count, idle; event-driven with a polling fallback) and `settle` after actions; wait by plain duration is not offered on purpose | R3.1, R3.2 |
 | `run_steps` | yes | have | `run_steps`: at most 20 steps, all validated before any runs, stops at the first failure (platform-independent). Not yet: rollback, one trace segment | R3.4 |
 | `select_text` | yes | partial | `perform select` with a character range, read back (macOS). Not on Windows or Linux | R1.5 |
 | `clipboard_read` | yes | have | `clipboard_read`: off unless started with `--clipboard read` or `both` (macOS) | R3.7 |
@@ -58,7 +58,7 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 | `browser_close_all_tabs` | yes | missing |  | R6.1 |
 | `browser_navigate` | yes | missing |  | R6.1 |
 
-**Tally against Munim's 42:** 9 have, 12 partial, 20 missing, 1 not planned.
+**Tally against Munim's 42:** 10 have, 13 partial, 18 missing, 1 not planned.
 
 ## What deskhand has that Munim's tool list does not
 | deskhand | What it is |

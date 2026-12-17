@@ -87,6 +87,8 @@ impl TryFrom<&TraceAction> for Action {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
+// a pointer action's flat form carries the anchor fields; boxing it would change nothing on the wire
+#[allow(clippy::large_enum_variant)]
 pub enum Op {
     Tree { app: String },
     Act { app: String, action: TraceAction },
@@ -423,6 +425,18 @@ mod tests {
         assert!(Action::try_from(&odd).is_err());
         // a pointer position is not private text: redaction leaves it
         assert!(t.redacted().to_jsonl().contains(r#""x":4"#));
+    }
+
+    // --- anchored pointer targets
+    #[test]
+    fn an_anchored_pointer_action_is_recorded_as_an_anchor_so_a_replay_measures_it_again() {
+        use deskhand_core::{Anchor, Button, Pointer, Spot};
+        let click = Action::Pointer(Pointer::Click { at: Spot::Anchor(Anchor::new(ElementId("0.1".into()), 0.72, 0.18, 3).unwrap()), button: Button::Left, count: 1 });
+        let wire: TraceAction = (&click).into();
+        let text = serde_json::to_string(&wire).unwrap();
+        assert_eq!(text, r#"{"type":"pointer","kind":"click","id":"0.1","rx":0.72,"ry":0.18,"margin":3}"#, "the fractions, not a point that was true once");
+        let back: TraceAction = serde_json::from_str(&text).unwrap();
+        assert_eq!(format!("{:?}", Action::try_from(&back).unwrap()), format!("{click:?}"));
     }
 
     #[test]

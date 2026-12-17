@@ -44,3 +44,10 @@ It also hands the front back, using the app-activated event and a 1.5 s attribut
 - **Apps that refuse** `AXFrontmost` are reported as `could not hand the front back`.
 - **A late steal from an app that is not the target** is reported but not undone, by design.
 - Only the app that was in front is restored, not its window order within the app.
+
+## App hints: what the engine has learned about an app
+The first `read_tree` of an app in a session carries one short line on its root, `-- hint: Electron app; background typing verified; cmd shortcuts need it in front` (at most 120 characters, nothing when nothing is known, so an ordinary app costs no bytes). It is shown again only if something new was learned since that session last saw it, and never in a delta.
+
+- **Sources:** a table of shipped defaults, applied only where the backend says it was measured (macOS; elsewhere a hint holds only what was learned), for behaviour measured in this project (Electron apps need the accessibility opt-in; VS Code takes the front seconds after a launch; `cmd` chords need the front app; TextEdit refuses `scroll_to_visible` and `increment` on text areas), plus what happened in this process: background typing read back, not read back or failed read-back; a `cmd` chord refused with `foreground_required`; `unsupported` for `scroll_to_visible`, `increment` or `set_value`; an app that came to the front late; an empty read; the Electron test.
+- **Privacy:** the profile lives in memory, per process; it is never written, sent or logged. It holds only the app's name (as a lookup key, for apps the policy let the session use) and counters and flags. No title, value, id, path or typed character is ever stored, so one session's lessons carry none of its content to another session reading the same app. A session whose policy blocks an app is refused the read and gets no hint.
+- **Not checked live:** the Electron test on a real installed app (`Platform::is_electron`, macOS: the same path test as the accessibility opt-in) and the late-steal lesson against a real late steal.

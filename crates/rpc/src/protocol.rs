@@ -427,6 +427,18 @@ mod tests {
         (h, c)
     }
 
+    // --- anchored pointer targets
+    #[test]
+    fn an_anchored_pointer_action_travels_flat_and_is_checked_on_arrival() {
+        let sent = json!({"type": "pointer", "kind": "drag", "id": "0.3", "rx": 0.1, "ry": 0.5, "margin": 2, "to_id": "0.3", "to_rx": 0.9, "to_ry": 0.5});
+        let a = Action::try_from(serde_json::from_value::<WireAction>(sent.clone()).unwrap()).unwrap();
+        assert_eq!(wire_action(&a), sent);
+        for bad in [json!({"type": "pointer", "kind": "click", "id": "0.3", "rx": 1.5, "ry": 0.5}), json!({"type": "pointer", "kind": "click", "id": "0.3", "rx": 0.5}), json!({"type": "pointer", "kind": "click", "x": 1, "y": 2, "rx": 0.5, "ry": 0.5})] {
+            let w: WireAction = serde_json::from_value(bad.clone()).unwrap();
+            assert!(Action::try_from(w).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn pointer_actions_travel_as_flat_json_and_are_checked_on_arrival() {
         let w: WireAction = serde_json::from_value(json!({"type": "pointer", "kind": "drag", "x": 1, "y": 2, "to_id": "0.3"})).unwrap();
