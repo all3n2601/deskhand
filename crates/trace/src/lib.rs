@@ -86,7 +86,53 @@ pub struct Trace {
     pub steps: Vec<Step>,
 }
 
+/// Replace the text in a JSON value that came from or went into an app: `value`, `before`, `after`
+/// and `text` strings become `<redacted: N chars>`.
+fn redact_json(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            for (k, x) in o.iter_mut() {
+                if matches!(k.as_str(), "value" | "before" | "after" | "text") {
+                    if let Value::String(s) = x { *x = Value::String(format!("<redacted: {} chars>", s.chars().count())); continue; }
+                }
+                redact_json(x);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(redact_json),
+        _ => {}
+    }
+}
+
 impl Trace {
+    /// A copy with every typed text and every element value, before and after, removed (only their
+    /// lengths stay). Titles and roles are kept, so the shape of the run is still readable. A recording of
+    /// a real app holds whatever was on screen and whatever was typed: share this, not the original.
+    /// A redacted trace is for reading, not for replay or for turning into a workflow.
+    pub fn redacted(&self) -> Trace {
+        let steps = self.steps.iter().map(|s| {
+            let mut s = s.clone();
+            if let Op::Act { action: TraceAction::AppendText { text, .. }, .. } = &mut s.op {
+                *text = format!("<redacted: {} chars>", text.chars().count());
+            }
+            if let Res::Ok(v) = &mut s.result { redact_json(v); }
+            s
+        }).collect();
+        Trace { header: self.header.clone(), steps }
+    }
+
+    /// Write the trace to `path`, readable only by the current user (mode 0600 on Unix).
+    pub fn write_private(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(path)?.write_all(self.to_jsonl().as_bytes())
+    }
+
     pub fn to_jsonl(&self) -> String {
         let mut out = serde_json::to_string(&self.header).unwrap_or_default();
         out.push('\n');
@@ -218,6 +264,32 @@ pub fn replay<A: Api>(trace: &Trace, api: &mut A) -> Report {
 mod tests {
     use super::*;
     use deskhand_core::{Engine, FakePlatform, Policy};
+
+    #[test]
+    fn a_redacted_trace_keeps_the_shape_but_none_of_the_text() {
+        let t = record_session();
+        let text = t.to_jsonl();
+        assert!(text.contains("hello"), "the original has what was typed");
+        let r = t.redacted();
+        let out = r.to_jsonl();
+        assert!(!out.contains("hello"), "typed text and the value read back are gone: {out}");
+        assert!(out.contains("<redacted: 5 chars>"), "{out}");
+        assert_eq!(r.steps.len(), t.steps.len());
+        assert!(out.contains("AXTextArea") && out.contains("\"op\":\"act\""), "roles and operations stay");
+        assert_eq!(t.to_jsonl(), text, "the original is untouched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_trace_is_written_for_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("dh-trace-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        record_session().write_private(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(Trace::from_jsonl(&std::fs::read_to_string(&path).unwrap()).is_ok());
+        let _ = std::fs::remove_file(&path);
+    }
 
     fn engine() -> Engine<FakePlatform> { Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![])) }
 

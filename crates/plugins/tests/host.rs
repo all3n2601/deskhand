@@ -129,13 +129,49 @@ fn errors_from_the_plugin_keep_their_meaning() {
     let e = call(&host, &s, "word-count", "count_words", json!({"app": "TextEdit", "role": "AXSlider"})).unwrap_err();
     assert_eq!(e.0, deskhand_core::ErrorCode::NotFound);
     assert!(e.1.contains("no matching element"), "{e:?}");
+    // an app the plugin did not declare is refused by policy before anyone looks for it
     let e = call(&host, &s, "word-count", "count_words", json!({"app": "Nope"})).unwrap_err();
-    assert_eq!(e.0, deskhand_core::ErrorCode::NotFound);
+    assert_eq!(e.0, deskhand_core::ErrorCode::PolicyBlocked);
     // unknown plugin / unknown tool never reach a process
     assert_eq!(call(&host, &s, "ghost", "t", json!({})).unwrap_err().0, deskhand_core::ErrorCode::NotFound);
     assert_eq!(call(&host, &s, "word-count", "format_disk", json!({})).unwrap_err().0, deskhand_core::ErrorCode::NotFound);
     assert_eq!(host.call(&s, "plugin.call", json!({"tool": "x"})).unwrap_err().0, deskhand_core::ErrorCode::InvalidInput);
     host.shutdown();
+}
+
+/// A plugin that reads TextEdit's tree when asked, with the given `apps` line in its manifest.
+fn reader_with(apps: &str) -> Result<serde_json::Value, (deskhand_core::ErrorCode, String)> {
+    let root = tmp("reader");
+    temp_plugin(&root, "reader", &format!(r#","permissions":["read_tree"]{apps}"#), &ECHO_ENV.replace("NAME", "\"reader\""));
+    std::fs::write(root.join("reader/main.py"), r#"
+import json, sys
+def send(m): sys.stdout.write(json.dumps(m)+"\n"); sys.stdout.flush()
+for line in sys.stdin:
+    r = json.loads(line)
+    if r["method"] == "hello": send({"jsonrpc":"2.0","id":r["id"],"result":{"name":"reader"}}); continue
+    send({"jsonrpc":"2.0","id":"k1","method":"kernel.tree","params":{"app":"TextEdit"}})
+    k = json.loads(sys.stdin.readline())
+    if "error" in k: send({"jsonrpc":"2.0","id":r["id"],"error":{"code":-32000,"message":k["error"]["message"],"data":k["error"]["data"]}})
+    else: send({"jsonrpc":"2.0","id":r["id"],"result":"read it"})
+"#).unwrap();
+    let (h, _) = hub();
+    let host = PluginHost::new(Arc::clone(&h));
+    assert!(host.start_all(&root, &grant("reader", &[Permission::ReadTree])).is_empty());
+    let s = client(&h);
+    let r = call(&host, &s, "reader", "t", json!({}));
+    host.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+    r
+}
+
+#[test]
+fn a_manifest_that_names_no_apps_gets_none_and_a_star_means_whatever_the_daemon_allows() {
+    if !python_available() { return; }
+    let none = reader_with("").unwrap_err();
+    assert_eq!(none.0, deskhand_core::ErrorCode::PolicyBlocked, "no `apps` means no apps: {none:?}");
+    assert!(reader_with(r#","apps":["*"]"#).is_ok(), "an explicit star defers to the daemon's policy");
+    assert!(reader_with(r#","apps":["TextEdit"]"#).is_ok());
+    assert_eq!(reader_with(r#","apps":[]"#).unwrap_err().0, deskhand_core::ErrorCode::PolicyBlocked);
 }
 
 #[test]

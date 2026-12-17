@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "protocol": 1,
   "command": ["./deskhand-plugin-workflows"],
+  "apps": ["*"],
   "permissions": ["read_tree", "act"],
   "tools": [
     {"name": "from_trace", "description": "Turn a recorded trace into a saved workflow: {name, trace (JSONL text), params?: {literal: param}}"},

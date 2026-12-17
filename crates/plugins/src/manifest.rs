@@ -177,6 +177,7 @@ mod tests {
         let m = Manifest::load(&write(&root, "wc", &GOOD.replace("\"python3\"", "\"bin/run\""))).unwrap();
         let program = m.command[0].replace('\\', "/");
         assert!(program.ends_with("/wc/bin/run"), "{program}");
+        #[cfg_attr(not(windows), allow(unused_mut))] // only Windows adds its own forms below
         let mut bad = vec!["../x", "/bin/sh", "a/../../x"];
         #[cfg(windows)]
         bad.extend([r"..\x", r"\Windows\System32\cmd.exe"]);

@@ -43,6 +43,8 @@ pub struct FakePlatform {
     /// After this many successful actions, change the UI once: (acts to wait for, change).
     drift: RefCell<Option<Drift>>,
     acts_done: std::cell::Cell<usize>,
+    /// Other names the app goes by (the name on its bundle, say).
+    aliases: Vec<String>,
 }
 
 impl FakePlatform {
@@ -64,8 +66,12 @@ impl FakePlatform {
             named_effects: vec![],
             drift: RefCell::new(None),
             acts_done: std::cell::Cell::new(0),
+            aliases: vec![],
         }
     }
+
+    /// The app is also known by this name (as `Microsoft Teams` is for the process `MSTeams`).
+    pub fn with_alias(mut self, alias: &str) -> Self { self.aliases.push(alias.to_string()); self }
 
     /// A fake app with your own tree (for scenarios and perturbation tests).
     pub fn with_tree(app: &str, tree: Node) -> Self {
@@ -98,6 +104,10 @@ impl FakePlatform {
 }
 
 impl Platform for FakePlatform {
+    fn aliases(&self, app: &str) -> Vec<String> {
+        if app == self.app { self.aliases.clone() } else { vec![] }
+    }
+
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
         if app != self.app { return Err(ErrorCode::NotFound); }
         Ok(self.tree.borrow().clone())

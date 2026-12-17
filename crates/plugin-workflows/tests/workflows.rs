@@ -118,10 +118,34 @@ fn identical_controls_are_told_apart_by_order() {
     rec.act("List", &Action::Click(ElementId("0.1".into()))).unwrap(); // the SECOND Add
     let trace = rec.into_trace(Header::new("fake", None, 0));
     let w = from_trace("second-add", &trace, &BTreeMap::new()).unwrap();
-    assert_eq!(w.steps, vec![Step::Click { app: "List".into(), target: Selector { role: "AXButton".into(), title: "Add".into(), nth: 1 } }]);
+    assert_eq!(w.steps, vec![Step::Click { app: "List".into(), target: Selector { role: "AXButton".into(), title: "Add".into(), nth: 1, count: Some(2) } }]);
     let mut e = Engine::new(p(), Policy::deny(vec![]));
     assert!(run(&w, &BTreeMap::new(), &mut e).unwrap().completed);
     assert_eq!(e.platform.tree("List").unwrap().find("AXTextArea", Some("Log")).unwrap().value.as_deref(), Some("second;"));
+}
+
+#[test]
+fn a_step_is_refused_when_the_number_of_look_alikes_changed_since_it_was_recorded() {
+    let tree_with = |n: usize| {
+        let mut kids: Vec<Node> = (0..n).map(|_| Node::new("", "AXButton").with_title("Add")).collect();
+        kids.push(Node::new("", "AXTextArea").with_title("Log").with_value(""));
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_children(kids)]);
+        t.assign_ids();
+        t
+    };
+    let mut rec = Recorder::new(Engine::new(FakePlatform::with_tree("List", tree_with(2)).on_click("0.1", "0.2", "x;"), Policy::deny(vec![])));
+    rec.tree("List").unwrap();
+    rec.act("List", &Action::Click(ElementId("0.1".into()))).unwrap();
+    let w = from_trace("second-add", &rec.into_trace(Header::new("fake", None, 0)), &BTreeMap::new()).unwrap();
+    // an extra look-alike appeared in front: "the second Add" now names a different button
+    let mut e = Engine::new(FakePlatform::with_tree("List", tree_with(3)), Policy::deny(vec![]));
+    let r = run(&w, &BTreeMap::new(), &mut e).unwrap();
+    assert!(!r.completed);
+    assert!(r.results[0].detail.contains("3 look-alikes now, 2 when recorded"), "{:?}", r.results[0]);
+    assert_eq!(e.metrics().unwrap().actions, 0, "nothing was clicked");
+    // and a workflow saved before `count` existed still runs as it did
+    let old: Selector = serde_json::from_str(r#"{"role":"AXButton","title":"Add","nth":1}"#).unwrap();
+    assert_eq!(old.count, None);
 }
 
 #[test]
