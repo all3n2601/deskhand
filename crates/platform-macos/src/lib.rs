@@ -1,8 +1,8 @@
 //! macOS Accessibility backend. Written from Apple's public AX docs.
 //! Element ids are child-index paths from the app root, e.g. "0.2.1".
-use deskhand_core::{Action, Check, ErrorCode, Key, Mods, Named, Node, Outcome, Platform};
+use deskhand_core::{Action, Check, ErrorCode, Key, MenuItem, Mods, Named, Node, Outcome, Platform};
 #[cfg(target_os = "macos")]
-use deskhand_core::{child_id, parse_path, snippet, Bounds, CapResult, Capability, Image, ElementId, Event, EventKind, EventSink, FocusEvent, Subscription, Verb};
+use deskhand_core::{child_id, parse_path, snippet, Bounds, CapResult, Capability, Foreground, Image, ElementId, Event, EventKind, EventSink, FocusEvent, Subscription, UndoRecord, Verb};
 
 /// Safety valve: stop walking after this many nodes (huge web views).
 #[cfg(target_os = "macos")]
@@ -282,6 +282,21 @@ mod ax {
     fn is_ax_error(v: &CFType) -> bool {
         const AX_ERROR: u32 = 5;
         v.type_of() == unsafe { AXValueGetTypeID() } && unsafe { AXValueGetType(v.as_CFTypeRef()) } == AX_ERROR
+    }
+
+    /// Several attributes in one cross-process call, in the order asked; one the element lacks is `None`.
+    pub fn multi(el: &CFType, names: &[&str]) -> Vec<Option<CFType>> {
+        let keys: Vec<CFString> = names.iter().map(|n| CFString::new(n)).collect();
+        let arr = CFArray::from_CFTypes(&keys);
+        let mut out: Ref = std::ptr::null();
+        let err = unsafe { AXUIElementCopyMultipleAttributeValues(el.as_CFTypeRef(), arr.as_CFTypeRef(), 0, &mut out) };
+        if err == 0 && !out.is_null() {
+            let a = unsafe { CFArray::<*const c_void>::wrap_under_create_rule(out as _) };
+            if a.len() as usize == names.len() {
+                return (0..names.len()).map(|i| a.get(i as _).map(|p| unsafe { CFType::wrap_under_get_rule(*p) }).filter(|v| !is_ax_error(v))).collect();
+            }
+        }
+        names.iter().map(|n| attr(el, n)).collect() // the app refuses batch reads: one read per attribute
     }
 
     pub fn facts(el: &CFType) -> Facts {
@@ -937,6 +952,79 @@ fn screenshot_window(app: &str, max_side: Option<u32>) -> Result<Image, ErrorCod
     result
 }
 
+/// A menu item from what accessibility says about one child of a menu or the menu bar. `None` for what is
+/// not an item: a separator (no title) or anything that is not a menu (bar) item.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn menu_item_from(role: &str, title: Option<&str>, enabled: Option<bool>, cmd_char: Option<&str>, cmd_mods: Option<i64>, mark: Option<&str>, has_children: bool) -> Option<MenuItem> {
+    if !matches!(role, "AXMenuItem" | "AXMenuBarItem") { return None; }
+    let title = title?.trim();
+    if title.is_empty() { return None; }
+    Some(MenuItem {
+        title: title.to_string(),
+        enabled: enabled.unwrap_or(true),
+        shortcut: cmd_char.filter(|c| !c.is_empty()).and_then(|c| deskhand_core::menu::shortcut_text(c, cmd_mods)),
+        // an item with a submenu has exactly one child, the menu; one without has none
+        submenu: has_children,
+        mark: mark.filter(|m| !m.is_empty()).map(String::from),
+    })
+}
+
+/// One level of a menu, each item with the element to go on from or to press.
+#[cfg(target_os = "macos")]
+type MenuLevel = Vec<(MenuItem, core_foundation::base::CFType)>;
+
+/// A reader for `menu::walk` and `menu::list`: the items of the menu bar (`None`) or of the submenu of an
+/// item, each with the element to go on from or to press. Reads only the level asked for, with one
+/// cross-process call per item.
+#[cfg(target_os = "macos")]
+fn menu_reader(app: &str) -> Result<impl FnMut(Option<&core_foundation::base::CFType>) -> Result<MenuLevel, ErrorCode>, ErrorCode> {
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::number::CFNumber;
+    use core_foundation::string::CFString;
+    let root = resolve(app, &[])?;
+    Ok(move |parent: Option<&core_foundation::base::CFType>| {
+        let container = match parent {
+            None => ax::attr(&root, "AXMenuBar").ok_or(ErrorCode::NotFound)?, // an app with no menu bar
+            Some(item) => match ax::children(item).into_iter().find(|c| ax::string_attr(c, "AXRole").as_deref() == Some("AXMenu")) {
+                Some(m) => m,
+                None => return Ok(vec![]),
+            },
+        };
+        const ATTRS: [&str; 7] = ["AXRole", "AXTitle", "AXEnabled", "AXMenuItemCmdChar", "AXMenuItemCmdModifiers", "AXMenuItemMarkChar", "AXChildren"];
+        Ok(ax::children(&container).into_iter().filter_map(|el| {
+            let v = ax::multi(&el, &ATTRS);
+            let text = |i: usize| v[i].as_ref().and_then(|x| x.downcast::<CFString>()).map(|s| s.to_string());
+            let item = menu_item_from(
+                text(0)?.as_str(), text(1).as_deref(),
+                v[2].as_ref().and_then(|x| x.downcast::<CFBoolean>()).map(bool::from),
+                text(3).as_deref(), v[4].as_ref().and_then(|x| x.downcast::<CFNumber>()).and_then(|n| n.to_i64()),
+                text(5).as_deref(),
+                v[6].as_ref().and_then(|x| x.downcast::<core_foundation::array::CFArray>()).is_some_and(|a| !a.is_empty()),
+            )?;
+            Some((item, el))
+        }).collect())
+    })
+}
+
+/// The items of one menu, reading only the menus on the way to it.
+#[cfg(target_os = "macos")]
+fn menu_list(app: &str, path: &[String]) -> Result<CapResult, ErrorCode> {
+    let mut read = menu_reader(app)?;
+    let (path, items) = deskhand_core::menu::list(path, &mut read).map_err(|e| e.code())?;
+    Ok(CapResult::Menu { path, items })
+}
+
+/// Choose a menu item with `AXPress`, without opening the menu. Refuses a disabled item, a submenu and an
+/// ambiguous title before pressing anything.
+#[cfg(target_os = "macos")]
+fn choose_menu(app: &str, path: &[String]) -> Result<Outcome, ErrorCode> {
+    let mut read = menu_reader(app)?;
+    let found = deskhand_core::menu::walk(path, deskhand_core::menu::Goal::Choose, &mut read).map_err(|e| e.code())?;
+    if !ax::press(&found.handle) { return Err(ErrorCode::Unsupported); }
+    let name = deskhand_core::menu::join(&found.path);
+    Ok(Outcome::new(format!("chose {name} without opening the menu; the effect is not read back, so read the app to check (an app that only acts on a menu choice while in front ignores it)"), false))
+}
+
 /// Clipboard text through the system's own tools (no extra dependency, the same data every app sees).
 #[cfg(target_os = "macos")]
 fn clipboard_capability(req: &Capability) -> Result<CapResult, ErrorCode> {
@@ -957,7 +1045,7 @@ fn clipboard_capability(req: &Capability) -> Result<CapResult, ErrorCode> {
             if back == *text { Ok(CapResult::Done { summary: format!("copied {} characters; read back and matches", text.chars().count()), verified: true }) }
             else { Err(ErrorCode::VerifyFailed) }
         }
-        Capability::Screenshot { .. } => Err(ErrorCode::Unsupported),
+        Capability::Screenshot { .. } | Capability::MenuList { .. } => Err(ErrorCode::Unsupported),
     }
 }
 
@@ -1162,6 +1250,8 @@ fn type_at_caret(app: &str, text: &str) -> Result<Outcome, ErrorCode> {
     if is_secure(&f.role, f.subrole.as_deref()) { return Err(ErrorCode::Unsupported); } // passwords are for the human
     yield_to_human()?;
     let old = ax::string_attr(&el, "AXValue");
+    // what Undo needs: where the control is, and the whole value before and after (only where both were read)
+    let record = |before: &str, after: &str| UndoRecord::new(element_path(&el).unwrap_or_default(), f.role.clone(), pick_label(f.title.clone(), f.description.clone()), before, after);
     // tier 1: accessibility insert, when the control exposes its value and its selection
     if let (Some(old), Some((at, len))) = (old.as_deref(), ax::selected_range(&el)) {
         if let Some(want) = splice_utf16(old, at, len, text) {
@@ -1169,7 +1259,7 @@ fn type_at_caret(app: &str, text: &str) -> Result<Outcome, ErrorCode> {
                 match ax::string_attr(&el, "AXValue") {
                     Some(v) if v == want => {
                         return Ok(Outcome::new(format!("typed {} characters at the caret; verified", text.chars().count()), true)
-                            .with_diff(snippet(old, 200), snippet(&v, 200)).with_delivery("ax"));
+                            .with_diff(snippet(old, 200), snippet(&v, 200)).with_delivery("ax").with_undo(record(old, &v)));
                     }
                     Some(v) if v != old => return Err(ErrorCode::VerifyFailed), // it changed, but not as asked
                     _ => {} // ignored: fall through to events
@@ -1204,7 +1294,7 @@ fn type_at_caret(app: &str, text: &str) -> Result<Outcome, ErrorCode> {
     let n = text.chars().count();
     match (old, new) {
         (Some(o), Some(v)) if v != o && v.contains(text.trim_end_matches(['\n', '\r'])) =>
-            Ok(Outcome::new(format!("typed {n} characters as key events; the value now contains them; verified"), true).with_diff(snippet(&o, 200), snippet(&v, 200)).with_delivery("event")),
+            Ok(Outcome::new(format!("typed {n} characters as key events; the value now contains them; verified"), true).with_diff(snippet(&o, 200), snippet(&v, 200)).with_delivery("event").with_undo(record(&o, &v))),
         (Some(_), Some(_)) => Ok(Outcome::new(format!("typed {n} characters as key events; the value does not show them (the app may have ignored background input)"), false).with_delivery("event")),
         _ => Ok(Outcome::new(format!("typed {n} characters as key events; the control has no readable value, so not read back"), false).with_delivery("event")),
     }
@@ -1343,12 +1433,15 @@ fn act_ax(app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
             if !ax::set_string(&el, "AXValue", text) { return Err(ErrorCode::Unsupported); }
             match ax::string_attr(&el, "AXValue") {
                 Some(v) if v == *text => Ok(Outcome::new(format!("set {id}; verified"), true)
-                    .with_diff(snippet(&old, 200), snippet(&v, 200))),
+                    .with_diff(snippet(&old, 200), snippet(&v, 200))
+                    .with_undo(UndoRecord::new(id.clone(), f.role.clone(), pick_label(f.title.clone(), f.description.clone()), old.clone(), v.clone()))),
                 _ => Err(ErrorCode::VerifyFailed),
             }
         }
         Action::Launch { activate } => launch_app(app, *activate),
         Action::Activate => activate_app(app),
+        Action::Menu { path } => choose_menu(app, path),
+        Action::Undo => Err(ErrorCode::Unsupported), // the engine turns an undo into a write before it reaches here
         Action::TypeText(text) => type_at_caret(app, text),
         Action::Key(spec) => press_chord(app, spec),
         Action::Perform(ElementId(id), verb) => {
@@ -1372,7 +1465,8 @@ fn act_ax(app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
             if !inserted && !ax::set_string(&el, "AXValue", &want) { return Err(ErrorCode::Unsupported); }
             match ax::string_attr(&el, "AXValue") {
                 Some(v) if v == want => Ok(Outcome::new(format!("appended to {id}; verified"), true)
-                    .with_diff(snippet(&old, 200), snippet(&v, 200))),
+                    .with_diff(snippet(&old, 200), snippet(&v, 200))
+                    .with_undo(UndoRecord::new(id.clone(), f.role.clone(), pick_label(f.title.clone(), f.description.clone()), old.clone(), v.clone()))),
                 _ => Err(ErrorCode::VerifyFailed),
             }
         }
@@ -1463,6 +1557,16 @@ impl Platform for MacPlatform {
 
     fn frontmost(&self) -> Option<String> { frontmost_app() }
 
+    fn foreground(&self, app: &str, action: &Action) -> Foreground {
+        match action {
+            Action::Key(spec) if deskhand_core::parse_chord(spec).is_some_and(|c| needs_front(c.mods)) => match (pid_of(app), ax::front_pid()) {
+                (Some(p), Some(f)) => if p == f { Foreground::InFront } else { Foreground::NotInFront },
+                _ => Foreground::Unknown,
+            },
+            _ => Foreground::NotNeeded,
+        }
+    }
+
     fn focus_begin(&self, app: &str, seq: u64, before: Option<&str>) {
         let m = focus_monitor::get();
         m.lock().begin(seq, app, before, std::time::Instant::now());
@@ -1493,6 +1597,7 @@ impl Platform for MacPlatform {
     fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
         match req {
             Capability::Screenshot { app, max_side } => screenshot_window(app, *max_side).map(CapResult::Image),
+            Capability::MenuList { app, path } => menu_list(app, path),
             _ => clipboard_capability(req),
         }
     }
@@ -1540,6 +1645,30 @@ mod tests {
     use super::*;
 
     const RUNNING: [&str; 4] = ["launchd", "Mail", "Google Chrome", "-f"];
+
+    #[test]
+    fn a_menu_item_is_read_from_what_accessibility_gives() {
+        // (role, title, enabled, cmd char, cmd modifiers, mark, has children) -> the item, or None
+        let item = |role, title, enabled, ch, mods, mark, kids| menu_item_from(role, title, enabled, ch, mods, mark, kids);
+        let save = item("AXMenuItem", Some("Save As…"), Some(true), Some("S"), Some(1), None, false).unwrap();
+        assert_eq!((save.title.as_str(), save.enabled, save.shortcut.as_deref(), save.submenu, save.mark), ("Save As…", true, Some("cmd+shift+s"), false, None));
+        let disabled = item("AXMenuItem", Some("  Revert  "), Some(false), Some(""), None, Some(""), false).unwrap();
+        assert_eq!((disabled.title.as_str(), disabled.enabled, disabled.shortcut, disabled.mark), ("Revert", false, None, None));
+        let sub = item("AXMenuItem", Some("Export As"), None, None, None, None, true).unwrap();
+        assert!(sub.enabled && sub.submenu, "an item that does not say is enabled; children mean a submenu");
+        let bar = item("AXMenuBarItem", Some("File"), Some(true), None, None, None, true).unwrap();
+        assert!(bar.submenu);
+        let checked = item("AXMenuItem", Some("Wrap"), Some(true), None, None, Some("✓"), false).unwrap();
+        assert_eq!(checked.mark.as_deref(), Some("✓"));
+        let plain = item("AXMenuItem", Some("Trash"), Some(true), Some("\u{8}"), Some(0), None, false).unwrap();
+        assert_eq!(plain.shortcut.as_deref(), Some("cmd+backspace"));
+        // not items: a separator, a title of spaces, no title, and anything that is not a menu entry
+        assert!(item("AXMenuItem", Some(""), Some(true), None, None, None, false).is_none());
+        assert!(item("AXMenuItem", Some("   "), Some(true), None, None, None, false).is_none());
+        assert!(item("AXMenuItem", None, Some(true), None, None, None, false).is_none());
+        assert!(item("AXMenu", Some("File"), Some(true), None, None, None, true).is_none());
+        assert!(item("AXButton", Some("File"), Some(true), None, None, None, false).is_none());
+    }
 
     #[test]
     fn only_foreground_apps_whose_name_resolves_exactly_are_listed() {

@@ -42,6 +42,8 @@ pub enum TraceAction {
     Key { key: String },
     Launch { activate: bool },
     Activate,
+    Menu { path: Vec<String> },
+    Undo,
 }
 
 impl From<&Action> for TraceAction {
@@ -55,6 +57,8 @@ impl From<&Action> for TraceAction {
             Action::Key(key) => Self::Key { key: key.clone() },
             Action::Launch { activate } => Self::Launch { activate: *activate },
             Action::Activate => Self::Activate,
+            Action::Menu { path } => Self::Menu { path: path.clone() },
+            Action::Undo => Self::Undo,
         }
     }
 }
@@ -71,6 +75,8 @@ impl TryFrom<&TraceAction> for Action {
             TraceAction::Key { key } => Action::Key(key.clone()),
             TraceAction::Launch { activate } => Action::Launch { activate: *activate },
             TraceAction::Activate => Action::Activate,
+            TraceAction::Menu { path } => Action::Menu { path: path.clone() },
+            TraceAction::Undo => Action::Undo,
             TraceAction::Perform { id, verb } => Action::Perform(ElementId(id.clone()), deskhand_core::Verb::parse(verb).ok_or(())?),
         })
     }
@@ -245,6 +251,9 @@ impl<A: Api> Api for Recorder<A> {
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { self.inner.diagnostics() }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { self.inner.metrics() }
 
+    /// A dry run changes nothing and is not part of the recorded conversation: passed through, never recorded.
+    fn plan(&mut self, app: &str, action: &Action) -> Result<deskhand_core::Plan, ErrorCode> { self.inner.plan(app, action) }
+
     /// Listing apps is not part of trace format v1, so it passes through unrecorded.
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> {
         self.inner.apps()
@@ -350,6 +359,32 @@ mod tests {
         assert!(red.contains("<redacted: 7 chars>"));
         assert!(!red.contains(r#""key":"h""#), "a lone character is as private as typed text");
         assert!(red.contains("cmd+a") && red.contains("Return"), "shortcuts say nothing private");
+    }
+
+    #[test]
+    fn menu_and_undo_are_recorded_and_replay_and_a_dry_run_is_not_recorded() {
+        let mut r = Recorder::new(engine());
+        r.tree("TextEdit").unwrap();
+        r.act("TextEdit", &Action::SetValue(ElementId("0.1".into()), "one".into())).unwrap();
+        // a dry run is not part of the conversation
+        assert!(r.plan("TextEdit", &Action::Undo).unwrap().code.is_none());
+        r.act("TextEdit", &Action::Undo).unwrap();
+        let _ = r.act("TextEdit", &Action::Menu { path: vec!["File".into(), "Save".into()] }); // the fake has no menus: an error is data too
+        let t = r.into_trace(Header::new("fake", Some("default"), 0));
+        assert_eq!(t.steps.len(), 4, "tree, set, undo, menu");
+        assert!(matches!(&t.steps[2].op, Op::Act { action: TraceAction::Undo, .. }));
+        assert!(matches!(&t.steps[3].op, Op::Act { action: TraceAction::Menu { path }, .. } if path == &["File", "Save"]));
+        assert_eq!(t.steps[3].result, Res::Err("not_found".into()));
+        let text = t.to_jsonl();
+        assert!(!text.contains("\"undo\":"), "the engine's undo record is not part of the outcome");
+        let back = Trace::from_jsonl(&text).unwrap();
+        assert_eq!(back.to_jsonl(), text);
+        for a in [Action::Undo, Action::Menu { path: vec!["A".into(), "B".into()] }] {
+            let wire: TraceAction = (&a).into();
+            assert_eq!(format!("{:?}", Action::try_from(&wire).unwrap()), format!("{a:?}"));
+        }
+        let rep = replay(&t, &mut engine());
+        assert!(rep.identical(), "{:?}", rep.mismatches);
     }
 
     #[test]

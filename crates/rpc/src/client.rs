@@ -234,6 +234,11 @@ impl Api for Client {
         }
     }
 
+    /// A dry run: reads, takes no lease and changes nothing.
+    fn plan(&mut self, app: &str, action: &Action) -> Result<deskhand_core::Plan, ErrorCode> {
+        self.typed("plan", json!({"app": app, "action": wire_action(action)}))
+    }
+
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { self.typed("diagnostics", Value::Null) }
 
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { self.typed("metrics", Value::Null) }

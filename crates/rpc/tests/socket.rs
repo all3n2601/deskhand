@@ -1,6 +1,6 @@
 //! End to end over a real local socket, with the fake backend.
 use deskhand_core::{
-    Action, Api, ElementId, Engine, ErrorCode, Event, EventKind, FakeBus, FakePlatform, Hub, MemoryLog, Policy, SystemClock,
+    Action, Api, CapResult, Capability, ElementId, Engine, ErrorCode, Event, EventKind, FakeBus, FakeMenu, FakePlatform, Hub, MemoryLog, Policy, SystemClock, Verdict,
 };
 use deskhand_rpc::{bind, is_owner_only, serve, verify_audit, Client, FileLog, Stream};
 use std::io::{BufRead, BufReader, Write};
@@ -25,7 +25,9 @@ impl Daemon {
         let path = std::env::temp_dir().join(format!("dh-{name}-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = bind(&path).unwrap();
-        let platform = FakePlatform::new("TextEdit");
+        let platform = FakePlatform::new("TextEdit").with_menus(vec![FakeMenu::menu("File", vec![
+            FakeMenu::item("Save").shortcut("cmd+s"), FakeMenu::item("Revert").disabled(), FakeMenu::item("Print…"), FakeMenu::item("print..."),
+        ])]);
         let bus = platform.bus();
         let hub = Hub::new(Engine::new(platform, policy), Box::new(SystemClock), audit);
         let hub = Arc::new(Mutex::new(hub));
@@ -75,6 +77,40 @@ fn client_drives_the_engine_over_the_socket() {
     let m = c.metrics().unwrap();
     assert_eq!((m.reads, m.actions), (2, 1));
     assert!(c.diagnostics().unwrap().iter().all(|k| k.ok));
+}
+
+#[test]
+fn menus_undo_and_dry_runs_work_through_the_daemon() {
+    let d = Daemon::start("menus", Policy::deny(vec![]));
+    let mut c = Client::connect(&d.path).unwrap();
+    let menu = |p: &[&str]| Action::Menu { path: p.iter().map(|s| s.to_string()).collect() };
+    // a menu is a read
+    let Ok(CapResult::Menu { path, items }) = c.capability(&Capability::MenuList { app: "TextEdit".into(), path: vec!["file".into()] }) else { panic!("no menu") };
+    assert_eq!((path, items.len(), items[0].shortcut.as_deref()), (vec!["File".to_string()], 4, Some("cmd+s")));
+    // a plan changes nothing and takes no lease: a second client can still lease the app afterwards
+    let p = c.plan("TextEdit", &menu(&["File", "Save"])).unwrap();
+    assert_eq!(p.verdict, Verdict::Would);
+    let p = c.plan("TextEdit", &menu(&["File", "Revert"])).unwrap();
+    assert_eq!((p.verdict, p.code.as_deref()), (Verdict::Refused, Some("conflict")));
+    let mut other = Client::connect(&d.path).unwrap();
+    assert!(other.act("TextEdit", &Action::Activate).is_ok(), "the plan left no lease behind");
+    drop(other);
+    eventually(|| c.plan("TextEdit", &Action::Activate).ok().filter(|p| p.verdict == Verdict::Would));
+    // choosing: done, refused with the code intact
+    let o = c.act("TextEdit", &menu(&["File", "Save"])).unwrap();
+    assert!(!o.verified && o.delivery.as_deref() == Some("ax"));
+    assert_eq!(c.act("TextEdit", &menu(&["File", "Revert"])).unwrap_err(), ErrorCode::Conflict);
+    assert_eq!(c.act("TextEdit", &menu(&["File", "print…"])).unwrap_err(), ErrorCode::InvalidInput);
+    assert_eq!(c.act("TextEdit", &menu(&["File", "Nope"])).unwrap_err(), ErrorCode::NotFound);
+    // undo: this session's last change, and nobody else's
+    c.act("TextEdit", &Action::SetValue(ElementId("0.1".into()), "mine".into())).unwrap();
+    let mut b = Client::connect(&d.path).unwrap();
+    b.tree("TextEdit").unwrap();
+    assert_eq!(c.plan("TextEdit", &Action::Undo).unwrap().verdict, Verdict::Would);
+    let o = c.act("TextEdit", &Action::Undo).unwrap();
+    assert!(o.verified && o.before.as_deref() == Some("mine"));
+    assert_eq!(c.tree("TextEdit").unwrap().find_by_id("0.1").unwrap().value.clone().unwrap_or_default(), "");
+    assert_eq!(c.act("TextEdit", &Action::Undo).unwrap_err(), ErrorCode::NotFound);
 }
 
 #[test]

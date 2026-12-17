@@ -1,6 +1,6 @@
 # Parity: Munim Computer Use vs deskhand-mcp vs deskhand
 
-The first column is Munim's tool list at release 0.18.0 (`docs/parity/munim-0.18.0-tools.txt`, read from his `windows-linux/src/tools.rs`; 42 tools, 21 desktop and 21 browser). The second says whether `deskhand-mcp` (our Swift fork, 56 tools) has an equivalent, judged by name. The third is this engine (the native MCP tools are `list_apps`, `read_tree`, `press`, `append_text`, `set_value`, `element_at`, `screenshot`, `clipboard_read`, `clipboard_write`, `find`, `read_text`, `run_steps`, `launch_app`, `activate_app`, `type_text`, `press_key`, `perform`, `watch_events`, `doctor`, `metrics`; `--legacy-names` serves four `deskhand-mcp` names).
+The first column is Munim's tool list at release 0.18.0 (`docs/parity/munim-0.18.0-tools.txt`, read from his `windows-linux/src/tools.rs`; 42 tools, 21 desktop and 21 browser). The second says whether `deskhand-mcp` (our Swift fork, 56 tools) has an equivalent, judged by name. The third is this engine (the native MCP tools are `list_apps`, `read_tree`, `press`, `append_text`, `set_value`, `element_at`, `screenshot`, `clipboard_read`, `clipboard_write`, `find`, `read_text`, `run_steps`, `launch_app`, `activate_app`, `type_text`, `press_key`, `perform`, `menu_list`, `menu_action`, `undo`, `watch_events`, `doctor`, `metrics`; `--legacy-names` serves four `deskhand-mcp` names).
 
 Two tests keep this page honest: every Munim tool and every native deskhand tool must appear in it (`crates/mcp/tests/parity.rs`), and our tool list is snapshotted so its text cannot change unnoticed. The ids in the last column are work packages in [roadmap.md](roadmap.md).
 
@@ -64,6 +64,10 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 | deskhand | What it is |
 |---|---|
 | `watch_events` | wait for accessibility change events instead of polling |
+| `menu_list` | the items of one menu, read on its own without opening it: disabled state, submenu and mark, the shortcut spelled as `press_key` takes it (macOS, R1.6) |
+| `menu_action` | choose a menu item by its title path through `AXPress`, without opening the menu; refuses an ambiguous title, a disabled item and a submenu; matches ignoring case and `...` for `…` (macOS, R1.6) |
+| `undo` | put back this session's last value change if the element still holds exactly what it left; refuses if it changed since; never records a password (R3.8) |
+| `dry_run` (on `press`, `append_text`, `set_value`, `type_text`, `press_key`, `perform`, `menu_action`, `undo`, `run_steps`) | resolve the target against the app as it is and say what would happen or why it would be refused, changing nothing; a per-step plan for `run_steps` (R3.9) |
 | `metrics` | counters: reads, bytes, actions, verify failures, focus steals, heals, restores |
 | `doctor` | permissions and environment checks |
 | daemon: sessions, leases, audit log, per-session policy | several agents on one desktop without colliding, and a record of what each did |

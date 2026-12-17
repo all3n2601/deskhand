@@ -1,4 +1,7 @@
-use crate::{Action, Api, CapResult, Capability, Check, ClipboardMode, ElementId, ErrorCode, FocusEvent, Metrics, Node, Outcome, PixelProvider, Platform, Policy};
+use crate::menu::{self, Goal, MenuError};
+use crate::plan::{self, Facts, Heal};
+use crate::undo::{self, Refusal, Stacks};
+use crate::{Action, Api, CapResult, Capability, Check, ClipboardMode, ElementId, ErrorCode, FocusEvent, Metrics, Node, Outcome, PixelProvider, Plan, Platform, Policy, UndoRecord};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -28,6 +31,8 @@ pub struct Engine<P: Platform> {
     actor: String,
     pixels: Option<Box<dyn PixelProvider>>,
     clipboard: ClipboardMode,
+    /// The value changes each session made, for `Action::Undo`.
+    undo: Stacks,
 }
 
 /// What an element looked like when it was read: enough to find it again.
@@ -54,9 +59,25 @@ fn look_alikes<'a>(tree: &'a Node, role: &str, title: &str) -> Vec<(&'a Node, Ve
     out
 }
 
+/// Where the element `exp` describes is in `fresh` now: the same one of its look-alikes in order, or the
+/// only one if it was unique; `None` when there are several candidates and no way to tell which.
+fn heal_target<'a>(fresh: &'a Node, exp: &Expected) -> Option<&'a Node> {
+    // only look-alikes under the same ancestors count: the same title in another window or
+    // dialog is a different element
+    let found: Vec<&Node> = look_alikes(fresh, &exp.role, &exp.title)
+        .into_iter().filter(|(_, a)| *a == exp.above).map(|(n, _)| n).collect();
+    if found.len() == exp.count {
+        found.get(exp.nth).copied() // the same set of look-alikes: take the same one in order
+    } else if exp.count == 1 && found.len() == 1 {
+        found.first().copied() // it was unique and still is: wherever it went within its parent, it is this one
+    } else {
+        None // several candidates and no way to tell which: do not guess
+    }
+}
+
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
-        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, served: HashMap::new(), actor: String::new(), pixels: None, clipboard: ClipboardMode::Off }
+        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, served: HashMap::new(), actor: String::new(), pixels: None, clipboard: ClipboardMode::Off, undo: Stacks::default() }
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -71,6 +92,7 @@ impl<P: Platform> Engine<P> {
         self.served.retain(|(a, _), _| a != who);
         self.focus_pending.retain(|(a, _)| a != who);
         self.seq_actor.retain(|(_, a)| a != who);
+        self.undo.forget(who);
     }
 
     /// The policy of whoever is calling now, beyond the engine's own: a note about the front app names
@@ -158,7 +180,7 @@ impl<P: Platform> Engine<P> {
             Capability::ClipboardRead if !self.clipboard.can_read() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
             Capability::ClipboardWrite { .. } if !self.clipboard.can_write() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
             Capability::ClipboardWrite { text } if text.len() > MAX_CLIPBOARD_WRITE => return Err(ErrorCode::InvalidInput),
-            Capability::Screenshot { app, .. } => self.check(app)?,
+            Capability::Screenshot { app, .. } | Capability::MenuList { app, .. } => self.check(app)?,
             _ => {}
         }
         let r = self.platform.capability(req)?;
@@ -166,6 +188,7 @@ impl<P: Platform> Engine<P> {
             Capability::ClipboardRead => self.metrics.clipboard_reads += 1,
             Capability::ClipboardWrite { .. } => self.metrics.clipboard_writes += 1,
             Capability::Screenshot { .. } => self.metrics.screenshots += 1,
+            Capability::MenuList { .. } => {}
         }
         Ok(r)
     }
@@ -192,15 +215,7 @@ impl<P: Platform> Engine<P> {
         let fresh = self.platform.tree_view(app, menus)?;
         // only look-alikes under the same ancestors count: the same title in another window or
         // dialog is a different element
-        let found: Vec<&Node> = look_alikes(&fresh, &exp.role, &exp.title)
-            .into_iter().filter(|(_, a)| *a == exp.above).map(|(n, _)| n).collect();
-        let target = if found.len() == exp.count {
-            found.get(exp.nth).copied() // the same set of look-alikes: take the same one in order
-        } else if exp.count == 1 && found.len() == 1 {
-            found.first().copied() // it was unique and still is: wherever it went within its parent, it is this one
-        } else {
-            None // several candidates and no way to tell which: do not guess
-        };
+        let target = heal_target(&fresh, &exp);
         let result = match target {
             Some(n) if n.id == id => None,
             Some(n) => Some(n.id.clone()),
@@ -264,11 +279,20 @@ impl<P: Platform> Engine<P> {
         self.check(app)?;
         let mut healed_from = None;
         let mut action = action.clone();
-        if self.self_heal {
+        // An undo is a write of the recorded "before" to the element it was recorded for, once the element is
+        // checked to still hold the recorded "after". Self-heal is skipped for it: it must not be pointed at
+        // anything but the element that was checked.
+        let mut undoing: Option<UndoRecord> = None;
+        if matches!(action, Action::Undo) {
+            let rec = self.checked_undo(app)?;
+            action = Action::SetValue(ElementId(rec.id.clone()), rec.before.clone());
+            undoing = Some(rec);
+        }
+        if self.self_heal && undoing.is_none() {
             let id = match &action {
                 Action::Click(ElementId(i)) | Action::AppendText(ElementId(i), _) | Action::SetValue(ElementId(i), _) | Action::Perform(ElementId(i), _) => Some(i.clone()),
                 Action::TypeText(_) | Action::Key(_) => None, // aimed at wherever the caret is, not at an element
-                Action::Launch { .. } | Action::Activate => None, // the app, not an element in it
+                Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo => None, // the app, not an element in it
             };
             let healed = match &id { Some(id) => self.heal(app, id)?, None => None };
             if let (Some(new), Some(id)) = (healed, id) {
@@ -279,7 +303,7 @@ impl<P: Platform> Engine<P> {
                     Action::AppendText(_, t) => Action::AppendText(ElementId(new), t),
                     Action::SetValue(_, t) => Action::SetValue(ElementId(new), t),
                     Action::Perform(_, v) => Action::Perform(ElementId(new), v),
-                    other @ (Action::TypeText(_) | Action::Key(_) | Action::Launch { .. } | Action::Activate) => other,
+                    other @ (Action::TypeText(_) | Action::Key(_) | Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo) => other,
                 };
             }
         }
@@ -318,6 +342,16 @@ impl<P: Platform> Engine<P> {
         };
         match result {
             Ok(mut o) => {
+                let changed = o.undo.take();
+                match undoing {
+                    Some(rec) => {
+                        // the write put the value back: that entry is spent, and putting it back is not itself kept
+                        let key = self.key(app);
+                        self.undo.pop(&key);
+                        o.summary = format!("undid the last change to {} ({}); {}", rec.id, rec.role, o.summary);
+                    }
+                    None => if let Some(rec) = changed { let key = self.key(app); self.undo.keep(key, rec); },
+                }
                 o.elapsed_ms = ms;
                 o.focus_stolen = stolen;
                 if !notes.is_empty() {
@@ -342,7 +376,85 @@ impl<P: Platform> Engine<P> {
     }
 }
 
+impl<P: Platform> Engine<P> {
+    /// A fresh read in which to look for the element `id` (the compact view, then the full one: an element
+    /// in a menu or scrolled out of view is only in the second).
+    fn read_for(&mut self, app: &str, id: Option<&str>) -> Result<Node, ErrorCode> {
+        let t = self.platform.tree_view(app, false)?;
+        match id {
+            Some(id) if t.find_by_id(id).is_none() => self.platform.tree_view(app, true),
+            _ => Ok(t),
+        }
+    }
+
+    /// The newest undo record of this session and app, if its element still holds what the change left. A
+    /// record that no longer fits is dropped (nothing would make it fit again): `NotFound` if the element is
+    /// gone or none was kept, `Conflict` if its value changed since. A read that fails keeps the record.
+    fn checked_undo(&mut self, app: &str) -> Result<UndoRecord, ErrorCode> {
+        let key = self.key(app);
+        let rec = self.undo.last(&key).cloned().ok_or(ErrorCode::NotFound)?;
+        let tree = self.read_for(app, Some(&rec.id))?;
+        match undo::check(&rec, tree.find_by_id(&rec.id)) {
+            Ok(()) => Ok(rec),
+            Err(why) => {
+                self.undo.pop(&key);
+                Err(match why { Refusal::Gone => ErrorCode::NotFound, Refusal::ChangedSince => ErrorCode::Conflict })
+            }
+        }
+    }
+
+    /// Follow a menu path the way the platform would, one level read per title.
+    fn menu_walk(&self, app: &str, path: &[String], goal: Goal) -> Result<menu::Found<Vec<String>>, MenuError> {
+        menu::walk(path, goal, |at: Option<&Vec<String>>| {
+            let at = at.cloned().unwrap_or_default();
+            match self.platform.capability(&Capability::MenuList { app: app.to_string(), path: at.clone() })? {
+                CapResult::Menu { items, .. } => Ok(items.into_iter().map(|i| {
+                    let mut p = at.clone();
+                    p.push(i.title.trim().to_string());
+                    (i, p)
+                }).collect()),
+                _ => Err(ErrorCode::Unsupported),
+            }
+        })
+    }
+
+    /// What `act` would do with this action right now, changing nothing: the target is looked up in a fresh
+    /// read, checked against the role, the policy and (where self-heal keeps a record) against what was read
+    /// before, and the answer is a `Plan`. Nothing is written, pressed, typed or started. A blocked app is a
+    /// refused plan, not an error, and is never read.
+    pub fn plan(&mut self, app: &str, action: &Action) -> Result<Plan, ErrorCode> {
+        if !self.permits(&self.policy, app) {
+            self.metrics.policy_blocks += 1;
+            return Ok(Plan::refused(app, action, ErrorCode::PolicyBlocked, "the policy does not allow this app; it was not read"));
+        }
+        match action {
+            Action::Menu { path } => return Ok(plan::menu_plan(app, action, self.menu_walk(app, path, Goal::Choose))),
+            Action::Undo => {
+                let key = self.key(app);
+                let Some(rec) = self.undo.last(&key).cloned() else { return Ok(plan::undo_plan(app, action, None, Ok(()))) };
+                let tree = self.read_for(app, Some(&rec.id))?;
+                let now = undo::check(&rec, tree.find_by_id(&rec.id));
+                return Ok(plan::undo_plan(app, action, Some(&rec), now));
+            }
+            _ => {}
+        }
+        let id = plan::target_of(action);
+        let tree = self.read_for(app, id)?;
+        let heal = match id.and_then(|id| self.expected(app, id).map(|e| (id, e))) {
+            None => Heal::Unchecked,
+            Some((id, exp)) => match heal_target(&tree, &exp) {
+                Some(n) if n.id == id => Heal::Same,
+                Some(n) => Heal::Moved(n.id.clone()),
+                None => Heal::Gone,
+            },
+        };
+        let facts = Facts { self_heal: self.self_heal, heal, foreground: self.platform.foreground(app, action) };
+        Ok(plan::plan(app, &tree, action, &facts))
+    }
+}
+
 impl<P: Platform> Api for Engine<P> {
+    fn plan(&mut self, app: &str, action: &Action) -> Result<Plan, ErrorCode> { Engine::plan(self, app, action) }
     fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { Engine::tree(self, app) }
     fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> { Engine::tree_view(self, app, menus) }
     fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { Engine::act(self, app, action) }
@@ -879,5 +991,381 @@ mod tests {
         e.tree("TextEdit").unwrap();
         assert_eq!(e.metrics.reads, 1);
         assert!(e.metrics.read_bytes > 0);
+    }
+}
+
+#[cfg(test)]
+mod undo_tests {
+    use super::*;
+    use crate::FakePlatform;
+
+    fn set(id: &str, t: &str) -> Action { Action::SetValue(ElementId(id.into()), t.into()) }
+    fn append(id: &str, t: &str) -> Action { Action::AppendText(ElementId(id.into()), t.into()) }
+    fn engine() -> Engine<FakePlatform> { Engine::new(FakePlatform::new("App"), Policy::deny(vec![])) }
+    fn body(e: &Engine<FakePlatform>) -> String { e.platform.tree("App").unwrap().find_by_id("0.1").unwrap().value.clone().unwrap_or_default() }
+    /// A change made behind the engine's back: the person typing, another agent, the app itself.
+    fn outside(e: &Engine<FakePlatform>, v: &str) { e.platform.act("App", &set("0.1", v)).unwrap(); }
+
+    #[test]
+    fn undo_puts_back_the_last_change_and_is_checked_by_a_read_back() {
+        let mut e = engine();
+        e.act("App", &set("0.1", "one")).unwrap();
+        e.act("App", &append("0.1", " two")).unwrap();
+        e.act("App", &Action::TypeText(" three".into())).unwrap();
+        assert_eq!(body(&e), "one two three");
+        let o = e.act("App", &Action::Undo).unwrap();
+        assert!(o.verified, "{o:?}");
+        assert_eq!((o.before.as_deref(), o.after.as_deref()), (Some("one two three"), Some("one two")));
+        assert!(o.summary.contains("undid the last change to 0.1"), "{}", o.summary);
+        assert_eq!(body(&e), "one two");
+        e.act("App", &Action::Undo).unwrap();
+        assert_eq!(body(&e), "one");
+        e.act("App", &Action::Undo).unwrap();
+        assert_eq!(body(&e), "", "all the way back");
+        assert_eq!(e.act("App", &Action::Undo).unwrap_err(), ErrorCode::NotFound, "nothing left to undo");
+        assert!(o.undo.is_none(), "the record is the engine's, not the caller's");
+    }
+
+    #[test]
+    fn an_undo_is_not_itself_kept_so_there_is_no_redo_loop() {
+        let mut e = engine();
+        e.act("App", &set("0.1", "x")).unwrap();
+        e.act("App", &Action::Undo).unwrap();
+        assert_eq!(e.act("App", &Action::Undo).unwrap_err(), ErrorCode::NotFound);
+        assert_eq!(body(&e), "");
+    }
+
+    #[test]
+    fn undo_refuses_when_something_else_changed_the_value_and_says_conflict() {
+        let mut e = engine();
+        e.act("App", &set("0.1", "v1")).unwrap();
+        e.act("App", &set("0.1", "v2")).unwrap();
+        outside(&e, "someone else was here");
+        assert_eq!(e.act("App", &Action::Undo).unwrap_err(), ErrorCode::Conflict);
+        assert_eq!(body(&e), "someone else was here", "nothing was written");
+        // the stale entry is dropped; once the value is what the one before left, that one can be undone
+        outside(&e, "v1");
+        e.act("App", &Action::Undo).unwrap();
+        assert_eq!(body(&e), "", "back to before v1");
+    }
+
+    #[test]
+    fn undo_refuses_even_a_change_that_looks_close() {
+        for changed in ["v1 ", "V1", "v", "", "v1\n"] {
+            let mut e = engine();
+            e.act("App", &set("0.1", "v1")).unwrap();
+            outside(&e, changed);
+            assert_eq!(e.act("App", &Action::Undo).unwrap_err(), ErrorCode::Conflict, "{changed:?}");
+            assert_eq!(body(&e), changed);
+        }
+    }
+
+    #[test]
+    fn undo_is_per_session() {
+        let mut e = engine();
+        e.set_actor("alice");
+        e.act("App", &set("0.1", "alice's")).unwrap();
+        e.set_actor("bob");
+        assert_eq!(e.act("App", &Action::Undo).unwrap_err(), ErrorCode::NotFound, "bob never changed anything");
+        assert_eq!(body(&e), "alice's");
+        e.set_actor("alice");
+        e.act("App", &Action::Undo).unwrap();
+        assert_eq!(body(&e), "");
+        // closing a session drops what it kept
+        e.act("App", &set("0.1", "again")).unwrap();
+        e.forget_actor("alice");
+        assert_eq!(e.act("App", &Action::Undo).unwrap_err(), ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn undo_goes_back_at_most_twenty_changes() {
+        let mut e = engine();
+        for i in 0..25 { e.act("App", &append("0.1", &format!("{i};"))).unwrap(); }
+        for _ in 0..crate::UNDO_DEPTH { e.act("App", &Action::Undo).unwrap(); }
+        assert_eq!(e.act("App", &Action::Undo).unwrap_err(), ErrorCode::NotFound);
+        assert_eq!(body(&e), "0;1;2;3;4;", "the oldest five are not kept");
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_change_so_undo_can_be_tried_again() {
+        let mut e = engine();
+        e.act("App", &set("0.1", "keep me")).unwrap();
+        e.platform.corrupt_writes = true;
+        assert_eq!(e.act("App", &Action::Undo).unwrap_err(), ErrorCode::VerifyFailed);
+        e.platform.corrupt_writes = false;
+        e.act("App", &Action::Undo).unwrap();
+        assert_eq!(body(&e), "");
+    }
+
+    #[test]
+    fn a_change_that_did_not_verify_is_not_kept() {
+        let mut p = FakePlatform::new("App");
+        p.corrupt_writes = true;
+        let mut e = Engine::new(p, Policy::deny(vec![]));
+        assert_eq!(e.act("App", &set("0.1", "x")).unwrap_err(), ErrorCode::VerifyFailed);
+        e.platform.corrupt_writes = false;
+        assert_eq!(e.act("App", &Action::Undo).unwrap_err(), ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn undo_refuses_when_the_element_is_gone_or_the_id_names_something_else() {
+        // after the first action the text area becomes a button (the window was rebuilt)
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_children(vec![
+            Node::new("", "AXButton").with_title("Close"), Node::new("", "AXTextArea").with_value(""),
+        ])]);
+        t.assign_ids();
+        let p = FakePlatform::with_tree("App", t).drift_after(1, |t| { t.children[0].children[1] = Node::new("0.1", "AXButton").with_title("Other"); });
+        let mut e = Engine::new(p, Policy::deny(vec![]));
+        e.act("App", &set("0.1", "x")).unwrap();
+        assert_eq!(e.act("App", &Action::Undo).unwrap_err(), ErrorCode::NotFound);
+        assert_eq!(e.act("App", &Action::Undo).unwrap_err(), ErrorCode::NotFound, "and the entry was dropped, not kept to refuse forever");
+    }
+
+    /// A backend that claims a password field's change was recorded: the engine must not keep it.
+    struct Leaky;
+    impl Platform for Leaky {
+        fn tree(&self, _: &str) -> Result<Node, ErrorCode> {
+            Ok(Node::new("", "AXApplication").with_children(vec![Node::new("0", "AXSecureTextField").with_title("Password")]))
+        }
+        fn act(&self, _: &str, _: &Action) -> Result<Outcome, ErrorCode> {
+            Ok(Outcome::new("set 0", true).with_undo(UndoRecord::new("0", "AXSecureTextField", "Password", "hunter1", "hunter2")))
+        }
+    }
+
+    #[test]
+    fn a_password_fields_change_is_never_kept() {
+        let mut e = Engine::new(Leaky, Policy::deny(vec![]));
+        let o = e.act("App", &set("0", "hunter2")).unwrap();
+        assert!(o.undo.is_none());
+        assert_eq!(e.act("App", &Action::Undo).unwrap_err(), ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn undo_with_self_heal_on_still_checks_and_writes_to_the_recorded_element() {
+        let mut e = engine().with_self_heal(true);
+        e.tree("App").unwrap();
+        e.act("App", &set("0.1", "x")).unwrap();
+        e.act("App", &Action::Undo).unwrap();
+        assert_eq!(body(&e), "");
+        assert_eq!(e.metrics.heals, 0);
+    }
+
+    #[test]
+    fn an_undo_is_blocked_for_a_blocked_app() {
+        let mut e = Engine::new(FakePlatform::new("App"), Policy::deny(vec!["App".into()]));
+        assert_eq!(e.act("App", &Action::Undo).unwrap_err(), ErrorCode::PolicyBlocked);
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+    use crate::{FakePlatform, Verdict};
+
+    fn set(id: &str, t: &str) -> Action { Action::SetValue(ElementId(id.into()), t.into()) }
+
+    /// Window: a "Safe" button, a "Log" text area. After one action an "Ad" button is inserted on top.
+    fn drifting() -> FakePlatform {
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_children(vec![
+            Node::new("", "AXButton").with_title("Safe"), Node::new("", "AXTextArea").with_title("Log").with_value("hi"),
+        ])]);
+        t.assign_ids();
+        FakePlatform::with_tree("App", t).drift_after(1, |t| { t.children[0].children.insert(0, Node::new("", "AXButton").with_title("Ad")); t.assign_ids(); })
+    }
+
+    #[test]
+    fn a_plan_changes_nothing_and_counts_no_action() {
+        let mut e = Engine::new(FakePlatform::new("App"), Policy::deny(vec![]));
+        let before = e.platform.tree("App").unwrap();
+        for a in [set("0.1", "x"), Action::Click(ElementId("0.0".into())), Action::TypeText("x".into()), Action::Key("Return".into()), Action::Activate, Action::Launch { activate: false }, Action::Undo, Action::Menu { path: vec!["File".into(), "Save".into()] }] {
+            e.plan("App", &a).unwrap();
+        }
+        assert_eq!(e.platform.tree("App").unwrap(), before, "nothing was written");
+        assert_eq!((e.metrics.actions, e.metrics.unverified_actions), (0, 0));
+        assert!(e.platform.focus_calls.borrow().is_empty(), "no focus watch was started: nothing acted");
+        assert!(e.platform.chosen_menus.borrow().is_empty());
+        assert_eq!(e.act("App", &Action::Undo).unwrap_err(), ErrorCode::NotFound, "and nothing was recorded for undo either");
+    }
+
+    #[test]
+    fn a_plan_says_what_the_act_would_say() {
+        let mut e = Engine::new(FakePlatform::new("App"), Policy::deny(vec![]));
+        let p = e.plan("App", &set("0.1", "x")).unwrap();
+        assert_eq!(p.verdict, Verdict::Would);
+        assert!(p.target.unwrap().contains("AXTextArea"));
+        assert!(e.act("App", &set("0.1", "x")).is_ok(), "and the act does work");
+        let p = e.plan("App", &set("0.0", "x")).unwrap();
+        assert_eq!(p.verdict, Verdict::Doubtful, "a button is not a text control");
+        assert_eq!(e.act("App", &set("0.0", "x")).unwrap_err(), ErrorCode::Unsupported, "and the act is refused, as the plan said");
+        let p = e.plan("App", &set("0.7", "x")).unwrap();
+        assert_eq!((p.verdict, p.code.as_deref()), (Verdict::Refused, Some("not_found")));
+        assert_eq!(e.act("App", &set("0.7", "x")).unwrap_err(), ErrorCode::NotFound);
+        assert_eq!(e.plan("Nope", &set("0.1", "x")).unwrap_err(), ErrorCode::NotFound, "an app that is not there is an error, not a plan");
+    }
+
+    #[test]
+    fn a_blocked_app_is_a_refused_plan_and_is_not_read() {
+        struct NoRead;
+        impl Platform for NoRead {
+            fn tree(&self, _: &str) -> Result<Node, ErrorCode> { panic!("a blocked app must not be read") }
+            fn act(&self, _: &str, _: &Action) -> Result<Outcome, ErrorCode> { panic!("a plan must not act") }
+        }
+        let mut e = Engine::new(NoRead, Policy::deny(vec!["Mail".into()]));
+        let p = e.plan("Mail", &set("0.1", "x")).unwrap();
+        assert_eq!((p.verdict, p.code.as_deref()), (Verdict::Refused, Some("policy_blocked")));
+        assert_eq!(e.metrics.policy_blocks, 1);
+    }
+
+    #[test]
+    fn the_plan_reports_whether_self_heal_would_move_the_id() {
+        let mut e = Engine::new(drifting(), Policy::deny(vec![])).with_self_heal(true);
+        let t = e.tree("App").unwrap();
+        let log = t.find("AXTextArea", Some("Log")).unwrap().id.clone();
+        assert_eq!(log, "0.1");
+        // nothing has moved yet
+        let p = e.plan("App", &set(&log, "x")).unwrap();
+        assert_eq!((p.verdict, p.healed_to), (Verdict::Would, None));
+        e.act("App", &Action::Click(ElementId("0.0".into()))).unwrap(); // the Ad button appears on top
+        let p = e.plan("App", &set(&log, "x")).unwrap();
+        assert_eq!((p.verdict, p.healed_to.as_deref()), (Verdict::Would, Some("0.2")), "{p:?}");
+        assert!(p.notes.iter().any(|n| n.contains("self-heal would act on 0.2")));
+        assert_eq!(e.metrics.heals, 0, "a plan heals nothing and counts nothing as a heal");
+        // and what the act then does is exactly that
+        let o = e.act("App", &set(&log, "x")).unwrap();
+        assert_eq!(o.healed_from.as_deref(), Some("0.1"));
+    }
+
+    #[test]
+    fn without_self_heal_a_stale_id_cannot_be_detected_and_the_plan_does_not_pretend_to() {
+        let mut e = Engine::new(drifting(), Policy::deny(vec![]));
+        e.tree("App").unwrap();
+        e.act("App", &Action::Click(ElementId("0.0".into()))).unwrap();
+        let p = e.plan("App", &Action::Click(ElementId("0.1".into()))).unwrap();
+        assert!(p.notes.is_empty() && p.healed_to.is_none(), "no record is kept without self-heal: {p:?}");
+    }
+
+    #[test]
+    fn a_cmd_key_needs_the_app_in_front_and_the_plan_says_so() {
+        let mut e = Engine::new(FakePlatform::new("App"), Policy::deny(vec![]));
+        let p = e.plan("App", &Action::Key("cmd+a".into())).unwrap();
+        assert_eq!((p.verdict, p.code.as_deref()), (Verdict::Refused, Some("foreground_required")), "the fake's front is Terminal");
+        assert_eq!(e.plan("App", &Action::Key("Return".into())).unwrap().verdict, Verdict::Would);
+        e.act("App", &Action::Activate).unwrap();
+        assert_eq!(e.plan("App", &Action::Key("cmd+a".into())).unwrap().verdict, Verdict::Would);
+    }
+
+    #[test]
+    fn an_undo_plan_reads_the_stack_and_the_element() {
+        let mut e = Engine::new(FakePlatform::new("App"), Policy::deny(vec![]));
+        assert_eq!(e.plan("App", &Action::Undo).unwrap().code.as_deref(), Some("not_found"));
+        e.act("App", &set("0.1", "new")).unwrap();
+        let p = e.plan("App", &Action::Undo).unwrap();
+        assert_eq!(p.verdict, Verdict::Would);
+        e.platform.act("App", &set("0.1", "changed")).unwrap();
+        let p = e.plan("App", &Action::Undo).unwrap();
+        assert_eq!((p.verdict, p.code.as_deref()), (Verdict::Refused, Some("conflict")));
+        assert_eq!(e.act("App", &Action::Undo).unwrap_err(), ErrorCode::Conflict, "the act agrees");
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+    use crate::{FakeMenu, FakePlatform};
+
+    fn menus() -> Vec<FakeMenu> {
+        vec![
+            FakeMenu::menu("File", vec![
+                FakeMenu::item("New").shortcut("cmd+n"), FakeMenu::item("Save").shortcut("cmd+s"), FakeMenu::item("Save As…").shortcut("cmd+shift+s"),
+                FakeMenu::item("Revert").disabled(), FakeMenu::menu("Export As", vec![FakeMenu::item("PDF…"), FakeMenu::item("Text").disabled()]),
+                FakeMenu::item("Print…"), FakeMenu::item("print..."),
+            ]),
+            FakeMenu::menu("Edit", vec![FakeMenu::item("Copy").shortcut("cmd+c"), FakeMenu::item("Paste").disabled()]),
+        ]
+    }
+    fn engine() -> Engine<FakePlatform> { Engine::new(FakePlatform::new("App").with_menus(menus()), Policy::deny(vec![])) }
+    fn menu(p: &[&str]) -> Action { Action::Menu { path: p.iter().map(|s| s.to_string()).collect() } }
+    fn list(e: &mut Engine<FakePlatform>, p: &[&str]) -> Result<Vec<crate::MenuItem>, ErrorCode> {
+        match e.capability(&Capability::MenuList { app: "App".into(), path: p.iter().map(|s| s.to_string()).collect() })? {
+            CapResult::Menu { items, .. } => Ok(items),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_menu_item_is_chosen_by_its_title_path_tolerantly() {
+        let mut e = engine();
+        let o = e.act("App", &menu(&["file", " save as... "])).unwrap();
+        assert!(!o.verified && o.summary.contains("File > Save As…"), "{o:?}");
+        assert_eq!(o.delivery.as_deref(), Some("ax"));
+        assert_eq!(*e.platform.chosen_menus.borrow(), vec![vec!["File".to_string(), "Save As…".to_string()]]);
+        e.act("App", &menu(&["File", "Export As", "PDF…"])).unwrap();
+        assert_eq!(e.platform.chosen_menus.borrow().len(), 2);
+    }
+
+    #[test]
+    fn what_is_refused_is_never_chosen() {
+        let mut e = engine();
+        for (path, code) in [
+            (menu(&["File", "Revert"]), ErrorCode::Conflict),                // disabled
+            (menu(&["Edit", "Paste"]), ErrorCode::Conflict),
+            (menu(&["File", "Export As", "Text"]), ErrorCode::Conflict),
+            (menu(&["File", "Export As"]), ErrorCode::InvalidInput),          // a submenu
+            (menu(&["File"]), ErrorCode::InvalidInput),
+            (menu(&["File", "print…"]), ErrorCode::InvalidInput),             // ambiguous: Print… and print...
+            (menu(&["File", "Save", "More"]), ErrorCode::InvalidInput),       // Save has no submenu
+            (menu(&["File", "Print"]), ErrorCode::NotFound),                  // no substring matches
+            (menu(&["Window", "Zoom"]), ErrorCode::NotFound),
+            (menu(&[]), ErrorCode::InvalidInput),
+            (menu(&["File", "  "]), ErrorCode::InvalidInput),
+        ] {
+            let a = format!("{path:?}");
+            assert_eq!(e.act("App", &path).unwrap_err(), code, "{a}");
+        }
+        assert!(e.platform.chosen_menus.borrow().is_empty(), "nothing was chosen by any refused call");
+    }
+
+    #[test]
+    fn listing_a_menu_reads_only_the_menus_on_the_path() {
+        let mut e = engine();
+        let items = list(&mut e, &["File"]).unwrap();
+        assert_eq!(items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["New", "Save", "Save As…", "Revert", "Export As", "Print…", "print..."]);
+        assert_eq!(items[2].shortcut.as_deref(), Some("cmd+shift+s"));
+        assert!(!items[3].enabled && items[4].submenu);
+        assert_eq!(*e.platform.menu_reads.borrow(), vec![vec![], vec![0]], "the bar and File; not Edit, not the submenus");
+        e.platform.menu_reads.borrow_mut().clear();
+        list(&mut e, &["file", "export as"]).unwrap();
+        assert_eq!(*e.platform.menu_reads.borrow(), vec![vec![], vec![0], vec![0, 4]]);
+        assert_eq!(list(&mut e, &[]).unwrap().len(), 2, "no path: the menu bar");
+        assert_eq!(list(&mut e, &["Nope"]).unwrap_err(), ErrorCode::NotFound);
+        assert_eq!(list(&mut e, &["File", "Save"]).unwrap_err(), ErrorCode::InvalidInput, "an item is not a menu");
+    }
+
+    #[test]
+    fn listing_menus_follows_the_policy() {
+        let mut e = Engine::new(FakePlatform::new("App").with_menus(menus()), Policy::deny(vec!["App".into()]));
+        assert_eq!(list(&mut e, &["File"]).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert!(e.platform.menu_reads.borrow().is_empty());
+        assert_eq!(e.act("App", &menu(&["File", "Save"])).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert_eq!(e.metrics.policy_blocks, 2);
+    }
+
+    #[test]
+    fn the_plan_walks_the_menu_like_the_act_and_chooses_nothing() {
+        use crate::Verdict;
+        let mut e = engine();
+        let p = e.plan("App", &menu(&["File", "Save As..."])).unwrap();
+        assert_eq!(p.verdict, Verdict::Would);
+        assert!(p.summary.contains("File > Save As…") && p.notes.iter().any(|n| n.contains("cmd+shift+s")), "{p:?}");
+        for (path, code) in [(menu(&["File", "Revert"]), "conflict"), (menu(&["File", "print…"]), "invalid_input"), (menu(&["File", "Zip"]), "not_found")] {
+            let a = format!("{path:?}");
+            let p = e.plan("App", &path).unwrap();
+            assert_eq!((p.verdict, p.code.as_deref()), (Verdict::Refused, Some(code)), "{a}");
+        }
+        assert!(e.platform.chosen_menus.borrow().is_empty());
+        // a backend with no menus says it cannot
+        let mut e = Engine::new(FakePlatform::new("App"), Policy::deny(vec![]));
+        let p = e.plan("App", &menu(&["File", "Save"])).unwrap();
+        assert_eq!(p.verdict, Verdict::Refused);
     }
 }

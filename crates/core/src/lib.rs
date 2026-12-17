@@ -10,10 +10,13 @@ mod fake;
 mod focus;
 mod hub;
 mod keys;
+pub mod menu;
 mod metrics;
 mod outcome;
+mod plan;
 mod policy;
 mod tree;
+mod undo;
 
 pub use api::Api;
 pub use audit::{AuditRecord, AuditSink, MemoryLog, NewEntry};
@@ -21,12 +24,15 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use engine::Engine;
 pub use error::ErrorCode;
 pub use events::{Event, EventKind, EventQueue, EventSink, Item, Subscription};
-pub use fake::{FakeBus, FakePlatform};
+pub use fake::{FakeBus, FakeMenu, FakePlatform};
 pub use focus::{FocusCommand, FocusEvent, FocusWatch, GRACE as FOCUS_GRACE};
 pub use hub::{Hub, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
 pub use metrics::Metrics;
 pub use capability::{base64, CapResult, Capability, ClipboardMode, Image};
 pub use keys::{parse_chord, Chord, Key, Mods, Named};
+pub use menu::{MenuError, MenuItem};
+pub use plan::{Facts as PlanFacts, Foreground, Heal, Plan, Verdict};
+pub use undo::{UndoRecord, MAX_DEPTH as UNDO_DEPTH};
 pub use outcome::{Check, Outcome};
 pub use policy::Policy;
 pub use tree::{child_id, Bounds, parse_path, quote, snippet, Node, INTERACTIVE_ROLES};
@@ -54,6 +60,14 @@ pub enum Action {
     Launch { activate: bool },
     /// Bring the app to the front. The one action that asks for the front on purpose.
     Activate,
+    /// Choose a menu item by the titles that lead to it (`["File", "Save As…"]`), through accessibility and
+    /// without opening the menu where the app allows. Titles match after trimming and, failing an exact
+    /// match, ignoring case and `...` for `…`; an ambiguous match, a disabled item and a submenu are
+    /// refused (see `menu`). Not read back: a menu choice has no generic effect to read.
+    Menu { path: Vec<String> },
+    /// Put back the last value change (set, append, typing) this session made in the app, if the element
+    /// still holds exactly what that change left. See `undo`.
+    Undo,
 }
 
 impl Action {
@@ -126,6 +140,10 @@ pub trait Platform {
     }
     /// Returns an `Outcome` with `elapsed_ms`/`focus_stolen` unset (the engine fills them).
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode>;
+    /// Whether this action only works while the app is in front (on macOS a `cmd` chord, which the front
+    /// app's menu bar handles), and if so whether it is. A dry run reports it; `act` refuses such an action
+    /// with `ForegroundRequired`.
+    fn foreground(&self, _app: &str, _action: &Action) -> Foreground { Foreground::NotNeeded }
     /// Names of the running apps this backend can read, each exactly as `tree`/`act` accept it.
     /// Default: not supported.
     fn apps(&self) -> Result<Vec<String>, ErrorCode> { Err(ErrorCode::Unsupported) }

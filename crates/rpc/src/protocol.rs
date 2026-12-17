@@ -46,6 +46,8 @@ pub enum WireAction {
     Key { key: String },
     Launch { #[serde(default)] activate: bool },
     Activate,
+    Menu { path: Vec<String> },
+    Undo,
 }
 
 impl TryFrom<WireAction> for Action {
@@ -63,6 +65,8 @@ impl TryFrom<WireAction> for Action {
             WireAction::Key { key } => Action::Key(key),
             WireAction::Launch { activate } => Action::Launch { activate },
             WireAction::Activate => Action::Activate,
+            WireAction::Menu { path } => Action::Menu { path },
+            WireAction::Undo => Action::Undo,
         })
     }
 }
@@ -77,6 +81,8 @@ pub fn wire_action(a: &Action) -> Value {
         Action::Key(key) => json!({"type": "key", "key": key}),
         Action::Launch { activate } => json!({"type": "launch", "activate": activate}),
         Action::Activate => json!({"type": "activate"}),
+        Action::Menu { path } => json!({"type": "menu", "path": path}),
+        Action::Undo => json!({"type": "undo"}),
     }
 }
 
@@ -278,7 +284,7 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
             let Some(sid) = conn.session.clone() else {
                 // unknown methods are still "method not found", not "no session"
                 return match method {
-                    "tree" | "act" | "diagnostics" | "metrics" | "apps" | "capability" | "lease.acquire" | "lease.release" | "subscribe"
+                    "tree" | "act" | "plan" | "diagnostics" | "metrics" | "apps" | "capability" | "lease.acquire" | "lease.release" | "subscribe"
                     | "unsubscribe" => {
                         app_err(id, ErrorCode::NoSession, "open a session first (session.open)")
                     }
@@ -319,6 +325,14 @@ fn session_method<P: Platform>(hub: &mut Hub<P>, sid: &str, id: Value, method: &
                 Err(m) => return err(id, INVALID_PARAMS, &format!("invalid params: {m}"), None),
             };
             reply!(hub.act(sid, &a.app, &action))
+        }
+        "plan" => {
+            let a = parse!(ActParams);
+            let action = match Action::try_from(a.action) {
+                Ok(x) => x,
+                Err(m) => return err(id, INVALID_PARAMS, &format!("invalid params: {m}"), None),
+            };
+            reply!(hub.plan(sid, &a.app, &action))
         }
         "lease.acquire" => {
             let l = parse!(LeaseParams);
@@ -443,6 +457,33 @@ mod tests {
         assert!(r["result"].is_object(), "{r}");
         assert_eq!(call(&mut h, &mut c, &act("teleport"))["error"]["code"], INVALID_PARAMS);
         assert_eq!(call(&mut h, &mut c, &act("select:x:1"))["error"]["code"], INVALID_PARAMS);
+    }
+
+    #[test]
+    fn menu_undo_and_plan_go_over_the_wire() {
+        let (mut h, mut c) = opened();
+        call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":4,"method":"lease.acquire","params":{"app":"TextEdit","ttl_ms":5000}}"#);
+        let act = |a: &str| format!(r#"{{"jsonrpc":"2.0","id":3,"method":"act","params":{{"app":"TextEdit","action":{a}}}}}"#);
+        // the fake has no menus: the platform's answer arrives as its code
+        assert_eq!(call(&mut h, &mut c, &act(r#"{"type":"menu","path":["File","Save"]}"#))["error"]["data"]["code"], "not_found");
+        assert_eq!(call(&mut h, &mut c, &act(r#"{"type":"menu"}"#))["error"]["code"], INVALID_PARAMS, "a path is required");
+        assert_eq!(call(&mut h, &mut c, &act(r#"{"type":"undo"}"#))["error"]["data"]["code"], "not_found", "nothing kept yet");
+        call(&mut h, &mut c, &act(r#"{"type":"set_value","id":"0.1","text":"x"}"#));
+        assert_eq!(call(&mut h, &mut c, &act(r#"{"type":"undo"}"#))["result"]["verified"], true);
+        // plan takes the same params as act and answers with a plan
+        let plan = |a: &str| format!(r#"{{"jsonrpc":"2.0","id":5,"method":"plan","params":{{"app":"TextEdit","action":{a}}}}}"#);
+        let r = call(&mut h, &mut c, &plan(r#"{"type":"set_value","id":"0.1","text":"x"}"#));
+        assert_eq!(r["result"]["verdict"], "would", "{r}");
+        let r = call(&mut h, &mut c, &plan(r#"{"type":"set_value","id":"7","text":"x"}"#));
+        assert_eq!((r["result"]["verdict"].as_str(), r["result"]["code"].as_str()), (Some("refused"), Some("not_found")), "{r}");
+        assert_eq!(call(&mut h, &mut c, &plan(r#"{"type":"teleport"}"#))["error"]["code"], INVALID_PARAMS);
+        let mut fresh = ConnState::default();
+        assert_eq!(call(&mut h, &mut fresh, &plan(r#"{"type":"undo"}"#))["error"]["data"]["code"], "no_session");
+        // every action's wire form parses back to itself
+        for a in [Action::Menu { path: vec!["File".into(), "Save As…".into()] }, Action::Undo, Action::Activate] {
+            let w: WireAction = serde_json::from_value(wire_action(&a)).unwrap();
+            assert_eq!(format!("{:?}", Action::try_from(w).unwrap()), format!("{a:?}"));
+        }
     }
 
     #[test]

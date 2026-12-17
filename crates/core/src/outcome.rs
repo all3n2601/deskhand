@@ -24,15 +24,24 @@ pub struct Outcome {
     /// keys), later `event` (synthetic input). Absent where a backend does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<String>,
+    /// Set by a backend that changed a text value: the whole value before and after, for `Action::Undo`.
+    /// Taken by the engine, never sent anywhere (it can be a whole document).
+    #[serde(skip)]
+    pub undo: Option<crate::UndoRecord>,
 }
 
 impl Outcome {
     pub fn new(summary: impl Into<String>, verified: bool) -> Self {
-        Self { summary: summary.into(), verified, before: None, after: None, elapsed_ms: 0, focus_stolen: false, healed_from: None, delivery: None }
+        Self { summary: summary.into(), verified, before: None, after: None, elapsed_ms: 0, focus_stolen: false, healed_from: None, delivery: None, undo: None }
     }
 
     pub fn with_delivery(mut self, d: impl Into<String>) -> Self {
         self.delivery = Some(d.into());
+        self
+    }
+
+    pub fn with_undo(mut self, r: crate::UndoRecord) -> Self {
+        self.undo = Some(r);
         self
     }
 
