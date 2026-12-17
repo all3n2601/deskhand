@@ -26,9 +26,7 @@ BINS=(deskhand deskhand-browser-host)
 OUT="dist/stage"
 
 build() {
-  VERSION="$(cargo pkgid -p deskhand-cli | sed 's/.*[#@]//')"
   rm -rf dist && mkdir -p "$OUT"
-  echo "$VERSION" > dist/VERSION
   if [ "${DESKHAND_UNIVERSAL:-1}" = "1" ]; then
     for t in aarch64-apple-darwin x86_64-apple-darwin; do
       rustup target add "$t" >/dev/null
@@ -45,8 +43,20 @@ build() {
 
 sign() {
   IDENTITY="${DESKHAND_SIGN_IDENTITY:?set DESKHAND_SIGN_IDENTITY (use - for an ad-hoc test signature)}"
-  [ -f "$OUT/deskhand" ] && [ -f dist/VERSION ] || { echo "nothing to sign: run the build step first" >&2; exit 1; }
-  VERSION="$(cat dist/VERSION)"
+  die() { echo "refusing to sign: $*" >&2; exit 1; }
+  # What arrives from the build job is data, not instructions. The version comes from the checked-out
+  # source (read, not executed) and is held to a strict pattern; only the two expected binaries may be in
+  # the staging folder, as plain Mach-O files; leftovers from an earlier run are removed.
+  VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cli/Cargo.toml | head -1)"
+  [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]] || die "version '$VERSION' is not a plain version number"
+  [ -d "$OUT" ] || die "nothing to sign: run the build step first"
+  extra="$(find "$OUT" -mindepth 1 ! -name deskhand ! -name deskhand-browser-host | head -3)"
+  [ -z "$extra" ] || die "unexpected files in $OUT: $extra"
+  for b in "${BINS[@]}"; do
+    [ -f "$OUT/$b" ] && [ ! -L "$OUT/$b" ] || die "$b is missing or not a regular file"
+    lipo -archs "$OUT/$b" >/dev/null 2>&1 || die "$b is not a Mach-O executable"
+  done
+  find dist -maxdepth 1 \( -name '*.zip' -o -name '*.sha256' \) -delete
   # Hardened runtime and a secure timestamp are what notarization requires. The identifier is fixed so the
   # Accessibility and Screen Recording permissions a person grants stay attached across updates.
   for b in "${BINS[@]}"; do
