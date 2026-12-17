@@ -530,3 +530,17 @@ describe("helpers", () => {
   });
 
 });
+
+describe("socket owner", () => {
+  test("a socket that another user owns is refused before connecting", async (t) => {
+    const { d } = await setup(t);
+    const real = process.getuid();
+    const original = process.getuid;
+    process.getuid = () => real + 1;
+    try {
+      await assert.rejects(Client.connect({ socketPath: d.path, callTimeoutMs: 1000 }), (e) => e instanceof UnavailableError && /owned by another user/.test(e.message));
+    } finally { process.getuid = original; }
+    const c = await Client.connect({ socketPath: d.path, callTimeoutMs: 3000 });
+    t.after(() => c.close());
+  });
+});

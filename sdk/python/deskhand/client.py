@@ -60,9 +60,25 @@ class _Slot:
         self.response: Optional[Dict[str, Any]] = None
 
 
+def _check_socket_owner(path: str) -> None:
+    """Refuse a socket that another user owns. The default path can fall back to a shared temp directory
+    (when XDG_RUNTIME_DIR is unset), where anyone could have put a socket of their own to impersonate the
+    daemon and read what is sent to it. Not checked where the platform has no uid (Windows)."""
+    getuid = getattr(os, "getuid", None)
+    if getuid is None:
+        return
+    try:
+        owner = os.stat(path).st_uid
+    except OSError:
+        return  # missing or unreadable: connect() will say so
+    if owner != getuid():
+        raise UnavailableError(f"refusing to connect to {path}: it is owned by another user (uid {owner}), not you. Set DESKHAND_SOCKET to your own daemon's socket")
+
+
 class _Connection:
     def __init__(self, path: str, connect_timeout: float) -> None:
         self.path = path
+        _check_socket_owner(path)
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             self.sock.settimeout(connect_timeout)
