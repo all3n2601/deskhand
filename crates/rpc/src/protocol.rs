@@ -11,7 +11,8 @@ use std::sync::Arc;
 /// 0.6.0: `act` accepts `{"type":"set_value","id","text"}` (additive).
 /// 0.5.0: `tree` takes an optional `menus` (default true, the old behaviour); false closes menus on the
 /// server, so they are neither read (macOS) nor sent (additive).
-pub const PROTOCOL_VERSION: &str = "0.6.0";
+/// 0.7.0: a tree node may carry `note` (set when a view is cut down to an open dialog; additive).
+pub const PROTOCOL_VERSION: &str = "0.7.0";
 
 /// Largest accepted request line, in bytes.
 pub const MAX_LINE: usize = 1 << 20;

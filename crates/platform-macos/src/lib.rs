@@ -415,6 +415,33 @@ fn bundle_names(path: &str) -> Vec<String> {
     path.split('/').filter_map(|c| c.strip_suffix(".app")).filter(|n| !n.is_empty()).map(String::from).collect()
 }
 
+/// The Electron framework folder an executable would ship with, when it sits in an app bundle:
+/// `/A/B.app/Contents/MacOS/B` -> `/A/B.app/Contents/Frameworks/Electron Framework.framework`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn electron_framework_path(exe: &str) -> Option<String> {
+    let (bundle, _) = exe.split_once(".app/Contents/MacOS/")?;
+    Some(format!("{bundle}.app/Contents/Frameworks/Electron Framework.framework"))
+}
+
+/// Electron and other Chromium apps keep their accessibility tree switched off until a client says it
+/// is an assistive tool, so a read finds the window frame and nothing inside (Slack, VS Code). Setting
+/// `AXManualAccessibility` on the application element turns the tree on for that process only; unlike
+/// `AXEnhancedUserInterface` it does not change how the app animates or resizes its windows. Done once
+/// per process, only for apps that ship the Electron framework. Returns true the first time it switches
+/// one on, so the caller can give the app a moment to build the tree.
+#[cfg(target_os = "macos")]
+fn enable_web_accessibility(pid: i32, root: &core_foundation::base::CFType) -> bool {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static DONE: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
+    let done = DONE.get_or_init(|| Mutex::new(HashSet::new()));
+    if done.lock().unwrap_or_else(|p| p.into_inner()).contains(&pid) { return false; }
+    let electron = exe_path(pid).and_then(|e| electron_framework_path(&e)).is_some_and(|f| std::path::Path::new(&f).is_dir());
+    // remembered either way, so a native app costs one path check for the life of the process
+    done.lock().unwrap_or_else(|p| p.into_inner()).insert(pid);
+    electron && ax::set_bool(root, "AXManualAccessibility", true)
+}
+
 /// The frontmost app as `name [pid N]`, read in-process in about 0.2 ms. `lsappinfo` (two subprocesses,
 /// about 8 ms) is the fallback if that call fails.
 #[cfg(target_os = "macos")]
@@ -780,6 +807,9 @@ impl Platform for MacPlatform {
             Some(node)
         }
         let root = resolve(app, &[])?;
+        if let Some(pid) = pid_of(app) {
+            if enable_web_accessibility(pid, &root) { std::thread::sleep(std::time::Duration::from_millis(400)); } // the page builds its tree after being asked
+        }
         let mut budget = MAX_NODES;
         walk(&root, String::new(), 0, &mut budget, menus, None).ok_or(ErrorCode::NotFound)
     }
@@ -956,6 +986,16 @@ mod tests {
         assert_eq!(parse_front("ASN:0x0-0x1:", "").as_deref(), Some("? [ASN:0x0-0x1:]"));
         assert_eq!(parse_front("", "x"), None);
         assert_eq!(parse_front("garbage", "x"), None);
+    }
+
+    #[test]
+    fn electron_framework_folder_is_found_from_the_executable_path() {
+        assert_eq!(electron_framework_path("/Applications/Slack.app/Contents/MacOS/Slack").as_deref(),
+            Some("/Applications/Slack.app/Contents/Frameworks/Electron Framework.framework"));
+        // a helper process inside the bundle maps to the outer app, not to itself
+        assert_eq!(electron_framework_path("/Applications/Slack.app/Contents/MacOS/Slack Helper").as_deref(),
+            Some("/Applications/Slack.app/Contents/Frameworks/Electron Framework.framework"));
+        assert_eq!(electron_framework_path("/usr/bin/true"), None);
     }
 
     #[test]

@@ -216,6 +216,8 @@ impl<P: Platform> Engine<P> {
         self.check(app)?;
         let t0 = Instant::now();
         let mut node = self.platform.tree_view(app, menus)?;
+        // reading with menus asks for everything; the compact view is the one that follows the dialog
+        if !menus { if let Some(d) = node.dialog_scoped() { node = d; self.metrics.dialog_scoped += 1; } }
         if node.children.is_empty() {
             if let Some(pixels) = &self.pixels {
                 // the platform sees nothing: ask the fallback, and say clearly where the answer came from
