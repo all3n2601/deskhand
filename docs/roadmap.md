@@ -4,7 +4,7 @@ Status: proposed, 17 Dec 2026. This supersedes the unfinished milestones in `PLA
 
 **Progress (updated as work lands):**
 - R0.1 focus protection merged (PR #17). R0.2 credits and sourcing rules and R0.3 parity matrix with guard tests: PR #19.
-- **R0.4 done: the first benchmark against Munim 0.18.0** (`docs/benchmark.md`). It found a loss we did not know about: on folders of 1,000 and 5,000 files our read is slower (130 and 445 ms against his 84 and 90 ms) and larger, because we read every row of a long list and he reads only the visible ones. Added as **R2.11** below, P0.
+- **R0.4 done: the benchmark against Munim 0.18.0** (`docs/benchmark.md`). It first looked like a large loss on big folders; part of that was my harness leaking Finder windows (corrected in the doc). What was real: our read cost grew with the number of rows (326 ms at 5,000 files against his 46). **R2.11 (visible rows only) fixes it**: we now read 27 / 29 / 37 ms at 100 / 1,000 / 5,000 files against his 37 / 38 / 46, with 13% smaller output in compatibility mode.
 
 Effort legend (estimates by one engineer working with this codebase, not promises): **S** under a day, **M** one to two days, **L** three to five days, **XL** more than a week or needs outside input.
 
@@ -115,7 +115,7 @@ Delivery tiers, in order, each result saying which was used:
 | R2.7 | **Tree deltas**: every read carries a version; `read_tree since=N` returns only what changed | M | P1 | our differentiator: large token savings in act/read loops; his reads are always full |
 | R2.8 | `find` (role, title, text, fuzzy → ids with a line of context) and `read_text(id)` (full text of an element, paged) | M | P1 | cheaper than a full read; fixes the 80-character value cap |
 | R2.9 | Short `eN` refs in native tools (session ref map; path ids still resolve) and drop the `AX` prefix | S | P1 | token parity (F8) |
-| R2.11 | **Read only the visible rows of long lists** (`AXVisibleRows`, with the hidden count from `AXRows`), so read time and size stay flat as a folder grows; guard it with a call-count test | S-M | **P0** | found by R0.4: we lose at 1,000 and 5,000 files (130 and 445 ms against 84 and 90 ms) |
+| R2.11 | **Read only the visible rows of long lists** (`AXVisibleRows` and the header), so read time stays flat as a folder grows. **Done** (macOS); still to do: a call-count guard (R0.5) and the same on Linux and Windows | S-M | **P0** | found by R0.4: 326 ms at 5,000 files before, 37 ms after, against his 46 |
 | R2.10 | Windows and Linux row folding and visible-area clipping verified on real toolkits (GTK3 done; Qt, GTK4, WPF, WinUI, Electron tracked in the matrix) | L | P2 | |
 
 ### R3: Reliability and flow

@@ -47,30 +47,29 @@ The first version of the shim wrote into the wrong window here too; the benchmar
 - deskhand-mcp did not write to the wrong place. It reported success with a warning and wrote nothing.
 
 ## Against Munim Computer Use 0.18.0, in his method (2026-12-17)
-Run with `python3 bench/bench2.py --munim <binary> --mcp <deskhand-mcp binary> --ours ./target/release/deskhand` (raw numbers: [`bench/results2.json`](../bench/results2.json)).
+Run with `python3 bench/bench2.py --munim <binary> --mcp <deskhand-mcp binary> --ours ./target/release/deskhand` (raw numbers of the latest run: [`bench/results2.json`](../bench/results2.json)).
 
-**Method.** Munim's own: a folder of N empty files is opened in Finder (without activating it); every server stays running (warm) for the whole run; each pass calls every server once in a freshly shuffled order; the first pass is dropped and the median and worst of the next 12 are reported; the machine's load average is logged (4.3 before, 3.9 after, so the machine was busy, not quiet). Munim's binary is his signed and notarized 0.18.0 release (checksum matched `SHA256SUMS.txt`, valid Developer ID, accepted by Gatekeeper); **every server, ours included, ran under the macOS sandbox with network access denied** so none could phone home and timing stays comparable. Finder also had its usual windows open, which every server reads too.
+> **Correction.** An earlier version of this section (PR #20) reported that we lost badly on large folders and printed more text. That run was **wrong**: my script's cleanup failed silently (Finder's `close` rejects "every window whose ...", and the helper swallowed the error), so each run left its windows open and Finder accumulated seven extra windows, which we read and Munim did not. The script now closes windows one at a time, reports errors, and prints the Finder window count before and after (1 and 1 in the runs below). What survives the correction: the time cost of reading every row of a long list was real (below), and the fix for it is in the table. What does not: the claim that we print more than he does.
 
-| | Munim 0.18.0 | deskhand-mcp | engine `--legacy-names` | engine native |
+**Method.** Munim's own: a folder of N empty files is opened in Finder (without activating it), one at a time; every server stays running (warm); each pass calls every server once in a freshly shuffled order; the first pass is dropped and the median and worst of the next 12 are reported; the load average is logged (about 4, so the machine was busy, not quiet). Munim's binary is his signed and notarized 0.18.0 release (checksum matched `SHA256SUMS.txt`, valid Developer ID, accepted by Gatekeeper). **Every server, ours included, ran under the macOS sandbox with network access denied.** Finder also had one other window of the user's open, which every server reads.
+
+| | Munim 0.18.0 | deskhand-mcp | ours, before the fix (legacy / native) | **ours now (legacy / native)** |
 |---|---|---|---|---|
-| Tools / `tools/list` size | 42 / 75,135 B | 56 / 91,006 B | 4 / 3,498 B | 8 / 5,749 B |
-| Start-up to `initialize` | 167 ms | 61 ms | 11 ms | 9 ms |
-| Finder, 100 files: median (worst) | 65 ms (72) | 71 ms (77) | **54 ms** (61) | **54 ms** (62) |
-| Finder, 100 files: size | 10,976 B, 215 lines | 10,976 B, 215 lines | 9,506 B, 203 lines | 11,734 B, 203 lines |
-| Finder, 1,000 files: median (worst) | **84 ms** (87) | 86 ms (100) | 130 ms (143) | 130 ms (134) |
-| Finder, 1,000 files: size | 13,063 B, 236 lines | 13,063 B, 236 lines | 12,884 B, 266 lines | 15,912 B, 266 lines |
-| Finder, 5,000 files: median (worst) | **90 ms** (99) | 94 ms (107) | 445 ms (458) | 440 ms (447) |
-| Finder, 5,000 files: size | 13,041 B, 246 lines | 13,041 B, 246 lines | 16,263 B, 329 lines | 20,091 B, 329 lines |
-| TextEdit write, read + verified write (12/12 correct for all) | 101 ms | 310 ms | **44 ms** | **40 ms** |
+| Tools / `tools/list` size | 42 / 75,135 B | 56 / 91,006 B | 4 / 3,498 B, 8 / 5,749 B | same |
+| Start-up to `initialize` | 167-252 ms | 59-67 ms | native 8-11 ms; legacy 11-124 ms (noisy) | same |
+| Finder 100 files: median (worst) | 37 ms (45) | 41 ms (47) | 34 / 33 ms | **27 / 27 ms** (31 / 35) |
+| Finder 1,000 files | 38 ms (41) | 42 ms (47) | 87 / 85 ms | **29 / 29 ms** (37 / 33) |
+| Finder 5,000 files | 46 ms (50) | 49 ms (64) | 326 / 327 ms | **37 / 37 ms** (44 / 40) |
+| Size read, any N | 6,661-6,666 B, 143 lines | 6,661-6,666 B, 143 lines | 5,817-5,821 B, 140 lines / 7,226-7,234 B | same |
+| TextEdit write, read + verified write (12/12 correct for all) | 102 ms | 311 ms | 41 / 42 ms | **43 / 42 ms** |
 
 **What this says.**
-- **We win** start-up (9-11 ms against 167), writes (about 2.5x faster than Munim, 7x faster than deskhand-mcp; ours sets the value and reads it back, his insert is a different route) and tool-schema size (with the usual caveat: we offer far fewer tools).
-- **We win at 100 files** on time (54 against 65 ms) and, in compatibility mode, on size.
-- **We lose on large folders, clearly.** His read stays flat (84 to 90 ms from 1,000 to 5,000 files); ours grows (130 then 445 ms) and prints more (16 to 20 KB against 13 KB at 5,000). Cause, from reading both walks: Munim asks a list for its *visible rows* and reads only those; we read every row (up to the 2,000-node budget) and then drop the ones outside the window. That is a real design gap, not noise, and it is the first item of the follow-up (`R2.11` in the roadmap).
-- **Munim and deskhand-mcp print byte-identical output** here (same line counts), which fits the second being a fork of the first.
-- deskhand-mcp is 310 ms for the write because it sends keystrokes; Munim's 101 ms is the same job done through the accessibility insert.
+- **Reads are now faster than Munim's at every size tried (about 26% faster at 100 files, 25% at 1,000, 19% at 5,000)** and flat as the folder grows, and our compatibility-mode output is 13% smaller than his (our native read keeps path ids and `AX` prefixes, so it is 8% larger).
+- **The fix** (R2.11): for a long list or table, ask for its visible rows and header (`AXVisibleRows`, `AXHeader`) and read only those, mapping each back to its real child index so ids do not change. Before it we read every row of every list (up to the 2,000-node budget) and dropped the off-screen ones afterwards, which is why 5,000 files cost 326 ms.
+- **We win** start-up (native 8-11 ms against 167-252), writes (about 2.4x faster than Munim, 7x faster than deskhand-mcp), and tool-schema size (with the caveat that we offer far fewer tools).
+- Munim's and deskhand-mcp's outputs are byte-identical here, which fits the second being a fork of the first.
 
-**Not measured:** 20,000 files (Finder takes long to list them and our walk would hit its budget), anything but Finder and TextEdit, a real tokenizer, task success. One machine, one afternoon, a busy machine (load about 4).
+**Not measured:** 20,000 files, anything but Finder and TextEdit, a real tokenizer, task success, a quiet machine. One machine, one afternoon.
 
 ## Not measured
 - The Munim engine named in PLAN.md. Only deskhand-mcp was run.

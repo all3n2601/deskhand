@@ -38,6 +38,24 @@ impl Rect {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const CLIPPING: [&str; 1] = ["AXScrollArea"];
 
+/// Roles that hold rows and can say which ones are on screen (`AXVisibleRows`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const ROW_LISTS: [&str; 3] = ["AXOutline", "AXTable", "AXList"];
+
+/// Which children of a long list to read: the visible rows and the header, by their index in the full
+/// children list (path ids keep naming the real position), in that order, and how many were left out.
+/// Columns and rows scrolled out of view are what is left out. `None` means "read them all": the list
+/// said nothing about visible rows, or all of them are visible.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn visible_children(total: usize, visible: &[usize], header: Option<usize>) -> Option<(Vec<usize>, usize)> {
+    if visible.is_empty() || visible.len() >= total { return None; }
+    let mut keep: Vec<usize> = visible.iter().copied().chain(header).filter(|i| *i < total).collect();
+    keep.sort_unstable();
+    keep.dedup();
+    let hidden = total - keep.len();
+    Some((keep, hidden))
+}
+
 /// Whether an element is scrolled out of view: it has a real frame, there is a visible area to compare
 /// with, and the two do not overlap. An element with no frame, or a zero-size one (web content overflows
 /// zero-size wrappers), is never judged off-screen.
@@ -258,6 +276,31 @@ mod ax {
             children,
             frame: pair(&got[6], 1).zip(pair(&got[7], 2)).map(|((x, y), (w, h))| super::Rect { x, y, w, h }),
         }
+    }
+
+    /// For a list or table: its visible rows and its header, by their position among `children`.
+    /// Equality of two accessibility elements is a comparison inside this process (no call to the app), so
+    /// mapping the few visible rows back to their index in a list of thousands is cheap.
+    pub fn visible_row_indexes(el: &CFType, children: &[CFType]) -> Option<(Vec<usize>, Option<usize>)> {
+        let names = [CFString::new("AXVisibleRows"), CFString::new("AXHeader")];
+        let arr = CFArray::from_CFTypes(&names);
+        let mut out: Ref = std::ptr::null();
+        let err = unsafe { AXUIElementCopyMultipleAttributeValues(el.as_CFTypeRef(), arr.as_CFTypeRef(), 0, &mut out) };
+        if err != 0 || out.is_null() { return None; }
+        let a = unsafe { CFArray::<*const c_void>::wrap_under_create_rule(out as _) };
+        if a.len() != 2 { return None; }
+        let item = |i: isize| a.get(i).map(|p| unsafe { CFType::wrap_under_get_rule(*p) }).filter(|v| !is_ax_error(v));
+        let rows: Vec<CFType> = item(0)?.downcast::<CFArray>()
+            .map(|r| (0..r.len()).filter_map(|i| r.get(i).map(|p| unsafe { CFType::wrap_under_get_rule(*p) })).collect())?;
+        let header = item(1);
+        let mut idx = Vec::with_capacity(rows.len());
+        let mut left = rows.len();
+        for (i, c) in children.iter().enumerate() {
+            if left == 0 { break; }
+            if rows.iter().any(|r| r == c) { idx.push(i); left -= 1; }
+        }
+        let header_idx = header.and_then(|h| children.iter().position(|c| *c == h));
+        Some((idx, header_idx))
     }
 
     /// Put the caret at the end of a text element (a zero-length selection at `at` UTF-16 units).
@@ -713,12 +756,22 @@ impl Platform for MacPlatform {
             if skip {
                 node.collapsed = f.children.len(); // at least this many: what is below them was not read
             } else {
-                for (i, c) in f.children.iter().enumerate() {
+                // A long list: ask which rows are on screen and read only those (plus the header), instead of
+                // reading every row and then discarding the ones outside the window. This is what keeps a
+                // read of a 5,000-file folder as cheap as one of 100.
+                let only = if !menus && ROW_LISTS.contains(&f.role.as_str()) && f.children.len() > 20 {
+                    ax::visible_row_indexes(el, &f.children).and_then(|(rows, header)| visible_children(f.children.len(), &rows, header))
+                } else { None };
+                let wanted: Vec<usize> = match &only {
+                    Some((keep, hidden)) => { node.collapsed += hidden; keep.clone() }
+                    None => (0..f.children.len()).collect(),
+                };
+                for (n, &i) in wanted.iter().enumerate() {
                     if *budget == 0 {
-                        node.collapsed += f.children.len() - i; // siblings cut by the node budget
+                        node.collapsed += wanted.len() - n; // siblings cut by the node budget
                         break;
                     }
-                    match walk(c, child_id(&id, i), depth + 1, budget, menus, child_clip) {
+                    match walk(&f.children[i], child_id(&id, i), depth + 1, budget, menus, child_clip) {
                         Some(n) => node.children.push(n),
                         None => node.collapsed += 1, // scrolled out of view
                     }
@@ -915,6 +968,23 @@ mod tests {
         assert!(bundle_names("/usr/bin/true").is_empty());
         assert!(bundle_names("/tmp/.app/x").is_empty(), "an empty name is not a name");
         assert_eq!(bundle_names("/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"), ["Finder"]);
+    }
+
+    #[test]
+    fn a_long_list_is_read_by_its_visible_rows_and_header_and_ids_keep_their_real_positions() {
+        // 5,000 rows, the header after them (as Finder lays them out), 40 rows on screen
+        let visible: Vec<usize> = (100..140).collect();
+        let (keep, hidden) = visible_children(5_003, &visible, Some(5_002)).unwrap();
+        assert_eq!(keep.len(), 41);
+        assert_eq!(keep.first(), Some(&100), "ids stay the real child index");
+        assert_eq!(keep.last(), Some(&5_002), "the header is kept, in order");
+        assert_eq!(hidden, 5_003 - 41, "columns and scrolled-out rows are counted, not read");
+        // nothing visible reported, or everything visible: read them all, as before
+        assert_eq!(visible_children(500, &[], None), None);
+        assert_eq!(visible_children(30, &(0..30).collect::<Vec<_>>(), None), None);
+        // an index past the end (the list changed while we looked) is ignored, never trusted
+        let (keep, _) = visible_children(50, &[3, 4, 99], Some(60)).unwrap();
+        assert_eq!(keep, vec![3, 4]);
     }
 
     #[test]
