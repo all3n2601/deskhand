@@ -1,6 +1,6 @@
 use crate::backend::Backend;
 use crate::conditions::{self, Expect};
-use deskhand_core::{menu, one_line, quote, quote_title, shown, token, Action, Base, CapResult, Capability, Check, Condition, ElementId, ErrorCode, Event, EventKind, MenuError, Node, Outcome, Pointer, PointerArgs, SettleReport, TreeRead, Verb};
+use deskhand_core::{menu, one_line, quote, quote_title, shown, token, Action, Base, CapResult, Capability, Check, Condition, ElementId, ErrorCode, Event, EventKind, Fraction, MenuError, Node, Outcome, Pointer, PointerArgs, SettleReport, TreeRead, Verb};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -18,6 +18,10 @@ pub fn list() -> Value {
             "element_exists": {"type": "object", "properties": {"role": {"type": "string"}, "title": {"type": "string"}, "text": {"type": "string"}}},
             "element_absent": {"type": "object", "properties": {"role": {"type": "string"}, "title": {"type": "string"}, "text": {"type": "string"}}}
         }});
+    // anchored pointer targets: a spot inside an element, as fractions of its bounds read when acting
+    let rx = json!({"type": "number", "minimum": 0, "maximum": 1, "description": "With `id`, `ry`: fraction across the element (0 left, 1 right), not its centre"});
+    let (ry, margin) = (json!({"type": "number", "minimum": 0, "maximum": 1, "description": "Fraction down (0 top, 1 bottom)"}), json!({"type": "integer", "minimum": 0, "description": "Points kept clear inside each edge"}));
+    let (frac, pts) = (json!({"type": "number", "minimum": 0, "maximum": 1}), json!({"type": "integer", "minimum": 0}));
     let settle_ms = json!({"type": "integer", "minimum": 0, "maximum": 2000, "description": "With return_state or expect: ms of quiet to wait for first (default 250, 0 = none; at most 3 s in all)."});
     let mut tools = json!([
         {
@@ -246,12 +250,13 @@ pub fn list() -> Value {
         {
             "name": "click_at",
             "title": "Click at a screen point or an element's centre",
-            "description": "Click at a screen point (`x`, `y` in points: the space of `include_bounds`, `element_at` and `screenshot` origin + pixel / scale) or at the centre of an element (`id`). `count` 2 or 3 double or triple clicks; `button` `right` opens a context menu. Prefer `press` when the element has an id: it needs no pointer or front app. Delivered as mouse events addressed to the app's process, not by moving the real pointer. Refused with `foreground_required` unless the app is in front (deskhand will not bring it forward; use `activate_app`) or if another app's window is on top at the point, with `invalid_input` if the point is in no window of the app, and with `user_active` (nothing sent) while the person uses the keyboard or mouse. Read back only for a checkbox or radio button given by `id`; otherwise read the app afterwards.",
+            "description": "Click at a screen point (`x`, `y` in points: the space of `include_bounds`, `element_at` and `screenshot` origin + pixel / scale) or at the centre of an element (`id`), or inside an element with no controls of its own (canvas, chart, slider track): `id` with `rx`, `ry` (0 to 1 across and down its bounds; `margin` points clear of the edges), measured when acting so it cannot go stale. `count` 2 or 3 double or triple clicks; `button` `right` opens a context menu. Prefer `press` when the element has an id: it needs no pointer or front app. Delivered as mouse events addressed to the app's process, not by moving the real pointer. Refused with `foreground_required` unless the app is in front (deskhand will not bring it forward; use `activate_app`) or if another app's window is on top at the point, with `invalid_input` if the point is in no window of the app, and with `user_active` (nothing sent) while the person uses the keyboard or mouse. Read back only for a checkbox or radio button given by `id`; otherwise read the app afterwards.",
             "inputSchema": {"type": "object", "properties": {
                 "app": app,
                 "x": {"type": "number", "description": "Screen point, from the left edge of the main display; with y. Give x and y or id."},
                 "y": {"type": "number", "description": "Screen point, from the top edge of the main display."},
                 "id": {"type": "string", "description": "Element id from read_tree: click the centre of its bounds"},
+                "rx": rx, "ry": ry, "margin": margin,
                 "button": {"type": "string", "enum": ["left", "right"], "description": "Default left"},
                 "count": {"type": "integer", "minimum": 1, "maximum": 3, "description": "1 click, 2 double, 3 triple (default 1; a right click is always 1)"},
                 "return_state": {"type": "boolean", "description": "After acting, also return a fresh read of the app (menus closed)."},
@@ -262,12 +267,13 @@ pub fn list() -> Value {
         {
             "name": "hover",
             "title": "Move the pointer over a point or element",
-            "description": "Move the app's pointer to a screen point (`x`, `y`) or an element's centre (`id`) so hover states and tooltips can appear; presses nothing. Same delivery and refusals as `click_at`. The effect depends on the app and is not read back.",
+            "description": "Move the app's pointer to a screen point (`x`, `y`) or an element's centre (`id`, or `id` with `rx`, `ry`) so hover states and tooltips can appear; presses nothing. Same delivery and refusals as `click_at`. The effect depends on the app and is not read back.",
             "inputSchema": {"type": "object", "properties": {
                 "app": app,
                 "x": {"type": "number", "description": "Screen point, with y. Give x and y or id."},
                 "y": {"type": "number"},
                 "id": {"type": "string", "description": "Element id from read_tree: its centre"},
+                "rx": frac, "ry": frac, "margin": pts,
                 "return_state": {"type": "boolean", "description": "After acting, also return a fresh read of the app (menus closed)."},
                 "dry_run": dry_flag
             }, "required": ["app"]},
@@ -276,7 +282,7 @@ pub fn list() -> Value {
         {
             "name": "drag",
             "title": "Drag from one place to another",
-            "description": "Press at a start (`x`, `y` or `id`), move in steps with the button held to an end (`to_x`, `to_y` or `to_id`), release: move an item, select a range, resize a split. Same delivery and refusals as `click_at`, checked at both ends. Not read back. Prefer `perform` `increment` / `decrement` for sliders and steppers.",
+            "description": "Press at a start (`x`, `y` or `id`, with `rx`, `ry` as in `click_at`), move in steps with the button held to an end (`to_x`, `to_y` or `to_id`, with `to_rx`, `to_ry`), release: move an item, select a range, resize a split. Same delivery and refusals as `click_at`, checked at both ends. Not read back. Prefer `perform` `increment` / `decrement` for sliders and steppers.",
             "inputSchema": {"type": "object", "properties": {
                 "app": app,
                 "x": {"type": "number", "description": "Start point, with y. Give x and y or id."},
@@ -285,6 +291,7 @@ pub fn list() -> Value {
                 "to_x": {"type": "number", "description": "End point, with to_y. Give to_x and to_y or to_id."},
                 "to_y": {"type": "number"},
                 "to_id": {"type": "string", "description": "End at the centre of this element"},
+                "rx": frac, "ry": frac, "margin": pts, "to_rx": frac, "to_ry": frac, "to_margin": pts,
                 "return_state": {"type": "boolean", "description": "After acting, also return a fresh read of the app (menus closed)."},
                 "dry_run": dry_flag
             }, "required": ["app"]},
@@ -293,12 +300,13 @@ pub fn list() -> Value {
         {
             "name": "scroll",
             "title": "Scroll by an amount at a point or element",
-            "description": "Scroll with the mouse wheel at a screen point (`x`, `y`) or an element's centre (`id`): `dy` positive scrolls down, `dx` positive right; `unit` `lines` (default, at most 200) or `pixels` (at most 5000). If the point is in a scroll area with scroll bars, they are read before and after and the result says whether the position moved. To bring a known element into view use `perform` `scroll_to_visible`. Same delivery and refusals as `click_at`.",
+            "description": "Scroll with the mouse wheel at a screen point (`x`, `y`) or an element's centre (`id`, or `id` with `rx`, `ry`): `dy` positive scrolls down, `dx` positive right; `unit` `lines` (default, at most 200) or `pixels` (at most 5000). If the point is in a scroll area with scroll bars, they are read before and after and the result says whether the position moved. To bring a known element into view use `perform` `scroll_to_visible`. Same delivery and refusals as `click_at`.",
             "inputSchema": {"type": "object", "properties": {
                 "app": app,
                 "x": {"type": "number", "description": "Screen point, with y. Give x and y or id."},
                 "y": {"type": "number"},
                 "id": {"type": "string", "description": "Element id from read_tree: scroll at its centre"},
+                "rx": frac, "ry": frac, "margin": pts,
                 "dy": {"type": "integer", "description": "Vertical amount: positive down, negative up"},
                 "dx": {"type": "integer", "description": "Horizontal amount: positive right, negative left"},
                 "unit": {"type": "string", "enum": ["lines", "pixels"], "description": "Default lines"},
@@ -685,6 +693,9 @@ struct PointerToolArgs {
     to_x: Option<f64>, to_y: Option<f64>, to_id: Option<String>,
     button: Option<String>, count: Option<u32>,
     dx: Option<f64>, dy: Option<f64>, unit: Option<String>,
+    // anchored targets (`id` with `rx`, `ry`; a drag's end `to_id` with `to_rx`, `to_ry`)
+    rx: Option<f64>, ry: Option<f64>, margin: Option<f64>,
+    to_rx: Option<f64>, to_ry: Option<f64>, to_margin: Option<f64>,
     return_state: Option<bool>,
     dry_run: Option<bool>,
 }
@@ -722,6 +733,8 @@ fn pointer_for(tool: &str, a: &PointerToolArgs) -> Result<Pointer, String> {
         kind: kind.into(), id: a.id.clone(), x: whole(a.x, "x")?, y: whole(a.y, "y")?,
         to_id: a.to_id.clone(), to_x: whole(a.to_x, "to_x")?, to_y: whole(a.to_y, "to_y")?,
         dx: whole(a.dx, "dx")?, dy: whole(a.dy, "dy")?, unit: a.unit.clone(),
+        rx: a.rx.map(Fraction), ry: a.ry.map(Fraction), margin: whole(a.margin, "margin")?,
+        to_rx: a.to_rx.map(Fraction), to_ry: a.to_ry.map(Fraction), to_margin: whole(a.to_margin, "to_margin")?,
     };
     Pointer::parse(&args)
 }
