@@ -414,6 +414,7 @@ fn scripted_daemon(path: &Path, connections: usize, hang_up_after_trees: Option<
                 let req: serde_json::Value = serde_json::from_str(&line).unwrap();
                 let result = match req["method"].as_str().unwrap() {
                     "session.open" => serde_json::json!({"session": format!("s{n}")}),
+                    "act" => serde_json::json!({"summary": "ok", "verified": true, "elapsed_ms": 0, "focus_stolen": false}),
                     "tree" => {
                         if hang_up_after_trees.is_some_and(|k| trees >= k) && n == 0 { break; } // no answer: gone
                         trees += 1;
@@ -437,7 +438,10 @@ fn client_connects_again_after_the_connection_is_lost() {
     // the daemon hangs up while handling this request: whether it was handled is unknown, and we say so
     assert_eq!(c.tree("TextEdit").unwrap_err(), ErrorCode::Unavailable);
     // the next call opens a new connection and session by itself
+    // the new session has read nothing: an id from before the break must not be acted on blindly
+    assert_eq!(c.act("TextEdit", &append("0.1", "x")).unwrap_err(), ErrorCode::NotFound);
     assert!(c.tree("TextEdit").is_ok(), "reconnected");
+    assert!(c.act("TextEdit", &append("0.1", "x")).is_ok(), "after a fresh read it may act again");
     drop(c);
     daemon.join().unwrap();
     let _ = std::fs::remove_file(&path);

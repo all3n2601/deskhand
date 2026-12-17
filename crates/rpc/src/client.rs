@@ -33,6 +33,11 @@ pub struct Client {
     target: Option<Target>,
     /// The connection died: the next call opens a new one first.
     broken: bool,
+    /// Set by a reconnect. The new session has read nothing, so the engine has no earlier read to check
+    /// an element id against (self-heal has nothing to compare with): until this client has read an app
+    /// again, it will not act on it. Otherwise a stale id from before the break would be used as it is.
+    reconnected: bool,
+    read_since_reconnect: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -75,7 +80,7 @@ impl Client {
                 }
             }
         });
-        let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new(), target: None, broken: false };
+        let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new(), target: None, broken: false, reconnected: false, read_since_reconnect: HashSet::new() };
         c.call("hello", json!({"protocol_version": PROTOCOL_VERSION}))?;
         c.call("session.open", json!({"name": name, "allow": allow, "deny": deny}))?;
         Ok(c)
@@ -115,6 +120,8 @@ impl Client {
         self.next_id = fresh.next_id;
         self.held.clear();
         self.broken = false;
+        self.reconnected = true;
+        self.read_since_reconnect.clear();
         Ok(())
     }
 
@@ -193,10 +200,15 @@ fn decode_error(e: &Value) -> ErrorCode {
 }
 
 impl Api for Client {
-    fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { self.typed("tree", json!({"app": app})) }
+    fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> {
+        let t = self.typed("tree", json!({"app": app}))?;
+        self.read_since_reconnect.insert(app.to_string());
+        Ok(t)
+    }
 
     fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
         let t: Node = self.typed("tree", json!({"app": app, "menus": menus}))?;
+        self.read_since_reconnect.insert(app.to_string());
         // a daemon older than 0.5.0 ignores `menus` and sends everything: close them here
         Ok(if menus { t } else { t.compact() })
     }
@@ -204,6 +216,10 @@ impl Api for Client {
     /// Takes the lease on first use and retakes it once if it expired. The lease
     /// is held until `release` or until this client disconnects.
     fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
+        if self.broken { self.reconnect()?; } // so the check below sees the new session, not the dead one
+        if self.reconnected && !self.read_since_reconnect.contains(app) {
+            return Err(ErrorCode::NotFound); // the connection was re-made: read the app again to get current ids
+        }
         if !self.held.contains(app) {
             self.lease(app, None)?;
         }
