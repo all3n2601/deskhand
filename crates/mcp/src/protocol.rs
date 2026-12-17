@@ -132,6 +132,40 @@ mod tests {
     }
 
     #[test]
+    fn find_locates_elements_by_text_or_role_and_needs_a_question() {
+        let mut b = backend();
+        tool(&mut b, "set_value", json!({"app": "TextEdit", "role": "AXTextArea", "text": "Dear Alex, the invoice is attached."}));
+        let (t, e) = tool(&mut b, "find", json!({"app": "TextEdit", "text": "INVOICE"}));
+        assert!(!e && t.contains("AXTextArea") && t.contains("invoice"), "{t}");
+        let (t, _) = tool(&mut b, "find", json!({"app": "TextEdit", "role": "AXTextArea", "limit": 1}));
+        assert!(t.starts_with('['), "{t}");
+        let (t, e) = tool(&mut b, "find", json!({"app": "TextEdit", "text": "no such thing"}));
+        assert!(!e && t == "no match in TextEdit", "{t}");
+        let (t, e) = tool(&mut b, "find", json!({"app": "TextEdit"}));
+        assert!(e && t.contains("`text` or `role`"), "{t}");
+        let (_, e) = tool(&mut b, "find", json!({"app": "Nope", "text": "x"}));
+        assert!(e);
+    }
+
+    #[test]
+    fn read_text_returns_the_whole_value_in_pages_past_the_80_character_cap() {
+        let mut b = backend();
+        let long: String = (0..300).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        tool(&mut b, "set_value", json!({"app": "TextEdit", "role": "AXTextArea", "text": long}));
+        let (t, _) = tool(&mut b, "find", json!({"app": "TextEdit", "role": "AXTextArea"}));
+        let id = t.trim_start_matches('[').split(']').next().unwrap().to_string();
+        let (first, e) = tool(&mut b, "read_text", json!({"app": "TextEdit", "id": id, "length": 120}));
+        assert!(!e && first.contains("characters 0..120 of 300; next offset 120"), "{first}");
+        assert!(first.contains(&long[..120]));
+        let (last, _) = tool(&mut b, "read_text", json!({"app": "TextEdit", "id": id, "offset": 240, "length": 120}));
+        assert!(last.contains("characters 240..300 of 300; end of text") && last.contains(&long[240..]), "{last}");
+        let (none, e) = tool(&mut b, "read_text", json!({"app": "TextEdit", "id": "0.0"}));
+        assert!(!e && none.contains("no readable text") || none.contains("characters"), "{none}");
+        let (_, e) = tool(&mut b, "read_text", json!({"app": "TextEdit", "id": "9.9"}));
+        assert!(e);
+    }
+
+    #[test]
     fn run_steps_runs_every_step_in_order_and_reports_each() {
         let mut b = backend();
         let (t, e) = tool(&mut b, "run_steps", json!({"app": "TextEdit", "steps": [
@@ -236,7 +270,7 @@ mod tests {
         let r = call(&mut b, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
         let tools = r["result"]["tools"].as_array().unwrap();
         let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["list_apps", "read_tree", "press", "append_text", "set_value", "run_steps", "launch_app", "activate_app", "type_text", "press_key", "perform", "watch_events", "doctor", "metrics"]);
+        assert_eq!(names, ["list_apps", "read_tree", "press", "append_text", "set_value", "find", "read_text", "run_steps", "launch_app", "activate_app", "type_text", "press_key", "perform", "watch_events", "doctor", "metrics"]);
         for t in tools {
             assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
             assert!(t["description"].as_str().unwrap().len() > 20);

@@ -104,6 +104,27 @@ impl Node {
         go(self, String::new());
     }
 
+    /// Nodes whose title or value contains `text` (any case) and, when given, whose role is `role`, in
+    /// tree order, each with the label of its nearest labelled ancestor so a hit can be placed ("in
+    /// Window \"Doc\""). Stops after `limit` hits; `.1` says how many more there were.
+    pub fn search<'a>(&'a self, text: Option<&str>, role: Option<&str>, limit: usize) -> (Vec<(&'a Node, String)>, usize) {
+        let needle = text.map(str::to_lowercase).filter(|t| !t.is_empty());
+        let mut hits = vec![];
+        let mut extra = 0usize;
+        fn go<'a>(n: &'a Node, needle: &Option<String>, role: Option<&str>, ctx: &str, limit: usize, hits: &mut Vec<(&'a Node, String)>, extra: &mut usize) {
+            let by_text = needle.as_ref().is_none_or(|t| n.title.to_lowercase().contains(t) || n.value.as_ref().is_some_and(|v| v.to_lowercase().contains(t)));
+            let by_role = role.is_none_or(|r| n.role == r);
+            // with neither filter nothing is selected (a find with no question)
+            if (needle.is_some() || role.is_some()) && by_text && by_role {
+                if hits.len() < limit { hits.push((n, ctx.to_string())); } else { *extra += 1; }
+            }
+            let own = if n.title.is_empty() { ctx.to_string() } else { format!("in {} {}", n.role, quote(&n.title)) };
+            for c in &n.children { go(c, needle, role, &own, limit, hits, extra); }
+        }
+        go(self, &needle, role, "", limit, &mut hits, &mut extra);
+        (hits, extra)
+    }
+
     /// Every node with exactly this role and title, in tree order.
     pub fn all_matching<'a>(&'a self, role: &str, title: &str) -> Vec<&'a Node> {
         let mut out = vec![];
@@ -401,6 +422,24 @@ mod tests {
         assert_eq!(leaf, r#"{"id":"0","role":"AXButton"}"#);
         let full = serde_json::to_string(&Node::new("1", "AXTextArea").with_title("t").with_value("v")).unwrap();
         assert_eq!(full, r#"{"id":"1","role":"AXTextArea","title":"t","value":"v"}"#);
+    }
+
+    #[test]
+    fn search_finds_by_text_or_role_with_context_and_a_limit() {
+        let t = with_sheet();
+        let (h, more) = t.search(Some("ITALIC"), None, 10);
+        assert_eq!((h.len(), more), (1, 0));
+        assert_eq!(h[0].0.id, "0.1.0");
+        assert_eq!(h[0].1, "in AXWindow \"Doc\"", "the group has no title, so the window is the context");
+        let (h, more) = t.search(None, Some("AXButton"), 2);
+        assert_eq!(h.iter().map(|(n, _)| n.id.as_str()).collect::<Vec<_>>(), ["0.0", "0.1.0"]);
+        assert_eq!(more, 2, "Cancel and Go were not listed");
+        let (h, _) = t.search(Some("save"), Some("AXSheet"), 5);
+        assert_eq!(h.len(), 1);
+        assert!(t.search(None, None, 5).0.is_empty(), "no question, no answer");
+        assert!(t.search(Some("zzz"), None, 5).0.is_empty());
+        let mut v = Node::new("0", "AXTextArea"); v.value = Some("Hello World".into());
+        assert_eq!(Node::new("", "AXApplication").with_children(vec![v]).search(Some("world"), None, 5).0.len(), 1, "values are searched too");
     }
 
     fn with_sheet() -> Node {
