@@ -1,6 +1,6 @@
 use crate::{
-    Action, AuditSink, Check, Clock, ElementId, Engine, ErrorCode, EventSink, Metrics, NewEntry, Node, Outcome, Platform,
-    Policy, Subscription,
+    Action, AuditSink, Base, Check, Clock, ElementId, Engine, ErrorCode, EventSink, Metrics, NewEntry, Node, Outcome, Platform,
+    Policy, Subscription, TreeRead,
 };
 use std::collections::HashMap;
 
@@ -181,6 +181,14 @@ impl<P: Platform> Hub<P> {
     pub fn tree_view(&mut self, sid: &str, app: &str, menus: bool) -> Result<Node, ErrorCode> {
         self.engine.set_actor(sid);
         let r = self.check_session_policy(sid, app).and_then(|()| self.engine.tree_view(app, menus));
+        self.log(sid, "tree", Some(app), None, code_of(&r));
+        r
+    }
+
+    /// `tree_view`, numbered, with only what changed since an earlier read by this session when asked.
+    pub fn tree_read(&mut self, sid: &str, app: &str, menus: bool, since: Option<Base>) -> Result<TreeRead, ErrorCode> {
+        self.engine.set_actor(sid);
+        let r = self.check_session_policy(sid, app).and_then(|()| self.engine.tree_read(app, menus, since));
         self.log(sid, "tree", Some(app), None, code_of(&r));
         r
     }

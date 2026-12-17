@@ -70,5 +70,6 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 | self-heal | a stale id is re-found by role, title and ancestors, or refused |
 | focus protection | late steals detected, told to the session, handed back when safe ([focus.md](focus.md)) |
 | trace, replay, eval, workflows, watchers, plugins | deterministic replay and an extension point (see [plugins.md](plugins.md), [eval.md](eval.md)) |
+| `read_tree since`, `state_mode: delta` | every read says its `version N`; `since=N` (or `state_mode: delta` on an action's `return_state`) returns only the elements changed, added, removed or moved, by current id, per session ([R2.7](roadmap.md)) |
 | typed results (`Node`, `Outcome`) | the text a model reads is rendered at the edge; SDKs and replay use the types |
 

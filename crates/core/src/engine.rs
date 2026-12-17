@@ -1,4 +1,5 @@
-use crate::{Action, Api, CapResult, Capability, Check, ClipboardMode, ElementId, ErrorCode, FocusEvent, Metrics, Node, Outcome, PixelProvider, Platform, Policy};
+use crate::views::Views;
+use crate::{Action, Api, Base, TreeRead, CapResult, Capability, Check, ClipboardMode, ElementId, ErrorCode, FocusEvent, Metrics, Node, Outcome, PixelProvider, Platform, Policy};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,8 @@ pub struct Engine<P: Platform> {
     actor_policy: Option<Policy>,
     /// The last tree this engine served for each app: what an id was *supposed* to mean.
     served: HashMap<(String, String), (Node, bool)>,
+    /// What each session was shown by versioned reads (`tree_read`), so a later read can be a delta.
+    views: Views,
     /// Whose reads `served` keeps apart: the daemon sets this to the session before each call, so one
     /// session's read is never the reference for another's ids.
     actor: String,
@@ -56,7 +59,7 @@ fn look_alikes<'a>(tree: &'a Node, role: &str, title: &str) -> Vec<(&'a Node, Ve
 
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
-        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, served: HashMap::new(), actor: String::new(), pixels: None, clipboard: ClipboardMode::Off }
+        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels: None, clipboard: ClipboardMode::Off }
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -69,6 +72,7 @@ impl<P: Platform> Engine<P> {
     /// Forget what a session last read and any focus note it was owed (it closed).
     pub fn forget_actor(&mut self, who: &str) {
         self.served.retain(|(a, _), _| a != who);
+        self.views.forget(who);
         self.focus_pending.retain(|(a, _)| a != who);
         self.seq_actor.retain(|(_, a)| a != who);
     }
@@ -260,6 +264,15 @@ impl<P: Platform> Engine<P> {
         Ok(node)
     }
 
+    /// A read that is numbered: the version goes with the tree, and `since` (a version this session was given,
+    /// or its latest read) turns the answer into only what changed when that is smaller. The read itself,
+    /// policy check and counters are `tree_view`'s; what is kept is what the caller is shown, per session.
+    pub fn tree_read(&mut self, app: &str, menus: bool, since: Option<Base>) -> Result<TreeRead, ErrorCode> {
+        let tree = self.tree_view(app, menus)?;
+        let key = self.key(app);
+        Ok(self.views.read(key, menus, tree, since))
+    }
+
     pub fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         self.check(app)?;
         let mut healed_from = None;
@@ -345,6 +358,7 @@ impl<P: Platform> Engine<P> {
 impl<P: Platform> Api for Engine<P> {
     fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { Engine::tree(self, app) }
     fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> { Engine::tree_view(self, app, menus) }
+    fn tree_read(&mut self, app: &str, menus: bool, since: Option<Base>) -> Result<TreeRead, ErrorCode> { Engine::tree_read(self, app, menus, since) }
     fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { Engine::act(self, app, action) }
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Ok(self.platform.diagnostics()) }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Ok(self.metrics_now()) }
@@ -879,5 +893,75 @@ mod tests {
         e.tree("TextEdit").unwrap();
         assert_eq!(e.metrics.reads, 1);
         assert!(e.metrics.read_bytes > 0);
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+    use crate::{FakePlatform, Node};
+
+    fn form() -> Node {
+        let rows: Vec<Node> = (0..20).map(|i| Node::new("", "AXTextField").with_title(format!("Field number {i}")).with_value(format!("v{i}"))).collect();
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_title("Form").with_children(rows)]);
+        t.assign_ids();
+        t
+    }
+    fn engine() -> Engine<FakePlatform> { Engine::new(FakePlatform::with_tree("Form", form()), Policy::deny(vec![])) }
+
+    #[test]
+    fn reads_are_numbered_and_a_later_read_can_be_only_what_changed() {
+        let mut e = engine();
+        let first = e.tree_read("Form", true, None).unwrap();
+        assert!(matches!(first, TreeRead::Full { version: Some(1), .. }));
+        e.act("Form", &Action::SetValue(ElementId("0.3".into()), "new".into())).unwrap();
+        let TreeRead::Delta { version, base, delta } = e.tree_read("Form", true, Some(Base::Version(1))).unwrap() else { panic!("a delta") };
+        assert_eq!((version, base), (2, 1));
+        assert_eq!(delta.changed.len(), 1);
+        assert_eq!(delta.changed[0].id, "0.3");
+        assert_eq!(delta.changed[0].value.as_deref(), Some("new"));
+        assert_eq!(e.metrics.reads, 2, "a delta is still one read of the app, counted as one");
+    }
+
+    #[test]
+    fn one_actors_version_means_nothing_to_another() {
+        let mut e = engine();
+        e.set_actor("alice");
+        e.tree_read("Form", true, None).unwrap();
+        e.set_actor("bob");
+        // bob guesses alice's version number, or asks for "the latest": he gets the whole tree, not a delta of hers
+        assert!(matches!(e.tree_read("Form", true, Some(Base::Version(1))).unwrap(), TreeRead::Full { .. }));
+        e.forget_actor("bob");
+        assert!(matches!(e.tree_read("Form", true, Some(Base::Latest)).unwrap(), TreeRead::Full { .. }), "bob has read nothing himself");
+        e.set_actor("alice");
+        assert!(matches!(e.tree_read("Form", true, Some(Base::Latest)).unwrap(), TreeRead::Delta { .. }), "alice still has hers");
+    }
+
+    #[test]
+    fn a_session_that_closed_leaves_nothing_to_compare_with() {
+        let mut e = engine();
+        e.set_actor("alice");
+        e.tree_read("Form", true, None).unwrap();
+        e.forget_actor("alice");
+        assert!(matches!(e.tree_read("Form", true, Some(Base::Version(1))).unwrap(), TreeRead::Full { version: Some(1), .. }), "numbering starts again");
+    }
+
+    #[test]
+    fn a_blocked_app_is_refused_and_nothing_of_it_is_kept() {
+        let mut e = Engine::new(FakePlatform::with_tree("Form", form()), Policy::deny(vec!["Form".into()]));
+        assert_eq!(e.tree_read("Form", true, None).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert_eq!(e.tree_read("Form", true, Some(Base::Latest)).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert_eq!(e.metrics.policy_blocks, 2);
+        assert_eq!(e.views.tracked(), 0, "nothing of the blocked app was kept");
+    }
+
+    #[test]
+    fn plain_reads_are_not_numbered_and_do_not_move_the_base() {
+        let mut e = engine();
+        e.tree_read("Form", true, None).unwrap();
+        e.act("Form", &Action::SetValue(ElementId("0.3".into()), "new".into())).unwrap();
+        e.tree_view("Form", true).unwrap(); // find, element_at and the like read this way
+        let TreeRead::Delta { base, .. } = e.tree_read("Form", true, Some(Base::Latest)).unwrap() else { panic!() };
+        assert_eq!(base, 1);
     }
 }
