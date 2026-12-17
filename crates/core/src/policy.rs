@@ -35,6 +35,9 @@ impl Policy {
     /// user wrote. Denying is generous and allowing is strict: both fail closed.
     pub fn allows_names(&self, deny_against: &[&str], allow_against: &[&str]) -> bool {
         let Some(r) = &self.rules else { return false };
+        // no app is called by a name with a NUL or a line break in it, and C code reads such a name only up to
+        // the NUL: it is never a name to let through, whatever the lists say
+        if deny_against.iter().chain(allow_against).any(|n| n.chars().any(char::is_control)) { return false; }
         // A deny also catches the spellings the system itself accepts for the same app: `open -a textedit`
         // and `TextEdit.app` both start TextEdit. An allow stays exact (allowing is strict).
         if deny_against.iter().any(|n| r.deny.iter().any(|a| folded(a) == folded(n))) {
@@ -47,12 +50,45 @@ impl Policy {
     }
 }
 
-/// A name as the system compares app names when launching: ignoring case and a trailing `.app`.
+/// A name as the system might compare app names when it launches or looks one up, and then some:
+/// the directory and a trailing `.app` or `.exe` dropped, case ignored, accents and combining marks
+/// ignored (a decomposed `Cafe` + accent and a precomposed `Café` are one file name to the file
+/// system), full-width letters made plain, and characters that print as nothing removed. Folding is
+/// deliberately generous: it is used to catch a name on the deny list, where matching too much only
+/// blocks too much. The backends compare names exactly, so a spelling that folds to a denied name but
+/// is not that exact name reaches no app; the folding is what keeps a looser launcher from being a way
+/// round the list.
 fn folded(name: &str) -> String {
-    let n = name.trim();
-    let n = if n.len() > 4 && n.is_char_boundary(n.len() - 4) && n[n.len() - 4..].eq_ignore_ascii_case(".app") { &n[..n.len() - 4] } else { n };
-    n.to_lowercase()
+    let n = name.trim().trim_end_matches(['/', '\\']);
+    let n = n.rsplit(['/', '\\']).next().unwrap_or(n).trim();
+    let n = ["app", "exe"].iter().find_map(|ext| {
+        let cut = n.len().checked_sub(ext.len() + 1)?;
+        (cut > 0 && n.is_char_boundary(cut) && n[cut..].starts_with('.') && n[cut + 1..].eq_ignore_ascii_case(ext)).then(|| &n[..cut])
+    }).unwrap_or(n);
+    let mut out = String::with_capacity(n.len());
+    for c in n.chars() {
+        let c = match c {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c), // full-width ASCII
+            c => c,
+        };
+        let c = ACCENTED.chars().position(|a| a == c).and_then(|i| PLAIN.chars().nth(i)).unwrap_or(c);
+        if disappears(c) { continue; }
+        out.extend(c.to_lowercase().filter(|l| !disappears(*l)));
+    }
+    out
 }
+
+/// Combining marks, controls and format characters (zero-width, bidi, joiners, tags, variation selectors).
+fn disappears(c: char) -> bool {
+    c.is_control() || matches!(c as u32,
+        0x300..=0x36f | 0xad | 0x61c | 0x115f | 0x1160 | 0x180b..=0x180e | 0x200b..=0x200f | 0x202a..=0x202e
+        | 0x2060..=0x2064 | 0x2066..=0x206f | 0x3164 | 0xfe00..=0xfe0f | 0xfeff | 0xffa0 | 0xe0000..=0xe0fff)
+}
+
+/// Latin letters with an accent (Latin-1, Latin Extended-A and -B, Latin Extended Additional) and the
+/// plain letter each is made of: the two strings line up by position.
+const ACCENTED: &str = "ÀÁÂÃÄÅÇÈÉÊËÌÍÎÏÑÒÓÔÕÖÙÚÛÜÝàáâãäåçèéêëìíîïñòóôõöùúûüýÿĀāĂăĄąĆćĈĉĊċČčĎďĒēĔĕĖėĘęĚěĜĝĞğĠġĢģĤĥĨĩĪīĬĭĮįİĴĵĶķĹĺĻļĽľŃńŅņŇňŌōŎŏŐőŔŕŖŗŘřŚśŜŝŞşŠšŢţŤťŨũŪūŬŭŮůŰűŲųŴŵŶŷŸŹźŻżŽžƠơƯưǍǎǏǐǑǒǓǔǕǖǗǘǙǚǛǜǞǟǠǡǦǧǨǩǪǫǬǭǰǴǵǸǹǺǻȀȁȂȃȄȅȆȇȈȉȊȋȌȍȎȏȐȑȒȓȔȕȖȗȘșȚțȞȟȦȧȨȩȪȫȬȭȮȯȰȱȲȳḀḁḂḃḄḅḆḇḈḉḊḋḌḍḎḏḐḑḒḓḔḕḖḗḘḙḚḛḜḝḞḟḠḡḢḣḤḥḦḧḨḩḪḫḬḭḮḯḰḱḲḳḴḵḶḷḸḹḺḻḼḽḾḿṀṁṂṃṄṅṆṇṈṉṊṋṌṍṎṏṐṑṒṓṔṕṖṗṘṙṚṛṜṝṞṟṠṡṢṣṤṥṦṧṨṩṪṫṬṭṮṯṰṱṲṳṴṵṶṷṸṹṺṻṼṽṾṿẀẁẂẃẄẅẆẇẈẉẊẋẌẍẎẏẐẑẒẓẔẕẖẗẘẙẠạẢảẤấẦầẨẩẪẫẬậẮắẰằẲẳẴẵẶặẸẹẺẻẼẽẾếỀềỂểỄễỆệỈỉỊịỌọỎỏỐốỒồỔổỖỗỘộỚớỜờỞởỠỡỢợỤụỦủỨứỪừỬửỮữỰựỲỳỴỵỶỷỸỹ";
+const PLAIN: &str = "AAAAAACEEEEIIIINOOOOOUUUUYaaaaaaceeeeiiiinooooouuuuyyAaAaAaCcCcCcCcDdEeEeEeEeEeGgGgGgGgHhIiIiIiIiIJjKkLlLlLlNnNnNnOoOoOoRrRrRrSsSsSsSsTtTtUuUuUuUuUuUuWwYyYZzZzZzOoUuAaIiOoUuUuUuUuUuAaAaGgKkOoOojGgNnAaAaAaEeEeIiIiOoOoRrRrUuUuSsTtHhAaEeOoOoOoOoYyAaBbBbBbCcDdDdDdDdDdEeEeEeEeEeFfGgHhHhHhHhHhIiIiKkKkKkLlLlLlLlMmMmMmNnNnNnNnOoOoOoOoPpPpRrRrRrRrSsSsSsSsSsTtTtTtTtUuUuUuUuUuVvVvWwWwWwWwWwXxXxYyZzZzZzhtwyAaAaAaAaAaAaAaAaAaAaAaAaEeEeEeEeEeEeEeEeIiIiOoOoOoOoOoOoOoOoOoOoOoOoUuUuUuUuUuUuUuYyYyYyYy";
 
 #[cfg(test)]
 mod tests {

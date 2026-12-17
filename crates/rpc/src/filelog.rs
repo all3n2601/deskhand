@@ -1,8 +1,222 @@
+use crate::sha256;
 use crate::transport::make_private;
 use deskhand_core::{AuditRecord, AuditSink, ErrorCode, NewEntry};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// How many previous files `verify_chain` looks for.
+const MAX_SCANNED: usize = 1000;
+/// The `prev` of the very first record in a log: 64 zeros.
+pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+/// Rotate once the file would grow past this many bytes (10 MB).
+pub const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024;
+/// Previous files kept beside the active one (`audit.jsonl.1` is the newest of them).
+pub const DEFAULT_KEEP: usize = 5;
+
+/// Rotation settings. `max_bytes == 0` never rotates; `keep` is raised to at least 1 so the sequence
+/// number and hash chain can always be picked up again from the newest previous file after a restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
+    pub max_bytes: u64,
+    pub keep: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self { Self { max_bytes: DEFAULT_MAX_BYTES, keep: DEFAULT_KEEP } }
+}
+
+/// `audit.jsonl.3` for `audit.jsonl` and 3.
+fn rotated(path: &Path, n: usize) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(format!(".{n}"));
+    PathBuf::from(s)
+}
+
+/// The first place the hash chain does not hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Break {
+    pub file: PathBuf,
+    pub line: usize,
+    pub seq: u64,
+    pub reason: String,
+}
+
+impl std::fmt::Display for Break {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: line {} (seq {}): {}", self.file.display(), self.line, self.seq, self.reason)
+    }
+}
+
+/// What a verification found.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Report {
+    /// Files read, oldest first.
+    pub files: Vec<PathBuf>,
+    /// Records in those files.
+    pub records: u64,
+    /// Of those, records from before the hash chain existed (accepted without a hash).
+    pub legacy: u64,
+    /// Sequence number of the newest record (0 for an empty log).
+    pub last_seq: u64,
+    /// Hash of the newest record's line: what the next record will carry as `prev`. Write it down
+    /// somewhere the log's writer cannot reach to detect the end of the log being cut off or rewritten.
+    pub head: Option<String>,
+    pub broken: Option<Break>,
+}
+
+/// The state a file is entered with: the last record of the file before it.
+#[derive(Clone)]
+struct Link { seq: u64, hash: String, chained: bool }
+
+#[derive(Default)]
+struct Scan {
+    records: u64,
+    legacy: u64,
+    last: Option<Link>,
+    broken: Option<Break>,
+}
+
+/// Read one file. Lines that do not parse and sequence numbers that do not run on by one are errors
+/// (the log is damaged); a hash that does not match is recorded in `broken` and reading goes on.
+/// `before` is the last record of the previous file, if there is one. With no `before`, `from_start`
+/// says whether the file must begin at seq 1 (the active file does; the oldest rotated file may start
+/// later because older ones were deleted).
+fn scan(path: &Path, before: Option<Link>, from_start: bool) -> Result<Scan, String> {
+    let f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Scan { last: before, ..Scan::default() }),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let mut out = Scan { last: before.clone(), ..Scan::default() };
+    let mut prev: Option<Link> = before;
+    let mut first = true;
+    let mut raw = Vec::new();
+    let mut r = BufReader::new(f);
+    let mut n = 0usize;
+    loop {
+        raw.clear();
+        if r.read_until(b'\n', &mut raw).map_err(|e| format!("line {}: {e}", n + 1))? == 0 { break; }
+        n += 1;
+        if raw.last() == Some(&b'\n') { raw.pop(); }
+        let rec: AuditRecord = serde_json::from_slice(&raw).map_err(|e| format!("line {n}: not a valid record ({e})"))?;
+        if let Some(p) = &prev {
+            if rec.seq != p.seq + 1 {
+                if first {
+                    // across a rotation: the previous file's end and this file's start do not meet
+                    note(&mut out.broken, path, n, rec.seq, format!("follows seq {} of the previous file but is numbered {}: a file was removed or replaced", p.seq, rec.seq));
+                } else {
+                    return Err(format!("line {n}: expected seq {}, found {}", p.seq + 1, rec.seq));
+                }
+            }
+        }
+        if first && prev.is_none() && from_start && rec.seq != 1 {
+            note(&mut out.broken, path, n, rec.seq, format!("the log starts at seq {} but no previous file holds seq 1 to {}: they were removed", rec.seq, rec.seq - 1));
+        }
+        let expected = match (&prev, first) {
+            (Some(p), _) => Some(p.hash.clone()),
+            (None, true) if rec.seq == 1 => Some(GENESIS.to_string()),
+            _ => None, // history before this record is gone, so its hash cannot be checked
+        };
+        let chained_before = prev.as_ref().is_some_and(|p| p.chained);
+        match &rec.prev {
+            Some(p) => {
+                if let Some(e) = expected {
+                    if *p != e {
+                        note(&mut out.broken, path, n, rec.seq, if prev.is_some() {
+                            format!("does not follow the record before it (seq {}): that record was altered, or records were removed, reordered or inserted", rec.seq.saturating_sub(1))
+                        } else {
+                            "the first record does not start the chain".to_string()
+                        });
+                    }
+                }
+            }
+            None if chained_before => note(&mut out.broken, path, n, rec.seq, "a record without a hash after hashed records: it was inserted or rewritten".to_string()),
+            None => out.legacy += 1,
+        }
+        let chained = rec.prev.is_some() || chained_before;
+        let link = Link { seq: rec.seq, hash: sha256::hex(&raw), chained };
+        out.last = Some(link.clone());
+        prev = Some(link);
+        out.records += 1;
+        first = false;
+    }
+    Ok(out)
+}
+
+fn note(slot: &mut Option<Break>, file: &Path, line: usize, seq: u64, reason: String) {
+    if slot.is_none() {
+        *slot = Some(Break { file: file.to_path_buf(), line, seq, reason });
+    }
+}
+
+/// The last record of the newest previous file, if any.
+fn predecessor(path: &Path) -> Result<Option<Link>, String> {
+    let prev = rotated(path, 1);
+    if !prev.exists() { return Ok(None); }
+    // only the last line is needed here; `verify_chain` is the full check of older files
+    let bytes = std::fs::read(&prev).map_err(|e| format!("cannot read {}: {e}", prev.display()))?;
+    let body = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let Some(start) = body.iter().rposition(|&b| b == b'\n').map(|i| i + 1).or(if body.is_empty() { None } else { Some(0) }) else { return Ok(None) };
+    let line = &body[start..];
+    let rec: AuditRecord = serde_json::from_slice(line).map_err(|e| format!("{}: last line is not a valid record ({e})", prev.display()))?;
+    Ok(Some(Link { seq: rec.seq, hash: sha256::hex(line), chained: rec.prev.is_some() }))
+}
+
+/// Check the active log file: every line parses and `seq` runs on by one with no gaps. Returns the
+/// newest sequence number (the number of records ever written; equal to the line count until the
+/// log first rotates). A missing file counts as empty. A hash chain that does not hold is not an error
+/// here: see `verify_chain` and `FileLog::chain_break`.
+pub fn verify(path: &Path) -> Result<u64, String> {
+    let before = predecessor(path)?;
+    Ok(scan(path, before, true)?.last.map_or(0, |l| l.seq))
+}
+
+/// Check the whole log: every rotated file that is still there, oldest first, then the active one,
+/// with the hash chain followed across the joins. Reports the first broken link.
+pub fn verify_chain(path: &Path) -> Result<Report, String> {
+    // not stopping at a gap in the numbering: a removed file in the middle shows up as a jump in seq
+    let mut files: Vec<PathBuf> = (1..=MAX_SCANNED).map(|n| rotated(path, n)).filter(|p| p.exists()).collect();
+    files.reverse();
+    if path.exists() { files.push(path.to_path_buf()); }
+    let mut rep = Report::default();
+    let mut link: Option<Link> = None;
+    for f in files {
+        let s = scan(&f, link.clone(), f == path).map_err(|e| format!("{}: {e}", f.display()))?;
+        rep.records += s.records;
+        rep.legacy += s.legacy;
+        if rep.broken.is_none() { rep.broken = s.broken; }
+        link = s.last;
+        rep.files.push(f);
+    }
+    rep.last_seq = link.as_ref().map_or(0, |l| l.seq);
+    rep.head = link.map(|l| l.hash);
+    Ok(rep)
+}
+
+/// Append-only JSONL audit log. Opened with O_APPEND and restricted to the current
+/// user (mode 0600, or a user-only ACL on Windows); each record is one `write`
+/// followed by `fsync`. Each record carries the SHA-256 of the line before it, so editing, removing,
+/// inserting or reordering records is detected; the log still cannot stop someone who rewrites the
+/// whole file and every hash after the change, or who cuts records off the end (keep the head hash
+/// from `deskhand audit --verify` elsewhere to catch that). When the file reaches `max_bytes` it is
+/// renamed to `<path>.1` (older ones shift up, the oldest beyond `keep` is deleted) and the chain and
+/// the sequence numbers carry on in a new file.
+pub struct FileLog {
+    path: PathBuf,
+    opts: Options,
+    file: File,
+    next_seq: u64,
+    last_hash: String,
+    /// Bytes in the file after the last complete record: where to cut back to if a write fails halfway.
+    len: u64,
+    /// The active file was renamed away but a new one could not be created yet.
+    detached: bool,
+    chain_break: Option<String>,
+    rotation_warned: bool,
+}
 
 /// `$DESKHAND_AUDIT`, else the per-user state dir:
 /// macOS `~/Library/Application Support/deskhand/audit.jsonl`,
@@ -25,37 +239,6 @@ pub fn default_audit_path() -> Option<PathBuf> {
         std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/state")).join("deskhand")
     };
     Some(dir.join("audit.jsonl"))
-}
-
-/// Check a log file: every line parses and `seq` runs 1, 2, 3 ... with no gaps.
-/// Returns the number of records. A missing file counts as empty.
-pub fn verify(path: &Path) -> Result<u64, String> {
-    let f = match File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-    };
-    let mut expect = 1u64;
-    for (i, line) in BufReader::new(f).lines().enumerate() {
-        let line = line.map_err(|e| format!("line {}: {e}", i + 1))?;
-        let rec: AuditRecord = serde_json::from_str(&line).map_err(|e| format!("line {}: not a valid record ({e})", i + 1))?;
-        if rec.seq != expect {
-            return Err(format!("line {}: expected seq {expect}, found {}", i + 1, rec.seq));
-        }
-        expect += 1;
-    }
-    Ok(expect - 1)
-}
-
-/// Append-only JSONL audit log. Opened with O_APPEND and restricted to the current
-/// user (mode 0600, or a user-only ACL on Windows); each record is one `write`
-/// followed by `fsync`. Not tamper-evident (no hash chain yet): it detects gaps
-/// and corruption, not a determined editor with file access.
-pub struct FileLog {
-    file: File,
-    next_seq: u64,
-    /// Bytes in the file after the last complete record: where to cut back to if a write fails halfway.
-    len: u64,
 }
 
 /// A crash in the middle of a write leaves a last line without its newline. That record never
@@ -96,10 +279,32 @@ fn flush(file: &File, full: bool) -> std::io::Result<()> {
     file.sync_data()
 }
 
+
+/// Create or open the active file for appending, private to this user.
+fn open_active(path: &Path) -> Result<File, String> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path).map_err(|e| format!("cannot open audit log {}: {e}", path.display()))?;
+    // Fail closed: a log other users can read is not an audit log.
+    make_private(path, 0o600).map_err(|e| format!("cannot restrict audit log {}: {e}", path.display()))?;
+    Ok(file)
+}
+
 impl FileLog {
-    /// Open (creating the directory and file if needed). Refuses to open a log
-    /// that fails `verify`, so a damaged history is never silently extended.
-    pub fn open(path: &Path) -> Result<Self, String> {
+    /// Open with the default rotation (10 MB, 5 previous files).
+    pub fn open(path: &Path) -> Result<Self, String> { Self::open_with(path, Options::default()) }
+
+    /// Open (creating the directory and file if needed). Refuses to open a log with unreadable lines
+    /// or a gap in its sequence, so a damaged history is never silently extended. A broken hash chain
+    /// does not stop it: the first broken link is kept for `chain_break` (and `doctor`) and the log
+    /// carries on from the last line as it is.
+    pub fn open_with(path: &Path, opts: Options) -> Result<Self, String> {
+        let opts = Options { keep: opts.keep.max(1), ..opts };
         if let Some(dir) = path.parent() {
             if !dir.as_os_str().is_empty() && !dir.exists() {
                 std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -109,30 +314,59 @@ impl FileLog {
         if cut_torn_tail(path)? {
             eprintln!("audit log {}: dropped an incomplete last record (the previous run stopped mid-write)", path.display());
         }
-        let count = verify(path).map_err(|e| format!("audit log {} is damaged: {e}", path.display()))?;
-        let mut opts = OpenOptions::new();
-        opts.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let file = opts.open(path).map_err(|e| format!("cannot open audit log {}: {e}", path.display()))?;
-        // Fail closed: a log other users can read is not an audit log.
-        make_private(path, 0o600).map_err(|e| format!("cannot restrict audit log {}: {e}", path.display()))?;
+        let before = predecessor(path)?;
+        let s = scan(path, before, true).map_err(|e| format!("audit log {} is damaged: {e}", path.display()))?;
+        let file = open_active(path)?;
         let len = file.metadata().map_err(|e| format!("cannot read audit log {}: {e}", path.display()))?.len();
-        Ok(Self { file, next_seq: count + 1, len })
+        let (next_seq, last_hash) = match &s.last {
+            Some(l) => (l.seq + 1, l.hash.clone()),
+            None => (1, GENESIS.to_string()),
+        };
+        let chain_break = s.broken.map(|b| format!("the hash chain is broken at {b}"));
+        if let Some(b) = &chain_break { eprintln!("warning: audit log {b}"); }
+        Ok(Self { path: path.to_path_buf(), opts, file, next_seq, last_hash, len, detached: false, chain_break, rotation_warned: false })
+    }
+
+    /// Move the full file aside and start a new one. Nothing is lost if this fails before the rename;
+    /// after it, `detached` makes the next append try to create the new file first.
+    fn rotate(&mut self) -> Result<(), ()> {
+        let keep = self.opts.keep;
+        let _ = std::fs::remove_file(rotated(&self.path, keep));
+        for i in (1..keep).rev() {
+            let from = rotated(&self.path, i);
+            if from.exists() { std::fs::rename(&from, rotated(&self.path, i + 1)).map_err(|_| ())?; }
+        }
+        std::fs::rename(&self.path, rotated(&self.path, 1)).map_err(|_| ())?;
+        self.detached = true;
+        self.reopen()
+    }
+
+    fn reopen(&mut self) -> Result<(), ()> {
+        self.file = open_active(&self.path).map_err(|_| ())?;
+        self.len = 0;
+        self.detached = false;
+        Ok(())
     }
 }
 
 impl AuditSink for FileLog {
     fn append(&mut self, e: NewEntry) -> Result<u64, ErrorCode> {
+        if self.detached && self.reopen().is_err() { return Err(ErrorCode::Unavailable); }
         let seq = self.next_seq;
         // the record of an action's intent is the one that must survive a power cut
         let full = e.event == "act.request";
-        let rec = AuditRecord { seq, ts_ms: e.ts_ms, session: e.session, event: e.event, app: e.app, detail: e.detail, result: e.result };
+        let rec = AuditRecord { seq, ts_ms: e.ts_ms, session: e.session, event: e.event, app: e.app, detail: e.detail, result: e.result, prev: Some(self.last_hash.clone()) };
         let mut line = serde_json::to_string(&rec).map_err(|_| ErrorCode::Unavailable)?;
+        let hash = sha256::hex(line.as_bytes());
         line.push('\n');
+        if self.opts.max_bytes > 0 && self.len > 0 && self.len + line.len() as u64 > self.opts.max_bytes && self.rotate().is_err() {
+            if self.detached { return Err(ErrorCode::Unavailable); }
+            // could not move the file aside: keep writing to it rather than lose records
+            if !self.rotation_warned {
+                self.rotation_warned = true;
+                eprintln!("warning: cannot rotate audit log {}; it will keep growing", self.path.display());
+            }
+        }
         let written = self.file.write_all(line.as_bytes()).and_then(|()| flush(&self.file, full));
         if written.is_err() {
             // do not leave half a record behind: the next append would follow it on the same line
@@ -141,6 +375,111 @@ impl AuditSink for FileLog {
         }
         self.len += line.len() as u64;
         self.next_seq += 1;
+        self.last_hash = hash;
         Ok(seq)
     }
+
+    fn chain_break(&self) -> Option<String> { self.chain_break.clone() }
+}
+
+/// Identity of the file behind a path or handle, to notice that it was rotated away.
+fn identity(m: &std::fs::Metadata) -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (m.dev(), m.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let t = m.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64);
+        (0, t)
+    }
+}
+
+/// `seq` of a record line, if it parses.
+fn seq_of(line: &[u8]) -> Option<u64> {
+    #[derive(serde::Deserialize)]
+    struct S { seq: u64 }
+    serde_json::from_slice::<S>(line).ok().map(|s| s.seq)
+}
+
+/// Write the whole lines in `bytes` that are newer than `*last_seq`; returns how many bytes were whole lines.
+fn print_newer(bytes: &[u8], last_seq: &mut u64, out: &mut dyn Write) -> std::io::Result<usize> {
+    let complete = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    for l in bytes[..complete].split_inclusive(|&b| b == b'\n') {
+        match seq_of(l) {
+            Some(s) if s <= *last_seq => {}
+            Some(s) => { out.write_all(l)?; *last_seq = s; }
+            None => out.write_all(l)?,
+        }
+    }
+    Ok(complete)
+}
+
+/// Print the last `last` lines of the log, then every line added after, until `stop` is set. Carries on
+/// across a rotation: the rest of the old file is printed first, then whatever rotated files hold
+/// records not printed yet (the log can rotate more than once between two polls), then the new file.
+/// Waits for the file to appear. Only whole lines are printed.
+pub fn follow(path: &Path, last: usize, out: &mut dyn Write, stop: &AtomicBool, poll: Duration) -> std::io::Result<()> {
+    let sleep = |stop: &AtomicBool| { if !stop.load(Ordering::Relaxed) { std::thread::sleep(poll); } };
+    let mut file = loop {
+        match File::open(path) {
+            Ok(f) => break f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if stop.load(Ordering::Relaxed) { return Ok(()); }
+                sleep(stop);
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    // the backlog: read it all, keep the newest lines
+    let mut text = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut text)?;
+    let complete = text.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let lines: Vec<&[u8]> = text[..complete].split_inclusive(|&b| b == b'\n').collect();
+    for l in &lines[lines.len().saturating_sub(last)..] { out.write_all(l)?; }
+    out.flush()?;
+    let mut last_seq = lines.last().and_then(|l| seq_of(l)).unwrap_or(0);
+    let mut me = identity(&file.metadata()?);
+    let mut reader = BufReader::new(file);
+    // a partly written last line is read again once it is complete
+    std::io::Seek::seek(&mut reader, std::io::SeekFrom::Start(complete as u64))?;
+    let mut buf = Vec::new();
+    let mut switching = false;
+    while !stop.load(Ordering::Relaxed) {
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n > 0 && buf.last() == Some(&b'\n') {
+            print_newer(&buf, &mut last_seq, out)?;
+            out.flush()?;
+            buf.clear();
+            continue;
+        }
+        // at the end of what is written so far
+        match std::fs::metadata(path) {
+            Ok(m) if identity(&m) != me => {
+                if !switching { switching = true; continue; } // read what was written just before the move once more
+                // catch up from the files that are now behind the active one, oldest first
+                let mut older: Vec<PathBuf> = (1..=MAX_SCANNED).map(|n| rotated(path, n)).filter(|p| p.exists()).collect();
+                older.reverse();
+                for f in older {
+                    if let Ok(bytes) = std::fs::read(&f) { print_newer(&bytes, &mut last_seq, out)?; }
+                }
+                if let Ok(mut f) = File::open(path) {
+                    me = identity(&f.metadata()?);
+                    let mut bytes = Vec::new();
+                    std::io::Read::read_to_end(&mut f, &mut bytes)?;
+                    let whole = print_newer(&bytes, &mut last_seq, out)?;
+                    out.flush()?;
+                    reader = BufReader::new(f);
+                    std::io::Seek::seek(&mut reader, std::io::SeekFrom::Start(whole as u64))?;
+                    buf.clear();
+                    switching = false;
+                    continue;
+                }
+            }
+            _ => switching = false,
+        }
+        sleep(stop);
+    }
+    Ok(())
 }

@@ -5,11 +5,12 @@
 pub mod protocol;
 mod client;
 mod filelog;
+mod sha256;
 mod server;
 mod transport;
 
 pub use protocol::{handle_line, ConnState, PROTOCOL_VERSION};
 pub use client::{Client, ClientEvent};
-pub use filelog::{default_audit_path, verify as verify_audit, FileLog};
+pub use filelog::{default_audit_path, follow as follow_audit, verify as verify_audit, verify_chain as verify_audit_chain, Break as AuditBreak, FileLog, Options as AuditOptions, Report as AuditReport, DEFAULT_KEEP as AUDIT_DEFAULT_KEEP, DEFAULT_MAX_BYTES as AUDIT_DEFAULT_MAX_BYTES};
 pub use server::{default_socket_path, serve, serve_with, Extension};
 pub use transport::{bind, is_owner_only, Listener, Stream};

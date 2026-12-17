@@ -19,7 +19,7 @@ pub trait Backend: Api {
     fn instructions(&self) -> &'static str { crate::protocol::INSTRUCTIONS }
 
     /// The tools this server advertises. The engine's own set unless wrapped in `Legacy`.
-    fn tool_list(&self) -> Value { tools::list() }
+    fn tool_list(&self) -> Value { tools::with_data_note(tools::list()) }
 
     /// Run a tool. `None` means no such tool.
     fn tool_call(&mut self, name: &str, arguments: &Value) -> Option<ToolResult> where Self: Sized {
@@ -54,7 +54,7 @@ impl<B: Backend> Backend for Legacy<B> {
         self.inner.watch(app, kinds, max, window)
     }
     fn instructions(&self) -> &'static str { legacy::INSTRUCTIONS }
-    fn tool_list(&self) -> Value { legacy::list() }
+    fn tool_list(&self) -> Value { tools::with_data_note(legacy::list()) }
     fn tool_call(&mut self, name: &str, arguments: &Value) -> Option<ToolResult> {
         legacy::call(&mut self.inner, &mut self.state, name, arguments)
     }

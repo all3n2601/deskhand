@@ -29,7 +29,7 @@ pub use capability::{base64, CapResult, Capability, ClipboardMode, Image};
 pub use keys::{parse_chord, Chord, Key, Mods, Named};
 pub use outcome::{settings_url, Check, Outcome};
 pub use policy::Policy;
-pub use tree::{child_id, Bounds, parse_path, quote, snippet, Node, INTERACTIVE_ROLES};
+pub use tree::{child_id, Bounds, one_line, parse_path, quote, quote_title, shown, snippet, token, Node, INTERACTIVE_ROLES, MAX_TITLE_CHARS};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElementId(pub String);
