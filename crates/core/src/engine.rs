@@ -1,4 +1,4 @@
-use crate::{Action, Api, CapResult, Capability, Check, ClipboardMode, ElementId, ErrorCode, FocusEvent, Metrics, Node, Outcome, PixelProvider, Platform, Policy};
+use crate::{Action, Spot, Api, CapResult, Capability, Check, ClipboardMode, ElementId, ErrorCode, FocusEvent, Metrics, Node, Outcome, PixelProvider, Platform, Policy};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -265,10 +265,25 @@ impl<P: Platform> Engine<P> {
         let mut healed_from = None;
         let mut action = action.clone();
         if self.self_heal {
+            // a pointer action may name elements (a drag, two); each is re-aimed the way a single id is
+            if let Action::Pointer(p) = action.clone() {
+                let mut fresh: Vec<(String, String)> = vec![];
+                for s in p.spots() {
+                    if let Spot::Element(ElementId(id)) = s {
+                        if let Some(new) = self.heal(app, id)? { fresh.push((id.clone(), new)); }
+                    }
+                }
+                if !fresh.is_empty() {
+                    healed_from = fresh.first().map(|(old, _)| old.clone());
+                    self.metrics.heals += fresh.len() as u64;
+                    action = Action::Pointer(p.map_elements(|id| fresh.iter().find(|(old, _)| old == id).map_or_else(|| id.to_string(), |(_, new)| new.clone())));
+                }
+            }
             let id = match &action {
                 Action::Click(ElementId(i)) | Action::AppendText(ElementId(i), _) | Action::SetValue(ElementId(i), _) | Action::Perform(ElementId(i), _) => Some(i.clone()),
                 Action::TypeText(_) | Action::Key(_) => None, // aimed at wherever the caret is, not at an element
                 Action::Launch { .. } | Action::Activate => None, // the app, not an element in it
+                Action::Pointer(_) => None, // its elements were re-aimed above
             };
             let healed = match &id { Some(id) => self.heal(app, id)?, None => None };
             if let (Some(new), Some(id)) = (healed, id) {
@@ -279,7 +294,7 @@ impl<P: Platform> Engine<P> {
                     Action::AppendText(_, t) => Action::AppendText(ElementId(new), t),
                     Action::SetValue(_, t) => Action::SetValue(ElementId(new), t),
                     Action::Perform(_, v) => Action::Perform(ElementId(new), v),
-                    other @ (Action::TypeText(_) | Action::Key(_) | Action::Launch { .. } | Action::Activate) => other,
+                    other @ (Action::TypeText(_) | Action::Key(_) | Action::Launch { .. } | Action::Activate | Action::Pointer(_)) => other,
                 };
             }
         }
@@ -707,6 +722,37 @@ mod heal_tests {
         e.platform = FakePlatform::with_tree("App", t);
         assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::NotFound);
         assert_eq!(e.metrics.heal_refusals, 1);
+    }
+
+    #[test]
+    fn a_pointer_action_on_a_moved_element_is_re_aimed_like_a_press_and_a_gone_one_is_refused() {
+        use crate::{Button, Pointer, Spot};
+        let mk = |banner: bool| {
+            let mut kids = vec![Node::new("", "AXButton").with_title("Row"), Node::new("", "AXButton").with_title("Cell"), Node::new("", "AXTextArea").with_title("Log").with_value("")];
+            if banner { kids.insert(0, Node::new("", "AXGroup")); }
+            let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_children(kids)]);
+            t.assign_ids();
+            t
+        };
+        let el = |id: &str| Spot::Element(ElementId(id.into()));
+        let mut e = Engine::new(FakePlatform::with_tree("App", mk(false)), Policy::deny(vec![])).with_self_heal(true);
+        e.tree("App").unwrap();
+        e.platform = FakePlatform::with_tree("App", mk(true)); // everything moved down one place
+        let o = e.act("App", &Action::Pointer(Pointer::Click { at: el("0.0"), button: Button::Left, count: 1 })).unwrap();
+        assert_eq!(o.healed_from.as_deref(), Some("0.0"));
+        assert!(o.summary.contains("0.1"), "it aimed at where Row is now: {}", o.summary);
+        // a drag has two elements and both are re-aimed; a fixed point is left alone
+        let o = e.act("App", &Action::Pointer(Pointer::Drag { from: el("0.0"), to: el("0.1") })).unwrap();
+        assert!(o.summary.contains("0.1 to 0.2"), "{}", o.summary);
+        assert_eq!(e.metrics.heals, 3);
+        let o = e.act("App", &Action::Pointer(Pointer::Drag { from: Spot::Point { x: 5, y: 5 }, to: el("0.1") })).unwrap();
+        assert!(o.summary.contains("(5, 5) to 0.2"), "{}", o.summary);
+        // an element that is gone is refused, and nothing is sent anywhere else
+        let mut gone = mk(false);
+        gone.children[0].children.remove(0);
+        gone.assign_ids();
+        e.platform = FakePlatform::with_tree("App", gone);
+        assert_eq!(e.act("App", &Action::Pointer(Pointer::Hover { at: el("0.0") })).unwrap_err(), ErrorCode::NotFound);
     }
 
     #[test]

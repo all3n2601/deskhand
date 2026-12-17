@@ -279,6 +279,12 @@ impl FakePlatform {
                 crate::parse_chord(spec).ok_or(ErrorCode::InvalidInput)?;
                 Ok(Outcome::new(format!("pressed {spec}; effect not read back"), false).with_delivery("event"))
             }
+            Action::Pointer(p) => {
+                for s in p.spots() {
+                    if let crate::Spot::Element(ElementId(id)) = s { tree.find_by_id(id).ok_or(ErrorCode::NotFound)?; }
+                }
+                Ok(Outcome::new(format!("{}; effect not read back", p.describe()), false).with_delivery("event"))
+            }
             Action::Perform(ElementId(id), verb) => {
                 tree.find_by_id(id).ok_or(ErrorCode::NotFound)?;
                 Ok(Outcome::new(format!("{} {id}; effect not read back", verb.label()), false).with_delivery("ax"))

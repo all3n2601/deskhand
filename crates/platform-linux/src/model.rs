@@ -214,7 +214,7 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
             }
             // AT-SPI's EditableText has no verified replace here (it would be delete-then-insert, which can
             // leave half a value behind): say so instead of approximating.
-            Action::SetValue(..) | Action::Perform(..) | Action::TypeText(_) | Action::Key(_) | Action::Launch { .. } | Action::Activate => Err(ErrorCode::Unsupported),
+            Action::SetValue(..) | Action::Perform(..) | Action::TypeText(_) | Action::Key(_) | Action::Launch { .. } | Action::Activate | Action::Pointer(_) => Err(ErrorCode::Unsupported),
             Action::AppendText(ElementId(id), text) => {
                 let el = self.resolve(app, id)?;
                 let ifaces = self.a11y.interfaces(&el);

@@ -46,6 +46,7 @@ pub enum WireAction {
     Key { key: String },
     Launch { #[serde(default)] activate: bool },
     Activate,
+    Pointer(deskhand_core::PointerArgs),
 }
 
 impl TryFrom<WireAction> for Action {
@@ -63,6 +64,7 @@ impl TryFrom<WireAction> for Action {
             WireAction::Key { key } => Action::Key(key),
             WireAction::Launch { activate } => Action::Launch { activate },
             WireAction::Activate => Action::Activate,
+            WireAction::Pointer(args) => Action::Pointer(deskhand_core::Pointer::parse(&args)?),
         })
     }
 }
@@ -77,6 +79,11 @@ pub fn wire_action(a: &Action) -> Value {
         Action::Key(key) => json!({"type": "key", "key": key}),
         Action::Launch { activate } => json!({"type": "launch", "activate": activate}),
         Action::Activate => json!({"type": "activate"}),
+        Action::Pointer(p) => {
+            let mut v = serde_json::to_value(p.args()).unwrap_or(Value::Null);
+            v["type"] = json!("pointer");
+            v
+        }
     }
 }
 
@@ -364,6 +371,20 @@ mod tests {
         let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":0,"method":"session.open","params":{"name":"t"}}"#);
         assert!(r["result"]["session"].is_string(), "{r}");
         (h, c)
+    }
+
+    #[test]
+    fn pointer_actions_travel_as_flat_json_and_are_checked_on_arrival() {
+        let w: WireAction = serde_json::from_value(json!({"type": "pointer", "kind": "drag", "x": 1, "y": 2, "to_id": "0.3"})).unwrap();
+        let a = Action::try_from(w).unwrap();
+        assert!(matches!(&a, Action::Pointer(deskhand_core::Pointer::Drag { .. })), "{a:?}");
+        assert_eq!(wire_action(&a), json!({"type": "pointer", "kind": "drag", "x": 1, "y": 2, "to_id": "0.3"}));
+        for bad in [json!({"type": "pointer", "kind": "click"}), json!({"type": "pointer", "kind": "click", "x": 1, "y": 2, "dy": 3}), json!({"type": "pointer", "kind": "tap", "x": 1, "y": 2})] {
+            let w: WireAction = serde_json::from_value(bad.clone()).unwrap();
+            assert!(Action::try_from(w).is_err(), "{bad}");
+        }
+        // floats are not whole screen points
+        assert!(serde_json::from_value::<WireAction>(json!({"type": "pointer", "kind": "click", "x": 1.5, "y": 2})).is_err());
     }
 
     #[test]

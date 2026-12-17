@@ -12,6 +12,7 @@ mod hub;
 mod keys;
 mod metrics;
 mod outcome;
+mod pointer;
 mod policy;
 mod tree;
 
@@ -28,6 +29,7 @@ pub use metrics::Metrics;
 pub use capability::{base64, CapResult, Capability, ClipboardMode, Image};
 pub use keys::{parse_chord, Chord, Key, Mods, Named};
 pub use outcome::{Check, Outcome};
+pub use pointer::{Button, Pointer, PointerArgs, ScrollUnit, Spot, MAX_COORD, MAX_SCROLL_LINES, MAX_SCROLL_PIXELS};
 pub use policy::Policy;
 pub use tree::{child_id, Bounds, parse_path, quote, snippet, Node, INTERACTIVE_ROLES};
 
@@ -54,6 +56,10 @@ pub enum Action {
     Launch { activate: bool },
     /// Bring the app to the front. The one action that asks for the front on purpose.
     Activate,
+    /// Click, hover, drag or scroll at a screen point or an element's centre (see `Pointer`). The one
+    /// action that can land somewhere other than on a named element, so a backend checks the point is in
+    /// the app's own window, and where it needs the app in front it says `foreground_required`.
+    Pointer(Pointer),
 }
 
 impl Action {
