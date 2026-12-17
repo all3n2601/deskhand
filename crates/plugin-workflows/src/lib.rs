@@ -99,12 +99,12 @@ pub fn from_trace(name: &str, trace: &Trace, params: &BTreeMap<String, String>) 
                 let id = match action {
                     TraceAction::Click { id } | TraceAction::AppendText { id, .. } | TraceAction::SetValue { id, .. } => id,
                     // scrolling, focusing and the like are not steps a workflow replays: it reads the screen fresh each time
-                    TraceAction::Perform { .. } | TraceAction::TypeText { .. } | TraceAction::Key { .. } | TraceAction::Launch { .. } | TraceAction::Activate => continue,
+                    TraceAction::Perform { .. } | TraceAction::TypeText { .. } | TraceAction::Key { .. } | TraceAction::Launch { .. } | TraceAction::Activate | TraceAction::Pointer(_) => continue,
                 };
                 let target = selector_for(tree, id).ok_or_else(|| format!("step {}: element {id} is not in the last tree read", s.i))?;
                 steps.push(match action {
                     TraceAction::Click { .. } => Step::Click { app: app.clone(), target },
-                    TraceAction::Perform { .. } | TraceAction::TypeText { .. } | TraceAction::Key { .. } | TraceAction::Launch { .. } | TraceAction::Activate => continue, // skipped above
+                    TraceAction::Perform { .. } | TraceAction::TypeText { .. } | TraceAction::Key { .. } | TraceAction::Launch { .. } | TraceAction::Activate | TraceAction::Pointer(_) => continue, // skipped above
                     TraceAction::AppendText { text, .. } | TraceAction::SetValue { text, .. } => {
                         let mut t = text.clone();
                         for (literal, p) in params {

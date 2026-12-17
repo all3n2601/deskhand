@@ -11,19 +11,19 @@ Status: **have** = equivalent, **partial** = part of it, **missing** = nothing y
 |---|---|---|---|---|
 | `list_apps` | yes | partial | names only; no bundle id, pid, window count, frontmost | R3.5 |
 | `get_app_state` | yes | have | `read_tree`: compact view, `query`, closed menus, off-screen skipped, row folding. Missing: dialog-first scoping, Electron opt-in, deltas | R2.1, R2.2, R2.7 |
-| `click` | yes | partial | `press` by id (accessibility). No coordinate click, double click | R1.3 |
+| `click` | yes | partial | `press` by id (accessibility), and `click_at` at a screen point or an element's centre, single, double, triple or right (macOS; mouse events addressed to the app's process; only with the app in front, the point inside its own window, the person idle). Not yet checked against a live app | R1.3 |
 | `type_text` | yes | have | `type_text` at the caret (accessibility insert read back exactly; key events as fallback; held while you type; macOS). Also `append_text`, `set_value` | R1.5 |
 | `press_key` | yes | have | `press_key` chords (`cmd+a`, `Return`, `F5`) as events to the app without bringing it forward; held while you type; refuses plain characters in password fields (macOS). Effect not read back | R1.5 |
-| `scroll` | yes | partial | `perform scroll_to_visible` brings an element into view (macOS, accessibility only). No scrolling by amount | R1.3 |
+| `scroll` | yes | partial | `scroll` by lines or pixels, vertical and horizontal, at a point or an element's centre, read back through the scroll bars when there are any (macOS; same rules as `click_at`; not yet checked live). `perform scroll_to_visible` brings an element into view without a pointer | R1.3 |
 | `activate_app` | yes | have | `activate_app`: brings the app forward and checks it (macOS). The only tool that takes the front on purpose | R1.5 |
 | `launch_app` | yes (as `open_app`) | have | `launch_app`: quiet start by default, front handed back if it comes forward on its own, exact process name reported (macOS) | R1.5 |
 | `screenshot` | yes | partial | `screenshot`: one app's main window on its own (not a whole display, so a policy-blocked app can never be in the picture), shrunk to a size, with origin and pixels per point (macOS). No display capture, no password masking | R2.5 |
 | `list_displays` | yes | missing |  | R3.6 |
-| `right_click` | yes | partial | `perform show_menu` opens an element's context menu through accessibility (macOS). No pointer right click | R1.3 |
-| `drag` | yes | missing |  | R1.3 |
+| `right_click` | yes | partial | `click_at` with `button: right` (macOS; same rules; not yet checked live); `perform show_menu` opens an element's context menu through accessibility without a pointer | R1.3 |
+| `drag` | yes | partial | `drag` between two points or elements, in steps with the button held (macOS; same rules, both ends checked; not yet checked live; effect not read back) | R1.3 |
 | `set_value` | yes | have | `set_value`: replace and read back (macOS, Windows; Linux and the browser say unsupported) | R1.5 |
 | `zoom` | yes | missing |  | R2.5 |
-| `hover` | yes | missing |  | R1.3 |
+| `hover` | yes | partial | `hover` moves the app's pointer to a point or element (macOS; same rules; not yet checked live; effect not read back) | R1.3 |
 | `point_at` | no | not planned | a visual pointer overlay; low value for task success | R7 (P3) |
 | `wait` | yes | missing |  | R3.1, R3.2 |
 | `run_steps` | yes | have | `run_steps`: at most 20 steps, all validated before any runs, stops at the first failure (platform-independent). Not yet: rollback, one trace segment | R3.4 |

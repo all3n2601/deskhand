@@ -1,6 +1,6 @@
 use crate::backend::Backend;
 use crate::conditions::{self, Expect};
-use deskhand_core::{one_line, quote, quote_title, shown, token, Action, Base, Check, Condition, ElementId, ErrorCode, Event, EventKind, Node, Outcome, SettleReport, TreeRead, Verb};
+use deskhand_core::{one_line, quote, quote_title, shown, token, Action, Base, Check, Condition, ElementId, ErrorCode, Event, EventKind, Node, Outcome, Pointer, PointerArgs, SettleReport, TreeRead, Verb};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -141,10 +141,10 @@ pub fn list() -> Value {
         {
             "name": "run_steps",
             "title": "Run several actions in one call",
-            "description": "Run up to 20 actions in order in one call. Every step is checked first (known tool, valid arguments, valid key and verb); if any is wrong nothing runs and the error names the step. Then they run one after another and stop at the first one that fails, saying which; steps that already ran are not undone. Each step is `{\"tool\": ..., ...that tool's arguments}`; `app` may be given once at the top level instead of in every step. Allowed tools: press, append_text, set_value, type_text, press_key, perform, launch_app, activate_app. Element ids in later steps must be ones that stay valid after the earlier steps, so target by `role`/`title` where the UI will change, or batch only steps that do not move things. A step's own `return_state` is ignored; use the top-level one to read the app once at the end (after the app settles). A step may carry `expect` (and `settle_ms`): after that step the app settles and the check runs, and a check that is not met fails the step and stops the batch.",
+            "description": "Run up to 20 actions in order in one call. Every step is checked first (known tool, valid arguments, valid key and verb); if any is wrong nothing runs and the error names the step. Then they run one after another and stop at the first one that fails, saying which; steps that already ran are not undone. Each step is `{\"tool\": ..., ...that tool's arguments}`; `app` may be given once at the top level instead of in every step. Allowed tools: press, append_text, set_value, type_text, press_key, perform, launch_app, activate_app, click_at, hover, drag, scroll. Element ids in later steps must be ones that stay valid after the earlier steps, so target by `role`/`title` where the UI will change, or batch only steps that do not move things. A step's own `return_state` is ignored; use the top-level one to read the app once at the end (after the app settles). A step may carry `expect` (and `settle_ms`): after that step the app settles and the check runs, and a check that is not met fails the step and stops the batch.",
             "inputSchema": {"type": "object", "properties": {
                 "app": {"type": "string", "description": "Default app for steps that do not name one"},
-                "steps": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"type": "object", "properties": {"tool": {"type": "string", "enum": ["press", "append_text", "set_value", "type_text", "press_key", "perform", "launch_app", "activate_app"]}}, "required": ["tool"], "additionalProperties": true}},
+                "steps": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"type": "object", "properties": {"tool": {"type": "string", "enum": ["press", "append_text", "set_value", "type_text", "press_key", "perform", "launch_app", "activate_app", "click_at", "hover", "drag", "scroll"]}}, "required": ["tool"], "additionalProperties": true}},
                 "return_state": {"type": "boolean", "description": "After the last step, wait for the app to settle, then also return a fresh read of the app (menus closed)."},
                 "state_mode": {"type": "string", "enum": ["full", "delta"], "description": "With return_state: `full` (default) or `delta` (only what changed since your last read of this app in this session)."},
                 "settle_ms": settle_ms
@@ -208,6 +208,66 @@ pub fn list() -> Value {
                 "state_mode": {"type": "string", "enum": ["full", "delta"], "description": "With return_state: `full` (default) returns the whole read; `delta` returns only what changed since your last read of this app in this session (read_tree or an earlier delta), led by its `version N`, or the whole read when there is none to compare with or the change is bigger."},
                 "expect": expect, "settle_ms": settle_ms
             }, "required": ["app", "id", "verb"]},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}
+        },
+        {
+            "name": "click_at",
+            "title": "Click at a screen point or an element's centre",
+            "description": "Click at a screen point (`x`, `y` in points: the space of `include_bounds`, `element_at` and `screenshot` origin + pixel / scale) or at the centre of an element (`id`). `count` 2 or 3 double or triple clicks; `button` `right` opens a context menu. Prefer `press` when the element has an id: it needs no pointer or front app. Delivered as mouse events addressed to the app's process, not by moving the real pointer. Refused with `foreground_required` unless the app is in front (deskhand will not bring it forward; use `activate_app`) or if another app's window is on top at the point, with `invalid_input` if the point is in no window of the app, and with `user_active` (nothing sent) while the person uses the keyboard or mouse. Read back only for a checkbox or radio button given by `id`; otherwise read the app afterwards.",
+            "inputSchema": {"type": "object", "properties": {
+                "app": app,
+                "x": {"type": "number", "description": "Screen point, from the left edge of the main display; with y. Give x and y or id."},
+                "y": {"type": "number", "description": "Screen point, from the top edge of the main display."},
+                "id": {"type": "string", "description": "Element id from read_tree: click the centre of its bounds"},
+                "button": {"type": "string", "enum": ["left", "right"], "description": "Default left"},
+                "count": {"type": "integer", "minimum": 1, "maximum": 3, "description": "1 click, 2 double, 3 triple (default 1; a right click is always 1)"},
+                "return_state": {"type": "boolean", "description": "After acting, also return a fresh read of the app (menus closed)."}
+            }, "required": ["app"]},
+            "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false}
+        },
+        {
+            "name": "hover",
+            "title": "Move the pointer over a point or element",
+            "description": "Move the app's pointer to a screen point (`x`, `y`) or an element's centre (`id`) so hover states and tooltips can appear; presses nothing. Same delivery and refusals as `click_at`. The effect depends on the app and is not read back.",
+            "inputSchema": {"type": "object", "properties": {
+                "app": app,
+                "x": {"type": "number", "description": "Screen point, with y. Give x and y or id."},
+                "y": {"type": "number"},
+                "id": {"type": "string", "description": "Element id from read_tree: its centre"},
+                "return_state": {"type": "boolean", "description": "After acting, also return a fresh read of the app (menus closed)."}
+            }, "required": ["app"]},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "drag",
+            "title": "Drag from one place to another",
+            "description": "Press at a start (`x`, `y` or `id`), move in steps with the button held to an end (`to_x`, `to_y` or `to_id`), release: move an item, select a range, resize a split. Same delivery and refusals as `click_at`, checked at both ends. Not read back. Prefer `perform` `increment` / `decrement` for sliders and steppers.",
+            "inputSchema": {"type": "object", "properties": {
+                "app": app,
+                "x": {"type": "number", "description": "Start point, with y. Give x and y or id."},
+                "y": {"type": "number"},
+                "id": {"type": "string", "description": "Start at the centre of this element"},
+                "to_x": {"type": "number", "description": "End point, with to_y. Give to_x and to_y or to_id."},
+                "to_y": {"type": "number"},
+                "to_id": {"type": "string", "description": "End at the centre of this element"},
+                "return_state": {"type": "boolean", "description": "After acting, also return a fresh read of the app (menus closed)."}
+            }, "required": ["app"]},
+            "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false}
+        },
+        {
+            "name": "scroll",
+            "title": "Scroll by an amount at a point or element",
+            "description": "Scroll with the mouse wheel at a screen point (`x`, `y`) or an element's centre (`id`): `dy` positive scrolls down, `dx` positive right; `unit` `lines` (default, at most 200) or `pixels` (at most 5000). If the point is in a scroll area with scroll bars, they are read before and after and the result says whether the position moved. To bring a known element into view use `perform` `scroll_to_visible`. Same delivery and refusals as `click_at`.",
+            "inputSchema": {"type": "object", "properties": {
+                "app": app,
+                "x": {"type": "number", "description": "Screen point, with y. Give x and y or id."},
+                "y": {"type": "number"},
+                "id": {"type": "string", "description": "Element id from read_tree: scroll at its centre"},
+                "dy": {"type": "integer", "description": "Vertical amount: positive down, negative up"},
+                "dx": {"type": "integer", "description": "Horizontal amount: positive right, negative left"},
+                "unit": {"type": "string", "enum": ["lines", "pixels"], "description": "Default lines"},
+                "return_state": {"type": "boolean", "description": "After acting, also return a fresh read of the app (menus closed)."}
+            }, "required": ["app"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}
         },
         {
@@ -425,17 +485,19 @@ struct After {
     state: State,
     settle_ms: Option<u64>,
     expect: Vec<Condition>,
+    /// How an error is put to the model (pointer actions have their own hints).
+    why: fn(ErrorCode, Option<&str>) -> String,
 }
 
 impl After {
     fn new(return_state: Option<bool>, state_mode: Option<&str>, settle_ms: Option<u64>, expect: &Option<Expect>, target: Option<deskhand_core::Spec>) -> Result<Self, ToolResult> {
         let expect = conditions::conditions(expect, target).map_err(|m| ToolResult::err(format!("error: invalid_input: {m}")))?;
         let state = state_arg(return_state, state_mode)?;
-        Ok(Self { state, settle_ms, expect })
+        Ok(Self { state, settle_ms, expect, why: explain })
     }
     /// Only a caller that will read the app afterwards pays for the wait.
     fn settles(&self) -> bool { self.state != State::Off || !self.expect.is_empty() }
-    fn none() -> Self { Self { state: State::Off, settle_ms: None, expect: vec![] } }
+    fn none() -> Self { Self { state: State::Off, settle_ms: None, expect: vec![], why: explain } }
 }
 
 /// Act (and, if the caller will read the app afterwards, wait for it to settle), say what happened,
@@ -462,8 +524,21 @@ fn run_action<B: Backend>(b: &mut B, app: &str, action: Action, after: &After) -
             }
             if failed { ToolResult::err(text) } else { ToolResult::ok(text) }
         }
-        Err(c) => { let d = b.error_detail(); ToolResult::err(explain_with(c, Some(app), d)) }
+        Err(c) => { let d = b.error_detail(); let why = (after.why)(c, Some(app)); ToolResult::err(match d { Some(d) => format!("{why}. Detail: {d}"), None => why }) }
     }
+}
+
+/// Pointer actions fail in ways a model can only fix when told which: the app is behind, the point is
+/// outside its windows, or the person is at the mouse.
+fn explain_pointer(code: ErrorCode, app: Option<&str>) -> String {
+    let hint = match code {
+        ErrorCode::ForegroundRequired => "nothing was sent: the app is not in front, or another app's window is on top at that point. Pointer actions only go to an app that is in front, never onto another app's window, and deskhand will not bring the app forward by itself. If bringing it forward is acceptable, call activate_app and retry; otherwise ask the person",
+        ErrorCode::InvalidInput => "nothing was sent: the arguments were not valid, or that point is not inside any window of the app. Points are screen points (read_tree with include_bounds, element_at and screenshot give them)",
+        ErrorCode::UserActive => "the person is using the keyboard or mouse, so nothing was sent. Try again in a moment, or ask them to pause",
+        ErrorCode::Unsupported => "this platform sends no pointer events, or that element has no position on screen (read_tree with include_bounds shows which have one)",
+        _ => return explain(code, app),
+    };
+    format!("error: {code}: {hint}")
 }
 
 fn outcome_text(o: &Outcome) -> String {
@@ -517,8 +592,57 @@ struct AppendArgs { app: String, text: String, id: Option<String>, role: Option<
 #[derive(Deserialize)]
 struct WatchArgs { app: String, seconds: Option<u64>, max_events: Option<usize>, kinds: Option<Vec<EventKind>> }
 
+/// The arguments of `click_at`, `hover`, `drag` and `scroll`. Coordinates are numbers (a model may send 100.0)
+/// and are made whole screen points; `button` and `count` belong to `click_at` only.
+#[derive(Deserialize)]
+struct PointerToolArgs {
+    app: String,
+    x: Option<f64>, y: Option<f64>, id: Option<String>,
+    to_x: Option<f64>, to_y: Option<f64>, to_id: Option<String>,
+    button: Option<String>, count: Option<u32>,
+    dx: Option<f64>, dy: Option<f64>, unit: Option<String>,
+    return_state: Option<bool>,
+}
+
+/// A coordinate or amount as a whole number: finite and not absurd, rounded to the nearest.
+fn whole(v: Option<f64>, name: &str) -> Result<Option<i32>, String> {
+    match v {
+        None => Ok(None),
+        Some(f) if f.is_finite() && f.abs() <= 1.0e6 => Ok(Some(f.round() as i32)),
+        Some(_) => Err(format!("`{name}` is not a usable number")),
+    }
+}
+
+/// The pointer action a tool call asks for, checked by the core's own parser.
+fn pointer_for(tool: &str, a: &PointerToolArgs) -> Result<Pointer, String> {
+    let kind = match tool {
+        "click_at" => {
+            let count = a.count.unwrap_or(1);
+            match (a.button.as_deref().unwrap_or("left"), count) {
+                ("left", 1) => "click",
+                ("left", 2) => "double_click",
+                ("left", 3) => "triple_click",
+                ("right", 1) => "right_click",
+                ("right", _) => return Err("a right click is a single click: leave `count` out".into()),
+                ("left", _) => return Err("`count` is 1, 2 or 3".into()),
+                (b, _) => return Err(format!("`button` is `left` or `right`, not {b:?}")),
+            }
+        }
+        _ => {
+            if a.button.is_some() || a.count.is_some() { return Err(format!("`button` and `count` are for click_at, not {tool}")); }
+            tool
+        }
+    };
+    let args = PointerArgs {
+        kind: kind.into(), id: a.id.clone(), x: whole(a.x, "x")?, y: whole(a.y, "y")?,
+        to_id: a.to_id.clone(), to_x: whole(a.to_x, "to_x")?, to_y: whole(a.to_y, "to_y")?,
+        dx: whole(a.dx, "dx")?, dy: whole(a.dy, "dy")?, unit: a.unit.clone(),
+    };
+    Pointer::parse(&args)
+}
+
 const MAX_STEPS: usize = 20;
-const STEP_TOOLS: [&str; 8] = ["press", "append_text", "set_value", "type_text", "press_key", "perform", "launch_app", "activate_app"];
+const STEP_TOOLS: [&str; 12] = ["press", "append_text", "set_value", "type_text", "press_key", "perform", "launch_app", "activate_app", "click_at", "hover", "drag", "scroll"];
 
 #[derive(Deserialize)]
 struct AtArgs { app: String, x: i32, y: i32 }
@@ -561,6 +685,8 @@ fn step_arguments(step: &Value, default_app: Option<&str>) -> Result<(String, Va
             else if p.verb == "select" && p.start.is_none() { Err("select needs `start`".into()) } else { Ok(()) }
         }),
         "launch_app" => serde_json::from_value::<LaunchArgs>(a.clone()).map(|_| ()).map_err(|e| e.to_string()),
+        "click_at" | "hover" | "drag" | "scroll" => serde_json::from_value::<PointerToolArgs>(a.clone()).map_err(|e| e.to_string())
+            .and_then(|p| pointer_for(tool, &p)).map(|_| ()),
         _ => serde_json::from_value::<AppOnly>(a.clone()).map(|_| ()).map_err(|e| e.to_string()),
     };
     // an `expect` must make sense for this step, so a bad one stops the batch before anything runs
@@ -781,6 +907,13 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
             }
             let after = match After::new(a.return_state, a.state_mode.as_deref(), a.settle_ms, &a.expect, conditions::target_spec(Some(&a.id), None, None)) { Ok(x) => x, Err(e) => return Some(e) };
             run_action(b, &a.app, Action::Perform(ElementId(a.id), verb), &after)
+        }
+        "click_at" | "hover" | "drag" | "scroll" => {
+            let a: PointerToolArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
+            let p = match pointer_for(name, &a) { Ok(p) => p, Err(m) => return Some(ToolResult::err(format!("error: invalid_input: {m}"))) };
+            let mut after = match After::new(a.return_state, None, None, &None, None) { Ok(x) => x, Err(e) => return Some(e) };
+            after.why = explain_pointer;
+            run_action(b, &a.app, Action::Pointer(p), &after)
         }
         "watch_events" => {
             let a: WatchArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };

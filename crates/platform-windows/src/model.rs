@@ -269,7 +269,7 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
                     Err(ErrorCode::VerifyFailed)
                 }
             }
-            Action::Perform(..) | Action::TypeText(_) | Action::Key(_) | Action::Launch { .. } | Action::Activate => Err(ErrorCode::Unsupported),
+            Action::Perform(..) | Action::TypeText(_) | Action::Key(_) | Action::Launch { .. } | Action::Activate | Action::Pointer(_) => Err(ErrorCode::Unsupported),
             Action::SetValue(ElementId(id), text) => {
                 let el = self.resolve(app, id)?;
                 if !self.uia.can_value(&el) || self.uia.is_password(&el) {

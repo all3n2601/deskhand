@@ -50,6 +50,7 @@ fn describe(action: &Action) -> String {
         Action::TypeText(t) => format!("type_text ({} chars)", t.chars().count()),
         // a single character may be part of something typed one key at a time, so it is not written out
         Action::Key(k) => if k.chars().count() > 1 { format!("key {k}") } else { "key (1 char)".into() },
+        Action::Pointer(p) => p.describe(),
     }
 }
 
