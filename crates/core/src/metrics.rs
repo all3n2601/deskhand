@@ -21,6 +21,8 @@ pub struct Metrics {
     pub policy_blocks: u64,
     /// Audit entries that could not be written after the fact (the action had already run).
     pub audit_failures: u64,
+    /// The audit log's hash chain was found broken when it was opened (see `doctor` for where).
+    pub audit_chain_broken: bool,
     /// Actions redirected to a different element id by self-heal.
     pub heals: u64,
     /// Actions refused because the element could not be re-found unambiguously.
@@ -35,4 +37,13 @@ pub struct Metrics {
     pub clipboard_reads: u64,
     pub clipboard_writes: u64,
     pub screenshots: u64,
+    /// Times the person stopped the session (Escape twice), actions refused while stopped, and resumes.
+    pub user_stops: u64,
+    pub stopped_refusals: u64,
+    pub resumes: u64,
+    /// Presses refused by the risky-action gate, and the extra tree reads the gate spent.
+    pub risky_blocks: u64,
+    pub risky_reads: u64,
+    /// Calls refused by a per-session budget.
+    pub rate_limited: u64,
 }

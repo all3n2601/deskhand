@@ -2,8 +2,8 @@
 //! with an in-memory tree and run for real over D-Bus (`bus.rs`).
 use crate::roles::{ax_role, has_state, STATE_ACTIVE, STATE_CHECKED, STATE_EDITABLE, STATE_MULTI_LINE, STATE_SHOWING};
 use deskhand_core::{
-    child_id, parse_path, snippet, Action, Check, ElementId, ErrorCode, Event, EventKind, EventSink, Node, Outcome,
-    Platform, Subscription,
+    child_id, clip_for_children, off_screen, parse_path, snippet, Action, Bounds, Check, ElementId, ErrorCode, Event, EventKind,
+    EventSink, Node, Outcome, Platform, Subscription,
 };
 use std::sync::Arc;
 
@@ -44,6 +44,12 @@ pub trait A11y: Send + Sync {
     fn char_count(&self, el: &El) -> Option<i32>;
     fn insert_text(&self, el: &El, at: i32, text: &str) -> Result<bool, ErrorCode>;
     fn do_action(&self, el: &El, index: i32) -> Result<bool, ErrorCode>;
+    /// Where the element is on screen, in screen coordinates (`Component.GetExtents`). One call, made
+    /// without first asking whether the element implements `Component`: an element that does not (the
+    /// application itself, most labels in some toolkits) answers with an error, which is `None`. An
+    /// extent with no area (0x0, or the -1 some toolkits give for "unknown") is also `None`, so such an
+    /// element is never judged off-screen. Default: not known.
+    fn bounds(&self, _el: &El) -> Option<Bounds> { None }
     fn diagnostics(&self) -> Vec<Check>;
     /// Deliver every event the application at `app` emits to `sink` until the returned function is
     /// called. Default: not supported.
@@ -74,19 +80,43 @@ impl<B: A11y> AtspiPlatform<B> {
         Ok(el)
     }
 
-    fn build(&self, el: &El, id: String, depth: usize, budget: &mut usize) -> Option<Node> {
+    /// Read the tree. With `prune` (the compact view) what is outside the window, or scrolled out of a
+    /// scroll area, is not read at all: it costs no node budget, and its parent counts it in `collapsed`.
+    /// Cost of geometry: one extra D-Bus call (`GetExtents`) for every element that is read, and none for
+    /// the ones skipped as not showing.
+    fn read(&self, app: &str, prune: bool) -> Result<Node, ErrorCode> {
+        let root = self.app_root(app)?;
+        let mut budget = MAX_NODES;
+        // `build` numbers each child by its index among *all* of its parent's children on the bus,
+        // including ones it then hides, so ids resolve by position even with gaps.
+        match self.build(&root, String::new(), 0, &mut budget, prune.then_some(None)) {
+            Read::Node(n) => Ok(n),
+            _ => Err(ErrorCode::NotFound),
+        }
+    }
+
+    /// `clip`: `None` reads everything; `Some(area)` skips what lies outside `area` (itself `None` until a
+    /// window sets it).
+    fn build(&self, el: &El, id: String, depth: usize, budget: &mut usize, clip: Option<Option<Bounds>>) -> Read {
         let states = self.a11y.states(el);
         // Anything not on screen (closed menus, hidden panes) is out of the agent's view. Some
         // toolkits report no state at all; then we cannot tell, and keep the element.
         let role_name = self.a11y.role_name(el).unwrap_or_default();
         if !visible(&role_name, &states) {
-            return None;
+            return Read::NotShowing;
+        }
+        let bounds = self.a11y.bounds(el);
+        // the windows themselves are never skipped; below them, what is outside the visible area is
+        if depth > 1 && clip.is_some_and(|c| off_screen(bounds, c)) {
+            return Read::ScrolledOut;
         }
         *budget = budget.saturating_sub(1);
         let role = ax_role(&role_name, has_state(&states, STATE_MULTI_LINE));
+        let child_clip = clip.map(|c| clip_for_children(depth, role, bounds, c));
         // only text fields need to know whether they implement `Text`: one call fewer for every other node
         let ifaces = if matches!(role, "AXTextField" | "AXTextArea") { self.a11y.interfaces(el) } else { vec![] };
         let mut node = Node::new(id.clone(), role);
+        node.bounds = bounds;
         node.title = self.a11y.name(el).unwrap_or_default();
         node.value = match role_name.as_str() {
             "check box" | "radio button" | "toggle button" | "check menu item" | "radio menu item" => {
@@ -103,13 +133,24 @@ impl<B: A11y> AtspiPlatform<B> {
                     node.collapsed += kids.len() - i; // siblings cut by the node budget
                     break;
                 }
-                if let Some(n) = self.build(c, child_id(&id, i), depth + 1, budget) {
-                    node.children.push(n);
+                match self.build(c, child_id(&id, i), depth + 1, budget, child_clip) {
+                    Read::Node(n) => node.children.push(n),
+                    Read::ScrolledOut => node.collapsed += 1,
+                    Read::NotShowing => {} // left out silently, as before
                 }
             }
         }
-        Some(node)
+        Read::Node(node)
     }
+}
+
+/// What reading one element came to.
+enum Read {
+    Node(Node),
+    /// Not on screen at all (closed menus, hidden panes): out of the agent's view, not counted.
+    NotShowing,
+    /// Showing, but outside the window or scrolled out of its scroll area, in the compact view: counted.
+    ScrolledOut,
 }
 
 /// Whether the tree would show this element. Anything not on screen is out of the agent's view;
@@ -190,12 +231,13 @@ fn translate<B: A11y>(a11y: &B, root: &El, app: &str, raw: &RawEvent) -> Option<
 }
 
 impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
-    fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
-        let root = self.app_root(app)?;
-        let mut budget = MAX_NODES;
-        // `build` numbers each child by its index among *all* of its parent's children on the bus,
-        // including ones it then hides, so ids resolve by position even with gaps.
-        self.build(&root, String::new(), 0, &mut budget).ok_or(ErrorCode::NotFound)
+    fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.read(app, false) }
+
+    /// The compact view also leaves out what is scrolled out of view (counted in `collapsed`); with
+    /// `menus` everything that is showing is read.
+    fn tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
+        let t = self.read(app, !menus)?;
+        Ok(if menus { t } else { t.compact() })
     }
 
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
@@ -214,7 +256,7 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
             }
             // AT-SPI's EditableText has no verified replace here (it would be delete-then-insert, which can
             // leave half a value behind): say so instead of approximating.
-            Action::SetValue(..) | Action::Perform(..) | Action::TypeText(_) | Action::Key(_) | Action::Launch { .. } | Action::Activate => Err(ErrorCode::Unsupported),
+            Action::SetValue(..) | Action::Perform(..) | Action::TypeText(_) | Action::Key(_) | Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo | Action::Pointer(_) => Err(ErrorCode::Unsupported),
             Action::AppendText(ElementId(id), text) => {
                 let el = self.resolve(app, id)?;
                 let ifaces = self.a11y.interfaces(&el);
@@ -286,8 +328,9 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod mock {
+/// An in-memory accessibility tree for tests: this crate's own, and the conformance suite's (feature `testing`).
+#[cfg(any(test, feature = "testing"))]
+pub mod mock {
     use super::*;
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -300,6 +343,8 @@ pub(crate) mod mock {
         pub ifaces: Vec<String>,
         pub text: Option<String>,
         pub children: Vec<usize>,
+        /// What `GetExtents` answers (screen coordinates); `None` for an element with no `Component`.
+        pub extents: Option<Bounds>,
     }
 
     pub struct Mock {
@@ -312,9 +357,22 @@ pub(crate) mod mock {
         pub watchers: Arc<Mutex<Vec<Option<RawSink>>>>,
         /// Make `watch` fail, like a bus that refuses the subscription.
         pub refuse_watch: bool,
+        /// How many times `bounds` was asked, so a test can pin the cost of geometry.
+        pub extents_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl Mock {
+        pub fn new(items: Vec<Item>, apps: Vec<usize>) -> Self {
+            Mock {
+                items: Mutex::new(items),
+                apps,
+                swallow_inserts: false,
+                actions: Mutex::new(HashMap::new()),
+                watchers: Default::default(),
+                refuse_watch: false,
+                extents_calls: Default::default(),
+            }
+        }
         /// Deliver a raw event to every live watcher.
         pub fn fire(&self, kind: &str, detail1: i32, source: usize) {
             for w in self.watchers.lock().unwrap().iter().flatten() {
@@ -358,6 +416,11 @@ pub(crate) mod mock {
             *self.actions.lock().unwrap().entry(idx(e)).or_default() += 1;
             Ok(true)
         }
+        fn bounds(&self, e: &El) -> Option<Bounds> {
+            self.extents_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // like the real bus: no area (or no `Component`) is "not known"
+            self.item(e).and_then(|i| i.extents).filter(Bounds::has_area)
+        }
         fn diagnostics(&self) -> Vec<Check> { vec![Check::new("mock bus", true, "in-memory")] }
         fn watch(&self, app: &El, sink: RawSink) -> Result<Box<dyn FnOnce() + Send>, ErrorCode> {
             if self.refuse_watch || self.item(app).is_none() {
@@ -375,7 +438,6 @@ mod tests {
     use super::mock::*;
     use super::*;
     use crate::roles::{STATE_ACTIVE, STATE_EDITABLE, STATE_MULTI_LINE, STATE_SHOWING};
-    use std::collections::HashMap;
     use std::sync::Mutex;
 
     fn item(name: &str, role: &str, kids: &[usize]) -> Item {
@@ -395,7 +457,7 @@ mod tests {
         ];
         // an unrelated second app
         items.push(Item { name: "Other".into(), role: "application".into(), ..Default::default() });
-        Mock { items: Mutex::new(items), apps: vec![0, 7], swallow_inserts: false, actions: Mutex::new(HashMap::new()), watchers: Default::default(), refuse_watch: false }
+        Mock::new(items, vec![0, 7])
     }
 
     fn platform() -> AtspiPlatform<Mock> { AtspiPlatform::new(app()) }
@@ -582,13 +644,132 @@ mod tests {
         assert_eq!(AtspiPlatform::new(m).subscribe("Gedit", Arc::new(|_| {})).err(), Some(ErrorCode::Unavailable));
     }
 
+    fn at(mut it: Item, x: i32, y: i32, w: i32, h: i32) -> Item { it.extents = Some(Bounds::new(x, y, w, h)); it }
+
+    /// 0 app "Geo" -> 1 frame "Win" (0,0 800x600) -> [2 scroll pane "Files" (0,100 400x200) -> [3 list (0,-1000 400x5000) -> [4 "in view" (y 110), 5 "in view too" (y 250), 6 "below" (y 400), 7 "above" (y -500)]], 8 label "Footer" (y 560), 9 label "Beyond" (y 900), 10 label "Unplaced" (no extents)]; 11 second frame far away
+    fn geo() -> AtspiPlatform<Mock> {
+        let label = |name: &str, y: i32| at(item(name, "label", &[]), 10, y, 100, 20);
+        let items = vec![
+            Item { name: "Geo".into(), role: "application".into(), children: vec![1, 11], ..Default::default() },
+            at(item("Win", "frame", &[2, 8, 9, 10]), 0, 0, 800, 600),
+            at(item("Files", "scroll pane", &[3]), 0, 100, 400, 200),
+            at(item("List", "list", &[4, 5, 6, 7]), 0, -1000, 400, 5000),
+            label("in view", 110),
+            label("in view too", 250),
+            label("below", 400),
+            label("above", -500),
+            label("Footer", 560),
+            label("Beyond", 900),
+            item("Unplaced", "label", &[]),
+            at(item("Far", "frame", &[]), 5000, 5000, 300, 300),
+        ];
+        AtspiPlatform::new(Mock::new(items, vec![0]))
+    }
+
+    fn titles(n: &Node) -> Vec<String> {
+        let mut out = vec![];
+        fn go(n: &Node, out: &mut Vec<String>) { out.push(n.title.clone()); n.children.iter().for_each(|c| go(c, out)); }
+        go(n, &mut out);
+        out
+    }
+
+    #[test]
+    fn bounds_are_filled_from_the_extents_and_unknown_ones_stay_empty() {
+        let t = geo().tree("Geo").unwrap();
+        assert_eq!(t.find("AXWindow", Some("Win")).unwrap().bounds, Some(Bounds::new(0, 0, 800, 600)));
+        assert_eq!(t.find("AXStaticText", Some("Footer")).unwrap().bounds, Some(Bounds::new(10, 560, 100, 20)));
+        assert_eq!(t.find("AXStaticText", Some("Unplaced")).unwrap().bounds, None);
+        assert_eq!(t.bounds, None, "the application has no Component");
+        // an extent with no area is not a position
+        let p = geo();
+        p.a11y.items.lock().unwrap()[8].extents = Some(Bounds::new(0, 0, 0, 0));
+        assert_eq!(p.tree("Geo").unwrap().find("AXStaticText", Some("Footer")).unwrap().bounds, None);
+    }
+
+    #[test]
+    fn the_full_view_keeps_what_is_scrolled_out_of_view() {
+        let p = geo();
+        for t in [p.tree("Geo").unwrap(), p.tree_view("Geo", true).unwrap()] {
+            let all = titles(&t);
+            for kept in ["below", "above", "Beyond", "Far", "in view"] { assert!(all.iter().any(|x| x == kept), "{kept} in {all:?}"); }
+            assert!(!t.render().contains("hidden"), "{}", t.render());
+        }
+    }
+
+    #[test]
+    fn the_compact_view_leaves_out_what_is_outside_the_window_or_scrolled_out_and_counts_it() {
+        let t = geo().tree_view("Geo", false).unwrap();
+        let all = titles(&t);
+        for gone in ["below", "above", "Beyond"] { assert!(!all.iter().any(|x| x == gone), "{gone} should be pruned: {all:?}"); }
+        for kept in ["in view", "in view too", "Footer", "Unplaced", "Win", "Far"] { assert!(all.iter().any(|x| x == kept), "{kept} in {all:?}"); }
+        // the list lost the two rows outside the scroll pane's viewport; the window lost "Beyond"
+        assert_eq!(t.find("AXList", None).unwrap().collapsed, 2);
+        assert_eq!(t.find("AXWindow", Some("Win")).unwrap().collapsed, 1);
+        assert!(t.render().contains("AXWindow \"Win\" (+1 hidden)"), "{}", t.render());
+        // ids name the real positions: "in view too" is still child 1 of the list
+        assert_eq!(t.find("AXStaticText", Some("in view too")).unwrap().id, "0.0.0.1");
+        assert_eq!(t.find("AXStaticText", Some("Footer")).unwrap().id, "0.1");
+    }
+
+    #[test]
+    fn a_window_is_never_pruned_and_a_tall_list_does_not_widen_its_scroll_area() {
+        let t = geo().tree_view("Geo", false).unwrap();
+        assert!(t.find("AXWindow", Some("Far")).is_some(), "a window far off screen is still a window");
+        // "below" sits inside the list's own (huge) rectangle but outside the scroll pane
+        assert!(t.find("AXStaticText", Some("below")).is_none());
+    }
+
+    #[test]
+    fn an_element_whose_extents_are_not_known_is_kept_in_the_compact_view() {
+        let p = geo();
+        p.a11y.items.lock().unwrap()[1].extents = None; // the window itself says nothing: nothing to compare with
+        let all = titles(&p.tree_view("Geo", false).unwrap());
+        assert!(all.iter().any(|x| x == "Beyond"), "no window area, no verdict: {all:?}");
+    }
+
+    #[test]
+    fn pruning_saves_the_node_budget_and_the_budget_still_cuts_what_is_in_view() {
+        // a window holding MAX_NODES + 100 labels below the screen, then 5 in view
+        let mut items = vec![Item { name: "Big".into(), role: "application".into(), children: vec![1], ..Default::default() }];
+        let n = MAX_NODES + 100;
+        let kids: Vec<usize> = (2..2 + n + 5).collect();
+        items.push(at(item("Win", "frame", &kids), 0, 0, 800, 600));
+        for i in 0..n { items.push(at(item(&format!("off{i}"), "label", &[]), 0, 1000 + i as i32, 50, 10)); }
+        for i in 0..5 { items.push(at(item(&format!("on{i}"), "label", &[]), 0, 10 * i, 50, 10)); }
+        let p = AtspiPlatform::new(Mock::new(items, vec![0]));
+        let compact = p.tree_view("Big", false).unwrap();
+        let win = &compact.children[0];
+        assert_eq!(win.children.len(), 5, "the five in view were all read: off-screen nodes cost no budget");
+        assert_eq!(win.collapsed, n);
+        // the full view has no pruning, so the budget cuts it as it always did
+        let full = p.tree("Big").unwrap();
+        assert_eq!(full.count(), MAX_NODES, "budget unchanged");
+        assert!(full.children[0].collapsed > 0, "and the cut is not silent");
+    }
+
+    #[test]
+    fn geometry_costs_one_extents_call_per_element_read_and_none_for_what_is_not_showing() {
+        let p = geo();
+        p.a11y.items.lock().unwrap()[10].states = bits(&[STATE_ACTIVE]); // "Unplaced": a known state set, without SHOWING
+        let calls = || p.a11y.extents_calls.load(std::sync::atomic::Ordering::Relaxed);
+        let t = p.tree("Geo").unwrap();
+        // every node that was read (the application included), exactly once; the hidden one never asked
+        assert_eq!(calls(), t.count());
+        assert!(t.find("AXStaticText", Some("Unplaced")).is_none());
+        // the compact view also asks about each node it then skips as scrolled out, and about nothing below it
+        let before = calls();
+        let c = p.tree_view("Geo", false).unwrap();
+        let skipped = c.find("AXWindow", Some("Win")).unwrap().collapsed + c.find("AXList", None).unwrap().collapsed;
+        assert_eq!(calls() - before, c.count() + skipped);
+    }
+
     #[test]
     fn a_deep_or_huge_tree_is_cut_off_safely() {
         // a chain 30 deep: only MAX_DEPTH levels are read
         let mut items = vec![Item { name: "Deep".into(), role: "application".into(), children: vec![1], ..Default::default() }];
         for i in 1..=30 { items.push(item(&format!("n{i}"), "panel", &[])); }
         for i in 1..30 { items.get_mut(i).unwrap().children = vec![i + 1]; }
-        let p = AtspiPlatform::new(Mock { items: Mutex::new(items), apps: vec![0], swallow_inserts: false, actions: Mutex::new(HashMap::new()), watchers: Default::default(), refuse_watch: false });
+        let p = AtspiPlatform::new(Mock::new(items, vec![0]));
         let t = p.tree("Deep").unwrap();
         let mut depth = 0;
         let mut n = &t;

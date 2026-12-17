@@ -7,6 +7,10 @@ license = "Apache-2.0"
 [dependencies]
 deskhand-core = { path = "../core" }
 
+[features]
+# Exposes `model::mock`, the in-memory UI Automation tree, to the conformance suite. Not for production.
+testing = []
+
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.61"
 windows = { version = "0.61", features = [

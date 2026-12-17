@@ -8,6 +8,8 @@ pub fn engine_for<P: deskhand_core::Platform>(platform: P, cli: &Cli) -> Engine<
         .with_focus_settle(std::time::Duration::from_millis(cli.focus_settle_ms))
         .with_focus_restore(cli.restores())
         .with_clipboard(cli.clipboard)
+        .with_risky(cli.risky)
+        .with_budgets(cli.budgets)
 }
 
 pub fn policy_for(cli: &Cli) -> Policy {
@@ -29,12 +31,19 @@ pub fn run<A: Api>(
         Command::Help => {
             writeln!(out, "{}", crate::args::USAGE).map_err(io_err)?;
         }
-        Command::Doctor => {
+        Command::Resume => {
+            api.resume()?;
+            writeln!(out, "resumed: actions are accepted again").map_err(io_err)?;
+        }
+        Command::Doctor { fix } => {
             let checks = api.diagnostics()?;
             let mut all_ok = true;
             for c in &checks {
                 all_ok &= c.ok;
-                writeln!(out, "[{}] {}: {}", if c.ok { "ok" } else { "FAIL" }, c.name, c.detail).map_err(io_err)?;
+                writeln!(out, "{}", c.line()).map_err(io_err)?;
+            }
+            if *fix {
+                crate::fix::run_fix(&checks, out, &mut crate::fix::open_url);
             }
             if !all_ok {
                 return Err(ErrorCode::PermissionDenied);
@@ -156,5 +165,13 @@ mod tests {
         let (r, out, _) = run_cmd("doctor");
         assert!(r.is_ok());
         assert!(out.contains("[ok]"));
+    }
+
+    #[test]
+    fn doctor_fix_on_a_healthy_backend_opens_nothing() {
+        // the fake backend passes every check, so `--fix` has nothing to open (and so spawns nothing here)
+        let (r, out, _) = run_cmd("doctor --fix");
+        assert!(r.is_ok());
+        assert!(out.contains("nothing to fix"), "{out}");
     }
 }

@@ -1,6 +1,6 @@
 # Parity: Munim Computer Use vs deskhand-mcp vs deskhand
 
-The first column is Munim's tool list at release 0.18.0 (`docs/parity/munim-0.18.0-tools.txt`, read from his `windows-linux/src/tools.rs`; 42 tools, 21 desktop and 21 browser). The second says whether `deskhand-mcp` (our Swift fork, 56 tools) has an equivalent, judged by name. The third is this engine (the native MCP tools are `list_apps`, `read_tree`, `press`, `append_text`, `set_value`, `element_at`, `screenshot`, `clipboard_read`, `clipboard_write`, `find`, `read_text`, `run_steps`, `launch_app`, `activate_app`, `type_text`, `press_key`, `perform`, `watch_events`, `doctor`, `metrics`; `--legacy-names` serves four `deskhand-mcp` names).
+The first column is Munim's tool list at release 0.18.0 (`docs/parity/munim-0.18.0-tools.txt`, read from his `windows-linux/src/tools.rs`; 42 tools, 21 desktop and 21 browser). The second says whether `deskhand-mcp` (our Swift fork, 56 tools) has an equivalent, judged by name. The third is this engine (the native MCP tools are `list_apps`, `read_tree`, `press`, `append_text`, `set_value`, `element_at`, `screenshot`, `clipboard_read`, `clipboard_write`, `find`, `read_text`, `run_steps`, `launch_app`, `activate_app`, `type_text`, `press_key`, `perform`, `menu_list`, `menu_action`, `undo`, `watch_events`, `wait_for`, `doctor`, `metrics`; `--legacy-names` serves four `deskhand-mcp` names).
 
 Two tests keep this page honest: every Munim tool and every native deskhand tool must appear in it (`crates/mcp/tests/parity.rs`), and our tool list is snapshotted so its text cannot change unnoticed. The ids in the last column are work packages in [roadmap.md](roadmap.md).
 
@@ -11,19 +11,19 @@ Status: **have** = equivalent, **partial** = part of it, **missing** = nothing y
 |---|---|---|---|---|
 | `list_apps` | yes | partial | names only; no bundle id, pid, window count, frontmost | R3.5 |
 | `get_app_state` | yes | have | `read_tree`: compact view, `query`, closed menus, off-screen skipped, row folding. Missing: dialog-first scoping, Electron opt-in, deltas | R2.1, R2.2, R2.7 |
-| `click` | yes | partial | `press` by id (accessibility). No coordinate click, double click | R1.3 |
+| `click` | yes | partial | `press` by id (accessibility), and `click_at` at a screen point or an element's centre, single, double, triple or right (macOS; mouse events addressed to the app's process; only with the app in front, the point inside its own window, the person idle). Not yet checked against a live app | R1.3 |
 | `type_text` | yes | have | `type_text` at the caret (accessibility insert read back exactly; key events as fallback; held while you type; macOS). Also `append_text`, `set_value` | R1.5 |
 | `press_key` | yes | have | `press_key` chords (`cmd+a`, `Return`, `F5`) as events to the app without bringing it forward; held while you type; refuses plain characters in password fields (macOS). Effect not read back | R1.5 |
-| `scroll` | yes | partial | `perform scroll_to_visible` brings an element into view (macOS, accessibility only). No scrolling by amount | R1.3 |
+| `scroll` | yes | partial | `scroll` by lines or pixels, vertical and horizontal, at a point or an element's centre, read back through the scroll bars when there are any (macOS; same rules as `click_at`; not yet checked live). `perform scroll_to_visible` brings an element into view without a pointer | R1.3 |
 | `activate_app` | yes | have | `activate_app`: brings the app forward and checks it (macOS). The only tool that takes the front on purpose | R1.5 |
 | `launch_app` | yes (as `open_app`) | have | `launch_app`: quiet start by default, front handed back if it comes forward on its own, exact process name reported (macOS) | R1.5 |
 | `screenshot` | yes | partial | `screenshot`: one app's main window on its own (not a whole display, so a policy-blocked app can never be in the picture), shrunk to a size, with origin and pixels per point (macOS). No display capture, no password masking | R2.5 |
 | `list_displays` | yes | missing |  | R3.6 |
-| `right_click` | yes | partial | `perform show_menu` opens an element's context menu through accessibility (macOS). No pointer right click | R1.3 |
-| `drag` | yes | missing |  | R1.3 |
+| `right_click` | yes | partial | `click_at` with `button: right` (macOS; same rules; not yet checked live); `perform show_menu` opens an element's context menu through accessibility without a pointer | R1.3 |
+| `drag` | yes | partial | `drag` between two points or elements, in steps with the button held (macOS; same rules, both ends checked; not yet checked live; effect not read back) | R1.3 |
 | `set_value` | yes | have | `set_value`: replace and read back (macOS, Windows; Linux and the browser say unsupported) | R1.5 |
 | `zoom` | yes | missing |  | R2.5 |
-| `hover` | yes | missing |  | R1.3 |
+| `hover` | yes | partial | `hover` moves the app's pointer to a point or element (macOS; same rules; not yet checked live; effect not read back) | R1.3 |
 | `point_at` | no | not planned | a visual pointer overlay; low value for task success | R7 (P3) |
 | `wait` | yes | missing |  | R3.1, R3.2 |
 | `run_steps` | yes | have | `run_steps`: at most 20 steps, all validated before any runs, stops at the first failure (platform-independent). Not yet: rollback, one trace segment | R3.4 |
@@ -64,11 +64,20 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 | deskhand | What it is |
 |---|---|
 | `watch_events` | wait for accessibility change events instead of polling |
+| `menu_list` | the items of one menu, read on its own without opening it: disabled state, submenu and mark, the shortcut spelled as `press_key` takes it (macOS, R1.6) |
+| `menu_action` | choose a menu item by its title path through `AXPress`, without opening the menu; refuses an ambiguous title, a disabled item and a submenu; matches ignoring case and `...` for `…` (macOS, R1.6) |
+| `undo` | put back this session's last value change if the element still holds exactly what it left; refuses if it changed since; never records a password (R3.8) |
+| `dry_run` (on `press`, `append_text`, `set_value`, `type_text`, `press_key`, `perform`, `menu_action`, `undo`, `run_steps`) | resolve the target against the app as it is and say what would happen or why it would be refused, changing nothing; a per-step plan for `run_steps` (R3.9) |
+| `wait_for` | wait until an element appears or disappears, a value equals or contains text, a window count holds, or the app is idle (no change but what was already firing); woken by change events, with a bounded polling fallback; times out with the size of what the app shows (R3.2). Covers the condition waits of Munim's `wait`, not a fixed sleep |
+| `expect`, `settle_ms` on actions | after an action (and a settle that ignores clocks and spinners) the engine checks `value_contains`, `element_exists`, `element_absent` and reports pass or fail with the found value; a failed check fails the step in `run_steps`. `return_state` now reads after the app settles (R3.1, R3.3) |
 | `metrics` | counters: reads, bytes, actions, verify failures, focus steals, heals, restores |
 | `doctor` | permissions and environment checks |
+| user stop and `deskhand resume` | Escape twice halts every action (`stopped`) until the person runs `deskhand resume`; reads still work. There is deliberately no MCP `resume` tool: an agent must not lift the person's stop. See [trust.md](trust.md) |
+| risky-action gate (`--risky deny`), per-session budgets (`--max-actions-per-minute` and others) | `risky_blocked` and `rate_limited` errors that say why; off by default. See [trust.md](trust.md) |
 | daemon: sessions, leases, audit log, per-session policy | several agents on one desktop without colliding, and a record of what each did |
 | self-heal | a stale id is re-found by role, title and ancestors, or refused |
 | focus protection | late steals detected, told to the session, handed back when safe ([focus.md](focus.md)) |
 | trace, replay, eval, workflows, watchers, plugins | deterministic replay and an extension point (see [plugins.md](plugins.md), [eval.md](eval.md)) |
+| `read_tree since`, `state_mode: delta` | every read says its `version N`; `since=N` (or `state_mode: delta` on an action's `return_state`) returns only the elements changed, added, removed or moved, by current id, per session ([R2.7](roadmap.md)) |
 | typed results (`Node`, `Outcome`) | the text a model reads is rendered at the edge; SDKs and replay use the types |
 

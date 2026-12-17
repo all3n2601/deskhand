@@ -1,6 +1,6 @@
 //! End to end over a real local socket, with the fake backend.
 use deskhand_core::{
-    Action, Api, ElementId, Engine, ErrorCode, Event, EventKind, FakeBus, FakePlatform, Hub, MemoryLog, Policy, SystemClock,
+    Action, Api, CapResult, Capability, ElementId, Engine, ErrorCode, Event, EventKind, FakeBus, FakeMenu, FakePlatform, Hub, MemoryLog, Policy, SystemClock, PlanVerdict,
 };
 use deskhand_rpc::{bind, is_owner_only, serve, verify_audit, Client, FileLog, Stream};
 use std::io::{BufRead, BufReader, Write};
@@ -25,7 +25,9 @@ impl Daemon {
         let path = std::env::temp_dir().join(format!("dh-{name}-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = bind(&path).unwrap();
-        let platform = FakePlatform::new("TextEdit");
+        let platform = FakePlatform::new("TextEdit").with_menus(vec![FakeMenu::menu("File", vec![
+            FakeMenu::item("Save").shortcut("cmd+s"), FakeMenu::item("Revert").disabled(), FakeMenu::item("Print…"), FakeMenu::item("print..."),
+        ])]);
         let bus = platform.bus();
         let hub = Hub::new(Engine::new(platform, policy), Box::new(SystemClock), audit);
         let hub = Arc::new(Mutex::new(hub));
@@ -75,6 +77,40 @@ fn client_drives_the_engine_over_the_socket() {
     let m = c.metrics().unwrap();
     assert_eq!((m.reads, m.actions), (2, 1));
     assert!(c.diagnostics().unwrap().iter().all(|k| k.ok));
+}
+
+#[test]
+fn menus_undo_and_dry_runs_work_through_the_daemon() {
+    let d = Daemon::start("menus", Policy::deny(vec![]));
+    let mut c = Client::connect(&d.path).unwrap();
+    let menu = |p: &[&str]| Action::Menu { path: p.iter().map(|s| s.to_string()).collect() };
+    // a menu is a read
+    let Ok(CapResult::Menu { path, items }) = c.capability(&Capability::MenuList { app: "TextEdit".into(), path: vec!["file".into()] }) else { panic!("no menu") };
+    assert_eq!((path, items.len(), items[0].shortcut.as_deref()), (vec!["File".to_string()], 4, Some("cmd+s")));
+    // a plan changes nothing and takes no lease: a second client can still lease the app afterwards
+    let p = c.plan("TextEdit", &menu(&["File", "Save"])).unwrap();
+    assert_eq!(p.verdict, PlanVerdict::Would);
+    let p = c.plan("TextEdit", &menu(&["File", "Revert"])).unwrap();
+    assert_eq!((p.verdict, p.code.as_deref()), (PlanVerdict::Refused, Some("conflict")));
+    let mut other = Client::connect(&d.path).unwrap();
+    assert!(other.act("TextEdit", &Action::Activate).is_ok(), "the plan left no lease behind");
+    drop(other);
+    eventually(|| c.plan("TextEdit", &Action::Activate).ok().filter(|p| p.verdict == PlanVerdict::Would));
+    // choosing: done, refused with the code intact
+    let o = c.act("TextEdit", &menu(&["File", "Save"])).unwrap();
+    assert!(!o.verified && o.delivery.as_deref() == Some("ax"));
+    assert_eq!(c.act("TextEdit", &menu(&["File", "Revert"])).unwrap_err(), ErrorCode::Conflict);
+    assert_eq!(c.act("TextEdit", &menu(&["File", "print…"])).unwrap_err(), ErrorCode::InvalidInput);
+    assert_eq!(c.act("TextEdit", &menu(&["File", "Nope"])).unwrap_err(), ErrorCode::NotFound);
+    // undo: this session's last change, and nobody else's
+    c.act("TextEdit", &Action::SetValue(ElementId("0.1".into()), "mine".into())).unwrap();
+    let mut b = Client::connect(&d.path).unwrap();
+    b.tree("TextEdit").unwrap();
+    assert_eq!(c.plan("TextEdit", &Action::Undo).unwrap().verdict, PlanVerdict::Would);
+    let o = c.act("TextEdit", &Action::Undo).unwrap();
+    assert!(o.verified && o.before.as_deref() == Some("mine"));
+    assert_eq!(c.tree("TextEdit").unwrap().find_by_id("0.1").unwrap().value.clone().unwrap_or_default(), "");
+    assert_eq!(c.act("TextEdit", &Action::Undo).unwrap_err(), ErrorCode::NotFound);
 }
 
 #[test]
@@ -463,4 +499,139 @@ fn connections_past_the_cap_are_turned_away_and_the_slot_frees_when_one_closes()
     assert!(Client::connect(&d.path).is_err(), "65th connection must not be served");
     drop(held);
     eventually(|| Client::connect(&d.path).ok());
+}
+
+#[test]
+fn a_client_sees_stopped_and_rate_limited_with_their_detail_and_can_resume() {
+    let path = std::env::temp_dir().join(format!("dh-trust-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let listener = bind(&path).unwrap();
+    let engine = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![]))
+        .with_budgets(deskhand_core::Budgets { actions_per_minute: Some(2), ..Default::default() });
+    let hub = Arc::new(Mutex::new(Hub::new(engine, Box::new(SystemClock), Box::new(MemoryLog::new()))));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (h2, s2) = (Arc::clone(&hub), Arc::clone(&stop));
+    let handle = std::thread::spawn(move || { serve(listener, h2, s2).unwrap(); });
+    let mut c = Client::connect(&path).unwrap();
+
+    c.act("TextEdit", &append("0.1", "a")).unwrap();
+    // the person presses Escape twice
+    hub.lock().unwrap().platform().press_escape_twice();
+    assert_eq!(c.act("TextEdit", &append("0.1", "b")).unwrap_err(), ErrorCode::Stopped);
+    assert_eq!(c.error_detail(), None, "a stop has nothing to add");
+    assert!(c.tree("TextEdit").is_ok(), "reads still work");
+    // an agent's connection (it has a session) cannot lift the stop; the person's (no session) can
+    assert_eq!(c.resume().unwrap_err(), ErrorCode::PolicyBlocked);
+    assert_eq!(c.act("TextEdit", &append("0.1", "b")).unwrap_err(), ErrorCode::Stopped);
+    Client::connect_bare(&path).unwrap().resume().unwrap();
+    c.act("TextEdit", &append("0.1", "c")).unwrap();
+    // two actions a minute: the third is over
+    assert_eq!(c.act("TextEdit", &append("0.1", "d")).unwrap_err(), ErrorCode::RateLimited);
+    let why = c.error_detail().expect("a retry hint");
+    assert!(why.contains("2 actions per minute") && why.contains("retry after"), "{why}");
+    assert_eq!(c.error_detail(), None, "told once");
+    // the next, unrelated failure does not inherit it
+    assert_eq!(c.tree("Nope").unwrap_err(), ErrorCode::NotFound);
+    assert_eq!(c.error_detail(), None);
+
+    drop(c);
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_client_reads_numbered_trees_and_only_the_changes_over_the_socket() {
+    use deskhand_core::{Base, Node, TreeRead};
+    let rows: Vec<Node> = (0..30).map(|i| Node::new("", "AXTextField").with_title(format!("Field number {i}")).with_value(format!("v{i}"))).collect();
+    let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_title("Form").with_children(rows)]);
+    t.assign_ids();
+    let path = std::env::temp_dir().join(format!("dh-delta-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let listener = bind(&path).unwrap();
+    let hub = Hub::new(Engine::new(FakePlatform::with_tree("TextEdit", t), Policy::deny(vec![])), Box::new(SystemClock), Box::new(MemoryLog::new()));
+    let hub = Arc::new(Mutex::new(hub));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (h2, s2) = (Arc::clone(&hub), Arc::clone(&stop));
+    let handle = std::thread::spawn(move || { serve(listener, h2, s2).unwrap(); });
+
+    let mut c = Client::connect(&path).unwrap();
+    let TreeRead::Full { version, tree } = c.tree_read("TextEdit", false, None).unwrap() else { panic!("a full read") };
+    assert_eq!(version, Some(1));
+    assert_eq!(tree.count(), 32);
+    c.act("TextEdit", &Action::SetValue(ElementId("0.5".into()), "edited".into())).unwrap();
+    let TreeRead::Delta { version, base, delta } = c.tree_read("TextEdit", false, Some(Base::Version(1))).unwrap() else { panic!("a delta") };
+    assert_eq!((version, base), (2, 1));
+    assert_eq!(delta.changed.len(), 1);
+    assert_eq!(delta.changed[0].value.as_deref(), Some("edited"));
+    // a second client has its own numbers: it was never given version 1
+    let mut other = Client::connect(&path).unwrap();
+    assert!(matches!(other.tree_read("TextEdit", false, Some(Base::Version(1))).unwrap(), TreeRead::Full { version: Some(1), .. }));
+    assert!(matches!(c.tree_read("TextEdit", false, Some(Base::Latest)).unwrap(), TreeRead::Delta { base: 2, .. }));
+    // and a plain `tree` is as it always was
+    assert_eq!(c.tree("TextEdit").unwrap().count(), 32);
+
+    drop((c, other));
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn an_older_daemon_that_sends_the_bare_tree_gives_a_full_read_without_a_number() {
+    use deskhand_core::{Base, TreeRead};
+    let path = std::env::temp_dir().join(format!("dh-olddelta-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let daemon = scripted_daemon(&path, 1, None); // answers `tree` with a bare node whatever the params
+    let mut c = Client::connect(&path).unwrap();
+    assert_eq!(c.tree_read("TextEdit", true, Some(Base::Version(3))).unwrap(), TreeRead::Full { version: None, tree: deskhand_core::Node::new("", "AXApplication") });
+    drop(c);
+    daemon.join().unwrap();
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_client_settles_after_an_action_over_the_socket_and_ignores_a_ticking_source() {
+    use deskhand_core::{SettleConfig, SettleEnd};
+    let d = Daemon::start("settle", Policy::deny(vec![]));
+    let mut c = Client::connect(&d.path).unwrap();
+    let bus = d.bus.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let s = Arc::clone(&stop);
+    // a clock: the same source firing every 10 ms, before and after the action
+    let ticker = std::thread::spawn(move || {
+        while !s.load(Ordering::Relaxed) {
+            bus.emit(Event::new("TextEdit", EventKind::ValueChanged).with_id("0.9"));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    std::thread::sleep(Duration::from_millis(30));
+    let t0 = Instant::now();
+    let (o, r) = c.act_settled("TextEdit", &append("0.1", "hello"), &SettleConfig::quiet(60)).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    ticker.join().unwrap();
+    assert!(o.verified);
+    assert_eq!(r.end, SettleEnd::Quiet, "{r:?}");
+    assert!(r.events >= 1, "the append's own change counted: {r:?}");
+    assert!(r.ignored >= 1 && r.noisy_sources == 1, "{r:?}");
+    assert!(t0.elapsed() < Duration::from_millis(2000));
+    eventually(|| (d.bus.subscriber_count() == 0).then_some(())); // the settle's subscription was closed
+    // an action that fails reports its error and also closes the subscription
+    assert_eq!(c.act_settled("TextEdit", &append("9.9", "x"), &SettleConfig::quiet(60)).err(), Some(ErrorCode::NotFound));
+    eventually(|| (d.bus.subscriber_count() == 0).then_some(()));
+    // off: no subscription, no wait
+    let (_, r) = c.act_settled("TextEdit", &append("0.1", "!"), &SettleConfig::off()).unwrap();
+    assert_eq!(r.end, SettleEnd::Off);
+    assert_eq!(c.settle("TextEdit", &SettleConfig::quiet(30)).unwrap().end, SettleEnd::Quiet);
+}
+
+#[test]
+fn a_client_does_not_wait_where_the_daemon_refuses_the_subscription() {
+    use deskhand_core::{SettleConfig, SettleEnd};
+    let d = Daemon::start("settle-blocked", Policy::deny(vec!["TextEdit".into()]));
+    let mut c = Client::connect(&d.path).unwrap();
+    let t0 = Instant::now();
+    assert_eq!(c.act_settled("TextEdit", &append("0.1", "x"), &SettleConfig::quiet(1000)).err(), Some(ErrorCode::PolicyBlocked));
+    assert!(t0.elapsed() < Duration::from_millis(900));
+    assert_eq!(c.settle("TextEdit", &SettleConfig::quiet(30)).unwrap().end, SettleEnd::Unsupported);
 }

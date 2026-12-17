@@ -4,7 +4,7 @@
 //! one call an agent made and exactly what it got back. Replaying a trace re-issues the
 //! calls against a backend and compares every result with the recorded one, so
 //! "the agent run is reproducible" becomes a checkable statement rather than a hope.
-use deskhand_core::{Action, Api, Check, ElementId, ErrorCode, Metrics, Node, Outcome};
+use deskhand_core::{Action, Api, Check, ElementId, ErrorCode, Metrics, Node, Outcome, PointerArgs};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Instant;
@@ -42,6 +42,9 @@ pub enum TraceAction {
     Key { key: String },
     Launch { activate: bool },
     Activate,
+    Menu { path: Vec<String> },
+    Undo,
+    Pointer(PointerArgs),
 }
 
 impl From<&Action> for TraceAction {
@@ -55,6 +58,9 @@ impl From<&Action> for TraceAction {
             Action::Key(key) => Self::Key { key: key.clone() },
             Action::Launch { activate } => Self::Launch { activate: *activate },
             Action::Activate => Self::Activate,
+            Action::Menu { path } => Self::Menu { path: path.clone() },
+            Action::Undo => Self::Undo,
+            Action::Pointer(p) => Self::Pointer(p.args()),
         }
     }
 }
@@ -71,6 +77,9 @@ impl TryFrom<&TraceAction> for Action {
             TraceAction::Key { key } => Action::Key(key.clone()),
             TraceAction::Launch { activate } => Action::Launch { activate: *activate },
             TraceAction::Activate => Action::Activate,
+            TraceAction::Menu { path } => Action::Menu { path: path.clone() },
+            TraceAction::Undo => Action::Undo,
+            TraceAction::Pointer(a) => Action::Pointer(deskhand_core::Pointer::parse(a).map_err(|_| ())?),
             TraceAction::Perform { id, verb } => Action::Perform(ElementId(id.clone()), deskhand_core::Verb::parse(verb).ok_or(())?),
         })
     }
@@ -241,14 +250,31 @@ impl<A: Api> Api for Recorder<A> {
         r
     }
 
+    /// The action is recorded exactly as a plain `act` is; the wait for quiet is not part of the trace.
+    fn act_settled(&mut self, app: &str, action: &Action, cfg: &deskhand_core::SettleConfig) -> Result<(Outcome, deskhand_core::SettleReport), ErrorCode> {
+        let r = self.inner.act_settled(app, action, cfg);
+        let plain = r.as_ref().map(|(o, _)| o.clone()).map_err(|e| *e);
+        self.push(Op::Act { app: app.into(), action: action.into() }, to_res(&plain));
+        r
+    }
+
+    fn settle(&mut self, app: &str, cfg: &deskhand_core::SettleConfig) -> Result<deskhand_core::SettleReport, ErrorCode> { self.inner.settle(app, cfg) }
+
     // Not part of the observable agent<->app conversation, so not recorded.
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { self.inner.diagnostics() }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { self.inner.metrics() }
+
+    /// A dry run changes nothing and is not part of the recorded conversation: passed through, never recorded.
+    fn plan(&mut self, app: &str, action: &Action) -> Result<deskhand_core::Plan, ErrorCode> { self.inner.plan(app, action) }
 
     /// Listing apps is not part of trace format v1, so it passes through unrecorded.
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> {
         self.inner.apps()
     }
+
+    /// A stop is not an action to replay, and the detail of an error is not part of trace format v1: passed through.
+    fn resume(&mut self) -> Result<(), ErrorCode> { self.inner.resume() }
+    fn error_detail(&mut self) -> Option<String> { self.inner.error_detail() }
 
     /// Clipboard text and screenshots are private and not part of trace format v1: passed through, never recorded.
     fn capability(&mut self, r: &deskhand_core::Capability) -> Result<deskhand_core::CapResult, ErrorCode> {
@@ -350,6 +376,53 @@ mod tests {
         assert!(red.contains("<redacted: 7 chars>"));
         assert!(!red.contains(r#""key":"h""#), "a lone character is as private as typed text");
         assert!(red.contains("cmd+a") && red.contains("Return"), "shortcuts say nothing private");
+    }
+
+    #[test]
+    fn menu_and_undo_are_recorded_and_replay_and_a_dry_run_is_not_recorded() {
+        let mut r = Recorder::new(engine());
+        r.tree("TextEdit").unwrap();
+        r.act("TextEdit", &Action::SetValue(ElementId("0.1".into()), "one".into())).unwrap();
+        // a dry run is not part of the conversation
+        assert!(r.plan("TextEdit", &Action::Undo).unwrap().code.is_none());
+        r.act("TextEdit", &Action::Undo).unwrap();
+        let _ = r.act("TextEdit", &Action::Menu { path: vec!["File".into(), "Save".into()] }); // the fake has no menus: an error is data too
+        let t = r.into_trace(Header::new("fake", Some("default"), 0));
+        assert_eq!(t.steps.len(), 4, "tree, set, undo, menu");
+        assert!(matches!(&t.steps[2].op, Op::Act { action: TraceAction::Undo, .. }));
+        assert!(matches!(&t.steps[3].op, Op::Act { action: TraceAction::Menu { path }, .. } if path == &["File", "Save"]));
+        assert_eq!(t.steps[3].result, Res::Err("not_found".into()));
+        let text = t.to_jsonl();
+        assert!(!text.contains("\"undo\":"), "the engine's undo record is not part of the outcome");
+        let back = Trace::from_jsonl(&text).unwrap();
+        assert_eq!(back.to_jsonl(), text);
+        for a in [Action::Undo, Action::Menu { path: vec!["A".into(), "B".into()] }] {
+            let wire: TraceAction = (&a).into();
+            assert_eq!(format!("{:?}", Action::try_from(&wire).unwrap()), format!("{a:?}"));
+        }
+        let rep = replay(&t, &mut engine());
+        assert!(rep.identical(), "{:?}", rep.mismatches);
+    }
+
+    #[test]
+    fn pointer_actions_are_recorded_replayed_and_keep_their_place() {
+        use deskhand_core::{Button, Pointer, Spot};
+        let click = Action::Pointer(Pointer::Click { at: Spot::Point { x: 4, y: 5 }, button: Button::Right, count: 1 });
+        let mut r = Recorder::new(engine());
+        r.tree("TextEdit").unwrap();
+        r.act("TextEdit", &click).unwrap();
+        r.act("TextEdit", &Action::Pointer(Pointer::Scroll { at: Spot::Element(ElementId("0.1".into())), dx: 0, dy: 3, unit: deskhand_core::ScrollUnit::Lines })).unwrap();
+        let t = r.into_trace(Header::new("fake", Some("default"), 0));
+        let text = t.to_jsonl();
+        assert!(text.contains(r#""type":"pointer","kind":"right_click","x":4,"y":5"#), "{text}");
+        // it reads back as the same action
+        let Op::Act { action, .. } = &t.steps[1].op else { panic!() };
+        assert_eq!(Action::try_from(action).map(|a| format!("{a:?}")), Ok(format!("{click:?}")));
+        // a trace naming a pointer kind this build does not know is refused rather than guessed at
+        let odd = TraceAction::Pointer(deskhand_core::PointerArgs { kind: "tap".into(), x: Some(1), y: Some(1), ..Default::default() });
+        assert!(Action::try_from(&odd).is_err());
+        // a pointer position is not private text: redaction leaves it
+        assert!(t.redacted().to_jsonl().contains(r#""x":4"#));
     }
 
     #[test]

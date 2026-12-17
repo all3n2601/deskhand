@@ -1,4 +1,4 @@
-use crate::{Action, CapResult, Capability, Check, ErrorCode, Metrics, Node, Outcome};
+use crate::{Action, Base, CapResult, Capability, Check, ErrorCode, Metrics, Node, Outcome, Plan, SettleConfig, SettleReport, TreeRead};
 
 /// What a caller can ask of an engine. Implemented by the in-process `Engine`
 /// and by the RPC client, so the CLI (and later the SDKs) are written once.
@@ -10,11 +10,33 @@ pub trait Api {
         let t = self.tree(app)?;
         Ok(if menus { t } else { t.compact() })
     }
+    /// `tree_view`, numbered, and with only what changed since an earlier read of it when asked and when
+    /// that is smaller. The default numbers nothing and always reads in full; engines that remember what a
+    /// session was shown override it.
+    fn tree_read(&mut self, app: &str, menus: bool, _since: Option<Base>) -> Result<TreeRead, ErrorCode> {
+        Ok(TreeRead::Full { version: None, tree: self.tree_view(app, menus)? })
+    }
     fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode>;
+    /// `act`, then wait for the app to go quiet (see `settle`). A backend that cannot watch events acts
+    /// without waiting and says so in the report. Default: that.
+    fn act_settled(&mut self, app: &str, action: &Action, cfg: &SettleConfig) -> Result<(Outcome, SettleReport), ErrorCode> {
+        let o = self.act(app, action)?;
+        Ok((o, SettleReport::skipped(cfg)))
+    }
+    /// Wait for the app to go quiet now, ignoring sources that were already firing when the wait began.
+    /// Default: no wait, reported as unsupported.
+    fn settle(&mut self, _app: &str, cfg: &SettleConfig) -> Result<SettleReport, ErrorCode> { Ok(SettleReport::skipped(cfg)) }
+    /// What `act` would do with this action right now, changing nothing (a dry run). Default: not supported.
+    fn plan(&mut self, _app: &str, _action: &Action) -> Result<Plan, ErrorCode> { Err(ErrorCode::Unsupported) }
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode>;
     fn metrics(&mut self) -> Result<Metrics, ErrorCode>;
     /// Running apps the policy allows, by the exact names `tree` and `act` accept.
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// Lift a user stop (Escape twice) so actions are accepted again. Default: not supported.
+    fn resume(&mut self) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// What the last failed call can add to its error code: which word the risky-action gate matched, when
+    /// to retry a rate limit. `None` when there is nothing more to say.
+    fn error_detail(&mut self) -> Option<String> { None }
     /// Clipboard and screenshots. Default: not supported.
     fn capability(&mut self, _req: &Capability) -> Result<CapResult, ErrorCode> { Err(ErrorCode::Unsupported) }
 }

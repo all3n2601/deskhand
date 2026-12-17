@@ -1,4 +1,4 @@
-use deskhand_core::{Action, ElementId, ErrorCode, Event, EventKind, EventQueue, Hub, Platform, Policy, Subscription};
+use deskhand_core::{Action, Base, TreeReadWire, ElementId, ErrorCode, Event, EventKind, EventQueue, Hub, Platform, Policy, Subscription};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -46,6 +46,9 @@ pub enum WireAction {
     Key { key: String },
     Launch { #[serde(default)] activate: bool },
     Activate,
+    Menu { path: Vec<String> },
+    Undo,
+    Pointer(deskhand_core::PointerArgs),
 }
 
 impl TryFrom<WireAction> for Action {
@@ -63,6 +66,9 @@ impl TryFrom<WireAction> for Action {
             WireAction::Key { key } => Action::Key(key),
             WireAction::Launch { activate } => Action::Launch { activate },
             WireAction::Activate => Action::Activate,
+            WireAction::Menu { path } => Action::Menu { path },
+            WireAction::Undo => Action::Undo,
+            WireAction::Pointer(args) => Action::Pointer(deskhand_core::Pointer::parse(&args)?),
         })
     }
 }
@@ -77,11 +83,27 @@ pub fn wire_action(a: &Action) -> Value {
         Action::Key(key) => json!({"type": "key", "key": key}),
         Action::Launch { activate } => json!({"type": "launch", "activate": activate}),
         Action::Activate => json!({"type": "activate"}),
+        Action::Menu { path } => json!({"type": "menu", "path": path}),
+        Action::Undo => json!({"type": "undo"}),
+        Action::Pointer(p) => {
+            let mut v = serde_json::to_value(p.args()).unwrap_or(Value::Null);
+            v["type"] = json!("pointer");
+            v
+        }
     }
 }
 
 #[derive(Deserialize)]
-struct TreeParams { app: String, menus: Option<bool> }
+struct TreeParams {
+    app: String,
+    menus: Option<bool>,
+    /// Answer as `{version, full}` or `{version, base, delta}` instead of the bare tree.
+    versioned: Option<bool>,
+    /// Only what changed since this version of the app that this session was given (implies `versioned`).
+    since: Option<u64>,
+    /// Only what changed since this session's most recent read of the app (implies `versioned`).
+    since_latest: Option<bool>,
+}
 
 #[derive(Deserialize)]
 struct ActParams { app: String, action: WireAction }
@@ -165,6 +187,15 @@ pub(crate) fn app_err(id: Value, code: ErrorCode, message: &str) -> Value {
     err(id, APP_ERROR, message, Some(json!({"code": code.as_str()})))
 }
 
+/// An app error that also says why, in `error.data.detail`: which rule the risky-action gate matched, when a
+/// rate limit lifts. Additive: a client that does not know the field ignores it.
+fn app_err_detail(id: Value, code: ErrorCode, detail: Option<String>) -> Value {
+    match detail {
+        Some(d) => err(id, APP_ERROR, code.as_str(), Some(json!({"code": code.as_str(), "detail": d}))),
+        None => app_err(id, code, code.as_str()),
+    }
+}
+
 fn params<T: serde::de::DeserializeOwned>(p: Option<Value>) -> Result<T, String> {
     serde_json::from_value(p.unwrap_or(Value::Null)).map_err(|e| e.to_string())
 }
@@ -234,6 +265,18 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
                 Err(c) => app_err(id, c, c.as_str()),
             }
         }
+        // Lifting the person's stop is the person's call. An agent's MCP bridge always opens a session before
+        // anything else, so `resume` is accepted only on a connection that has none (the CLI connects that way)
+        // and refused, and logged, on one that does. Anyone who can reach the socket as this user can still
+        // connect bare: that is the person's own account, not the agent's tool list.
+        "resume" => {
+            if let Some(sid) = conn.session.clone() {
+                hub.note_resume_refused(&sid);
+                return app_err(id, ErrorCode::PolicyBlocked, "resume is the person's: refused on a connection with an open session");
+            }
+            hub.resume_by_person();
+            ok(id, json!({}))
+        }
         "session.close" => {
             if let Some(sid) = conn.session.take() {
                 hub.close_session(&sid);
@@ -278,7 +321,7 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
             let Some(sid) = conn.session.clone() else {
                 // unknown methods are still "method not found", not "no session"
                 return match method {
-                    "tree" | "act" | "diagnostics" | "metrics" | "apps" | "capability" | "lease.acquire" | "lease.release" | "subscribe"
+                    "tree" | "act" | "plan" | "diagnostics" | "metrics" | "apps" | "capability" | "lease.acquire" | "lease.release" | "subscribe"
                     | "unsubscribe" => {
                         app_err(id, ErrorCode::NoSession, "open a session first (session.open)")
                     }
@@ -303,14 +346,24 @@ fn session_method<P: Platform>(hub: &mut Hub<P>, sid: &str, id: Value, method: &
         ($r:expr) => {
             match $r {
                 Ok(v) => ok(id, serde_json::to_value(v).unwrap_or(Value::Null)),
-                Err(c) => app_err(id, c, c.as_str()),
+                Err(c) => app_err_detail(id, c, hub.take_detail()),
             }
         };
     }
     match method {
         "tree" => {
             let a = parse!(TreeParams);
-            reply!(hub.tree_view(sid, &a.app, a.menus.unwrap_or(true)))
+            let menus = a.menus.unwrap_or(true);
+            let since = match (a.since, a.since_latest) {
+                (Some(v), _) => Some(Base::Version(v)),
+                (None, Some(true)) => Some(Base::Latest),
+                _ => None,
+            };
+            if a.versioned == Some(true) || since.is_some() {
+                reply!(hub.tree_read(sid, &a.app, menus, since).map(TreeReadWire::from))
+            } else {
+                reply!(hub.tree_view(sid, &a.app, menus))
+            }
         }
         "act" => {
             let a = parse!(ActParams);
@@ -319,6 +372,14 @@ fn session_method<P: Platform>(hub: &mut Hub<P>, sid: &str, id: Value, method: &
                 Err(m) => return err(id, INVALID_PARAMS, &format!("invalid params: {m}"), None),
             };
             reply!(hub.act(sid, &a.app, &action))
+        }
+        "plan" => {
+            let a = parse!(ActParams);
+            let action = match Action::try_from(a.action) {
+                Ok(x) => x,
+                Err(m) => return err(id, INVALID_PARAMS, &format!("invalid params: {m}"), None),
+            };
+            reply!(hub.plan(sid, &a.app, &action))
         }
         "lease.acquire" => {
             let l = parse!(LeaseParams);
@@ -367,6 +428,20 @@ mod tests {
     }
 
     #[test]
+    fn pointer_actions_travel_as_flat_json_and_are_checked_on_arrival() {
+        let w: WireAction = serde_json::from_value(json!({"type": "pointer", "kind": "drag", "x": 1, "y": 2, "to_id": "0.3"})).unwrap();
+        let a = Action::try_from(w).unwrap();
+        assert!(matches!(&a, Action::Pointer(deskhand_core::Pointer::Drag { .. })), "{a:?}");
+        assert_eq!(wire_action(&a), json!({"type": "pointer", "kind": "drag", "x": 1, "y": 2, "to_id": "0.3"}));
+        for bad in [json!({"type": "pointer", "kind": "click"}), json!({"type": "pointer", "kind": "click", "x": 1, "y": 2, "dy": 3}), json!({"type": "pointer", "kind": "tap", "x": 1, "y": 2})] {
+            let w: WireAction = serde_json::from_value(bad.clone()).unwrap();
+            assert!(Action::try_from(w).is_err(), "{bad}");
+        }
+        // floats are not whole screen points
+        assert!(serde_json::from_value::<WireAction>(json!({"type": "pointer", "kind": "click", "x": 1.5, "y": 2})).is_err());
+    }
+
+    #[test]
     fn hello_ok_and_major_mismatch() {
         let (mut h, mut c) = (hub(), ConnState::default());
         let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol_version":"0.9.3"}}"#);
@@ -410,6 +485,97 @@ mod tests {
         assert_eq!(node.find_by_id("1.0").unwrap().title, "Go", "ids are unchanged");
     }
 
+    fn form_hub() -> Hub<FakePlatform> {
+        use deskhand_core::Node;
+        let rows: Vec<Node> = (0..30).map(|i| Node::new("", "AXTextField").with_title(format!("Field number {i}")).with_value(format!("v{i}"))).collect();
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_title("Form").with_children(rows)]);
+        t.assign_ids();
+        Hub::new(Engine::new(FakePlatform::with_tree("TextEdit", t), Policy::deny(vec![])), Box::new(ManualClock::new(1_000)), Box::new(MemoryLog::new()))
+    }
+
+    fn open(h: &mut Hub<FakePlatform>, name: &str) -> ConnState {
+        let mut c = ConnState::default();
+        call(h, &mut c, &format!(r#"{{"jsonrpc":"2.0","id":0,"method":"session.open","params":{{"name":"{name}"}}}}"#));
+        c
+    }
+
+    fn tree_call(h: &mut Hub<FakePlatform>, c: &mut ConnState, params: &str) -> Value {
+        call(h, c, &format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tree","params":{params}}}"#))
+    }
+
+    #[test]
+    fn tree_without_the_new_params_is_the_bare_tree_as_before() {
+        let mut h = form_hub();
+        let mut c = open(&mut h, "a");
+        let r = tree_call(&mut h, &mut c, r#"{"app":"TextEdit"}"#);
+        assert_eq!(r["result"]["role"], "AXApplication");
+        assert!(r["result"].get("version").is_none() && r["result"].get("full").is_none(), "{r}");
+    }
+
+    #[test]
+    fn a_versioned_tree_says_its_version_and_since_returns_only_the_change() {
+        let mut h = form_hub();
+        let mut c = open(&mut h, "a");
+        call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":4,"method":"lease.acquire","params":{"app":"TextEdit","ttl_ms":5000}}"#);
+        let r = tree_call(&mut h, &mut c, r#"{"app":"TextEdit","versioned":true}"#);
+        assert_eq!(r["result"]["version"], 1);
+        assert_eq!(r["result"]["full"]["role"], "AXApplication");
+        let set = r#"{"jsonrpc":"2.0","id":3,"method":"act","params":{"app":"TextEdit","action":{"type":"set_value","id":"0.4","text":"changed"}}}"#;
+        assert_eq!(call(&mut h, &mut c, set)["result"]["verified"], true);
+        let r = tree_call(&mut h, &mut c, r#"{"app":"TextEdit","since":1}"#);
+        assert_eq!((r["result"]["version"].clone(), r["result"]["base"].clone()), (json!(2), json!(1)), "{r}");
+        assert_eq!(r["result"]["delta"]["changed"][0]["id"], "0.4");
+        assert_eq!(r["result"]["delta"]["changed"].as_array().unwrap().len(), 1);
+        assert!(r["result"].get("full").is_none());
+        // "latest" means this session's own last read
+        let r = tree_call(&mut h, &mut c, r#"{"app":"TextEdit","since_latest":true}"#);
+        assert_eq!(r["result"]["base"], 2, "{r}");
+        assert_eq!(r["result"]["delta"]["changed"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn another_connection_cannot_read_a_delta_against_a_read_it_did_not_make() {
+        let mut h = form_hub();
+        let mut alice = open(&mut h, "alice");
+        tree_call(&mut h, &mut alice, r#"{"app":"TextEdit","versioned":true}"#);
+        for (i, p) in [r#"{"app":"TextEdit","since":1}"#, r#"{"app":"TextEdit","since_latest":true}"#].into_iter().enumerate() {
+            let mut bob = open(&mut h, &format!("bob{i}")); // a fresh session each: his first read becomes a base for himself
+            let r = tree_call(&mut h, &mut bob, p);
+            assert!(r["result"]["full"].is_object() && r["result"].get("delta").is_none(), "bob gets the whole tree: {r}");
+        }
+        // a closed session's numbers are gone, and a new session starts again
+        call(&mut h, &mut alice, r#"{"jsonrpc":"2.0","id":2,"method":"session.close"}"#);
+        let mut carol = open(&mut h, "carol");
+        let r = tree_call(&mut h, &mut carol, r#"{"app":"TextEdit","since":1}"#);
+        assert!(r["result"]["full"].is_object(), "{r}");
+    }
+
+    #[test]
+    fn a_session_that_may_not_see_an_app_gets_no_delta_of_it() {
+        let mut h = form_hub();
+        let mut c = ConnState::default();
+        call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":1,"method":"session.open","params":{"name":"narrow","allow":["Notes"]}}"#);
+        for p in [r#"{"app":"TextEdit","versioned":true}"#, r#"{"app":"TextEdit","since":1}"#, r#"{"app":"TextEdit","since_latest":true}"#] {
+            assert_eq!(tree_call(&mut h, &mut c, p)["error"]["data"]["code"], "policy_blocked", "{p}");
+        }
+    }
+
+    #[test]
+    fn a_connection_without_a_session_cannot_ask_for_a_delta() {
+        let mut h = form_hub();
+        let mut c = ConnState::default();
+        assert_eq!(tree_call(&mut h, &mut c, r#"{"app":"TextEdit","since":1}"#)["error"]["data"]["code"], "no_session");
+    }
+
+    #[test]
+    fn bad_since_params_are_invalid_params() {
+        let mut h = form_hub();
+        let mut c = open(&mut h, "a");
+        for p in [r#"{"app":"TextEdit","since":"one"}"#, r#"{"app":"TextEdit","since":-1}"#, r#"{"app":"TextEdit","versioned":"yes"}"#] {
+            assert_eq!(tree_call(&mut h, &mut c, p)["error"]["code"], INVALID_PARAMS, "{p}");
+        }
+    }
+
     #[test]
     fn capability_goes_over_the_wire_gated_by_clipboard_mode_and_session_policy() {
         let (mut h, mut c) = opened();
@@ -432,6 +598,50 @@ mod tests {
     }
 
     #[test]
+    fn a_user_stop_is_refused_over_the_wire_until_resume_and_resume_is_audited() {
+        let (mut h, mut c) = opened();
+        let act = r#"{"jsonrpc":"2.0","id":5,"method":"act","params":{"app":"TextEdit","action":{"type":"append_text","id":"0.1","text":"x"}}}"#;
+        call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":2,"method":"lease.acquire","params":{"app":"TextEdit"}}"#);
+        assert!(call(&mut h, &mut c, act)["result"]["verified"].as_bool().unwrap());
+        h.platform().press_escape_twice();
+        let r = call(&mut h, &mut c, act);
+        assert_eq!(r["error"]["data"]["code"], "stopped", "{r}");
+        // reads are still served, and doctor says why nothing acts
+        assert!(call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":6,"method":"tree","params":{"app":"TextEdit"}}"#)["result"]["role"].is_string());
+        let d = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":7,"method":"diagnostics"}"#);
+        assert!(d["result"].as_array().unwrap().iter().any(|c| c["name"] == "user stop" && c["ok"] == false), "{d}");
+        // an agent's connection (it has a session) cannot lift the stop, and nothing changes
+        let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":8,"method":"resume"}"#);
+        assert_eq!(r["error"]["data"]["code"], "policy_blocked", "{r}");
+        assert_eq!(call(&mut h, &mut c, act)["error"]["data"]["code"], "stopped", "still stopped");
+        // a connection with no session (the person's `deskhand resume`) can
+        let mut bare = ConnState::default();
+        assert_eq!(call(&mut h, &mut bare, r#"{"jsonrpc":"2.0","id":8,"method":"resume"}"#)["result"], json!({}));
+        assert!(call(&mut h, &mut c, act)["result"]["verified"].as_bool().unwrap());
+        let m = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":9,"method":"metrics"}"#);
+        assert_eq!((m["result"]["user_stops"].as_u64(), m["result"]["resumes"].as_u64(), m["result"]["stopped_refusals"].as_u64()), (Some(1), Some(1), Some(2)));
+    }
+
+    #[test]
+    fn a_rate_limit_carries_its_retry_hint_in_error_data() {
+        let engine = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![]))
+            .with_budgets(deskhand_core::Budgets { actions_per_minute: Some(1), ..Default::default() })
+            .with_clock(Box::new(ManualClock::new(1_000)));
+        let mut h = Hub::new(engine, Box::new(ManualClock::new(1_000)), Box::new(MemoryLog::new()));
+        let mut c = ConnState::default();
+        call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":0,"method":"session.open","params":{"name":"t"}}"#);
+        call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":2,"method":"lease.acquire","params":{"app":"TextEdit"}}"#);
+        let act = r#"{"jsonrpc":"2.0","id":5,"method":"act","params":{"app":"TextEdit","action":{"type":"append_text","id":"0.1","text":"x"}}}"#;
+        assert!(call(&mut h, &mut c, act)["result"].is_object());
+        let r = call(&mut h, &mut c, act);
+        assert_eq!(r["error"]["data"]["code"], "rate_limited");
+        assert!(r["error"]["data"]["detail"].as_str().unwrap().contains("retry after 60000 ms"), "{r}");
+        // an error with nothing to add has no detail, and the next error does not inherit this one's
+        let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":6,"method":"lease.release","params":{"app":"Nope"}}"#);
+        assert!(r["error"]["data"].get("detail").is_none(), "{r}");
+    }
+
+    #[test]
     fn perform_goes_over_the_wire_and_a_bad_verb_is_invalid_params() {
         let (mut h, mut c) = opened();
         call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":4,"method":"lease.acquire","params":{"app":"TextEdit","ttl_ms":5000}}"#);
@@ -443,6 +653,33 @@ mod tests {
         assert!(r["result"].is_object(), "{r}");
         assert_eq!(call(&mut h, &mut c, &act("teleport"))["error"]["code"], INVALID_PARAMS);
         assert_eq!(call(&mut h, &mut c, &act("select:x:1"))["error"]["code"], INVALID_PARAMS);
+    }
+
+    #[test]
+    fn menu_undo_and_plan_go_over_the_wire() {
+        let (mut h, mut c) = opened();
+        call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":4,"method":"lease.acquire","params":{"app":"TextEdit","ttl_ms":5000}}"#);
+        let act = |a: &str| format!(r#"{{"jsonrpc":"2.0","id":3,"method":"act","params":{{"app":"TextEdit","action":{a}}}}}"#);
+        // the fake has no menus: the platform's answer arrives as its code
+        assert_eq!(call(&mut h, &mut c, &act(r#"{"type":"menu","path":["File","Save"]}"#))["error"]["data"]["code"], "not_found");
+        assert_eq!(call(&mut h, &mut c, &act(r#"{"type":"menu"}"#))["error"]["code"], INVALID_PARAMS, "a path is required");
+        assert_eq!(call(&mut h, &mut c, &act(r#"{"type":"undo"}"#))["error"]["data"]["code"], "not_found", "nothing kept yet");
+        call(&mut h, &mut c, &act(r#"{"type":"set_value","id":"0.1","text":"x"}"#));
+        assert_eq!(call(&mut h, &mut c, &act(r#"{"type":"undo"}"#))["result"]["verified"], true);
+        // plan takes the same params as act and answers with a plan
+        let plan = |a: &str| format!(r#"{{"jsonrpc":"2.0","id":5,"method":"plan","params":{{"app":"TextEdit","action":{a}}}}}"#);
+        let r = call(&mut h, &mut c, &plan(r#"{"type":"set_value","id":"0.1","text":"x"}"#));
+        assert_eq!(r["result"]["verdict"], "would", "{r}");
+        let r = call(&mut h, &mut c, &plan(r#"{"type":"set_value","id":"7","text":"x"}"#));
+        assert_eq!((r["result"]["verdict"].as_str(), r["result"]["code"].as_str()), (Some("refused"), Some("not_found")), "{r}");
+        assert_eq!(call(&mut h, &mut c, &plan(r#"{"type":"teleport"}"#))["error"]["code"], INVALID_PARAMS);
+        let mut fresh = ConnState::default();
+        assert_eq!(call(&mut h, &mut fresh, &plan(r#"{"type":"undo"}"#))["error"]["data"]["code"], "no_session");
+        // every action's wire form parses back to itself
+        for a in [Action::Menu { path: vec!["File".into(), "Save As…".into()] }, Action::Undo, Action::Activate] {
+            let w: WireAction = serde_json::from_value(wire_action(&a)).unwrap();
+            assert_eq!(format!("{:?}", Action::try_from(w).unwrap()), format!("{a:?}"));
+        }
     }
 
     #[test]

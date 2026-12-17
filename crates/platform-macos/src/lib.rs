@@ -1,8 +1,8 @@
 //! macOS Accessibility backend. Written from Apple's public AX docs.
 //! Element ids are child-index paths from the app root, e.g. "0.2.1".
-use deskhand_core::{Action, Check, ErrorCode, Key, Mods, Named, Node, Outcome, Platform};
+use deskhand_core::{Action, Button, Check, ErrorCode, Key, MenuItem, Mods, Named, Node, Outcome, Platform, Pointer, ScrollUnit};
 #[cfg(target_os = "macos")]
-use deskhand_core::{child_id, parse_path, snippet, Bounds, CapResult, Capability, Image, ElementId, Event, EventKind, EventSink, FocusEvent, Subscription, Verb};
+use deskhand_core::{child_id, parse_path, snippet, Bounds, CapResult, Capability, Foreground, Image, ElementId, Event, EventKind, EventSink, FocusEvent, Spot, Subscription, UndoRecord, Verb};
 
 /// Safety valve: stop walking after this many nodes (huge web views).
 #[cfg(target_os = "macos")]
@@ -20,6 +20,9 @@ struct Rect { x: f64, y: f64, w: f64, h: f64 }
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl Rect {
     fn has_area(&self) -> bool { self.w > 0.0 && self.h > 0.0 }
+
+    /// Whether the point is inside (left and top edges count, right and bottom do not, as on screen).
+    fn contains(&self, x: f64, y: f64) -> bool { x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h }
 
     /// Whether the two overlap by more than an edge.
     fn overlaps(&self, o: &Rect) -> bool {
@@ -161,6 +164,7 @@ mod ax {
         fn AXUIElementCopyAttributeValue(el: Ref, attr: Ref, out: *mut Ref) -> i32;
         fn AXUIElementSetAttributeValue(el: Ref, attr: Ref, val: Ref) -> i32;
         fn AXUIElementPerformAction(el: Ref, action: Ref) -> i32;
+        fn AXUIElementCopyElementAtPosition(app: Ref, x: f32, y: f32, out: *mut Ref) -> i32;
         fn AXObserverCreate(pid: c_int, cb: ObserverCallback, out: *mut Ref) -> i32;
         fn AXObserverAddNotification(observer: Ref, el: Ref, notification: Ref, refcon: *mut c_void) -> i32;
         fn AXObserverGetRunLoopSource(observer: Ref) -> Ref;
@@ -170,11 +174,69 @@ mod ax {
     extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
         fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+        fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
         fn CGEventSourceCreate(state: i32) -> Ref;
         fn CGEventCreateKeyboardEvent(source: Ref, keycode: u16, down: bool) -> Ref;
         fn CGEventSetFlags(event: Ref, flags: u64);
         fn CGEventKeyboardSetUnicodeString(event: Ref, len: usize, s: *const u16);
         fn CGEventPostToPid(pid: c_int, event: Ref);
+        fn CGEventCreateMouseEvent(source: Ref, mouse_type: u32, position: CgPoint, button: u32) -> Ref;
+        fn CGEventCreateScrollWheelEvent2(source: Ref, units: u32, wheel_count: u32, w1: i32, w2: i32, w3: i32) -> Ref;
+        fn CGEventSetLocation(event: Ref, location: CgPoint);
+        fn CGEventSetIntegerValueField(event: Ref, field: u32, value: i64);
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct CgPoint { pub x: f64, pub y: f64 }
+
+    /// One mouse event delivered to a process (not through the window server and not to the real cursor).
+    /// `kind` is a CGEventType (see `mouse_type`). The modifier flags are cleared, so a key the person
+    /// happens to be holding cannot turn a click into a shift-click. Returns false if it could not be made.
+    pub fn post_mouse(pid: i32, kind: u32, button: u32, x: f64, y: f64, click_state: i64) -> bool {
+        const HID_SYSTEM_STATE: i32 = 1;
+        const CLICK_STATE_FIELD: u32 = 1; // kCGMouseEventClickState
+        // SAFETY: every ref comes from a Create call and is released by the wrapper.
+        unsafe {
+            let src = CGEventSourceCreate(HID_SYSTEM_STATE);
+            let src = if src.is_null() { None } else { Some(CFType::wrap_under_create_rule(src)) };
+            let sref = src.as_ref().map_or(std::ptr::null(), |s| s.as_CFTypeRef());
+            let ev = CGEventCreateMouseEvent(sref, kind, CgPoint { x, y }, button);
+            if ev.is_null() { return false; }
+            let ev = CFType::wrap_under_create_rule(ev);
+            CGEventSetFlags(ev.as_CFTypeRef(), 0);
+            CGEventSetIntegerValueField(ev.as_CFTypeRef(), CLICK_STATE_FIELD, click_state);
+            CGEventPostToPid(pid, ev.as_CFTypeRef());
+        }
+        true
+    }
+
+    /// One scroll-wheel event at a screen point, delivered to a process. `units` is 0 for pixels, 1 for
+    /// lines; `w1` is the vertical wheel and `w2` the horizontal one, in the CG sign convention.
+    pub fn post_scroll(pid: i32, units: u32, w1: i32, w2: i32, x: f64, y: f64) -> bool {
+        const HID_SYSTEM_STATE: i32 = 1;
+        // SAFETY: as in `post_mouse`.
+        unsafe {
+            let src = CGEventSourceCreate(HID_SYSTEM_STATE);
+            let src = if src.is_null() { None } else { Some(CFType::wrap_under_create_rule(src)) };
+            let sref = src.as_ref().map_or(std::ptr::null(), |s| s.as_CFTypeRef());
+            let ev = CGEventCreateScrollWheelEvent2(sref, units, 2, w1, w2, 0);
+            if ev.is_null() { return false; }
+            let ev = CFType::wrap_under_create_rule(ev);
+            CGEventSetFlags(ev.as_CFTypeRef(), 0);
+            CGEventSetLocation(ev.as_CFTypeRef(), CgPoint { x, y });
+            CGEventPostToPid(pid, ev.as_CFTypeRef());
+        }
+        true
+    }
+
+    /// The deepest element at a screen point in an app (the app root is `root`).
+    pub fn element_at(root: &CFType, x: f64, y: f64) -> Option<CFType> {
+        let mut out: Ref = std::ptr::null();
+        // SAFETY: the call only writes an owned element into `out`.
+        let err = unsafe { AXUIElementCopyElementAtPosition(root.as_CFTypeRef(), x as f32, y as f32, &mut out) };
+        if err != 0 || out.is_null() { return None; }
+        Some(unsafe { CFType::wrap_under_create_rule(out) })
     }
 
     /// One key press (down then up) delivered to a process, not to whoever is in front. `unicode` makes the
@@ -219,6 +281,14 @@ mod ax {
         const ANY_INPUT_EVENT: u32 = u32::MAX;
         let s = unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, ANY_INPUT_EVENT) };
         (s.is_finite() && s >= 0.0).then_some(s)
+    }
+
+    /// Whether Escape is physically down right now (virtual key 0x35), as the HID system state reports it.
+    /// A poll of a key's state, not an event tap: nothing is listened to, and no event is generated.
+    pub fn escape_down() -> bool {
+        const HID_SYSTEM_STATE: i32 = 1;
+        const KVK_ESCAPE: u16 = 0x35;
+        unsafe { CGEventSourceKeyState(HID_SYSTEM_STATE, KVK_ESCAPE) }
     }
 
     pub fn set_bool(el: &CFType, name: &str, v: bool) -> bool {
@@ -282,6 +352,21 @@ mod ax {
     fn is_ax_error(v: &CFType) -> bool {
         const AX_ERROR: u32 = 5;
         v.type_of() == unsafe { AXValueGetTypeID() } && unsafe { AXValueGetType(v.as_CFTypeRef()) } == AX_ERROR
+    }
+
+    /// Several attributes in one cross-process call, in the order asked; one the element lacks is `None`.
+    pub fn multi(el: &CFType, names: &[&str]) -> Vec<Option<CFType>> {
+        let keys: Vec<CFString> = names.iter().map(|n| CFString::new(n)).collect();
+        let arr = CFArray::from_CFTypes(&keys);
+        let mut out: Ref = std::ptr::null();
+        let err = unsafe { AXUIElementCopyMultipleAttributeValues(el.as_CFTypeRef(), arr.as_CFTypeRef(), 0, &mut out) };
+        if err == 0 && !out.is_null() {
+            let a = unsafe { CFArray::<*const c_void>::wrap_under_create_rule(out as _) };
+            if a.len() as usize == names.len() {
+                return (0..names.len()).map(|i| a.get(i as _).map(|p| unsafe { CFType::wrap_under_get_rule(*p) }).filter(|v| !is_ax_error(v))).collect();
+            }
+        }
+        names.iter().map(|n| attr(el, n)).collect() // the app refuses batch reads: one read per attribute
     }
 
     pub fn facts(el: &CFType) -> Facts {
@@ -640,6 +725,62 @@ mod focus_monitor {
     }
 }
 
+/// The thread that watches for the person pressing Escape twice. It starts the first time the engine asks
+/// whether a stop happened (so a process that only ever reads never runs it), polls the key's state every
+/// 20 ms, and feeds the samples to the `StopDetector`, which decides. A stop is latched until taken.
+#[cfg(target_os = "macos")]
+mod stop_monitor {
+    use super::ax;
+    use deskhand_core::StopDetector;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    const SAMPLE: Duration = Duration::from_millis(20);
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    static STARTED: OnceLock<()> = OnceLock::new();
+
+    /// Whether a stop happened since the last call (clears it), starting the watcher if it is not running.
+    pub fn take() -> bool {
+        STARTED.get_or_init(|| { let _ = std::thread::Builder::new().name("deskhand-stop".into()).spawn(run); });
+        PENDING.swap(false, Ordering::SeqCst)
+    }
+
+    fn run() {
+        let mut detector = StopDetector::new();
+        loop {
+            std::thread::sleep(SAMPLE);
+            if detector.sample(Instant::now(), ax::escape_down()) {
+                PENDING.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// Whether the account running deskhand is the one logged in at the console. Accessibility and app lookup
+/// are per login session: a process of another account reads nothing, with a permission error that does not say why.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn console_user_check(mine: Option<u32>, console: Option<u32>) -> Check {
+    match (mine, console) {
+        (Some(m), Some(c)) if m != c => Check::new("user", false,
+            format!("running as uid {m}, but the desktop belongs to uid {c}: Accessibility and app lookup are per user, so apps on that desktop cannot be read from here; run deskhand as the logged-in user")),
+        (Some(m), Some(_)) => Check::new("user", true, format!("running as uid {m}, the logged-in desktop user")),
+        _ => Check::new("user", true, "could not tell which account owns the desktop (no console, or the lookup failed)"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn current_uid() -> Option<u32> {
+    let o = std::process::Command::new("/usr/bin/id").arg("-u").output().ok()?;
+    String::from_utf8_lossy(&o.stdout).trim().parse().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn console_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/dev/console").ok().map(|m| m.uid())
+}
+
 #[cfg(target_os = "macos")]
 fn frontmost_via_lsappinfo() -> Option<String> {
     let run = |args: &[&str]| {
@@ -875,6 +1016,32 @@ mod cgwin {
         d.find(CFString::new(key))?.downcast::<CFNumber>()?.to_f64()
     }
 
+    /// Every on-screen window, front to back (the window server lists them in that order), for deciding what
+    /// is on top at a point.
+    pub fn stack() -> Vec<super::StackWin> {
+        const ON_SCREEN_ONLY: u32 = 1;
+        const EXCLUDE_DESKTOP: u32 = 1 << 4;
+        // SAFETY: the call returns an owned CFArray of CFDictionary, or null.
+        let raw = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0) };
+        if raw.is_null() { return vec![]; }
+        let arr = unsafe { core_foundation::array::CFArray::<*const c_void>::wrap_under_create_rule(raw as _) };
+        let mut out = vec![];
+        for item in arr.iter() {
+            // SAFETY: each element of the array is a CFDictionary that the array keeps alive.
+            let d = unsafe { CFDictionary::<CFString, CFType>::wrap_under_get_rule(*item as CFDictionaryRef) };
+            let (Some(pid), Some(bounds)) = (num(&d, "kCGWindowOwnerPID"), d.find(CFString::new("kCGWindowBounds"))) else { continue };
+            // SAFETY: kCGWindowBounds is a CFDictionary of numbers.
+            let b = unsafe { CFDictionary::<CFString, CFType>::wrap_under_get_rule(bounds.as_CFTypeRef() as CFDictionaryRef) };
+            out.push(super::StackWin {
+                pid: pid as i32,
+                layer: num(&d, "kCGWindowLayer").unwrap_or(0.0) as i32,
+                alpha: num(&d, "kCGWindowAlpha").unwrap_or(1.0),
+                rect: super::Rect { x: num(&b, "X").unwrap_or(0.0), y: num(&b, "Y").unwrap_or(0.0), w: num(&b, "Width").unwrap_or(0.0), h: num(&b, "Height").unwrap_or(0.0) },
+            });
+        }
+        out
+    }
+
     /// On-screen windows owned by `pid` (a window on another Space, or minimized, is not listed).
     pub fn windows_of(pid: i32) -> Vec<Win> {
         const ON_SCREEN_ONLY: u32 = 1;
@@ -937,6 +1104,79 @@ fn screenshot_window(app: &str, max_side: Option<u32>) -> Result<Image, ErrorCod
     result
 }
 
+/// A menu item from what accessibility says about one child of a menu or the menu bar. `None` for what is
+/// not an item: a separator (no title) or anything that is not a menu (bar) item.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn menu_item_from(role: &str, title: Option<&str>, enabled: Option<bool>, cmd_char: Option<&str>, cmd_mods: Option<i64>, mark: Option<&str>, has_children: bool) -> Option<MenuItem> {
+    if !matches!(role, "AXMenuItem" | "AXMenuBarItem") { return None; }
+    let title = title?.trim();
+    if title.is_empty() { return None; }
+    Some(MenuItem {
+        title: title.to_string(),
+        enabled: enabled.unwrap_or(true),
+        shortcut: cmd_char.filter(|c| !c.is_empty()).and_then(|c| deskhand_core::menu::shortcut_text(c, cmd_mods)),
+        // an item with a submenu has exactly one child, the menu; one without has none
+        submenu: has_children,
+        mark: mark.filter(|m| !m.is_empty()).map(String::from),
+    })
+}
+
+/// One level of a menu, each item with the element to go on from or to press.
+#[cfg(target_os = "macos")]
+type MenuLevel = Vec<(MenuItem, core_foundation::base::CFType)>;
+
+/// A reader for `menu::walk` and `menu::list`: the items of the menu bar (`None`) or of the submenu of an
+/// item, each with the element to go on from or to press. Reads only the level asked for, with one
+/// cross-process call per item.
+#[cfg(target_os = "macos")]
+fn menu_reader(app: &str) -> Result<impl FnMut(Option<&core_foundation::base::CFType>) -> Result<MenuLevel, ErrorCode>, ErrorCode> {
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::number::CFNumber;
+    use core_foundation::string::CFString;
+    let root = resolve(app, &[])?;
+    Ok(move |parent: Option<&core_foundation::base::CFType>| {
+        let container = match parent {
+            None => ax::attr(&root, "AXMenuBar").ok_or(ErrorCode::NotFound)?, // an app with no menu bar
+            Some(item) => match ax::children(item).into_iter().find(|c| ax::string_attr(c, "AXRole").as_deref() == Some("AXMenu")) {
+                Some(m) => m,
+                None => return Ok(vec![]),
+            },
+        };
+        const ATTRS: [&str; 7] = ["AXRole", "AXTitle", "AXEnabled", "AXMenuItemCmdChar", "AXMenuItemCmdModifiers", "AXMenuItemMarkChar", "AXChildren"];
+        Ok(ax::children(&container).into_iter().filter_map(|el| {
+            let v = ax::multi(&el, &ATTRS);
+            let text = |i: usize| v[i].as_ref().and_then(|x| x.downcast::<CFString>()).map(|s| s.to_string());
+            let item = menu_item_from(
+                text(0)?.as_str(), text(1).as_deref(),
+                v[2].as_ref().and_then(|x| x.downcast::<CFBoolean>()).map(bool::from),
+                text(3).as_deref(), v[4].as_ref().and_then(|x| x.downcast::<CFNumber>()).and_then(|n| n.to_i64()),
+                text(5).as_deref(),
+                v[6].as_ref().and_then(|x| x.downcast::<core_foundation::array::CFArray>()).is_some_and(|a| !a.is_empty()),
+            )?;
+            Some((item, el))
+        }).collect())
+    })
+}
+
+/// The items of one menu, reading only the menus on the way to it.
+#[cfg(target_os = "macos")]
+fn menu_list(app: &str, path: &[String]) -> Result<CapResult, ErrorCode> {
+    let mut read = menu_reader(app)?;
+    let (path, items) = deskhand_core::menu::list(path, &mut read).map_err(|e| e.code())?;
+    Ok(CapResult::Menu { path, items })
+}
+
+/// Choose a menu item with `AXPress`, without opening the menu. Refuses a disabled item, a submenu and an
+/// ambiguous title before pressing anything.
+#[cfg(target_os = "macos")]
+fn choose_menu(app: &str, path: &[String]) -> Result<Outcome, ErrorCode> {
+    let mut read = menu_reader(app)?;
+    let found = deskhand_core::menu::walk(path, deskhand_core::menu::Goal::Choose, &mut read).map_err(|e| e.code())?;
+    if !ax::press(&found.handle) { return Err(ErrorCode::Unsupported); }
+    let name = deskhand_core::menu::join(&found.path);
+    Ok(Outcome::new(format!("chose {name} without opening the menu; the effect is not read back, so read the app to check (an app that only acts on a menu choice while in front ignores it)"), false))
+}
+
 /// Clipboard text through the system's own tools (no extra dependency, the same data every app sees).
 #[cfg(target_os = "macos")]
 fn clipboard_capability(req: &Capability) -> Result<CapResult, ErrorCode> {
@@ -957,7 +1197,7 @@ fn clipboard_capability(req: &Capability) -> Result<CapResult, ErrorCode> {
             if back == *text { Ok(CapResult::Done { summary: format!("copied {} characters; read back and matches", text.chars().count()), verified: true }) }
             else { Err(ErrorCode::VerifyFailed) }
         }
-        Capability::Screenshot { .. } => Err(ErrorCode::Unsupported),
+        Capability::Screenshot { .. } | Capability::MenuList { .. } => Err(ErrorCode::Unsupported),
     }
 }
 
@@ -1162,6 +1402,8 @@ fn type_at_caret(app: &str, text: &str) -> Result<Outcome, ErrorCode> {
     if is_secure(&f.role, f.subrole.as_deref()) { return Err(ErrorCode::Unsupported); } // passwords are for the human
     yield_to_human()?;
     let old = ax::string_attr(&el, "AXValue");
+    // what Undo needs: where the control is, and the whole value before and after (only where both were read)
+    let record = |before: &str, after: &str| UndoRecord::new(element_path(&el).unwrap_or_default(), f.role.clone(), pick_label(f.title.clone(), f.description.clone()), before, after);
     // tier 1: accessibility insert, when the control exposes its value and its selection
     if let (Some(old), Some((at, len))) = (old.as_deref(), ax::selected_range(&el)) {
         if let Some(want) = splice_utf16(old, at, len, text) {
@@ -1169,7 +1411,7 @@ fn type_at_caret(app: &str, text: &str) -> Result<Outcome, ErrorCode> {
                 match ax::string_attr(&el, "AXValue") {
                     Some(v) if v == want => {
                         return Ok(Outcome::new(format!("typed {} characters at the caret; verified", text.chars().count()), true)
-                            .with_diff(snippet(old, 200), snippet(&v, 200)).with_delivery("ax"));
+                            .with_diff(snippet(old, 200), snippet(&v, 200)).with_delivery("ax").with_undo(record(old, &v)));
                     }
                     Some(v) if v != old => return Err(ErrorCode::VerifyFailed), // it changed, but not as asked
                     _ => {} // ignored: fall through to events
@@ -1204,7 +1446,7 @@ fn type_at_caret(app: &str, text: &str) -> Result<Outcome, ErrorCode> {
     let n = text.chars().count();
     match (old, new) {
         (Some(o), Some(v)) if v != o && v.contains(text.trim_end_matches(['\n', '\r'])) =>
-            Ok(Outcome::new(format!("typed {n} characters as key events; the value now contains them; verified"), true).with_diff(snippet(&o, 200), snippet(&v, 200)).with_delivery("event")),
+            Ok(Outcome::new(format!("typed {n} characters as key events; the value now contains them; verified"), true).with_diff(snippet(&o, 200), snippet(&v, 200)).with_delivery("event").with_undo(record(&o, &v))),
         (Some(_), Some(_)) => Ok(Outcome::new(format!("typed {n} characters as key events; the value does not show them (the app may have ignored background input)"), false).with_delivery("event")),
         _ => Ok(Outcome::new(format!("typed {n} characters as key events; the control has no readable value, so not read back"), false).with_delivery("event")),
     }
@@ -1250,6 +1492,316 @@ fn press_chord(app: &str, spec: &str) -> Result<Outcome, ErrorCode> {
     ).with_delivery("event");
     if let (true, Some(b), Some(a)) = (changed, before, after) { o = o.with_diff(snippet(&b, 200), snippet(&a, 200)); }
     Ok(o)
+}
+
+// ---- pointer actions --------------------------------------------------------------------------------
+//
+// Delivery is CGEvent posted to the target process (`CGEventPostToPid`), never to the HID event tap and
+// never with a cursor warp, so the real cursor is not moved by us (the cursor position is neither read nor
+// restored: there is nothing to restore). That the pid-posted events leave the real cursor where it was is
+// the documented behaviour of posting to a process; it has not been checked live in this change.
+
+/// Windows at or above this level are the system's cursor image, not content: never what a click lands on.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const CURSOR_LEVEL: i32 = 2_147_483_630;
+
+/// A window as the window server stacks them: front to back in the list that holds these.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq)]
+struct StackWin { pid: i32, layer: i32, alpha: f64, rect: Rect }
+
+/// What is topmost at a screen point.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hit {
+    /// A window of the target app.
+    Ours,
+    /// No window at all there (off every display, or only the desktop).
+    Nobody,
+    /// A window of another process is on top of any window of ours.
+    Covered(i32),
+}
+
+/// Which window is topmost at (x, y), from the window list in front-to-back order. Fully transparent,
+/// zero-size and cursor-level windows are not content and are skipped; every other window counts, whatever
+/// its layer, so a menu bar, the Dock, a notification or another app's panel in front of the point makes
+/// it `Covered`. The coordinates are untrusted model output: this is the check that a click cannot land
+/// on a window of another app.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn hit_test(stack: &[StackWin], target: i32, x: f64, y: f64) -> Hit {
+    for w in stack {
+        if w.layer >= CURSOR_LEVEL || w.alpha <= 0.0 || !w.rect.has_area() || !w.rect.contains(x, y) { continue; }
+        return if w.pid == target { Hit::Ours } else { Hit::Covered(w.pid) };
+    }
+    Hit::Nobody
+}
+
+/// Whether a kind of pointer action is only safe to send with its app in front.
+///
+/// Every kind says yes today. That is the conservative choice, because none of this could be tried live
+/// when it was written:
+/// - hover: AppKit tracking areas are made `activeInKeyWindow` or `activeInActiveApp` by almost every
+///   control, so a hover over a background app shows nothing; there is nothing to send.
+/// - click, double, triple, right click and drag: the first click on an inactive app's window is normally
+///   an activation click and is not passed to the control, and whether an event posted straight to the
+///   process is treated differently is not known.
+/// - scroll: a real wheel does scroll the window under the pointer even when its app is in the
+///   background, but whether a wheel event posted to a process does is not known.
+///
+/// To allow a kind in the background later, change this table after checking it live; the tests pin it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn pointer_needs_front(p: &Pointer) -> bool {
+    match p {
+        Pointer::Hover { .. } | Pointer::Click { .. } | Pointer::Drag { .. } | Pointer::Scroll { .. } => true,
+    }
+}
+
+/// Whether the points may be sent to: the app must be in front when its kind needs that
+/// (`foreground_required`, also when the front cannot be read), no point may be where no window is
+/// (`invalid_input`: the coordinates are wrong), and none may be under another app's window
+/// (`foreground_required`: bringing the app forward is the remedy, and we do not do it).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn pointer_gate(needs_front: bool, front: Option<i32>, target: i32, hits: &[Hit]) -> Result<(), ErrorCode> {
+    if needs_front && front != Some(target) { return Err(ErrorCode::ForegroundRequired); }
+    for h in hits {
+        match h {
+            Hit::Ours => {}
+            Hit::Nobody => return Err(ErrorCode::InvalidInput),
+            Hit::Covered(_) => return Err(ErrorCode::ForegroundRequired),
+        }
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MouseKind { Move, Down, Up, Drag }
+
+/// One synthetic mouse event.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MouseStep { kind: MouseKind, button: Button, x: f64, y: f64, click_state: i64 }
+
+/// The CGEventType number: left down 1, left up 2, right down 3, right up 4, moved 5, left dragged 6,
+/// right dragged 7.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mouse_type(kind: MouseKind, button: Button) -> u32 {
+    match (kind, button) {
+        (MouseKind::Move, _) => 5,
+        (MouseKind::Down, Button::Left) => 1,
+        (MouseKind::Up, Button::Left) => 2,
+        (MouseKind::Down, Button::Right) => 3,
+        (MouseKind::Up, Button::Right) => 4,
+        (MouseKind::Drag, Button::Left) => 6,
+        (MouseKind::Drag, Button::Right) => 7,
+    }
+}
+
+/// CGMouseButton: left 0, right 1.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn cg_button(b: Button) -> u32 { match b { Button::Left => 0, Button::Right => 1 } }
+
+/// The pointer arrives, then `count` press-and-release pairs, each carrying its click number (that number
+/// is what makes the second pair a double click).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn click_plan(x: f64, y: f64, button: Button, count: u8) -> Vec<MouseStep> {
+    let step = |kind, click_state| MouseStep { kind, button, x, y, click_state };
+    let mut v = vec![step(MouseKind::Move, 0)];
+    for n in 1..=i64::from(count) {
+        v.push(step(MouseKind::Down, n));
+        v.push(step(MouseKind::Up, n));
+    }
+    v
+}
+
+/// Points along a straight drag: enough that the app sees movement (one per 15 points, 4 to 40), the last
+/// exactly at the end.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn drag_path(from: (f64, f64), to: (f64, f64)) -> Vec<(f64, f64)> {
+    let dist = ((to.0 - from.0).powi(2) + (to.1 - from.1).powi(2)).sqrt();
+    let n = ((dist / 15.0).ceil() as usize).clamp(4, 40);
+    (1..=n).map(|i| {
+        if i == n { to } else { let t = i as f64 / n as f64; (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t) }
+    }).collect()
+}
+
+/// Arrive at the start, press, move in steps with the button held, release at the end.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn drag_plan(from: (f64, f64), to: (f64, f64)) -> Vec<MouseStep> {
+    let s = |kind, (x, y): (f64, f64), click_state| MouseStep { kind, button: Button::Left, x, y, click_state };
+    let mut v = vec![s(MouseKind::Move, from, 0), s(MouseKind::Down, from, 1)];
+    v.extend(drag_path(from, to).into_iter().map(|p| s(MouseKind::Drag, p, 1)));
+    v.push(s(MouseKind::Up, to, 1));
+    v
+}
+
+/// The most a single wheel event carries, so a long scroll is a run of small steps (an app may coalesce
+/// or ignore one huge event).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const WHEEL_CHUNK_LINES: i32 = 5;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const WHEEL_CHUNK_PIXELS: i32 = 100;
+
+/// The wheel events for a scroll: the CG unit (0 pixels, 1 lines) and (vertical, horizontal) values per
+/// event, in the CG sign convention. Our `dy` is positive when scrolling down and CG's vertical wheel is
+/// positive when scrolling up, so it is negated; the horizontal wheel is negated by the same reasoning
+/// (positive scrolls the content toward the right, i.e. the view to the left). The sum of the events is
+/// exactly the amount asked for. The signs follow Apple's documentation and have not been checked live.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn wheel_plan(dx: i32, dy: i32, unit: ScrollUnit) -> (u32, Vec<(i32, i32)>) {
+    let (units, chunk) = match unit { ScrollUnit::Pixels => (0, WHEEL_CHUNK_PIXELS), ScrollUnit::Lines => (1, WHEEL_CHUNK_LINES) };
+    let big = i64::from(dx.unsigned_abs().max(dy.unsigned_abs()));
+    let n = ((big + i64::from(chunk) - 1) / i64::from(chunk)).max(1);
+    let upto = |d: i32, i: i64| i64::from(d) * i / n;
+    let events = (1..=n).map(|i| {
+        let (sx, sy) = (upto(dx, i) - upto(dx, i - 1), upto(dy, i) - upto(dy, i - 1));
+        (-(sy as i32), -(sx as i32))
+    }).collect();
+    (units, events)
+}
+
+/// Where in the window list each on-screen window is, front to back.
+#[cfg(target_os = "macos")]
+fn window_stack() -> Vec<StackWin> { cgwin::stack() }
+
+/// The centre of the element, or a point as given; the element that was read, for a read-back.
+#[cfg(target_os = "macos")]
+fn spot_point(app: &str, s: &Spot) -> Result<((f64, f64), Option<core_foundation::base::CFType>), ErrorCode> {
+    match s {
+        Spot::Point { x, y } => Ok(((f64::from(*x), f64::from(*y)), None)),
+        Spot::Element(ElementId(id)) => {
+            let el = resolve(app, &parse_path(id).ok_or(ErrorCode::InvalidInput)?)?;
+            let f = ax::facts(&el).frame.filter(Rect::has_area).ok_or(ErrorCode::Unsupported)?; // no geometry: nothing to aim at
+            Ok(((f.x + f.w / 2.0, f.y + f.h / 2.0), Some(el)))
+        }
+    }
+}
+
+/// The scroll position of the scroll area under a point: its vertical and horizontal scroll bar values,
+/// for reading a scroll back. `None` when there is no scroll area there or it shows no bars.
+#[cfg(target_os = "macos")]
+fn scroll_position(root: &core_foundation::base::CFType, x: f64, y: f64) -> Option<(Option<f64>, Option<f64>)> {
+    use core_foundation::number::CFNumber;
+    let mut el = ax::element_at(root, x, y)?;
+    for _ in 0..20 {
+        if ax::string_attr(&el, "AXRole").as_deref() == Some("AXScrollArea") {
+            let bar = |name: &str| ax::attr(&el, name).and_then(|b| ax::attr(&b, "AXValue")).and_then(|v| v.downcast_into::<CFNumber>()).and_then(|n| n.to_f64());
+            let pos = (bar("AXVerticalScrollBar"), bar("AXHorizontalScrollBar"));
+            return (pos.0.is_some() || pos.1.is_some()).then_some(pos);
+        }
+        el = ax::attr(&el, "AXParent")?;
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn post_plan(pid: i32, plan: &[MouseStep], gap_ms: u64) -> Result<(), ErrorCode> {
+    for (i, s) in plan.iter().enumerate() {
+        if i > 0 { std::thread::sleep(std::time::Duration::from_millis(gap_ms)); }
+        if !ax::post_mouse(pid, mouse_type(s.kind, s.button), cg_button(s.button), s.x, s.y, s.click_state) { return Err(ErrorCode::Unavailable); }
+    }
+    Ok(())
+}
+
+/// The order every pointer action keeps: wait for the person to be idle, then (only then) check that the
+/// front app and the windows under the points allow it, then send. A refusal at any stage sends nothing
+/// and the later stages are not run. What the gate hands over is what is sent, so nothing read before the
+/// wait (which can be seconds) is trusted after it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn yield_then_gate_then_send<R, T>(
+    wait_for_idle: impl FnOnce() -> Result<(), ErrorCode>,
+    gate: impl FnOnce() -> Result<R, ErrorCode>,
+    send: impl FnOnce(R) -> Result<T, ErrorCode>,
+) -> Result<T, ErrorCode> {
+    wait_for_idle()?;
+    let checked = gate()?;
+    send(checked)
+}
+
+/// Click, hover, drag or scroll with synthetic mouse events posted to the app's process. The arguments
+/// and elements are resolved first (a bad id fails at once), then `yield_then_gate_then_send`. Nothing is
+/// sent unless the app is in front (see `pointer_needs_front`) and every point is in a window of that app
+/// and not under another's.
+#[cfg(target_os = "macos")]
+fn pointer_action(app: &str, p: &Pointer) -> Result<Outcome, ErrorCode> {
+    if !ax::trusted() { return Err(ErrorCode::PermissionDenied); }
+    let pid = running_pid(app).ok_or(ErrorCode::NotFound)?;
+    for s in p.spots() { spot_point(app, s)?; }
+    yield_then_gate_then_send(
+        yield_to_human,
+        || {
+            let resolved = p.spots().into_iter().map(|s| spot_point(app, s)).collect::<Result<Vec<_>, _>>()?;
+            let stack = window_stack();
+            if stack.is_empty() { return Err(ErrorCode::Unavailable); }
+            let hits: Vec<Hit> = resolved.iter().map(|((x, y), _)| hit_test(&stack, pid, *x, *y)).collect();
+            pointer_gate(pointer_needs_front(p), ax::front_pid(), pid, &hits)?;
+            Ok(resolved)
+        },
+        |resolved| send_pointer(pid, p, &resolved),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn send_pointer(pid: i32, p: &Pointer, resolved: &[((f64, f64), Option<core_foundation::base::CFType>)]) -> Result<Outcome, ErrorCode> {
+    let pause = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+    match p {
+        Pointer::Click { button, count, .. } => {
+            let ((x, y), el) = &resolved[0];
+            // a toggle has a value to read back: wait briefly for it to change, as `press` does
+            let toggle = el.as_ref().map(|e| (e, ax::facts(e))).filter(|(_, f)| TOGGLES.contains(&f.role.as_str()) && *count == 1 && *button == Button::Left);
+            post_plan(pid, &click_plan(*x, *y, *button, *count), 15)?;
+            let what = match (button, count) { (Button::Right, _) => "right-clicked", (_, 1) => "clicked", (_, 2) => "double-clicked", _ => "triple-clicked" };
+            if let Some((e, before)) = toggle {
+                let was = value_text(&before.role, None, before.value);
+                for _ in 0..4 {
+                    pause(40);
+                    let now = value_text(&before.role, None, ax::facts(e).value);
+                    if now != was {
+                        let (w, n) = (was.clone().unwrap_or_default(), now.unwrap_or_default());
+                        return Ok(Outcome::new(format!("{what} ({x:.0}, {y:.0}); value {w:?} -> {n:?}; verified"), true).with_diff(w, n).with_delivery("event"));
+                    }
+                }
+                return Ok(Outcome::new(format!("{what} ({x:.0}, {y:.0}); the toggle's value did not change (the app may have ignored the event)"), false).with_delivery("event"));
+            }
+            Ok(Outcome::new(format!("{what} ({x:.0}, {y:.0}); effect not read back"), false).with_delivery("event"))
+        }
+        Pointer::Hover { .. } => {
+            let ((x, y), _) = &resolved[0];
+            post_plan(pid, &[MouseStep { kind: MouseKind::Move, button: Button::Left, x: *x, y: *y, click_state: 0 }], 0)?;
+            Ok(Outcome::new(format!("moved the app's pointer to ({x:.0}, {y:.0}); effect not read back (the real cursor was not moved)"), false).with_delivery("event"))
+        }
+        Pointer::Drag { .. } => {
+            let (from, to) = (resolved[0].0, resolved[1].0);
+            post_plan(pid, &drag_plan(from, to), 8)?;
+            Ok(Outcome::new(format!("dragged from ({:.0}, {:.0}) to ({:.0}, {:.0}); effect not read back", from.0, from.1, to.0, to.1), false).with_delivery("event"))
+        }
+        Pointer::Scroll { dx, dy, unit, .. } => {
+            let ((x, y), _) = &resolved[0];
+            let root = ax::app_root(pid);
+            let before = root.as_ref().and_then(|r| scroll_position(r, *x, *y));
+            let (units, events) = wheel_plan(*dx, *dy, *unit);
+            for (i, (w1, w2)) in events.iter().enumerate() {
+                if i > 0 { pause(10); }
+                if !ax::post_scroll(pid, units, *w1, *w2, *x, *y) { return Err(ErrorCode::Unavailable); }
+            }
+            let amount = format!("by dx {dx} dy {dy} {}", if *unit == ScrollUnit::Lines { "lines" } else { "pixels" });
+            // scrolling animates: look a few times before saying it did not move
+            let mut after = None;
+            for _ in 0..5 {
+                pause(60);
+                after = root.as_ref().and_then(|r| scroll_position(r, *x, *y));
+                if after != before { break; }
+            }
+            Ok(match (before, after) {
+                (Some(b), Some(a)) if a != b => {
+                    let show = |p: (Option<f64>, Option<f64>)| format!("vertical {:?} horizontal {:?}", p.0, p.1);
+                    Outcome::new(format!("scrolled at ({x:.0}, {y:.0}) {amount}; the scroll position moved; verified"), true).with_diff(show(b), show(a)).with_delivery("event")
+                }
+                (Some(_), Some(_)) => Outcome::new(format!("scrolled at ({x:.0}, {y:.0}) {amount}; the scroll position did not change (at its end, or the app ignored the event)"), false).with_delivery("event"),
+                _ => Outcome::new(format!("scrolled at ({x:.0}, {y:.0}) {amount}; no scroll bar found there to read back"), false).with_delivery("event"),
+            })
+        }
+    }
 }
 
 /// The AX-only verbs of `Action::Perform`. Each says plainly what it could and could not read back.
@@ -1343,14 +1895,18 @@ fn act_ax(app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
             if !ax::set_string(&el, "AXValue", text) { return Err(ErrorCode::Unsupported); }
             match ax::string_attr(&el, "AXValue") {
                 Some(v) if v == *text => Ok(Outcome::new(format!("set {id}; verified"), true)
-                    .with_diff(snippet(&old, 200), snippet(&v, 200))),
+                    .with_diff(snippet(&old, 200), snippet(&v, 200))
+                    .with_undo(UndoRecord::new(id.clone(), f.role.clone(), pick_label(f.title.clone(), f.description.clone()), old.clone(), v.clone()))),
                 _ => Err(ErrorCode::VerifyFailed),
             }
         }
         Action::Launch { activate } => launch_app(app, *activate),
         Action::Activate => activate_app(app),
+        Action::Menu { path } => choose_menu(app, path),
+        Action::Undo => Err(ErrorCode::Unsupported), // the engine turns an undo into a write before it reaches here
         Action::TypeText(text) => type_at_caret(app, text),
         Action::Key(spec) => press_chord(app, spec),
+        Action::Pointer(p) => pointer_action(app, p),
         Action::Perform(ElementId(id), verb) => {
             let el = resolve(app, &parse_path(id).ok_or(ErrorCode::InvalidInput)?)?;
             perform_verb(&el, id, verb)
@@ -1372,11 +1928,40 @@ fn act_ax(app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
             if !inserted && !ax::set_string(&el, "AXValue", &want) { return Err(ErrorCode::Unsupported); }
             match ax::string_attr(&el, "AXValue") {
                 Some(v) if v == want => Ok(Outcome::new(format!("appended to {id}; verified"), true)
-                    .with_diff(snippet(&old, 200), snippet(&v, 200))),
+                    .with_diff(snippet(&old, 200), snippet(&v, 200))
+                    .with_undo(UndoRecord::new(id.clone(), f.role.clone(), pick_label(f.title.clone(), f.description.clone()), old.clone(), v.clone()))),
                 _ => Err(ErrorCode::VerifyFailed),
             }
         }
     }
+}
+
+/// The `doctor` lines for the macOS backend, from what was observed. Separate from the system calls so the
+/// text (what a person is told to do) is tested on every OS.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the macOS impl calls it; the tests run everywhere
+fn doctor_checks(ax_ok: bool, sr_ok: bool, front: Option<&str>, lookup: bool) -> Vec<Check> {
+    let shortcut = |name: &str| format!("shortcut: `deskhand doctor --fix`, or `open \"{}\"`", deskhand_core::settings_url(name).unwrap_or_default());
+    vec![
+        Check::new("accessibility", ax_ok,
+            if ax_ok { "granted".to_string() } else {
+                "not granted: System Settings > Privacy & Security > Accessibility, add the app running deskhand".to_string()
+            })
+            .with_fix(format!("open System Settings > Privacy & Security > Accessibility, click +, add the app that runs deskhand (your terminal, or the MCP client that launched it) and switch it on, then restart that app; {}", shortcut("accessibility"))),
+        Check::new("screen recording", sr_ok,
+            if sr_ok { "granted".to_string() } else {
+                "not granted (only needed for screenshots): System Settings > Privacy & Security > Screen Recording".to_string()
+            })
+            .with_fix(format!("open System Settings > Privacy & Security > Screen Recording and switch on the app that runs deskhand, then restart that app; {}", shortcut("screen recording"))),
+        Check::new("focus detection", front.is_some(),
+            match front {
+                Some(name) => format!("frontmost app is {name:?}"),
+                None => "could not read the frontmost app; focus-steal counts would be blind".to_string(),
+            })
+            .with_fix("grant Accessibility first (see the accessibility check), then run `deskhand doctor` again; if it still fails, log out and back in"),
+        Check::new("process lookup", lookup,
+            if lookup { "ok".to_string() } else { "could not find a Finder process".to_string() })
+            .with_fix("Finder is not running: open it with `open -a Finder` and run `deskhand doctor` again"),
+    ]
 }
 
 #[cfg(target_os = "macos")]
@@ -1463,6 +2048,20 @@ impl Platform for MacPlatform {
 
     fn frontmost(&self) -> Option<String> { frontmost_app() }
 
+    fn foreground(&self, app: &str, action: &Action) -> Foreground {
+        match action {
+            Action::Key(spec) if deskhand_core::parse_chord(spec).is_some_and(|c| needs_front(c.mods)) => match (pid_of(app), ax::front_pid()) {
+                (Some(p), Some(f)) => if p == f { Foreground::InFront } else { Foreground::NotInFront },
+                _ => Foreground::Unknown,
+            },
+            Action::Pointer(_) => match (pid_of(app), ax::front_pid()) {
+                (Some(p), Some(f)) => if p == f { Foreground::InFront } else { Foreground::NotInFront },
+                _ => Foreground::Unknown,
+            },
+            _ => Foreground::NotNeeded,
+        }
+    }
+
     fn focus_begin(&self, app: &str, seq: u64, before: Option<&str>) {
         let m = focus_monitor::get();
         m.lock().begin(seq, app, before, std::time::Instant::now());
@@ -1479,6 +2078,8 @@ impl Platform for MacPlatform {
 
     fn set_focus_restore(&self, on: bool) { focus_monitor::get().lock().set_restore(on); }
 
+    fn take_user_stop(&self) -> bool { stop_monitor::take() }
+
     /// The names on the app's bundle, so a rule written with the name a person uses also covers the
     /// process (a deny on `Microsoft Teams` must stop `MSTeams`).
     fn aliases(&self, app: &str) -> Vec<String> {
@@ -1493,6 +2094,7 @@ impl Platform for MacPlatform {
     fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
         match req {
             Capability::Screenshot { app, max_side } => screenshot_window(app, *max_side).map(CapResult::Image),
+            Capability::MenuList { app, path } => menu_list(app, path),
             _ => clipboard_capability(req),
         }
     }
@@ -1506,23 +2108,10 @@ impl Platform for MacPlatform {
         let sr_ok = ax::screen_recording();
         let lookup = pid_of("Finder").is_some();
         let front = frontmost_app();
-        vec![
-            Check::new("accessibility", ax_ok,
-                if ax_ok { "granted".into() } else {
-                    "not granted: System Settings > Privacy & Security > Accessibility, add the app running deskhand".to_string()
-                }),
-            Check::new("screen recording", sr_ok,
-                if sr_ok { "granted".into() } else {
-                    "not granted (only needed for screenshots, which arrive later): System Settings > Privacy & Security > Screen Recording".to_string()
-                }),
-            Check::new("focus detection", front.is_some(),
-                match &front {
-                    Some(name) => format!("frontmost app is {name:?}"),
-                    None => "could not read the frontmost app; focus-steal counts would be blind".to_string(),
-                }),
-            Check::new("process lookup", lookup,
-                if lookup { "ok".into() } else { "could not find a Finder process".to_string() }),
-        ]
+        let mut checks = doctor_checks(ax_ok, sr_ok, front.as_deref(), lookup);
+        checks.push(console_user_check(current_uid(), console_uid()));
+        checks.push(Check::new("user stop", true, "armed: pressing Escape twice quickly stops every action until `deskhand resume` (the key's state is polled; no event tap)"));
+        checks
     }
 }
 
@@ -1539,7 +2128,52 @@ impl Platform for MacPlatform {
 mod tests {
     use super::*;
 
+    #[test]
+    fn every_failing_doctor_check_says_what_to_do() {
+        let cs = doctor_checks(false, false, None, false);
+        assert_eq!(cs.len(), 4);
+        for c in &cs {
+            assert!(!c.ok);
+            assert!(c.fix.as_deref().is_some_and(|f| !f.is_empty()), "{} has no fix", c.name);
+        }
+        let ax = cs.iter().find(|c| c.name == "accessibility").unwrap().fix.clone().unwrap();
+        assert!(ax.contains("System Settings > Privacy & Security > Accessibility"), "{ax}");
+        assert!(ax.contains("Privacy_Accessibility"), "{ax}");
+        let sr = cs.iter().find(|c| c.name == "screen recording").unwrap().fix.clone().unwrap();
+        assert!(sr.contains("Privacy & Security > Screen Recording") && sr.contains("Privacy_ScreenCapture"), "{sr}");
+    }
+
+    #[test]
+    fn passing_doctor_checks_carry_no_fix() {
+        let cs = doctor_checks(true, true, Some("Finder"), true);
+        assert!(cs.iter().all(|c| c.ok && c.fix.is_none()));
+    }
+
     const RUNNING: [&str; 4] = ["launchd", "Mail", "Google Chrome", "-f"];
+
+    #[test]
+    fn a_menu_item_is_read_from_what_accessibility_gives() {
+        // (role, title, enabled, cmd char, cmd modifiers, mark, has children) -> the item, or None
+        let item = |role, title, enabled, ch, mods, mark, kids| menu_item_from(role, title, enabled, ch, mods, mark, kids);
+        let save = item("AXMenuItem", Some("Save As…"), Some(true), Some("S"), Some(1), None, false).unwrap();
+        assert_eq!((save.title.as_str(), save.enabled, save.shortcut.as_deref(), save.submenu, save.mark), ("Save As…", true, Some("cmd+shift+s"), false, None));
+        let disabled = item("AXMenuItem", Some("  Revert  "), Some(false), Some(""), None, Some(""), false).unwrap();
+        assert_eq!((disabled.title.as_str(), disabled.enabled, disabled.shortcut, disabled.mark), ("Revert", false, None, None));
+        let sub = item("AXMenuItem", Some("Export As"), None, None, None, None, true).unwrap();
+        assert!(sub.enabled && sub.submenu, "an item that does not say is enabled; children mean a submenu");
+        let bar = item("AXMenuBarItem", Some("File"), Some(true), None, None, None, true).unwrap();
+        assert!(bar.submenu);
+        let checked = item("AXMenuItem", Some("Wrap"), Some(true), None, None, Some("✓"), false).unwrap();
+        assert_eq!(checked.mark.as_deref(), Some("✓"));
+        let plain = item("AXMenuItem", Some("Trash"), Some(true), Some("\u{8}"), Some(0), None, false).unwrap();
+        assert_eq!(plain.shortcut.as_deref(), Some("cmd+backspace"));
+        // not items: a separator, a title of spaces, no title, and anything that is not a menu entry
+        assert!(item("AXMenuItem", Some(""), Some(true), None, None, None, false).is_none());
+        assert!(item("AXMenuItem", Some("   "), Some(true), None, None, None, false).is_none());
+        assert!(item("AXMenuItem", None, Some(true), None, None, None, false).is_none());
+        assert!(item("AXMenu", Some("File"), Some(true), None, None, None, true).is_none());
+        assert!(item("AXButton", Some("File"), Some(true), None, None, None, false).is_none());
+    }
 
     #[test]
     fn only_foreground_apps_whose_name_resolves_exactly_are_listed() {
@@ -1641,6 +2275,175 @@ mod tests {
         assert!(!needs_front(chord("ctrl+a")));
         assert!(!needs_front(chord("Left")));
         assert!(!needs_front(chord("alt+Left")));
+    }
+
+    fn win(pid: i32, layer: i32, x: f64, y: f64, w: f64, h: f64) -> StackWin { StackWin { pid, layer, alpha: 1.0, rect: Rect { x, y, w, h } } }
+
+    #[test]
+    fn the_topmost_window_at_a_point_decides() {
+        // front to back: app 2's panel over app 1's window, then app 3's big window behind
+        let stack = [win(2, 0, 100.0, 100.0, 50.0, 50.0), win(1, 0, 0.0, 0.0, 400.0, 300.0), win(3, 0, 0.0, 0.0, 2000.0, 1000.0)];
+        assert_eq!(hit_test(&stack, 1, 10.0, 10.0), Hit::Ours);
+        assert_eq!(hit_test(&stack, 1, 120.0, 120.0), Hit::Covered(2), "another app's window is on top of ours there");
+        assert_eq!(hit_test(&stack, 2, 120.0, 120.0), Hit::Ours);
+        assert_eq!(hit_test(&stack, 1, 800.0, 500.0), Hit::Covered(3), "only another app's window is there");
+        assert_eq!(hit_test(&stack, 1, 5000.0, 5000.0), Hit::Nobody);
+        assert_eq!(hit_test(&[], 1, 0.0, 0.0), Hit::Nobody);
+        // a window behind another of ours is still ours
+        let two = [win(1, 0, 0.0, 0.0, 100.0, 100.0), win(1, 0, 0.0, 0.0, 500.0, 500.0)];
+        assert_eq!(hit_test(&two, 1, 300.0, 300.0), Hit::Ours);
+    }
+
+    #[test]
+    fn window_edges_follow_screen_rules() {
+        let stack = [win(1, 0, 10.0, 20.0, 100.0, 50.0)];
+        assert_eq!(hit_test(&stack, 1, 10.0, 20.0), Hit::Ours, "left and top edges are inside");
+        assert_eq!(hit_test(&stack, 1, 109.9, 69.9), Hit::Ours);
+        assert_eq!(hit_test(&stack, 1, 110.0, 30.0), Hit::Nobody, "right edge is outside");
+        assert_eq!(hit_test(&stack, 1, 50.0, 70.0), Hit::Nobody, "bottom edge is outside");
+        assert_eq!(hit_test(&stack, 1, 9.9, 30.0), Hit::Nobody);
+        assert_eq!(hit_test(&stack, 1, -5.0, -5.0), Hit::Nobody, "negative coordinates (another display) are ordinary points");
+        let left_display = [win(1, 0, -1440.0, 0.0, 1440.0, 900.0)];
+        assert_eq!(hit_test(&left_display, 1, -700.0, 400.0), Hit::Ours);
+    }
+
+    #[test]
+    fn other_layers_cover_us_but_the_cursor_image_and_invisible_windows_do_not() {
+        // the menu bar (layer 24, owned by the window server, pid 1) is over our window at the top edge
+        let bar = [win(77, 24, 0.0, 0.0, 1440.0, 24.0), win(1, 0, 0.0, 0.0, 1440.0, 900.0)];
+        assert_eq!(hit_test(&bar, 1, 100.0, 10.0), Hit::Covered(77));
+        assert_eq!(hit_test(&bar, 1, 100.0, 100.0), Hit::Ours);
+        // a floating panel of ours above our window is ours
+        assert_eq!(hit_test(&[win(1, 3, 0.0, 0.0, 50.0, 50.0), win(1, 0, 0.0, 0.0, 500.0, 500.0)], 1, 10.0, 10.0), Hit::Ours);
+        // the system's cursor image sits above everything and is not content
+        let cursor = [win(77, CURSOR_LEVEL, 95.0, 95.0, 24.0, 24.0), win(1, 0, 0.0, 0.0, 500.0, 500.0)];
+        assert_eq!(hit_test(&cursor, 1, 100.0, 100.0), Hit::Ours);
+        assert_eq!(hit_test(&[win(77, CURSOR_LEVEL - 1, 0.0, 0.0, 500.0, 500.0), win(1, 0, 0.0, 0.0, 500.0, 500.0)], 1, 1.0, 1.0), Hit::Covered(77), "only the cursor level is skipped");
+        // fully transparent and empty windows are skipped; a faint one still counts
+        let mut clear = win(2, 0, 0.0, 0.0, 500.0, 500.0);
+        clear.alpha = 0.0;
+        assert_eq!(hit_test(&[clear.clone(), win(1, 0, 0.0, 0.0, 500.0, 500.0)], 1, 5.0, 5.0), Hit::Ours);
+        clear.alpha = 0.01;
+        assert_eq!(hit_test(&[clear, win(1, 0, 0.0, 0.0, 500.0, 500.0)], 1, 5.0, 5.0), Hit::Covered(2));
+        assert_eq!(hit_test(&[win(2, 0, 5.0, 5.0, 0.0, 100.0), win(1, 0, 0.0, 0.0, 500.0, 500.0)], 1, 5.0, 10.0), Hit::Ours);
+    }
+
+    #[test]
+    fn nothing_goes_out_unless_the_gate_says_so() {
+        use ErrorCode::*;
+        let ours = [Hit::Ours];
+        // the app in front: fine
+        assert_eq!(pointer_gate(true, Some(7), 7, &ours), Ok(()));
+        // another app in front, or no way to tell: refused
+        assert_eq!(pointer_gate(true, Some(8), 7, &ours), Err(ForegroundRequired));
+        assert_eq!(pointer_gate(true, None, 7, &ours), Err(ForegroundRequired), "an unreadable front is not a yes");
+        // a kind that does not need the front may go to a background app, but never onto another's window
+        assert_eq!(pointer_gate(false, Some(8), 7, &ours), Ok(()));
+        assert_eq!(pointer_gate(false, None, 7, &ours), Ok(()));
+        assert_eq!(pointer_gate(false, Some(8), 7, &[Hit::Covered(8)]), Err(ForegroundRequired));
+        assert_eq!(pointer_gate(true, Some(7), 7, &[Hit::Covered(8)]), Err(ForegroundRequired), "in front, but another app's window is over that point");
+        assert_eq!(pointer_gate(true, Some(7), 7, &[Hit::Nobody]), Err(InvalidInput), "no window there at all");
+        // every point of a drag is checked, not just the first
+        assert_eq!(pointer_gate(true, Some(7), 7, &[Hit::Ours, Hit::Covered(9)]), Err(ForegroundRequired));
+        assert_eq!(pointer_gate(true, Some(7), 7, &[Hit::Ours, Hit::Nobody]), Err(InvalidInput));
+        assert_eq!(pointer_gate(true, Some(7), 7, &[Hit::Ours, Hit::Ours]), Ok(()));
+        // the front is checked before the points
+        assert_eq!(pointer_gate(true, Some(8), 7, &[Hit::Nobody]), Err(ForegroundRequired));
+    }
+
+    #[test]
+    fn every_pointer_kind_needs_the_app_in_front_until_checked_live() {
+        use deskhand_core::PointerArgs;
+        let kind = |k: &str, more: &dyn Fn(&mut PointerArgs)| {
+            let mut a = PointerArgs { kind: k.into(), x: Some(5), y: Some(5), ..Default::default() };
+            more(&mut a);
+            Pointer::parse(&a).unwrap()
+        };
+        let drag = |a: &mut PointerArgs| { a.to_x = Some(9); a.to_y = Some(9); };
+        let scroll = |a: &mut PointerArgs| a.dy = Some(3);
+        let none = |_: &mut PointerArgs| {};
+        for p in [kind("click", &none), kind("double_click", &none), kind("triple_click", &none), kind("right_click", &none), kind("hover", &none), kind("drag", &drag), kind("scroll", &scroll)] {
+            assert!(pointer_needs_front(&p), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn a_click_is_a_move_then_numbered_press_release_pairs() {
+        let at = |kind, button, click_state| MouseStep { kind, button, x: 10.0, y: 20.0, click_state };
+        assert_eq!(click_plan(10.0, 20.0, Button::Left, 1), vec![at(MouseKind::Move, Button::Left, 0), at(MouseKind::Down, Button::Left, 1), at(MouseKind::Up, Button::Left, 1)]);
+        let double = click_plan(10.0, 20.0, Button::Left, 2);
+        assert_eq!(double.iter().map(|s| (s.kind, s.click_state)).collect::<Vec<_>>(),
+            [(MouseKind::Move, 0), (MouseKind::Down, 1), (MouseKind::Up, 1), (MouseKind::Down, 2), (MouseKind::Up, 2)]);
+        assert_eq!(click_plan(1.0, 1.0, Button::Left, 3).len(), 7);
+        assert!(click_plan(1.0, 1.0, Button::Right, 1).iter().all(|s| s.button == Button::Right));
+    }
+
+    #[test]
+    fn mouse_event_numbers_are_the_cg_ones() {
+        assert_eq!([MouseKind::Down, MouseKind::Up, MouseKind::Move, MouseKind::Drag].map(|k| mouse_type(k, Button::Left)), [1, 2, 5, 6]);
+        assert_eq!([MouseKind::Down, MouseKind::Up, MouseKind::Move, MouseKind::Drag].map(|k| mouse_type(k, Button::Right)), [3, 4, 5, 7]);
+        assert_eq!((cg_button(Button::Left), cg_button(Button::Right)), (0, 1));
+    }
+
+    #[test]
+    fn a_drag_presses_at_the_start_moves_with_the_button_down_and_releases_at_the_end() {
+        let plan = drag_plan((100.0, 100.0), (400.0, 100.0));
+        let first = plan.first().unwrap();
+        assert_eq!((first.kind, first.x, first.y), (MouseKind::Move, 100.0, 100.0));
+        assert_eq!((plan[1].kind, plan[1].x, plan[1].click_state), (MouseKind::Down, 100.0, 1));
+        let last = plan.last().unwrap();
+        assert_eq!((last.kind, last.x, last.y), (MouseKind::Up, 400.0, 100.0), "released exactly at the end");
+        let moves: Vec<_> = plan[2..plan.len() - 1].iter().collect();
+        assert!(moves.iter().all(|s| s.kind == MouseKind::Drag && s.button == Button::Left));
+        assert_eq!(moves.len(), 20, "one step per 15 points");
+        assert_eq!((moves.last().unwrap().x, moves.last().unwrap().y), (400.0, 100.0));
+        assert!(moves.windows(2).all(|w| w[1].x > w[0].x), "moves forward");
+        // short and very long drags still get a sane number of steps
+        assert_eq!(drag_path((0.0, 0.0), (1.0, 0.0)).len(), 4);
+        assert_eq!(drag_path((0.0, 0.0), (5000.0, 5000.0)).len(), 40);
+        assert_eq!(drag_path((50.0, 50.0), (-100.0, 10.0)).last(), Some(&(-100.0, 10.0)));
+    }
+
+    #[test]
+    fn a_scroll_is_small_wheel_steps_that_add_up_to_exactly_the_amount() {
+        let (units, ev) = wheel_plan(0, 12, ScrollUnit::Lines);
+        assert_eq!(units, 1);
+        assert_eq!(ev.len(), 3, "5 lines per event");
+        assert_eq!(ev.iter().map(|e| e.0).sum::<i32>(), -12, "down is a negative vertical wheel in CG");
+        assert!(ev.iter().all(|e| e.1 == 0));
+        let (units, ev) = wheel_plan(0, -250, ScrollUnit::Pixels);
+        assert_eq!(units, 0);
+        assert_eq!(ev.iter().map(|e| e.0).sum::<i32>(), 250, "up is positive");
+        assert_eq!(ev.len(), 3);
+        // both axes, uneven amounts
+        let (_, ev) = wheel_plan(7, -13, ScrollUnit::Lines);
+        assert_eq!((ev.iter().map(|e| e.0).sum::<i32>(), ev.iter().map(|e| e.1).sum::<i32>()), (13, -7), "right is a negative horizontal wheel");
+        assert!(ev.iter().all(|e| e.0.abs() <= WHEEL_CHUNK_LINES && e.1.abs() <= WHEEL_CHUNK_LINES));
+        // the smallest scroll is one event
+        assert_eq!(wheel_plan(1, 0, ScrollUnit::Lines), (1, vec![(0, -1)]));
+        // the largest allowed amounts stay in bounds
+        let (_, ev) = wheel_plan(0, deskhand_core::MAX_SCROLL_PIXELS, ScrollUnit::Pixels);
+        assert_eq!(ev.iter().map(|e| e.0).sum::<i32>(), -deskhand_core::MAX_SCROLL_PIXELS);
+        assert!(ev.len() <= 60);
+    }
+
+    #[test]
+    fn the_person_is_waited_for_before_anything_is_checked_or_sent() {
+        use std::cell::RefCell;
+        let log = RefCell::new(vec![]);
+        let run = |idle: Result<(), ErrorCode>, gate: Result<u8, ErrorCode>| {
+            log.borrow_mut().clear();
+            let r = yield_then_gate_then_send(
+                || { log.borrow_mut().push("idle"); idle },
+                || { log.borrow_mut().push("gate"); gate },
+                |n| { log.borrow_mut().push("send"); Ok(n) },
+            );
+            (r, log.borrow().clone())
+        };
+        assert_eq!(run(Ok(()), Ok(7)), (Ok(7), vec!["idle", "gate", "send"]), "the order is wait, check, send");
+        assert_eq!(run(Err(ErrorCode::UserActive), Ok(7)), (Err(ErrorCode::UserActive), vec!["idle"]), "a busy person: nothing is even checked");
+        assert_eq!(run(Ok(()), Err(ErrorCode::ForegroundRequired)), (Err(ErrorCode::ForegroundRequired), vec!["idle", "gate"]), "a refused point sends nothing");
+        assert_eq!(run(Ok(()), Err(ErrorCode::InvalidInput)).1, vec!["idle", "gate"]);
     }
 
     #[test]
@@ -1859,6 +2662,32 @@ mod tests {
     #[test]
     fn unknown_app_is_an_error() {
         assert!(MacPlatform.tree("NoSuchApp").is_err());
+    }
+
+    #[test]
+    fn a_different_account_is_named_as_the_cause() {
+        let c = console_user_check(Some(502), Some(501));
+        assert!(!c.ok && c.name == "user" && c.detail.contains("502") && c.detail.contains("501") && c.detail.contains("per user"), "{c:?}");
+        assert!(console_user_check(Some(501), Some(501)).ok);
+        // not knowing is not a failure: only a known mismatch is reported
+        assert!(console_user_check(None, Some(501)).ok);
+        assert!(console_user_check(Some(501), None).ok);
+        assert!(console_user_check(None, None).ok);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_escape_key_state_can_be_read_without_sending_anything() {
+        // a poll of the key's state: it may be anything (the person's hand is theirs), it must not crash
+        let _ = ax::escape_down();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_stop_watcher_starts_and_reports_nothing_without_a_double_press() {
+        assert!(!stop_monitor::take());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!stop_monitor::take());
     }
 
     #[test]

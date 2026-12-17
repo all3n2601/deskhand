@@ -24,6 +24,17 @@ pub enum ErrorCode {
     /// The person is using the keyboard or mouse, so input was held back and then given up on rather than
     /// interleaved with theirs. Nothing was sent.
     UserActive,
+    /// The app's state, or the state this session last left it in, does not allow the action, so nothing
+    /// was changed: a disabled menu item, or an undo of a value that has changed since.
+    Conflict,
+    /// The person pressed Escape twice: every action is refused until they resume (`deskhand resume`).
+    /// Reads still work. Nothing was done.
+    Stopped,
+    /// The risky-action gate is on and the element's label means Send, Delete, Buy ... Nothing was done.
+    RiskyBlocked,
+    /// This session is over a budget (actions or bytes read per minute, focus steals). The message says
+    /// when to retry, or that waiting will not help. Nothing was done.
+    RateLimited,
 }
 
 impl ErrorCode {
@@ -42,6 +53,10 @@ impl ErrorCode {
             Self::NoSession => "no_session",
             Self::Timeout => "timeout",
             Self::UserActive => "user_active",
+            Self::Conflict => "conflict",
+            Self::Stopped => "stopped",
+            Self::RiskyBlocked => "risky_blocked",
+            Self::RateLimited => "rate_limited",
         }
     }
 
@@ -61,6 +76,10 @@ impl ErrorCode {
             "no_session" => Self::NoSession,
             "timeout" => Self::Timeout,
             "user_active" => Self::UserActive,
+            "conflict" => Self::Conflict,
+            "stopped" => Self::Stopped,
+            "risky_blocked" => Self::RiskyBlocked,
+            "rate_limited" => Self::RateLimited,
             _ => return None,
         })
     }
@@ -84,7 +103,8 @@ mod tests {
             ErrorCode::PolicyBlocked, ErrorCode::PermissionDenied, ErrorCode::ForegroundRequired,
             ErrorCode::NotFound, ErrorCode::Unsupported, ErrorCode::VerifyFailed,
             ErrorCode::InvalidInput, ErrorCode::Unavailable, ErrorCode::Locked, ErrorCode::NoLease,
-            ErrorCode::NoSession, ErrorCode::Timeout, ErrorCode::UserActive,
+            ErrorCode::NoSession, ErrorCode::Timeout, ErrorCode::UserActive, ErrorCode::Conflict,
+            ErrorCode::Stopped, ErrorCode::RiskyBlocked, ErrorCode::RateLimited,
         ] {
             assert_eq!(ErrorCode::from_code(c.as_str()), Some(c));
         }

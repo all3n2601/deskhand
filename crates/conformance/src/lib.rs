@@ -1,0 +1,172 @@
+//! Conformance suite: the same scenarios, written once, run against every backend (R5.1).
+//!
+//! A scenario is a function over a [`Backend`], which hands out fresh [`Subject`]s: an engine over the
+//! backend's version of one fixture app (see `docs/conformance.md`). Scenarios only speak `Api`, so
+//! nothing in them knows which operating system is underneath. A backend states what it supports in
+//! [`Caps`]; a scenario then asserts the feature **works** when it is claimed and is refused with
+//! `unsupported` when it is not. Nothing is skipped, so a gap is a line in the table, not a silence.
+//!
+//! No real app is touched: the backends here run over in-memory trees (`FakePlatform`, and the Linux and
+//! Windows models over their mocks). A real backend adds a rig of its own; see [`rigs`].
+use deskhand_core::{Api, ErrorCode, Policy};
+
+pub mod rigs;
+pub mod scenarios;
+
+/// The name of the fixture app every rig exposes.
+pub const APP: &str = "Fixture";
+
+/// What a backend supports. Every field is asserted both ways by the scenarios.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caps {
+    /// The tree shows `"true"`/`"false"` as the value of a check box.
+    pub checkbox_state: bool,
+    /// Pressing a toggle reads the new state back, so the outcome is `verified`.
+    pub press_verified: bool,
+    /// Pressing something with no action (a label) is refused (`unsupported`); where false, the backend
+    /// accepts any press.
+    pub refuses_inert_press: bool,
+    /// `append_text` works and is verified by a read-back.
+    pub append_text: bool,
+    /// `set_value` works and is verified by a read-back.
+    pub set_value: bool,
+    /// `type_text` (text at the caret).
+    pub type_text: bool,
+    /// `press_key`.
+    pub key: bool,
+    /// `perform` (focus, scroll to visible, ...).
+    pub perform: bool,
+    /// Password fields are recognised: never read, never written.
+    pub secure_fields: bool,
+    /// Nodes carry `bounds`.
+    pub bounds: bool,
+    /// The compact view leaves out what is outside the window or scrolled out of a scroll area.
+    pub offscreen_pruning: bool,
+    /// An open sheet or popover narrows the compact view to itself.
+    pub dialog_scoping: bool,
+}
+
+impl Caps {
+    /// The capabilities as `(name, supported)` rows, for the table.
+    pub fn rows(&self) -> [(&'static str, bool); 12] {
+        [
+            ("checkbox_state", self.checkbox_state),
+            ("press_verified", self.press_verified),
+            ("refuses_inert_press", self.refuses_inert_press),
+            ("append_text", self.append_text),
+            ("set_value", self.set_value),
+            ("type_text", self.type_text),
+            ("key", self.key),
+            ("perform", self.perform),
+            ("secure_fields", self.secure_fields),
+            ("bounds", self.bounds),
+            ("offscreen_pruning", self.offscreen_pruning),
+            ("dialog_scoping", self.dialog_scoping),
+        ]
+    }
+}
+
+/// How a scenario wants its subject set up.
+#[derive(Debug, Clone)]
+pub struct Opts {
+    pub policy: Policy,
+    pub self_heal: bool,
+    /// Make every write silently do nothing, so a read-back cannot match.
+    pub lossy_writes: bool,
+}
+
+impl Default for Opts {
+    fn default() -> Self { Self { policy: Policy::deny(vec![]), self_heal: false, lossy_writes: false } }
+}
+
+/// An engine over a backend's fixture, plus the two things a scenario needs to do to the app itself.
+pub trait Subject: Api {
+    /// The app inserts a static text "Banner" as the first child of the main window, so every id after it
+    /// moves down by one.
+    fn shift_ui(&mut self);
+    /// The app opens a dialog "Confirm" (with an "OK" button) over the main window, in the backend's own
+    /// terms: a sheet where the backend has the notion, otherwise just another window.
+    fn open_dialog(&mut self);
+}
+
+/// A backend under test.
+pub trait Backend {
+    fn name(&self) -> &'static str;
+    fn caps(&self) -> Caps;
+    /// A fresh subject: the fixture in its starting state.
+    fn subject(&self, opts: Opts) -> Box<dyn Subject>;
+}
+
+/// `Ok` when a scenario holds, otherwise what was wrong.
+pub type Check = Result<(), String>;
+
+pub struct Scenario {
+    pub name: &'static str,
+    /// What the scenario asserts, for the report.
+    pub claim: &'static str,
+    pub run: fn(&dyn Backend) -> Check,
+}
+
+/// Turn an engine error into a scenario failure that says what was being done.
+pub trait Must<T> {
+    fn must(self, what: &str) -> Result<T, String>;
+    /// The call must fail with exactly this code.
+    fn must_fail(self, code: ErrorCode, what: &str) -> Check;
+}
+
+impl<T: std::fmt::Debug> Must<T> for Result<T, ErrorCode> {
+    fn must(self, what: &str) -> Result<T, String> { self.map_err(|e| format!("{what}: failed with {e}")) }
+    fn must_fail(self, code: ErrorCode, what: &str) -> Check {
+        match self {
+            Err(e) if e == code => Ok(()),
+            Err(e) => Err(format!("{what}: expected {code}, got {e}")),
+            Ok(v) => Err(format!("{what}: expected {code}, but it succeeded with {v:?}")),
+        }
+    }
+}
+
+/// Fail the scenario unless `cond`.
+#[macro_export]
+macro_rules! ensure {
+    ($cond:expr, $($arg:tt)+) => { if !$cond { return Err(format!($($arg)+)); } };
+}
+
+/// Fail the scenario unless the two are equal.
+#[macro_export]
+macro_rules! ensure_eq {
+    ($left:expr, $right:expr, $($arg:tt)+) => {{
+        let (l, r) = (&$left, &$right);
+        if l != r { return Err(format!("{}: expected {:?}, got {:?}", format!($($arg)+), r, l)); }
+    }};
+}
+
+/// Run every scenario against `b`: `(scenario, result)` in order.
+pub fn run_all(b: &dyn Backend) -> Vec<(&'static Scenario, Check)> {
+    scenarios::ALL.iter().map(|s| (s, (s.run)(b))).collect()
+}
+
+/// A markdown results table: one row per scenario, one column per backend, then the capability table.
+pub fn report(backends: &[&dyn Backend]) -> String {
+    let results: Vec<_> = backends.iter().map(|b| run_all(*b)).collect();
+    let mut out = String::from("| scenario |");
+    for b in backends { out.push_str(&format!(" {} |", b.name())); }
+    out.push_str("\n|---|");
+    for _ in backends { out.push_str("---|"); }
+    out.push('\n');
+    for (i, s) in scenarios::ALL.iter().enumerate() {
+        out.push_str(&format!("| {} |", s.name));
+        for r in &results { out.push_str(if r[i].1.is_ok() { " pass |" } else { " FAIL |" }); }
+        out.push('\n');
+    }
+    out.push_str("\n| capability |");
+    for b in backends { out.push_str(&format!(" {} |", b.name())); }
+    out.push_str("\n|---|");
+    for _ in backends { out.push_str("---|"); }
+    out.push('\n');
+    for (i, (cap, _)) in backends[0].caps().rows().iter().enumerate() {
+        out.push_str(&format!("| {cap} |"));
+        for b in backends { out.push_str(if b.caps().rows()[i].1 { " yes |" } else { " unsupported |" }); }
+        out.push('\n');
+    }
+    out
+}

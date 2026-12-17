@@ -1,6 +1,7 @@
 //! Requests that are not an action on one element and answer with text or a picture instead of an
 //! `Outcome`: the clipboard and window screenshots. One call (`Api::capability`) carries them all, so a
 //! new kind of request does not need a new method on every layer.
+use crate::snippet;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -11,12 +12,16 @@ pub enum Capability {
     /// The main window of `app`, captured on its own (what is in front of it, or behind it, is not in the
     /// picture), scaled so its longer side is at most `max_side` pixels.
     Screenshot { app: String, max_side: Option<u32> },
+    /// The items of one menu of `app`, read on its own: `path` is the titles that lead to it (`["File"]`,
+    /// `["File", "Export As"]`; none is the menu bar's own items). Only the menus on the path are read,
+    /// each once, never the whole bar. A read, so it needs no lease; the policy for `app` applies.
+    MenuList { app: String, #[serde(default)] path: Vec<String> },
 }
 
 impl Capability {
     /// The app a request is about, for the policy; the clipboard belongs to no app.
     pub fn app(&self) -> Option<&str> {
-        match self { Capability::Screenshot { app, .. } => Some(app), _ => None }
+        match self { Capability::Screenshot { app, .. } | Capability::MenuList { app, .. } => Some(app), _ => None }
     }
 
     /// A line for the audit log. Never the text itself.
@@ -25,6 +30,7 @@ impl Capability {
             Capability::ClipboardRead => "clipboard_read".into(),
             Capability::ClipboardWrite { text } => format!("clipboard_write ({} chars)", text.chars().count()),
             Capability::Screenshot { max_side, .. } => format!("screenshot (max side {})", max_side.map_or("default".to_string(), |m| m.to_string())),
+            Capability::MenuList { path, .. } => format!("menu_list {}", if path.is_empty() { "(menu bar)".to_string() } else { crate::menu::join(&path.iter().map(|t| snippet(t, 60)).collect::<Vec<_>>()) }),
         }
     }
 }
@@ -52,6 +58,8 @@ pub enum CapResult {
     Text { text: String },
     Done { summary: String, verified: bool },
     Image(Image),
+    /// A menu's items (see `Capability::MenuList`), with the canonical titles of the path that was read.
+    Menu { path: Vec<String>, items: Vec<crate::MenuItem> },
 }
 
 /// Who may use the clipboard through this engine. Off unless the person who started it says otherwise,
@@ -129,5 +137,13 @@ mod tests {
         let j = serde_json::to_string(&Capability::Screenshot { app: "TextEdit".into(), max_side: Some(800) }).unwrap();
         assert_eq!(j, r#"{"type":"screenshot","app":"TextEdit","max_side":800}"#);
         assert_eq!(serde_json::from_str::<Capability>(r#"{"type":"clipboard_read"}"#).unwrap(), Capability::ClipboardRead);
+        let j = serde_json::to_string(&Capability::MenuList { app: "TextEdit".into(), path: vec!["File".into()] }).unwrap();
+        assert_eq!(j, r#"{"type":"menu_list","app":"TextEdit","path":["File"]}"#);
+        assert_eq!(serde_json::from_str::<Capability>(r#"{"type":"menu_list","app":"A"}"#).unwrap(), Capability::MenuList { app: "A".into(), path: vec![] }, "no path is the menu bar");
+        let r = CapResult::Menu { path: vec!["File".into()], items: vec![crate::MenuItem::new("Save").with_shortcut("cmd+s")] };
+        assert_eq!(serde_json::to_string(&r).unwrap(), r#"{"type":"menu","path":["File"],"items":[{"title":"Save","enabled":true,"shortcut":"cmd+s"}]}"#);
+        assert_eq!(serde_json::from_str::<CapResult>(&serde_json::to_string(&r).unwrap()).unwrap(), r);
+        assert_eq!(Capability::MenuList { app: "A".into(), path: vec![] }.app(), Some("A"));
+        assert_eq!(Capability::MenuList { app: "A".into(), path: vec!["File".into(), "Open Recent".into()] }.describe(), "menu_list File > Open Recent");
     }
 }

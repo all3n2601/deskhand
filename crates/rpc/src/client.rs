@@ -1,6 +1,6 @@
 use crate::protocol::{wire_action, APP_ERROR, INVALID_PARAMS, PROTOCOL_VERSION};
 use crate::transport::Stream;
-use deskhand_core::{Action, Api, Check, ErrorCode, Event, EventKind, Metrics, Node, Outcome};
+use deskhand_core::{Action, Api, Base, Check, ErrorCode, Event, EventKind, Metrics, Node, Outcome, Recv, SettleConfig, SettleReport, Settler, TreeRead, TreeReadWire};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
@@ -38,6 +38,8 @@ pub struct Client {
     /// again, it will not act on it. Otherwise a stale id from before the break would be used as it is.
     reconnected: bool,
     read_since_reconnect: HashSet<String>,
+    /// `error.data.detail` of the last failed call (see `Api::error_detail`).
+    last_detail: Option<String>,
 }
 
 #[derive(Clone)]
@@ -61,7 +63,18 @@ impl Client {
         Ok(c)
     }
 
+    /// Connect without opening a session, for the one call that is the person's rather than an agent's:
+    /// `resume` (lifting a stop). The daemon refuses it on a connection that has a session, which is how an
+    /// agent's MCP bridge always connects. Every other call on this connection says `no_session`.
+    pub fn connect_bare(path: &Path) -> Result<Self, ErrorCode> {
+        Self::open_inner(path, "", None, &[], false)
+    }
+
     fn open(path: &Path, name: &str, allow: Option<&[String]>, deny: &[String]) -> Result<Self, ErrorCode> {
+        Self::open_inner(path, name, allow, deny, true)
+    }
+
+    fn open_inner(path: &Path, name: &str, allow: Option<&[String]>, deny: &[String], session: bool) -> Result<Self, ErrorCode> {
         let stream = Stream::connect(path).map_err(|_| ErrorCode::Unavailable)?;
         let writer = stream.try_clone().map_err(|_| ErrorCode::Unavailable)?;
         let (resp_tx, responses) = channel();
@@ -80,9 +93,9 @@ impl Client {
                 }
             }
         });
-        let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new(), target: None, broken: false, reconnected: false, read_since_reconnect: HashSet::new() };
+        let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new(), target: None, broken: false, reconnected: false, read_since_reconnect: HashSet::new(), last_detail: None };
         c.call("hello", json!({"protocol_version": PROTOCOL_VERSION}))?;
-        c.call("session.open", json!({"name": name, "allow": allow, "deny": deny}))?;
+        if session { c.call("session.open", json!({"name": name, "allow": allow, "deny": deny}))?; }
         Ok(c)
     }
 
@@ -127,6 +140,7 @@ impl Client {
 
     fn call_inner(&mut self, method: &str, params: Value) -> Result<Value, (ErrorCode, Option<String>)> {
         let unavailable = (ErrorCode::Unavailable, None);
+        self.last_detail = None;
         if self.broken { self.reconnect().map_err(|c| (c, None))?; }
         let mut id = self.next_id;
         self.next_id += 1;
@@ -152,6 +166,7 @@ impl Client {
             }
         };
         if let Some(e) = resp.get("error") {
+            self.last_detail = e["data"]["detail"].as_str().map(String::from);
             return Err((decode_error(e), e["message"].as_str().map(String::from)));
         }
         resp.get("result").cloned().ok_or(unavailable)
@@ -171,6 +186,27 @@ impl Client {
     /// Wait up to `timeout` for the next event. `None` on timeout or if the connection closed.
     pub fn next_event(&mut self, timeout: Duration) -> Option<ClientEvent> {
         self.events.recv_timeout(timeout).ok()
+    }
+
+    /// Wait up to `timeout` for the next event of this subscription, skipping others (an earlier
+    /// subscription's late events). A connection that closed answers `Closed` at once.
+    fn recv_for(&mut self, sub: &str, timeout: Duration) -> Recv {
+        let t0 = std::time::Instant::now();
+        loop {
+            let left = timeout.saturating_sub(t0.elapsed());
+            match self.events.recv_timeout(left) {
+                Ok(e) if e.subscription == sub => return Recv::Event(e.event),
+                Ok(_) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Recv::Timeout,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Recv::Closed,
+            }
+        }
+    }
+
+    /// Subscribe for a settle, or `None` where the daemon cannot (or will not) say.
+    fn settle_subscription(&mut self, app: &str) -> Option<String> {
+        if self.broken { return None; }
+        self.subscribe(app, None).ok()
     }
 
     fn typed<T: serde::de::DeserializeOwned>(&mut self, method: &str, params: Value) -> Result<T, ErrorCode> {
@@ -213,6 +249,24 @@ impl Api for Client {
         Ok(if menus { t } else { t.compact() })
     }
 
+    fn tree_read(&mut self, app: &str, menus: bool, since: Option<Base>) -> Result<TreeRead, ErrorCode> {
+        let mut params = json!({"app": app, "menus": menus, "versioned": true});
+        match since {
+            Some(Base::Version(v)) => params["since"] = json!(v),
+            Some(Base::Latest) => params["since_latest"] = json!(true),
+            None => {}
+        }
+        let v = self.call("tree", params)?;
+        self.read_since_reconnect.insert(app.to_string());
+        // a daemon older than this one ignores the extra params and sends the bare tree: no numbers, no deltas
+        if v.get("role").is_some() {
+            let t: Node = serde_json::from_value(v).map_err(|_| ErrorCode::Unavailable)?;
+            return Ok(TreeRead::Full { version: None, tree: if menus { t } else { t.compact() } });
+        }
+        let wire: TreeReadWire = serde_json::from_value(v).map_err(|_| ErrorCode::Unavailable)?;
+        wire.into_read().ok_or(ErrorCode::Unavailable)
+    }
+
     /// Takes the lease on first use and retakes it once if it expired. The lease
     /// is held until `release` or until this client disconnects.
     fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
@@ -234,7 +288,42 @@ impl Api for Client {
         }
     }
 
+    /// A dry run: reads, takes no lease and changes nothing.
+    fn plan(&mut self, app: &str, action: &Action) -> Result<deskhand_core::Plan, ErrorCode> {
+        self.typed("plan", json!({"app": app, "action": wire_action(action)}))
+    }
+
+    /// The subscription is opened here, over the same socket, before the action; the daemon needs no
+    /// new method for it.
+    fn act_settled(&mut self, app: &str, action: &Action, cfg: &SettleConfig) -> Result<(Outcome, SettleReport), ErrorCode> {
+        if cfg.is_off() { return self.act(app, action).map(|o| (o, SettleReport::off())); }
+        let Some(sub) = self.settle_subscription(app) else {
+            return self.act(app, action).map(|o| (o, SettleReport::unsupported(cfg)));
+        };
+        let mut s = Settler::new(*cfg);
+        s.baseline(|d| self.recv_for(&sub, d));
+        let r = self.act(app, action);
+        let r = match r {
+            Ok(o) => Ok((o, s.wait(|d| self.recv_for(&sub, d)))),
+            Err(e) => Err(e),
+        };
+        let _ = self.unsubscribe(&sub);
+        r
+    }
+
+    fn settle(&mut self, app: &str, cfg: &SettleConfig) -> Result<SettleReport, ErrorCode> {
+        if cfg.is_off() { return Ok(SettleReport::off()); }
+        let Some(sub) = self.settle_subscription(app) else { return Ok(SettleReport::unsupported(cfg)) };
+        let mut s = Settler::new(*cfg);
+        s.baseline(|d| self.recv_for(&sub, d));
+        let report = s.wait(|d| self.recv_for(&sub, d));
+        let _ = self.unsubscribe(&sub);
+        Ok(report)
+    }
+
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { self.typed("diagnostics", Value::Null) }
+    fn resume(&mut self) -> Result<(), ErrorCode> { self.call("resume", Value::Null).map(|_| ()) }
+    fn error_detail(&mut self) -> Option<String> { self.last_detail.take() }
 
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { self.typed("metrics", Value::Null) }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { self.typed("apps", Value::Null) }

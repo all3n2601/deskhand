@@ -1,4 +1,5 @@
-use crate::{snippet, Action, Check, ElementId, ErrorCode, Event, EventKind, EventSink, FocusEvent, Node, Outcome, Platform, Subscription};
+use crate::menu::{self, Goal};
+use crate::{snippet, Action, Check, ElementId, ErrorCode, Event, EventKind, EventSink, FocusEvent, Foreground, MenuItem, Node, Outcome, Platform, Subscription, UndoRecord};
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
@@ -25,6 +26,22 @@ impl FakeBus {
     pub fn subscriber_count(&self) -> usize { self.sinks.lock().unwrap_or_else(|p| p.into_inner()).len() }
 }
 
+/// One entry of the fake app's menu bar: an item, or (with `children`) a menu.
+#[derive(Debug, Clone)]
+pub struct FakeMenu {
+    pub item: MenuItem,
+    pub children: Vec<FakeMenu>,
+}
+
+impl FakeMenu {
+    pub fn item(title: &str) -> Self { Self { item: MenuItem::new(title), children: vec![] } }
+    /// A menu (or a submenu) holding `children`.
+    pub fn menu(title: &str, children: Vec<FakeMenu>) -> Self { Self { item: MenuItem::new(title).with_submenu(), children } }
+    pub fn disabled(mut self) -> Self { self.item.enabled = false; self }
+    pub fn shortcut(mut self, s: &str) -> Self { self.item.shortcut = Some(s.into()); self }
+    pub fn mark(mut self, m: &str) -> Self { self.item.mark = Some(m.into()); self }
+}
+
 /// Scripted in-memory backend: a single app with a window, a button and a text
 /// area. Used by tests today; becomes the deterministic replay backend in M3.
 pub struct FakePlatform {
@@ -40,6 +57,8 @@ pub struct FakePlatform {
     late_phase: std::cell::Cell<u8>,
     /// Simulate a control that ignores writes (read-back will not match).
     pub corrupt_writes: bool,
+    /// Simulate a backend that cannot deliver events (`subscribe` says unsupported).
+    pub no_events: bool,
     bus: FakeBus,
     /// Clicking `.0` appends `.2` to the text control `.1` (a scripted app behavior).
     click_effects: Vec<(String, String, String)>,
@@ -47,6 +66,10 @@ pub struct FakePlatform {
     named_effects: Vec<(String, String, String)>,
     /// After this many successful actions, change the UI once: (acts to wait for, change).
     drift: RefCell<Option<Drift>>,
+    /// Like `drift`, but counted in tree reads: the change happens as the n-th read is served (so that
+    /// read already shows it). For tests of waiting on a UI that changes by itself.
+    read_drift: RefCell<Option<Drift>>,
+    reads_done: std::cell::Cell<usize>,
     acts_done: std::cell::Cell<usize>,
     /// Focus events the fake will report, and what the engine told it (for tests).
     focus_script: RefCell<Vec<FocusEvent>>,
@@ -60,6 +83,17 @@ pub struct FakePlatform {
     own_name: Option<String>,
     clipboard: RefCell<String>,
     launched: std::cell::Cell<bool>,
+    /// The menu bar (see `with_menus`).
+    menus: Vec<FakeMenu>,
+    /// Every menu level read, as the path of the menu (empty = the bar), in order: shows that only the menus
+    /// asked for are read.
+    pub menu_reads: RefCell<Vec<Vec<usize>>>,
+    /// The menu items chosen, as the canonical titles.
+    pub chosen_menus: RefCell<Vec<Vec<String>>>,
+    /// The title paths `Action::Menu` was asked for, as given (a refused one too).
+    pub menu_requests: RefCell<Vec<Vec<String>>>,
+    /// What `take_user_stop` will report next: the person pressed Escape twice.
+    stop_pending: std::cell::Cell<bool>,
 }
 
 impl FakePlatform {
@@ -78,22 +112,36 @@ impl FakePlatform {
             late_steal_focus: false,
             late_phase: std::cell::Cell::new(0),
             corrupt_writes: false,
+            no_events: false,
             bus: FakeBus::default(),
             click_effects: vec![],
             named_effects: vec![],
             drift: RefCell::new(None),
+            read_drift: RefCell::new(None),
+            reads_done: std::cell::Cell::new(0),
             acts_done: std::cell::Cell::new(0),
             aliases: vec![],
             launch_alias: None,
             own_name: None,
             clipboard: RefCell::new(String::new()),
             launched: std::cell::Cell::new(false),
+            menus: vec![],
+            menu_reads: RefCell::new(vec![]),
+            chosen_menus: RefCell::new(vec![]),
+            menu_requests: RefCell::new(vec![]),
+            stop_pending: std::cell::Cell::new(false),
             focus_script: RefCell::new(vec![]),
             focus_calls: RefCell::new(vec![]),
             focus_ends: std::cell::Cell::new(0),
             focus_restore_set: std::cell::Cell::new(None),
         }
     }
+
+    /// Put `name` in front (as the person switching apps would).
+    pub fn set_frontmost(&self, name: &str) { *self.frontmost.borrow_mut() = Some(name.to_string()); }
+
+    /// Make the next `take_user_stop` say the person pressed Escape twice.
+    pub fn press_escape_twice(&self) { self.stop_pending.set(true); }
 
     /// Have the fake's focus watch report this the next time the engine asks.
     pub fn queue_focus_event(&self, e: FocusEvent) { self.focus_script.borrow_mut().push(e); }
@@ -123,14 +171,36 @@ impl FakePlatform {
         self
     }
 
+    /// When the `n`-th tree read is served, run `change` on the tree once (the UI changes while an agent waits).
+    pub fn drift_on_read(self, n: usize, change: impl Fn(&mut Node) + Send + 'static) -> Self {
+        *self.read_drift.borrow_mut() = Some((n, Box::new(change)));
+        self
+    }
+
     /// Make clicking `button_id` append `text` to the text control `target_id`.
     pub fn on_click(mut self, button_id: &str, target_id: &str, text: &str) -> Self {
         self.click_effects.push((button_id.into(), target_id.into(), text.into()));
         self
     }
 
+    /// Give the fake app a menu bar. Menus are not part of its tree (a real app's are, but closed); they
+    /// answer `Capability::MenuList` and `Action::Menu`.
+    pub fn with_menus(mut self, menus: Vec<FakeMenu>) -> Self { self.menus = menus; self }
+
+    /// The menu level at `at` (indexes from the bar), recorded as read.
+    fn menu_level(&self, at: &[usize]) -> Result<Vec<(MenuItem, Vec<usize>)>, ErrorCode> {
+        let mut level = &self.menus;
+        for &i in at { level = &level.get(i).ok_or(ErrorCode::NotFound)?.children; }
+        self.menu_reads.borrow_mut().push(at.to_vec());
+        Ok(level.iter().enumerate().map(|(i, m)| { let mut p = at.to_vec(); p.push(i); (m.item.clone(), p) }).collect())
+    }
+
     /// Handle for emitting events from outside the platform.
     pub fn bus(&self) -> FakeBus { self.bus.clone() }
+
+    /// Change the UI now, as if the app did it on its own (the conformance suite moves things under an
+    /// agent this way). End with `assign_ids` if the change moves nodes.
+    pub fn edit_tree(&self, change: impl FnOnce(&mut Node)) { change(&mut self.tree.borrow_mut()); }
 }
 
 impl Platform for FakePlatform {
@@ -140,6 +210,7 @@ impl Platform for FakePlatform {
     fn focus_end(&self) { self.focus_ends.set(self.focus_ends.get() + 1); }
     fn focus_events(&self) -> Vec<FocusEvent> { std::mem::take(&mut *self.focus_script.borrow_mut()) }
     fn set_focus_restore(&self, on: bool) { self.focus_restore_set.set(Some(on)); }
+    fn take_user_stop(&self) -> bool { self.stop_pending.replace(false) }
 
     fn capability(&self, req: &crate::Capability) -> Result<crate::CapResult, ErrorCode> {
         use crate::{CapResult, Capability, Image};
@@ -149,12 +220,31 @@ impl Platform for FakePlatform {
                 *self.clipboard.borrow_mut() = text.clone();
                 Ok(CapResult::Done { summary: format!("copied {} characters", text.chars().count()), verified: true })
             }
+            Capability::MenuList { app, path } => {
+                if *app != self.app { return Err(ErrorCode::NotFound); }
+                let (path, items) = menu::list(path, |h: Option<&Vec<usize>>| self.menu_level(h.map_or(&[][..], |v| v.as_slice()))).map_err(|e| e.code())?;
+                Ok(CapResult::Menu { path, items })
+            }
             Capability::Screenshot { app, .. } => {
                 if *app != self.app { return Err(ErrorCode::NotFound); }
                 // a 1x1 transparent PNG
                 Ok(CapResult::Image(Image { width_px: 1, height_px: 1, origin_x: 10.0, origin_y: 20.0, width_pt: 400.0, height_pt: 300.0, scale: 1.0, title: "fake".into(),
                     png_b64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==".into() }))
             }
+        }
+    }
+
+    /// Like the macOS backend for a plan: a `cmd` chord is handled by the front app's menu bar. (`act` does
+    /// not refuse it here: the fake only forecasts.)
+    fn foreground(&self, app: &str, action: &Action) -> Foreground {
+        match action {
+            Action::Key(spec) if crate::parse_chord(spec).is_some_and(|c| c.mods.cmd) => {
+                if self.frontmost.borrow().as_deref() == Some(app) { Foreground::InFront } else { Foreground::NotInFront }
+            }
+            Action::Pointer(_) => {
+                if self.frontmost.borrow().as_deref() == Some(app) { Foreground::InFront } else { Foreground::NotInFront }
+            }
+            _ => Foreground::NotNeeded,
         }
     }
 
@@ -172,6 +262,11 @@ impl Platform for FakePlatform {
 
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
         if app != self.app { return Err(ErrorCode::NotFound); }
+        self.reads_done.set(self.reads_done.get() + 1);
+        let due = self.read_drift.borrow().as_ref().is_some_and(|(n, _)| self.reads_done.get() >= *n);
+        if due {
+            if let Some((_, change)) = self.read_drift.borrow_mut().take() { change(&mut self.tree.borrow_mut()); }
+        }
         Ok(self.tree.borrow().clone())
     }
 
@@ -191,6 +286,7 @@ impl Platform for FakePlatform {
 
     fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
         if app != self.app { return Err(ErrorCode::NotFound); }
+        if self.no_events { return Err(ErrorCode::Unsupported); }
         let id = { let mut n = self.bus.next.lock().unwrap_or_else(|p| p.into_inner()); *n += 1; *n };
         self.bus.sinks.lock().unwrap_or_else(|p| p.into_inner()).push((id, app.to_string(), sink));
         let sinks = Arc::clone(&self.bus.sinks);
@@ -229,6 +325,12 @@ impl FakePlatform {
         match action {
             Action::Click(ElementId(id)) => {
                 tree.find_by_id(id).ok_or(ErrorCode::NotFound)?;
+                // a checkbox with a "true"/"false" value flips, and the fake reads it back, like macOS does
+                if let Some(n) = tree.find_by_id_mut(id).filter(|n| n.role == "AXCheckBox" && matches!(n.value.as_deref(), Some("true" | "false"))) {
+                    let (was, now) = if n.value.as_deref() == Some("true") { ("true", "false") } else { ("false", "true") };
+                    n.value = Some(now.to_string());
+                    return Ok(Outcome::new(format!("pressed {id}; value {was:?} -> {now:?}; verified"), true).with_diff(was, now));
+                }
                 let clicked_title = tree.find_by_id(id).map(|n| n.title.clone()).unwrap_or_default();
                 for (button, target, text) in self.named_effects.iter().filter(|(b, _, _)| *b == clicked_title) {
                     let _ = button;
@@ -258,8 +360,9 @@ impl FakePlatform {
                 let new = node.value.clone().unwrap_or_default();
                 if new != format!("{old}{text}") { return Err(ErrorCode::VerifyFailed); }
                 self.bus.emit(Event::new(&self.app, EventKind::ValueChanged).with_id(id.clone()).with_role("AXTextArea").with_value(snippet(&new, 80)));
+                let rec = UndoRecord::new(id.clone(), node.role.clone(), node.title.clone(), old.clone(), new.clone());
                 Ok(Outcome::new(format!("appended to {id}; verified"), true)
-                    .with_diff(snippet(&old, 200), snippet(&new, 200)))
+                    .with_diff(snippet(&old, 200), snippet(&new, 200)).with_undo(rec))
             }
             Action::Launch { activate } => { self.launched.set(true); Ok(Outcome::new(format!("{} is running{}", self.app, if *activate { "; in front" } else { "" }), true).with_delivery("os")) }
             Action::Activate => {
@@ -273,11 +376,26 @@ impl FakePlatform {
                 let old = node.value.clone().unwrap_or_default();
                 node.value = Some(format!("{old}{text}"));
                 self.bus.emit(Event::new(&self.app, EventKind::ValueChanged).with_id(id.clone()).with_role("AXTextArea").with_value(snippet(&format!("{old}{text}"), 80)));
-                Ok(Outcome::new(format!("typed {} characters at the caret; verified", text.chars().count()), true).with_delivery("ax"))
+                let rec = UndoRecord::new(id.clone(), node.role.clone(), node.title.clone(), old.clone(), format!("{old}{text}"));
+                Ok(Outcome::new(format!("typed {} characters at the caret; verified", text.chars().count()), true).with_delivery("ax").with_undo(rec))
             }
             Action::Key(spec) => {
                 crate::parse_chord(spec).ok_or(ErrorCode::InvalidInput)?;
                 Ok(Outcome::new(format!("pressed {spec}; effect not read back"), false).with_delivery("event"))
+            }
+            Action::Menu { path } => {
+                self.menu_requests.borrow_mut().push(path.clone());
+                let found = menu::walk(path, Goal::Choose, |h: Option<&Vec<usize>>| self.menu_level(h.map_or(&[][..], |v| v.as_slice()))).map_err(|e| e.code())?;
+                self.chosen_menus.borrow_mut().push(found.path.clone());
+                Ok(Outcome::new(format!("chose {}; effect not read back", menu::join(&found.path)), false).with_delivery("ax"))
+            }
+            // the engine turns an undo into a write before it reaches a backend
+            Action::Undo => Err(ErrorCode::Unsupported),
+            Action::Pointer(p) => {
+                for s in p.spots() {
+                    if let crate::Spot::Element(ElementId(id)) = s { tree.find_by_id(id).ok_or(ErrorCode::NotFound)?; }
+                }
+                Ok(Outcome::new(format!("{}; effect not read back", p.describe()), false).with_delivery("event"))
             }
             Action::Perform(ElementId(id), verb) => {
                 tree.find_by_id(id).ok_or(ErrorCode::NotFound)?;
@@ -293,7 +411,8 @@ impl FakePlatform {
                 let new = node.value.clone().unwrap_or_default();
                 if new != *text { return Err(ErrorCode::VerifyFailed); }
                 self.bus.emit(Event::new(&self.app, EventKind::ValueChanged).with_id(id.clone()).with_role("AXTextArea").with_value(snippet(&new, 80)));
-                Ok(Outcome::new(format!("set {id}; verified"), true).with_diff(snippet(&old, 200), snippet(&new, 200)))
+                let rec = UndoRecord::new(id.clone(), node.role.clone(), node.title.clone(), old.clone(), new.clone());
+                Ok(Outcome::new(format!("set {id}; verified"), true).with_diff(snippet(&old, 200), snippet(&new, 200)).with_undo(rec))
             }
         }
     }

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "deskhand"
+version = "0.1.0"
+description = "Python client for the deskhand daemon (JSON-RPC 2.0 over a local unix socket)"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0" }
+dependencies = []
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Typing :: Typed",
+]
+
+[tool.setuptools]
+packages = ["deskhand"]
+
+[tool.setuptools.package-data]
+deskhand = ["py.typed"]

@@ -1,6 +1,6 @@
 use crate::{
-    Action, AuditSink, Check, Clock, ElementId, Engine, ErrorCode, EventSink, Metrics, NewEntry, Node, Outcome, Platform,
-    Policy, Subscription,
+    Action, AuditSink, Base, Check, Clock, ElementId, Engine, ErrorCode, EventSink, Metrics, NewEntry, Node, Outcome, Plan, Platform,
+    Policy, Subscription, TreeRead,
 };
 use std::collections::HashMap;
 
@@ -38,7 +38,7 @@ pub struct Hub<P: Platform> {
     leases: HashMap<String, Lease>,
 }
 
-fn describe(action: &Action) -> String {
+pub(crate) fn describe(action: &Action) -> String {
     match action {
         Action::Click(ElementId(id)) => format!("click {id}"),
         // never log the text itself, only its size
@@ -47,9 +47,13 @@ fn describe(action: &Action) -> String {
         Action::Perform(ElementId(id), v) => format!("perform {} {id}", v.label()),
         Action::Launch { activate } => format!("launch (activate: {activate})"),
         Action::Activate => "activate".into(),
+        // the titles are interface text, but a recent-files item can carry a file name: cut each short
+        Action::Menu { path } => format!("menu {}", crate::menu::join(&path.iter().map(|t| crate::snippet(t, 60)).collect::<Vec<_>>())),
+        Action::Undo => "undo".into(),
         Action::TypeText(t) => format!("type_text ({} chars)", t.chars().count()),
         // a single character may be part of something typed one key at a time, so it is not written out
         Action::Key(k) => if k.chars().count() > 1 { format!("key {k}") } else { "key (1 char)".into() },
+        Action::Pointer(p) => p.describe(),
     }
 }
 
@@ -179,14 +183,24 @@ impl<P: Platform> Hub<P> {
     pub fn tree(&mut self, sid: &str, app: &str) -> Result<Node, ErrorCode> { self.tree_view(sid, app, true) }
 
     pub fn tree_view(&mut self, sid: &str, app: &str, menus: bool) -> Result<Node, ErrorCode> {
+        self.engine.clear_detail();
         self.engine.set_actor(sid);
         let r = self.check_session_policy(sid, app).and_then(|()| self.engine.tree_view(app, menus));
         self.log(sid, "tree", Some(app), None, code_of(&r));
         r
     }
 
+    /// `tree_view`, numbered, with only what changed since an earlier read by this session when asked.
+    pub fn tree_read(&mut self, sid: &str, app: &str, menus: bool, since: Option<Base>) -> Result<TreeRead, ErrorCode> {
+        self.engine.set_actor(sid);
+        let r = self.check_session_policy(sid, app).and_then(|()| self.engine.tree_read(app, menus, since));
+        self.log(sid, "tree", Some(app), None, code_of(&r));
+        r
+    }
+
     pub fn act(&mut self, sid: &str, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         self.session(sid)?;
+        self.engine.clear_detail();
         let what = describe(action);
         if let Err(e) = self.check_session_policy(sid, app) {
             self.log(sid, "act", Some(app), Some(what), e.as_str());
@@ -214,9 +228,38 @@ impl<P: Platform> Hub<P> {
         }
         let detail = match &r {
             Ok(o) if o.healed_from.is_some() => format!("{what} (self-heal: asked for {})", o.healed_from.as_deref().unwrap_or("?")),
+            // why it was refused (the gate's rule, a budget's retry time): the label in it is escaped, never typed text
+            Err(ErrorCode::RiskyBlocked | ErrorCode::RateLimited) => match self.engine.peek_detail() { Some(d) => format!("{what} ({d})"), None => what },
             _ => what,
         };
         self.log(sid, "act", Some(app), Some(detail), code_of(&r));
+        r
+    }
+
+    /// What `act` would do with this action, changing nothing: a read, so no lease is needed, but the
+    /// session's own policy and another session's lease show up as a refused plan, as they would for the act.
+    /// Audited as `plan`.
+    pub fn plan(&mut self, sid: &str, app: &str, action: &Action) -> Result<Plan, ErrorCode> {
+        self.session(sid)?;
+        let what = describe(action);
+        self.engine.set_actor(sid);
+        self.drop_if_expired(app);
+        let r = if self.check_session_policy(sid, app).is_err() {
+            Ok(Plan::refused(app, action, ErrorCode::PolicyBlocked, "this session's policy does not allow this app; it was not read"))
+        } else if self.leases.get(app).is_some_and(|l| l.owner != sid) {
+            Ok(Plan::refused(app, action, ErrorCode::Locked, "another session holds this app"))
+        } else {
+            let policy = self.session(sid)?.policy.clone();
+            self.engine.set_actor_policy(Some(policy));
+            let held = self.leases.get(app).is_some_and(|l| l.owner == sid);
+            let r = self.engine.plan(app, action);
+            self.engine.set_actor_policy(None);
+            r.map(|mut p| {
+                if !held { p.notes.push("this session holds no lease on the app yet: acting needs one (the client takes it on the first action)".into()); }
+                p
+            })
+        };
+        self.log(sid, "plan", Some(app), Some(what), code_of(&r));
         r
     }
 
@@ -238,8 +281,29 @@ impl<P: Platform> Hub<P> {
 
     pub fn diagnostics(&mut self, sid: &str) -> Result<Vec<Check>, ErrorCode> {
         self.session(sid)?;
-        Ok(self.engine.platform.diagnostics())
+        let mut checks = self.engine.diagnostics_now();
+        checks.push(match self.audit.chain_break() {
+            None => Check::new("audit chain", true, "intact"),
+            Some(why) => Check::new("audit chain", false, why),
+        });
+        Ok(checks)
     }
+
+    /// Lift a user stop (Escape twice) so actions are accepted again. This is the person's call, not an
+    /// agent's: the RPC layer only reaches it from a connection that has not opened a session (what an
+    /// agent's MCP bridge always does), so there is no session to name and the log says `person`.
+    pub fn resume_by_person(&mut self) {
+        let was = self.engine.resume();
+        self.log("person", "resume", None, Some(format!("was_stopped={was}")), "ok");
+    }
+
+    /// Record that a session tried to resume and was refused.
+    pub fn note_resume_refused(&mut self, sid: &str) {
+        self.log(sid, "resume", None, None, ErrorCode::PolicyBlocked.as_str());
+    }
+
+    /// What the last refused call can add to its error code, once.
+    pub fn take_detail(&mut self) -> Option<String> { self.engine.take_detail() }
 
     /// Running apps, minus whatever the daemon's policy or this session's policy blocks.
     pub fn apps(&mut self, sid: &str) -> Result<Vec<String>, ErrorCode> {
@@ -257,6 +321,8 @@ impl<P: Platform> Hub<P> {
     /// own policy for a screenshot's app. Audited by kind and size, never by content.
     pub fn capability(&mut self, sid: &str, req: &crate::Capability) -> Result<crate::CapResult, ErrorCode> {
         let policy = self.session(sid)?.policy.clone();
+        self.engine.clear_detail();
+        self.engine.set_actor(sid);
         if let Some(app) = req.app() {
             if !self.engine.permits(&policy, app) { self.log(sid, "capability", Some(app), Some(req.describe()), "policy_blocked"); return Err(ErrorCode::PolicyBlocked); }
         }
@@ -267,7 +333,9 @@ impl<P: Platform> Hub<P> {
 
     pub fn metrics(&mut self, sid: &str) -> Result<Metrics, ErrorCode> {
         self.session(sid)?;
-        Ok(self.engine.metrics_now())
+        let mut m = self.engine.metrics_now();
+        m.audit_chain_broken = self.audit.chain_break().is_some();
+        Ok(m)
     }
 }
 
@@ -389,6 +457,63 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_refuses_every_session_audits_it_and_only_the_person_resumes() {
+        let (mut h, _, log) = hub();
+        let (a, b) = (open(&mut h, "a"), open(&mut h, "b"));
+        h.lease(&a, "TextEdit", None).unwrap();
+        h.platform().press_escape_twice();
+        assert_eq!(h.act(&a, "TextEdit", &append("0.1", "x")).unwrap_err(), ErrorCode::Stopped);
+        assert!(h.tree(&b, "TextEdit").is_ok(), "reads still work for everyone");
+        assert!(h.diagnostics(&b).unwrap().iter().any(|c| c.name == "user stop" && !c.ok));
+        assert!(log.records().iter().any(|r| r.event == "act" && r.result == "stopped"), "the refusal is in the log");
+        h.resume_by_person();
+        assert!(h.act(&a, "TextEdit", &append("0.1", "x")).is_ok());
+        let r = log.records().into_iter().find(|r| r.event == "resume").expect("resume is audited");
+        assert_eq!((r.session.as_str(), r.detail.as_deref()), ("person", Some("was_stopped=true")));
+        assert_eq!(h.metrics(&a).unwrap().resumes, 1);
+    }
+
+    #[test]
+    fn a_budget_is_per_session_and_the_audit_log_records_why_a_call_was_refused() {
+        let clock = ManualClock::new(1_000_000);
+        let log = MemoryLog::new();
+        let engine = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![]))
+            .with_budgets(crate::Budgets { actions_per_minute: Some(1), ..Default::default() }).with_clock(Box::new(clock.clone()));
+        let mut h = Hub::new(engine, Box::new(clock.clone()), Box::new(log.clone()));
+        let (a, b) = (open(&mut h, "a"), open(&mut h, "b"));
+        h.lease(&a, "TextEdit", None).unwrap();
+        h.act(&a, "TextEdit", &append("0.1", "x")).unwrap();
+        assert_eq!(h.act(&a, "TextEdit", &append("0.1", "x")).unwrap_err(), ErrorCode::RateLimited);
+        let why = h.take_detail().unwrap();
+        assert!(why.contains("retry after 60000 ms"), "{why}");
+        assert_eq!(h.take_detail(), None);
+        let rec = log.records().into_iter().rev().find(|r| r.event == "act").unwrap();
+        assert_eq!(rec.result, "rate_limited");
+        assert!(rec.detail.unwrap().contains("retry after 60000 ms"));
+        // b is a different session with its own allowance
+        h.release(&a, "TextEdit").unwrap();
+        h.lease(&b, "TextEdit", None).unwrap();
+        assert!(h.act(&b, "TextEdit", &append("0.1", "y")).is_ok());
+    }
+
+    #[test]
+    fn the_risky_gate_refusal_is_audited_with_the_rule_and_carries_a_detail() {
+        let clock = ManualClock::new(1_000_000);
+        let log = MemoryLog::new();
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_children(vec![Node::new("", "AXButton").with_title("Delete all")])]);
+        t.assign_ids();
+        let engine = Engine::new(FakePlatform::with_tree("TextEdit", t), Policy::deny(vec![])).with_risky(crate::RiskyMode::Deny);
+        let mut h = Hub::new(engine, Box::new(clock), Box::new(log.clone()));
+        let a = open(&mut h, "a");
+        h.lease(&a, "TextEdit", None).unwrap();
+        assert_eq!(h.act(&a, "TextEdit", &Action::Click(ElementId("0.0".into()))).unwrap_err(), ErrorCode::RiskyBlocked);
+        assert!(h.take_detail().unwrap().contains("\"delete\""));
+        let rec = log.records().into_iter().rev().find(|r| r.event == "act").unwrap();
+        assert_eq!(rec.result, "risky_blocked");
+        assert!(rec.detail.unwrap().contains("\"Delete all\""));
+    }
+
+    #[test]
     fn ttl_is_clamped() {
         let (mut h, _, _) = hub();
         let a = open(&mut h, "a");
@@ -479,6 +604,29 @@ mod tests {
         assert_eq!(h.metrics(&a).unwrap().audit_failures, 1);
     }
 
+    /// A sink whose hash chain was found broken at open.
+    struct BrokenChain(MemoryLog);
+    impl AuditSink for BrokenChain {
+        fn append(&mut self, e: NewEntry) -> Result<u64, ErrorCode> { self.0.append(e) }
+        fn chain_break(&self) -> Option<String> { Some("broken at line 7".into()) }
+    }
+
+    #[test]
+    fn a_broken_audit_chain_shows_in_doctor_and_metrics_but_does_not_stop_anything() {
+        let (mut h, _c, _l) = hub();
+        let a = open(&mut h, "a");
+        assert!(h.diagnostics(&a).unwrap().iter().any(|c| c.name == "audit chain" && c.ok && c.detail == "intact"));
+        assert!(!h.metrics(&a).unwrap().audit_chain_broken);
+
+        let mut h = Hub::new(Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![])), Box::new(ManualClock::new(1)), Box::new(BrokenChain(MemoryLog::new())));
+        let a = open(&mut h, "a");
+        let checks = h.diagnostics(&a).unwrap();
+        let c = checks.iter().find(|c| c.name == "audit chain").unwrap();
+        assert!(!c.ok && c.detail == "broken at line 7");
+        assert!(h.metrics(&a).unwrap().audit_chain_broken);
+        assert!(h.tree(&a, "TextEdit").is_ok(), "reporting only: the daemon keeps working");
+    }
+
     #[test]
     fn apps_respects_both_policies_is_audited_and_counts_no_blocks() {
         let (mut h, _, log) = hub_with(Policy::deny(vec!["Mail".into()]));
@@ -513,6 +661,77 @@ mod tests {
         let r = log.records();
         assert!(r.iter().any(|x| x.event == "subscribe" && x.result == "ok"));
         assert!(r.iter().any(|x| x.event == "subscribe" && x.result == "policy_blocked"));
+    }
+
+    #[test]
+    fn a_plan_is_a_read_with_the_acts_checks_and_changes_nothing() {
+        use crate::PlanVerdict;
+        let (mut h, _, log) = hub();
+        let (a, b) = (open(&mut h, "a"), open(&mut h, "b"));
+        let set = |t: &str| Action::SetValue(ElementId("0.1".into()), t.into());
+        // no lease is needed to plan, and it says so
+        let p = h.plan(&a, "TextEdit", &set("secret words")).unwrap();
+        assert_eq!(p.verdict, PlanVerdict::Would);
+        assert!(p.notes.iter().any(|n| n.contains("holds no lease")), "{p:?}");
+        assert_eq!(h.platform().tree("TextEdit").unwrap().find_by_id("0.1").unwrap().value.clone().unwrap_or_default(), "", "nothing was written");
+        // another session's lease is a refusal, as it would be for the act
+        h.lease(&b, "TextEdit", None).unwrap();
+        let p = h.plan(&a, "TextEdit", &set("x")).unwrap();
+        assert_eq!((p.verdict, p.code.as_deref()), (PlanVerdict::Refused, Some("locked")));
+        assert_eq!(h.act(&a, "TextEdit", &set("x")).unwrap_err(), ErrorCode::NoLease);
+        // the holder sees no lease note
+        let p = h.plan(&b, "TextEdit", &set("x")).unwrap();
+        assert!(p.notes.is_empty());
+        // a session needs to exist
+        assert_eq!(h.plan("nope", "TextEdit", &set("x")).unwrap_err(), ErrorCode::NoSession);
+        // audited as `plan`, never with the text
+        let r = log.records();
+        let plans: Vec<_> = r.iter().filter(|x| x.event == "plan").collect();
+        assert_eq!(plans.len(), 3);
+        assert!(plans.iter().all(|x| !x.detail.clone().unwrap_or_default().contains("secret")));
+        assert!(plans[0].detail.as_deref().unwrap().starts_with("set_value 0.1 (12 chars)"));
+        assert!(!r.iter().any(|x| x.event == "act.request"), "no intent was written: nothing acted");
+    }
+
+    #[test]
+    fn a_session_policy_applies_to_a_plan_as_to_an_act() {
+        use crate::PlanVerdict;
+        let (mut h, _, _) = hub();
+        let a = h.open_session("a", Policy::deny(vec!["TextEdit".into()])).unwrap();
+        let p = h.plan(&a, "TextEdit", &Action::Activate).unwrap();
+        assert_eq!((p.verdict, p.code.as_deref()), (PlanVerdict::Refused, Some("policy_blocked")));
+    }
+
+    #[test]
+    fn menu_and_undo_are_acts_that_need_the_lease_and_are_audited_without_the_values() {
+        let (mut h, _, log) = hub();
+        let a = open(&mut h, "a");
+        let m = Action::Menu { path: vec!["File".into(), "Save".into()] };
+        assert_eq!(h.act(&a, "TextEdit", &m).unwrap_err(), ErrorCode::NoLease);
+        assert_eq!(h.act(&a, "TextEdit", &Action::Undo).unwrap_err(), ErrorCode::NoLease);
+        h.lease(&a, "TextEdit", None).unwrap();
+        h.act(&a, "TextEdit", &Action::SetValue(ElementId("0.1".into()), "private text".into())).unwrap();
+        h.act(&a, "TextEdit", &Action::Undo).unwrap();
+        assert_eq!(h.act(&a, "TextEdit", &m).unwrap_err(), ErrorCode::NotFound, "the fake has no menus");
+        let details: Vec<String> = log.records().iter().filter(|x| x.event == "act").filter_map(|x| x.detail.clone()).collect();
+        assert!(details.contains(&"undo".to_string()) && details.contains(&"menu File > Save".to_string()), "{details:?}");
+        assert!(!details.iter().any(|d| d.contains("private")));
+    }
+
+    #[test]
+    fn a_menu_list_is_a_read_that_follows_both_policies_and_is_audited() {
+        use crate::fake::FakeMenu;
+        use crate::{Capability, CapResult};
+        let clock = ManualClock::new(1_000_000);
+        let log = MemoryLog::new();
+        let p = FakePlatform::new("TextEdit").with_menus(vec![FakeMenu::menu("File", vec![FakeMenu::item("Save")])]);
+        let mut h = Hub::new(Engine::new(p, Policy::deny(vec![])), Box::new(clock), Box::new(log.clone()));
+        let a = h.open_session("a", Policy::deny(vec![])).unwrap();
+        let blocked = h.open_session("b", Policy::deny(vec!["TextEdit".into()])).unwrap();
+        let req = Capability::MenuList { app: "TextEdit".into(), path: vec!["File".into()] };
+        assert!(matches!(h.capability(&a, &req), Ok(CapResult::Menu { items, .. }) if items.len() == 1), "no lease needed");
+        assert_eq!(h.capability(&blocked, &req).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert!(log.records().iter().any(|x| x.event == "capability" && x.detail.as_deref() == Some("menu_list File") && x.result == "ok"));
     }
 
     #[test]
