@@ -365,6 +365,26 @@ mod tests {
         h.open_session(name, Policy::deny(vec![])).unwrap()
     }
 
+    // --- app fingerprints: through the daemon, each session is told for itself and only for apps its own policy allows
+    #[test]
+    fn app_hints_follow_each_sessions_own_policy_and_are_told_per_session() {
+        let (mut h, _, _) = hub();
+        h.engine.platform.shipped_app_hints = true;
+        let a = open(&mut h, "a");
+        let b = open(&mut h, "b");
+        let blocked = h.open_session("blocked", Policy::deny(vec!["TextEdit".into()])).unwrap();
+        let note = |h: &mut Hub<FakePlatform>, who: &str| match h.tree_read(who, "TextEdit", false, None) {
+            Ok(TreeRead::Full { tree, .. }) => Ok(tree.note),
+            other => Err(other.map(|_| ())),
+        };
+        let shipped = "hint: cmd shortcuts need it in front; no scroll_to_visible/increment on some controls";
+        assert_eq!(note(&mut h, &a), Ok(Some(shipped.to_string())));
+        assert_eq!(note(&mut h, &a), Ok(None), "told once");
+        assert_eq!(note(&mut h, &b), Ok(Some(shipped.to_string())), "b is told for itself");
+        // the session whose policy blocks the app gets the refusal and nothing about the app
+        assert_eq!(note(&mut h, &blocked), Err(Err(ErrorCode::PolicyBlocked)));
+    }
+
     #[test]
     fn calls_need_a_session() {
         let (mut h, _, _) = hub();

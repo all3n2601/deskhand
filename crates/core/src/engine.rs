@@ -2,7 +2,7 @@ use crate::menu::{self, Goal, MenuError};
 use crate::plan::{self, Facts, Heal};
 use crate::undo::{self, Refusal, Stacks};
 use crate::views::Views;
-use crate::{risky_node, Action, Spot, Api, Base, Budgets, CapResult, Capability, Check, Clock, ClipboardMode, ElementId, ErrorCode, Event, EventSink, FocusEvent, Metrics, Node, Outcome, PixelProvider, Plan, Platform, Policy, Recv, Refusal as BudgetRefusal, RiskyMode, SessionBudget, SettleConfig, SettleReport, Settler, Subscription, SystemClock, TreeRead, UndoRecord, EVENT_BUFFER};
+use crate::{risky_node, Action, AnchorError, Fingerprints, Lesson, Pointer, Spot, Api, Base, Budgets, CapResult, Capability, Check, Clock, ClipboardMode, ElementId, ErrorCode, Event, EventSink, FocusEvent, Metrics, Node, Outcome, PixelProvider, Plan, Platform, Policy, Recv, Refusal as BudgetRefusal, RiskyMode, SessionBudget, SettleConfig, SettleReport, Settler, Subscription, SystemClock, TreeRead, UndoRecord, EVENT_BUFFER};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -46,6 +46,8 @@ pub struct Engine<P: Platform> {
     clock: Box<dyn Clock>,
     /// What the last refusal can add to its error code (see `Api::error_detail`).
     last_detail: Option<String>,
+    /// What this process has learned about how each app behaves, boiled down to a hint (see `fingerprint`).
+    fingerprints: Fingerprints,
 }
 
 /// What an element looked like when it was read: enough to find it again.
@@ -98,7 +100,7 @@ fn risky_target(action: &Action) -> Option<&str> {
 
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
-        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels: None, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None }
+        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels: None, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, fingerprints: Fingerprints::default() }
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -113,6 +115,7 @@ impl<P: Platform> Engine<P> {
         self.served.retain(|(a, _), _| a != who);
         self.budget_state.remove(who); // a new session starts with a full budget (the daemon cannot tell it is the same agent)
         self.views.forget(who);
+        self.fingerprints.forget_session(who);
         self.focus_pending.retain(|(a, _)| a != who);
         self.seq_actor.retain(|(_, a)| a != who);
         self.undo.forget(who);
@@ -144,10 +147,14 @@ impl<P: Platform> Engine<P> {
                 | FocusEvent::RestoreFailed { seq, .. } | FocusEvent::UserTookOver { seq } => *seq,
             };
             match &e {
-                FocusEvent::Stolen { after_ms, .. } => {
+                FocusEvent::Stolen { after_ms, app, to, .. } => {
                     if !self.counted_steals.contains(&seq) {
                         self.metrics.focus_steals += 1;
-                        if *after_ms > 0 { self.metrics.late_focus_steals += 1; }
+                        if *after_ms > 0 {
+                            self.metrics.late_focus_steals += 1;
+                            // --- app fingerprints: the app that was acted on came forward by itself, late
+                            if to.split_once(" [").map_or(to.as_str(), |(n, _)| n).eq_ignore_ascii_case(app) { self.fingerprints.learn(app, Lesson::LateFront); }
+                        }
                         self.counted_steals.push(seq);
                         if self.counted_steals.len() > 64 { self.counted_steals.remove(0); }
                     }
@@ -376,6 +383,10 @@ impl<P: Platform> Engine<P> {
         Ok(result)
     }
 
+    /// One line on what is known about how an app behaves (shipped facts and what this process has learned),
+    /// or `None`. The same line `tree_read` puts on a session's first read of the app.
+    pub fn app_hint(&self, app: &str) -> Option<String> { self.fingerprints.hint(app, self.platform.shipped_app_hints()) }
+
     /// Daemon-level policy check (counts a block). Used by callers that go around `tree`/`act`.
     pub fn check(&mut self, app: &str) -> Result<(), ErrorCode> {
         if self.permits(&self.policy, app) {
@@ -405,6 +416,10 @@ impl<P: Platform> Engine<P> {
         self.check_read_budget()?;
         let t0 = Instant::now();
         let mut node = self.platform.tree_view(app, menus)?;
+        // --- app fingerprints: begin (what this read says about the app; no content is looked at)
+        if node.children.is_empty() { self.fingerprints.learn(app, Lesson::EmptyTree); }
+        { let platform = &self.platform; self.fingerprints.probe_electron(app, || platform.is_electron(app)); }
+        // --- app fingerprints: end
         // reading with menus asks for everything; the compact view is the one that follows the dialog
         if !menus { if let Some(d) = node.dialog_scoped() { node = d; self.metrics.dialog_scoped += 1; } }
         if node.children.is_empty() {
@@ -432,7 +447,17 @@ impl<P: Platform> Engine<P> {
     pub fn tree_read(&mut self, app: &str, menus: bool, since: Option<Base>) -> Result<TreeRead, ErrorCode> {
         let tree = self.tree_view(app, menus)?;
         let key = self.key(app);
-        Ok(self.views.read(key, menus, tree, since))
+        let mut read = self.views.read(key, menus, tree, since);
+        // --- app fingerprints: the first full read of an app in a session (and a later one, if more has been
+        // learned since) says in one short line what is known about it; a delta is never the first read
+        if let TreeRead::Full { tree, .. } = &mut read {
+            if let Some(hint) = self.fingerprints.hint_for(&self.actor, app, self.platform.shipped_app_hints()) {
+                let hint = format!("hint: {hint}");
+                tree.note = Some(match tree.note.take() { Some(n) => format!("{n}; {hint}"), None => hint });
+            }
+        }
+        // --- app fingerprints: end
+        Ok(read)
     }
 
     pub fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
@@ -458,8 +483,8 @@ impl<P: Platform> Engine<P> {
             if let Action::Pointer(p) = action.clone() {
                 let mut fresh: Vec<(String, String)> = vec![];
                 for s in p.spots() {
-                    if let Spot::Element(ElementId(id)) = s {
-                        if let Some(new) = self.heal(app, id)? { fresh.push((id.clone(), new)); }
+                    if let Some(id) = s.element_id() {
+                        if let Some(new) = self.heal(app, id)? { fresh.push((id.to_string(), new)); }
                     }
                 }
                 if !fresh.is_empty() {
@@ -487,6 +512,18 @@ impl<P: Platform> Engine<P> {
                 };
             }
         }
+        // --- anchored pointer targets: begin. An anchor is turned into a point here, at act time, from the
+        // element's bounds in a fresh read (after self-heal has re-aimed the id), never from an earlier read.
+        // The backend only ever sees points, so its hit test, foreground and yield-to-human rules apply as usual.
+        let mut anchored: Vec<String> = vec![];
+        if let Action::Pointer(p) = &action {
+            if p.has_anchor() {
+                let (resolved, notes) = self.resolve_anchors(app, p)?;
+                anchored = notes;
+                action = Action::Pointer(resolved);
+            }
+        }
+        // --- anchored pointer targets: end
         let action = &action;
         if self.risky == RiskyMode::Deny {
             if let Some(target) = risky_target(action).map(String::from) {
@@ -526,6 +563,10 @@ impl<P: Platform> Engine<P> {
             (Ok(_), Action::Launch { .. }) => self.check(app).and(result),
             _ => result,
         };
+        // --- app fingerprints: what the result says about the app (kinds and flags only, never content)
+        let was_front = before.as_deref().map(|b| b.split_once(" [").map_or(b, |(n, _)| n).eq_ignore_ascii_case(app));
+        if let Some(l) = crate::app_lesson(action, was_front, result.as_ref().map(|o| o.verified).map_err(|e| *e)) { self.fingerprints.learn(app, l); }
+        // --- app fingerprints: end
         match result {
             Ok(mut o) => {
                 let changed = o.undo.take();
@@ -547,6 +588,7 @@ impl<P: Platform> Engine<P> {
                     o.summary = format!("{} (healed from {old})", o.summary);
                     o.healed_from = Some(old);
                 }
+                if !anchored.is_empty() { o.summary = format!("{} [anchor {}]", o.summary, anchored.join("; ")); }
                 if !o.verified {
                     self.metrics.unverified_actions += 1;
                 }
@@ -561,6 +603,30 @@ impl<P: Platform> Engine<P> {
         }
     }
 }
+
+// --- anchored pointer targets: begin
+impl<P: Platform> Engine<P> {
+    /// Replace every anchor of `p` by the point it names inside its element's bounds as they are in a read
+    /// made now (the compact view, then the full one for an element that is only in that). One read serves
+    /// a whole drag. Returns the action with points, and one line per anchor for the result. A refusal
+    /// carries the reason as the error detail.
+    fn resolve_anchors(&mut self, app: &str, p: &Pointer) -> Result<(Pointer, Vec<String>), ErrorCode> {
+        let mut tree: Option<(Node, bool)> = None; // the read, and whether it is the full one
+        let mut lines = vec![];
+        let resolved = p.resolve_anchors(|a| {
+            let id = a.id.0.as_str();
+            if tree.is_none() { tree = Some((self.platform.tree_view(app, false)?, false)); }
+            if tree.as_ref().is_some_and(|(t, full)| !full && t.find_by_id(id).is_none()) { tree = Some((self.platform.tree_view(app, true)?, true)); }
+            let at = tree.as_ref().and_then(|(t, _)| t.find_by_id(id)).ok_or(AnchorError::Gone).and_then(|n| a.resolve(n.bounds));
+            match at {
+                Ok((x, y)) => { lines.push(format!("{} -> ({x}, {y})", a.describe())); Ok((x, y)) }
+                Err(e) => { self.last_detail = Some(format!("{} ({})", e.explain(), a.describe())); Err(e.code()) }
+            }
+        })?;
+        Ok((resolved, lines))
+    }
+}
+// --- anchored pointer targets: end
 
 impl<P: Platform> Engine<P> {
     /// A fresh read in which to look for the element `id` (the compact view, then the full one: an element
@@ -624,8 +690,33 @@ impl<P: Platform> Engine<P> {
             }
             _ => {}
         }
-        let id = plan::target_of(action);
+        let id = plan::target_of(action).or_else(|| match action {
+            Action::Pointer(p) => p.spots().into_iter().find(|s| matches!(s, Spot::Anchor(_))).and_then(|s| s.element_id()),
+            _ => None,
+        });
         let tree = self.read_for(app, id)?;
+        // --- anchored pointer targets: begin. Self-heal would re-aim an anchor's id before acting, so the forecast
+        // is made for the id it would use, and refused if it would be refused.
+        let healed_pointer;
+        let mut anchor_note = None;
+        let action = match action {
+            Action::Pointer(p) if p.has_anchor() && self.self_heal => {
+                let mut gone = None;
+                let q = p.map_elements(|id| match self.expected(app, id) {
+                    None => id.to_string(),
+                    Some(exp) => heal_target(&tree, &exp).map_or_else(|| { gone.get_or_insert(id.to_string()); id.to_string() }, |n| n.id.clone()),
+                });
+                if let Some(id) = gone {
+                    return Ok(Plan::refused(app, action, ErrorCode::NotFound, format!("the element you read at {} is gone or cannot be told from look-alikes; self-heal would refuse", crate::token(&id)))
+                        .with_note_pub("read the app again for current ids"));
+                }
+                if q != *p { anchor_note = Some("self-heal would re-aim the anchor at the element's new id"); }
+                healed_pointer = Action::Pointer(q);
+                &healed_pointer
+            }
+            a => a,
+        };
+        // --- anchored pointer targets: end
         let heal = match id.and_then(|id| self.expected(app, id).map(|e| (id, e))) {
             None => Heal::Unchecked,
             Some((id, exp)) => match heal_target(&tree, &exp) {
@@ -635,7 +726,9 @@ impl<P: Platform> Engine<P> {
             },
         };
         let facts = Facts { self_heal: self.self_heal, heal, foreground: self.platform.foreground(app, action) };
-        Ok(plan::plan(app, &tree, action, &facts))
+        let mut planned = plan::plan(app, &tree, action, &facts);
+        if let Some(n) = anchor_note { planned.notes.push(n.into()); }
+        Ok(planned)
     }
 }
 
@@ -2148,3 +2241,400 @@ mod settle_tests {
         assert_eq!((r.end, r.events), (SettleEnd::Quiet, 0));
     }
 }
+
+// --- anchored pointer targets: tests (begin)
+#[cfg(test)]
+mod anchor_tests {
+    use super::*;
+    use crate::{Bounds, Button, Pointer, Spot};
+    use crate::plan::Verdict;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    /// An app with a canvas. The tree can be swapped under the engine (a window moved or was resized), every
+    /// action that reaches the platform is recorded, and the reads are counted.
+    struct Canvas { tree: Rc<RefCell<Node>>, seen: Rc<RefCell<Vec<Action>>>, reads: Rc<Cell<usize>> }
+
+    impl Platform for Canvas {
+        fn tree(&self, _: &str) -> Result<Node, ErrorCode> { self.reads.set(self.reads.get() + 1); Ok(self.tree.borrow().clone()) }
+        fn act(&self, _: &str, a: &Action) -> Result<Outcome, ErrorCode> {
+            self.seen.borrow_mut().push(a.clone());
+            let Action::Pointer(p) = a else { return Ok(Outcome::new("did it", false)) };
+            Ok(Outcome::new(format!("{}; effect not read back", p.describe()), false).with_delivery("event"))
+        }
+    }
+
+    struct Rig { e: Engine<Canvas>, tree: Rc<RefCell<Node>>, seen: Rc<RefCell<Vec<Action>>>, reads: Rc<Cell<usize>> }
+
+    /// A window holding a banner (optionally) and a "Canvas" group with these bounds.
+    fn app(banner: bool, canvas: Option<Bounds>) -> Node {
+        let mut c = Node::new("", "AXGroup").with_title("Canvas");
+        c.bounds = canvas;
+        let mut kids = vec![Node::new("", "AXButton").with_title("Tool"), c];
+        if banner { kids.insert(0, Node::new("", "AXGroup").with_title("Banner")); }
+        let mut win = Node::new("", "AXWindow").with_title("Doc").with_children(kids);
+        win.bounds = Some(Bounds::new(0, 0, 2000, 2000));
+        let mut t = Node::new("", "AXApplication").with_title("Paint").with_children(vec![win]);
+        t.assign_ids();
+        t
+    }
+
+    fn rig(heal: bool, canvas: Option<Bounds>) -> Rig {
+        let tree = Rc::new(RefCell::new(app(false, canvas)));
+        let (seen, reads) = (Rc::new(RefCell::new(vec![])), Rc::new(Cell::new(0)));
+        let e = Engine::new(Canvas { tree: tree.clone(), seen: seen.clone(), reads: reads.clone() }, Policy::deny(vec![])).with_self_heal(heal);
+        Rig { e, tree, seen, reads }
+    }
+
+    fn canvas_id(t: &Node) -> String { t.find("AXGroup", Some("Canvas")).unwrap().id.clone() }
+    fn anchor(id: &str, rx: f64, ry: f64, margin: i32) -> Spot { Spot::Anchor(crate::Anchor::new(ElementId(id.into()), rx, ry, margin).unwrap()) }
+    fn click(at: Spot) -> Action { Action::Pointer(Pointer::Click { at, button: Button::Left, count: 1 }) }
+    fn sent(r: &Rig) -> Vec<Pointer> { r.seen.borrow().iter().map(|a| match a { Action::Pointer(p) => p.clone(), o => panic!("{o:?}") }).collect() }
+    fn pt(x: i32, y: i32) -> Spot { Spot::Point { x, y } }
+
+    #[test]
+    fn the_point_comes_from_the_bounds_at_the_moment_of_acting_not_from_the_last_read() {
+        for heal in [false, true] {
+            let mut r = rig(heal, Some(Bounds::new(100, 100, 400, 200)));
+            let read = r.e.tree("Paint").unwrap(); // what the agent saw: a canvas at (100, 100)
+            let id = canvas_id(&read);
+            let o = r.e.act("Paint", &click(anchor(&id, 0.5, 0.5, 0))).unwrap();
+            assert_eq!(sent(&r), vec![Pointer::Click { at: pt(300, 200), button: Button::Left, count: 1 }], "heal {heal}");
+            assert!(o.summary.contains("[anchor") && o.summary.contains("-> (300, 200)"), "{}", o.summary);
+            // the window moved and was resized after that read: the same anchor, a different point
+            *r.tree.borrow_mut() = app(false, Some(Bounds::new(1000, 50, 1000, 500)));
+            r.e.act("Paint", &click(anchor(&id, 0.5, 0.5, 0))).unwrap();
+            assert_eq!(sent(&r)[1], Pointer::Click { at: pt(1500, 300), button: Button::Left, count: 1 }, "heal {heal}: measured against the canvas as it is now");
+            let o = r.e.act("Paint", &click(anchor(&id, 0.72, 0.18, 10))).unwrap();
+            assert!(o.summary.contains(&format!("{id} at 72%,18% margin 10 -> (")), "{}", o.summary);
+        }
+    }
+
+    #[test]
+    fn what_reaches_the_backend_is_a_point_and_never_an_anchor() {
+        let mut r = rig(false, Some(Bounds::new(0, 0, 100, 100)));
+        let id = canvas_id(&r.e.tree("Paint").unwrap());
+        let drag = Action::Pointer(Pointer::Drag { from: anchor(&id, 0.0, 0.5, 0), to: anchor(&id, 1.0, 0.5, 0) });
+        r.e.act("Paint", &drag).unwrap();
+        r.e.act("Paint", &Action::Pointer(Pointer::Hover { at: anchor(&id, 0.2, 0.2, 0) })).unwrap();
+        r.e.act("Paint", &Action::Pointer(Pointer::Scroll { at: anchor(&id, 0.5, 0.5, 0), dx: 0, dy: 3, unit: crate::ScrollUnit::Lines })).unwrap();
+        let seen = sent(&r);
+        assert_eq!(seen.len(), 3);
+        assert!(seen.iter().all(|p| !p.has_anchor()), "{seen:?}");
+        assert_eq!(seen[0], Pointer::Drag { from: pt(0, 50), to: pt(99, 50) }, "both ends of a drag are resolved");
+    }
+
+    #[test]
+    fn self_heal_re_aims_the_anchor_to_the_element_that_moved_and_measures_that_one() {
+        let mut r = rig(true, Some(Bounds::new(0, 0, 100, 100)));
+        let id = canvas_id(&r.e.tree("Paint").unwrap()); // read through the engine: self-heal remembers what it was
+        // a banner appears above: every id after it shifts by one, and the canvas also moved on screen
+        *r.tree.borrow_mut() = app(true, Some(Bounds::new(500, 500, 100, 100)));
+        let o = r.e.act("Paint", &click(anchor(&id, 1.0, 1.0, 0))).unwrap();
+        assert_eq!(sent(&r), vec![Pointer::Click { at: pt(599, 599), button: Button::Left, count: 1 }]);
+        assert_eq!(o.healed_from.as_deref(), Some(id.as_str()));
+        assert_eq!(r.e.metrics.heals, 1);
+        // an element that is gone is refused by self-heal and nothing is sent
+        *r.tree.borrow_mut() = { let mut t = app(false, None); t.children[0].children.remove(1); t.assign_ids(); t };
+        assert_eq!(r.e.act("Paint", &click(anchor(&id, 0.5, 0.5, 0))).unwrap_err(), ErrorCode::NotFound);
+        assert_eq!(sent(&r).len(), 1);
+    }
+
+    #[test]
+    fn an_anchor_the_element_cannot_hold_is_refused_before_anything_is_sent_and_says_why() {
+        let cases = [
+            ("no bounds", None, 0.5, 0, ErrorCode::Unsupported, "no position on screen"),
+            ("zero width", Some(Bounds::new(10, 10, 0, 50)), 0.5, 0, ErrorCode::InvalidInput, "no width or no height"),
+            ("zero height", Some(Bounds::new(10, 10, 50, 0)), 0.5, 0, ErrorCode::InvalidInput, "no width or no height"),
+            ("margin as large as the element", Some(Bounds::new(10, 10, 50, 50)), 0.5, 25, ErrorCode::InvalidInput, "margin"),
+        ];
+        for (name, bounds, rx, margin, code, why) in cases {
+            let mut r = rig(false, bounds);
+            let id = canvas_id(&r.e.tree("Paint").unwrap());
+            assert_eq!(r.e.act("Paint", &click(anchor(&id, rx, rx, margin))).unwrap_err(), code, "{name}");
+            assert!(r.e.peek_detail().is_some_and(|d| d.contains(why)), "{name}: {:?}", r.e.peek_detail());
+            assert!(r.seen.borrow().is_empty(), "{name}: nothing was sent");
+        }
+        let mut r = rig(false, Some(Bounds::new(0, 0, 50, 50)));
+        assert_eq!(r.e.act("Paint", &click(anchor("0.9.9", 0.5, 0.5, 0))).unwrap_err(), ErrorCode::NotFound, "no such element");
+        assert!(r.seen.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_drag_is_refused_whole_when_either_end_cannot_be_resolved() {
+        let mut r = rig(false, Some(Bounds::new(0, 0, 100, 100)));
+        let read = r.e.tree("Paint").unwrap();
+        let (id, button) = (canvas_id(&read), read.find("AXButton", Some("Tool")).unwrap().id.clone());
+        // the end is an element with no bounds (the button), the start is fine
+        let drag = Action::Pointer(Pointer::Drag { from: anchor(&id, 0.5, 0.5, 0), to: anchor(&button, 0.5, 0.5, 0) });
+        assert_eq!(r.e.act("Paint", &drag).unwrap_err(), ErrorCode::Unsupported);
+        let drag = Action::Pointer(Pointer::Drag { from: anchor(&button, 0.5, 0.5, 0), to: anchor(&id, 0.5, 0.5, 0) });
+        assert_eq!(r.e.act("Paint", &drag).unwrap_err(), ErrorCode::Unsupported);
+        assert!(r.seen.borrow().is_empty(), "not even half of it was sent");
+    }
+
+    #[test]
+    fn an_element_only_in_the_full_read_is_found_there() {
+        // the compact read leaves off-screen elements out; an anchor in one is looked for in the full read
+        struct Split(Node, Node);
+        impl Platform for Split {
+            fn tree(&self, _: &str) -> Result<Node, ErrorCode> { Ok(self.1.clone()) }
+            fn tree_view(&self, _: &str, menus: bool) -> Result<Node, ErrorCode> { Ok(if menus { self.1.clone() } else { self.0.clone() }) }
+            fn act(&self, _: &str, a: &Action) -> Result<Outcome, ErrorCode> { let Action::Pointer(p) = a else { panic!() }; Ok(Outcome::new(p.describe(), false)) }
+        }
+        let full = app(false, Some(Bounds::new(40, 40, 20, 20)));
+        let mut compact = full.clone();
+        compact.children[0].children.truncate(1); // the canvas is not in the compact read
+        let id = canvas_id(&full);
+        let mut e = Engine::new(Split(compact, full), Policy::deny(vec![]));
+        assert_eq!(e.act("Paint", &click(anchor(&id, 0.0, 0.0, 0))).unwrap().summary.split(" [").next().unwrap(), "pointer click (40, 40)");
+    }
+
+    #[test]
+    fn the_checks_that_come_before_a_pointer_action_still_come_first() {
+        // a blocked app is never read, and a stopped session is refused, with an anchor as with any other target
+        let r = rig(false, Some(Bounds::new(0, 0, 50, 50)));
+        let mut e = Engine::new(r.e.platform, Policy::deny(vec!["Paint".into()]));
+        assert_eq!(e.act("Paint", &click(anchor("0.0.1", 0.5, 0.5, 0))).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert_eq!((r.reads.get(), r.seen.borrow().len()), (0, 0));
+        let mut r = rig(false, Some(Bounds::new(0, 0, 50, 50)));
+        r.e.stop();
+        assert_eq!(r.e.act("Paint", &click(anchor("0.0.1", 0.5, 0.5, 0))).unwrap_err(), ErrorCode::Stopped);
+        assert_eq!((r.reads.get(), r.seen.borrow().len()), (0, 0));
+    }
+
+    #[test]
+    fn a_dry_run_reports_the_point_it_resolves_and_sends_nothing() {
+        let mut r = rig(false, Some(Bounds::new(100, 50, 200, 100)));
+        let id = canvas_id(&r.e.tree("Paint").unwrap());
+        let p = r.e.plan("Paint", &click(anchor(&id, 0.72, 0.18, 0))).unwrap();
+        assert_eq!(p.verdict, Verdict::Would);
+        assert!(p.summary.contains("(243, 68)") && p.summary.contains(&format!("{id} at 72%,18%")), "{}", p.summary);
+        assert!(p.render().contains("(243, 68)"));
+        // a drag says both
+        let p = r.e.plan("Paint", &Action::Pointer(Pointer::Drag { from: anchor(&id, 0.0, 0.0, 0), to: pt(5, 5) })).unwrap();
+        assert!(p.summary.contains("(100, 50)"), "{}", p.summary);
+        // after the window moves, the forecast follows it
+        *r.tree.borrow_mut() = app(false, Some(Bounds::new(0, 0, 11, 11)));
+        let p = r.e.plan("Paint", &click(anchor(&id, 1.0, 1.0, 0))).unwrap();
+        assert!(p.summary.contains("(10, 10)"), "{}", p.summary);
+        assert!(r.seen.borrow().is_empty(), "a dry run sends nothing");
+        // what would be refused is refused, with the code the action would fail with
+        for (bounds, code) in [(None, "unsupported"), (Some(Bounds::new(0, 0, 0, 9)), "invalid_input")] {
+            *r.tree.borrow_mut() = app(false, bounds);
+            let p = r.e.plan("Paint", &click(anchor(&id, 0.5, 0.5, 0))).unwrap();
+            assert_eq!((p.verdict, p.code.as_deref()), (Verdict::Refused, Some(code)), "{}", p.summary);
+        }
+        let p = r.e.plan("Paint", &click(anchor("0.7.7", 0.5, 0.5, 0))).unwrap();
+        assert_eq!(p.code.as_deref(), Some("not_found"));
+    }
+
+    #[test]
+    fn a_dry_run_forecasts_for_the_element_self_heal_would_use() {
+        let mut r = rig(true, Some(Bounds::new(0, 0, 100, 100)));
+        let id = canvas_id(&r.e.tree("Paint").unwrap());
+        *r.tree.borrow_mut() = app(true, Some(Bounds::new(300, 300, 100, 100)));
+        let p = r.e.plan("Paint", &click(anchor(&id, 0.0, 0.0, 0))).unwrap();
+        assert_eq!(p.verdict, Verdict::Would);
+        assert!(p.summary.contains("(300, 300)"), "the moved canvas, not whatever is at the old id: {}", p.summary);
+        assert!(p.notes.iter().any(|n| n.contains("self-heal")), "{:?}", p.notes);
+        *r.tree.borrow_mut() = { let mut t = app(false, None); t.children[0].children.remove(1); t.assign_ids(); t };
+        let p = r.e.plan("Paint", &click(anchor(&id, 0.0, 0.0, 0))).unwrap();
+        assert_eq!((p.verdict, p.code.as_deref()), (Verdict::Refused, Some("not_found")));
+    }
+}
+// --- anchored pointer targets: tests (end)
+
+// --- app fingerprints: tests (begin)
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::*;
+    use crate::Verb;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    /// A scripted app: what it answers to an action, who is in front, whether it is Electron, and the focus
+    /// events its watch would report.
+    struct Quirky {
+        answer: Rc<RefCell<Result<bool, ErrorCode>>>,
+        front: Rc<RefCell<Option<String>>>,
+        electron: bool,
+        probes: Rc<Cell<usize>>,
+        empty: bool,
+        focus: Rc<RefCell<Vec<FocusEvent>>>,
+        shipped: bool,
+    }
+
+    impl Platform for Quirky {
+        fn shipped_app_hints(&self) -> bool { self.shipped }
+        fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
+            let mut t = Node::new("", "AXApplication").with_title(app);
+            if !self.empty { t.children = vec![Node::new("", "AXWindow").with_title("secret title").with_value("secret value")]; }
+            t.assign_ids();
+            Ok(t)
+        }
+        fn act(&self, _: &str, _: &Action) -> Result<Outcome, ErrorCode> { self.answer.borrow().map(|v| Outcome::new("did it", v)) }
+        fn frontmost(&self) -> Option<String> { self.front.borrow().clone() }
+        fn is_electron(&self, _: &str) -> bool { self.probes.set(self.probes.get() + 1); self.electron }
+        fn focus_events(&self) -> Vec<FocusEvent> { std::mem::take(&mut *self.focus.borrow_mut()) }
+    }
+
+    struct Rig { e: Engine<Quirky>, answer: Rc<RefCell<Result<bool, ErrorCode>>>, front: Rc<RefCell<Option<String>>>, probes: Rc<Cell<usize>>, focus: Rc<RefCell<Vec<FocusEvent>>> }
+
+    fn rig(electron: bool, empty: bool, policy: Policy) -> Rig {
+        let (answer, front, probes, focus) = (Rc::new(RefCell::new(Ok(true))), Rc::new(RefCell::new(Some("Terminal".to_string()))), Rc::new(Cell::new(0)), Rc::new(RefCell::new(vec![])));
+        let e = Engine::new(Quirky { answer: answer.clone(), front: front.clone(), electron, probes: probes.clone(), empty, focus: focus.clone(), shipped: true }, policy);
+        Rig { e, answer, front, probes, focus }
+    }
+
+    fn note_of(e: &mut Engine<Quirky>, app: &str) -> Option<String> {
+        match e.tree_read(app, false, None).unwrap() { TreeRead::Full { tree, .. } => tree.note, TreeRead::Delta { .. } => panic!("a delta") }
+    }
+    fn typed(text: &str) -> Action { Action::TypeText(text.into()) }
+    fn el() -> ElementId { ElementId("0.0".into()) }
+
+    #[test]
+    fn typing_into_a_background_app_is_learned_by_how_it_went_and_told_on_the_next_read() {
+        let cases: [(Result<bool, ErrorCode>, &str); 3] = [
+            (Ok(true), "hint: background typing verified"),
+            (Ok(false), "hint: background typing not read back"),
+            (Err(ErrorCode::VerifyFailed), "hint: background typing failed read-back"),
+        ];
+        for (answer, want) in cases {
+            let mut r = rig(false, false, Policy::deny(vec![]));
+            assert_eq!(note_of(&mut r.e, "Notes"), None, "nothing known yet: no hint, no bytes");
+            *r.answer.borrow_mut() = answer;
+            let _ = r.e.act("Notes", &typed("hunter2 my password"));
+            // the session was told nothing at its first read, so the new fact is shown on its next one
+            assert_eq!(note_of(&mut r.e, "Notes").as_deref(), Some(want), "{answer:?}");
+            assert_eq!(note_of(&mut r.e, "Notes"), None, "said once");
+        }
+    }
+
+    #[test]
+    fn typing_into_the_front_app_or_when_the_front_is_unknown_teaches_nothing_about_the_background() {
+        for front in [Some("Notes".to_string()), Some("notes [pid 4]".to_string()), None] {
+            let mut r = rig(false, false, Policy::deny(vec![]));
+            *r.front.borrow_mut() = front.clone();
+            r.e.act("Notes", &typed("x")).unwrap();
+            assert_eq!(r.e.app_hint("Notes"), None, "front {front:?}");
+        }
+        let mut r = rig(false, false, Policy::deny(vec![]));
+        r.e.act("Notes", &typed("x")).unwrap(); // Terminal is in front
+        assert_eq!(r.e.app_hint("Notes").as_deref(), Some("background typing verified"));
+    }
+
+    #[test]
+    fn a_cmd_chord_refused_for_lack_of_the_front_and_unsupported_answers_are_learned() {
+        let mut r = rig(false, false, Policy::deny(vec![]));
+        *r.answer.borrow_mut() = Err(ErrorCode::ForegroundRequired);
+        assert!(r.e.act("Pages", &Action::Key("cmd+a".into())).is_err());
+        assert_eq!(r.e.app_hint("Pages").as_deref(), Some("cmd shortcuts need it in front"));
+        *r.answer.borrow_mut() = Err(ErrorCode::Unsupported);
+        let _ = r.e.act("Pages", &Action::Perform(el(), Verb::ScrollToVisible));
+        let _ = r.e.act("Pages", &Action::Perform(el(), Verb::Focus)); // not one of the learned verbs
+        assert_eq!(r.e.app_hint("Pages").as_deref(), Some("cmd shortcuts need it in front; no scroll_to_visible on some controls"));
+        let _ = r.e.act("Pages", &Action::Perform(el(), Verb::Decrement));
+        let _ = r.e.act("Pages", &Action::SetValue(el(), "secret".into()));
+        assert_eq!(r.e.app_hint("Pages").as_deref(), Some("cmd shortcuts need it in front; no scroll_to_visible/increment on some controls; set_value unsupported on some controls"));
+        assert_eq!(r.e.app_hint("Keynote"), None, "another app was not touched");
+    }
+
+    #[test]
+    fn an_empty_read_a_late_steal_and_an_electron_app_are_learned() {
+        let mut r = rig(true, true, Policy::deny(vec![]));
+        r.e.tree("Obsidian").unwrap();
+        r.e.tree("Obsidian").unwrap();
+        assert_eq!(r.probes.get(), 1, "the platform is asked whether it is Electron once per app");
+        assert_eq!(r.e.app_hint("Obsidian").as_deref(), Some("Electron app; a read came back empty"));
+        // a late steal by the app the action was aimed at
+        r.e.act("Notes", &typed("x")).unwrap();
+        r.focus.borrow_mut().push(FocusEvent::Stolen { seq: 1, app: "Notes".into(), from: "Terminal".into(), to: "Notes [pid 7]".into(), after_ms: 385 });
+        r.e.metrics_now();
+        assert!(r.e.app_hint("Notes").unwrap().contains("may take the front"), "{:?}", r.e.app_hint("Notes"));
+        // not one that was caught while the action ran, and not another app coming forward
+        let mut r = rig(false, false, Policy::deny(vec![]));
+        r.e.act("Notes", &typed("x")).unwrap();
+        r.focus.borrow_mut().push(FocusEvent::Stolen { seq: 1, app: "Notes".into(), from: "Terminal".into(), to: "Notes".into(), after_ms: 0 });
+        r.focus.borrow_mut().push(FocusEvent::Stolen { seq: 2, app: "Notes".into(), from: "Terminal".into(), to: "Calendar".into(), after_ms: 900 });
+        r.e.metrics_now();
+        assert!(!r.e.app_hint("Notes").unwrap().contains("front seconds"), "{:?}", r.e.app_hint("Notes"));
+        assert_eq!(r.e.app_hint("Calendar"), None);
+    }
+
+    #[test]
+    fn shipped_defaults_show_on_the_first_read_with_nothing_learned() {
+        let mut r = rig(false, false, Policy::deny(vec![]));
+        let n = note_of(&mut r.e, "TextEdit").unwrap();
+        assert_eq!(n, "hint: cmd shortcuts need it in front; no scroll_to_visible/increment on some controls");
+        assert_eq!(note_of(&mut r.e, "TextEdit"), None);
+        let n = note_of(&mut r.e, "Code").unwrap();
+        assert!(n.starts_with("hint: Electron app; cmd shortcuts need it in front; may take the front seconds"), "{n}");
+    }
+
+    #[test]
+    fn without_measured_defaults_only_what_happened_is_told() {
+        let mut r = rig(false, false, Policy::deny(vec![]));
+        r.e.platform.shipped = false;
+        assert_eq!(note_of(&mut r.e, "TextEdit"), None, "a table measured elsewhere is not applied here");
+        r.e.act("TextEdit", &typed("x")).unwrap();
+        assert_eq!(note_of(&mut r.e, "TextEdit").as_deref(), Some("hint: background typing verified"));
+    }
+
+    #[test]
+    fn each_session_is_told_for_itself_and_what_is_learned_carries_no_content() {
+        let mut r = rig(false, false, Policy::deny(vec![]));
+        r.e.set_actor("a");
+        r.e.act("Notes", &typed("the launch code is 7-7-7-7")).unwrap();
+        *r.answer.borrow_mut() = Err(ErrorCode::VerifyFailed);
+        let _ = r.e.act("Notes", &Action::SetValue(el(), "my secret value".into()));
+        let _ = r.e.act("Notes", &typed("more secret words"));
+        // another session reads the app for the first time: it is told what is known, which is only flags
+        r.e.set_actor("b");
+        let n = note_of(&mut r.e, "Notes").unwrap();
+        assert_eq!(n, "hint: background typing failed read-back");
+        for secret in ["launch", "7-7", "secret", "words", "Terminal"] { assert!(!n.contains(secret), "{n}"); }
+        assert_eq!(note_of(&mut r.e, "Notes"), None, "b was told once");
+        r.e.set_actor("a");
+        assert!(note_of(&mut r.e, "Notes").is_some(), "a was not told yet: sessions are told separately");
+        // a session that closes forgets what it was told, and starts over
+        r.e.forget_actor("b");
+        r.e.set_actor("b");
+        assert!(note_of(&mut r.e, "Notes").is_some());
+    }
+
+    #[test]
+    fn a_delta_never_carries_the_hint_and_a_dialog_note_is_kept() {
+        let mut r = rig(false, false, Policy::deny(vec![]));
+        let TreeRead::Full { version, .. } = r.e.tree_read("TextEdit", false, None).unwrap() else { panic!() };
+        match r.e.tree_read("TextEdit", false, Some(Base::Version(version.unwrap()))).unwrap() {
+            TreeRead::Full { tree, .. } => assert_eq!(tree.note, None, "told once already"),
+            TreeRead::Delta { .. } => {}
+        }
+        // an app with something to say and a root that already has a note: both are kept
+        struct Sheet;
+        impl Platform for Sheet {
+            fn tree(&self, _: &str) -> Result<Node, ErrorCode> { let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXSheet")]); t.note = Some("dialog open".into()); Ok(t) }
+            fn act(&self, _: &str, _: &Action) -> Result<Outcome, ErrorCode> { Err(ErrorCode::Unsupported) }
+            fn shipped_app_hints(&self) -> bool { true }
+        }
+        let mut e = Engine::new(Sheet, Policy::deny(vec![]));
+        let TreeRead::Full { tree, .. } = e.tree_read("TextEdit", false, None).unwrap() else { panic!() };
+        assert_eq!(tree.note.as_deref(), Some("dialog open; hint: cmd shortcuts need it in front; no scroll_to_visible/increment on some controls"));
+    }
+
+    #[test]
+    fn a_blocked_app_is_not_read_for_a_hint_and_teaches_nothing() {
+        let mut r = rig(true, true, Policy::deny(vec!["TextEdit".into()]));
+        assert_eq!(r.e.tree_read("TextEdit", false, None).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert_eq!(r.e.act("TextEdit", &typed("x")).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert_eq!(r.probes.get(), 0, "never even probed");
+        assert_eq!(r.e.app_hint("TextEdit").as_deref(), Some("cmd shortcuts need it in front; no scroll_to_visible/increment on some controls"), "only the shipped defaults");
+        // an action that did not run (the person stopped the session) is not a lesson
+        let mut r = rig(false, false, Policy::deny(vec![]));
+        r.e.stop();
+        assert!(r.e.act("Notes", &typed("x")).is_err());
+        assert_eq!(r.e.app_hint("Notes"), None);
+    }
+}
+// --- app fingerprints: tests (end)
