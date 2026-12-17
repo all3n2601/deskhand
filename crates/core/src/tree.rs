@@ -152,7 +152,7 @@ impl Node {
     /// that also hold it (outermost first). Elements without bounds are passed through, so a backend that
     /// only knows some bounds still answers with what it knows. `None` if nothing holds the point.
     pub fn at_point(&self, x: i32, y: i32) -> Option<&Node> {
-        fn go<'a>(n: &'a Node, x: i32, y: i32) -> Option<&'a Node> {
+        fn go(n: &Node, x: i32, y: i32) -> Option<&Node> {
             let inside = n.bounds.is_none_or(|b| b.contains(x, y));
             if !inside { return None; }
             let deeper = n.children.iter().filter_map(|c| go(c, x, y))
