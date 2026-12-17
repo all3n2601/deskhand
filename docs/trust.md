@@ -1,6 +1,6 @@
 # Trust and control: stop, risky actions, budgets
 
-Four things the person running deskhand can rely on, and what each one does not promise. All are off or inert until used, except the stop key.
+Six things the person running deskhand can rely on, and what each one does not promise. All are off or inert until used, except the stop key.
 
 ## Stop: press Escape twice (R4.3)
 
@@ -29,6 +29,50 @@ Per session, off by default. Over a limit a call is refused with `rate_limited`,
 - Bytes read: a read is allowed while the session is not in debt and is charged what it returned (tree text, clipboard text, screenshot data), so one large read goes through and the next waits.
 - Focus steals: a count for the session (it does not refill): once the session's actions have taken the front that many times, further actions are refused. Only steals seen as the action returned are attributed to the session; late ones are counted in `metrics` but not charged to anyone.
 - A session that closes and reopens starts with a full budget: the daemon cannot tell it is the same agent, so these limits stop a runaway loop, not a determined one.
+
+<!-- taint guard and shadow policy (wave 2) -->
+## Taint-tracking firewall: `--taint-guard off|warn|enforce`
+
+Off by default. The attack it is for: a prompt injection arrives as text the agent reads (an email body, a web page, a chat message) and then steers the agent into acting somewhere else: open Terminal, write the clipboard, press Send in another app. The guard tracks, per session, which apps' content it has read. Once a session has read an app that carries other people's text, it may only act inside that app for the rest of the session, and the risky-action gate is raised to `deny`.
+
+**What counts as reading** (the session was shown the app's content): `read_tree` (full, `since`, deltas), `find`, `read_text`, `element_at`, `screenshot`, `menu_list`, `wait_for` on an element, a value or a window count, `watch_events`, and the state a call appends with `return_state` or `expect`, all of which read the app through the engine; and `clipboard_read`, whose content has no known origin and is treated as untrusted (`--taint-trust clipboard` says it is not). A read that failed or was refused showed nothing and does not count. The guard's own reads (the risky gate's fresh look, self-heal's) are not the agent's and do not count. An action's own result (`before`/`after` of a value it changed) does not count.
+
+**Which apps taint.** Three classes, by name only: *untrusted content* (a built-in table of mail, chat and browser apps: Mail, Outlook, Thunderbird, Gmail, Slack, Discord, Teams, Messages, WhatsApp, Telegram, Signal, Safari, Chrome, Firefox, Edge, Brave, Arc, Zen, Opera, Vivaldi, DuckDuckGo and a few more, matched on whole words or distinctive stems, so `Search` is not `Arc`); *trusted* (`--taint-trust a,b`: takes an app out of the table, and trusts the clipboard if you write `clipboard`); and *neutral* (everything else: reading it taints nothing, which is not the same as safe). `--taint-untrusted a,b` adds apps to the table and wins over `--taint-trust` when an app is on both (fail closed). The table and the untrusted list are matched against every name the app goes by (generous); the trust list only against the name asked for and the app's own name (strict).
+
+**What happens once a session is tainted** (`enforce`):
+- Any action in a *different* app is refused with `tainted`, before it costs a budget token and before anything is read, pressed or typed: `launch_app`, `activate_app`, `type_text`, `press_key`, `menu_action`, `press`, `append_text`, `set_value`, `perform`, `undo`, and the pointer tools. `clipboard_write` belongs to no app, so it is refused for any tainted session.
+- Acting inside the tainted app is allowed. If the session has read two untrusted apps there is no one app it is "inside", so nothing is allowed.
+- The risky gate behaves as `deny` for that session, through the same matcher as `--risky deny` (`risky.rs`), including inside the tainted app: pressing Send in Mail after reading Mail is `risky_blocked`, and the detail says the taint guard raised it.
+- `dry_run` and `run_steps` consult the same gate: a dry run reports `would be REFUSED (tainted)` (or `(risky_blocked)`) without reading or changing anything; a `run_steps` batch stops at the first refused step and the steps before it stand.
+- Reads are never refused by the guard, so the agent can still say what it saw.
+
+The refusal tells the model what happened, that nothing was done, not to look for another way, and that the person can lift it with `--taint-guard off` (restart the server) or by starting a new session. Taint is per session (the daemon's session, or the single session of an in-process `deskhand mcp`), never shared between sessions, never written to disk, cleared when the session closes, and holds only app names and read counters, never content. A session that closes and reopens starts clean: the daemon cannot tell it is the same agent, so this is a guard against a steered agent, not against one that can reconnect.
+
+`warn` does everything `enforce` would except refuse: the call goes through, the result carries one line (`[taint warning: this session read content from Mail; to type text in Terminal would be refused by --taint-guard enforce]`, also on a risky press and on a clipboard write), and `metrics` counts it. Use it to see what enforcing would interrupt. `metrics` counts `taint_reads`, `taint_sessions` (sessions that became tainted), `taint_refusals` and `taint_warnings`. The daemon owns the setting: pass it to `deskhand daemon`, not to an `mcp` that attaches to one.
+
+**Limits, stated plainly.**
+- Classification is a heuristic on names. An app that is not on the table (a calendar with invitations, a PDF viewer, a notes app a colleague shares, a terminal showing a log) carries other people's text and taints nothing; an app on the table that you use only for trusted pages taints until you `--taint-trust` it, and trust is by app, not by page (Safari showing your own wiki and Safari showing a stranger's post are the same app).
+- Taint tracks provenance, not content. It never looks at the text, so it cannot tell a harmless email from an injection, and the first read taints for good.
+- An attacker who controls the tainted app can still act inside it. The guard stops "read Mail, then open Terminal"; it does not stop an email that tells the agent to forward your inbox from inside Mail, or a web page that steers the agent to another page in the same browser. The raised risky gate catches a button labelled Send or Delete and nothing else.
+- It sees reads that go through this engine. What the model already knew, what the person typed and anything that reaches the model by another route is outside it. A browser attached with `--browser-bridge` is an app like any other, tracked under the name its bridge connection gives it: if that name is not one the table knows, add it with `--taint-untrusted` (this was not checked against a real browser connection).
+- The clipboard is one shared object: a tainted session cannot write it, but another session's write is unaffected and the person's own copy-paste is not touched.
+- A refusal is only as strong as the tool surface: an agent with a shell on the same account is not held by any of this.
+- `menu_action` resolves the menu title with a menu read first (reads are never refused) and the press is then refused, so a missing title is reported as `not_found` before the guard speaks.
+
+## Shadow policy: `--shadow-risky deny`, `--shadow-taint enforce`, `--shadow-allow a,b`, `--shadow-deny a,b`
+
+Off by default. Evaluates rules STRICTER than the enforced ones for every call, enforces none of them, and records what they would have blocked, so a team can see what turning a rule on would break before turning it on.
+
+- `--shadow-risky deny`: would the risky-action gate have refused this press or perform? (Not previewed when `--risky deny` is already on.)
+- `--shadow-taint enforce`: would the taint guard have refused this action, or its raised risky gate this press? Uses the `--taint-trust` and `--taint-untrusted` lists, and its own per-session state, separate from the real guard's. (Not previewed when `--taint-guard enforce` is already on; it is when the real guard only warns.) `--shadow-taint warn` is an error: a warning blocks nothing, so there is nothing to preview.
+- `--shadow-allow a,b` and `--shadow-deny a,b`: would an allow-list of only these apps, or a deny-list with these, have refused the call (reads included)? Asked of the same `Policy` matcher the real lists use, so a deny catches the other spellings of an app name.
+
+Every hit is counted in `metrics` (`shadow_would_block`, and per rule `shadow_risky`, `shadow_taint`, `shadow_taint_risky`, `shadow_allow`, `shadow_deny`; `shadow_reads` counts the extra tree reads the risky rule spent) and, under a daemon, written to the audit log as a `shadow` event after the call that caused it: result `would_block`, detail `rule: what`, for example `risky: press "Send" in Mail (rule "send")` or `taint: type text in Terminal after reading Mail`. Never typed text. `deskhand shadow-report` (or `deskhand audit --shadow`) reads every file of the audit log and prints the counts by rule, the most frequent things each would have blocked, and what turning the rule on means. An in-process `deskhand mcp` has no audit log; there `metrics` is the record.
+
+**It never changes an outcome.** The shadow rules call the real matchers (`risky_node`, `TaintState`, `Policy`), have no way to refuse, drop their own errors, and touch nothing the enforced rules read: they keep their own taint state, do not store what was read (a stored read changes how `dry_run` forecasts), do not spend budget, do not set the detail of a refusal, and make their one extra read straight on the platform. A test runs the same script with and without every shadow rule against seven different enforced configurations and compares each result, each detail, the final state of every app and every counter that is not the shadow's.
+
+**Limits.** A shadow hit is "this call, as made, would have been refused", not "this task would have failed": an agent refused at step 2 would have taken a different path. It is evaluated for calls that every enforced rule let through, so it says nothing about calls the enforced rules already refused. The risky rule costs one extra tree read per press (`shadow_reads`), and sees the same label heuristic the real gate does, with the limits above. Hits are held in memory until the audit log takes them (at most 256 per engine without a log; the counters keep the full count).
+<!-- end taint guard and shadow policy -->
 
 ## Diagnostics that name the cause (R4.9, partly)
 

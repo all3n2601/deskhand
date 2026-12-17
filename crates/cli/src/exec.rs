@@ -10,6 +10,9 @@ pub fn engine_for<P: deskhand_core::Platform>(platform: P, cli: &Cli) -> Engine<
         .with_clipboard(cli.clipboard)
         .with_risky(cli.risky)
         .with_budgets(cli.budgets)
+        // taint guard and shadow policy (wave 2)
+        .with_taint(cli.taint.clone())
+        .with_shadow(cli.shadow.clone())
 }
 
 pub fn policy_for(cli: &Cli) -> Policy {

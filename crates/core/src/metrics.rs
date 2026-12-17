@@ -46,4 +46,21 @@ pub struct Metrics {
     pub risky_reads: u64,
     /// Calls refused by a per-session budget.
     pub rate_limited: u64,
+    // ---- taint guard and shadow policy (wave 2) ----
+    /// Reads of an app (or the clipboard) the taint guard takes for untrusted content, and the sessions
+    /// those reads first tainted.
+    pub taint_reads: u64,
+    pub taint_sessions: u64,
+    /// Actions refused with `tainted`, and actions let through with a warning in `--taint-guard warn`.
+    pub taint_refusals: u64,
+    pub taint_warnings: u64,
+    /// Calls a stricter shadow rule would have refused (and, per rule, which), and the extra reads the
+    /// shadow risky rule spent. Nothing was refused for these.
+    pub shadow_would_block: u64,
+    pub shadow_risky: u64,
+    pub shadow_taint: u64,
+    pub shadow_taint_risky: u64,
+    pub shadow_allow: u64,
+    pub shadow_deny: u64,
+    pub shadow_reads: u64,
 }

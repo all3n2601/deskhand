@@ -26,6 +26,14 @@ mod stop;
 mod tree;
 mod undo;
 mod views;
+// ---- taint guard and shadow policy (wave 2) ----
+mod fake_desktop;
+mod guards;
+mod shadow;
+mod taint;
+#[cfg(test)]
+mod guard_tests;
+// ---- end taint guard and shadow policy ----
 
 pub use api::Api;
 pub use clip::{clip_for_children, off_screen};
@@ -54,6 +62,11 @@ pub use stop::{StopDetector, BOUNCE as STOP_BOUNCE, MAX_TAP as STOP_MAX_TAP, WIN
 pub use views::{Base, TreeRead, TreeReadWire, KEPT_VIEWS};
 pub use settle::{Recv, SettleConfig, SettleEnd, SettleReport, Settler, DEFAULT_CAP_MS, DEFAULT_QUIET_MS, EVENT_BUFFER, MAX_QUIET_MS};
 pub use tree::{child_id, Bounds, one_line, parse_path, quote, quote_title, shown, snippet, token, Node, INTERACTIVE_ROLES, MAX_TITLE_CHARS};
+// ---- taint guard and shadow policy (wave 2) ----
+pub use fake_desktop::FakeDesktop;
+pub use shadow::{ShadowConfig, ShadowHit, ShadowReport, RULES as SHADOW_RULES};
+pub use taint::{classify as classify_taint, AppClass, AppNames, Cross, ReadEffect, Source, TaintConfig, TaintMode, TaintState, CLIPBOARD as TAINT_CLIPBOARD};
+// ---- end taint guard and shadow policy ----
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElementId(pub String);

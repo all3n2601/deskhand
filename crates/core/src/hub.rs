@@ -165,6 +165,17 @@ impl<P: Platform> Hub<P> {
         }
     }
 
+    // ---- shadow policy (wave 2) ----
+    /// Write what stricter shadow rules would have refused in the call that just ran as `shadow` events:
+    /// `rule: what`, result `would_block`. Nothing was refused. Counted, not returned, if the write fails.
+    fn log_shadow(&mut self, sid: &str) {
+        for h in self.engine.take_shadow_hits() {
+            let app = (!h.app.is_empty()).then(|| h.app.clone());
+            self.log(sid, "shadow", app.as_deref(), Some(h.detail()), "would_block");
+        }
+    }
+    // ---- end shadow policy ----
+
     /// Add a line to the audit log on behalf of an extension (plugins). Counted, not returned,
     /// if the write fails: whatever is being recorded has already happened.
     pub fn record(&mut self, sid: &str, event: &str, app: Option<&str>, detail: Option<String>, result: &str) {
@@ -187,6 +198,7 @@ impl<P: Platform> Hub<P> {
         self.engine.set_actor(sid);
         let r = self.check_session_policy(sid, app).and_then(|()| self.engine.tree_view(app, menus));
         self.log(sid, "tree", Some(app), None, code_of(&r));
+        self.log_shadow(sid);
         r
     }
 
@@ -195,6 +207,7 @@ impl<P: Platform> Hub<P> {
         self.engine.set_actor(sid);
         let r = self.check_session_policy(sid, app).and_then(|()| self.engine.tree_read(app, menus, since));
         self.log(sid, "tree", Some(app), None, code_of(&r));
+        self.log_shadow(sid);
         r
     }
 
@@ -229,10 +242,11 @@ impl<P: Platform> Hub<P> {
         let detail = match &r {
             Ok(o) if o.healed_from.is_some() => format!("{what} (self-heal: asked for {})", o.healed_from.as_deref().unwrap_or("?")),
             // why it was refused (the gate's rule, a budget's retry time): the label in it is escaped, never typed text
-            Err(ErrorCode::RiskyBlocked | ErrorCode::RateLimited) => match self.engine.peek_detail() { Some(d) => format!("{what} ({d})"), None => what },
+            Err(ErrorCode::RiskyBlocked | ErrorCode::RateLimited | ErrorCode::Tainted) => match self.engine.peek_detail() { Some(d) => format!("{what} ({d})"), None => what },
             _ => what,
         };
         self.log(sid, "act", Some(app), Some(detail), code_of(&r));
+        self.log_shadow(sid);
         r
     }
 
@@ -270,7 +284,13 @@ impl<P: Platform> Hub<P> {
             .check_session_policy(sid, app)
             .and_then(|()| self.engine.check(app))
             .and_then(|()| self.engine.platform.subscribe(app, sink));
+        if r.is_ok() {
+            // events carry values: a watch is a read of the app (taint guard, wave 2)
+            self.engine.set_actor(sid);
+            self.engine.note_events_read(app);
+        }
         self.log(sid, "subscribe", Some(app), None, code_of(&r));
+        self.log_shadow(sid);
         r
     }
 
@@ -328,6 +348,7 @@ impl<P: Platform> Hub<P> {
         }
         let r = self.engine.capability(req);
         self.log(sid, "capability", req.app(), Some(req.describe()), code_of(&r));
+        self.log_shadow(sid);
         r
     }
 

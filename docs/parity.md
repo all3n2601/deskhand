@@ -74,6 +74,7 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 | `doctor` | permissions and environment checks |
 | user stop and `deskhand resume` | Escape twice halts every action (`stopped`) until the person runs `deskhand resume`; reads still work. There is deliberately no MCP `resume` tool: an agent must not lift the person's stop. See [trust.md](trust.md) |
 | risky-action gate (`--risky deny`), per-session budgets (`--max-actions-per-minute` and others) | `risky_blocked` and `rate_limited` errors that say why; off by default. See [trust.md](trust.md) |
+| taint guard (`--taint-guard warn\|enforce`) and shadow rules (`--shadow-risky`, `--shadow-taint`, `--shadow-allow`, `--shadow-deny`, `deskhand shadow-report`) | `tainted` errors that say why; a preview of what a stricter rule would block, never enforced; off by default. See [trust.md](trust.md) |
 | daemon: sessions, leases, audit log, per-session policy | several agents on one desktop without colliding, and a record of what each did |
 | self-heal | a stale id is re-found by role, title and ancestors, or refused |
 | focus protection | late steals detected, told to the session, handed back when safe ([focus.md](focus.md)) |

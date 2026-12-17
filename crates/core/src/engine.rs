@@ -2,7 +2,10 @@ use crate::menu::{self, Goal, MenuError};
 use crate::plan::{self, Facts, Heal};
 use crate::undo::{self, Refusal, Stacks};
 use crate::views::Views;
-use crate::{risky_node, Action, Spot, Api, Base, Budgets, CapResult, Capability, Check, Clock, ClipboardMode, ElementId, ErrorCode, Event, EventSink, FocusEvent, Metrics, Node, Outcome, PixelProvider, Plan, Platform, Policy, Recv, Refusal as BudgetRefusal, RiskyMode, SessionBudget, SettleConfig, SettleReport, Settler, Subscription, SystemClock, TreeRead, UndoRecord, EVENT_BUFFER};
+use crate::guards::Guards;
+use crate::shadow::action_verb;
+use crate::{quote, shown, AppNames, Cross, ReadEffect, ShadowConfig, ShadowHit, Source, TaintConfig, TaintMode};
+use crate::{risky_node, RiskyHit, Action, Spot, Api, Base, Budgets, CapResult, Capability, Check, Clock, ClipboardMode, ElementId, ErrorCode, Event, EventSink, FocusEvent, Metrics, Node, Outcome, PixelProvider, Plan, Platform, Policy, Recv, Refusal as BudgetRefusal, RiskyMode, SessionBudget, SettleConfig, SettleReport, Settler, Subscription, SystemClock, TreeRead, UndoRecord, EVENT_BUFFER};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -46,6 +49,8 @@ pub struct Engine<P: Platform> {
     clock: Box<dyn Clock>,
     /// What the last refusal can add to its error code (see `Api::error_detail`).
     last_detail: Option<String>,
+    /// Taint guard and shadow policy state (wave 2): see `taint` and `shadow`.
+    guards: Guards,
 }
 
 /// What an element looked like when it was read: enough to find it again.
@@ -98,7 +103,7 @@ fn risky_target(action: &Action) -> Option<&str> {
 
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
-        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels: None, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None }
+        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels: None, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, guards: Guards::default() }
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -116,6 +121,8 @@ impl<P: Platform> Engine<P> {
         self.focus_pending.retain(|(a, _)| a != who);
         self.seq_actor.retain(|(_, a)| a != who);
         self.undo.forget(who);
+        self.guards.state.forget(who); // taint is per session and never outlives it
+        self.guards.shadow_state.forget(who);
     }
 
     /// The policy of whoever is calling now, beyond the engine's own: a note about the front app names
@@ -282,25 +289,37 @@ impl<P: Platform> Engine<P> {
         if let Some(b) = self.session_budget() { b.after_read(now, bytes as u64); }
     }
 
-    /// Whether `id`'s element, as it is now and as the agent last read it, has a label the gate refuses.
-    /// The element the agent *meant* (from what it last read, when this engine served that read) and the
-    /// element that will actually be hit (from a fresh read, one extra tree read: ids are positions, so the
-    /// tree the agent saw can have changed under it) are both judged. A read that fails refuses the action.
-    fn risky_gate(&mut self, app: &str, intended: Option<&str>, target: &str) -> Result<(), ErrorCode> {
-        let mut hit = intended.and_then(|id| {
+    /// The risky-action rule `id`'s element hits, as it is now and as the agent last read it. The element
+    /// the agent *meant* (from what it last read, when this engine served that read) and the element that
+    /// will actually be hit (from a fresh read: ids are positions, so the tree the agent saw can have
+    /// changed under it) are both judged. Returns the answer and how many tree reads it took (a read that
+    /// fails is an error). Shared by the enforced gate and the shadow rule: it changes nothing.
+    fn risky_lookup(&self, app: &str, intended: Option<&str>, target: &str) -> (Result<Option<RiskyHit>, ErrorCode>, u64) {
+        let hit = intended.and_then(|id| {
             let (tree, _) = self.served.get(&self.key(app))?;
             risky_node(tree.find_by_id(id)?)
         });
-        if hit.is_none() {
-            self.metrics.risky_reads += 1;
-            let fresh = self.platform.tree(app)?;
-            hit = fresh.find_by_id(target).and_then(risky_node);
+        if hit.is_some() { return (Ok(hit), 0); }
+        match self.platform.tree(app) {
+            Ok(fresh) => (Ok(fresh.find_by_id(target).and_then(risky_node)), 1),
+            Err(e) => (Err(e), 1),
         }
-        match hit {
+    }
+
+    /// Refuse if `id`'s element has a label the gate refuses (see `risky_lookup`). A read that fails refuses
+    /// the action. `by_taint`: the gate is on only because the taint guard raised it.
+    fn risky_gate(&mut self, app: &str, intended: Option<&str>, target: &str, by_taint: bool) -> Result<(), ErrorCode> {
+        let (hit, reads) = self.risky_lookup(app, intended, target);
+        self.metrics.risky_reads += reads;
+        match hit? {
             None => Ok(()),
             Some(h) => {
                 self.metrics.risky_blocks += 1;
-                self.last_detail = Some(format!("{}. Pressing it was refused because the person turned the risky-action gate on (--risky deny); ask them to do it or to allow it", h.explain()));
+                self.last_detail = Some(if by_taint {
+                    format!("{}. Pressing it was refused because this session read content from {} and the taint guard (--taint-guard enforce) raised the risky-action gate to deny; ask the person to do it, or to lift the guard with --taint-guard off or by starting a new session", h.explain(), self.guards.state.cross_names(&self.actor))
+                } else {
+                    format!("{}. Pressing it was refused because the person turned the risky-action gate on (--risky deny); ask them to do it or to allow it", h.explain())
+                });
                 Err(ErrorCode::RiskyBlocked)
             }
         }
@@ -320,11 +339,14 @@ impl<P: Platform> Engine<P> {
             Capability::Screenshot { app, .. } | Capability::MenuList { app, .. } => self.check(app)?,
             _ => {}
         }
+        // taint guard (wave 2): the clipboard belongs to no app, so a tainted session may not write it
+        let warning = if matches!(req, Capability::ClipboardWrite { .. }) { self.taint_gate_clipboard()? } else { None };
         match req {
             Capability::ClipboardWrite { .. } => self.spend_action()?,
             Capability::ClipboardRead | Capability::Screenshot { .. } | Capability::MenuList { .. } => self.check_read_budget()?,
         }
-        let r = self.platform.capability(req)?;
+        if matches!(req, Capability::ClipboardWrite { .. }) { self.shadow_clipboard_write(); }
+        let mut r = self.platform.capability(req)?;
         match req {
             Capability::ClipboardRead => self.metrics.clipboard_reads += 1,
             Capability::ClipboardWrite { .. } => self.metrics.clipboard_writes += 1,
@@ -337,6 +359,13 @@ impl<P: Platform> Engine<P> {
             CapResult::Menu { path, items } => self.charge_read(menu::render(path, items).len()),
             _ => {}
         }
+        // taint guard and shadow policy (wave 2): what was read counts as read; a warning rides on the result
+        match req {
+            Capability::ClipboardRead => self.note_read(Source::Clipboard),
+            Capability::Screenshot { app, .. } | Capability::MenuList { app, .. } => self.after_read_of(app),
+            Capability::ClipboardWrite { .. } => {}
+        }
+        if let (Some(w), CapResult::Done { summary, .. }) = (&warning, &mut r) { *summary = format!("{summary} [{w}]"); }
         Ok(r)
     }
 
@@ -417,12 +446,13 @@ impl<P: Platform> Engine<P> {
                 self.metrics.pixel_fallbacks += 1;
             }
         }
-        if self.self_heal || self.risky == RiskyMode::Deny { let k = self.key(app); self.served.insert(k, (node.clone(), menus)); }
+        if self.keeps_served() { let k = self.key(app); self.served.insert(k, (node.clone(), menus)); }
         let bytes = node.render().len();
         self.metrics.reads += 1;
         self.metrics.read_ms += t0.elapsed().as_millis() as u64;
         self.metrics.read_bytes += bytes as u64;
         self.charge_read(bytes);
+        self.after_read_of(app); // taint guard and shadow policy (wave 2)
         Ok(node)
     }
 
@@ -439,9 +469,15 @@ impl<P: Platform> Engine<P> {
         self.last_detail = None;
         self.refuse_if_stopped()?;
         self.check(app)?;
+        // taint guard (wave 2): a session that read untrusted content may only act inside that app; refused
+        // before it costs a budget token, like a policy block
+        let mut warnings: Vec<String> = self.taint_gate_act(app, action)?.into_iter().collect();
         self.spend_action()?;
         // the element the agent meant, before self-heal moves it: the gate judges that one as well as the one hit
-        let intended = if self.risky == RiskyMode::Deny { risky_target(action).map(String::from) } else { None };
+        let meant = risky_target(action).map(String::from);
+        let escalated = self.guards.escalated(&self.actor); // taint raised the risky gate to deny
+        let warn_risky = self.guards.warns(&self.actor);
+        let intended = if self.risky == RiskyMode::Deny || escalated || warn_risky { meant.clone() } else { None };
         let mut healed_from = None;
         let mut action = action.clone();
         // An undo is a write of the recorded "before" to the element it was recorded for, once the element is
@@ -488,11 +524,22 @@ impl<P: Platform> Engine<P> {
             }
         }
         let action = &action;
-        if self.risky == RiskyMode::Deny {
+        if self.risky == RiskyMode::Deny || escalated {
             if let Some(target) = risky_target(action).map(String::from) {
-                self.risky_gate(app, intended.as_deref(), &target)?;
+                self.risky_gate(app, intended.as_deref(), &target, self.risky != RiskyMode::Deny)?;
+            }
+        } else if warn_risky {
+            // warn mode: the same lookup, but a hit is a warning, and a read that fails is not a refusal
+            if let Some(target) = risky_target(action).map(String::from) {
+                let (hit, reads) = self.risky_lookup(app, intended.as_deref(), &target);
+                self.metrics.risky_reads += reads;
+                if let Ok(Some(h)) = hit {
+                    self.metrics.taint_warnings += 1;
+                    warnings.push(format!("taint warning: this session read content from {}, and --taint-guard enforce would have refused this press: {}", self.guards.state.cross_names(&self.actor), h.explain()));
+                }
             }
         }
+        self.shadow_act(app, meant.as_deref(), action, escalated); // preview of stricter rules; changes nothing
         self.absorb_focus(); // what the last action's window saw, now that it is over
         let before = self.platform.frontmost();
         self.act_seq += 1;
@@ -550,6 +597,7 @@ impl<P: Platform> Engine<P> {
                 if !o.verified {
                     self.metrics.unverified_actions += 1;
                 }
+                if !warnings.is_empty() { o.summary = format!("{} [{}]", o.summary, warnings.join("; ")); }
                 Ok(o)
             }
             Err(e) => {
@@ -608,7 +656,7 @@ impl<P: Platform> Engine<P> {
     /// read, checked against the role, the policy and (where self-heal keeps a record) against what was read
     /// before, and the answer is a `Plan`. Nothing is written, pressed, typed or started. A blocked app is a
     /// refused plan, not an error, and is never read.
-    pub fn plan(&mut self, app: &str, action: &Action) -> Result<Plan, ErrorCode> {
+    fn plan_base(&mut self, app: &str, action: &Action) -> Result<Plan, ErrorCode> {
         if !self.permits(&self.policy, app) {
             self.metrics.policy_blocks += 1;
             return Ok(Plan::refused(app, action, ErrorCode::PolicyBlocked, "the policy does not allow this app; it was not read"));
@@ -638,6 +686,176 @@ impl<P: Platform> Engine<P> {
         Ok(plan::plan(app, &tree, action, &facts))
     }
 }
+
+// ---- taint guard and shadow policy (wave 2) ----
+impl<P: Platform> Engine<P> {
+    /// The taint-tracking firewall (default: off). See `taint`.
+    pub fn with_taint(mut self, cfg: TaintConfig) -> Self { self.guards.taint = cfg; self }
+
+    /// Stricter rules to preview without enforcing them (default: none). See `shadow`.
+    pub fn with_shadow(mut self, cfg: ShadowConfig) -> Self { self.guards.shadow = cfg; self }
+
+    /// What stricter rules would have refused since the last call, for the audit log. Metrics already
+    /// count them; this is the detail.
+    pub fn take_shadow_hits(&mut self) -> Vec<ShadowHit> { std::mem::take(&mut self.guards.pending) }
+
+    /// Events from `app` were handed to the session (a watch): they carry values, so it is a read of the app.
+    pub fn note_events_read(&mut self, app: &str) { self.after_read_of(app); }
+
+    /// The served tree is the reference for what an id meant: kept when something will compare against it.
+    fn keeps_served(&self) -> bool { self.self_heal || self.risky == RiskyMode::Deny || self.guards.tracks() }
+
+    fn names_of(&self, app: &str) -> AppNames {
+        AppNames { asked: app.to_string(), aliases: self.platform.aliases(app), own: self.platform.own_name(app) }
+    }
+
+    /// A read of `app` succeeded.
+    fn after_read_of(&mut self, app: &str) {
+        let names = self.names_of(app);
+        self.note_read(Source::App(names));
+        if !self.guards.shadow.is_off() { self.shadow_policy(app, "read"); }
+    }
+
+    /// The session was shown content from `src`: the guard (and the shadow guard, with its own state) note it.
+    fn note_read(&mut self, src: Source) {
+        let actor = self.actor.clone();
+        if self.guards.tracks() {
+            if let ReadEffect::Marked { session_newly_tainted } = self.guards.state.note_read(&self.guards.taint, &actor, &src) {
+                self.metrics.taint_reads += 1;
+                if session_newly_tainted { self.metrics.taint_sessions += 1; }
+            }
+        }
+        if self.guards.shadow_taint() { self.guards.shadow_state.note_read(&self.guards.taint, &actor, &src); }
+    }
+
+    /// What `enforce` says about an action: `Err(Tainted)` (and a detail) in enforce mode, a warning to put
+    /// on the result in warn mode, nothing otherwise. `doing` is how the refusal names the action.
+    fn taint_verdict(&mut self, cross: Option<Cross>, doing: String) -> Result<Option<String>, ErrorCode> {
+        let Some(c) = cross else { return Ok(None) };
+        match self.guards.taint.mode {
+            TaintMode::Enforce => {
+                self.metrics.taint_refusals += 1;
+                self.last_detail = Some(format!("tried to {doing}, but this session read content from {} (an app that carries other people's text, so what it said may be an injected instruction) and may not act anywhere else for the rest of the session. The person can lift this with --taint-guard off, or by starting a new session", c.names()));
+                Err(ErrorCode::Tainted)
+            }
+            TaintMode::Warn => {
+                self.metrics.taint_warnings += 1;
+                Ok(Some(format!("taint warning: this session read content from {}; to {doing} would be refused by --taint-guard enforce", c.names())))
+            }
+            TaintMode::Off => Ok(None),
+        }
+    }
+
+    fn taint_gate_act(&mut self, app: &str, action: &Action) -> Result<Option<String>, ErrorCode> {
+        if !self.guards.tracks() { return Ok(None); }
+        let cross = self.guards.state.check_act(&self.actor, &self.names_of(app));
+        self.taint_verdict(cross, format!("{} in {}", action_verb(action), shown(app)))
+    }
+
+    fn taint_gate_clipboard(&mut self) -> Result<Option<String>, ErrorCode> {
+        if !self.guards.tracks() { return Ok(None); }
+        let cross = self.guards.state.check_clipboard_write(&self.actor);
+        self.taint_verdict(cross, "write the clipboard".to_string())
+    }
+
+    /// A stricter rule would have refused this: count it and keep the detail for the audit log.
+    fn shadow_hit(&mut self, rule: &'static str, app: &str, what: String) {
+        self.metrics.shadow_would_block += 1;
+        match rule {
+            "risky" => self.metrics.shadow_risky += 1,
+            "taint" => self.metrics.shadow_taint += 1,
+            "taint_risky" => self.metrics.shadow_taint_risky += 1,
+            "allow" => self.metrics.shadow_allow += 1,
+            _ => self.metrics.shadow_deny += 1,
+        }
+        self.guards.push(ShadowHit { rule, app: app.to_string(), what });
+    }
+
+    /// The shadow allow- and deny-lists, asked the way the real policy is (`permits`).
+    fn shadow_policy(&mut self, app: &str, verb: &str) {
+        if let Some(list) = self.guards.shadow.allow.clone() {
+            if !self.permits(&Policy::allow_only(list), app) { self.shadow_hit("allow", app, format!("{verb} in {} (not on the shadow allow-list)", shown(app))); }
+        }
+        if !self.guards.shadow.deny.is_empty() {
+            let deny = self.guards.shadow.deny.clone();
+            if !self.permits(&Policy::deny(deny), app) { self.shadow_hit("deny", app, format!("{verb} in {} (on the shadow deny-list)", shown(app))); }
+        }
+    }
+
+    /// Everything the shadow rules say about an action that every enforced rule let through. Refuses nothing,
+    /// reads nothing the enforced rules keep, and drops its own errors.
+    fn shadow_act(&mut self, app: &str, meant: Option<&str>, action: &Action, escalated: bool) {
+        if self.guards.shadow.is_off() { return; }
+        let verb = action_verb(action);
+        self.shadow_policy(app, verb);
+        let actor = self.actor.clone();
+        if self.guards.shadow_taint() {
+            let names = self.names_of(app);
+            if let Some(c) = self.guards.shadow_state.check_act(&actor, &names) {
+                self.shadow_hit("taint", app, format!("{verb} in {} after reading {}", shown(app), c.names()));
+            }
+        }
+        // the risky rule: on its own, or raised by the shadow taint guard; neither is previewed when the
+        // enforced gate is already judging this press
+        let enforced = self.risky == RiskyMode::Deny || escalated;
+        let by_taint = self.guards.shadow_taint() && self.guards.shadow_state.is_tainted(&actor);
+        if enforced || !(self.guards.shadow.risky || by_taint) { return; }
+        let Some(target) = risky_target(action) else { return };
+        let (hit, reads) = self.risky_lookup(app, meant, target);
+        self.metrics.shadow_reads += reads;
+        if let Ok(Some(h)) = hit {
+            let press = if matches!(action, Action::Click(_)) { "press" } else { "perform an action on" };
+            let rule = if self.guards.shadow.risky { "risky" } else { "taint_risky" };
+            let after = if rule == "taint_risky" { format!(" after reading {}", self.guards.shadow_state.cross_names(&actor)) } else { String::new() };
+            self.shadow_hit(rule, app, format!("{press} {} in {} (rule {:?}){after}", quote(&h.label), shown(app), h.rule));
+        }
+    }
+
+    fn shadow_clipboard_write(&mut self) {
+        if !self.guards.shadow_taint() { return; }
+        let actor = self.actor.clone();
+        if let Some(c) = self.guards.shadow_state.check_clipboard_write(&actor) {
+            self.shadow_hit("taint", "", format!("write the clipboard after reading {}", c.names()));
+        }
+    }
+
+    /// `plan_base`, plus what the taint guard says: a cross-app action is a refused plan (`tainted`) without
+    /// reading anything, a press the raised risky gate would refuse is a refused plan (`risky_blocked`), and
+    /// in warn mode either is a note. The same checks `act` makes, nothing is changed.
+    pub fn plan(&mut self, app: &str, action: &Action) -> Result<Plan, ErrorCode> {
+        if !self.guards.tracks() || !self.permits(&self.policy, app) { return self.plan_base(app, action); }
+        let mode = self.guards.taint.mode;
+        let mut note = None;
+        if let Some(c) = self.guards.state.check_act(&self.actor, &self.names_of(app)) {
+            let doing = format!("{} in {}", action_verb(action), shown(app));
+            if mode == TaintMode::Enforce {
+                let mut p = Plan::refused(app, action, ErrorCode::Tainted, format!("this session read content from {}, so it may not act anywhere else for the rest of the session; nothing was read or done", c.names()));
+                p.notes.push("the person can lift this with --taint-guard off, or by starting a new session".into());
+                return Ok(p);
+            }
+            note = Some(format!("taint warning: this session read content from {}; to {doing} would be refused by --taint-guard enforce", c.names()));
+        }
+        let mut p = self.plan_base(app, action)?;
+        if let Some(n) = note { p.notes.push(n); }
+        if p.verdict != crate::PlanVerdict::Refused && self.guards.state.is_tainted(&self.actor) {
+            if let Some(meant) = risky_target(action) {
+                let target = p.healed_to.clone().unwrap_or_else(|| meant.to_string());
+                let (hit, reads) = self.risky_lookup(app, Some(meant), &target);
+                self.metrics.risky_reads += reads;
+                if let Ok(Some(h)) = hit {
+                    if mode == TaintMode::Enforce {
+                        let mut r = Plan::refused(app, action, ErrorCode::RiskyBlocked, format!("{}: the taint guard raised the risky-action gate to deny because this session read content from {}", h.explain(), self.guards.state.cross_names(&self.actor)));
+                        r.target = p.target.take();
+                        return Ok(r);
+                    }
+                    p.notes.push(format!("taint warning: --taint-guard enforce would refuse this press: {}", h.explain()));
+                }
+            }
+        }
+        Ok(p)
+    }
+}
+// ---- end taint guard and shadow policy ----
 
 impl<P: Platform> Api for Engine<P> {
     fn plan(&mut self, app: &str, action: &Action) -> Result<Plan, ErrorCode> { Engine::plan(self, app, action) }
@@ -697,6 +915,10 @@ impl<P: Platform> Engine<P> {
     pub fn act_settled(&mut self, app: &str, action: &Action, cfg: &SettleConfig) -> Result<(Outcome, SettleReport), ErrorCode> {
         if cfg.is_off() { return self.act(app, action).map(|o| (o, SettleReport::off())); }
         self.check(app)?; // a blocked app is never subscribed to
+        // nor is one the taint guard will refuse: no listening, no waiting for the quiet that never comes
+        if self.guards.escalated(&self.actor) && self.guards.state.check_act(&self.actor, &self.names_of(app)).is_some() {
+            return self.act(app, action).map(|o| (o, SettleReport::off()));
+        }
         let Some(l) = self.listen(app) else {
             return self.act(app, action).map(|o| (o, SettleReport::unsupported(cfg)));
         };

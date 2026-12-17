@@ -58,7 +58,7 @@ impl Policy {
 /// blocks too much. The backends compare names exactly, so a spelling that folds to a denied name but
 /// is not that exact name reaches no app; the folding is what keeps a looser launcher from being a way
 /// round the list.
-fn folded(name: &str) -> String {
+pub(crate) fn folded(name: &str) -> String {
     let n = name.trim().trim_end_matches(['/', '\\']);
     let n = n.rsplit(['/', '\\']).next().unwrap_or(n).trim();
     let n = ["app", "exe"].iter().find_map(|ext| {

@@ -96,6 +96,7 @@ impl<P: Platform> Backend for Local<P> {
             }
         });
         let _guard = self.0.platform.subscribe(app, sink)?;
+        self.0.note_events_read(app); // events carry values: a watch is a read (taint guard)
         let deadline = Instant::now() + window;
         let mut out = vec![];
         while out.len() < max {
