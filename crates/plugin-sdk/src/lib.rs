@@ -82,6 +82,8 @@ impl Kernel<'_> {
             Action::Perform(ElementId(id), v) => json!({"type": "perform", "id": id, "verb": v.label()}),
             Action::TypeText(text) => json!({"type": "type_text", "text": text}),
             Action::Key(key) => json!({"type": "key", "key": key}),
+            Action::Launch { activate } => json!({"type": "launch", "activate": activate}),
+            Action::Activate => json!({"type": "activate"}),
         };
         let v = self.call("kernel.act", json!({"app": app, "action": wire}))?;
         serde_json::from_value(v).map_err(|e| PluginError::new("unavailable", e.to_string()))

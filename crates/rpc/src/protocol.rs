@@ -15,7 +15,8 @@ use std::sync::Arc;
 /// 0.8.0: `act` accepts `{"type":"perform","id","verb"}` (verbs: scroll_to_visible, focus, show_menu, increment,
 /// decrement, select:START:LEN) and an outcome may carry `delivery` (additive).
 /// 0.9.0: `act` accepts `{"type":"type_text","text"}` and `{"type":"key","key"}`; error code `user_active` (additive).
-pub const PROTOCOL_VERSION: &str = "0.9.0";
+/// 0.10.0: `act` accepts `{"type":"launch","activate"}` and `{"type":"activate"}` (additive).
+pub const PROTOCOL_VERSION: &str = "0.10.0";
 
 /// Largest accepted request line, in bytes.
 pub const MAX_LINE: usize = 1 << 20;
@@ -41,6 +42,8 @@ pub enum WireAction {
     Perform { id: String, verb: String },
     TypeText { text: String },
     Key { key: String },
+    Launch { #[serde(default)] activate: bool },
+    Activate,
 }
 
 impl TryFrom<WireAction> for Action {
@@ -56,6 +59,8 @@ impl TryFrom<WireAction> for Action {
             ),
             WireAction::TypeText { text } => Action::TypeText(text),
             WireAction::Key { key } => Action::Key(key),
+            WireAction::Launch { activate } => Action::Launch { activate },
+            WireAction::Activate => Action::Activate,
         })
     }
 }
@@ -68,6 +73,8 @@ pub fn wire_action(a: &Action) -> Value {
         Action::Perform(ElementId(id), v) => json!({"type": "perform", "id": id, "verb": v.label()}),
         Action::TypeText(text) => json!({"type": "type_text", "text": text}),
         Action::Key(key) => json!({"type": "key", "key": key}),
+        Action::Launch { activate } => json!({"type": "launch", "activate": activate}),
+        Action::Activate => json!({"type": "activate"}),
     }
 }
 

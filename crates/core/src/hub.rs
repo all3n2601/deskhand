@@ -45,6 +45,8 @@ fn describe(action: &Action) -> String {
         Action::AppendText(ElementId(id), t) => format!("append_text {id} ({} chars)", t.chars().count()),
         Action::SetValue(ElementId(id), t) => format!("set_value {id} ({} chars)", t.chars().count()),
         Action::Perform(ElementId(id), v) => format!("perform {} {id}", v.label()),
+        Action::Launch { activate } => format!("launch (activate: {activate})"),
+        Action::Activate => "activate".into(),
         Action::TypeText(t) => format!("type_text ({} chars)", t.chars().count()),
         // a single character may be part of something typed one key at a time, so it is not written out
         Action::Key(k) => if k.chars().count() > 1 { format!("key {k}") } else { "key (1 char)".into() },

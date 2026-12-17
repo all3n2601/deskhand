@@ -243,6 +243,7 @@ impl<P: Platform> Engine<P> {
             let id = match &action {
                 Action::Click(ElementId(i)) | Action::AppendText(ElementId(i), _) | Action::SetValue(ElementId(i), _) | Action::Perform(ElementId(i), _) => Some(i.clone()),
                 Action::TypeText(_) | Action::Key(_) => None, // aimed at wherever the caret is, not at an element
+                Action::Launch { .. } | Action::Activate => None, // the app, not an element in it
             };
             let healed = match &id { Some(id) => self.heal(app, id)?, None => None };
             if let (Some(new), Some(id)) = (healed, id) {
@@ -253,7 +254,7 @@ impl<P: Platform> Engine<P> {
                     Action::AppendText(_, t) => Action::AppendText(ElementId(new), t),
                     Action::SetValue(_, t) => Action::SetValue(ElementId(new), t),
                     Action::Perform(_, v) => Action::Perform(ElementId(new), v),
-                    other @ (Action::TypeText(_) | Action::Key(_)) => other,
+                    other @ (Action::TypeText(_) | Action::Key(_) | Action::Launch { .. } | Action::Activate) => other,
                 };
             }
         }
@@ -264,7 +265,8 @@ impl<P: Platform> Engine<P> {
         let seq = self.act_seq;
         self.seq_actor.push((seq, self.actor.clone()));
         if self.seq_actor.len() > 64 { self.seq_actor.remove(0); }
-        self.platform.focus_begin(app, seq, before.as_deref());
+        let wants_front = action.wants_front();
+        if !wants_front { self.platform.focus_begin(app, seq, before.as_deref()); }
         let t0 = Instant::now();
         let result = self.platform.act(app, action);
         let ms = t0.elapsed().as_millis() as u64;
@@ -273,16 +275,22 @@ impl<P: Platform> Engine<P> {
             std::thread::sleep(self.focus_settle);
             after = self.platform.frontmost();
         }
-        self.platform.focus_end();
+        if !wants_front { self.platform.focus_end(); }
 
         self.metrics.actions += 1;
         self.metrics.action_ms += ms;
-        let stolen = matches!((&before, &after), (Some(b), Some(a)) if a != b);
+        let stolen = !wants_front && matches!((&before, &after), (Some(b), Some(a)) if a != b);
         if stolen {
             self.metrics.focus_steals += 1;
             self.counted_steals.push(seq);
         }
         let notes = self.take_focus_notes();
+        // A name that was not running could not be resolved before launching (and `open -a` takes names the
+        // policy may spell differently). Now that it runs, ask again with every name it goes by.
+        let result = match (&result, action) {
+            (Ok(_), Action::Launch { .. }) => self.check(app).and(result),
+            _ => result,
+        };
         match result {
             Ok(mut o) => {
                 o.elapsed_ms = ms;
@@ -497,6 +505,33 @@ mod heal_tests {
         e.platform.queue_focus_event(stolen(1, 0));
         assert_eq!(e.metrics_now().focus_steals, 1, "the same steal, counted once");
         assert_eq!(e.metrics.late_focus_steals, 0);
+    }
+
+    #[test]
+    fn a_launch_is_checked_again_once_the_app_runs_under_its_real_name() {
+        // denied by its process name, which only becomes known after it starts
+        let p = FakePlatform::new("Visual Studio Code").with_launch_alias("Code");
+        let mut e = Engine::new(p, Policy::deny(vec!["Code".into()]));
+        assert_eq!(e.act("Visual Studio Code", &Action::Launch { activate: false }).unwrap_err(), ErrorCode::PolicyBlocked);
+        // and from then on every action on it is refused too, under either name
+        assert_eq!(e.act("Visual Studio Code", &Action::Activate).unwrap_err(), ErrorCode::PolicyBlocked);
+        let mut ok = Engine::new(FakePlatform::new("Visual Studio Code").with_launch_alias("Code"), Policy::deny(vec!["Mail".into()]));
+        assert!(ok.act("Visual Studio Code", &Action::Launch { activate: false }).is_ok());
+    }
+
+    #[test]
+    fn activating_on_purpose_is_not_a_steal_but_a_click_that_comes_forward_is() {
+        let mut e = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![]));
+        let o = e.act("TextEdit", &Action::Activate).unwrap();
+        assert!(!o.focus_stolen, "the action asked for the front");
+        assert_eq!(e.metrics.focus_steals, 0);
+        assert!(!e.act("TextEdit", &Action::Launch { activate: true }).unwrap().focus_stolen);
+        assert!(Action::Activate.wants_front() && Action::Launch { activate: true }.wants_front());
+        assert!(!Action::Launch { activate: false }.wants_front() && !click("0.0").wants_front());
+        let mut p = FakePlatform::new("TextEdit");
+        p.steal_focus = true;
+        let mut e = Engine::new(p, Policy::deny(vec![]));
+        assert!(e.act("TextEdit", &click("0.0")).unwrap().focus_stolen);
     }
 
     #[test]

@@ -67,6 +67,23 @@ pub fn list() -> Value {
             "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}
         },
         {
+            "name": "launch_app",
+            "title": "Start an app",
+            "description": "Start an app by its name (as a person would say it, e.g. \"TextEdit\" or \"Visual Studio Code\"). By default it starts in the background and, if it comes to the front by itself while the person is not using the machine, the front is handed back. The result gives the exact name to use for the app in every other tool (it can differ, e.g. `Code`). With `activate` it is brought to the front on purpose. Starting an app that is already running just reports it.",
+            "inputSchema": {"type": "object", "properties": {
+                "app": {"type": "string", "description": "App name"},
+                "activate": {"type": "boolean", "description": "Also bring it to the front (default false)"}
+            }, "required": ["app"]},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "activate_app",
+            "title": "Bring an app to the front",
+            "description": "Bring a running app to the front and check that it is there. The only tool that takes the front on purpose: use it when a key shortcut such as cmd+a needs the app in front, not otherwise, because it interrupts what the person is looking at.",
+            "inputSchema": {"type": "object", "properties": {"app": app}, "required": ["app"]},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+        },
+        {
             "name": "type_text",
             "title": "Type text at the caret",
             "description": "Insert text where the app's caret is (replacing any selection), as if typed, in whichever control has keyboard focus: first through accessibility, which keeps undo and is read back exactly, else as key events. Use `perform` with `focus` first to choose the control, and `perform` with `select` to place the caret. Newlines press Return. Held back while the person is using the keyboard or mouse (then it sends nothing and says `user_active`). Password fields are refused. The app does not need to be in front, but a few apps ignore input to a background window: the result says whether it was read back.",
@@ -261,6 +278,10 @@ struct TreeArgs { app: String, max_depth: Option<usize>, max_lines: Option<usize
 #[derive(Deserialize)]
 struct PressArgs { app: String, id: String, return_state: Option<bool> }
 #[derive(Deserialize)]
+struct LaunchArgs { app: String, activate: Option<bool> }
+#[derive(Deserialize)]
+struct AppOnly { app: String }
+#[derive(Deserialize)]
 struct TypeArgs { app: String, text: String, return_state: Option<bool> }
 #[derive(Deserialize)]
 struct KeyArgs { app: String, key: String, return_state: Option<bool> }
@@ -289,6 +310,14 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
             let id = match target_id(b, &a.app, a.id, a.role, a.title.as_deref()) { Ok(id) => id, Err(e) => return Some(e) };
             let action = if name == "set_value" { Action::SetValue(ElementId(id), a.text) } else { Action::AppendText(ElementId(id), a.text) };
             run_action(b, &a.app, action, a.return_state == Some(true))
+        }
+        "launch_app" => {
+            let a: LaunchArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
+            run_action(b, &a.app, Action::Launch { activate: a.activate == Some(true) }, false)
+        }
+        "activate_app" => {
+            let a: AppOnly = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
+            run_action(b, &a.app, Action::Activate, false)
         }
         "type_text" => {
             let a: TypeArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
