@@ -244,7 +244,7 @@ fn the_log_rotates_by_size_and_keeps_only_the_newest_files() {
     // newest first: .1 ends right where the active file begins
     let last1 = seq_of(lines(&p1).last().unwrap());
     assert_eq!(seq_of(&lines(&log)[0]), last1 + 1, "numbering continues across the rotation");
-    assert_eq!(seq_of(&lines(&p2).last().unwrap()), seq_of(&lines(&p1)[0]) - 1);
+    assert_eq!(seq_of(lines(&p2).last().unwrap()), seq_of(&lines(&p1)[0]) - 1);
     // the first record of the new file names the last hash of the old
     let r = verify_audit_chain(&log).unwrap();
     assert_eq!(r.files.len(), 3);

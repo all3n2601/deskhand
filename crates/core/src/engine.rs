@@ -123,7 +123,7 @@ impl<P: Platform> Engine<P> {
     fn visible_name(&self, identity: &str) -> String {
         let name = identity.split_once(" [").map_or(identity, |(n, _)| n);
         let allowed = self.permits(&self.policy, name) && self.actor_policy.as_ref().is_none_or(|p| self.permits(p, name));
-        if allowed { name.to_string() } else { "another app".to_string() }
+        if allowed { crate::shown(name) } else { "another app".to_string() }
     }
 
     /// The notes owed to the current actor, taken out of the queue; other actors' stay for them.
