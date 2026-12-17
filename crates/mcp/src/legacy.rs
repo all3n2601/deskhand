@@ -138,6 +138,7 @@ fn outline(tree: &Node, max_depth: usize, max_elements: usize, query: Option<&st
         if !n.title.is_empty() { s.push(' '); s.push_str(&quote(&n.title)); }
         if let Some(v) = &n.value { s.push_str(" = "); s.push_str(&quote(&snippet(v, 80))); }
         if n.collapsed > 0 { s.push_str(&format!(" (+{} hidden)", n.collapsed)); }
+        if let Some(note) = &n.note { s.push_str(&format!(" -- {note}")); }
         s
     }
     struct Walk { above: Vec<(String, String)>, ids: HashMap<String, Entry>, lines: Vec<String>, n: usize, max_depth: usize, query: Option<String>, cut: usize, max: usize }

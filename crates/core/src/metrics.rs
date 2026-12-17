@@ -29,4 +29,6 @@ pub struct Metrics {
     pub heal_reads: u64,
     /// Trees served from a `PixelProvider` because the platform returned an empty one.
     pub pixel_fallbacks: u64,
+    /// Reads cut down to an open dialog or sheet.
+    pub dialog_scoped: u64,
 }

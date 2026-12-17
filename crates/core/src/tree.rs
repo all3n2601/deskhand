@@ -16,6 +16,9 @@ pub struct Node {
     /// subtree past the depth limit, or siblings cut by the node budget.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub collapsed: usize,
+    /// Something the reader must know about how this node was shown (set by `dialog_scoped`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 fn is_zero(n: &usize) -> bool { *n == 0 }
@@ -25,6 +28,9 @@ pub const INTERACTIVE_ROLES: &[&str] = &[
     "AXButton", "AXTextField", "AXTextArea", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXSlider",
     "AXLink", "AXMenuItem", "AXMenuBarItem", "AXMenuButton", "AXComboBox",
 ];
+
+/// Roles that stand between the user and the rest of the app until dismissed.
+pub const DIALOG_ROLES: &[&str] = &["AXSheet", "AXPopover"];
 
 /// Characters that are not printable but are harmless to show as they are: the space separators
 /// (a narrow no-break space is common in macOS file names) and combining accents (macOS file names
@@ -79,7 +85,7 @@ pub fn snippet(s: &str, max: usize) -> String {
 
 impl Node {
     pub fn new(id: impl Into<String>, role: impl Into<String>) -> Self {
-        Self { id: id.into(), role: role.into(), title: String::new(), value: None, children: vec![], collapsed: 0 }
+        Self { id: id.into(), role: role.into(), title: String::new(), value: None, children: vec![], collapsed: 0, note: None }
     }
 
     pub fn with_title(mut self, t: impl Into<String>) -> Self { self.title = t.into(); self }
@@ -129,11 +135,16 @@ impl Node {
         self.children.iter().find_map(|c| c.find_first_role(role))
     }
 
+    /// The node with this id. Ids are paths of the original child indexes, and a view can leave
+    /// siblings out (hidden rows, a dialog's surroundings), so a child is found by its id, not by its
+    /// position among the children that were kept.
     pub fn find_by_id(&self, id: &str) -> Option<&Node> {
         let path = parse_path(id)?;
         let mut n = self;
+        let mut at = String::new();
         for i in path {
-            n = n.children.get(i)?;
+            at = child_id(&at, i);
+            n = n.children.iter().find(|c| c.id == at)?;
         }
         Some(n)
     }
@@ -141,8 +152,10 @@ impl Node {
     pub fn find_by_id_mut(&mut self, id: &str) -> Option<&mut Node> {
         let path = parse_path(id)?;
         let mut n = self;
+        let mut at = String::new();
         for i in path {
-            n = n.children.get_mut(i)?;
+            at = child_id(&at, i);
+            n = n.children.iter_mut().find(|c| c.id == at)?;
         }
         Some(n)
     }
@@ -155,6 +168,29 @@ impl Node {
         let mut n = self.clone();
         n.close_menus();
         n
+    }
+
+    /// While a sheet or popover is open, the part of the app that matters is that dialog: the window
+    /// under it cannot be used until it is dismissed, and listing its hundreds of controls costs the
+    /// reader tokens and invites acting on something that will not respond. This returns the tree cut
+    /// down to the path from the root to the first such dialog, plus the dialog in full. Siblings left
+    /// out are counted in `collapsed` on the node that held them, ids are unchanged (an id means the
+    /// same element as in the full tree), and the dialog carries a note saying what happened. `None`
+    /// when no dialog is open.
+    pub fn dialog_scoped(&self) -> Option<Node> {
+        fn go(n: &Node) -> Option<Node> {
+            if DIALOG_ROLES.contains(&n.role.as_str()) {
+                let mut d = n.clone();
+                d.note = Some("dialog open: only it is shown; the rest of the app is hidden until it is dismissed".into());
+                return Some(d);
+            }
+            let (i, inner) = n.children.iter().enumerate().find_map(|(i, c)| go(c).map(|g| (i, g)))?;
+            let mut out = n.clone();
+            out.collapsed += n.children.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, c)| c.count()).sum::<usize>();
+            out.children = vec![inner];
+            Some(out)
+        }
+        go(self)
     }
 
     fn close_menus(&mut self) {
@@ -187,6 +223,7 @@ impl Node {
         if self.collapsed > 0 {
             s.push_str(&format!(" (+{} hidden)", self.collapsed));
         }
+        if let Some(n) = &self.note { s.push_str(&format!(" -- {n}")); }
         s
     }
 
@@ -364,6 +401,62 @@ mod tests {
         assert_eq!(leaf, r#"{"id":"0","role":"AXButton"}"#);
         let full = serde_json::to_string(&Node::new("1", "AXTextArea").with_title("t").with_value("v")).unwrap();
         assert_eq!(full, r#"{"id":"1","role":"AXTextArea","title":"t","value":"v"}"#);
+    }
+
+    fn with_sheet() -> Node {
+        Node::new("", "AXApplication").with_children(vec![
+            Node::new("0", "AXWindow").with_title("Doc").with_children(vec![
+                Node::new("0.0", "AXButton").with_title("Bold"),
+                Node::new("0.1", "AXGroup").with_children(vec![Node::new("0.1.0", "AXButton").with_title("Italic")]),
+                Node::new("0.2", "AXSheet").with_title("Save").with_children(vec![
+                    Node::new("0.2.0", "AXTextField").with_title("Name"),
+                    Node::new("0.2.1", "AXButton").with_title("Cancel"),
+                ]),
+            ]),
+            Node::new("1", "AXWindow").with_title("Other").with_children(vec![Node::new("1.0", "AXButton").with_title("Go")]),
+        ])
+    }
+
+    #[test]
+    fn dialog_scoped_keeps_the_path_and_the_dialog_and_counts_the_rest() {
+        let t = with_sheet();
+        let d = t.dialog_scoped().expect("a sheet is open");
+        assert_eq!(d.children.len(), 1, "the other window is gone");
+        assert_eq!(d.collapsed, 2, "the other window and its button");
+        let w = &d.children[0];
+        assert_eq!(w.id, "0");
+        assert_eq!(w.children.len(), 1, "only the sheet is kept in the window");
+        assert_eq!(w.collapsed, 3, "Bold, the group and Italic");
+        let sheet = &w.children[0];
+        assert_eq!(sheet.id, "0.2");
+        assert_eq!(sheet.children.len(), 2);
+        assert!(sheet.note.as_deref().unwrap().contains("dialog open"));
+        assert_eq!(d.find_by_id("0.2.1").unwrap().title, "Cancel", "ids still mean the same elements");
+        assert!(d.render().contains("-- dialog open"));
+    }
+
+    #[test]
+    fn find_by_id_finds_a_node_whose_earlier_siblings_were_left_out() {
+        // a list whose rows 0..=4 were not read: the kept row has id "0.5" but is the only child
+        let t = Node::new("", "AXApplication").with_children(vec![
+            Node::new("0", "AXList").with_children(vec![Node::new("0.5", "AXRow").with_title("kept")]),
+        ]);
+        assert_eq!(t.find_by_id("0.5").unwrap().title, "kept");
+        assert!(t.find_by_id("0.0").is_none(), "a row that was not read is not there");
+    }
+
+    #[test]
+    fn dialog_scoped_is_none_without_a_dialog_and_leaves_the_original_alone() {
+        assert!(sample().dialog_scoped().is_none());
+        let t = with_sheet();
+        let n = t.count();
+        let _ = t.dialog_scoped();
+        assert_eq!(t.count(), n);
+    }
+
+    #[test]
+    fn note_is_not_sent_when_absent() {
+        assert!(!serde_json::to_string(&sample()).unwrap().contains("note"));
     }
 
     fn with_menus() -> Node {
