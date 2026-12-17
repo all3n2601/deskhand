@@ -1,4 +1,5 @@
-use crate::{Action, Api, CapResult, Capability, Check, ClipboardMode, ElementId, ErrorCode, FocusEvent, Metrics, Node, Outcome, PixelProvider, Platform, Policy};
+use crate::{Action, Api, CapResult, Capability, Check, ClipboardMode, ElementId, ErrorCode, Event, EventSink, FocusEvent, Metrics, Node, Outcome, PixelProvider, Platform, Policy, Recv, SettleConfig, SettleReport, Settler, Subscription, EVENT_BUFFER};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -346,13 +347,65 @@ impl<P: Platform> Api for Engine<P> {
     fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { Engine::tree(self, app) }
     fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> { Engine::tree_view(self, app, menus) }
     fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { Engine::act(self, app, action) }
+    fn act_settled(&mut self, app: &str, action: &Action, cfg: &SettleConfig) -> Result<(Outcome, SettleReport), ErrorCode> { Engine::act_settled(self, app, action, cfg) }
+    fn settle(&mut self, app: &str, cfg: &SettleConfig) -> Result<SettleReport, ErrorCode> { Engine::settle(self, app, cfg) }
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Ok(self.platform.diagnostics()) }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Ok(self.metrics_now()) }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { Engine::apps(self) }
     fn capability(&mut self, req: &Capability) -> Result<CapResult, ErrorCode> { Engine::capability(self, req) }
 }
 
+/// An open event subscription: the backend's events arrive in `rx` until this is dropped.
+struct Listening {
+    rx: Receiver<Event>,
+    _sub: Subscription,
+}
+
+impl Listening {
+    fn recv(&self, d: std::time::Duration) -> Recv {
+        match self.rx.recv_timeout(d) {
+            Ok(e) => Recv::Event(e),
+            Err(RecvTimeoutError::Timeout) => Recv::Timeout,
+            Err(RecvTimeoutError::Disconnected) => Recv::Closed,
+        }
+    }
+}
+
 impl<P: Platform> Engine<P> {
+    /// Subscribe to the app's events into a bounded buffer (a flooding app loses events rather than
+    /// memory; a full buffer is activity anyway). `None` if the backend cannot, whatever the reason.
+    fn listen(&self, app: &str) -> Option<Listening> {
+        let (tx, rx) = sync_channel(EVENT_BUFFER);
+        let sink: EventSink = std::sync::Arc::new(move |e: Event| { let _ = tx.try_send(e); });
+        self.platform.subscribe(app, sink).ok().map(|_sub| Listening { rx, _sub })
+    }
+
+    /// `act`, then wait until the app has been quiet for `cfg.quiet_ms` (or `cfg.cap_ms` has passed),
+    /// not counting sources that were already firing before the action. The subscription is opened before
+    /// the action so nothing it causes is missed. A backend that cannot subscribe acts without waiting
+    /// and the report says so; the action's own result and errors are unchanged.
+    pub fn act_settled(&mut self, app: &str, action: &Action, cfg: &SettleConfig) -> Result<(Outcome, SettleReport), ErrorCode> {
+        if cfg.is_off() { return self.act(app, action).map(|o| (o, SettleReport::off())); }
+        self.check(app)?; // a blocked app is never subscribed to
+        let Some(l) = self.listen(app) else {
+            return self.act(app, action).map(|o| (o, SettleReport::unsupported(cfg)));
+        };
+        let mut s = Settler::new(*cfg);
+        s.baseline(|d| l.recv(d));
+        let o = self.act(app, action)?; // on an error there is nothing to wait for
+        Ok((o, s.wait(|d| l.recv(d))))
+    }
+
+    /// Wait for the app to go quiet now (see `act_settled`), without acting.
+    pub fn settle(&mut self, app: &str, cfg: &SettleConfig) -> Result<SettleReport, ErrorCode> {
+        if cfg.is_off() { return Ok(SettleReport::off()); }
+        self.check(app)?;
+        let Some(l) = self.listen(app) else { return Ok(SettleReport::unsupported(cfg)) };
+        let mut s = Settler::new(*cfg);
+        s.baseline(|d| l.recv(d));
+        Ok(s.wait(|d| l.recv(d)))
+    }
+
     /// The counters, including focus events that arrived since the last call.
     pub fn metrics_now(&mut self) -> Metrics {
         self.absorb_focus();
@@ -879,5 +932,124 @@ mod tests {
         e.tree("TextEdit").unwrap();
         assert_eq!(e.metrics.reads, 1);
         assert!(e.metrics.read_bytes > 0);
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::*;
+    use crate::{EventKind, FakePlatform, SettleEnd};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn engine() -> Engine<FakePlatform> { Engine::new(FakePlatform::new("App"), Policy::deny(vec![])) }
+    fn append() -> Action { Action::AppendText(ElementId("0.1".into()), "hi".into()) }
+    fn quick() -> SettleConfig { SettleConfig::quiet(40) }
+
+    /// A thread that emits an event every `every_ms` until stopped; `id` picks the source.
+    fn ticker(bus: crate::FakeBus, every_ms: u64, id: impl Fn(u64) -> String + Send + 'static) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = Arc::clone(&stop);
+        let h = std::thread::spawn(move || {
+            let mut i = 0;
+            while !s.load(Ordering::Relaxed) {
+                bus.emit(Event::new("App", EventKind::ValueChanged).with_id(id(i)));
+                i += 1;
+                std::thread::sleep(Duration::from_millis(every_ms));
+            }
+        });
+        (stop, h)
+    }
+
+    #[test]
+    fn an_action_that_changes_the_ui_settles_and_keeps_its_own_outcome() {
+        let mut e = engine();
+        let (o, r) = e.act_settled("App", &append(), &quick()).unwrap();
+        assert!(o.verified && o.summary.contains("appended"), "{o:?}");
+        assert_eq!(r.end, SettleEnd::Quiet, "{r:?}");
+        assert!(r.events >= 1, "the append's own change event was counted: {r:?}");
+        assert!(r.waited_ms >= 40, "waited at least the quiet period after the action: {r:?}");
+        assert_eq!(e.platform.bus().subscriber_count(), 0, "the subscription is released");
+    }
+
+    #[test]
+    fn a_ticking_clock_does_not_hold_the_settle_open() {
+        let mut e = engine();
+        // one source, firing every 10 ms before and after the action
+        let (stop, h) = ticker(e.platform.bus(), 10, |_| "0.9".into());
+        std::thread::sleep(Duration::from_millis(30));
+        let t0 = Instant::now();
+        let (_, r) = e.act_settled("App", &Action::Key("Return".into()), &SettleConfig::quiet(60)).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        h.join().unwrap();
+        assert_eq!(r.end, SettleEnd::Quiet, "{r:?}");
+        assert!(r.ignored >= 3 && r.noisy_sources == 1, "{r:?}");
+        assert!(t0.elapsed() < Duration::from_millis(1500), "far below the 3 s cap: {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn a_source_that_keeps_changing_is_cut_off_at_the_cap() {
+        let mut e = engine();
+        // a new source every time, so nothing is ever baseline noise
+        let (stop, h) = ticker(e.platform.bus(), 10, |i| format!("0.{}", i + 100));
+        let t0 = Instant::now();
+        let (_, r) = e.act_settled("App", &Action::Key("Return".into()), &SettleConfig::quiet(60).with_cap(300)).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        h.join().unwrap();
+        assert_eq!(r.end, SettleEnd::Cap, "{r:?}");
+        assert!(t0.elapsed() < Duration::from_millis(2500));
+        assert!(r.line().unwrap().contains("did not settle"));
+    }
+
+    #[test]
+    fn a_backend_that_cannot_subscribe_acts_without_waiting_and_says_so() {
+        let mut p = FakePlatform::new("App");
+        p.no_events = true;
+        let mut e = Engine::new(p, Policy::deny(vec![]));
+        let t0 = Instant::now();
+        let (o, r) = e.act_settled("App", &append(), &SettleConfig::quiet(500)).unwrap();
+        assert!(o.verified);
+        assert_eq!(r.end, SettleEnd::Unsupported);
+        assert!(t0.elapsed() < Duration::from_millis(200), "no wait");
+        assert!(r.line().unwrap().contains("cannot report change events"));
+        assert_eq!(e.settle("App", &quick()).unwrap().end, SettleEnd::Unsupported);
+    }
+
+    #[test]
+    fn off_means_no_subscription_and_no_wait() {
+        let mut e = engine();
+        let (o, r) = e.act_settled("App", &append(), &SettleConfig::off()).unwrap();
+        assert!(o.verified);
+        assert_eq!(r.end, SettleEnd::Off);
+        assert_eq!(r.line(), None);
+        assert_eq!(e.settle("App", &SettleConfig::off()).unwrap().end, SettleEnd::Off);
+    }
+
+    #[test]
+    fn a_blocked_app_is_refused_before_anything_is_subscribed_or_done() {
+        let mut e = Engine::new(FakePlatform::new("App"), Policy::deny(vec!["App".into()]));
+        let t0 = Instant::now();
+        assert_eq!(e.act_settled("App", &append(), &SettleConfig::quiet(2000)).err(), Some(ErrorCode::PolicyBlocked));
+        assert!(t0.elapsed() < Duration::from_millis(50), "refused before the 100 ms baseline listen: {:?}", t0.elapsed());
+        assert_eq!(e.settle("App", &quick()).err(), Some(ErrorCode::PolicyBlocked));
+        assert_eq!(e.platform.tree("App").unwrap().find_by_id("0.1").unwrap().value.as_deref(), Some(""), "nothing was typed");
+    }
+
+    #[test]
+    fn a_failed_action_returns_its_error_at_once() {
+        let mut e = engine();
+        let t0 = Instant::now();
+        let r = e.act_settled("App", &Action::Click(ElementId("9.9".into())), &SettleConfig::quiet(1000));
+        assert_eq!(r.err(), Some(ErrorCode::NotFound));
+        assert!(t0.elapsed() < Duration::from_millis(900), "no settle wait after an error");
+        assert_eq!(e.platform.bus().subscriber_count(), 0);
+    }
+
+    #[test]
+    fn settle_alone_waits_for_quiet() {
+        let mut e = engine();
+        let r = e.settle("App", &quick()).unwrap();
+        assert_eq!((r.end, r.events), (SettleEnd::Quiet, 0));
     }
 }

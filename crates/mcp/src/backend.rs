@@ -1,7 +1,7 @@
 use crate::legacy::{self, LegacyState};
 use crate::tools::{self, ToolResult};
 use deskhand_core::{
-    Action, Api, CapResult, Capability, Check, Engine, ErrorCode, Event, EventKind, EventSink, Metrics, Node, Outcome, Platform,
+    Action, Api, CapResult, Capability, Check, Engine, ErrorCode, Event, EventKind, EventSink, Metrics, Node, Outcome, Platform, SettleConfig, SettleReport,
 };
 use serde_json::Value;
 use deskhand_rpc::Client;
@@ -42,6 +42,8 @@ impl<B: Backend> Api for Legacy<B> {
     fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { self.inner.tree(app) }
     fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> { self.inner.tree_view(app, menus) }
     fn act(&mut self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> { self.inner.act(app, a) }
+    fn act_settled(&mut self, app: &str, a: &Action, cfg: &SettleConfig) -> Result<(Outcome, SettleReport), ErrorCode> { self.inner.act_settled(app, a, cfg) }
+    fn settle(&mut self, app: &str, cfg: &SettleConfig) -> Result<SettleReport, ErrorCode> { self.inner.settle(app, cfg) }
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { self.inner.diagnostics() }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { self.inner.metrics() }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { self.inner.apps() }
@@ -67,6 +69,8 @@ impl<P: Platform> Api for Local<P> {
     fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { self.0.tree(app) }
     fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> { self.0.tree_view(app, menus) }
     fn act(&mut self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> { self.0.act(app, a) }
+    fn act_settled(&mut self, app: &str, a: &Action, cfg: &SettleConfig) -> Result<(Outcome, SettleReport), ErrorCode> { self.0.act_settled(app, a, cfg) }
+    fn settle(&mut self, app: &str, cfg: &SettleConfig) -> Result<SettleReport, ErrorCode> { self.0.settle(app, cfg) }
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Ok(self.0.platform.diagnostics()) }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Ok(self.0.metrics_now()) }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { self.0.apps() }

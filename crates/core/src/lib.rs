@@ -3,6 +3,7 @@ mod api;
 mod capability;
 mod audit;
 mod clock;
+mod condition;
 mod engine;
 mod error;
 mod events;
@@ -13,11 +14,13 @@ mod keys;
 mod metrics;
 mod outcome;
 mod policy;
+mod settle;
 mod tree;
 
 pub use api::Api;
 pub use audit::{AuditRecord, AuditSink, MemoryLog, NewEntry};
 pub use clock::{Clock, ManualClock, SystemClock};
+pub use condition::{Cmp, Condition, Spec, Verdict, View};
 pub use engine::Engine;
 pub use error::ErrorCode;
 pub use events::{Event, EventKind, EventQueue, EventSink, Item, Subscription};
@@ -29,6 +32,7 @@ pub use capability::{base64, CapResult, Capability, ClipboardMode, Image};
 pub use keys::{parse_chord, Chord, Key, Mods, Named};
 pub use outcome::{Check, Outcome};
 pub use policy::Policy;
+pub use settle::{Recv, SettleConfig, SettleEnd, SettleReport, Settler, DEFAULT_CAP_MS, DEFAULT_QUIET_MS, EVENT_BUFFER, MAX_QUIET_MS};
 pub use tree::{child_id, Bounds, parse_path, quote, snippet, Node, INTERACTIVE_ROLES};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -464,3 +464,49 @@ fn connections_past_the_cap_are_turned_away_and_the_slot_frees_when_one_closes()
     drop(held);
     eventually(|| Client::connect(&d.path).ok());
 }
+
+#[test]
+fn a_client_settles_after_an_action_over_the_socket_and_ignores_a_ticking_source() {
+    use deskhand_core::{SettleConfig, SettleEnd};
+    let d = Daemon::start("settle", Policy::deny(vec![]));
+    let mut c = Client::connect(&d.path).unwrap();
+    let bus = d.bus.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let s = Arc::clone(&stop);
+    // a clock: the same source firing every 10 ms, before and after the action
+    let ticker = std::thread::spawn(move || {
+        while !s.load(Ordering::Relaxed) {
+            bus.emit(Event::new("TextEdit", EventKind::ValueChanged).with_id("0.9"));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    std::thread::sleep(Duration::from_millis(30));
+    let t0 = Instant::now();
+    let (o, r) = c.act_settled("TextEdit", &append("0.1", "hello"), &SettleConfig::quiet(60)).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    ticker.join().unwrap();
+    assert!(o.verified);
+    assert_eq!(r.end, SettleEnd::Quiet, "{r:?}");
+    assert!(r.events >= 1, "the append's own change counted: {r:?}");
+    assert!(r.ignored >= 1 && r.noisy_sources == 1, "{r:?}");
+    assert!(t0.elapsed() < Duration::from_millis(2000));
+    eventually(|| (d.bus.subscriber_count() == 0).then_some(())); // the settle's subscription was closed
+    // an action that fails reports its error and also closes the subscription
+    assert_eq!(c.act_settled("TextEdit", &append("9.9", "x"), &SettleConfig::quiet(60)).err(), Some(ErrorCode::NotFound));
+    eventually(|| (d.bus.subscriber_count() == 0).then_some(()));
+    // off: no subscription, no wait
+    let (_, r) = c.act_settled("TextEdit", &append("0.1", "!"), &SettleConfig::off()).unwrap();
+    assert_eq!(r.end, SettleEnd::Off);
+    assert_eq!(c.settle("TextEdit", &SettleConfig::quiet(30)).unwrap().end, SettleEnd::Quiet);
+}
+
+#[test]
+fn a_client_does_not_wait_where_the_daemon_refuses_the_subscription() {
+    use deskhand_core::{SettleConfig, SettleEnd};
+    let d = Daemon::start("settle-blocked", Policy::deny(vec!["TextEdit".into()]));
+    let mut c = Client::connect(&d.path).unwrap();
+    let t0 = Instant::now();
+    assert_eq!(c.act_settled("TextEdit", &append("0.1", "x"), &SettleConfig::quiet(1000)).err(), Some(ErrorCode::PolicyBlocked));
+    assert!(t0.elapsed() < Duration::from_millis(900));
+    assert_eq!(c.settle("TextEdit", &SettleConfig::quiet(30)).unwrap().end, SettleEnd::Unsupported);
+}

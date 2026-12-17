@@ -40,6 +40,8 @@ pub struct FakePlatform {
     late_phase: std::cell::Cell<u8>,
     /// Simulate a control that ignores writes (read-back will not match).
     pub corrupt_writes: bool,
+    /// Simulate a backend that cannot deliver events (`subscribe` says unsupported).
+    pub no_events: bool,
     bus: FakeBus,
     /// Clicking `.0` appends `.2` to the text control `.1` (a scripted app behavior).
     click_effects: Vec<(String, String, String)>,
@@ -47,6 +49,10 @@ pub struct FakePlatform {
     named_effects: Vec<(String, String, String)>,
     /// After this many successful actions, change the UI once: (acts to wait for, change).
     drift: RefCell<Option<Drift>>,
+    /// Like `drift`, but counted in tree reads: the change happens as the n-th read is served (so that
+    /// read already shows it). For tests of waiting on a UI that changes by itself.
+    read_drift: RefCell<Option<Drift>>,
+    reads_done: std::cell::Cell<usize>,
     acts_done: std::cell::Cell<usize>,
     /// Focus events the fake will report, and what the engine told it (for tests).
     focus_script: RefCell<Vec<FocusEvent>>,
@@ -78,10 +84,13 @@ impl FakePlatform {
             late_steal_focus: false,
             late_phase: std::cell::Cell::new(0),
             corrupt_writes: false,
+            no_events: false,
             bus: FakeBus::default(),
             click_effects: vec![],
             named_effects: vec![],
             drift: RefCell::new(None),
+            read_drift: RefCell::new(None),
+            reads_done: std::cell::Cell::new(0),
             acts_done: std::cell::Cell::new(0),
             aliases: vec![],
             launch_alias: None,
@@ -120,6 +129,12 @@ impl FakePlatform {
     /// The change should end with `assign_ids` if it moves nodes.
     pub fn drift_after(self, n: usize, change: impl Fn(&mut Node) + Send + 'static) -> Self {
         *self.drift.borrow_mut() = Some((n, Box::new(change)));
+        self
+    }
+
+    /// When the `n`-th tree read is served, run `change` on the tree once (the UI changes while an agent waits).
+    pub fn drift_on_read(self, n: usize, change: impl Fn(&mut Node) + Send + 'static) -> Self {
+        *self.read_drift.borrow_mut() = Some((n, Box::new(change)));
         self
     }
 
@@ -172,6 +187,11 @@ impl Platform for FakePlatform {
 
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
         if app != self.app { return Err(ErrorCode::NotFound); }
+        self.reads_done.set(self.reads_done.get() + 1);
+        let due = self.read_drift.borrow().as_ref().is_some_and(|(n, _)| self.reads_done.get() >= *n);
+        if due {
+            if let Some((_, change)) = self.read_drift.borrow_mut().take() { change(&mut self.tree.borrow_mut()); }
+        }
         Ok(self.tree.borrow().clone())
     }
 
@@ -191,6 +211,7 @@ impl Platform for FakePlatform {
 
     fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
         if app != self.app { return Err(ErrorCode::NotFound); }
+        if self.no_events { return Err(ErrorCode::Unsupported); }
         let id = { let mut n = self.bus.next.lock().unwrap_or_else(|p| p.into_inner()); *n += 1; *n };
         self.bus.sinks.lock().unwrap_or_else(|p| p.into_inner()).push((id, app.to_string(), sink));
         let sinks = Arc::clone(&self.bus.sinks);
