@@ -13,11 +13,13 @@ const MAX_SCANNED: usize = 1000;
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 /// Rotate once the file would grow past this many bytes (10 MB).
 pub const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024;
-/// Previous files kept beside the active one (`audit.jsonl.1` is the newest of them).
-pub const DEFAULT_KEEP: usize = 5;
+/// Previous files kept beside the active one (`audit.jsonl.1` is the newest of them). 0 = keep every one:
+/// rotation archives and never deletes, because a log the audited party can make shorter by filling it
+/// is not evidence. Deleting old history is a choice the person makes with `--audit-keep N`.
+pub const DEFAULT_KEEP: usize = 0;
 
-/// Rotation settings. `max_bytes == 0` never rotates; `keep` is raised to at least 1 so the sequence
-/// number and hash chain can always be picked up again from the newest previous file after a restart.
+/// Rotation settings. `max_bytes == 0` never rotates; `keep == 0` keeps every rotated file, `keep == N`
+/// deletes all but the newest N.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
     pub max_bytes: u64,
@@ -304,7 +306,7 @@ impl FileLog {
     /// does not stop it: the first broken link is kept for `chain_break` (and `doctor`) and the log
     /// carries on from the last line as it is.
     pub fn open_with(path: &Path, opts: Options) -> Result<Self, String> {
-        let opts = Options { keep: opts.keep.max(1), ..opts };
+        if opts.keep > 0 { eprintln!("warning: audit rotation keeps only the newest {} files; older history is deleted (--audit-keep 0 keeps it all)", opts.keep); }
         if let Some(dir) = path.parent() {
             if !dir.as_os_str().is_empty() && !dir.exists() {
                 std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -330,8 +332,9 @@ impl FileLog {
     /// Move the full file aside and start a new one. Nothing is lost if this fails before the rename;
     /// after it, `detached` makes the next append try to create the new file first.
     fn rotate(&mut self) -> Result<(), ()> {
-        let keep = self.opts.keep;
-        let _ = std::fs::remove_file(rotated(&self.path, keep));
+        // keep == 0 archives: every file shifts up one and nothing is removed
+        let keep = if self.opts.keep == 0 { (1..=MAX_SCANNED).take_while(|&n| rotated(&self.path, n).exists()).last().map_or(1, |n| n + 1) } else { self.opts.keep };
+        if self.opts.keep > 0 { let _ = std::fs::remove_file(rotated(&self.path, keep)); }
         for i in (1..keep).rev() {
             let from = rotated(&self.path, i);
             if from.exists() { std::fs::rename(&from, rotated(&self.path, i + 1)).map_err(|_| ())?; }

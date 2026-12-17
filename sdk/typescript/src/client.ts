@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -79,6 +80,16 @@ class Connection {
 
   static connect(path: string, timeoutMs: number): Promise<Connection> {
     return new Promise((resolve, reject) => {
+      // The default path can fall back to a shared temp directory, where another user could have put a
+      // socket to impersonate the daemon: refuse one that is not ours.
+      try {
+        const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+        const owner = statSync(path).uid;
+        if (uid !== undefined && owner !== uid) {
+          reject(new UnavailableError(`refusing to connect to ${path}: it is owned by another user (uid ${owner}), not you. Set DESKHAND_SOCKET to your own daemon's socket`));
+          return;
+        }
+      } catch { /* missing or unreadable: connecting will say so */ }
       const socket = createConnection(path);
       const fail = (e: Error): void => {
         socket.destroy();

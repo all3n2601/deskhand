@@ -332,15 +332,16 @@ fn editing_or_removing_a_rotated_file_is_seen() {
 }
 
 #[test]
-fn keep_zero_is_raised_to_one_so_a_restart_can_continue_the_chain() {
+fn keep_zero_archives_every_rotated_file_and_the_chain_covers_them_all() {
     let d = dir("keep0");
     let log = d.join("a.jsonl");
-    fill(&log, 20, AuditOptions { max_bytes: 700, keep: 0 });
-    assert!(d.join("a.jsonl.1").exists());
-    fill(&log, 3, AuditOptions { max_bytes: 700, keep: 0 });
+    fill(&log, 60, AuditOptions { max_bytes: 700, keep: 0 });
+    fill(&log, 3, AuditOptions { max_bytes: 700, keep: 0 }); // after a restart too
+    let files = std::fs::read_dir(&d).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("a.jsonl.")).count();
+    assert!(files >= 4, "nothing was deleted: {files} archived files");
     let r = verify_audit_chain(&log).unwrap();
-    assert!(r.broken.is_none());
-    assert_eq!(r.last_seq, 23);
+    assert!(r.broken.is_none(), "{:?}", r.broken);
+    assert_eq!((r.last_seq, r.records), (63, 63), "every record is still there");
     let _ = std::fs::remove_dir_all(&d);
 }
 

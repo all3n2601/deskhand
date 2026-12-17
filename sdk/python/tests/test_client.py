@@ -1,4 +1,5 @@
 """Unit tests against an in-process mock daemon. No real daemon, no real apps."""
+import os
 import json
 import time
 import unittest
@@ -533,3 +534,19 @@ class ContextManager(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SocketOwner(Base):
+    """A socket another user owns is refused (the default path can be a shared temp directory)."""
+
+    def test_a_socket_owned_by_someone_else_is_refused_before_connecting(self):
+        from unittest import mock
+        real = os.stat(self.d.path).st_uid
+        with mock.patch("deskhand.client.os.getuid", return_value=real + 1):
+            with self.assertRaises(deskhand.UnavailableError) as cm:
+                deskhand.connect(self.d.path)
+        self.assertIn("owned by another user", str(cm.exception))
+
+    def test_our_own_socket_connects(self):
+        c = make(self.d)
+        self.assertIsNotNone(c)

@@ -145,7 +145,7 @@ OPTIONS:
   --socket <path>  same, at this socket (also where `daemon` listens)
   --audit <path>   audit log file (default: per-user state dir or $DESKHAND_AUDIT)
   --audit-max-bytes N  daemon: rotate the audit log at N bytes (default 10485760; 0 never)
-  --audit-keep N   daemon: previous audit files to keep (default 5, at least 1)
+  --audit-keep N   daemon: keep only the newest N rotated audit files and DELETE older ones (default 0: keep every file)
   --follow         audit: print the newest records, then each new one as it is written
   --verify         audit: check the hash chain across all rotated files; exit 1 if it is broken
   --browser-bridge daemon: accept the browser extension (see extension/); needs one of:
