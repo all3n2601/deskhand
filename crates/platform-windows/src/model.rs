@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 pub type El = String;
 
 const MAX_NODES: usize = 2000;
-const MAX_DEPTH: usize = 8;
+const MAX_DEPTH: usize = 12;
 /// Two identical events closer together than this are one change seen by two listeners.
 const DUPLICATE_WINDOW: Duration = Duration::from_millis(150);
 
@@ -89,9 +89,13 @@ impl<B: Uia> UiaPlatform<B> {
         let mut node = Node::new(id.clone(), role);
         node.title = self.uia.name(el).unwrap_or_default();
         node.value = readable_value(&*self.uia, el, role);
-        if depth < MAX_DEPTH {
-            for (i, c) in self.uia.children(el).unwrap_or_default().iter().enumerate() {
+        let kids = self.uia.children(el).unwrap_or_default();
+        if depth >= MAX_DEPTH {
+            node.collapsed = kids.len(); // at least this many: what is below was not read
+        } else {
+            for (i, c) in kids.iter().enumerate() {
                 if *budget == 0 {
+                    node.collapsed += kids.len() - i; // siblings cut by the node budget
                     break;
                 }
                 if let Some(n) = self.build(c, child_id(&id, i), depth + 1, budget) {
@@ -769,5 +773,7 @@ mod tests {
             depth += 1;
         }
         assert_eq!(depth, MAX_DEPTH, "stopped at the depth limit");
+        assert_eq!(n.collapsed, 1, "and the last node says something is below it, so the cut is not silent");
+        assert_eq!(t.collapsed, 0, "nodes that were fully read say nothing");
     }
 }

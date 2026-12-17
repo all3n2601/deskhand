@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use zbus::blocking::{connection::Builder, Connection, MessageIterator};
 use zbus::proxy;
+use zbus::proxy::CacheProperties;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 use zbus::{MatchRule, Message};
 
@@ -111,6 +112,10 @@ fn register_event(conn: &Connection, event: &str) {
 
 fn unavailable<E>(_: E) -> ErrorCode { ErrorCode::Unavailable }
 
+/// How long one call to an application may take. zbus waits forever by default, so a hung app would
+/// block the caller (and everything queued behind it) indefinitely.
+const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 impl Bus {
     /// Find the accessibility bus through the session bus, as AT-SPI clients do, and connect to it.
     pub fn connect() -> Result<Self, String> {
@@ -120,19 +125,24 @@ impl Bus {
             .map_err(|e| format!("no accessibility bus (is at-spi2-core running?): {e}"))?;
         let conn = Builder::address(address.as_str())
             .map_err(|e| format!("bad accessibility bus address: {e}"))?
+            .method_timeout(CALL_TIMEOUT)
             .build()
             .map_err(|e| format!("cannot connect to the accessibility bus: {e}"))?;
         Ok(Self { conn, address })
     }
 
     fn accessible(&self, el: &El) -> Option<AccessibleProxyBlocking<'_>> {
-        AccessibleProxyBlocking::builder(&self.conn).destination(el.0.clone()).ok()?.path(el.1.clone()).ok()?.build().ok()
+        // Uncached: these proxies live for one call. A cached one first subscribes to property changes
+        // and fetches every property, which is several round trips to read one.
+        AccessibleProxyBlocking::builder(&self.conn).cache_properties(CacheProperties::No)
+            .destination(el.0.clone()).ok()?.path(el.1.clone()).ok()?.build().ok()
     }
 }
 
 macro_rules! iface {
     ($self:ident, $el:ident, $proxy:ident) => {
-        $proxy::builder(&$self.conn).destination($el.0.clone()).ok()?.path($el.1.clone()).ok()?.build().ok()?
+        $proxy::builder(&$self.conn).cache_properties(CacheProperties::No)
+            .destination($el.0.clone()).ok()?.path($el.1.clone()).ok()?.build().ok()?
     };
 }
 
@@ -177,7 +187,7 @@ impl A11y for Bus {
 
     fn watch(&self, app: &El, sink: RawSink) -> Result<Box<dyn FnOnce() + Send>, ErrorCode> {
         // Its own connection, so a flood of events never queues behind (or in front of) ordinary calls.
-        let conn = Builder::address(self.address.as_str()).map_err(unavailable)?.build().map_err(unavailable)?;
+        let conn = Builder::address(self.address.as_str()).map_err(unavailable)?.method_timeout(CALL_TIMEOUT).build().map_err(unavailable)?;
         for e in LISTENED {
             register_event(&conn, e);
         }

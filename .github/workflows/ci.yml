@@ -10,6 +10,16 @@ jobs:
       - uses: actions/checkout@v4
       - run: cargo test --workspace
 
+  # Warnings are errors, on each OS (each compiles different code).
+  clippy:
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
   # The real AT-SPI backend, against a real GTK app on a virtual display.
   linux-atspi:
     runs-on: ubuntu-latest

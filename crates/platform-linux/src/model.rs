@@ -11,7 +11,7 @@ use std::sync::Arc;
 pub type El = (String, String);
 
 const MAX_NODES: usize = 2000;
-const MAX_DEPTH: usize = 8;
+const MAX_DEPTH: usize = 12;
 
 /// A change the accessibility bus reported, before we turn it into an `Event`.
 /// `kind` is AT-SPI's own spelling, e.g. `object:text-changed:insert`, `window:create`.
@@ -83,8 +83,9 @@ impl<B: A11y> AtspiPlatform<B> {
             return None;
         }
         *budget = budget.saturating_sub(1);
-        let ifaces = self.a11y.interfaces(el);
         let role = ax_role(&role_name, has_state(&states, STATE_MULTI_LINE));
+        // only text fields need to know whether they implement `Text`: one call fewer for every other node
+        let ifaces = if matches!(role, "AXTextField" | "AXTextArea") { self.a11y.interfaces(el) } else { vec![] };
         let mut node = Node::new(id.clone(), role);
         node.title = self.a11y.name(el).unwrap_or_default();
         node.value = match role_name.as_str() {
@@ -93,9 +94,15 @@ impl<B: A11y> AtspiPlatform<B> {
             }
             _ => readable_text(&*self.a11y, el, &role_name, role, &ifaces),
         };
-        if depth < MAX_DEPTH {
-            for (i, c) in self.a11y.children(el).unwrap_or_default().iter().enumerate() {
-                if *budget == 0 { break; }
+        let kids = self.a11y.children(el).unwrap_or_default();
+        if depth >= MAX_DEPTH {
+            node.collapsed = kids.len(); // at least this many: what is below was not read
+        } else {
+            for (i, c) in kids.iter().enumerate() {
+                if *budget == 0 {
+                    node.collapsed += kids.len() - i; // siblings cut by the node budget
+                    break;
+                }
                 if let Some(n) = self.build(c, child_id(&id, i), depth + 1, budget) {
                     node.children.push(n);
                 }
@@ -584,5 +591,7 @@ mod tests {
         let mut n = &t;
         while let Some(c) = n.children.first() { n = c; depth += 1; }
         assert_eq!(depth, MAX_DEPTH + 1 - 1, "stopped at the depth limit");
+        assert_eq!(n.collapsed, 1, "and the last node says something is below it, so the cut is not silent");
+        assert_eq!(t.collapsed, 0, "nodes that were fully read say nothing");
     }
 }
