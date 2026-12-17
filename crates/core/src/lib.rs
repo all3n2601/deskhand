@@ -58,8 +58,9 @@ pub trait Platform {
     /// Names of the running apps this backend can read, each exactly as `tree`/`act` accept it.
     /// Default: not supported.
     fn apps(&self) -> Result<Vec<String>, ErrorCode> { Err(ErrorCode::Unsupported) }
-    /// Other names the same app goes by (e.g. the name on its `.app` bundle, where the process has a
-    /// different name). Policy is checked against all of them. Default: none known.
+    /// Other names the same app goes by (e.g. the names on the `.app` bundles around its executable,
+    /// outermost first, so the LAST is the app's own). A deny is checked against all of them; an allow
+    /// only against the last. Default: none known.
     fn aliases(&self, _app: &str) -> Vec<String> { vec![] }
     /// Name of the app that currently has focus, if the backend can tell.
     fn frontmost(&self) -> Option<String> { None }

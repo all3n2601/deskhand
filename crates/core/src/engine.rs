@@ -118,8 +118,10 @@ impl<P: Platform> Engine<P> {
     /// Whether `policy` lets this app through, judged on every name the app goes by.
     pub fn permits(&self, policy: &Policy, app: &str) -> bool {
         let aliases = self.platform.aliases(app);
-        let names: Vec<&str> = std::iter::once(app).chain(aliases.iter().map(String::as_str)).collect();
-        policy.allows_any(&names)
+        let deny: Vec<&str> = std::iter::once(app).chain(aliases.iter().map(String::as_str)).collect();
+        // an allow reaches the name asked for and the app's own bundle name, not an outer app's or a helper's
+        let allow: Vec<&str> = std::iter::once(app).chain(aliases.last().map(String::as_str)).collect();
+        policy.allows_names(&deny, &allow)
     }
 
     pub fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { self.tree_view(app, true) }
@@ -326,6 +328,18 @@ mod heal_tests {
         let p = FakePlatform::new("zen").with_alias("Zen");
         let mut e = Engine::new(p, Policy::allow_only(vec!["Zen".into()]));
         assert!(e.tree("zen").is_ok());
+    }
+
+    #[test]
+    fn an_allow_does_not_reach_a_helper_inside_an_allowed_app() {
+        // `Zen Helper` runs from Zen.app/.../Zen Helper.app: its aliases are [Zen, Zen Helper], its own is the last
+        let p = FakePlatform::new("Zen Helper").with_alias("Zen").with_alias("Zen Helper");
+        let mut e = Engine::new(p, Policy::allow_only(vec!["Zen".into()]));
+        assert_eq!(e.tree("Zen Helper").unwrap_err(), ErrorCode::PolicyBlocked);
+        // but a deny on the outer app still covers it
+        let p = FakePlatform::new("Zen Helper").with_alias("Zen").with_alias("Zen Helper");
+        let mut e = Engine::new(p, Policy::deny(vec!["Zen".into()]));
+        assert_eq!(e.tree("Zen Helper").unwrap_err(), ErrorCode::PolicyBlocked);
     }
 
     #[test]
