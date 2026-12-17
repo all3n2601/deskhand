@@ -13,6 +13,8 @@ pub const ALL: &[Scenario] = &[
     Scenario { name: "append_text", claim: "append is read back and verified (characters, not bytes), or unsupported; a non-text element is refused", run: append_text },
     Scenario { name: "set_value", claim: "set_value replaces and is verified, or is unsupported and changes nothing", run: set_value },
     Scenario { name: "input_beyond_the_tree", claim: "type_text, press_key and perform work where claimed and are unsupported elsewhere", run: input_beyond_the_tree },
+    Scenario { name: "keys_are_safe_to_send", claim: "an unparseable chord is invalid_input; the system's own chords are never sent; a key needs the app in front exactly where the backend says, and is refused with nothing sent otherwise", run: keys_are_safe_to_send },
+    Scenario { name: "launch_and_activate", claim: "launch_app and activate_app work where claimed (a bad name is refused, an unknown app is not_found) and are unsupported elsewhere", run: launch_and_activate },
     Scenario { name: "writes_that_do_not_stick_fail_verification", claim: "a write the app ignored is verify_failed, never a success", run: writes_that_do_not_stick_fail_verification },
     Scenario { name: "secure_fields_are_never_read_or_written", claim: "a password field has no value in the tree and refuses writes", run: secure_fields_are_never_read_or_written },
     Scenario { name: "stale_ids_self_heal", claim: "after the UI shifts, a stale id is redirected to the element it was, and says so", run: stale_ids_self_heal },
@@ -170,6 +172,52 @@ pub fn input_beyond_the_tree(b: &dyn Backend) -> Check {
     }
     let r = s.act(APP, &Action::Perform(ElementId(name), Verb::Focus));
     if perform { r.must("perform focus")?; } else { r.must_fail(ErrorCode::Unsupported, "perform")?; }
+    Ok(())
+}
+
+pub fn keys_are_safe_to_send(b: &dyn Backend) -> Check {
+    let caps = b.caps();
+    let mut s = open(b);
+    if !caps.key {
+        // nothing is sent, and the refusal does not depend on the chord
+        for k in ["Return", "cmd+a", "not+a+key"] { s.act(APP, &Action::Key(k.into())).must_fail(ErrorCode::Unsupported, &format!("press_key {k:?} where keys are not supported"))?; }
+        return Ok(());
+    }
+    s.act(APP, &Action::Key("not+a+key".into())).must_fail(ErrorCode::InvalidInput, "an unparseable chord")?;
+    let r = s.act(APP, &Action::Key("cmd+a".into()));
+    if caps.system_chords_refused { r.must_fail(ErrorCode::Unsupported, "the system's own chord")?; } else { r.must("cmd+a (this backend sends it)")?; }
+    s.act(APP, &Action::Key("Return".into())).must("a key to the app in front")?;
+    s.put_in_background();
+    let r = s.act(APP, &Action::Key("Return".into()));
+    if caps.key_needs_front { r.must_fail(ErrorCode::ForegroundRequired, "a key to an app in the background")?; } else { r.must("a key to an app in the background (this backend delivers it)")?; }
+    Ok(())
+}
+
+pub fn launch_and_activate(b: &dyn Backend) -> Check {
+    let caps = b.caps();
+    let mut s = open(b);
+    let r = s.act(APP, &Action::Launch { activate: false });
+    if caps.launch {
+        let o = r.must("launch_app on the running fixture")?;
+        ensure!(o.verified, "an app that is running is verified to be: {o:?}");
+        ensure!(o.summary.contains(APP), "the result names the app: {:?}", o.summary);
+        match s.act("-x", &Action::Launch { activate: false }) {
+            Err(ErrorCode::InvalidInput | ErrorCode::NotFound) => {}
+            other => return Err(format!("launch of an option-like name: expected invalid_input or not_found, got {other:?}")),
+        }
+    } else {
+        r.must_fail(ErrorCode::Unsupported, "launch_app where it is not supported")?;
+    }
+    let r = s.act(APP, &Action::Activate);
+    if caps.activate {
+        s.put_in_background();
+        let o = s.act(APP, &Action::Activate).must("activate_app from the background")?;
+        ensure!(o.verified, "activation is read back from the front: {o:?}");
+        r.must("activate_app")?;
+        s.act("NoSuchApp", &Action::Activate).must_fail(ErrorCode::NotFound, "activate an unknown app")?;
+    } else {
+        r.must_fail(ErrorCode::Unsupported, "activate_app where it is not supported")?;
+    }
     Ok(())
 }
 

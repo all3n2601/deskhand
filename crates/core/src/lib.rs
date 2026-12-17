@@ -13,6 +13,7 @@ mod events;
 mod fake;
 mod focus;
 mod hub;
+mod input;
 mod keys;
 pub mod menu;
 mod metrics;
@@ -42,6 +43,7 @@ pub use focus::{FocusCommand, FocusEvent, FocusWatch, GRACE as FOCUS_GRACE};
 pub use hub::{Hub, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
 pub use metrics::Metrics;
 pub use capability::{base64, CapResult, Capability, ClipboardMode, Image};
+pub use input::{foreground_gate, idle_enough, is_system_chord, password_safe_chord, same_number, step_value, yield_then_gate_then_send, yield_to_human, yield_to_human_with, Step, YIELD_IDLE_SECS, YIELD_MAX_WAIT_MS};
 pub use keys::{parse_chord, Chord, Key, Mods, Named};
 pub use menu::{MenuError, MenuItem};
 pub use plan::{Facts as PlanFacts, Foreground, Heal, Plan, Verdict as PlanVerdict};
@@ -176,6 +178,10 @@ pub trait Platform {
     /// Default: not supported.
     fn capability(&self, _req: &Capability) -> Result<CapResult, ErrorCode> { Err(ErrorCode::Unsupported) }
     fn aliases(&self, _app: &str) -> Vec<String> { vec![] }
+    /// The names a *launch* of `app` will run under, worked out before anything starts (a desktop entry's
+    /// program: the entry id says one thing and what it runs can be another). A deny covers each of them and an
+    /// allow-list must name each of them, or the launch is refused with nothing started. Default: none known.
+    fn launch_names(&self, _app: &str) -> Vec<String> { vec![] }
     /// The app's own name, the only other name an allow-list may be compared with: the innermost bundle
     /// around the process, never an outer app's (a helper inside `Zen.app` is `Zen Helper`, not `Zen`) and
     /// never a process name that merely differs. Default: the last alias, for backends whose aliases end

@@ -36,6 +36,16 @@ pub struct Caps {
     pub key: bool,
     /// `perform` (focus, scroll to visible, ...).
     pub perform: bool,
+    /// A key chord is refused with `foreground_required` unless the app is in front (every chord on Windows,
+    /// where input has no target but the foreground window; on macOS only `cmd` shortcuts). Where false, a
+    /// plain key reaches an app in the background.
+    pub key_needs_front: bool,
+    /// The system's own chords (the Windows key, window switchers) are never sent: `unsupported`.
+    pub system_chords_refused: bool,
+    /// `launch_app`: start an app, or find it already running, and name it.
+    pub launch: bool,
+    /// `activate_app`: bring the app to the front and read the front back.
+    pub activate: bool,
     /// Password fields are recognised: never read, never written.
     pub secure_fields: bool,
     /// Nodes carry `bounds`.
@@ -48,7 +58,7 @@ pub struct Caps {
 
 impl Caps {
     /// The capabilities as `(name, supported)` rows, for the table.
-    pub fn rows(&self) -> [(&'static str, bool); 12] {
+    pub fn rows(&self) -> [(&'static str, bool); 16] {
         [
             ("checkbox_state", self.checkbox_state),
             ("press_verified", self.press_verified),
@@ -58,6 +68,10 @@ impl Caps {
             ("type_text", self.type_text),
             ("key", self.key),
             ("perform", self.perform),
+            ("key_needs_front", self.key_needs_front),
+            ("system_chords_refused", self.system_chords_refused),
+            ("launch", self.launch),
+            ("activate", self.activate),
             ("secure_fields", self.secure_fields),
             ("bounds", self.bounds),
             ("offscreen_pruning", self.offscreen_pruning),
@@ -87,6 +101,8 @@ pub trait Subject: Api {
     /// The app opens a dialog "Confirm" (with an "OK" button) over the main window, in the backend's own
     /// terms: a sheet where the backend has the notion, otherwise just another window.
     fn open_dialog(&mut self);
+    /// Another app comes to the front (the person switched), so the fixture app is in the background.
+    fn put_in_background(&mut self);
 }
 
 /// A backend under test.

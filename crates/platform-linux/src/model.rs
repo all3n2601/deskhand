@@ -1,11 +1,13 @@
 //! Walking and acting on an accessibility tree, written against the `A11y` trait so it can be tested
 //! with an in-memory tree and run for real over D-Bus (`bus.rs`).
+use crate::input::{desktop_alias, desktop_id, entry_names, EntryInfo, Session};
 use crate::roles::{ax_role, has_state, STATE_ACTIVE, STATE_CHECKED, STATE_EDITABLE, STATE_MULTI_LINE, STATE_SHOWING};
 use deskhand_core::{
     child_id, clip_for_children, off_screen, parse_path, snippet, Action, Bounds, Check, ElementId, ErrorCode, Event, EventKind,
-    EventSink, Node, Outcome, Platform, Subscription,
+    EventSink, Foreground, Node, Outcome, Platform, Subscription,
 };
 use std::sync::Arc;
+use std::time::Duration;
 
 /// An element on the accessibility bus: (bus name, object path).
 pub type El = (String, String);
@@ -56,6 +58,56 @@ pub trait A11y: Send + Sync {
     fn watch(&self, _app: &El, _sink: RawSink) -> Result<Box<dyn FnOnce() + Send>, ErrorCode> {
         Err(ErrorCode::Unsupported)
     }
+
+    // ---- input beyond the tree (see `act.rs`) -------------------------------------------------------
+    // Every default says "this transport cannot": the action is then `unsupported`, never approximated.
+
+    /// `Component.GrabFocus`; `false` when the toolkit would not.
+    fn grab_focus(&self, _el: &El) -> Result<bool, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// `Component.ScrollTo(ANYWHERE)`; `false` when the toolkit would not.
+    fn scroll_to(&self, _el: &El) -> Result<bool, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// The names of the element's `Action` interface actions, in index order.
+    fn action_names(&self, _el: &El) -> Vec<String> { vec![] }
+    /// The `Value` interface: current, minimum, maximum and smallest step. `None` without it.
+    fn value_range(&self, _el: &El) -> Option<ValueRange> { None }
+    fn set_current_value(&self, _el: &El, _value: f64) -> Result<bool, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// `Text.CaretOffset`, in characters.
+    fn caret(&self, _el: &El) -> Option<i32> { None }
+    fn set_caret(&self, _el: &El, _offset: i32) -> Result<bool, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// The first selection as `(start, end)` in characters; `None` when there is none.
+    fn selection(&self, _el: &El) -> Option<(i32, i32)> { None }
+    /// Make `start..end` the (first) selection.
+    fn select_range(&self, _el: &El, _start: i32, _end: i32) -> Result<bool, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// `Text.GetText(start, end)`.
+    fn text_range(&self, _el: &El, _start: i32, _end: i32) -> Option<String> { None }
+    /// The display session, which decides whether synthetic input is possible at all.
+    fn session(&self) -> Session { Session::Unknown }
+    /// How long, in seconds, the person has been away from the keyboard and mouse; `None` when it cannot be read.
+    fn idle_secs(&self) -> Option<f64> { None }
+    /// Press this `xdotool key` spec (XTEST: the focused window receives it). X11 only; the caller has already
+    /// checked the session, the app in front and the person.
+    fn send_chord(&self, _spec: &str) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// The process id behind an application's bus connection.
+    fn app_pid(&self, _app: &El) -> Option<u32> { None }
+    /// Ask the window manager to make this process's window the active one (`_NET_ACTIVE_WINDOW`). X11 only.
+    fn activate_pid(&self, _pid: u32) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// Start a desktop entry by id (`gtk-launch`). `NotFound` if there is no such entry.
+    fn launch_entry(&self, _id: &str) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// The desktop entry with this id (without `.desktop`), if one is installed: what it is called and what
+    /// it runs. A launch starts what the entry runs, whatever its id says.
+    fn entry_info(&self, _id: &str) -> Option<EntryInfo> { None }
+    /// Wait; a mock does not.
+    fn sleep(&self, d: Duration) { std::thread::sleep(d) }
+}
+
+/// What the `Value` interface reports for a slider or spin button.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ValueRange {
+    pub value: f64,
+    pub min: f64,
+    pub max: f64,
+    /// `MinimumIncrement`: 0 when the toolkit does not say.
+    pub step: f64,
 }
 
 pub struct AtspiPlatform<B: A11y> {
@@ -67,11 +119,18 @@ impl<B: A11y> AtspiPlatform<B> {
 
     /// The application named exactly `app`. Names are compared as plain strings, so the name the
     /// policy checked is the name that gets resolved.
-    fn app_root(&self, app: &str) -> Result<El, ErrorCode> {
+    pub(crate) fn app_root(&self, app: &str) -> Result<El, ErrorCode> {
         self.a11y.applications()?.into_iter().find(|el| self.a11y.name(el).as_deref() == Some(app)).ok_or(ErrorCode::NotFound)
     }
 
-    fn resolve(&self, app: &str, id: &str) -> Result<El, ErrorCode> {
+    /// The desktop entry an app name is the id of, if there is one (a running app's name rarely is).
+    pub(crate) fn entry(&self, app: &str) -> Option<(String, EntryInfo)> {
+        let id = desktop_id(app)?;
+        let stem = desktop_alias(&id).unwrap_or(id);
+        self.a11y.entry_info(&stem).map(|i| (stem, i))
+    }
+
+    pub(crate) fn resolve(&self, app: &str, id: &str) -> Result<El, ErrorCode> {
         let path = parse_path(id).ok_or(ErrorCode::InvalidInput)?;
         let mut el = self.app_root(app)?;
         for i in path {
@@ -256,7 +315,12 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
             }
             // AT-SPI's EditableText has no verified replace here (it would be delete-then-insert, which can
             // leave half a value behind): say so instead of approximating.
-            Action::SetValue(..) | Action::Perform(..) | Action::TypeText(_) | Action::Key(_) | Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo | Action::Pointer(_) => Err(ErrorCode::Unsupported),
+            Action::Perform(ElementId(id), verb) => self.perform(app, id, verb),
+            Action::TypeText(text) => self.type_text(app, text),
+            Action::Key(spec) => self.press_key(app, spec),
+            Action::Launch { activate } => self.launch(app, *activate),
+            Action::Activate => self.activate(app),
+            Action::SetValue(..) | Action::Menu { .. } | Action::Undo | Action::Pointer(_) => Err(ErrorCode::Unsupported),
             Action::AppendText(ElementId(id), text) => {
                 let el = self.resolve(app, id)?;
                 let ifaces = self.a11y.interfaces(&el);
@@ -279,6 +343,32 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
             }
         }
     }
+
+    /// Every key chord needs its app in front, as on Windows: the focused window gets what XTEST sends.
+    fn foreground(&self, app: &str, action: &Action) -> Foreground {
+        match action {
+            Action::Key(spec) if deskhand_core::parse_chord(spec).is_some_and(|c| !deskhand_core::is_system_chord(&c)) => match self.frontmost() {
+                Some(f) if f == app => Foreground::InFront,
+                Some(_) => Foreground::NotInFront,
+                None => Foreground::Unknown,
+            },
+            _ => Foreground::NotNeeded,
+        }
+    }
+
+    /// Every name a desktop entry goes by, so a deny written for any of them stops the launch: `gedit.desktop`
+    /// and `gedit`, an id without its reverse-DNS prefix, the entry's `Name=` and the programs it runs.
+    fn aliases(&self, app: &str) -> Vec<String> {
+        match self.entry(app) {
+            Some((_, info)) => entry_names(app, &info),
+            None => desktop_alias(app).into_iter().collect(),
+        }
+    }
+
+    /// What an entry runs is the name that matters to an allow-list.
+    fn own_name(&self, app: &str) -> Option<String> { self.entry(app).and_then(|(_, i)| i.programs.first().cloned()) }
+
+    fn launch_names(&self, app: &str) -> Vec<String> { self.entry(app).map(|(_, i)| i.programs).unwrap_or_default() }
 
     fn apps(&self) -> Result<Vec<String>, ErrorCode> {
         let mut names: Vec<String> = self.a11y.applications()?.iter().filter_map(|el| self.a11y.name(el)).filter(|n| !n.is_empty()).collect();
@@ -332,6 +422,7 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
 #[cfg(any(test, feature = "testing"))]
 pub mod mock {
     use super::*;
+    use crate::roles::{STATE_ACTIVE, STATE_FOCUSED};
     use std::collections::HashMap;
     use std::sync::Mutex;
 
@@ -345,6 +436,20 @@ pub mod mock {
         pub children: Vec<usize>,
         /// What `GetExtents` answers (screen coordinates); `None` for an element with no `Component`.
         pub extents: Option<Bounds>,
+        /// `ScrollTo` works: it moves the extents to the top of the window.
+        pub scrolls: bool,
+        /// `GrabFocus` works: it gives this element the FOCUSED state and takes it from every other.
+        pub focusable: bool,
+        /// Names of the `Action` interface's actions.
+        pub actions: Vec<String>,
+        /// The `Value` interface.
+        pub value: Option<ValueRange>,
+        /// `Text.CaretOffset`, in characters.
+        pub caret: i32,
+        /// The first selection, `(start, end)` in characters.
+        pub selection: Option<(i32, i32)>,
+        /// The process id behind an application's bus connection.
+        pub pid: Option<u32>,
     }
 
     pub struct Mock {
@@ -359,6 +464,33 @@ pub mod mock {
         pub refuse_watch: bool,
         /// How many times `bounds` was asked, so a test can pin the cost of geometry.
         pub extents_calls: std::sync::atomic::AtomicUsize,
+        pub session: Session,
+        /// Installed desktop entries by id.
+        pub infos: Vec<(String, EntryInfo)>,
+        /// `Text.CaretOffset` cannot be read.
+        pub blind_caret: bool,
+        pub swallow_focus: bool,
+        pub swallow_value: bool,
+        pub swallow_select: bool,
+        /// How long the person has been idle: the next answers in order, then `idle`.
+        pub idle_script: Mutex<std::collections::VecDeque<Option<f64>>>,
+        pub idle: Mutex<Option<f64>>,
+        /// Every chord sent, as the `xdotool key` spec.
+        pub chords: Mutex<Vec<String>>,
+        /// `send_chord` has no tool to run (`xdotool` is not installed).
+        pub no_xdotool: bool,
+        /// Desktop entries that can be launched: (id, index of the application that then appears).
+        pub entries: Vec<(String, usize)>,
+        pub launched: Mutex<Vec<String>>,
+        /// Applications that have appeared because of a launch.
+        pub started: Mutex<Vec<usize>>,
+        /// `activate_pid` does nothing, like a window manager that will not.
+        pub refuse_activate: bool,
+        pub activated: Mutex<Vec<u32>>,
+        pub slept: Mutex<Duration>,
+        /// A callback run on every `idle_secs` call, for a test that changes the world during a wait.
+        #[allow(clippy::type_complexity)]
+        pub on_idle: Mutex<Option<Box<dyn FnMut(&Mock) + Send>>>,
     }
 
     impl Mock {
@@ -371,6 +503,23 @@ pub mod mock {
                 watchers: Default::default(),
                 refuse_watch: false,
                 extents_calls: Default::default(),
+                session: Session::X11,
+                infos: vec![],
+                blind_caret: false,
+                swallow_focus: false,
+                swallow_value: false,
+                swallow_select: false,
+                idle_script: Default::default(),
+                idle: Mutex::new(Some(60.0)),
+                chords: Default::default(),
+                no_xdotool: false,
+                entries: vec![],
+                launched: Default::default(),
+                started: Default::default(),
+                refuse_activate: false,
+                activated: Default::default(),
+                slept: Mutex::new(Duration::ZERO),
+                on_idle: Mutex::new(None),
             }
         }
         /// Deliver a raw event to every live watcher.
@@ -384,6 +533,17 @@ pub mod mock {
 
     fn idx(el: &El) -> usize { el.1.trim_start_matches('/').parse().unwrap_or(usize::MAX) }
     fn el(i: usize) -> El { ("bus".into(), format!("/{i}")) }
+    pub fn set_bit(words: &[u32], bit: u32) -> Vec<u32> {
+        let mut w = words.to_vec();
+        if w.len() <= (bit / 32) as usize { w.resize(bit as usize / 32 + 1, 0); }
+        w[(bit / 32) as usize] |= 1 << (bit % 32);
+        w
+    }
+    pub fn clear_bit(words: &[u32], bit: u32) -> Vec<u32> {
+        let mut w = words.to_vec();
+        if let Some(x) = w.get_mut((bit / 32) as usize) { *x &= !(1 << (bit % 32)); }
+        w
+    }
     pub fn bits(b: &[u32]) -> Vec<u32> {
         let mut w = vec![0u32; 2];
         for &x in b { w[(x / 32) as usize] |= 1 << (x % 32); }
@@ -395,7 +555,7 @@ pub mod mock {
     }
 
     impl A11y for Mock {
-        fn applications(&self) -> Result<Vec<El>, ErrorCode> { Ok(self.apps.iter().map(|i| el(*i)).collect()) }
+        fn applications(&self) -> Result<Vec<El>, ErrorCode> { Ok(self.apps.iter().copied().chain(self.started.lock().unwrap().iter().copied()).map(el).collect()) }
         fn name(&self, e: &El) -> Option<String> { self.item(e).map(|i| i.name) }
         fn role_name(&self, e: &El) -> Option<String> { self.item(e).map(|i| i.role) }
         fn states(&self, e: &El) -> Vec<u32> { self.item(e).map(|i| i.states).unwrap_or_default() }
@@ -422,6 +582,87 @@ pub mod mock {
             self.item(e).and_then(|i| i.extents).filter(Bounds::has_area)
         }
         fn diagnostics(&self) -> Vec<Check> { vec![Check::new("mock bus", true, "in-memory")] }
+        fn grab_focus(&self, e: &El) -> Result<bool, ErrorCode> {
+            if !self.item(e).is_some_and(|i| i.focusable) { return Ok(false); }
+            if !self.swallow_focus {
+                for it in self.items.lock().unwrap().iter_mut() { it.states = clear_bit(&it.states, STATE_FOCUSED); }
+                let mut items = self.items.lock().unwrap();
+                let it = items.get_mut(idx(e)).ok_or(ErrorCode::NotFound)?;
+                it.states = set_bit(&it.states, STATE_FOCUSED);
+            }
+            Ok(true)
+        }
+        fn scroll_to(&self, e: &El) -> Result<bool, ErrorCode> {
+            let mut items = self.items.lock().unwrap();
+            let it = items.get_mut(idx(e)).ok_or(ErrorCode::NotFound)?;
+            if !it.scrolls { return Ok(false); }
+            if let Some(b) = it.extents.as_mut() { b.y = 0; }
+            Ok(true)
+        }
+        fn action_names(&self, e: &El) -> Vec<String> { self.item(e).map(|i| i.actions).unwrap_or_default() }
+        fn value_range(&self, e: &El) -> Option<ValueRange> { self.item(e).and_then(|i| i.value) }
+        fn set_current_value(&self, e: &El, v: f64) -> Result<bool, ErrorCode> {
+            let mut items = self.items.lock().unwrap();
+            let r = items.get_mut(idx(e)).ok_or(ErrorCode::NotFound)?.value.as_mut().ok_or(ErrorCode::Unsupported)?;
+            if !self.swallow_value { r.value = v; }
+            Ok(true)
+        }
+        fn caret(&self, e: &El) -> Option<i32> { if self.blind_caret { return None; } self.item(e).filter(|i| i.ifaces.iter().any(|x| x == "Text")).map(|i| i.caret) }
+        fn set_caret(&self, e: &El, off: i32) -> Result<bool, ErrorCode> {
+            let mut items = self.items.lock().unwrap();
+            items.get_mut(idx(e)).ok_or(ErrorCode::NotFound)?.caret = off;
+            Ok(true)
+        }
+        fn selection(&self, e: &El) -> Option<(i32, i32)> { self.item(e).and_then(|i| i.selection) }
+        fn select_range(&self, e: &El, s: i32, end: i32) -> Result<bool, ErrorCode> {
+            if !self.swallow_select {
+                self.items.lock().unwrap().get_mut(idx(e)).ok_or(ErrorCode::NotFound)?.selection = Some((s, end));
+            }
+            Ok(true)
+        }
+        fn text_range(&self, e: &El, s: i32, end: i32) -> Option<String> {
+            let t = self.item(e)?.text?;
+            Some(t.chars().skip(usize::try_from(s).ok()?).take(usize::try_from(end - s).ok()?).collect())
+        }
+        fn session(&self) -> Session { self.session }
+        fn idle_secs(&self) -> Option<f64> {
+            let hook = self.on_idle.lock().unwrap().take();
+            if let Some(mut f) = hook {
+                f(self);
+                *self.on_idle.lock().unwrap() = Some(f);
+            }
+            if let Some(v) = self.idle_script.lock().unwrap().pop_front() { return v; }
+            *self.idle.lock().unwrap()
+        }
+        fn send_chord(&self, spec: &str) -> Result<(), ErrorCode> {
+            if self.session != Session::X11 || self.no_xdotool { return Err(ErrorCode::Unsupported); }
+            self.chords.lock().unwrap().push(spec.to_string());
+            Ok(())
+        }
+        fn app_pid(&self, app: &El) -> Option<u32> { self.item(app).and_then(|i| i.pid) }
+        fn activate_pid(&self, pid: u32) -> Result<(), ErrorCode> {
+            self.activated.lock().unwrap().push(pid);
+            if self.refuse_activate { return Ok(()); }
+            let mut items = self.items.lock().unwrap();
+            // the window manager makes that process's first window the active one and every other inactive
+            let apps: Vec<usize> = self.apps.iter().copied().chain(self.started.lock().unwrap().iter().copied()).collect();
+            for a in apps {
+                let mine = items[a].pid == Some(pid);
+                if let Some(&w) = items[a].children.first() {
+                    items[w].states = if mine { set_bit(&items[w].states, STATE_ACTIVE) } else { clear_bit(&items[w].states, STATE_ACTIVE) };
+                }
+            }
+            Ok(())
+        }
+        fn launch_entry(&self, id: &str) -> Result<(), ErrorCode> {
+            self.launched.lock().unwrap().push(id.to_string());
+            let id = id.strip_suffix(".desktop").unwrap_or(id);
+            let (_, app) = self.entries.iter().find(|(e, _)| e == id).ok_or(ErrorCode::NotFound)?;
+            self.started.lock().unwrap().push(*app);
+            Ok(())
+        }
+        fn entry_info(&self, id: &str) -> Option<EntryInfo> { self.infos.iter().find(|(i, _)| i == id).map(|(_, e)| e.clone()) }
+        fn sleep(&self, d: Duration) { *self.slept.lock().unwrap() += d; }
         fn watch(&self, app: &El, sink: RawSink) -> Result<Box<dyn FnOnce() + Send>, ErrorCode> {
             if self.refuse_watch || self.item(app).is_none() {
                 return Err(ErrorCode::Unavailable);

@@ -1,6 +1,6 @@
 //! Runs every scenario against every backend, one test each so a failure names both. Add a backend by
 //! adding a line to `suite!` (see docs/conformance.md).
-use deskhand_conformance::rigs::{Fake, Linux, Windows};
+use deskhand_conformance::rigs::{Fake, Linux, LinuxX11, Windows};
 use deskhand_conformance::{report, scenarios, Backend};
 
 macro_rules! suite {
@@ -35,6 +35,8 @@ suite!(
     append_text,
     set_value,
     input_beyond_the_tree,
+    keys_are_safe_to_send,
+    launch_and_activate,
     writes_that_do_not_stick_fail_verification,
     secure_fields_are_never_read_or_written,
     stale_ids_self_heal,
@@ -49,6 +51,7 @@ suite!(
 
 per_backend!(fake, Fake);
 per_backend!(linux, Linux);
+per_backend!(linux_x11, LinuxX11);
 per_backend!(windows, Windows);
 
 #[test]
@@ -60,7 +63,7 @@ fn every_scenario_is_run() {
 /// The results table of docs/conformance.md: `cargo test -p deskhand-conformance results_table -- --nocapture`.
 #[test]
 fn results_table() {
-    let table = report(&[&Fake, &Linux, &Windows]);
+    let table = report(&[&Fake, &Linux, &LinuxX11, &Windows]);
     println!("{table}");
     assert!(!table.contains("FAIL"), "{table}");
 }

@@ -1,5 +1,6 @@
 //! The real accessibility bus: AT-SPI over D-Bus, with zbus's blocking API.
-use crate::model::{A11y, AtspiPlatform, El, RawEvent, RawSink};
+use crate::input::{data_dirs, input_note, parse_desktop_entry, parse_xprintidle, session_from_env, EntryInfo, Session};
+use crate::model::{A11y, AtspiPlatform, El, RawEvent, RawSink, ValueRange};
 use deskhand_core::{Bounds, Check, ErrorCode};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,6 +37,13 @@ trait Text {
     fn get_text(&self, start: i32, end: i32) -> zbus::Result<String>;
     #[zbus(property)]
     fn character_count(&self) -> zbus::Result<i32>;
+    #[zbus(property)]
+    fn caret_offset(&self) -> zbus::Result<i32>;
+    fn set_caret_offset(&self, offset: i32) -> zbus::Result<bool>;
+    fn get_n_selections(&self) -> zbus::Result<i32>;
+    fn get_selection(&self, selection_num: i32) -> zbus::Result<(i32, i32)>;
+    fn add_selection(&self, start: i32, end: i32) -> zbus::Result<bool>;
+    fn set_selection(&self, selection_num: i32, start: i32, end: i32) -> zbus::Result<bool>;
 }
 
 #[proxy(interface = "org.a11y.atspi.EditableText", assume_defaults = false)]
@@ -46,16 +54,64 @@ trait EditableText {
 #[proxy(interface = "org.a11y.atspi.Action", assume_defaults = false)]
 trait ActionIface {
     fn do_action(&self, index: i32) -> zbus::Result<bool>;
+    fn get_name(&self, index: i32) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn n_actions(&self) -> zbus::Result<i32>;
+}
+
+#[proxy(interface = "org.a11y.atspi.Value", assume_defaults = false)]
+trait ValueIface {
+    #[zbus(property)]
+    fn minimum_value(&self) -> zbus::Result<f64>;
+    #[zbus(property)]
+    fn maximum_value(&self) -> zbus::Result<f64>;
+    #[zbus(property)]
+    fn minimum_increment(&self) -> zbus::Result<f64>;
+    #[zbus(property)]
+    fn current_value(&self) -> zbus::Result<f64>;
+    #[zbus(property)]
+    fn set_current_value(&self, value: f64) -> zbus::Result<()>;
 }
 
 #[proxy(interface = "org.a11y.atspi.Component", assume_defaults = false)]
 trait Component {
     /// `coord_type` 0 is `ATSPI_COORD_TYPE_SCREEN`; the answer is (x, y, width, height).
     fn get_extents(&self, coord_type: u32) -> zbus::Result<(i32, i32, i32, i32)>;
+    fn grab_focus(&self) -> zbus::Result<bool>;
+    /// `scroll_type` 6 is `ATSPI_SCROLL_ANYWHERE`.
+    fn scroll_to(&self, scroll_type: u32) -> zbus::Result<bool>;
 }
 
 /// `ATSPI_COORD_TYPE_SCREEN`: relative to the top-left of the screen, not to the window.
 const COORD_SCREEN: u32 = 0;
+/// `ATSPI_SCROLL_ANYWHERE`: scroll the element into view wherever it ends up.
+const SCROLL_ANYWHERE: u32 = 6;
+
+/// Run a helper tool with no shell, no input and its output captured; `Unsupported` if it is not installed.
+fn run_tool(program: &str, args: &[&str]) -> Result<std::process::Output, ErrorCode> {
+    std::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).output()
+        .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { ErrorCode::Unsupported } else { ErrorCode::Unavailable })
+}
+
+/// The installed desktop entry `id` (without `.desktop`), looked for in the data directories in order. Needs
+/// no bus connection, so a launch can be judged by policy even when the accessibility bus is down.
+fn read_entry(id: &str) -> Option<EntryInfo> {
+    use std::io::Read;
+    // only a valid id names a file directly inside an applications folder (no `/`, no `..`)
+    crate::input::desktop_id(id)?;
+    let var = |k: &str| std::env::var(k).ok();
+    for dir in data_dirs(var("HOME").as_deref(), var("XDG_DATA_HOME").as_deref(), var("XDG_DATA_DIRS").as_deref()) {
+        let Ok(file) = std::fs::File::open(format!("{dir}/applications/{id}.desktop")) else { continue };
+        let mut text = String::new();
+        // an entry is a few hundred bytes; never read more than 64 KiB of one
+        if file.take(64 * 1024).read_to_string(&mut text).is_ok() { return Some(parse_desktop_entry(&text)); }
+    }
+    None
+}
+
+fn has_tool(program: &str) -> bool {
+    std::process::Command::new(program).arg("--version").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok()
+}
 
 const REGISTRY: (&str, &str) = ("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root");
 
@@ -140,6 +196,12 @@ impl Bus {
         Ok(Self { conn, address })
     }
 
+    /// The session this process runs in, from its environment (which is the session's: the daemon is started in it).
+    fn session_from_env_vars() -> Session {
+        let var = |k: &str| std::env::var(k).ok();
+        session_from_env(var("XDG_SESSION_TYPE").as_deref(), var("WAYLAND_DISPLAY").as_deref(), var("DISPLAY").as_deref())
+    }
+
     fn accessible(&self, el: &El) -> Option<AccessibleProxyBlocking<'_>> {
         // Uncached: these proxies live for one call. A cached one first subscribes to property changes
         // and fetches every property, which is several round trips to read one.
@@ -203,6 +265,94 @@ impl A11y for Bus {
         (w > 0 && h > 0).then(|| Bounds::new(x, y, w, h))
     }
 
+    // ---- input beyond the tree ----------------------------------------------------------------------
+    // NOT verified outside CI: the wire calls below are the AT-SPI interfaces named in each proxy, and the
+    // tools are the ones `input.rs` documents; only mocks exercise them here, and the `linux-atspi` job's
+    // real session runs the ones it can without disturbing the runner (see ci/).
+
+    fn grab_focus(&self, el: &El) -> Result<bool, ErrorCode> {
+        let c = (|| Some(iface!(self, el, ComponentProxyBlocking)))().ok_or(ErrorCode::NotFound)?;
+        c.grab_focus().map_err(|_| ErrorCode::Unsupported)
+    }
+
+    fn scroll_to(&self, el: &El) -> Result<bool, ErrorCode> {
+        let c = (|| Some(iface!(self, el, ComponentProxyBlocking)))().ok_or(ErrorCode::NotFound)?;
+        c.scroll_to(SCROLL_ANYWHERE).map_err(|_| ErrorCode::Unsupported)
+    }
+
+    fn action_names(&self, el: &El) -> Vec<String> {
+        let Some(a) = (|| Some(iface!(self, el, ActionIfaceProxyBlocking)))() else { return vec![] };
+        let n = a.n_actions().unwrap_or(0).clamp(0, 32);
+        (0..n).filter_map(|i| a.get_name(i).ok()).collect()
+    }
+
+    fn value_range(&self, el: &El) -> Option<ValueRange> {
+        let v = iface!(self, el, ValueIfaceProxyBlocking);
+        Some(ValueRange { value: v.current_value().ok()?, min: v.minimum_value().ok()?, max: v.maximum_value().ok()?, step: v.minimum_increment().unwrap_or(0.0) })
+    }
+
+    fn set_current_value(&self, el: &El, value: f64) -> Result<bool, ErrorCode> {
+        let v = (|| Some(iface!(self, el, ValueIfaceProxyBlocking)))().ok_or(ErrorCode::NotFound)?;
+        v.set_current_value(value).map(|()| true).map_err(unavailable)
+    }
+
+    fn caret(&self, el: &El) -> Option<i32> { iface!(self, el, TextProxyBlocking).caret_offset().ok() }
+
+    fn set_caret(&self, el: &El, offset: i32) -> Result<bool, ErrorCode> {
+        let t = (|| Some(iface!(self, el, TextProxyBlocking)))().ok_or(ErrorCode::NotFound)?;
+        t.set_caret_offset(offset).map_err(unavailable)
+    }
+
+    fn selection(&self, el: &El) -> Option<(i32, i32)> {
+        let t = iface!(self, el, TextProxyBlocking);
+        if t.get_n_selections().ok()? < 1 { return None; }
+        t.get_selection(0).ok()
+    }
+
+    fn select_range(&self, el: &El, start: i32, end: i32) -> Result<bool, ErrorCode> {
+        let t = (|| Some(iface!(self, el, TextProxyBlocking)))().ok_or(ErrorCode::NotFound)?;
+        // `SetSelection` changes an existing selection; with none there is nothing to change, so add one
+        if t.get_n_selections().map_err(unavailable)? > 0 { t.set_selection(0, start, end) } else { t.add_selection(start, end) }.map_err(unavailable)
+    }
+
+    fn text_range(&self, el: &El, start: i32, end: i32) -> Option<String> { iface!(self, el, TextProxyBlocking).get_text(start, end).ok() }
+
+    fn session(&self) -> Session { Self::session_from_env_vars() }
+
+    fn idle_secs(&self) -> Option<f64> {
+        if self.session() != Session::X11 { return None; }
+        let o = run_tool("xprintidle", &[]).ok().filter(|o| o.status.success())?;
+        parse_xprintidle(&String::from_utf8_lossy(&o.stdout))
+    }
+
+    fn send_chord(&self, spec: &str) -> Result<(), ErrorCode> {
+        // XTEST through xdotool: the focused window receives it. `--` ends options; the spec holds only key names.
+        let o = run_tool("xdotool", &["key", "--", spec])?;
+        if o.status.success() { Ok(()) } else { Err(ErrorCode::Unavailable) }
+    }
+
+    fn app_pid(&self, app: &El) -> Option<u32> {
+        let name = zbus::names::BusName::try_from(app.0.as_str()).ok()?;
+        zbus::blocking::fdo::DBusProxy::new(&self.conn).ok()?.get_connection_unix_process_id(name).ok()
+    }
+
+    fn activate_pid(&self, pid: u32) -> Result<(), ErrorCode> {
+        // `_NET_ACTIVE_WINDOW` to the window manager, for the first visible window of the process
+        let found = run_tool("xdotool", &["search", "--onlyvisible", "--pid", &pid.to_string()])?;
+        let text = String::from_utf8_lossy(&found.stdout);
+        let window = text.lines().find_map(|l| l.trim().parse::<u64>().ok()).ok_or(ErrorCode::NotFound)?;
+        let o = run_tool("xdotool", &["windowactivate", &window.to_string()])?;
+        if o.status.success() { Ok(()) } else { Err(ErrorCode::Unavailable) }
+    }
+
+    fn entry_info(&self, id: &str) -> Option<EntryInfo> { read_entry(id) }
+
+    fn launch_entry(&self, id: &str) -> Result<(), ErrorCode> {
+        // the id was validated by `desktop_id` (no option, no path); `--` ends options all the same
+        let o = run_tool("gtk-launch", &["--", id])?;
+        if o.status.success() { Ok(()) } else { Err(ErrorCode::NotFound) }
+    }
+
     fn watch(&self, app: &El, sink: RawSink) -> Result<Box<dyn FnOnce() + Send>, ErrorCode> {
         // Its own connection, so a flood of events never queues behind (or in front of) ordinary calls.
         let conn = Builder::address(self.address.as_str()).map_err(unavailable)?.method_timeout(CALL_TIMEOUT).build().map_err(unavailable)?;
@@ -259,6 +409,7 @@ impl A11y for Bus {
             .with_fix("run `gsettings set org.gnome.desktop.interface toolkit-accessibility true` (GNOME), or turn on screen reader / accessibility support in your desktop's settings, then restart the apps you want to drive"),
             Check::new("applications visible", apps.is_ok(), match apps { Ok(n) => n, Err(e) => e.to_string() })
                 .with_fix("start the app after accessibility is enabled; GTK apps need the `libatk-adaptor` (GTK_MODULES=gail:atk-bridge) bridge and Qt apps `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`"),
+            Check::new("synthetic input", true, input_note(self.session(), has_tool("xdotool"))),
         ]
     }
 }
@@ -295,6 +446,23 @@ impl A11y for LazyBus {
     fn do_action(&self, el: &El, index: i32) -> Result<bool, ErrorCode> { self.bus()?.do_action(el, index) }
     fn bounds(&self, el: &El) -> Option<Bounds> { self.bus().ok()?.bounds(el) }
     fn watch(&self, app: &El, sink: RawSink) -> Result<Box<dyn FnOnce() + Send>, ErrorCode> { self.bus()?.watch(app, sink) }
+    fn grab_focus(&self, el: &El) -> Result<bool, ErrorCode> { self.bus()?.grab_focus(el) }
+    fn scroll_to(&self, el: &El) -> Result<bool, ErrorCode> { self.bus()?.scroll_to(el) }
+    fn action_names(&self, el: &El) -> Vec<String> { self.bus().map(|b| b.action_names(el)).unwrap_or_default() }
+    fn value_range(&self, el: &El) -> Option<ValueRange> { self.bus().ok()?.value_range(el) }
+    fn set_current_value(&self, el: &El, value: f64) -> Result<bool, ErrorCode> { self.bus()?.set_current_value(el, value) }
+    fn caret(&self, el: &El) -> Option<i32> { self.bus().ok()?.caret(el) }
+    fn set_caret(&self, el: &El, offset: i32) -> Result<bool, ErrorCode> { self.bus()?.set_caret(el, offset) }
+    fn selection(&self, el: &El) -> Option<(i32, i32)> { self.bus().ok()?.selection(el) }
+    fn select_range(&self, el: &El, start: i32, end: i32) -> Result<bool, ErrorCode> { self.bus()?.select_range(el, start, end) }
+    fn text_range(&self, el: &El, start: i32, end: i32) -> Option<String> { self.bus().ok()?.text_range(el, start, end) }
+    fn session(&self) -> Session { Bus::session_from_env_vars() }
+    fn idle_secs(&self) -> Option<f64> { self.bus().ok()?.idle_secs() }
+    fn send_chord(&self, spec: &str) -> Result<(), ErrorCode> { self.bus()?.send_chord(spec) }
+    fn app_pid(&self, app: &El) -> Option<u32> { self.bus().ok()?.app_pid(app) }
+    fn activate_pid(&self, pid: u32) -> Result<(), ErrorCode> { self.bus()?.activate_pid(pid) }
+    fn launch_entry(&self, id: &str) -> Result<(), ErrorCode> { self.bus()?.launch_entry(id) }
+    fn entry_info(&self, id: &str) -> Option<EntryInfo> { read_entry(id) }
     fn diagnostics(&self) -> Vec<Check> {
         match Bus::connect() {
             Ok(b) => b.diagnostics(),

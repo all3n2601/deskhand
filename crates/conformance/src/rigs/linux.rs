@@ -1,13 +1,20 @@
-//! The Linux model over its AT-SPI mock. The mock is wrapped so that "do action" on a check box flips its
-//! checked state, which is what a GTK check box does when the action is invoked.
+//! The Linux model over its AT-SPI mock, twice: `Linux` in a Wayland session (accessibility actions and typing
+//! work; keys and activation are unsupported, because Wayland has no safe synthetic input) and `LinuxX11` in
+//! an X11 session (keys through XTEST, `_NET_ACTIVE_WINDOW`). The mock is wrapped so that "do action" on a
+//! check box flips its checked state, which is what a GTK check box does when the action is invoked.
 use super::{engine, Rig};
 use crate::{Backend, Caps, Opts, Subject, APP};
 use deskhand_core::{Bounds, Check, ErrorCode};
-use deskhand_platform_linux::model::mock::{bits, Item, Mock};
-use deskhand_platform_linux::model::{A11y, AtspiPlatform, El, RawSink};
-use deskhand_platform_linux::roles::{STATE_CHECKED, STATE_EDITABLE, STATE_MULTI_LINE, STATE_SHOWING};
+use deskhand_platform_linux::input::Session;
+use deskhand_platform_linux::model::mock::{bits, clear_bit, Item, Mock};
+use deskhand_platform_linux::model::{A11y, AtspiPlatform, El, RawSink, ValueRange};
+use deskhand_platform_linux::roles::{STATE_ACTIVE, STATE_CHECKED, STATE_EDITABLE, STATE_FOCUSED, STATE_MULTI_LINE, STATE_SHOWING};
+use std::time::Duration;
 
 pub struct Linux;
+
+/// The same fixture in an X11 session.
+pub struct LinuxX11;
 
 /// The mock bus, with a toolkit's behaviour for toggles added.
 pub struct Toggling(pub Mock);
@@ -34,6 +41,23 @@ impl A11y for Toggling {
     fn bounds(&self, el: &El) -> Option<Bounds> { self.0.bounds(el) }
     fn diagnostics(&self) -> Vec<Check> { self.0.diagnostics() }
     fn watch(&self, app: &El, sink: RawSink) -> Result<Box<dyn FnOnce() + Send>, ErrorCode> { self.0.watch(app, sink) }
+    fn grab_focus(&self, el: &El) -> Result<bool, ErrorCode> { self.0.grab_focus(el) }
+    fn scroll_to(&self, el: &El) -> Result<bool, ErrorCode> { self.0.scroll_to(el) }
+    fn action_names(&self, el: &El) -> Vec<String> { self.0.action_names(el) }
+    fn value_range(&self, el: &El) -> Option<ValueRange> { self.0.value_range(el) }
+    fn set_current_value(&self, el: &El, v: f64) -> Result<bool, ErrorCode> { self.0.set_current_value(el, v) }
+    fn caret(&self, el: &El) -> Option<i32> { self.0.caret(el) }
+    fn set_caret(&self, el: &El, o: i32) -> Result<bool, ErrorCode> { self.0.set_caret(el, o) }
+    fn selection(&self, el: &El) -> Option<(i32, i32)> { self.0.selection(el) }
+    fn select_range(&self, el: &El, s: i32, e: i32) -> Result<bool, ErrorCode> { self.0.select_range(el, s, e) }
+    fn text_range(&self, el: &El, s: i32, e: i32) -> Option<String> { self.0.text_range(el, s, e) }
+    fn session(&self) -> Session { self.0.session() }
+    fn idle_secs(&self) -> Option<f64> { self.0.idle_secs() }
+    fn send_chord(&self, spec: &str) -> Result<(), ErrorCode> { self.0.send_chord(spec) }
+    fn app_pid(&self, app: &El) -> Option<u32> { self.0.app_pid(app) }
+    fn activate_pid(&self, pid: u32) -> Result<(), ErrorCode> { self.0.activate_pid(pid) }
+    fn launch_entry(&self, id: &str) -> Result<(), ErrorCode> { self.0.launch_entry(id) }
+    fn sleep(&self, d: Duration) { self.0.sleep(d) }
 }
 
 fn item(name: &str, role: &str, kids: &[usize]) -> Item {
@@ -45,16 +69,18 @@ fn field(mut it: Item, text: &str, multi_line: bool) -> Item {
     it.states = if multi_line { bits(&[STATE_SHOWING, STATE_EDITABLE, STATE_MULTI_LINE]) } else { bits(&[STATE_SHOWING, STATE_EDITABLE]) };
     it.ifaces = vec!["Text".into(), "EditableText".into()];
     it.text = Some(text.into());
+    it.focusable = true;
+    it.caret = text.chars().count() as i32;
     it
 }
 
-fn fixture(lossy: bool) -> AtspiPlatform<Toggling> {
+fn fixture(lossy: bool, session: Session) -> AtspiPlatform<Toggling> {
     let items = vec![
-        Item { name: APP.into(), role: "application".into(), children: vec![1], ..Default::default() }, // 0
-        at(item("Main", "frame", &[2, 3, 4, 5, 6, 7, 8, 12]), 0, 0, 800, 600),                            // 1
+        Item { name: APP.into(), role: "application".into(), children: vec![1], pid: Some(1), ..Default::default() }, // 0
+        Item { states: bits(&[STATE_SHOWING, STATE_ACTIVE]), ..at(item("Main", "frame", &[2, 3, 4, 5, 6, 7, 8, 12]), 0, 0, 800, 600) }, // 1
         action(item("Save", "push button", &[])),                                                       // 2
         action(item("Enable", "check box", &[])),                                                       // 3
-        field(item("Name", "entry", &[]), "", false),                                                   // 4
+        Item { states: bits(&[STATE_SHOWING, STATE_EDITABLE, STATE_FOCUSED]), ..field(item("Name", "entry", &[]), "", false) }, // 4
         field(item("Notes", "text", &[]), "héllo", true),                                               // 5
         field(item("Password", "password text", &[]), "s3cret", false),                                 // 6
         item("Status", "label", &[]),                                                                   // 7
@@ -68,46 +94,65 @@ fn fixture(lossy: bool) -> AtspiPlatform<Toggling> {
     ];
     let mut m = Mock::new(items, vec![0]);
     m.swallow_inserts = lossy;
+    m.session = session;
     AtspiPlatform::new(Toggling(m))
+}
+
+/// Either session's caps; what differs is only what Wayland cannot do.
+fn caps(x11: bool) -> Caps {
+    Caps {
+        checkbox_state: true,
+        press_verified: false,
+        refuses_inert_press: true,
+        append_text: true,
+        set_value: false,
+        type_text: true,
+        key: x11,
+        perform: true,
+        key_needs_front: x11,
+        system_chords_refused: x11,
+        launch: true,
+        activate: x11,
+        secure_fields: true,
+        bounds: true,
+        offscreen_pruning: true,
+        dialog_scoping: false,
+    }
+}
+
+fn subject(opts: Opts, session: Session) -> Box<dyn Subject> {
+    Rig::boxed(
+        engine(fixture(opts.lossy_writes, session), &opts),
+        |p| {
+            let mut items = p.a11y.0.items.lock().unwrap();
+            items.push(item("Banner", "label", &[]));
+            let new = items.len() - 1;
+            items[1].children.insert(0, new);
+        },
+        |p| {
+            let mut items = p.a11y.0.items.lock().unwrap();
+            items.push(action(item("OK", "push button", &[])));
+            let ok = items.len() - 1;
+            items.push(item("Confirm", "dialog", &[ok]));
+            let dialog = items.len() - 1;
+            items[0].children.push(dialog);
+        },
+        // another window is now the active one
+        |p| {
+            let mut items = p.a11y.0.items.lock().unwrap();
+            items[1].states = clear_bit(&items[1].states, STATE_ACTIVE);
+        },
+    )
 }
 
 impl Backend for Linux {
     fn name(&self) -> &'static str { "linux" }
+    fn caps(&self) -> Caps { caps(false) }
+    fn subject(&self, opts: Opts) -> Box<dyn Subject> { subject(opts, Session::Wayland) }
+}
 
-    fn caps(&self) -> Caps {
-        Caps {
-            checkbox_state: true,
-            press_verified: false,
-            refuses_inert_press: true,
-            append_text: true,
-            set_value: false,
-            type_text: false,
-            key: false,
-            perform: false,
-            secure_fields: true,
-            bounds: true,
-            offscreen_pruning: true,
-            dialog_scoping: false,
-        }
-    }
-
-    fn subject(&self, opts: Opts) -> Box<dyn Subject> {
-        Rig::boxed(
-            engine(fixture(opts.lossy_writes), &opts),
-            |p| {
-                let mut items = p.a11y.0.items.lock().unwrap();
-                items.push(item("Banner", "label", &[]));
-                let new = items.len() - 1;
-                items[1].children.insert(0, new);
-            },
-            |p| {
-                let mut items = p.a11y.0.items.lock().unwrap();
-                items.push(action(item("OK", "push button", &[])));
-                let ok = items.len() - 1;
-                items.push(item("Confirm", "dialog", &[ok]));
-                let dialog = items.len() - 1;
-                items[0].children.push(dialog);
-            },
-        )
-    }
+impl Backend for LinuxX11 {
+    fn name(&self) -> &'static str { "linux-x11" }
+    fn caps(&self) -> Caps { caps(true) }
+    fn subject(&self, opts: Opts) -> Box<dyn Subject> { subject(opts, Session::X11) }
 }

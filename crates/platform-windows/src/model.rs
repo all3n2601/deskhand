@@ -1,9 +1,10 @@
 //! Walking and acting on a UI Automation tree, written against the `Uia` trait so it can be
 //! tested with an in-memory tree and run for real against `IUIAutomation` (`bus.rs`).
+use crate::input::{exe_alias, KeyEvent};
 use crate::roles::ax_role;
 use deskhand_core::{
     child_id, clip_for_children, off_screen, parse_path, snippet, Action, Bounds, Check, ElementId, ErrorCode, Event, EventKind,
-    EventSink, Node, Outcome, Platform, Subscription,
+    EventSink, Foreground, Node, Outcome, Platform, Subscription,
 };
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -60,6 +61,57 @@ pub trait Uia: Send + Sync {
         let _ = (app, sink);
         Err(ErrorCode::Unsupported)
     }
+
+    // ---- input beyond the tree (see `act.rs`) -------------------------------------------------------
+    // Every default says "this transport cannot": the action is then `unsupported`, never approximated.
+
+    /// `ScrollItemPattern.ScrollIntoView`. `Unsupported` when the element has no such pattern.
+    fn scroll_into_view(&self, _el: &El) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// `IUIAutomationElement::SetFocus`. `Unsupported` when the element cannot take the keyboard focus.
+    fn set_focus(&self, _el: &El) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// `CurrentHasKeyboardFocus`.
+    fn has_focus(&self, _el: &El) -> Option<bool> { None }
+    /// `ExpandCollapsePattern.Expand`. `Unsupported` when the element has no such pattern.
+    fn expand(&self, _el: &El) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// Whether the element's `ExpandCollapseState` is expanded; `None` without the pattern.
+    fn is_expanded(&self, _el: &El) -> Option<bool> { None }
+    /// The `RangeValuePattern` numbers; `None` without the pattern.
+    fn range(&self, _el: &El) -> Option<RangeInfo> { None }
+    /// `RangeValuePattern.SetValue`.
+    fn set_range(&self, _el: &El, _value: f64) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// The text control's selection as `(start, length)` in UTF-16 units (a caret has length 0), from
+    /// `TextPattern`; `None` when it cannot be told.
+    fn selection(&self, _el: &El) -> Option<(usize, usize)> { None }
+    /// Select `len` UTF-16 units from `start` (`len` 0 puts the caret there) through `TextPattern`.
+    fn select_text(&self, _el: &El, _start: usize, _len: usize) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// The text of the first selection range, through `TextPattern`; `None` when there is none.
+    fn selected_text(&self, _el: &El) -> Option<String> { None }
+    /// The control of `app` that has the keyboard focus, if it can be told.
+    fn focused(&self, _app: &str) -> Option<El> { None }
+    /// How long, in seconds, the *person* has been away from the keyboard and mouse. Input we sent
+    /// ourselves does not count (see `input::human_idle_ms`). `None` when it cannot be read, or nobody
+    /// has used the machine since our own last input.
+    fn idle_secs(&self) -> Option<f64> { None }
+    /// Send these key events to whatever window is in the foreground (`SendInput`). The caller has already
+    /// checked that this is the app it means: this method does not look.
+    fn send_keys(&self, _events: &[KeyEvent]) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// Ask Windows to make this top-level window the foreground window. Windows may refuse (the foreground
+    /// lock); the caller reads `foreground()` to see whether it happened.
+    fn activate_window(&self, _el: &El) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// Start a program by its (already validated) name and say its process id. `NotFound` if there is none.
+    fn spawn(&self, _program: &str) -> Result<u32, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// Wait; a mock does not.
+    fn sleep(&self, d: Duration) { std::thread::sleep(d) }
+}
+
+/// What `RangeValuePattern` reports for a slider, scroll bar or spinner.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RangeInfo {
+    pub value: f64,
+    pub min: f64,
+    pub max: f64,
+    pub small_change: f64,
+    pub read_only: bool,
 }
 
 pub struct UiaPlatform<B: Uia> {
@@ -71,7 +123,7 @@ impl<B: Uia> UiaPlatform<B> {
         Self { uia: Arc::new(uia) }
     }
 
-    fn resolve(&self, app: &str, id: &str) -> Result<El, ErrorCode> {
+    pub(crate) fn resolve(&self, app: &str, id: &str) -> Result<El, ErrorCode> {
         let path = parse_path(id).ok_or(ErrorCode::InvalidInput)?;
         let mut it = path.into_iter();
         let first = it.next().ok_or(ErrorCode::InvalidInput)?;
@@ -269,7 +321,12 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
                     Err(ErrorCode::VerifyFailed)
                 }
             }
-            Action::Perform(..) | Action::TypeText(_) | Action::Key(_) | Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo | Action::Pointer(_) => Err(ErrorCode::Unsupported),
+            Action::Perform(ElementId(id), verb) => self.perform(app, id, verb),
+            Action::TypeText(text) => self.type_text(app, text),
+            Action::Key(spec) => self.press_key(app, spec),
+            Action::Launch { activate } => self.launch(app, *activate),
+            Action::Activate => self.activate(app),
+            Action::Menu { .. } | Action::Undo | Action::Pointer(_) => Err(ErrorCode::Unsupported),
             Action::SetValue(ElementId(id), text) => {
                 let el = self.resolve(app, id)?;
                 if !self.uia.can_value(&el) || self.uia.is_password(&el) {
@@ -296,6 +353,25 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
 
     fn frontmost(&self) -> Option<String> {
         self.uia.foreground().filter(|n| !n.is_empty())
+    }
+
+    /// `SendInput` goes to the foreground window, so every key chord needs its app in front (whereas on
+    /// macOS only `cmd` shortcuts do). A chord that is refused anyway (the Windows key, window switchers,
+    /// something that is not a chord) is `NotNeeded`: the dry run's own verdict says why.
+    fn foreground(&self, app: &str, action: &Action) -> Foreground {
+        match action {
+            Action::Key(spec) if deskhand_core::parse_chord(spec).is_some_and(|c| !deskhand_core::is_system_chord(&c)) => match self.uia.foreground() {
+                Some(f) if f == app => Foreground::InFront,
+                Some(_) => Foreground::NotInFront,
+                None => Foreground::Unknown,
+            },
+            _ => Foreground::NotNeeded,
+        }
+    }
+
+    /// `notepad.exe` and `notepad` are one program: a deny written either way has to stop both.
+    fn aliases(&self, app: &str) -> Vec<String> {
+        exe_alias(app).into_iter().collect()
     }
 
     fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
@@ -357,6 +433,16 @@ pub mod mock {
         pub children: Vec<usize>,
         /// What `BoundingRectangle` answers (screen coordinates); `None` for an element that has none.
         pub rect: Option<Bounds>,
+        /// Has a `ScrollItemPattern`: scrolling it into view moves its rectangle to the top of the window.
+        pub scrollable: bool,
+        /// Can take the keyboard focus (`SetFocus`).
+        pub focusable: bool,
+        /// `ExpandCollapsePattern` state; `None` for an element without the pattern.
+        pub expand: Option<bool>,
+        /// `RangeValuePattern`; `None` for an element without the pattern.
+        pub range: Option<RangeInfo>,
+        /// `TextPattern` selection as `(start, length)` in UTF-16 units; `None` for an element without the pattern.
+        pub selection: Option<(usize, usize)>,
     }
 
     impl Default for Item {
@@ -372,6 +458,11 @@ pub mod mock {
                 can_invoke: false,
                 children: vec![],
                 rect: None,
+                scrollable: false,
+                focusable: false,
+                expand: None,
+                range: None,
+                selection: None,
             }
         }
     }
@@ -393,6 +484,42 @@ pub mod mock {
         pub seen: Mutex<std::collections::HashSet<usize>>,
         /// How many times `bounds` was asked, so a test can pin the cost of geometry.
         pub rect_calls: std::sync::atomic::AtomicUsize,
+        /// The item with the keyboard focus.
+        pub focus: Mutex<Option<usize>>,
+        pub swallow_focus: bool,
+        pub swallow_expand: bool,
+        pub swallow_range: bool,
+        /// A range write that lands on the wrong number.
+        pub corrupt_range: bool,
+        pub swallow_select: bool,
+        /// `set_value` stores something other than what it was given.
+        pub corrupt_sets: bool,
+        /// Programs that start but never show a window.
+        pub windowless: Vec<String>,
+        /// How long the person has been idle: the next answers in order, then `idle`.
+        pub idle_script: Mutex<std::collections::VecDeque<Option<f64>>>,
+        pub idle: Mutex<Option<f64>>,
+        /// Every `send_keys` call, in order.
+        pub sent: Mutex<Vec<Vec<KeyEvent>>>,
+        /// Typed events change the focused control's value, as an app that takes input does.
+        pub echo_keys: bool,
+        /// After this key (a virtual-key code) is pressed, the focus moves to this item (Tab or Return in a form).
+        pub focus_after_key: Option<(u16, usize)>,
+        /// `send_keys` fails (blocked by another thread's input, or the target is elevated).
+        pub refuse_keys: bool,
+        /// Programs that can be started: (program as spawned, app name it then runs as, window index).
+        pub programs: Vec<(String, String, usize)>,
+        pub spawned: Mutex<Vec<String>>,
+        /// Window indexes started by `spawn`, with the app name they belong to.
+        pub started: Mutex<Vec<(String, usize)>>,
+        /// `activate_window` does nothing, like a foreground lock.
+        pub refuse_activate: bool,
+        pub activated: Mutex<Vec<usize>>,
+        /// Everything slept, so a test can say how long something waited without waiting.
+        pub slept: Mutex<Duration>,
+        /// A callback run on every `idle_secs` call, for a test that changes the world during a wait.
+        #[allow(clippy::type_complexity)]
+        pub on_idle: Mutex<Option<Box<dyn FnMut(&Mock) + Send>>>,
     }
 
     impl Mock {
@@ -408,7 +535,32 @@ pub mod mock {
                 cold: false,
                 seen: Default::default(),
                 rect_calls: Default::default(),
+                focus: Mutex::new(None),
+                swallow_focus: false,
+                swallow_expand: false,
+                swallow_range: false,
+                corrupt_range: false,
+                swallow_select: false,
+                corrupt_sets: false,
+                windowless: vec![],
+                idle_script: Default::default(),
+                idle: Mutex::new(Some(60.0)),
+                sent: Default::default(),
+                echo_keys: false,
+                refuse_keys: false,
+                focus_after_key: None,
+                programs: vec![],
+                spawned: Default::default(),
+                started: Default::default(),
+                refuse_activate: false,
+                activated: Default::default(),
+                slept: Mutex::new(Duration::ZERO),
+                on_idle: Mutex::new(None),
             }
+        }
+        fn app_of(&self, window: usize) -> Option<String> {
+            let started = self.started.lock().unwrap();
+            self.apps.iter().find(|(_, w)| w.contains(&window)).map(|(n, _)| n.clone()).or_else(|| started.iter().find(|(_, w)| *w == window).map(|(n, _)| n.clone()))
         }
         fn known(&self, e: &El) -> bool {
             !self.cold || self.seen.lock().unwrap().contains(&idx(e))
@@ -438,7 +590,8 @@ pub mod mock {
 
     impl Uia for Mock {
         fn windows(&self, app: &str) -> Result<Vec<El>, ErrorCode> {
-            let w: Vec<El> = self.apps.iter().find(|(n, _)| n == app).map(|(_, w)| w.iter().copied().map(el).collect()).unwrap_or_default();
+            let mut w: Vec<El> = self.apps.iter().find(|(n, _)| n == app).map(|(_, w)| w.iter().copied().map(el).collect()).unwrap_or_default();
+            w.extend(self.started.lock().unwrap().iter().filter(|(n, _)| n == app).map(|(_, i)| el(*i)));
             w.iter().for_each(|e| self.see(e));
             Ok(w)
         }
@@ -492,7 +645,7 @@ pub mod mock {
             }
             let mut items = self.items.lock().unwrap();
             let it = items.get_mut(idx(e)).ok_or(ErrorCode::NotFound)?;
-            it.value = Some(text.to_string());
+            it.value = Some(if self.corrupt_sets { format!("{text}!") } else { text.to_string() });
             Ok(())
         }
         fn can_invoke(&self, e: &El) -> bool {
@@ -508,6 +661,100 @@ pub mod mock {
         fn diagnostics(&self) -> Vec<Check> {
             vec![Check::new("mock uia", true, "in-memory")]
         }
+        fn scroll_into_view(&self, e: &El) -> Result<(), ErrorCode> {
+            let mut items = self.items.lock().unwrap();
+            let it = items.get_mut(idx(e)).ok_or(ErrorCode::NotFound)?;
+            if !it.scrollable { return Err(ErrorCode::Unsupported); }
+            if let Some(r) = it.rect.as_mut() { r.y = 0; }
+            Ok(())
+        }
+        fn set_focus(&self, e: &El) -> Result<(), ErrorCode> {
+            if !self.item(idx(e)).is_some_and(|i| i.focusable) { return Err(ErrorCode::Unsupported); }
+            if !self.swallow_focus { *self.focus.lock().unwrap() = Some(idx(e)); }
+            Ok(())
+        }
+        fn has_focus(&self, e: &El) -> Option<bool> { Some(*self.focus.lock().unwrap() == Some(idx(e))) }
+        fn expand(&self, e: &El) -> Result<(), ErrorCode> {
+            let mut items = self.items.lock().unwrap();
+            let it = items.get_mut(idx(e)).ok_or(ErrorCode::NotFound)?;
+            if it.expand.is_none() { return Err(ErrorCode::Unsupported); }
+            if !self.swallow_expand { it.expand = Some(true); }
+            Ok(())
+        }
+        fn is_expanded(&self, e: &El) -> Option<bool> { self.item(idx(e)).and_then(|i| i.expand) }
+        fn range(&self, e: &El) -> Option<RangeInfo> { self.item(idx(e)).and_then(|i| i.range) }
+        fn set_range(&self, e: &El, v: f64) -> Result<(), ErrorCode> {
+            let mut items = self.items.lock().unwrap();
+            let r = items.get_mut(idx(e)).ok_or(ErrorCode::NotFound)?.range.as_mut().ok_or(ErrorCode::Unsupported)?;
+            if self.corrupt_range { r.value = v + 1.0; } else if !self.swallow_range { r.value = v; }
+            Ok(())
+        }
+        fn selection(&self, e: &El) -> Option<(usize, usize)> { self.item(idx(e)).and_then(|i| i.selection) }
+        fn select_text(&self, e: &El, start: usize, len: usize) -> Result<(), ErrorCode> {
+            let mut items = self.items.lock().unwrap();
+            let it = items.get_mut(idx(e)).ok_or(ErrorCode::NotFound)?;
+            if it.selection.is_none() { return Err(ErrorCode::Unsupported); }
+            if !self.swallow_select { it.selection = Some((start, len)); }
+            Ok(())
+        }
+        fn selected_text(&self, e: &El) -> Option<String> {
+            let it = self.item(idx(e))?;
+            let (s, l) = it.selection?;
+            let u: Vec<u16> = it.value?.encode_utf16().collect();
+            String::from_utf16(u.get(s..s + l)?).ok()
+        }
+        fn focused(&self, app: &str) -> Option<El> {
+            if !self.apps.iter().any(|(n, _)| n == app) { return None; }
+            (*self.focus.lock().unwrap()).map(el)
+        }
+        fn idle_secs(&self) -> Option<f64> {
+            let hook = self.on_idle.lock().unwrap().take();
+            if let Some(mut f) = hook {
+                f(self);
+                *self.on_idle.lock().unwrap() = Some(f);
+            }
+            if let Some(v) = self.idle_script.lock().unwrap().pop_front() { return v; }
+            *self.idle.lock().unwrap()
+        }
+        fn send_keys(&self, events: &[KeyEvent]) -> Result<(), ErrorCode> {
+            if self.refuse_keys { return Err(ErrorCode::Unavailable); }
+            self.sent.lock().unwrap().push(events.to_vec());
+            if self.echo_keys {
+                let Some(i) = *self.focus.lock().unwrap() else { return Ok(()) };
+                let mut items = self.items.lock().unwrap();
+                let Some(it) = items.get_mut(i) else { return Ok(()) };
+                let mut value = it.value.clone().unwrap_or_default();
+                let mut units: Vec<u16> = vec![];
+                for e in events.iter().filter(|e| !e.up) {
+                    match e.code {
+                        crate::input::KeyCode::Unit(u) => units.push(u),
+                        crate::input::KeyCode::Vk(0x0D) => { value.push_str(&String::from_utf16_lossy(&units)); units.clear(); value.push('\n'); }
+                        crate::input::KeyCode::Vk(_) => {}
+                    }
+                }
+                value.push_str(&String::from_utf16_lossy(&units));
+                it.value = Some(value);
+            }
+            if let Some((vk, to)) = self.focus_after_key {
+                if events.iter().any(|e| !e.up && e.code == crate::input::KeyCode::Vk(vk)) { *self.focus.lock().unwrap() = Some(to); }
+            }
+            Ok(())
+        }
+        fn activate_window(&self, e: &El) -> Result<(), ErrorCode> {
+            self.activated.lock().unwrap().push(idx(e));
+            if !self.refuse_activate {
+                *self.foreground.lock().unwrap() = self.app_of(idx(e));
+            }
+            Ok(())
+        }
+        fn spawn(&self, program: &str) -> Result<u32, ErrorCode> {
+            self.spawned.lock().unwrap().push(program.to_string());
+            if self.windowless.iter().any(|p| p == program) { return Ok(7); }
+            let (_, app, window) = self.programs.iter().find(|(p, _, _)| p == program).ok_or(ErrorCode::NotFound)?;
+            self.started.lock().unwrap().push((app.clone(), *window));
+            Ok(4242)
+        }
+        fn sleep(&self, d: Duration) { *self.slept.lock().unwrap() += d; }
         fn watch(&self, app: &str, sink: RawSink) -> Result<Box<dyn FnOnce() + Send>, ErrorCode> {
             if self.refuse_watch || self.windows(app)?.is_empty() {
                 return Err(ErrorCode::Unavailable);

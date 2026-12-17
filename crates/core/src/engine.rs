@@ -386,6 +386,21 @@ impl<P: Platform> Engine<P> {
         }
     }
 
+    /// A launch also runs under the names the platform resolves for it before starting anything: none may be
+    /// denied, and with an allow-list each must be named in it (the entry's own name being allowed is not
+    /// enough if what it runs is not). Refused before the app starts.
+    fn check_launch(&mut self, app: &str) -> Result<(), ErrorCode> {
+        let names = self.platform.launch_names(app);
+        let aliases = self.platform.aliases(app);
+        let deny: Vec<&str> = std::iter::once(app).chain(aliases.iter().map(String::as_str)).chain(names.iter().map(String::as_str)).collect();
+        if names.iter().all(|n| self.policy.allows_names(&deny, &[n.as_str()])) {
+            Ok(())
+        } else {
+            self.metrics.policy_blocks += 1;
+            Err(ErrorCode::PolicyBlocked)
+        }
+    }
+
     /// Whether `policy` lets this app through, judged on every name the app goes by.
     pub fn permits(&self, policy: &Policy, app: &str) -> bool {
         let aliases = self.platform.aliases(app);
@@ -439,6 +454,7 @@ impl<P: Platform> Engine<P> {
         self.last_detail = None;
         self.refuse_if_stopped()?;
         self.check(app)?;
+        if matches!(action, Action::Launch { .. }) { self.check_launch(app)?; }
         self.spend_action()?;
         // the element the agent meant, before self-heal moves it: the gate judges that one as well as the one hit
         let intended = if self.risky == RiskyMode::Deny { risky_target(action).map(String::from) } else { None };
@@ -922,6 +938,30 @@ mod heal_tests {
         assert_eq!(e.act("Visual Studio Code", &Action::Activate).unwrap_err(), ErrorCode::PolicyBlocked);
         let mut ok = Engine::new(FakePlatform::new("Visual Studio Code").with_launch_alias("Code"), Policy::deny(vec!["Mail".into()]));
         assert!(ok.act("Visual Studio Code", &Action::Launch { activate: false }).is_ok());
+    }
+
+    #[test]
+    fn a_launch_is_judged_on_every_name_it_resolves_to_before_anything_starts() {
+        // `calc` is an entry that really runs `calc-bin`
+        let mk = || FakePlatform::new("calc").with_launch_names(&["calc-bin"]);
+        let launch = Action::Launch { activate: false };
+        // a deny written for the program it runs stops the launch, and nothing starts
+        let mut e = Engine::new(mk(), Policy::deny(vec!["calc-bin".into()]));
+        assert_eq!(e.act("calc", &launch).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert!(!e.platform.was_launched(), "refused before the app started, not after");
+        // an allow-list that names the entry but not what it runs is not enough
+        let mut e = Engine::new(mk(), Policy::allow_only(vec!["calc".into()]));
+        assert_eq!(e.act("calc", &launch).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert!(!e.platform.was_launched());
+        assert_eq!(e.metrics.policy_blocks, 1);
+        // allowing both is
+        let mut e = Engine::new(mk(), Policy::allow_only(vec!["calc".into(), "calc-bin".into()]));
+        assert!(e.act("calc", &launch).is_ok() && e.platform.was_launched());
+        // no allow-list and an unrelated deny: unaffected; and only launches are held to this
+        let mut e = Engine::new(mk(), Policy::deny(vec!["Mail".into()]));
+        assert!(e.act("calc", &launch).is_ok());
+        let mut e = Engine::new(mk(), Policy::allow_only(vec!["calc".into()]));
+        assert!(e.act("calc", &Action::Activate).is_ok(), "activating an app is judged on the name asked for, as before");
     }
 
     #[test]
