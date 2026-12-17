@@ -77,6 +77,14 @@ fn menu_action_and_click_at_obey_the_gate_through_the_tools() {
     let (t, e) = tool(&mut b, "click_at", json!({"app": "Mail", "id": "0.0"}));
     assert!(e && t.starts_with("error: risky_blocked:"), "{t}");
     assert!(!tool(&mut b, "click_at", json!({"app": "Mail", "id": "0.1"})).1);
+    // a drag whose release lands on Send presses it
+    let (t, e) = tool(&mut b, "drag", json!({"app": "Mail", "id": "0.1", "to_id": "0.0"}));
+    assert!(e && t.starts_with("error: risky_blocked:"), "{t}");
+    let (t, e) = tool(&mut b, "drag", json!({"app": "Mail", "id": "0.0", "to_id": "0.1"}));
+    assert!(e && t.starts_with("error: risky_blocked:"), "{t}");
+    assert!(!tool(&mut b, "drag", json!({"app": "Mail", "id": "0.1", "to_id": "0.2"})).1);
+    let (t, _) = tool(&mut b, "drag", json!({"app": "Mail", "id": "0.1", "to_id": "0.0", "dry_run": true}));
+    assert!(t.contains("would be REFUSED (risky_blocked)"), "{t}");
 }
 
 // ---- stop x batch x settle ----

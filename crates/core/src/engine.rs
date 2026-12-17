@@ -88,14 +88,35 @@ fn heal_target<'a>(fresh: &'a Node, exp: &Expected) -> Option<&'a Node> {
     }
 }
 
-/// The element a press or perform is aimed at: the ones the risky-action gate judges. A pointer click is a
-/// press by another road, so a left click on an element counts (a right click only opens a menu).
+/// The element a press or perform is aimed at.
 fn risky_target(action: &Action) -> Option<&str> {
     match action {
         Action::Click(ElementId(i)) | Action::Perform(ElementId(i), _) => Some(i),
-        Action::Pointer(crate::Pointer::Click { at: Spot::Element(ElementId(i)), button: crate::Button::Left, .. }) => Some(i),
         _ => None,
     }
+}
+
+/// Where the risky-action gate looks: the element of a press or perform, and the spots of a pointer action that
+/// can press. A pointer click is a press by another road (a right click only opens a menu); a drag's release
+/// lands on a control and can press it, so both ends count. Hover and scroll press nothing.
+enum Aim<'a> { Id(&'a str), Point(i32, i32) }
+
+fn aim_of(s: &Spot) -> Aim<'_> {
+    match s { Spot::Element(ElementId(i)) => Aim::Id(i), Spot::Point { x, y } => Aim::Point(*x, *y) }
+}
+
+fn risky_aims(action: &Action) -> Vec<Aim<'_>> {
+    if let Some(i) = risky_target(action) { return vec![Aim::Id(i)]; }
+    match action {
+        Action::Pointer(crate::Pointer::Click { at, button: crate::Button::Left, .. }) => vec![aim_of(at)],
+        Action::Pointer(crate::Pointer::Drag { from, to }) => vec![aim_of(from), aim_of(to)],
+        _ => vec![],
+    }
+}
+
+/// The ids the agent meant, per aim, before self-heal moves them (`None` for a point).
+fn risky_meant(action: &Action) -> Vec<Option<String>> {
+    risky_aims(action).into_iter().map(|a| match a { Aim::Id(i) => Some(i.to_string()), Aim::Point(..) => None }).collect()
 }
 
 impl<P: Platform> Engine<P> {
@@ -307,31 +328,41 @@ impl<P: Platform> Engine<P> {
     /// The refusal, counted, with `why` and what the person can do about it as its detail.
     fn risky_refusal(&mut self, why: &str) -> ErrorCode {
         self.metrics.risky_blocks += 1;
-        self.last_detail = Some(format!("{why} because the person turned the risky-action gate on (--risky deny); ask them to do it or to allow it"));
+        self.last_detail = Some(format!("{why} because the person turned the risky-action gate on (--risky deny); ask them to do it, or to allow it (`--risky allow` is their choice)"));
         ErrorCode::RiskyBlocked
     }
 
-    /// The gate for everything that can press: a press or perform or element click (`risky_gate`), a menu
-    /// choice (judged by its title, which needs no read), and a click at a screen point (judged by what a
-    /// fresh read says is there; a read with no positions cannot say, so the click is refused).
-    fn risky_check(&mut self, app: &str, action: &Action, intended: Option<&str>) -> Result<(), ErrorCode> {
-        if let Some(target) = risky_target(action).map(String::from) { return self.risky_gate(app, intended, &target); }
-        match action {
-            Action::Menu { path } => match path.last().and_then(|t| crate::risky_title(t)) {
+    /// The gate for everything that can press: a press or perform (`risky_gate`), a menu choice (judged by its
+    /// title, which needs no read), and a pointer click or drag, each end by element id (`risky_gate`) or by a
+    /// fresh read of what is at the point. The point gate fails closed: when the app's reported positions cannot
+    /// say what is there, the action is refused (see `risky_at_point`). `meant` is what `risky_meant` said
+    /// before self-heal moved the ids.
+    fn risky_check(&mut self, app: &str, action: &Action, meant: &[Option<String>]) -> Result<(), ErrorCode> {
+        if let Action::Menu { path } = action {
+            return match path.last().and_then(|t| crate::risky_title(t)) {
                 Some(h) => Err(self.risky_refusal(&format!("{}. Choosing it was refused", h.explain()))),
                 None => Ok(()),
-            },
-            Action::Pointer(crate::Pointer::Click { at: Spot::Point { x, y }, button: crate::Button::Left, .. }) => {
-                self.metrics.risky_reads += 1;
-                let fresh = self.platform.tree(app)?;
-                match crate::risky_at_point(&fresh, *x, *y) {
-                    crate::PointRisk::Clear => Ok(()),
-                    crate::PointRisk::Risky(h) => Err(self.risky_refusal(&format!("a click at ({x}, {y}) lands on a control: {}. The click was refused", h.explain()))),
-                    crate::PointRisk::Unplaced => Err(self.risky_refusal(&format!("the app reports no positions, so deskhand cannot tell what a click at ({x}, {y}) would press. The click was refused"))),
+            };
+        }
+        let mut fresh: Option<Node> = None;
+        for (i, aim) in risky_aims(action).into_iter().enumerate() {
+            match aim {
+                Aim::Id(id) => self.risky_gate(app, meant.get(i).and_then(|m| m.as_deref()), id)?,
+                Aim::Point(x, y) => {
+                    if fresh.is_none() {
+                        self.metrics.risky_reads += 1;
+                        fresh = Some(self.platform.tree(app)?);
+                    }
+                    let tree = fresh.as_ref().expect("just read");
+                    match crate::risky_at_point(tree, x, y) {
+                        crate::PointRisk::Clear => {}
+                        crate::PointRisk::Risky(h) => return Err(self.risky_refusal(&format!("a press at ({x}, {y}) lands on a control: {}. The action was refused", h.explain()))),
+                        crate::PointRisk::Unplaced(why) => return Err(self.risky_refusal(&format!("{why}, so deskhand cannot tell what a press at ({x}, {y}) would hit (with the gate on, a coordinate click or drag is refused unless the app's reported positions show what is there). The action was refused"))),
+                    }
                 }
             }
-            _ => Ok(()),
         }
+        Ok(())
     }
 
     /// Clipboard and screenshot requests, after the checks that belong to the engine: the clipboard mode,
@@ -479,7 +510,7 @@ impl<P: Platform> Engine<P> {
         self.check(app)?;
         self.spend_action()?;
         // the element the agent meant, before self-heal moves it: the gate judges that one as well as the one hit
-        let intended = if self.risky == RiskyMode::Deny { risky_target(action).map(String::from) } else { None };
+        let meant = if self.risky == RiskyMode::Deny { risky_meant(action) } else { vec![] };
         let mut healed_from = None;
         let mut action = action.clone();
         // An undo is a write of the recorded "before" to the element it was recorded for, once the element is
@@ -526,7 +557,7 @@ impl<P: Platform> Engine<P> {
             }
         }
         let action = &action;
-        if self.risky == RiskyMode::Deny { self.risky_check(app, action, intended.as_deref())?; }
+        if self.risky == RiskyMode::Deny { self.risky_check(app, action, &meant)?; }
         self.absorb_focus(); // what the last action's window saw, now that it is over
         let before = self.platform.frontmost();
         self.act_seq += 1;
@@ -698,19 +729,27 @@ impl<P: Platform> Engine<P> {
     }
 
     /// What the risky gate would say about `action` on this read, without reading again or counting anything:
-    /// the element it would hit (after self-heal) and the one the agent meant are both judged, as `act` does.
+    /// the element it would hit (after self-heal) and the one the agent meant are both judged, as `act` does,
+    /// and so is each end of a pointer click or drag.
     fn risky_forecast(&self, app: &str, tree: &Node, action: &Action, heal: &Heal) -> Option<String> {
-        if let Action::Pointer(crate::Pointer::Click { at: Spot::Point { x, y }, button: crate::Button::Left, .. }) = action {
-            return match crate::risky_at_point(tree, *x, *y) {
-                crate::PointRisk::Risky(h) => Some(format!("a click at ({x}, {y}) lands on a control: {}", h.explain())),
-                crate::PointRisk::Unplaced => Some(format!("the app reports no positions, so a click at ({x}, {y}) cannot be judged")),
-                crate::PointRisk::Clear => None,
-            };
+        if let Action::Menu { path } = action {
+            return path.last().and_then(|t| crate::risky_title(t)).map(|h| h.explain());
         }
-        let meant = risky_target(action)?;
-        let aimed = match heal { Heal::Moved(new) if self.self_heal => new.as_str(), _ => meant };
-        let meant_hit = self.served.get(&self.key(app)).and_then(|(t, _)| risky_node(t.find_by_id(meant)?));
-        meant_hit.or_else(|| tree.find_by_id(aimed).and_then(risky_node)).map(|h| h.explain())
+        for aim in risky_aims(action) {
+            match aim {
+                Aim::Point(x, y) => match crate::risky_at_point(tree, x, y) {
+                    crate::PointRisk::Risky(h) => return Some(format!("a press at ({x}, {y}) lands on a control: {}", h.explain())),
+                    crate::PointRisk::Unplaced(why) => return Some(format!("{why}, so a press at ({x}, {y}) cannot be judged")),
+                    crate::PointRisk::Clear => {}
+                },
+                Aim::Id(meant) => {
+                    let aimed = match heal { Heal::Moved(new) if self.self_heal => new.as_str(), _ => meant };
+                    let meant_hit = self.served.get(&self.key(app)).and_then(|(t, _)| risky_node(t.find_by_id(meant)?));
+                    if let Some(h) = meant_hit.or_else(|| tree.find_by_id(aimed).and_then(risky_node)) { return Some(h.explain()); }
+                }
+            }
+        }
+        None
     }
 }
 
@@ -2403,5 +2442,95 @@ mod integration_tests {
         e.last_detail = Some("retry after 5 ms".into()); // what a read that was refused left behind, unread
         assert_eq!(e.plan("Nope", &click("0.1")).unwrap_err(), ErrorCode::NotFound);
         assert_eq!(e.peek_detail(), None, "a dry run starts with no detail of its own");
+    }
+
+    // ---- the point gate and the drag: fail closed ----
+
+    fn drag(from: Spot, to: Spot) -> Action { Action::Pointer(Pointer::Drag { from, to }) }
+
+    #[test]
+    fn a_drag_is_judged_at_both_ends_by_element_and_by_position() {
+        let mut e = guarded(placed());
+        e.tree("App").unwrap();
+        // from a harmless spot onto Send: the release presses it
+        for (a, why) in [
+            (drag(pt(120, 20), pt(20, 20)), "point to Send's position"),
+            (drag(el("0.1"), el("0.0")), "Save to Send by id"),
+            (drag(pt(120, 20), el("0.0")), "point to Send by id"),
+            (drag(pt(20, 20), pt(120, 20)), "from Send"),
+            (drag(el("0.0"), pt(120, 20)), "from Send by id"),
+        ] {
+            assert_eq!(e.act("App", &a).unwrap_err(), ErrorCode::RiskyBlocked, "{why}");
+            assert!(e.take_detail().is_some(), "{why}");
+        }
+        assert_eq!(e.metrics.actions, 0, "nothing reached the platform");
+        // between harmless spots, and hover and scroll anywhere, are fine
+        assert!(e.act("App", &drag(pt(120, 20), pt(150, 20))).is_ok());
+        assert!(e.act("App", &drag(el("0.1"), pt(150, 25))).is_ok());
+        assert!(e.act("App", &Action::Pointer(Pointer::Hover { at: pt(20, 20) })).is_ok());
+        assert!(e.act("App", &Action::Pointer(Pointer::Scroll { at: pt(20, 20), dx: 0, dy: 3, unit: crate::ScrollUnit::Lines })).is_ok());
+        // with the gate off, the same drag goes through
+        let mut off = Engine::new(placed(), Policy::deny(vec![]));
+        off.platform.set_frontmost("App");
+        assert!(off.act("App", &drag(pt(120, 20), pt(20, 20))).is_ok(), "gate off: allowed as before");
+    }
+
+    #[test]
+    fn a_dry_run_forecasts_a_drag_onto_send() {
+        let mut e = guarded(placed());
+        e.tree("App").unwrap();
+        for a in [drag(pt(120, 20), pt(20, 20)), drag(el("0.1"), el("0.0")), drag(el("0.0"), pt(120, 20))] {
+            let p = e.plan("App", &a).unwrap();
+            assert_eq!((p.verdict, p.code.as_deref()), (crate::PlanVerdict::Refused, Some("risky_blocked")), "{a:?}: {p:?}");
+        }
+        assert_eq!(e.plan("App", &drag(pt(120, 20), pt(150, 20))).unwrap().verdict, crate::PlanVerdict::Would);
+        assert_eq!(e.metrics.risky_blocks, 0);
+    }
+
+    #[test]
+    fn one_interactive_control_with_no_position_makes_every_point_click_unjudgeable() {
+        // Send is placed, but a second button reports no bounds: it could be what is under any point
+        let mut t = placed().tree("App").unwrap();
+        t.children[0].children.push(Node::new("", "AXButton").with_title("Mystery"));
+        t.assign_ids();
+        let p = FakePlatform::with_tree("App", t);
+        let mut e = guarded(p);
+        for a in [pointer_click(pt(120, 20)), drag(pt(120, 20), pt(150, 20))] {
+            assert_eq!(e.act("App", &a).unwrap_err(), ErrorCode::RiskyBlocked, "{a:?}");
+            let d = e.take_detail().unwrap();
+            assert!(d.contains("report no position") && d.contains("--risky allow"), "{d}");
+        }
+        assert_eq!(e.plan("App", &pointer_click(pt(120, 20))).unwrap().code.as_deref(), Some("risky_blocked"));
+        // by element id the same click is fine: only the point needs positions
+        assert!(e.act("App", &pointer_click(el("0.1"))).is_ok());
+    }
+
+    #[test]
+    fn a_point_inside_nothing_the_app_reports_is_refused_not_cleared() {
+        let mut e = guarded(placed());
+        for a in [pointer_click(pt(900, 900)), drag(pt(120, 20), pt(-5, -5))] {
+            assert_eq!(e.act("App", &a).unwrap_err(), ErrorCode::RiskyBlocked, "{a:?}");
+            assert!(e.take_detail().unwrap().contains("inside none of the windows or elements"));
+        }
+    }
+
+    #[test]
+    fn overlapping_siblings_are_all_judged_not_only_the_smallest() {
+        // a small harmless Save button lies on top of a larger Send button, and both hold (120, 20)
+        let mut win = Node::new("", "AXWindow").with_title("Mail");
+        win.bounds = Some(Bounds::new(0, 0, 400, 300));
+        let mut send = Node::new("", "AXButton").with_title("Send");
+        send.bounds = Some(Bounds::new(100, 0, 100, 60));
+        let mut save = Node::new("", "AXButton").with_title("Save");
+        save.bounds = Some(Bounds::new(110, 10, 30, 20));
+        win.children = vec![save, send];
+        let mut t = Node::new("", "AXApplication").with_children(vec![win]);
+        t.assign_ids();
+        let mut e = guarded(FakePlatform::with_tree("App", t));
+        assert_eq!(e.act("App", &pointer_click(pt(120, 20))).unwrap_err(), ErrorCode::RiskyBlocked);
+        assert!(e.take_detail().unwrap().contains("\"Send\""));
+        assert_eq!(e.act("App", &drag(pt(120, 20), pt(300, 200))).unwrap_err(), ErrorCode::RiskyBlocked);
+        // where only the harmless one is, it goes through
+        assert!(e.act("App", &pointer_click(pt(300, 200))).is_ok());
     }
 }
