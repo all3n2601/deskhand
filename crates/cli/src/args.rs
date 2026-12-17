@@ -73,6 +73,8 @@ pub struct Cli {
     pub self_heal: bool,
     /// `mcp --legacy-names`: speak deskhand-mcp's tool names for the tools the engine can honour.
     pub legacy_names: bool,
+    /// `tree`: show closed menus in full (they are collapsed by default; ids are the same either way).
+    pub full: bool,
 }
 
 impl Cli {
@@ -158,6 +160,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut grants: Vec<(String, Vec<String>)> = vec![];
     let mut self_heal = false;
     let mut legacy_names = false;
+    let mut full = false;
     let mut pos: Vec<String> = vec![];
 
     let mut it = args.iter();
@@ -177,6 +180,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--extension-id" => extension_ids.push(it.next().ok_or("--extension-id needs a value")?.clone()),
             "--self-heal" => self_heal = true,
             "--legacy-names" => legacy_names = true,
+            "--full" => full = true,
             "--plugins" => plugins = Some(it.next().ok_or("--plugins needs a value")?.clone()),
             "--grant" => {
                 let v = it.next().ok_or("--grant needs name=perm,perm")?;
@@ -224,7 +228,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         Some("audit") => { need(1, "deskhand audit [--audit <path>]")?; Command::Audit }
         Some("doctor") => { need(1, "deskhand doctor")?; Command::Doctor }
         Some("watch") => { need(2, "deskhand watch <app> [--kinds ..] [--count N] [--for SECONDS]")?; Command::Watch { app: pos[1].clone() } }
-        Some("tree") => { need(2, "deskhand tree <app> [--json]")?; Command::Tree { app: pos[1].clone() } }
+        Some("tree") => { need(2, "deskhand tree <app> [--json] [--full]")?; Command::Tree { app: pos[1].clone() } }
         Some("press") => {
             need(3, "deskhand press <app> <element-id>")?;
             Command::Press { app: pos[1].clone(), id: pos[2].clone() }
@@ -241,6 +245,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         },
         Some(other) => return Err(format!("unknown command {other}")),
     };
+    if full && !matches!(command, Command::Tree { .. }) {
+        return Err("--full only applies to `tree`".into());
+    }
     if legacy_names && command != Command::Mcp {
         return Err("--legacy-names only applies to `mcp`".into());
     }
@@ -259,7 +266,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, legacy_names };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, legacy_names, full };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
     }
@@ -345,6 +352,13 @@ mod tests {
         assert_eq!((c.count, c.for_secs, c.json), (Some(3), Some(10), true));
         assert!(p("watch").is_err());
         assert!(p("watch X --count many").is_err());
+    }
+
+    #[test]
+    fn full_flag_is_for_tree_only() {
+        assert!(p("tree X --full").unwrap().full);
+        assert!(!p("tree X").unwrap().full);
+        assert!(p("doctor --full").is_err());
     }
 
     #[test]

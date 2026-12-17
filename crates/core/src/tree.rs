@@ -12,7 +12,12 @@ pub struct Node {
     pub value: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<Node>,
+    /// How many descendants `compact` left out below this node (0 = none were). Never set by a platform.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub collapsed: usize,
 }
+
+fn is_zero(n: &usize) -> bool { *n == 0 }
 
 /// Id of the `index`th child of `parent`.
 pub fn child_id(parent: &str, index: usize) -> String {
@@ -35,7 +40,7 @@ pub fn snippet(s: &str, max: usize) -> String {
 
 impl Node {
     pub fn new(id: impl Into<String>, role: impl Into<String>) -> Self {
-        Self { id: id.into(), role: role.into(), title: String::new(), value: None, children: vec![] }
+        Self { id: id.into(), role: role.into(), title: String::new(), value: None, children: vec![], collapsed: 0 }
     }
 
     pub fn with_title(mut self, t: impl Into<String>) -> Self { self.title = t.into(); self }
@@ -103,6 +108,25 @@ impl Node {
         Some(n)
     }
 
+    /// The same tree with every menu closed: an `AXMenu` keeps its place and its id but loses its
+    /// descendants, and says how many (`collapsed`). Every other node, and every id, is unchanged, so
+    /// an id read from a compact tree still means the same element to `act`. Menus are most of a
+    /// typical app's tree and an agent that wants one reads the full tree instead.
+    pub fn compact(&self) -> Node {
+        let mut n = self.clone();
+        n.close_menus();
+        n
+    }
+
+    fn close_menus(&mut self) {
+        if self.role == "AXMenu" && !self.children.is_empty() {
+            self.collapsed = self.children.iter().map(Node::count).sum();
+            self.children.clear();
+            return;
+        }
+        for c in &mut self.children { c.close_menus(); }
+    }
+
     /// Compact indented text form, one line per node.
     pub fn render(&self) -> String {
         let mut out = String::new();
@@ -118,6 +142,9 @@ impl Node {
         }
         if let Some(v) = &self.value {
             out.push_str(&format!(" = {:?}", snippet(v, 80)));
+        }
+        if self.collapsed > 0 {
+            out.push_str(&format!(" (+{} hidden)", self.collapsed));
         }
         out.push('\n');
         for c in &self.children {
@@ -190,6 +217,50 @@ mod tests {
         assert_eq!(leaf, r#"{"id":"0","role":"AXButton"}"#);
         let full = serde_json::to_string(&Node::new("1", "AXTextArea").with_title("t").with_value("v")).unwrap();
         assert_eq!(full, r#"{"id":"1","role":"AXTextArea","title":"t","value":"v"}"#);
+    }
+
+    fn with_menus() -> Node {
+        Node::new("", "AXApplication").with_children(vec![
+            Node::new("0", "AXMenuBar").with_children(vec![
+                Node::new("0.0", "AXMenuBarItem").with_title("File").with_children(vec![
+                    Node::new("0.0.0", "AXMenu").with_children(vec![
+                        Node::new("0.0.0.0", "AXMenuItem").with_title("Open"),
+                        Node::new("0.0.0.1", "AXMenuItem").with_title("Recent").with_children(vec![
+                            Node::new("0.0.0.1.0", "AXMenu").with_children(vec![
+                                Node::new("0.0.0.1.0.0", "AXMenuItem").with_title("a.txt"),
+                            ]),
+                        ]),
+                    ]),
+                ]),
+            ]),
+            Node::new("1", "AXWindow").with_children(vec![Node::new("1.0", "AXButton").with_title("OK")]),
+        ])
+    }
+
+    #[test]
+    fn compact_closes_menus_but_keeps_everything_else_and_all_ids() {
+        let t = with_menus();
+        let c = t.compact();
+        assert_eq!(c.count(), 6, "app, bar, item, menu, window, button");
+        let menu = c.find_by_id("0.0.0").unwrap();
+        assert_eq!(menu.role, "AXMenu");
+        assert!(menu.children.is_empty());
+        assert_eq!(menu.collapsed, 4, "Open, Recent, the submenu and a.txt");
+        assert_eq!(c.find_by_id("0.0").unwrap().title, "File");
+        assert_eq!(c.find_by_id("1.0").unwrap().title, "OK");
+        assert_eq!(t.count(), 10, "compact must not change the original");
+        assert!(c.render().contains("[0.0.0] AXMenu (+4 hidden)"));
+    }
+
+    #[test]
+    fn compact_of_a_tree_without_menus_is_the_same_tree() {
+        assert_eq!(sample().compact(), sample());
+    }
+
+    #[test]
+    fn collapsed_is_not_sent_when_zero() {
+        assert!(!serde_json::to_string(&sample()).unwrap().contains("collapsed"));
+        assert!(serde_json::to_string(&with_menus().compact()).unwrap().contains(r#""collapsed":4"#));
     }
 
     #[test]

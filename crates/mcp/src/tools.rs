@@ -24,7 +24,8 @@ pub fn list() -> Value {
             "inputSchema": {"type": "object", "properties": {
                 "app": app,
                 "max_depth": {"type": "integer", "minimum": 0, "description": "Only show elements this many levels below the app root"},
-                "max_lines": {"type": "integer", "minimum": 1, "description": "Cut the output after this many lines (default 400)"}
+                "max_lines": {"type": "integer", "minimum": 1, "description": "Cut the output after this many lines (default 400)"},
+                "include_menus": {"type": "boolean", "description": "Show the contents of menus. By default each menu is closed and shown as `AXMenu (+N hidden)`, which is most of a typical tree; its id still works, and this reads the items."}
             }, "required": ["app"]},
             "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false}
         },
@@ -160,7 +161,7 @@ fn checks_text(cs: &[Check]) -> String {
 }
 
 #[derive(Deserialize)]
-struct TreeArgs { app: String, max_depth: Option<usize>, max_lines: Option<usize> }
+struct TreeArgs { app: String, max_depth: Option<usize>, max_lines: Option<usize>, include_menus: Option<bool> }
 #[derive(Deserialize)]
 struct PressArgs { app: String, id: String }
 #[derive(Deserialize)]
@@ -173,7 +174,7 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
         "read_tree" => {
             let a: TreeArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
             match b.tree(&a.app) {
-                Ok(t) => ToolResult::ok(render_tree(&t, a.max_depth, a.max_lines.unwrap_or(DEFAULT_MAX_LINES))),
+                Ok(t) => ToolResult::ok(render_tree(&if a.include_menus == Some(true) { t } else { t.compact() }, a.max_depth, a.max_lines.unwrap_or(DEFAULT_MAX_LINES))),
                 Err(c) => ToolResult::err(explain(c, Some(&a.app))),
             }
         }

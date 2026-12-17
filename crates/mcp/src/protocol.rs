@@ -232,6 +232,35 @@ mod tests {
     }
 
     #[test]
+    fn read_tree_closes_menus_unless_asked_and_the_ids_are_the_same_either_way() {
+        use deskhand_core::Node;
+        let mut t = Node::new("", "AXApplication").with_children(vec![
+            Node::new("", "AXMenuBar").with_children(vec![
+                Node::new("", "AXMenuBarItem").with_title("File").with_children(vec![
+                    Node::new("", "AXMenu").with_children(vec![
+                        Node::new("", "AXMenuItem").with_title("Open"),
+                        Node::new("", "AXMenuItem").with_title("Close"),
+                    ]),
+                ]),
+            ]),
+            Node::new("", "AXWindow").with_children(vec![
+                Node::new("", "AXButton").with_title("Go"),
+                Node::new("", "AXTextArea"),
+            ]),
+        ]);
+        t.assign_ids();
+        let mut b = Local(Engine::new(FakePlatform::with_tree("TextEdit", t), Policy::deny(vec![])));
+        let (short, err) = tool(&mut b, "read_tree", json!({"app": "TextEdit"}));
+        assert!(!err, "{short}");
+        assert!(short.contains("[0.0.0] AXMenu (+2 hidden)"), "{short}");
+        assert!(!short.contains("\"Open\""), "{short}");
+        assert!(short.contains("[1.0] AXButton \"Go\""), "{short}");
+        let (full, _) = tool(&mut b, "read_tree", json!({"app": "TextEdit", "include_menus": true}));
+        assert!(full.contains("[0.0.0.0] AXMenuItem \"Open\""), "{full}");
+        assert!(full.contains("[1.0] AXButton \"Go\""), "the same ids in both views: {full}");
+    }
+
+    #[test]
     fn watch_events_returns_changes_made_while_waiting() {
         let mut b = backend();
         let bus = b.0.platform.bus();

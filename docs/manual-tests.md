@@ -28,6 +28,7 @@ Result: **passed** on the dev Mac (macOS 27.2.1, Apple silicon), run 2026-12-16 
 ### Finder tree read (read-only)
 - Machine: Apple silicon Mac, macOS (Darwin 27.2.0), terminal granted Accessibility and Screen Recording.
 - `deskhand doctor`: all three checks ok.
+- Closed-menu collapsing (macOS, Finder with no windows open, one run, 2026-12): `deskhand tree Finder --full` 362 lines / 16,549 bytes; the default (menus collapsed) 35 lines / 1,214 bytes; `mcp --legacy-names` `get_app_state` 35 lines / 897 bytes. The same read through `deskhand-mcp` was about 14 lines / 700 bytes. One app, one sample: it shows the size drop, not a benchmark.
 - `deskhand tree Finder --metrics`: 361 nodes, text 16,635 bytes vs json 21,831 bytes, read in ~100 ms. Policy deny and unknown-app errors behaved as expected (`policy_blocked`, `not_found`, exit 1).
 - Not tested: any write action, `press`, focus-steal detection against a real app.
 
