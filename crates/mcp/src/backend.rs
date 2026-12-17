@@ -1,7 +1,7 @@
 use crate::legacy::{self, LegacyState};
 use crate::tools::{self, ToolResult};
 use deskhand_core::{
-    Action, Api, CapResult, Capability, Check, Engine, ErrorCode, Event, EventKind, EventSink, Metrics, Node, Outcome, Platform,
+    Action, Api, Base, CapResult, Capability, Check, Engine, ErrorCode, Event, EventKind, EventSink, Metrics, Node, Outcome, Platform, SettleConfig, SettleReport, TreeRead,
 };
 use serde_json::Value;
 use deskhand_rpc::Client;
@@ -19,7 +19,7 @@ pub trait Backend: Api {
     fn instructions(&self) -> &'static str { crate::protocol::INSTRUCTIONS }
 
     /// The tools this server advertises. The engine's own set unless wrapped in `Legacy`.
-    fn tool_list(&self) -> Value { tools::list() }
+    fn tool_list(&self) -> Value { tools::with_data_note(tools::list()) }
 
     /// Run a tool. `None` means no such tool.
     fn tool_call(&mut self, name: &str, arguments: &Value) -> Option<ToolResult> where Self: Sized {
@@ -41,8 +41,11 @@ impl<B: Backend> Legacy<B> {
 impl<B: Backend> Api for Legacy<B> {
     fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { self.inner.tree(app) }
     fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> { self.inner.tree_view(app, menus) }
+    fn tree_read(&mut self, app: &str, menus: bool, since: Option<Base>) -> Result<TreeRead, ErrorCode> { self.inner.tree_read(app, menus, since) }
     fn act(&mut self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> { self.inner.act(app, a) }
     fn plan(&mut self, app: &str, a: &Action) -> Result<deskhand_core::Plan, ErrorCode> { self.inner.plan(app, a) }
+    fn act_settled(&mut self, app: &str, a: &Action, cfg: &SettleConfig) -> Result<(Outcome, SettleReport), ErrorCode> { self.inner.act_settled(app, a, cfg) }
+    fn settle(&mut self, app: &str, cfg: &SettleConfig) -> Result<SettleReport, ErrorCode> { self.inner.settle(app, cfg) }
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { self.inner.diagnostics() }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { self.inner.metrics() }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { self.inner.apps() }
@@ -55,7 +58,7 @@ impl<B: Backend> Backend for Legacy<B> {
         self.inner.watch(app, kinds, max, window)
     }
     fn instructions(&self) -> &'static str { legacy::INSTRUCTIONS }
-    fn tool_list(&self) -> Value { legacy::list() }
+    fn tool_list(&self) -> Value { tools::with_data_note(legacy::list()) }
     fn tool_call(&mut self, name: &str, arguments: &Value) -> Option<ToolResult> {
         legacy::call(&mut self.inner, &mut self.state, name, arguments)
     }
@@ -67,8 +70,11 @@ pub struct Local<P: Platform>(pub Engine<P>);
 impl<P: Platform> Api for Local<P> {
     fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { self.0.tree(app) }
     fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> { self.0.tree_view(app, menus) }
+    fn tree_read(&mut self, app: &str, menus: bool, since: Option<Base>) -> Result<TreeRead, ErrorCode> { self.0.tree_read(app, menus, since) }
     fn act(&mut self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> { self.0.act(app, a) }
     fn plan(&mut self, app: &str, a: &Action) -> Result<deskhand_core::Plan, ErrorCode> { self.0.plan(app, a) }
+    fn act_settled(&mut self, app: &str, a: &Action, cfg: &SettleConfig) -> Result<(Outcome, SettleReport), ErrorCode> { self.0.act_settled(app, a, cfg) }
+    fn settle(&mut self, app: &str, cfg: &SettleConfig) -> Result<SettleReport, ErrorCode> { self.0.settle(app, cfg) }
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Ok(self.0.platform.diagnostics()) }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Ok(self.0.metrics_now()) }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { self.0.apps() }

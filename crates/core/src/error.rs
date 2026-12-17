@@ -24,6 +24,7 @@ pub enum ErrorCode {
     /// The person is using the keyboard or mouse, so input was held back and then given up on rather than
     /// interleaved with theirs. Nothing was sent.
     UserActive,
+    // --- menus, undo, dry run (swarm/menus) ---
     /// The app's state, or the state this session last left it in, does not allow the action, so nothing
     /// was changed: a disabled menu item, or an undo of a value that has changed since.
     Conflict,

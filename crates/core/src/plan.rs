@@ -7,7 +7,7 @@
 //! is when text is typed, whether a press does anything) are in the notes, and the verdict is `Doubtful`
 //! when a check suggests the act will probably be refused.
 use crate::menu::{self, Found, MenuError};
-use crate::{quote, snippet, Action, ElementId, ErrorCode, Node, Verb, INTERACTIVE_ROLES};
+use crate::{quote_title, shown, snippet, token, Action, ElementId, ErrorCode, Node, Verb, INTERACTIVE_ROLES};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,7 +109,7 @@ const TEXT_ROLES: [&str; 3] = ["AXTextArea", "AXTextField", "AXComboBox"];
 const STEPPED_ROLES: [&str; 6] = ["AXSlider", "AXIncrementor", "AXStepper", "AXScrollBar", "AXLevelIndicator", "AXValueIndicator"];
 
 fn label(n: &Node) -> String {
-    if n.title.is_empty() { format!("[{}] {}", n.id, n.role) } else { format!("[{}] {} {}", n.id, n.role, quote(&n.title)) }
+    if n.title.is_empty() { format!("[{}] {}", token(&n.id), token(&n.role)) } else { format!("[{}] {} {}", token(&n.id), token(&n.role), quote_title(&n.title)) }
 }
 
 fn chars(n: &Node) -> usize { n.value.as_deref().map_or(0, |v| v.chars().count()) }
@@ -125,7 +125,10 @@ pub fn target_of(a: &Action) -> Option<&str> {
 /// The plan for an action that is not a menu choice or an undo (those need the menu and the undo stack:
 /// see `menu_plan` and `undo_plan`).
 pub fn plan(app: &str, tree: &Node, action: &Action, f: &Facts) -> Plan {
-    let Some(id) = target_of(action) else { return plan_untargeted(app, action, f) };
+    let Some(raw_id) = target_of(action) else { return plan_untargeted(app, action, f) };
+    // ids and roles come from the app: shown as words, never as structure
+    let id = token(raw_id).to_string();
+    let id = id.as_str();
 
     // which element, after self-heal
     let mut notes: Vec<String> = vec![];
@@ -133,31 +136,31 @@ pub fn plan(app: &str, tree: &Node, action: &Action, f: &Facts) -> Plan {
     let mut doubtful: Option<String> = None;
     let use_id = match (&f.heal, f.self_heal) {
         (Heal::Moved(new), true) => {
-            notes.push(format!("{id} has moved: self-heal would act on {new} instead"));
+            notes.push(format!("{id} has moved: self-heal would act on {} instead", token(new)));
             healed_to = Some(new.clone());
             new.clone()
         }
         (Heal::Gone, true) => return Plan::refused(app, action, ErrorCode::NotFound, format!("the element you read at {id} is gone or cannot be told from look-alikes; self-heal would refuse"))
             .with_note("read the app again for current ids"),
         (Heal::Moved(new), false) => {
-            doubtful = Some(format!("the element you read at {id} is now at {new}; self-heal is off, so the action would go to whatever is at {id}"));
-            id.to_string()
+            doubtful = Some(format!("the element you read at {id} is now at {}; self-heal is off, so the action would go to whatever is at {id}", token(new)));
+            raw_id.to_string()
         }
         (Heal::Gone, false) => {
             doubtful = Some(format!("the element you read at {id} is not in the app any more; self-heal is off, so the action would go to whatever is at {id}"));
-            id.to_string()
+            raw_id.to_string()
         }
-        (Heal::Same | Heal::Unchecked, _) => id.to_string(),
+        (Heal::Same | Heal::Unchecked, _) => raw_id.to_string(),
     };
     let Some(n) = tree.find_by_id(&use_id) else {
-        return Plan::refused(app, action, ErrorCode::NotFound, format!("no element with id {use_id}")).with_note("read the app again for current ids");
+        return Plan::refused(app, action, ErrorCode::NotFound, format!("no element with id {}", token(&use_id))).with_note("read the app again for current ids");
     };
 
     let mut p = match action {
         Action::Click(_) => {
             let mut p = Plan::would(app, action, format!("press {}; a press cannot be read back in general, so read the app afterwards", label(n)));
             if !INTERACTIVE_ROLES.contains(&n.role.as_str()) && !matches!(n.role.as_str(), "AXSwitch" | "AXDisclosureTriangle" | "AXRow" | "AXCell" | "AXImage") {
-                p = p.doubtful(format!("{} is not a role that is usually pressed", n.role));
+                p = p.doubtful(format!("{} is not a role that is usually pressed", token(&n.role)));
             }
             p
         }
@@ -172,7 +175,7 @@ pub fn plan(app: &str, tree: &Node, action: &Action, f: &Facts) -> Plan {
             if n.role == "AXSecureTextField" {
                 p = Plan::refused(app, action, ErrorCode::Unsupported, format!("{} is a password field: passwords are for the person, not for an agent", label(n)));
             } else if !TEXT_ROLES.contains(&n.role.as_str()) {
-                p = p.doubtful(format!("{} is not a text control; writing to it would probably be refused as unsupported", n.role));
+                p = p.doubtful(format!("{} is not a text control; writing to it would probably be refused as unsupported", token(&n.role)));
             } else if n.value.is_none() {
                 p = p.with_note("no value was readable: if this is a password field, the write is refused when it is made");
             }
@@ -195,7 +198,7 @@ fn plan_verb(app: &str, action: &Action, n: &Node, verb: &Verb) -> Plan {
         Verb::ShowMenu => Plan::would(app, action, format!("open the context menu of {}; read the app to see it", label(n))),
         Verb::Increment | Verb::Decrement => {
             let p = Plan::would(app, action, format!("{} {}; the new value is read back", if *verb == Verb::Increment { "increment" } else { "decrement" }, label(n)));
-            if STEPPED_ROLES.contains(&n.role.as_str()) { p } else { p.doubtful(format!("{} is not a slider or stepper; this would probably be refused as unsupported", n.role)) }
+            if STEPPED_ROLES.contains(&n.role.as_str()) { p } else { p.doubtful(format!("{} is not a slider or stepper; this would probably be refused as unsupported", token(&n.role))) }
         }
         Verb::Select { start, len } => {
             let total = chars(n);
@@ -207,12 +210,14 @@ fn plan_verb(app: &str, action: &Action, n: &Node, verb: &Verb) -> Plan {
             }
             let what = if *len == 0 { format!("put the caret at character {start} of {}; not read back", label(n)) } else { format!("select characters {start}..{} of {}; read back", start + len, label(n)) };
             let p = Plan::would(app, action, what);
-            if TEXT_ROLES.contains(&n.role.as_str()) { p } else { p.doubtful(format!("{} is not a text control", n.role)) }
+            if TEXT_ROLES.contains(&n.role.as_str()) { p } else { p.doubtful(format!("{} is not a text control", token(&n.role))) }
         }
     }
 }
 
-fn plan_untargeted(app: &str, action: &Action, f: &Facts) -> Plan {
+fn plan_untargeted(raw_app: &str, action: &Action, f: &Facts) -> Plan {
+    let (app, app_s) = (raw_app, shown(raw_app));
+    let app_name = app_s.as_str();
     match action {
         Action::TypeText(t) => {
             if t.is_empty() { return Plan::refused(app, action, ErrorCode::InvalidInput, "there is no text to type"); }
@@ -222,21 +227,21 @@ fn plan_untargeted(app: &str, action: &Action, f: &Facts) -> Plan {
         }
         Action::Key(spec) => {
             let Some(chord) = crate::parse_chord(spec) else {
-                return Plan::refused(app, action, ErrorCode::InvalidInput, format!("{} is not a key: use names like Return, Escape, Left, F5 or chords like cmd+a", quote(spec)));
+                return Plan::refused(app, action, ErrorCode::InvalidInput, format!("{} is not a key: use names like Return, Escape, Left, F5 or chords like cmd+a", quote_title(spec)));
             };
-            let mut p = Plan::would(app, action, format!("press {spec} in {app}; the effect cannot be read back in general"));
+            let mut p = Plan::would(app, action, format!("press {spec} in {app_name}; the effect cannot be read back in general"));
             match f.foreground {
                 Foreground::NotNeeded => {}
-                Foreground::NotInFront => return Plan::refused(app, action, ErrorCode::ForegroundRequired, format!("{spec} is handled by the front app's menu bar and {app} is not in front")).with_note("activate_app would bring it forward (that interrupts the person)"),
-                Foreground::InFront => p = p.with_note(format!("{app} is in front, which {spec} needs")),
-                Foreground::Unknown => p = p.doubtful(format!("{spec} needs {app} in front, and a dry run cannot tell whether it is")),
+                Foreground::NotInFront => return Plan::refused(app, action, ErrorCode::ForegroundRequired, format!("{spec} is handled by the front app's menu bar and {app_name} is not in front")).with_note("activate_app would bring it forward (that interrupts the person)"),
+                Foreground::InFront => p = p.with_note(format!("{app_name} is in front, which {spec} needs")),
+                Foreground::Unknown => p = p.doubtful(format!("{spec} needs {app_name} in front, and a dry run cannot tell whether it is")),
             }
             if chord.types_text() { p = p.with_note("a plain character is refused when the focused control is a password field"); }
             p.with_note("held back, with nothing sent, while the person is using the keyboard or mouse")
         }
-        Action::Launch { activate } => Plan::would(app, action, if *activate { format!("start {app} if it is not running, and bring it to the front") } else { format!("start {app} if it is not running, in the background") })
+        Action::Launch { activate } => Plan::would(app, action, if *activate { format!("start {app_name} if it is not running, and bring it to the front") } else { format!("start {app_name} if it is not running, in the background") })
             .with_note("a dry run does not start anything, so it cannot say whether the name resolves to an app"),
-        Action::Activate => Plan::would(app, action, format!("bring {app} to the front")).with_note("this takes the front on purpose and interrupts what the person is looking at"),
+        Action::Activate => Plan::would(app, action, format!("bring {app_name} to the front")).with_note("this takes the front on purpose and interrupts what the person is looking at"),
         Action::Menu { .. } | Action::Undo => Plan::refused(app, action, ErrorCode::Unsupported, "needs the menu or the undo stack to plan"),
         _ => Plan::refused(app, action, ErrorCode::InvalidInput, "no plan for this action"),
     }
@@ -246,7 +251,7 @@ fn plan_untargeted(app: &str, action: &Action, f: &Facts) -> Plan {
 pub fn menu_plan<H>(app: &str, action: &Action, found: Result<Found<H>, MenuError>) -> Plan {
     match found {
         Ok(f) => {
-            let mut p = Plan::would(app, action, format!("choose {} in {app}'s menus; the effect cannot be read back", quote(&menu::join(&f.path))));
+            let mut p = Plan::would(app, action, format!("choose {} in {}'s menus; the effect cannot be read back", quote_title(&menu::join(&f.path)), shown(app)));
             if let Some(s) = &f.item.shortcut { p = p.with_note(format!("the same as the shortcut {s}")); }
             p.with_note("the menu bar belongs to the app: this works through accessibility without opening the menu, but some apps only act on a menu choice while in front")
         }
@@ -261,10 +266,10 @@ pub fn undo_plan(app: &str, action: &Action, rec: Option<&crate::undo::UndoRecor
     let Some(r) = rec else {
         return Plan::refused(app, action, ErrorCode::NotFound, "nothing to undo: this session has not changed a value in this app (or it was too large to keep)");
     };
-    let at = if r.title.is_empty() { format!("[{}] {}", r.id, r.role) } else { format!("[{}] {} {}", r.id, r.role, quote(&r.title)) };
+    let at = if r.title.is_empty() { format!("[{}] {}", token(&r.id), token(&r.role)) } else { format!("[{}] {} {}", token(&r.id), token(&r.role), quote_title(&r.title)) };
     match now {
         Ok(()) => {
-            let mut p = Plan::would(app, action, format!("restore {at} to {} (it holds {}); read back to verify", quote(&snippet(&r.before, 80)), quote(&snippet(&r.after, 80))));
+            let mut p = Plan::would(app, action, format!("restore {at} to {} (it holds {}); read back to verify", quote_title(&snippet(&r.before, 80)), quote_title(&snippet(&r.after, 80))));
             p.target = Some(at);
             p
         }

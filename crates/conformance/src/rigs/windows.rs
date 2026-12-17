@@ -1,0 +1,79 @@
+//! The Windows model over its UI Automation mock.
+use super::{engine, Rig};
+use crate::{Backend, Caps, Opts, Subject, APP};
+use deskhand_core::Bounds;
+use deskhand_platform_windows::model::mock::{Item, Mock};
+use deskhand_platform_windows::model::UiaPlatform;
+use deskhand_platform_windows::roles::{BUTTON, CHECKBOX, EDIT, MENU, MENU_BAR, MENU_ITEM, PANE, TEXT, WINDOW};
+
+pub struct Windows;
+
+fn item(name: &str, control: u32, kids: &[usize]) -> Item {
+    Item { name: name.into(), control, children: kids.to_vec(), ..Item::default() }
+}
+fn at(mut it: Item, x: i32, y: i32, w: i32, h: i32) -> Item { it.rect = Some(Bounds::new(x, y, w, h)); it }
+fn field(mut it: Item, value: &str) -> Item { it.can_value = true; it.value = Some(value.into()); it }
+fn invokable(mut it: Item) -> Item { it.can_invoke = true; it }
+
+fn fixture(lossy: bool) -> UiaPlatform<Mock> {
+    let items = vec![
+        at(item("Main", WINDOW, &[1, 2, 3, 4, 5, 6, 7, 11]), 0, 0, 800, 600),                          // 0
+        invokable(item("Save", BUTTON, &[])),                                                          // 1
+        invokable(item("Enable", CHECKBOX, &[])),                                                      // 2
+        field(item("Name", EDIT, &[]), ""),                                                            // 3
+        Item { multiline: true, ..field(item("Notes", EDIT, &[]), "héllo") },                          // 4
+        Item { password: true, ..field(item("Password", EDIT, &[]), "s3cret") },                       // 5
+        item("Status", TEXT, &[]),                                                                     // 6
+        item("", MENU_BAR, &[8]),                                                                      // 7
+        item("File", MENU_ITEM, &[9]),                                                                 // 8
+        item("", MENU, &[10]),                                                                         // 9
+        item("Open", MENU_ITEM, &[]),                                                                  // 10
+        at(item("Files", PANE, &[12, 13]), 0, 100, 400, 200),                                          // 11
+        at(item("Row visible", TEXT, &[]), 10, 110, 100, 20),                                          // 12
+        at(item("Row scrolled away", TEXT, &[]), 10, 900, 100, 20),                                    // 13
+    ];
+    let mut m = Mock::new(items, vec![(APP.into(), vec![0])]);
+    m.swallow_sets = lossy;
+    UiaPlatform::new(m)
+}
+
+impl Backend for Windows {
+    fn name(&self) -> &'static str { "windows" }
+
+    fn caps(&self) -> Caps {
+        Caps {
+            checkbox_state: false,
+            press_verified: false,
+            refuses_inert_press: true,
+            append_text: true,
+            set_value: true,
+            type_text: false,
+            key: false,
+            perform: false,
+            secure_fields: true,
+            bounds: true,
+            offscreen_pruning: true,
+            dialog_scoping: false,
+        }
+    }
+
+    fn subject(&self, opts: Opts) -> Box<dyn Subject> {
+        Rig::boxed(
+            engine(fixture(opts.lossy_writes), &opts),
+            |p| {
+                let mut items = p.uia.items.lock().unwrap();
+                items.push(item("Banner", TEXT, &[]));
+                let new = items.len() - 1;
+                items[0].children.insert(0, new);
+            },
+            |p| {
+                let mut items = p.uia.items.lock().unwrap();
+                items.push(invokable(item("OK", BUTTON, &[])));
+                let ok = items.len() - 1;
+                items.push(item("Confirm", WINDOW, &[ok]));
+                let dialog = items.len() - 1;
+                items[0].children.push(dialog);
+            },
+        )
+    }
+}

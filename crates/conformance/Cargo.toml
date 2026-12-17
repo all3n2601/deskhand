@@ -1,0 +1,12 @@
+[package]
+name = "deskhand-conformance"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+description = "Backend-agnostic conformance scenarios for deskhand platform backends (see docs/conformance.md)."
+
+[dependencies]
+deskhand-core = { path = "../core" }
+# the in-memory trees these two crates test themselves with, so the suite runs against their real models
+deskhand-platform-linux = { path = "../platform-linux", features = ["testing"] }
+deskhand-platform-windows = { path = "../platform-windows", features = ["testing"] }

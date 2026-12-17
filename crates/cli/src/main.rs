@@ -1,6 +1,7 @@
 mod args;
 mod evalcmd;
 mod exec;
+mod fix;
 mod watch;
 
 use args::{Cli, Command};
@@ -29,7 +30,7 @@ fn desktop() -> Desktop {
     #[cfg(target_os = "macos")]
     { MacPlatform }
 }
-use deskhand_rpc::{bind, default_audit_path, default_socket_path, verify_audit, Client, FileLog};
+use deskhand_rpc::{bind, default_audit_path, default_socket_path, follow_audit, verify_audit_chain, AuditOptions, Client, FileLog};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
@@ -44,11 +45,25 @@ fn audit_path(cli: &Cli) -> Result<PathBuf, String> {
         .ok_or_else(|| "no audit log path: set --audit or $DESKHAND_AUDIT (HOME is not set)".to_string())
 }
 
-/// Print the log's health and its last entries.
+/// Print the log's health and its last entries; `--verify` checks the whole chain, `--follow` streams.
 fn run_audit(cli: &Cli) -> Result<(), String> {
     let path = audit_path(cli)?;
-    let n = verify_audit(&path)?;
-    println!("{}: {n} records, sequence intact", path.display());
+    if cli.follow {
+        let stop = AtomicBool::new(false);
+        return follow_audit(&path, 20, &mut std::io::stdout().lock(), &stop, std::time::Duration::from_millis(250))
+            .or_else(|e| if e.kind() == std::io::ErrorKind::BrokenPipe { Ok(()) } else { Err(format!("cannot follow {}: {e}", path.display())) });
+    }
+    let r = verify_audit_chain(&path)?;
+    let legacy = if r.legacy > 0 { format!(", {} from before the hash chain (not hashed)", r.legacy) } else { String::new() };
+    println!("{}: {} records in {} file(s), last seq {}, sequence intact{legacy}", path.display(), r.records, r.files.len(), r.last_seq);
+    if let Some(h) = &r.head { println!("head hash: {h}"); }
+    if let Some(b) = &r.broken {
+        println!("HASH CHAIN BROKEN at {b}");
+        if cli.verify { return Err("the audit log has been altered, or damaged".into()); }
+    } else {
+        println!("hash chain intact");
+    }
+    if cli.verify { return Ok(()); }
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let lines: Vec<&str> = text.lines().collect();
     for l in &lines[lines.len().saturating_sub(20)..] {
@@ -61,7 +76,8 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
     let path = socket_path(cli);
     // Fail closed: no audit log, no daemon.
     let log_path = audit_path(cli)?;
-    let log = FileLog::open(&log_path)?;
+    let defaults = AuditOptions::default();
+    let log = FileLog::open_with(&log_path, AuditOptions { max_bytes: cli.audit_max_bytes.unwrap_or(defaults.max_bytes), keep: cli.audit_keep.unwrap_or(defaults.keep) })?;
     let listener = bind(&path).map_err(|e| format!("cannot start daemon: {e}"))?;
     eprintln!("deskhand daemon listening on {} (audit log: {})", path.display(), log_path.display());
     let stop = Arc::new(AtomicBool::new(false));

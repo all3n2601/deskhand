@@ -1,7 +1,9 @@
 use crate::menu::{self, Goal, MenuError};
 use crate::plan::{self, Facts, Heal};
 use crate::undo::{self, Refusal, Stacks};
-use crate::{Action, Api, CapResult, Capability, Check, ClipboardMode, ElementId, ErrorCode, FocusEvent, Metrics, Node, Outcome, PixelProvider, Plan, Platform, Policy, UndoRecord};
+use crate::views::Views;
+use crate::{Action, Api, Base, CapResult, Capability, Check, ClipboardMode, ElementId, ErrorCode, Event, EventSink, FocusEvent, Metrics, Node, Outcome, PixelProvider, Plan, Platform, Policy, Recv, SettleConfig, SettleReport, Settler, Subscription, TreeRead, UndoRecord, EVENT_BUFFER};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -26,6 +28,8 @@ pub struct Engine<P: Platform> {
     actor_policy: Option<Policy>,
     /// The last tree this engine served for each app: what an id was *supposed* to mean.
     served: HashMap<(String, String), (Node, bool)>,
+    /// What each session was shown by versioned reads (`tree_read`), so a later read can be a delta.
+    views: Views,
     /// Whose reads `served` keeps apart: the daemon sets this to the session before each call, so one
     /// session's read is never the reference for another's ids.
     actor: String,
@@ -77,7 +81,7 @@ fn heal_target<'a>(fresh: &'a Node, exp: &Expected) -> Option<&'a Node> {
 
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
-        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, served: HashMap::new(), actor: String::new(), pixels: None, clipboard: ClipboardMode::Off, undo: Stacks::default() }
+        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels: None, clipboard: ClipboardMode::Off, undo: Stacks::default() }
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -90,6 +94,7 @@ impl<P: Platform> Engine<P> {
     /// Forget what a session last read and any focus note it was owed (it closed).
     pub fn forget_actor(&mut self, who: &str) {
         self.served.retain(|(a, _), _| a != who);
+        self.views.forget(who);
         self.focus_pending.retain(|(a, _)| a != who);
         self.seq_actor.retain(|(_, a)| a != who);
         self.undo.forget(who);
@@ -145,7 +150,7 @@ impl<P: Platform> Engine<P> {
     fn visible_name(&self, identity: &str) -> String {
         let name = identity.split_once(" [").map_or(identity, |(n, _)| n);
         let allowed = self.permits(&self.policy, name) && self.actor_policy.as_ref().is_none_or(|p| self.permits(p, name));
-        if allowed { name.to_string() } else { "another app".to_string() }
+        if allowed { crate::shown(name) } else { "another app".to_string() }
     }
 
     /// The notes owed to the current actor, taken out of the queue; other actors' stay for them.
@@ -273,6 +278,15 @@ impl<P: Platform> Engine<P> {
         self.metrics.read_ms += t0.elapsed().as_millis() as u64;
         self.metrics.read_bytes += node.render().len() as u64;
         Ok(node)
+    }
+
+    /// A read that is numbered: the version goes with the tree, and `since` (a version this session was given,
+    /// or its latest read) turns the answer into only what changed when that is smaller. The read itself,
+    /// policy check and counters are `tree_view`'s; what is kept is what the caller is shown, per session.
+    pub fn tree_read(&mut self, app: &str, menus: bool, since: Option<Base>) -> Result<TreeRead, ErrorCode> {
+        let tree = self.tree_view(app, menus)?;
+        let key = self.key(app);
+        Ok(self.views.read(key, menus, tree, since))
     }
 
     pub fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
@@ -457,14 +471,67 @@ impl<P: Platform> Api for Engine<P> {
     fn plan(&mut self, app: &str, action: &Action) -> Result<Plan, ErrorCode> { Engine::plan(self, app, action) }
     fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { Engine::tree(self, app) }
     fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> { Engine::tree_view(self, app, menus) }
+    fn tree_read(&mut self, app: &str, menus: bool, since: Option<Base>) -> Result<TreeRead, ErrorCode> { Engine::tree_read(self, app, menus, since) }
     fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { Engine::act(self, app, action) }
+    fn act_settled(&mut self, app: &str, action: &Action, cfg: &SettleConfig) -> Result<(Outcome, SettleReport), ErrorCode> { Engine::act_settled(self, app, action, cfg) }
+    fn settle(&mut self, app: &str, cfg: &SettleConfig) -> Result<SettleReport, ErrorCode> { Engine::settle(self, app, cfg) }
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Ok(self.platform.diagnostics()) }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Ok(self.metrics_now()) }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { Engine::apps(self) }
     fn capability(&mut self, req: &Capability) -> Result<CapResult, ErrorCode> { Engine::capability(self, req) }
 }
 
+/// An open event subscription: the backend's events arrive in `rx` until this is dropped.
+struct Listening {
+    rx: Receiver<Event>,
+    _sub: Subscription,
+}
+
+impl Listening {
+    fn recv(&self, d: std::time::Duration) -> Recv {
+        match self.rx.recv_timeout(d) {
+            Ok(e) => Recv::Event(e),
+            Err(RecvTimeoutError::Timeout) => Recv::Timeout,
+            Err(RecvTimeoutError::Disconnected) => Recv::Closed,
+        }
+    }
+}
+
 impl<P: Platform> Engine<P> {
+    /// Subscribe to the app's events into a bounded buffer (a flooding app loses events rather than
+    /// memory; a full buffer is activity anyway). `None` if the backend cannot, whatever the reason.
+    fn listen(&self, app: &str) -> Option<Listening> {
+        let (tx, rx) = sync_channel(EVENT_BUFFER);
+        let sink: EventSink = std::sync::Arc::new(move |e: Event| { let _ = tx.try_send(e); });
+        self.platform.subscribe(app, sink).ok().map(|_sub| Listening { rx, _sub })
+    }
+
+    /// `act`, then wait until the app has been quiet for `cfg.quiet_ms` (or `cfg.cap_ms` has passed),
+    /// not counting sources that were already firing before the action. The subscription is opened before
+    /// the action so nothing it causes is missed. A backend that cannot subscribe acts without waiting
+    /// and the report says so; the action's own result and errors are unchanged.
+    pub fn act_settled(&mut self, app: &str, action: &Action, cfg: &SettleConfig) -> Result<(Outcome, SettleReport), ErrorCode> {
+        if cfg.is_off() { return self.act(app, action).map(|o| (o, SettleReport::off())); }
+        self.check(app)?; // a blocked app is never subscribed to
+        let Some(l) = self.listen(app) else {
+            return self.act(app, action).map(|o| (o, SettleReport::unsupported(cfg)));
+        };
+        let mut s = Settler::new(*cfg);
+        s.baseline(|d| l.recv(d));
+        let o = self.act(app, action)?; // on an error there is nothing to wait for
+        Ok((o, s.wait(|d| l.recv(d))))
+    }
+
+    /// Wait for the app to go quiet now (see `act_settled`), without acting.
+    pub fn settle(&mut self, app: &str, cfg: &SettleConfig) -> Result<SettleReport, ErrorCode> {
+        if cfg.is_off() { return Ok(SettleReport::off()); }
+        self.check(app)?;
+        let Some(l) = self.listen(app) else { return Ok(SettleReport::unsupported(cfg)) };
+        let mut s = Settler::new(*cfg);
+        s.baseline(|d| l.recv(d));
+        Ok(s.wait(|d| l.recv(d)))
+    }
+
     /// The counters, including focus events that arrived since the last call.
     pub fn metrics_now(&mut self) -> Metrics {
         self.absorb_focus();
@@ -1160,7 +1227,7 @@ mod undo_tests {
 #[cfg(test)]
 mod plan_tests {
     use super::*;
-    use crate::{FakePlatform, Verdict};
+    use crate::{FakePlatform, PlanVerdict};
 
     fn set(id: &str, t: &str) -> Action { Action::SetValue(ElementId(id.into()), t.into()) }
 
@@ -1191,14 +1258,14 @@ mod plan_tests {
     fn a_plan_says_what_the_act_would_say() {
         let mut e = Engine::new(FakePlatform::new("App"), Policy::deny(vec![]));
         let p = e.plan("App", &set("0.1", "x")).unwrap();
-        assert_eq!(p.verdict, Verdict::Would);
+        assert_eq!(p.verdict, PlanVerdict::Would);
         assert!(p.target.unwrap().contains("AXTextArea"));
         assert!(e.act("App", &set("0.1", "x")).is_ok(), "and the act does work");
         let p = e.plan("App", &set("0.0", "x")).unwrap();
-        assert_eq!(p.verdict, Verdict::Doubtful, "a button is not a text control");
+        assert_eq!(p.verdict, PlanVerdict::Doubtful, "a button is not a text control");
         assert_eq!(e.act("App", &set("0.0", "x")).unwrap_err(), ErrorCode::Unsupported, "and the act is refused, as the plan said");
         let p = e.plan("App", &set("0.7", "x")).unwrap();
-        assert_eq!((p.verdict, p.code.as_deref()), (Verdict::Refused, Some("not_found")));
+        assert_eq!((p.verdict, p.code.as_deref()), (PlanVerdict::Refused, Some("not_found")));
         assert_eq!(e.act("App", &set("0.7", "x")).unwrap_err(), ErrorCode::NotFound);
         assert_eq!(e.plan("Nope", &set("0.1", "x")).unwrap_err(), ErrorCode::NotFound, "an app that is not there is an error, not a plan");
     }
@@ -1212,7 +1279,7 @@ mod plan_tests {
         }
         let mut e = Engine::new(NoRead, Policy::deny(vec!["Mail".into()]));
         let p = e.plan("Mail", &set("0.1", "x")).unwrap();
-        assert_eq!((p.verdict, p.code.as_deref()), (Verdict::Refused, Some("policy_blocked")));
+        assert_eq!((p.verdict, p.code.as_deref()), (PlanVerdict::Refused, Some("policy_blocked")));
         assert_eq!(e.metrics.policy_blocks, 1);
     }
 
@@ -1224,10 +1291,10 @@ mod plan_tests {
         assert_eq!(log, "0.1");
         // nothing has moved yet
         let p = e.plan("App", &set(&log, "x")).unwrap();
-        assert_eq!((p.verdict, p.healed_to), (Verdict::Would, None));
+        assert_eq!((p.verdict, p.healed_to), (PlanVerdict::Would, None));
         e.act("App", &Action::Click(ElementId("0.0".into()))).unwrap(); // the Ad button appears on top
         let p = e.plan("App", &set(&log, "x")).unwrap();
-        assert_eq!((p.verdict, p.healed_to.as_deref()), (Verdict::Would, Some("0.2")), "{p:?}");
+        assert_eq!((p.verdict, p.healed_to.as_deref()), (PlanVerdict::Would, Some("0.2")), "{p:?}");
         assert!(p.notes.iter().any(|n| n.contains("self-heal would act on 0.2")));
         assert_eq!(e.metrics.heals, 0, "a plan heals nothing and counts nothing as a heal");
         // and what the act then does is exactly that
@@ -1248,10 +1315,10 @@ mod plan_tests {
     fn a_cmd_key_needs_the_app_in_front_and_the_plan_says_so() {
         let mut e = Engine::new(FakePlatform::new("App"), Policy::deny(vec![]));
         let p = e.plan("App", &Action::Key("cmd+a".into())).unwrap();
-        assert_eq!((p.verdict, p.code.as_deref()), (Verdict::Refused, Some("foreground_required")), "the fake's front is Terminal");
-        assert_eq!(e.plan("App", &Action::Key("Return".into())).unwrap().verdict, Verdict::Would);
+        assert_eq!((p.verdict, p.code.as_deref()), (PlanVerdict::Refused, Some("foreground_required")), "the fake's front is Terminal");
+        assert_eq!(e.plan("App", &Action::Key("Return".into())).unwrap().verdict, PlanVerdict::Would);
         e.act("App", &Action::Activate).unwrap();
-        assert_eq!(e.plan("App", &Action::Key("cmd+a".into())).unwrap().verdict, Verdict::Would);
+        assert_eq!(e.plan("App", &Action::Key("cmd+a".into())).unwrap().verdict, PlanVerdict::Would);
     }
 
     #[test]
@@ -1260,10 +1327,10 @@ mod plan_tests {
         assert_eq!(e.plan("App", &Action::Undo).unwrap().code.as_deref(), Some("not_found"));
         e.act("App", &set("0.1", "new")).unwrap();
         let p = e.plan("App", &Action::Undo).unwrap();
-        assert_eq!(p.verdict, Verdict::Would);
+        assert_eq!(p.verdict, PlanVerdict::Would);
         e.platform.act("App", &set("0.1", "changed")).unwrap();
         let p = e.plan("App", &Action::Undo).unwrap();
-        assert_eq!((p.verdict, p.code.as_deref()), (Verdict::Refused, Some("conflict")));
+        assert_eq!((p.verdict, p.code.as_deref()), (PlanVerdict::Refused, Some("conflict")));
         assert_eq!(e.act("App", &Action::Undo).unwrap_err(), ErrorCode::Conflict, "the act agrees");
     }
 }
@@ -1352,20 +1419,209 @@ mod menu_tests {
 
     #[test]
     fn the_plan_walks_the_menu_like_the_act_and_chooses_nothing() {
-        use crate::Verdict;
+        use crate::PlanVerdict;
         let mut e = engine();
         let p = e.plan("App", &menu(&["File", "Save As..."])).unwrap();
-        assert_eq!(p.verdict, Verdict::Would);
+        assert_eq!(p.verdict, PlanVerdict::Would);
         assert!(p.summary.contains("File > Save As…") && p.notes.iter().any(|n| n.contains("cmd+shift+s")), "{p:?}");
         for (path, code) in [(menu(&["File", "Revert"]), "conflict"), (menu(&["File", "print…"]), "invalid_input"), (menu(&["File", "Zip"]), "not_found")] {
             let a = format!("{path:?}");
             let p = e.plan("App", &path).unwrap();
-            assert_eq!((p.verdict, p.code.as_deref()), (Verdict::Refused, Some(code)), "{a}");
+            assert_eq!((p.verdict, p.code.as_deref()), (PlanVerdict::Refused, Some(code)), "{a}");
         }
         assert!(e.platform.chosen_menus.borrow().is_empty());
         // a backend with no menus says it cannot
         let mut e = Engine::new(FakePlatform::new("App"), Policy::deny(vec![]));
         let p = e.plan("App", &menu(&["File", "Save"])).unwrap();
-        assert_eq!(p.verdict, Verdict::Refused);
+        assert_eq!(p.verdict, PlanVerdict::Refused);
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+    use crate::{FakePlatform, Node};
+
+    fn form() -> Node {
+        let rows: Vec<Node> = (0..20).map(|i| Node::new("", "AXTextField").with_title(format!("Field number {i}")).with_value(format!("v{i}"))).collect();
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_title("Form").with_children(rows)]);
+        t.assign_ids();
+        t
+    }
+    fn engine() -> Engine<FakePlatform> { Engine::new(FakePlatform::with_tree("Form", form()), Policy::deny(vec![])) }
+
+    #[test]
+    fn reads_are_numbered_and_a_later_read_can_be_only_what_changed() {
+        let mut e = engine();
+        let first = e.tree_read("Form", true, None).unwrap();
+        assert!(matches!(first, TreeRead::Full { version: Some(1), .. }));
+        e.act("Form", &Action::SetValue(ElementId("0.3".into()), "new".into())).unwrap();
+        let TreeRead::Delta { version, base, delta } = e.tree_read("Form", true, Some(Base::Version(1))).unwrap() else { panic!("a delta") };
+        assert_eq!((version, base), (2, 1));
+        assert_eq!(delta.changed.len(), 1);
+        assert_eq!(delta.changed[0].id, "0.3");
+        assert_eq!(delta.changed[0].value.as_deref(), Some("new"));
+        assert_eq!(e.metrics.reads, 2, "a delta is still one read of the app, counted as one");
+    }
+
+    #[test]
+    fn one_actors_version_means_nothing_to_another() {
+        let mut e = engine();
+        e.set_actor("alice");
+        e.tree_read("Form", true, None).unwrap();
+        e.set_actor("bob");
+        // bob guesses alice's version number, or asks for "the latest": he gets the whole tree, not a delta of hers
+        assert!(matches!(e.tree_read("Form", true, Some(Base::Version(1))).unwrap(), TreeRead::Full { .. }));
+        e.forget_actor("bob");
+        assert!(matches!(e.tree_read("Form", true, Some(Base::Latest)).unwrap(), TreeRead::Full { .. }), "bob has read nothing himself");
+        e.set_actor("alice");
+        assert!(matches!(e.tree_read("Form", true, Some(Base::Latest)).unwrap(), TreeRead::Delta { .. }), "alice still has hers");
+    }
+
+    #[test]
+    fn a_session_that_closed_leaves_nothing_to_compare_with() {
+        let mut e = engine();
+        e.set_actor("alice");
+        e.tree_read("Form", true, None).unwrap();
+        e.forget_actor("alice");
+        assert!(matches!(e.tree_read("Form", true, Some(Base::Version(1))).unwrap(), TreeRead::Full { version: Some(1), .. }), "numbering starts again");
+    }
+
+    #[test]
+    fn a_blocked_app_is_refused_and_nothing_of_it_is_kept() {
+        let mut e = Engine::new(FakePlatform::with_tree("Form", form()), Policy::deny(vec!["Form".into()]));
+        assert_eq!(e.tree_read("Form", true, None).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert_eq!(e.tree_read("Form", true, Some(Base::Latest)).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert_eq!(e.metrics.policy_blocks, 2);
+        assert_eq!(e.views.tracked(), 0, "nothing of the blocked app was kept");
+    }
+
+    #[test]
+    fn plain_reads_are_not_numbered_and_do_not_move_the_base() {
+        let mut e = engine();
+        e.tree_read("Form", true, None).unwrap();
+        e.act("Form", &Action::SetValue(ElementId("0.3".into()), "new".into())).unwrap();
+        e.tree_view("Form", true).unwrap(); // find, element_at and the like read this way
+        let TreeRead::Delta { base, .. } = e.tree_read("Form", true, Some(Base::Latest)).unwrap() else { panic!() };
+        assert_eq!(base, 1);
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::*;
+    use crate::{EventKind, FakePlatform, SettleEnd};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn engine() -> Engine<FakePlatform> { Engine::new(FakePlatform::new("App"), Policy::deny(vec![])) }
+    fn append() -> Action { Action::AppendText(ElementId("0.1".into()), "hi".into()) }
+    fn quick() -> SettleConfig { SettleConfig::quiet(40) }
+
+    /// A thread that emits an event every `every_ms` until stopped; `id` picks the source.
+    fn ticker(bus: crate::FakeBus, every_ms: u64, id: impl Fn(u64) -> String + Send + 'static) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = Arc::clone(&stop);
+        let h = std::thread::spawn(move || {
+            let mut i = 0;
+            while !s.load(Ordering::Relaxed) {
+                bus.emit(Event::new("App", EventKind::ValueChanged).with_id(id(i)));
+                i += 1;
+                std::thread::sleep(Duration::from_millis(every_ms));
+            }
+        });
+        (stop, h)
+    }
+
+    #[test]
+    fn an_action_that_changes_the_ui_settles_and_keeps_its_own_outcome() {
+        let mut e = engine();
+        let (o, r) = e.act_settled("App", &append(), &quick()).unwrap();
+        assert!(o.verified && o.summary.contains("appended"), "{o:?}");
+        assert_eq!(r.end, SettleEnd::Quiet, "{r:?}");
+        assert!(r.events >= 1, "the append's own change event was counted: {r:?}");
+        assert!(r.waited_ms >= 40, "waited at least the quiet period after the action: {r:?}");
+        assert_eq!(e.platform.bus().subscriber_count(), 0, "the subscription is released");
+    }
+
+    #[test]
+    fn a_ticking_clock_does_not_hold_the_settle_open() {
+        let mut e = engine();
+        // one source, firing every 10 ms before and after the action
+        let (stop, h) = ticker(e.platform.bus(), 10, |_| "0.9".into());
+        std::thread::sleep(Duration::from_millis(30));
+        let t0 = Instant::now();
+        let (_, r) = e.act_settled("App", &Action::Key("Return".into()), &SettleConfig::quiet(60)).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        h.join().unwrap();
+        assert_eq!(r.end, SettleEnd::Quiet, "{r:?}");
+        assert!(r.ignored >= 3 && r.noisy_sources == 1, "{r:?}");
+        assert!(t0.elapsed() < Duration::from_millis(1500), "far below the 3 s cap: {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn a_source_that_keeps_changing_is_cut_off_at_the_cap() {
+        let mut e = engine();
+        // a new source every time, so nothing is ever baseline noise
+        let (stop, h) = ticker(e.platform.bus(), 10, |i| format!("0.{}", i + 100));
+        let t0 = Instant::now();
+        let (_, r) = e.act_settled("App", &Action::Key("Return".into()), &SettleConfig::quiet(60).with_cap(300)).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        h.join().unwrap();
+        assert_eq!(r.end, SettleEnd::Cap, "{r:?}");
+        assert!(t0.elapsed() < Duration::from_millis(2500));
+        assert!(r.line().unwrap().contains("did not settle"));
+    }
+
+    #[test]
+    fn a_backend_that_cannot_subscribe_acts_without_waiting_and_says_so() {
+        let mut p = FakePlatform::new("App");
+        p.no_events = true;
+        let mut e = Engine::new(p, Policy::deny(vec![]));
+        let t0 = Instant::now();
+        let (o, r) = e.act_settled("App", &append(), &SettleConfig::quiet(500)).unwrap();
+        assert!(o.verified);
+        assert_eq!(r.end, SettleEnd::Unsupported);
+        assert!(t0.elapsed() < Duration::from_millis(200), "no wait");
+        assert!(r.line().unwrap().contains("cannot report change events"));
+        assert_eq!(e.settle("App", &quick()).unwrap().end, SettleEnd::Unsupported);
+    }
+
+    #[test]
+    fn off_means_no_subscription_and_no_wait() {
+        let mut e = engine();
+        let (o, r) = e.act_settled("App", &append(), &SettleConfig::off()).unwrap();
+        assert!(o.verified);
+        assert_eq!(r.end, SettleEnd::Off);
+        assert_eq!(r.line(), None);
+        assert_eq!(e.settle("App", &SettleConfig::off()).unwrap().end, SettleEnd::Off);
+    }
+
+    #[test]
+    fn a_blocked_app_is_refused_before_anything_is_subscribed_or_done() {
+        let mut e = Engine::new(FakePlatform::new("App"), Policy::deny(vec!["App".into()]));
+        let t0 = Instant::now();
+        assert_eq!(e.act_settled("App", &append(), &SettleConfig::quiet(2000)).err(), Some(ErrorCode::PolicyBlocked));
+        assert!(t0.elapsed() < Duration::from_millis(50), "refused before the 100 ms baseline listen: {:?}", t0.elapsed());
+        assert_eq!(e.settle("App", &quick()).err(), Some(ErrorCode::PolicyBlocked));
+        assert_eq!(e.platform.tree("App").unwrap().find_by_id("0.1").unwrap().value.as_deref(), Some(""), "nothing was typed");
+    }
+
+    #[test]
+    fn a_failed_action_returns_its_error_at_once() {
+        let mut e = engine();
+        let t0 = Instant::now();
+        let r = e.act_settled("App", &Action::Click(ElementId("9.9".into())), &SettleConfig::quiet(1000));
+        assert_eq!(r.err(), Some(ErrorCode::NotFound));
+        assert!(t0.elapsed() < Duration::from_millis(900), "no settle wait after an error");
+        assert_eq!(e.platform.bus().subscriber_count(), 0);
+    }
+
+    #[test]
+    fn settle_alone_waits_for_quiet() {
+        let mut e = engine();
+        let r = e.settle("App", &quick()).unwrap();
+        assert_eq!((r.end, r.events), (SettleEnd::Quiet, 0));
     }
 }

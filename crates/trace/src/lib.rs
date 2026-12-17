@@ -247,6 +247,16 @@ impl<A: Api> Api for Recorder<A> {
         r
     }
 
+    /// The action is recorded exactly as a plain `act` is; the wait for quiet is not part of the trace.
+    fn act_settled(&mut self, app: &str, action: &Action, cfg: &deskhand_core::SettleConfig) -> Result<(Outcome, deskhand_core::SettleReport), ErrorCode> {
+        let r = self.inner.act_settled(app, action, cfg);
+        let plain = r.as_ref().map(|(o, _)| o.clone()).map_err(|e| *e);
+        self.push(Op::Act { app: app.into(), action: action.into() }, to_res(&plain));
+        r
+    }
+
+    fn settle(&mut self, app: &str, cfg: &deskhand_core::SettleConfig) -> Result<deskhand_core::SettleReport, ErrorCode> { self.inner.settle(app, cfg) }
+
     // Not part of the observable agent<->app conversation, so not recorded.
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { self.inner.diagnostics() }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { self.inner.metrics() }

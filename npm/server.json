@@ -1,0 +1,47 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.all3n2601/deskhand",
+  "title": "deskhand",
+  "description": "Read and operate native desktop apps via accessibility APIs, under an allow/deny policy you set.",
+  "websiteUrl": "https://github.com/all3n2601/deskhand",
+  "repository": {
+    "url": "https://github.com/all3n2601/deskhand",
+    "source": "github"
+  },
+  "version": "0.0.1",
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "deskhand",
+      "version": "0.0.1",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        { "type": "positional", "value": "mcp" },
+        {
+          "type": "named",
+          "name": "--allow",
+          "description": "Recommended. Comma-separated apps the agent may touch, by the names list_apps shows. Without it, every app not in --deny is open to the agent.",
+          "valueHint": "TextEdit,Notes",
+          "isRequired": false
+        },
+        {
+          "type": "named",
+          "name": "--deny",
+          "description": "Comma-separated apps the agent may never touch (wins over --allow).",
+          "valueHint": "Mail,Messages",
+          "isRequired": false
+        },
+        {
+          "type": "named",
+          "name": "--clipboard",
+          "description": "Let the agent use the clipboard. Off unless you choose one.",
+          "choices": ["read", "write", "both"],
+          "isRequired": false
+        }
+      ]
+    }
+  ]
+}

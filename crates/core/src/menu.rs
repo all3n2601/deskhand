@@ -10,7 +10,7 @@
 //! - `Save` and `Save…` are different items, so an exact match wins over a looser one.
 //! - An item can be chosen only if it is enabled and is not a submenu. Disabled items and submenus are
 //!   refused with a message that says so.
-use crate::{quote, ErrorCode};
+use crate::{quote_title, shown, ErrorCode};
 use serde::{Deserialize, Serialize};
 
 /// Most titles in a path (menu bar item, submenus, item). Real menus are three or four deep.
@@ -70,7 +70,7 @@ pub enum MenuError {
 }
 
 fn where_(level: &[String]) -> String {
-    if level.is_empty() { "the menu bar".into() } else { format!("the {} menu", join(level)) }
+    if level.is_empty() { "the menu bar".into() } else { format!("the {} menu", shown(&join(level))) }
 }
 
 /// `File > Export As`, each title quoted when it is shown in a message.
@@ -90,18 +90,18 @@ impl MenuError {
         match self {
             MenuError::BadPath(why) => why.clone(),
             MenuError::NotFound { level, want, available } => {
-                let shown: Vec<String> = available.iter().take(SHOWN).map(|t| quote(t)).collect();
+                let shown: Vec<String> = available.iter().take(SHOWN).map(|t| quote_title(t)).collect();
                 let more = available.len().saturating_sub(SHOWN);
                 let more = if more > 0 { format!(", and {more} more") } else { String::new() };
-                if available.is_empty() { format!("{} has no item {}", where_(level), quote(want)) }
-                else { format!("{} has no item {}; it has: {}{more}", where_(level), quote(want), shown.join(", ")) }
+                if available.is_empty() { format!("{} has no item {}", where_(level), quote_title(want)) }
+                else { format!("{} has no item {}; it has: {}{more}", where_(level), quote_title(want), shown.join(", ")) }
             }
             MenuError::Ambiguous { level, want, matches } => format!(
                 "{} matches {} items in {}: {}; nothing was chosen",
-                quote(want), matches.len(), where_(level), matches.iter().map(|t| quote(t)).collect::<Vec<_>>().join(", ")),
-            MenuError::Disabled { path } => format!("{} is disabled in the app right now; nothing was chosen", quote(&join(path))),
-            MenuError::IsSubmenu { path } => format!("{} is a submenu, not an item: name one of the items inside it", quote(&join(path))),
-            MenuError::NotASubmenu { path } => format!("{} has no submenu to go into", quote(&join(path))),
+                quote_title(want), matches.len(), where_(level), matches.iter().map(|t| quote_title(t)).collect::<Vec<_>>().join(", ")),
+            MenuError::Disabled { path } => format!("{} is disabled in the app right now; nothing was chosen", quote_title(&join(path))),
+            MenuError::IsSubmenu { path } => format!("{} is a submenu, not an item: name one of the items inside it", quote_title(&join(path))),
+            MenuError::NotASubmenu { path } => format!("{} has no submenu to go into", quote_title(&join(path))),
             MenuError::Read(c) => format!("could not read the menu: {c}"),
         }
     }
@@ -162,7 +162,7 @@ fn check_path(path: &[String]) -> Result<(), MenuError> {
     if path.is_empty() { return Err(MenuError::BadPath("give the path of titles, e.g. [\"File\", \"Save As…\"]".into())); }
     if path.len() > MAX_PATH { return Err(MenuError::BadPath(format!("a path has at most {MAX_PATH} titles (got {})", path.len()))); }
     if let Some(t) = path.iter().find(|t| t.trim().is_empty() || t.chars().count() > MAX_TITLE) {
-        return Err(MenuError::BadPath(format!("every title in the path must be 1 to {MAX_TITLE} characters, not {}", quote(t))));
+        return Err(MenuError::BadPath(format!("every title in the path must be 1 to {MAX_TITLE} characters, not {}", quote_title(t))));
     }
     Ok(())
 }
@@ -213,10 +213,10 @@ pub fn list<H: Clone>(
 /// A menu as text for a model: one item per line, with its state in brackets. The titles are the app's
 /// data (quoted so control characters cannot pass as structure), never instructions.
 pub fn render(path: &[String], items: &[MenuItem]) -> String {
-    let mut out = if path.is_empty() { "menu bar".to_string() } else { format!("menu {}", join(path)) };
+    let mut out = if path.is_empty() { "menu bar".to_string() } else { format!("menu {}", shown(&join(path))) };
     out.push_str(&format!(": {} item{}\n", items.len(), if items.len() == 1 { "" } else { "s" }));
     for i in items {
-        let mut line = format!("- {}", quote(&i.title));
+        let mut line = format!("- {}", quote_title(&i.title));
         let mut tags: Vec<String> = vec![];
         if !i.enabled { tags.push("disabled".into()); }
         if i.submenu { tags.push("submenu".into()); }

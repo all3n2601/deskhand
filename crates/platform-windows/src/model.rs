@@ -2,8 +2,8 @@
 //! tested with an in-memory tree and run for real against `IUIAutomation` (`bus.rs`).
 use crate::roles::ax_role;
 use deskhand_core::{
-    child_id, parse_path, snippet, Action, Check, ElementId, ErrorCode, Event, EventKind, EventSink, Node, Outcome,
-    Platform, Subscription,
+    child_id, clip_for_children, off_screen, parse_path, snippet, Action, Bounds, Check, ElementId, ErrorCode, Event, EventKind,
+    EventSink, Node, Outcome, Platform, Subscription,
 };
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -38,6 +38,11 @@ pub trait Uia: Send + Sync {
     fn control_type(&self, el: &El) -> u32;
     /// `None` when the toolkit did not say (keep the element). `Some(true)` is off-screen.
     fn is_offscreen(&self, el: &El) -> Option<bool>;
+    /// Where the element is on screen (`CurrentBoundingRectangle`, already in screen coordinates). One
+    /// property read, with no pattern check first. An empty rectangle, which UI Automation gives to
+    /// what has no position (and to off-screen elements), is `None`, so such an element is never judged
+    /// off-screen by it. Default: not known.
+    fn bounds(&self, _el: &El) -> Option<Bounds> { None }
     fn is_password(&self, el: &El) -> bool;
     fn is_multiline(&self, el: &El) -> bool;
     fn children(&self, el: &El) -> Result<Vec<El>, ErrorCode>;
@@ -77,16 +82,27 @@ impl<B: Uia> UiaPlatform<B> {
         Ok(el)
     }
 
-    fn build(&self, el: &El, id: String, depth: usize, budget: &mut usize) -> Option<Node> {
+    /// `clip`: `None` reads everything; `Some(area)` (the compact view) skips what lies outside `area`
+    /// (itself `None` until a window sets it). Skipped elements cost no node budget and their parent counts
+    /// them in `collapsed`. Cost of geometry: one `BoundingRectangle` read for every element that is read,
+    /// and none for the ones skipped as off-screen by UI Automation's own flag.
+    fn build(&self, el: &El, id: String, depth: usize, budget: &mut usize, clip: Option<Option<Bounds>>) -> Read {
         // Off-screen elements are out of the agent's view. A toolkit that reports nothing
         // (`None`) is kept: we cannot tell, same as the Linux backend.
         if !visible(self.uia.is_offscreen(el)) {
-            return None;
+            return Read::NotShowing;
+        }
+        let bounds = self.uia.bounds(el);
+        // the windows themselves are never skipped; below them, what is outside the visible area is
+        if depth > 1 && clip.is_some_and(|c| off_screen(bounds, c)) {
+            return Read::ScrolledOut;
         }
         *budget = budget.saturating_sub(1);
         let control = self.uia.control_type(el);
         let role = ax_role(control, self.uia.is_multiline(el));
+        let child_clip = clip.map(|c| clip_for_children(depth, role, bounds, c));
         let mut node = Node::new(id.clone(), role);
+        node.bounds = bounds;
         node.title = self.uia.name(el).unwrap_or_default();
         node.value = readable_value(&*self.uia, el, role);
         let kids = self.uia.children(el).unwrap_or_default();
@@ -98,13 +114,43 @@ impl<B: Uia> UiaPlatform<B> {
                     node.collapsed += kids.len() - i; // siblings cut by the node budget
                     break;
                 }
-                if let Some(n) = self.build(c, child_id(&id, i), depth + 1, budget) {
-                    node.children.push(n);
+                match self.build(c, child_id(&id, i), depth + 1, budget, child_clip) {
+                    Read::Node(n) => node.children.push(n),
+                    Read::ScrolledOut => node.collapsed += 1,
+                    Read::NotShowing => {} // left out silently, as before
                 }
             }
         }
-        Some(node)
+        Read::Node(node)
     }
+
+    fn read(&self, app: &str, prune: bool) -> Result<Node, ErrorCode> {
+        let windows = self.uia.windows(app)?;
+        if windows.is_empty() {
+            return Err(ErrorCode::NotFound);
+        }
+        let mut budget = MAX_NODES;
+        let mut node = Node::new("", "AXApplication");
+        node.title = app.to_string();
+        for (i, w) in windows.iter().enumerate() {
+            if budget == 0 {
+                break;
+            }
+            if let Read::Node(n) = self.build(w, child_id("", i), 1, &mut budget, prune.then_some(None)) {
+                node.children.push(n);
+            }
+        }
+        Ok(node)
+    }
+}
+
+/// What reading one element came to.
+enum Read {
+    Node(Node),
+    /// Off-screen by UI Automation's own flag: out of the agent's view, not counted.
+    NotShowing,
+    /// On screen, but outside the window or scrolled out of its scroll area, in the compact view: counted.
+    ScrolledOut,
 }
 
 fn visible(offscreen: Option<bool>) -> bool {
@@ -188,23 +234,13 @@ fn translate<B: Uia>(uia: &B, app: &str, raw: &RawEvent) -> Option<Event> {
 }
 
 impl<B: Uia + 'static> Platform for UiaPlatform<B> {
-    fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
-        let windows = self.uia.windows(app)?;
-        if windows.is_empty() {
-            return Err(ErrorCode::NotFound);
-        }
-        let mut budget = MAX_NODES;
-        let mut node = Node::new("", "AXApplication");
-        node.title = app.to_string();
-        for (i, w) in windows.iter().enumerate() {
-            if budget == 0 {
-                break;
-            }
-            if let Some(n) = self.build(w, child_id("", i), 1, &mut budget) {
-                node.children.push(n);
-            }
-        }
-        Ok(node)
+    fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.read(app, false) }
+
+    /// The compact view also leaves out what is scrolled out of view (counted in `collapsed`); with
+    /// `menus` everything that is on screen is read.
+    fn tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
+        let t = self.read(app, !menus)?;
+        Ok(if menus { t } else { t.compact() })
     }
 
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
@@ -301,8 +337,9 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod mock {
+/// An in-memory UI Automation tree for tests: this crate's own, and the conformance suite's (feature `testing`).
+#[cfg(any(test, feature = "testing"))]
+pub mod mock {
     use super::*;
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -318,6 +355,8 @@ pub(crate) mod mock {
         pub can_value: bool,
         pub can_invoke: bool,
         pub children: Vec<usize>,
+        /// What `BoundingRectangle` answers (screen coordinates); `None` for an element that has none.
+        pub rect: Option<Bounds>,
     }
 
     impl Default for Item {
@@ -332,6 +371,7 @@ pub(crate) mod mock {
                 can_value: false,
                 can_invoke: false,
                 children: vec![],
+                rect: None,
             }
         }
     }
@@ -351,9 +391,25 @@ pub(crate) mod mock {
         /// any other the attribute questions come back as their defaults.
         pub cold: bool,
         pub seen: Mutex<std::collections::HashSet<usize>>,
+        /// How many times `bounds` was asked, so a test can pin the cost of geometry.
+        pub rect_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl Mock {
+        pub fn new(items: Vec<Item>, apps: Vec<(String, Vec<usize>)>) -> Self {
+            Mock {
+                items: Mutex::new(items),
+                apps,
+                foreground: Mutex::new(None),
+                swallow_sets: false,
+                invokes: Mutex::new(HashMap::new()),
+                watchers: Default::default(),
+                refuse_watch: false,
+                cold: false,
+                seen: Default::default(),
+                rect_calls: Default::default(),
+            }
+        }
         fn known(&self, e: &El) -> bool {
             !self.cold || self.seen.lock().unwrap().contains(&idx(e))
         }
@@ -400,6 +456,12 @@ pub(crate) mod mock {
         fn is_offscreen(&self, e: &El) -> Option<bool> {
             if !self.known(e) { return None; }
             self.item(idx(e)).and_then(|i| i.offscreen)
+        }
+        fn bounds(&self, e: &El) -> Option<Bounds> {
+            self.rect_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if !self.known(e) { return None; }
+            // like the real bus: an empty rectangle is "not known"
+            self.item(idx(e)).and_then(|i| i.rect).filter(Bounds::has_area)
         }
         fn is_password(&self, e: &El) -> bool {
             self.known(e) && self.item(idx(e)).is_some_and(|i| i.password)
@@ -493,17 +555,7 @@ mod tests {
             item("Status", TEXT, &[]),
             item("OtherWin", WINDOW, &[]),
         ];
-        Mock {
-            items: Mutex::new(items),
-            apps: vec![("Notepad".into(), vec![0]), ("Other".into(), vec![6])],
-            foreground: Mutex::new(None),
-            swallow_sets: false,
-            invokes: Mutex::new(std::collections::HashMap::new()),
-            watchers: Default::default(),
-            refuse_watch: false,
-            cold: false,
-            seen: Default::default(),
-        }
+        Mock::new(items, vec![("Notepad".into(), vec![0]), ("Other".into(), vec![6])])
     }
 
     fn platform() -> UiaPlatform<Mock> {
@@ -760,6 +812,112 @@ mod tests {
         assert_eq!(UiaPlatform::new(m).subscribe("Notepad", Arc::new(|_| {})).err(), Some(ErrorCode::Unavailable));
     }
 
+    fn at(mut it: Item, x: i32, y: i32, w: i32, h: i32) -> Item { it.rect = Some(Bounds::new(x, y, w, h)); it }
+
+    /// "Geo" -> window "Win" (0,0 800x600) -> [pane "Files" (0,100 400x200) -> [list (0,-1000 400x5000) -> ["in view" y110, "in view too" y250, "below" y400, "above" y-500]], "Footer" y560, "Beyond" y900, "Unplaced" (no rect)]; second window "Far"
+    fn geo() -> UiaPlatform<Mock> {
+        let label = |name: &str, y: i32| at(item(name, TEXT, &[]), 10, y, 100, 20);
+        let items = vec![
+            at(item("Win", WINDOW, &[1, 7, 8, 9]), 0, 0, 800, 600),
+            at(item("Files", crate::roles::PANE, &[2]), 0, 100, 400, 200),
+            at(item("List", crate::roles::LIST, &[3, 4, 5, 6]), 0, -1000, 400, 5000),
+            label("in view", 110),
+            label("in view too", 250),
+            label("below", 400),
+            label("above", -500),
+            label("Footer", 560),
+            label("Beyond", 900),
+            item("Unplaced", TEXT, &[]),
+            at(item("Far", WINDOW, &[]), 5000, 5000, 300, 300),
+        ];
+        UiaPlatform::new(Mock::new(items, vec![("Geo".into(), vec![0, 10])]))
+    }
+
+    fn titles(n: &Node) -> Vec<String> {
+        let mut out = vec![];
+        fn go(n: &Node, out: &mut Vec<String>) { out.push(n.title.clone()); n.children.iter().for_each(|c| go(c, out)); }
+        go(n, &mut out);
+        out
+    }
+
+    #[test]
+    fn bounds_are_filled_from_the_rectangle_and_unknown_ones_stay_empty() {
+        let t = geo().tree("Geo").unwrap();
+        assert_eq!(t.find("AXWindow", Some("Win")).unwrap().bounds, Some(Bounds::new(0, 0, 800, 600)));
+        assert_eq!(t.find("AXStaticText", Some("Footer")).unwrap().bounds, Some(Bounds::new(10, 560, 100, 20)));
+        assert_eq!(t.find("AXStaticText", Some("Unplaced")).unwrap().bounds, None);
+        assert_eq!(t.bounds, None, "the application node has no rectangle of its own");
+        let p = geo();
+        p.uia.items.lock().unwrap()[7].rect = Some(Bounds::new(0, 0, 0, 0)); // UI Automation's empty rectangle
+        assert_eq!(p.tree("Geo").unwrap().find("AXStaticText", Some("Footer")).unwrap().bounds, None);
+    }
+
+    #[test]
+    fn the_full_view_keeps_what_is_scrolled_out_of_view() {
+        let p = geo();
+        for t in [p.tree("Geo").unwrap(), p.tree_view("Geo", true).unwrap()] {
+            let all = titles(&t);
+            for kept in ["below", "above", "Beyond", "Far", "in view"] { assert!(all.iter().any(|x| x == kept), "{kept} in {all:?}"); }
+            assert!(!t.render().contains("hidden"), "{}", t.render());
+        }
+    }
+
+    #[test]
+    fn the_compact_view_leaves_out_what_is_outside_the_window_or_scrolled_out_and_counts_it() {
+        let t = geo().tree_view("Geo", false).unwrap();
+        let all = titles(&t);
+        for gone in ["below", "above", "Beyond"] { assert!(!all.iter().any(|x| x == gone), "{gone} should be pruned: {all:?}"); }
+        for kept in ["in view", "in view too", "Footer", "Unplaced", "Win", "Far"] { assert!(all.iter().any(|x| x == kept), "{kept} in {all:?}"); }
+        assert_eq!(t.find("AXList", None).unwrap().collapsed, 2, "rows outside the pane's viewport");
+        assert_eq!(t.find("AXWindow", Some("Win")).unwrap().collapsed, 1, "Beyond");
+        assert!(t.render().contains("AXWindow \"Win\" (+1 hidden)"), "{}", t.render());
+        assert_eq!(t.find("AXStaticText", Some("in view too")).unwrap().id, "0.0.0.1");
+        assert_eq!(t.find("AXStaticText", Some("Footer")).unwrap().id, "0.1");
+    }
+
+    #[test]
+    fn a_window_is_never_pruned_and_a_tall_list_does_not_widen_its_scroll_area() {
+        let t = geo().tree_view("Geo", false).unwrap();
+        assert!(t.find("AXWindow", Some("Far")).is_some(), "a window far off screen is still a window");
+        assert!(t.find("AXStaticText", Some("below")).is_none(), "inside the list's own huge rectangle, outside the pane's");
+    }
+
+    #[test]
+    fn an_element_whose_rectangle_is_not_known_is_kept_in_the_compact_view() {
+        let p = geo();
+        p.uia.items.lock().unwrap()[0].rect = None; // the window says nothing: no area to compare with
+        assert!(titles(&p.tree_view("Geo", false).unwrap()).iter().any(|x| x == "Beyond"));
+    }
+
+    #[test]
+    fn pruning_saves_the_node_budget_and_the_budget_still_cuts_what_is_in_view() {
+        let n = MAX_NODES + 100;
+        let kids: Vec<usize> = (1..1 + n + 5).collect();
+        let mut items = vec![at(item("Win", WINDOW, &kids), 0, 0, 800, 600)];
+        for i in 0..n { items.push(at(item(&format!("off{i}"), TEXT, &[]), 0, 1000 + i as i32, 50, 10)); }
+        for i in 0..5 { items.push(at(item(&format!("on{i}"), TEXT, &[]), 0, 10 * i, 50, 10)); }
+        let p = UiaPlatform::new(Mock::new(items, vec![("Big".into(), vec![0])]));
+        let compact = p.tree_view("Big", false).unwrap();
+        assert_eq!(compact.children[0].children.len(), 5, "off-screen nodes cost no budget");
+        assert_eq!(compact.children[0].collapsed, n);
+        let full = p.tree("Big").unwrap();
+        assert_eq!(full.count() - 1, MAX_NODES, "budget unchanged (the application node is not counted)");
+        assert!(full.children[0].collapsed > 0, "and the cut is not silent");
+    }
+
+    #[test]
+    fn geometry_costs_one_rectangle_read_per_element_read_and_none_for_what_is_off_screen() {
+        let p = geo();
+        p.uia.items.lock().unwrap()[9].offscreen = Some(true); // "Unplaced"
+        let calls = || p.uia.rect_calls.load(std::sync::atomic::Ordering::Relaxed);
+        let t = p.tree("Geo").unwrap();
+        assert_eq!(calls(), t.count() - 1, "every window and element read, once; the application node is synthetic");
+        let before = calls();
+        let c = p.tree_view("Geo", false).unwrap();
+        let skipped = c.find("AXWindow", Some("Win")).unwrap().collapsed + c.find("AXList", None).unwrap().collapsed;
+        assert_eq!(calls() - before, c.count() - 1 + skipped);
+    }
+
     #[test]
     fn a_deep_tree_is_cut_off_safely() {
         let mut items = vec![item("n0", WINDOW, &[])];
@@ -769,17 +927,7 @@ mod tests {
         for (i, it) in items.iter_mut().enumerate().take(30) {
             it.children = vec![i + 1];
         }
-        let p = UiaPlatform::new(Mock {
-            items: Mutex::new(items),
-            apps: vec![("Deep".into(), vec![0])],
-            foreground: Mutex::new(None),
-            swallow_sets: false,
-            invokes: Mutex::new(std::collections::HashMap::new()),
-            watchers: Default::default(),
-            refuse_watch: false,
-            cold: false,
-            seen: Default::default(),
-        });
+        let p = UiaPlatform::new(Mock::new(items, vec![("Deep".into(), vec![0])]));
         let t = p.tree("Deep").unwrap();
         let mut depth = 0;
         let mut n = &t;
