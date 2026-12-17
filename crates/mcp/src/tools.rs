@@ -26,6 +26,7 @@ pub fn list() -> Value {
                 "max_depth": {"type": "integer", "minimum": 0, "description": "Only show elements this many levels below the app root"},
                 "max_lines": {"type": "integer", "minimum": 1, "description": "Cut the output after this many lines (default 400)"},
                 "query": {"type": "string", "description": "Only show lines containing this text (case-insensitive). Ids are the same as in a full read."},
+                "include_bounds": {"type": "boolean", "description": "Add each element's place on screen to its line, ` @x,y wxh` in screen points (top-left corner and size). Costs more text; use it to relate the tree to a screenshot or to click by position."},
                 "include_menus": {"type": "boolean", "description": "Show everything: the contents of menus and elements scrolled out of view. By default each menu is closed (`AXMenu (+N hidden)`) and what is off-screen is left out, with a `(+N hidden)` on its parent; ids are the same either way."}
             }, "required": ["app"]},
             "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false}
@@ -65,6 +66,13 @@ pub fn list() -> Value {
                 "return_state": {"type": "boolean", "description": "After acting, also return a fresh read of the app (menus closed), so one call both acts and shows the result."}
             }, "required": ["app", "text"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "element_at",
+            "title": "What is at a screen position",
+            "description": "The smallest element whose bounds hold the screen point (x, y) in points, with its id, role, title and bounds. Use it to turn a spot in a `screenshot` (screen point = origin + pixel / scale) into an element you can act on. Only elements whose backend reports bounds can be found (macOS does).",
+            "inputSchema": {"type": "object", "properties": {"app": app, "x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["app", "x", "y"]},
+            "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false}
         },
         {
             "name": "screenshot",
@@ -249,13 +257,18 @@ fn args<T: for<'de> Deserialize<'de>>(v: &Value) -> Result<T, ToolResult> {
 /// Render a tree for a model: lines that say nothing are left out (ids are explicit, so none change),
 /// optionally cut to a depth, filtered by `query`, and cut to a line budget, saying so when it cuts.
 pub fn render_tree(tree: &Node, max_depth: Option<usize>, max_lines: usize, query: Option<&str>) -> String {
+    render_tree_with(tree, max_depth, max_lines, query, false)
+}
+
+/// `render_tree`, with each element's place on screen (` @x,y wxh`, in points) when `bounds` is set.
+pub fn render_tree_with(tree: &Node, max_depth: Option<usize>, max_lines: usize, query: Option<&str>, bounds: bool) -> String {
     let limited;
     let shown = match max_depth {
         Some(d) => { limited = tree.limited(d); &limited }
         None => tree,
     };
     let omitted_depth = tree.count() - shown.count();
-    let text = shown.render_view();
+    let text = shown.render_view_with(bounds);
     let q = query.map(str::to_lowercase).filter(|q| !q.is_empty());
     let mut unmatched = 0usize;
     let mut lines: Vec<&str> = vec![];
@@ -337,7 +350,7 @@ fn checks_text(cs: &[Check]) -> String {
 }
 
 #[derive(Deserialize)]
-struct TreeArgs { app: String, max_depth: Option<usize>, max_lines: Option<usize>, include_menus: Option<bool>, query: Option<String> }
+struct TreeArgs { app: String, max_depth: Option<usize>, max_lines: Option<usize>, include_menus: Option<bool>, include_bounds: Option<bool>, query: Option<String> }
 #[derive(Deserialize)]
 struct PressArgs { app: String, id: String, return_state: Option<bool> }
 #[derive(Deserialize)]
@@ -358,6 +371,8 @@ struct WatchArgs { app: String, seconds: Option<u64>, max_events: Option<usize>,
 const MAX_STEPS: usize = 20;
 const STEP_TOOLS: [&str; 8] = ["press", "append_text", "set_value", "type_text", "press_key", "perform", "launch_app", "activate_app"];
 
+#[derive(Deserialize)]
+struct AtArgs { app: String, x: i32, y: i32 }
 #[derive(Deserialize)]
 struct ShotArgs { app: String, max_side: Option<u32> }
 #[derive(Deserialize)]
@@ -440,6 +455,22 @@ fn run_steps<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
 pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<ToolResult> {
     Some(match name {
         "run_steps" => run_steps(b, arguments),
+        "element_at" => {
+            let a: AtArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
+            match b.tree_view(&a.app, false) {
+                Ok(t) => match t.at_point(a.x, a.y) {
+                    Some(n) => {
+                        let bd = n.bounds.map(|b| format!(" @{},{} {}x{}", b.x, b.y, b.w, b.h)).unwrap_or_default();
+                        let mut s = format!("[{}] {}", n.id, n.role);
+                        if !n.title.is_empty() { s.push_str(&format!(" {}", quote(&n.title))); }
+                        if let Some(v) = &n.value { s.push_str(&format!(" = {}", quote(&deskhand_core::snippet(v, 80)))); }
+                        ToolResult::ok(format!("{s}{bd}"))
+                    }
+                    None => ToolResult::ok(format!("nothing in {} at ({}, {}) (the window may be elsewhere, or off this view: try include_menus on read_tree)", a.app, a.x, a.y)),
+                },
+                Err(c) => ToolResult::err(explain(c, Some(&a.app))),
+            }
+        }
         "screenshot" => {
             let a: ShotArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
             match b.capability(&deskhand_core::Capability::Screenshot { app: a.app.clone(), max_side: a.max_side }) {
@@ -520,7 +551,7 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
         "read_tree" => {
             let a: TreeArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
             match b.tree_view(&a.app, a.include_menus == Some(true)) {
-                Ok(t) => ToolResult::ok(render_tree(&t, a.max_depth, a.max_lines.unwrap_or(DEFAULT_MAX_LINES), a.query.as_deref())),
+                Ok(t) => ToolResult::ok(render_tree_with(&t, a.max_depth, a.max_lines.unwrap_or(DEFAULT_MAX_LINES), a.query.as_deref(), a.include_bounds == Some(true))),
                 Err(c) => ToolResult::err(explain(c, Some(&a.app))),
             }
         }
