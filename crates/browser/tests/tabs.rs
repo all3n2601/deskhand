@@ -403,7 +403,7 @@ fn release_closes_what_the_agent_opened_and_only_lets_go_of_what_it_adopted() {
     cap(&s.p, BrowserOp::SelectTab { tab: s.theirs }).unwrap();
     for t in [created, s.theirs] { cap(&s.p, BrowserOp::ReleaseTab { tab: t }).unwrap(); }
     let t0 = Instant::now();
-    while s.br.has(created) { assert!(t0.elapsed() < Duration::from_secs(2), "never closed"); std::thread::sleep(Duration::from_millis(5)); }
+    while s.br.has(created) || s.br.is_owned(s.theirs) { assert!(t0.elapsed() < Duration::from_secs(2), "never closed or released"); std::thread::sleep(Duration::from_millis(5)); }
     assert!(s.br.has(s.theirs), "an adopted tab stays open");
     assert!(!s.br.is_owned(s.theirs), "but is no longer the agent's");
     assert_eq!(s.br.cmds("release").len(), 1);
