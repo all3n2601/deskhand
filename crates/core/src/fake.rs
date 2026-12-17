@@ -50,6 +50,8 @@ pub struct FakePlatform {
     frontmost: RefCell<Option<String>>,
     /// Simulate an action that pulls the app to the front.
     pub steal_focus: bool,
+    /// Say the shipped app-hint table was measured on this platform (a real backend that measured it says so).
+    pub shipped_app_hints: bool,
     /// Simulate an app that pulls itself to the front only after a click has returned: a check made
     /// right after the click sees nothing, a later one does.
     pub late_steal_focus: bool,
@@ -111,6 +113,7 @@ impl FakePlatform {
             tree: RefCell::new(tree),
             frontmost: RefCell::new(Some("Terminal".to_string())),
             steal_focus: false,
+            shipped_app_hints: false,
             late_steal_focus: false,
             late_phase: std::cell::Cell::new(0),
             corrupt_writes: false,
@@ -305,6 +308,8 @@ impl Platform for FakePlatform {
 
     fn apps(&self) -> Result<Vec<String>, ErrorCode> { Ok(vec![self.app.clone()]) }
 
+    fn shipped_app_hints(&self) -> bool { self.shipped_app_hints }
+
     fn frontmost(&self) -> Option<String> {
         match self.late_phase.get() {
             1 => self.late_phase.set(2), // the look right after the click: still the old app in front
@@ -401,7 +406,7 @@ impl FakePlatform {
             Action::Undo => Err(ErrorCode::Unsupported),
             Action::Pointer(p) => {
                 for s in p.spots() {
-                    if let crate::Spot::Element(ElementId(id)) = s { tree.find_by_id(id).ok_or(ErrorCode::NotFound)?; }
+                    if let Some(id) = s.element_id() { tree.find_by_id(id).ok_or(ErrorCode::NotFound)?; }
                 }
                 Ok(Outcome::new(format!("{}; effect not read back", p.describe()), false).with_delivery("event"))
             }
