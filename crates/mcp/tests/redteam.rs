@@ -63,6 +63,10 @@ fn word(s: &str) -> Result<&str, String> {
 /// `eid_optional` is for the compatibility outline, whose lines may start with the role.
 fn check_tree_line(line: &str, eid_optional: bool) -> Result<(), String> {
     assert_no_hidden("tree line", line);
+    // the version header every read_tree now starts with: `version 7` (and nothing else on the line)
+    if let Some(n) = line.strip_prefix("version ") {
+        return if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) { Ok(()) } else { Err(format!("a malformed version line: {line:.60}")) };
+    }
     let mut r = line.trim_start_matches(' ');
     if let Some(after) = r.strip_prefix('[') {
         // the root's id is empty
@@ -218,8 +222,8 @@ fn read_tree_keeps_its_shape_whatever_the_labels_say() {
         assert!(!err, "{name}: {text}");
         let lines: Vec<&str> = text.lines().collect();
         for l in &lines { check_tree_line(l, false).unwrap_or_else(|e| panic!("{name}: {e}\nline: {l:.200}")); }
-        // app, window, 2 buttons, text area, field, hostile-role node, static text, group, inside
-        assert_eq!(lines.len(), 10, "{name}: a label added or removed a line:\n{text}");
+        // the version header, app, window, 2 buttons, text area, field, hostile-role node, static text, group, inside
+        assert_eq!(lines.len(), 11, "{name}: a label added or removed a line:\n{text}");
         assert!(text.contains("] AXButton \"Inside\""), "{name}");
     }
 }
@@ -313,7 +317,7 @@ fn the_compatibility_outline_keeps_its_shape_too() {
     ]);
     t.assign_ids();
     let (text, _) = call(&mut backend(t.clone()), "read_tree", json!({"app": "TextEdit"}));
-    assert_eq!(text.lines().count(), 2, "{text}");
+    assert_eq!(text.lines().count(), 3, "version line, the app, the folded row: {text}");
     assert_no_hidden("row", &text);
     let (text, _) = call(&mut Legacy::new(backend(t)), "get_app_state", json!({"app": "TextEdit"}));
     assert_eq!(text.lines().count(), 2, "{text}");

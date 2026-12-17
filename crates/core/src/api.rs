@@ -1,4 +1,4 @@
-use crate::{Base, TreeRead, Action, CapResult, Capability, Check, ErrorCode, Metrics, Node, Outcome};
+use crate::{Action, Base, CapResult, Capability, Check, ErrorCode, Metrics, Node, Outcome, SettleConfig, SettleReport, TreeRead};
 
 /// What a caller can ask of an engine. Implemented by the in-process `Engine`
 /// and by the RPC client, so the CLI (and later the SDKs) are written once.
@@ -17,6 +17,15 @@ pub trait Api {
         Ok(TreeRead::Full { version: None, tree: self.tree_view(app, menus)? })
     }
     fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode>;
+    /// `act`, then wait for the app to go quiet (see `settle`). A backend that cannot watch events acts
+    /// without waiting and says so in the report. Default: that.
+    fn act_settled(&mut self, app: &str, action: &Action, cfg: &SettleConfig) -> Result<(Outcome, SettleReport), ErrorCode> {
+        let o = self.act(app, action)?;
+        Ok((o, SettleReport::skipped(cfg)))
+    }
+    /// Wait for the app to go quiet now, ignoring sources that were already firing when the wait began.
+    /// Default: no wait, reported as unsupported.
+    fn settle(&mut self, _app: &str, cfg: &SettleConfig) -> Result<SettleReport, ErrorCode> { Ok(SettleReport::skipped(cfg)) }
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode>;
     fn metrics(&mut self) -> Result<Metrics, ErrorCode>;
     /// Running apps the policy allows, by the exact names `tree` and `act` accept.

@@ -1,6 +1,6 @@
 use crate::protocol::{wire_action, APP_ERROR, INVALID_PARAMS, PROTOCOL_VERSION};
 use crate::transport::Stream;
-use deskhand_core::{Action, Api, Base, Check, ErrorCode, Event, EventKind, Metrics, Node, Outcome, TreeRead, TreeReadWire};
+use deskhand_core::{Action, Api, Base, Check, ErrorCode, Event, EventKind, Metrics, Node, Outcome, Recv, SettleConfig, SettleReport, Settler, TreeRead, TreeReadWire};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
@@ -173,6 +173,27 @@ impl Client {
         self.events.recv_timeout(timeout).ok()
     }
 
+    /// Wait up to `timeout` for the next event of this subscription, skipping others (an earlier
+    /// subscription's late events). A connection that closed answers `Closed` at once.
+    fn recv_for(&mut self, sub: &str, timeout: Duration) -> Recv {
+        let t0 = std::time::Instant::now();
+        loop {
+            let left = timeout.saturating_sub(t0.elapsed());
+            match self.events.recv_timeout(left) {
+                Ok(e) if e.subscription == sub => return Recv::Event(e.event),
+                Ok(_) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Recv::Timeout,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Recv::Closed,
+            }
+        }
+    }
+
+    /// Subscribe for a settle, or `None` where the daemon cannot (or will not) say.
+    fn settle_subscription(&mut self, app: &str) -> Option<String> {
+        if self.broken { return None; }
+        self.subscribe(app, None).ok()
+    }
+
     fn typed<T: serde::de::DeserializeOwned>(&mut self, method: &str, params: Value) -> Result<T, ErrorCode> {
         let v = self.call(method, params)?;
         serde_json::from_value(v).map_err(|_| ErrorCode::Unavailable)
@@ -250,6 +271,34 @@ impl Api for Client {
             }
             r => r,
         }
+    }
+
+    /// The subscription is opened here, over the same socket, before the action; the daemon needs no
+    /// new method for it.
+    fn act_settled(&mut self, app: &str, action: &Action, cfg: &SettleConfig) -> Result<(Outcome, SettleReport), ErrorCode> {
+        if cfg.is_off() { return self.act(app, action).map(|o| (o, SettleReport::off())); }
+        let Some(sub) = self.settle_subscription(app) else {
+            return self.act(app, action).map(|o| (o, SettleReport::unsupported(cfg)));
+        };
+        let mut s = Settler::new(*cfg);
+        s.baseline(|d| self.recv_for(&sub, d));
+        let r = self.act(app, action);
+        let r = match r {
+            Ok(o) => Ok((o, s.wait(|d| self.recv_for(&sub, d)))),
+            Err(e) => Err(e),
+        };
+        let _ = self.unsubscribe(&sub);
+        r
+    }
+
+    fn settle(&mut self, app: &str, cfg: &SettleConfig) -> Result<SettleReport, ErrorCode> {
+        if cfg.is_off() { return Ok(SettleReport::off()); }
+        let Some(sub) = self.settle_subscription(app) else { return Ok(SettleReport::unsupported(cfg)) };
+        let mut s = Settler::new(*cfg);
+        s.baseline(|d| self.recv_for(&sub, d));
+        let report = s.wait(|d| self.recv_for(&sub, d));
+        let _ = self.unsubscribe(&sub);
+        Ok(report)
     }
 
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { self.typed("diagnostics", Value::Null) }
