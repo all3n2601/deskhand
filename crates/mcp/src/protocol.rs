@@ -1,4 +1,5 @@
 use crate::backend::Backend;
+#[cfg(test)]
 use crate::tools;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -76,14 +77,14 @@ fn handle_value<B: Backend>(b: &mut B, line: &str) -> Option<Value> {
             "instructions": INSTRUCTIONS,
         }))),
         "ping" => ok(id, json!({})),
-        "tools/list" => ok(id, done(json!({"tools": tools::list()}))),
+        "tools/list" => ok(id, done(json!({"tools": b.tool_list()}))),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Some(err(id, -32602, "tools/call needs a tool name", None));
             };
             let empty = json!({});
             let arguments = params.get("arguments").unwrap_or(&empty);
-            match tools::call(b, name, arguments) {
+            match b.tool_call(name, arguments) {
                 Some(r) => ok(id, done(json!({"content": [{"type": "text", "text": r.text}], "isError": r.is_error}))),
                 None => err(id, -32602, &format!("unknown tool {name:?}"), None),
             }
@@ -166,7 +167,7 @@ mod tests {
         let r = call(&mut b, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
         let tools = r["result"]["tools"].as_array().unwrap();
         let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["read_tree", "press", "append_text", "watch_events", "doctor", "metrics"]);
+        assert_eq!(names, ["list_apps", "read_tree", "press", "append_text", "watch_events", "doctor", "metrics"]);
         for t in tools {
             assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
             assert!(t["description"].as_str().unwrap().len() > 20);

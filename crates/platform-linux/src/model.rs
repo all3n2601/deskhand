@@ -228,6 +228,13 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
         }
     }
 
+    fn apps(&self) -> Result<Vec<String>, ErrorCode> {
+        let mut names: Vec<String> = self.a11y.applications()?.iter().filter_map(|el| self.a11y.name(el)).filter(|n| !n.is_empty()).collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
+
     /// The app that owns the window the toolkit calls active. Needs a window manager (or compositor)
     /// that gives windows focus; without one no window is active and this is `None`.
     fn frontmost(&self) -> Option<String> {

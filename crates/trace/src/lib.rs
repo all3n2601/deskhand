@@ -174,6 +174,11 @@ impl<A: Api> Api for Recorder<A> {
     // Not part of the observable agent<->app conversation, so not recorded.
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { self.inner.diagnostics() }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { self.inner.metrics() }
+
+    /// Listing apps is not part of trace format v1, so it passes through unrecorded.
+    fn apps(&mut self) -> Result<Vec<String>, ErrorCode> {
+        self.inner.apps()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

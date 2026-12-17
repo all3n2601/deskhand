@@ -174,4 +174,5 @@ impl Api for Client {
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { self.typed("diagnostics", Value::Null) }
 
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { self.typed("metrics", Value::Null) }
+    fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { self.typed("apps", Value::Null) }
 }

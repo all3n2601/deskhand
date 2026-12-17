@@ -125,6 +125,8 @@ pub struct Composite<P: Platform> {
 }
 
 impl<P: Platform> Platform for Composite<P> {
+    fn apps(&self) -> Result<Vec<String>, ErrorCode> { self.inner.apps() }
+
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
         if self.browser.handles(app) { self.browser.tree(app) } else { self.inner.tree(app) }
     }

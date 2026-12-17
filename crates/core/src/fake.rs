@@ -127,6 +127,8 @@ impl Platform for FakePlatform {
         }))
     }
 
+    fn apps(&self) -> Result<Vec<String>, ErrorCode> { Ok(vec![self.app.clone()]) }
+
     fn frontmost(&self) -> Option<String> { self.frontmost.borrow().clone() }
 
     fn diagnostics(&self) -> Vec<Check> { vec![Check::new("fake backend", true, "in-memory")] }

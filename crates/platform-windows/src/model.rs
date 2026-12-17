@@ -232,6 +232,13 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
         }
     }
 
+    fn apps(&self) -> Result<Vec<String>, ErrorCode> {
+        let mut names = self.uia.app_names()?;
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
+
     fn frontmost(&self) -> Option<String> {
         self.uia.foreground().filter(|n| !n.is_empty())
     }

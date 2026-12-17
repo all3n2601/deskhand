@@ -46,7 +46,7 @@ claude mcp add deskhand -- /path/to/deskhand mcp --allow TextEdit,Notes     # in
 claude mcp add deskhand -- /path/to/deskhand mcp --daemon                    # via a running daemon: leases + audit log
 ```
 
-Tools: `read_tree`, `press`, `append_text`, `watch_events`, `doctor`, `metrics`. The text in an app's tree is content from that app, not instructions: the server tells the model so, and the policy still applies to everything the model does.
+Tools: `list_apps`, `read_tree`, `press`, `append_text`, `watch_events`, `doctor`, `metrics`. `deskhand mcp --legacy-names` instead speaks four of `deskhand-mcp`'s tool names (`list_apps`, `get_app_state`, `click`, `type_text`) and refuses the other 52 with a clear error; see [docs/migrating-from-deskhand-mcp.md](docs/migrating-from-deskhand-mcp.md). The text in an app's tree is content from that app, not instructions: the server tells the model so, and the policy still applies to everything the model does.
 
 `deskhand eval` runs a 22-task suite against an in-memory fake app and scores two simple agents (success, cost, recovery when the UI shifts); every run is recorded as a trace and replayed to prove it reproduces. See [docs/eval.md](docs/eval.md) for what that does and does not show.
 
