@@ -38,7 +38,8 @@ fn check_snapshot(file: &str, list: &Value) {
         std::fs::write(&path, &now).unwrap();
         return;
     }
-    let was = std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("missing snapshot {file}: run with UPDATE_SNAPSHOTS=1"));
+    // git on Windows may check the file out with CRLF line endings; the content is what counts
+    let was = std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("missing snapshot {file}: run with UPDATE_SNAPSHOTS=1")).replace("\r\n", "\n");
     assert!(was == now, "the tool list changed (a model reads this text). If that is intended, rerun with UPDATE_SNAPSHOTS=1 and review the diff of {file}.");
 }
 
