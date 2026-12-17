@@ -23,7 +23,7 @@ pub use hub::{Hub, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
 pub use metrics::Metrics;
 pub use outcome::{Check, Outcome};
 pub use policy::Policy;
-pub use tree::{child_id, parse_path, snippet, Node};
+pub use tree::{child_id, parse_path, quote, snippet, Node, INTERACTIVE_ROLES};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElementId(pub String);
@@ -47,6 +47,12 @@ pub trait PixelProvider: Send {
 /// `Engine` adds policy, timing, focus-steal detection and metrics.
 pub trait Platform {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode>;
+    /// The tree with menus closed unless `menus`. The default reads everything and closes them
+    /// afterwards; a backend that can skip reading them (macOS) overrides this and saves the time.
+    fn tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
+        let t = self.tree(app)?;
+        Ok(if menus { t } else { t.compact() })
+    }
     /// Returns an `Outcome` with `elapsed_ms`/`focus_stolen` unset (the engine fills them).
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode>;
     /// Names of the running apps this backend can read, each exactly as `tree`/`act` accept it.

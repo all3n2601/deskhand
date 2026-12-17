@@ -8,7 +8,7 @@ use deskhand_core::{child_id, parse_path, snippet, ElementId, Event, EventKind, 
 #[cfg(target_os = "macos")]
 const MAX_NODES: usize = 2000;
 #[cfg(target_os = "macos")]
-const MAX_DEPTH: usize = 8;
+const MAX_DEPTH: usize = 12;
 
 pub struct MacPlatform;
 
@@ -464,24 +464,34 @@ fn observer_thread(pid: i32, ctx: usize, ready: std::sync::mpsc::Sender<Result<S
 
 #[cfg(target_os = "macos")]
 impl Platform for MacPlatform {
-    fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
-        fn walk(el: &core_foundation::base::CFType, id: String, depth: usize, budget: &mut usize) -> Node {
+    fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.tree_view(app, true) }
+
+    /// With `menus` false a menu is not read at all (its children are only counted), which is most of
+    /// a typical app's nodes and most of the time a read takes.
+    fn tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
+        fn walk(el: &core_foundation::base::CFType, id: String, depth: usize, budget: &mut usize, menus: bool) -> Node {
             *budget = budget.saturating_sub(1);
             let f = ax::facts(el);
             let mut node = Node::new(id.clone(), f.role.clone());
             node.title = pick_label(f.title, f.description);
             node.value = value_text(&f.role, f.subrole.as_deref(), f.value);
-            if depth < MAX_DEPTH {
+            let skip = (!menus && f.role == "AXMenu") || depth >= MAX_DEPTH;
+            if skip {
+                node.collapsed = f.children.len(); // at least this many: what is below them was not read
+            } else {
                 for (i, c) in f.children.iter().enumerate() {
-                    if *budget == 0 { break; }
-                    node.children.push(walk(c, child_id(&id, i), depth + 1, budget));
+                    if *budget == 0 {
+                        node.collapsed += f.children.len() - i; // siblings cut by the node budget
+                        break;
+                    }
+                    node.children.push(walk(c, child_id(&id, i), depth + 1, budget, menus));
                 }
             }
             node
         }
         let root = resolve(app, &[])?;
         let mut budget = MAX_NODES;
-        Ok(walk(&root, String::new(), 0, &mut budget))
+        Ok(walk(&root, String::new(), 0, &mut budget, menus))
     }
 
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {

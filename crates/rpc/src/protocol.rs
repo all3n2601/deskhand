@@ -8,7 +8,9 @@ use std::sync::Arc;
 /// 0.2.0: every call except `hello` needs a session (`session.open`); `act` needs a lease.
 /// 0.3.0: `subscribe`/`unsubscribe`; events arrive as `event` notifications (additive).
 /// 0.4.0: `apps` lists the running apps the policy allows (additive).
-pub const PROTOCOL_VERSION: &str = "0.4.0";
+/// 0.5.0: `tree` takes an optional `menus` (default true, the old behaviour); false closes menus on the
+/// server, so they are neither read (macOS) nor sent (additive).
+pub const PROTOCOL_VERSION: &str = "0.5.0";
 
 /// Largest accepted request line, in bytes.
 pub const MAX_LINE: usize = 1 << 20;
@@ -49,7 +51,7 @@ pub fn wire_action(a: &Action) -> Value {
 }
 
 #[derive(Deserialize)]
-struct AppParams { app: String }
+struct TreeParams { app: String, menus: Option<bool> }
 
 #[derive(Deserialize)]
 struct ActParams { app: String, action: WireAction }
@@ -277,8 +279,8 @@ fn session_method<P: Platform>(hub: &mut Hub<P>, sid: &str, id: Value, method: &
     }
     match method {
         "tree" => {
-            let a = parse!(AppParams);
-            reply!(hub.tree(sid, &a.app))
+            let a = parse!(TreeParams);
+            reply!(hub.tree_view(sid, &a.app, a.menus.unwrap_or(true)))
         }
         "act" => {
             let a = parse!(ActParams);
@@ -345,6 +347,29 @@ mod tests {
         }
         let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":1,"method":"nope"}"#);
         assert_eq!(r["error"]["code"], METHOD_NOT_FOUND);
+    }
+
+    #[test]
+    fn tree_can_ask_for_menus_closed_and_the_default_is_everything() {
+        use deskhand_core::Node;
+        let mut t = Node::new("", "AXApplication").with_children(vec![
+            Node::new("", "AXMenuBar").with_children(vec![Node::new("", "AXMenuBarItem").with_title("File").with_children(vec![
+                Node::new("", "AXMenu").with_children(vec![Node::new("", "AXMenuItem").with_title("Open"), Node::new("", "AXMenuItem").with_title("Close")]),
+            ])]),
+            Node::new("", "AXWindow").with_children(vec![Node::new("", "AXButton").with_title("Go"), Node::new("", "AXTextArea")]),
+        ]);
+        t.assign_ids();
+        let mut h = Hub::new(Engine::new(FakePlatform::with_tree("TextEdit", t), Policy::deny(vec![])), Box::new(ManualClock::new(1_000)), Box::new(MemoryLog::new()));
+        let mut c = ConnState::default();
+        call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":0,"method":"session.open","params":{"name":"t"}}"#);
+        let all = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":1,"method":"tree","params":{"app":"TextEdit"}}"#);
+        let node: Node = serde_json::from_value(all["result"].clone()).unwrap();
+        assert!(node.find_by_id("0.0.0.0").is_some(), "no `menus` param means the full tree, as before");
+        let closed = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":2,"method":"tree","params":{"app":"TextEdit","menus":false}}"#);
+        let node: Node = serde_json::from_value(closed["result"].clone()).unwrap();
+        assert!(node.find_by_id("0.0.0.0").is_none());
+        assert_eq!(node.find_by_id("0.0.0").unwrap().collapsed, 2);
+        assert_eq!(node.find_by_id("1.0").unwrap().title, "Go", "ids are unchanged");
     }
 
     #[test]

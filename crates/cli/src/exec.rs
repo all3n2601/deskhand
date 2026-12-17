@@ -38,10 +38,10 @@ pub fn run<A: Api>(
             }
         }
         Command::Tree { app } => {
-            let tree = api.tree(app)?;
-            // closed menus are most of a typical tree; `--full` keeps them. Ids are the same either way.
-            let tree = if cli.full { tree } else { tree.compact() };
-            let text = tree.render();
+            // closed menus and lines that say nothing are most of a typical tree; `--full` keeps them all.
+            // Ids are the same either way.
+            let tree = api.tree_view(app, cli.full)?;
+            let text = if cli.full { tree.render() } else { tree.render_view() };
             let json = serde_json::to_string(&tree).unwrap_or_default();
             if cli.json {
                 writeln!(out, "{json}").map_err(io_err)?;
@@ -88,7 +88,7 @@ fn render_outcome(o: &deskhand_core::Outcome, json: bool) -> String {
     }
     s.push(')');
     if let (Some(b), Some(a)) = (&o.before, &o.after) {
-        s.push_str(&format!("\n  before: {b:?}\n  after:  {a:?}"));
+        s.push_str(&format!("\n  before: {}\n  after:  {}", deskhand_core::quote(b), deskhand_core::quote(a)));
     }
     s
 }

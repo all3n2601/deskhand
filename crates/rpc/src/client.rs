@@ -154,6 +154,12 @@ fn decode_error(e: &Value) -> ErrorCode {
 impl Api for Client {
     fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { self.typed("tree", json!({"app": app})) }
 
+    fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
+        let t: Node = self.typed("tree", json!({"app": app, "menus": menus}))?;
+        // a daemon older than 0.5.0 ignores `menus` and sends everything: close them here
+        Ok(if menus { t } else { t.compact() })
+    }
+
     /// Takes the lease on first use and retakes it once if it expired. The lease
     /// is held until `release` or until this client disconnects.
     fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {

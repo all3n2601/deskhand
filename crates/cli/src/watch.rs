@@ -27,8 +27,8 @@ pub fn format_event(e: &Event, json: bool) -> String {
     let mut s = format!("{kind} {}", e.app);
     if let Some(id) = &e.id { s.push_str(&format!(" [{id}]")); }
     if let Some(r) = &e.role { s.push_str(&format!(" {r}")); }
-    if let Some(t) = &e.title { s.push_str(&format!(" {t:?}")); }
-    if let Some(v) = &e.value { s.push_str(&format!(" = {v:?}")); }
+    if let Some(t) = &e.title { s.push_str(&format!(" {}", deskhand_core::quote(t))); }
+    if let Some(v) = &e.value { s.push_str(&format!(" = {}", deskhand_core::quote(v))); }
     s
 }
 
