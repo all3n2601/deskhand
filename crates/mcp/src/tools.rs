@@ -26,7 +26,7 @@ pub fn list() -> Value {
                 "max_depth": {"type": "integer", "minimum": 0, "description": "Only show elements this many levels below the app root"},
                 "max_lines": {"type": "integer", "minimum": 1, "description": "Cut the output after this many lines (default 400)"},
                 "query": {"type": "string", "description": "Only show lines containing this text (case-insensitive). Ids are the same as in a full read."},
-                "include_menus": {"type": "boolean", "description": "Show the contents of menus. By default each menu is closed and shown as `AXMenu (+N hidden)`, which is most of a typical tree; its id still works, and this reads the items."}
+                "include_menus": {"type": "boolean", "description": "Show everything: the contents of menus and elements scrolled out of view. By default each menu is closed (`AXMenu (+N hidden)`) and what is off-screen is left out, with a `(+N hidden)` on its parent; ids are the same either way."}
             }, "required": ["app"]},
             "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false}
         },
