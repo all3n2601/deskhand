@@ -1,0 +1,58 @@
+#!/bin/bash
+# Build, sign and (optionally) notarize the macOS binaries.
+#
+#   DESKHAND_SIGN_IDENTITY="Developer ID Application: Name (TEAMID)" \
+#   DESKHAND_NOTARY_PROFILE=deskhand-notary \
+#   scripts/release-macos.sh
+#
+# DESKHAND_SIGN_IDENTITY   what `security find-identity -v -p codesigning` prints. "-" signs ad hoc, which
+#                          only proves the script works; such a build is not for distribution.
+# DESKHAND_NOTARY_PROFILE  a keychain profile made once with `xcrun notarytool store-credentials`.
+#                          Unset = sign but do not notarize.
+# DESKHAND_UNIVERSAL=0     build only for this machine's architecture (default: arm64 + x86_64 in one file).
+#
+# Output: dist/deskhand-<version>-macos.zip and its .sha256. See docs/releasing.md.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+IDENTITY="${DESKHAND_SIGN_IDENTITY:?set DESKHAND_SIGN_IDENTITY (use - for an ad-hoc test signature)}"
+VERSION="$(cargo pkgid -p deskhand-cli | sed 's/.*[#@]//')"
+BINS=(deskhand deskhand-browser-host)
+OUT="dist/stage"
+rm -rf dist && mkdir -p "$OUT"
+
+if [ "${DESKHAND_UNIVERSAL:-1}" = "1" ]; then
+  for t in aarch64-apple-darwin x86_64-apple-darwin; do
+    rustup target add "$t" >/dev/null
+    cargo build --release --locked -p deskhand-cli --target "$t"
+  done
+  for b in "${BINS[@]}"; do
+    lipo -create -output "$OUT/$b" "target/aarch64-apple-darwin/release/$b" "target/x86_64-apple-darwin/release/$b"
+  done
+else
+  cargo build --release --locked -p deskhand-cli
+  for b in "${BINS[@]}"; do cp "target/release/$b" "$OUT/$b"; done
+fi
+
+# Hardened runtime and a secure timestamp are what notarization requires. The identifier is fixed so the
+# Accessibility and Screen Recording permissions a person grants stay attached across updates.
+for b in "${BINS[@]}"; do
+  codesign --force --timestamp --options runtime --identifier "dev.deskhand.$b" --sign "$IDENTITY" "$OUT/$b"
+  codesign --verify --strict --verbose=2 "$OUT/$b"
+done
+
+ZIP="dist/deskhand-$VERSION-macos.zip"
+ditto -c -k --keepParent "$OUT" "$ZIP"
+
+if [ -n "${DESKHAND_NOTARY_PROFILE:-}" ]; then
+  if [ "$IDENTITY" = "-" ]; then echo "refusing to notarize an ad-hoc signature" >&2; exit 1; fi
+  xcrun notarytool submit "$ZIP" --keychain-profile "$DESKHAND_NOTARY_PROFILE" --wait
+  # A bare executable cannot carry a stapled ticket; Gatekeeper finds it online. Check it is accepted:
+  spctl --assess --type execute --verbose=2 "$OUT/deskhand" || true
+else
+  echo "signed, NOT notarized (DESKHAND_NOTARY_PROFILE is unset)" >&2
+fi
+
+( cd dist && shasum -a 256 "$(basename "$ZIP")" > "$(basename "$ZIP").sha256" )
+echo "built $ZIP"
+codesign -dv --verbose=2 "$OUT/deskhand" 2>&1 | grep -E "Identifier|Authority|TeamIdentifier|flags|Timestamp" || true
