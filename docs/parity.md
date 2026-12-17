@@ -1,0 +1,74 @@
+# Parity: Munim Computer Use vs deskhand-mcp vs deskhand
+
+The first column is Munim's tool list at release 0.18.0 (`docs/parity/munim-0.18.0-tools.txt`, read from his `windows-linux/src/tools.rs`; 42 tools, 21 desktop and 21 browser). The second says whether `deskhand-mcp` (our Swift fork, 56 tools) has an equivalent, judged by name. The third is this engine (the native MCP tools are `list_apps`, `read_tree`, `press`, `append_text`, `set_value`, `watch_events`, `doctor`, `metrics`; `--legacy-names` serves four `deskhand-mcp` names).
+
+Two tests keep this page honest: every Munim tool and every native deskhand tool must appear in it (`crates/mcp/tests/parity.rs`), and our tool list is snapshotted so its text cannot change unnoticed. The ids in the last column are work packages in [roadmap.md](roadmap.md).
+
+Status: **have** = equivalent, **partial** = part of it, **missing** = nothing yet, **not planned** = a decision, with the reason.
+
+## Desktop tools
+| Munim tool | deskhand-mcp | deskhand status | What we have, what is missing | Roadmap |
+|---|---|---|---|---|
+| `list_apps` | yes | partial | names only; no bundle id, pid, window count, frontmost | R3.5 |
+| `get_app_state` | yes | have | `read_tree`: compact view, `query`, closed menus, off-screen skipped, row folding. Missing: dialog-first scoping, Electron opt-in, deltas | R2.1, R2.2, R2.7 |
+| `click` | yes | partial | `press` by id (accessibility). No coordinate click, double click | R1.3 |
+| `type_text` | yes | partial | `append_text` and `set_value` (verified). No typing at the caret | R1.2 |
+| `press_key` | yes | missing |  | R1.2 |
+| `scroll` | yes | missing |  | R1.1, R1.3 |
+| `activate_app` | yes | missing |  | R3.5 |
+| `launch_app` | yes (as `open_app`) | missing |  | R3.5 |
+| `screenshot` | yes | missing |  | R2.5 |
+| `list_displays` | yes | missing |  | R3.6 |
+| `right_click` | yes | missing |  | R1.1, R1.3 |
+| `drag` | yes | missing |  | R1.3 |
+| `set_value` | yes | have | `set_value`: replace and read back (macOS, Windows; Linux and the browser say unsupported) | R1.5 |
+| `zoom` | yes | missing |  | R2.5 |
+| `hover` | yes | missing |  | R1.3 |
+| `point_at` | no | not planned | a visual pointer overlay; low value for task success | R7 (P3) |
+| `wait` | yes | missing |  | R3.1, R3.2 |
+| `run_steps` | yes | missing |  | R3.4 |
+| `select_text` | yes | missing |  | R1.1 |
+| `clipboard_read` | yes | missing |  | R3.7 |
+| `clipboard_write` | yes | missing |  | R3.7 |
+
+## Browser tools
+Until these are built, `deskhand-mcp` stays the browser path (said in every doc). Our browser support today is the page tree, press and append on the current Chrome tab through the extension; Firefox and Zen are written but not verified in a real browser.
+
+| Munim tool | deskhand-mcp | deskhand status | What we have | Roadmap |
+|---|---|---|---|---|
+| `browser_open_tab` | yes | missing |  | R6.1 |
+| `browser_list_tabs` | yes | missing |  | R6.1 |
+| `browser_use_tab` | yes | missing |  | R6.1 |
+| `browser_release_tab` | yes | missing |  | R6.1 |
+| `browser_select_tab` | yes | missing |  | R6.1 |
+| `browser_close_tab` | yes | missing |  | R6.1 |
+| `browser_snapshot` | yes | partial | `read_tree` on the current Chrome page | R6.2 |
+| `browser_read` | yes | partial | `read_tree` on the current Chrome page | R6.2 |
+| `browser_screenshot` | yes | missing |  | R6.2 |
+| `browser_page_errors` | yes | missing |  | R6.3 |
+| `browser_click` | yes | partial | `press` on the current Chrome page | R6.3 |
+| `browser_hover` | yes | missing |  | R6.3 |
+| `browser_type` | yes | partial | `append_text` on the current Chrome page | R6.3 |
+| `browser_fill` | yes | partial | `append_text` only (no replace in the browser) | R6.3 |
+| `browser_select_option` | yes | missing |  | R6.3 |
+| `browser_upload_file` | yes | missing |  | R6.3 |
+| `browser_request_credentials` | yes | missing |  | R6.4 |
+| `browser_press_key` | yes | missing |  | R6.3 |
+| `browser_handle_dialog` | yes | missing |  | R6.3 |
+| `browser_close_all_tabs` | yes | missing |  | R6.1 |
+| `browser_navigate` | yes | missing |  | R6.1 |
+
+**Tally against Munim's 42:** 2 have, 8 partial, 31 missing, 1 not planned.
+
+## What deskhand has that Munim's tool list does not
+| deskhand | What it is |
+|---|---|
+| `watch_events` | wait for accessibility change events instead of polling |
+| `metrics` | counters: reads, bytes, actions, verify failures, focus steals, heals, restores |
+| `doctor` | permissions and environment checks |
+| daemon: sessions, leases, audit log, per-session policy | several agents on one desktop without colliding, and a record of what each did |
+| self-heal | a stale id is re-found by role, title and ancestors, or refused |
+| focus protection | late steals detected, told to the session, handed back when safe ([focus.md](focus.md)) |
+| trace, replay, eval, workflows, watchers, plugins | deterministic replay and an extension point (see [plugins.md](plugins.md), [eval.md](eval.md)) |
+| typed results (`Node`, `Outcome`) | the text a model reads is rendered at the edge; SDKs and replay use the types |
+

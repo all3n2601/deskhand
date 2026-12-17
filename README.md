@@ -73,9 +73,10 @@ Flags: `--json`, `--metrics` (counters to stderr), `--allow a,b`, `--deny a,b`. 
 
 ## Credits
 
-deskhand is a separate project with its own design. The product space and some platform behavior were informed by
-[munim-computer-use](https://github.com/munimtechnologies/munim-computer-use) by Munim Technologies (Apache-2.0).
-No code from that project is included yet. If any is added, it will keep their LICENSE and NOTICE, mark changed files, and be named in the file header and here. See "Sourcing and licensing" in PLAN.md.
+deskhand is a separate project with its own design and its own code. The product space and several platform behaviours were learned by reading
+[munim-computer-use](https://github.com/munimtechnologies/munim-computer-use) by Munim Technologies (Apache-2.0),
+its fork `deskhand-mcp`, and (through them) ideas credited there to `arc-cua` (MIT). **No code from any of them is included.**
+If any is ever added, it keeps its licence and NOTICE, changed files are marked, and it is named in the file header and in [NOTICE](NOTICE). The rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
