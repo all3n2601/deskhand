@@ -32,7 +32,7 @@ The program talks JSON-RPC 2.0, one message per line on stdin/stdout (**stdout i
 `permissions` is a closed set: `read_tree` (may call `kernel.tree`), `act` (may call `kernel.act`; the kernel takes the lease) and `subscribe_events` (may call `kernel.subscribe`, then receives `event` notifications for that app). An unknown permission makes the manifest invalid.
 
 - A plugin gets **requested AND granted**. The manifest only *asks*; you grant at daemon start: `deskhand daemon --plugins DIR --grant word-count=read_tree`. No grant means no kernel access: every call is refused and the refusal is written to the audit log (`plugin.denied`). Granting more than a manifest requests changes nothing.
-- `apps` narrows a plugin to some apps. A plugin's session can never exceed the daemon's own policy, and it can never leave the apps its manifest names.
+- `apps` lists the apps a plugin may touch. **A manifest without `apps` gets none**; write `"apps": ["*"]` to say "whatever the daemon's own policy allows" (the bundled `workflows` and `watchers` plugins do, since they act on apps the user names). A plugin's session can never exceed the daemon's own policy, and it can never leave the apps its manifest names.
 - Everything a plugin does through the kernel is audited under its own session (`plugin:<name>`) and respects leases, like any client. `plugin.call` is recorded under the caller's session by plugin and tool name only, never the arguments.
 - A plugin runs with a near-empty environment (`PATH` and `DESKHAND_PLUGIN` only; no tokens or other variables from the daemon) in its own directory, one tool call at a time, with a 30 s limit per call.
 

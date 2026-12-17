@@ -17,6 +17,10 @@ pub struct Selector {
     pub title: String,
     #[serde(default)]
     pub nth: usize,
+    /// How many look-alikes there were when this was recorded. If the count differs when it runs, "the
+    /// nth" may be a different element, so the step is refused. Absent in workflows saved before this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,11 +53,11 @@ fn matches<'a>(tree: &'a Node, sel: &Selector, out: &mut Vec<&'a Node>) {
 
 fn selector_for(tree: &Node, id: &str) -> Option<Selector> {
     let node = tree.find_by_id(id)?;
-    let probe = Selector { role: node.role.clone(), title: node.title.clone(), nth: 0 };
+    let probe = Selector { role: node.role.clone(), title: node.title.clone(), nth: 0, count: None };
     let mut all = vec![];
     matches(tree, &probe, &mut all);
     let nth = all.iter().position(|n| n.id == node.id)?;
-    Some(Selector { nth, ..probe })
+    Some(Selector { nth, count: Some(all.len()), ..probe })
 }
 
 fn placeholders(text: &str) -> Vec<String> {
@@ -196,6 +200,12 @@ pub fn run(w: &Workflow, args: &BTreeMap<String, String>, api: &mut dyn Api) -> 
             fail(&mut results, format!("no {} {:?} #{} on screen in {app} ({} with that role and title)", target.role, target.title, target.nth, found.len()));
             return Ok(RunReport { completed: false, results });
         };
+        if target.count.is_some_and(|c| c != found.len()) {
+            fail(&mut results, format!(
+                "{} {:?} in {app}: {} look-alikes now, {} when recorded, so #{} may be a different element; not acting",
+                target.role, target.title, found.len(), target.count.unwrap_or(0), target.nth));
+            return Ok(RunReport { completed: false, results });
+        }
         let action = match step {
             Step::Click { .. } => Action::Click(ElementId(node.id.clone())),
             Step::AppendText { text, .. } => Action::AppendText(ElementId(node.id.clone()), fill(text, args)),

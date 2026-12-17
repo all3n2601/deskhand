@@ -12,7 +12,7 @@ pub fn run_eval(cli: &Cli) -> Result<(), String> {
         for r in &report.results {
             if let Some(t) = &r.trace {
                 let name = format!("{}.{}.jsonl", r.agent, r.task.replace('@', "-"));
-                std::fs::write(Path::new(dir).join(name), t.to_jsonl()).map_err(|e| format!("cannot write trace: {e}"))?;
+                t.write_private(&Path::new(dir).join(name)).map_err(|e| format!("cannot write trace: {e}"))?;
             }
         }
     }

@@ -107,12 +107,19 @@ impl<P: Platform> Engine<P> {
 
     /// Daemon-level policy check (counts a block). Used by callers that go around `tree`/`act`.
     pub fn check(&mut self, app: &str) -> Result<(), ErrorCode> {
-        if self.policy.allows(app) {
+        if self.permits(&self.policy, app) {
             Ok(())
         } else {
             self.metrics.policy_blocks += 1;
             Err(ErrorCode::PolicyBlocked)
         }
+    }
+
+    /// Whether `policy` lets this app through, judged on every name the app goes by.
+    pub fn permits(&self, policy: &Policy, app: &str) -> bool {
+        let aliases = self.platform.aliases(app);
+        let names: Vec<&str> = std::iter::once(app).chain(aliases.iter().map(String::as_str)).collect();
+        policy.allows_any(&names)
     }
 
     pub fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { self.tree_view(app, true) }
@@ -204,7 +211,8 @@ impl<P: Platform> Engine<P> {
     /// name it could not use.
     pub fn apps(&mut self) -> Result<Vec<String>, ErrorCode> {
         let mut names = self.platform.apps()?;
-        names.retain(|n| self.policy.allows(n)); // a listing is not an attempt, so no block is counted
+        let policy = self.policy.clone();
+        names.retain(|n| self.permits(&policy, n)); // a listing is not an attempt, so no block is counted
         names.sort();
         names.dedup();
         Ok(names)
@@ -300,6 +308,24 @@ mod heal_tests {
         e.set_actor("a");
         e.act("App", &click("0.0")).unwrap();
         assert_eq!(e.metrics.heal_reads, 1, "forgotten when the session closed");
+    }
+
+    #[test]
+    fn a_deny_written_with_the_display_name_blocks_access_by_the_process_name() {
+        // `MSTeams` is the process; `Microsoft Teams` is what the user wrote in the deny list
+        let p = FakePlatform::new("MSTeams").with_alias("Microsoft Teams");
+        let mut e = Engine::new(p, Policy::deny(vec!["Microsoft Teams".into()]));
+        assert_eq!(e.tree("MSTeams").unwrap_err(), ErrorCode::PolicyBlocked);
+        assert_eq!(e.act("MSTeams", &click("0.0")).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert_eq!(e.metrics.policy_blocks, 2);
+        assert!(e.apps().unwrap().is_empty(), "and it is not offered");
+    }
+
+    #[test]
+    fn an_allow_written_with_the_display_name_lets_the_process_name_through() {
+        let p = FakePlatform::new("zen").with_alias("Zen");
+        let mut e = Engine::new(p, Policy::allow_only(vec!["Zen".into()]));
+        assert!(e.tree("zen").is_ok());
     }
 
     #[test]

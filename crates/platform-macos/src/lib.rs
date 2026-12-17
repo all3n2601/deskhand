@@ -260,9 +260,9 @@ fn parse_front(asn: &str, info: &str) -> Option<String> {
     Some(format!("{name} [{asn}]"))
 }
 
-/// Executable name of a process, from its path (what `ps -c` prints, without starting `ps`).
+/// Full path of a process's executable.
 #[cfg(target_os = "macos")]
-fn exe_name(pid: i32) -> Option<String> {
+fn exe_path(pid: i32) -> Option<String> {
     extern "C" {
         fn proc_pidpath(pid: std::ffi::c_int, buffer: *mut std::ffi::c_void, buffersize: u32) -> std::ffi::c_int;
     }
@@ -270,8 +270,21 @@ fn exe_name(pid: i32) -> Option<String> {
     // SAFETY: proc_pidpath writes at most `buffersize` bytes into `buf`.
     let n = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
     if n <= 0 { return None; }
-    let path = std::str::from_utf8(&buf[..n as usize]).ok()?;
-    std::path::Path::new(path).file_name().map(|f| f.to_string_lossy().into_owned())
+    std::str::from_utf8(&buf[..n as usize]).ok().map(String::from)
+}
+
+/// Executable name of a process, from its path (what `ps -c` prints, without starting `ps`).
+#[cfg(target_os = "macos")]
+fn exe_name(pid: i32) -> Option<String> {
+    std::path::Path::new(&exe_path(pid)?).file_name().map(|f| f.to_string_lossy().into_owned())
+}
+
+/// Names of the app bundles an executable sits inside, outermost first:
+/// `/Applications/Microsoft Teams.app/Contents/MacOS/MSTeams` -> `["Microsoft Teams"]`. This is the name
+/// a person gives the app, and it can differ from the process name.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn bundle_names(path: &str) -> Vec<String> {
+    path.split('/').filter_map(|c| c.strip_suffix(".app")).filter(|n| !n.is_empty()).map(String::from).collect()
 }
 
 /// The frontmost app as `name [pid N]`, read from the accessibility server in well under a millisecond.
@@ -566,6 +579,13 @@ impl Platform for MacPlatform {
 
     fn frontmost(&self) -> Option<String> { frontmost_app() }
 
+    /// The names on the app's bundle, so a rule written with the name a person uses also covers the
+    /// process (a deny on `Microsoft Teams` must stop `MSTeams`).
+    fn aliases(&self, app: &str) -> Vec<String> {
+        let Some(path) = pid_of(app).and_then(exe_path) else { return vec![] };
+        bundle_names(&path).into_iter().filter(|n| n != app).collect()
+    }
+
     fn diagnostics(&self) -> Vec<Check> {
         let ax_ok = ax::trusted();
         let sr_ok = ax::screen_recording();
@@ -627,6 +647,18 @@ mod tests {
         assert_eq!(parse_front("ASN:0x0-0x1:", "").as_deref(), Some("? [ASN:0x0-0x1:]"));
         assert_eq!(parse_front("", "x"), None);
         assert_eq!(parse_front("garbage", "x"), None);
+    }
+
+    #[test]
+    fn bundle_names_come_from_the_app_folders_in_the_path() {
+        assert_eq!(bundle_names("/Applications/Microsoft Teams.app/Contents/MacOS/MSTeams"), ["Microsoft Teams"]);
+        assert_eq!(
+            bundle_names("/Applications/Zen.app/Contents/Frameworks/Zen Helper.app/Contents/MacOS/Zen Helper"),
+            ["Zen", "Zen Helper"],
+        );
+        assert!(bundle_names("/usr/bin/true").is_empty());
+        assert!(bundle_names("/tmp/.app/x").is_empty(), "an empty name is not a name");
+        assert_eq!(bundle_names("/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"), ["Finder"]);
     }
 
     #[test]

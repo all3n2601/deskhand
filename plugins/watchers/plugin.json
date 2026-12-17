@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "protocol": 1,
   "command": ["./deskhand-plugin-watchers"],
+  "apps": ["*"],
   "permissions": ["subscribe_events", "read_tree", "act"],
   "tools": [
     {"name": "add", "description": "Add a rule: {rule: {name, app, kinds?, contains?, cooldown_ms?, then: {do: \"log\"} | {do: \"workflow\", workflow, params?}}}"},

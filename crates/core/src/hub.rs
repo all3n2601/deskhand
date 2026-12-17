@@ -81,7 +81,8 @@ impl<P: Platform> Hub<P> {
     }
 
     fn check_session_policy(&mut self, sid: &str, app: &str) -> Result<(), ErrorCode> {
-        if self.session(sid)?.policy.allows(app) {
+        let policy = self.session(sid)?.policy.clone();
+        if self.engine.permits(&policy, app) {
             Ok(())
         } else {
             self.engine.metrics.policy_blocks += 1;
@@ -235,7 +236,7 @@ impl<P: Platform> Hub<P> {
         self.session(sid)?;
         let policy = self.session(sid)?.policy.clone();
         let r = self.engine.apps().map(|mut names| {
-            names.retain(|n| policy.allows(n));
+            names.retain(|n| self.engine.permits(&policy, n));
             names
         });
         self.log(sid, "apps", None, None, code_of(&r));

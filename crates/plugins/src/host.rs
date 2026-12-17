@@ -231,6 +231,16 @@ pub struct PluginHost<P: Platform + Send + 'static> {
     skipped: Mutex<Vec<String>>,
 }
 
+/// The allow-list for a plugin's session. A manifest that names no apps gets none (a plugin only
+/// touches what it declared); `["*"]` is the explicit way to say "whatever the daemon's policy allows".
+fn plugin_allow(apps: &Option<Vec<String>>) -> Option<Vec<String>> {
+    match apps {
+        None => Some(vec![]),
+        Some(v) if v.iter().any(|a| a == "*") => None,
+        Some(v) => Some(v.clone()),
+    }
+}
+
 impl<P: Platform + Send + 'static> PluginHost<P> {
     pub fn new(hub: Arc<Mutex<Hub<P>>>) -> Self {
         Self { hub, running: Mutex::new(HashMap::new()), skipped: Mutex::new(vec![]) }
@@ -279,7 +289,7 @@ impl<P: Platform + Send + 'static> PluginHost<P> {
         let (stdin, stdout) = (child.stdin.take().ok_or("no stdin")?, child.stdout.take().ok_or("no stdout")?);
 
         // A plugin is limited to its declared apps, and can never exceed the daemon's own policy.
-        let policy = Policy::new(m.apps.clone(), vec![]);
+        let policy = Policy::new(plugin_allow(&m.apps), vec![]);
         let session = lock(&self.hub).open_session(&format!("plugin:{}", m.name), policy).map_err(|c| format!("no session: {c}"))?;
         let run = Arc::new(Running {
             manifest: m, granted, session, hub: Arc::clone(&self.hub), child: Mutex::new(child), stdin: Mutex::new(stdin),

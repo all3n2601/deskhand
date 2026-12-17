@@ -747,8 +747,8 @@ mod tests {
         for i in 1..=30 {
             items.push(item(&format!("n{i}"), 50026, &[]));
         }
-        for i in 0..30 {
-            items[i].children = vec![i + 1];
+        for (i, it) in items.iter_mut().enumerate().take(30) {
+            it.children = vec![i + 1];
         }
         let p = UiaPlatform::new(Mock {
             items: Mutex::new(items),
