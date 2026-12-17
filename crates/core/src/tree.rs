@@ -26,9 +26,18 @@ pub const INTERACTIVE_ROLES: &[&str] = &[
     "AXLink", "AXMenuItem", "AXMenuBarItem", "AXMenuButton", "AXComboBox",
 ];
 
-/// `s` in double quotes, escaping only what would break the line: `"`, `\` and control characters.
-/// Unlike Rust's `{:?}`, text is left as it is (a narrow no-break space in a file name stays one
-/// character, not six bytes of `\u{202f}`), so an agent can copy a title back exactly.
+/// Characters that are not printable but are harmless to show as they are: the space separators
+/// (a narrow no-break space is common in macOS file names) and combining accents (macOS file names
+/// are often stored decomposed).
+fn benign(c: char) -> bool {
+    matches!(c, '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{300}'..='\u{36f}')
+}
+
+/// `s` in double quotes, escaping `"`, `\`, control characters and anything that is not printable:
+/// bidi overrides, zero-width characters, line and paragraph separators, the BOM, private-use and
+/// unassigned code points. Titles come from the app (it may be hostile), and those characters can
+/// reorder, hide or fake text in what the model reads. Ordinary text, including accents, CJK, emoji
+/// and the space separators in `benign`, is left as it is, so an agent can copy a title back exactly.
 pub fn quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -39,7 +48,9 @@ pub fn quote(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
-            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c if c.is_control() || (!benign(c) && !c.escape_debug().eq(std::iter::once(c))) => {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
             c => out.push(c),
         }
     }
@@ -387,6 +398,14 @@ mod tests {
         assert_eq!(quote("l1\nl2\t"), "\"l1\\nl2\\t\"");
         assert_eq!(quote("Screenshot 11.47.08\u{202f}PM"), "\"Screenshot 11.47.08\u{202f}PM\"", "unicode stays as it is");
         assert_eq!(quote("\u{7}"), "\"\\u{7}\"");
+        // characters that hide or reorder text are shown as what they are
+        assert_eq!(quote("a\u{202e}b"), "\"a\\u{202e}b\"", "bidi override");
+        assert_eq!(quote("a\u{2028}b"), "\"a\\u{2028}b\"", "line separator");
+        assert_eq!(quote("a\u{200b}b"), "\"a\\u{200b}b\"", "zero-width space");
+        assert_eq!(quote("\u{feff}x"), "\"\\u{feff}x\"", "byte order mark");
+        assert_eq!(quote("a\u{e000}"), "\"a\\u{e000}\"", "private use");
+        // and ordinary text is not
+        assert_eq!(quote("e\u{301} \u{65e5}\u{672c} \u{1f600}"), "\"e\u{301} \u{65e5}\u{672c} \u{1f600}\"");
     }
 
     #[test]
