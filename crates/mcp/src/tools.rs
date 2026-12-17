@@ -346,7 +346,7 @@ fn event_line(e: &Event) -> String {
 }
 
 fn checks_text(cs: &[Check]) -> String {
-    cs.iter().map(|c| format!("[{}] {}: {}", if c.ok { "ok" } else { "FAIL" }, c.name, c.detail)).collect::<Vec<_>>().join("\n")
+    cs.iter().map(Check::line).collect::<Vec<_>>().join("\n")
 }
 
 #[derive(Deserialize)]
@@ -620,4 +620,18 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
         },
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod doctor_text_tests {
+    use super::*;
+
+    #[test]
+    fn the_doctor_tool_shows_the_fix_under_a_failing_check() {
+        let text = checks_text(&[
+            Check::new("accessibility", false, "not granted").with_fix("open System Settings > Privacy & Security > Accessibility"),
+            Check::new("process lookup", true, "ok"),
+        ]);
+        assert_eq!(text, "[FAIL] accessibility: not granted\n       fix: open System Settings > Privacy & Security > Accessibility\n[ok] process lookup: ok");
+    }
 }

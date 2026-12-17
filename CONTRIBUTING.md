@@ -22,7 +22,7 @@ We read other projects to learn; we write our own code.
 4. A real check on a safe app (TextEdit, Finder, Calculator) recorded in `docs/manual-tests.md`; never a private app, and never an app the person is using without asking.
 5. The Linux and Windows CI jobs exercise it, or the PR says exactly why not.
 6. `cargo clippy --workspace --all-targets -- -D warnings` is clean on the stable toolchain; `cargo test --workspace` passes.
-7. Docs and the parity table (`docs/parity.md`) are updated in the same PR; claims about speed or size come with a command that reproduces them.
+7. Docs and the parity table (`docs/parity.md`) are updated in the same PR (a change to a tool also regenerates `docs/tools.md`: `UPDATE_SNAPSHOTS=1 cargo test -p deskhand-mcp`, and adds a line to `CHANGELOG.md`); claims about speed or size come with a command that reproduces them.
 8. Security-review findings are fixed in the same PR.
 
 The plan these rules serve is [docs/roadmap.md](docs/roadmap.md).

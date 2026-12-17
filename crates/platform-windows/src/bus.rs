@@ -333,7 +333,8 @@ mod live {
                 Check::new("applications visible", apps.is_ok(), match apps {
                     Ok(n) => n,
                     Err(e) => e.to_string(),
-                }),
+                })
+                .with_fix("run deskhand from the signed-in interactive desktop (not an SSH session or a service), then run `deskhand doctor` again"),
             ]
         }
 
@@ -641,7 +642,8 @@ mod live {
         fn diagnostics(&self) -> Vec<Check> {
             match Bus::connect() {
                 Ok(b) => b.diagnostics(),
-                Err(e) => vec![Check::new("ui automation", false, e)],
+                Err(e) => vec![Check::new("ui automation", false, e)
+                    .with_fix("UI Automation is built into Windows: run deskhand from the signed-in interactive desktop (not an SSH session or a service)")],
             }
         }
         fn watch(&self, app: &str, sink: RawSink) -> Result<Box<dyn FnOnce() + Send>, ErrorCode> {

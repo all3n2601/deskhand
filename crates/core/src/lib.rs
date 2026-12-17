@@ -27,7 +27,7 @@ pub use hub::{Hub, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
 pub use metrics::Metrics;
 pub use capability::{base64, CapResult, Capability, ClipboardMode, Image};
 pub use keys::{parse_chord, Chord, Key, Mods, Named};
-pub use outcome::{Check, Outcome};
+pub use outcome::{settings_url, Check, Outcome};
 pub use policy::Policy;
 pub use tree::{child_id, Bounds, parse_path, quote, snippet, Node, INTERACTIVE_ROLES};
 

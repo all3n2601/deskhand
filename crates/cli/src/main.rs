@@ -1,6 +1,7 @@
 mod args;
 mod evalcmd;
 mod exec;
+mod fix;
 mod watch;
 
 use args::{Cli, Command};

@@ -38,3 +38,15 @@ The workflow has three jobs so that each holds only what it needs. **build** com
 - **Not tested:** notarization, the universal (two-architecture) build, the GitHub workflow, and anything with a `Developer ID Application` certificate, because none exists on this machine yet.
 - A bare command-line binary cannot have a notarization ticket stapled to it; Gatekeeper checks Apple's servers instead. Shipping a `.pkg` or `.dmg` would allow stapling and is a later option.
 - **Windows** needs its own certificate (an EV or Azure Trusted Signing identity). That is a separate purchase and is not set up.
+
+## npm launcher and MCP registry entry (unpublished scaffolds)
+`npm/` holds a skeleton for `npx deskhand mcp` and `npm/server.json` an entry for the MCP registry. **Neither is published, and nothing in this repository publishes them.** `npm/package.json` is marked `"private": true` so `npm publish` refuses until the owner removes that on purpose.
+
+How the launcher works: `npm install` runs `lib/postinstall.js`, which downloads `deskhand-<version>-macos.zip` and its `.sha256` from the GitHub release `v<version>` of this repository (the only host it will use, over HTTPS), compares the SHA-256, and **refuses to install on any mismatch** (also for a missing, empty or mislabelled checksum). Only then does it unpack the binary into `vendor/macos/deskhand`. `bin/deskhand.js` finds that binary and runs it with the same arguments, stdio and exit code; `DESKHAND_BIN` points it at a binary you built yourself. Only macOS has a signed release today: other platforms get a message that says to build from source. The tests (`cd npm && npm test`, Node 18 or later, no dependencies, no network) simulate the download with in-memory files.
+
+What the owner must do before it can be used:
+1. Cut a signed release (above) so a `deskhand-<version>-macos.zip` and `.sha256` exist at `v<version>`; set the same version in `npm/package.json` and `npm/server.json` (`packages[0].version` too).
+2. Reserve the name: `deskhand` may already be taken on npm. If it is, use a scoped name and change `name`, `mcpName` and `identifier` together.
+3. Remove `"private": true`, sign in with `npm login`, and `npm publish` from `npm/`.
+4. Publish the registry entry from `npm/` with `mcp-publisher login github` then `mcp-publisher publish`. The registry checks that the published npm package's `mcpName` equals `server.json`'s `name` (`io.github.all3n2601/deskhand`, which GitHub login for that account can prove).
+5. Not done at all: Homebrew tap, winget, a Docker image for a headless desktop (roadmap R8.2, R8.3). A Linux or Windows release has to exist first for the launcher to fetch.

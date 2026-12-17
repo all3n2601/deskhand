@@ -17,7 +17,8 @@ pub enum Command {
     /// `browser install` / `browser uninstall`
     Browser { install: bool },
     Replay { file: String },
-    Doctor,
+    /// `doctor [--fix]`: `--fix` opens the System Settings pane for each failing permission (macOS).
+    Doctor { fix: bool },
     Watch { app: String },
     Tree { app: String },
     Press { app: String, id: String },
@@ -116,7 +117,7 @@ USAGE:
   deskhand mcp [--daemon | --socket <path>] [--allow a,b] [--deny a,b] [--legacy-names] [--clipboard read|write|both]
   deskhand eval [--json] [--traces <dir>]
   deskhand replay <trace.jsonl>
-  deskhand doctor
+  deskhand doctor [--fix]
   deskhand tree <app> [--json]
   deskhand watch <app> [--kinds k1,k2] [--count N] [--for SECONDS] [--json]
   deskhand press <app> <element-id>
@@ -127,6 +128,7 @@ OPTIONS:
   --kinds a,b      watch: value_changed, title_changed, focus_changed, window_created, element_destroyed
   --count N        watch: exit after N events
   --for SECONDS    watch: exit after this long
+  --fix            doctor: open System Settings at each permission that is missing (macOS)
   --metrics        print counters (reads, bytes, focus steals ...) to stderr
   --allow a,b      only these apps may be touched
   --deny a,b       never touch these apps (wins over --allow)
@@ -167,6 +169,7 @@ fn list(v: &str) -> Vec<String> {
 pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut json = false;
     let mut metrics = false;
+    let mut fix = false;
     let mut allow = None;
     let mut deny = vec![];
     let mut role = None;
@@ -204,6 +207,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         match a.as_str() {
             "--json" => json = true,
             "--metrics" => metrics = true,
+            "--fix" => fix = true,
             "-h" | "--help" => pos.insert(0, "help".into()),
             "--allow" => allow = Some(list(it.next().ok_or("--allow needs a value")?)),
             "--deny" => deny = list(it.next().ok_or("--deny needs a value")?),
@@ -267,7 +271,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         Some("eval") => { need(1, "deskhand eval [--json] [--traces <dir>]")?; Command::Eval }
         Some("replay") => { need(2, "deskhand replay <trace.jsonl>")?; Command::Replay { file: pos[1].clone() } }
         Some("audit") => { need(1, "deskhand audit [--audit <path>]")?; Command::Audit }
-        Some("doctor") => { need(1, "deskhand doctor")?; Command::Doctor }
+        Some("doctor") => { need(1, "deskhand doctor [--fix]")?; Command::Doctor { fix } }
         Some("watch") => { need(2, "deskhand watch <app> [--kinds ..] [--count N] [--for SECONDS]")?; Command::Watch { app: pos[1].clone() } }
         Some("tree") => { need(2, "deskhand tree <app> [--json] [--full]")?; Command::Tree { app: pos[1].clone() } }
         Some("press") => {
@@ -286,6 +290,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         },
         Some(other) => return Err(format!("unknown command {other}")),
     };
+    if fix && !matches!(command, Command::Doctor { .. }) {
+        return Err("--fix only applies to `doctor`".into());
+    }
     if full && !matches!(command, Command::Tree { .. }) {
         return Err("--full only applies to `tree`".into());
     }
@@ -339,7 +346,9 @@ mod tests {
 
     #[test]
     fn parses_each_command() {
-        assert_eq!(p("doctor").unwrap().command, Command::Doctor);
+        assert_eq!(p("doctor").unwrap().command, Command::Doctor { fix: false });
+        assert_eq!(p("doctor --fix").unwrap().command, Command::Doctor { fix: true });
+        assert!(p("tree TextEdit --fix").is_err(), "--fix belongs to doctor");
         assert_eq!(p("tree TextEdit").unwrap().command, Command::Tree { app: "TextEdit".into() });
         assert_eq!(
             p("press TextEdit 0.0").unwrap().command,

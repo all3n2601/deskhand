@@ -1379,6 +1379,34 @@ fn act_ax(app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
     }
 }
 
+/// The `doctor` lines for the macOS backend, from what was observed. Separate from the system calls so the
+/// text (what a person is told to do) is tested on every OS.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the macOS impl calls it; the tests run everywhere
+fn doctor_checks(ax_ok: bool, sr_ok: bool, front: Option<&str>, lookup: bool) -> Vec<Check> {
+    let shortcut = |name: &str| format!("shortcut: `deskhand doctor --fix`, or `open \"{}\"`", deskhand_core::settings_url(name).unwrap_or_default());
+    vec![
+        Check::new("accessibility", ax_ok,
+            if ax_ok { "granted".to_string() } else {
+                "not granted: System Settings > Privacy & Security > Accessibility, add the app running deskhand".to_string()
+            })
+            .with_fix(format!("open System Settings > Privacy & Security > Accessibility, click +, add the app that runs deskhand (your terminal, or the MCP client that launched it) and switch it on, then restart that app; {}", shortcut("accessibility"))),
+        Check::new("screen recording", sr_ok,
+            if sr_ok { "granted".to_string() } else {
+                "not granted (only needed for screenshots): System Settings > Privacy & Security > Screen Recording".to_string()
+            })
+            .with_fix(format!("open System Settings > Privacy & Security > Screen Recording and switch on the app that runs deskhand, then restart that app; {}", shortcut("screen recording"))),
+        Check::new("focus detection", front.is_some(),
+            match front {
+                Some(name) => format!("frontmost app is {name:?}"),
+                None => "could not read the frontmost app; focus-steal counts would be blind".to_string(),
+            })
+            .with_fix("grant Accessibility first (see the accessibility check), then run `deskhand doctor` again; if it still fails, log out and back in"),
+        Check::new("process lookup", lookup,
+            if lookup { "ok".to_string() } else { "could not find a Finder process".to_string() })
+            .with_fix("Finder is not running: open it with `open -a Finder` and run `deskhand doctor` again"),
+    ]
+}
+
 #[cfg(target_os = "macos")]
 impl Platform for MacPlatform {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.tree_view(app, true) }
@@ -1506,23 +1534,7 @@ impl Platform for MacPlatform {
         let sr_ok = ax::screen_recording();
         let lookup = pid_of("Finder").is_some();
         let front = frontmost_app();
-        vec![
-            Check::new("accessibility", ax_ok,
-                if ax_ok { "granted".into() } else {
-                    "not granted: System Settings > Privacy & Security > Accessibility, add the app running deskhand".to_string()
-                }),
-            Check::new("screen recording", sr_ok,
-                if sr_ok { "granted".into() } else {
-                    "not granted (only needed for screenshots, which arrive later): System Settings > Privacy & Security > Screen Recording".to_string()
-                }),
-            Check::new("focus detection", front.is_some(),
-                match &front {
-                    Some(name) => format!("frontmost app is {name:?}"),
-                    None => "could not read the frontmost app; focus-steal counts would be blind".to_string(),
-                }),
-            Check::new("process lookup", lookup,
-                if lookup { "ok".into() } else { "could not find a Finder process".to_string() }),
-        ]
+        doctor_checks(ax_ok, sr_ok, front.as_deref(), lookup)
     }
 }
 
@@ -1538,6 +1550,27 @@ impl Platform for MacPlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_failing_doctor_check_says_what_to_do() {
+        let cs = doctor_checks(false, false, None, false);
+        assert_eq!(cs.len(), 4);
+        for c in &cs {
+            assert!(!c.ok);
+            assert!(c.fix.as_deref().is_some_and(|f| !f.is_empty()), "{} has no fix", c.name);
+        }
+        let ax = cs.iter().find(|c| c.name == "accessibility").unwrap().fix.clone().unwrap();
+        assert!(ax.contains("System Settings > Privacy & Security > Accessibility"), "{ax}");
+        assert!(ax.contains("Privacy_Accessibility"), "{ax}");
+        let sr = cs.iter().find(|c| c.name == "screen recording").unwrap().fix.clone().unwrap();
+        assert!(sr.contains("Privacy & Security > Screen Recording") && sr.contains("Privacy_ScreenCapture"), "{sr}");
+    }
+
+    #[test]
+    fn passing_doctor_checks_carry_no_fix() {
+        let cs = doctor_checks(true, true, Some("Finder"), true);
+        assert!(cs.iter().all(|c| c.ok && c.fix.is_none()));
+    }
 
     const RUNNING: [&str; 4] = ["launchd", "Mail", "Google Chrome", "-f"];
 

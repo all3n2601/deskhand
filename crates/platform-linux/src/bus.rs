@@ -237,8 +237,10 @@ impl A11y for Bus {
                 "accessibility enabled",
                 enabled != Some(false),
                 match enabled { Some(true) => "yes".into(), Some(false) => "no: enable it in your desktop's accessibility settings".to_string(), None => "unknown".into() },
-            ),
-            Check::new("applications visible", apps.is_ok(), match apps { Ok(n) => n, Err(e) => e.to_string() }),
+            )
+            .with_fix("run `gsettings set org.gnome.desktop.interface toolkit-accessibility true` (GNOME), or turn on screen reader / accessibility support in your desktop's settings, then restart the apps you want to drive"),
+            Check::new("applications visible", apps.is_ok(), match apps { Ok(n) => n, Err(e) => e.to_string() })
+                .with_fix("start the app after accessibility is enabled; GTK apps need the `libatk-adaptor` (GTK_MODULES=gail:atk-bridge) bridge and Qt apps `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`"),
         ]
     }
 }
@@ -277,7 +279,8 @@ impl A11y for LazyBus {
     fn diagnostics(&self) -> Vec<Check> {
         match Bus::connect() {
             Ok(b) => b.diagnostics(),
-            Err(e) => vec![Check::new("accessibility bus", false, e)],
+            Err(e) => vec![Check::new("accessibility bus", false, e)
+                .with_fix("deskhand needs a desktop session with the AT-SPI bus: install `at-spi2-core`, run deskhand inside the graphical session (check `echo $DBUS_SESSION_BUS_ADDRESS` is set), or start it under `dbus-run-session`")],
         }
     }
 }

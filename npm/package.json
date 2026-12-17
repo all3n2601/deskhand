@@ -1,0 +1,36 @@
+{
+  "name": "deskhand",
+  "mcpName": "io.github.all3n2601/deskhand",
+  "version": "0.0.1",
+  "description": "Launcher for deskhand, a computer-use engine for AI agents (MCP server over stdio). Downloads the signed release binary and verifies its SHA-256 first.",
+  "private": true,
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/all3n2601/deskhand.git",
+    "directory": "npm"
+  },
+  "homepage": "https://github.com/all3n2601/deskhand",
+  "bugs": "https://github.com/all3n2601/deskhand/issues",
+  "bin": {
+    "deskhand": "bin/deskhand.js"
+  },
+  "scripts": {
+    "postinstall": "node lib/postinstall.js",
+    "test": "node --test test/"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "mcp",
+    "computer-use",
+    "accessibility",
+    "automation"
+  ]
+}
