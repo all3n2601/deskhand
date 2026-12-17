@@ -21,7 +21,7 @@ The server advertises only the four supported tools, so a client's tool list sta
 
 ### Ids are stricter than in `deskhand-mcp`
 
-`eN` ids belong to one snapshot. Before every action the shim reads the app again and checks that the element at that position still has the same role and title. If not, the call fails with `stale_element` and nothing is touched; it does not act on whatever moved into that spot. The price is one extra read per action. The engine's own `--self-heal` is separate and still opt-in.
+`eN` ids belong to one snapshot. Before every action the shim reads the app again and checks that the element at that position still has the same role and title, and that each of its ancestors (the window it is in, and so on) does too. If not, the call fails with `stale_element` and nothing is touched; it does not act on whatever moved into that spot. The price is one extra read per action. Two windows with the same title and identical contents would still be confused for each other. (The first version compared only the element itself and wrote into the wrong TextEdit window in `docs/benchmark.md`; that is fixed.) The engine's own `--self-heal` is separate and still opt-in.
 
 ## The 52 that are not supported
 
