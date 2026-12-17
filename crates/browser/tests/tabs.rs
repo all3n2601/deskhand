@@ -671,3 +671,112 @@ fn clipboard_and_window_screenshots_still_reach_the_desktop_backend_through_the_
     let none = Composite { inner: FakePlatform::new("TextEdit"), browser: Rig::new("composite-none", SitePolicy::allow_all()).platform() };
     assert_eq!(none.capability(&cap_req(BrowserOp::Tabs)).unwrap_err(), ErrorCode::NotFound, "no browser attached");
 }
+
+// ---------------------------------------------------------------- two sessions on one browser
+
+fn hub_clocked(rig: &Rig) -> (Hub<Composite<FakePlatform>>, MemoryLog, deskhand_core::ManualClock) {
+    let platform = Composite { inner: FakePlatform::new("TextEdit"), browser: rig.platform() };
+    let log = MemoryLog::new();
+    let clock = deskhand_core::ManualClock::new(1_000_000);
+    let hub = Hub::new(Engine::new(platform, Policy::deny(vec![])), Box::new(clock.clone()), Box::new(log.clone()));
+    (hub, log, clock)
+}
+
+fn opened(hub: &mut Hub<Composite<FakePlatform>>, sid: &str, url: &str) -> i64 {
+    match hub.capability(sid, &cap_req(BrowserOp::OpenTab { url: url.into() })).unwrap() { CapResult::Tab(t) => t.id, o => panic!("{o:?}") }
+}
+fn hub_tabs(hub: &mut Hub<Composite<FakePlatform>>, sid: &str) -> Vec<TabInfo> {
+    match hub.capability(sid, &cap_req(BrowserOp::Tabs)).unwrap() { CapResult::Tabs { tabs } => tabs, o => panic!("{o:?}") }
+}
+/// A takes the lease, does something, lets go, so B can take it.
+fn two_sessions(s: &Setup) -> (Hub<Composite<FakePlatform>>, MemoryLog, deskhand_core::ManualClock, String, String) {
+    let (mut hub, log, clock) = hub_clocked(&s.rig);
+    let a = hub.open_session("a", Policy::deny(vec![])).unwrap();
+    let b = hub.open_session("b", Policy::deny(vec![])).unwrap();
+    (hub, log, clock, a, b)
+}
+
+#[test]
+fn a_second_session_cannot_navigate_close_or_select_the_first_sessions_tabs() {
+    let s = setup("two-own", SitePolicy::allow_all());
+    let (mut hub, _, _, a, b) = two_sessions(&s);
+    hub.lease(&a, "Chrome", None).unwrap();
+    let a_created = opened(&mut hub, &a, "https://a-made.test/");
+    hub.capability(&a, &cap_req(BrowserOp::SelectTab { tab: s.theirs })).unwrap(); // A adopts the person's tab
+    hub.release(&a, "Chrome").unwrap();
+    hub.lease(&b, "Chrome", None).unwrap();
+    for tab in [a_created, s.theirs] {
+        for op in [BrowserOp::CloseTab { tab }, BrowserOp::SelectTab { tab }, BrowserOp::Navigate { url: "https://x.test/".into(), tab: Some(tab) }] {
+            assert_eq!(hub.capability(&b, &cap_req(op.clone())).unwrap_err(), ErrorCode::NotFound, "{op:?} on tab {tab}");
+        }
+    }
+    assert!(s.br.cmds("close").is_empty() && s.br.cmds("navigate").is_empty(), "nothing reached the extension");
+    assert_eq!(s.br.url_of(a_created).as_deref(), Some("https://a-made.test/"));
+    // A's `current` did not leak: B has no current tab, so navigating without naming one has nothing to go to
+    assert_eq!(hub.capability(&b, &cap_req(BrowserOp::Navigate { url: "https://x.test/".into(), tab: None })).unwrap_err(), ErrorCode::NotFound);
+}
+
+#[test]
+fn each_session_sees_only_its_own_tabs_as_its_own_and_reads_its_own_current_tab() {
+    let s = setup("two-list", SitePolicy::allow_all());
+    let (mut hub, _, _, a, b) = two_sessions(&s);
+    hub.lease(&a, "Chrome", None).unwrap();
+    let a_tab = opened(&mut hub, &a, "https://a-made.test/");
+    hub.release(&a, "Chrome").unwrap();
+    hub.lease(&b, "Chrome", None).unwrap();
+    let b_tab = opened(&mut hub, &b, "https://b-made.test/");
+    let owner = |tabs: &[TabInfo], id| tabs.iter().find(|t| t.id == id).unwrap().owner;
+    let (ta, tb) = (hub_tabs(&mut hub, &a), hub_tabs(&mut hub, &b));
+    assert_eq!((owner(&ta, a_tab), owner(&ta, b_tab)), (Some(TabOwner::Created), None));
+    assert_eq!((owner(&tb, a_tab), owner(&tb, b_tab)), (None, Some(TabOwner::Created)));
+    // each reads its own tab: B's is B's, and A (whose lease was released, which ends its current tab) is not
+    // pointed at B's tab either
+    let read = |hub: &mut Hub<Composite<FakePlatform>>, sid: &str| {
+        let t = hub.tree(sid, "Chrome").unwrap();
+        t.children.iter().filter(|c| !c.children.is_empty()).map(|c| c.value.clone().unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(read(&mut hub, &b), ["https://b-made.test/"]);
+    assert_eq!(read(&mut hub, &a), ["https://a.test/home"], "the person's tab, not B's");
+    assert_eq!(read(&mut hub, &b), ["https://b-made.test/"], "and B is unaffected by A reading");
+}
+
+#[test]
+fn ending_a_session_closes_its_tabs_and_releases_its_adopted_ones_and_leaves_the_others() {
+    let s = setup("two-end", SitePolicy::allow_all());
+    let (mut hub, _, _, a, b) = two_sessions(&s);
+    hub.lease(&a, "Chrome", None).unwrap();
+    let a_created = opened(&mut hub, &a, "https://a-made.test/");
+    hub.capability(&a, &cap_req(BrowserOp::SelectTab { tab: s.theirs })).unwrap();
+    hub.release(&a, "Chrome").unwrap();
+    hub.lease(&b, "Chrome", None).unwrap();
+    let b_created = opened(&mut hub, &b, "https://b-made.test/");
+    hub.close_session(&a);
+    let t0 = Instant::now();
+    while s.br.has(a_created) || s.br.is_owned(s.theirs) { assert!(t0.elapsed() < Duration::from_secs(2), "A's tabs were not let go"); std::thread::sleep(Duration::from_millis(5)); }
+    assert!(s.br.has(s.theirs) && s.br.has(s.mine), "the person's tabs stay");
+    assert!(s.br.has(b_created) && s.br.is_owned(b_created), "B's tab is untouched");
+    assert_eq!(s.br.cmds("close").len(), 1, "one close, for A's tab only");
+    // B still works on its own
+    assert!(hub.capability(&b, &cap_req(BrowserOp::Navigate { url: "https://b-next.test/".into(), tab: None })).is_ok());
+    hub.close_session(&b);
+    let t0 = Instant::now();
+    while s.br.has(b_created) { assert!(t0.elapsed() < Duration::from_secs(2)); std::thread::sleep(Duration::from_millis(5)); }
+}
+
+#[test]
+fn a_lapsed_lease_clears_that_sessions_current_tab_but_not_its_ownership() {
+    let s = setup("two-lapse", SitePolicy::allow_all());
+    let (mut hub, _, clock, a, _b) = two_sessions(&s);
+    hub.lease(&a, "Chrome", Some(1_000)).unwrap();
+    let a_tab = opened(&mut hub, &a, "https://a-made.test/");
+    let read = |hub: &mut Hub<Composite<FakePlatform>>| {
+        hub.tree(&a, "Chrome").unwrap().children.iter().filter(|c| !c.children.is_empty()).map(|c| c.value.clone().unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(read(&mut hub), ["https://a-made.test/"]);
+    clock.advance(31_000); // past the lease (renewal on activity is at least the default 30 s)
+    assert_eq!(read(&mut hub), ["https://a.test/home"], "no lease, no current tab: the person's tab is what is read");
+    // still A's tab: it is closed with the session, and no one else may touch it
+    hub.close_session(&a);
+    let t0 = Instant::now();
+    while s.br.has(a_tab) { assert!(t0.elapsed() < Duration::from_secs(2)); std::thread::sleep(Duration::from_millis(5)); }
+}

@@ -106,8 +106,16 @@ impl<P: Platform> Hub<P> {
     fn drop_if_expired(&mut self, app: &str) {
         let now = self.clock.now_ms();
         if self.leases.get(app).is_some_and(|l| l.expires_ms <= now) {
-            self.leases.remove(app);
+            if let Some(l) = self.leases.remove(app) { self.engine.platform.lease_ended(app, &l.owner); } // wave2/browser
         }
+    }
+
+    /// wave2/browser: tell the backend which session the next call is for, after noticing leases that lapsed
+    /// meanwhile (nothing else looks at a lease that nobody asks about).
+    fn scope(&mut self, sid: &str) {
+        let apps: Vec<String> = self.leases.keys().cloned().collect();
+        for app in apps { self.drop_if_expired(&app); }
+        self.engine.platform.set_session(Some(sid));
     }
 
     /// Open a session. Fails closed: if the audit log cannot record it, no session exists.
@@ -135,6 +143,7 @@ impl<P: Platform> Hub<P> {
     /// wave2/browser: the session is over, so the tabs it opened are closed and the ones it took over are let
     /// go. The browser is not waited for (the hub lock is held), and the answer is logged, not returned.
     fn release_browser_tabs(&mut self, sid: &str) {
+        self.engine.platform.set_session(Some(sid));
         for (app, tab) in self.browser_tabs.remove(sid).unwrap_or_default() {
             let req = crate::Capability::Browser { app: app.clone(), op: crate::BrowserOp::ReleaseTab { tab } };
             let r = self.engine.platform.capability(&req);
@@ -173,7 +182,7 @@ impl<P: Platform> Hub<P> {
         self.session(sid)?;
         self.drop_if_expired(app);
         match self.leases.get(app) {
-            Some(l) if l.owner == sid => { self.leases.remove(app); Ok(()) }
+            Some(l) if l.owner == sid => { self.leases.remove(app); self.engine.platform.lease_ended(app, sid); Ok(()) } // wave2/browser
             _ => Err(ErrorCode::NoLease),
         }
     }
@@ -198,6 +207,7 @@ impl<P: Platform> Hub<P> {
     pub fn tree_view(&mut self, sid: &str, app: &str, menus: bool) -> Result<Node, ErrorCode> {
         self.engine.clear_detail();
         self.engine.set_actor(sid);
+        self.scope(sid); // wave2/browser
         let r = self.check_session_policy(sid, app).and_then(|()| self.engine.tree_view(app, menus));
         self.log(sid, "tree", Some(app), None, code_of(&r));
         r
@@ -206,6 +216,7 @@ impl<P: Platform> Hub<P> {
     /// `tree_view`, numbered, with only what changed since an earlier read by this session when asked.
     pub fn tree_read(&mut self, sid: &str, app: &str, menus: bool, since: Option<Base>) -> Result<TreeRead, ErrorCode> {
         self.engine.set_actor(sid);
+        self.scope(sid); // wave2/browser
         let r = self.check_session_policy(sid, app).and_then(|()| self.engine.tree_read(app, menus, since));
         self.log(sid, "tree", Some(app), None, code_of(&r));
         r
@@ -231,6 +242,7 @@ impl<P: Platform> Hub<P> {
         self.engine.set_actor(sid);
         let policy = self.session(sid)?.policy.clone();
         self.engine.set_actor_policy(Some(policy)); // names in a focus note follow this session's policy
+        self.scope(sid); // wave2/browser
         let r = self.engine.act(app, action);
         self.engine.set_actor_policy(None);
         if r.is_ok() {
@@ -265,6 +277,7 @@ impl<P: Platform> Hub<P> {
             let policy = self.session(sid)?.policy.clone();
             self.engine.set_actor_policy(Some(policy));
             let held = self.leases.get(app).is_some_and(|l| l.owner == sid);
+            self.scope(sid); // wave2/browser
             let r = self.engine.plan(app, action);
             self.engine.set_actor_policy(None);
             r.map(|mut p| {
@@ -352,6 +365,7 @@ impl<P: Platform> Hub<P> {
             let intent = self.entry(sid, "capability.request", Some(&app), Some(req.describe()), "pending");
             self.audit.append(intent)?;
         }
+        self.scope(sid); // wave2/browser
         let r = self.engine.capability(req);
         if browser_write && r.is_ok() {
             self.note_browser_tabs(sid, req, r.as_ref().ok());
