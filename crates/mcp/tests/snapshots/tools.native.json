@@ -173,6 +173,60 @@
   },
   {
     "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Do something to an element through the accessibility API, which moves no pointer, presses no keys and does not bring the app forward: `scroll_to_visible` (bring it into view), `focus` (give it keyboard focus, read back), `show_menu` (open its context menu), `increment` / `decrement` (sliders, steppers; the new value is read back), `select` (select `length` characters from character offset `start` of a text field; length 0 puts the caret there). The result says whether a read-back confirmed it.",
+    "inputSchema": {
+      "properties": {
+        "app": {
+          "description": "App name exactly as the OS shows it, e.g. \"TextEdit\"",
+          "type": "string"
+        },
+        "id": {
+          "description": "Element id from read_tree",
+          "type": "string"
+        },
+        "length": {
+          "description": "With select: how many characters (0 = just the caret)",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "return_state": {
+          "description": "After acting, also return a fresh read of the app (menus closed), so one call both acts and shows the result.",
+          "type": "boolean"
+        },
+        "start": {
+          "description": "With select: character offset where the selection starts",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "verb": {
+          "enum": [
+            "scroll_to_visible",
+            "focus",
+            "show_menu",
+            "increment",
+            "decrement",
+            "select"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "app",
+        "id",
+        "verb"
+      ],
+      "type": "object"
+    },
+    "name": "perform",
+    "title": "Do an accessibility action on an element"
+  },
+  {
+    "annotations": {
       "openWorldHint": false,
       "readOnlyHint": true
     },

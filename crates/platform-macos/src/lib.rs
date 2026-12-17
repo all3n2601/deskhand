@@ -2,7 +2,7 @@
 //! Element ids are child-index paths from the app root, e.g. "0.2.1".
 use deskhand_core::{Action, Check, ErrorCode, Node, Outcome, Platform};
 #[cfg(target_os = "macos")]
-use deskhand_core::{child_id, parse_path, snippet, ElementId, Event, EventKind, EventSink, FocusEvent, Subscription};
+use deskhand_core::{child_id, parse_path, snippet, ElementId, Event, EventKind, EventSink, FocusEvent, Subscription, Verb};
 
 /// Safety valve: stop walking after this many nodes (huge web views).
 #[cfg(target_os = "macos")]
@@ -304,10 +304,13 @@ mod ax {
     }
 
     /// Put the caret at the end of a text element (a zero-length selection at `at` UTF-16 units).
-    pub fn select_end(el: &CFType, at: isize) -> bool {
+    pub fn select_end(el: &CFType, at: isize) -> bool { select_range(el, at, 0) }
+
+    /// Select `length` UTF-16 units from `location` in a text element.
+    pub fn select_range(el: &CFType, location: isize, length: isize) -> bool {
         #[repr(C)] struct Range { location: isize, length: isize }
         const CF_RANGE: u32 = 4;
-        let r = Range { location: at, length: 0 };
+        let r = Range { location, length };
         let v = unsafe { AXValueCreate(CF_RANGE, &r as *const Range as *const c_void) };
         if v.is_null() { return false; }
         let v = unsafe { CFType::wrap_under_create_rule(v) };
@@ -337,9 +340,19 @@ mod ax {
             .collect()
     }
 
-    pub fn press(el: &CFType) -> bool {
-        let act = CFString::new("AXPress");
+    pub fn press(el: &CFType) -> bool { perform(el, "AXPress") }
+
+    /// Run a named accessibility action (`AXPress`, `AXScrollToVisible`, `AXShowMenu`, ...). True when
+    /// the app accepted it, which says nothing about whether anything happened.
+    pub fn perform(el: &CFType, action: &str) -> bool {
+        let act = CFString::new(action);
         unsafe { AXUIElementPerformAction(el.as_CFTypeRef(), act.as_CFTypeRef()) == 0 }
+    }
+
+    /// A boolean attribute, if the element has one.
+    pub fn bool_attr(el: &CFType, name: &str) -> Option<bool> {
+        use core_foundation::boolean::CFBoolean;
+        attr(el, name)?.downcast_into::<CFBoolean>().map(bool::from)
     }
 
     /// Notifications we ask the app to send. Registered on the application element.
@@ -762,6 +775,140 @@ fn observer_thread(pid: i32, ctx: usize, ready: std::sync::mpsc::Sender<Result<S
     }
 }
 
+/// Where `len` characters from character offset `start` sit in `text`, in the UTF-16 units the
+/// accessibility API counts in, and the characters they cover. `None` if the range runs past the end.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn utf16_range(text: &str, start: usize, len: usize) -> Option<(isize, isize, String)> {
+    let total = text.chars().count();
+    if start.checked_add(len)? > total { return None; }
+    let before: usize = text.chars().take(start).map(char::len_utf16).sum();
+    let picked: String = text.chars().skip(start).take(len).collect();
+    Some((before as isize, picked.encode_utf16().count() as isize, picked))
+}
+
+/// The AX-only verbs of `Action::Perform`. Each says plainly what it could and could not read back.
+#[cfg(target_os = "macos")]
+fn perform_verb(el: &core_foundation::base::CFType, id: &str, verb: &Verb) -> Result<Outcome, ErrorCode> {
+    let before = ax::facts(el);
+    match verb {
+        Verb::ScrollToVisible => {
+            if !ax::perform(el, "AXScrollToVisible") { return Err(ErrorCode::Unsupported); }
+            std::thread::sleep(std::time::Duration::from_millis(60)); // scrolling animates
+            let after = ax::facts(el);
+            let moved = after.frame != before.frame;
+            Ok(Outcome::new(
+                if moved { format!("scrolled {id} into view; its position changed; verified") }
+                else { format!("asked {id} to scroll into view; its position did not change (already visible, or not scrollable)") },
+                moved))
+        }
+        Verb::Focus => {
+            if !ax::set_bool(el, "AXFocused", true) { return Err(ErrorCode::Unsupported); }
+            if ax::bool_attr(el, "AXFocused") == Some(true) {
+                Ok(Outcome::new(format!("focused {id}; verified"), true))
+            } else {
+                Err(ErrorCode::VerifyFailed)
+            }
+        }
+        Verb::ShowMenu => {
+            if !ax::perform(el, "AXShowMenu") { return Err(ErrorCode::Unsupported); }
+            Ok(Outcome::new(format!("asked {id} to show its menu; read the app to see it"), false))
+        }
+        Verb::Increment | Verb::Decrement => {
+            let (name, word) = if *verb == Verb::Increment { ("AXIncrement", "incremented") } else { ("AXDecrement", "decremented") };
+            let was = value_text(&before.role, None, before.value);
+            if !ax::perform(el, name) { return Err(ErrorCode::Unsupported); }
+            for _ in 0..4 {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                let now = value_text(&before.role, None, ax::facts(el).value);
+                if now != was {
+                    let (w, n) = (was.clone().unwrap_or_default(), now.unwrap_or_default());
+                    return Ok(Outcome::new(format!("{word} {id}; value {w:?} -> {n:?}; verified"), true).with_diff(w, n));
+                }
+            }
+            Ok(Outcome::new(format!("{word} {id}; the value did not change (at its limit?)"), false))
+        }
+        Verb::Select { start, len } => {
+            if is_secure(&before.role, before.subrole.as_deref()) { return Err(ErrorCode::Unsupported); }
+            let text = ax::string_attr(el, "AXValue").ok_or(ErrorCode::Unsupported)?;
+            let (loc, units, picked) = utf16_range(&text, *start, *len).ok_or(ErrorCode::InvalidInput)?;
+            if !ax::select_range(el, loc, units) { return Err(ErrorCode::Unsupported); }
+            if *len == 0 {
+                return Ok(Outcome::new(format!("put the caret at character {start} of {id}; not read back"), false));
+            }
+            if ax::string_attr(el, "AXSelectedText").as_deref() == Some(picked.as_str()) {
+                Ok(Outcome::new(format!("selected characters {start}..{} of {id}; verified", start + len), true).with_diff("", snippet(&picked, 200)))
+            } else {
+                Err(ErrorCode::VerifyFailed)
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn act_ax(app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
+    match action {
+        Action::Click(ElementId(id)) => {
+            let el = resolve(app, &parse_path(id).ok_or(ErrorCode::InvalidInput)?)?;
+            let before = ax::facts(&el);
+            let toggle = TOGGLES.contains(&before.role.as_str());
+            if !ax::press(&el) { return Err(ErrorCode::Unsupported); }
+            if toggle {
+                // a checkbox or radio button has a value we can read back: wait briefly for it to change
+                let was = value_text(&before.role, None, before.value);
+                for _ in 0..4 {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    let now = value_text(&before.role, None, ax::facts(&el).value);
+                    if now != was {
+                        let (w, n) = (was.clone().unwrap_or_default(), now.unwrap_or_default());
+                        return Ok(Outcome::new(format!("pressed {id}; value {w:?} -> {n:?}; verified"), true).with_diff(w, n));
+                    }
+                }
+            }
+            // AXPress reports acceptance only; for other roles there is no generic read-back of its effect.
+            Ok(Outcome::new(format!("pressed {id}; effect not read back"), false))
+        }
+        Action::SetValue(ElementId(id), text) => {
+            let el = resolve(app, &parse_path(id).ok_or(ErrorCode::InvalidInput)?)?;
+            let f = ax::facts(&el);
+            if is_secure(&f.role, f.subrole.as_deref()) {
+                return Err(ErrorCode::Unsupported); // passwords are for the human, not the model
+            }
+            let old = ax::string_attr(&el, "AXValue").unwrap_or_default();
+            if !ax::set_string(&el, "AXValue", text) { return Err(ErrorCode::Unsupported); }
+            match ax::string_attr(&el, "AXValue") {
+                Some(v) if v == *text => Ok(Outcome::new(format!("set {id}; verified"), true)
+                    .with_diff(snippet(&old, 200), snippet(&v, 200))),
+                _ => Err(ErrorCode::VerifyFailed),
+            }
+        }
+        Action::Perform(ElementId(id), verb) => {
+            let el = resolve(app, &parse_path(id).ok_or(ErrorCode::InvalidInput)?)?;
+            perform_verb(&el, id, verb)
+        }
+        Action::AppendText(ElementId(id), text) => {
+            let el = resolve(app, &parse_path(id).ok_or(ErrorCode::InvalidInput)?)?;
+            let f = ax::facts(&el);
+            if is_secure(&f.role, f.subrole.as_deref()) {
+                return Err(ErrorCode::Unsupported); // passwords are for the human, not the model
+            }
+            let old = ax::string_attr(&el, "AXValue").unwrap_or_default();
+            let want = format!("{old}{text}");
+            // Insert at the end through the selection, which keeps rich text, undo and the caret
+            // intact and does not rewrite the whole document. Some controls ignore that: then, and
+            // only then (value unchanged), fall back to replacing the whole value.
+            let inserted = ax::select_end(&el, old.encode_utf16().count() as isize)
+                && ax::set_string(&el, "AXSelectedText", text)
+                && ax::string_attr(&el, "AXValue").as_deref() != Some(old.as_str());
+            if !inserted && !ax::set_string(&el, "AXValue", &want) { return Err(ErrorCode::Unsupported); }
+            match ax::string_attr(&el, "AXValue") {
+                Some(v) if v == want => Ok(Outcome::new(format!("appended to {id}; verified"), true)
+                    .with_diff(snippet(&old, 200), snippet(&v, 200))),
+                _ => Err(ErrorCode::VerifyFailed),
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 impl Platform for MacPlatform {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.tree_view(app, true) }
@@ -815,63 +962,8 @@ impl Platform for MacPlatform {
     }
 
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
-        match action {
-            Action::Click(ElementId(id)) => {
-                let el = resolve(app, &parse_path(id).ok_or(ErrorCode::InvalidInput)?)?;
-                let before = ax::facts(&el);
-                let toggle = TOGGLES.contains(&before.role.as_str());
-                if !ax::press(&el) { return Err(ErrorCode::Unsupported); }
-                if toggle {
-                    // a checkbox or radio button has a value we can read back: wait briefly for it to change
-                    let was = value_text(&before.role, None, before.value);
-                    for _ in 0..4 {
-                        std::thread::sleep(std::time::Duration::from_millis(40));
-                        let now = value_text(&before.role, None, ax::facts(&el).value);
-                        if now != was {
-                            let (w, n) = (was.clone().unwrap_or_default(), now.unwrap_or_default());
-                            return Ok(Outcome::new(format!("pressed {id}; value {w:?} -> {n:?}; verified"), true).with_diff(w, n));
-                        }
-                    }
-                }
-                // AXPress reports acceptance only; for other roles there is no generic read-back of its effect.
-                Ok(Outcome::new(format!("pressed {id}; effect not read back"), false))
-            }
-            Action::SetValue(ElementId(id), text) => {
-                let el = resolve(app, &parse_path(id).ok_or(ErrorCode::InvalidInput)?)?;
-                let f = ax::facts(&el);
-                if is_secure(&f.role, f.subrole.as_deref()) {
-                    return Err(ErrorCode::Unsupported); // passwords are for the human, not the model
-                }
-                let old = ax::string_attr(&el, "AXValue").unwrap_or_default();
-                if !ax::set_string(&el, "AXValue", text) { return Err(ErrorCode::Unsupported); }
-                match ax::string_attr(&el, "AXValue") {
-                    Some(v) if v == *text => Ok(Outcome::new(format!("set {id}; verified"), true)
-                        .with_diff(snippet(&old, 200), snippet(&v, 200))),
-                    _ => Err(ErrorCode::VerifyFailed),
-                }
-            }
-            Action::AppendText(ElementId(id), text) => {
-                let el = resolve(app, &parse_path(id).ok_or(ErrorCode::InvalidInput)?)?;
-                let f = ax::facts(&el);
-                if is_secure(&f.role, f.subrole.as_deref()) {
-                    return Err(ErrorCode::Unsupported); // passwords are for the human, not the model
-                }
-                let old = ax::string_attr(&el, "AXValue").unwrap_or_default();
-                let want = format!("{old}{text}");
-                // Insert at the end through the selection, which keeps rich text, undo and the caret
-                // intact and does not rewrite the whole document. Some controls ignore that: then, and
-                // only then (value unchanged), fall back to replacing the whole value.
-                let inserted = ax::select_end(&el, old.encode_utf16().count() as isize)
-                    && ax::set_string(&el, "AXSelectedText", text)
-                    && ax::string_attr(&el, "AXValue").as_deref() != Some(old.as_str());
-                if !inserted && !ax::set_string(&el, "AXValue", &want) { return Err(ErrorCode::Unsupported); }
-                match ax::string_attr(&el, "AXValue") {
-                    Some(v) if v == want => Ok(Outcome::new(format!("appended to {id}; verified"), true)
-                        .with_diff(snippet(&old, 200), snippet(&v, 200))),
-                    _ => Err(ErrorCode::VerifyFailed),
-                }
-            }
-        }
+        // every action here goes through the accessibility API: no pointer, no key events
+        act_ax(app, action).map(|o| if o.delivery.is_some() { o } else { o.with_delivery("ax") })
     }
 
     fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
@@ -986,6 +1078,17 @@ mod tests {
         assert_eq!(parse_front("ASN:0x0-0x1:", "").as_deref(), Some("? [ASN:0x0-0x1:]"));
         assert_eq!(parse_front("", "x"), None);
         assert_eq!(parse_front("garbage", "x"), None);
+    }
+
+    #[test]
+    fn utf16_range_counts_in_the_units_the_api_uses() {
+        assert_eq!(utf16_range("hello", 1, 3), Some((1, 3, "ell".into())));
+        // an emoji is two UTF-16 units but one character
+        assert_eq!(utf16_range("a\u{1F600}bc", 2, 2), Some((3, 2, "bc".into())));
+        assert_eq!(utf16_range("a\u{1F600}bc", 1, 1), Some((1, 2, "\u{1F600}".into())));
+        assert_eq!(utf16_range("abc", 3, 0), Some((3, 0, String::new())), "the caret may sit at the very end");
+        assert_eq!(utf16_range("abc", 2, 2), None, "past the end");
+        assert_eq!(utf16_range("abc", usize::MAX, 2), None, "no overflow");
     }
 
     #[test]

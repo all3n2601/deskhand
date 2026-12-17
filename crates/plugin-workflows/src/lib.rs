@@ -96,10 +96,15 @@ pub fn from_trace(name: &str, trace: &Trace, params: &BTreeMap<String, String>) 
             }
             (Op::Act { app, action }, Res::Ok(_)) => {
                 let tree = screens.get(app).ok_or_else(|| format!("step {}: acts on {app} before the trace ever read it", s.i))?;
-                let id = match action { TraceAction::Click { id } | TraceAction::AppendText { id, .. } | TraceAction::SetValue { id, .. } => id };
+                let id = match action {
+                    TraceAction::Click { id } | TraceAction::AppendText { id, .. } | TraceAction::SetValue { id, .. } => id,
+                    // scrolling, focusing and the like are not steps a workflow replays: it reads the screen fresh each time
+                    TraceAction::Perform { .. } => continue,
+                };
                 let target = selector_for(tree, id).ok_or_else(|| format!("step {}: element {id} is not in the last tree read", s.i))?;
                 steps.push(match action {
                     TraceAction::Click { .. } => Step::Click { app: app.clone(), target },
+                    TraceAction::Perform { .. } => continue, // skipped above, before the target was looked up
                     TraceAction::AppendText { text, .. } | TraceAction::SetValue { text, .. } => {
                         let mut t = text.clone();
                         for (literal, p) in params {
