@@ -1,5 +1,7 @@
 # deskhand: plan v3
 
+> **Forward plan:** [docs/roadmap.md](docs/roadmap.md) (December 2026) sets out what remains, in order, with the scoreboard that decides whether we beat Munim. It supersedes the unfinished milestones below (M3.5, the rest of M4, M5, M7).
+
 ## Positioning
 A computer-use **engine** other things are built on. Native API first, MCP is one adapter. The kernel stays small and exposes a few fixed extension points; features ship as capabilities.
 
