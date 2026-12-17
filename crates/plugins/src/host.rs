@@ -211,10 +211,8 @@ impl<P: Platform + Send + 'static> Drop for Running<P> {
 /// `python.exe`), so those, plus the temp dir the runtime expects, are copied too.
 fn scrub_env(cmd: &mut Command, name: &str) {
     cmd.env_clear().env("DESKHAND_PLUGIN", name);
-    for key in ["PATH"] {
-        if let Some(v) = std::env::var_os(key) {
-            cmd.env(key, v);
-        }
+    if let Some(v) = std::env::var_os("PATH") {
+        cmd.env("PATH", v);
     }
     #[cfg(windows)]
     for key in ["SystemRoot", "WINDIR", "PATHEXT", "COMSPEC", "SystemDrive", "TEMP", "TMP"] {
