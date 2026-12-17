@@ -1,0 +1,65 @@
+# Builds, signs and notarizes the macOS binaries when a version tag is pushed, and attaches them to a draft
+# GitHub release. Needs the repository secrets listed in docs/releasing.md; without them the signing step
+# stops with a message instead of publishing an unsigned build.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check the signing secrets exist
+        env:
+          CERT: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          KEY: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+        run: |
+          if [ -z "$CERT" ] || [ -z "$KEY" ]; then
+            echo "::error::Signing secrets are not set (see docs/releasing.md). Not building an unsigned release."
+            exit 1
+          fi
+      - name: Import the Developer ID certificate into a temporary keychain
+        env:
+          CERT: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          KC="$RUNNER_TEMP/deskhand.keychain-db"
+          KC_PASS="$(uuidgen)"
+          security create-keychain -p "$KC_PASS" "$KC"
+          security set-keychain-settings -lut 3600 "$KC"
+          security unlock-keychain -p "$KC_PASS" "$KC"
+          echo "$CERT" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KC"
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+      - name: Store the notarization credentials
+        env:
+          KEY: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          ISSUER: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          echo "$KEY" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+          xcrun notarytool store-credentials deskhand-notary --key "$RUNNER_TEMP/AuthKey.p8" --key-id "$KEY_ID" --issuer "$ISSUER"
+          rm "$RUNNER_TEMP/AuthKey.p8"
+      - name: Build, sign and notarize
+        env:
+          DESKHAND_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          DESKHAND_NOTARY_PROFILE: deskhand-notary
+        run: scripts/release-macos.sh
+      - name: Attach to a draft release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --draft --generate-notes dist/*.zip dist/*.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deskhand-macos
+          path: dist/*.zip
