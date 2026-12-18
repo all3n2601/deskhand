@@ -1018,8 +1018,13 @@ struct Win { id: u32, layer: i32, x: f64, y: f64, w: f64, h: f64, title: String 
 /// The window to photograph for an app: an ordinary window (layer 0, not a sliver) with the most area.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn pick_window(wins: &[Win]) -> Option<&Win> {
-    wins.iter().filter(|w| w.layer == 0 && w.w >= 50.0 && w.h >= 50.0)
-        .max_by(|a, b| (a.w * a.h).partial_cmp(&(b.w * b.h)).unwrap_or(std::cmp::Ordering::Equal))
+    // the list is front to back: of several windows with the same area the frontmost wins (`max_by` alone would
+    // return the last, i.e. the backmost, and a photograph of the wrong window of a document app)
+    let mut best: Option<&Win> = None;
+    for w in wins.iter().filter(|w| w.layer == 0 && w.w >= 50.0 && w.h >= 50.0) {
+        if best.is_none_or(|b| w.w * w.h > b.w * b.h) { best = Some(w); }
+    }
+    best
 }
 
 /// Width and height of a PNG, from its header, so a picture never has to be decoded.
@@ -2655,12 +2660,15 @@ mod tests {
     }
 
     #[test]
-    fn the_window_to_photograph_is_the_biggest_ordinary_one() {
+    fn the_window_to_photograph_is_the_biggest_ordinary_one_and_the_frontmost_of_equals() {
         let w = |id, layer, w, h| Win { id, layer, x: 0.0, y: 0.0, w, h, title: String::new() };
         let wins = [w(1, 25, 3000.0, 30.0), w(2, 0, 800.0, 600.0), w(3, 0, 1200.0, 900.0), w(4, 0, 20.0, 20.0), w(5, 3, 5000.0, 5000.0)];
         assert_eq!(pick_window(&wins).map(|x| x.id), Some(3), "not the menu bar strip, the sliver or a floating layer");
         assert_eq!(pick_window(&[w(1, 25, 3000.0, 30.0)]), None);
         assert_eq!(pick_window(&[]), None);
+        // several documents of one app, all the same size: the list is front to back, the first is the one on top
+        let docs = [w(10, 0, 586.0, 488.0), w(11, 0, 586.0, 488.0), w(12, 0, 586.0, 488.0)];
+        assert_eq!(pick_window(&docs).map(|x| x.id), Some(10), "the frontmost of equals, not the backmost");
     }
 
     #[test]
