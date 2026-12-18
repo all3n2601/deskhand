@@ -50,6 +50,7 @@ impl Backend for Fake {
             bounds: true,
             offscreen_pruning: false,
             dialog_scoping: true,
+            window_management: true, // wave3/windows: the fake keeps windows of its own
         }
     }
 

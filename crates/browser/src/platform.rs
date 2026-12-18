@@ -106,7 +106,7 @@ impl Platform for BrowserPlatform {
             Action::Key(spec) => press_key(&conn, &self.session(), spec),
             Action::Perform(ElementId(id), verb) => perform(&conn, &self.session(), id, verb),
             Action::Pointer(Pointer::Hover { at: Spot::Element(ElementId(id)) }) => hover(&conn, &self.session(), id),
-            Action::Pointer(_) | Action::TypeText(_) | Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo => Err(ErrorCode::Unsupported),
+            Action::Pointer(_) | Action::TypeText(_) | Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo | Action::Window { .. } => Err(ErrorCode::Unsupported),
             Action::AppendText(ElementId(id), text) => {
                 let (i, el) = split_id(id)?;
                 let tab = tab_for(&conn, &self.session(), i)?;

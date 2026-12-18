@@ -54,11 +54,15 @@ pub struct Caps {
     pub offscreen_pruning: bool,
     /// An open sheet or popover narrows the compact view to itself.
     pub dialog_scoping: bool,
+    // ---- wave3/windows ----
+    /// `list_windows` and `manage_window`: an app's windows can be listed and changed, each change read back.
+    pub window_management: bool,
+    // ---- end wave3/windows ----
 }
 
 impl Caps {
     /// The capabilities as `(name, supported)` rows, for the table.
-    pub fn rows(&self) -> [(&'static str, bool); 16] {
+    pub fn rows(&self) -> [(&'static str, bool); 17] {
         [
             ("checkbox_state", self.checkbox_state),
             ("press_verified", self.press_verified),
@@ -76,6 +80,7 @@ impl Caps {
             ("bounds", self.bounds),
             ("offscreen_pruning", self.offscreen_pruning),
             ("dialog_scoping", self.dialog_scoping),
+            ("window_management", self.window_management), // wave3/windows
         ]
     }
 }

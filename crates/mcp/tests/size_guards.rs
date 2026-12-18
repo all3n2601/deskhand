@@ -15,7 +15,12 @@ use serde_json::{json, Value};
 /// `expect`, `dry_run`, `app`, `id`) once in `src/schema.rs` in a few words, with their full explanation once in
 /// the server instructions, and from keeping each description to what a model needs to choose and call the tool
 /// (the rest is in docs/tools.md). New tools should use the helpers in `schema.rs`.
-const TOOL_LIST_BYTES_MAX: usize = 33_600;
+// ---- wave3/windows ----
+/// `list_windows` and `manage_window` (1,707 bytes with their data notes) and `manage_window` in run_steps' list
+/// (15 bytes): measured 1,722, bound raised by exactly 1,730 and no more.
+const WINDOW_TOOLS_BYTES: usize = 1_730;
+// ---- end wave3/windows ----
+const TOOL_LIST_BYTES_MAX: usize = 33_600 + WINDOW_TOOLS_BYTES;
 /// Measured when written: the read below is 2,245 bytes in 57 lines.
 const READ_TREE_BYTES_MAX: usize = 2_470;
 const READ_TREE_LINES_MAX: usize = 63;

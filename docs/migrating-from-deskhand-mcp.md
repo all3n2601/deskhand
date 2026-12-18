@@ -30,7 +30,7 @@ The server advertises only the four supported tools, so a client's tool list sta
 | Replace a field's value | `set_value`, `edit_text` | The engine only appends. A safe replace needs a new verified action; not built. |
 | Keyboard and pointer input | `press_key`, `scroll`, `hover`, `right_click`, `drag`, `select_text` | The engine acts through accessibility actions, not synthetic input. |
 | Reading what accessibility does not show | `screenshot`, `zoom`, `read_text`, `list_displays` | No screenshots or OCR yet (the pixel-fallback hook exists with no provider behind it). |
-| App and window control | `open_app`, `activate_app`, `open_resource`, `list_windows`, `manage_window`, `menu_action` | Not built. The engine does not launch, focus or move things. |
+| App and window control | `open_app`, `activate_app`, `open_resource`, `list_windows`, `manage_window`, `menu_action` | Not offered in this compatibility mode. The engine's own tools (run `deskhand mcp` without `--legacy-names`) include `launch_app`, `activate_app`, `menu_action` and, on macOS, `list_windows` and `manage_window`. |
 | Waiting and batching | `wait`, `wait_for_state`, `observe_app`, `run_steps` | Use the engine's own `watch_events` tool (run `deskhand mcp` without `--legacy-names`) for change events; there is no step batching. |
 | Clipboard and media | `clipboard_read`, `clipboard_write`, `get_media_state`, `media_control` | Not built. |
 | Native file pickers | `file_picker_state`, `file_picker_choose` | Not built. |

@@ -133,7 +133,7 @@ pub fn list() -> Value {
             "description": "Run up to 20 actions in order. All are checked first: if any is wrong nothing runs and the error names it. Then they stop at the first failure; earlier steps are not undone. A step is `{\"tool\": ..., ...its arguments}`; `app` may be given once at the top level. Ids in later steps must stay valid after earlier ones: use `role`/`title` where the UI will change. A step's own `return_state` is ignored (use the top-level one); a step's `expect` stops the batch if unmet.",
             "inputSchema": {"type": "object", "properties": {
                 "app": {"type": "string", "description": "Default app for steps without one"},
-                "steps": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"type": "object", "properties": {"tool": {"type": "string", "enum": ["press", "append_text", "set_value", "type_text", "press_key", "perform", "menu_action", "undo", "launch_app", "activate_app", "click_at", "hover", "drag", "scroll"]}}, "required": ["tool"], "additionalProperties": true}},
+                "steps": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"type": "object", "properties": {"tool": {"type": "string", "enum": ["press", "append_text", "set_value", "type_text", "press_key", "perform", "menu_action", "undo", "manage_window", "launch_app", "activate_app", "click_at", "hover", "drag", "scroll"]}}, "required": ["tool"], "additionalProperties": true}},
                 "return_state": return_state(),
                 "state_mode": state_mode(),
                 "settle_ms": settle_ms(),
@@ -342,6 +342,9 @@ pub fn list() -> Value {
     // ---- wave2/browser: tabs, navigation, forms, keys and pictures (see browser_tools.rs) ----
     tools.as_array_mut().unwrap().extend(crate::browser_tools::list().as_array().unwrap().iter().cloned());
     // ---- end wave2/browser ----
+    // ---- wave3/windows: list_windows and manage_window (see window_tools.rs) ----
+    tools.as_array_mut().unwrap().extend(crate::window_tools::list().as_array().unwrap().iter().cloned());
+    // ---- end wave3/windows ----
     tools
 }
 
@@ -526,7 +529,7 @@ const DRY: &str = "dry run, nothing was changed: ";
 /// What `act` would do, without doing it (see `Engine::plan`). A refused plan is still a successful dry run:
 /// the answer is the refusal. `ignored` says the caller also asked for a state read, a wait or a check, none
 /// of which a dry run does.
-fn dry_run<B: Backend>(b: &mut B, app: &str, action: &Action, ignored: bool) -> ToolResult {
+pub(crate) fn dry_run<B: Backend>(b: &mut B, app: &str, action: &Action, ignored: bool) -> ToolResult {
     match b.plan(app, action) {
         Ok(p) => {
             let mut text = format!("{DRY}{}", p.render());
@@ -731,7 +734,7 @@ fn pointer_for(tool: &str, a: &PointerToolArgs) -> Result<Pointer, String> {
 }
 
 const MAX_STEPS: usize = 20;
-const STEP_TOOLS: [&str; 14] = ["press", "append_text", "set_value", "type_text", "press_key", "perform", "menu_action", "undo", "launch_app", "activate_app", "click_at", "hover", "drag", "scroll"];
+const STEP_TOOLS: [&str; 15] = ["press", "append_text", "set_value", "type_text", "press_key", "perform", "menu_action", "undo", "launch_app", "activate_app", "click_at", "hover", "drag", "scroll", "manage_window"]; // manage_window: wave3/windows
 
 #[derive(Deserialize)]
 struct AtArgs { app: String, x: i32, y: i32 }
@@ -840,6 +843,7 @@ fn step_arguments(step: &Value, default_app: Option<&str>) -> Result<(String, Va
         "menu_action" => serde_json::from_value::<MenuActionArgs>(a.clone()).map_err(|e| e.to_string())
             .and_then(|m| if m.path.is_empty() { Err("needs a `path` of at least one title".into()) } else { Ok(()) }),
         "undo" => serde_json::from_value::<UndoArgs>(a.clone()).map(|_| ()).map_err(|e| e.to_string()),
+        "manage_window" => crate::window_tools::check_step(&a), // wave3/windows
         "launch_app" => serde_json::from_value::<LaunchArgs>(a.clone()).map(|_| ()).map_err(|e| e.to_string()),
         "click_at" | "hover" | "drag" | "scroll" => serde_json::from_value::<PointerToolArgs>(a.clone()).map_err(|e| e.to_string())
             .and_then(|p| pointer_for(tool, &p)).map(|_| ()),
@@ -931,6 +935,7 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
     }
     Some(match name {
         n if crate::browser_tools::NAMES.contains(&n) => return crate::browser_tools::call(b, n, arguments), // wave2/browser
+        n if crate::window_tools::NAMES.contains(&n) => return crate::window_tools::call(b, n, arguments), // wave3/windows
         "run_steps" => run_steps(b, arguments),
         "wait_for" => conditions::wait_for(b, arguments),
         "element_at" => {

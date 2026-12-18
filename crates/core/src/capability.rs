@@ -16,6 +16,11 @@ pub enum Capability {
     /// `["File", "Export As"]`; none is the menu bar's own items). Only the menus on the path are read,
     /// each once, never the whole bar. A read, so it needs no lease; the policy for `app` applies.
     MenuList { app: String, #[serde(default)] path: Vec<String> },
+    // ---- wave3/windows ----
+    /// The windows of `app` (see `window`). A read: no lease, the policy for `app` applies, and the titles
+    /// count as text read from the app.
+    Windows { app: String },
+    // ---- end wave3/windows ----
     // ---- wave2/browser: tabs, navigation and the visible page of a browser (see `browser.rs`) ----
     Browser { app: String, op: crate::BrowserOp },
     // ---- end wave2/browser ----
@@ -24,7 +29,7 @@ pub enum Capability {
 impl Capability {
     /// The app a request is about, for the policy; the clipboard belongs to no app.
     pub fn app(&self) -> Option<&str> {
-        match self { Capability::Screenshot { app, .. } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } => Some(app), _ => None }
+        match self { Capability::Screenshot { app, .. } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } => Some(app), _ => None }
     }
 
     /// A line for the audit log. Never the text itself.
@@ -34,6 +39,7 @@ impl Capability {
             Capability::ClipboardWrite { text } => format!("clipboard_write ({} chars)", text.chars().count()),
             Capability::Screenshot { max_side, .. } => format!("screenshot (max side {})", max_side.map_or("default".to_string(), |m| m.to_string())),
             Capability::Browser { op, .. } => format!("browser {}", op.describe()),
+            Capability::Windows { .. } => "list_windows".into(), // wave3/windows
             Capability::MenuList { path, .. } => format!("menu_list {}", if path.is_empty() { "(menu bar)".to_string() } else { crate::menu::join(&path.iter().map(|t| snippet(t, 60)).collect::<Vec<_>>()) }),
         }
     }
@@ -64,6 +70,10 @@ pub enum CapResult {
     Image(Image),
     /// A menu's items (see `Capability::MenuList`), with the canonical titles of the path that was read.
     Menu { path: Vec<String>, items: Vec<crate::MenuItem> },
+    // ---- wave3/windows ----
+    /// An app's windows (see `Capability::Windows`).
+    Windows { windows: Vec<crate::WindowInfo> },
+    // ---- end wave3/windows ----
     // ---- wave2/browser ----
     /// The tabs of a browser (see `BrowserOp::Tabs`).
     Tabs { tabs: Vec<crate::TabInfo> },

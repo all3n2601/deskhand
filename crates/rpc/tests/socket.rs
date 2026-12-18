@@ -79,6 +79,31 @@ fn client_drives_the_engine_over_the_socket() {
     assert!(c.diagnostics().unwrap().iter().all(|k| k.ok));
 }
 
+// ---- wave3/windows ----
+#[test]
+fn windows_are_listed_and_changed_through_the_daemon_and_a_stale_id_is_followed_by_title() {
+    use deskhand_core::WindowOp;
+    let d = Daemon::start("windows", Policy::deny(vec![]));
+    let mut c = Client::connect(&d.path).unwrap();
+    let list = |c: &mut Client| match c.capability(&Capability::Windows { app: "TextEdit".into() }) { Ok(CapResult::Windows { windows }) => windows, other => panic!("{other:?}") };
+    let ws = list(&mut c);
+    assert_eq!((ws.len(), ws[0].id.as_str(), ws[0].title.as_str()), (1, "0", "Untitled"));
+    let o = c.act("TextEdit", &Action::Window { id: "0".into(), title: None, op: WindowOp::Move { x: 70, y: 80 } }).unwrap();
+    assert!(o.verified && o.delivery.as_deref() == Some("ax"), "{o:?}");
+    assert_eq!(list(&mut c)[0].bounds.map(|b| (b.x, b.y)), Some((70, 80)));
+    // the lease is needed for a change and not for a list: a second client reads while the first holds the app
+    let mut other = Client::connect(&d.path).unwrap();
+    assert_eq!(list(&mut other).len(), 1);
+    assert_eq!(other.act("TextEdit", &Action::Window { id: "0".into(), title: None, op: WindowOp::Raise }).unwrap_err(), ErrorCode::Locked);
+    // a window that is not there
+    assert_eq!(c.act("TextEdit", &Action::Window { id: "4".into(), title: None, op: WindowOp::Close }).unwrap_err(), ErrorCode::NotFound);
+    let p = c.plan("TextEdit", &Action::Window { id: "0".into(), title: None, op: WindowOp::Close }).unwrap();
+    assert_eq!(p.verdict, PlanVerdict::Would);
+    assert_eq!(c.act("TextEdit", &Action::Window { id: "0".into(), title: None, op: WindowOp::Close }).unwrap().summary, "closed window [0] \"Untitled\"; verified");
+    assert!(list(&mut c).is_empty());
+}
+// ---- end wave3/windows ----
+
 #[test]
 fn menus_undo_and_dry_runs_work_through_the_daemon() {
     let d = Daemon::start("menus", Policy::deny(vec![]));
@@ -499,6 +524,7 @@ fn after_a_reconnect_only_an_action_that_names_an_element_needs_a_fresh_read() {
         Action::Perform(ElementId("0.1".into()), deskhand_core::Verb::Focus),
         Action::Pointer(Pointer::Click { at: el("0.0"), button: Button::Left, count: 1 }),
         Action::Pointer(Pointer::Drag { from: Spot::Point { x: 1, y: 1 }, to: el("0.0") }),
+        Action::Window { id: "0".into(), title: None, op: deskhand_core::WindowOp::Close }, // wave3/windows: a window id is a position too
     ] {
         assert_eq!(c.act("TextEdit", &a).unwrap_err(), ErrorCode::NotFound, "{a:?}");
     }

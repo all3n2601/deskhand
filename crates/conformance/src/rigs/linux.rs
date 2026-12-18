@@ -117,6 +117,7 @@ fn caps(x11: bool) -> Caps {
         bounds: true,
         offscreen_pruning: true,
         dialog_scoping: false,
+        window_management: false, // wave3/windows: macOS only for now
     }
 }
 

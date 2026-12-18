@@ -49,6 +49,9 @@ pub enum WireAction {
     Menu { path: Vec<String> },
     Undo,
     Pointer(deskhand_core::PointerArgs),
+    // ---- wave3/windows ----
+    Window { id: String, #[serde(flatten)] args: deskhand_core::WindowArgs },
+    // ---- end wave3/windows ----
 }
 
 impl TryFrom<WireAction> for Action {
@@ -69,6 +72,9 @@ impl TryFrom<WireAction> for Action {
             WireAction::Menu { path } => Action::Menu { path },
             WireAction::Undo => Action::Undo,
             WireAction::Pointer(args) => Action::Pointer(deskhand_core::Pointer::parse(&args)?),
+            // ---- wave3/windows ----
+            WireAction::Window { id, args } => Action::Window { id, title: None, op: deskhand_core::WindowOp::parse(&args)? },
+            // ---- end wave3/windows ----
         })
     }
 }
@@ -90,6 +96,14 @@ pub fn wire_action(a: &Action) -> Value {
             v["type"] = json!("pointer");
             v
         }
+        // ---- wave3/windows ----
+        Action::Window { id, op, .. } => {
+            let mut v = serde_json::to_value(op.args()).unwrap_or(Value::Null);
+            v["type"] = json!("window");
+            v["id"] = json!(id);
+            v
+        }
+        // ---- end wave3/windows ----
     }
 }
 
@@ -819,4 +833,37 @@ mod tests {
         let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":2,"method":"metrics"}"#);
         assert_eq!(r["result"]["reads"], 1);
     }
+    // ---- wave3/windows ----
+    #[test]
+    fn window_operations_and_the_window_list_go_over_the_wire_and_are_checked_on_arrival() {
+        use deskhand_core::WindowOp;
+        // every operation survives the trip, with the numbers it carries
+        for op in [WindowOp::Raise, WindowOp::Move { x: -20, y: 30 }, WindowOp::Resize { w: 640, h: 480 }, WindowOp::Minimize, WindowOp::Restore, WindowOp::Close, WindowOp::Fullscreen, WindowOp::ExitFullscreen] {
+            let a = Action::Window { id: "0.1".into(), title: Some("never sent".into()), op };
+            let wire = wire_action(&a);
+            assert_eq!(wire["type"], "window");
+            assert!(!wire.to_string().contains("never sent"), "the listed title is the engine's, not a client's: {wire}");
+            match Action::try_from(serde_json::from_value::<WireAction>(wire).unwrap()).unwrap() {
+                Action::Window { id, title, op: back } => assert_eq!((id.as_str(), title, back), ("0.1", None, op)),
+                other => panic!("{other:?}"),
+            }
+        }
+        let (mut h, mut c) = opened();
+        call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":4,"method":"lease.acquire","params":{"app":"TextEdit","ttl_ms":5000}}"#);
+        let act = |a: &str| format!(r#"{{"jsonrpc":"2.0","id":3,"method":"act","params":{{"app":"TextEdit","action":{a}}}}}"#);
+        let r = call(&mut h, &mut c, &act(r#"{"type":"window","id":"0","op":"move","x":12,"y":34}"#));
+        assert_eq!(r["result"]["verified"], true, "{r}");
+        // a client cannot send what no window can have: refused on arrival, as invalid params
+        for bad in [r#"{"type":"window","id":"0","op":"move","x":99999,"y":0}"#, r#"{"type":"window","id":"0","op":"resize","w":10,"h":10}"#, r#"{"type":"window","id":"0","op":"maximize"}"#, r#"{"type":"window","id":"0","op":"move","x":1}"#, r#"{"type":"window","op":"close"}"#, r#"{"type":"window","id":"0","op":"close","w":5}"#] {
+            assert_eq!(call(&mut h, &mut c, &act(bad))["error"]["code"], INVALID_PARAMS, "{bad}");
+        }
+        assert_eq!(call(&mut h, &mut c, &act(r#"{"type":"window","id":"5","op":"close"}"#))["error"]["data"]["code"], "not_found");
+        let req = |body: &str| format!(r#"{{"jsonrpc":"2.0","id":9,"method":"capability","params":{body}}}"#);
+        let r = call(&mut h, &mut c, &req(r#"{"type":"windows","app":"TextEdit"}"#));
+        assert_eq!(r["result"]["type"], "windows", "{r}");
+        assert_eq!((r["result"]["windows"][0]["id"].as_str(), r["result"]["windows"][0]["bounds"]["x"].as_i64()), (Some("0"), Some(12)));
+        let plan = format!(r#"{{"jsonrpc":"2.0","id":5,"method":"plan","params":{{"app":"TextEdit","action":{}}}}}"#, r#"{"type":"window","id":"0","op":"close"}"#);
+        assert_eq!(call(&mut h, &mut c, &plan)["result"]["verdict"], "would");
+    }
+    // ---- end wave3/windows ----
 }

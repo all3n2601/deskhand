@@ -323,7 +323,7 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
             Action::Key(spec) => self.press_key(app, spec),
             Action::Launch { activate } => self.launch(app, *activate),
             Action::Activate => self.activate(app),
-            Action::SetValue(..) | Action::Menu { .. } | Action::Undo | Action::Pointer(_) => Err(ErrorCode::Unsupported),
+            Action::SetValue(..) | Action::Menu { .. } | Action::Undo | Action::Pointer(_) | Action::Window { .. } => Err(ErrorCode::Unsupported), // Window: wave3/windows, macOS only for now
             Action::AppendText(ElementId(id), text) => {
                 let el = self.resolve(app, id)?;
                 let ifaces = self.a11y.interfaces(&el);

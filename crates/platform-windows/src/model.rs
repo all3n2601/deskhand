@@ -326,7 +326,7 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
             Action::Key(spec) => self.press_key(app, spec),
             Action::Launch { activate } => self.launch(app, *activate),
             Action::Activate => self.activate(app),
-            Action::Menu { .. } | Action::Undo | Action::Pointer(_) => Err(ErrorCode::Unsupported),
+            Action::Menu { .. } | Action::Undo | Action::Pointer(_) | Action::Window { .. } => Err(ErrorCode::Unsupported), // Window: wave3/windows, macOS only for now
             Action::SetValue(ElementId(id), text) => {
                 let el = self.resolve(app, id)?;
                 if !self.uia.can_value(&el) || self.uia.is_password(&el) {

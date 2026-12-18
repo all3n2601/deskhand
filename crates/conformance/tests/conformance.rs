@@ -47,6 +47,7 @@ suite!(
     find_works_over_the_tree,
     errors_use_the_documented_codes,
     apps_diagnostics_and_metrics,
+    window_management, // wave3/windows
 );
 
 per_backend!(fake, Fake);
