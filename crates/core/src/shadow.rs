@@ -56,6 +56,7 @@ pub(crate) fn action_verb(a: &Action) -> &'static str {
         Action::SetValue(..) => "set a value",
         Action::Perform(..) => "perform an action on an element",
         Action::TypeText(_) => "type text",
+        Action::TypeSecret { .. } => "type a secret", // r4.5 secrets: a cross-app action, like type_text
         Action::Key(_) => "press a key",
         Action::Launch { .. } => "launch",
         Action::Activate => "bring to the front",

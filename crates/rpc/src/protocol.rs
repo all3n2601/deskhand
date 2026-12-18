@@ -43,6 +43,9 @@ pub enum WireAction {
     SetValue { id: String, text: String },
     Perform { id: String, verb: String },
     TypeText { text: String },
+    // ---- r4.5 secrets: the name only. The value is loaded in the engine, never on the wire.
+    TypeSecret { name: String },
+    // ---- end r4.5 secrets ----
     Key { key: String },
     Launch { #[serde(default)] activate: bool },
     Activate,
@@ -66,6 +69,7 @@ impl TryFrom<WireAction> for Action {
                 deskhand_core::Verb::parse(&verb).ok_or_else(|| format!("unknown verb {verb:?}"))?,
             ),
             WireAction::TypeText { text } => Action::TypeText(text),
+            WireAction::TypeSecret { name } => Action::TypeSecret { name }, // r4.5 secrets
             WireAction::Key { key } => Action::Key(key),
             WireAction::Launch { activate } => Action::Launch { activate },
             WireAction::Activate => Action::Activate,
@@ -86,6 +90,7 @@ pub fn wire_action(a: &Action) -> Value {
         Action::SetValue(ElementId(id), text) => json!({"type": "set_value", "id": id, "text": text}),
         Action::Perform(ElementId(id), v) => json!({"type": "perform", "id": id, "verb": v.label()}),
         Action::TypeText(text) => json!({"type": "type_text", "text": text}),
+        Action::TypeSecret { name } => json!({"type": "type_secret", "name": name}), // r4.5 secrets
         Action::Key(key) => json!({"type": "key", "key": key}),
         Action::Launch { activate } => json!({"type": "launch", "activate": activate}),
         Action::Activate => json!({"type": "activate"}),

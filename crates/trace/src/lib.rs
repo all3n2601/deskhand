@@ -42,6 +42,9 @@ pub enum TraceAction {
     SetValue { id: String, text: String },
     Perform { id: String, verb: String },
     TypeText { text: String },
+    // ---- r4.5 secrets: the name only. Replaying loads the value again in the engine; the trace never holds it.
+    TypeSecret { name: String },
+    // ---- end r4.5 secrets ----
     Key { key: String },
     Launch { activate: bool },
     Activate,
@@ -61,6 +64,7 @@ impl From<&Action> for TraceAction {
             Action::SetValue(ElementId(id), text) => Self::SetValue { id: id.clone(), text: text.clone() },
             Action::Perform(ElementId(id), v) => Self::Perform { id: id.clone(), verb: v.label() },
             Action::TypeText(text) => Self::TypeText { text: text.clone() },
+            Action::TypeSecret { name } => Self::TypeSecret { name: name.clone() }, // r4.5 secrets
             Action::Key(key) => Self::Key { key: key.clone() },
             Action::Launch { activate } => Self::Launch { activate: *activate },
             Action::Activate => Self::Activate,
@@ -81,6 +85,7 @@ impl TryFrom<&TraceAction> for Action {
             TraceAction::AppendText { id, text } => Action::AppendText(ElementId(id.clone()), text.clone()),
             TraceAction::SetValue { id, text } => Action::SetValue(ElementId(id.clone()), text.clone()),
             TraceAction::TypeText { text } => Action::TypeText(text.clone()),
+            TraceAction::TypeSecret { name } => Action::TypeSecret { name: name.clone() }, // r4.5 secrets
             TraceAction::Key { key } => Action::Key(key.clone()),
             TraceAction::Launch { activate } => Action::Launch { activate: *activate },
             TraceAction::Activate => Action::Activate,
@@ -345,6 +350,23 @@ mod tests {
         assert_eq!(r.steps.len(), t.steps.len());
         assert!(out.contains("AXTextArea") && out.contains("\"op\":\"act\""), "roles and operations stay");
         assert_eq!(t.to_jsonl(), text, "the original is untouched");
+    }
+
+    #[test]
+    fn a_typed_secret_is_recorded_by_name_and_the_value_is_absent() {
+        let secret = "vault-fixture-value-1";
+        let secrets = deskhand_core::Secrets::memory(
+            vec![("vault".into(), vec!["TextEdit".into()])],
+            vec![("vault".into(), secret.into())],
+        );
+        let fp = FakePlatform::new("TextEdit");
+        fp.set_focus("AXSecureTextField", true);
+        let engine = Engine::new(fp, Policy::deny(vec![])).with_secrets(secrets);
+        let mut r = Recorder::new(engine);
+        r.act("TextEdit", &deskhand_core::Action::TypeSecret { name: "vault".into() }).unwrap();
+        let text = r.into_trace(Header::new("fake", None, 0)).to_jsonl();
+        assert!(text.contains("type_secret") && text.contains("vault"), "{text}");
+        assert!(!text.contains(secret), "trace leaked ({} bytes)", text.len());
     }
 
     #[cfg(unix)]

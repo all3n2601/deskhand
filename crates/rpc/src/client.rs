@@ -229,7 +229,7 @@ fn names_element(action: &Action) -> bool {
     match action {
         Action::Click(_) | Action::AppendText(..) | Action::SetValue(..) | Action::Perform(..) | Action::Window { .. } => true, // wave3/windows: a window id is a position too
         Action::Pointer(p) => p.spots().iter().any(|s| matches!(s, deskhand_core::Spot::Element(_))),
-        Action::TypeText(_) | Action::Key(_) | Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo => false,
+        Action::TypeText(_) | Action::Key(_) | Action::TypeSecret { .. } | Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo => false,
     }
 }
 

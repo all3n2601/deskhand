@@ -429,6 +429,7 @@ pub fn action_summary(action: &TraceAction) -> String {
         TraceAction::SetValue { id, text } => format!("set_value {id} ({})", text.chars().count()),
         TraceAction::Perform { id, verb } => format!("perform {verb} {id}"),
         TraceAction::TypeText { text } => format!("type_text ({} chars)", text.chars().count()),
+        TraceAction::TypeSecret { name } => format!("type_secret {name}"), // r4.5 secrets: the name only
         TraceAction::Key { key } => format!("key {key}"),
         TraceAction::Launch { activate } => format!("launch activate={activate}"),
         TraceAction::Activate => "activate".into(),

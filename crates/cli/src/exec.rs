@@ -13,6 +13,8 @@ pub fn engine_for<P: deskhand_core::Platform>(platform: P, cli: &Cli) -> Engine<
         // taint guard and shadow policy (wave 2)
         .with_taint(cli.taint.clone())
         .with_shadow(cli.shadow.clone())
+        // ---- r4.5 secrets: the keychain is the source only when no file was given, and only on macOS
+        .with_secrets(deskhand_core::Secrets::configured(cli.secrets_file.as_deref(), cli.secret_binds.clone(), cfg!(target_os = "macos")))
 }
 
 pub fn policy_for(cli: &Cli) -> Policy {

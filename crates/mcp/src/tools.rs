@@ -140,7 +140,7 @@ pub fn list() -> Value {
             "description": "Run up to 20 actions in order. All are checked first: if any is wrong nothing runs and the error names it. Then they stop at the first failure; earlier steps are not undone. A step is `{\"tool\": ..., ...its arguments}`; `app` may be given once at the top level. Ids in later steps must stay valid after earlier ones: use `role`/`title` where the UI will change. A step's own `return_state` is ignored (use the top-level one); a step's `expect` stops the batch if unmet.",
             "inputSchema": {"type": "object", "properties": {
                 "app": {"type": "string", "description": "Default app for steps without one"},
-                "steps": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"type": "object", "properties": {"tool": {"type": "string", "enum": ["press", "append_text", "set_value", "type_text", "press_key", "perform", "menu_action", "undo", "manage_window", "launch_app", "activate_app", "click_at", "hover", "drag", "scroll"]}}, "required": ["tool"], "additionalProperties": true}},
+                "steps": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"type": "object", "properties": {"tool": {"type": "string", "enum": ["press", "append_text", "set_value", "type_text", "type_secret", "press_key", "perform", "menu_action", "undo", "manage_window", "launch_app", "activate_app", "click_at", "hover", "drag", "scroll"]}}, "required": ["tool"], "additionalProperties": true}},
                 "return_state": return_state(),
                 "state_mode": state_mode(),
                 "settle_ms": settle_ms(),
@@ -176,6 +176,19 @@ pub fn list() -> Value {
             }, "required": ["app", "text"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": true, "openWorldHint": false}
         },
+        // ---- r4.5 secrets ----
+        {
+            "name": "type_secret",
+            "title": "Type a secret",
+            "description": "Type a named secret at the caret. The value stays in the keychain or secrets file and is not returned. The app must be one bound with --secret-bind, or the call is refused. Only into a secure (password) field. Says `not read back`: the field shows no value.",
+            "inputSchema": {"type": "object", "properties": {
+                "app": app(),
+                "name": {"type": "string", "description": "Secret name (letters, digits, . _ -)"},
+                "return_state": return_state(), "state_mode": state_mode(), "expect": expect(), "settle_ms": settle_ms(), "dry_run": dry_run()
+            }, "required": ["app", "name"]},
+            "annotations": {"readOnlyHint": false, "destructiveHint": true, "openWorldHint": false}
+        },
+        // ---- end r4.5 secrets ----
         {
             "name": "press_key",
             "title": "Press a key",
@@ -506,17 +519,21 @@ pub(crate) fn state_arg(return_state: Option<bool>, mode: Option<&str>) -> Resul
 /// A fresh read of the app (menus closed) as text to append: the whole tree, or with `Delta` only what
 /// changed since this session's last read of it. Every such read is numbered and remembered, so the next
 /// `delta` (or `read_tree since`) has something to compare with.
-fn state_text<B: Backend>(b: &mut B, app: &str, state: State) -> String {
+fn state_text<B: Backend>(b: &mut B, app: &str, state: State, redact: bool) -> String {
     let base = (state == State::Delta).then_some(Base::Latest);
     match b.tree_read(app, false, base) {
-        Ok(TreeRead::Full { version, tree }) => {
+        Ok(TreeRead::Full { version, mut tree }) => {
+            if redact { crate::conditions::blank_for_secret(&mut tree); }
             let tree = render_tree(&tree, None, DEFAULT_MAX_LINES, None);
             match (state, version) {
                 (State::Delta, Some(v)) => format!("version {v} (full read: nothing earlier to compare with, or the change was bigger than the whole tree)\n{tree}"),
                 _ => tree,
             }
         }
-        Ok(TreeRead::Delta { version, base, delta }) => format!("version {version} (only what changed since version {base})\n{}", cut_lines(&delta.render(), DEFAULT_MAX_LINES)),
+        Ok(TreeRead::Delta { version, base, mut delta }) => {
+            if redact { crate::conditions::blank_delta(&mut delta); }
+            format!("version {version} (only what changed since version {base})\n{}", cut_lines(&delta.render(), DEFAULT_MAX_LINES))
+        }
         Err(c) => format!("(could not re-read {}: {c})", shown(app)),
     }
 }
@@ -561,17 +578,20 @@ struct After {
     expect: Vec<Condition>,
     /// How an error is put to the model (pointer actions have their own hints).
     why: fn(ErrorCode, Option<&str>) -> String,
+    /// `type_secret`: values in `expect` and `return_state` are lengths, so the secret cannot come back.
+    redact_values: bool,
 }
 
 impl After {
     fn new(return_state: Option<bool>, state_mode: Option<&str>, settle_ms: Option<u64>, expect: &Option<Expect>, target: Option<deskhand_core::Spec>) -> Result<Self, ToolResult> {
         let expect = conditions::conditions(expect, target).map_err(|m| ToolResult::err(format!("error: invalid_input: {m}")))?;
         let state = state_arg(return_state, state_mode)?;
-        Ok(Self { state, settle_ms, expect, why: explain })
+        Ok(Self { state, settle_ms, expect, why: explain, redact_values: false })
     }
     /// Only a caller that will read the app afterwards pays for the wait.
     fn settles(&self) -> bool { self.state != State::Off || !self.expect.is_empty() }
-    fn none() -> Self { Self { state: State::Off, settle_ms: None, expect: vec![], why: explain } }
+    fn none() -> Self { Self { state: State::Off, settle_ms: None, expect: vec![], why: explain, redact_values: false } }
+    fn redacted(mut self) -> Self { self.redact_values = true; self }
 }
 
 /// Act (and, if the caller will read the app afterwards, wait for it to settle), say what happened,
@@ -588,13 +608,17 @@ fn run_action<B: Backend>(b: &mut B, app: &str, action: Action, after: &After) -
             if let Some(line) = report.as_ref().and_then(SettleReport::line) { text.push_str(&format!("\n{line}")); }
             let mut failed = false;
             if !after.expect.is_empty() {
-                let (block, ok) = conditions::expect_block(b, app, &after.expect, report.as_ref().is_some_and(SettleReport::settled));
+                let (block, ok) = if after.redact_values {
+                    conditions::expect_block_redacted(b, app, &after.expect, report.as_ref().is_some_and(SettleReport::settled))
+                } else {
+                    conditions::expect_block(b, app, &after.expect, report.as_ref().is_some_and(SettleReport::settled))
+                };
                 text.push_str(&format!("\n{block}"));
                 failed = !ok;
             }
             if after.state != State::Off {
                 text.push_str("\n\n");
-                text.push_str(&state_text(b, app, after.state));
+                text.push_str(&state_text(b, app, after.state, after.redact_values));
             }
             if failed { ToolResult::err(text) } else { ToolResult::ok(text) }
         }
@@ -676,6 +700,10 @@ struct MenuActionArgs { app: String, path: Vec<String>, dry_run: Option<bool> }
 struct UndoArgs { app: String, dry_run: Option<bool> }
 #[derive(Deserialize)]
 struct TypeArgs { app: String, text: String, return_state: Option<bool>, state_mode: Option<String>, expect: Option<Expect>, settle_ms: Option<u64>, dry_run: Option<bool> }
+// ---- r4.5 secrets ----
+#[derive(Deserialize)]
+struct SecretArgs { app: String, name: String, return_state: Option<bool>, state_mode: Option<String>, expect: Option<Expect>, settle_ms: Option<u64>, dry_run: Option<bool> }
+// ---- end r4.5 secrets ----
 #[derive(Deserialize)]
 struct KeyArgs { app: String, key: String, return_state: Option<bool>, state_mode: Option<String>, expect: Option<Expect>, settle_ms: Option<u64>, dry_run: Option<bool> }
 #[derive(Deserialize)]
@@ -741,7 +769,7 @@ fn pointer_for(tool: &str, a: &PointerToolArgs) -> Result<Pointer, String> {
 }
 
 const MAX_STEPS: usize = 20;
-const STEP_TOOLS: [&str; 15] = ["press", "append_text", "set_value", "type_text", "press_key", "perform", "menu_action", "undo", "launch_app", "activate_app", "click_at", "hover", "drag", "scroll", "manage_window"]; // manage_window: wave3/windows
+const STEP_TOOLS: [&str; 16] = ["press", "append_text", "set_value", "type_text", "type_secret", "press_key", "perform", "menu_action", "undo", "launch_app", "activate_app", "click_at", "hover", "drag", "scroll", "manage_window"]; // type_secret: r4.5; manage_window: wave3/windows
 
 #[derive(Deserialize)]
 struct AtArgs { app: String, x: i32, y: i32 }
@@ -842,6 +870,8 @@ fn step_arguments(step: &Value, default_app: Option<&str>) -> Result<(String, Va
         "append_text" | "set_value" => serde_json::from_value::<AppendArgs>(a.clone()).map_err(|e| e.to_string())
             .and_then(|t| if t.id.is_none() && t.role.is_none() { Err("needs an `id`, or a `role`".into()) } else { Ok(()) }),
         "type_text" => serde_json::from_value::<TypeArgs>(a.clone()).map(|_| ()).map_err(|e| e.to_string()),
+        "type_secret" => serde_json::from_value::<SecretArgs>(a.clone()).map_err(|e| e.to_string())
+            .and_then(|s| if deskhand_core::valid_secret_name(&s.name) { Ok(()) } else { Err("`name` is 1 to 64 characters of letters, digits, '.', '_' or '-'".into()) }),
         "press_key" => serde_json::from_value::<KeyArgs>(a.clone()).map_err(|e| e.to_string())
             .and_then(|k| if deskhand_core::parse_chord(&k.key).is_some() { Ok(()) } else { Err(format!("{:?} is not a key", k.key)) }),
         "perform" => serde_json::from_value::<PerformArgs>(a.clone()).map_err(|e| e.to_string()).and_then(|p| {
@@ -860,9 +890,9 @@ fn step_arguments(step: &Value, default_app: Option<&str>) -> Result<(String, Va
     };
     // an `expect` must make sense for this step, so a bad one stops the batch before anything runs
     let ok = ok.and_then(|()| match tool {
-        "press" | "append_text" | "set_value" | "type_text" | "press_key" | "perform" => {
+        "press" | "append_text" | "set_value" | "type_text" | "type_secret" | "press_key" | "perform" => {
             let (id, role, title) = (a.get("id").and_then(Value::as_str), a.get("role").and_then(Value::as_str), a.get("title").and_then(Value::as_str));
-            let target = if matches!(tool, "type_text" | "press_key") { None } else { conditions::target_spec(id, role, title) };
+            let target = if matches!(tool, "type_text" | "type_secret" | "press_key") { None } else { conditions::target_spec(id, role, title) };
             let e: Option<Expect> = match a.get("expect") { Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| format!("`expect` is not valid: {e}"))?), None => None };
             conditions::conditions(&e, target).map(|_| ())
         }
@@ -931,7 +961,7 @@ fn run_steps<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
                 if let Some(l) = r.line() { text.push_str(&format!("\n{l}")); }
             }
             text.push_str("\n\n");
-            text.push_str(&state_text(b, &app, state));
+            text.push_str(&state_text(b, &app, state, plan.iter().any(|(t, _)| t == "type_secret")));
         }
     }
     ToolResult::ok(text)
@@ -1097,6 +1127,16 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
             let after = match After::new(a.return_state, a.state_mode.as_deref(), a.settle_ms, &a.expect, None) { Ok(x) => x, Err(e) => return Some(e) };
             run_or_plan(b, &a.app, Action::TypeText(a.text), &after, a.dry_run == Some(true))
         }
+        // ---- r4.5 secrets ----
+        "type_secret" => {
+            let a: SecretArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
+            if !deskhand_core::valid_secret_name(&a.name) {
+                return Some(ToolResult::err("error: invalid_input: `name` is 1 to 64 characters of letters, digits, '.', '_' or '-'".into()));
+            }
+            let after = match After::new(a.return_state, a.state_mode.as_deref(), a.settle_ms, &a.expect, None) { Ok(x) => x.redacted(), Err(e) => return Some(e) };
+            run_or_plan(b, &a.app, Action::TypeSecret { name: a.name }, &after, a.dry_run == Some(true))
+        }
+        // ---- end r4.5 secrets ----
         "press_key" => {
             let a: KeyArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
             if deskhand_core::parse_chord(&a.key).is_none() {

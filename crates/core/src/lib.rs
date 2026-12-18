@@ -29,6 +29,9 @@ mod policy;
 mod risky;
 mod settle;
 mod stop;
+// ---- r4.5 secrets ----
+mod secrets;
+// ---- end r4.5 secrets ----
 mod tree;
 mod undo;
 mod views;
@@ -74,6 +77,9 @@ pub use pointer::{Anchor, AnchorError, Button, Fraction, Pointer, PointerArgs, S
 pub use policy::Policy;
 pub use risky::{risky_at_point, risky_label, risky_node, risky_title, PointRisk, RiskyHit, RiskyMode};
 pub use stop::{StopDetector, BOUNCE as STOP_BOUNCE, MAX_TAP as STOP_MAX_TAP, WINDOW as STOP_WINDOW};
+// ---- r4.5 secrets ----
+pub use secrets::{accepts_secret, binding_allows, check_secrets_file, keychain_argv, valid_secret_name, vault_mode_ok, wipe_string, Secret, Secrets};
+// ---- end r4.5 secrets ----
 // ---- wave3/windows ----
 pub use window::{apply as apply_window, check as check_window, close_risk, failure_detail as window_failure_detail, resolve as resolve_window, CloseRisk, Resolution, WindowArgs, WindowInfo, WindowOp, WindowSystem};
 // ---- end wave3/windows ----
@@ -102,6 +108,11 @@ pub enum Action {
     /// Insert text where the app's caret is, as if typed. Read back where the focused control's value
     /// can be read. Password fields are refused.
     TypeText(String),
+    // ---- r4.5 secrets ----
+    /// Type a secret at the caret. The value is not in the action: the engine loads it and passes it
+    /// to `Platform::type_secret`. Logs, traces, plans and audits carry `name` only.
+    TypeSecret { name: String },
+    // ---- end r4.5 secrets ----
     /// Press a key or chord (`Return`, `cmd+a`), in the format `parse_chord` reads.
     Key(String),
     /// Start the app if it is not running. Without `activate` it is started in the background and, if it
@@ -209,6 +220,13 @@ pub trait Platform {
     }
     /// Returns an `Outcome` with `elapsed_ms`/`focus_stolen` unset (the engine fills them).
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode>;
+    // ---- r4.5 secrets ----
+    /// Type `secret` at the caret of `app`. The value is not an `Action`, so a backend that records
+    /// actions cannot log it. Default: unsupported (Linux, Windows, and any backend that does not type).
+    fn type_secret(&self, _app: &str, _secret: &Secret) -> Result<Outcome, ErrorCode> {
+        Err(ErrorCode::Unsupported)
+    }
+    // ---- end r4.5 secrets ----
     /// Whether this action only works while the app is in front (on macOS a `cmd` chord, which the front
     /// app's menu bar handles), and if so whether it is. A dry run reports it; `act` refuses such an action
     /// with `ForegroundRequired`.

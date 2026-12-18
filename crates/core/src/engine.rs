@@ -6,6 +6,9 @@ use crate::guards::Guards;
 use crate::shadow::action_verb;
 use crate::{ocr, Bounds, quote, shown, AppNames, Cross, ReadEffect, ShadowConfig, ShadowHit, Source, TaintConfig, TaintMode};
 use crate::{risky_node, RiskyHit, Action, AnchorError, Fingerprints, Lesson, Pointer, Spot, Api, Base, Budgets, CapResult, Capability, Check, Clock, ClipboardMode, ElementId, ErrorCode, Event, EventSink, FocusEvent, Metrics, Node, Outcome, PixelProvider, Plan, Platform, Policy, Recv, Refusal as BudgetRefusal, RiskyMode, SessionBudget, SettleConfig, SettleReport, Settler, Subscription, SystemClock, TreeRead, UndoRecord, EVENT_BUFFER};
+// ---- r4.5 secrets ----
+use crate::secrets::{binding_allows, seal_outcome, valid_secret_name, Secrets};
+// ---- end r4.5 secrets ----
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -67,6 +70,9 @@ pub struct Engine<P: Platform> {
     /// The pixel targets of the pointer action being run now (set by `act`, read by the risky gate).
     pixel_ctx: Option<PixelCtx>,
     // ---- end wave4/ocr ----
+    // ---- r4.5 secrets ----
+    secrets: Secrets,
+    // ---- end r4.5 secrets ----
 }
 
 /// What an element looked like when it was read: enough to find it again.
@@ -173,7 +179,7 @@ fn plan_shows_app_text(action: &Action, p: &Plan) -> bool {
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
         let pixels = platform.pixel_provider(); // wave4/ocr: the backend's own fallback for an empty tree, if it has one
-        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None }
+        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none() }
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -285,6 +291,14 @@ impl<P: Platform> Engine<P> {
 
     /// Limits per session (default: none). Each session (actor) has its own buckets.
     pub fn with_budgets(mut self, budgets: Budgets) -> Self { self.budgets = budgets; self }
+
+    // ---- r4.5 secrets ----
+    /// Where `type_secret` reads values and which apps may receive each name.
+    pub fn with_secrets(mut self, secrets: Secrets) -> Self { self.secrets = secrets; self }
+
+    /// How many secret values have been loaded. A dry run does not move this.
+    pub fn secret_loads(&self) -> u32 { self.secrets.loads() }
+    // ---- end r4.5 secrets ----
 
     /// The clock budgets run on (default: the system's). Tests move it by hand.
     pub fn with_clock(mut self, clock: Box<dyn Clock>) -> Self { self.clock = clock; self }
@@ -724,6 +738,10 @@ impl<P: Platform> Engine<P> {
         // taint guard (wave 2): a session that read untrusted content may only act inside that app; refused
         // before it costs a budget token, like a policy block
         let mut warnings: Vec<String> = self.taint_gate_act(app, action)?.into_iter().collect();
+        // ---- r4.5 secrets: a secret with no binding, or a binding that does not cover this app, is
+        // refused before it costs a budget token and before the value is loaded
+        if let Action::TypeSecret { name } = action { self.gate_secret(app, name)?; }
+        // ---- end r4.5 secrets ----
         self.spend_action()?;
         // the element the agent meant, before self-heal moves it: the gate judges that one as well as the one hit
         let meant = risky_meant(action);
@@ -778,7 +796,7 @@ impl<P: Platform> Engine<P> {
             }
             let id = match &action {
                 Action::Click(ElementId(i)) | Action::AppendText(ElementId(i), _) | Action::SetValue(ElementId(i), _) | Action::Perform(ElementId(i), _) => Some(i.clone()),
-                Action::TypeText(_) | Action::Key(_) => None, // aimed at wherever the caret is, not at an element
+                Action::TypeText(_) | Action::Key(_) | Action::TypeSecret { .. } => None, // aimed at wherever the caret is, not at an element
                 Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo => None, // the app, not an element in it
                 Action::Pointer(_) => None, // its elements were re-aimed above
                 Action::Window { .. } => None, // resolved by title above
@@ -792,7 +810,7 @@ impl<P: Platform> Engine<P> {
                     Action::AppendText(_, t) => Action::AppendText(ElementId(new), t),
                     Action::SetValue(_, t) => Action::SetValue(ElementId(new), t),
                     Action::Perform(_, v) => Action::Perform(ElementId(new), v),
-                    other @ (Action::TypeText(_) | Action::Key(_) | Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo | Action::Pointer(_) | Action::Window { .. }) => other,
+                    other @ (Action::TypeText(_) | Action::Key(_) | Action::TypeSecret { .. } | Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo | Action::Pointer(_) | Action::Window { .. }) => other,
                 };
             }
         }
@@ -831,7 +849,9 @@ impl<P: Platform> Engine<P> {
         let wants_front = action.wants_front();
         if !wants_front { self.platform.focus_begin(app, seq, before.as_deref()); }
         let t0 = Instant::now();
-        let result = self.platform.act(app, action);
+        // ---- r4.5 secrets: type_secret loads the value here and never puts it on `action`
+        let result = if let Action::TypeSecret { name } = action { self.dispatch_secret(app, name) } else { self.platform.act(app, action) };
+        // ---- end r4.5 secrets ----
         let ms = t0.elapsed().as_millis() as u64;
         let mut after = self.platform.frontmost();
         if !self.focus_settle.is_zero() && matches!(action, Action::Click(_)) && after == before {
@@ -1228,6 +1248,73 @@ impl<P: Platform> Engine<P> {
     /// refused plan, not an error, and is never read.
     /// `forecast` is set to what the risky gate would say about the action when it is on or the taint guard may
     /// raise it, for `plan` to use.
+    // ---- r4.5 secrets ----
+    /// The names a binding is compared with: the name asked for and every alias, folded the way a deny is.
+    fn secret_names(&self, app: &str) -> Vec<String> {
+        // the name asked for and the app's OWN name, built the way an allow-list is (never the aliases: a helper
+        // inside a bound app goes by the outer app's name as an alias and must not receive its secrets)
+        let mut names = vec![app.to_string()];
+        if let Some(own) = self.platform.own_name(app) {
+            if !names.iter().any(|n| n == &own) { names.push(own); }
+        }
+        names
+    }
+
+    fn gate_secret(&mut self, app: &str, name: &str) -> Result<(), ErrorCode> {
+        if !valid_secret_name(name) {
+            self.last_detail = Some("a secret name is 1 to 64 characters: letters, digits, '.', '_' or '-'".into());
+            return Err(ErrorCode::InvalidInput);
+        }
+        let names = self.secret_names(app);
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        match self.secrets.bound_apps(name) {
+            None => {
+                self.last_detail = Some(format!("secret {name} has no binding; pass --secret-bind {name}=App to name the apps that may receive it"));
+                Err(ErrorCode::PolicyBlocked)
+            }
+            Some(apps) if !binding_allows(apps, &refs) => {
+                self.last_detail = Some(format!("secret {name} is not bound to {}", shown(app)));
+                Err(ErrorCode::PolicyBlocked)
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    fn secret_plan(&mut self, app: &str, action: &Action, name: &str) -> Plan {
+        if let Err(e) = self.gate_secret(app, name) {
+            let why = self.last_detail.take().unwrap_or_else(|| e.to_string());
+            return Plan::refused(app, action, e, why).with_note_pub("the binding does not allow it; the secret was not read");
+        }
+        Plan::would(app, action, format!("type secret {name} into {}", shown(app)))
+            .with_note_pub("the binding allows this app")
+            .with_note_pub("the secret is not read for a dry run")
+            .with_note_pub("only a text field or a secure text field; anything else is refused when it runs")
+            .with_note_pub("held back, with nothing sent, while the person is using the keyboard or mouse")
+    }
+
+    fn dispatch_secret(&mut self, app: &str, name: &str) -> Result<Outcome, ErrorCode> {
+        // again, so a later edit that skips the early gate still cannot type an unbound secret
+        self.gate_secret(app, name)?;
+        let secret = match self.secrets.load(name) {
+            Ok(s) => s,
+            Err(e) => {
+                self.last_detail = Some(self.secrets.failure(name, e));
+                return Err(e);
+            }
+        };
+        if secret.char_count() == 0 || secret.as_str().is_empty() {
+            drop(secret);
+            self.last_detail = Some(format!("secret {name} is empty or not text"));
+            return Err(ErrorCode::InvalidInput);
+        }
+        let n = secret.char_count();
+        let result = self.platform.type_secret(app, &secret);
+        let sealed = result.map(|o| seal_outcome(app, name, n, o, &secret));
+        drop(secret);
+        sealed
+    }
+    // ---- end r4.5 secrets ----
+
     fn plan_base(&mut self, app: &str, action: &Action, forecast: &mut Option<String>) -> Result<Plan, ErrorCode> {
         if !self.permits(&self.policy, app) {
             self.metrics.policy_blocks += 1;
@@ -1237,6 +1324,11 @@ impl<P: Platform> Engine<P> {
         if self.is_stopped() {
             return Ok(Plan::refused(app, action, ErrorCode::Stopped, "the person pressed Escape twice: every action is refused until they resume (`deskhand resume`); reads still work"));
         }
+        // ---- r4.5 secrets: the binding is judged without reading the app or the secret
+        if let Action::TypeSecret { name } = action {
+            return Ok(self.secret_plan(app, action, name));
+        }
+        // ---- end r4.5 secrets ----
         self.check_read_budget()?;
         match action {
             Action::Menu { path } => {
@@ -2689,11 +2781,12 @@ mod trust_tests {
         for a in [
             click("0.1"), append("0.2", "x"), Action::SetValue(ElementId("0.2".into()), "x".into()), Action::Perform(ElementId("0.1".into()), Verb::Focus),
             Action::TypeText("x".into()), Action::Key("Return".into()), Action::Launch { activate: false }, Action::Activate,
+            Action::TypeSecret { name: "vault".into() }, // r4.5 secrets: stopped before any value is loaded
         ] {
             assert_eq!(e.act("App", &a).unwrap_err(), ErrorCode::Stopped, "{a:?}");
         }
         assert_eq!(log(&e), "saved;", "nothing after the stop was delivered");
-        assert_eq!((e.metrics.user_stops, e.metrics.stopped_refusals, e.metrics.actions), (1, 8, 1));
+        assert_eq!((e.metrics.user_stops, e.metrics.stopped_refusals, e.metrics.actions), (1, 9, 1));
     }
 
     #[test]

@@ -24,6 +24,7 @@ const WINDOW_TOOLS_BYTES: usize = 1_730;
 /// The `ocr` tool (with its data note): measured 691 bytes, bound raised by exactly 691 and no more.
 const OCR_TOOL_BYTES: usize = 691;
 // ---- end wave4/ocr ----
+// `type_secret` (r4.5) fit under the previous bound; with `ocr` the bound is the window and ocr additions only.
 const TOOL_LIST_BYTES_MAX: usize = 33_600 + WINDOW_TOOLS_BYTES + OCR_TOOL_BYTES;
 /// Measured when written: the read below is 2,245 bytes in 57 lines.
 const READ_TREE_BYTES_MAX: usize = 2_470;
@@ -93,6 +94,7 @@ fn the_short_descriptions_kept_every_sentence_that_changes_what_a_model_does_saf
     for (tool, must) in [
         ("press_key", vec!["foreground_required", "user_active", "password", "cmd"]),
         ("type_text", vec!["user_active", "Password fields are refused"]),
+        ("type_secret", vec!["not returned", "--secret-bind", "not read back"]),
         ("set_value", vec!["Password fields are refused"]),
         ("click_at", vec!["foreground_required", "user_active", "invalid_input"]),
         ("screenshot", vec!["passwords and private content", "refused for apps the policy blocks"]),

@@ -383,7 +383,7 @@ fn a_plan_that_shows_the_apps_labels_or_values_is_a_read_of_that_app() {
     ] {
         assert!(taints(|| engine(TaintMode::Enforce), plan_in_mail(a)), "{name}");
     }
-    for (name, a) in [("type_text", type_text("x")), ("press_key", Action::Key("return".into())), ("launch", Action::Launch { activate: false }), ("an element that is not there", click("9.9")), ("an undo with nothing to undo", Action::Undo)] {
+    for (name, a) in [("type_text", type_text("x")), ("type_secret", Action::TypeSecret { name: "vault".into() }), ("press_key", Action::Key("return".into())), ("launch", Action::Launch { activate: false }), ("an element that is not there", click("9.9")), ("an undo with nothing to undo", Action::Undo)] {
         assert!(!taints(|| engine(TaintMode::Enforce), plan_in_mail(a)), "{name}");
     }
     // an undo plan that shows the title and the values it would restore
