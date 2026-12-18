@@ -199,6 +199,53 @@ pub fn risky_node(n: &Node) -> Option<RiskyHit> {
     })
 }
 
+/// A menu choice, judged by the title of the item chosen (a submenu is never chosen, only opened).
+pub fn risky_title(title: &str) -> Option<RiskyHit> {
+    risky_label(title).map(|rule| RiskyHit { rule, label: title.chars().take(60).collect() })
+}
+
+/// What is under a screen point, as far as the gate can tell. It fails closed: anything it cannot place is
+/// `Unplaced`, which the engine refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PointRisk {
+    /// The element there (or a control around it, or one overlapping it) is risky.
+    Risky(RiskyHit),
+    /// Every control that holds the point was judged, and none is risky.
+    Clear,
+    /// The positions the app reports cannot say what a press at the point would hit; why, in a few words.
+    Unplaced(&'static str),
+}
+
+/// Every node with a position that holds the point, wherever it sits in the tree (siblings may overlap, and a
+/// child may stick out of its parent).
+fn holders<'a>(n: &'a Node, x: i32, y: i32, out: &mut Vec<&'a Node>) {
+    if n.bounds.is_some_and(|b| b.contains(x, y)) { out.push(n); }
+    for c in &n.children { holders(c, x, y, out); }
+}
+
+fn is_interactive(n: &Node) -> bool { crate::INTERACTIVE_ROLES.contains(&n.role.as_str()) }
+fn any_bounds(n: &Node) -> bool { n.bounds.is_some() || n.children.iter().any(any_bounds) }
+
+/// A node with no position that could be what a press hits: one that offers a press (an interactive role; the
+/// tree carries no list of actions, so the role is what says so) or whose label the gate would flag.
+fn unplaced_suspect(n: &Node) -> bool {
+    (n.bounds.is_none() && (is_interactive(n) || risky_node(n).is_some())) || n.children.iter().any(unplaced_suspect)
+}
+
+/// Whether a press at a screen point would hit something risky, judged the way the id gate judges an element:
+/// `risky_node` on EVERY element that holds the point (overlapping siblings, containers and the smallest one
+/// alike; structural roles are skipped by `risky_node` itself). Fails closed (`Unplaced`) when it cannot tell:
+/// the app reports no positions, an element with no position could be what is under the point (it offers a
+/// press or its label is risky), or the point is inside nothing the app reports.
+pub fn risky_at_point(tree: &Node, x: i32, y: i32) -> PointRisk {
+    if !any_bounds(tree) { return PointRisk::Unplaced("the app reports no positions"); }
+    if unplaced_suspect(tree) { return PointRisk::Unplaced("some of the app's controls report no position"); }
+    let mut held = vec![];
+    holders(tree, x, y, &mut held);
+    if held.is_empty() { return PointRisk::Unplaced("the point is inside none of the windows or elements the app reports"); }
+    held.into_iter().find_map(risky_node).map_or(PointRisk::Clear, PointRisk::Risky)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,5 +382,83 @@ mod tests {
         assert_eq!(RiskyMode::parse("ask"), None);
         assert_eq!(RiskyMode::parse("Deny"), None);
         assert_eq!(RiskyMode::default(), RiskyMode::Allow);
+    }
+
+    // ---- a menu choice, and a click at a point ----
+
+    fn placed(n: Node, x: i32, y: i32, w: i32, h: i32) -> Node { let mut n = n; n.bounds = Some(crate::Bounds::new(x, y, w, h)); n }
+
+    #[test]
+    fn a_menu_choice_is_judged_by_its_title() {
+        assert_eq!(risky_title("Empty Trash…").unwrap().rule, "empty trash");
+        assert_eq!(risky_title("Delete").unwrap().label, "Delete");
+        assert!(risky_title("Save As…").is_none() && risky_title("").is_none());
+        assert_eq!(risky_title(&format!("Send {}", "x".repeat(200))).unwrap().label.chars().count(), 60);
+    }
+
+    #[test]
+    fn a_point_is_judged_by_the_smallest_element_there_and_the_controls_around_it() {
+        // a Send button whose label is a text child, and a Save button beside it
+        let send = placed(Node::new("0.0", "AXButton").with_title("Send"), 10, 10, 80, 30);
+        let unlabelled = placed(Node::new("0.1", "AXButton"), 100, 10, 80, 30)
+            .with_children(vec![placed(Node::new("0.1.0", "AXStaticText").with_value("Delete"), 110, 15, 40, 20)]);
+        let save = placed(Node::new("0.2", "AXButton").with_title("Save"), 200, 10, 80, 30);
+        let icon_in_send = placed(Node::new("0.3", "AXButton").with_title("Post"), 300, 10, 80, 30)
+            .with_children(vec![placed(Node::new("0.3.0", "AXImage"), 310, 15, 10, 10)]);
+        let win = placed(Node::new("0", "AXWindow").with_title("Mail"), 0, 0, 500, 100).with_children(vec![send, unlabelled, save, icon_in_send]);
+        let tree = Node::new("", "AXApplication").with_children(vec![win]);
+        let rule = |x, y| match risky_at_point(&tree, x, y) { PointRisk::Risky(h) => Some(h.rule), _ => None };
+        assert_eq!(rule(20, 20), Some("send"));
+        assert_eq!(rule(120, 20), Some("delete"), "the point lands on the text child, which is the label");
+        assert_eq!(rule(315, 20), Some("post"), "the point lands on an unlabelled image: the button around it is judged");
+        assert_eq!(risky_at_point(&tree, 220, 20), PointRisk::Clear, "Save");
+        assert_eq!(risky_at_point(&tree, 450, 90), PointRisk::Clear, "the window's own empty strip");
+        assert!(matches!(risky_at_point(&tree, 900, 900), PointRisk::Unplaced(_)), "outside everything: cannot tell, so refused");
+        // the window titled "Send Message" is structure, not a press
+        let titled = Node::new("", "AXApplication").with_children(vec![placed(Node::new("0", "AXWindow").with_title("Send Message"), 0, 0, 100, 100)]);
+        assert_eq!(risky_at_point(&titled, 5, 5), PointRisk::Clear);
+    }
+
+    #[test]
+    fn a_tree_with_no_positions_cannot_say_what_is_at_a_point() {
+        let tree = Node::new("", "AXApplication").with_children(vec![Node::new("0", "AXWindow").with_children(vec![button("Send")])]);
+        assert!(matches!(risky_at_point(&tree, 1, 1), PointRisk::Unplaced(_)));
+    }
+
+    #[test]
+    fn the_point_gate_fails_closed_three_ways() {
+        let win = |kids: Vec<Node>| Node::new("", "AXApplication").with_children(vec![placed(Node::new("0", "AXWindow"), 0, 0, 300, 100).with_children(kids)]);
+        let b = |title: &str, x| placed(Node::new("0.0", "AXButton").with_title(title), x, 0, 100, 50);
+        // 1. one interactive node without a position, whatever else is placed
+        let unplaced = win(vec![b("Save", 0), Node::new("0.1", "AXButton").with_title("Mystery")]);
+        assert!(matches!(risky_at_point(&unplaced, 10, 10), PointRisk::Unplaced(w) if w.contains("no position")));
+        // a node that is not interactive may lack one
+        assert_eq!(risky_at_point(&win(vec![b("Save", 0), Node::new("0.1", "AXGroup")]), 10, 10), PointRisk::Clear);
+        // 2. a point inside nothing
+        assert!(matches!(risky_at_point(&win(vec![b("Save", 0)]), 500, 500), PointRisk::Unplaced(w) if w.contains("inside none")));
+        // 3. overlapping siblings: the harmless one is smaller, the risky one is under it
+        let over = win(vec![placed(Node::new("0.0", "AXButton").with_title("Save"), 10, 10, 20, 20), placed(Node::new("0.1", "AXButton").with_title("Send"), 0, 0, 100, 50)]);
+        assert!(matches!(risky_at_point(&over, 15, 15), PointRisk::Risky(h) if h.rule == "send"));
+        assert_eq!(risky_at_point(&over, 80, 40), PointRisk::Risky(RiskyHit { rule: "send", label: "Send".into() }));
+    }
+
+    #[test]
+    fn the_point_gate_judges_every_element_that_holds_the_point_like_the_id_gate_does() {
+        let win = |kids: Vec<Node>| Node::new("", "AXApplication").with_children(vec![placed(Node::new("0", "AXWindow"), 0, 0, 300, 100).with_children(kids)]);
+        // a container that is not interactive but whose label says Send holds the point, and so does a harmless button
+        let group = placed(Node::new("0.0", "AXGroup").with_title("Send options"), 0, 0, 300, 100)
+            .with_children(vec![placed(Node::new("0.0.0", "AXButton").with_title("Save"), 10, 10, 50, 20)]);
+        assert!(matches!(risky_at_point(&win(vec![group]), 20, 20), PointRisk::Risky(h) if h.rule == "send"));
+        // an element with no position whose label is risky could be under the point, interactive role or not
+        let hidden = Node::new("0.1", "AXGroup").with_title("Delete all");
+        let tree = win(vec![placed(Node::new("0.0", "AXButton").with_title("Save"), 0, 0, 50, 50), hidden]);
+        assert!(matches!(risky_at_point(&tree, 10, 10), PointRisk::Unplaced(w) if w.contains("no position")));
+        // one that is harmless in role and label may stay unplaced
+        let tree = win(vec![placed(Node::new("0.0", "AXButton").with_title("Save"), 0, 0, 50, 50), Node::new("0.1", "AXStaticText").with_title("Hello")]);
+        assert_eq!(risky_at_point(&tree, 10, 10), PointRisk::Clear);
+        // an unplaced unlabelled button whose text child is risky is flagged by the text
+        let btn = Node::new("0.1", "AXStaticText").with_children(vec![Node::new("0.1.0", "AXStaticText").with_title("Buy now")]);
+        let tree = win(vec![placed(Node::new("0.0", "AXButton").with_title("Save"), 0, 0, 50, 50), btn]);
+        assert!(matches!(risky_at_point(&tree, 10, 10), PointRisk::Unplaced(_)));
     }
 }

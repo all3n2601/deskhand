@@ -13,6 +13,10 @@ export const ErrorCode = {
   NoSession: "no_session",
   Timeout: "timeout",
   UserActive: "user_active",
+  Conflict: "conflict",
+  Stopped: "stopped",
+  RiskyBlocked: "risky_blocked",
+  RateLimited: "rate_limited",
 } as const;
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];
 
@@ -67,6 +71,15 @@ export class CallTimeoutError extends DeskhandError { static override readonly c
 /** The person is using the keyboard or mouse; nothing was sent. */
 export class UserActiveError extends DeskhandError { static override readonly code = ErrorCode.UserActive; }
 
+/** The app's state does not allow this right now (a disabled menu item, or a value that changed since the change being undone). Nothing was changed. */
+export class ConflictError extends DeskhandError { static override readonly code = ErrorCode.Conflict; }
+/** The person pressed Escape twice: every action is refused until they resume (`deskhand resume`). Reads still work. Do not retry: only the person can lift it. */
+export class StoppedError extends DeskhandError { static override readonly code = ErrorCode.Stopped; }
+/** The daemon's risky-action gate refused a control labelled Send, Delete, Buy and the like (`data.detail` names the rule). Nothing was done; do not look for another way. */
+export class RiskyBlockedError extends DeskhandError { static override readonly code = ErrorCode.RiskyBlocked; }
+/** This session is over a budget the person set (`data.detail` says when to retry, or that waiting will not help). Nothing was done. */
+export class RateLimitedError extends DeskhandError { static override readonly code = ErrorCode.RateLimited; }
+
 /** The daemon speaks a protocol major version this SDK does not. */
 export class ProtocolVersionError extends UnsupportedError {
   readonly supported: string[];
@@ -83,7 +96,7 @@ const BY_CODE = new Map<string, new (message?: string, init?: ErrorInit) => Desk
   [
     PolicyBlockedError, PermissionDeniedError, ForegroundRequiredError, NotFoundError, UnsupportedError,
     VerifyFailedError, InvalidInputError, UnavailableError, LockedError, NoLeaseError, NoSessionError,
-    CallTimeoutError, UserActiveError,
+    CallTimeoutError, UserActiveError, ConflictError, StoppedError, RiskyBlockedError, RateLimitedError,
   ].map((c) => [c.code as string, c] as const),
 );
 

@@ -5,7 +5,7 @@ import {
   Client, ErrorCode, EventKind, MAX_LINE, PROTOCOL_VERSION, DeskhandError, ProtocolError, ProtocolVersionError,
   PolicyBlockedError, PermissionDeniedError, ForegroundRequiredError, NotFoundError, UnsupportedError,
   VerifyFailedError, InvalidInputError, UnavailableError, LockedError, NoLeaseError, NoSessionError,
-  CallTimeoutError, UserActiveError, connect, withClient, defaultSocketPath, find, findAll, findById, walk, center,
+  CallTimeoutError, UserActiveError, ConflictError, StoppedError, RiskyBlockedError, RateLimitedError, connect, withClient, defaultSocketPath, find, findAll, findById, walk, center,
   imagePng,
 } from "../dist/index.js";
 import { MockDaemon, Rpc, appError, raw, HANG, sleep } from "./mockdaemon.mjs";
@@ -139,6 +139,7 @@ describe("errors", () => {
       not_found: NotFoundError, unsupported: UnsupportedError, verify_failed: VerifyFailedError, invalid_input: InvalidInputError,
       unavailable: UnavailableError, locked: LockedError, no_lease: NoLeaseError, no_session: NoSessionError,
       timeout: CallTimeoutError, user_active: UserActiveError,
+      conflict: ConflictError, stopped: StoppedError, risky_blocked: RiskyBlockedError, rate_limited: RateLimitedError,
     };
     assert.deepEqual(Object.keys(classes).sort(), Object.values(ErrorCode).sort());
     for (const [code, cls] of Object.entries(classes)) {

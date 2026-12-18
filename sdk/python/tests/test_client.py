@@ -156,6 +156,8 @@ class Errors(Base):
             "invalid_input": deskhand.InvalidInputError, "unavailable": deskhand.UnavailableError,
             "locked": deskhand.LockedError, "no_lease": deskhand.NoLeaseError, "no_session": deskhand.NoSessionError,
             "timeout": deskhand.CallTimeoutError, "user_active": deskhand.UserActiveError,
+            "conflict": deskhand.ConflictError, "stopped": deskhand.StoppedError,
+            "risky_blocked": deskhand.RiskyBlockedError, "rate_limited": deskhand.RateLimitedError,
         }
         self.assertEqual(set(classes), {e.value for e in ErrorCode})
         for code, cls in classes.items():

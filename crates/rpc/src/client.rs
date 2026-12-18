@@ -224,6 +224,15 @@ impl Drop for Client {
     }
 }
 
+/// Whether the action is aimed at an element by id (which goes stale when the session that read it is gone).
+fn names_element(action: &Action) -> bool {
+    match action {
+        Action::Click(_) | Action::AppendText(..) | Action::SetValue(..) | Action::Perform(..) => true,
+        Action::Pointer(p) => p.spots().iter().any(|s| matches!(s, deskhand_core::Spot::Element(_))),
+        Action::TypeText(_) | Action::Key(_) | Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo => false,
+    }
+}
+
 fn decode_error(e: &Value) -> ErrorCode {
     if let Some(c) = e["data"]["code"].as_str().and_then(ErrorCode::from_code) {
         return c;
@@ -271,8 +280,10 @@ impl Api for Client {
     /// is held until `release` or until this client disconnects.
     fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         if self.broken { self.reconnect()?; } // so the check below sees the new session, not the dead one
-        if self.reconnected && !self.read_since_reconnect.contains(app) {
-            return Err(ErrorCode::NotFound); // the connection was re-made: read the app again to get current ids
+        // the connection was re-made: an id from before it means nothing now, so the app must be read again.
+        // An action that names no element (a launch, a key, a menu choice, a click at a point) has no id to be stale.
+        if self.reconnected && names_element(action) && !self.read_since_reconnect.contains(app) {
+            return Err(ErrorCode::NotFound);
         }
         if !self.held.contains(app) {
             self.lease(app, None)?;

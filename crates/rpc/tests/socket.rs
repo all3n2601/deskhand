@@ -484,6 +484,38 @@ fn client_connects_again_after_the_connection_is_lost() {
 }
 
 #[test]
+fn after_a_reconnect_only_an_action_that_names_an_element_needs_a_fresh_read() {
+    use deskhand_core::{Button, Pointer, Spot};
+    let path = std::env::temp_dir().join(format!("dh-reconn2-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let daemon = scripted_daemon(&path, 2, Some(1));
+    let mut c = Client::connect(&path).unwrap();
+    assert!(c.tree("TextEdit").is_ok());
+    assert_eq!(c.tree("TextEdit").unwrap_err(), ErrorCode::Unavailable); // the daemon is gone; the next call reconnects
+    // ids are positions in a read this session never made: refused, as before
+    let el = |id: &str| Spot::Element(ElementId(id.into()));
+    for a in [
+        Action::Click(ElementId("0.0".into())), append("0.1", "x"), Action::SetValue(ElementId("0.1".into()), "x".into()),
+        Action::Perform(ElementId("0.1".into()), deskhand_core::Verb::Focus),
+        Action::Pointer(Pointer::Click { at: el("0.0"), button: Button::Left, count: 1 }),
+        Action::Pointer(Pointer::Drag { from: Spot::Point { x: 1, y: 1 }, to: el("0.0") }),
+    ] {
+        assert_eq!(c.act("TextEdit", &a).unwrap_err(), ErrorCode::NotFound, "{a:?}");
+    }
+    // everything that names no element has no stale id to go wrong, and must not be held up by a read it does not need
+    for a in [
+        Action::Launch { activate: false }, Action::Activate, Action::TypeText("x".into()), Action::Key("Return".into()),
+        Action::Menu { path: vec!["File".into(), "Save".into()] }, Action::Undo,
+        Action::Pointer(Pointer::Click { at: Spot::Point { x: 5, y: 5 }, button: Button::Left, count: 1 }),
+    ] {
+        assert!(c.act("TextEdit", &a).is_ok(), "{a:?} needs no read of the app first");
+    }
+    drop(c);
+    daemon.join().unwrap();
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn a_call_with_no_answer_is_a_timeout_not_an_unavailable_daemon() {
     assert_eq!(ErrorCode::from_code("timeout"), Some(ErrorCode::Timeout));
     assert_eq!(ErrorCode::Timeout.as_str(), "timeout");
@@ -598,16 +630,18 @@ fn a_client_settles_after_an_action_over_the_socket_and_ignores_a_ticking_source
     let bus = d.bus.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let s = Arc::clone(&stop);
-    // a clock: the same source firing every 10 ms, before and after the action
+    // a clock: the same source firing every 5 ms, before and after the action. The baseline window is half the
+    // quiet period (at most 100 ms), and a loaded CI runner can starve the ticker thread for tens of ms, so the
+    // quiet period is long enough (200 ms -> a 100 ms baseline) for the clock to be heard in it.
     let ticker = std::thread::spawn(move || {
         while !s.load(Ordering::Relaxed) {
             bus.emit(Event::new("TextEdit", EventKind::ValueChanged).with_id("0.9"));
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(5));
         }
     });
     std::thread::sleep(Duration::from_millis(30));
     let t0 = Instant::now();
-    let (o, r) = c.act_settled("TextEdit", &append("0.1", "hello"), &SettleConfig::quiet(60)).unwrap();
+    let (o, r) = c.act_settled("TextEdit", &append("0.1", "hello"), &SettleConfig::quiet(200)).unwrap();
     stop.store(true, Ordering::Relaxed);
     ticker.join().unwrap();
     assert!(o.verified);
