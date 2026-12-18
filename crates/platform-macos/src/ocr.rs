@@ -22,8 +22,56 @@ impl PixelProvider for MacOcr {
         // the largest picture the capture makes (4096 on the long side): shrinking costs accuracy, and a retina
         // window is rarely more
         let shot = capture_window(app, Some(4096))?;
-        let observations = vision::recognize(&shot.png)?;
+        let observations = recognize_within(shot.png, VISION_WAIT)?;
         Ok(ocr::build(observations, &WindowRect { x: shot.win.x, y: shot.win.y, w: shot.win.w, h: shot.win.h }))
+    }
+}
+
+/// How long one call waits for Vision. The first request in a process can take 25 seconds or more while the system
+/// loads its models (measured: 26.6 s, then 0.25 s), longer than most MCP clients wait for a tool. Past this the
+/// call gives up with `Timeout`; the work carries on in its own thread, so the next call finds Vision warm.
+const VISION_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// One request at a time (Vision is warmed once, and two calls must not load it twice).
+static VISION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn recognize_within(png: Vec<u8>, wait: std::time::Duration) -> Result<Vec<Observation>, ErrorCode> {
+    within(wait, move || {
+        let _one_at_a_time = VISION.lock().unwrap_or_else(|p| p.into_inner());
+        vision::recognize(&png)
+    })
+    .unwrap_or(Err(ErrorCode::Timeout))
+}
+
+/// Run `work` on its own thread and wait up to `wait` for its answer. `None` when it is not ready by then; the work
+/// still finishes in its thread (nobody is listening for the answer, which is fine).
+fn within<T: Send + 'static>(wait: std::time::Duration, work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let _ = tx.send(work()); });
+    rx.recv_timeout(wait).ok()
+}
+
+#[cfg(test)]
+mod within_tests {
+    use super::within;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn a_slow_call_is_given_up_on_but_still_finishes_in_the_background() {
+        let done = Arc::new(AtomicBool::new(false));
+        let d = Arc::clone(&done);
+        let r = within(Duration::from_millis(50), move || { std::thread::sleep(Duration::from_millis(300)); d.store(true, Ordering::SeqCst); 7 });
+        assert_eq!(r, None, "not ready in 50 ms");
+        assert!(!done.load(Ordering::SeqCst));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(done.load(Ordering::SeqCst), "the work carried on after the caller gave up");
+    }
+
+    #[test]
+    fn a_quick_call_returns_its_answer() {
+        assert_eq!(within(Duration::from_secs(2), || 42), Some(42));
     }
 }
 
