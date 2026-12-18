@@ -139,3 +139,9 @@ The gate (and its taint-raised, warn and shadow forms) judges every way to press
 
 ## The point gate also refuses what it could not fully read
 Under `--risky deny`, a click or drag at a point is refused when an element that holds the point was only partly read (the app's tree says `+N hidden` there: rows scrolled out of view, a closed menu, the depth or node limit), because the control a press would hit may be in the part that was not read. Reading it with `include_menus` or pressing by id are the ways around it. Right click, hover and scroll are not gated: a right click opens a menu, and choosing from that menu goes through `menu_action` or `press`, which are.
+
+### `type_secret`: what a binding does not cover
+- A binding names an APP, not a window, a page or a field. Inside a bound app the secret goes to whichever secure field has the focus when the call runs (after the person has stopped typing and the focus has been checked twice). Pick bindings accordingly: do not bind a secret to an app that shows other people's content next to the field.
+- Web pages are refused outright (the control sits under an `AXWebArea`), because a page the agent was steered to would receive the secret and the page's address is not known here. Origin-scoped bindings (`name=Safari@https://example.com`, checked against the page address) are the design that would allow web logins; they are not built.
+- A bound app that offers a "show password" control can turn the secure field into an ordinary one, whose value any later `read_tree`, `read_text` or `find` returns. deskhand does not click such controls for the agent on its own, but nothing stops the agent pressing one. Do not bind a secret to an app with a reveal control unless you accept that.
+- A session that has read untrusted content in the bound app (the taint guard) is not stopped from typing a secret into that same app: taint only separates apps from each other.
