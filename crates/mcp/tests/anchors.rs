@@ -47,7 +47,7 @@ fn last(seen: &Rc<RefCell<Vec<Action>>>) -> Pointer {
 fn canvas(b: &mut Local<Paint>) -> String {
     let (t, e) = tool(b, "find", json!({"role": "AXGroup"}));
     assert!(!e, "{t}");
-    t.split(['[', ']']).nth(1).unwrap().to_string()
+    t.split(' ').next().unwrap().to_string()
 }
 
 #[test]
