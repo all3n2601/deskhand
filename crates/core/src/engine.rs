@@ -956,6 +956,7 @@ impl<P: Platform> Engine<P> {
             else { self.platform.act(app, action) };
         // ---- end r4.5 secrets ----
         let ms = t0.elapsed().as_millis() as u64;
+        self.tab_cache.borrow_mut().retain(|(a, _), _| *a != self.actor); // an action may have moved a tab: nothing listed before it holds
         let mut after = self.platform.frontmost();
         if !self.focus_settle.is_zero() && matches!(action, Action::Click(_)) && after == before {
             std::thread::sleep(self.focus_settle);
@@ -1834,7 +1835,7 @@ impl<P: Platform> Engine<P> {
     /// Whether anyone is connected who can decide a new request. Without one `ask` is a refusal.
     pub fn with_approver(mut self, present: bool) -> Self { self.approver_present = present; self }
 
-    /// How long one listing of a browser's tabs is reused by the tab guard (default 1 s; 0 lists every time).
+    /// How long a FAILED listing of a browser's tabs is reused by the tab guard (default 1 s; 0 lists every time).
     pub fn with_tab_cache_ms(mut self, ms: u64) -> Self { self.tab_cache_ms = ms; self }
     pub fn set_approver_present(&mut self, present: bool) { self.approver_present = present; }
 
@@ -2044,15 +2045,17 @@ impl<P: Platform> Engine<P> {
     /// browser is not waited for on every action. Cleared by anything that changes the browser's tabs.
     fn listed_tabs(&self, app: &str) -> Result<Vec<crate::TabInfo>, ErrorCode> {
         let (now, key) = (self.clock.monotonic_ms(), (self.actor.clone(), app.to_string()));
-        if let Some((at, r)) = self.tab_cache.borrow().get(&key) {
-            if self.tab_cache_ms > 0 && now.saturating_sub(*at) < self.tab_cache_ms { return r.clone(); }
+        if let Some((at, Err(e))) = self.tab_cache.borrow().get(&key) {
+            // only a FAILURE is reused (a cooldown, so a browser that times out is not waited for on every action): a listing that
+            // worked is stale the moment an action is dispatched, and is never reused
+            if self.tab_cache_ms > 0 && now.saturating_sub(*at) < self.tab_cache_ms { return Err(*e); }
         }
         let r = match self.platform.capability(&Capability::Browser { app: app.into(), op: crate::BrowserOp::Tabs }) {
             Ok(CapResult::Tabs { tabs }) => Ok(tabs),
             Ok(_) => Err(ErrorCode::Unsupported),
             Err(e) => Err(e),
         };
-        self.tab_cache.borrow_mut().insert(key, (now, r.clone()));
+        match &r { Err(_) => { self.tab_cache.borrow_mut().insert(key, (now, r.clone())); } Ok(_) => { self.tab_cache.borrow_mut().remove(&key); } }
         r
     }
 
@@ -2093,11 +2096,15 @@ impl<P: Platform> Engine<P> {
                     Some((who, _)) => (format!("{who} asks about sites, and the address of this tab cannot be read"), "(address unreadable)".to_string(), "an address that cannot be read".to_string()),
                 },
             };
-            if self.host_approved(&host) { continue; }
-            let hash = approvals::host_hash(&self.actor, app, &host);
+            // an address that could not be shown or read is no host: it is asked about EVERY time, bound to this tab and to the
+            // exact address, so approving one such tab never covers another
+            let placeholder = host.starts_with('(');
+            if !placeholder && self.host_approved(&host) { continue; }
+            let key = if placeholder { format!("{host}\x1ftab {}\x1f{}", t.id, crate::sha256::hex(t.url.as_deref().unwrap_or("").as_bytes())) } else { host.clone() };
+            let hash = approvals::host_hash(&self.actor, app, &key);
             let draft = Draft { summary: format!("keep working in browser tab {} in {}: it is on {what}, which the policy asks about, and it was not approved when the tab got there (a page that was still loading, a redirect after the check, or a link)", t.id, approvals::app_words(app)), audit: format!("browser host {host}"), why };
             self.resolve_ask(app, hash, None, draft, false)?;
-            self.approve_host(host);
+            if !placeholder { self.approve_host(host); }
         }
         Ok(())
     }

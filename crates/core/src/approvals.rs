@@ -426,16 +426,25 @@ pub fn chain_fingerprint(tree: &Node, id: &str) -> Option<String> {
 /// A page in a browser's tree: one per tab, titled with the tab's title and holding its address as its value.
 const WEB_AREA: &str = "AXWebArea";
 
-/// Where a page is from, as scheme and host (and port): never its path or query, which move and can carry tokens. A page the
-/// site policy blocked has no address and is a place of its own.
+/// What a page is bound to: its origin (scheme, host and port: never the path or query, which move and can carry tokens),
+/// parsed, not cut. An address that is not a plain http(s) address (or no address: a page the site policy blocks) is bound
+/// by a hash of everything there is to tell it apart by, so two such pages are never the same place under one placeholder.
 pub fn page_origin(area: &Node) -> String {
-    area.value.as_deref().map_or_else(|| "(a page the site policy blocks)".to_string(), crate::origin_for_log)
+    match area.value.as_deref() {
+        Some(v) => crate::sites::origin_of(v).unwrap_or_else(|| format!("opaque:{}", crate::sha256::hex(v.as_bytes()))),
+        None => format!("blocked:{}", crate::sha256::hex(format!("{}\x1f{}", area.id, area.title).as_bytes())),
+    }
 }
 
-/// The origin of the page an element is on, if it is inside one (the nearest `AXWebArea` above it).
+/// The same page as a person reads it.
+fn page_shown(area: &Node) -> String {
+    match page_origin(area) { o if o.starts_with("opaque:") || o.starts_with("blocked:") => "a page whose address cannot be read".to_string(), o => o }
+}
+
+/// Whose page the element is on, as a person reads it, if it is inside one (the nearest `AXWebArea` above it).
 fn page_of(tree: &Node, id: &str) -> Option<String> {
     let segs: Vec<&str> = id.split('.').collect();
-    (0..segs.len()).rev().filter_map(|n| tree.find_by_id(&segs[..n].join("."))).find(|a| a.role == WEB_AREA).map(page_origin)
+    (0..segs.len()).rev().filter_map(|n| tree.find_by_id(&segs[..n].join("."))).find(|a| a.role == WEB_AREA).map(page_shown)
 }
 
 /// A node as the person reads it, and, inside a web page, whose page it is: `[0.3.1] AXButton "Pay" on the page https://bank.example`.

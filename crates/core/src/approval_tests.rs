@@ -1006,10 +1006,15 @@ fn a_window_the_session_never_listed_is_bound_to_the_title_it_has_now() {
 
 // ---- a tab that was still loading, or that a script moves later
 
-struct Slow { inner: FakePlatform, tabs: std::cell::RefCell<Vec<TabInfo>>, listed: std::cell::Cell<u32>, fail: std::cell::Cell<Option<ErrorCode>> }
+struct Slow { inner: FakePlatform, tabs: std::cell::RefCell<Vec<TabInfo>>, listed: std::cell::Cell<u32>, fail: std::cell::Cell<Option<ErrorCode>>, navigates_to: std::cell::RefCell<Option<String>> }
 impl Platform for Slow {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.inner.tree(app) }
-    fn act(&self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> { self.inner.act(app, a) }
+    fn act(&self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> {
+        let r = self.inner.act(app, a);
+        // an action in the page that sends the tab somewhere else
+        if let Some(url) = self.navigates_to.borrow_mut().take() { if let Some(t) = self.tabs.borrow_mut().first_mut() { t.url = Some(url); } }
+        r
+    }
     fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
         match req {
             Capability::Browser { op: BrowserOp::OpenTab { url }, .. } => {
@@ -1027,7 +1032,7 @@ impl Platform for Slow {
     }
 }
 
-fn slow() -> Slow { Slow { inner: mail(), tabs: Default::default(), listed: Default::default(), fail: Default::default() } }
+fn slow() -> Slow { Slow { inner: mail(), tabs: Default::default(), listed: Default::default(), fail: Default::default(), navigates_to: Default::default() } }
 
 #[test]
 fn a_tab_that_finishes_loading_on_an_asked_about_site_holds_every_action_until_the_host_is_approved() {
@@ -1242,22 +1247,71 @@ fn the_tab_guard_holds_the_action_when_the_tabs_cannot_be_listed_or_read() {
 }
 
 #[test]
-fn the_tab_listing_is_reused_for_a_second_and_cleared_when_the_tabs_change() {
+fn only_a_failed_tab_listing_is_reused_and_a_good_one_never_outlives_an_action() {
+    // mutation check: reuse a good listing and the action that moved the tab is not noticed
     let clock = ManualClock::new(1_000_000);
     let p = slow();
     *p.tabs.borrow_mut() = vec![TabInfo { id: 7, title: None, url: Some("https://short.example/".into()), active: false, owner: Some(TabOwner::Created), loading: false }];
     let mut e = Engine::new(p, asks(AskRules { sites: vec!["bank.example".into()], ..Default::default() })).with_clock(Box::new(clock.clone())).with_approver(true);
     e.act("App", &click("0.1")).unwrap();
     e.act("App", &click("0.1")).unwrap();
-    assert_eq!(e.platform.listed.get(), 1, "the second action did not list again");
+    assert_eq!(e.platform.listed.get(), 2, "a listing that worked is not reused");
+    // the PoC: an action sends the tab to the bank, and the next action comes straight after, inside the second
+    *e.platform.navigates_to.borrow_mut() = Some("https://login.bank.example/".into());
+    e.act("App", &click("0.1")).expect("this action ran on a tab that was not on the bank yet");
+    assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::ApprovalRequired, "the next one is held: the listing from before the action was not reused");
+    // a failure IS reused for a second (a cooldown), and then tried again
+    let p = slow();
+    p.fail.set(Some(ErrorCode::Timeout));
+    let mut e = Engine::new(p, asks(AskRules { sites: vec!["bank.example".into()], ..Default::default() })).with_clock(Box::new(clock.clone())).with_approver(true);
+    for _ in 0..3 { assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::ApprovalDenied); }
+    assert_eq!(e.platform.listed.get(), 1, "the browser was asked once, not three times");
     clock.advance(1_500);
-    e.act("App", &click("0.1")).unwrap();
+    assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::ApprovalDenied);
     assert_eq!(e.platform.listed.get(), 2);
     let _ = e.capability(&Capability::Browser { app: "App".into(), op: BrowserOp::OpenTab { url: "https://short.example/x".into() } });
-    e.act("App", &click("0.1")).unwrap();
-    assert_eq!(e.platform.listed.get(), 3, "opening a tab cleared it");
+    e.platform.fail.set(None);
+    assert!(e.act("App", &click("0.1")).is_ok(), "opening a tab cleared the cooldown");
 }
 
+#[test]
+fn a_hidden_or_unreadable_tab_address_is_asked_about_every_time_and_one_approval_never_covers_another_tab() {
+    // mutation check: remember the placeholder as a host and the second tab walks in on the first one's approval
+    let mk = |id: i64, url: Option<&str>| TabInfo { id, title: None, url: url.map(String::from), active: false, owner: Some(TabOwner::Created), loading: false };
+    let p = slow();
+    *p.tabs.borrow_mut() = vec![mk(7, None)];
+    let mut e = Engine::new(p, asks(AskRules { sites: vec!["bank.example".into()], ..Default::default() })).with_approver(true).with_tab_cache_ms(0);
+    let n = { assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::ApprovalRequired); e.take_approval_notice().unwrap() };
+    e.decide_approval(&n.id, true, "approver-1").unwrap();
+    e.act("App", &click("0.1")).expect("approved for this tab and this address");
+    assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::ApprovalRequired, "a placeholder is never remembered: asked every time");
+    // another hidden tab is another request
+    let n7 = e.take_approval_notice().unwrap();
+    e.decide_approval(&n7.id, true, "approver-1").unwrap();
+    *e.platform.tabs.borrow_mut() = vec![mk(8, None)];
+    assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::ApprovalRequired, "tab 8 is not covered by an approval for tab 7");
+    assert!(e.take_approval_notice().unwrap().summary.contains("tab 8"));
+    // two unreadable addresses are two requests as well
+    let hash = |url: &str| { let p = slow(); *p.tabs.borrow_mut() = vec![mk(7, Some(url))]; let mut e = Engine::new(p, asks(AskRules { sites: vec!["bank.example".into()], ..Default::default() })).with_approver(true).with_tab_cache_ms(0); assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::ApprovalRequired); e.take_approval_notice().unwrap().id };
+    assert_ne!(hash("javascript:alert(1)"), hash("javascript:alert(2)"));
+}
+
+#[test]
+fn pages_are_bound_by_their_parsed_origin_and_a_page_with_no_readable_address_is_never_a_shared_name() {
+    let origin = |url: Option<&str>, id: &str, title: &str| { let mut n = Node::new(id, "AXWebArea").with_title(title); n.value = url.map(String::from); approvals::page_origin(&n) };
+    // two different pages the engine cannot read are two different bindings
+    assert_ne!(origin(Some("javascript:alert(1)"), "0", "a"), origin(Some("javascript:alert(2)"), "0", "a"));
+    assert_ne!(origin(None, "0", "[blocked by site policy]"), origin(None, "1", "[blocked by site policy]"));
+    assert_ne!(origin(Some("data:text/html,one"), "0", "t"), origin(Some("data:text/html,two"), "0", "t"));
+    // scheme and port are part of it; the path, the query and a default port are not
+    assert_ne!(origin(Some("https://h.example/"), "0", "t"), origin(Some("http://h.example/"), "0", "t"));
+    assert_ne!(origin(Some("https://h.example/"), "0", "t"), origin(Some("https://h.example:8443/"), "0", "t"));
+    assert_ne!(origin(Some("https://h.example:8443/"), "0", "t"), origin(Some("https://h.example:9443/"), "0", "t"));
+    assert_eq!(origin(Some("https://h.example/a?x=1"), "0", "t"), origin(Some("https://H.example:443/b#f"), "0", "t"));
+    // no truncation: two long hosts that share their first 80 characters are different
+    let (a, b) = (format!("https://{}a.example/", "x".repeat(90)), format!("https://{}b.example/", "x".repeat(90)));
+    assert_ne!(origin(Some(&a), "0", "t"), origin(Some(&b), "0", "t"));
+}
 #[test]
 fn a_host_that_was_let_in_is_let_in_for_an_approvals_time_and_for_that_session_only() {
     // mutation check: keep hosts for good and the second half fails

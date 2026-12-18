@@ -59,6 +59,22 @@ pub fn normalize_sites(entries: Vec<String>) -> Vec<String> {
 }
 
 
+/// The origin of an `http` or `https` address: scheme, host and port, lower-case, with the scheme's default port left out and
+/// nothing cut short; never the path, query or fragment. `None` for anything else, or anything `host_of` will not read
+/// (the caller binds a hash of the whole text instead, never a shared placeholder).
+pub fn origin_of(url: &str) -> Option<String> {
+    let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") { ("https", r) } else { ("http", url.strip_prefix("http://")?) };
+    let host = host_of(url)?;
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
+    let hostport = authority.rsplit('@').next()?;
+    let port = match hostport.rsplit_once(':') {
+        Some((_, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => p.trim_start_matches('0').to_string(),
+        _ => String::new(),
+    };
+    let default = if scheme == "https" { "443" } else { "80" };
+    Some(if port.is_empty() || port == default { format!("{scheme}://{host}") } else { format!("{scheme}://{host}:{port}") })
+}
+
 /// RFC 3492 (Punycode) encoding of one label's code points, without the `xn--` prefix.
 fn punycode(label: &str) -> Option<String> {
     const BASE: u32 = 36;
@@ -242,6 +258,19 @@ mod tests {
         // an entry that loads matches the host a browser connects to
         assert!(host_matches(&host_of("https://xn--bcher-kva.example/").unwrap(), &normalize_site_entry("bücher.example").unwrap()));
         assert!(host_matches(&host_of("https://shop.xn--bcher-kva.example/").unwrap(), &normalize_site_entry("*.bücher.example").unwrap()));
+    }
+
+    #[test]
+    fn an_origin_is_scheme_host_and_port_and_nothing_else_and_nothing_cut() {
+        assert_eq!(origin_of("https://Bank.Example/pay?x=1#f").as_deref(), Some("https://bank.example"));
+        assert_eq!(origin_of("https://bank.example:443/").as_deref(), Some("https://bank.example"));
+        assert_eq!(origin_of("http://bank.example:80").as_deref(), Some("http://bank.example"));
+        assert_eq!(origin_of("https://u:p@bank.example:8443/x").as_deref(), Some("https://bank.example:8443"));
+        let long = format!("https://{}.example/", "a".repeat(60));
+        assert_eq!(origin_of(&long).as_deref(), Some(format!("https://{}.example", "a".repeat(60)).as_str()), "not truncated");
+        let (a, b, c, d) = (origin_of("https://h.example"), origin_of("http://h.example"), origin_of("https://h.example:8443"), origin_of("https://h.example:9443"));
+        assert!(a != b && a != c && c != d, "scheme and port are part of it");
+        for opaque in ["", "about:blank", "javascript:alert(1)", "file:///etc/passwd", "https://", "https://exa mple.com/", "chrome://settings"] { assert_eq!(origin_of(opaque), None, "{opaque:?}"); }
     }
 
     #[test]
