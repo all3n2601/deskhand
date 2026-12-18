@@ -462,7 +462,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--ask-sites" => ask.sites.extend(list(it.next().ok_or("--ask-sites needs a value")?)),
             "--ask-actions" => ask.actions.extend(list(it.next().ok_or("--ask-actions needs a value")?)),
             "--approver" => match it.next().ok_or("--approver needs a value")?.as_str() {
-                "prompt" => approver_prompt = true,
+                "prompt" => { approver_prompt = true; approver_auth = false; }
                 "auth" => { approver_prompt = true; approver_auth = true; }
                 "socket" => { approver_prompt = false; approver_auth = false; }
                 other => return Err(format!("--approver takes socket, prompt or auth, not {other:?}")),

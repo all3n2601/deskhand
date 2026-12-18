@@ -106,8 +106,8 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
         if !cli.policy_has_ask() {
             eprintln!("note: --approver prompt, but nothing asks for approval (no --ask, --ask-sites, --ask-actions, --risky ask or policy file `ask`): the dialog will never appear");
         }
-        // the click dialog is `osascript`'s: no session may read or press it. The system sheet of `auth` has no buttons worth denying
-        let hidden: &[&str] = if cli.approver_auth { &[] } else { &prompt::PROMPT_APPS };
+        // the click dialog is `osascript`'s, the system sheet is drawn by the authentication processes: no session may read or press either
+        let hidden: &[&str] = if cli.approver_auth { &prompt::AUTH_APPS } else { &prompt::PROMPT_APPS };
         patched = Cli { deny: cli.deny.iter().cloned().chain(hidden.iter().map(|s| s.to_string())).collect(), ..cli.clone() };
         &patched
     } else { cli };

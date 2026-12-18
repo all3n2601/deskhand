@@ -311,7 +311,7 @@ fn prompt_mode_has_to_be_asked_for_where_it_means_something() {
 }
 
 #[test]
-fn auth_mode_decides_like_the_prompt_and_does_not_hide_osascript_it_does_not_use() {
+fn auth_mode_decides_like_the_prompt_and_hides_the_authentication_processes_from_sessions() {
     let d = Daemon::start_env(&["--ask", "TextEdit", "--approver", "auth"], &[("DESKHAND_TEST_DIALOG", "approve")]);
     let mut agent = d.agent();
     assert_eq!(agent.act("TextEdit", &append("hello")).unwrap_err(), ErrorCode::ApprovalRequired);
@@ -319,8 +319,9 @@ fn auth_mode_decides_like_the_prompt_and_does_not_hide_osascript_it_does_not_use
     let (ok, _, err) = d.cli(&["approvals", "approve", &id, "--yes"]);
     assert!(!ok && err.contains("on-screen prompt"), "the socket cannot decide in auth mode either: {err}");
     assert_eq!(act_until_decided(&mut agent, &append("hello")), Ok(()));
-    // the click dialog is osascript's; the system sheet is not, so there is nothing to hide
-    assert_ne!(agent.tree("osascript").unwrap_err(), ErrorCode::PolicyBlocked);
+    for app in ["coreautha", "SecurityAgent", "LocalAuthenticationRemoteService", "osascript"] {
+        assert_eq!(agent.tree(app).unwrap_err(), ErrorCode::PolicyBlocked, "{app}");
+    }
     let o = bin().args(["mcp", "--fake", "--approver", "auth"]).output().unwrap();
     assert_eq!(o.status.code(), Some(2));
 }
