@@ -41,6 +41,7 @@ A recipe is not a language. It has no conditions, no loops and no way to call an
 **Project recipes are the least trusted.** `./recipes` is whatever directory you happen to be in, for example a repository you just cloned, so:
 
 - it comes last: it can never take the place of a built-in or a user recipe. If `./recipes/<name>.toml` has the name of one, `recipe run <name>` is refused with an error that names both paths (the file in `./recipes` and what it would have replaced), even with `--trust-project-recipes`;
+- the one exception is a copy: a `./recipes` file that is **exactly** the same text as the built-in (or user) recipe it is named after, line endings aside, is not a shadow. That is what you get running from deskhand's own checkout, whose `recipes/` holds the files the built-ins come from. It is left out of `list` (the built-in is listed once) and `run` uses the built-in, so it needs no flag. One changed byte (a comment, a space, one letter) and it is refused again;
 - a recipe found only in `./recipes` is listed and can be shown, but `recipe run` refuses it unless you pass `--trust-project-recipes`. Read it with `recipe show` first;
 - naming the directory yourself, `--recipe-dir ./recipes`, is the explicit way to use it: it is then a given directory, searched first, and needs no flag.
 

@@ -626,17 +626,33 @@ fn a_recipe_that_quits_an_app_runs_only_with_allow_quit_and_a_dry_run_asks_nothi
     let dir = d.join("mine");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("quits.toml"), QUITS).unwrap();
-    let base = ["recipe", "run", "quits", "--fake", "--recipe-dir", dir.to_str().unwrap()];
+    let base = [
+        "recipe",
+        "run",
+        "quits",
+        "--fake",
+        "--recipe-dir",
+        dir.to_str().unwrap(),
+    ];
     // replay refuses a quit unless --risky allow, so a recipe must not be the road around that: refused, nothing ran
     let o = deskhand(&d, &base);
     assert_eq!(o.status.code(), Some(1), "{}{}", out(&o), err(&o));
-    assert!(err(&o).contains("--allow-quit") && err(&o).contains("quit_app") && out(&o).is_empty(), "{}", err(&o));
+    assert!(
+        err(&o).contains("--allow-quit") && err(&o).contains("quit_app") && out(&o).is_empty(),
+        "{}",
+        err(&o)
+    );
     // under a daemon too (the flag is the person's, never the daemon's)
     // a dry run only plans, and says that a real run needs the flag
     let mut dry = base.to_vec();
     dry.push("--dry-run");
     let o = deskhand(&d, &dry);
-    assert!(o.status.success() && out(&o).contains("would ask TextEdit to quit"), "{}{}", out(&o), err(&o));
+    assert!(
+        o.status.success() && out(&o).contains("would ask TextEdit to quit"),
+        "{}{}",
+        out(&o),
+        err(&o)
+    );
     assert!(err(&o).contains("--allow-quit"), "{}", err(&o));
     // with the flag it runs: the press ran and the app quit
     let mut go = base.to_vec();
@@ -646,6 +662,71 @@ fn a_recipe_that_quits_an_app_runs_only_with_allow_quit_and_a_dry_run_asks_nothi
     assert!(out(&o).contains("quit_app"), "{}", out(&o));
     // a recipe with no quit needs no flag
     std::fs::write(dir.join("two.toml"), TWO_STEPS).unwrap();
-    let o = deskhand(&d, &["recipe", "run", "two", "--fake", "--param", "text=x", "--recipe-dir", dir.to_str().unwrap()]);
+    let o = deskhand(
+        &d,
+        &[
+            "recipe",
+            "run",
+            "two",
+            "--fake",
+            "--param",
+            "text=x",
+            "--recipe-dir",
+            dir.to_str().unwrap(),
+        ],
+    );
     assert!(o.status.success(), "{}{}", out(&o), err(&o));
+}
+
+#[test]
+fn run_from_a_directory_whose_recipes_are_copies_of_the_built_ins_works_without_the_trust_flag() {
+    let d = scratch("repo-root");
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("recipes");
+    std::fs::create_dir_all(d.join("recipes")).unwrap();
+    for e in std::fs::read_dir(src).unwrap() {
+        let p = e.unwrap().path();
+        std::fs::copy(&p, d.join("recipes").join(p.file_name().unwrap())).unwrap();
+    }
+    let o = deskhand(&d, &["recipe", "list"]);
+    assert!(
+        o.status.success() && !out(&o).contains("BROKEN") && !out(&o).contains("hidden by"),
+        "{}",
+        out(&o)
+    );
+    assert_eq!(out(&o).lines().count(), 5, "{}", out(&o));
+    let o = deskhand(
+        &d,
+        &[
+            "recipe",
+            "run",
+            "textedit-append-text",
+            "--fake",
+            "--param",
+            "text=x",
+            "--dry-run",
+        ],
+    );
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    assert!(err(&o).contains("from built-in"), "{}", err(&o));
+    // one changed byte in a copy is refused, even with the trust flag
+    let f = d.join("recipes/textedit-append-text.toml");
+    let t = std::fs::read_to_string(&f).unwrap();
+    std::fs::write(&f, format!("{t}# tampered\n")).unwrap();
+    let o = deskhand(
+        &d,
+        &[
+            "recipe",
+            "run",
+            "textedit-append-text",
+            "--fake",
+            "--param",
+            "text=x",
+            "--trust-project-recipes",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(1));
+    assert!(err(&o).contains("would take the place of"), "{}", err(&o));
 }
