@@ -2,9 +2,10 @@
 //!
 //! A ref is an alias, not a new kind of id: it stands for one `(app, position)` pair for as long as the session
 //! lives, so it means exactly what the position would have meant (a self-healing engine treats both alike), and a
-//! position still works anywhere a ref does. The same element keeps the same ref across reads and deltas, and a
-//! number is never given to two different elements. When the table is full it is emptied (the counter is not), so
-//! an old ref is refused as unknown rather than pointing at something else.
+//! position still works anywhere a ref does. It names a position, not an element: after a row above it is removed
+//! the same ref points at whatever now sits there. A position keeps its ref across reads and deltas, and a number
+//! is never given to a second position. Apps are matched exactly (`Foo` and `foo` are two apps). When the table is
+//! full it is emptied (the counter is not), so an old ref is refused as unknown rather than re-pointed.
 use std::collections::HashMap;
 
 /// How many refs one session keeps before the table starts over.
@@ -38,14 +39,10 @@ pub fn is_ref(s: &str) -> bool {
     number(s).is_some()
 }
 
-fn norm(app: &str) -> String {
-    app.to_lowercase()
-}
-
 impl RefTable {
     /// The ref for this element, made on first sight.
     pub fn name(&mut self, app: &str, path: &str) -> String {
-        let key = (norm(app), path.to_string());
+        let key = (app.to_string(), path.to_string());
         if let Some(n) = self.by_key.get(&key) {
             return format!("e{n}");
         }
@@ -65,7 +62,7 @@ impl RefTable {
             .and_then(|n| self.by_ref.get(&n))
             .ok_or(RefError::Unknown)?;
         match app {
-            Some(a) if norm(a) != *owner => Err(RefError::OtherApp(owner.clone())),
+            Some(a) if a != owner => Err(RefError::OtherApp(owner.clone())),
             _ => Ok(path),
         }
     }
@@ -93,10 +90,10 @@ mod tests {
             ),
             ("e1".into(), "e2".into(), "e1".into())
         );
-        assert_eq!(
+        assert_ne!(
             t.name("finder", "0.1"),
             "e1",
-            "an app name is matched without regard to case"
+            "an app name is matched exactly: `finder` is not `Finder`"
         );
         assert_ne!(
             t.name("TextEdit", "0.1"),
@@ -109,11 +106,15 @@ mod tests {
     fn a_ref_resolves_to_its_position_and_only_for_its_app() {
         let mut t = RefTable::default();
         let r = t.name("Finder", "0.4.2");
-        assert_eq!(t.resolve(&r, Some("FINDER")), Ok("0.4.2"));
+        assert_eq!(t.resolve(&r, Some("Finder")), Ok("0.4.2"));
+        assert_eq!(
+            t.resolve(&r, Some("FINDER")),
+            Err(RefError::OtherApp("Finder".into()))
+        );
         assert_eq!(t.resolve(&r, None), Ok("0.4.2"));
         assert_eq!(
             t.resolve(&r, Some("TextEdit")),
-            Err(RefError::OtherApp("finder".into()))
+            Err(RefError::OtherApp("Finder".into()))
         );
         assert_eq!(t.resolve("e99", None), Err(RefError::Unknown));
         assert_eq!(

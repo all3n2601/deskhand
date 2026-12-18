@@ -461,11 +461,13 @@ pub fn render_tree(tree: &Node, max_depth: Option<usize>, max_lines: usize, quer
 
 /// `render_tree`, with each element's place on screen (` @x,y wxh`, in points) when `bounds` is set.
 pub fn render_tree_with(tree: &Node, max_depth: Option<usize>, max_lines: usize, query: Option<&str>, bounds: bool) -> String {
-    render_tree_in(tree, max_depth, max_lines, query, bounds, &mut Fmt::canonical())
+    render_tree_in(tree, max_depth, max_lines, query, bounds, &|_| false, &mut Fmt::canonical())
 }
 
-/// `render_tree_with`, written as `fmt` says. A model's read uses the compact form (R2.9).
-pub fn render_tree_in(tree: &Node, max_depth: Option<usize>, max_lines: usize, query: Option<&str>, bounds: bool, fmt: &mut Fmt) -> String {
+/// `render_tree_with`, written as `fmt` says. A model's read uses the compact form (R2.9). A line is kept when it
+/// contains the query (any case), when the query is a role written with its `AX` (`axbutton`, matching the role
+/// word the line now prints without it), or when `also` says so.
+pub fn render_tree_in(tree: &Node, max_depth: Option<usize>, max_lines: usize, query: Option<&str>, bounds: bool, also: &dyn Fn(&str) -> bool, fmt: &mut Fmt) -> String {
     let limited;
     let shown = match max_depth {
         Some(d) => { limited = tree.limited(d); &limited }
@@ -473,14 +475,20 @@ pub fn render_tree_in(tree: &Node, max_depth: Option<usize>, max_lines: usize, q
     };
     let omitted_depth = tree.count() - shown.count();
     let text = shown.render_view_in(bounds, fmt);
-    // a role written the old way (`AXTextArea`) still finds the line that now says `TextArea`
-    let query = if fmt.is_compact() { query.map(deskhand_core::short_role) } else { query };
     let q = query.map(str::to_lowercase).filter(|q| !q.is_empty());
+    // a role written the old way (`axbutton`) still finds the line that now says `Button`: only against the role word
+    let ax_role = if fmt.is_compact() { q.as_deref().and_then(|q| q.strip_prefix("ax")).filter(|r| !r.is_empty()).map(String::from) } else { None };
+    let keep = |l: &str| {
+        let lower = l.to_lowercase();
+        q.as_ref().is_none_or(|q| lower.contains(q.as_str()))
+            || ax_role.as_ref().is_some_and(|r| lower.split(' ').filter(|w| !w.is_empty()).nth(1).is_some_and(|w| w.starts_with(r.as_str())))
+            || also(l)
+    };
     let mut unmatched = 0usize;
     let mut lines: Vec<&str> = vec![];
     for (i, l) in text.lines().enumerate() {
         // the first line is the app itself: always kept, so the reader knows what it is looking at
-        if i > 0 && q.as_ref().is_some_and(|q| !l.to_lowercase().contains(q)) { unmatched += 1 } else { lines.push(l) }
+        if i > 0 && !keep(l) { unmatched += 1 } else { lines.push(l) }
     }
     let over = lines.len().saturating_sub(max_lines);
     lines.truncate(max_lines);
@@ -500,9 +508,24 @@ pub fn render_tree_in(tree: &Node, max_depth: Option<usize>, max_lines: usize, q
 
 /// A read for a model: short names, short roles, the compact layout. `app` keys the names.
 pub(crate) fn render_for_model<B: Backend>(b: &mut B, app: &str, tree: &Node, max_depth: Option<usize>, max_lines: usize, query: Option<&str>, bounds: bool) -> String {
+    // a query shaped like a position (`0.4.2`) also selects what is at and below that position, which is how
+    // it worked when lines printed positions; the names are made first (a whole read), so they come in reading order
+    let below: Option<Vec<String>> = query.filter(|q| q.contains('.') && deskhand_core::parse_path(q).is_some()).and_then(|q| {
+        let at = tree.find_by_id(q)?;
+        fn paths(n: &Node, out: &mut Vec<String>) { out.push(n.id.clone()); for c in &n.children { paths(c, out); } }
+        let mut v = vec![];
+        paths(at, &mut v);
+        Some(v)
+    });
     let refs = b.refs();
     let mut name = |path: &str| refs.name(app, path);
-    render_tree_in(tree, max_depth, max_lines, query, bounds, &mut Fmt::compact(&mut name))
+    let Some(below) = below else {
+        return render_tree_in(tree, max_depth, max_lines, query, bounds, &|_| false, &mut Fmt::compact(&mut name));
+    };
+    render_tree_in(tree, max_depth, usize::MAX, None, bounds, &|_| false, &mut Fmt::compact(&mut name));
+    let names: std::collections::HashSet<String> = below.iter().map(|p| name(p)).collect();
+    let in_subtree = |l: &str| l.trim_start().split(' ').next().is_some_and(|n| names.contains(n));
+    render_tree_in(tree, max_depth, max_lines, query, bounds, &in_subtree, &mut Fmt::compact(&mut name))
 }
 
 /// What a model reads after a delta read: the same layout and names as `render_for_model`.
@@ -1038,12 +1061,10 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
     // names the model read (`e12`, `Button`) are turned back into positions and `AX` roles first, so everything below
     // (and every trace and audit line) sees what it always saw
     let rewritten;
-    let arguments = if crate::browser_tools::NAMES.contains(&name) { arguments } else {
-        match from_model(b, arguments) {
-            Ok(Some(v)) => { rewritten = v; &rewritten }
-            Ok(None) => arguments,
-            Err(e) => return Some(ToolResult::err(e)),
-        }
+    let arguments = match from_model(b, arguments) {
+        Ok(Some(v)) => { rewritten = v; &rewritten }
+        Ok(None) => arguments,
+        Err(e) => return Some(ToolResult::err(e)),
     };
     // an `expect` that nothing will check must not be taken for one that passed (run_steps says the same of a step)
     if matches!(name, "menu_action" | "undo" | "launch_app" | "activate_app" | "click_at" | "hover" | "drag" | "scroll") && arguments.get("expect").is_some() {
@@ -1759,7 +1780,7 @@ mod short_name_tests {
         let (t, _) = run(&mut b, "read_tree", json!({"app": "Form"}));
         let go = name_of(&t, "Button \"Go\"");
         let (t, e) = run(&mut b, "press", json!({"app": "Other", "id": go}));
-        assert!(e && t.contains("invalid_input") && t.contains("not of Other") && t.contains("form"), "{t}");
+        assert!(e && t.contains("invalid_input") && t.contains("not of Other") && t.contains("Form"), "{t}");
         // in a step that names its own app, too
         let (t, e) = run(&mut b, "run_steps", json!({"app": "Form", "steps": [{"tool": "press", "app": "Other", "id": go}]}));
         assert!(e && t.contains("Other"), "{t}");
@@ -1781,6 +1802,33 @@ mod short_name_tests {
         assert!(!e, "{t}");
         let (t, e) = run(&mut b, "press", json!({"app": "Form", "id": go, "expect": {"element_exists": {"role": "Button", "title": "Go"}}}));
         assert!(!e && t.contains("expect:"), "{t}");
+    }
+
+    #[test]
+    fn a_query_matches_the_printed_role_in_any_case_and_with_or_without_ax() {
+        let mut b = backend();
+        for q in ["Button", "button", "BUTTON", "axbutton", "AXButton", "AXbutton"] {
+            let (t, e) = run(&mut b, "read_tree", json!({"app": "Form", "query": q}));
+            assert!(!e && t.contains("Button \"Go\"") && !t.contains("TextField"), "{q}: {t}");
+        }
+        // `ax` in front of something that is not a role is just text: it must not select every line
+        let (t, _) = run(&mut b, "read_tree", json!({"app": "Form", "query": "axis"}));
+        assert!(!t.contains("Button \"Go\"") && !t.contains("TextField"), "{t}");
+    }
+
+    #[test]
+    fn a_query_that_is_a_position_selects_what_is_at_and_below_it() {
+        let mut b = backend();
+        let (whole, _) = run(&mut b, "read_tree", json!({"app": "Form"}));
+        let field = name_of(&whole, "TextField \"Name\"");
+        let (t, e) = run(&mut b, "read_tree", json!({"app": "Form", "query": "0.1"}));
+        assert!(!e && t.contains(&format!("{field} TextField \"Name\"")) && !t.contains("Button \"Go\""), "{t}");
+        // a position with something below it brings that too
+        let (t, _) = run(&mut b, "read_tree", json!({"app": "Form", "query": "0.0"}));
+        assert!(t.contains("Button \"Go\"") && !t.contains("TextField"), "{t}");
+        // and a query that only looks like one but is not a position is text
+        let (t, _) = run(&mut b, "read_tree", json!({"app": "Form", "query": "1.5"}));
+        assert!(!t.contains("Button") && !t.contains("TextField"), "{t}");
     }
 
     #[test]

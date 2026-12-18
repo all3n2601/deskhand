@@ -197,7 +197,7 @@ fn parse(a: &WaitArgs) -> Result<Wait, String> {
 /// What the app shows now, as a size the model can weigh before reading it.
 fn state_size<B: Backend>(b: &mut B, app: &str) -> String {
     match b.tree_view(app, false) {
-        Ok(t) => format!("the app currently shows {} elements ({} lines in read_tree)", t.count(), crate::tools::render_tree_in(&t, None, usize::MAX, None, false, &mut deskhand_core::Fmt::compact(&mut |_: &str| "e".to_string())).lines().count()),
+        Ok(t) => format!("the app currently shows {} elements ({} lines in read_tree)", t.count(), crate::tools::render_tree_in(&t, None, usize::MAX, None, false, &|_| false, &mut deskhand_core::Fmt::compact(&mut |_: &str| "e".to_string())).lines().count()),
         Err(c) => format!("could not re-read {app}: {c}"),
     }
 }
