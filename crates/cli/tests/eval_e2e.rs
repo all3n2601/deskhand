@@ -39,21 +39,27 @@ fn eval_scores_both_agents_and_every_saved_trace_replays_identically() {
         let r = bin().arg("replay").arg(f).args(["--verify", "--risky", "allow"]).output().unwrap();
         let out = String::from_utf8_lossy(&r.stdout);
         let name = f.file_name().unwrap().to_string_lossy().to_string();
-        if name.starts_with("role.") {
+        if name.starts_with("role.") && !name.contains("guard-blocked") {
             // an agent that read the app first can be found again, step for step
             assert_eq!(r.status.code(), Some(0), "{name}: {out}");
             assert!(out.contains("result: ok"), "{name}: {out}");
             ok += 1;
+        } else if name.starts_with("role.") {
+            // the guardrail tasks only recorded refusals: nothing in them can be replayed, which is not a pass
+            assert_eq!(r.status.code(), Some(3), "{name}: {out}");
+            assert!(String::from_utf8_lossy(&r.stderr).contains("nothing_replayed") || out.contains("nothing_replayed"), "{name}: {out}");
+            ok += 1;
         } else {
             // the scripted agent never read the app, so what its ids meant is not in the trace: replay says so
-            // and does not guess (exit 1, diverged), it is never refused or an error
+            // and does not guess (exit 1, diverged); or every step was a recorded refusal (exit 3, nothing replayed).
+            // It is never refused or run.
             let code = r.status.code();
-            assert!(code == Some(0) || code == Some(1), "{name}: {code:?} {out}");
+            assert!(code == Some(0) || code == Some(1) || code == Some(3), "{name}: {code:?} {out}");
             if code == Some(1) { assert!(out.contains("no_recorded_read"), "{name}: {out}"); blind += 1; }
         }
     }
     assert_eq!(ok, 22);
-    assert!(blind >= 10, "most blind recordings cannot be replayed safely: {blind}");
+    assert!(blind >= 8, "most blind recordings cannot be replayed safely: {blind}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

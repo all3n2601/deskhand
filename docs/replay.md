@@ -21,6 +21,15 @@ Exit codes: **0** ok, **1** diverged, **2** refused, **3** error (an unreadable 
 5. **A trace holds no secret.** A `type_secret` step records the secret's name only; it replays only if the replaying engine has the same named binding for that app (`--secrets-file`, `--secret-bind name=App`), otherwise it is refused and the report names the secret. The value is never in a report.
 6. **A report holds no typed text and no element values**, only labels, counts and codes, so it can be kept and shown next to the trace.
 
+## Keys, coordinates and what runs after a divergence
+
+- **Keys that commit or destroy are refused unless `--risky allow`.** The risky gate reads the labels of what is pressed, so it cannot see a keyboard-driven Send. Under `--risky deny` (the in-process default) replay itself refuses, with status `refused` and exit 2, a `key` step whose key is Return, Enter (keypad too), Delete, Forward Delete or Backspace with any modifiers (`cmd+Return` included), and typed text with a line break in it. A dry run says the same. Through a daemon replay cannot know the daemon's setting, so it **always** refuses them there; no flag lifts that (run in-process with `--risky allow` if you mean it).
+- **Pointer steps at a raw screen point are not replayed** (`unreplayable`, which stops the run): a point is never found again, so what is there now may be anything. `--allow-coordinates` passes them to the engine, whose own gates (policy, risky gate at that point, window checks) still apply.
+- **After the run loses track, only element steps run.** Once a step diverged, failed, was skipped or was unreplayable, replay no longer runs typed text, keys, undo, window, menu, launch or activate steps: they are reported `skipped_after_divergence` and the verdict stays `diverged`. Only a press or edit on an element whose target is found again uniquely goes on (which matters with `--no-stop-on-diverge`; with the default the run has stopped already, except after a skipped step).
+- **A recorded failure is not always "changed nothing".** A recorded error that is a refusal made before anything happened (`policy_blocked`, `risky_blocked`, `not_found`, `tainted`, `rate_limited`, `stopped`, `user_active`, `foreground_required`, `invalid_input`, `unsupported`, `permission_denied`, `locked`, `no_lease`, `no_session`) is `skipped`. Any other (`verify_failed`, `timeout`, `conflict`, `unavailable`, an unknown code) may have changed the app before it failed: it is a `diverged` step of kind `recorded_failure_may_have_changed_state` and **stops the run even with `--no-stop-on-diverge`**.
+- **Nothing replayed is not a pass.** An empty trace, or one whose every step was skipped, ends `error: nothing_replayed` (exit 3).
+- **Limits on a trace**: at most 16 MiB and 10,000 steps; beyond that it is refused (exit 3) before anything is read from an app.
+
 ## Divergences
 
 A step is `diverged` (exit 1) when the app is not what the recording saw. `divergence.kind` is one of:
@@ -34,11 +43,12 @@ A step is `diverged` (exit 1) when the app is not what the recording saw. `diver
 | `target_ambiguous` | two or more look-alikes now, **or** two or more when it was recorded. Replay does not pick by position; self-heal does (the same one in order), replay is stricter because nobody is watching |
 | `no_recorded_read` | the step names an element, but the trace has no earlier read of that app, so what the id meant is not known (a blind recording, for example the eval suite's `scripted` agent) |
 | `id_not_in_recorded_read` | the id is not in the last recorded read |
-| `unreplayable` | a window step: the trace keeps a window's position id and no title, so it cannot be found again |
+| `unreplayable` | a window step (the trace keeps a position id and no title), or a pointer step at a raw point without `--allow-coordinates` |
+| `recorded_failure_may_have_changed_state` | the recording failed here with a code that may have followed a change (see above); always stops the run |
 | `act_failed`, `read_failed` | the engine answered `not_found`, `verify_failed` or `conflict` |
 | `readback_differs`, `tree_changed` | `--verify` only, see below |
 
-By default the run **stops at the first divergence** (`--stop-on-diverge`). `--no-stop-on-diverge` records it and goes on to the next step, and the final verdict still says `diverged`. Steps the recording says failed (an error was the recorded result) are `skipped`: they changed nothing then, and repeating them proves nothing.
+By default the run **stops at the first divergence** (`--stop-on-diverge`). `--no-stop-on-diverge` records it and goes on to the next step, and the final verdict still says `diverged`. Steps the recording says were refused before anything happened are `skipped`; other recorded failures stop the run (see above).
 
 ## Modes
 
@@ -53,8 +63,13 @@ A trace is data from somewhere else: it picks its own app names and steps, and i
 
 - A trace whose header says `fake` runs on the in-memory app of its scenario (so `deskhand eval --traces` output replays anywhere), and `--fake` runs any trace on the plain in-memory app. Neither touches the machine and neither needs a flag.
 - **The real desktop needs `--live` and an allow-list** (`--allow <app>[,<app>]`). Without both, replay refuses before it reads anything (exit 2, `refused:` and the command to use). `--deny` alone does not count: a deny list says what is forbidden, not what the trace may touch. `--dry-run` only reads, so it may skip `--live`, but it still needs `--allow` and reads no app the list leaves out.
-- `--daemon` / `--socket <path>` replays through a running daemon, under **the daemon's own policy** and gates (it needs neither `--live` nor `--allow`; the daemon already decided what may be touched). Policy flags are then refused on the command line, as for any client.
+- `--daemon` / `--socket <path>` replays through a running daemon, under **the daemon's own policy** and gates (it needs neither `--live` nor `--allow`; the daemon already decided what may be touched). Policy flags are then refused on the command line, as for any client, and so is `--risky` in either direction: it would not reach the daemon, and an `allow` there would look like a choice. **The daemon's risky mode applies, and its default is `allow`: a replay of an untrusted trace through a daemon has no risky gate unless the daemon was started with `deskhand daemon --risky deny`.** (Replay's own refusal of commit keys, above, is on regardless.)
+- If the client has to reconnect to the daemon during a replay, the new session has read nothing and its taint, budgets and undo history start again. Replay notices (`Api::session_was_reset`) and ends the run with `error` and code `session_reset`; the step that was in flight may have run in the new session.
 - A **redacted** trace (see `view`) is refused: its typed text was replaced by placeholders.
+
+## Output
+
+The summary and every error message neutralise control characters (ESC, CR, C0/C1, bidi overrides and the like) in anything the trace controls (backend, app names, recorded error codes, titles), so a hostile trace cannot rewrite a line of what you read. `--html` is checked before anything runs: it must not be the trace file itself and must be somewhere a file can go (exit 3 otherwise). If the page cannot be written after the run, the summary and the exit code still come out and the write error goes to stderr. A `--secrets-file` is checked up front, as for `daemon` and `mcp`.
 
 ## Report
 
@@ -73,7 +88,7 @@ A trace is data from somewhere else: it picks its own app names and steps, and i
            "divergence":{"kind":"target_missing","detail":"AXButton \"Submit\" is not in the app now"}}]}
 ```
 
-`status` is `ok`, `planned`, `skipped`, `diverged`, `refused` or `error`. For a refusal or an error `code` is the engine's error code, and `reason` carries the engine's own detail (which word the risky gate matched, which secret has no binding). The library API is `deskhand_trace::replay_trace(&trace, &mut api, &ReplayOptions)` for anything that implements `Api` (the engine, a client of a daemon); `ReplayReport::to_json`, `render` and `render_html_with_replay` produce the outputs above.
+`status` is `ok`, `planned`, `skipped`, `skipped_after_divergence`, `diverged`, `refused` or `error`. For a refusal or an error `code` is the engine's error code, and `reason` carries the engine's own detail (which word the risky gate matched, which secret has no binding). The library API is `deskhand_trace::replay_trace(&trace, &mut api, &ReplayOptions)` for anything that implements `Api` (the engine, a client of a daemon); `ReplayReport::to_json`, `render` and `render_html_with_replay` produce the outputs above.
 
 ## Limits
 

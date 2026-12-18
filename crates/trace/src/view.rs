@@ -199,7 +199,7 @@ pre.tree {{ margin:0; white-space:pre-wrap; word-break:break-word; font:12px/1.4
 .rp {{ display:inline-block; margin-left:6px; padding:0 6px; border-radius:4px; font-size:11px; border:1px solid var(--line); }}
 .rp.ok, .rp.planned {{ color:var(--ok); border-color:var(--ok); }}
 .rp.diverged, .rp.refused, .rp.error {{ color:var(--err); border-color:var(--err); }}
-.rp.skipped, .rp.not_run {{ color:var(--muted); }}
+.rp.skipped, .rp.skipped_after_divergence, .rp.not_run {{ color:var(--muted); }}
 .replay-box {{ border:1px solid var(--line); border-radius:6px; padding:8px 12px; margin:10px 0; }}
 .ba {{ display:grid; grid-template-columns:1fr 1fr; gap:8px; margin:8px 0; }}
 .ba pre {{ margin:0; font:12px/1.35 ui-monospace,monospace; white-space:pre-wrap; }}

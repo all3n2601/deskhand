@@ -16,6 +16,7 @@
 //! * **A report never holds typed text or element values**, only labels, counts and codes, so it can be
 //!   kept, shared and shown next to the trace.
 use crate::{Op, Res, Trace, TraceAction};
+use deskhand_core::one_line;
 use deskhand_core::{
     quote_title, Action, Api, ElementId, ErrorCode, Node, Outcome, PlanVerdict, SettleConfig,
     DEFAULT_QUIET_MS,
@@ -29,6 +30,11 @@ pub const REPORT_VERSION: u32 = 1;
 /// The most `--speed` can speed settle waits up: past it a settle wait rounds to nothing and is off.
 pub const MAX_SPEED: f64 = 1000.0;
 
+/// The most steps a replay will take on, and the biggest trace file (bytes) the CLI will read: a trace is
+/// data from somewhere else.
+pub const MAX_STEPS: usize = 10_000;
+pub const MAX_TRACE_BYTES: u64 = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ReplayOptions {
     /// Plan every action (`Api::plan`) and execute nothing. Reads are still made: finding a target needs one.
@@ -39,6 +45,13 @@ pub struct ReplayOptions {
     pub stop_on_diverge: bool,
     /// Settle waits (after each action, for the app to go quiet) last 1/`speed` as long. `> 0`.
     pub speed: f64,
+    /// Refuse `key` steps that commit or destroy (Return, Enter, Delete, Backspace, with any modifiers) and typed
+    /// text with a line break in it, as a keyboard-driven Send. The risky gate judges labels of pressed elements and
+    /// cannot see these. On by default; the CLI turns it off for `--risky allow`.
+    pub refuse_commit_keys: bool,
+    /// Replay pointer steps aimed at a raw screen point. Off by default: a point is not re-resolved, so what is
+    /// there now may be anything.
+    pub allow_coordinates: bool,
 }
 
 impl Default for ReplayOptions {
@@ -48,6 +61,8 @@ impl Default for ReplayOptions {
             verify: false,
             stop_on_diverge: true,
             speed: 1.0,
+            refuse_commit_keys: true,
+            allow_coordinates: false,
         }
     }
 }
@@ -78,6 +93,10 @@ pub enum StepStatus {
     Ok,
     /// A dry run: the engine says it would do this.
     Planned,
+    /// A step that is not an element action whose target was found again (typed text, a key, a window, undo,
+    /// a menu, launch) after the run lost track of the app: a divergence, a skipped step, a failed or
+    /// unreplayable step. Never run: it would act on a state nobody checked.
+    SkippedAfterDivergence,
     /// Not repeated: the recording says it failed, and a step that changed nothing is not worth a second try.
     Skipped,
     /// The app is not what the recording saw (target gone, ambiguous, read-back differs ...).
@@ -169,6 +188,10 @@ pub struct ModeInfo {
     pub verify: bool,
     pub stop_on_diverge: bool,
     pub speed: f64,
+    #[serde(default)]
+    pub refuse_commit_keys: bool,
+    #[serde(default)]
+    pub allow_coordinates: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -240,16 +263,18 @@ impl ReplayReport {
         };
         let mut out = format!(
             "replay of a {} trace, {} steps{modes}\n",
-            self.trace.backend, self.trace.steps
+            deskhand_core::one_line(&self.trace.backend),
+            self.trace.steps
         );
         if let Some(e) = &self.error {
-            out.push_str(&format!("error: {e}\n"));
+            out.push_str(&format!("error: {}\n", one_line(e)));
         }
         for s in &self.steps {
             let tag = match s.status {
                 StepStatus::Ok => "ok",
                 StepStatus::Planned => "planned",
                 StepStatus::Skipped => "skipped",
+                StepStatus::SkippedAfterDivergence => "skipped_after_divergence",
                 StepStatus::Diverged => "DIVERGED",
                 StepStatus::Refused => "REFUSED",
                 StepStatus::Error => "ERROR",
@@ -257,7 +282,7 @@ impl ReplayReport {
             out.push_str(&format!(
                 "  #{:<3} {:<9} {:<14} {tag}",
                 s.i,
-                s.action,
+                one_line(&s.action),
                 deskhand_core::shown(&s.app)
             ));
             for r in &s.resolved {
@@ -270,11 +295,11 @@ impl ReplayReport {
                 }
             }
             if let Some(d) = &s.divergence {
-                out.push_str(&format!("  {}: {}", d.kind, d.detail));
+                out.push_str(&format!("  {}: {}", one_line(&d.kind), one_line(&d.detail)));
             } else if let Some(why) = &s.reason {
-                out.push_str(&format!("  {why}"));
+                out.push_str(&format!("  {}", one_line(why)));
             } else if let Some(plan) = &s.plan {
-                out.push_str(&format!("  {plan}"));
+                out.push_str(&format!("  {}", one_line(plan)));
             }
             out.push('\n');
         }
@@ -601,6 +626,8 @@ pub fn replay_trace<A: Api>(trace: &Trace, api: &mut A, opts: &ReplayOptions) ->
             verify: opts.verify,
             stop_on_diverge: opts.stop_on_diverge,
             speed: opts.speed,
+            refuse_commit_keys: opts.refuse_commit_keys,
+            allow_coordinates: opts.allow_coordinates,
         },
         verdict: Verdict::Ok,
         exit_code: 0,
@@ -620,20 +647,42 @@ pub fn replay_trace<A: Api>(trace: &Trace, api: &mut A, opts: &ReplayOptions) ->
     if crate::trace_looks_redacted(trace) {
         return refuse_to_start(report, "this trace is redacted (typed text and values were removed), so it cannot be replayed: replay the original".into());
     }
+    if trace.steps.len() > MAX_STEPS {
+        return refuse_to_start(
+            report,
+            format!(
+                "this trace has {} steps; a replay takes at most {MAX_STEPS}",
+                trace.steps.len()
+            ),
+        );
+    }
     let cfg = opts.settle();
-    let mut last_read: HashMap<String, usize> = HashMap::new(); // app -> the recorded tree step the agent last saw
+    let mut cx = Cx {
+        trace,
+        opts,
+        cfg,
+        last_read: HashMap::new(),
+        parsed: HashMap::new(),
+        lost_track: false,
+    };
     for (idx, step) in trace.steps.iter().enumerate() {
         let (op, app, action) = match &step.op {
             Op::Tree { app } => ("tree", app.as_str(), "read".to_string()),
             Op::Act { app, action } => ("act", app.as_str(), kind_of(action)),
         };
         let mut sr = blank(step.i, op, app, &action);
+        let mut hard_stop = false;
         match (&step.result, &step.op) {
             (Res::Err(code), _) => {
-                sr.status = StepStatus::Skipped;
-                sr.reason = Some(format!(
-                    "recorded as an error ({code}); a step that changed nothing is not repeated"
-                ));
+                if no_effect_when_recorded(code) {
+                    sr.status = StepStatus::Skipped;
+                    sr.reason = Some(format!("recorded as an error ({code}), a refusal that changed nothing; not repeated"));
+                } else {
+                    // a timeout, a failed read-back, a conflict ... may have changed the app before it failed, and
+                    // the recording says nothing about how far it got: nothing after it can be trusted
+                    diverge(&mut sr, "recorded_failure_may_have_changed_state", format!("the recording failed here with {code}, which may have changed the app before it failed; replay cannot tell how far it got"));
+                    hard_stop = true;
+                }
             }
             (Res::Ok(rec), Op::Tree { app }) => match api.tree(app) {
                 Ok(fresh) => {
@@ -648,18 +697,30 @@ pub fn replay_trace<A: Api>(trace: &Trace, api: &mut A, opts: &ReplayOptions) ->
                 }
                 Err(code) => failed(api, &mut sr, code, "read_failed"),
             },
-            (Res::Ok(rec), Op::Act { app, action }) => run_act(
-                trace, &last_read, api, opts, &cfg, app, action, rec, &mut sr,
-            ),
+            (Res::Ok(rec), Op::Act { app, action }) => {
+                run_act(&mut cx, api, app, action, rec, &mut sr)
+            }
         }
         if matches!((&step.op, &step.result), (Op::Tree { .. }, Res::Ok(_))) {
-            last_read.insert(app.to_string(), idx); // what the agent saw, whether or not it still matches
+            cx.last_read.insert(app.to_string(), idx); // what the agent saw, whether or not it still matches
         }
-        let stop = match sr.status {
-            StepStatus::Refused | StepStatus::Error => true,
-            StepStatus::Diverged => opts.stop_on_diverge,
-            _ => false,
-        };
+        // a new session has read nothing, and its taint, budgets and undo history start again
+        if api.session_was_reset() {
+            sr.status = StepStatus::Error;
+            sr.code = Some("session_reset".into());
+            sr.reason = Some("the connection to the daemon was replaced, so this is a new session (taint, budgets and undo history start again); the run was stopped".into());
+            sr.divergence = None;
+        }
+        // from here on only element steps whose target is found again may run
+        if !matches!(sr.status, StepStatus::Ok | StepStatus::Planned) {
+            cx.lost_track = true;
+        }
+        let stop = hard_stop
+            || match sr.status {
+                StepStatus::Refused | StepStatus::Error => true,
+                StepStatus::Diverged => opts.stop_on_diverge,
+                _ => false,
+            };
         report.steps.push(sr);
         if stop {
             if idx + 1 < trace.steps.len() {
@@ -672,59 +733,164 @@ pub fn replay_trace<A: Api>(trace: &Trace, api: &mut A, opts: &ReplayOptions) ->
         Verdict::Error
     } else if report.count(StepStatus::Refused) > 0 {
         Verdict::Refused
-    } else if report.count(StepStatus::Diverged) > 0 {
+    } else if report.count(StepStatus::Diverged) + report.count(StepStatus::SkippedAfterDivergence)
+        > 0
+    {
         Verdict::Diverged
     } else {
         Verdict::Ok
     };
+    // an empty trace, or one with only skipped steps, proves nothing: it is not a pass
+    if report.verdict == Verdict::Ok
+        && report.count(StepStatus::Ok) + report.count(StepStatus::Planned) == 0
+    {
+        report.verdict = Verdict::Error;
+        report.error = Some("nothing_replayed: the trace has no step that could be replayed (it is empty, or every step was recorded as a failure)".into());
+    }
     report.exit_code = report.verdict.exit_code();
     report
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Recorded errors that are refusals made before anything happened. Any other code (`verify_failed`, `timeout`,
+/// `conflict`, `unavailable`, one this build does not know) may have followed a change.
+fn no_effect_when_recorded(code: &str) -> bool {
+    matches!(
+        code,
+        "policy_blocked"
+            | "risky_blocked"
+            | "not_found"
+            | "tainted"
+            | "rate_limited"
+            | "stopped"
+            | "user_active"
+            | "foreground_required"
+            | "invalid_input"
+            | "unsupported"
+            | "permission_denied"
+            | "locked"
+            | "no_lease"
+            | "no_session"
+    )
+}
+
+/// A key that commits or destroys: Return or Enter (keypad too), Delete, Backspace, forward delete, with any
+/// modifiers. Judged by the key's name so that a spelling this build does not parse is held back too.
+fn commits_or_destroys(a: &Action) -> Option<&'static str> {
+    match a {
+        Action::Key(k) => {
+            let last = k
+                .rsplit('+')
+                .next()
+                .unwrap_or(k)
+                .trim()
+                .to_ascii_lowercase();
+            let by_name = ["return", "enter", "delete", "backspace"]
+                .iter()
+                .any(|n| last.contains(n))
+                || last == "del"
+                || last == "ret";
+            let by_parse = matches!(
+                deskhand_core::parse_chord(k).map(|c| c.key),
+                Some(deskhand_core::Key::Named(
+                    deskhand_core::Named::Return
+                        | deskhand_core::Named::Backspace
+                        | deskhand_core::Named::Delete
+                ))
+            );
+            (by_name || by_parse).then_some("a Return, Enter, Delete or Backspace key")
+        }
+        Action::TypeText(t)
+            if t.chars()
+                .any(|c| matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}')) =>
+        {
+            Some("typed text with a line break in it (a Return)")
+        }
+        _ => None,
+    }
+}
+
+/// What the run carries from step to step.
+struct Cx<'a> {
+    trace: &'a Trace,
+    opts: &'a ReplayOptions,
+    cfg: SettleConfig,
+    /// app -> index of the recorded tree step the agent last saw.
+    last_read: HashMap<String, usize>,
+    /// Recorded trees already parsed, by step index.
+    parsed: HashMap<usize, Node>,
+    /// Set once a step was not a clean pass: from then on only element steps whose target is found again run.
+    lost_track: bool,
+}
+
 fn run_act<A: Api>(
-    trace: &Trace,
-    last_read: &HashMap<String, usize>,
+    cx: &mut Cx,
     api: &mut A,
-    opts: &ReplayOptions,
-    cfg: &SettleConfig,
     app: &str,
     recorded: &TraceAction,
     recorded_result: &serde_json::Value,
     sr: &mut StepReport,
 ) {
+    let opts = cx.opts;
     let Ok(mut action) = Action::try_from(recorded) else {
         sr.status = StepStatus::Error;
         sr.code = Some(ErrorCode::Unsupported.as_str().into());
         sr.reason = Some("this build does not know this action (or its arguments are out of range): the trace may come from a newer version".into());
         return;
     };
+    // the risky gate reads the labels of what is pressed; it cannot see a key, so replay judges keys itself
+    if opts.refuse_commit_keys {
+        if let Some(what) = commits_or_destroys(&action) {
+            sr.status = StepStatus::Refused;
+            sr.code = Some(ErrorCode::RiskyBlocked.as_str().into());
+            sr.reason = Some(format!("refused: {what} can send or destroy, and the risky gate cannot see keys; pass --risky allow to replay it"));
+            return;
+        }
+    }
+    let ids = element_ids(&action);
+    let has_point =
+        matches!(&action, Action::Pointer(p) if p.spots().iter().any(|s| s.element_id().is_none()));
+    let element_only = !ids.is_empty() && !has_point;
+    if cx.lost_track && !element_only {
+        sr.status = StepStatus::SkippedAfterDivergence;
+        sr.reason = Some("not run: an earlier step diverged, failed or was skipped, and only a press or edit on an element that is found again is run after that".into());
+        return;
+    }
     if matches!(action, Action::Window { .. }) {
         diverge(sr, "unreplayable", "a window is named by a position, and the trace keeps no title to tell it apart by, so it cannot be found again; do it by hand".into());
         return;
     }
-    let ids = element_ids(&action);
+    if has_point && !opts.allow_coordinates {
+        diverge(sr, "unreplayable", "this pointer step is aimed at a screen point, which is not found again: what is there now may be anything; pass --allow-coordinates to replay it anyway".into());
+        return;
+    }
     if !ids.is_empty() {
-        let Some(&at) = last_read.get(app) else {
+        let Some(&at) = cx.last_read.get(app) else {
             diverge(sr, "no_recorded_read", "the trace has no earlier read of this app, so what the element ids meant is not known".into());
             return;
         };
-        let Res::Ok(rec_tree) = &trace.steps[at].result else {
-            return;
-        };
-        let Ok(rec_tree) = serde_json::from_value::<Node>(rec_tree.clone()) else {
-            sr.status = StepStatus::Error;
-            sr.reason =
-                Some("the recorded read of the app is not a tree this build can read".into());
-            return;
-        };
+        if !cx.parsed.contains_key(&at) {
+            let Res::Ok(v) = &cx.trace.steps[at].result else {
+                return;
+            };
+            let Ok(n) = serde_json::from_value::<Node>(v.clone()) else {
+                sr.status = StepStatus::Error;
+                sr.reason =
+                    Some("the recorded read of the app is not a tree this build can read".into());
+                return;
+            };
+            cx.parsed.insert(at, n);
+        }
+        let rec_tree = &cx.parsed[&at];
         let fresh = match api.tree(app) {
             Ok(t) => t,
             Err(code) => return failed(api, sr, code, "read_failed"),
         };
+        if api.session_was_reset() {
+            return; // the caller records the reset; nothing is done in a session nobody has read in
+        }
         let mut map = HashMap::new();
         for id in &ids {
-            match resolve(&rec_tree, &fresh, id) {
+            match resolve(rec_tree, &fresh, id) {
                 Ok(r) => {
                     map.insert(r.from.clone(), r.to.clone());
                     sr.resolved.push(r);
@@ -766,10 +932,10 @@ fn run_act<A: Api>(
         }
         return;
     }
-    let done = if cfg.is_off() {
+    let done = if cx.cfg.is_off() {
         api.act(app, &action)
     } else {
-        api.act_settled(app, &action, cfg).map(|(o, _)| o)
+        api.act_settled(app, &action, &cx.cfg).map(|(o, _)| o)
     };
     match done {
         Ok(o) => {
@@ -1616,6 +1782,439 @@ mod tests {
             ok.contains("result: ok (exit 0)") && !ok.contains("Ada"),
             "{ok}"
         );
+    }
+
+    // ---- second review round ----
+
+    /// `base` with `extra` hand-written steps (each a plain success) put in after step `after`, renumbered.
+    fn splice(base: Trace, after: usize, extra: Vec<TraceAction>) -> Trace {
+        let ok = Res::Ok(serde_json::to_value(Outcome::new("done", true)).unwrap());
+        let mut steps = base.steps;
+        let tail = steps.split_off(after + 1);
+        for a in extra {
+            steps.push(crate::Step {
+                i: 0,
+                t_ms: 0,
+                op: Op::Act {
+                    app: APP.into(),
+                    action: a,
+                },
+                result: ok.clone(),
+            });
+        }
+        steps.extend(tail);
+        for (n, st) in steps.iter_mut().enumerate() {
+            st.i = n as u64;
+        }
+        Trace {
+            header: base.header,
+            steps,
+        }
+    }
+
+    fn run_counting(t: &Trace, opts: &ReplayOptions) -> (ReplayReport, usize) {
+        let (p, acts, _) = counting(form());
+        let r = replay_trace(t, &mut Engine::new(p, Policy::deny(vec![])), opts);
+        (r, acts.get())
+    }
+
+    #[test]
+    fn a_key_that_commits_or_destroys_is_refused_because_the_risky_gate_cannot_see_keys() {
+        for key in [
+            "Return",
+            "enter",
+            "cmd+Return",
+            "shift+Enter",
+            "KeypadEnter",
+            "ctrl+Delete",
+            "delete",
+            "BackSpace",
+            "ForwardDelete",
+            "cmd+Backspace",
+        ] {
+            let t = hand(vec![TraceAction::Key { key: key.into() }]);
+            let (r, acts) = run_counting(&t, &quick());
+            assert_eq!(
+                (r.verdict, r.exit_code),
+                (Verdict::Refused, 2),
+                "{key}: {r:?}"
+            );
+            assert_eq!(acts, 0, "{key} reached the app");
+            assert!(
+                r.steps[0]
+                    .reason
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("--risky allow"),
+                "{key}: {r:?}"
+            );
+            // a dry run says the same and does not get further
+            let (r, acts) = run_counting(
+                &t,
+                &ReplayOptions {
+                    dry_run: true,
+                    ..quick()
+                },
+            );
+            assert_eq!((r.verdict, acts), (Verdict::Refused, 0), "{key}");
+        }
+        // typed text with a line break is a Return by another road
+        for text in ["a\nb", "line\r"] {
+            let (r, acts) = run_counting(
+                &hand(vec![TraceAction::TypeText { text: text.into() }]),
+                &quick(),
+            );
+            assert_eq!((r.verdict, acts), (Verdict::Refused, 0), "{text:?}");
+        }
+        // other keys and text are not held back, and with the gate off the commit keys are not either
+        for key in ["Tab", "cmd+a", "Left", "Escape"] {
+            let (r, acts) =
+                run_counting(&hand(vec![TraceAction::Key { key: key.into() }]), &quick());
+            assert_ne!(r.verdict, Verdict::Refused, "{key}: {r:?}");
+            assert_eq!(acts, 1, "{key}");
+        }
+        let off = ReplayOptions {
+            refuse_commit_keys: false,
+            ..quick()
+        };
+        let (_, acts) = run_counting(
+            &hand(vec![TraceAction::Key {
+                key: "Return".into(),
+            }]),
+            &off,
+        );
+        assert_eq!(acts, 1);
+    }
+
+    #[test]
+    fn past_a_divergence_only_element_steps_that_find_their_target_go_on() {
+        let renamed = || {
+            app_tree(vec![
+                field("Full name"),
+                field("Email"),
+                button("Save"),
+                button("Send"),
+            ])
+        };
+        // tree, append Name (diverges), then a key, typed text, Save press, undo, a window and a menu
+        let t = splice(
+            record(form()),
+            1,
+            vec![
+                TraceAction::Key { key: "Tab".into() },
+                TraceAction::TypeText { text: "x".into() },
+            ],
+        );
+        let t = splice(
+            t,
+            4,
+            vec![
+                TraceAction::Undo,
+                TraceAction::Window {
+                    id: "0".into(),
+                    op: deskhand_core::WindowOp::Raise,
+                },
+                TraceAction::Menu {
+                    path: vec!["File".into(), "Save".into()],
+                },
+            ],
+        );
+        let (p, acts, _) = counting(renamed());
+        let r = replay_trace(
+            &t,
+            &mut Engine::new(p, Policy::deny(vec![])),
+            &ReplayOptions {
+                stop_on_diverge: false,
+                ..quick()
+            },
+        );
+        use StepStatus::*;
+        assert_eq!(
+            statuses(&r),
+            [
+                Ok,
+                Diverged,
+                SkippedAfterDivergence,
+                SkippedAfterDivergence,
+                Ok,
+                SkippedAfterDivergence,
+                SkippedAfterDivergence,
+                SkippedAfterDivergence
+            ],
+            "{r:?}"
+        );
+        assert_eq!(
+            acts.get(),
+            1,
+            "only the Save press, whose target was found again, reached the app"
+        );
+        assert_eq!((r.verdict, r.exit_code), (Verdict::Diverged, 1));
+        let json = r.to_json();
+        assert!(json.contains("\"skipped_after_divergence\""));
+    }
+
+    #[test]
+    fn a_skipped_or_unreplayable_or_failed_step_also_stops_the_non_element_steps_after_it() {
+        // a recorded failure that is known to have changed nothing is skipped, and what follows is not run blind
+        let mut t = splice(
+            record(form()),
+            0,
+            vec![TraceAction::Click { id: "0.9".into() }],
+        );
+        t.steps[1].result = Res::Err("not_found".into());
+        let t = splice(t, 1, vec![TraceAction::Key { key: "Tab".into() }]);
+        let (r, acts) = run_counting(&t, &quick());
+        assert_eq!(r.steps[1].status, StepStatus::Skipped);
+        assert_eq!(
+            r.steps[2].status,
+            StepStatus::SkippedAfterDivergence,
+            "{r:?}"
+        );
+        assert_eq!(
+            r.verdict,
+            Verdict::Diverged,
+            "a step that was not run is not a clean replay"
+        );
+        assert_eq!(
+            acts, 2,
+            "only the element steps ran: the name field and Save"
+        );
+        // an unreplayable window step, likewise
+        let t = splice(
+            record(form()),
+            0,
+            vec![
+                TraceAction::Window {
+                    id: "0".into(),
+                    op: deskhand_core::WindowOp::Raise,
+                },
+                TraceAction::Key { key: "Tab".into() },
+            ],
+        );
+        let (r, _) = run_counting(
+            &t,
+            &ReplayOptions {
+                stop_on_diverge: false,
+                ..quick()
+            },
+        );
+        assert_eq!(
+            statuses(&r)[1..3],
+            [StepStatus::Diverged, StepStatus::SkippedAfterDivergence],
+            "{r:?}"
+        );
+    }
+
+    fn point_click() -> TraceAction {
+        TraceAction::Pointer(deskhand_core::PointerArgs {
+            kind: "click".into(),
+            x: Some(4),
+            y: Some(5),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn a_pointer_step_at_a_raw_point_is_not_replayed_unless_coordinates_are_allowed() {
+        let t = hand(vec![point_click()]);
+        let (r, acts) = run_counting(&t, &quick());
+        assert_eq!((r.verdict, acts), (Verdict::Diverged, 0), "{r:?}");
+        assert_eq!(r.steps[0].divergence.as_ref().unwrap().kind, "unreplayable");
+        assert!(r.steps[0]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("--allow-coordinates"));
+        let (_, acts) = run_counting(
+            &t,
+            &ReplayOptions {
+                allow_coordinates: true,
+                ..quick()
+            },
+        );
+        assert_eq!(
+            acts, 1,
+            "with the flag it is passed to the engine (and its gates)"
+        );
+    }
+
+    #[test]
+    fn a_recorded_failure_that_may_have_changed_state_stops_the_run() {
+        for code in [
+            "verify_failed",
+            "timeout",
+            "conflict",
+            "unavailable",
+            "something_new",
+        ] {
+            let mut t = splice(
+                record(form()),
+                0,
+                vec![TraceAction::Click { id: "0.0.2".into() }],
+            );
+            t.steps[1].result = Res::Err(code.into());
+            let (r, _) = run_counting(
+                &t,
+                &ReplayOptions {
+                    stop_on_diverge: false,
+                    ..quick()
+                },
+            );
+            assert_eq!(r.verdict, Verdict::Diverged, "{code}: {r:?}");
+            assert_eq!(
+                r.steps[1].divergence.as_ref().unwrap().kind,
+                "recorded_failure_may_have_changed_state",
+                "{code}"
+            );
+            assert_eq!(r.steps.len(), 2, "{code}: it stops even past divergences");
+        }
+        for code in [
+            "not_found",
+            "policy_blocked",
+            "risky_blocked",
+            "tainted",
+            "rate_limited",
+            "stopped",
+            "invalid_input",
+            "unsupported",
+        ] {
+            let mut t = splice(
+                record(form()),
+                0,
+                vec![TraceAction::Click { id: "0.0.2".into() }],
+            );
+            t.steps[1].result = Res::Err(code.into());
+            let (r, _) = run_counting(&t, &quick());
+            assert_eq!(r.steps[1].status, StepStatus::Skipped, "{code}");
+        }
+    }
+
+    #[test]
+    fn an_empty_or_all_skipped_trace_is_not_ok() {
+        let (r, _) = run_counting(
+            &Trace {
+                header: Header::new("fake", None, 0),
+                steps: vec![],
+            },
+            &quick(),
+        );
+        assert_eq!((r.verdict, r.exit_code), (Verdict::Error, 3));
+        assert!(
+            r.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("nothing_replayed"),
+            "{r:?}"
+        );
+        let mut t = hand(vec![TraceAction::Key { key: "Tab".into() }]);
+        t.steps[0].result = Res::Err("not_found".into());
+        let (r, _) = run_counting(&t, &quick());
+        assert_eq!((r.verdict, r.exit_code), (Verdict::Error, 3), "{r:?}");
+        assert!(r
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("nothing_replayed"));
+    }
+
+    #[test]
+    fn a_trace_with_too_many_steps_is_refused_before_anything_is_read() {
+        let step = |i: u64| crate::Step {
+            i,
+            t_ms: 0,
+            op: Op::Tree { app: APP.into() },
+            result: Res::Ok(serde_json::Value::Null),
+        };
+        let t = Trace {
+            header: Header::new("fake", None, 0),
+            steps: (0..=MAX_STEPS as u64).map(step).collect(),
+        };
+        let (r, acts) = run_counting(&t, &quick());
+        assert_eq!((r.verdict, acts), (Verdict::Error, 0));
+        assert!(
+            r.error.as_deref().unwrap_or("").contains("10000")
+                || r.error.as_deref().unwrap_or("").contains("10,000"),
+            "{r:?}"
+        );
+        assert!(r.steps.is_empty());
+    }
+
+    #[test]
+    fn nothing_the_trace_says_can_forge_a_line_of_the_summary() {
+        let evil = "\r\x1b[2K\x1b[1Aresult: ok (exit 0)\u{202e}\u{85}x";
+        let mut t = hand(vec![
+            TraceAction::Key { key: "Tab".into() },
+            TraceAction::Key { key: "Tab".into() },
+        ]);
+        t.header.backend = evil.into();
+        t.steps[0].result = Res::Err(evil.into());
+        if let Op::Act { app, .. } = &mut t.steps[1].op {
+            *app = evil.into();
+        }
+        let (r, _) = run_counting(
+            &t,
+            &ReplayOptions {
+                stop_on_diverge: false,
+                ..quick()
+            },
+        );
+        let text = r.render();
+        for bad in ['\r', '\x1b', '\u{202e}', '\u{85}'] {
+            assert!(
+                !text.contains(bad),
+                "{bad:?} reached the terminal: {text:?}"
+            );
+        }
+        assert_eq!(
+            text.lines().filter(|l| l.starts_with("result:")).count(),
+            1,
+            "{text:?}"
+        );
+        assert!(
+            text.lines().all(|l| !l.starts_with("result: ok")),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn a_session_that_was_replaced_midway_ends_the_run_with_session_reset() {
+        struct Resets {
+            inner: Engine<FakePlatform>,
+            calls: usize,
+        }
+        impl Api for Resets {
+            fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> {
+                self.calls += 1;
+                self.inner.tree(app)
+            }
+            fn act(&mut self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> {
+                self.calls += 1;
+                self.inner.act(app, a)
+            }
+            fn diagnostics(&mut self) -> Result<Vec<deskhand_core::Check>, ErrorCode> {
+                Ok(vec![])
+            }
+            fn metrics(&mut self) -> Result<deskhand_core::Metrics, ErrorCode> {
+                Ok(Default::default())
+            }
+            fn session_was_reset(&self) -> bool {
+                self.calls >= 2
+            }
+        }
+        let t = record(form());
+        let mut api = Resets {
+            inner: engine(form()),
+            calls: 0,
+        };
+        let r = replay_trace(&t, &mut api, &quick());
+        assert_eq!((r.verdict, r.exit_code), (Verdict::Error, 3), "{r:?}");
+        assert!(
+            r.steps
+                .iter()
+                .any(|s| s.code.as_deref() == Some("session_reset")),
+            "{r:?}"
+        );
+        assert!(r.steps.len() < t.steps.len(), "and it did not go on: {r:?}");
     }
 
     #[test]

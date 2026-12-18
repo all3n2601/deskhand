@@ -245,6 +245,7 @@ fn decode_error(e: &Value) -> ErrorCode {
 }
 
 impl Api for Client {
+    fn session_was_reset(&self) -> bool { self.reconnected }
     fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> {
         let t = self.typed("tree", json!({"app": app}))?;
         self.read_since_reconnect.insert(app.to_string());

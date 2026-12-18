@@ -4,7 +4,7 @@ use crate::exec::engine_for;
 use deskhand_core::FakePlatform;
 use deskhand_eval::{render, run_suite, tasks};
 use deskhand_rpc::Client;
-use deskhand_trace::{render_html_with_replay, replay_trace, ReplayOptions, Trace, ViewOptions, REPORT_FORMAT, REPORT_VERSION};
+use deskhand_trace::{render_html_with_replay, replay_trace, ReplayOptions, Trace, ViewOptions, MAX_STEPS, MAX_TRACE_BYTES, REPORT_FORMAT, REPORT_VERSION};
 use std::path::Path;
 
 pub fn run_eval(cli: &Cli) -> Result<(), String> {
@@ -40,7 +40,7 @@ pub fn run_replay(cli: &Cli) -> u8 {
             if cli.json {
                 println!("{}", serde_json::json!({"format": REPORT_FORMAT, "version": REPORT_VERSION, "verdict": "error", "exit_code": 3, "error": e}));
             }
-            eprintln!("error: {e}");
+            eprintln!("error: {}", deskhand_core::one_line(&e));
             3
         }
     }
@@ -74,15 +74,64 @@ fn choose_backend(cli: &Cli, header_backend: &str) -> Result<Backend, String> {
     Ok(Backend::Live)
 }
 
+/// `--html` must not overwrite the trace being replayed, and must be somewhere a file can go.
+fn check_html_target(html: &str, trace_file: &str) -> Result<(), String> {
+    let html_path = std::path::Path::new(html);
+    let trace_path = std::fs::canonicalize(trace_file).map_err(|e| format!("cannot read {trace_file}: {e}"))?;
+    let dir = match html_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let dir_real = std::fs::canonicalize(&dir).map_err(|e| format!("--html {html}: cannot use the directory {}: {e}", dir.display()))?;
+    let same = match html_path.file_name() {
+        Some(name) => dir_real.join(name) == trace_path || std::fs::canonicalize(html_path).is_ok_and(|p| p == trace_path),
+        None => return Err(format!("--html {html} is not a file path")),
+    };
+    if same {
+        return Err(format!("--html {html} is the trace being replayed: it would overwrite it"));
+    }
+    if html_path.is_dir() {
+        return Err(format!("--html {html} is a directory"));
+    }
+    let meta = if html_path.exists() { std::fs::metadata(html_path) } else { std::fs::metadata(&dir_real) }.map_err(|e| format!("--html {html}: {e}"))?;
+    if meta.permissions().readonly() {
+        return Err(format!("--html {html} cannot be written (read-only)"));
+    }
+    Ok(())
+}
+
 fn replay_on<P: deskhand_core::Platform>(platform: P, trace: &Trace, cli: &Cli, opts: &ReplayOptions) -> deskhand_trace::ReplayReport {
     replay_trace(trace, &mut engine_for(platform, cli), opts)
 }
 
 fn replay_inner(cli: &Cli) -> Result<u8, String> {
     let Command::Replay { file } = &cli.command else { return Err("not a replay command".into()) };
+    // a trace is data from somewhere else: not too big, and checked before anything is read from an app
+    let size = std::fs::metadata(file).map_err(|e| format!("cannot read {file}: {e}"))?.len();
+    if size > MAX_TRACE_BYTES {
+        return Err(format!("{file} is {size} bytes; a replay reads at most {MAX_TRACE_BYTES} (16 MiB)"));
+    }
     let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
     let trace = Trace::from_jsonl(&text)?;
-    let opts = ReplayOptions { dry_run: cli.dry_run, verify: cli.verify, stop_on_diverge: cli.stop_on_diverge, speed: cli.speed.map_or(1.0, |s| s.0) };
+    if trace.steps.len() > MAX_STEPS {
+        return Err(format!("{file} has {} steps; a replay takes at most {MAX_STEPS}", trace.steps.len()));
+    }
+    // the gates the secrets need, checked now like `daemon` and `mcp` do, not at the first `type_secret`
+    if !cli.remote() {
+        if let Some(p) = &cli.secrets_file { deskhand_core::check_secrets_file(std::path::Path::new(p))?; }
+    }
+    // the page is the last thing written, so fail now, not after a replay that acted
+    if let Some(path) = &cli.html { check_html_target(path, file)?; }
+    let opts = ReplayOptions {
+        dry_run: cli.dry_run,
+        verify: cli.verify,
+        stop_on_diverge: cli.stop_on_diverge,
+        speed: cli.speed.map_or(1.0, |s| s.0),
+        // the risky gate cannot see keys; with it on (the in-process default) replay holds back Return and Delete
+        // itself, and through a daemon, whose setting this cannot know, it always does
+        refuse_commit_keys: cli.risky != deskhand_core::RiskyMode::Allow || cli.remote(),
+        allow_coordinates: cli.allow_coordinates,
+    };
     opts.validate()?;
     let backend = match choose_backend(cli, &trace.header.backend) {
         Ok(b) => b,
@@ -91,7 +140,7 @@ fn replay_inner(cli: &Cli) -> Result<u8, String> {
             if cli.json {
                 println!("{}", serde_json::json!({"format": REPORT_FORMAT, "version": REPORT_VERSION, "verdict": "refused", "exit_code": 2, "error": why}));
             }
-            eprintln!("refused: {why}");
+            eprintln!("refused: {}", deskhand_core::one_line(&why));
             return Ok(2);
         }
     };
@@ -113,15 +162,18 @@ fn replay_inner(cli: &Cli) -> Result<u8, String> {
         }
         Backend::Live => replay_on(crate::desktop(), &trace, cli, &opts),
     };
-    if let Some(path) = &cli.html {
-        let page = render_html_with_replay(&trace, &report, ViewOptions { include_text: false });
-        std::fs::write(path, page).map_err(|e| format!("cannot write {path}: {e}"))?;
-        eprintln!("{path}: replay laid over the trace (open as a local file)");
-    }
+    // the verdict is what matters: say it first, and a page that cannot be written changes neither it nor the exit code
     if cli.json {
         println!("{}", report.to_json());
     } else {
-        print!("{file}: {}", report.render());
+        print!("{}: {}", deskhand_core::one_line(file), report.render());
+    }
+    if let Some(path) = &cli.html {
+        let page = render_html_with_replay(&trace, &report, ViewOptions { include_text: false });
+        match std::fs::write(path, page) {
+            Ok(()) => eprintln!("{}: replay laid over the trace (open as a local file)", deskhand_core::one_line(path)),
+            Err(e) => eprintln!("error: cannot write {}: {e} (the replay ran; its result is above)", deskhand_core::one_line(path)),
+        }
     }
     Ok(report.exit_code)
 }
@@ -183,7 +235,7 @@ mod tests {
         let ok = Res::Ok(serde_json::to_value(Outcome::new("done", true)).unwrap());
         let steps = vec![
             Step { i: 0, t_ms: 0, op: Op::Tree { app: "Mail".into() }, result: Res::Ok(serde_json::to_value(Node::new("", "AXApplication")).unwrap()) },
-            Step { i: 1, t_ms: 0, op: Op::Act { app: "Mail".into(), action: TraceAction::Key { key: "Return".into() } }, result: ok },
+            Step { i: 1, t_ms: 0, op: Op::Act { app: "Mail".into(), action: TraceAction::Key { key: "Tab".into() } }, result: ok },
         ];
         let trace = Trace { header: Header::new("macos", None, 0), steps };
         let c = cli("replay t.jsonl --dry-run --allow Notes");

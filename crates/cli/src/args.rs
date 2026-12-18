@@ -136,6 +136,8 @@ pub struct Cli {
     pub html: Option<String>,
     /// `replay`: allow acting on this machine's real desktop (needs `--allow`; see `evalcmd::choose_backend`).
     pub live: bool,
+    /// `replay`: also replay pointer steps aimed at a raw screen point (never re-resolved).
+    pub allow_coordinates: bool,
     // ---- end r7.2 replay ----
 }
 
@@ -173,7 +175,7 @@ USAGE:
                [--secrets-file path] [--secret-bind name=App1,App2]
   deskhand shadow-report [--audit <path>]
   deskhand eval [--json] [--traces <dir>]
-  deskhand replay <trace.jsonl> [--live] [--dry-run] [--verify] [--no-stop-on-diverge] [--speed N] [--json] [--html out.html]
+  deskhand replay <trace.jsonl> [--live] [--allow-coordinates] [--dry-run] [--verify] [--no-stop-on-diverge] [--speed N] [--json] [--html out.html]
                   [--allow a,b] [--deny a,b] [--risky deny] [--max-actions-per-minute N] [--taint-guard enforce]
                   [--secrets-file path] [--secret-bind name=App1,App2] [--fake | --daemon | --socket <path>]
   deskhand view <trace.jsonl|audit.jsonl> [--out file.html] [--include-text]
@@ -223,6 +225,8 @@ OPTIONS:
   --follow         audit: print the newest records, then each new one as it is written
   --verify         audit: check the hash chain across all rotated files; exit 1 if it is broken.
                    replay: after each step compare the read-back and the re-read tree with the recording
+  --allow-coordinates
+                   replay: also replay pointer steps aimed at a raw screen point (never found again, so off by default)
   --live           replay: act on this machine's real desktop. Needs --allow <app>[,<app>] (a trace picks its own apps, so
                    an allow-list says which it may touch); refused without both. A fake-backend trace needs neither, and
                    `--daemon` replays under the daemon's own policy. --dry-run also needs --allow but not --live
@@ -327,6 +331,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut speed = None;
     let mut html = None;
     let mut live = false;
+    let mut allow_coordinates = false;
     // ---- end r7.2 replay ----
     let mut pos: Vec<String> = vec![];
 
@@ -437,6 +442,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 speed = Some(Speed(n));
             }
             "--live" => live = true,
+            "--allow-coordinates" => allow_coordinates = true,
             "--html" => html = Some(it.next().ok_or("--html needs a value")?.clone()),
             // ---- end r7.2 replay ----
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
@@ -504,8 +510,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         return Err("use --follow or --verify, not both".into());
     }
     // ---- r7.2 replay ----
-    if (dry_run || speed.is_some() || html.is_some() || !stop_on_diverge || live) && !replays {
-        return Err("--dry-run, --speed, --html, --live and --no-stop-on-diverge only apply to `replay`".into());
+    if (dry_run || speed.is_some() || html.is_some() || !stop_on_diverge || live || allow_coordinates) && !replays {
+        return Err("--dry-run, --speed, --html, --live, --allow-coordinates and --no-stop-on-diverge only apply to `replay`".into());
     }
     // ---- end r7.2 replay ----
     if (audit_max_bytes.is_some() || audit_keep.is_some()) && command != Command::Daemon {
@@ -545,6 +551,11 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if replays && !risky_given && !(daemon || socket.is_some()) {
         risky = deskhand_core::RiskyMode::Deny;
     }
+    // `--risky` means nothing to a replay through a daemon (the daemon's own setting applies): saying `allow` there
+    // would look like a choice and change nothing
+    if replays && risky_given && (daemon || socket.is_some()) {
+        return Err("a replay through a daemon runs under the daemon's own --risky setting (default allow: no gate): start the daemon with `deskhand daemon --risky deny`; --risky has no effect here".into());
+    }
     // ---- end r7.2 replay ----
     let limited = !budgets.is_unlimited();
     if (risky != deskhand_core::RiskyMode::Allow || limited) && !matches!(command, Command::Mcp | Command::Daemon | Command::Replay { .. }) {
@@ -571,7 +582,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, out, include_text, dry_run, stop_on_diverge, speed, html, live };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
     }
@@ -621,7 +632,10 @@ mod tests {
         // against a daemon, its gates are used: a client may not pretend to set them, and the default does not mask them
         assert!(p("replay t.jsonl --daemon").is_ok());
         assert_eq!(p("replay t.jsonl --daemon").unwrap().risky, deskhand_core::RiskyMode::Allow);
-        assert!(p("replay t.jsonl --daemon --risky deny").is_err());
+        assert!(p("replay t.jsonl --daemon --risky deny").unwrap_err().contains("daemon"));
+        assert!(p("replay t.jsonl --daemon --risky allow").is_err(), "an allow here would be silently ignored");
+        assert!(p("replay t.jsonl --allow-coordinates").unwrap().allow_coordinates && !p("replay t.jsonl").unwrap().allow_coordinates);
+        assert!(p("tree X --allow-coordinates").is_err());
         assert!(p("replay t.jsonl --daemon --deny Mail").is_err());
         // the replay-only flags are not for other commands; --verify still belongs to audit too
         for line in ["tree X --dry-run", "tree X --speed 2", "doctor --html x", "audit --no-stop-on-diverge"] {

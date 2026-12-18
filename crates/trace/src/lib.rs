@@ -6,7 +6,7 @@
 //! "the agent run is reproducible" becomes a checkable statement rather than a hope.
 pub mod replay;
 pub mod view;
-pub use replay::{replay_trace, Divergence, ModeInfo, ReplayOptions, ReplayReport, Resolved, StepReport, StepStatus, TraceInfo, Verdict, MAX_SPEED, REPORT_FORMAT, REPORT_VERSION};
+pub use replay::{replay_trace, Divergence, ModeInfo, ReplayOptions, ReplayReport, Resolved, StepReport, StepStatus, TraceInfo, Verdict, MAX_SPEED, MAX_STEPS, MAX_TRACE_BYTES, REPORT_FORMAT, REPORT_VERSION};
 pub use view::{diff_lines, load_view_input, render_html, render_html_with_replay, trace_looks_redacted, AuditChainBadge, DiffLine, ViewInput, ViewOptions, TREE_LINE_CAP};
 
 use deskhand_core::{Action, Api, Check, ElementId, ErrorCode, Metrics, Node, Outcome, PointerArgs};
