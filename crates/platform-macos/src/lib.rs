@@ -1197,7 +1197,7 @@ fn clipboard_capability(req: &Capability) -> Result<CapResult, ErrorCode> {
             if back == *text { Ok(CapResult::Done { summary: format!("copied {} characters; read back and matches", text.chars().count()), verified: true }) }
             else { Err(ErrorCode::VerifyFailed) }
         }
-        Capability::Screenshot { .. } | Capability::MenuList { .. } => Err(ErrorCode::Unsupported),
+        Capability::Screenshot { .. } | Capability::MenuList { .. } | Capability::Browser { .. } => Err(ErrorCode::Unsupported), // Browser: wave2/browser
     }
 }
 
@@ -1451,21 +1451,34 @@ fn typing_steps(text: &str) -> Option<Vec<TypeStep>> {
     Some(steps)
 }
 
-/// What a look at the focused control after Return or Tab found, compared with the one the key was sent to.
+/// Why typing stops after Return or Tab.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FocusAfterKey { Moved, StayedFor400ms }
+enum StopWhy {
+    /// The focus did not settle on a control that is known to be where the text should go.
+    NotSettled,
+    /// The focus is in a password field.
+    Secure,
+    /// The focus is in something that is not a text control (a button, a list, a window).
+    NotEditable,
+}
 
-/// Whether typing may go on after `key` was sent while `role_before` had the focus. The focus moving is the
-/// normal case for Tab and must be looked at again (it may be a password field now). Not moving is only safe to
-/// accept where Return cannot move it (a multi-line text area keeps it and takes a newline); anywhere else it
-/// may just not have moved *yet*, so the rest of the text is not sent.
+/// Roles that take typed text. Anything else after a focus-moving key is not where the rest should go.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn may_continue(key: u16, role_before: &str, seen: FocusAfterKey) -> bool {
-    match seen {
-        FocusAfterKey::Moved => true,
-        FocusAfterKey::StayedFor400ms => key == KEY_RETURN && role_before == "AXTextArea",
-    }
+fn editable_text_role(role: &str) -> bool { matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField") }
+
+/// Whether typing may go on after `key` was sent while `role_before` had the focus. `moved`: the focus left that
+/// control and stayed on one element (`role_now`, `secure`) for two reads 20 ms apart. The focus moving is the
+/// normal case for Tab. Not moving is only safe to accept where Return cannot move it (a multi-line text area
+/// keeps it and takes a newline); anywhere else it may just not have moved *yet*, so the rest is not sent.
+/// Wherever it is, it must be a text control and not a password field.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn focus_verdict(key: u16, role_before: &str, moved: bool, role_now: &str, secure: bool) -> Result<(), StopWhy> {
+    let stays_put_by_design = key == KEY_RETURN && role_before == "AXTextArea";
+    if !moved && !stays_put_by_design { return Err(StopWhy::NotSettled); }
+    if secure { return Err(StopWhy::Secure); }
+    if !editable_text_role(role_now) { return Err(StopWhy::NotEditable); }
+    Ok(())
 }
 
 /// How many characters of the text the steps up to `done` stand for (a Key is one).
@@ -1478,6 +1491,26 @@ fn typed_chars(steps: &[TypeStep], done: usize) -> usize {
 /// which can move the keyboard focus (into a password field, say) in the middle of the text.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn recheck_before(steps: &[TypeStep], i: usize) -> bool { i > 0 && matches!(steps[i - 1], TypeStep::Key(_)) }
+
+/// After Return or Tab was sent while `cur` had the focus: wait (up to `FOCUS_POLL_MS`) until the focus is on some
+/// other element and has stayed on that same element for two reads 20 ms apart. `None` if it never settled
+/// elsewhere in that time (it did not move, or it was still moving).
+#[cfg(target_os = "macos")]
+fn focus_after_key(app: &str, cur: &core_foundation::base::CFType) -> Option<core_foundation::base::CFType> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(FOCUS_POLL_MS);
+    let mut candidate: Option<core_foundation::base::CFType> = None;
+    loop {
+        match focused_element(app) {
+            Ok((_, now)) if now != *cur => {
+                if candidate.as_ref() == Some(&now) { return Some(now); }
+                candidate = Some(now);
+            }
+            _ => candidate = None,
+        }
+        if std::time::Instant::now() >= deadline { return None; }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
 
 /// Insert text at the caret of the app's focused control. First through accessibility (replaces the
 /// selection, keeps undo and rich text, read back exactly); if the control refuses, as key events typed
@@ -1517,26 +1550,29 @@ fn type_at_caret(app: &str, text: &str) -> Result<Outcome, ErrorCode> {
     let mut last_key: Option<u16> = None;
     for (i, step) in steps.iter().enumerate() {
         if let (true, Some(key)) = (recheck_before(&steps, i), last_key) {
-            // the key may not have moved the focus yet: wait for it to differ from the control the key went to
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(FOCUS_POLL_MS);
-            let moved = loop {
-                match focused_element(app) {
-                    Ok((_, now)) if now != cur => break Some(now),
-                    _ => {}
-                }
-                if std::time::Instant::now() >= deadline { break None; }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            };
-            let seen = if moved.is_some() { FocusAfterKey::Moved } else { FocusAfterKey::StayedFor400ms };
-            if !may_continue(key, &cur_role, seen) {
-                return stopped(i, "the focus had not moved after Return or Tab within 400 ms, so deskhand could not tell whether a password field was about to get the rest");
+            // the key may not have moved the focus yet: wait for it to leave the control the key went to and
+            // to stay on one element, then judge where it is
+            let moved = focus_after_key(app, &cur);
+            let now = moved.as_ref().unwrap_or(&cur);
+            let f = ax::facts(now);
+            if let Err(why) = focus_verdict(key, &cur_role, moved.is_some(), &f.role, is_secure(&f.role, f.subrole.as_deref())) {
+                return stopped(i, match why {
+                    StopWhy::NotSettled => "the focus had not moved after Return or Tab within 400 ms, so deskhand could not tell where the rest would go",
+                    StopWhy::Secure => "the focus moved into a password field (passwords are for the person)",
+                    StopWhy::NotEditable => "the focus moved to something that is not a text field",
+                });
             }
-            if let Some(now) = moved { cur_role = ax::facts(&now).role; cur = now; }
-            // whichever control has the focus now, a password field ends the typing
-            let f = ax::facts(&cur);
-            if is_secure(&f.role, f.subrole.as_deref()) { return stopped(i, "the focus moved into a password field (passwords are for the person)"); }
+            if let Some(m) = moved { cur_role = f.role.clone(); cur = m; }
         }
         yield_to_human()?;
+        // the focus is looked at once more right before a key goes out after Return or Tab: a late move that came
+        // after the settle window must not get the text either
+        if recheck_before(&steps, i) {
+            match focused_element(app) {
+                Ok((_, now)) if now == cur => {}
+                _ => return stopped(i, "the focus changed again just before the next key"),
+            }
+        }
         let sent = match step {
             TypeStep::Chars(units) => ax::post_key(pid, 0, 0, Some(units)),
             TypeStep::Key(code) => ax::post_key(pid, *code, 0, None),
@@ -2295,17 +2331,33 @@ mod tests {
     }
 
     #[test]
-    fn after_return_or_tab_typing_goes_on_only_if_the_focus_moved_or_could_not_have() {
-        use FocusAfterKey::{Moved, StayedFor400ms as Stayed};
-        for (key, role, seen, want) in [
-            (KEY_TAB, "AXTextField", Moved, true), (KEY_RETURN, "AXTextField", Moved, true), (KEY_RETURN, "AXTextArea", Moved, true),
-            // not moved: a text area keeps the focus on Return, anything else may just not have moved yet
-            (KEY_RETURN, "AXTextArea", Stayed, true),
-            (KEY_RETURN, "AXTextField", Stayed, false), (KEY_TAB, "AXTextArea", Stayed, false), (KEY_TAB, "AXTextField", Stayed, false),
-            (KEY_RETURN, "AXComboBox", Stayed, false), (KEY_RETURN, "", Stayed, false),
+    fn after_return_or_tab_typing_goes_on_only_to_a_settled_text_control_that_is_not_a_password_field() {
+        use StopWhy::{NotEditable, NotSettled, Secure};
+        let ok = Ok(());
+        for (key, before, moved, now, secure, want) in [
+            // moved to a text control: fine
+            (KEY_TAB, "AXTextField", true, "AXTextField", false, ok),
+            (KEY_TAB, "AXTextField", true, "AXTextArea", false, ok),
+            (KEY_RETURN, "AXTextField", true, "AXComboBox", false, ok),
+            (KEY_TAB, "AXTextField", true, "AXSearchField", false, ok),
+            // moved, but not somewhere the text belongs
+            (KEY_TAB, "AXTextField", true, "AXSecureTextField", true, Err(Secure)),
+            (KEY_TAB, "AXTextField", true, "AXTextField", true, Err(Secure)),
+            (KEY_TAB, "AXTextField", true, "AXButton", false, Err(NotEditable)),
+            (KEY_TAB, "AXTextField", true, "AXCheckBox", false, Err(NotEditable)),
+            (KEY_RETURN, "AXTextField", true, "AXWindow", false, Err(NotEditable)),
+            (KEY_TAB, "AXTextField", true, "", false, Err(NotEditable)),
+            // not moved: only a text area taking Return keeps the focus; anywhere else it may not have moved yet
+            (KEY_RETURN, "AXTextArea", false, "AXTextArea", false, ok),
+            (KEY_RETURN, "AXTextField", false, "AXTextField", false, Err(NotSettled)),
+            (KEY_TAB, "AXTextArea", false, "AXTextArea", false, Err(NotSettled)),
+            (KEY_RETURN, "AXComboBox", false, "AXComboBox", false, Err(NotSettled)),
+            (KEY_RETURN, "", false, "", false, Err(NotSettled)),
         ] {
-            assert_eq!(may_continue(key, role, seen), want, "key {key} in {role:?}, {seen:?}");
+            assert_eq!(focus_verdict(key, before, moved, now, secure), want, "key {key} in {before:?}, moved {moved}, now {now:?}, secure {secure}");
         }
+        assert!(["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].iter().all(|r| editable_text_role(r)));
+        assert!(!["AXSecureTextField", "AXButton", "AXStaticText", "AXGroup", "AXWebArea", ""].iter().any(|r| editable_text_role(r)));
     }
 
     #[test]

@@ -16,12 +16,15 @@ pub enum Capability {
     /// `["File", "Export As"]`; none is the menu bar's own items). Only the menus on the path are read,
     /// each once, never the whole bar. A read, so it needs no lease; the policy for `app` applies.
     MenuList { app: String, #[serde(default)] path: Vec<String> },
+    // ---- wave2/browser: tabs, navigation and the visible page of a browser (see `browser.rs`) ----
+    Browser { app: String, op: crate::BrowserOp },
+    // ---- end wave2/browser ----
 }
 
 impl Capability {
     /// The app a request is about, for the policy; the clipboard belongs to no app.
     pub fn app(&self) -> Option<&str> {
-        match self { Capability::Screenshot { app, .. } | Capability::MenuList { app, .. } => Some(app), _ => None }
+        match self { Capability::Screenshot { app, .. } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } => Some(app), _ => None }
     }
 
     /// A line for the audit log. Never the text itself.
@@ -30,6 +33,7 @@ impl Capability {
             Capability::ClipboardRead => "clipboard_read".into(),
             Capability::ClipboardWrite { text } => format!("clipboard_write ({} chars)", text.chars().count()),
             Capability::Screenshot { max_side, .. } => format!("screenshot (max side {})", max_side.map_or("default".to_string(), |m| m.to_string())),
+            Capability::Browser { op, .. } => format!("browser {}", op.describe()),
             Capability::MenuList { path, .. } => format!("menu_list {}", if path.is_empty() { "(menu bar)".to_string() } else { crate::menu::join(&path.iter().map(|t| snippet(t, 60)).collect::<Vec<_>>()) }),
         }
     }
@@ -60,6 +64,12 @@ pub enum CapResult {
     Image(Image),
     /// A menu's items (see `Capability::MenuList`), with the canonical titles of the path that was read.
     Menu { path: Vec<String>, items: Vec<crate::MenuItem> },
+    // ---- wave2/browser ----
+    /// The tabs of a browser (see `BrowserOp::Tabs`).
+    Tabs { tabs: Vec<crate::TabInfo> },
+    /// One tab, after opening, selecting or navigating it.
+    Tab(crate::TabInfo),
+    // ---- end wave2/browser ----
 }
 
 /// Who may use the clipboard through this engine. Off unless the person who started it says otherwise,
@@ -145,5 +155,22 @@ mod tests {
         assert_eq!(serde_json::from_str::<CapResult>(&serde_json::to_string(&r).unwrap()).unwrap(), r);
         assert_eq!(Capability::MenuList { app: "A".into(), path: vec![] }.app(), Some("A"));
         assert_eq!(Capability::MenuList { app: "A".into(), path: vec!["File".into(), "Open Recent".into()] }.describe(), "menu_list File > Open Recent");
+    }
+
+    // ---- wave2/browser ----
+    #[test]
+    fn browser_requests_have_a_stable_wire_shape_and_an_audit_line_without_addresses_paths() {
+        use crate::{BrowserOp, TabInfo, TabOwner};
+        let c = Capability::Browser { app: "Chrome".into(), op: BrowserOp::OpenTab { url: "https://a.test/x?token=1".into() } };
+        let j = serde_json::to_string(&c).unwrap();
+        assert_eq!(j, r#"{"type":"browser","app":"Chrome","op":{"op":"open_tab","url":"https://a.test/x?token=1"}}"#);
+        assert_eq!(serde_json::from_str::<Capability>(&j).unwrap(), c);
+        assert_eq!(c.app(), Some("Chrome"));
+        assert_eq!(c.describe(), "browser open_tab https://a.test");
+        let r = CapResult::Tabs { tabs: vec![TabInfo { id: 1, title: Some("T".into()), url: Some("https://a.test/".into()), active: true, owner: Some(TabOwner::Adopted), loading: false }] };
+        assert_eq!(serde_json::to_string(&r).unwrap(), r#"{"type":"tabs","tabs":[{"id":1,"title":"T","url":"https://a.test/","active":true,"owner":"adopted"}]}"#);
+        assert_eq!(serde_json::from_str::<CapResult>(&serde_json::to_string(&r).unwrap()).unwrap(), r);
+        let one = CapResult::Tab(TabInfo { id: 2, title: None, url: None, active: false, owner: None, loading: true });
+        assert_eq!(serde_json::from_str::<CapResult>(&serde_json::to_string(&one).unwrap()).unwrap(), one);
     }
 }
