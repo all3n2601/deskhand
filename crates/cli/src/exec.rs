@@ -9,6 +9,7 @@ pub fn engine_for<P: deskhand_core::Platform>(platform: P, cli: &Cli) -> Engine<
         .with_focus_restore(cli.restores())
         .with_clipboard(cli.clipboard)
         .with_risky(cli.risky)
+        .with_approval_ttl(cli.approval_ttl_ms.unwrap_or(deskhand_core::DEFAULT_APPROVAL_TTL_MS))
         .with_budgets(cli.budgets)
         // taint guard and shadow policy (wave 2)
         .with_taint(cli.taint.clone())
@@ -18,7 +19,7 @@ pub fn engine_for<P: deskhand_core::Platform>(platform: P, cli: &Cli) -> Engine<
 }
 
 pub fn policy_for(cli: &Cli) -> Policy {
-    Policy::new(cli.allow.clone(), cli.deny.clone())
+    Policy::new(cli.allow.clone(), cli.deny.clone()).with_ask(cli.ask.clone())
 }
 
 /// A failed write (e.g. closed pipe) has no better code than "cannot do that".
@@ -32,7 +33,7 @@ pub fn run<A: Api>(
     err: &mut dyn Write,
 ) -> Result<(), ErrorCode> {
     match &cli.command {
-        Command::Daemon | Command::Audit | Command::Eval | Command::Mcp | Command::Plugin { .. } | Command::Browser { .. } | Command::Replay { .. } | Command::View { .. } | Command::Watch { .. } => return Err(ErrorCode::InvalidInput), // handled in main
+        Command::Daemon | Command::Audit | Command::Eval | Command::Mcp | Command::Plugin { .. } | Command::Browser { .. } | Command::Replay { .. } | Command::View { .. } | Command::Watch { .. } | Command::Approvals { .. } => return Err(ErrorCode::InvalidInput), // handled in main
         Command::Help => {
             writeln!(out, "{}", crate::args::USAGE).map_err(io_err)?;
         }

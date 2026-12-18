@@ -66,4 +66,14 @@ pub struct Metrics {
     pub shadow_allow: u64,
     pub shadow_deny: u64,
     pub shadow_reads: u64,
+    // ---- approvals (R4.2) ----
+    /// Actions parked for a person's approval, requests they approved, requests they denied, requests that lapsed
+    /// unanswered, approvals that were used to let an action through, and calls refused because an approval
+    /// was missing, unknown, for another action or session, or already used (or nobody could be asked).
+    pub approvals_requested: u64,
+    pub approvals_approved: u64,
+    pub approvals_denied: u64,
+    pub approvals_expired: u64,
+    pub approvals_used: u64,
+    pub approval_refusals: u64,
 }

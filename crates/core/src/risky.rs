@@ -29,13 +29,15 @@ pub enum RiskyMode {
     Allow,
     /// Refuse a press or perform on such an element (`risky_blocked`).
     Deny,
+    /// Park the press and ask the person (`approval_required`): it runs only once they approve exactly that
+    /// action. With nobody connected to ask it is refused (`approval_denied`), so it fails closed (R4.2).
+    Ask,
 }
 
 impl RiskyMode {
-    /// `allow` or `deny`. There is no `ask` until approvals exist (R4.2): it is refused rather than
-    /// quietly treated as one of the two.
+    /// `allow`, `ask` or `deny`.
     pub fn parse(s: &str) -> Option<Self> {
-        match s { "allow" => Some(Self::Allow), "deny" => Some(Self::Deny), _ => None }
+        match s { "allow" => Some(Self::Allow), "ask" => Some(Self::Ask), "deny" => Some(Self::Deny), _ => None }
     }
 }
 
@@ -395,10 +397,11 @@ mod tests {
     }
 
     #[test]
-    fn the_mode_has_no_ask_yet() {
+    fn the_mode_parses_allow_ask_and_deny_and_nothing_else() {
         assert_eq!(RiskyMode::parse("allow"), Some(RiskyMode::Allow));
         assert_eq!(RiskyMode::parse("deny"), Some(RiskyMode::Deny));
-        assert_eq!(RiskyMode::parse("ask"), None);
+        assert_eq!(RiskyMode::parse("ask"), Some(RiskyMode::Ask));
+        assert_eq!(RiskyMode::parse("Ask"), None);
         assert_eq!(RiskyMode::parse("Deny"), None);
         assert_eq!(RiskyMode::default(), RiskyMode::Allow);
     }

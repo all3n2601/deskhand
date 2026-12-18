@@ -23,11 +23,22 @@ pub enum Command {
     Doctor { fix: bool },
     /// Lift a user stop (Escape twice) on the running daemon.
     Resume,
+    /// `approvals list|approve <id>|deny <id>|--watch`: the person's side of `ask` (R4.2). Needs a daemon.
+    Approvals { op: ApprovalsOp },
     Watch { app: String },
     Tree { app: String },
     Press { app: String, id: String },
     Append { app: String, target: Target, text: String },
     Help,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ApprovalsOp {
+    List,
+    Approve(String),
+    Deny(String),
+    /// Print each new request as it arrives, until stopped (or `--count`/`--for`).
+    Watch,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -115,6 +126,14 @@ pub struct Cli {
     /// `mcp` / `daemon`: `name=App1,App2`. A secret with no binding is refused.
     pub secret_binds: Vec<(String, Vec<String>)>,
     // ---- end r4.5 secrets ----
+    // ---- r4.2 approvals ----
+    /// `mcp` / `daemon`: what to ask a person about (`--ask`, `--ask-sites`, `--ask-actions`, and the policy file's `ask`).
+    pub ask: deskhand_core::AskRules,
+    /// `mcp` / `daemon`: how long a request waits for a person, and how long an approval stays usable.
+    pub approval_ttl_ms: Option<u64>,
+    /// `mcp` / `daemon`: a policy file was given (already merged into `allow`, `deny`, `ask` and `risky`).
+    pub policy_file: Option<String>,
+    // ---- end r4.2 approvals ----
     /// `view`: output HTML path (default: input basename with `.html`).
     pub out: Option<String>,
     /// `view`: keep typed text and element values in the page (default: redact).
@@ -135,6 +154,9 @@ impl Cli {
     }
 
     pub fn remote(&self) -> bool { self.socket.is_some() || self.daemon }
+
+    /// Whether anything here can park an action for approval: an `ask` rule, or `--risky ask`.
+    pub fn policy_has_ask(&self) -> bool { !self.ask.is_empty() || self.risky == deskhand_core::RiskyMode::Ask }
 }
 
 pub const USAGE: &str = "\
@@ -153,12 +175,14 @@ USAGE:
                [--taint-guard off|warn|enforce [--taint-trust a,b] [--taint-untrusted a,b]]
                [--shadow-risky deny] [--shadow-taint enforce] [--shadow-allow a,b] [--shadow-deny a,b]
                [--secrets-file path] [--secret-bind name=App1,App2]
+               [--policy-file path] [--ask a,b] [--ask-sites a.com,b.org] [--ask-actions type_text,press_key] [--approval-ttl SECONDS]
   deskhand shadow-report [--audit <path>]
   deskhand eval [--json] [--traces <dir>]
   deskhand replay <trace.jsonl>
   deskhand view <trace.jsonl|audit.jsonl> [--out file.html] [--include-text]
   deskhand doctor [--fix]
   deskhand resume (--daemon | --socket <path>)
+  deskhand approvals (list | approve <id> | deny <id> | --watch) (--daemon | --socket <path>) [--json] [--count N] [--for SECONDS]
   deskhand tree <app> [--json]
   deskhand watch <app> [--kinds k1,k2] [--count N] [--for SECONDS] [--json]
   deskhand press <app> <element-id>
@@ -176,8 +200,19 @@ OPTIONS:
   --clipboard m    let the agent use the clipboard: read, write or both (default: not at all; the daemon owns it)
   --risky m        `mcp`/`daemon`: deny = refuse a press, perform, pointer click or menu choice on a control labelled
                    Send, Delete, Buy, Pay, Submit, Post, Transfer, Erase ... (`risky_blocked`); allow = no gate
-                   (default). A heuristic on the label, not a security boundary. There is no `ask` until approvals
-                   exist. A client of a daemon cannot set it: pass it to `deskhand daemon`.
+                   (default); ask = park the press until a person approves exactly it (`approval_required`), refused when nobody
+                   is connected to approve. A heuristic on the label, not a security boundary. A client of a daemon
+                   cannot set it: pass it to `deskhand daemon`.
+  --ask a,b        `mcp`/`daemon`: acting in these apps needs a person's approval (matched like --deny: case, `.app`, accents).
+                   Deny beats ask beats allow. With nobody connected to approve, an ask is a refusal (`approval_denied`)
+  --ask-sites a,b  `mcp`/`daemon`: opening or navigating a browser tab to these sites (and subdomains) needs approval
+  --ask-actions k  `mcp`/`daemon`: these kinds of action need approval in every app: press, append_text, set_value, perform,
+                   type_text, type_secret, press_key, launch_app, activate_app, menu_action, undo, click_at, hover, drag,
+                   scroll, manage_window, clipboard_write, browser_open_tab, browser_select_tab, browser_navigate
+  --policy-file p  `mcp`/`daemon`: a JSON object with allow, deny and ask (apps, sites, actions, risky), merged with the flags
+                   above. Anything it does not understand makes the command refuse to start (see docs/trust.md)
+  --approval-ttl N `mcp`/`daemon`: seconds a request waits for a person, and an approval stays usable (default 120)
+  --watch          approvals: print each new request as it arrives (with --count N or --for SECONDS to stop by itself)
   --max-actions-per-minute N, --max-read-bytes-per-minute N, --max-focus-steals N
                    `mcp`/`daemon`: per-session limits (off by default). Over one: `rate_limited`, with a retry hint.
   --taint-guard m  `mcp`/`daemon`: off (default), warn or enforce. Once a session has read an app that carries other
@@ -288,6 +323,12 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut secrets_file = None;
     let mut secret_binds: Vec<(String, Vec<String>)> = vec![];
     // ---- end r4.5 secrets ----
+    // ---- r4.2 approvals ----
+    let mut ask = deskhand_core::AskRules::default();
+    let mut approval_ttl_ms: Option<u64> = None;
+    let mut policy_file: Option<String> = None;
+    let mut watch_flag = false;
+    // ---- end r4.2 approvals ----
     let mut out = None;
     let mut include_text = false;
     let mut pos: Vec<String> = vec![];
@@ -311,14 +352,18 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--self-heal" => self_heal = true,
             "--no-self-heal" => no_self_heal = true,
             "--clipboard" => clipboard = deskhand_core::ClipboardMode::parse(it.next().ok_or("--clipboard needs a value")?).ok_or("--clipboard takes read, write, both or off")?,
-            "--risky" => {
-                let v = it.next().ok_or("--risky needs allow or deny")?;
-                risky = deskhand_core::RiskyMode::parse(v).ok_or_else(|| if v == "ask" {
-                    "--risky ask is not available yet (approvals do not exist): use deny, or allow".to_string()
-                } else {
-                    "--risky takes deny or allow".to_string()
-                })?;
+            "--risky" => risky = deskhand_core::RiskyMode::parse(it.next().ok_or("--risky needs allow, ask or deny")?).ok_or("--risky takes allow, ask or deny")?,
+            // ---- r4.2 approvals ----
+            "--ask" => ask.apps.extend(list(it.next().ok_or("--ask needs a value")?)),
+            "--ask-sites" => ask.sites.extend(list(it.next().ok_or("--ask-sites needs a value")?)),
+            "--ask-actions" => ask.actions.extend(list(it.next().ok_or("--ask-actions needs a value")?)),
+            "--approval-ttl" => approval_ttl_ms = Some(positive::<u64>(it.next(), "--approval-ttl")?.saturating_mul(1000)),
+            "--policy-file" => {
+                if policy_file.is_some() { return Err("--policy-file is given twice".into()); }
+                policy_file = Some(it.next().ok_or("--policy-file needs a path")?.clone());
             }
+            "--watch" => watch_flag = true,
+            // ---- end r4.2 approvals ----
             "--max-actions-per-minute" => budgets.actions_per_minute = Some(positive(it.next(), "--max-actions-per-minute")?),
             "--max-read-bytes-per-minute" => budgets.read_bytes_per_minute = Some(positive(it.next(), "--max-read-bytes-per-minute")?),
             "--max-focus-steals" => budgets.max_focus_steals = Some(positive(it.next(), "--max-focus-steals")?),
@@ -419,6 +464,18 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         Some("shadow-report") => { need(1, "deskhand shadow-report [--audit <path>]")?; shadow_report = true; Command::Audit }
         Some("doctor") => { need(1, "deskhand doctor [--fix]")?; Command::Doctor { fix } }
         Some("resume") => { need(1, "deskhand resume (--daemon | --socket <path>)")?; Command::Resume }
+        Some("approvals") => {
+            let usage = "deskhand approvals (list | approve <id> | deny <id> | --watch) (--daemon | --socket <path>)";
+            let op = match (pos.get(1).map(String::as_str), watch_flag) {
+                (Some("list"), false) if pos.len() == 2 => ApprovalsOp::List,
+                (Some("list"), true) if pos.len() == 2 => ApprovalsOp::Watch,
+                (None, true) => ApprovalsOp::Watch,
+                (Some("approve"), false) if pos.len() == 3 => ApprovalsOp::Approve(pos[2].clone()),
+                (Some("deny"), false) if pos.len() == 3 => ApprovalsOp::Deny(pos[2].clone()),
+                _ => return Err(format!("usage: {usage}")),
+            };
+            Command::Approvals { op }
+        }
         Some("watch") => { need(2, "deskhand watch <app> [--kinds ..] [--count N] [--for SECONDS]")?; Command::Watch { app: pos[1].clone() } }
         Some("tree") => { need(2, "deskhand tree <app> [--json] [--full]")?; Command::Tree { app: pos[1].clone() } }
         Some("press") => {
@@ -482,6 +539,35 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if (risky != deskhand_core::RiskyMode::Allow || limited) && !matches!(command, Command::Mcp | Command::Daemon) {
         return Err("--risky and the --max-* limits only apply to `mcp` and `daemon`".into());
     }
+    // ---- r4.2 approvals ----
+    if watch_flag && !matches!(command, Command::Approvals { .. }) {
+        return Err("--watch only applies to `approvals`".into());
+    }
+    if matches!(command, Command::Approvals { .. }) && !(daemon || socket.is_some()) {
+        return Err("`approvals` talks to a running daemon (the person's side of `ask`): pass --daemon or --socket <path>".into());
+    }
+    if (count.is_some() || for_secs.is_some()) && matches!(command, Command::Approvals { ref op } if *op != ApprovalsOp::Watch) {
+        return Err("--count and --for only apply to `approvals --watch`".into());
+    }
+    if (!ask.is_empty() || approval_ttl_ms.is_some() || policy_file.is_some()) && !matches!(command, Command::Mcp | Command::Daemon) {
+        return Err("--ask, --ask-sites, --ask-actions, --approval-ttl and --policy-file only apply to `mcp` and `daemon`".into());
+    }
+    // the policy file is read now, so a file that cannot be understood stops the command before anything starts
+    // (fail closed: never "no rules")
+    if let Some(path) = &policy_file {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read the policy file {path}: {e}"))?;
+        let f = deskhand_core::PolicyFile::parse(&text).map_err(|e| format!("{path}: {e}"))?;
+        // both given: the stricter of the two for an allow-list (an app must be on both), everything for deny and ask
+        allow = match (allow.take(), f.allow) {
+            (Some(a), Some(b)) => Some(a.into_iter().filter(|x| b.contains(x)).collect()),
+            (a, b) => a.or(b),
+        };
+        deny.extend(f.deny);
+        ask = ask.merged(f.ask);
+        if f.risky_ask && risky == deskhand_core::RiskyMode::Allow { risky = deskhand_core::RiskyMode::Ask; }
+    }
+    ask = ask.validated().map_err(|e| format!("--ask-actions / ask: {e}"))?;
+    // ---- end r4.2 approvals ----
     if command == Command::Resume && !(daemon || socket.is_some() || fake) {
         return Err("`resume` lifts a stop held by a running daemon: pass --daemon or --socket <path>".into());
     }
@@ -503,9 +589,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, out, include_text };
-    if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
-        return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, policy_file, out, include_text };
+    if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty() || !cli.ask.is_empty() || cli.policy_file.is_some() || cli.approval_ttl_ms.is_some()) && cli.command != Command::Daemon {
+        return Err("policy is set by the daemon: pass --allow/--deny/--ask/--policy-file to `deskhand daemon`".into());
     }
     // these are the daemon's own settings: a client that sent them would be ignored, and the person would
     // believe a gate was on that is not
@@ -591,13 +677,84 @@ mod tests {
     }
 
     #[test]
-    fn risky_ask_is_refused_with_the_reason_and_bad_limits_are_errors() {
-        let e = p("mcp --risky ask").unwrap_err();
-        assert!(e.contains("approvals"), "{e}");
+    fn risky_takes_allow_ask_or_deny_and_bad_limits_are_errors() {
+        assert_eq!(p("mcp --risky ask").unwrap().risky, deskhand_core::RiskyMode::Ask);
+        assert_eq!(p("daemon --risky ask").unwrap().risky, deskhand_core::RiskyMode::Ask);
+        assert!(p("mcp --daemon --risky ask").unwrap_err().contains("daemon"), "a client cannot turn the daemon's gate on");
+        assert!(p("doctor --risky ask").is_err());
         assert!(p("mcp --risky sometimes").is_err());
         assert!(p("mcp --risky").is_err());
         for bad in ["--max-actions-per-minute 0", "--max-actions-per-minute -1", "--max-actions-per-minute lots", "--max-read-bytes-per-minute 0", "--max-focus-steals 0", "--max-focus-steals"] {
             assert!(p(&format!("mcp {bad}")).is_err(), "{bad}");
+        }
+    }
+
+    // ---- r4.2 approvals ----
+    fn policy_file(name: &str, body: &str) -> String {
+        let path = std::env::temp_dir().join(format!("dh-policy-{}-{name}.json", std::process::id()));
+        std::fs::write(&path, body).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn the_ask_flags_build_the_rules_and_belong_to_the_server() {
+        let c = p("daemon --ask Mail,Messages --ask-sites bank.example --ask-actions type_text,press_key --approval-ttl 30").unwrap();
+        assert_eq!(c.ask.apps, ["Mail", "Messages"]);
+        assert_eq!(c.ask.sites, ["bank.example"]);
+        assert_eq!(c.ask.actions, ["type_text", "press_key"]);
+        assert_eq!(c.approval_ttl_ms, Some(30_000));
+        assert!(p("mcp --ask Mail").is_ok() && p("daemon").unwrap().ask.is_empty());
+        assert!(p("daemon --ask Mail --ask Notes").unwrap().ask.apps == ["Mail", "Notes"], "repeatable");
+        // a typo in a kind must not quietly ask about nothing
+        assert!(p("daemon --ask-actions type_txt").unwrap_err().contains("press_key"), "the error lists the kinds");
+        assert!(p("daemon --approval-ttl 0").is_err() && p("daemon --approval-ttl soon").is_err());
+        // only servers have a policy; a client of a daemon cannot set it (it would be ignored and look like it worked)
+        for line in ["doctor --ask Mail", "tree X --ask-sites a.com", "tree X --ask-actions press", "doctor --approval-ttl 5", "mcp --daemon --ask Mail", "mcp --socket /tmp/s --ask-actions press", "tree X --daemon --ask Mail"] {
+            assert!(p(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_policy_file_is_merged_with_the_flags_and_one_that_is_not_understood_stops_the_command() {
+        let good = policy_file("good", r#"{"allow":["Mail","Notes"],"deny":["Terminal"],"ask":{"apps":["Mail"],"actions":["type_text"],"risky":true}}"#);
+        let c = p(&format!("daemon --policy-file {good} --deny Messages --ask Notes --allow Mail,TextEdit")).unwrap();
+        assert_eq!(c.allow, Some(vec!["Mail".to_string()]), "an app must be on both allow lists");
+        assert_eq!(c.deny, ["Messages", "Terminal"]);
+        assert_eq!((c.ask.apps.as_slice(), c.ask.actions.as_slice()), (&["Notes".to_string(), "Mail".to_string()][..], &["type_text".to_string()][..]));
+        assert_eq!(c.risky, deskhand_core::RiskyMode::Ask, "ask.risky turns --risky ask on");
+        assert_eq!(c.policy_file.as_deref(), Some(good.as_str()));
+        let c = p(&format!("mcp --policy-file {good} --risky deny")).unwrap();
+        assert_eq!(c.risky, deskhand_core::RiskyMode::Deny, "deny beats ask");
+        // only the file's allow-list, or only the flag's
+        let only_file = p(&format!("mcp --policy-file {good}")).unwrap();
+        assert_eq!(only_file.allow, Some(vec!["Mail".into(), "Notes".into()]));
+        let plain = policy_file("plain", r#"{"deny":["Mail"]}"#);
+        let c = p(&format!("mcp --policy-file {plain}")).unwrap();
+        assert_eq!((c.allow, c.deny, c.ask.is_empty(), c.risky), (None, vec!["Mail".to_string()], true, deskhand_core::RiskyMode::Allow));
+        // fail closed: never "no rules"
+        for (name, body) in [("empty", ""), ("array", "[]"), ("typo", r#"{"deney":["Mail"]}"#), ("kind", r#"{"ask":{"actions":["type_txt"]}}"#), ("shape", r#"{"ask":["Mail"]}"#)] {
+            let f = policy_file(name, body);
+            let e = p(&format!("daemon --policy-file {f}")).unwrap_err();
+            assert!(e.contains(&f), "{name}: names the file: {e}");
+            assert!(p(&format!("mcp --policy-file {f}")).is_err());
+        }
+        assert!(p("daemon --policy-file /definitely/not/here.json").unwrap_err().contains("cannot read"));
+        assert!(p(&format!("daemon --policy-file {good} --policy-file {good}")).is_err());
+        assert!(p(&format!("doctor --policy-file {good}")).is_err() && p(&format!("tree X --daemon --policy-file {good}")).is_err());
+    }
+
+    #[test]
+    fn the_approvals_command_has_four_shapes_and_needs_a_daemon() {
+        let a = |s: &str| p(s).map(|c| c.command);
+        assert_eq!(a("approvals list --daemon").unwrap(), Command::Approvals { op: ApprovalsOp::List });
+        assert_eq!(a("approvals approve ap-3-ab12cd --socket /tmp/s").unwrap(), Command::Approvals { op: ApprovalsOp::Approve("ap-3-ab12cd".into()) });
+        assert_eq!(a("approvals deny ap-3-ab12cd --daemon").unwrap(), Command::Approvals { op: ApprovalsOp::Deny("ap-3-ab12cd".into()) });
+        assert_eq!(a("approvals --watch --daemon").unwrap(), Command::Approvals { op: ApprovalsOp::Watch });
+        assert_eq!(a("approvals list --watch --daemon").unwrap(), Command::Approvals { op: ApprovalsOp::Watch });
+        let c = p("approvals --watch --daemon --count 2 --for 5 --json").unwrap();
+        assert_eq!((c.count, c.for_secs, c.json), (Some(2), Some(5), true));
+        for bad in ["approvals", "approvals list", "approvals --watch", "approvals approve --daemon", "approvals approve a b --daemon", "approvals nope --daemon", "approvals list extra --daemon", "approvals approve x --watch --daemon", "approvals list --count 2 --daemon", "tree X --watch --daemon"] {
+            assert!(p(bad).is_err(), "{bad}");
         }
     }
 

@@ -39,6 +39,15 @@ pub enum ErrorCode {
     /// The taint guard is on and this session has read an app that carries other people's text (mail, chat,
     /// a web page), so it may not act in a different app now. Nothing was done.
     Tainted,
+    // ---- approvals (R4.2) ----
+    /// An `ask` rule matched, so the action was parked and a person has to approve it before it can run. Nothing
+    /// was done. The detail names the approval id, says exactly what would happen and when the request lapses.
+    ApprovalRequired,
+    /// The person said no, the approval named does not belong to this action or this session, it was already
+    /// used, or no approver is connected so there is nobody to ask. Nothing was done.
+    ApprovalDenied,
+    /// The request lapsed (or the approval was not used in time) before the person decided. Nothing was done.
+    ApprovalExpired,
 }
 
 impl ErrorCode {
@@ -62,6 +71,9 @@ impl ErrorCode {
             Self::RiskyBlocked => "risky_blocked",
             Self::RateLimited => "rate_limited",
             Self::Tainted => "tainted",
+            Self::ApprovalRequired => "approval_required",
+            Self::ApprovalDenied => "approval_denied",
+            Self::ApprovalExpired => "approval_expired",
         }
     }
 
@@ -86,6 +98,9 @@ impl ErrorCode {
             "risky_blocked" => Self::RiskyBlocked,
             "rate_limited" => Self::RateLimited,
             "tainted" => Self::Tainted,
+            "approval_required" => Self::ApprovalRequired,
+            "approval_denied" => Self::ApprovalDenied,
+            "approval_expired" => Self::ApprovalExpired,
             _ => return None,
         })
     }
@@ -111,7 +126,7 @@ mod tests {
             ErrorCode::InvalidInput, ErrorCode::Unavailable, ErrorCode::Locked, ErrorCode::NoLease,
             ErrorCode::NoSession, ErrorCode::Timeout, ErrorCode::UserActive, ErrorCode::Conflict,
             ErrorCode::Stopped, ErrorCode::RiskyBlocked, ErrorCode::RateLimited,
-            ErrorCode::Tainted,
+            ErrorCode::Tainted, ErrorCode::ApprovalRequired, ErrorCode::ApprovalDenied, ErrorCode::ApprovalExpired,
         ] {
             assert_eq!(ErrorCode::from_code(c.as_str()), Some(c));
         }

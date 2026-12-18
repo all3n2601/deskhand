@@ -1,3 +1,4 @@
+mod approvals;
 mod args;
 mod evalcmd;
 mod exec;
@@ -103,6 +104,9 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
     let log = FileLog::open_with(&log_path, AuditOptions { max_bytes: cli.audit_max_bytes.unwrap_or(defaults.max_bytes), keep: cli.audit_keep.unwrap_or(defaults.keep) })?;
     let listener = bind(&path).map_err(|e| format!("cannot start daemon: {e}"))?;
     eprintln!("deskhand daemon listening on {} (audit log: {})", path.display(), log_path.display());
+    if cli.policy_has_ask() {
+        eprintln!("approvals: ask rules are on. Anything they hold waits for a person: run `deskhand approvals --watch --daemon` (or an approval app); with nobody connected it is refused (approval_denied)");
+    }
     let stop = Arc::new(AtomicBool::new(false));
 
     if cli.browser_bridge {
@@ -242,6 +246,15 @@ fn main() -> ExitCode {
         };
     }
 
+    // ---- r4.2 approvals: the person's side of `ask`, over a connection with no session ----
+    if let Command::Approvals { op } = &cli.command {
+        return match approvals::run(&cli, op, &socket_path(&cli), &mut std::io::stdout()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
+        };
+    }
+    // ---- end r4.2 approvals ----
+
     if cli.command == Command::Mcp {
         // ---- r4.5 secrets ----
         if let Some(p) = &cli.secrets_file {
@@ -251,6 +264,11 @@ fn main() -> ExitCode {
             }
         }
         // ---- end r4.5 secrets ----
+        // ---- r4.2 approvals: an in-process server has nobody who can approve, so an ask is a refusal there
+        if !cli.remote() && (cli.policy_has_ask()) {
+            eprintln!("note: ask rules are on, but an in-process `deskhand mcp` has nobody who can approve: every asked action is refused (approval_denied). Run `deskhand daemon` with the same rules and `deskhand approvals --watch`, and attach with `deskhand mcp --daemon`");
+        }
+        // ---- end r4.2 approvals ----
         // stdout belongs to the protocol: every diagnostic goes to stderr
         let stdin = std::io::stdin().lock();
         let stdout = std::io::stdout().lock();

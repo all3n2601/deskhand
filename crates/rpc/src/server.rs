@@ -74,6 +74,10 @@ pub fn serve_with<P: Platform + Send + 'static>(
                     if let Some(sid) = conn.session.take() {
                         hub.lock().unwrap_or_else(|p| p.into_inner()).close_session(&sid);
                     }
+                    // an approver that is gone can no longer be asked (r4.2 approvals): `ask` fails closed again
+                    if let Some(who) = conn.approver.take() {
+                        hub.lock().unwrap_or_else(|p| p.into_inner()).detach_approver(&who);
+                    }
                     open.fetch_sub(1, Ordering::SeqCst);
                 });
             }

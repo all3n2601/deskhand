@@ -1,4 +1,4 @@
-use crate::sha256;
+use deskhand_core::sha256;
 use crate::transport::make_private;
 use deskhand_core::{AuditRecord, AuditSink, ErrorCode, NewEntry};
 use std::fs::{File, OpenOptions};
