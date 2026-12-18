@@ -1391,6 +1391,51 @@ fn focused_element(app: &str) -> Result<(i32, core_foundation::base::CFType), Er
     Ok((pid, el))
 }
 
+/// What `type_at_caret` sends as key events: runs of characters (as few UTF-16 units at a time as the event
+/// carries), and the keys that end a line or move on.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TypeStep { Chars(Vec<u16>), Key(u16) }
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const KEY_RETURN: u16 = 36;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const KEY_TAB: u16 = 48;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MAX_CHUNK_UNITS: usize = 16;
+
+/// The text as key-event steps: a newline (`\r\n` is one) is Return, a tab is Tab, everything else is chunked.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn typing_steps(text: &str) -> Vec<TypeStep> {
+    let mut steps = vec![];
+    let mut chunk: Vec<u16> = vec![];
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let key = match c {
+            '\r' => { if chars.peek() == Some(&'\n') { chars.next(); } Some(KEY_RETURN) }
+            '\n' => Some(KEY_RETURN),
+            '\t' => Some(KEY_TAB),
+            _ => None,
+        };
+        if let Some(code) = key {
+            if !chunk.is_empty() { steps.push(TypeStep::Chars(std::mem::take(&mut chunk))); }
+            steps.push(TypeStep::Key(code));
+        } else {
+            let mut b = [0u16; 2];
+            let units = c.encode_utf16(&mut b);
+            if chunk.len() + units.len() > MAX_CHUNK_UNITS { steps.push(TypeStep::Chars(std::mem::take(&mut chunk))); }
+            chunk.extend_from_slice(units);
+        }
+    }
+    if !chunk.is_empty() { steps.push(TypeStep::Chars(chunk)); }
+    steps
+}
+
+/// Whether the focused control must be read again before step `i`: the step before it was Return or Tab,
+/// which can move the keyboard focus (into a password field, say) in the middle of the text.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn recheck_before(steps: &[TypeStep], i: usize) -> bool { i > 0 && matches!(steps[i - 1], TypeStep::Key(_)) }
+
 /// Insert text at the caret of the app's focused control. First through accessibility (replaces the
 /// selection, keeps undo and rich text, read back exactly); if the control refuses, as key events typed
 /// as characters. Held back while the person is using the keyboard or mouse.
@@ -1419,28 +1464,24 @@ fn type_at_caret(app: &str, text: &str) -> Result<Outcome, ErrorCode> {
             }
         }
     }
-    // tier 2: key events carrying the characters; a newline is the Return key
-    let mut chunk: Vec<u16> = vec![];
-    let flush = |chunk: &mut Vec<u16>| -> Result<(), ErrorCode> {
-        if chunk.is_empty() { return Ok(()); }
-        yield_to_human()?;
-        if !ax::post_key(pid, 0, 0, Some(chunk)) { return Err(ErrorCode::Unavailable); }
-        chunk.clear();
-        std::thread::sleep(std::time::Duration::from_millis(4));
-        Ok(())
-    };
-    for c in text.chars() {
-        if c == '\n' || c == '\r' {
-            flush(&mut chunk)?;
-            yield_to_human()?;
-            if !ax::post_key(pid, 36, 0, None) { return Err(ErrorCode::Unavailable); }
-        } else {
-            let mut b = [0u16; 2];
-            if chunk.len() + c.encode_utf16(&mut b).len() > 16 { flush(&mut chunk)?; }
-            chunk.extend_from_slice(c.encode_utf16(&mut b));
+    // tier 2: key events carrying the characters; a newline is the Return key and a tab the Tab key. Those two
+    // can move the keyboard focus, so before anything is sent after one the focused control is read again, and
+    // a password field there ends the typing: the first check (above) only covered where the text started.
+    let steps = typing_steps(text);
+    for (i, step) in steps.iter().enumerate() {
+        if recheck_before(&steps, i) {
+            let (_, now) = focused_element(app)?;
+            let f = ax::facts(&now);
+            if is_secure(&f.role, f.subrole.as_deref()) { return Err(ErrorCode::Unsupported); } // passwords are for the human
         }
+        yield_to_human()?;
+        let sent = match step {
+            TypeStep::Chars(units) => ax::post_key(pid, 0, 0, Some(units)),
+            TypeStep::Key(code) => ax::post_key(pid, *code, 0, None),
+        };
+        if !sent { return Err(ErrorCode::Unavailable); }
+        if matches!(step, TypeStep::Chars(_)) { std::thread::sleep(std::time::Duration::from_millis(4)); }
     }
-    flush(&mut chunk)?;
     std::thread::sleep(std::time::Duration::from_millis(40));
     let new = ax::string_attr(&el, "AXValue");
     let n = text.chars().count();
@@ -2137,6 +2178,36 @@ impl Platform for MacPlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn units(s: &str) -> Vec<u16> { s.encode_utf16().collect() }
+
+    #[test]
+    fn typed_text_is_split_at_the_keys_that_can_move_the_focus() {
+        use TypeStep::{Chars, Key};
+        assert_eq!(typing_steps("user\tpass\nx"), vec![Chars(units("user")), Key(KEY_TAB), Chars(units("pass")), Key(KEY_RETURN), Chars(units("x"))]);
+        assert_eq!(typing_steps("a\r\nb"), vec![Chars(units("a")), Key(KEY_RETURN), Chars(units("b"))], "a CRLF is one Return");
+        assert_eq!(typing_steps("\n\n"), vec![Key(KEY_RETURN), Key(KEY_RETURN)]);
+        assert_eq!(typing_steps("hello"), vec![Chars(units("hello"))]);
+        // long runs go in chunks of at most 16 UTF-16 units, and an emoji (two units) is never cut
+        let long = "x".repeat(15) + "😀" + &"y".repeat(20);
+        let steps = typing_steps(&long);
+        assert!(steps.iter().all(|s| matches!(s, Chars(u) if u.len() <= MAX_CHUNK_UNITS)), "{steps:?}");
+        let joined: Vec<u16> = steps.iter().flat_map(|s| if let Chars(u) = s { u.clone() } else { vec![] }).collect();
+        assert_eq!(String::from_utf16(&joined).unwrap(), long);
+        assert!(typing_steps("").is_empty());
+    }
+
+    #[test]
+    fn the_focused_control_is_read_again_before_every_step_that_follows_return_or_tab() {
+        let steps = typing_steps("name\tsecret\n\nok");
+        // Chars(name) Key(tab) Chars(secret) Key(ret) Key(ret) Chars(ok)
+        let marks: Vec<bool> = (0..steps.len()).map(|i| recheck_before(&steps, i)).collect();
+        assert_eq!(marks, vec![false, false, true, false, true, true]);
+        assert!(!recheck_before(&typing_steps("plain text, no keys"), 0));
+        // a chunk boundary alone is not a reason: the focus cannot have moved
+        let long = typing_steps(&"x".repeat(40));
+        assert!(long.len() > 1 && (0..long.len()).all(|i| !recheck_before(&long, i)));
+    }
 
     #[test]
     fn every_failing_doctor_check_says_what_to_do() {

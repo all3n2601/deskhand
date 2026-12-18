@@ -31,8 +31,17 @@ fn body(b: &Local<FakePlatform>) -> String {
 
 fn backend() -> Local<FakePlatform> { Local(Engine::new(FakePlatform::with_tree("Mail", mail()), Policy::deny(vec![]))) }
 
+/// `mail()` with a position for every element (pointer actions that name an element are pressed at its centre,
+/// and the gate needs to know what is there): the window, then each child in its own row.
+fn placed_mail() -> Node {
+    let mut t = mail();
+    t.children[0].bounds = Some(deskhand_core::Bounds::new(0, 0, 600, 4000));
+    for (i, c) in t.children[0].children.iter_mut().enumerate() { c.bounds = Some(deskhand_core::Bounds::new(10, 40 * i as i32, 100, 30)); }
+    t
+}
+
 fn gated() -> Local<FakePlatform> {
-    Local(Engine::new(FakePlatform::with_tree("Mail", mail()).with_menus(vec![FakeMenu::menu("Edit", vec![FakeMenu::item("Delete"), FakeMenu::item("Copy")])]), Policy::deny(vec![])).with_risky(RiskyMode::Deny))
+    Local(Engine::new(FakePlatform::with_tree("Mail", placed_mail()).with_menus(vec![FakeMenu::menu("Edit", vec![FakeMenu::item("Delete"), FakeMenu::item("Copy")])]), Policy::deny(vec![])).with_risky(RiskyMode::Deny))
 }
 
 // ---- risky gate x run_steps x dry_run ----

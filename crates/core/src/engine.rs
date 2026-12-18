@@ -101,10 +101,13 @@ fn risky_target(action: &Action) -> Option<&str> {
 /// Where the risky-action gate looks: the element of a press or perform, and the spots of a pointer action that
 /// can press. A pointer click is a press by another road (a right click only opens a menu); a drag's release
 /// lands on a control and can press it, so both ends count. Hover and scroll press nothing.
-enum Aim<'a> { Id(&'a str), Point(i32, i32), Anchor(&'a crate::Anchor) }
+///
+/// A pointer end that names an element is judged twice: by the element's label, and at the element's centre
+/// point, because that is where the backend presses and another control may be on top of it there.
+enum Aim<'a> { Id(&'a str), PointerEl(&'a str), Point(i32, i32), Anchor(&'a crate::Anchor) }
 
 fn aim_of(s: &Spot) -> Aim<'_> {
-    match s { Spot::Element(ElementId(i)) => Aim::Id(i), Spot::Point { x, y } => Aim::Point(*x, *y), Spot::Anchor(a) => Aim::Anchor(a) }
+    match s { Spot::Element(ElementId(i)) => Aim::PointerEl(i), Spot::Point { x, y } => Aim::Point(*x, *y), Spot::Anchor(a) => Aim::Anchor(a) }
 }
 
 fn risky_aims(action: &Action) -> Vec<Aim<'_>> {
@@ -118,7 +121,7 @@ fn risky_aims(action: &Action) -> Vec<Aim<'_>> {
 
 /// The ids the agent meant, per aim, before self-heal moves them (`None` for a point).
 fn risky_meant(action: &Action) -> Vec<Option<String>> {
-    risky_aims(action).into_iter().map(|a| match a { Aim::Id(i) => Some(i.to_string()), Aim::Point(..) | Aim::Anchor(_) => None }).collect()
+    risky_aims(action).into_iter().map(|a| match a { Aim::Id(i) | Aim::PointerEl(i) => Some(i.to_string()), Aim::Anchor(a) => Some(a.id.0.clone()), Aim::Point(..) => None }).collect()
 }
 
 impl<P: Platform> Engine<P> {
@@ -353,22 +356,32 @@ impl<P: Platform> Engine<P> {
         }
         let mut fresh: Option<Node> = None;
         for (i, aim) in risky_aims(action).into_iter().enumerate() {
-            match aim {
-                Aim::Id(id) => self.risky_gate(app, meant.get(i).and_then(|m| m.as_deref()), id)?,
+            let meant_id = meant.get(i).and_then(|m| m.as_deref());
+            // the label of the element (a press or perform, or a pointer end naming an element)
+            match &aim {
+                Aim::Id(id) | Aim::PointerEl(id) => self.risky_gate(app, meant_id, id)?,
                 // an anchor is already a point by now (`act` resolves it first); if one gets here, judge its element
                 Aim::Anchor(a) => self.risky_gate(app, None, &a.id.0)?,
-                Aim::Point(x, y) => {
-                    if fresh.is_none() {
-                        self.metrics.risky_reads += 1;
-                        fresh = Some(self.platform.tree(app)?);
-                    }
-                    let tree = fresh.as_ref().expect("just read");
-                    match crate::risky_at_point(tree, x, y) {
-                        crate::PointRisk::Clear => {}
-                        crate::PointRisk::Risky(h) => return Err(self.risky_refusal(&format!("a press at ({x}, {y}) lands on a control: {}. The action was refused", h.explain()))),
-                        crate::PointRisk::Unplaced(why) => return Err(self.risky_refusal(&format!("{why}, so deskhand cannot tell what a press at ({x}, {y}) would hit (with the gate on, a coordinate click or drag is refused unless the app's reported positions show what is there). The action was refused"))),
-                    }
+                Aim::Point(..) => {
+                    // an anchor `act` has already turned into a point: its element's label is judged as well
+                    if let Some(id) = meant_id { self.risky_gate(app, Some(id), id)?; }
                 }
+            }
+            // the point the backend would press at: an element's centre, or the point itself
+            let point = match &aim {
+                Aim::Point(x, y) => Some((*x, *y)),
+                Aim::PointerEl(id) => {
+                    if fresh.is_none() { self.metrics.risky_reads += 1; fresh = Some(self.platform.tree(app)?); }
+                    fresh.as_ref().and_then(|t| t.find_by_id(id)).and_then(|n| n.bounds).map(|b| b.center())
+                }
+                Aim::Id(_) | Aim::Anchor(_) => None,
+            };
+            let Some((x, y)) = point else { continue };
+            if fresh.is_none() { self.metrics.risky_reads += 1; fresh = Some(self.platform.tree(app)?); }
+            match crate::risky_at_point(fresh.as_ref().expect("just read"), x, y) {
+                crate::PointRisk::Clear => {}
+                crate::PointRisk::Risky(h) => return Err(self.risky_refusal(&format!("a press at ({x}, {y}) lands on a control: {}. The action was refused", h.explain()))),
+                crate::PointRisk::Unplaced(why) => return Err(self.risky_refusal(&format!("{why}, so deskhand cannot tell what a press at ({x}, {y}) would hit (with the gate on, a coordinate click or drag is refused unless the app's reported positions show what is there). The action was refused"))),
             }
         }
         Ok(())
@@ -830,28 +843,30 @@ impl<P: Platform> Engine<P> {
         if let Action::Menu { path } = action {
             return path.last().and_then(|t| crate::risky_title(t)).map(|h| h.explain());
         }
+        let judge_point = |x: i32, y: i32| match crate::risky_at_point(tree, x, y) {
+            crate::PointRisk::Risky(h) => Some(format!("a press at ({x}, {y}) lands on a control: {}", h.explain())),
+            crate::PointRisk::Unplaced(why) => Some(format!("{why}, so a press at ({x}, {y}) cannot be judged")),
+            crate::PointRisk::Clear => None,
+        };
         for aim in risky_aims(action) {
             match aim {
-                Aim::Point(x, y) => match crate::risky_at_point(tree, x, y) {
-                    crate::PointRisk::Risky(h) => return Some(format!("a press at ({x}, {y}) lands on a control: {}", h.explain())),
-                    crate::PointRisk::Unplaced(why) => return Some(format!("{why}, so a press at ({x}, {y}) cannot be judged")),
-                    crate::PointRisk::Clear => {}
-                },
+                Aim::Point(x, y) => { if let Some(w) = judge_point(x, y) { return Some(w); } }
                 Aim::Anchor(a) => {
                     // the point it names in the bounds of this read (one that cannot be measured fails later on its own)
                     if let Some((x, y)) = tree.find_by_id(&a.id.0).and_then(|n| a.resolve(n.bounds).ok()) {
-                        let rule = match crate::risky_at_point(tree, x, y) {
-                            crate::PointRisk::Risky(h) => Some(format!("a press at ({x}, {y}) lands on a control: {}", h.explain())),
-                            crate::PointRisk::Unplaced(why) => Some(format!("{why}, so a press at ({x}, {y}) cannot be judged")),
-                            crate::PointRisk::Clear => None,
-                        };
-                        if rule.is_some() { return rule; }
+                        if let Some(w) = judge_point(x, y) { return Some(w); }
                     }
+                    if let Some(h) = tree.find_by_id(&a.id.0).and_then(risky_node) { return Some(h.explain()); }
                 }
-                Aim::Id(meant) => {
+                Aim::Id(meant) | Aim::PointerEl(meant) => {
                     let aimed = match heal { Heal::Moved(new) if self.self_heal => new.as_str(), _ => meant };
                     let meant_hit = self.served.get(&self.key(app)).and_then(|(t, _)| risky_node(t.find_by_id(meant)?));
                     if let Some(h) = meant_hit.or_else(|| tree.find_by_id(aimed).and_then(risky_node)) { return Some(h.explain()); }
+                    if matches!(aim, Aim::PointerEl(_)) {
+                        if let Some((x, y)) = tree.find_by_id(aimed).and_then(|n| n.bounds).map(|b| b.center()) {
+                            if let Some(w) = judge_point(x, y) { return Some(w); }
+                        }
+                    }
                 }
             }
         }
@@ -2571,6 +2586,67 @@ mod integration_tests {
         assert_eq!(e.plan("App", &pointer_click(over_save)).unwrap().verdict, crate::PlanVerdict::Would);
     }
 
+    // ---- an element end is pressed at its centre ----
+
+    /// Save (0.1) at (110,10)-(190,40), with a small Send popover lying over Save's centre (150, 25).
+    fn covered_save() -> FakePlatform {
+        let mut win = Node::new("", "AXWindow").with_title("Mail");
+        win.bounds = Some(Bounds::new(0, 0, 400, 300));
+        let mut send = Node::new("", "AXButton").with_title("Send");
+        send.bounds = Some(Bounds::new(10, 10, 80, 30));
+        let mut save = Node::new("", "AXButton").with_title("Save");
+        save.bounds = Some(Bounds::new(110, 10, 80, 30));
+        let mut cover = Node::new("", "AXButton").with_title("Send now");
+        cover.bounds = Some(Bounds::new(140, 15, 20, 20));
+        let mut other = Node::new("", "AXButton").with_title("Open");
+        other.bounds = Some(Bounds::new(210, 10, 80, 30));
+        win.children = vec![send, save, other, cover];
+        let mut t = Node::new("", "AXApplication").with_children(vec![win]);
+        t.assign_ids();
+        FakePlatform::with_tree("App", t)
+    }
+
+    #[test]
+    fn a_pointer_end_that_names_a_harmless_element_is_refused_when_a_risky_control_covers_its_centre() {
+        let mut e = guarded(covered_save());
+        e.tree("App").unwrap();
+        // the label of Save is fine, but the press lands on the control over it
+        for (a, why) in [
+            (pointer_click(el("0.1")), "click"),
+            (drag(el("0.2"), el("0.1")), "drag release"),
+            (drag(el("0.1"), el("0.2")), "drag start"),
+            (pointer_click(anch("0.1", 0.5, 0.5)), "anchor at the centre"),
+        ] {
+            assert_eq!(e.act("App", &a).unwrap_err(), ErrorCode::RiskyBlocked, "{why}");
+            assert!(e.take_detail().unwrap().contains("(150, 25)") || why == "anchor at the centre", "{why}");
+        }
+        assert_eq!(e.metrics.actions, 0);
+        // an element nothing covers is pressed as before
+        assert!(e.act("App", &pointer_click(el("0.2"))).is_ok());
+        assert!(e.act("App", &drag(el("0.2"), el("0.2"))).is_ok());
+        // a press by id (the accessibility press, no point) is judged by label alone
+        assert!(e.act("App", &click("0.1")).is_ok());
+        // and the dry run says the same
+        for a in [pointer_click(el("0.1")), drag(el("0.2"), el("0.1"))] {
+            assert_eq!(e.plan("App", &a).unwrap().code.as_deref(), Some("risky_blocked"), "{a:?}");
+        }
+        assert_eq!(e.plan("App", &pointer_click(el("0.2"))).unwrap().verdict, crate::PlanVerdict::Would);
+    }
+
+    #[test]
+    fn an_anchors_element_is_judged_by_the_label_the_agent_read_even_when_the_point_is_clear() {
+        let mut e = guarded(placed());
+        e.tree("App").unwrap(); // the agent read 0.0 as "Send"
+        // the UI changed under it: 0.0 now says Save, so the point it resolves to is harmless
+        let mut t = placed().tree("App").unwrap();
+        t.children[0].children[0].title = "Save".into();
+        e.platform = placed();
+        e.platform.edit_tree(|n| *n = t.clone());
+        e.platform.set_frontmost("App");
+        assert_eq!(e.act("App", &pointer_click(anch("0.0", 0.5, 0.5))).unwrap_err(), ErrorCode::RiskyBlocked);
+        assert!(e.take_detail().unwrap().contains("\"Send\""), "judged by what was read");
+    }
+
     // ---- the point gate and the drag: fail closed ----
 
     fn drag(from: Spot, to: Spot) -> Action { Action::Pointer(Pointer::Drag { from, to }) }
@@ -2628,8 +2704,10 @@ mod integration_tests {
             assert!(d.contains("report no position") && d.contains("--risky allow"), "{d}");
         }
         assert_eq!(e.plan("App", &pointer_click(pt(120, 20))).unwrap().code.as_deref(), Some("risky_blocked"));
-        // by element id the same click is fine: only the point needs positions
-        assert!(e.act("App", &pointer_click(el("0.1"))).is_ok());
+        // a pointer end that names an element is pressed at its centre, so it needs the positions too
+        assert_eq!(e.act("App", &pointer_click(el("0.1"))).unwrap_err(), ErrorCode::RiskyBlocked);
+        // but a press or perform by id is by label alone, and needs none
+        assert!(e.act("App", &click("0.1")).is_ok());
     }
 
     #[test]
