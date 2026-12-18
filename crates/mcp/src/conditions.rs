@@ -2,7 +2,7 @@
 //! after the action and the settle) and the `wait_for` tool (checked until it holds or time runs out).
 
 use crate::backend::Backend;
-use crate::tools::{explain, render_tree, ToolResult};
+use crate::tools::{fail, render_tree, ToolResult};
 use deskhand_core::{Cmp, Condition, ErrorCode, Node, SettleConfig, SettleEnd, Spec, Verdict, View, MAX_QUIET_MS};
 use serde::Deserialize;
 use serde_json::Value;
@@ -189,7 +189,7 @@ fn wait_idle<B: Backend>(b: &mut B, app: &str, quiet_ms: u64, timeout: Duration)
             SettleEnd::Unsupported => ToolResult::err("error: unsupported: this backend cannot report change events, so it cannot tell when the app is idle; wait for a specific element or value instead".into()),
             _ => ToolResult::err(format!("timed out after {}: {}; {}", secs(start.elapsed()), r.line().unwrap_or_default(), state_size(b, app))),
         },
-        Err(c) => ToolResult::err(explain(c, Some(app))),
+        Err(c) => fail(b, c, Some(app)),
     }
 }
 
@@ -206,7 +206,7 @@ fn wait_tree<B: Backend>(b: &mut B, app: &str, cond: &Condition, timeout: Durati
         last_read = Some(Instant::now());
         let verdict = match evaluate(b, app, std::slice::from_ref(cond)) {
             Ok(mut v) => v.remove(0),
-            Err(c) => return ToolResult::err(explain(c, Some(app))),
+            Err(c) => return fail(b, c, Some(app)),
         };
         if verdict.ok {
             return ToolResult::ok(format!("{} met after {} ({}): {}", cond.name(), secs(start.elapsed()), if events { "watching events" } else { "polling" }, verdict.detail));

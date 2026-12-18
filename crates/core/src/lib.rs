@@ -61,7 +61,7 @@ pub use undo::{UndoRecord, MAX_DEPTH as UNDO_DEPTH};
 pub use outcome::{settings_url, Check, Outcome};
 pub use pointer::{Anchor, AnchorError, Button, Fraction, Pointer, PointerArgs, ScrollUnit, Spot, MAX_COORD, MAX_MARGIN, MAX_SCROLL_LINES, MAX_SCROLL_PIXELS};
 pub use policy::Policy;
-pub use risky::{risky_label, risky_node, RiskyHit, RiskyMode};
+pub use risky::{risky_at_point, risky_label, risky_node, risky_title, PointRisk, RiskyHit, RiskyMode};
 pub use stop::{StopDetector, BOUNCE as STOP_BOUNCE, MAX_TAP as STOP_MAX_TAP, WINDOW as STOP_WINDOW};
 pub use views::{Base, TreeRead, TreeReadWire, KEPT_VIEWS};
 pub use settle::{Recv, SettleConfig, SettleEnd, SettleReport, Settler, DEFAULT_CAP_MS, DEFAULT_QUIET_MS, EVENT_BUFFER, MAX_QUIET_MS};

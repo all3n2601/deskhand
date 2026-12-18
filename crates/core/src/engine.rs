@@ -95,12 +95,49 @@ fn heal_target<'a>(fresh: &'a Node, exp: &Expected) -> Option<&'a Node> {
     }
 }
 
-/// The element a press or perform is aimed at: the ones the risky-action gate judges.
+/// The element a press or perform is aimed at.
 fn risky_target(action: &Action) -> Option<&str> {
     match action {
         Action::Click(ElementId(i)) | Action::Perform(ElementId(i), _) => Some(i),
         _ => None,
     }
+}
+
+/// Where the risky-action gate looks: the element of a press or perform, and the spots of a pointer action that
+/// can press. A pointer click is a press by another road (a right click only opens a menu); a drag's release
+/// lands on a control and can press it, so both ends count. Hover and scroll press nothing.
+///
+/// A pointer end that names an element is judged twice: by the element's label, and at the element's centre
+/// point, because that is where the backend presses and another control may be on top of it there.
+enum Aim<'a> { Id(&'a str), PointerEl(&'a str), Point(i32, i32), Anchor(&'a crate::Anchor) }
+
+fn aim_of(s: &Spot) -> Aim<'_> {
+    match s { Spot::Element(ElementId(i)) => Aim::PointerEl(i), Spot::Point { x, y } => Aim::Point(*x, *y), Spot::Anchor(a) => Aim::Anchor(a) }
+}
+
+fn risky_aims(action: &Action) -> Vec<Aim<'_>> {
+    if let Some(i) = risky_target(action) { return vec![Aim::Id(i)]; }
+    match action {
+        Action::Pointer(crate::Pointer::Click { at, button: crate::Button::Left, .. }) => vec![aim_of(at)],
+        Action::Pointer(crate::Pointer::Drag { from, to }) => vec![aim_of(from), aim_of(to)],
+        _ => vec![],
+    }
+}
+
+/// What the risky gate found wrong with an action. `what` is the finding (it quotes the label, if any, escaped),
+/// `refusal` finishes the sentence a refusal makes of it, `quotes_label` says the finding shows the model text
+/// the app wrote (which counts as reading the app, for the taint guard), `hit` is the rule that matched when a
+/// label did.
+struct RiskyReason { what: String, refusal: &'static str, quotes_label: bool, hit: Option<RiskyHit> }
+
+/// Why a pointer end that names an element cannot be judged at its centre point.
+fn unjudgeable_end(id: &str) -> String {
+    format!("the element {} is not in the app's read or reports no position, so deskhand cannot tell what a press at its centre would hit (with the gate on, a pointer press is refused unless the reported positions show what is there)", crate::token(id))
+}
+
+/// The ids the agent meant, per aim, before self-heal moves them (`None` for a point).
+fn risky_meant(action: &Action) -> Vec<Option<String>> {
+    risky_aims(action).into_iter().map(|a| match a { Aim::Id(i) | Aim::PointerEl(i) => Some(i.to_string()), Aim::Anchor(a) => Some(a.id.0.clone()), Aim::Point(..) => None }).collect()
 }
 
 /// Whether what an action returned to the model carries text the app wrote: the values before and after a
@@ -329,23 +366,95 @@ impl<P: Platform> Engine<P> {
         }
     }
 
-    /// Refuse if `id`'s element has a label the gate refuses (see `risky_lookup`). A read that fails refuses
-    /// the action. `by_taint`: the gate is on only because the taint guard raised it.
-    fn risky_gate(&mut self, app: &str, intended: Option<&str>, target: &str, by_taint: bool) -> Result<(), ErrorCode> {
-        let (hit, reads) = self.risky_lookup(app, intended, target);
-        self.metrics.risky_reads += reads;
-        match hit? {
-            None => Ok(()),
-            Some(h) => {
-                self.metrics.risky_blocks += 1;
-                self.note_app_text(app); // the refusal quotes the control's label: the app's text
-                self.last_detail = Some(if by_taint {
-                    format!("{}. Pressing it was refused because this session read content from {} and the taint guard (--taint-guard enforce) raised the risky-action gate to deny; ask the person to do it, or to lift the guard with --taint-guard off or by starting a new session", h.explain(), self.guards.state.cross_names(&self.actor))
-                } else {
-                    format!("{}. Pressing it was refused because the person turned the risky-action gate on (--risky deny); ask them to do it or to allow it", h.explain())
-                });
-                Err(ErrorCode::RiskyBlocked)
+    /// What the risky gate finds wrong with `action`, if anything, and how many tree reads it took (a read that
+    /// fails is an error). It changes and counts nothing, so the enforced gate, the taint guard's warning and
+    /// the shadow rule all share it. It judges, in order: a menu choice by its title (no read); for a press,
+    /// a perform, or a pointer click or drag end that names an element, the element's label (`risky_lookup`:
+    /// as the agent read it and as it is now); and each pointer end's point (an element's centre, an anchor's
+    /// resolved point, or the point itself) with the point gate, which fails closed: when the app's reported
+    /// positions cannot say what is there, the action is refused (see `risky_at_point`). `meant` is what
+    /// `risky_meant` said before self-heal moved the ids.
+    ///
+    /// The tree reads made here are the gate's own: like the self-heal and undo reads, they are not charged to
+    /// the read budget and not shown to the model, so they are not a read of the app for the taint guard. What
+    /// a refusal quotes of the app (a label) is: `RiskyReason::quotes_label` tells the caller to count it.
+    fn risky_verdict(&self, app: &str, action: &Action, meant: &[Option<String>]) -> (Result<Option<RiskyReason>, ErrorCode>, u64) {
+        if let Action::Menu { path } = action {
+            let hit = path.last().and_then(|t| crate::risky_title(t));
+            return (Ok(hit.map(|h| RiskyReason { what: h.explain(), refusal: "Choosing it was refused", quotes_label: true, hit: Some(h) })), 0);
+        }
+        let mut reads = 0u64;
+        let mut fresh: Option<Node> = None;
+        for (i, aim) in risky_aims(action).into_iter().enumerate() {
+            let meant_id = meant.get(i).and_then(|m| m.as_deref());
+            // the label of the element (a press or perform, a pointer end naming an element, or the element an
+            // anchor that `act` has already turned into a point was aimed at)
+            let label = match &aim {
+                Aim::Id(id) | Aim::PointerEl(id) => Some((meant_id, *id)),
+                Aim::Anchor(a) => Some((None, a.id.0.as_str())),
+                Aim::Point(..) => meant_id.map(|m| (Some(m), m)),
+            };
+            if let Some((intended, target)) = label {
+                let (hit, r) = self.risky_lookup(app, intended, target);
+                reads += r;
+                match hit {
+                    Err(e) => return (Err(e), reads),
+                    Ok(Some(h)) => return (Ok(Some(RiskyReason { what: h.explain(), refusal: "Pressing it was refused", quotes_label: true, hit: Some(h) })), reads),
+                    Ok(None) => {}
+                }
             }
+            // the point the backend would press at: an element's centre, or the point itself
+            let read_fresh = |fresh: &mut Option<Node>, reads: &mut u64| -> Result<(), ErrorCode> {
+                if fresh.is_none() { *reads += 1; *fresh = Some(self.platform.tree(app)?); }
+                Ok(())
+            };
+            let point = match &aim {
+                Aim::Point(x, y) => Some((*x, *y)),
+                Aim::PointerEl(id) => {
+                    if let Err(e) = read_fresh(&mut fresh, &mut reads) { return (Err(e), reads); }
+                    fresh.as_ref().and_then(|t| t.find_by_id(id)).and_then(|n| n.bounds).map(|b| b.center())
+                }
+                Aim::Id(_) | Aim::Anchor(_) => None,
+            };
+            let Some((x, y)) = point else {
+                // a pointer end that names an element is pressed at its centre: with no element in the read, or
+                // no position for it, there is no point to judge, so the press is refused rather than let through
+                if let Aim::PointerEl(id) = &aim {
+                    return (Ok(Some(RiskyReason { what: unjudgeable_end(id), refusal: "The action was refused", quotes_label: false, hit: None })), reads);
+                }
+                continue;
+            };
+            if let Err(e) = read_fresh(&mut fresh, &mut reads) { return (Err(e), reads); }
+            match crate::risky_at_point(fresh.as_ref().expect("just read"), x, y) {
+                crate::PointRisk::Clear => {}
+                crate::PointRisk::Risky(h) => return (Ok(Some(RiskyReason { what: format!("a press at ({x}, {y}) lands on a control: {}", h.explain()), refusal: "The action was refused", quotes_label: true, hit: Some(h) })), reads),
+                crate::PointRisk::Unplaced(why) => return (Ok(Some(RiskyReason { what: format!("{why}, so deskhand cannot tell what a press at ({x}, {y}) would hit (with the gate on, a coordinate click or drag is refused unless the app's reported positions show what is there)"), refusal: "The action was refused", quotes_label: false, hit: None })), reads),
+            }
+        }
+        (Ok(None), reads)
+    }
+
+    /// The refusal, counted, with `why` and what the person can do about it as its detail. `by_taint`: the
+    /// gate is on only because the taint guard raised it. A label the refusal quotes is the app's text.
+    fn risky_refusal(&mut self, app: &str, r: &RiskyReason, by_taint: bool) -> ErrorCode {
+        self.metrics.risky_blocks += 1;
+        if r.quotes_label { self.note_app_text(app); }
+        let why = format!("{}. {}", r.what, r.refusal);
+        self.last_detail = Some(if by_taint {
+            format!("{why} because this session read content from {} and the taint guard (--taint-guard enforce) raised the risky-action gate to deny; ask the person to do it, or to lift the guard with --taint-guard off or by starting a new session", self.guards.state.cross_names(&self.actor))
+        } else {
+            format!("{why} because the person turned the risky-action gate on (--risky deny); ask them to do it, or to allow it (`--risky allow` is their choice)")
+        });
+        ErrorCode::RiskyBlocked
+    }
+
+    /// The enforced gate: `risky_verdict`, and a refusal if it found something.
+    fn risky_check(&mut self, app: &str, action: &Action, meant: &[Option<String>], by_taint: bool) -> Result<(), ErrorCode> {
+        let (v, reads) = self.risky_verdict(app, action, meant);
+        self.metrics.risky_reads += reads;
+        match v? {
+            None => Ok(()),
+            Some(r) => Err(self.risky_refusal(app, &r, by_taint)),
         }
     }
 
@@ -457,6 +566,16 @@ impl<P: Platform> Engine<P> {
         }
     }
 
+    /// The acting session's own policy (set by the daemon per call), on every name the app goes by now.
+    fn check_actor(&mut self, app: &str) -> Result<(), ErrorCode> {
+        if self.actor_policy.as_ref().is_none_or(|p| self.permits(p, app)) {
+            Ok(())
+        } else {
+            self.metrics.policy_blocks += 1;
+            Err(ErrorCode::PolicyBlocked)
+        }
+    }
+
     /// Whether `policy` lets this app through, judged on every name the app goes by.
     pub fn permits(&self, policy: &Policy, app: &str) -> bool {
         let aliases = self.platform.aliases(app);
@@ -530,10 +649,9 @@ impl<P: Platform> Engine<P> {
         let mut warnings: Vec<String> = self.taint_gate_act(app, action)?.into_iter().collect();
         self.spend_action()?;
         // the element the agent meant, before self-heal moves it: the gate judges that one as well as the one hit
-        let meant = risky_target(action).map(String::from);
+        let meant = risky_meant(action);
         let escalated = self.guards.escalated(&self.actor); // taint raised the risky gate to deny
         let warn_risky = self.guards.warns(&self.actor);
-        let intended = if self.risky == RiskyMode::Deny || escalated || warn_risky { meant.clone() } else { None };
         let mut healed_from = None;
         let mut action = action.clone();
         // An undo is a write of the recorded "before" to the element it was recorded for, once the element is
@@ -593,22 +711,18 @@ impl<P: Platform> Engine<P> {
         // --- anchored pointer targets: end
         let action = &action;
         if self.risky == RiskyMode::Deny || escalated {
-            if let Some(target) = risky_target(action).map(String::from) {
-                self.risky_gate(app, intended.as_deref(), &target, self.risky != RiskyMode::Deny)?;
-            }
+            self.risky_check(app, action, &meant, self.risky != RiskyMode::Deny)?;
         } else if warn_risky {
-            // warn mode: the same lookup, but a hit is a warning, and a read that fails is not a refusal
-            if let Some(target) = risky_target(action).map(String::from) {
-                let (hit, reads) = self.risky_lookup(app, intended.as_deref(), &target);
-                self.metrics.risky_reads += reads;
-                if let Ok(Some(h)) = hit {
-                    self.metrics.taint_warnings += 1;
-                    self.note_app_text(app); // the warning quotes the label
-                    warnings.push(format!("taint warning: this session read content from {}, and --taint-guard enforce would have refused this press: {}", self.guards.state.cross_names(&self.actor), h.explain()));
-                }
+            // warn mode: the same verdict, but a hit is a warning, and a read that fails is not a refusal
+            let (v, reads) = self.risky_verdict(app, action, &meant);
+            self.metrics.risky_reads += reads;
+            if let Ok(Some(r)) = v {
+                self.metrics.taint_warnings += 1;
+                if r.quotes_label { self.note_app_text(app); } // the warning quotes the label
+                warnings.push(format!("taint warning: this session read content from {}, and --taint-guard enforce would have refused this press: {}", self.guards.state.cross_names(&self.actor), r.what));
             }
         }
-        self.shadow_act(app, meant.as_deref(), action, escalated); // preview of stricter rules; changes nothing
+        self.shadow_act(app, &meant, action, escalated); // preview of stricter rules; changes nothing
         self.absorb_focus(); // what the last action's window saw, now that it is over
         let before = self.platform.frontmost();
         self.act_seq += 1;
@@ -639,7 +753,7 @@ impl<P: Platform> Engine<P> {
         // A name that was not running could not be resolved before launching (and `open -a` takes names the
         // policy may spell differently). Now that it runs, ask again with every name it goes by.
         let result = match (&result, action) {
-            (Ok(_), Action::Launch { .. }) => self.check(app).and(result),
+            (Ok(_), Action::Launch { .. }) => self.check(app).and_then(|()| self.check_actor(app)).and(result),
             _ => result,
         };
         // --- app fingerprints: what the result says about the app (kinds and flags only, never content)
@@ -756,13 +870,30 @@ impl<P: Platform> Engine<P> {
     /// read, checked against the role, the policy and (where self-heal keeps a record) against what was read
     /// before, and the answer is a `Plan`. Nothing is written, pressed, typed or started. A blocked app is a
     /// refused plan, not an error, and is never read.
-    fn plan_base(&mut self, app: &str, action: &Action) -> Result<Plan, ErrorCode> {
+    /// `forecast` is set to what the risky gate would say about the action when it is on or the taint guard may
+    /// raise it, for `plan` to use.
+    fn plan_base(&mut self, app: &str, action: &Action, forecast: &mut Option<String>) -> Result<Plan, ErrorCode> {
         if !self.permits(&self.policy, app) {
             self.metrics.policy_blocks += 1;
             return Ok(Plan::refused(app, action, ErrorCode::PolicyBlocked, "the policy does not allow this app; it was not read"));
         }
+        // what the real call would answer before it looked at anything: a stop, a limit on reads
+        if self.is_stopped() {
+            return Ok(Plan::refused(app, action, ErrorCode::Stopped, "the person pressed Escape twice: every action is refused until they resume (`deskhand resume`); reads still work"));
+        }
+        self.check_read_budget()?;
         match action {
-            Action::Menu { path } => return Ok(plan::menu_plan(app, action, self.menu_walk(app, path, Goal::Choose))),
+            Action::Menu { path } => {
+                if self.risky == RiskyMode::Deny || self.guards.tracks() {
+                    if let Some(h) = path.last().and_then(|t| crate::risky_title(t)) {
+                        if self.risky == RiskyMode::Deny {
+                            return Ok(Plan::refused(app, action, ErrorCode::RiskyBlocked, format!("{}; the risky-action gate (--risky deny) would refuse choosing it", h.explain())));
+                        }
+                        *forecast = Some(h.explain());
+                    }
+                }
+                return Ok(plan::menu_plan(app, action, self.menu_walk(app, path, Goal::Choose)));
+            }
             Action::Undo => {
                 let key = self.key(app);
                 let Some(rec) = self.undo.last(&key).cloned() else { return Ok(plan::undo_plan(app, action, None, Ok(()))) };
@@ -776,7 +907,14 @@ impl<P: Platform> Engine<P> {
             Action::Pointer(p) => p.spots().into_iter().find(|s| matches!(s, Spot::Anchor(_))).and_then(|s| s.element_id()),
             _ => None,
         });
-        let tree = self.read_for(app, id)?;
+        // a launch starts the app, so there may be nothing to read yet
+        let tree = if matches!(action, Action::Launch { .. }) {
+            Node::new("", "AXApplication")
+        } else {
+            let t = self.read_for(app, id)?;
+            self.charge_read(t.render().len());
+            t
+        };
         // --- anchored pointer targets: begin. Self-heal would re-aim an anchor's id before acting, so the forecast
         // is made for the id it would use, and refused if it would be refused.
         let healed_pointer;
@@ -807,10 +945,54 @@ impl<P: Platform> Engine<P> {
                 None => Heal::Gone,
             },
         };
+        if self.risky == RiskyMode::Deny || self.guards.tracks() {
+            *forecast = self.risky_forecast(app, &tree, action, &heal);
+            if let (RiskyMode::Deny, Some(why)) = (self.risky, forecast.as_ref()) {
+                return Ok(Plan::refused(app, action, ErrorCode::RiskyBlocked, format!("{why}; the risky-action gate (--risky deny) would refuse it")));
+            }
+        }
         let facts = Facts { self_heal: self.self_heal, heal, foreground: self.platform.foreground(app, action) };
         let mut planned = plan::plan(app, &tree, action, &facts);
         if let Some(n) = anchor_note { planned.notes.push(n.into()); }
         Ok(planned)
+    }
+
+    /// What the risky gate would say about `action` on this read, without reading again or counting anything:
+    /// the element it would hit (after self-heal) and the one the agent meant are both judged, as `act` does,
+    /// and so is each end of a pointer click or drag.
+    fn risky_forecast(&self, app: &str, tree: &Node, action: &Action, heal: &Heal) -> Option<String> {
+        if let Action::Menu { path } = action {
+            return path.last().and_then(|t| crate::risky_title(t)).map(|h| h.explain());
+        }
+        let judge_point = |x: i32, y: i32| match crate::risky_at_point(tree, x, y) {
+            crate::PointRisk::Risky(h) => Some(format!("a press at ({x}, {y}) lands on a control: {}", h.explain())),
+            crate::PointRisk::Unplaced(why) => Some(format!("{why}, so a press at ({x}, {y}) cannot be judged")),
+            crate::PointRisk::Clear => None,
+        };
+        for aim in risky_aims(action) {
+            match aim {
+                Aim::Point(x, y) => { if let Some(w) = judge_point(x, y) { return Some(w); } }
+                Aim::Anchor(a) => {
+                    // the point it names in the bounds of this read (one that cannot be measured fails later on its own)
+                    if let Some((x, y)) = tree.find_by_id(&a.id.0).and_then(|n| a.resolve(n.bounds).ok()) {
+                        if let Some(w) = judge_point(x, y) { return Some(w); }
+                    }
+                    if let Some(h) = tree.find_by_id(&a.id.0).and_then(risky_node) { return Some(h.explain()); }
+                }
+                Aim::Id(meant) | Aim::PointerEl(meant) => {
+                    let aimed = match heal { Heal::Moved(new) if self.self_heal => new.as_str(), _ => meant };
+                    let meant_hit = self.served.get(&self.key(app)).and_then(|(t, _)| risky_node(t.find_by_id(meant)?));
+                    if let Some(h) = meant_hit.or_else(|| tree.find_by_id(aimed).and_then(risky_node)) { return Some(h.explain()); }
+                    if matches!(aim, Aim::PointerEl(_)) {
+                        match tree.find_by_id(aimed).and_then(|n| n.bounds).map(|b| b.center()) {
+                            Some((x, y)) => { if let Some(w) = judge_point(x, y) { return Some(w); } }
+                            None => return Some(unjudgeable_end(aimed)),
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 }
 
@@ -923,7 +1105,7 @@ impl<P: Platform> Engine<P> {
 
     /// Everything the shadow rules say about an action that every enforced rule let through. Refuses nothing,
     /// reads nothing the enforced rules keep, and drops its own errors.
-    fn shadow_act(&mut self, app: &str, meant: Option<&str>, action: &Action, escalated: bool) {
+    fn shadow_act(&mut self, app: &str, meant: &[Option<String>], action: &Action, escalated: bool) {
         if self.guards.shadow.is_off() { return; }
         let verb = action_verb(action);
         self.shadow_policy(app, verb);
@@ -939,14 +1121,19 @@ impl<P: Platform> Engine<P> {
         let enforced = self.risky == RiskyMode::Deny || escalated;
         let by_taint = self.guards.shadow_taint() && self.guards.shadow_state.is_tainted(&actor);
         if enforced || !(self.guards.shadow.risky || by_taint) { return; }
-        let Some(target) = risky_target(action) else { return };
-        let (hit, reads) = self.risky_lookup(app, meant, target);
+        let (v, reads) = self.risky_verdict(app, action, meant);
         self.metrics.shadow_reads += reads;
-        if let Ok(Some(h)) = hit {
-            let press = if matches!(action, Action::Click(_)) { "press" } else { "perform an action on" };
+        if let Ok(Some(r)) = v {
             let rule = if self.guards.shadow.risky { "risky" } else { "taint_risky" };
             let after = if rule == "taint_risky" { format!(" after reading {}", self.guards.shadow_state.cross_names(&actor)) } else { String::new() };
-            self.shadow_hit(rule, app, format!("{press} {} in {} (rule {:?}){after}", quote(&h.label), shown(app), h.rule));
+            let what = match &r.hit {
+                Some(h) if matches!(action, Action::Click(_) | Action::Perform(..)) => {
+                    let press = if matches!(action, Action::Click(_)) { "press" } else { "perform an action on" };
+                    format!("{press} {} in {} (rule {:?}){after}", quote(&h.label), shown(app), h.rule)
+                }
+                _ => format!("{} in {} would be refused by the risky rule: {}{after}", action_verb(action), shown(app), r.what),
+            };
+            self.shadow_hit(rule, app, what);
         }
     }
 
@@ -962,6 +1149,7 @@ impl<P: Platform> Engine<P> {
     /// reading anything, a press the raised risky gate would refuse is a refused plan (`risky_blocked`), and
     /// in warn mode either is a note. The same checks `act` makes, nothing is changed.
     pub fn plan(&mut self, app: &str, action: &Action) -> Result<Plan, ErrorCode> {
+        self.last_detail = None; // an earlier refusal's hint must not be attached to this call's error
         let guarded = self.guards.tracks() && self.permits(&self.policy, app);
         let mode = self.guards.taint.mode;
         let mut note = None;
@@ -976,23 +1164,19 @@ impl<P: Platform> Engine<P> {
                 note = Some(format!("taint warning: this session read content from {}; to {doing} would be refused by --taint-guard enforce", c.names()));
             }
         }
-        let mut p = self.plan_base(app, action)?;
+        let mut forecast = None;
+        let mut p = self.plan_base(app, action, &mut forecast)?;
         // a plan shows labels and values from the app it read: that is a read of the app, however it ends
         let shows = plan_shows_app_text(action, &p); // (a refused plan names no element, so a blocked app shows nothing)
         if let Some(n) = note { p.notes.push(n); }
         if guarded && p.verdict != crate::PlanVerdict::Refused && self.guards.state.is_tainted(&self.actor) {
-            if let Some(meant) = risky_target(action) {
-                let target = p.healed_to.clone().unwrap_or_else(|| meant.to_string());
-                let (hit, reads) = self.risky_lookup(app, Some(meant), &target);
-                self.metrics.risky_reads += reads;
-                if let Ok(Some(h)) = hit {
-                    if mode == TaintMode::Enforce {
-                        let mut r = Plan::refused(app, action, ErrorCode::RiskyBlocked, format!("{}: the taint guard raised the risky-action gate to deny because this session read content from {}", h.explain(), self.guards.state.cross_names(&self.actor)));
-                        r.target = p.target.take();
-                        p = r;
-                    } else {
-                        p.notes.push(format!("taint warning: --taint-guard enforce would refuse this press: {}", h.explain()));
-                    }
+            if let Some(why) = forecast {
+                if mode == TaintMode::Enforce {
+                    let mut r = Plan::refused(app, action, ErrorCode::RiskyBlocked, format!("{why}: the taint guard raised the risky-action gate to deny because this session read content from {}", self.guards.state.cross_names(&self.actor)));
+                    r.target = p.target.take();
+                    p = r;
+                } else {
+                    p.notes.push(format!("taint warning: --taint-guard enforce would refuse this press: {why}"));
                 }
             }
         }
@@ -1059,6 +1243,7 @@ impl<P: Platform> Engine<P> {
     /// and the report says so; the action's own result and errors are unchanged.
     pub fn act_settled(&mut self, app: &str, action: &Action, cfg: &SettleConfig) -> Result<(Outcome, SettleReport), ErrorCode> {
         if cfg.is_off() { return self.act(app, action).map(|o| (o, SettleReport::off())); }
+        self.refuse_if_stopped()?; // nothing will be done, so there is nothing to listen for
         self.check(app)?; // a blocked app is never subscribed to
         // nor is one the taint guard will refuse: no listening, no waiting for the quiet that never comes
         if self.guards.escalated(&self.actor) && self.guards.state.check_act(&self.actor, &self.names_of(app)).is_some() {
@@ -2513,6 +2698,388 @@ mod settle_tests {
         let mut e = engine();
         let r = e.settle("App", &quick()).unwrap();
         assert_eq!((r.end, r.events), (SettleEnd::Quiet, 0));
+    }
+}
+
+/// How the features meet: the risky gate on every path that can press, the dry run next to the gate and the
+/// stop, a launch next to a session's own policy. Added by the integration review of the merged branches.
+#[cfg(test)]
+mod integration_tests {
+    use super::*;
+    use crate::{Bounds, Button, FakeMenu, FakePlatform, Pointer, Spot};
+
+    /// A window with a Send button (0.0) and a Save button (0.1) side by side, each with a place on screen.
+    fn placed() -> FakePlatform {
+        let mut win = Node::new("", "AXWindow").with_title("Mail");
+        win.bounds = Some(Bounds::new(0, 0, 400, 300));
+        let mut send = Node::new("", "AXButton").with_title("Send");
+        send.bounds = Some(Bounds::new(10, 10, 80, 30));
+        let mut save = Node::new("", "AXButton").with_title("Save");
+        save.bounds = Some(Bounds::new(110, 10, 80, 30));
+        win.children = vec![send, save];
+        let mut t = Node::new("", "AXApplication").with_children(vec![win]);
+        t.assign_ids();
+        FakePlatform::with_tree("App", t)
+    }
+
+    fn pointer_click(at: Spot) -> Action { Action::Pointer(Pointer::Click { at, button: Button::Left, count: 1 }) }
+    fn el(id: &str) -> Spot { Spot::Element(ElementId(id.into())) }
+    fn pt(x: i32, y: i32) -> Spot { Spot::Point { x, y } }
+
+    fn guarded(p: FakePlatform) -> Engine<FakePlatform> {
+        p.set_frontmost("App"); // pointer actions only go to the app in front
+        Engine::new(p, Policy::deny(vec![])).with_risky(RiskyMode::Deny)
+    }
+
+    // ---- the risky gate must not be bypassed by the other ways to press ----
+
+    #[test]
+    fn a_pointer_click_on_send_is_refused_by_element_and_by_position() {
+        let mut e = guarded(placed());
+        e.tree("App").unwrap();
+        assert_eq!(e.act("App", &pointer_click(el("0.0"))).unwrap_err(), ErrorCode::RiskyBlocked, "by element id");
+        assert!(e.take_detail().unwrap().contains("\"Send\""));
+        assert_eq!(e.act("App", &pointer_click(pt(20, 20))).unwrap_err(), ErrorCode::RiskyBlocked, "by screen position over the Send button");
+        assert_eq!(e.act("App", &Action::Pointer(Pointer::Click { at: pt(20, 20), button: Button::Left, count: 2 })).unwrap_err(), ErrorCode::RiskyBlocked, "a double click is a press too");
+        assert_eq!(e.metrics.risky_blocks, 3);
+        assert_eq!(e.metrics.actions, 0, "nothing reached the platform");
+        // the same clicks on Save, and everything that only moves or looks, still work
+        assert!(e.act("App", &pointer_click(el("0.1"))).is_ok());
+        assert!(e.act("App", &pointer_click(pt(120, 20))).is_ok());
+        assert!(e.act("App", &Action::Pointer(Pointer::Hover { at: pt(20, 20) })).is_ok());
+        assert!(e.act("App", &Action::Pointer(Pointer::Click { at: pt(20, 20), button: Button::Right, count: 1 })).is_ok(), "a right click opens a menu, it does not press");
+    }
+
+    #[test]
+    fn a_point_the_gate_cannot_place_is_refused_rather_than_guessed() {
+        // a backend that gives no positions at all: the gate cannot tell what is under (20, 20)
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_children(vec![Node::new("", "AXButton").with_title("Send")])]);
+        t.assign_ids();
+        let mut e = guarded(FakePlatform::with_tree("App", t));
+        assert_eq!(e.act("App", &pointer_click(pt(20, 20))).unwrap_err(), ErrorCode::RiskyBlocked);
+        assert!(e.take_detail().unwrap().contains("cannot tell"), "the model is told why");
+        // with the gate off the click goes through, as before
+        let mut off = Engine::new(placed(), Policy::deny(vec![]));
+        off.platform.set_frontmost("App");
+        assert!(off.act("App", &pointer_click(pt(20, 20))).is_ok());
+        assert_eq!(off.metrics.risky_reads, 0);
+    }
+
+    #[test]
+    fn a_menu_choice_that_means_delete_is_refused_and_a_save_is_not() {
+        let menus = vec![FakeMenu::menu("File", vec![FakeMenu::item("Save"), FakeMenu::item("Empty Trash…")]), FakeMenu::menu("Edit", vec![FakeMenu::item("Delete")])];
+        let mut e = guarded(FakePlatform::new("App").with_menus(menus));
+        for path in [["File", "Empty Trash…"], ["Edit", "Delete"]] {
+            let a = Action::Menu { path: path.iter().map(|s| s.to_string()).collect() };
+            assert_eq!(e.act("App", &a).unwrap_err(), ErrorCode::RiskyBlocked, "{path:?}");
+            assert!(e.take_detail().is_some());
+        }
+        assert!(e.platform.chosen_menus.borrow().is_empty(), "nothing was chosen");
+        assert!(e.act("App", &Action::Menu { path: vec!["File".into(), "Save".into()] }).is_ok());
+        assert_eq!(e.metrics.risky_blocks, 2);
+        // gate off: allowed
+        let mut off = Engine::new(FakePlatform::new("App").with_menus(vec![FakeMenu::menu("Edit", vec![FakeMenu::item("Delete")])]), Policy::deny(vec![]));
+        assert!(off.act("App", &Action::Menu { path: vec!["Edit".into(), "Delete".into()] }).is_ok());
+    }
+
+    // ---- a dry run says what the real call would say ----
+
+    fn click(id: &str) -> Action { Action::Click(ElementId(id.into())) }
+
+    #[test]
+    fn a_dry_run_forecasts_the_risky_gate_for_every_way_to_press() {
+        let menus = vec![FakeMenu::menu("Edit", vec![FakeMenu::item("Delete"), FakeMenu::item("Copy")])];
+        let mut e = guarded(placed().with_menus(menus));
+        e.tree("App").unwrap();
+        for (a, why) in [
+            (click("0.0"), "press by id"),
+            (Action::Perform(ElementId("0.0".into()), crate::Verb::Focus), "perform"),
+            (pointer_click(el("0.0")), "pointer click by id"),
+            (pointer_click(pt(20, 20)), "pointer click by position"),
+            (Action::Menu { path: vec!["Edit".into(), "Delete".into()] }, "menu"),
+        ] {
+            let p = e.plan("App", &a).unwrap();
+            assert_eq!((p.verdict, p.code.as_deref()), (crate::PlanVerdict::Refused, Some("risky_blocked")), "{why}: {p:?}");
+        }
+        // what would be let through is forecast as such
+        for a in [click("0.1"), pointer_click(pt(120, 20)), Action::Menu { path: vec!["Edit".into(), "Copy".into()] }] {
+            assert_eq!(e.plan("App", &a).unwrap().verdict, crate::PlanVerdict::Would, "{a:?}");
+        }
+        assert_eq!(e.metrics.risky_blocks, 0, "a forecast is not a refusal: nothing is counted");
+        assert_eq!(e.metrics.actions, 0);
+        // with the gate off the same press is forecast as fine
+        let mut off = Engine::new(placed(), Policy::deny(vec![]));
+        assert_eq!(off.plan("App", &click("0.0")).unwrap().verdict, crate::PlanVerdict::Would);
+    }
+
+    #[test]
+    fn a_dry_run_while_stopped_says_stopped() {
+        let mut e = Engine::new(placed(), Policy::deny(vec![]));
+        e.stop();
+        let p = e.plan("App", &click("0.1")).unwrap();
+        assert_eq!((p.verdict, p.code.as_deref()), (crate::PlanVerdict::Refused, Some("stopped")), "{p:?}");
+        assert!(p.render().contains("resume"), "{}", p.render());
+        assert_eq!(e.metrics.stopped_refusals, 0, "a forecast is not a refused action");
+        e.resume();
+        assert_eq!(e.plan("App", &click("0.1")).unwrap().verdict, crate::PlanVerdict::Would);
+    }
+
+    #[test]
+    fn a_dry_run_of_a_launch_does_not_need_the_app_to_be_running() {
+        // "Mail" is not running (the fake only has App): a launch plan must not try to read it
+        let mut e = Engine::new(FakePlatform::new("App"), Policy::deny(vec![]));
+        let p = e.plan("Mail", &Action::Launch { activate: false }).unwrap();
+        assert_eq!(p.verdict, crate::PlanVerdict::Would, "{p:?}");
+        // and a policy block is still a refused plan that was never read
+        let mut e = Engine::new(FakePlatform::new("App"), Policy::deny(vec!["Mail".into()]));
+        assert_eq!(e.plan("Mail", &Action::Launch { activate: false }).unwrap().code.as_deref(), Some("policy_blocked"));
+    }
+
+    #[test]
+    fn a_dry_run_reads_the_app_and_so_counts_against_the_read_budget() {
+        let mut e = Engine::new(placed(), Policy::deny(vec![])).with_budgets(Budgets { read_bytes_per_minute: Some(10), ..Budgets::default() });
+        assert!(e.plan("App", &click("0.1")).is_ok(), "the first read goes through and puts the session in debt");
+        assert_eq!(e.plan("App", &click("0.1")).unwrap_err(), ErrorCode::RateLimited, "a loop of dry runs cannot read without limit");
+        assert!(e.take_detail().unwrap().contains("retry after"));
+    }
+
+    // ---- a launch next to the session's own policy ----
+
+    #[test]
+    fn a_launch_is_checked_against_the_sessions_own_policy_once_it_runs_under_its_real_name() {
+        // the session denies `Code`; it asks for `Visual Studio Code`, which only becomes `Code` once started
+        let p = FakePlatform::new("Visual Studio Code").with_launch_alias("Code");
+        let mut e = Engine::new(p, Policy::deny(vec![]));
+        e.set_actor_policy(Some(Policy::deny(vec!["Code".into()])));
+        assert_eq!(e.act("Visual Studio Code", &Action::Launch { activate: false }).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert_eq!(e.metrics.policy_blocks, 1);
+        // a session with no such deny launches as usual
+        let mut ok = Engine::new(FakePlatform::new("Visual Studio Code").with_launch_alias("Code"), Policy::deny(vec![]));
+        ok.set_actor_policy(Some(Policy::deny(vec!["Mail".into()])));
+        assert!(ok.act("Visual Studio Code", &Action::Launch { activate: false }).is_ok());
+    }
+
+    // ---- the stop next to a settled action ----
+
+    #[test]
+    fn a_stopped_settled_action_is_refused_at_once_without_waiting_to_listen() {
+        let mut e = Engine::new(placed(), Policy::deny(vec![]));
+        e.stop();
+        let t0 = Instant::now();
+        let r = e.act_settled("App", &click("0.1"), &SettleConfig::quiet(2000));
+        assert_eq!(r.err(), Some(ErrorCode::Stopped));
+        assert!(t0.elapsed() < Duration::from_millis(50), "refused before the baseline listen: {:?}", t0.elapsed());
+        assert_eq!(e.metrics.stopped_refusals, 1, "counted once");
+        assert_eq!(e.platform.bus().subscriber_count(), 0);
+    }
+
+    #[test]
+    fn a_refusal_detail_nobody_took_is_not_attached_to_a_later_dry_runs_error() {
+        let mut e = Engine::new(placed(), Policy::deny(vec![]));
+        e.last_detail = Some("retry after 5 ms".into()); // what a read that was refused left behind, unread
+        assert_eq!(e.plan("Nope", &click("0.1")).unwrap_err(), ErrorCode::NotFound);
+        assert_eq!(e.peek_detail(), None, "a dry run starts with no detail of its own");
+    }
+
+    // ---- anchors (merged from the anchored-pointer branch) go through the same gate ----
+
+    fn anch(id: &str, rx: f64, ry: f64) -> Spot { Spot::Anchor(crate::Anchor::new(ElementId(id.into()), rx, ry, 0).unwrap()) }
+
+    #[test]
+    fn an_anchored_click_or_drag_is_judged_at_the_point_it_resolves_to() {
+        let mut e = guarded(placed());
+        e.tree("App").unwrap();
+        // the window is 400x300: (0.05, 0.1) is (20, 30), over Send; (0.375, 0.0833) is about (150, 25), over Save
+        let over_send = anch("0", 0.05, 0.1);
+        let over_save = anch("0", 0.375, 0.0833);
+        assert_eq!(e.act("App", &pointer_click(over_send.clone())).unwrap_err(), ErrorCode::RiskyBlocked);
+        assert_eq!(e.act("App", &drag(over_save.clone(), over_send.clone())).unwrap_err(), ErrorCode::RiskyBlocked);
+        assert_eq!(e.act("App", &pointer_click(anch("0.0", 0.5, 0.5))).unwrap_err(), ErrorCode::RiskyBlocked, "an anchor in Send itself");
+        assert!(e.act("App", &pointer_click(over_save.clone())).is_ok());
+        assert!(e.act("App", &drag(over_save.clone(), anch("0.1", 0.5, 0.5))).is_ok());
+        // and a dry run says the same
+        assert_eq!(e.plan("App", &pointer_click(over_send)).unwrap().code.as_deref(), Some("risky_blocked"));
+        assert_eq!(e.plan("App", &pointer_click(over_save)).unwrap().verdict, crate::PlanVerdict::Would);
+    }
+
+    // ---- an element end is pressed at its centre ----
+
+    /// Save (0.1) at (110,10)-(190,40), with a small Send popover lying over Save's centre (150, 25).
+    fn covered_save() -> FakePlatform {
+        let mut win = Node::new("", "AXWindow").with_title("Mail");
+        win.bounds = Some(Bounds::new(0, 0, 400, 300));
+        let mut send = Node::new("", "AXButton").with_title("Send");
+        send.bounds = Some(Bounds::new(10, 10, 80, 30));
+        let mut save = Node::new("", "AXButton").with_title("Save");
+        save.bounds = Some(Bounds::new(110, 10, 80, 30));
+        let mut cover = Node::new("", "AXButton").with_title("Send now");
+        cover.bounds = Some(Bounds::new(140, 15, 20, 20));
+        let mut other = Node::new("", "AXButton").with_title("Open");
+        other.bounds = Some(Bounds::new(210, 10, 80, 30));
+        win.children = vec![send, save, other, cover];
+        let mut t = Node::new("", "AXApplication").with_children(vec![win]);
+        t.assign_ids();
+        FakePlatform::with_tree("App", t)
+    }
+
+    #[test]
+    fn a_pointer_end_that_names_a_harmless_element_is_refused_when_a_risky_control_covers_its_centre() {
+        let mut e = guarded(covered_save());
+        e.tree("App").unwrap();
+        // the label of Save is fine, but the press lands on the control over it
+        for (a, why) in [
+            (pointer_click(el("0.1")), "click"),
+            (drag(el("0.2"), el("0.1")), "drag release"),
+            (drag(el("0.1"), el("0.2")), "drag start"),
+            (pointer_click(anch("0.1", 0.5, 0.5)), "anchor at the centre"),
+        ] {
+            assert_eq!(e.act("App", &a).unwrap_err(), ErrorCode::RiskyBlocked, "{why}");
+            assert!(e.take_detail().unwrap().contains("(150, 25)") || why == "anchor at the centre", "{why}");
+        }
+        assert_eq!(e.metrics.actions, 0);
+        // an element nothing covers is pressed as before
+        assert!(e.act("App", &pointer_click(el("0.2"))).is_ok());
+        assert!(e.act("App", &drag(el("0.2"), el("0.2"))).is_ok());
+        // a press by id (the accessibility press, no point) is judged by label alone
+        assert!(e.act("App", &click("0.1")).is_ok());
+        // and the dry run says the same
+        for a in [pointer_click(el("0.1")), drag(el("0.2"), el("0.1"))] {
+            assert_eq!(e.plan("App", &a).unwrap().code.as_deref(), Some("risky_blocked"), "{a:?}");
+        }
+        assert_eq!(e.plan("App", &pointer_click(el("0.2"))).unwrap().verdict, crate::PlanVerdict::Would);
+    }
+
+    #[test]
+    fn an_anchors_element_is_judged_by_the_label_the_agent_read_even_when_the_point_is_clear() {
+        let mut e = guarded(placed());
+        e.tree("App").unwrap(); // the agent read 0.0 as "Send"
+        // the UI changed under it: 0.0 now says Save, so the point it resolves to is harmless
+        let mut t = placed().tree("App").unwrap();
+        t.children[0].children[0].title = "Save".into();
+        e.platform = placed();
+        e.platform.edit_tree(|n| *n = t.clone());
+        e.platform.set_frontmost("App");
+        assert_eq!(e.act("App", &pointer_click(anch("0.0", 0.5, 0.5))).unwrap_err(), ErrorCode::RiskyBlocked);
+        assert!(e.take_detail().unwrap().contains("\"Send\""), "judged by what was read");
+    }
+
+    #[test]
+    fn a_pointer_end_whose_element_is_missing_or_has_no_position_is_refused_not_let_through() {
+        // Save (0.1) is the only element with no position; everything else is placed
+        let mut t = placed().tree("App").unwrap();
+        t.children[0].children[1].bounds = None;
+        let mut e = guarded(FakePlatform::with_tree("App", t));
+        for (a, why) in [
+            (pointer_click(el("0.1")), "no position"), (pointer_click(el("0.7")), "not in the read"),
+            (drag(pt(20, 60), el("0.1")), "drag end, no position"), (drag(el("0.7"), pt(20, 60)), "drag start, not in the read"),
+        ] {
+            assert_eq!(e.act("App", &a).unwrap_err(), ErrorCode::RiskyBlocked, "{why}");
+            let d = e.take_detail().unwrap();
+            assert!(d.contains("cannot tell") && d.contains("--risky allow"), "{why}: {d}");
+        }
+        assert_eq!(e.metrics.actions, 0);
+        // the dry run gives the same answer in the same cases
+        for a in [pointer_click(el("0.1")), pointer_click(el("0.7")), drag(pt(20, 60), el("0.1"))] {
+            let p = e.plan("App", &a).unwrap();
+            assert_eq!((p.verdict, p.code.as_deref()), (crate::PlanVerdict::Refused, Some("risky_blocked")), "{a:?}: {p:?}");
+            assert!(p.summary.contains("cannot"), "{}", p.summary);
+        }
+        // with the gate off the platform decides, as before
+        let mut off = Engine::new(placed(), Policy::deny(vec![]));
+        off.platform.set_frontmost("App");
+        assert_eq!(off.act("App", &pointer_click(el("0.7"))).unwrap_err(), ErrorCode::NotFound);
+    }
+
+    // ---- the point gate and the drag: fail closed ----
+
+    fn drag(from: Spot, to: Spot) -> Action { Action::Pointer(Pointer::Drag { from, to }) }
+
+    #[test]
+    fn a_drag_is_judged_at_both_ends_by_element_and_by_position() {
+        let mut e = guarded(placed());
+        e.tree("App").unwrap();
+        // from a harmless spot onto Send: the release presses it
+        for (a, why) in [
+            (drag(pt(120, 20), pt(20, 20)), "point to Send's position"),
+            (drag(el("0.1"), el("0.0")), "Save to Send by id"),
+            (drag(pt(120, 20), el("0.0")), "point to Send by id"),
+            (drag(pt(20, 20), pt(120, 20)), "from Send"),
+            (drag(el("0.0"), pt(120, 20)), "from Send by id"),
+        ] {
+            assert_eq!(e.act("App", &a).unwrap_err(), ErrorCode::RiskyBlocked, "{why}");
+            assert!(e.take_detail().is_some(), "{why}");
+        }
+        assert_eq!(e.metrics.actions, 0, "nothing reached the platform");
+        // between harmless spots, and hover and scroll anywhere, are fine
+        assert!(e.act("App", &drag(pt(120, 20), pt(150, 20))).is_ok());
+        assert!(e.act("App", &drag(el("0.1"), pt(150, 25))).is_ok());
+        assert!(e.act("App", &Action::Pointer(Pointer::Hover { at: pt(20, 20) })).is_ok());
+        assert!(e.act("App", &Action::Pointer(Pointer::Scroll { at: pt(20, 20), dx: 0, dy: 3, unit: crate::ScrollUnit::Lines })).is_ok());
+        // with the gate off, the same drag goes through
+        let mut off = Engine::new(placed(), Policy::deny(vec![]));
+        off.platform.set_frontmost("App");
+        assert!(off.act("App", &drag(pt(120, 20), pt(20, 20))).is_ok(), "gate off: allowed as before");
+    }
+
+    #[test]
+    fn a_dry_run_forecasts_a_drag_onto_send() {
+        let mut e = guarded(placed());
+        e.tree("App").unwrap();
+        for a in [drag(pt(120, 20), pt(20, 20)), drag(el("0.1"), el("0.0")), drag(el("0.0"), pt(120, 20))] {
+            let p = e.plan("App", &a).unwrap();
+            assert_eq!((p.verdict, p.code.as_deref()), (crate::PlanVerdict::Refused, Some("risky_blocked")), "{a:?}: {p:?}");
+        }
+        assert_eq!(e.plan("App", &drag(pt(120, 20), pt(150, 20))).unwrap().verdict, crate::PlanVerdict::Would);
+        assert_eq!(e.metrics.risky_blocks, 0);
+    }
+
+    #[test]
+    fn one_interactive_control_with_no_position_makes_every_point_click_unjudgeable() {
+        // Send is placed, but a second button reports no bounds: it could be what is under any point
+        let mut t = placed().tree("App").unwrap();
+        t.children[0].children.push(Node::new("", "AXButton").with_title("Mystery"));
+        t.assign_ids();
+        let p = FakePlatform::with_tree("App", t);
+        let mut e = guarded(p);
+        for a in [pointer_click(pt(120, 20)), drag(pt(120, 20), pt(150, 20))] {
+            assert_eq!(e.act("App", &a).unwrap_err(), ErrorCode::RiskyBlocked, "{a:?}");
+            let d = e.take_detail().unwrap();
+            assert!(d.contains("report no position") && d.contains("--risky allow"), "{d}");
+        }
+        assert_eq!(e.plan("App", &pointer_click(pt(120, 20))).unwrap().code.as_deref(), Some("risky_blocked"));
+        // a pointer end that names an element is pressed at its centre, so it needs the positions too
+        assert_eq!(e.act("App", &pointer_click(el("0.1"))).unwrap_err(), ErrorCode::RiskyBlocked);
+        // but a press or perform by id is by label alone, and needs none
+        assert!(e.act("App", &click("0.1")).is_ok());
+    }
+
+    #[test]
+    fn a_point_inside_nothing_the_app_reports_is_refused_not_cleared() {
+        let mut e = guarded(placed());
+        for a in [pointer_click(pt(900, 900)), drag(pt(120, 20), pt(-5, -5))] {
+            assert_eq!(e.act("App", &a).unwrap_err(), ErrorCode::RiskyBlocked, "{a:?}");
+            assert!(e.take_detail().unwrap().contains("inside none of the windows or elements"));
+        }
+    }
+
+    #[test]
+    fn overlapping_siblings_are_all_judged_not_only_the_smallest() {
+        // a small harmless Save button lies on top of a larger Send button, and both hold (120, 20)
+        let mut win = Node::new("", "AXWindow").with_title("Mail");
+        win.bounds = Some(Bounds::new(0, 0, 400, 300));
+        let mut send = Node::new("", "AXButton").with_title("Send");
+        send.bounds = Some(Bounds::new(100, 0, 100, 60));
+        let mut save = Node::new("", "AXButton").with_title("Save");
+        save.bounds = Some(Bounds::new(110, 10, 30, 20));
+        win.children = vec![save, send];
+        let mut t = Node::new("", "AXApplication").with_children(vec![win]);
+        t.assign_ids();
+        let mut e = guarded(FakePlatform::with_tree("App", t));
+        assert_eq!(e.act("App", &pointer_click(pt(120, 20))).unwrap_err(), ErrorCode::RiskyBlocked);
+        assert!(e.take_detail().unwrap().contains("\"Send\""));
+        assert_eq!(e.act("App", &drag(pt(120, 20), pt(300, 200))).unwrap_err(), ErrorCode::RiskyBlocked);
+        // where only the harmless one is, it goes through
+        assert!(e.act("App", &pointer_click(pt(300, 200))).is_ok());
     }
 }
 
