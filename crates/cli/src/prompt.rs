@@ -18,6 +18,10 @@ use std::time::Duration;
 /// neither read the dialog's buttons nor press them.
 pub const PROMPT_APPS: [&str; 1] = ["osascript"];
 
+/// The apps that draw or serve the system's authentication sheet: no session may read or press them (the same belt-and-braces
+/// as hiding `osascript` in prompt mode; a cancel is the most a click could do, but nothing needs to reach them).
+pub const AUTH_APPS: [&str; 5] = ["coreautha", "LocalAuthenticationRemoteService", "LocalAuthenticationUIService", "SecurityAgent", "osascript"];
+
 /// After this many dialogs in a row that could not be shown, the prompt stops being an approver and `ask` refuses at once.
 const MAX_FAILURES: u32 = 3;
 
@@ -46,8 +50,8 @@ pub fn dialog_text(v: &ApprovalView, now: u64) -> (String, String) {
     }
     let left = v.expires_ms.saturating_sub(now).div_ceil(1000);
     let body = format!(
-        "{}\n\nAsked by session {}\n{}\nThis lapses in {} s. Approving allows that one action, once.",
-        cap(one_line(&v.summary), 600), cap(one_line(&v.session), 80), cap(one_line(&v.why), 200), left,
+        "In {}: {}\n\nAsked by session {}\n{}\nThis lapses in {} s. Approving allows that one action, once.",
+        cap(one_line(&v.app), 40), cap(one_line(&v.summary), 600), cap(one_line(&v.session), 80), cap(one_line(&v.why), 200), left,
     );
     ("deskhand: approve this action?".into(), body)
 }

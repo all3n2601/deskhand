@@ -1,5 +1,7 @@
 mod approvals;
 mod args;
+#[cfg(target_os = "macos")]
+mod auth;
 mod evalcmd;
 mod exec;
 mod prompt;
@@ -100,11 +102,13 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
     let patched;
     let mut dialog: Option<Arc<dyn prompt::Dialog>> = None;
     let cli = if cli.approver_prompt {
-        dialog = Some(if cli.fake { test_dialog()? } else { prompt::native_dialog()? });
+        dialog = Some(if cli.fake { test_dialog()? } else { native_dialog(cli.approver_auth)? });
         if !cli.policy_has_ask() {
             eprintln!("note: --approver prompt, but nothing asks for approval (no --ask, --ask-sites, --ask-actions, --risky ask or policy file `ask`): the dialog will never appear");
         }
-        patched = Cli { deny: cli.deny.iter().cloned().chain(prompt::PROMPT_APPS.iter().map(|s| s.to_string())).collect(), ..cli.clone() };
+        // the click dialog is `osascript`'s, the system sheet is drawn by the authentication processes: no session may read or press either
+        let hidden: &[&str] = if cli.approver_auth { &prompt::AUTH_APPS } else { &prompt::PROMPT_APPS };
+        patched = Cli { deny: cli.deny.iter().cloned().chain(hidden.iter().map(|s| s.to_string())).collect(), ..cli.clone() };
         &patched
     } else { cli };
     // ---- end r4.2 approvals ----
@@ -143,6 +147,15 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
     }
     let hub = Hub::new(exec::engine_for(platform, cli), Box::new(SystemClock), Box::new(log));
     finish(hub, listener, stop, cli, dialog)
+}
+
+/// The dialog this build can show for `--approver prompt` or, with `auth`, the system's Touch ID / password sheet.
+fn native_dialog(auth: bool) -> Result<Arc<dyn prompt::Dialog>, String> {
+    if !auth { return prompt::native_dialog(); }
+    #[cfg(target_os = "macos")]
+    { Ok(Arc::new(auth::TouchId)) }
+    #[cfg(not(target_os = "macos"))]
+    { Err("--approver auth uses macOS's LocalAuthentication (Touch ID or the account password); there is no such sheet for this platform yet. Use --approver socket and `deskhand approvals --watch`".into()) }
 }
 
 /// A `--fake` daemon (tests only) takes its dialog's answers from `DESKHAND_TEST_DIALOG=approve|deny|fail`.
