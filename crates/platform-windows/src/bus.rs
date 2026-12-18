@@ -2,7 +2,7 @@
 #[cfg(windows)]
 mod live {
     use crate::input::{human_idle_ms, KeyCode, KeyEvent};
-    use crate::model::{El, RangeInfo, RawEvent, RawSink, Uia, UiaPlatform};
+    use crate::model::{CachedTree, El, RangeInfo, RawEvent, RawSink, Uia, UiaPlatform, MAX_DEPTH};
     use crate::roles::{self, process_app_name, WINDOW};
     use deskhand_core::{Bounds, Check, ErrorCode};
     use std::cell::RefCell;
@@ -10,21 +10,25 @@ mod live {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use windows::core::{implement, Interface, BSTR, Ref};
-    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, SAFEARRAY,
     };
     use windows::Win32::System::Ole::{SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData};
     use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
-    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::System::Variant::{VariantClear, VARENUM, VARIANT, VT_ARRAY, VT_I4};
     use windows::Win32::UI::Accessibility::{
-        IUIAutomation2,
+        IUIAutomation2, IUIAutomationCacheRequest,
         CUIAutomation, HWINEVENTHOOK, IUIAutomation, IUIAutomationElement, IUIAutomationEventHandler, IUIAutomationEventHandler_Impl,
         SetWinEventHook, UnhookWinEvent,
         IUIAutomationFocusChangedEventHandler, IUIAutomationFocusChangedEventHandler_Impl, IUIAutomationInvokePattern,
         IUIAutomationPropertyChangedEventHandler, IUIAutomationPropertyChangedEventHandler_Impl,
         IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Children,
-        TreeScope_Subtree, UIA_EVENT_ID, UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_ValueValuePropertyId,
+        TreeScope_Element, TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
+        UIA_ControlTypePropertyId, UIA_EVENT_ID, UIA_FrameworkIdPropertyId, UIA_IsOffscreenPropertyId,
+        UIA_IsPasswordPropertyId, UIA_IsValuePatternAvailablePropertyId, UIA_NamePropertyId,
+        UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_RuntimeIdPropertyId,
+        UIA_ToggleToggleStatePropertyId, UIA_ValueValuePropertyId,
         UIA_Window_WindowClosedEventId, UIA_Window_WindowOpenedEventId, UIA_InvokePatternId,
         UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
         ExpandCollapseState_Expanded, IUIAutomationExpandCollapsePattern, IUIAutomationRangeValuePattern,
@@ -81,38 +85,49 @@ mod live {
         }
     }
 
+    unsafe fn safearray_i32_key(sa: *mut SAFEARRAY) -> Option<String> {
+        if sa.is_null() {
+            return None;
+        }
+        let lower = SafeArrayGetLBound(sa, 1).ok()?;
+        let upper = SafeArrayGetUBound(sa, 1).ok()?;
+        let mut data = std::ptr::null_mut();
+        SafeArrayAccessData(sa, &mut data).ok()?;
+        let n = (upper - lower + 1).max(0) as usize;
+        let nums = std::slice::from_raw_parts(data as *const i32, n);
+        let key = nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(".");
+        let _ = SafeArrayUnaccessData(sa);
+        if key.is_empty() { None } else { Some(key) }
+    }
+
     fn runtime_key(el: &IUIAutomationElement) -> Option<String> {
         unsafe {
             let sa = el.GetRuntimeId().ok()?;
-            if sa.is_null() {
-                return None;
-            }
-            let lower = match SafeArrayGetLBound(sa, 1) {
-                Ok(v) => v,
-                Err(_) => {
-                    let _ = SafeArrayDestroy(sa);
-                    return None;
-                }
-            };
-            let upper = match SafeArrayGetUBound(sa, 1) {
-                Ok(v) => v,
-                Err(_) => {
-                    let _ = SafeArrayDestroy(sa);
-                    return None;
-                }
-            };
-            let mut data = std::ptr::null_mut();
-            if SafeArrayAccessData(sa, &mut data).is_err() {
+            let key = safearray_i32_key(sa);
+            if !sa.is_null() {
                 let _ = SafeArrayDestroy(sa);
-                return None;
             }
-            let n = (upper - lower + 1).max(0) as usize;
-            let nums = std::slice::from_raw_parts(data as *const i32, n);
-            let key = nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(".");
-            let _ = SafeArrayUnaccessData(sa);
-            let _ = SafeArrayDestroy(sa);
-            if key.is_empty() { None } else { Some(key) }
+            key
         }
+    }
+
+    fn cached_runtime_key(el: &IUIAutomationElement) -> Option<String> {
+        unsafe {
+            let mut v = el.GetCachedPropertyValue(UIA_RuntimeIdPropertyId).ok()?;
+            let key = if v.Anonymous.Anonymous.vt == VARENUM(VT_ARRAY.0 | VT_I4.0) {
+                safearray_i32_key(v.Anonymous.Anonymous.Anonymous.parray)
+            } else {
+                None
+            };
+            let _ = VariantClear(&mut v);
+            key
+        }
+    }
+
+    fn rect_to_bounds(r: RECT) -> Option<Bounds> {
+        // an empty rectangle is what UI Automation says for "no position" (and for off-screen elements)
+        let (w, h) = (r.right.checked_sub(r.left)?, r.bottom.checked_sub(r.top)?);
+        (w > 0 && h > 0).then(|| Bounds::new(r.left, r.top, w, h))
     }
 
     const CONNECTION_TIMEOUT_MS: u32 = 2000;
@@ -167,6 +182,12 @@ mod live {
             Some(key)
         }
 
+        fn intern_cached(&self, el: &IUIAutomationElement) -> Option<El> {
+            let key = cached_runtime_key(el).or_else(|| runtime_key(el))?;
+            self.cache.lock().unwrap_or_else(|p| p.into_inner()).insert(key.clone(), el.clone());
+            Some(key)
+        }
+
         fn element(&self, el: &El) -> Option<IUIAutomationElement> {
             self.cache.lock().unwrap_or_else(|p| p.into_inner()).get(el).cloned()
         }
@@ -182,22 +203,133 @@ mod live {
             }
             out
         }
+
+        // NOT verified outside CI: `FindAllBuildCache` is exercised only by the `windows-uia` job.
+        fn find_windows_cached(&self, app: &str) -> Result<Vec<IUIAutomationElement>, ErrorCode> {
+            let root = unsafe { self.auto.GetRootElement() }.map_err(unavailable)?;
+            let cond = unsafe { self.auto.ControlViewCondition() }.map_err(unavailable)?;
+            let req = unsafe { self.auto.CreateCacheRequest() }.map_err(unavailable)?;
+            unsafe {
+                req.SetTreeScope(TreeScope_Element).map_err(unavailable)?;
+                req.AddProperty(UIA_ProcessIdPropertyId).map_err(unavailable)?;
+                req.AddProperty(UIA_ControlTypePropertyId).map_err(unavailable)?;
+                req.AddProperty(UIA_RuntimeIdPropertyId).map_err(unavailable)?;
+            }
+            let arr = unsafe { root.FindAllBuildCache(TreeScope_Children, &cond, &req) }.map_err(unavailable)?;
+            let len = unsafe { arr.Length() }.map_err(unavailable)?;
+            let mut out = Vec::new();
+            for i in 0..len {
+                let Ok(el) = (unsafe { arr.GetElement(i) }) else { continue };
+                let pid = unsafe { el.CachedProcessId() }.unwrap_or(0);
+                if process_name(pid).as_deref() != Some(app) {
+                    continue;
+                }
+                let kind = unsafe { el.CachedControlType() }.map(|id| id.0 as u32).unwrap_or(0);
+                if kind == WINDOW {
+                    out.push(el);
+                }
+            }
+            Ok(out)
+        }
+
+        fn subtree_cache_request(&self) -> Result<IUIAutomationCacheRequest, ErrorCode> {
+            let req = unsafe { self.auto.CreateCacheRequest() }.map_err(unavailable)?;
+            let cond = unsafe { self.auto.ControlViewCondition() }.map_err(unavailable)?;
+            unsafe {
+                req.SetTreeScope(TreeScope_Subtree).map_err(unavailable)?;
+                req.SetTreeFilter(&cond).map_err(unavailable)?;
+                for prop in [
+                    UIA_RuntimeIdPropertyId,
+                    UIA_ControlTypePropertyId,
+                    UIA_NamePropertyId,
+                    UIA_AutomationIdPropertyId,
+                    UIA_BoundingRectanglePropertyId,
+                    UIA_IsPasswordPropertyId,
+                    UIA_IsOffscreenPropertyId,
+                    UIA_FrameworkIdPropertyId,
+                    UIA_NativeWindowHandlePropertyId,
+                    UIA_ValueValuePropertyId,
+                    UIA_IsValuePatternAvailablePropertyId,
+                    UIA_ToggleToggleStatePropertyId,
+                ] {
+                    req.AddProperty(prop).map_err(unavailable)?;
+                }
+                req.AddPattern(UIA_ValuePatternId).map_err(unavailable)?;
+                req.AddPattern(UIA_TogglePatternId).map_err(unavailable)?;
+            }
+            Ok(req)
+        }
+
+        // NOT verified outside CI: reads only cached properties and `GetCachedChildren` populated
+        // by `BuildUpdatedCache`.
+        fn read_cached_node(&self, el: &IUIAutomationElement, depth: usize) -> Result<Option<CachedTree>, ErrorCode> {
+            let Some(key) = self.intern_cached(el) else { return Ok(None) };
+            let is_offscreen = match unsafe { el.CachedIsOffscreen() } {
+                Ok(v) => Some(v.as_bool()),
+                Err(_) => None,
+            };
+            let bounds = unsafe { el.CachedBoundingRectangle() }.ok().and_then(rect_to_bounds);
+            let control_type = unsafe { el.CachedControlType() }.map(|id| id.0 as u32).unwrap_or(0);
+            let is_multiline = hwnd_is_multiline(control_type, unsafe { el.CachedNativeWindowHandle() }.unwrap_or_default());
+            let name = unsafe { el.CachedName() }.ok().map(|b| String::from_utf16_lossy(&b)).unwrap_or_default();
+            let is_password = unsafe { el.CachedIsPassword() }.ok().is_some_and(|v| v.as_bool());
+            // SECURITY: never read ValuePattern or CachedValue for a password field.
+            let (can_value, value) = if is_password {
+                (false, None)
+            } else if let Ok(p) = unsafe { el.GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) } {
+                let val = unsafe { p.CachedValue() }.ok().map(|b| String::from_utf16_lossy(&b));
+                (true, val)
+            } else {
+                (false, None)
+            };
+            let mut children = Vec::new();
+            let mut child_count = 0usize;
+            if is_offscreen != Some(true) {
+                let kids = unsafe { el.GetCachedChildren() }.map_err(unavailable)?;
+                let n = unsafe { kids.Length() }.map_err(unavailable)?.max(0) as usize;
+                child_count = n;
+                if depth < MAX_DEPTH {
+                    for i in 0..n as i32 {
+                        let child = unsafe { kids.GetElement(i) }.map_err(unavailable)?;
+                        if let Some(node) = self.read_cached_node(&child, depth + 1)? {
+                            children.push(node);
+                        }
+                    }
+                    child_count = children.len();
+                }
+            }
+            Ok(Some(CachedTree {
+                el: key,
+                name,
+                control_type,
+                is_offscreen,
+                bounds,
+                is_password,
+                is_multiline,
+                can_value,
+                value,
+                children,
+                child_count,
+            }))
+        }
     }
 
-    fn multiline(el: &IUIAutomationElement) -> bool {
-        let control = control_id(el);
+    fn hwnd_is_multiline(control: u32, hwnd: HWND) -> bool {
         if control == roles::DOCUMENT {
             return true;
         }
         if control != roles::EDIT {
             return false;
         }
-        let hwnd = unsafe { el.CurrentNativeWindowHandle() }.unwrap_or_default();
         if hwnd.is_invalid() {
             return false;
         }
         let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
         style & ES_MULTILINE != 0
+    }
+
+    fn multiline(el: &IUIAutomationElement) -> bool {
+        hwnd_is_multiline(control_id(el), unsafe { el.CurrentNativeWindowHandle() }.unwrap_or_default())
     }
 
     impl Uia for Bus {
@@ -217,6 +349,25 @@ mod live {
                 }
                 if let Some(key) = self.intern(&el) {
                     out.push(key);
+                }
+            }
+            Ok(out)
+        }
+
+        // NOT verified outside CI: UI Automation `CacheRequest` (`FindAllBuildCache` +
+        // `BuildUpdatedCache`) is exercised only by the `windows-uia` job.
+        fn cached_windows(&self, app: &str) -> Result<Vec<CachedTree>, ErrorCode> {
+            self.trim_cache();
+            let windows = self.find_windows_cached(app)?;
+            if windows.is_empty() {
+                return Ok(Vec::new());
+            }
+            let req = self.subtree_cache_request()?;
+            let mut out = Vec::with_capacity(windows.len());
+            for w in windows {
+                let cached = unsafe { w.BuildUpdatedCache(&req) }.map_err(unavailable)?;
+                if let Some(tree) = self.read_cached_node(&cached, 1)? {
+                    out.push(tree);
                 }
             }
             Ok(out)
@@ -260,9 +411,7 @@ mod live {
         // NOT verified outside CI: only the `windows-uia` job's real session exercises this read.
         fn bounds(&self, el: &El) -> Option<Bounds> {
             let r = unsafe { self.element(el)?.CurrentBoundingRectangle() }.ok()?;
-            // an empty rectangle is what UI Automation says for "no position" (and for off-screen elements)
-            let (w, h) = (r.right.checked_sub(r.left)?, r.bottom.checked_sub(r.top)?);
-            (w > 0 && h > 0).then(|| Bounds::new(r.left, r.top, w, h))
+            rect_to_bounds(r)
         }
 
         fn is_password(&self, el: &El) -> bool {
@@ -802,6 +951,7 @@ mod live {
 
     impl Uia for LazyBus {
         fn windows(&self, app: &str) -> Result<Vec<El>, ErrorCode> { self.bus()?.windows(app) }
+        fn cached_windows(&self, app: &str) -> Result<Vec<CachedTree>, ErrorCode> { self.bus()?.cached_windows(app) }
         fn app_names(&self) -> Result<Vec<String>, ErrorCode> { self.bus()?.app_names() }
         fn name(&self, el: &El) -> Option<String> { self.bus().ok()?.name(el) }
         fn control_type(&self, el: &El) -> u32 { self.bus().map(|b| b.control_type(el)).unwrap_or(0) }

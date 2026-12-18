@@ -28,12 +28,33 @@ pub struct RawEvent {
 /// Called from the bus's own thread for every raw event of one application.
 pub type RawSink = Box<dyn Fn(RawEvent) + Send + Sync>;
 
+/// One accessible element returned in bulk by `org.a11y.atspi.Cache.GetItems`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedItem {
+    pub el: El,
+    pub parent: El,
+    pub index_in_parent: i32,
+    pub child_count: i32,
+    /// Short interface names, e.g. `"Text"`, `"Component"`, `"Action"`.
+    pub interfaces: Vec<String>,
+    pub name: String,
+    pub role_name: String,
+    pub states: Vec<u32>,
+    /// Screen bounds if the cache carries them (`None` from standard AT-SPI `Cache.GetItems`).
+    pub bounds: Option<Bounds>,
+}
+
 /// The questions we ask the accessibility bus. Everything is by element; failures to answer a
 /// question about one element (it vanished, the app is busy) come back as `None`/empty, not as a
 /// reason to abandon the whole tree.
 pub trait A11y: Send + Sync {
     /// Applications registered with the accessibility registry.
     fn applications(&self) -> Result<Vec<El>, ErrorCode>;
+    /// Bulk-read every cached accessible item of the application at `root`
+    /// (`org.a11y.atspi.Cache.GetItems`). `Unsupported` when the application has no cache interface.
+    fn cache_items(&self, _root: &El) -> Result<Vec<CachedItem>, ErrorCode> {
+        Err(ErrorCode::Unsupported)
+    }
     fn name(&self, el: &El) -> Option<String>;
     fn role_name(&self, el: &El) -> Option<String>;
     fn states(&self, el: &El) -> Vec<u32>;
@@ -142,16 +163,23 @@ impl<B: A11y> AtspiPlatform<B> {
         Ok(el)
     }
 
-    /// Read the tree. With `prune` (the compact view) what is outside the window, or scrolled out of a
-    /// scroll area, is not read at all: it costs no node budget, and its parent counts it in `collapsed`.
-    /// Cost of geometry: one extra D-Bus call (`GetExtents`) for every element that is read, and none for
-    /// the ones skipped as not showing.
+    /// Read the tree. Tries `org.a11y.atspi.Cache.GetItems` first (one call for the whole
+    /// application), falling back to per-node calls when the cache is absent, fails, or is
+    /// incomplete for a node. With `prune` (the compact view) what is outside the window, or
+    /// scrolled out of a scroll area, is not read at all: it costs no node budget, and its parent
+    /// counts it in `collapsed`.
     fn read(&self, app: &str, prune: bool) -> Result<Node, ErrorCode> {
         let root = self.app_root(app)?;
         let mut budget = MAX_NODES;
-        // `build` numbers each child by its index among *all* of its parent's children on the bus,
+        let cache = self
+            .a11y
+            .cache_items(&root)
+            .ok()
+            .map(TreeCache::new)
+            .filter(|c| c.by_el.contains_key(&root));
+        // `build_node` numbers each child by its index among *all* of its parent's children on the bus,
         // including ones it then hides, so ids resolve by position even with gaps.
-        match self.build(&root, String::new(), 0, &mut budget, prune.then_some(None)) {
+        match self.build_node(&root, String::new(), 0, &mut budget, prune.then_some(None), cache.as_ref()) {
             Read::Node(n) => Ok(n),
             _ => Err(ErrorCode::NotFound),
         }
@@ -159,15 +187,30 @@ impl<B: A11y> AtspiPlatform<B> {
 
     /// `clip`: `None` reads everything; `Some(area)` skips what lies outside `area` (itself `None` until a
     /// window sets it).
-    fn build(&self, el: &El, id: String, depth: usize, budget: &mut usize, clip: Option<Option<Bounds>>) -> Read {
-        let states = self.a11y.states(el);
+    fn build_node(
+        &self,
+        el: &El,
+        id: String,
+        depth: usize,
+        budget: &mut usize,
+        clip: Option<Option<Bounds>>,
+        cache: Option<&TreeCache>,
+    ) -> Read {
+        let cached = cache.and_then(|c| c.by_el.get(el));
+        let (states, role_name) = match cached {
+            Some(it) => (it.states.clone(), it.role_name.clone()),
+            None => (self.a11y.states(el), self.a11y.role_name(el).unwrap_or_default()),
+        };
         // Anything not on screen (closed menus, hidden panes) is out of the agent's view. Some
         // toolkits report no state at all; then we cannot tell, and keep the element.
-        let role_name = self.a11y.role_name(el).unwrap_or_default();
         if !visible(&role_name, &states) {
             return Read::NotShowing;
         }
-        let bounds = self.a11y.bounds(el);
+        let bounds = match cached {
+            Some(it) if it.bounds.is_some() => it.bounds.filter(Bounds::has_area),
+            Some(it) if !it.interfaces.is_empty() && !it.interfaces.iter().any(|i| i == "Component") => None,
+            _ => self.a11y.bounds(el),
+        };
         // the windows themselves are never skipped; below them, what is outside the visible area is
         if depth > 1 && clip.is_some_and(|c| off_screen(bounds, c)) {
             return Read::ScrolledOut;
@@ -176,26 +219,43 @@ impl<B: A11y> AtspiPlatform<B> {
         let role = ax_role(&role_name, has_state(&states, STATE_MULTI_LINE));
         let child_clip = clip.map(|c| clip_for_children(depth, role, bounds, c));
         // only text fields need to know whether they implement `Text`: one call fewer for every other node
-        let ifaces = if matches!(role, "AXTextField" | "AXTextArea") { self.a11y.interfaces(el) } else { vec![] };
+        let owned_ifaces;
+        let ifaces: &[String] = match cached {
+            Some(it) => &it.interfaces,
+            None if matches!(role, "AXTextField" | "AXTextArea") => {
+                owned_ifaces = self.a11y.interfaces(el);
+                &owned_ifaces
+            }
+            None => &[],
+        };
         let mut node = Node::new(id.clone(), role);
         node.bounds = bounds;
-        node.title = self.a11y.name(el).unwrap_or_default();
+        node.title = match cached {
+            Some(it) => it.name.clone(),
+            None => self.a11y.name(el).unwrap_or_default(),
+        };
         node.value = match role_name.as_str() {
             "check box" | "radio button" | "toggle button" | "check menu item" | "radio menu item" => {
                 Some(has_state(&states, STATE_CHECKED).to_string())
             }
-            _ => readable_text(&*self.a11y, el, &role_name, role, &ifaces),
+            _ => readable_text(&*self.a11y, el, &role_name, role, ifaces),
         };
-        let kids = self.a11y.children(el).unwrap_or_default();
         if depth >= MAX_DEPTH {
-            node.collapsed = kids.len(); // at least this many: what is below was not read
+            node.collapsed = match cache.and_then(|c| c.child_count_if_trusted(el)) {
+                Some(n) => n,
+                None => self.a11y.children(el).unwrap_or_default().len(), // at least this many: what is below was not read
+            };
         } else {
+            let kids = match cache.and_then(|c| c.children_if_trusted(el)) {
+                Some(k) => k,
+                None => self.a11y.children(el).unwrap_or_default(),
+            };
             for (i, c) in kids.iter().enumerate() {
                 if *budget == 0 {
                     node.collapsed += kids.len() - i; // siblings cut by the node budget
                     break;
                 }
-                match self.build(c, child_id(&id, i), depth + 1, budget, child_clip) {
+                match self.build_node(c, child_id(&id, i), depth + 1, budget, child_clip, cache) {
                     Read::Node(n) => node.children.push(n),
                     Read::ScrolledOut => node.collapsed += 1,
                     Read::NotShowing => {} // left out silently, as before
@@ -203,6 +263,64 @@ impl<B: A11y> AtspiPlatform<B> {
             }
         }
         Read::Node(node)
+    }
+}
+
+/// Indexed view of `Cache.GetItems` for one application. A parent whose cached children match
+/// its `child_count` with contiguous `0..n` indices is served from memory; any mismatch falls
+/// back to `A11y::children` for that parent.
+struct TreeCache {
+    by_el: std::collections::HashMap<El, CachedItem>,
+    by_parent: std::collections::HashMap<El, Vec<El>>,
+    inconsistent: std::collections::HashSet<El>,
+}
+
+impl TreeCache {
+    fn new(items: Vec<CachedItem>) -> Self {
+        use std::collections::{HashMap, HashSet};
+        let mut by_el = HashMap::with_capacity(items.len());
+        let mut grouped: HashMap<El, Vec<(i32, El)>> = HashMap::new();
+        for it in items {
+            grouped.entry(it.parent.clone()).or_default().push((it.index_in_parent, it.el.clone()));
+            by_el.insert(it.el.clone(), it);
+        }
+        let mut by_parent = HashMap::new();
+        let mut inconsistent = HashSet::new();
+        for (parent, mut kids) in grouped {
+            let expected = by_el.get(&parent).map(|p| p.child_count);
+            if let Some(count) = expected.filter(|&c| c >= 0 && kids.len() == c as usize) {
+                kids.sort_by_key(|(idx, _)| *idx);
+                if kids.iter().enumerate().all(|(i, (idx, _))| *idx == i as i32) {
+                    let _ = count;
+                    by_parent.insert(parent, kids.into_iter().map(|(_, el)| el).collect());
+                    continue;
+                }
+            }
+            inconsistent.insert(parent);
+        }
+        Self { by_el, by_parent, inconsistent }
+    }
+
+    fn child_count_if_trusted(&self, el: &El) -> Option<usize> {
+        let it = self.by_el.get(el)?;
+        if it.child_count < 0 || self.inconsistent.contains(el) {
+            return None;
+        }
+        if it.child_count == 0 {
+            return Some(0);
+        }
+        self.by_parent.get(el).map(Vec::len)
+    }
+
+    fn children_if_trusted(&self, el: &El) -> Option<Vec<El>> {
+        let it = self.by_el.get(el)?;
+        if it.child_count < 0 || self.inconsistent.contains(el) {
+            return None;
+        }
+        if it.child_count == 0 {
+            return Some(Vec::new());
+        }
+        self.by_parent.get(el).cloned()
     }
 }
 
@@ -481,6 +599,13 @@ pub mod mock {
         pub refuse_watch: bool,
         /// How many times `bounds` was asked, so a test can pin the cost of geometry.
         pub extents_calls: std::sync::atomic::AtomicUsize,
+        /// Total D-Bus-equivalent calls made to this mock (`applications`, `cache_items`, `name`,
+        /// `role_name`, `states`, `interfaces`, `children`, `text`, `char_count`, `bounds`).
+        pub bus_calls: std::sync::atomic::AtomicUsize,
+        /// Make `cache_items` fail (as for an app with no `org.a11y.atspi.Cache` interface).
+        pub fail_cache: bool,
+        /// Truncate `cache_items` to at most this many entries (simulates a partial/mid-way failure).
+        pub partial_cache_limit: Option<usize>,
         pub session: Session,
         /// The program each process id runs.
         pub processes: Vec<(u32, String)>,
@@ -522,6 +647,9 @@ pub mod mock {
                 watchers: Default::default(),
                 refuse_watch: false,
                 extents_calls: Default::default(),
+                bus_calls: Default::default(),
+                fail_cache: false,
+                partial_cache_limit: None,
                 session: Session::X11,
                 infos: vec![],
                 processes: vec![],
@@ -572,17 +700,72 @@ pub mod mock {
 
     impl Mock {
         pub fn item(&self, el: &El) -> Option<Item> { self.items.lock().unwrap().get(idx(el)).cloned() }
+        pub fn calls(&self) -> usize { self.bus_calls.load(std::sync::atomic::Ordering::Relaxed) }
+        pub fn reset_calls(&self) {
+            self.bus_calls.store(0, std::sync::atomic::Ordering::Relaxed);
+            self.extents_calls.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn count(&self) { self.bus_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
     }
 
     impl A11y for Mock {
-        fn applications(&self) -> Result<Vec<El>, ErrorCode> { Ok(self.apps.iter().copied().chain(self.started.lock().unwrap().iter().copied()).map(el).collect()) }
-        fn name(&self, e: &El) -> Option<String> { self.item(e).map(|i| i.name) }
-        fn role_name(&self, e: &El) -> Option<String> { self.item(e).map(|i| i.role) }
-        fn states(&self, e: &El) -> Vec<u32> { self.item(e).map(|i| i.states).unwrap_or_default() }
-        fn interfaces(&self, e: &El) -> Vec<String> { self.item(e).map(|i| i.ifaces).unwrap_or_default() }
-        fn children(&self, e: &El) -> Result<Vec<El>, ErrorCode> { Ok(self.item(e).ok_or(ErrorCode::NotFound)?.children.into_iter().map(el).collect()) }
-        fn text(&self, e: &El) -> Option<String> { self.item(e).and_then(|i| i.text) }
-        fn char_count(&self, e: &El) -> Option<i32> { self.item(e).and_then(|i| i.text).map(|t| t.chars().count() as i32) }
+        fn applications(&self) -> Result<Vec<El>, ErrorCode> {
+            self.count();
+            Ok(self.apps.iter().copied().chain(self.started.lock().unwrap().iter().copied()).map(el).collect())
+        }
+        fn cache_items(&self, root: &El) -> Result<Vec<CachedItem>, ErrorCode> {
+            self.count();
+            if self.fail_cache {
+                return Err(ErrorCode::Unsupported);
+            }
+            let items = self.items.lock().unwrap();
+            let root_idx = idx(root);
+            if items.get(root_idx).is_none() {
+                return Err(ErrorCode::NotFound);
+            }
+            let mut out = Vec::new();
+            let mut visited = std::collections::HashSet::new();
+            fn walk(
+                items: &[Item],
+                cur: usize,
+                parent: El,
+                index_in_parent: i32,
+                out: &mut Vec<CachedItem>,
+                visited: &mut std::collections::HashSet<usize>,
+            ) {
+                if !visited.insert(cur) {
+                    return;
+                }
+                let Some(it) = items.get(cur) else { return };
+                let cur_el = el(cur);
+                out.push(CachedItem {
+                    el: cur_el.clone(),
+                    parent,
+                    index_in_parent,
+                    child_count: it.children.len() as i32,
+                    interfaces: it.ifaces.clone(),
+                    name: it.name.clone(),
+                    role_name: it.role.clone(),
+                    states: it.states.clone(),
+                    bounds: None,
+                });
+                for (i, &kid) in it.children.iter().enumerate() {
+                    walk(items, kid, cur_el.clone(), i as i32, out, visited);
+                }
+            }
+            walk(&items, root_idx, ("bus".into(), "/org/a11y/atspi/null".into()), 0, &mut out, &mut visited);
+            if let Some(limit) = self.partial_cache_limit {
+                out.truncate(limit);
+            }
+            Ok(out)
+        }
+        fn name(&self, e: &El) -> Option<String> { self.count(); self.item(e).map(|i| i.name) }
+        fn role_name(&self, e: &El) -> Option<String> { self.count(); self.item(e).map(|i| i.role) }
+        fn states(&self, e: &El) -> Vec<u32> { self.count(); self.item(e).map(|i| i.states).unwrap_or_default() }
+        fn interfaces(&self, e: &El) -> Vec<String> { self.count(); self.item(e).map(|i| i.ifaces).unwrap_or_default() }
+        fn children(&self, e: &El) -> Result<Vec<El>, ErrorCode> { self.count(); Ok(self.item(e).ok_or(ErrorCode::NotFound)?.children.into_iter().map(el).collect()) }
+        fn text(&self, e: &El) -> Option<String> { self.count(); self.item(e).and_then(|i| i.text) }
+        fn char_count(&self, e: &El) -> Option<i32> { self.count(); self.item(e).and_then(|i| i.text).map(|t| t.chars().count() as i32) }
         fn insert_text(&self, e: &El, at: i32, text: &str) -> Result<bool, ErrorCode> {
             if self.swallow_inserts { return Ok(true); }
             let mut items = self.items.lock().unwrap();
@@ -597,6 +780,7 @@ pub mod mock {
             Ok(true)
         }
         fn bounds(&self, e: &El) -> Option<Bounds> {
+            self.count();
             self.extents_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // like the real bus: no area (or no `Component`) is "not known"
             self.item(e).and_then(|i| i.extents).filter(Bounds::has_area)
@@ -1042,5 +1226,132 @@ mod tests {
         assert_eq!(depth, MAX_DEPTH + 1 - 1, "stopped at the depth limit");
         assert_eq!(n.collapsed, 1, "and the last node says something is below it, so the cut is not silent");
         assert_eq!(t.collapsed, 0, "nodes that were fully read say nothing");
+    }
+
+    fn tree_with_n_elements(total: usize) -> Mock {
+        assert!(total >= 5);
+        let child_count = total - 2;
+        let kids: Vec<usize> = (2..2 + child_count).collect();
+        let acc = vec!["Accessible".to_string()];
+        let mut items = vec![
+            Item { name: "Big".into(), role: "application".into(), ifaces: acc.clone(), children: vec![1], ..Default::default() },
+            Item { ifaces: acc.clone(), ..item("Win", "frame", &kids) },
+        ];
+        for i in 0..child_count {
+            let it = match i % 5 {
+                0 => Item {
+                    states: bits(&[STATE_SHOWING, STATE_CHECKED]),
+                    ifaces: acc.clone(),
+                    ..item(&format!("chk{i}"), "check box", &[])
+                },
+                1 => Item {
+                    states: bits(&[STATE_SHOWING, STATE_EDITABLE]),
+                    ifaces: vec!["Accessible".into(), "Text".into()],
+                    text: Some("not-a-secret".into()),
+                    ..item(&format!("pw{i}"), "password text", &[])
+                },
+                2 if i % 10 == 2 => Item {
+                    states: bits(&[]),
+                    ifaces: acc.clone(),
+                    ..item(&format!("hidden{i}"), "label", &[])
+                },
+                _ => Item { ifaces: acc.clone(), ..item(&format!("btn{i}"), "push button", &[]) },
+            };
+            items.push(it);
+        }
+        Mock::new(items, vec![0])
+    }
+
+    #[test]
+    fn cached_tree_read_uses_constant_bus_calls_for_300_elements() {
+        let small = AtspiPlatform::new(tree_with_n_elements(30));
+        let small_tree = small.tree("Big").unwrap();
+        let small_calls = small.a11y.calls();
+
+        let big = AtspiPlatform::new(tree_with_n_elements(300));
+        let big_tree = big.tree("Big").unwrap();
+        let big_calls = big.a11y.calls();
+
+        assert!(big_calls <= 10, "expected <= 10 bus calls for 300 elements, got {big_calls}");
+        assert_eq!(small_calls, big_calls, "call count must not grow with node count");
+        assert!(big_tree.count() > 250);
+        assert!(big_tree.find("AXTextField", Some("pw1")).unwrap().value.is_none());
+        assert!(small_tree.find("AXTextField", Some("pw1")).unwrap().value.is_none());
+
+        let mut uncached_mock = tree_with_n_elements(300);
+        uncached_mock.fail_cache = true;
+        let uncached = AtspiPlatform::new(uncached_mock);
+        let fallback_tree = uncached.tree("Big").unwrap();
+        let uncached_calls = uncached.a11y.calls();
+        assert!(uncached_calls > 1000, "uncached path makes O(nodes) calls ({uncached_calls})");
+        assert_eq!(big_tree, fallback_tree, "cached and uncached trees must match");
+    }
+
+    fn assert_equivalent_trees(make: impl Fn() -> Mock, app_name: &str) {
+        let cached = AtspiPlatform::new(make());
+        let mut no_cache = make();
+        no_cache.fail_cache = true;
+        let uncached = AtspiPlatform::new(no_cache);
+        let mut partial_cache = make();
+        partial_cache.partial_cache_limit = Some(4);
+        let partial = AtspiPlatform::new(partial_cache);
+
+        for menus in [false, true] {
+            let tc = cached.tree_view(app_name, menus).unwrap();
+            let tu = uncached.tree_view(app_name, menus).unwrap();
+            let tp = partial.tree_view(app_name, menus).unwrap();
+            assert_eq!(tc, tu, "cached vs uncached (menus={menus})");
+            assert_eq!(tp, tu, "partial cache fallback vs uncached (menus={menus})");
+            assert!(tc.find("AXTextField", Some("Password")).is_none_or(|n| n.value.is_none()));
+            assert!(tp.find("AXTextField", Some("Password")).is_none_or(|n| n.value.is_none()));
+        }
+        assert_eq!(cached.tree(app_name).unwrap(), uncached.tree(app_name).unwrap());
+        assert_eq!(partial.tree(app_name).unwrap(), uncached.tree(app_name).unwrap());
+    }
+
+    #[test]
+    fn cached_and_fallback_paths_produce_identical_trees() {
+        assert_equivalent_trees(app, "Gedit");
+        assert_equivalent_trees(|| {
+            let label = |name: &str, y: i32| at(item(name, "label", &[]), 10, y, 100, 20);
+            let items = vec![
+                Item { name: "Geo".into(), role: "application".into(), children: vec![1, 11], ..Default::default() },
+                at(item("Win", "frame", &[2, 8, 9, 10]), 0, 0, 800, 600),
+                at(item("Files", "scroll pane", &[3]), 0, 100, 400, 200),
+                at(item("List", "list", &[4, 5, 6, 7]), 0, -1000, 400, 5000),
+                label("in view", 110),
+                label("in view too", 250),
+                label("below", 400),
+                label("above", -500),
+                label("Footer", 560),
+                label("Beyond", 900),
+                item("Unplaced", "label", &[]),
+                at(item("Far", "frame", &[]), 5000, 5000, 300, 300),
+            ];
+            Mock::new(items, vec![0])
+        }, "Geo");
+        assert_equivalent_trees(|| {
+            let mut items = vec![Item { name: "Deep".into(), role: "application".into(), children: vec![1], ..Default::default() }];
+            for i in 1..=30 { items.push(item(&format!("n{i}"), "panel", &[])); }
+            for i in 1..30 { items.get_mut(i).unwrap().children = vec![i + 1]; }
+            Mock::new(items, vec![0])
+        }, "Deep");
+        assert_equivalent_trees(|| {
+            let mut items = vec![
+                Item { name: "Rich".into(), role: "application".into(), children: vec![1], ..Default::default() },
+                item("Main", "frame", &[2, 3, 4, 5, 6]),
+                Item { states: bits(&[STATE_SHOWING, STATE_CHECKED]), ..item("Agree", "check box", &[]) },
+                Item { states: bits(&[STATE_SHOWING, STATE_EDITABLE]), ifaces: vec!["Text".into()], text: Some("hello".into()), ..item("Input", "entry", &[]) },
+                Item { states: bits(&[STATE_SHOWING, STATE_EDITABLE]), ifaces: vec!["Text".into()], text: Some("visible-text-1".into()), ..item("Hidden", "password text", &[]) },
+                Item { states: bits(&[]), children: vec![7], ..item("HiddenPanel", "panel", &[7]) },
+                item("VisibleLeaf", "label", &[]),
+                item("HiddenChild", "label", &[]),
+            ];
+            // also include a checkbox unchecked
+            items[1].children.push(8);
+            items.push(item("OptOut", "toggle button", &[]));
+            Mock::new(items, vec![0])
+        }, "Rich");
+        assert_equivalent_trees(|| tree_with_n_elements(MAX_NODES + 50), "Big");
     }
 }

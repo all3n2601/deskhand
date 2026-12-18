@@ -1,6 +1,7 @@
 //! The real accessibility bus: AT-SPI over D-Bus, with zbus's blocking API.
 use crate::input::{data_dirs, entry_paths, input_note, parse_desktop_entry, parse_xprintidle, session_from_env, EntryInfo, Session};
-use crate::model::{A11y, AtspiPlatform, El, RawEvent, RawSink, ValueRange};
+use crate::model::{A11y, AtspiPlatform, CachedItem, El, RawEvent, RawSink, ValueRange};
+use crate::roles::role_name_from_id;
 use deskhand_core::{Bounds, Check, ErrorCode};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +31,26 @@ trait Accessible {
     fn get_interfaces(&self) -> zbus::Result<Vec<String>>;
     #[zbus(property)]
     fn name(&self) -> zbus::Result<String>;
+}
+
+/// One entry returned by `org.a11y.atspi.Cache.GetItems`:
+/// `((so)(so)(so)iiassusau)` = (object, app, parent, index_in_parent, child_count, interfaces, name, role, description, states).
+type RawCacheItem = (
+    (String, OwnedObjectPath),
+    (String, OwnedObjectPath),
+    (String, OwnedObjectPath),
+    i32,
+    i32,
+    Vec<String>,
+    String,
+    u32,
+    String,
+    Vec<u32>,
+);
+
+#[proxy(interface = "org.a11y.atspi.Cache", assume_defaults = false)]
+trait Cache {
+    fn get_items(&self) -> zbus::Result<Vec<RawCacheItem>>;
 }
 
 #[proxy(interface = "org.a11y.atspi.Text", assume_defaults = false)]
@@ -109,6 +130,7 @@ fn has_tool(program: &str) -> bool {
 }
 
 const REGISTRY: (&str, &str) = ("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root");
+const CACHE_PATH: &str = "/org/a11y/atspi/cache";
 
 /// A live connection to the accessibility bus.
 pub struct Bus {
@@ -216,6 +238,38 @@ impl A11y for Bus {
     fn applications(&self) -> Result<Vec<El>, ErrorCode> {
         let root = (REGISTRY.0.to_string(), REGISTRY.1.to_string());
         self.children(&root)
+    }
+
+    // NOT verified outside CI: `org.a11y.atspi.Cache.GetItems` is exercised only by the
+    // `linux-atspi` CI job against a real accessibility bus.
+    fn cache_items(&self, root: &El) -> Result<Vec<CachedItem>, ErrorCode> {
+        let proxy = CacheProxyBlocking::builder(&self.conn)
+            .cache_properties(CacheProperties::No)
+            .destination(root.0.clone())
+            .map_err(unavailable)?
+            .path(CACHE_PATH)
+            .map_err(unavailable)?
+            .build()
+            .map_err(unavailable)?;
+        let raw = proxy.get_items().map_err(unavailable)?;
+        Ok(raw
+            .into_iter()
+            .map(|(obj, _app, parent, index_in_parent, child_count, ifaces, name, role, _desc, states)| {
+                let bus = if obj.0.is_empty() { root.0.clone() } else { obj.0 };
+                let pbus = if parent.0.is_empty() { root.0.clone() } else { parent.0 };
+                CachedItem {
+                    el: (bus, obj.1.to_string()),
+                    parent: (pbus, parent.1.to_string()),
+                    index_in_parent,
+                    child_count,
+                    interfaces: ifaces.into_iter().filter_map(|i| i.rsplit('.').next().map(String::from)).collect(),
+                    name,
+                    role_name: role_name_from_id(role).to_string(),
+                    states,
+                    bounds: None,
+                }
+            })
+            .collect())
     }
 
     fn name(&self, el: &El) -> Option<String> { self.accessible(el)?.name().ok() }
@@ -438,6 +492,7 @@ impl LazyBus {
 
 impl A11y for LazyBus {
     fn applications(&self) -> Result<Vec<El>, ErrorCode> { self.bus()?.applications() }
+    fn cache_items(&self, root: &El) -> Result<Vec<CachedItem>, ErrorCode> { self.bus()?.cache_items(root) }
     fn name(&self, el: &El) -> Option<String> { self.bus().ok()?.name(el) }
     fn role_name(&self, el: &El) -> Option<String> { self.bus().ok()?.role_name(el) }
     fn states(&self, el: &El) -> Vec<u32> { self.bus().map(|b| b.states(el)).unwrap_or_default() }

@@ -7,7 +7,7 @@ use crate::{Backend, Caps, Opts, Subject, APP};
 use deskhand_core::{Bounds, Check, ErrorCode};
 use deskhand_platform_linux::input::Session;
 use deskhand_platform_linux::model::mock::{bits, clear_bit, Item, Mock};
-use deskhand_platform_linux::model::{A11y, AtspiPlatform, El, RawSink, ValueRange};
+use deskhand_platform_linux::model::{A11y, AtspiPlatform, CachedItem, El, RawSink, ValueRange};
 use deskhand_platform_linux::roles::{STATE_ACTIVE, STATE_CHECKED, STATE_EDITABLE, STATE_FOCUSED, STATE_MULTI_LINE, STATE_SHOWING};
 use std::time::Duration;
 
@@ -21,6 +21,7 @@ pub struct Toggling(pub Mock);
 
 impl A11y for Toggling {
     fn applications(&self) -> Result<Vec<El>, ErrorCode> { self.0.applications() }
+    fn cache_items(&self, root: &El) -> Result<Vec<CachedItem>, ErrorCode> { self.0.cache_items(root) }
     fn name(&self, el: &El) -> Option<String> { self.0.name(el) }
     fn role_name(&self, el: &El) -> Option<String> { self.0.role_name(el) }
     fn states(&self, el: &El) -> Vec<u32> { self.0.states(el) }
