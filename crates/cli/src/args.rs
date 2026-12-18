@@ -17,6 +17,8 @@ pub enum Command {
     /// `browser install` / `browser uninstall`
     Browser { install: bool },
     Replay { file: String },
+    /// `view <trace.jsonl|audit.jsonl> [--out file.html] [--include-text]`
+    View { file: String },
     /// `doctor [--fix]`: `--fix` opens the System Settings pane for each failing permission (macOS).
     Doctor { fix: bool },
     /// Lift a user stop (Escape twice) on the running daemon.
@@ -107,6 +109,10 @@ pub struct Cli {
     /// `audit --shadow` / `shadow-report`: summarise the `shadow` events in the audit log.
     pub shadow_report: bool,
     // ---- end taint guard and shadow policy ----
+    /// `view`: output HTML path (default: input basename with `.html`).
+    pub out: Option<String>,
+    /// `view`: keep typed text and element values in the page (default: redact).
+    pub include_text: bool,
 }
 
 impl Cli {
@@ -143,6 +149,7 @@ USAGE:
   deskhand shadow-report [--audit <path>]
   deskhand eval [--json] [--traces <dir>]
   deskhand replay <trace.jsonl>
+  deskhand view <trace.jsonl|audit.jsonl> [--out file.html] [--include-text]
   deskhand doctor [--fix]
   deskhand resume (--daemon | --socket <path>)
   deskhand tree <app> [--json]
@@ -265,6 +272,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut shadow = deskhand_core::ShadowConfig::default();
     let mut shadow_report = false;
     // ---- end taint guard and shadow policy ----
+    let mut out = None;
+    let mut include_text = false;
     let mut pos: Vec<String> = vec![];
 
     let mut it = args.iter();
@@ -342,6 +351,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--fake" => fake = true,
             "--socket" => socket = Some(it.next().ok_or("--socket needs a value")?.clone()),
             "--role" => role = Some(it.next().ok_or("--role needs a value")?.clone()),
+            "--out" => out = Some(it.next().ok_or("--out needs a value")?.clone()),
+            "--include-text" => include_text = true,
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => pos.push(a.clone()),
         }
@@ -369,6 +380,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         Some("mcp") => { need(1, "deskhand mcp [--daemon | --socket <path>]")?; Command::Mcp }
         Some("eval") => { need(1, "deskhand eval [--json] [--traces <dir>]")?; Command::Eval }
         Some("replay") => { need(2, "deskhand replay <trace.jsonl>")?; Command::Replay { file: pos[1].clone() } }
+        Some("view") => { need(2, "deskhand view <trace.jsonl|audit.jsonl> [--out file.html]")?; Command::View { file: pos[1].clone() } }
         Some("audit") => { need(1, "deskhand audit [--audit <path>] [--follow | --verify | --shadow]")?; Command::Audit }
         // the shadow-rule summary: `audit --shadow` by another name (wave 2)
         Some("shadow-report") => { need(1, "deskhand shadow-report [--audit <path>]")?; shadow_report = true; Command::Audit }
@@ -422,6 +434,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if full && !matches!(command, Command::Tree { .. }) {
         return Err("--full only applies to `tree`".into());
     }
+    if (out.is_some() || include_text) && !matches!(command, Command::View { .. }) {
+        return Err("--out and --include-text only apply to `view`".into());
+    }
     if clipboard != deskhand_core::ClipboardMode::Off && !matches!(command, Command::Mcp | Command::Daemon) {
         return Err("--clipboard only applies to `mcp` and `daemon`".into());
     }
@@ -450,7 +465,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, out, include_text };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
     }
@@ -720,6 +735,9 @@ mod tests {
         assert!(c.json);
         assert_eq!(c.traces.as_deref(), Some("/tmp/t"));
         assert_eq!(p("replay run.jsonl").unwrap().command, Command::Replay { file: "run.jsonl".into() });
+        assert_eq!(p("view run.jsonl").unwrap().command, Command::View { file: "run.jsonl".into() });
+        assert!(p("view run.jsonl --out x.html --include-text").unwrap().include_text);
+        assert_eq!(p("view run.jsonl --out x.html").unwrap().out.as_deref(), Some("x.html"));
         assert!(p("replay").is_err());
     }
 
