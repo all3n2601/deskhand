@@ -138,6 +138,17 @@ fn run_named(cli: &Cli, name: &str) -> Result<bool, String> {
             "`{name}` is a project recipe ({path}): it comes with the directory you are in, so it is not run without your say-so. Read it with `deskhand recipe show {name}`, then run it with --trust-project-recipes, or name the directory with --recipe-dir"
         ));
     }
+    // replay refuses a quit unless the person said `--risky allow`, so a recipe, which runs through the same tools, may not
+    // be the road around that: it needs its own say-so. A dry run asks nothing and needs none.
+    if quits(&found.recipe) {
+        if cli.dry_run {
+            eprintln!("note: this recipe has a quit_app step; running it for real needs --allow-quit");
+        } else if !cli.allow_quit {
+            return Err(format!(
+                "`{name}` has a quit_app step: it can lose unsaved work in the app, so it is not run without your say-so. Read it with `deskhand recipe show {name}`, then run it with --allow-quit (or look at what it would do with --dry-run)"
+            ));
+        }
+    }
     let mut params = BTreeMap::new();
     for (k, v) in &cli.params {
         params.insert(k.clone(), v.clone());
@@ -191,6 +202,11 @@ fn run_named(cli: &Cli, name: &str) -> Result<bool, String> {
         println!("{}", result.text);
     }
     Ok(!result.is_error)
+}
+
+/// Whether a recipe asks an app to quit.
+fn quits(r: &Recipe) -> bool {
+    r.steps.iter().any(|s| s.tool == "quit_app")
 }
 
 fn run_on<B: Backend>(

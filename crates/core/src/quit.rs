@@ -39,6 +39,9 @@ pub const HARD_DENY: &[&str] = &[
     "Software Update",
     "Migration Assistant",
     "Disk Utility",
+    "Setup Assistant",
+    "Archive Utility",
+    "Boot Camp Assistant",
     "loginwindow",
     "SystemUIServer",
     "Dock",
@@ -53,12 +56,31 @@ pub const HARD_DENY: &[&str] = &[
     "com.apple.systemuiserver",
     "com.apple.dock",
     "com.apple.WindowServer",
+    "com.apple.SetupAssistant",
+    "com.apple.archiveutility",
+    "com.apple.bootcampassistant",
 ];
+
+/// Families named by a prefix, compared after the same folding: the macOS installers (`Install macOS Sonoma`, whose
+/// bundle identifiers are `com.apple.InstallAssistant.*`). A name is in a family when it is the prefix alone or the prefix
+/// and then a space (or, for an identifier, a dot), so `Install macOSX` and `My Install macOS` are not.
+const HARD_DENY_FAMILIES: &[(&str, char)] =
+    &[("install macos", ' '), ("com.apple.installassistant", '.')];
 
 /// Whether any of these names or identifiers is a system component that is never quit (see `HARD_DENY`).
 pub fn hard_denied(names: &[&str]) -> bool {
     let p = crate::Policy::deny(HARD_DENY.iter().map(|s| (*s).to_string()).collect());
-    !p.allows_names(names, names)
+    if !p.allows_names(names, names) {
+        return true;
+    }
+    names.iter().any(|n| {
+        let f = crate::policy::folded(n);
+        HARD_DENY_FAMILIES.iter().any(|(prefix, sep)| {
+            f == *prefix
+                || f.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with(*sep))
+        })
+    })
 }
 
 /// What a refusal for a system component says.
@@ -296,6 +318,49 @@ mod tests {
         }
         assert!(!hard_denied(&[]));
         assert!(hard_deny_detail().starts_with("protected_app:"));
+    }
+
+    #[test]
+    fn the_installer_family_and_the_setup_tools_are_never_quit_either() {
+        for n in [
+            "Install macOS Sonoma",
+            "Install macOS Sequoia.app",
+            "install macos 27",
+            "INSTALL MACOS",
+            "Install macOS",
+            "Install\u{200b} macOS Tahoe",
+            "Setup Assistant",
+            "Archive Utility",
+            "Boot Camp Assistant",
+            "com.apple.InstallAssistant.macOSSonoma",
+            "com.apple.installassistant.Seed",
+            "com.apple.InstallAssistant",
+            "com.apple.SetupAssistant",
+            "com.apple.archiveutility",
+            "com.apple.bootcampassistant",
+        ] {
+            assert!(hard_denied(&[n]), "{n:?}");
+        }
+        // a prefix match is for those families only: an app that merely mentions them, or Terminal, is not caught
+        for n in [
+            "Terminal",
+            "com.apple.Terminal",
+            "Installer Helper Pro",
+            "Install",
+            "Install macOSX",
+            "My Install macOS",
+            "com.apple.InstallAssist",
+            "com.example.InstallAssistant.x",
+            "Archive Utilities",
+            "Time Machine",
+        ] {
+            assert!(!hard_denied(&[n]), "{n:?}");
+        }
+        // either name of an app is enough
+        assert!(hard_denied(&[
+            "Whatever",
+            "com.apple.InstallAssistant.macOS27"
+        ]));
     }
 
     #[test]

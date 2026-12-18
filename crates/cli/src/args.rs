@@ -136,6 +136,8 @@ pub struct Cli {
     pub params: Vec<(String, String)>,
     /// `recipe run`: run a recipe found only in `./recipes` (a directory that comes with wherever you are).
     pub trust_project_recipes: bool,
+    /// `recipe run`: run a recipe that has a `quit_app` step (quitting can lose unsaved work; replay refuses it unless `--risky allow`).
+    pub allow_quit: bool,
     /// `recipe`: extra directories searched before `./recipes` and `~/.config/deskhand/recipes` (repeatable).
     pub recipe_dirs: Vec<String>,
     /// `view`: output HTML path (default: input basename with `.html`).
@@ -198,7 +200,7 @@ USAGE:
                [--secrets-file path] [--secret-bind name=App1,App2]
   deskhand shadow-report [--audit <path>]
   deskhand recipe list | show <name> | validate <file> [--recipe-dir <dir>]...
-  deskhand recipe run <name> [--param k=v]... [--dry-run] [--trust-project-recipes] [--recipe-dir <dir>]... [--allow ..] [--risky deny] [--daemon]
+  deskhand recipe run <name> [--param k=v]... [--dry-run] [--trust-project-recipes] [--allow-quit] [--recipe-dir <dir>]... [--allow ..] [--risky deny] [--daemon]
   deskhand eval [--json] [--traces <dir>]
   deskhand replay <trace.jsonl> [--live] [--allow-coordinates] [--dry-run] [--verify] [--no-stop-on-diverge] [--speed N] [--json] [--html out.html]
                   [--allow a,b] [--deny a,b] [--risky deny] [--max-actions-per-minute N] [--taint-guard enforce]
@@ -251,6 +253,8 @@ OPTIONS:
                    trusting it). A recipe runs through run_steps, so the gates the engine was given apply
   --trust-project-recipes
                    recipe run: allow a recipe found only in ./recipes (it came with the directory you are in)
+  --allow-quit     recipe run: allow a recipe with a quit_app step to run (quitting an app can lose unsaved work; a
+                   dry run needs no flag)
   --daemon         send the command to the running daemon (default socket)
   --socket <path>  same, at this socket (also where `daemon` listens)
   --audit <path>   audit log file (default: per-user state dir or $DESKHAND_AUDIT)
@@ -359,6 +363,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     // ---- end r4.5 secrets ----
     let mut params: Vec<(String, String)> = vec![];
     let mut trust_project_recipes = false;
+    let mut allow_quit = false;
     let mut recipe_dirs: Vec<String> = vec![];
     let mut out = None;
     let mut include_text = false;
@@ -474,6 +479,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 params.push((k.to_string(), val.to_string()));
             }
             "--trust-project-recipes" => trust_project_recipes = true,
+            "--allow-quit" => allow_quit = true,
             "--recipe-dir" => recipe_dirs.push(it.next().ok_or("--recipe-dir needs a directory")?.clone()),
             // ---- r7.2 replay ----
             "--dry-run" => dry_run = true,
@@ -623,6 +629,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if trust_project_recipes && !matches!(command, Command::Recipe(RecipeCmd::Run(_))) {
         return Err("--trust-project-recipes only applies to `recipe run`".into());
     }
+    if allow_quit && !matches!(command, Command::Recipe(RecipeCmd::Run(_))) {
+        return Err("--allow-quit only applies to `recipe run`".into());
+    }
     if !recipe_dirs.is_empty() && !matches!(command, Command::Recipe(_)) {
         return Err("--recipe-dir only applies to `recipe`".into());
     }
@@ -647,7 +656,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, params, trust_project_recipes, recipe_dirs, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, params, trust_project_recipes, allow_quit, recipe_dirs, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
     }
@@ -800,6 +809,15 @@ mod tests {
         assert!(!p("recipe run x").unwrap().trust_project_recipes);
         assert!(p("recipe run x --trust-project-recipes").unwrap().trust_project_recipes);
         for bad in ["recipe list --trust-project-recipes", "recipe show x --trust-project-recipes", "tree TextEdit --trust-project-recipes", "mcp --trust-project-recipes"] {
+            assert!(p(bad).unwrap_err().contains("recipe run"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn quitting_an_app_from_a_recipe_is_a_recipe_run_flag_and_off_by_default() {
+        assert!(!p("recipe run x").unwrap().allow_quit);
+        assert!(p("recipe run x --allow-quit").unwrap().allow_quit);
+        for bad in ["recipe list --allow-quit", "recipe show x --allow-quit", "mcp --allow-quit", "replay t.jsonl --allow-quit"] {
             assert!(p(bad).unwrap_err().contains("recipe run"), "{bad}");
         }
     }

@@ -619,6 +619,123 @@ fn the_session_open_record_says_which_pid_was_used_and_whether_the_client_disagr
 }
 
 #[test]
+fn a_session_name_cannot_forge_fields_of_the_audit_records() {
+    let records = |name: &str| {
+        let (mut h, log) = hub(FakePlatform::new("TextEdit"));
+        let s = h
+            .open_session_with(name, Policy::deny(vec![]), Some(10), None)
+            .unwrap();
+        h.close_session(&s);
+        let r = log.records();
+        let get = |e: &str| {
+            r.iter()
+                .find(|x| x.event == e)
+                .and_then(|x| x.detail.clone())
+                .unwrap()
+        };
+        (get("session.open"), get("session.close"))
+    };
+    // an ordinary name is written as it always was
+    assert_eq!(
+        records("agent"),
+        ("name=agent peer_pid=10".into(), "name=agent".into())
+    );
+    assert_eq!(
+        records("plugin:word-count").0,
+        "name=plugin:word-count peer_pid=10"
+    );
+    // a name that carries what looks like another field is quoted, so it stays one value
+    assert_eq!(
+        records("x peer_pid=1").0,
+        "name=\"x peer_pid=1\" peer_pid=10"
+    );
+    assert_eq!(records("x peer_pid=1").1, "name=\"x peer_pid=1\"");
+    for hostile in [
+        "a\nb",
+        "a\"b",
+        "a\u{202e}b",
+        "a=b",
+        "a b",
+        "a\u{0}b",
+        "peer_pid=1 claimed_pid=2",
+    ] {
+        let (open, close) = records(hostile);
+        assert!(
+            open.starts_with("name=\"")
+                && open.ends_with("\" peer_pid=10")
+                && close.starts_with("name=\"")
+                && close.ends_with('"'),
+            "{hostile:?}: {open}"
+        );
+        assert!(
+            !open.contains('\n') && !open.chars().any(char::is_control),
+            "{hostile:?}: {open:?}"
+        );
+        // exactly one unquoted peer_pid= in the record, the real one
+        let unquoted: String = open.split_once("\" ").map_or("", |x| x.1).to_string();
+        assert_eq!(unquoted, "peer_pid=10", "{hostile:?}: {open}");
+    }
+}
+
+#[test]
+fn a_clients_process_that_changes_or_dies_leaves_every_chain_it_was_protected_by_in_place() {
+    let (mut h, log) = hub(FakePlatform::new("Terminal").with_quit_protected_host(4242));
+    let s = h
+        .open_session_with("s", Policy::deny(vec![]), Some(77), None)
+        .unwrap();
+    h.lease(&s, "Terminal", None).unwrap();
+    // at open the peer was 77, which protects nothing; on a later call the kernel names another process (the socket was
+    // handed on): that one is protected from then on, and so is the first
+    h.note_session_peer(&s, Some(4242));
+    assert_eq!(
+        h.act(&s, "Terminal", &Action::Quit).unwrap_err(),
+        ErrorCode::PolicyBlocked
+    );
+    // and when the peer is gone (no answer) or the old one is back, nothing already protected is dropped
+    h.note_session_peer(&s, None);
+    h.note_session_peer(&s, Some(77));
+    assert_eq!(
+        h.act(&s, "Terminal", &Action::Quit).unwrap_err(),
+        ErrorCode::PolicyBlocked
+    );
+    // a new pid is written down once, and numbers that are not process ids are ignored
+    h.note_session_peer(&s, Some(4242));
+    h.note_session_peer(&s, Some(0));
+    h.note_session_peer(&s, Some(u32::MAX));
+    let peers: Vec<_> = log
+        .records()
+        .into_iter()
+        .filter(|r| r.event == "session.peer")
+        .map(|r| r.detail.unwrap())
+        .collect();
+    assert_eq!(peers, ["peer_pid=4242 (the kernel now names another process on this socket; both are protected)"]);
+    // an unknown session is nothing to note
+    h.note_session_peer("nope", Some(5));
+}
+
+#[test]
+fn the_pids_kept_for_a_session_are_bounded_and_the_first_one_stays() {
+    let (mut h, _) = hub(FakePlatform::new("Terminal").with_quit_protected_host(1000));
+    let s = h
+        .open_session_with("s", Policy::deny(vec![]), Some(1000), None)
+        .unwrap();
+    h.lease(&s, "Terminal", None).unwrap();
+    for p in 2000..2100 {
+        h.note_session_peer(&s, Some(p));
+    }
+    assert!(
+        h.session_host_count(&s) <= 8,
+        "bounded: {}",
+        h.session_host_count(&s)
+    );
+    assert_eq!(
+        h.act(&s, "Terminal", &Action::Quit).unwrap_err(),
+        ErrorCode::PolicyBlocked,
+        "the pid the session opened with is still protected"
+    );
+}
+
+#[test]
 fn system_components_are_never_quit_by_name_or_alias_whatever_the_policy() {
     for (asked, alias) in [
         ("Finder", None),
