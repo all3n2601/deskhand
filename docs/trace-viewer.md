@@ -1,6 +1,6 @@
 # Trace and audit viewer
 
-Use a single offline HTML file to skim an agent run or read the audit log without replaying it against a live app.
+Use a single offline HTML file to skim an agent run or read the audit log without replaying it against a live app. To see a replay next to the original, `deskhand replay <trace> --html out.html` writes this page with the replay's verdict and each step's outcome laid over the recorded steps ([replay.md](replay.md)).
 
 ## Record a trace
 

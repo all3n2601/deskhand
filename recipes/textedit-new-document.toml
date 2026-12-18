@@ -1,0 +1,20 @@
+name = "textedit-new-document"
+description = "Open TextEdit, start a new empty document and type the given text into it. Nothing is saved."
+app = "TextEdit"
+
+[params.text]
+type = "string"
+description = "The text to type into the new document (a newline presses Return)"
+max_len = 2000
+multiline = true
+
+[[steps]]
+tool = "launch_app"
+
+[[steps]]
+tool = "menu_action"
+path = ["File", "New"]
+
+[[steps]]
+tool = "type_text"
+text = "{{text}}"

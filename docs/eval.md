@@ -5,8 +5,10 @@
 ```sh
 deskhand eval                       # table
 deskhand eval --json --traces out/  # machine-readable + one trace file per run
-deskhand replay out/role.notes-append-shifted.jsonl
+deskhand replay out/role.notes-append-shifted.jsonl --verify
 ```
+
+`replay` runs a trace through the engine with its gates and compares nothing unless `--verify` is given; see [replay.md](replay.md). The `scripted` agent never reads the app, so its traces have nothing to find an id by and replay stops on them (`no_recorded_read`).
 
 ## What is measured
 

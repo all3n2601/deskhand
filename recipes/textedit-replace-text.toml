@@ -1,0 +1,14 @@
+name = "textedit-replace-text"
+description = "Replace the whole text of the document that is open in TextEdit. The change can be taken back with the undo tool."
+app = "TextEdit"
+
+[params.text]
+type = "string"
+description = "The new text of the document"
+max_len = 2000
+multiline = true
+
+[[steps]]
+tool = "set_value"
+role = "AXTextArea"
+text = "{{text}}"

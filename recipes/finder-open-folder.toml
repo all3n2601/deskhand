@@ -1,0 +1,23 @@
+name = "finder-open-folder"
+description = "Open a folder in a Finder window, through Go > Go to Folder. Opens a window and changes no file."
+app = "Finder"
+
+[params.path]
+type = "string"
+description = "The folder, for example ~/Documents or /Applications"
+max_len = 500
+
+[[steps]]
+tool = "launch_app"
+
+[[steps]]
+tool = "menu_action"
+path = ["Go", "Go to Folder…"]
+
+[[steps]]
+tool = "type_text"
+text = "{{path}}"
+
+[[steps]]
+tool = "press_key"
+key = "Return"

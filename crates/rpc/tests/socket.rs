@@ -626,6 +626,25 @@ fn client_connects_again_after_the_connection_is_lost() {
 }
 
 #[test]
+fn a_client_told_not_to_reconnect_says_the_session_is_gone_and_never_opens_another() {
+    let path = std::env::temp_dir().join(format!("dh-noreconn-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    // a second connection is on offer: the default client would take it (see the test above)
+    let _daemon = scripted_daemon(&path, 2, Some(1));
+    let mut c = Client::connect(&path).unwrap().without_reconnect();
+    assert!(!c.session_was_reset());
+    assert!(c.tree("TextEdit").is_ok());
+    assert_eq!(c.tree("TextEdit").unwrap_err(), ErrorCode::Unavailable); // the daemon hung up
+    assert!(c.session_was_reset(), "asked before the next call, so nothing is sent into a new session");
+    for _ in 0..2 {
+        assert_eq!(c.act("TextEdit", &Action::Key("Tab".into())).unwrap_err(), ErrorCode::Unavailable, "no new session, so the key was not sent anywhere");
+        assert_eq!(c.tree("TextEdit").unwrap_err(), ErrorCode::Unavailable);
+    }
+    drop(c);
+    let _ = std::fs::remove_file(&path); // the scripted daemon is still waiting for a second client: it never got one
+}
+
+#[test]
 fn after_a_reconnect_only_an_action_that_names_an_element_needs_a_fresh_read() {
     use deskhand_core::{Button, Pointer, Spot};
     let path = std::env::temp_dir().join(format!("dh-reconn2-{}.sock", std::process::id()));

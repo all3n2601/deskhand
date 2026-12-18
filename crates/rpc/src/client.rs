@@ -62,6 +62,14 @@ impl Client {
         Self::connect_with(path, name, None, &[])
     }
 
+    /// Never open a second session in place of a dead one: a call on a broken connection fails with `unavailable`.
+    /// For a caller (replay) that must not run anything in a session whose taint, budgets, undo history and leases
+    /// are not the ones it has been building up.
+    pub fn without_reconnect(mut self) -> Self {
+        self.target = None;
+        self
+    }
+
     /// Open a session that is narrower than the daemon's policy.
     pub fn connect_with(path: &Path, name: &str, allow: Option<&[String]>, deny: &[String]) -> Result<Self, ErrorCode> {
         let mut c = Self::open(path, name, allow, deny)?;
@@ -252,6 +260,7 @@ fn decode_error(e: &Value) -> ErrorCode {
 }
 
 impl Api for Client {
+    fn session_was_reset(&self) -> bool { self.reconnected || self.broken }
     fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> {
         let t = self.typed("tree", json!({"app": app}))?;
         self.read_since_reconnect.insert(app.to_string());

@@ -77,6 +77,10 @@ Every hit is counted in `metrics` (`shadow_would_block`, and per rule `shadow_ri
 **Limits.** A shadow hit is "this call, as made, would have been refused", not "this task would have failed": an agent refused at step 2 would have taken a different path. It is evaluated for calls that every enforced rule let through, so it says nothing about calls the enforced rules already refused. The risky rule costs one extra tree read per press (`shadow_reads`), and sees the same label heuristic the real gate does, with the limits above. Hits are held in memory until the audit log takes them (at most 256 per engine without a log; the counters keep the full count).
 <!-- end taint guard and shadow policy -->
 
+## Replay goes through the same gates (R7.2)
+
+`deskhand replay` calls the engine's `tree`, `act` and `plan`, never a platform, so policy, the risky gate, budgets, the taint guard, the user stop and secret bindings apply to a replay under the replaying command's flags, not the recording's. In-process it defaults to `--risky deny`. A refusal ends the run (exit 2) and is never treated as a divergence. See [replay.md](replay.md).
+
 ## Diagnostics that name the cause (R4.9, partly)
 
 macOS `doctor` now has a `user` check that fails with the cause when the process runs as a different account from the one logged in at the console (Accessibility and app lookup are per user), and a `user stop` line. Not done: telling "Accessibility granted but the app does not trust it" from "not granted", and tagging suspicious empty results with a cause; both need a real machine in the failing state to get right.

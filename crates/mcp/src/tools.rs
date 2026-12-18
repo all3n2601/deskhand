@@ -861,8 +861,10 @@ fn pointer_for(tool: &str, a: &PointerToolArgs) -> Result<Pointer, String> {
     Pointer::parse(&args)
 }
 
-const MAX_STEPS: usize = 20;
-const STEP_TOOLS: [&str; 17] = ["press", "append_text", "set_value", "type_text", "type_secret", "press_key", "perform", "menu_action", "undo", "launch_app", "activate_app", "click_at", "hover", "drag", "scroll", "manage_window", "quit_app"]; // type_secret: r4.5; manage_window: wave3/windows; quit_app: zoom and quit_app
+/// How many steps one `run_steps` call takes.
+pub const MAX_STEPS: usize = 20;
+/// The tools a `run_steps` step may name.
+pub const STEP_TOOLS: [&str; 17] = ["press", "append_text", "set_value", "type_text", "type_secret", "press_key", "perform", "menu_action", "undo", "launch_app", "activate_app", "click_at", "hover", "drag", "scroll", "manage_window", "quit_app"]; // quit_app: zoom and quit_app; type_secret: r4.5; manage_window: wave3/windows
 
 #[derive(Deserialize)]
 struct AtArgs { app: String, x: i32, y: i32 }
@@ -1017,6 +1019,19 @@ fn plan_steps<B: Backend>(b: &mut B, plan: &[(String, Value)]) -> ToolResult {
         (r, d) => format!("{} of {n} steps would run as asked; {r} would be refused, {d} are doubtful", kinds[0]),
     };
     ToolResult::ok(format!("dry run of {n} steps, nothing was changed or run. Each step is judged against the app as it is now, so a step that depends on an earlier one's effect is not forecast exactly.\n{}\n{verdict}", lines.join("\n")))
+}
+
+/// Whether `steps` would pass `run_steps`' own up-front check (count, known tool, arguments that parse as the
+/// tool's own, valid keys and verbs, an app named, a sensible `expect`), without touching any app. `Err` names the
+/// first bad step in the words `run_steps` uses. Recipes use it so that "valid in a recipe" means "valid there".
+pub fn check_steps(default_app: Option<&str>, steps: &[Value]) -> Result<(), String> {
+    if steps.is_empty() || steps.len() > MAX_STEPS {
+        return Err(format!("give between 1 and {MAX_STEPS} steps (got {})", steps.len()));
+    }
+    for (i, s) in steps.iter().enumerate() {
+        step_arguments(s, default_app).map_err(|m| format!("step {} {m}", i + 1))?;
+    }
+    Ok(())
 }
 
 /// Check every step, then run them in order, stopping at the first failure.
