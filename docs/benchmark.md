@@ -71,6 +71,26 @@ Run with `python3 bench/bench2.py --munim <binary> --mcp <deskhand-mcp binary> -
 
 **Not measured:** 20,000 files, anything but Finder and TextEdit, a real tokenizer, task success, a quiet machine. One machine, one afternoon.
 
+## Against Munim Computer Use 0.18.0 again, after the feature work (2026-12-18)
+Same method as above (`bench/bench2.py`, his folder-of-N-files method, warm servers, shuffled order, median of 12), same Munim release, run on the current `main` with its 42 native tools. The machine was busy with the person's own apps: load average 9.4 before and 7.4 after (it was about 4 in the first run), so every number carries more noise than before and the margins matter more than the digits. Raw numbers: `bench/results3.json`.
+
+| | Munim 0.18.0 | engine, native tools | engine, `--legacy-names` |
+|---|---|---|---|
+| tools / `tools/list` bytes | 42 / 75,135 | **42 / 34,870** | 4 / 3,612 |
+| start-up | 429 ms | **12 ms** | 144 ms |
+| Finder, 100 files | 31.1 ms | **22.6 ms** | 23.8 ms |
+| Finder, 1,000 files | 29.5 ms | **22.8 ms** | 23.1 ms |
+| Finder, 5,000 files | 36.4 ms | **30.9 ms** | 30.6 ms |
+| read output, bytes (one Finder window) | **4,624** | 5,290 | 4,247 |
+| TextEdit write, median | 44.2 ms, **6 of 12 landed** | **44.0 ms, 12 of 12 verified** | 47.4 ms, 12 of 12 |
+
+Read plainly:
+- With the same number of tools, ours advertises **54% fewer bytes** (34.9 KB against 75.1 KB; the trim in the section below took it from 45 KB). Ours is not the smallest in every row: `--legacy-names` is tiny because it offers four tools.
+- Reads are 15% to 26% faster at every size. Start-up is 35 times faster.
+- Writes are now level on time (his was 102 ms in the first run; this run's 44 ms is also an effect of the busy machine, so do not read the earlier figure as a regression of his). The difference is correctness: in this run his `type_text` into a background TextEdit reached the document in 6 of 12 passes, ours in 12 of 12 with read-back. I have not found out why his missed; it may be his background-input path on this machine.
+- **Where we lose:** one Finder window reads as 5.3 KB in the native format against his 4.6 KB (14% more). The extra is the version line, the hint line and the `AX` role prefixes. The compatibility format is 8% smaller than his. Shortening the native format is possible (R2.9 short refs and no `AX` prefix) and is not done.
+- Not measured: task success with a model in the loop, other apps, Linux and Windows timings.
+
 ## Tool-list size after the trim (2026-12-17)
 Every session pays for `tools/list` in tokens, so it was cut by 31% with no tool, argument, type, enum or required list removed. Measured as the benchmark does (`json.dumps(tools, separators=(",", ":"))` over the `tools` array, UTF-8 bytes; tokens are about bytes / 4, no tokenizer was run), from the committed snapshot `crates/mcp/tests/snapshots/tools.native.json`, which a test keeps equal to the real list:
 

@@ -1,0 +1,142 @@
+{
+  "servers": {
+    "munim 0.18.0": {
+      "tools": 42,
+      "schema_bytes": 75135,
+      "startup_ms": 429
+    },
+    "deskhand-mcp": {
+      "tools": 56,
+      "schema_bytes": 91006,
+      "startup_ms": 64
+    },
+    "engine --legacy-names": {
+      "tools": 4,
+      "schema_bytes": 3612,
+      "startup_ms": 144
+    },
+    "engine native": {
+      "tools": 42,
+      "schema_bytes": 34870,
+      "startup_ms": 12
+    }
+  },
+  "load_avg_before_after": [
+    9.41,
+    7.4
+  ],
+  "finder_reads": {
+    "100": {
+      "munim 0.18.0": {
+        "median_ms": 31.1,
+        "worst_ms": 35.0,
+        "bytes": 4624,
+        "lines": 91,
+        "errors": 0
+      },
+      "deskhand-mcp": {
+        "median_ms": 33.7,
+        "worst_ms": 36.6,
+        "bytes": 4624,
+        "lines": 91,
+        "errors": 0
+      },
+      "engine --legacy-names": {
+        "median_ms": 23.8,
+        "worst_ms": 27.5,
+        "bytes": 4247,
+        "lines": 96,
+        "errors": 0
+      },
+      "engine native": {
+        "median_ms": 22.6,
+        "worst_ms": 30.2,
+        "bytes": 5290,
+        "lines": 97,
+        "errors": 0
+      }
+    },
+    "1000": {
+      "munim 0.18.0": {
+        "median_ms": 29.5,
+        "worst_ms": 35.4,
+        "bytes": 4628,
+        "lines": 91,
+        "errors": 0
+      },
+      "deskhand-mcp": {
+        "median_ms": 32.4,
+        "worst_ms": 37.7,
+        "bytes": 4628,
+        "lines": 91,
+        "errors": 0
+      },
+      "engine --legacy-names": {
+        "median_ms": 23.1,
+        "worst_ms": 26.7,
+        "bytes": 4250,
+        "lines": 96,
+        "errors": 0
+      },
+      "engine native": {
+        "median_ms": 22.8,
+        "worst_ms": 26.3,
+        "bytes": 5297,
+        "lines": 97,
+        "errors": 0
+      }
+    },
+    "5000": {
+      "munim 0.18.0": {
+        "median_ms": 36.4,
+        "worst_ms": 38.6,
+        "bytes": 4629,
+        "lines": 91,
+        "errors": 0
+      },
+      "deskhand-mcp": {
+        "median_ms": 39.7,
+        "worst_ms": 44.5,
+        "bytes": 4629,
+        "lines": 91,
+        "errors": 0
+      },
+      "engine --legacy-names": {
+        "median_ms": 30.6,
+        "worst_ms": 37.2,
+        "bytes": 4251,
+        "lines": 96,
+        "errors": 0
+      },
+      "engine native": {
+        "median_ms": 30.9,
+        "worst_ms": 34.3,
+        "bytes": 5298,
+        "lines": 97,
+        "errors": 0
+      }
+    }
+  },
+  "textedit_write": {
+    "munim 0.18.0": {
+      "median_ms": 44.2,
+      "worst_ms": 124.8,
+      "correct": "6/12"
+    },
+    "deskhand-mcp": {
+      "median_ms": 157.1,
+      "worst_ms": 394.2,
+      "correct": "6/12"
+    },
+    "engine --legacy-names": {
+      "median_ms": 47.4,
+      "worst_ms": 73.1,
+      "correct": "12/12"
+    },
+    "engine native": {
+      "median_ms": 44.0,
+      "worst_ms": 52.9,
+      "correct": "12/12"
+    }
+  }
+}
