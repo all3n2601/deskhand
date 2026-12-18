@@ -14,12 +14,14 @@ fn bin() -> Command { Command::new(env!("CARGO_BIN_EXE_deskhand")) }
 struct Daemon { child: Child, sock: PathBuf, audit: PathBuf, _stderr: BufReader<std::process::ChildStderr> }
 
 impl Daemon {
-    fn start(extra: &[&str]) -> Self {
+    fn start(extra: &[&str]) -> Self { Self::start_env(extra, &[]) }
+
+    fn start_env(extra: &[&str], env: &[(&str, &str)]) -> Self {
         let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let sock = std::env::temp_dir().join(format!("dh-appr-{}-{n}.sock", std::process::id()));
         let audit = std::env::temp_dir().join(format!("dh-appr-{}-{n}.audit.jsonl", std::process::id()));
         let _ = (std::fs::remove_file(&sock), std::fs::remove_file(&audit));
-        let mut child = bin().args(["daemon", "--fake", "--socket"]).arg(&sock).arg("--audit").arg(&audit).args(extra).stderr(Stdio::piped()).spawn().unwrap();
+        let mut child = bin().args(["daemon", "--fake", "--socket"]).arg(&sock).arg("--audit").arg(&audit).args(extra).envs(env.iter().copied()).stderr(Stdio::piped()).spawn().unwrap();
         let mut stderr = BufReader::new(child.stderr.take().unwrap());
         let mut line = String::new();
         stderr.read_line(&mut line).unwrap();
@@ -229,4 +231,81 @@ fn an_in_process_server_has_nobody_to_ask_so_it_refuses() {
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(out.contains("approval_denied") && out.contains("nobody is connected"), "{out}");
     assert!(String::from_utf8_lossy(&o.stderr).contains("nobody who can approve"));
+}
+
+// ---- prompt mode: the daemon asks the person itself and takes no decision from the socket ----
+
+/// Repeat `a` until it stops saying `approval_required` (the dialog has not been answered yet).
+fn act_until_decided(c: &mut Client, a: &Action) -> Result<(), ErrorCode> {
+    let t0 = Instant::now();
+    loop {
+        match c.act("TextEdit", a) {
+            Err(ErrorCode::ApprovalRequired) if t0.elapsed() < Duration::from_secs(10) => std::thread::sleep(Duration::from_millis(100)),
+            Ok(_) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[test]
+fn in_prompt_mode_the_dialog_decides_and_the_socket_cannot() {
+    let d = Daemon::start_env(&["--ask", "TextEdit", "--approver", "prompt"], &[("DESKHAND_TEST_DIALOG", "approve")]);
+    let mut agent = d.agent();
+    // the prompt is the approver, so the ask is parked at once (not refused for want of one)
+    assert_eq!(agent.act("TextEdit", &append("hello")).unwrap_err(), ErrorCode::ApprovalRequired);
+    let id = agent.approval_notice().unwrap().id;
+    // a person's CLI over the socket is not the decider, whatever it says
+    let (ok, _, err) = d.cli(&["approvals", "approve", &id, "--yes"]);
+    assert!(!ok && err.contains("on-screen prompt"), "{err}");
+    let (ok, _, err) = d.cli(&["approvals", "deny", &id]);
+    assert!(!ok && err.contains("on-screen prompt"), "{err}");
+    // the dialog said yes: the agent's repeat goes through, once
+    assert_eq!(act_until_decided(&mut agent, &append("hello")), Ok(()));
+    assert_eq!(agent.act("TextEdit", &append("hello")).unwrap_err(), ErrorCode::ApprovalRequired, "single use");
+    // the refusals and the dialog's decision are on the record
+    let log = std::fs::read_to_string(&d.audit).unwrap();
+    assert!(log.contains("approval.decision") && log.contains("client prompt") && log.contains("takes decisions from its on-screen prompt only"), "{log}");
+}
+
+#[test]
+fn a_no_in_the_dialog_is_a_no_and_the_dialog_app_is_off_limits_to_the_agent() {
+    let d = Daemon::start_env(&["--ask", "TextEdit", "--approver", "prompt"], &[("DESKHAND_TEST_DIALOG", "deny")]);
+    let mut agent = d.agent();
+    assert_eq!(agent.act("TextEdit", &append("hello")).unwrap_err(), ErrorCode::ApprovalRequired);
+    assert_eq!(act_until_decided(&mut agent, &append("hello")), Err(ErrorCode::ApprovalDenied));
+    // deskhand's own tools can neither read the dialog nor press its buttons
+    for app in ["osascript", "OSAScript"] {
+        assert_eq!(agent.tree(app).unwrap_err(), ErrorCode::PolicyBlocked, "{app}");
+    }
+}
+
+#[test]
+fn a_dialog_that_cannot_be_shown_denies_and_then_ask_is_refused_outright() {
+    let d = Daemon::start_env(&["--ask", "TextEdit", "--approver", "prompt"], &[("DESKHAND_TEST_DIALOG", "fail")]);
+    let mut agent = d.agent();
+    let t0 = Instant::now();
+    let (mut seen_denied, mut n) = (false, 0);
+    while t0.elapsed() < Duration::from_secs(15) {
+        n += 1; // a request that was denied stays denied, so each try is a new one
+        match agent.act("TextEdit", &append(&format!("x{n}"))) {
+            Err(ErrorCode::ApprovalRequired) => {}
+            Err(ErrorCode::ApprovalDenied) => seen_denied = true,
+            other => panic!("{other:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        if seen_denied && agent.error_detail().is_some_and(|d| d.contains("nobody is connected")) { return; }
+    }
+    panic!("never reached a daemon that refuses ask for want of a working prompt");
+}
+
+#[test]
+fn prompt_mode_has_to_be_asked_for_where_it_means_something() {
+    // no dialog can be shown here, or the fake daemon was not told what to answer: it refuses to start, not to ask nobody
+    let o = bin().args(["daemon", "--fake", "--ask", "TextEdit", "--approver", "prompt", "--socket"]).arg(std::env::temp_dir().join("dh-appr-nostart.sock")).arg("--audit").arg(std::env::temp_dir().join("dh-appr-nostart.jsonl")).output().unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("DESKHAND_TEST_DIALOG"), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = bin().args(["mcp", "--fake", "--approver", "prompt"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("only applies to `daemon`"));
+    let o = bin().args(["daemon", "--fake", "--approver", "maybe"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(2));
 }
