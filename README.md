@@ -52,7 +52,7 @@ Tools: `list_apps`, `read_tree`, `press`, `append_text`, `watch_events`, `doctor
 
 `deskhand eval` runs a 22-task suite against an in-memory fake app and scores two simple agents (success, cost, recovery when the UI shifts); every run is recorded as a trace and replayed to prove it reproduces. See [docs/eval.md](docs/eval.md) for what that does and does not show.
 
-`deskhand replay <trace.jsonl>` runs a recorded trace again through the engine with every gate (policy, risky gate, budgets, taint guard, user stop), finding each element again by role and title and stopping with a clear report when the app has changed ([docs/replay.md](docs/replay.md)).
+`deskhand replay <trace.jsonl>` runs a recorded trace again through the engine with every gate (policy, risky gate, budgets, taint guard, user stop), finding each element again by role and title and stopping with a clear report when the app has changed; on the real desktop it needs `--live --allow <app>` ([docs/replay.md](docs/replay.md)).
 
 `deskhand view <trace.jsonl|audit.jsonl>` turns a trace or audit log into one self-contained HTML file for offline inspection ([docs/trace-viewer.md](docs/trace-viewer.md)).
 

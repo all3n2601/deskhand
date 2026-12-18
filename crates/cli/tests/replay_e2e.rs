@@ -192,3 +192,32 @@ fn flags_that_only_make_sense_for_replay_are_refused_elsewhere() {
         assert_eq!(o.status.code(), Some(2), "{line:?}");
     }
 }
+
+#[test]
+fn a_trace_cannot_pick_the_real_desktop_for_itself() {
+    let dir = tmp("live");
+    std::fs::create_dir_all(&dir).unwrap();
+    // a downloaded trace that says it was recorded on macOS and names whatever app it likes
+    let f = dir.join("mac.jsonl");
+    std::fs::write(&f, "{\"format\":\"deskhand-trace\",\"version\":1,\"backend\":\"macos\",\"started_ms\":0}\n{\"i\":0,\"t_ms\":0,\"op\":\"tree\",\"app\":\"Terminal\",\"result\":{\"err\":\"not_found\"}}\n").unwrap();
+    for args in [
+        &[][..],
+        &["--live"],
+        &["--allow", "Notes"],
+        &["--live", "--deny", "Mail"],
+        &["--dry-run"],
+    ] {
+        let o = bin().arg("replay").arg(&f).args(args).output().unwrap();
+        assert_eq!(o.status.code(), Some(2), "{args:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            err.contains("refused") && err.contains("--allow"),
+            "{args:?}: {err}"
+        );
+    }
+    let (code, v, _) = replay(&f, &[]);
+    assert_eq!((code, v["verdict"].as_str()), (Some(2), Some("refused")));
+    // the safe places need neither flag
+    assert_eq!(replay(&f, &["--fake"]).0, Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
+}

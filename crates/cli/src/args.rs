@@ -134,6 +134,8 @@ pub struct Cli {
     pub speed: Option<Speed>,
     /// `replay`: also write the trace page with the replay laid over it.
     pub html: Option<String>,
+    /// `replay`: allow acting on this machine's real desktop (needs `--allow`; see `evalcmd::choose_backend`).
+    pub live: bool,
     // ---- end r7.2 replay ----
 }
 
@@ -171,7 +173,7 @@ USAGE:
                [--secrets-file path] [--secret-bind name=App1,App2]
   deskhand shadow-report [--audit <path>]
   deskhand eval [--json] [--traces <dir>]
-  deskhand replay <trace.jsonl> [--dry-run] [--verify] [--no-stop-on-diverge] [--speed N] [--json] [--html out.html]
+  deskhand replay <trace.jsonl> [--live] [--dry-run] [--verify] [--no-stop-on-diverge] [--speed N] [--json] [--html out.html]
                   [--allow a,b] [--deny a,b] [--risky deny] [--max-actions-per-minute N] [--taint-guard enforce]
                   [--secrets-file path] [--secret-bind name=App1,App2] [--fake | --daemon | --socket <path>]
   deskhand view <trace.jsonl|audit.jsonl> [--out file.html] [--include-text]
@@ -221,6 +223,9 @@ OPTIONS:
   --follow         audit: print the newest records, then each new one as it is written
   --verify         audit: check the hash chain across all rotated files; exit 1 if it is broken.
                    replay: after each step compare the read-back and the re-read tree with the recording
+  --live           replay: act on this machine's real desktop. Needs --allow <app>[,<app>] (a trace picks its own apps, so
+                   an allow-list says which it may touch); refused without both. A fake-backend trace needs neither, and
+                   `--daemon` replays under the daemon's own policy. --dry-run also needs --allow but not --live
   --dry-run        replay: plan every step through the engine and execute none (reads are still made)
   --stop-on-diverge, --no-stop-on-diverge
                    replay: stop at the first divergence (default), or carry on past divergences. A refusal or an
@@ -321,6 +326,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut stop_on_diverge = true;
     let mut speed = None;
     let mut html = None;
+    let mut live = false;
     // ---- end r7.2 replay ----
     let mut pos: Vec<String> = vec![];
 
@@ -430,6 +436,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 }
                 speed = Some(Speed(n));
             }
+            "--live" => live = true,
             "--html" => html = Some(it.next().ok_or("--html needs a value")?.clone()),
             // ---- end r7.2 replay ----
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
@@ -497,8 +504,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         return Err("use --follow or --verify, not both".into());
     }
     // ---- r7.2 replay ----
-    if (dry_run || speed.is_some() || html.is_some() || !stop_on_diverge) && !replays {
-        return Err("--dry-run, --speed, --html and --no-stop-on-diverge only apply to `replay`".into());
+    if (dry_run || speed.is_some() || html.is_some() || !stop_on_diverge || live) && !replays {
+        return Err("--dry-run, --speed, --html, --live and --no-stop-on-diverge only apply to `replay`".into());
     }
     // ---- end r7.2 replay ----
     if (audit_max_bytes.is_some() || audit_keep.is_some()) && command != Command::Daemon {
@@ -564,7 +571,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, out, include_text, dry_run, stop_on_diverge, speed, html };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, out, include_text, dry_run, stop_on_diverge, speed, html, live };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
     }
@@ -605,6 +612,8 @@ mod tests {
         assert_eq!((c.dry_run, c.verify, c.stop_on_diverge, c.speed, c.html.as_deref()), (true, true, false, Some(Speed(4.0)), Some("r.html")));
         assert_eq!((c.risky, c.budgets.actions_per_minute, c.deny.clone()), (deskhand_core::RiskyMode::Allow, Some(9), vec!["Mail".to_string()]));
         assert!(p("replay t.jsonl --stop-on-diverge").unwrap().stop_on_diverge);
+        assert!(p("replay t.jsonl --live --allow Notes").unwrap().live && !p("replay t.jsonl").unwrap().live);
+        assert!(p("tree X --live").is_err());
         assert!(p("replay t.jsonl --taint-guard enforce --secrets-file /tmp/v.json --secret-bind a=App").is_ok());
         for bad in ["--speed 0", "--speed -2", "--speed nan", "--speed fast", "--speed 5000", "--speed"] {
             assert!(p(&format!("replay t.jsonl {bad}")).is_err(), "{bad}");

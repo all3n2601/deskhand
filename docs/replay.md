@@ -3,8 +3,9 @@
 Run a recorded trace again, through the engine, with every gate the engine has. The point is a run that needs no model: the steps were chosen once, and replay only repeats them if the app is still what the recording saw.
 
 ```sh
-deskhand replay run.jsonl                      # replay on the real desktop, risky presses refused
-deskhand replay run.jsonl --dry-run            # plan every step, execute none
+deskhand replay run.jsonl --live --allow Notes # replay on the real desktop: only Notes may be touched
+deskhand replay run.jsonl --dry-run --allow Notes  # plan every step, execute none
+deskhand replay run.jsonl --fake               # the in-memory app, no flags needed
 deskhand replay run.jsonl --verify --json      # compare read-backs; machine-readable report
 deskhand replay run.jsonl --deny Mail --html r.html
 ```
@@ -14,10 +15,11 @@ Exit codes: **0** ok, **1** diverged, **2** refused, **3** error (an unreadable 
 ## The rules
 
 1. **Replay never goes around a gate.** It is written against the engine's `Api` (`tree`, `act`, `plan`), not against a platform, so the policy, the risky-action gate, the budgets, the taint guard, the user stop (Escape twice) and the secret bindings all decide, under the flags of the replaying command. A trace recorded with everything allowed and replayed with `--deny Notes` is refused at the first read. A refusal (`policy_blocked`, `risky_blocked`, `tainted`, `rate_limited`, `stopped`, `user_active`, `foreground_required`) ends the run; it is never read as "the app changed", and `--no-stop-on-diverge` does not carry past it.
-2. **An unattended replay defaults to `--risky deny`.** A press, perform, pointer click or menu choice on a control labelled Send, Delete, Buy, Pay, Submit ... is refused (`risky_blocked`) unless you pass `--risky allow`. Against a daemon (`--daemon`) the daemon's own settings apply instead.
-3. **A recorded id is never trusted by itself.** The ids in a trace are positions in an old read. Before an action that names an element (`click`, `append_text`, `set_value`, `perform`, and the elements of a pointer action), replay reads the app again and finds the element by what it was in the last recorded read: its role, its title and the roles and titles above it. **Exactly one** match then and now is the target (`found again: 0.1 -> 0.2` in the summary, `resolved` in the report). Otherwise the run stops with a `diverged` step and says what changed.
-4. **A trace holds no secret.** A `type_secret` step records the secret's name only; it replays only if the replaying engine has the same named binding for that app (`--secrets-file`, `--secret-bind name=App`), otherwise it is refused and the report names the secret. The value is never in a report.
-5. **A report holds no typed text and no element values**, only labels, counts and codes, so it can be kept and shown next to the trace.
+2. **The command line, not the trace, picks the backend** (see "Where it runs"): the real desktop needs `--live` and `--allow`.
+3. **An unattended replay defaults to `--risky deny`.** A press, perform, pointer click or menu choice on a control labelled Send, Delete, Buy, Pay, Submit ... is refused (`risky_blocked`) unless you pass `--risky allow`. Against a daemon (`--daemon`) the daemon's own settings apply instead.
+4. **A recorded id is never trusted by itself.** The ids in a trace are positions in an old read. Before an action that names an element (`click`, `append_text`, `set_value`, `perform`, and the elements of a pointer action), replay reads the app again and finds the element by what it was in the last recorded read: its role, its title and the roles and titles above it. **Exactly one** match then and now is the target (`found again: 0.1 -> 0.2` in the summary, `resolved` in the report). Otherwise the run stops with a `diverged` step and says what changed.
+5. **A trace holds no secret.** A `type_secret` step records the secret's name only; it replays only if the replaying engine has the same named binding for that app (`--secrets-file`, `--secret-bind name=App`), otherwise it is refused and the report names the secret. The value is never in a report.
+6. **A report holds no typed text and no element values**, only labels, counts and codes, so it can be kept and shown next to the trace.
 
 ## Divergences
 
@@ -47,8 +49,11 @@ By default the run **stops at the first divergence** (`--stop-on-diverge`). `--n
 
 ## Where it runs
 
-- A trace whose header says `fake` runs on the in-memory app of its scenario (so `deskhand eval --traces` output replays anywhere). Everything else runs on this machine's real desktop backend, or on the fake with `--fake`.
-- `--daemon` / `--socket <path>` replays through a running daemon, under its policy and gates. Policy flags are then refused on the command line, as for any client.
+A trace is data from somewhere else: it picks its own app names and steps, and its header `backend` is only a claim. So the **command line decides where it runs, never the trace**:
+
+- A trace whose header says `fake` runs on the in-memory app of its scenario (so `deskhand eval --traces` output replays anywhere), and `--fake` runs any trace on the plain in-memory app. Neither touches the machine and neither needs a flag.
+- **The real desktop needs `--live` and an allow-list** (`--allow <app>[,<app>]`). Without both, replay refuses before it reads anything (exit 2, `refused:` and the command to use). `--deny` alone does not count: a deny list says what is forbidden, not what the trace may touch. `--dry-run` only reads, so it may skip `--live`, but it still needs `--allow` and reads no app the list leaves out.
+- `--daemon` / `--socket <path>` replays through a running daemon, under **the daemon's own policy** and gates (it needs neither `--live` nor `--allow`; the daemon already decided what may be touched). Policy flags are then refused on the command line, as for any client.
 - A **redacted** trace (see `view`) is refused: its typed text was replaced by placeholders.
 
 ## Report
