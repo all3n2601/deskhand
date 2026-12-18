@@ -714,25 +714,107 @@ fn a_clients_process_that_changes_or_dies_leaves_every_chain_it_was_protected_by
 }
 
 #[test]
-fn the_pids_kept_for_a_session_are_bounded_and_the_first_one_stays() {
-    let (mut h, _) = hub(FakePlatform::new("Terminal").with_quit_protected_host(1000));
+fn rotating_the_peer_past_the_cap_never_evicts_a_protected_pid_and_then_refuses_every_quit() {
+    // the host runs process 1000 (the peer at open) and 1001 (named by the client); the app being quit is protected for 1000
+    let (mut h, log) = hub(FakePlatform::new("Terminal").with_quit_protected_host(1000));
     let s = h
-        .open_session_with("s", Policy::deny(vec![]), Some(1000), None)
+        .open_session_with("s", Policy::deny(vec![]), Some(1000), Some(1001))
         .unwrap();
     h.lease(&s, "Terminal", None).unwrap();
-    for p in 2000..2100 {
+    // up to the cap every new process is kept, and none is lost: 2 at open, 6 more
+    for p in 2000..2006 {
         h.note_session_peer(&s, Some(p));
     }
-    assert!(
-        h.session_host_count(&s) <= 8,
-        "bounded: {}",
-        h.session_host_count(&s)
-    );
     assert_eq!(
-        h.act(&s, "Terminal", &Action::Quit).unwrap_err(),
-        ErrorCode::PolicyBlocked,
-        "the pid the session opened with is still protected"
+        h.session_host_pids(&s),
+        [1000, 1001, 2000, 2001, 2002, 2003, 2004, 2005]
     );
+    assert!(!h.session_host_saturated(&s), "at the cap is not past it");
+    // a client that forks children that each write to the socket rotates the peer far past the cap
+    for p in 3000..3100 {
+        h.note_session_peer(&s, Some(p));
+    }
+    let kept = h.session_host_pids(&s);
+    assert_eq!(kept.len(), 8, "nothing was added past the cap");
+    assert_eq!(
+        &kept[..2],
+        [1000, 1001],
+        "the open-time peer and the claimed pid are kept for good: {kept:?}"
+    );
+    assert!(h.session_host_saturated(&s));
+    // the saturation is written down once, with the reason
+    let sat: Vec<_> = log
+        .records()
+        .into_iter()
+        .filter(|r| {
+            r.event == "session.peer"
+                && r.detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("host_chain_saturated"))
+        })
+        .collect();
+    assert_eq!(sat.len(), 1, "once, not once per pid");
+    assert!(sat[0]
+        .detail
+        .as_deref()
+        .unwrap()
+        .contains("quit_app is refused for this session"));
+    // from then on a quit is refused for this session, whatever app it is for, and nothing is asked of the app
+    assert_eq!(h.act(&s, "Terminal", &Action::Quit).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert_eq!(h.platform().quit_requests.get(), 0);
+    let p = h.plan(&s, "Terminal", &Action::Quit).unwrap();
+    assert_eq!(
+        p.code.as_deref(),
+        Some("policy_blocked"),
+        "the dry run says so too: {p:?}"
+    );
+    assert!(p.summary.contains("host_chain_saturated"), "{}", p.summary);
+    // everything else keeps working in that session, and so does a quit in another session
+    assert!(h.act(&s, "Terminal", &click("0.0")).is_ok());
+    assert!(h
+        .capability(&s, &zoom("Terminal", 0.0, 0.0, 100.0, 100.0))
+        .is_ok());
+    let other = h.open_session("other", Policy::deny(vec![])).unwrap();
+    h.release(&s, "Terminal").unwrap();
+    h.lease(&other, "Terminal", None).unwrap();
+    assert!(
+        h.act(&other, "Terminal", &Action::Quit).unwrap().verified,
+        "a session that did not saturate is not held back"
+    );
+}
+
+#[test]
+fn a_saturated_session_is_refused_even_for_an_app_nothing_protected_and_says_why() {
+    let (mut h, _) = hub(FakePlatform::new("TextEdit"));
+    let s = h
+        .open_session_with("s", Policy::deny(vec![]), Some(10), None)
+        .unwrap();
+    h.lease(&s, "TextEdit", None).unwrap();
+    for p in 100..120 {
+        h.note_session_peer(&s, Some(p));
+    }
+    assert!(h.session_host_saturated(&s));
+    assert_eq!(
+        h.act(&s, "TextEdit", &Action::Quit).unwrap_err(),
+        ErrorCode::PolicyBlocked
+    );
+    let rec = h.take_detail().unwrap_or_default();
+    assert!(
+        rec.contains("protected_app:") && rec.contains("host_chain_saturated"),
+        "{rec}"
+    );
+    // pids that are not process ids, and ones already seen, never saturate a session
+    let (mut h, _) = hub(FakePlatform::new("TextEdit"));
+    let s = h
+        .open_session_with("s", Policy::deny(vec![]), Some(10), None)
+        .unwrap();
+    for _ in 0..50 {
+        h.note_session_peer(&s, Some(10));
+        h.note_session_peer(&s, Some(0));
+        h.note_session_peer(&s, Some(u32::MAX));
+        h.note_session_peer(&s, None);
+    }
+    assert!(!h.session_host_saturated(&s));
 }
 
 #[test]
