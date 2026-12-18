@@ -83,6 +83,11 @@ pub fn hard_denied(names: &[&str]) -> bool {
     })
 }
 
+/// What a refusal says for a session that has seen more processes on its socket than can be kept in step.
+pub fn saturated_detail() -> String {
+    "protected_app: host_chain_saturated: so many processes have operated on this session's socket that deskhand can no longer tell which app runs the agent, so it quits nothing for this session. Ask the person, or open a new session".into()
+}
+
 /// What a refusal for a system component says.
 pub fn hard_deny_detail() -> String {
     "protected_app: that is a system component (Finder, System Settings, Dock, the login window and the like) that deskhand never quits, whatever the policy says. Ask the person to do it".into()
