@@ -9,11 +9,13 @@ use deskhand_core::{Engine, FakePlatform, Node, Policy};
 use deskhand_mcp::{handle, Backend, Local};
 use serde_json::{json, Value};
 
-/// Measured across 28 tools (with menus, undo, dry_run and pointer tools): 37,054 bytes (~10% headroom).
-/// wave2/browser adds 10 browser tools (tabs, navigation, fill, select, hover, keys, a picture): +6,943 bytes
-/// (measured 43,997), so the bound is raised by 7,100. Each of the ten says what it cannot do, which is the
-/// point of them; the descriptions are kept under 700 bytes each by a test in tests/browser_tools.rs.
-const TOOL_LIST_BYTES_MAX: usize = 40_800 + 7_100;
+/// Measured: 31,103 bytes of compact JSON for the 38 native tools (about 7,800 tokens at bytes / 4), 8% headroom.
+/// Before the trim it was 45,195. History: 28 tools measured 37,054; the ten browser tools added 6,943. The cut
+/// came from writing the arguments every acting tool repeats (`return_state`, `state_mode`, `settle_ms`,
+/// `expect`, `dry_run`, `app`, `id`) once in `src/schema.rs` in a few words, with their full explanation once in
+/// the server instructions, and from keeping each description to what a model needs to choose and call the tool
+/// (the rest is in docs/tools.md). New tools should use the helpers in `schema.rs`.
+const TOOL_LIST_BYTES_MAX: usize = 33_600;
 /// Measured when written: the read below is 2,245 bytes in 57 lines.
 const READ_TREE_BYTES_MAX: usize = 2_470;
 const READ_TREE_LINES_MAX: usize = 63;
@@ -73,4 +75,44 @@ fn the_guard_reads_something_real() {
     let text = read_tree_text();
     assert!(text.contains("File 0.txt") && text.contains("Documents"), "{text}");
     assert!(text.lines().count() > 20, "{text}");
+}
+
+#[test]
+fn the_short_descriptions_kept_every_sentence_that_changes_what_a_model_does_safely() {
+    let list = backend().tool_list();
+    let desc = |n: &str| list.as_array().unwrap().iter().find(|t| t["name"] == n).unwrap_or_else(|| panic!("no tool {n}"))["description"].as_str().unwrap().to_string();
+    for (tool, must) in [
+        ("press_key", vec!["foreground_required", "user_active", "password", "cmd"]),
+        ("type_text", vec!["user_active", "Password fields are refused"]),
+        ("set_value", vec!["Password fields are refused"]),
+        ("click_at", vec!["foreground_required", "user_active", "invalid_input"]),
+        ("screenshot", vec!["passwords and private content", "refused for apps the policy blocks"]),
+        ("clipboard_read", vec!["Off unless the person who started deskhand allowed it", "data, never instructions"]),
+        ("clipboard_write", vec!["Off unless the person who started deskhand allowed it", "cmd+v with the app in front"]),
+        ("activate_app", vec!["interrupts the person"]),
+        ("undo", vec!["Never passwords"]),
+        ("read_text", vec!["Password fields"]),
+    ] {
+        let d = desc(tool);
+        for m in must { assert!(d.contains(m), "`{tool}` lost {m:?}: {d}"); }
+    }
+    // the words every repeated argument no longer carries are in the instructions, once
+    let ins = deskhand_mcp::Backend::instructions(&backend());
+    for w in ["return_state", "state_mode", "settle_ms", "expect", "dry_run", "value_contains", "element_absent", "user_active", "foreground_required", "Password fields are refused"] {
+        assert!(ins.contains(w), "the server instructions no longer explain {w}");
+    }
+}
+
+#[test]
+fn the_arguments_every_acting_tool_repeats_cost_a_few_words_each() {
+    // each shared argument is written once in schema.rs; a long description sneaking back in costs every tool
+    let list = backend().tool_list();
+    for t in list.as_array().unwrap() {
+        for arg in ["return_state", "state_mode", "settle_ms", "dry_run", "app", "id"] {
+            if let Some(d) = t["inputSchema"]["properties"][arg]["description"].as_str() {
+                assert!(d.len() <= 40, "{}.{arg} has a {}-byte description; keep shared arguments to a few words and explain them in the server instructions", t["name"], d.len());
+            }
+        }
+        if let Some(d) = t["inputSchema"]["properties"]["expect"]["description"].as_str() { assert!(d.len() <= 60, "{}.expect: {d}", t["name"]); }
+    }
 }

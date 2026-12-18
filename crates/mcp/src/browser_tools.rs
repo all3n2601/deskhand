@@ -19,29 +19,29 @@ pub(crate) const NAMES: [&str; 10] = [
 ];
 
 pub(crate) fn list() -> Value {
-    let app = json!({"type": "string", "description": "The browser, e.g. \"Chrome\""});
+    // `app` and `id` carry no description, as everywhere (see `schema.rs`); here `app` is the browser's name
+    let (app, id) = (crate::schema::app(), crate::schema::id());
     let tab = json!({"type": "integer", "description": "Tab id from browser_tabs"});
-    let id = json!({"type": "string", "description": "Element id from read_tree"});
-    let url = json!({"type": "string", "description": "Full address, http:// or https://"});
+    let url = json!({"type": "string", "description": "Full http:// or https:// address"});
     json!([
         {
             "name": "browser_tabs",
-            "title": "List browser tabs",
-            "description": "List the browser's tabs: id, title, address, which is active, and which you opened or took over. A tab on a site the policy forbids is listed by id only. Needs the deskhand extension.",
+            "title": "List tabs",
+            "description": "List the browser's tabs: id, title, address, which is active, which are yours (opened or taken over). A tab on a site the policy forbids is listed by id only. Needs the deskhand extension.",
             "inputSchema": {"type": "object", "properties": {"app": app}, "required": ["app"]},
             "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false}
         },
         {
             "name": "browser_open_tab",
             "title": "Open a tab",
-            "description": "Open a background tab at `url` and make it the tab read_tree and the other browser_ tools use. Checked against the allowed sites before opening and again for where it lands after redirects (a forbidden landing closes the tab: policy_blocked). Tabs you open are closed when you disconnect.",
+            "description": "Open a background tab at `url` and make it the tab read_tree and the other browser_ tools use. Checked against the allowed sites before opening and after redirects (a forbidden landing closes the tab: policy_blocked). Closed when you disconnect.",
             "inputSchema": {"type": "object", "properties": {"app": app, "url": url}, "required": ["app", "url"]},
-            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true}
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": true}
         },
         {
             "name": "browser_select_tab",
-            "title": "Switch to a tab",
-            "description": "Show a tab in its window (this changes what the person sees) and take it over as the tab read_tree and the other browser_ tools use. Refused for a forbidden site. A tab you take over is released, not closed, when you disconnect.",
+            "title": "Switch tab",
+            "description": "Show a tab in its window (this changes what the person sees) and take it over as the tab read_tree and the other browser_ tools use. Refused for a forbidden site. Released, not closed, on disconnect.",
             "inputSchema": {"type": "object", "properties": {"app": app, "tab": tab}, "required": ["app", "tab"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
         },
@@ -50,49 +50,49 @@ pub(crate) fn list() -> Value {
             "title": "Close a tab",
             "description": "Close a tab you opened or took over. Any other tab is refused.",
             "inputSchema": {"type": "object", "properties": {"app": app, "tab": tab}, "required": ["app", "tab"]},
-            "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false}
+            "annotations": {"readOnlyHint": false, "destructiveHint": true, "openWorldHint": false}
         },
         {
             "name": "browser_navigate",
-            "title": "Go to an address in a tab",
-            "description": "Navigate a tab you opened or took over (default: the current one) to `url`. Checked against the allowed sites before and after redirects, like browser_open_tab; a forbidden landing blanks the tab (policy_blocked). Ids from before are gone: read_tree again.",
+            "title": "Go to an address",
+            "description": "Navigate a tab you opened or took over (default: the current one) to `url`. Checked before and after redirects like browser_open_tab; a forbidden landing blanks the tab (policy_blocked). Old ids are gone: read_tree again.",
             "inputSchema": {"type": "object", "properties": {"app": app, "url": url, "tab": {"type": "integer", "description": "Default: the current tab"}}, "required": ["app", "url"]},
-            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true}
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": true}
         },
         {
             "name": "browser_fill",
-            "title": "Fill a form field",
+            "title": "Fill a field",
             "description": "Replace the value of a text field, text area, rich-text box or checkbox (`true` or `false`) and read it back; it says if the page did not keep it. Never submits. Password fields are refused: ask the person.",
             "inputSchema": {"type": "object", "properties": {"app": app, "id": id, "text": {"type": "string", "description": "The new value (at most 100000 characters)"}}, "required": ["app", "id", "text"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}
         },
         {
             "name": "browser_select_option",
-            "title": "Choose an option in a select",
-            "description": "Choose an option of a `<select>` by its visible label (or its value), and read it back. An option that is missing, shared by two, or disabled is refused.",
+            "title": "Choose an option",
+            "description": "Choose an option of a `<select>` by visible label (or value) and read it back. A missing, ambiguous or disabled option is refused.",
             "inputSchema": {"type": "object", "properties": {"app": app, "id": id, "option": {"type": "string"}}, "required": ["app", "id", "option"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}
         },
         {
             "name": "browser_hover",
-            "title": "Hover over an element",
-            "description": "Send pointer and mouse move events over an element so scripted hover menus and tooltips can react. They are synthetic (isTrusted false): CSS :hover does not change. Not read back.",
+            "title": "Hover",
+            "description": "Send pointer and mouse move events over an element so scripted hover menus and tooltips can react. Synthetic (isTrusted false): CSS :hover does not change. Not read back.",
             "inputSchema": {"type": "object", "properties": {"app": app, "id": id}, "required": ["app", "id"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
         },
         {
             "name": "browser_press_key",
             "title": "Press a key in the page",
-            "description": "Dispatch keydown, keypress and keyup for a key or chord (`Enter`, `Escape`, `shift+Tab`) to the focused element, or to `id` after focusing it. They are synthetic (isTrusted false): the page's key handlers run, but typing, Tab moving focus and Enter submitting a form do not happen: use browser_fill to enter text and press the button to submit. Characters are refused in password fields. Not read back.",
-            "inputSchema": {"type": "object", "properties": {"app": app, "key": {"type": "string", "description": "e.g. Enter, Escape, ArrowDown as Down, cmd+k"}, "id": {"type": "string", "description": "Element to focus first"}}, "required": ["app", "key"]},
-            "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false}
+            "description": "Dispatch keydown, keypress and keyup for a key or chord (`Enter`, `Escape`, `shift+Tab`) to the focused element, or to `id` after focusing it. Synthetic (isTrusted false): key handlers run, but typing, Tab moving focus and Enter submitting do not happen; use browser_fill to enter text and press the button to submit. Characters are refused in password fields. Not read back.",
+            "inputSchema": {"type": "object", "properties": {"app": app, "key": {"type": "string", "description": "e.g. Enter, Down, cmd+k"}, "id": {"type": "string", "description": "Element to focus first"}}, "required": ["app", "key"]},
+            "annotations": {"readOnlyHint": false, "destructiveHint": true, "openWorldHint": false}
         },
         {
             "name": "browser_screenshot",
-            "title": "Picture of the visible page",
-            "description": "A picture of the page shown in the current tab (the tab must be the visible one: browser_select_tab first). It shows everything rendered, frames and canvases included, passwords too if the page reveals them; it is refused for forbidden sites and dropped if the page moves to one meanwhile. Pixels are picture pixels, not screen points. `max_side` shrinks the longer side (default 1568).",
-            "inputSchema": {"type": "object", "properties": {"app": app, "max_side": {"type": "integer", "minimum": 64, "maximum": 4096}}, "required": ["app"]},
-            "annotations": {"readOnlyHint": true, "idempotentHint": false, "openWorldHint": false}
+            "title": "Page screenshot",
+            "description": "A picture of the page in the current tab, which must be the visible one (browser_select_tab first). It shows everything rendered, passwords too if the page reveals them; refused for forbidden sites and dropped if the page moves to one meanwhile. Pixels are picture pixels, not screen points.",
+            "inputSchema": {"type": "object", "properties": {"app": app, "max_side": {"type": "integer", "minimum": 64, "maximum": 4096, "description": "Longest side in pixels (default 1568)"}}, "required": ["app"]},
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
         }
     ])
 }
