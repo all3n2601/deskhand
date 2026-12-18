@@ -105,7 +105,8 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
     let listener = bind(&path).map_err(|e| format!("cannot start daemon: {e}"))?;
     eprintln!("deskhand daemon listening on {} (audit log: {})", path.display(), log_path.display());
     if cli.policy_has_ask() {
-        eprintln!("approvals: ask rules are on. Anything they hold waits for a person: run `deskhand approvals --watch --daemon` (or an approval app); with nobody connected it is refused (approval_denied)");
+        // a closed stderr (a supervisor that stopped reading) must not take the daemon down with a failed print
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), b"approvals: ask rules are on. Anything they hold waits for a person: run `deskhand approvals --watch --daemon` (or an approval app); with nobody connected it is refused (approval_denied)\n");
     }
     let stop = Arc::new(AtomicBool::new(false));
 

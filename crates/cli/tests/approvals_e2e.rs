@@ -11,7 +11,7 @@ static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0
 
 fn bin() -> Command { Command::new(env!("CARGO_BIN_EXE_deskhand")) }
 
-struct Daemon { child: Child, sock: PathBuf, audit: PathBuf }
+struct Daemon { child: Child, sock: PathBuf, audit: PathBuf, _stderr: BufReader<std::process::ChildStderr> }
 
 impl Daemon {
     fn start(extra: &[&str]) -> Self {
@@ -24,7 +24,7 @@ impl Daemon {
         let mut line = String::new();
         stderr.read_line(&mut line).unwrap();
         assert!(line.contains("listening"), "daemon said: {line}");
-        Daemon { child, sock, audit }
+        Daemon { child, sock, audit, _stderr: stderr }
     }
 
     fn cli(&self, args: &[&str]) -> (bool, String, String) {
