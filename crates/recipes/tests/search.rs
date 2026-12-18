@@ -329,7 +329,8 @@ fn a_crlf_copy_of_the_built_in_is_still_identical() {
     put(
         &project,
         &format!("{name}.toml"),
-        &builtin_text(name).replace('\n', "\r\n"),
+        // the built-in's own text may already be CRLF (a Windows checkout): make it CRLF either way
+        &builtin_text(name).replace("\r\n", "\n").replace('\n', "\r\n"),
     );
     let sp = SearchPath::new(vec![], Some(project), None, true);
     assert_eq!(sp.find(name).unwrap().source, Source::BuiltIn);
