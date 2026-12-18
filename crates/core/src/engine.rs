@@ -91,11 +91,17 @@ pub struct Engine<P: Platform> {
     last_approval: Option<ApprovalNotice>,
     /// Sites a session was asked about and approved a tab on (by session and host), so that being in such a tab is not asked
     /// about again; see `tab_guard`.
-    approved_hosts: std::collections::HashSet<(String, String)>,
+    approved_hosts: HashMap<(String, String), u64>,
+    /// The last listing of a browser's tabs for each (session, app) and when it was taken, and how long one is reused.
+    tab_cache: std::cell::RefCell<TabCache>,
+    tab_cache_ms: u64,
     /// The approval clock: the wall and monotonic readings of the last look, and what the clock said then.
     approval_clock: std::cell::Cell<Option<(u64, u64, u64)>>,
     // ---- end r4.2 approvals ----
 }
+
+/// A browser's tabs as last listed, by session and app, with when (or why not).
+type TabCache = HashMap<(String, String), (u64, Result<Vec<crate::TabInfo>, ErrorCode>)>;
 
 /// What an element looked like when it was read: enough to find it again.
 struct Expected {
@@ -201,7 +207,7 @@ fn plan_shows_app_text(action: &Action, p: &Plan) -> bool {
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
         let pixels = platform.pixel_provider(); // wave4/ocr: the backend's own fallback for an empty tree, if it has one
-        Self { platform, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], served: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), approval_clock: Default::default() }
+        Self { platform, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], served: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default() }
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -226,6 +232,8 @@ impl<P: Platform> Engine<P> {
         self.pixel_seen.retain(|(a, _), _| a != who); // wave4/ocr
         let now = self.approvals_now();
         self.approvals.forget_session(who, now); // r4.2 approvals: what a session asked ends with it
+        self.approved_hosts.retain(|(a, _), _| a != who); // and the hosts it was let into
+        self.tab_cache.borrow_mut().retain(|(a, _), _| a != who);
         self.sync_approval_metrics();
     }
 
@@ -553,7 +561,7 @@ impl<P: Platform> Engine<P> {
         // writing the clipboard changes what a later paste does, so it is an action; reading it and taking a picture are reads
         if matches!(req, Capability::ClipboardWrite { .. }) { self.refuse_if_stopped()?; }
         // wave2/browser: opening, closing, selecting a tab or navigating changes the browser, so a user stop holds it back too
-        if matches!(req, Capability::Browser { op, .. } if op.is_write()) { self.refuse_if_stopped()?; }
+        if matches!(req, Capability::Browser { op, .. } if op.is_write()) { self.refuse_if_stopped()?; self.tab_cache.borrow_mut().clear(); }
         match req {
             Capability::ClipboardRead if !self.clipboard.can_read() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
             Capability::ClipboardWrite { .. } if !self.clipboard.can_write() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
@@ -1810,10 +1818,10 @@ struct AskedAction<'a> { dispatched: &'a Action, aimed: &'a Action, healed_from:
 
 /// What an action's target looked like: for the hash (`hash_target`), for the person (`labels`, one per element named, and
 /// `secret`), and for the check made again when the approval is used (`elements`).
-struct AskTarget { hash_target: Option<String>, labels: Vec<Option<String>>, secret: bool, elements: Vec<Bound> }
+struct AskTarget { hash_target: Option<String>, labels: Vec<Option<String>>, secret: bool, elements: Vec<Bound>, missing: Option<String> }
 
 impl AskTarget {
-    fn none() -> Self { Self { hash_target: None, labels: vec![], secret: false, elements: vec![] } }
+    fn none() -> Self { Self { hash_target: None, labels: vec![], secret: false, elements: vec![], missing: None } }
 }
 
 /// Whether any node in `tree` satisfies `f`.
@@ -1825,6 +1833,9 @@ impl<P: Platform> Engine<P> {
 
     /// Whether anyone is connected who can decide a new request. Without one `ask` is a refusal.
     pub fn with_approver(mut self, present: bool) -> Self { self.approver_present = present; self }
+
+    /// How long one listing of a browser's tabs is reused by the tab guard (default 1 s; 0 lists every time).
+    pub fn with_tab_cache_ms(mut self, ms: u64) -> Self { self.tab_cache_ms = ms; self }
     pub fn set_approver_present(&mut self, present: bool) { self.approver_present = present; }
 
     /// The approval id the agent names for its next action (and only that one), if it names one.
@@ -1955,16 +1966,26 @@ impl<P: Platform> Engine<P> {
         }
         let ids = approvals::element_ids(aimed);
         if ids.is_empty() { return Ok(t); }
-        let live = self.platform.tree(app)?;
-        let served = self.served.get(&self.key(app)).map(|(tree, _)| tree);
+        // ONE view for both sides, as the risky gate reads: the live app is read the way the agent read it (compact or full),
+        // and, for an element only the full view has, in full. Nothing is converted from one view to the other (a backend's
+        // compact view can leave out rows a full one has, and then sibling places differ), so what is compared is always
+        // like with like.
+        let served_entry = self.served.get(&self.key(app));
+        let first_menus = served_entry.is_some_and(|(_, menus)| *menus);
+        let (live, full) = {
+            let first = self.platform.tree_view(app, first_menus)?;
+            if first_menus || ids.iter().all(|i| first.find_by_id(i).is_some()) { (first, first_menus) } else { (self.platform.tree_view(app, true)?, true) }
+        };
+        let served_view: Option<Node> = served_entry.and_then(|(tree, menus)| (*menus == full).then(|| tree.clone())); // the agent never saw what only the full view has
         for (i, id) in ids.iter().enumerate() {
-            let in_served = served.and_then(|tr| approvals::chain_fingerprint(tr, id).map(|c| (c, tr.find_by_id(id))));
-            let in_live = approvals::chain_fingerprint(&live, id);
-            let live_node = live.find_by_id(id);
-            let (bound, bound_node) = match in_served { Some((c, n)) => (c, n), None => (in_live.clone().unwrap_or_else(|| "\0missing".into()), live_node) };
-            if i == 0 { t.secret = bound_node.is_some_and(approvals::looks_secret); }
-            t.labels.push(bound_node.map(approvals::node_label));
-            t.elements.push(Bound { id: id.clone(), bound, live: in_live.unwrap_or_else(|| "\0missing".into()), bound_label: bound_node.map(approvals::node_label), live_label: live_node.map(approvals::node_label), bound_secret: bound_node.is_some_and(approvals::looks_secret), live_secret: live_node.is_some_and(approvals::looks_secret) });
+            let Some(live_node) = live.find_by_id(id) else { t.missing = Some(id.clone()); return Ok(t); }; // in no read: nothing to bind to
+            let live_chain = approvals::chain_fingerprint(&live, id).unwrap_or_default();
+            let served = served_view.as_ref().and_then(|tr| approvals::chain_fingerprint(tr, id).map(|c| (c, tr.find_by_id(id).map(|n| (n, approvals::element_label(tr, id))))));
+            let live_label = approvals::element_label(&live, id);
+            let (bound, bound_node, bound_label) = match served { Some((c, Some((n, l)))) => (c, n, l), _ => (live_chain.clone(), live_node, live_label.clone()) };
+            if i == 0 { t.secret = approvals::looks_secret(bound_node); }
+            t.labels.push(bound_label.clone());
+            t.elements.push(Bound { id: id.clone(), bound, live: live_chain, bound_label, live_label, bound_secret: approvals::looks_secret(bound_node), live_secret: approvals::looks_secret(live_node) });
         }
         t.hash_target = Some(Self::hash_target_of(&t.elements, undo));
         Ok(t)
@@ -2001,6 +2022,11 @@ impl<P: Platform> Engine<P> {
     fn ask_gate(&mut self, app: &str, g: AskedAction, why: String, presented: Option<String>) -> Result<(), ErrorCode> {
         let AskedAction { dispatched, aimed, healed_from, undo } = g;
         let mut t = self.ask_target(app, aimed, dispatched, undo)?;
+        if let Some(id) = &t.missing {
+            self.metrics.approval_refusals += 1;
+            self.last_detail = Some(format!("the element {} is not in anything deskhand can read of {} now, so there is nothing to ask the person about and nothing was done. Read the app again", approvals::id_text(id), approvals::app_words(app)));
+            return Err(ErrorCode::NotFound);
+        }
         if t.elements.iter().any(|b| b.bound != b.live) {
             let old = approvals::action_hash(&self.actor, app, dispatched, t.hash_target.as_deref());
             let now = self.approvals_now();
@@ -2014,22 +2040,64 @@ impl<P: Platform> Engine<P> {
         self.verify_bound(app, &id, &t)
     }
 
+    /// The tabs of a browser as the platform lists them, reused for `tab_cache_ms` per session and app so that a slow or failing
+    /// browser is not waited for on every action. Cleared by anything that changes the browser's tabs.
+    fn listed_tabs(&self, app: &str) -> Result<Vec<crate::TabInfo>, ErrorCode> {
+        let (now, key) = (self.clock.monotonic_ms(), (self.actor.clone(), app.to_string()));
+        if let Some((at, r)) = self.tab_cache.borrow().get(&key) {
+            if self.tab_cache_ms > 0 && now.saturating_sub(*at) < self.tab_cache_ms { return r.clone(); }
+        }
+        let r = match self.platform.capability(&Capability::Browser { app: app.into(), op: crate::BrowserOp::Tabs }) {
+            Ok(CapResult::Tabs { tabs }) => Ok(tabs),
+            Ok(_) => Err(ErrorCode::Unsupported),
+            Err(e) => Err(e),
+        };
+        self.tab_cache.borrow_mut().insert(key, (now, r.clone()));
+        r
+    }
+
+    fn host_approved(&self, host: &str) -> bool {
+        self.approved_hosts.get(&(self.actor.clone(), host.to_string())).is_some_and(|until| self.approvals_now() < *until)
+    }
+
+    /// Hosts are let in for as long as an approval lasts (never more than ten minutes), not for the whole session.
+    fn approve_host(&mut self, host: String) {
+        let until = self.approvals_now().saturating_add(self.approvals.ttl_ms().min(600_000));
+        self.approved_hosts.insert((self.actor.clone(), host), until);
+    }
+
     /// Before an action in a browser: no tab the agent opened or took over may be sitting on a site an `ask` rule holds that
     /// nobody approved. A page that was still loading when it was opened (so the address checked was not where it ended up),
     /// a script redirect that fires later, and a link that went somewhere else all end up here: the action is held until the
-    /// person has approved being in tabs on that host. Approving is remembered for the session, per host.
+    /// person has approved being in tabs on that host. Approving is remembered per host for as long as an approval lasts.
+    /// It FAILS CLOSED when there are site rules: a browser whose tabs cannot be listed (an error, a timeout), a tab whose
+    /// address is hidden or cannot be read, are held like a tab on an asked-about site. Only an app that is not a browser at
+    /// all (`unsupported`) is none of its business.
     fn tab_guard(&mut self, app: &str) -> Result<(), ErrorCode> {
         if !self.judges().iter().any(|(_, p)| p.has_site_asks()) { return Ok(()); }
-        let Ok(CapResult::Tabs { tabs }) = self.platform.capability(&Capability::Browser { app: app.into(), op: crate::BrowserOp::Tabs }) else { return Ok(()) };
+        let tabs = match self.listed_tabs(app) {
+            Ok(t) => t,
+            Err(ErrorCode::Unsupported | ErrorCode::NotFound) => return Ok(()),
+            Err(e) => {
+                self.metrics.approval_refusals += 1;
+                self.last_detail = Some(format!("the tabs of {} could not be listed ({e}), and the policy asks about sites, so nothing is done in a browser deskhand cannot see into. Nothing was done", approvals::app_words(app)));
+                return Err(ErrorCode::ApprovalDenied);
+            }
+        };
         for t in tabs.iter().filter(|t| t.owner.is_some()) {
-            let Some(url) = t.url.as_deref() else { continue };
-            let why = self.judges().into_iter().find_map(|(who, p)| match p.asks_site(url) { SiteAsk::Entry(e) => Some(format!("{who} asks about the site {}, and tab {} is on it", shown(e), t.id)), _ => None });
-            let (Some(why), Some(host)) = (why, crate::sites::host_of(url)) else { continue };
-            if self.approved_hosts.contains(&(self.actor.clone(), host.clone())) { continue; }
+            let (why, host, what) = match t.url.as_deref() {
+                None => ("the policy asks about sites, and the address of this tab is hidden".to_string(), "(address hidden)".to_string(), "an address that is hidden".to_string()),
+                Some(url) => match self.judges().into_iter().map(|(who, p)| (who, p.asks_site(url))).find(|(_, a)| *a != SiteAsk::No) {
+                    None => continue,
+                    Some((who, SiteAsk::Entry(e))) => (format!("{who} asks about the site {}, and this tab is on it", shown(e)), crate::sites::host_of(url).unwrap_or_else(|| "(address unreadable)".into()), crate::sites::host_of(url).unwrap_or_else(|| "an address that cannot be read".into())),
+                    Some((who, _)) => (format!("{who} asks about sites, and the address of this tab cannot be read"), "(address unreadable)".to_string(), "an address that cannot be read".to_string()),
+                },
+            };
+            if self.host_approved(&host) { continue; }
             let hash = approvals::host_hash(&self.actor, app, &host);
-            let draft = Draft { summary: format!("keep working in browser tab {} in {}: it is on {host}, a site the policy asks about, and it was not approved when the tab got there (a page that was still loading, a redirect after the check, or a link)", t.id, approvals::app_words(app)), audit: format!("browser host {host}"), why };
+            let draft = Draft { summary: format!("keep working in browser tab {} in {}: it is on {what}, which the policy asks about, and it was not approved when the tab got there (a page that was still loading, a redirect after the check, or a link)", t.id, approvals::app_words(app)), audit: format!("browser host {host}"), why };
             self.resolve_ask(app, hash, None, draft, false)?;
-            self.approved_hosts.insert((self.actor.clone(), host));
+            self.approve_host(host);
         }
         Ok(())
     }
@@ -2056,7 +2124,7 @@ impl<P: Platform> Engine<P> {
             Capability::Browser { op: crate::BrowserOp::OpenTab { url } | crate::BrowserOp::Navigate { url, .. }, .. } => crate::sites::host_of(url),
             _ => tab.and_then(|d| d).and_then(|(_, h)| h),
         };
-        if let Some(h) = host { self.approved_hosts.insert((self.actor.clone(), h)); }
+        if let Some(h) = host { self.approve_host(h); }
         Ok(())
     }
 
@@ -2090,7 +2158,7 @@ impl<P: Platform> Engine<P> {
         };
         let r = self.resolve_ask(app, hash, presented, draft, false);
         match &r {
-            Ok(_) => { if let Some(h) = landed_host { self.approved_hosts.insert((self.actor.clone(), h)); } }
+            Ok(_) => { if let Some(h) = landed_host { self.approve_host(h); } }
             Err(_) => {
                 let _ = self.platform.capability(&Capability::Browser { app: app.clone(), op: crate::BrowserOp::ReleaseTab { tab: t.id } });
                 let note = " The tab it opened was then redirected to a site that needs approval, so the tab was closed or let go and nothing in it was read; the request to that site had already gone out when the redirect was seen, which cannot be taken back";

@@ -197,3 +197,20 @@ fn quit_app_and_zoom_are_held_by_ask_rules_and_say_what_they_would_do() {
     let (t, _) = tool(&mut b, "zoom", json!({"app": "Mail", "x": 0, "y": 0, "w": 40, "h": 40}));
     assert!(!t.starts_with("error: approval_required"), "{t}");
 }
+
+#[test]
+fn browser_press_key_with_an_id_is_refused_whole_when_a_rule_asks_about_either_of_its_two_actions() {
+    for kind in ["press_key", "perform"] {
+        let mut b = asking(AskRules { actions: vec![kind.into()], ..Default::default() });
+        let (t, e) = tool(&mut b, "browser_press_key", json!({"app": "Mail", "id": "0.2", "key": "Enter"}));
+        assert!(e && t.contains("two actions") && t.contains("neither was done"), "{kind}: {t}");
+        assert_eq!(b.0.metrics.actions, 0, "{kind}: the focus did not run on its own");
+        assert!(b.0.approvals_list(None, true).is_empty(), "{kind}: nothing was parked");
+    }
+    // with no rule about either it is the two actions it always was
+    let mut b = asking(AskRules { actions: vec!["type_text".into()], ..Default::default() });
+    let (t, e) = tool(&mut b, "browser_press_key", json!({"app": "Mail", "id": "0.2", "key": "Enter"}));
+    assert!(!t.contains("two actions"), "{t}");
+    let _ = e;
+    assert_eq!(b.0.metrics.actions, 2);
+}

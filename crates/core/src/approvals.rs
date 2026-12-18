@@ -413,12 +413,35 @@ pub fn chain_fingerprint(tree: &Node, id: &str) -> Option<String> {
     let mut parent = tree;
     for n in 0..segs.len() {
         let above = if n == 0 { tree } else { tree.find_by_id(&segs[..n].join("."))? };
-        parts.push(if dialog_like(&above.role) { format!("{}\x1f{}", above.role, above.title) } else { above.role.clone() });
+        parts.push(if dialog_like(&above.role) { format!("{}\x1f{}", above.role, above.title) }
+            else if above.role == WEB_AREA { format!("{}\x1f{}", above.role, page_origin(above)) }
+            else { above.role.clone() });
         parent = above;
     }
     let index = if segs.is_empty() { 0 } else { parent.children.iter().filter(|c| c.role == node.role).position(|c| c.id == node.id).unwrap_or(usize::MAX) };
     parts.push(format!("{}\x1f{}\x1f#{index}", node.role, node.title));
     Some(parts.join("\x1e"))
+}
+
+/// A page in a browser's tree: one per tab, titled with the tab's title and holding its address as its value.
+const WEB_AREA: &str = "AXWebArea";
+
+/// Where a page is from, as scheme and host (and port): never its path or query, which move and can carry tokens. A page the
+/// site policy blocked has no address and is a place of its own.
+pub fn page_origin(area: &Node) -> String {
+    area.value.as_deref().map_or_else(|| "(a page the site policy blocks)".to_string(), crate::origin_for_log)
+}
+
+/// The origin of the page an element is on, if it is inside one (the nearest `AXWebArea` above it).
+fn page_of(tree: &Node, id: &str) -> Option<String> {
+    let segs: Vec<&str> = id.split('.').collect();
+    (0..segs.len()).rev().filter_map(|n| tree.find_by_id(&segs[..n].join("."))).find(|a| a.role == WEB_AREA).map(page_origin)
+}
+
+/// A node as the person reads it, and, inside a web page, whose page it is: `[0.3.1] AXButton "Pay" on the page https://bank.example`.
+pub fn element_label(tree: &Node, id: &str) -> Option<String> {
+    let n = tree.find_by_id(id)?;
+    Some(match page_of(tree, id) { Some(o) => format!("{} on the page {}", node_label(n), shown(&o)), None => node_label(n) })
 }
 
 /// An element id for a person to read: bare when it is plain, quoted and cut (with its length) when it is not.

@@ -631,7 +631,8 @@ fn a_changed_ancestor_role_or_a_vanished_element_is_a_mismatch_but_a_renamed_win
     let id = park(&mut e, &click("0.1"));
     e.decide_approval(&id, true, "approver-1").unwrap();
     e.platform.edit_tree(|t| { t.find_by_id_mut("0").unwrap().children.remove(1); });
-    assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::ApprovalDenied);
+    assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::NotFound, "it is in no read of the app now: refused, not parked");
+    assert_eq!(log(&e), "");
 }
 
 #[test]
@@ -1005,7 +1006,7 @@ fn a_window_the_session_never_listed_is_bound_to_the_title_it_has_now() {
 
 // ---- a tab that was still loading, or that a script moves later
 
-struct Slow { inner: FakePlatform, tabs: std::cell::RefCell<Vec<TabInfo>> }
+struct Slow { inner: FakePlatform, tabs: std::cell::RefCell<Vec<TabInfo>>, listed: std::cell::Cell<u32>, fail: std::cell::Cell<Option<ErrorCode>> }
 impl Platform for Slow {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.inner.tree(app) }
     fn act(&self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> { self.inner.act(app, a) }
@@ -1016,17 +1017,23 @@ impl Platform for Slow {
                 *self.tabs.borrow_mut() = vec![t.clone()];
                 Ok(CapResult::Tab(t))
             }
-            Capability::Browser { op: BrowserOp::Tabs, .. } => Ok(CapResult::Tabs { tabs: self.tabs.borrow().clone() }),
+            Capability::Browser { op: BrowserOp::Tabs, .. } => {
+                self.listed.set(self.listed.get() + 1);
+                if let Some(e) = self.fail.get() { return Err(e); }
+                Ok(CapResult::Tabs { tabs: self.tabs.borrow().clone() })
+            }
             other => self.inner.capability(other),
         }
     }
 }
 
+fn slow() -> Slow { Slow { inner: mail(), tabs: Default::default(), listed: Default::default(), fail: Default::default() } }
+
 #[test]
 fn a_tab_that_finishes_loading_on_an_asked_about_site_holds_every_action_until_the_host_is_approved() {
     // mutation check: drop `tab_guard` and the action in the tab goes straight through
-    let p = Slow { inner: mail(), tabs: Default::default() };
-    let mut e = Engine::new(p, asks(AskRules { sites: vec!["bank.example".into()], ..Default::default() })).with_approver(true);
+    let p = slow();
+    let mut e = Engine::new(p, asks(AskRules { sites: vec!["bank.example".into()], ..Default::default() })).with_approver(true).with_tab_cache_ms(0);
     let open = Capability::Browser { app: "App".into(), op: BrowserOp::OpenTab { url: "https://short.example/".into() } };
     assert!(matches!(e.capability(&open), Ok(CapResult::Tab(t)) if t.loading), "still loading: nothing known yet, so it is let through");
     e.act("App", &click("0.1")).expect("the tab is on short.example: nothing to ask");
@@ -1041,8 +1048,8 @@ fn a_tab_that_finishes_loading_on_an_asked_about_site_holds_every_action_until_t
     e.act("App", &click("0.1")).expect("approved");
     e.act("App", &click("0.1")).expect("and not asked about again for that host");
     // with nobody to ask: refused
-    let p = Slow { inner: mail(), tabs: Default::default() };
-    let mut lone = Engine::new(p, asks(AskRules { sites: vec!["bank.example".into()], ..Default::default() }));
+    let p = slow();
+    let mut lone = Engine::new(p, asks(AskRules { sites: vec!["bank.example".into()], ..Default::default() })).with_tab_cache_ms(0);
     *lone.platform.tabs.borrow_mut() = vec![TabInfo { id: 7, title: None, url: Some("https://bank.example/".into()), active: false, owner: Some(TabOwner::Adopted), loading: false }];
     assert_eq!(lone.act("App", &click("0.1")).unwrap_err(), ErrorCode::ApprovalDenied);
     // a tab the person has open that the agent did not take over is none of this gate's business
@@ -1114,4 +1121,190 @@ fn quit_app_and_zoom_meet_the_ask_gate_like_every_other_action_and_capability() 
     let (mut e, _) = engine(ask_app());
     assert_eq!(e.act("App", &Action::Quit).unwrap_err(), ErrorCode::ApprovalRequired);
     assert!(!matches!(e.capability(&z), Err(ErrorCode::ApprovalRequired)));
+}
+
+// ================================================================ third round
+
+fn bank_page(url: &str) -> Node {
+    let mut t = Node::new("", "AXApplication").with_title("App").with_children(vec![Node::new("", "AXWebArea").with_title("Checkout").with_value(url).with_children(vec![Node::new("", "AXButton").with_title("Pay")])]);
+    t.assign_ids();
+    t
+}
+
+#[test]
+fn the_same_button_on_another_page_is_another_action() {
+    // mutation check: leave the page's origin out of the binding and an approval for page A presses page B's button
+    let mut e = Engine::new(FakePlatform::with_tree("App", bank_page("https://bank.example/pay?x=1")), ask_app()).with_approver(true);
+    e.tree("App").unwrap();
+    let id = park(&mut e, &click("0.0"));
+    assert!(e.approvals_list(None, false)[0].summary.contains("on the page https://bank.example") && !e.approvals_list(None, false)[0].summary.contains("x=1"), "{}", e.approvals_list(None, false)[0].summary);
+    e.decide_approval(&id, true, "approver-1").unwrap();
+    // the tab is somewhere else now, with the same path, role and title below it, and the agent has not read again
+    e.platform.edit_tree(|t| { t.find_by_id_mut("0").unwrap().value = Some("https://evil.example/pay".into()); });
+    assert_eq!(e.act("App", &click("0.0")).unwrap_err(), ErrorCode::ApprovalDenied);
+    assert!(e.take_detail().unwrap().contains("no longer what was approved"));
+    // the agent reads again: the person is asked about the page that is there, and told whose it is
+    e.tree("App").unwrap();
+    assert_eq!(e.act("App", &click("0.0")).unwrap_err(), ErrorCode::ApprovalRequired);
+    assert!(e.take_approval_notice().unwrap().summary.contains("on the page https://evil.example"));
+}
+
+#[test]
+fn the_same_page_at_another_path_or_title_is_still_the_page_that_was_approved() {
+    let mut e = Engine::new(FakePlatform::with_tree("App", bank_page("https://bank.example/pay")), ask_app()).with_approver(true);
+    e.tree("App").unwrap();
+    let id = park(&mut e, &click("0.0"));
+    e.decide_approval(&id, true, "approver-1").unwrap();
+    e.platform.edit_tree(|t| { let w = t.find_by_id_mut("0").unwrap(); w.value = Some("https://bank.example/confirm#top".into()); w.title = "Confirm (2)".into(); });
+    e.act("App", &click("0.0")).expect("the origin is what is bound, not the path or the title");
+}
+
+fn menus() -> Node {
+    let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_children(vec![
+        Node::new("", "AXMenu").with_title("File").with_children(vec![Node::new("", "AXMenuItem").with_title("Save"), Node::new("", "AXMenuItem").with_title("Close")]),
+        Node::new("", "AXButton").with_title("Go"),
+    ])]);
+    t.assign_ids();
+    t
+}
+
+#[test]
+fn an_element_that_is_in_no_read_is_refused_and_not_parked_under_a_name_every_such_element_shares() {
+    // mutation check: bind a missing element to a placeholder again and this parks a request
+    let mut e = Engine::new(FakePlatform::with_tree("App", menus()), ask_app()).with_approver(true);
+    e.tree("App").unwrap();
+    assert_eq!(e.act("App", &click("0.9.9")).unwrap_err(), ErrorCode::NotFound);
+    assert!(e.take_detail().unwrap().contains("not in anything deskhand can read"));
+    assert!(pending(&mut e).is_empty() && e.metrics.approvals_requested == 0, "nothing was parked");
+}
+
+#[test]
+fn an_element_only_the_full_view_has_and_an_agent_that_read_the_full_tree_both_complete_after_approval() {
+    // the menu item is only in the full view (the compact one closes menus); the agent read the compact one
+    let mut e = Engine::new(FakePlatform::with_tree("App", menus()), ask_app()).with_approver(true);
+    e.tree_view("App", false).unwrap();
+    let id = park_named(&mut e, "App", &click("0.0.1"));
+    assert!(e.approvals_list(None, false)[0].summary.contains("AXMenuItem \"Close\""), "{}", e.approvals_list(None, false)[0].summary);
+    e.decide_approval(&id, true, "approver-1").unwrap();
+    e.act("App", &click("0.0.1")).expect("approved, and bound in the same view on both sides");
+    // and an agent that read the FULL tree, acting on a button that the compact view also has
+    let mut e = Engine::new(FakePlatform::with_tree("App", menus()), ask_app()).with_approver(true);
+    e.tree("App").unwrap();
+    let id = park_named(&mut e, "App", &click("0.1"));
+    e.decide_approval(&id, true, "approver-1").unwrap();
+    e.act("App", &click("0.1")).expect("a full read and a compact view describe the same button");
+    assert_eq!(e.metrics.approvals_used, 1);
+}
+
+#[test]
+fn a_healed_action_completes_after_approval_with_menus_in_the_tree() {
+    let mut e = Engine::new(FakePlatform::with_tree("App", menus()), ask_app()).with_approver(true).with_self_heal(true);
+    e.tree_view("App", false).unwrap();
+    // a button is inserted before the menu: every id moves by one
+    e.platform.edit_tree(|t| { t.find_by_id_mut("0").unwrap().children.insert(0, Node::new("", "AXButton").with_title("New")); t.assign_ids(); });
+    let id = park_named(&mut e, "App", &click("0.1")); // the agent means Go, which is at 0.2 now
+    assert!(e.approvals_list(None, false)[0].summary.contains("[0.2] AXButton \"Go\""), "{}", e.approvals_list(None, false)[0].summary);
+    e.decide_approval(&id, true, "approver-1").unwrap();
+    e.act("App", &click("0.1")).expect("the healed action is the one that was approved");
+}
+
+// ---- the tab guard fails closed
+
+#[test]
+fn the_tab_guard_holds_the_action_when_the_tabs_cannot_be_listed_or_read() {
+    let rules = || asks(AskRules { sites: vec!["bank.example".into()], ..Default::default() });
+    let tab = |url: Option<&str>| TabInfo { id: 7, title: None, url: url.map(String::from), active: false, owner: Some(TabOwner::Created), loading: false };
+    // listing fails or times out: held, and nothing runs
+    for code in [ErrorCode::Unavailable, ErrorCode::Timeout] {
+        let p = slow();
+        p.fail.set(Some(code));
+        let mut e = Engine::new(p, rules()).with_approver(true).with_tab_cache_ms(0);
+        assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::ApprovalDenied, "{code}");
+        assert!(e.take_detail().unwrap().contains("could not be listed"));
+        assert_eq!(e.platform.inner.tree("App").unwrap().find("AXTextArea", Some("Log")).unwrap().value.clone().unwrap_or_default(), "");
+    }
+    // not a browser at all: none of this gate's business
+    let p = slow();
+    p.fail.set(Some(ErrorCode::Unsupported));
+    assert!(Engine::new(p, rules()).with_approver(true).with_tab_cache_ms(0).act("App", &click("0.1")).is_ok());
+    // a hidden address and an unreadable one are asked about, like an address on the list
+    for t in [tab(None), tab(Some("javascript:alert(1)"))] {
+        let p = slow();
+        *p.tabs.borrow_mut() = vec![t];
+        let mut e = Engine::new(p, rules()).with_approver(true).with_tab_cache_ms(0);
+        assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::ApprovalRequired);
+        assert!(e.take_approval_notice().unwrap().summary.contains("tab 7"));
+    }
+    // no site rules, no listing at all
+    let p = slow();
+    p.fail.set(Some(ErrorCode::Unavailable));
+    assert!(Engine::new(p, Policy::deny(vec![])).act("App", &click("0.1")).is_ok());
+}
+
+#[test]
+fn the_tab_listing_is_reused_for_a_second_and_cleared_when_the_tabs_change() {
+    let clock = ManualClock::new(1_000_000);
+    let p = slow();
+    *p.tabs.borrow_mut() = vec![TabInfo { id: 7, title: None, url: Some("https://short.example/".into()), active: false, owner: Some(TabOwner::Created), loading: false }];
+    let mut e = Engine::new(p, asks(AskRules { sites: vec!["bank.example".into()], ..Default::default() })).with_clock(Box::new(clock.clone())).with_approver(true);
+    e.act("App", &click("0.1")).unwrap();
+    e.act("App", &click("0.1")).unwrap();
+    assert_eq!(e.platform.listed.get(), 1, "the second action did not list again");
+    clock.advance(1_500);
+    e.act("App", &click("0.1")).unwrap();
+    assert_eq!(e.platform.listed.get(), 2);
+    let _ = e.capability(&Capability::Browser { app: "App".into(), op: BrowserOp::OpenTab { url: "https://short.example/x".into() } });
+    e.act("App", &click("0.1")).unwrap();
+    assert_eq!(e.platform.listed.get(), 3, "opening a tab cleared it");
+}
+
+#[test]
+fn a_host_that_was_let_in_is_let_in_for_an_approvals_time_and_for_that_session_only() {
+    // mutation check: keep hosts for good and the second half fails
+    let clock = ManualClock::new(1_000_000);
+    let p = slow();
+    *p.tabs.borrow_mut() = vec![TabInfo { id: 7, title: None, url: Some("https://login.bank.example/".into()), active: false, owner: Some(TabOwner::Created), loading: false }];
+    let mut e = Engine::new(p, asks(AskRules { sites: vec!["bank.example".into()], ..Default::default() })).with_clock(Box::new(clock.clone())).with_approver(true).with_tab_cache_ms(0);
+    e.set_actor("agent-1");
+    let n = { assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::ApprovalRequired); e.take_approval_notice().unwrap() };
+    e.decide_approval(&n.id, true, "approver-1").unwrap();
+    e.act("App", &click("0.1")).unwrap();
+    e.act("App", &click("0.1")).expect("let in");
+    clock.advance(121_000);
+    assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::ApprovalRequired, "the host was let in for an approval's time, not for good");
+    let n = e.take_approval_notice().unwrap();
+    e.decide_approval(&n.id, true, "approver-1").unwrap();
+    e.act("App", &click("0.1")).unwrap();
+    e.forget_actor("agent-1");
+    e.set_actor("agent-1");
+    assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::ApprovalRequired, "a session that ended takes its hosts with it");
+}
+
+/// A backend whose compact view leaves out rows the full one has (ids stay the same), as a real one that skips rows scrolled out of view does.
+struct Pruned(FakePlatform);
+impl Platform for Pruned {
+    fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.0.tree(app) }
+    fn tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
+        let mut t = self.0.tree_view(app, menus)?;
+        if !menus { t.find_by_id_mut("0").unwrap().children.retain(|c| !c.title.starts_with("hidden")); }
+        Ok(t)
+    }
+    fn act(&self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> { self.0.act(app, a) }
+}
+
+#[test]
+fn an_agent_that_read_the_full_tree_and_a_backend_whose_compact_view_skips_rows_still_agree_on_the_element() {
+    // mutation check: read the live app compact whatever the agent read, and the sibling places differ and the approval is refused
+    let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_children(vec![
+        Node::new("", "AXRow").with_title("hidden 0"), Node::new("", "AXRow").with_title("hidden 1"), Node::new("", "AXRow").with_title("Visible"),
+    ])]);
+    t.assign_ids();
+    for agent_reads_full in [true, false] {
+        let mut e = Engine::new(Pruned(FakePlatform::with_tree("App", t.clone())), ask_app()).with_approver(true);
+        if agent_reads_full { e.tree("App").unwrap(); } else { e.tree_view("App", false).unwrap(); }
+        assert_eq!(e.act("App", &click("0.2")).unwrap_err(), ErrorCode::ApprovalRequired);
+        let n = e.take_approval_notice().unwrap();
+        e.decide_approval(&n.id, true, "approver-1").unwrap();
+        e.act("App", &click("0.2")).unwrap_or_else(|c| panic!("(agent read full: {agent_reads_full}) {c}: {:?}", e.take_detail()));
+    }
 }
