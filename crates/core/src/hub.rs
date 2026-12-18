@@ -332,7 +332,7 @@ impl<P: Platform> Hub<P> {
         let policy = self.session(sid)?.policy.clone();
         self.engine.set_actor_policy(Some(policy)); // names in a focus note follow this session's policy
         self.engine.set_actor_host(self.session(sid)?.host_pids.clone()); // zoom and quit_app
-        self.engine.set_approver_present(!self.approvers.is_empty()); // r4.2 approvals: nobody to ask means `ask` refuses
+        self.engine.set_approver_present(self.can_ask()); // r4.2 approvals: nobody to ask means `ask` refuses
         self.engine.set_actor_host_saturated(self.session(sid)?.host_saturated);
         self.scope(sid); // wave2/browser
         let r = self.engine.act(app, action);
@@ -373,7 +373,7 @@ impl<P: Platform> Hub<P> {
             let policy = self.session(sid)?.policy.clone();
             self.engine.set_actor_policy(Some(policy));
             self.engine.set_actor_host(self.session(sid)?.host_pids.clone()); // zoom and quit_app
-            self.engine.set_approver_present(!self.approvers.is_empty()); // r4.2 approvals: only to word the forecast
+            self.engine.set_approver_present(self.can_ask()); // r4.2 approvals: only to word the forecast
             self.engine.set_actor_host_saturated(self.session(sid)?.host_saturated);
             let held = self.leases.get(app).is_some_and(|l| l.owner == sid);
             self.scope(sid); // wave2/browser
@@ -491,7 +491,7 @@ impl<P: Platform> Hub<P> {
             let intent = self.entry(sid, "capability.request", Some(&app), Some(req.describe()), "pending");
             self.audit.append(intent)?;
         }
-        self.engine.set_approver_present(!self.approvers.is_empty()); // r4.2 approvals
+        self.engine.set_approver_present(self.can_ask()); // r4.2 approvals
         self.scope(sid); // wave2/browser
         let r = self.engine.capability(req);
         self.log_approvals();
@@ -562,6 +562,12 @@ impl<P: Platform> Hub<P> {
     }
 
     pub fn approver_count(&self) -> usize { self.approvers.len() }
+
+    /// Whether anyone who can decide is connected. In prompt mode that is the prompt alone: a socket watcher cannot decide, so
+    /// with the prompt gone nobody can be asked and `ask` is refused at once instead of waiting for a decision that cannot come.
+    fn can_ask(&self) -> bool {
+        match &self.decider { Some(d) => self.approvers.contains_key(d), None => !self.approvers.is_empty() }
+    }
 
     /// Prompt mode (r4.2): register the daemon's own on-screen prompt as the only approver whose decisions count, and
     /// return the name the audit log knows it by. From here on, `approvals.decide` from a socket connection is refused.

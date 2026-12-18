@@ -9,7 +9,7 @@
 //! dialog's buttons, because the daemon denies the app that shows it (`osascript`) to every session. An agent with a shell
 //! on the same account can still drive that dialog by other means (System Events, a synthetic click): this is a prompt a
 //! person answers, not a sandbox.
-use deskhand_core::{one_line, ApprovalState, ApprovalView, ErrorCode, Hub, Platform};
+use deskhand_core::{one_line, ApprovalView, ErrorCode, Hub, Platform};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,6 +27,7 @@ pub enum Answer {
     Approve,
     Deny,
     /// The dialog's own timer ran out first. Nothing is decided: the request lapses on its own.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     GaveUp,
 }
 
@@ -133,7 +134,7 @@ pub fn native_dialog() -> Result<Arc<dyn Dialog>, String> {
 /// One pass over what is waiting: show each new request, one dialog at a time, and apply what the person said. Returns how
 /// many dialogs were shown. A dialog that cannot be shown denies its request (nobody said yes) and, after `MAX_FAILURES` in a
 /// row, takes the prompt out as an approver so an `ask` is refused at once instead of waiting for a dialog that never comes.
-pub fn step<P: Platform>(hub: &Mutex<Hub<P>>, who: &str, dialog: &dyn Dialog, since: &mut Option<u64>, failures: &mut u32, now: u64) -> usize {
+pub fn step<P: Platform>(hub: &Mutex<Hub<P>>, who: &str, dialog: &dyn Dialog, since: &mut Option<u64>, failures: &mut u32, clock: &dyn Fn() -> u64) -> usize {
     let waiting = match hub.lock().unwrap_or_else(|p| p.into_inner()).approvals_list(who, *since, false) {
         Ok(v) => v,
         Err(_) => return 0,
@@ -141,7 +142,11 @@ pub fn step<P: Platform>(hub: &Mutex<Hub<P>>, who: &str, dialog: &dyn Dialog, si
     let mut shown = 0;
     for v in waiting {
         *since = Some(since.map_or(v.seq, |s| s.max(v.seq)));
-        if v.state != ApprovalState::Pending || v.expires_ms <= now { continue; }
+        // a person may have been at an earlier dialog for minutes: judge this request by the clock now and by what the hub says
+        // it is now, not by the list taken before that (a lapsed request would hold the dialog for its whole length again)
+        let now = clock();
+        let still_waiting = hub.lock().unwrap_or_else(|p| p.into_inner()).approvals_list(who, None, false).is_ok_and(|l| l.iter().any(|w| w.id == v.id));
+        if !still_waiting || v.expires_ms <= now { continue; }
         shown += 1;
         let wait = Duration::from_millis(v.expires_ms - now);
         // the hub is not held while a person reads: other sessions and other requests keep going
@@ -173,9 +178,15 @@ pub fn step<P: Platform>(hub: &Mutex<Hub<P>>, who: &str, dialog: &dyn Dialog, si
 
 /// Run `step` until `stop` is set or the prompt has been taken out as an approver.
 pub fn run_loop<P: Platform + Send + 'static>(hub: Arc<Mutex<Hub<P>>>, who: String, dialog: Arc<dyn Dialog>, stop: Arc<AtomicBool>) {
+    // however this thread ends (a panic included), the prompt stops being an approver: nobody is left parking requests for it
+    struct Detach<P: Platform>(Arc<Mutex<Hub<P>>>, String);
+    impl<P: Platform> Drop for Detach<P> {
+        fn drop(&mut self) { self.0.lock().unwrap_or_else(|p| p.into_inner()).detach_approver(&self.1); }
+    }
+    let _guard = Detach(Arc::clone(&hub), who.clone());
     let (mut since, mut failures) = (None, 0u32);
     while !stop.load(Ordering::Relaxed) {
-        step(&hub, &who, dialog.as_ref(), &mut since, &mut failures, now_ms());
+        step(&hub, &who, dialog.as_ref(), &mut since, &mut failures, &now_ms);
         if failures >= MAX_FAILURES { return; }
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -184,7 +195,7 @@ pub fn run_loop<P: Platform + Send + 'static>(hub: Arc<Mutex<Hub<P>>>, who: Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deskhand_core::{Action, AskRules, ElementId, Engine, FakePlatform, ManualClock, MemoryLog, Policy};
+    use deskhand_core::{Action, ApprovalState, AskRules, ElementId, Engine, FakePlatform, ManualClock, MemoryLog, Policy};
     use std::sync::atomic::AtomicUsize;
 
     struct Seq(Mutex<Vec<Result<Answer, String>>>, AtomicUsize);
@@ -219,7 +230,7 @@ mod tests {
         let (h, who, sid) = prompted();
         let id = park(&h, &sid, "hello");
         let (mut since, mut failures) = (None, 0);
-        assert_eq!(step(&h, &who, &seq(vec![Ok(Answer::Approve)]), &mut since, &mut failures, 1_000), 1);
+        assert_eq!(step(&h, &who, &seq(vec![Ok(Answer::Approve)]), &mut since, &mut failures, &|| 1_000), 1);
         {
             let mut g = h.lock().unwrap();
             g.set_approval_id(Some(id));
@@ -227,7 +238,7 @@ mod tests {
         }
         // the same call again needs a new approval, and this time the person says no
         let id2 = park(&h, &sid, "hello");
-        assert_eq!(step(&h, &who, &seq(vec![Ok(Answer::Deny)]), &mut since, &mut failures, 1_000), 1);
+        assert_eq!(step(&h, &who, &seq(vec![Ok(Answer::Deny)]), &mut since, &mut failures, &|| 1_000), 1);
         let mut g = h.lock().unwrap();
         g.set_approval_id(Some(id2));
         assert_eq!(g.act(&sid, "TextEdit", &append("hello")).unwrap_err(), ErrorCode::ApprovalDenied);
@@ -239,10 +250,10 @@ mod tests {
         park(&h, &sid, "one");
         let (mut since, mut failures) = (None, 0);
         let d = seq(vec![Ok(Answer::GaveUp), Ok(Answer::GaveUp)]);
-        assert_eq!(step(&h, &who, &d, &mut since, &mut failures, 1_000), 1);
-        assert_eq!(step(&h, &who, &d, &mut since, &mut failures, 1_000), 0, "a request the dialog gave up on is not shown again");
+        assert_eq!(step(&h, &who, &d, &mut since, &mut failures, &|| 1_000), 1);
+        assert_eq!(step(&h, &who, &d, &mut since, &mut failures, &|| 1_000), 0, "a request the dialog gave up on is not shown again");
         park(&h, &sid, "two");
-        assert_eq!(step(&h, &who, &d, &mut since, &mut failures, 1_000), 1);
+        assert_eq!(step(&h, &who, &d, &mut since, &mut failures, &|| 1_000), 1);
         assert_eq!(d.1.load(Ordering::SeqCst), 2);
     }
 
@@ -251,11 +262,11 @@ mod tests {
         let (h, who, sid) = prompted();
         let id = park(&h, &sid, "a");
         let (mut since, mut failures) = (None, 0);
-        step(&h, &who, &seq(vec![Ok(Answer::GaveUp)]), &mut since, &mut failures, 1_000);
+        step(&h, &who, &seq(vec![Ok(Answer::GaveUp)]), &mut since, &mut failures, &|| 1_000);
         assert_eq!(h.lock().unwrap().approvals_list(&who, None, false).unwrap()[0].state, ApprovalState::Pending, "still waiting");
         let _ = id;
         let id = park(&h, &sid, "b");
-        step(&h, &who, &seq(vec![Err("no window server".into())]), &mut since, &mut failures, 1_000);
+        step(&h, &who, &seq(vec![Err("no window server".into())]), &mut since, &mut failures, &|| 1_000);
         assert_eq!(failures, 1);
         let all = h.lock().unwrap().approvals_list(&who, None, true).unwrap();
         assert_eq!(all.iter().find(|v| v.id == id).unwrap().state, ApprovalState::Denied, "nobody said yes");
@@ -267,10 +278,55 @@ mod tests {
         let (mut since, mut failures) = (None, 0);
         for i in 0..MAX_FAILURES {
             park(&h, &sid, &format!("x{i}"));
-            step(&h, &who, &seq(vec![Err("boom".into())]), &mut since, &mut failures, 1_000);
+            step(&h, &who, &seq(vec![Err("boom".into())]), &mut since, &mut failures, &|| 1_000);
         }
         assert_eq!(h.lock().unwrap().approver_count(), 0);
         assert_eq!(h.lock().unwrap().act(&sid, "TextEdit", &append("y")).unwrap_err(), ErrorCode::ApprovalDenied, "nobody can be asked");
+    }
+
+    #[test]
+    fn a_request_that_lapsed_while_an_earlier_dialog_was_up_is_not_shown() {
+        use std::sync::atomic::AtomicU64;
+        struct Slow<'a>(&'a AtomicU64, AtomicUsize);
+        impl Dialog for Slow<'_> {
+            fn ask(&self, _: &ApprovalView, _: Duration) -> Result<Answer, String> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                self.0.store(u64::MAX / 2, Ordering::SeqCst); // the person was away for a long time
+                Ok(Answer::GaveUp)
+            }
+        }
+        let (h, who, sid) = prompted();
+        for t in ["a", "b", "c"] { park(&h, &sid, t); }
+        let now = AtomicU64::new(1_000);
+        let d = Slow(&now, AtomicUsize::new(0));
+        let (mut since, mut failures) = (None, 0);
+        assert_eq!(step(&h, &who, &d, &mut since, &mut failures, &|| now.load(Ordering::SeqCst)), 1, "the other two ran out while the first was up");
+        assert_eq!(d.1.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn with_the_prompt_gone_a_watcher_on_the_socket_does_not_make_ask_wait_for_nobody() {
+        let (h, who, sid) = prompted();
+        let mut g = h.lock().unwrap();
+        let watcher = g.attach_approver("cli").unwrap();
+        assert_eq!(g.act(&sid, "TextEdit", &append("x")).unwrap_err(), ErrorCode::ApprovalRequired, "the prompt is there to ask");
+        g.detach_approver(&who);
+        assert_eq!(g.act(&sid, "TextEdit", &append("y")).unwrap_err(), ErrorCode::ApprovalDenied, "refused at once, not parked for a decision only the prompt could give");
+        let id = g.approvals_list(&watcher, None, false).unwrap()[0].id.clone();
+        assert_eq!(g.approvals_decide(&watcher, &id, true).unwrap_err(), ErrorCode::PolicyBlocked, "and the watcher still cannot decide");
+    }
+
+    #[test]
+    fn a_prompt_thread_that_dies_stops_being_an_approver() {
+        struct Boom;
+        impl Dialog for Boom { fn ask(&self, _: &ApprovalView, _: Duration) -> Result<Answer, String> { panic!("the dialog code panicked") } }
+        let (h, who, sid) = prompted();
+        park(&h, &sid, "a");
+        let h = Arc::new(h);
+        let (h2, stop) = (Arc::clone(&h), Arc::new(AtomicBool::new(false)));
+        let t = std::thread::spawn(move || run_loop(h2, who, Arc::new(Boom), stop));
+        assert!(t.join().is_err());
+        assert_eq!(h.lock().unwrap_or_else(|p| p.into_inner()).approver_count(), 0);
     }
 
     #[test]
