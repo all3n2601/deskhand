@@ -262,7 +262,10 @@ mod live {
 
         // NOT verified outside CI: reads only cached properties and `GetCachedChildren` populated
         // by `BuildUpdatedCache`.
-        fn read_cached_node(&self, el: &IUIAutomationElement, depth: usize) -> Result<Option<CachedTree>, ErrorCode> {
+        fn read_cached_node(&self, el: &IUIAutomationElement, depth: usize, budget: &mut usize) -> Result<Option<CachedTree>, ErrorCode> {
+            // a hostile or huge app must not make us hold an unbounded tree: stop reading and interning at the same limit the model applies
+            if *budget == 0 { return Ok(None); }
+            *budget -= 1;
             let Some(key) = self.intern_cached(el) else { return Ok(None) };
             let is_offscreen = match unsafe { el.CachedIsOffscreen() } {
                 Ok(v) => Some(v.as_bool()),
@@ -289,13 +292,16 @@ mod live {
                 let n = unsafe { kids.Length() }.map_err(unavailable)?.max(0) as usize;
                 child_count = n;
                 if depth < MAX_DEPTH {
+                    let mut cut = false;
                     for i in 0..n as i32 {
+                        if *budget == 0 { cut = true; break; }
                         let child = unsafe { kids.GetElement(i) }.map_err(unavailable)?;
-                        if let Some(node) = self.read_cached_node(&child, depth + 1)? {
+                        if let Some(node) = self.read_cached_node(&child, depth + 1, budget)? {
                             children.push(node);
                         }
                     }
-                    child_count = children.len();
+                    // a cut keeps the real count so the model can say how much was left out
+                    if !cut { child_count = children.len(); }
                 }
             }
             Ok(Some(CachedTree {
@@ -364,9 +370,10 @@ mod live {
             }
             let req = self.subtree_cache_request()?;
             let mut out = Vec::with_capacity(windows.len());
+            let mut budget = crate::model::MAX_NODES;
             for w in windows {
                 let cached = unsafe { w.BuildUpdatedCache(&req) }.map_err(unavailable)?;
-                if let Some(tree) = self.read_cached_node(&cached, 1)? {
+                if let Some(tree) = self.read_cached_node(&cached, 1, &mut budget)? {
                     out.push(tree);
                 }
             }

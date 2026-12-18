@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 /// A UI Automation element. On the real bus this is the element's runtime id; in tests, an index.
 pub type El = String;
 
-const MAX_NODES: usize = 2000;
+pub(crate) const MAX_NODES: usize = 2000;
 pub(crate) const MAX_DEPTH: usize = 12;
 /// Two identical events closer together than this are one change seen by two listeners.
 const DUPLICATE_WINDOW: Duration = Duration::from_millis(150);

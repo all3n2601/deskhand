@@ -13,6 +13,8 @@ use std::time::Duration;
 pub type El = (String, String);
 
 const MAX_NODES: usize = 2000;
+/// The most items a `Cache.GetItems` answer may hold before it is refused and the per-node path is used.
+pub(crate) const MAX_CACHE_ITEMS: usize = 20_000;
 const MAX_DEPTH: usize = 12;
 
 /// A change the accessibility bus reported, before we turn it into an `Event`.
@@ -175,6 +177,11 @@ impl<B: A11y> AtspiPlatform<B> {
             .a11y
             .cache_items(&root)
             .ok()
+            // a cache past the limit is refused (the per-node path has its own budget), and only items on
+            // the app's own bus name are believed: a cached role or interface list from anywhere else could
+            // hide that an element is a password field
+            .filter(|items| items.len() <= MAX_CACHE_ITEMS)
+            .map(|items| items.into_iter().filter(|i| i.el.0 == root.0).collect::<Vec<_>>())
             .map(TreeCache::new)
             .filter(|c| c.by_el.contains_key(&root));
         // `build_node` numbers each child by its index among *all* of its parent's children on the bus,
@@ -606,6 +613,8 @@ pub mod mock {
         pub fail_cache: bool,
         /// Truncate `cache_items` to at most this many entries (simulates a partial/mid-way failure).
         pub partial_cache_limit: Option<usize>,
+        /// Report every cached item after this many as belonging to another bus name (a lying cache).
+        pub foreign_cache_after: Option<usize>,
         pub session: Session,
         /// The program each process id runs.
         pub processes: Vec<(u32, String)>,
@@ -650,6 +659,7 @@ pub mod mock {
                 bus_calls: Default::default(),
                 fail_cache: false,
                 partial_cache_limit: None,
+                foreign_cache_after: None,
                 session: Session::X11,
                 infos: vec![],
                 processes: vec![],
@@ -754,6 +764,9 @@ pub mod mock {
                 }
             }
             walk(&items, root_idx, ("bus".into(), "/org/a11y/atspi/null".into()), 0, &mut out, &mut visited);
+            if let Some(after) = self.foreign_cache_after {
+                for it in out.iter_mut().skip(after) { it.el.0 = "another.app.bus".into(); }
+            }
             if let Some(limit) = self.partial_cache_limit {
                 out.truncate(limit);
             }
@@ -1285,6 +1298,25 @@ mod tests {
         let uncached_calls = uncached.a11y.calls();
         assert!(uncached_calls > 1000, "uncached path makes O(nodes) calls ({uncached_calls})");
         assert_eq!(big_tree, fallback_tree, "cached and uncached trees must match");
+    }
+
+    #[test]
+    fn a_cache_that_names_another_bus_is_not_believed_and_a_huge_one_is_refused() {
+        // items from another bus name are dropped, the cache is then incomplete and the per-node path reads the tree
+        let mut foreign = tree_with_n_elements(60);
+        foreign.foreign_cache_after = Some(5);
+        let p = AtspiPlatform::new(foreign);
+        let t = p.tree("Big").unwrap();
+        let plain = AtspiPlatform::new({ let mut m = tree_with_n_elements(60); m.fail_cache = true; m }).tree("Big").unwrap();
+        assert_eq!(t, plain, "the same tree as the uncached read");
+        assert!(t.find("AXTextField", Some("pw1")).unwrap().value.is_none());
+        assert!(p.a11y.calls() > 100, "it fell back to reading node by node ({})", p.a11y.calls());
+        // a cache larger than the limit is refused outright
+        let big = AtspiPlatform::new(tree_with_n_elements(MAX_CACHE_ITEMS + 50));
+        let calls_before = big.a11y.calls();
+        let tree = big.tree("Big").unwrap();
+        assert!(big.a11y.calls() - calls_before > 1000, "past the limit the per-node path is used");
+        assert!(tree.count() <= MAX_NODES + 1);
     }
 
     fn assert_equivalent_trees(make: impl Fn() -> Mock, app_name: &str) {
