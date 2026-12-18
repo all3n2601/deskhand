@@ -2,6 +2,64 @@
 //! Names, not numbers: the names are part of the AT-SPI specification and we never have to trust
 //! a hand-copied numeric table.
 
+/// Map an AT-SPI2 `AtspiRole` enum value (returned as `u32` by `org.a11y.atspi.Cache.GetItems`)
+/// to the role name string used by `ax_role` and `model.rs`.
+/// Unknown role ids map to `""` (`AXGroup`).
+pub fn role_name_from_id(id: u32) -> &'static str {
+    match id {
+        2 => "alert",
+        7 => "check box",
+        8 => "check menu item",
+        9 => "color chooser",
+        11 => "combo box",
+        16 => "dialog",
+        19 => "file chooser",
+        22 => "font chooser",
+        23 => "frame",
+        26 => "icon",
+        27 => "image",
+        29 => "label",
+        31 => "list",
+        32 => "list item",
+        33 => "menu",
+        34 => "menu bar",
+        35 => "menu item",
+        40 => "password text",
+        41 => "popup menu",
+        43 => "push button",
+        44 => "radio button",
+        45 => "radio menu item",
+        48 => "scroll bar",
+        49 => "scroll pane",
+        51 => "slider",
+        52 => "spin button",
+        55 => "table",
+        59 => "tearoff menu item",
+        60 => "terminal",
+        61 => "text",
+        62 => "toggle button",
+        65 => "tree",
+        66 => "tree table",
+        68 => "viewport",
+        69 => "window",
+        71 => "header",
+        72 => "footer",
+        73 => "paragraph",
+        75 => "application",
+        79 => "entry",
+        81 => "caption",
+        82 => "document frame",
+        83 => "heading",
+        88 => "link",
+        94 => "document text",
+        96 => "document email",
+        98 => "list box",
+        100 => "image map",
+        116 => "static",
+        _ => "",
+    }
+}
+
 pub fn ax_role(role_name: &str, multi_line: bool) -> &'static str {
     match role_name {
         "application" => "AXApplication",
@@ -80,5 +138,20 @@ mod tests {
         assert!(has_state(&s, 33));
         assert!(!has_state(&s, 200), "bits beyond the array are simply not set");
         assert!(!has_state(&[], 0));
+    }
+
+    #[test]
+    fn role_ids_from_cache_match_role_names() {
+        assert_eq!(role_name_from_id(40), "password text");
+        assert_eq!(role_name_from_id(75), "application");
+        assert_eq!(role_name_from_id(23), "frame");
+        assert_eq!(role_name_from_id(43), "push button");
+        assert_eq!(role_name_from_id(7), "check box");
+        assert_eq!(role_name_from_id(61), "text");
+        assert_eq!(role_name_from_id(79), "entry");
+        assert_eq!(role_name_from_id(49), "scroll pane");
+        assert_eq!(ax_role(role_name_from_id(40), false), "AXTextField");
+        assert_eq!(ax_role(role_name_from_id(61), true), "AXTextArea");
+        assert_eq!(ax_role(role_name_from_id(9999), false), "AXGroup");
     }
 }

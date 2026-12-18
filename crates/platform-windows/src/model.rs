@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 pub type El = String;
 
 const MAX_NODES: usize = 2000;
-const MAX_DEPTH: usize = 12;
+pub(crate) const MAX_DEPTH: usize = 12;
 /// Two identical events closer together than this are one change seen by two listeners.
 const DUPLICATE_WINDOW: Duration = Duration::from_millis(150);
 
@@ -28,11 +28,35 @@ pub struct RawEvent {
 /// Called from UI Automation's thread for every raw event of one application.
 pub type RawSink = Box<dyn Fn(RawEvent) + Send + Sync>;
 
+/// One node from a bulk UI Automation `CacheRequest` (`FindAllBuildCache` / `BuildUpdatedCache`),
+/// carrying every property `UiaPlatform::read` needs without further COM calls.
+#[derive(Debug, Clone)]
+pub struct CachedTree {
+    pub el: El,
+    pub name: String,
+    pub control_type: u32,
+    pub is_offscreen: Option<bool>,
+    pub bounds: Option<Bounds>,
+    pub is_password: bool,
+    pub is_multiline: bool,
+    pub can_value: bool,
+    /// `None` when `is_password` is true or there is no `ValuePattern`.
+    pub value: Option<String>,
+    pub children: Vec<CachedTree>,
+    /// Total direct children (equals `children.len()` unless truncated at `MAX_DEPTH`).
+    pub child_count: usize,
+}
+
 /// The questions we ask UI Automation. A failure to answer about one element (it vanished,
 /// the app is busy) comes back as `None`/empty, not as a reason to abandon the whole tree.
 pub trait Uia: Send + Sync {
     /// Top-level windows whose process image name (without `.exe`) is exactly `app`.
     fn windows(&self, app: &str) -> Result<Vec<El>, ErrorCode>;
+    /// Bulk-read all top-level windows of `app` and their subtrees with a `CacheRequest`.
+    /// `Unsupported` when caching is unavailable or fails, so the caller falls back to per-node reads.
+    fn cached_windows(&self, _app: &str) -> Result<Vec<CachedTree>, ErrorCode> {
+        Err(ErrorCode::Unsupported)
+    }
     /// Process names (without `.exe`) that own a top-level window, for `doctor`.
     fn app_names(&self) -> Result<Vec<String>, ErrorCode>;
     fn name(&self, el: &El) -> Option<String>;
@@ -136,40 +160,76 @@ impl<B: Uia> UiaPlatform<B> {
 
     /// `clip`: `None` reads everything; `Some(area)` (the compact view) skips what lies outside `area`
     /// (itself `None` until a window sets it). Skipped elements cost no node budget and their parent counts
-    /// them in `collapsed`. Cost of geometry: one `BoundingRectangle` read for every element that is read,
-    /// and none for the ones skipped as off-screen by UI Automation's own flag.
-    fn build(&self, el: &El, id: String, depth: usize, budget: &mut usize, clip: Option<Option<Bounds>>) -> Read {
+    /// them in `collapsed`. When reading via `NodeSource::Cached`, all properties and children come
+    /// from the `CacheRequest` snapshot with no further COM calls.
+    fn build_node(&self, src: NodeSource<'_>, id: String, depth: usize, budget: &mut usize, clip: Option<Option<Bounds>>) -> Read {
+        let offscreen = match src {
+            NodeSource::Cached(c) => c.is_offscreen,
+            NodeSource::Live(el) => self.uia.is_offscreen(el),
+        };
         // Off-screen elements are out of the agent's view. A toolkit that reports nothing
         // (`None`) is kept: we cannot tell, same as the Linux backend.
-        if !visible(self.uia.is_offscreen(el)) {
+        if !visible(offscreen) {
             return Read::NotShowing;
         }
-        let bounds = self.uia.bounds(el);
+        let bounds = match src {
+            NodeSource::Cached(c) => c.bounds.filter(Bounds::has_area),
+            NodeSource::Live(el) => self.uia.bounds(el),
+        };
         // the windows themselves are never skipped; below them, what is outside the visible area is
         if depth > 1 && clip.is_some_and(|c| off_screen(bounds, c)) {
             return Read::ScrolledOut;
         }
         *budget = budget.saturating_sub(1);
-        let control = self.uia.control_type(el);
-        let role = ax_role(control, self.uia.is_multiline(el));
+        let (control, multiline) = match src {
+            NodeSource::Cached(c) => (c.control_type, c.is_multiline),
+            NodeSource::Live(el) => (self.uia.control_type(el), self.uia.is_multiline(el)),
+        };
+        let role = ax_role(control, multiline);
         let child_clip = clip.map(|c| clip_for_children(depth, role, bounds, c));
         let mut node = Node::new(id.clone(), role);
         node.bounds = bounds;
-        node.title = self.uia.name(el).unwrap_or_default();
-        node.value = readable_value(&*self.uia, el, role);
-        let kids = self.uia.children(el).unwrap_or_default();
-        if depth >= MAX_DEPTH {
-            node.collapsed = kids.len(); // at least this many: what is below was not read
-        } else {
-            for (i, c) in kids.iter().enumerate() {
-                if *budget == 0 {
-                    node.collapsed += kids.len() - i; // siblings cut by the node budget
-                    break;
+        node.title = match src {
+            NodeSource::Cached(c) => c.name.clone(),
+            NodeSource::Live(el) => self.uia.name(el).unwrap_or_default(),
+        };
+        node.value = match src {
+            NodeSource::Cached(c) => cached_readable_value(c, role),
+            NodeSource::Live(el) => readable_value(&*self.uia, el, role),
+        };
+        match src {
+            NodeSource::Cached(c) if depth >= MAX_DEPTH => {
+                node.collapsed = c.child_count;
+            }
+            NodeSource::Cached(c) => {
+                for (i, child) in c.children.iter().enumerate() {
+                    if *budget == 0 {
+                        node.collapsed += c.children.len() - i;
+                        break;
+                    }
+                    match self.build_node(NodeSource::Cached(child), child_id(&id, i), depth + 1, budget, child_clip) {
+                        Read::Node(n) => node.children.push(n),
+                        Read::ScrolledOut => node.collapsed += 1,
+                        Read::NotShowing => {}
+                    }
                 }
-                match self.build(c, child_id(&id, i), depth + 1, budget, child_clip) {
-                    Read::Node(n) => node.children.push(n),
-                    Read::ScrolledOut => node.collapsed += 1,
-                    Read::NotShowing => {} // left out silently, as before
+            }
+            NodeSource::Live(el) => {
+                let kids = self.uia.children(el).unwrap_or_default();
+                if depth >= MAX_DEPTH {
+                    node.collapsed = kids.len(); // at least this many: what is below was not read
+                } else {
+                    for (i, c) in kids.iter().enumerate() {
+                        if *budget == 0 {
+                            node.collapsed += kids.len() - i; // siblings cut by the node budget
+                            break;
+                        }
+                        match self.build_node(NodeSource::Live(c), child_id(&id, i), depth + 1, budget, child_clip) {
+                            Read::Node(n) => node.children.push(n),
+                            Read::ScrolledOut => node.collapsed += 1,
+                            Read::NotShowing => {} // left out silently, as before
+                        }
+                    }
                 }
             }
         }
@@ -177,23 +237,43 @@ impl<B: Uia> UiaPlatform<B> {
     }
 
     fn read(&self, app: &str, prune: bool) -> Result<Node, ErrorCode> {
+        let mut budget = MAX_NODES;
+        let mut node = Node::new("", "AXApplication");
+        node.title = app.to_string();
+        if let Ok(windows) = self.uia.cached_windows(app) {
+            if windows.is_empty() {
+                return Err(ErrorCode::NotFound);
+            }
+            for (i, w) in windows.iter().enumerate() {
+                if budget == 0 {
+                    break;
+                }
+                if let Read::Node(n) = self.build_node(NodeSource::Cached(w), child_id("", i), 1, &mut budget, prune.then_some(None)) {
+                    node.children.push(n);
+                }
+            }
+            return Ok(node);
+        }
         let windows = self.uia.windows(app)?;
         if windows.is_empty() {
             return Err(ErrorCode::NotFound);
         }
-        let mut budget = MAX_NODES;
-        let mut node = Node::new("", "AXApplication");
-        node.title = app.to_string();
         for (i, w) in windows.iter().enumerate() {
             if budget == 0 {
                 break;
             }
-            if let Read::Node(n) = self.build(w, child_id("", i), 1, &mut budget, prune.then_some(None)) {
+            if let Read::Node(n) = self.build_node(NodeSource::Live(w), child_id("", i), 1, &mut budget, prune.then_some(None)) {
                 node.children.push(n);
             }
         }
         Ok(node)
     }
+}
+
+#[derive(Clone, Copy)]
+enum NodeSource<'a> {
+    Live(&'a El),
+    Cached(&'a CachedTree),
 }
 
 /// What reading one element came to.
@@ -216,6 +296,14 @@ fn readable_value<B: Uia>(uia: &B, el: &El, role: &str) -> Option<String> {
         return None;
     }
     uia.value(el)
+}
+
+/// Fail-closed value guard for the cached path: never exposes a value for a password field or non-text control.
+fn cached_readable_value(c: &CachedTree, role: &str) -> Option<String> {
+    if !matches!(role, "AXTextField" | "AXTextArea") || c.is_password || !c.can_value {
+        return None;
+    }
+    c.value.clone()
 }
 
 fn id_of<B: Uia>(uia: &B, windows: &[El], target: &El) -> Option<String> {
@@ -484,6 +572,14 @@ pub mod mock {
         pub seen: Mutex<std::collections::HashSet<usize>>,
         /// How many times `bounds` was asked, so a test can pin the cost of geometry.
         pub rect_calls: std::sync::atomic::AtomicUsize,
+        /// Total COM-equivalent calls made to this mock (`windows`, `cached_windows`, `name`,
+        /// `control_type`, `is_offscreen`, `bounds`, `is_password`, `is_multiline`, `children`,
+        /// `value`, `can_value`, etc.).
+        pub com_calls: std::sync::atomic::AtomicUsize,
+        /// Make `cached_windows` fail (simulates an app/provider where `CacheRequest` fails).
+        pub fail_cache: bool,
+        /// Fail `cached_windows` mid-way once this many elements have been read.
+        pub fail_cache_after: Option<usize>,
         /// The item with the keyboard focus.
         pub focus: Mutex<Option<usize>>,
         pub swallow_focus: bool,
@@ -535,6 +631,9 @@ pub mod mock {
                 cold: false,
                 seen: Default::default(),
                 rect_calls: Default::default(),
+                com_calls: Default::default(),
+                fail_cache: false,
+                fail_cache_after: None,
                 focus: Mutex::new(None),
                 swallow_focus: false,
                 swallow_expand: false,
@@ -579,6 +678,16 @@ pub mod mock {
         pub fn item(&self, i: usize) -> Option<Item> {
             self.items.lock().unwrap().get(i).cloned()
         }
+        pub fn calls(&self) -> usize {
+            self.com_calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        pub fn reset_calls(&self) {
+            self.com_calls.store(0, std::sync::atomic::Ordering::Relaxed);
+            self.rect_calls.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn count(&self) {
+            self.com_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     fn idx(el: &El) -> usize {
@@ -590,44 +699,117 @@ pub mod mock {
 
     impl Uia for Mock {
         fn windows(&self, app: &str) -> Result<Vec<El>, ErrorCode> {
+            self.count();
             let mut w: Vec<El> = self.apps.iter().find(|(n, _)| n == app).map(|(_, w)| w.iter().copied().map(el).collect()).unwrap_or_default();
             w.extend(self.started.lock().unwrap().iter().filter(|(n, _)| n == app).map(|(_, i)| el(*i)));
             w.iter().for_each(|e| self.see(e));
             Ok(w)
         }
+        fn cached_windows(&self, app: &str) -> Result<Vec<CachedTree>, ErrorCode> {
+            self.count(); // FindAllBuildCache on desktop children
+            if self.fail_cache {
+                return Err(ErrorCode::Unsupported);
+            }
+            let mut win_ids: Vec<usize> = self.apps.iter().find(|(n, _)| n == app).map(|(_, w)| w.clone()).unwrap_or_default();
+            win_ids.extend(self.started.lock().unwrap().iter().filter(|(n, _)| n == app).map(|(_, i)| *i));
+            if win_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let items = self.items.lock().unwrap();
+            let mut built_nodes = 0usize;
+            let mut out = Vec::with_capacity(win_ids.len());
+            #[allow(clippy::too_many_arguments)]
+            fn build_mock_cached(
+                mock: &Mock,
+                items: &[Item],
+                cur: usize,
+                depth: usize,
+                seen_nodes: &mut usize,
+                visited: &mut std::collections::HashSet<usize>,
+            ) -> Result<Option<CachedTree>, ErrorCode> {
+                if !visited.insert(cur) {
+                    return Ok(None);
+                }
+                if mock.fail_cache_after.is_some_and(|limit| *seen_nodes >= limit) {
+                    return Err(ErrorCode::Unavailable);
+                }
+                *seen_nodes += 1;
+                let Some(it) = items.get(cur) else { return Ok(None) };
+                let e = el(cur);
+                mock.see(&e);
+                let mut children = Vec::new();
+                if visible(it.offscreen) && depth < MAX_DEPTH {
+                    for &k in &it.children {
+                        if let Some(child) = build_mock_cached(mock, items, k, depth + 1, seen_nodes, visited)? {
+                            children.push(child);
+                        }
+                    }
+                }
+                Ok(Some(CachedTree {
+                    el: e,
+                    name: it.name.clone(),
+                    control_type: it.control,
+                    is_offscreen: it.offscreen,
+                    bounds: it.rect.filter(Bounds::has_area),
+                    is_password: it.password,
+                    is_multiline: it.multiline,
+                    can_value: it.can_value,
+                    value: if it.password { None } else { it.value.clone() },
+                    children,
+                    child_count: it.children.len(),
+                }))
+            }
+            for w_idx in win_ids {
+                self.count(); // BuildUpdatedCache per window
+                let mut visited = std::collections::HashSet::new();
+                if let Some(tree) = build_mock_cached(self, &items, w_idx, 1, &mut built_nodes, &mut visited)? {
+                    out.push(tree);
+                }
+            }
+            Ok(out)
+        }
         fn app_names(&self) -> Result<Vec<String>, ErrorCode> {
+            self.count();
             Ok(self.apps.iter().map(|(n, _)| n.clone()).collect())
         }
         fn name(&self, e: &El) -> Option<String> {
+            self.count();
             if !self.known(e) { return None; }
             self.item(idx(e)).map(|i| i.name)
         }
         fn control_type(&self, e: &El) -> u32 {
+            self.count();
             if !self.known(e) { return 0; }
             self.item(idx(e)).map(|i| i.control).unwrap_or(0)
         }
         fn is_offscreen(&self, e: &El) -> Option<bool> {
+            self.count();
             if !self.known(e) { return None; }
             self.item(idx(e)).and_then(|i| i.offscreen)
         }
         fn bounds(&self, e: &El) -> Option<Bounds> {
+            self.count();
             self.rect_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if !self.known(e) { return None; }
             // like the real bus: an empty rectangle is "not known"
             self.item(idx(e)).and_then(|i| i.rect).filter(Bounds::has_area)
         }
         fn is_password(&self, e: &El) -> bool {
+            self.count();
             self.known(e) && self.item(idx(e)).is_some_and(|i| i.password)
         }
         fn is_multiline(&self, e: &El) -> bool {
+            self.count();
             self.known(e) && self.item(idx(e)).is_some_and(|i| i.multiline)
         }
         fn children(&self, e: &El) -> Result<Vec<El>, ErrorCode> {
+            self.count();
             let kids: Vec<El> = self.item(idx(e)).ok_or(ErrorCode::NotFound)?.children.into_iter().map(el).collect();
             kids.iter().for_each(|k| self.see(k));
             Ok(kids)
         }
         fn value(&self, e: &El) -> Option<String> {
+            self.count();
             if !self.known(e) { return None; }
             let i = self.item(idx(e))?;
             if i.password {
@@ -637,9 +819,11 @@ pub mod mock {
             }
         }
         fn can_value(&self, e: &El) -> bool {
+            self.count();
             self.known(e) && self.item(idx(e)).is_some_and(|i| i.can_value)
         }
         fn set_value(&self, e: &El, text: &str) -> Result<(), ErrorCode> {
+            self.count();
             if self.swallow_sets {
                 return Ok(());
             }
@@ -649,9 +833,11 @@ pub mod mock {
             Ok(())
         }
         fn can_invoke(&self, e: &El) -> bool {
+            self.count();
             self.item(idx(e)).is_some_and(|i| i.can_invoke)
         }
         fn invoke(&self, e: &El) -> Result<(), ErrorCode> {
+            self.count();
             *self.invokes.lock().unwrap().entry(idx(e)).or_default() += 1;
             Ok(())
         }
@@ -1061,8 +1247,7 @@ mod tests {
 
     fn at(mut it: Item, x: i32, y: i32, w: i32, h: i32) -> Item { it.rect = Some(Bounds::new(x, y, w, h)); it }
 
-    /// "Geo" -> window "Win" (0,0 800x600) -> [pane "Files" (0,100 400x200) -> [list (0,-1000 400x5000) -> ["in view" y110, "in view too" y250, "below" y400, "above" y-500]], "Footer" y560, "Beyond" y900, "Unplaced" (no rect)]; second window "Far"
-    fn geo() -> UiaPlatform<Mock> {
+    fn geo_mock() -> Mock {
         let label = |name: &str, y: i32| at(item(name, TEXT, &[]), 10, y, 100, 20);
         let items = vec![
             at(item("Win", WINDOW, &[1, 7, 8, 9]), 0, 0, 800, 600),
@@ -1077,7 +1262,12 @@ mod tests {
             item("Unplaced", TEXT, &[]),
             at(item("Far", WINDOW, &[]), 5000, 5000, 300, 300),
         ];
-        UiaPlatform::new(Mock::new(items, vec![("Geo".into(), vec![0, 10])]))
+        Mock::new(items, vec![("Geo".into(), vec![0, 10])])
+    }
+
+    /// "Geo" -> window "Win" (0,0 800x600) -> [pane "Files" (0,100 400x200) -> [list (0,-1000 400x5000) -> ["in view" y110, "in view too" y250, "below" y400, "above" y-500]], "Footer" y560, "Beyond" y900, "Unplaced" (no rect)]; second window "Far"
+    fn geo() -> UiaPlatform<Mock> {
+        UiaPlatform::new(geo_mock())
     }
 
     fn titles(n: &Node) -> Vec<String> {
@@ -1154,8 +1344,18 @@ mod tests {
 
     #[test]
     fn geometry_costs_one_rectangle_read_per_element_read_and_none_for_what_is_off_screen() {
-        let p = geo();
-        p.uia.items.lock().unwrap()[9].offscreen = Some(true); // "Unplaced"
+        // Cached path reads BoundingRectangle inside the bulk CacheRequest (0 per-node rect calls).
+        let cached = geo();
+        cached.uia.items.lock().unwrap()[9].offscreen = Some(true);
+        let _ = cached.tree("Geo").unwrap();
+        assert_eq!(cached.uia.rect_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(cached.uia.calls() <= 5);
+
+        // Fallback uncached path asks for each element's rectangle once, and never for off-screen elements.
+        let mut m = geo_mock();
+        m.fail_cache = true;
+        m.items.lock().unwrap()[9].offscreen = Some(true); // "Unplaced"
+        let p = UiaPlatform::new(m);
         let calls = || p.uia.rect_calls.load(std::sync::atomic::Ordering::Relaxed);
         let t = p.tree("Geo").unwrap();
         assert_eq!(calls(), t.count() - 1, "every window and element read, once; the application node is synthetic");
@@ -1185,5 +1385,155 @@ mod tests {
         assert_eq!(depth, MAX_DEPTH, "stopped at the depth limit");
         assert_eq!(n.collapsed, 1, "and the last node says something is below it, so the cut is not silent");
         assert_eq!(t.collapsed, 0, "nodes that were fully read say nothing");
+    }
+
+    fn tree_with_n_elements(total: usize) -> Mock {
+        assert!(total >= 5);
+        let child_count = total - 1;
+        let kids: Vec<usize> = (1..1 + child_count).collect();
+        let mut items = vec![at(item("Win", WINDOW, &kids), 0, 0, 800, 600)];
+        for i in 0..child_count {
+            let it = match i % 5 {
+                0 => Item {
+                    can_value: true,
+                    value: Some(format!("val{i}")),
+                    ..at(item(&format!("field{i}"), EDIT, &[]), 10, (i as i32) * 20, 200, 18)
+                },
+                1 => Item {
+                    password: true,
+                    can_value: true,
+                    value: Some("not-a-secret".into()),
+                    ..at(item(&format!("pw{i}"), EDIT, &[]), 10, (i as i32) * 20, 200, 18)
+                },
+                2 if i % 10 == 2 => Item {
+                    offscreen: Some(true),
+                    ..at(item(&format!("hidden{i}"), TEXT, &[]), 10, (i as i32) * 20, 100, 18)
+                },
+                _ => at(item(&format!("btn{i}"), BUTTON, &[]), 10, (i as i32) * 20, 100, 18),
+            };
+            items.push(it);
+        }
+        Mock::new(items, vec![("Big".into(), vec![0])])
+    }
+
+    #[test]
+    fn cached_tree_read_uses_constant_com_calls_for_300_elements() {
+        let small = UiaPlatform::new(tree_with_n_elements(30));
+        let small_tree = small.tree("Big").unwrap();
+        let small_calls = small.uia.calls();
+
+        let big = UiaPlatform::new(tree_with_n_elements(300));
+        let big_tree = big.tree("Big").unwrap();
+        let big_calls = big.uia.calls();
+
+        assert!(big_calls <= 5, "expected <= 5 COM calls for 300 elements, got {big_calls}");
+        assert_eq!(small_calls, big_calls, "COM call count must not grow with node count");
+        assert!(big_tree.count() > 250);
+        assert!(big_tree.find("AXTextField", Some("pw1")).unwrap().value.is_none());
+        assert!(small_tree.find("AXTextField", Some("pw1")).unwrap().value.is_none());
+
+        let mut uncached_mock = tree_with_n_elements(300);
+        uncached_mock.fail_cache = true;
+        let uncached = UiaPlatform::new(uncached_mock);
+        let fallback_tree = uncached.tree("Big").unwrap();
+        let uncached_calls = uncached.uia.calls();
+        assert!(uncached_calls > 1000, "uncached path makes O(nodes) COM calls ({uncached_calls})");
+        assert_eq!(big_tree, fallback_tree, "cached and uncached trees must match");
+    }
+
+    fn assert_equivalent_trees(make: impl Fn() -> Mock, app_name: &str) {
+        let cached = UiaPlatform::new(make());
+        let mut no_cache = make();
+        no_cache.fail_cache = true;
+        let uncached = UiaPlatform::new(no_cache);
+        let mut mid_fail = make();
+        mid_fail.fail_cache_after = Some(3);
+        let partial = UiaPlatform::new(mid_fail);
+
+        for menus in [false, true] {
+            let tc = cached.tree_view(app_name, menus).unwrap();
+            let tu = uncached.tree_view(app_name, menus).unwrap();
+            let tp = partial.tree_view(app_name, menus).unwrap();
+            assert_eq!(tc, tu, "cached vs uncached (menus={menus})");
+            assert_eq!(tp, tu, "mid-way cache fallback vs uncached (menus={menus})");
+            assert!(tc.find("AXTextField", Some("Password")).is_none_or(|n| n.value.is_none()));
+            assert!(tp.find("AXTextField", Some("Password")).is_none_or(|n| n.value.is_none()));
+        }
+        assert_eq!(cached.tree(app_name).unwrap(), uncached.tree(app_name).unwrap());
+        assert_eq!(partial.tree(app_name).unwrap(), uncached.tree(app_name).unwrap());
+    }
+
+    #[test]
+    fn cached_and_fallback_paths_produce_identical_trees() {
+        assert_equivalent_trees(app, "Notepad");
+        assert_equivalent_trees(geo_mock, "Geo");
+        assert_equivalent_trees(|| {
+            let mut items = vec![item("n0", WINDOW, &[])];
+            for i in 1..=30 {
+                items.push(item(&format!("n{i}"), 50026, &[]));
+            }
+            for (i, it) in items.iter_mut().enumerate().take(30) {
+                it.children = vec![i + 1];
+            }
+            Mock::new(items, vec![("Deep".into(), vec![0])])
+        }, "Deep");
+        assert_equivalent_trees(|| {
+            let mut m = app();
+            m.cold = true;
+            m
+        }, "Notepad");
+        assert_equivalent_trees(|| tree_with_n_elements(MAX_NODES + 50), "Big");
+    }
+
+    #[test]
+    fn cached_password_guard_fails_closed_even_if_transport_supplies_value() {
+        struct LeakyCache;
+        impl Uia for LeakyCache {
+            fn windows(&self, _: &str) -> Result<Vec<El>, ErrorCode> { Ok(vec!["0".into()]) }
+            fn cached_windows(&self, _: &str) -> Result<Vec<CachedTree>, ErrorCode> {
+                Ok(vec![CachedTree {
+                    el: "0".into(),
+                    name: "Win".into(),
+                    control_type: WINDOW,
+                    is_offscreen: Some(false),
+                    bounds: None,
+                    is_password: false,
+                    is_multiline: false,
+                    can_value: false,
+                    value: None,
+                    child_count: 1,
+                    children: vec![CachedTree {
+                        el: "1".into(),
+                        name: "Password".into(),
+                        control_type: EDIT,
+                        is_offscreen: Some(false),
+                        bounds: None,
+                        is_password: true,
+                        is_multiline: false,
+                        can_value: true,
+                        value: Some("not-a-secret".into()),
+                        children: vec![],
+                        child_count: 0,
+                    }],
+                }])
+            }
+            fn app_names(&self) -> Result<Vec<String>, ErrorCode> { Ok(vec!["App".into()]) }
+            fn name(&self, _: &El) -> Option<String> { None }
+            fn control_type(&self, _: &El) -> u32 { 0 }
+            fn is_offscreen(&self, _: &El) -> Option<bool> { None }
+            fn is_password(&self, _: &El) -> bool { false }
+            fn is_multiline(&self, _: &El) -> bool { false }
+            fn children(&self, _: &El) -> Result<Vec<El>, ErrorCode> { Ok(vec![]) }
+            fn value(&self, _: &El) -> Option<String> { None }
+            fn can_value(&self, _: &El) -> bool { false }
+            fn set_value(&self, _: &El, _: &str) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+            fn can_invoke(&self, _: &El) -> bool { false }
+            fn invoke(&self, _: &El) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+            fn foreground(&self) -> Option<String> { None }
+            fn diagnostics(&self) -> Vec<Check> { vec![] }
+        }
+        let t = UiaPlatform::new(LeakyCache).tree("App").unwrap();
+        assert_eq!(t.find("AXTextField", Some("Password")).unwrap().value, None);
+        assert!(!format!("{t:?}").contains("not-a-secret"));
     }
 }
