@@ -2,6 +2,7 @@ mod approvals;
 mod args;
 mod evalcmd;
 mod exec;
+mod prompt;
 mod recipecmd;
 mod viewcmd;
 mod fix;
@@ -95,6 +96,18 @@ fn run_shadow_report(path: &std::path::Path) -> Result<(), String> {
 // ---- end shadow policy ----
 
 fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<(), String> {
+    // ---- r4.2 approvals, prompt mode: the daemon asks the person itself, and denies the app that shows the dialog to every session
+    let patched;
+    let mut dialog: Option<Arc<dyn prompt::Dialog>> = None;
+    let cli = if cli.approver_prompt {
+        dialog = Some(if cli.fake { test_dialog()? } else { prompt::native_dialog()? });
+        if !cli.policy_has_ask() {
+            eprintln!("note: --approver prompt, but nothing asks for approval (no --ask, --ask-sites, --ask-actions, --risky ask or policy file `ask`): the dialog will never appear");
+        }
+        patched = Cli { deny: cli.deny.iter().cloned().chain(prompt::PROMPT_APPS.iter().map(|s| s.to_string())).collect(), ..cli.clone() };
+        &patched
+    } else { cli };
+    // ---- end r4.2 approvals ----
     // ---- r4.5 secrets: a bad vault file refuses to start, rather than failing the first type_secret
     if let Some(p) = &cli.secrets_file { deskhand_core::check_secrets_file(std::path::Path::new(p))?; }
     // ---- end r4.5 secrets ----
@@ -105,7 +118,7 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
     let log = FileLog::open_with(&log_path, AuditOptions { max_bytes: cli.audit_max_bytes.unwrap_or(defaults.max_bytes), keep: cli.audit_keep.unwrap_or(defaults.keep) })?;
     let listener = bind(&path).map_err(|e| format!("cannot start daemon: {e}"))?;
     eprintln!("deskhand daemon listening on {} (audit log: {})", path.display(), log_path.display());
-    if cli.policy_has_ask() {
+    if cli.policy_has_ask() && !cli.approver_prompt {
         // a closed stderr (a supervisor that stopped reading) must not take the daemon down with a failed print
         let _ = std::io::Write::write_all(&mut std::io::stderr(), b"approvals: ask rules are on. Anything they hold waits for a person: run `deskhand approvals --watch --daemon` (or an approval app); with nobody connected it is refused (approval_denied)\n");
     }
@@ -126,15 +139,36 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
         std::thread::spawn(move || { let _ = b.serve(blistener, s); });
         let composite = Composite { inner: platform, browser: BrowserPlatform::new(bridge) };
         let hub = Hub::new(exec::engine_for(composite, cli), Box::new(SystemClock), Box::new(log));
-        return finish(hub, listener, stop, cli);
+        return finish(hub, listener, stop, cli, dialog);
     }
     let hub = Hub::new(exec::engine_for(platform, cli), Box::new(SystemClock), Box::new(log));
-    finish(hub, listener, stop, cli)
+    finish(hub, listener, stop, cli, dialog)
+}
+
+/// A `--fake` daemon (tests only) takes its dialog's answers from `DESKHAND_TEST_DIALOG=approve|deny|fail`.
+fn test_dialog() -> Result<Arc<dyn prompt::Dialog>, String> {
+    Ok(match std::env::var("DESKHAND_TEST_DIALOG").as_deref() {
+        Ok("approve") => Arc::new(prompt::Scripted(prompt::Answer::Approve, false)),
+        Ok("fail") => Arc::new(prompt::Scripted(prompt::Answer::Deny, true)),
+        Ok("deny") => Arc::new(prompt::Scripted(prompt::Answer::Deny, false)),
+        _ => return Err("with --fake, --approver prompt needs DESKHAND_TEST_DIALOG=approve, deny or fail".into()),
+    })
 }
 
 /// Start plugins (if asked) and serve until killed.
-fn finish<P: Platform + Send + 'static>(hub: Hub<P>, listener: Listener, stop: Arc<AtomicBool>, cli: &Cli) -> Result<(), String> {
+fn finish<P: Platform + Send + 'static>(mut hub: Hub<P>, listener: Listener, stop: Arc<AtomicBool>, cli: &Cli, dialog: Option<Arc<dyn prompt::Dialog>>) -> Result<(), String> {
+    // ---- r4.2 approvals, prompt mode: the prompt is the one approver whose decision counts, attached before the first connection
+    let prompt_who = match &dialog {
+        Some(_) => Some(hub.attach_prompt_approver().map_err(|c| format!("cannot start the approval prompt: {c} (is the audit log writable?)"))?),
+        None => None,
+    };
     let hub = Arc::new(Mutex::new(hub));
+    if let (Some(who), Some(d)) = (prompt_who, dialog) {
+        let (h, s) = (Arc::clone(&hub), Arc::clone(&stop));
+        std::thread::spawn(move || prompt::run_loop(h, who, d, s));
+        eprintln!("approvals: a dialog on screen decides every ask; a decision sent over the socket is refused");
+    }
+    // ---- end r4.2 approvals ----
     let mut ext: Option<Arc<dyn Extension>> = None;
     if let Some(dir) = &cli.plugins {
         let mut grants = Grants::new();

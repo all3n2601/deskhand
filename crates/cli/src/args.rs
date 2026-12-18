@@ -1,13 +1,13 @@
 //! Hand-rolled argument parsing: four commands do not need a framework.
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Id(String),
     Role(String),
 }
 
 /// `recipe list|show <name>|validate <file>|run <name>`
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecipeCmd {
     List,
     Show(String),
@@ -15,7 +15,7 @@ pub enum RecipeCmd {
     Run(String),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Daemon,
     Audit,
@@ -49,7 +49,7 @@ pub enum Command {
 pub struct Speed(pub f64);
 impl Eq for Speed {}
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalsOp {
     List,
     Approve(String),
@@ -58,7 +58,7 @@ pub enum ApprovalsOp {
     Watch,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cli {
     pub command: Command,
     pub json: bool,
@@ -148,6 +148,8 @@ pub struct Cli {
     pub ask: deskhand_core::AskRules,
     /// `mcp` / `daemon`: how long a request waits for a person, and how long an approval stays usable.
     pub approval_ttl_ms: Option<u64>,
+    /// `daemon`: decisions come from the daemon's own on-screen prompt, and a decision sent over the socket is refused.
+    pub approver_prompt: bool,
     /// `mcp` / `daemon`: a policy file was given (already merged into `allow`, `deny`, `ask` and `risky`).
     pub policy_file: Option<String>,
     /// `approvals approve`: do not ask for a yes first (what a script that is not a terminal has to say).
@@ -262,6 +264,8 @@ OPTIONS:
                    scroll, manage_window, clipboard_write, browser_open_tab, browser_select_tab, browser_navigate
   --policy-file p  `mcp`/`daemon`: a JSON object with allow, deny and ask (apps, sites, actions, risky), merged with the flags
                    above. Anything it does not understand makes the command refuse to start (see docs/trust.md)
+  --approver m     `daemon`: who decides an `ask`. socket (default): any connection with no session, e.g. `deskhand approvals approve`.
+                   prompt: the daemon shows a dialog on screen (macOS) and a decision sent over the socket is refused
   --approval-ttl N `mcp`/`daemon`: seconds a request waits for a person, and an approval stays usable (default 120)
   --watch          approvals: print each new request as it arrives (with --count N or --for SECONDS to stop by itself)
   --yes            approvals approve: do not ask for a y first (required when stdin is not a terminal)
@@ -405,6 +409,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     // ---- r4.2 approvals ----
     let mut ask = deskhand_core::AskRules::default();
     let mut approval_ttl_ms: Option<u64> = None;
+    let mut approver_prompt = false;
     let mut policy_file: Option<String> = None;
     let mut watch_flag = false;
     let mut yes = false;
@@ -452,6 +457,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--ask" => ask.apps.extend(list(it.next().ok_or("--ask needs a value")?)),
             "--ask-sites" => ask.sites.extend(list(it.next().ok_or("--ask-sites needs a value")?)),
             "--ask-actions" => ask.actions.extend(list(it.next().ok_or("--ask-actions needs a value")?)),
+            "--approver" => approver_prompt = match it.next().ok_or("--approver needs a value")?.as_str() { "prompt" => true, "socket" => false, other => return Err(format!("--approver takes prompt or socket, not {other:?}")) },
             "--approval-ttl" => approval_ttl_ms = Some(positive::<u64>(it.next(), "--approval-ttl")?.saturating_mul(1000)),
             "--policy-file" => {
                 if policy_file.is_some() { return Err("--policy-file is given twice".into()); }
@@ -715,6 +721,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if (count.is_some() || for_secs.is_some()) && matches!(command, Command::Approvals { ref op } if *op != ApprovalsOp::Watch) {
         return Err("--count and --for only apply to `approvals --watch`".into());
     }
+    if approver_prompt && command != Command::Daemon {
+        return Err("--approver prompt only applies to `daemon`".into());
+    }
     if (!ask.is_empty() || approval_ttl_ms.is_some() || policy_file.is_some()) && !matches!(command, Command::Mcp | Command::Daemon) {
         return Err("--ask, --ask-sites, --ask-actions, --approval-ttl and --policy-file only apply to `mcp` and `daemon`".into());
     }
@@ -755,7 +764,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty() || !cli.ask.is_empty() || cli.policy_file.is_some() || cli.approval_ttl_ms.is_some()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny/--ask/--policy-file to `deskhand daemon`".into());
     }

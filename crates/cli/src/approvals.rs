@@ -31,7 +31,7 @@ fn explain(code: ErrorCode) -> String {
         ErrorCode::NotFound => "no such request (it may have lapsed and been forgotten, or its session ended)".into(),
         ErrorCode::ApprovalExpired => "that request lapsed before it was decided".into(),
         ErrorCode::Conflict => "that request was already decided".into(),
-        ErrorCode::PolicyBlocked => "the daemon refused: this connection is not an approver".into(),
+        ErrorCode::PolicyBlocked => "the daemon refused: this connection is not an approver, or the daemon takes decisions from its on-screen prompt only (--approver prompt): answer the dialog".into(),
         ErrorCode::Unavailable => "the daemon could not be reached or could not record the decision (is it running, and is its audit log writable?)".into(),
         other => other.to_string(),
     }

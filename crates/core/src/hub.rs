@@ -49,6 +49,9 @@ pub struct Hub<P: Platform> {
     /// that names them. Never a session: an agent's session cannot be one of these.
     approvers: HashMap<String, String>,
     next_approver: u64,
+    /// r4.2 approvals, prompt mode: the one approver whose decision counts (the daemon's own on-screen prompt). While it is
+    /// set, a decision from any other connection is refused, so an agent that can reach the socket cannot approve itself.
+    decider: Option<String>,
 }
 
 /// How many processes a session is protected by at most (see `Hub::note_session_peer`).
@@ -94,7 +97,7 @@ fn code_of<T>(r: &Result<T, ErrorCode>) -> &'static str {
 impl<P: Platform> Hub<P> {
     pub fn new(engine: Engine<P>, clock: Box<dyn Clock>, audit: Box<dyn AuditSink>) -> Self {
         let boot_ms = clock.now_ms();
-        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1 }
+        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None }
     }
 
     fn entry(&self, session: &str, event: &str, app: Option<&str>, detail: Option<String>, result: &str) -> NewEntry {
@@ -560,6 +563,18 @@ impl<P: Platform> Hub<P> {
 
     pub fn approver_count(&self) -> usize { self.approvers.len() }
 
+    /// Prompt mode (r4.2): register the daemon's own on-screen prompt as the only approver whose decisions count, and
+    /// return the name the audit log knows it by. From here on, `approvals.decide` from a socket connection is refused.
+    /// Fails closed like `attach_approver`: with no audit record there is no prompt.
+    pub fn attach_prompt_approver(&mut self) -> Result<String, ErrorCode> {
+        let who = self.attach_approver("prompt")?;
+        self.decider = Some(who.clone());
+        Ok(who)
+    }
+
+    /// Whether decisions are taken from the on-screen prompt alone.
+    pub fn prompt_only(&self) -> bool { self.decider.is_some() }
+
     fn check_approver(&mut self, who: &str) -> Result<(), ErrorCode> {
         if self.approvers.contains_key(who) { Ok(()) } else { Err(ErrorCode::PolicyBlocked) }
     }
@@ -580,6 +595,11 @@ impl<P: Platform> Hub<P> {
     /// A person's decision. The audit line is written first and the decision only takes effect if it was: no record, no decision.
     pub fn approvals_decide(&mut self, who: &str, id: &str, approve: bool) -> Result<ApprovalView, ErrorCode> {
         self.check_approver(who)?;
+        // prompt mode: only the on-screen prompt decides; any other connection is told so, on the record
+        if self.decider.as_deref().is_some_and(|d| d != who) {
+            self.log(who, "approval.decision", None, Some(format!("id={id} refused: this daemon takes decisions from its on-screen prompt only")), ErrorCode::PolicyBlocked.as_str());
+            return Err(ErrorCode::PolicyBlocked);
+        }
         let result = match self.engine.approval_view(id) {
             Some(v) if v.state == ApprovalState::Pending => {
                 let verdict = if approve { "approved" } else { "denied" };
