@@ -508,18 +508,28 @@ pub fn follow(path: &Path, last: usize, out: &mut dyn Write, stop: &AtomicBool, 
         // at the end of what is written so far
         if rotated_away(path, me, pos, first_seq) {
             if !switching { switching = true; continue; } // read what was written just before the move once more
-            // catch up from the files that are now behind the active one, oldest first
-            let mut older: Vec<PathBuf> = archive_numbers(path).into_iter().map(|n| rotated(path, n)).collect();
-            older.reverse();
-            for f in older {
-                if let Ok(bytes) = std::fs::read(&f) { print_newer(&bytes, &mut last_seq, out)?; }
-            }
+            // The new active file is read first (held, not printed), then the archives are read until
+            // nothing is missing between what was printed and the start of the new file. The writer can rotate
+            // again while this runs, and printing the new file before the archives had been read would skip
+            // the records that moved into an archive in between.
             if let Ok(mut f) = File::open(path) {
-                me = identity(&f.metadata()?);
+                let id = identity(&f.metadata()?);
                 let mut bytes = Vec::new();
                 std::io::Read::read_to_end(&mut f, &mut bytes)?;
-                let whole = print_newer(&bytes, &mut last_seq, out)?;
-                first_seq = bytes[..whole].split_inclusive(|&b| b == b'\n').next().and_then(seq_of);
+                let whole = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+                let first = bytes[..whole].split_inclusive(|&b| b == b'\n').next().and_then(seq_of);
+                for _ in 0..200 {
+                    let mut older: Vec<PathBuf> = archive_numbers(path).into_iter().map(|n| rotated(path, n)).collect();
+                    older.reverse();
+                    for f in older {
+                        if let Ok(b) = std::fs::read(&f) { print_newer(&b, &mut last_seq, out)?; }
+                    }
+                    if first.is_none_or(|f| last_seq + 1 >= f) { break; }
+                    std::thread::sleep(poll); // a rotation is in progress: give the writer a moment
+                }
+                me = id;
+                print_newer(&bytes[..whole], &mut last_seq, out)?;
+                first_seq = first;
                 out.flush()?;
                 pos = whole as u64;
                 reader = BufReader::new(f);
