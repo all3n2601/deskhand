@@ -39,6 +39,7 @@ pub trait Dialog: Send + Sync {
 /// The words on the dialog: a title, and a body of what would happen, which session asked, why it was asked, and for how long.
 /// Everything that came from the app or the agent is already escaped by the engine; one more pass and a cap keep it one
 /// readable block.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn dialog_text(v: &ApprovalView, now: u64) -> (String, String) {
     fn cap(s: String, max: usize) -> String {
         if s.chars().count() <= max { s } else { s.chars().take(max).collect::<String>() + "..." }
