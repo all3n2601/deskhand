@@ -342,6 +342,8 @@ impl Api for Client {
         let r = self.typed("capability", serde_json::to_value(req).map_err(|_| ErrorCode::InvalidInput)?)?;
         // wave3/windows: a list of the windows is what a window id means, so it counts as a read for a reconnect
         if let deskhand_core::Capability::Windows { app } = req { self.read_since_reconnect.insert(app.clone()); }
+        // wave4/ocr: the texts an OCR read lists are ids too (`oN`), and mean nothing across a reconnect
+        if let deskhand_core::Capability::Ocr { app } = req { self.read_since_reconnect.insert(app.clone()); }
         Ok(r)
     }
 }

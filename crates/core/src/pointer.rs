@@ -360,6 +360,16 @@ impl Pointer {
         })
     }
 
+    /// The same action with every place passed through `f` (an error from `f` is returned and nothing is built).
+    pub fn try_map_spots<E>(&self, mut f: impl FnMut(&Spot) -> Result<Spot, E>) -> Result<Pointer, E> {
+        Ok(match self {
+            Pointer::Click { at, button, count } => Pointer::Click { at: f(at)?, button: *button, count: *count },
+            Pointer::Hover { at } => Pointer::Hover { at: f(at)? },
+            Pointer::Drag { from, to } => { let from = f(from)?; Pointer::Drag { from, to: f(to)? } }
+            Pointer::Scroll { at, dx, dy, unit } => Pointer::Scroll { at: f(at)?, dx: *dx, dy: *dy, unit: *unit },
+        })
+    }
+
     /// A line for the audit log and the trace: kind and place, never anything an app said.
     pub fn describe(&self) -> String {
         let place = |s: &Spot| match s {

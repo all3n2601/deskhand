@@ -4,7 +4,7 @@ use crate::undo::{self, Refusal, Stacks};
 use crate::views::Views;
 use crate::guards::Guards;
 use crate::shadow::action_verb;
-use crate::{quote, shown, AppNames, Cross, ReadEffect, ShadowConfig, ShadowHit, Source, TaintConfig, TaintMode};
+use crate::{ocr, Bounds, quote, shown, AppNames, Cross, ReadEffect, ShadowConfig, ShadowHit, Source, TaintConfig, TaintMode};
 use crate::{risky_node, RiskyHit, Action, AnchorError, Fingerprints, Lesson, Pointer, Spot, Api, Base, Budgets, CapResult, Capability, Check, Clock, ClipboardMode, ElementId, ErrorCode, Event, EventSink, FocusEvent, Metrics, Node, Outcome, PixelProvider, Plan, Platform, Policy, Recv, Refusal as BudgetRefusal, RiskyMode, SessionBudget, SettleConfig, SettleReport, Settler, Subscription, SystemClock, TreeRead, UndoRecord, EVENT_BUFFER};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::collections::HashMap;
@@ -58,6 +58,15 @@ pub struct Engine<P: Platform> {
     /// name, for `window::resolve`.
     windows_served: HashMap<(String, String), Vec<crate::WindowInfo>>,
     // ---- end wave3/windows ----
+    // ---- wave4/ocr ----
+    /// The texts each session was last shown that were read from pixels (`AXPixelText`), by the id they were
+    /// shown under: (text, where). What a pixel id was meant to name; the engine finds it again by this in a
+    /// fresh read before a pointer action, never from the old position alone. Path ids are the fallback
+    /// read's (replaced by the next read of that app); `o0`, `o1`, ... are the `ocr` tool's.
+    pixel_seen: HashMap<(String, String), HashMap<String, SeenText>>,
+    /// The pixel targets of the pointer action being run now (set by `act`, read by the risky gate).
+    pixel_ctx: Option<PixelCtx>,
+    // ---- end wave4/ocr ----
 }
 
 /// What an element looked like when it was read: enough to find it again.
@@ -163,7 +172,8 @@ fn plan_shows_app_text(action: &Action, p: &Plan) -> bool {
 
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
-        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels: None, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new() }
+        let pixels = platform.pixel_provider(); // wave4/ocr: the backend's own fallback for an empty tree, if it has one
+        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None }
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -185,6 +195,7 @@ impl<P: Platform> Engine<P> {
         self.guards.state.forget(who); // taint is per session and never outlives it
         self.guards.shadow_state.forget(who);
         self.windows_served.retain(|(a, _), _| a != who); // wave3/windows
+        self.pixel_seen.retain(|(a, _), _| a != who); // wave4/ocr
     }
 
     /// The policy of whoever is calling now, beyond the engine's own: a note about the front app names
@@ -404,6 +415,16 @@ impl<P: Platform> Engine<P> {
         let mut fresh: Option<Node> = None;
         for (i, aim) in risky_aims(action).into_iter().enumerate() {
             let meant_id = meant.get(i).and_then(|m| m.as_deref());
+            // ---- wave4/ocr: an end that was a text read from pixels is judged by that text, as the agent read it and as
+            // it reads now, by everything read from pixels under the point, and by the app's own controls there
+            if let (Aim::Point(x, y), Some(m)) = (&aim, meant_id) {
+                if let Some(hit) = self.pixel_ctx.as_ref().and_then(|c| c.hits.get(m)) {
+                    let (v, r) = self.pixel_verdict(app, hit, *x, *y);
+                    reads += r;
+                    match v { Err(e) => return (Err(e), reads), Ok(Some(why)) => return (Ok(Some(why)), reads), Ok(None) => continue }
+                }
+            }
+            // ---- end wave4/ocr
             // the label of the element (a press or perform, a pointer end naming an element, or the element an
             // anchor that `act` has already turned into a point was aimed at)
             let label = match &aim {
@@ -488,7 +509,7 @@ impl<P: Platform> Engine<P> {
             Capability::ClipboardRead if !self.clipboard.can_read() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
             Capability::ClipboardWrite { .. } if !self.clipboard.can_write() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
             Capability::ClipboardWrite { text } if text.len() > MAX_CLIPBOARD_WRITE => return Err(ErrorCode::InvalidInput),
-            Capability::Screenshot { app, .. } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } => self.check(app)?,
+            Capability::Screenshot { app, .. } | Capability::Ocr { app } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } => self.check(app)?,
             _ => {}
         }
         // taint guard (wave 2): the clipboard belongs to no app, so a tainted session may not write it
@@ -502,15 +523,18 @@ impl<P: Platform> Engine<P> {
             Capability::Browser { op, .. } if op.is_write() => self.spend_action()?, // wave2/browser
             Capability::Browser { .. } => self.check_read_budget()?, // wave2/browser
             Capability::ClipboardWrite { .. } => self.spend_action()?,
-            Capability::ClipboardRead | Capability::Screenshot { .. } | Capability::MenuList { .. } | Capability::Windows { .. } => self.check_read_budget()?,
+            Capability::ClipboardRead | Capability::Screenshot { .. } | Capability::Ocr { .. } | Capability::MenuList { .. } | Capability::Windows { .. } => self.check_read_budget()?,
         }
         if matches!(req, Capability::ClipboardWrite { .. }) { self.shadow_clipboard_write(); }
-        let mut r = self.platform.capability(req)?;
+        let mut r = match req {
+            Capability::Ocr { app } => self.ocr_read(app)?, // wave4/ocr: the engine's pixel provider, not the platform's capability
+            _ => self.platform.capability(req)?,
+        };
         match req {
             Capability::ClipboardRead => self.metrics.clipboard_reads += 1,
             Capability::ClipboardWrite { .. } => self.metrics.clipboard_writes += 1,
             Capability::Screenshot { .. } => self.metrics.screenshots += 1,
-            Capability::MenuList { .. } | Capability::Windows { .. } => {}
+            Capability::MenuList { .. } | Capability::Windows { .. } | Capability::Ocr { .. } => {}
             Capability::Browser { op, .. } => { // wave2/browser
                 if matches!(op, crate::BrowserOp::Screenshot { .. }) { self.metrics.screenshots += 1; }
             }
@@ -518,6 +542,7 @@ impl<P: Platform> Engine<P> {
         match &r {
             CapResult::Text { text } if matches!(req, Capability::ClipboardRead) => self.charge_read(text.len()),
             CapResult::Image(i) => self.charge_read(i.png_b64.len()),
+            CapResult::Pixels { tree } => self.charge_read(tree.render().len()), // wave4/ocr
             CapResult::Menu { path, items } => self.charge_read(menu::render(path, items).len()),
             CapResult::Windows { windows } => { // wave3/windows: what this session was shown is what its ids mean
                 if let Capability::Windows { app } = req {
@@ -533,7 +558,7 @@ impl<P: Platform> Engine<P> {
         match req {
             Capability::ClipboardRead => self.note_read(Source::Clipboard),
             // tab titles, addresses and page pictures are the page's text: reading them counts as reading the browser
-            Capability::Screenshot { app, .. } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } => self.after_read_of(app),
+            Capability::Screenshot { app, .. } | Capability::Ocr { app } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } => self.after_read_of(app),
             Capability::ClipboardWrite { .. } => {}
         }
         if let (Some(w), CapResult::Done { summary, .. }) = (&warning, &mut r) { *summary = format!("{summary} [{w}]"); }
@@ -625,16 +650,26 @@ impl<P: Platform> Engine<P> {
         // --- app fingerprints: end
         // reading with menus asks for everything; the compact view is the one that follows the dialog
         if !menus { if let Some(d) = node.dialog_scoped() { node = d; self.metrics.dialog_scoped += 1; } }
+        // ---- wave4/ocr: the platform sees nothing: ask the fallback, and say clearly where the answer came from.
+        // A fallback that cannot read (no permission, no window) leaves the tree empty, with the reason in a note:
+        // an empty tree was never an error, and it is not one now.
+        let mut from_pixels = false;
         if node.children.is_empty() {
-            if let Some(pixels) = &self.pixels {
-                // the platform sees nothing: ask the fallback, and say clearly where the answer came from
-                let mut kids = pixels.read(app)?;
-                for k in &mut kids { k.id = String::new(); }
-                node.children = vec![Node::new("", "AXPixelRegion").with_title("read from pixels, read-only").with_children(kids)];
-                node.assign_ids();
-                self.metrics.pixel_fallbacks += 1;
+            if let Some(read) = self.pixels.as_ref().filter(|_| self.platform.pixels_allowed(app)).map(|p| p.read_region(app)) {
+                self.metrics.pixel_reads += 1;
+                match read {
+                    Ok(read) => {
+                        node.children = vec![ocr::region(read, |_| String::new())];
+                        node.assign_ids();
+                        self.metrics.pixel_fallbacks += 1;
+                        from_pixels = true;
+                    }
+                    Err(code) => node.note = Some(format!("no accessibility tree, and reading the pixels failed: {code}")),
+                }
             }
         }
+        if from_pixels { self.remember_pixels(app, &node.children[0], false); } else { self.forget_pixels(app, false); }
+        // ---- end wave4/ocr
         if self.keeps_served() { let k = self.key(app); self.served.insert(k, (node.clone(), menus)); }
         let bytes = node.render().len();
         self.metrics.reads += 1;
@@ -666,8 +701,15 @@ impl<P: Platform> Engine<P> {
 
     pub fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         self.last_detail = None;
+        self.pixel_ctx = None; // wave4/ocr
         self.refuse_if_stopped()?;
         self.check(app)?;
+        // ---- wave4/ocr: no accessibility element stands behind a text read from pixels
+        if let Some(id) = plan::target_of(action).filter(|id| self.is_pixel_id(app, id)) {
+            self.last_detail = Some(pixel_unsupported(id));
+            return Err(ErrorCode::Unsupported);
+        }
+        // ---- end wave4/ocr
         // the daemon's policy and the acting session's own (which can be narrower) are held to the same rule
         let unjudgeable = |p: &Policy| p.restricts() && !p.has_allow_list();
         if matches!(action, Action::Launch { .. }) && self.platform.launch_needs_allow() && (unjudgeable(&self.policy) || self.actor_policy.as_ref().is_some_and(unjudgeable)) {
@@ -689,6 +731,17 @@ impl<P: Platform> Engine<P> {
         let warn_risky = self.guards.warns(&self.actor);
         let mut healed_from = None;
         let mut action = action.clone();
+        // ---- wave4/ocr: a pointer end that names a text read from pixels is found again in a fresh read and aimed
+        // at as a point, before anything else looks at the ids (self-heal compares accessibility elements)
+        let mut pixel_lines: Vec<String> = vec![];
+        if let Action::Pointer(p) = &action {
+            if let Some((resolved, ctx)) = self.resolve_pixel_spots(app, p)? {
+                pixel_lines = ctx.lines.clone();
+                self.pixel_ctx = Some(ctx);
+                action = Action::Pointer(resolved);
+            }
+        }
+        // ---- end wave4/ocr
         // ---- wave3/windows: which window the id means now (ids are positions), before any gate judges it
         if let Action::Window { id, op, .. } = &action {
             let op = *op;
@@ -828,6 +881,7 @@ impl<P: Platform> Engine<P> {
                     o.healed_from = Some(old);
                 }
                 if !anchored.is_empty() { o.summary = format!("{} [anchor {}]", o.summary, anchored.join("; ")); }
+                if !pixel_lines.is_empty() { o.summary = format!("{} [ocr {}]", o.summary, pixel_lines.join("; ")); } // wave4/ocr
                 if !o.verified {
                     self.metrics.unverified_actions += 1;
                 }
@@ -851,6 +905,185 @@ impl<P: Platform> Engine<P> {
         }
     }
 }
+
+// ---- wave4/ocr ----
+/// A text read from pixels as the agent was shown it: the text and where it was.
+type SeenText = (String, Option<Bounds>);
+
+/// The pixel targets of one pointer action, found in a read made for it.
+struct PixelCtx {
+    /// Each id the agent named that is a text read from pixels.
+    hits: HashMap<String, PixelHit>,
+    /// One line per target for the result: the id and the point, never the text.
+    lines: Vec<String>,
+}
+
+struct PixelHit {
+    /// The text as the agent read it.
+    served_text: String,
+    /// The text as the fresh read has it: the same words, and where it is now.
+    now: Node,
+    /// Everything that read held (the window and each text in it), to judge what else is under the point.
+    region: std::sync::Arc<Node>,
+}
+
+/// What a press, `set_value` or `perform` on a text read from pixels answers.
+fn pixel_unsupported(id: &str) -> String {
+    format!("{} is text read from pixels (OCR): no accessibility element stands behind it, so press, set_value, append_text and perform cannot reach it. Aim a pointer tool at it instead (click_at, hover, scroll or drag with this `id`), or at a point", crate::token(id))
+}
+
+impl<P: Platform> Engine<P> {
+    fn is_pixel_id(&self, app: &str, id: &str) -> bool {
+        self.pixel_seen.get(&self.key(app)).is_some_and(|m| m.contains_key(id))
+    }
+
+    fn names_pixels(&self, app: &str, p: &Pointer) -> bool {
+        p.spots().into_iter().filter_map(Spot::element_id).any(|id| self.is_pixel_id(app, id))
+    }
+
+    /// Remember what a read of pixels showed under the ids it showed it by. `explicit`: the `ocr` tool's read
+    /// (`o0`, ...), which does not replace a fallback read's ids or the other way round.
+    fn remember_pixels(&mut self, app: &str, region: &Node, explicit: bool) {
+        let key = self.key(app);
+        let seen = self.pixel_seen.entry(key).or_default();
+        seen.retain(|id, _| id.starts_with('o') != explicit);
+        for c in region.children.iter().filter(|c| c.role == ocr::ROLE) {
+            seen.insert(c.id.clone(), (c.title.clone(), c.bounds));
+        }
+    }
+
+    /// A read that did not come from pixels: the ids of the last fallback read mean something else now.
+    fn forget_pixels(&mut self, app: &str, explicit: bool) {
+        let key = self.key(app);
+        if let Some(seen) = self.pixel_seen.get_mut(&key) {
+            seen.retain(|id, _| id.starts_with('o') != explicit);
+            if seen.is_empty() { self.pixel_seen.remove(&key); }
+        }
+    }
+
+    /// The `ocr` tool: the text in the app's window, read through the pixel provider. The ids it shows are its own
+    /// (`o0`, `o1`, ...) so they cannot be taken for the ids of an accessibility tree.
+    fn ocr_read(&mut self, app: &str) -> Result<CapResult, ErrorCode> {
+        let Some(provider) = &self.pixels else {
+            self.last_detail = Some("this platform cannot read text from pixels (macOS can, with Vision; Windows.Media.Ocr and tesseract are later)".into());
+            return Err(ErrorCode::Unsupported);
+        };
+        if !self.platform.pixels_allowed(app) {
+            self.last_detail = Some("this app is read through the browser tools (browser_snapshot, browser_read), where the site policy applies, not from a picture of its window".into());
+            return Err(ErrorCode::Unsupported);
+        }
+        let read = provider.read_region(app)?;
+        self.metrics.pixel_reads += 1;
+        let tree = ocr::region(read, |i| format!("o{i}"));
+        self.remember_pixels(app, &tree, true);
+        Ok(CapResult::Pixels { tree })
+    }
+
+    /// Find again, in a read made now, every text a pointer action names that was read from pixels, and turn each end
+    /// that names one into the point it is at (the centre of its box, or the spot an anchor names inside it). One
+    /// read serves a whole drag. `None` when the action names none. The read is the engine's own, like a self-heal
+    /// read: it costs a read token, it is not charged by size and not shown to the model. A text that is gone, or
+    /// that reads the same in several places with none where it was, is refused, with the reason as the detail.
+    fn resolve_pixel_spots(&mut self, app: &str, p: &Pointer) -> Result<Option<(Pointer, PixelCtx)>, ErrorCode> {
+        let mut ids: Vec<String> = vec![];
+        for id in p.spots().into_iter().filter_map(Spot::element_id) {
+            if self.is_pixel_id(app, id) && !ids.iter().any(|i| i == id) { ids.push(id.to_string()); }
+        }
+        if ids.is_empty() { return Ok(None); }
+        self.check_read_budget()?;
+        let Some(provider) = &self.pixels else { return Err(ErrorCode::Unsupported) };
+        let read = provider.read_region(app)?;
+        self.metrics.pixel_reads += 1;
+        let region = std::sync::Arc::new(ocr::region(read, |i| i.to_string()));
+        let mut hits = HashMap::new();
+        for id in ids {
+            let (text, was) = self.pixel_seen.get(&self.key(app)).and_then(|m| m.get(&id)).cloned().expect("named by is_pixel_id");
+            match ocr::refind(&region.children, &text, was) {
+                Ok(n) => { hits.insert(id, PixelHit { served_text: text, now: n.clone(), region: std::sync::Arc::clone(&region) }); }
+                Err(ocr::Refind::Gone) => {
+                    self.last_detail = Some(format!("the text read at {} is not in the window now (it changed or scrolled away); read the app again (ocr) for current ids. Nothing was sent", crate::token(&id)));
+                    return Err(ErrorCode::NotFound);
+                }
+                Err(ocr::Refind::Ambiguous(n)) => {
+                    self.last_detail = Some(format!("the text read at {} now reads the same in {n} places and none is where it was, so deskhand cannot tell which is meant; read the app again (ocr) or click a point. Nothing was sent", crate::token(&id)));
+                    return Err(ErrorCode::Conflict);
+                }
+            }
+        }
+        let mut lines = vec![];
+        let mut detail = None;
+        let resolved = p.try_map_spots(|s| {
+            let (id, anchor) = match s { Spot::Element(ElementId(id)) => (id, None), Spot::Anchor(a) => (&a.id.0, Some(a)), Spot::Point { .. } => return Ok(s.clone()) };
+            let Some(hit) = hits.get(id) else { return Ok(s.clone()) };
+            let at = match anchor {
+                None => hit.now.bounds.map(|b| b.center()).ok_or(AnchorError::NoBounds),
+                Some(a) => a.resolve(hit.now.bounds),
+            };
+            match at {
+                Ok((x, y)) => { lines.push(format!("{} -> ({x}, {y})", crate::token(id))); Ok(Spot::Point { x, y }) }
+                Err(e) => { detail = Some(format!("{} ({})", e.explain(), crate::token(id))); Err(e.code()) }
+            }
+        });
+        match resolved {
+            Ok(r) => Ok(Some((r, PixelCtx { hits, lines }))),
+            Err(code) => { self.last_detail = detail; Err(code) }
+        }
+    }
+
+    /// The risky gate for one pointer end that was a text read from pixels, at the point `(x, y)` it was resolved to.
+    /// Judged: the text as the agent read it and as it reads now (like any label, `risky_node`); everything read from
+    /// pixels under the point (a risky word in a box that overlaps it counts, and so does a read that left texts out);
+    /// and, when the app has an accessibility tree, that tree at the point exactly as for a click at a point. With no
+    /// tree the pixels are all there is to judge by, so a read with no positions or an unplaced text is refused.
+    fn pixel_verdict(&self, app: &str, hit: &PixelHit, x: i32, y: i32) -> (Result<Option<RiskyReason>, ErrorCode>, u64) {
+        let label = crate::risky_title(&hit.served_text).or_else(|| risky_node(&hit.now));
+        if let Some(h) = label {
+            return (Ok(Some(RiskyReason { what: h.explain(), refusal: "Pressing it was refused", quotes_label: true, hit: Some(h) })), 0);
+        }
+        let judged = |p: crate::PointRisk, what: &str| match p {
+            crate::PointRisk::Clear => None,
+            crate::PointRisk::Risky(h) => Some(RiskyReason { what: format!("a press at ({x}, {y}) lands on {what}: {}", h.explain()), refusal: "The action was refused", quotes_label: true, hit: Some(h) }),
+            crate::PointRisk::Unplaced(why) => Some(RiskyReason { what: format!("{why}, so deskhand cannot tell what a press at ({x}, {y}) would hit (with the gate on, a press is refused unless what is there is shown)"), refusal: "The action was refused", quotes_label: false, hit: None }),
+        };
+        if let Some(r) = judged(crate::risky_at_point(&hit.region, x, y), "text read from pixels") { return (Ok(Some(r)), 0); }
+        match self.platform.tree(app) {
+            Err(e) => (Err(e), 1),
+            Ok(t) if t.children.is_empty() => (Ok(None), 1),
+            Ok(t) => (Ok(judged(crate::risky_at_point(&t, x, y), "a control")), 1),
+        }
+    }
+
+    /// What `act` would do with a pointer action that names texts read from pixels: found again in a read made now,
+    /// the point it would press, what the risky gate would say, whether the app needs to be in front. Nothing is sent.
+    fn plan_pixel_pointer(&mut self, app: &str, action: &Action, p: &Pointer, forecast: &mut Option<String>) -> Result<Plan, ErrorCode> {
+        let (resolved, ctx) = match self.resolve_pixel_spots(app, p) {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ok(Plan::refused(app, action, ErrorCode::Unsupported, "no text read from pixels is named")),
+            Err(code) => {
+                let why = self.last_detail.take().unwrap_or_else(|| format!("the text could not be found again: {code}"));
+                return Ok(Plan::refused(app, action, code, why));
+            }
+        };
+        let aimed = Action::Pointer(resolved);
+        let lines = ctx.lines.join("; ");
+        if self.risky == RiskyMode::Deny || self.guards.tracks() {
+            let meant = risky_meant(action);
+            self.pixel_ctx = Some(ctx);
+            let (v, _) = self.risky_verdict(app, &aimed, &meant);
+            self.pixel_ctx = None;
+            if let Some(why) = v?.map(|r| r.what) {
+                if self.risky == RiskyMode::Deny { return Ok(Plan::refused(app, action, ErrorCode::RiskyBlocked, format!("{why}; the risky-action gate (--risky deny) would refuse it"))); }
+                *forecast = Some(why);
+            }
+        }
+        let facts = Facts { self_heal: self.self_heal, heal: Heal::Unchecked, foreground: self.platform.foreground(app, &aimed) };
+        let mut planned = plan::plan(app, &Node::new("", "AXApplication"), &aimed, &facts);
+        planned.action = crate::hub::describe(action);
+        planned.notes.push(format!("the point ({lines}) comes from reading the window's pixels now: the text is found again by what it says and where it was"));
+        Ok(planned)
+    }
+}
+// ---- end wave4/ocr ----
 
 // ---- wave3/windows ----
 impl<P: Platform> Engine<P> {
@@ -1027,6 +1260,14 @@ impl<P: Platform> Engine<P> {
             }
             _ => {}
         }
+        // ---- wave4/ocr: a text read from pixels is aimed at by position only
+        if let Some(id) = plan::target_of(action).filter(|id| self.is_pixel_id(app, id)) {
+            return Ok(Plan::refused(app, action, ErrorCode::Unsupported, pixel_unsupported(id)));
+        }
+        if let Action::Pointer(p) = action {
+            if self.names_pixels(app, p) { return self.plan_pixel_pointer(app, action, p, forecast); }
+        }
+        // ---- end wave4/ocr
         let id = plan::target_of(action).or_else(|| match action {
             Action::Pointer(p) => p.spots().into_iter().find(|s| matches!(s, Spot::Anchor(_))).and_then(|s| s.element_id()),
             _ => None,

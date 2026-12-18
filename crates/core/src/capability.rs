@@ -12,6 +12,10 @@ pub enum Capability {
     /// The main window of `app`, captured on its own (what is in front of it, or behind it, is not in the
     /// picture), scaled so its longer side is at most `max_side` pixels.
     Screenshot { app: String, max_side: Option<u32> },
+    /// The text in the main window of `app`, read from its picture (see `ocr`): each piece with where it is.
+    /// A read of the app, like a screenshot (it shows whatever is in the window); the policy applies, the
+    /// answer counts against the read budget and as reading the app for the taint guard.
+    Ocr { app: String },
     /// The items of one menu of `app`, read on its own: `path` is the titles that lead to it (`["File"]`,
     /// `["File", "Export As"]`; none is the menu bar's own items). Only the menus on the path are read,
     /// each once, never the whole bar. A read, so it needs no lease; the policy for `app` applies.
@@ -29,7 +33,7 @@ pub enum Capability {
 impl Capability {
     /// The app a request is about, for the policy; the clipboard belongs to no app.
     pub fn app(&self) -> Option<&str> {
-        match self { Capability::Screenshot { app, .. } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } => Some(app), _ => None }
+        match self { Capability::Screenshot { app, .. } | Capability::Ocr { app } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } => Some(app), _ => None }
     }
 
     /// A line for the audit log. Never the text itself.
@@ -38,6 +42,7 @@ impl Capability {
             Capability::ClipboardRead => "clipboard_read".into(),
             Capability::ClipboardWrite { text } => format!("clipboard_write ({} chars)", text.chars().count()),
             Capability::Screenshot { max_side, .. } => format!("screenshot (max side {})", max_side.map_or("default".to_string(), |m| m.to_string())),
+            Capability::Ocr { .. } => "ocr".into(),
             Capability::Browser { op, .. } => format!("browser {}", op.describe()),
             Capability::Windows { .. } => "list_windows".into(), // wave3/windows
             Capability::MenuList { path, .. } => format!("menu_list {}", if path.is_empty() { "(menu bar)".to_string() } else { crate::menu::join(&path.iter().map(|t| snippet(t, 60)).collect::<Vec<_>>()) }),
@@ -68,6 +73,9 @@ pub enum CapResult {
     Text { text: String },
     Done { summary: String, verified: bool },
     Image(Image),
+    /// The texts read from a window picture, as a tree: the region (the window) with one `AXPixelText` per
+    /// text, ids `o0`, `o1`, ... in reading order (see `Capability::Ocr`).
+    Pixels { tree: crate::Node },
     /// A menu's items (see `Capability::MenuList`), with the canonical titles of the path that was read.
     Menu { path: Vec<String>, items: Vec<crate::MenuItem> },
     // ---- wave3/windows ----
@@ -150,6 +158,10 @@ mod tests {
         assert!(!c.describe().contains("hunter2") && c.describe().contains("7 chars"));
         assert_eq!(Capability::Screenshot { app: "A".into(), max_side: None }.app(), Some("A"));
         assert_eq!(Capability::ClipboardRead.app(), None);
+        // an OCR line names the app and nothing it read
+        let o = Capability::Ocr { app: "TextEdit".into() };
+        assert_eq!((o.describe().as_str(), o.app()), ("ocr", Some("TextEdit")));
+        assert_eq!(serde_json::to_string(&o).unwrap(), r#"{"type":"ocr","app":"TextEdit"}"#);
     }
 
     #[test]
