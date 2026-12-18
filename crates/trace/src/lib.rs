@@ -4,6 +4,9 @@
 //! one call an agent made and exactly what it got back. Replaying a trace re-issues the
 //! calls against a backend and compares every result with the recorded one, so
 //! "the agent run is reproducible" becomes a checkable statement rather than a hope.
+pub mod view;
+pub use view::{diff_lines, load_view_input, render_html, trace_looks_redacted, AuditChainBadge, DiffLine, ViewInput, ViewOptions, TREE_LINE_CAP};
+
 use deskhand_core::{Action, Api, Check, ElementId, ErrorCode, Metrics, Node, Outcome, PointerArgs};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
