@@ -395,6 +395,9 @@ impl<P: Platform> Engine<P> {
         match req {
             Capability::ClipboardRead => self.note_read(Source::Clipboard),
             Capability::Screenshot { app, .. } | Capability::MenuList { app, .. } => self.after_read_of(app),
+            // main does not compile without an arm here (wave2/browser added `Browser`, wave2/taint matched on `Capability`);
+            // judged as a read of the app, which is the conservative choice. Drop this commit if main fixes it differently.
+            Capability::Browser { app, .. } => self.after_read_of(app),
             Capability::ClipboardWrite { .. } => {}
         }
         if let (Some(w), CapResult::Done { summary, .. }) = (&warning, &mut r) { *summary = format!("{summary} [{w}]"); }
