@@ -72,8 +72,8 @@ The policy is set by whoever starts deskhand, not by the model: the agent cannot
 Ask the agent to try something harmless in TextEdit (open a blank document first). It will use the tools in this order, which you can also do by hand from a terminal:
 
 1. `list_apps` lists the apps the policy allows. Use these exact names.
-2. `read_tree` reads an app's UI as compact text, one line per element with an id like `0.1.2`. Add `query` to cut it down.
-3. `press` or `append_text` acts on an element by that id. `append_text` reads the text back and says whether it was verified; `press` says it was accepted, and the result must be checked with another `read_tree`. Ids are positions: read again after the UI changes.
+2. `read_tree` reads an app's UI as compact text, one line per element with a short name like `e12`. Add `query` to cut it down.
+3. `press` or `append_text` acts on an element by that name (a position like `0.1.2` works too). `append_text` reads the text back and says whether it was verified; `press` says it was accepted, and the result must be checked with another `read_tree`. Names stand for positions: read again after the UI changes.
 
 ```sh
 deskhand --allow TextEdit tree TextEdit                      # read

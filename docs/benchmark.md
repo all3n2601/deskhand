@@ -91,6 +91,28 @@ Read plainly:
 - **Where we lose:** one Finder window reads as 5.3 KB in the native format against his 4.6 KB (14% more). The extra is the version line, the hint line and the `AX` role prefixes. The compatibility format is 8% smaller than his. Shortening the native format is possible (R2.9 short refs and no `AX` prefix) and is not done.
 - Not measured: task success with a model in the loop, other apps, Linux and Windows timings.
 
+## Shorter native read (R2.9, 2026-12-18)
+The native read lost one row above: 5,290 bytes for one Finder window against Munim's 4,624 (14% more). R2.9 changes how `read_tree` (and the state `return_state` appends, deltas included) is written, with the same information:
+
+| | before | after |
+|---|---|---|
+| element name | position, `[0.4.2.0.12]` | `e12`, a session alias for the position (positions still work everywhere) |
+| role | `AXButton` | `Button` (`role` arguments take either) |
+| indent | two spaces per level | one |
+| closed menu | its own line, `[1.0.0] AXMenu (+12 hidden)` | `(+12 hidden)` on its menu bar item |
+| cells of a folded row | `, ` | `,` |
+
+**What was measured, and what was not.** I could not read a real Finder window here, so the number below is from a fixture of the same shape (`crates/mcp/tests/finder_read.rs`: one window, a sidebar, 22 file rows, a path bar, the menu bar and menu extras). It was fitted so the old format printed 5,253 bytes in 95 lines natively and 4,286 in 94 in the compatibility form, within 1% of the two real figures (5,290 and 4,247), which makes the ratio between formats on it a fair estimate and nothing more. **The real number still has to be taken with `bench/bench2.py` on a Mac.**
+
+| Finder-shaped fixture | bytes |
+|---|---|
+| Munim 0.18.0, one real Finder window (`bench/results3.json`) | 4,624 |
+| ours native, before R2.9 | 5,253 |
+| **ours native, after R2.9** | **3,862** (26% smaller than before, 16% under Munim's real figure) |
+| ours `--legacy-names`, unchanged | 4,286 |
+
+The guard in `finder_read.rs` fails when the fixture read is more than 4,161 bytes (10% under Munim's 4,624), more than 3% over today's 3,862, or less than 18% under the old format; the fixed-tree guard in `size_guards.rs` went from 2,245 to 1,710 bytes. Every printed name is checked to resolve back to the node, role, title and value it was printed for.
+
 ## Tool-list size after the trim (2026-12-17)
 Every session pays for `tools/list` in tokens, so it was cut by 31% with no tool, argument, type, enum or required list removed. Measured as the benchmark does (`json.dumps(tools, separators=(",", ":"))` over the `tools` array, UTF-8 bytes; tokens are about bytes / 4, no tokenizer was run), from the committed snapshot `crates/mcp/tests/snapshots/tools.native.json`, which a test keeps equal to the real list:
 
