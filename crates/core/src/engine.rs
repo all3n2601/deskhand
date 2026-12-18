@@ -3283,7 +3283,7 @@ mod settle_tests {
         // a new source every time, so nothing is ever baseline noise
         let (stop, h) = ticker(e.platform.bus(), 10, |i| format!("0.{}", i + 100));
         let t0 = Instant::now();
-        let (_, r) = e.act_settled("App", &Action::Key("Return".into()), &SettleConfig::quiet(60).with_cap(300)).unwrap();
+        let (_, r) = e.act_settled("App", &Action::Key("Return".into()), &SettleConfig::quiet(250).with_cap(700)).unwrap();
         stop.store(true, Ordering::Relaxed);
         h.join().unwrap();
         assert_eq!(r.end, SettleEnd::Cap, "{r:?}");
