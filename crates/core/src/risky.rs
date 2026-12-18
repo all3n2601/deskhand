@@ -243,6 +243,9 @@ pub fn risky_at_point(tree: &Node, x: i32, y: i32) -> PointRisk {
     let mut held = vec![];
     holders(tree, x, y, &mut held);
     if held.is_empty() { return PointRisk::Unplaced("the point is inside none of the windows or elements the app reports"); }
+    // an element under the point whose contents were not all read (rows scrolled away, a closed menu, the depth
+    // or node limit) may hold the control the press would hit
+    if held.iter().any(|n| n.collapsed > 0) { return PointRisk::Unplaced("part of the app under that point was not read (it says `+N hidden`)"); }
     held.into_iter().find_map(risky_node).map_or(PointRisk::Clear, PointRisk::Risky)
 }
 
@@ -251,6 +254,20 @@ mod tests {
     use super::*;
 
     fn rule(label: &str) -> Option<&'static str> { risky_label(label) }
+
+    #[test]
+    fn a_point_over_something_only_partly_read_is_refused_not_cleared() {
+        use crate::{Bounds, Node};
+        let mut list = Node::new("0", "AXList");
+        list.bounds = Some(Bounds::new(0, 0, 100, 100));
+        let mut ok = Node::new("0.0", "AXButton").with_title("Open");
+        ok.bounds = Some(Bounds::new(0, 0, 100, 20));
+        list.children = vec![ok];
+        let tree = |collapsed: usize| { let mut l = list.clone(); l.collapsed = collapsed; Node::new("", "AXApplication").with_children(vec![l]) };
+        assert_eq!(risky_at_point(&tree(0), 10, 10), PointRisk::Clear, "everything under the point was read");
+        assert!(matches!(risky_at_point(&tree(40), 10, 10), PointRisk::Unplaced(m) if m.contains("not read")), "40 rows were not read");
+        assert!(matches!(risky_at_point(&tree(40), 10, 90), PointRisk::Unplaced(_)), "even where the read part shows nothing");
+    }
 
     #[test]
     fn the_listed_words_are_caught_in_any_case_and_with_company() {
