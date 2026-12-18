@@ -13,7 +13,12 @@ use serde_json::{json, Value};
 /// wave2/browser adds 10 browser tools (tabs, navigation, fill, select, hover, keys, a picture): +6,943 bytes
 /// (measured 43,997), so the bound is raised by 7,100. Each of the ten says what it cannot do, which is the
 /// point of them; the descriptions are kept under 700 bytes each by a test in tests/browser_tools.rs.
-const TOOL_LIST_BYTES_MAX: usize = 40_800 + 7_100;
+// ---- wave3/windows ----
+/// `list_windows` and `manage_window` (1,707 bytes with their data notes) and `manage_window` in run_steps' list
+/// (15 bytes): measured 1,722, bound raised by exactly 1,730 and no more.
+const WINDOW_TOOLS_BYTES: usize = 1_730;
+// ---- end wave3/windows ----
+const TOOL_LIST_BYTES_MAX: usize = 40_800 + 7_100 + WINDOW_TOOLS_BYTES;
 /// Measured when written: the read below is 2,245 bytes in 57 lines.
 const READ_TREE_BYTES_MAX: usize = 2_470;
 const READ_TREE_LINES_MAX: usize = 63;

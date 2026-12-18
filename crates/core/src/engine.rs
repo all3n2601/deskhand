@@ -53,6 +53,11 @@ pub struct Engine<P: Platform> {
     fingerprints: Fingerprints,
     /// Taint guard and shadow policy state (wave 2): see `taint` and `shadow`.
     guards: Guards,
+    // ---- wave3/windows ----
+    /// The windows each session was last shown for each app, by `list_windows`: what a window id was meant to
+    /// name, for `window::resolve`.
+    windows_served: HashMap<(String, String), Vec<crate::WindowInfo>>,
+    // ---- end wave3/windows ----
 }
 
 /// What an element looked like when it was read: enough to find it again.
@@ -144,13 +149,13 @@ fn risky_meant(action: &Action) -> Vec<Option<String>> {
 /// change, or the title of a menu item it chose. (Taint guard: anything model-visible that came from an
 /// app's text counts as reading that app.)
 fn outcome_shows_app_text(action: &Action, o: &Outcome) -> bool {
-    o.before.is_some() || o.after.is_some() || matches!(action, Action::Menu { .. })
+    o.before.is_some() || o.after.is_some() || matches!(action, Action::Menu { .. } | Action::Window { .. })
 }
 
 /// Whether a plan shows the model labels, values or menu titles from the app it read.
 fn plan_shows_app_text(action: &Action, p: &Plan) -> bool {
     match action {
-        Action::Menu { .. } => true,
+        Action::Menu { .. } | Action::Window { .. } => true, // a window's title is the app's text
         Action::Undo => !p.summary.starts_with("nothing to undo"),
         _ => p.target.is_some(),
     }
@@ -158,7 +163,7 @@ fn plan_shows_app_text(action: &Action, p: &Plan) -> bool {
 
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
-        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels: None, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, fingerprints: Fingerprints::default(), guards: Guards::default() }
+        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels: None, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new() }
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -179,6 +184,7 @@ impl<P: Platform> Engine<P> {
         self.undo.forget(who);
         self.guards.state.forget(who); // taint is per session and never outlives it
         self.guards.shadow_state.forget(who);
+        self.windows_served.retain(|(a, _), _| a != who); // wave3/windows
     }
 
     /// The policy of whoever is calling now, beyond the engine's own: a note about the front app names
@@ -383,6 +389,17 @@ impl<P: Platform> Engine<P> {
             let hit = path.last().and_then(|t| crate::risky_title(t));
             return (Ok(hit.map(|h| RiskyReason { what: h.explain(), refusal: "Choosing it was refused", quotes_label: true, hit: Some(h) })), 0);
         }
+        // ---- wave3/windows: a close is judged by the window's title and its close button's label
+        if let Action::Window { id, title, op: crate::WindowOp::Close } = action {
+            return match self.window_list(app) {
+                Err(e) => (Err(e), 1),
+                Ok(list) => match list.iter().find(|w| w.id == *id) {
+                    None => (Err(ErrorCode::NotFound), 1),
+                    Some(w) => (Ok(crate::close_risk(w, title.as_deref()).map(|r| RiskyReason { what: r.what, refusal: "Closing it was refused", quotes_label: true, hit: Some(r.hit) })), 1),
+                },
+            };
+        }
+        // ---- end wave3/windows
         let mut reads = 0u64;
         let mut fresh: Option<Node> = None;
         for (i, aim) in risky_aims(action).into_iter().enumerate() {
@@ -471,7 +488,7 @@ impl<P: Platform> Engine<P> {
             Capability::ClipboardRead if !self.clipboard.can_read() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
             Capability::ClipboardWrite { .. } if !self.clipboard.can_write() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
             Capability::ClipboardWrite { text } if text.len() > MAX_CLIPBOARD_WRITE => return Err(ErrorCode::InvalidInput),
-            Capability::Screenshot { app, .. } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } => self.check(app)?,
+            Capability::Screenshot { app, .. } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } => self.check(app)?,
             _ => {}
         }
         // taint guard (wave 2): the clipboard belongs to no app, so a tainted session may not write it
@@ -485,7 +502,7 @@ impl<P: Platform> Engine<P> {
             Capability::Browser { op, .. } if op.is_write() => self.spend_action()?, // wave2/browser
             Capability::Browser { .. } => self.check_read_budget()?, // wave2/browser
             Capability::ClipboardWrite { .. } => self.spend_action()?,
-            Capability::ClipboardRead | Capability::Screenshot { .. } | Capability::MenuList { .. } => self.check_read_budget()?,
+            Capability::ClipboardRead | Capability::Screenshot { .. } | Capability::MenuList { .. } | Capability::Windows { .. } => self.check_read_budget()?,
         }
         if matches!(req, Capability::ClipboardWrite { .. }) { self.shadow_clipboard_write(); }
         let mut r = self.platform.capability(req)?;
@@ -493,7 +510,7 @@ impl<P: Platform> Engine<P> {
             Capability::ClipboardRead => self.metrics.clipboard_reads += 1,
             Capability::ClipboardWrite { .. } => self.metrics.clipboard_writes += 1,
             Capability::Screenshot { .. } => self.metrics.screenshots += 1,
-            Capability::MenuList { .. } => {}
+            Capability::MenuList { .. } | Capability::Windows { .. } => {}
             Capability::Browser { op, .. } => { // wave2/browser
                 if matches!(op, crate::BrowserOp::Screenshot { .. }) { self.metrics.screenshots += 1; }
             }
@@ -502,6 +519,13 @@ impl<P: Platform> Engine<P> {
             CapResult::Text { text } if matches!(req, Capability::ClipboardRead) => self.charge_read(text.len()),
             CapResult::Image(i) => self.charge_read(i.png_b64.len()),
             CapResult::Menu { path, items } => self.charge_read(menu::render(path, items).len()),
+            CapResult::Windows { windows } => { // wave3/windows: what this session was shown is what its ids mean
+                if let Capability::Windows { app } = req {
+                    self.charge_read(crate::window::render(app, windows).len());
+                    let k = self.key(app);
+                    self.windows_served.insert(k, windows.clone());
+                }
+            }
             CapResult::Tabs { tabs } => self.charge_read(tabs.iter().map(|t| 40 + t.title.as_ref().map_or(0, String::len) + t.url.as_ref().map_or(0, String::len)).sum()), // wave2/browser
             _ => {}
         }
@@ -509,7 +533,7 @@ impl<P: Platform> Engine<P> {
         match req {
             Capability::ClipboardRead => self.note_read(Source::Clipboard),
             // tab titles, addresses and page pictures are the page's text: reading them counts as reading the browser
-            Capability::Screenshot { app, .. } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } => self.after_read_of(app),
+            Capability::Screenshot { app, .. } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } => self.after_read_of(app),
             Capability::ClipboardWrite { .. } => {}
         }
         if let (Some(w), CapResult::Done { summary, .. }) = (&warning, &mut r) { *summary = format!("{summary} [{w}]"); }
@@ -665,6 +689,16 @@ impl<P: Platform> Engine<P> {
         let warn_risky = self.guards.warns(&self.actor);
         let mut healed_from = None;
         let mut action = action.clone();
+        // ---- wave3/windows: which window the id means now (ids are positions), before any gate judges it
+        if let Action::Window { id, op, .. } = &action {
+            let op = *op;
+            op.validate().map_err(|why| { self.last_detail = Some(why); ErrorCode::InvalidInput })?;
+            let (now_id, title, from) = self.resolve_window(app, id)?;
+            if from.is_some() { self.metrics.heals += 1; }
+            healed_from = from;
+            action = Action::Window { id: now_id, title: Some(title), op };
+        }
+        // ---- end wave3/windows
         // An undo is a write of the recorded "before" to the element it was recorded for, once the element is
         // checked to still hold the recorded "after". Self-heal is skipped for it: it must not be pointed at
         // anything but the element that was checked.
@@ -694,6 +728,7 @@ impl<P: Platform> Engine<P> {
                 Action::TypeText(_) | Action::Key(_) => None, // aimed at wherever the caret is, not at an element
                 Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo => None, // the app, not an element in it
                 Action::Pointer(_) => None, // its elements were re-aimed above
+                Action::Window { .. } => None, // resolved by title above
             };
             let healed = match &id { Some(id) => self.heal(app, id)?, None => None };
             if let (Some(new), Some(id)) = (healed, id) {
@@ -704,7 +739,7 @@ impl<P: Platform> Engine<P> {
                     Action::AppendText(_, t) => Action::AppendText(ElementId(new), t),
                     Action::SetValue(_, t) => Action::SetValue(ElementId(new), t),
                     Action::Perform(_, v) => Action::Perform(ElementId(new), v),
-                    other @ (Action::TypeText(_) | Action::Key(_) | Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo | Action::Pointer(_)) => other,
+                    other @ (Action::TypeText(_) | Action::Key(_) | Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo | Action::Pointer(_) | Action::Window { .. }) => other,
                 };
             }
         }
@@ -805,11 +840,88 @@ impl<P: Platform> Engine<P> {
                 if e == ErrorCode::VerifyFailed {
                     self.metrics.verify_failures += 1;
                 }
+                // ---- wave3/windows: say how the window ended up, in numbers only (no title is quoted)
+                if let Action::Window { id, title, op } = action {
+                    let now = if matches!(e, ErrorCode::VerifyFailed | ErrorCode::Conflict) { self.window_now(app, id, title.as_deref()) } else { None };
+                    if let Some(d) = crate::window_failure_detail(op, e, now.as_ref()) { self.last_detail = Some(d); }
+                }
+                // ---- end wave3/windows
                 Err(e)
             }
         }
     }
 }
+
+// ---- wave3/windows ----
+impl<P: Platform> Engine<P> {
+    /// The app's windows, read now for the engine's own use (not charged, not shown to the model, like a
+    /// self-heal read).
+    fn window_list(&self, app: &str) -> Result<Vec<crate::WindowInfo>, ErrorCode> {
+        match self.platform.capability(&Capability::Windows { app: app.to_string() })? {
+            CapResult::Windows { windows } => Ok(windows),
+            _ => Err(ErrorCode::Unsupported),
+        }
+    }
+
+    /// The window `id` names now and the title it has, and the id the agent used when another window has the
+    /// title it listed. A refusal carries the reason as the error detail.
+    fn resolve_window(&mut self, app: &str, id: &str) -> Result<(String, String, Option<String>), ErrorCode> {
+        self.metrics.heal_reads += 1;
+        let fresh = self.window_list(app)?;
+        let listed = self.windows_served.get(&self.key(app)).and_then(|l| l.iter().find(|w| w.id == id)).cloned();
+        match crate::resolve_window(id, listed.as_ref(), &fresh) {
+            Ok(r) => { let w = &fresh[r.index]; Ok((w.id.clone(), w.title.clone(), r.healed_from)) }
+            Err((code, why)) => { self.last_detail = Some(why); Err(code) }
+        }
+    }
+
+    /// The window as it is now, for a failure's detail (`None` when it cannot be found again).
+    fn window_now(&self, app: &str, id: &str, title: Option<&str>) -> Option<crate::WindowInfo> {
+        let list = self.window_list(app).ok()?;
+        list.into_iter().find(|w| w.id == id && title.is_none_or(|t| t == w.title))
+    }
+
+    /// What `act` would do with a window operation, from a read made now: which window, whether the operation
+    /// can work in its state, whether the risky gate would refuse a close. Nothing is changed.
+    fn plan_window(&mut self, app: &str, action: &Action, id: &str, op: &crate::WindowOp, forecast: &mut Option<String>) -> Result<Plan, ErrorCode> {
+        if let Err(why) = op.validate() { return Ok(Plan::refused(app, action, ErrorCode::InvalidInput, why)); }
+        let fresh = match self.window_list(app) {
+            Err(ErrorCode::Unsupported) => return Ok(Plan::refused(app, action, ErrorCode::Unsupported, "this platform has no window management")),
+            r => r?,
+        };
+        self.charge_read(crate::window::render(app, &fresh).len());
+        let listed = self.windows_served.get(&self.key(app)).and_then(|l| l.iter().find(|w| w.id == id)).cloned();
+        let r = match crate::resolve_window(id, listed.as_ref(), &fresh) {
+            Ok(r) => r,
+            Err((code, why)) => return Ok(Plan::refused(app, action, code, why)),
+        };
+        let w = &fresh[r.index];
+        let at = format!("window [{}] {}", crate::token(&w.id), crate::quote_title(&w.title));
+        if let Some((code, why)) = crate::window::refuse(op, w) { return Ok(Plan::refused(app, action, code, format!("{at}: {why}"))); }
+        if matches!(op, crate::WindowOp::Close) && (self.risky == RiskyMode::Deny || self.guards.tracks()) {
+            if let Some(risk) = crate::close_risk(w, Some(&w.title)) {
+                if self.risky == RiskyMode::Deny {
+                    return Ok(Plan::refused(app, action, ErrorCode::RiskyBlocked, format!("{}; the risky-action gate (--risky deny) would refuse closing it", risk.what)));
+                }
+                *forecast = Some(risk.what);
+            }
+        }
+        let mut p = match crate::window::already(op, w) {
+            Some(why) => Plan::would(app, action, format!("do nothing to {at}: {why}")),
+            None => Plan::would(app, action, format!("{} {at}; read back to verify", op.describe())),
+        };
+        p.target = Some(at);
+        if let Some(from) = r.healed_from { p.healed_to = Some(w.id.clone()); p.notes.push(format!("{} now names another window: the one listed as {from} was found by its title", crate::token(&w.id))); }
+        match op {
+            crate::WindowOp::Raise => p.notes.push("the app is not activated: the window comes forward inside the app, and the app may stay behind others".into()),
+            crate::WindowOp::Close => p.notes.push("closing can lose unsaved work and deskhand does not check for it; the close button is pressed, never a key".into()),
+            _ => {}
+        }
+        p.notes.push("held back, with nothing changed, while the person is using the keyboard or mouse".into());
+        Ok(p)
+    }
+}
+// ---- end wave3/windows ----
 
 // --- anchored pointer targets: begin
 impl<P: Platform> Engine<P> {
@@ -905,6 +1017,7 @@ impl<P: Platform> Engine<P> {
                 }
                 return Ok(plan::menu_plan(app, action, self.menu_walk(app, path, Goal::Choose)));
             }
+            Action::Window { id, op, .. } => return self.plan_window(app, action, id, op, forecast), // wave3/windows
             Action::Undo => {
                 let key = self.key(app);
                 let Some(rec) = self.undo.last(&key).cloned() else { return Ok(plan::undo_plan(app, action, None, Ok(()))) };

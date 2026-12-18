@@ -10,6 +10,9 @@ mod conditions;
 mod legacy;
 mod protocol;
 mod tools;
+// ---- wave3/windows ----
+mod window_tools;
+// ---- end wave3/windows ----
 
 pub use backend::{Backend, Legacy, Local};
 pub use protocol::{handle, serve_stdio, SUPPORTED_VERSIONS};

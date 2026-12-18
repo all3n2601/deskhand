@@ -227,7 +227,7 @@ impl Drop for Client {
 /// Whether the action is aimed at an element by id (which goes stale when the session that read it is gone).
 fn names_element(action: &Action) -> bool {
     match action {
-        Action::Click(_) | Action::AppendText(..) | Action::SetValue(..) | Action::Perform(..) => true,
+        Action::Click(_) | Action::AppendText(..) | Action::SetValue(..) | Action::Perform(..) | Action::Window { .. } => true, // wave3/windows: a window id is a position too
         Action::Pointer(p) => p.spots().iter().any(|s| matches!(s, deskhand_core::Spot::Element(_))),
         Action::TypeText(_) | Action::Key(_) | Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo => false,
     }
@@ -339,6 +339,9 @@ impl Api for Client {
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { self.typed("metrics", Value::Null) }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { self.typed("apps", Value::Null) }
     fn capability(&mut self, req: &deskhand_core::Capability) -> Result<deskhand_core::CapResult, ErrorCode> {
-        self.typed("capability", serde_json::to_value(req).map_err(|_| ErrorCode::InvalidInput)?)
+        let r = self.typed("capability", serde_json::to_value(req).map_err(|_| ErrorCode::InvalidInput)?)?;
+        // wave3/windows: a list of the windows is what a window id means, so it counts as a read for a reconnect
+        if let deskhand_core::Capability::Windows { app } = req { self.read_since_reconnect.insert(app.clone()); }
+        Ok(r)
     }
 }

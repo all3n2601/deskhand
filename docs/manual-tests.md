@@ -96,3 +96,16 @@ Result: **passed** on the dev Mac (macOS 27.2.1, Apple silicon), run 2026-12-16 
 - Automated: 8 unit tests of the shim (advertised list, ids, click, type_text, stale ids refused, `return_state`, all refusals, policy, caps), 2 CLI end-to-end tests (stdio, and through the daemon with the audit log). Putting the stale-id check back to position-only makes the stale-id test fail.
 - Not run: any actual `deskhand-mcp` client agent; Linux or Windows desktops (the `apps` listing is covered by in-memory tests only there).
 
+### M9: Window management (R3.6, macOS): NOT RUN YET, checklist for the person who runs it
+Written by the worker that built it, who was told not to touch any real window. Everything below is covered only by the fake backend and mock `WindowSystem` tests. Do it on a throwaway TextEdit (never an app you are using), with the user-stop key within reach.
+- `deskhand mcp --allow TextEdit`, open two TextEdit windows ("Untitled", "Untitled 2"). `list_windows` shows both: ids, titles, positions in points (compare with `read_tree include_bounds` on the window), `main`/`focused` on the front one.
+- `move` to (200, 150): verified; the window is where asked. `move` to (-30000, 0) and `resize` to 20x20 are refused as `invalid_input` before anything happens. `resize` to 100x100: TextEdit has a minimum width, so expect `verify_failed` with the real size in the detail (this is the clamp case).
+- `move` to y=0: macOS keeps a window below the menu bar, expect `verify_failed` with the y it ended at. Check the 2-point tolerance is not too tight or too loose on a Retina display (positions and sizes are whole points).
+- `minimize` then `restore`: verified each time (the animation takes about a second; the read-back polls up to 1.5 s). `restore` of a window that is not minimized says "not minimized". `move` of a minimized window is `conflict`.
+- `fullscreen` then `exit_fullscreen`: verified (up to 2.5 s); `move` while in full screen is `conflict`. Try a window that cannot (a TextEdit "Open" panel): `unsupported`.
+- `raise` the back window while another app is in front: the app must NOT come to the front (watch the menu bar). Check the result says verified or "not confirmed" honestly (is `AXMain` true after the raise?). This is the least certain operation.
+- `close` an untouched "Untitled 2": verified (the other window's id changed; call `manage_window` on the old id of the surviving window and see it healed by title). Type text into "Untitled", then `close` it: TextEdit asks to save, the window stays, expect `verify_failed` "still open". Cancel the sheet by hand.
+- With `--risky deny`: `close` on a window titled "Delete everything?" (rename a document that way) is `risky_blocked`; `move` of the same window works.
+- While typing in another app: any operation waits and then says `user_active` if you keep typing (the 5 s limit), with nothing changed.
+- Open a second Space, put a TextEdit window there: confirm it is not listed (a known limit). Hide the app (cmd+h): windows report `off-screen`; do operations still work?
+- `run_steps` with a move, a resize and a minimize in one call; `dry_run` on each.

@@ -45,6 +45,9 @@ pub enum TraceAction {
     Menu { path: Vec<String> },
     Undo,
     Pointer(PointerArgs),
+    // ---- wave3/windows ----
+    Window { id: String, #[serde(flatten)] op: deskhand_core::WindowOp },
+    // ---- end wave3/windows ----
 }
 
 impl From<&Action> for TraceAction {
@@ -61,6 +64,7 @@ impl From<&Action> for TraceAction {
             Action::Menu { path } => Self::Menu { path: path.clone() },
             Action::Undo => Self::Undo,
             Action::Pointer(p) => Self::Pointer(p.args()),
+            Action::Window { id, op, .. } => Self::Window { id: id.clone(), op: *op }, // wave3/windows
         }
     }
 }
@@ -81,6 +85,7 @@ impl TryFrom<&TraceAction> for Action {
             TraceAction::Undo => Action::Undo,
             TraceAction::Pointer(a) => Action::Pointer(deskhand_core::Pointer::parse(a).map_err(|_| ())?),
             TraceAction::Perform { id, verb } => Action::Perform(ElementId(id.clone()), deskhand_core::Verb::parse(verb).ok_or(())?),
+            TraceAction::Window { id, op } => { op.validate().map_err(|_| ())?; Action::Window { id: id.clone(), title: None, op: *op } } // wave3/windows
         })
     }
 }
@@ -398,6 +403,17 @@ mod tests {
         assert!(!text.contains("\"undo\":"), "the engine's undo record is not part of the outcome");
         let back = Trace::from_jsonl(&text).unwrap();
         assert_eq!(back.to_jsonl(), text);
+        // wave3/windows: a window operation is recorded without the title the engine filled in, and replays
+        for op in [deskhand_core::WindowOp::Move { x: 5, y: 6 }, deskhand_core::WindowOp::Resize { w: 300, h: 200 }, deskhand_core::WindowOp::Close, deskhand_core::WindowOp::Raise] {
+            let a = Action::Window { id: "0".into(), title: Some("secret".into()), op };
+            let wire: TraceAction = (&a).into();
+            assert!(!serde_json::to_string(&wire).unwrap().contains("secret"));
+            assert_eq!(serde_json::from_str::<TraceAction>(&serde_json::to_string(&wire).unwrap()).unwrap(), wire);
+            assert!(matches!(Action::try_from(&wire).unwrap(), Action::Window { id, title: None, op: o } if id == "0" && o == op));
+        }
+        assert_eq!(serde_json::to_string(&TraceAction::from(&Action::Window { id: "0".into(), title: None, op: deskhand_core::WindowOp::Move { x: 5, y: 6 } })).unwrap(), r#"{"type":"window","id":"0","op":"move","x":5,"y":6}"#);
+        let out_of_range = TraceAction::Window { id: "0".into(), op: deskhand_core::WindowOp::Resize { w: 1, h: 1 } };
+        assert!(Action::try_from(&out_of_range).is_err(), "a trace is checked again when it is replayed");
         for a in [Action::Undo, Action::Menu { path: vec!["A".into(), "B".into()] }] {
             let wire: TraceAction = (&a).into();
             assert_eq!(format!("{:?}", Action::try_from(&wire).unwrap()), format!("{a:?}"));

@@ -3,7 +3,7 @@
 One set of scenarios, written once over `Api`, run against every backend (roadmap R5.1). It answers "does this backend behave like the others, and where it does not, is that written down?". No real app is touched: the backends run over in-memory trees.
 
 ```
-cargo test -p deskhand-conformance                       # 19 scenarios x 4 backends, one test each
+cargo test -p deskhand-conformance                       # 20 scenarios x 4 backends, one test each
 cargo test -p deskhand-conformance results_table -- --nocapture   # the table below, generated
 ```
 
@@ -43,6 +43,7 @@ Every rig builds the same app, `Fixture`, in its own terms: a window `Main` hold
 | `bounds` | yes | yes | yes | yes | nodes carry `bounds` |
 | `offscreen_pruning` | no | yes | yes | yes | the compact view leaves out what is outside the window or scrolled out of a scroll area, and says `(+N hidden)` (the fake does not prune) |
 | `dialog_scoping` | yes | **unsupported** | **unsupported** | **unsupported** | an open sheet or popover narrows the compact view to itself (AT-SPI and UIA have no `AXSheet`/`AXPopover` mapping, so a dialog is just another window) |
+| `window_management` | yes | **unsupported** | **unsupported** | **unsupported** | `list_windows` and `manage_window`: windows listed, moved, resized and closed with a read-back, an unknown window `not_found`, a bad size `invalid_input`. The fake keeps windows of its own; macOS does it through accessibility (not in this suite, which touches no real app); Linux and Windows are `unsupported` for now |
 
 These are what the *model* does over its mock. The Linux model has two rigs because what it can do depends on the session; what the real `xdotool`, `gtk-launch`, `SendInput`, UI Automation and AT-SPI calls do is not exercised by the suite (nor by CI: the CLI has no `type`, `key` or `perform` command to drive them), so those wire calls are marked "NOT verified outside CI" in `bus.rs` and the safety rules around them are unit-tested in `crates/platform-windows/src/act.rs` and `crates/platform-linux/src/act.rs`.
 
@@ -50,7 +51,7 @@ The generated table in the test output is the source of truth; this one is kept 
 
 ## Scenarios
 
-`read_tree_has_a_root_app_node`, `ids_resolve_to_what_was_read`, `press_a_button`, `press_toggles_a_checkbox`, `append_text`, `set_value`, `input_beyond_the_tree`, `keys_are_safe_to_send`, `launch_and_activate`, `writes_that_do_not_stick_fail_verification`, `secure_fields_are_never_read_or_written`, `stale_ids_self_heal`, `policy_deny_blocks_reads_and_actions`, `compact_view_hides_closed_menus`, `dialog_scoping`, `bounds_and_offscreen_pruning`, `find_works_over_the_tree`, `errors_use_the_documented_codes`, `apps_diagnostics_and_metrics`. Each one's `claim` string (in `scenarios::ALL`) says what it protects.
+`read_tree_has_a_root_app_node`, `ids_resolve_to_what_was_read`, `press_a_button`, `press_toggles_a_checkbox`, `append_text`, `set_value`, `input_beyond_the_tree`, `keys_are_safe_to_send`, `launch_and_activate`, `writes_that_do_not_stick_fail_verification`, `secure_fields_are_never_read_or_written`, `stale_ids_self_heal`, `policy_deny_blocks_reads_and_actions`, `compact_view_hides_closed_menus`, `dialog_scoping`, `bounds_and_offscreen_pruning`, `find_works_over_the_tree`, `errors_use_the_documented_codes`, `apps_diagnostics_and_metrics`, `window_management`. Each one's `claim` string (in `scenarios::ALL`) says what it protects.
 
 ## Adding a backend
 

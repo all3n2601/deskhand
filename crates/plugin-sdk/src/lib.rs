@@ -91,6 +91,14 @@ impl Kernel<'_> {
                 v["type"] = json!("pointer");
                 v
             }
+            // ---- wave3/windows ----
+            Action::Window { id, op, .. } => {
+                let mut v = serde_json::to_value(op.args()).unwrap_or(Value::Null);
+                v["type"] = json!("window");
+                v["id"] = json!(id);
+                v
+            }
+            // ---- end wave3/windows ----
         };
         let v = self.call("kernel.act", json!({"app": app, "action": wire}))?;
         serde_json::from_value(v).map_err(|e| PluginError::new("unavailable", e.to_string()))

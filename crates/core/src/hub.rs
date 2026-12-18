@@ -58,6 +58,7 @@ pub(crate) fn describe(action: &Action) -> String {
         // wire, where nothing has checked it yet)
         Action::Key(k) => if k.chars().count() > 1 && crate::parse_chord(k).is_some() { format!("key {k}") } else if k.chars().count() == 1 { "key (1 char)".into() } else { format!("key ({} chars)", k.chars().count()) },
         Action::Pointer(p) => p.describe(),
+        Action::Window { id, op, .. } => format!("window {} {}", crate::token(id), op.describe()), // wave3/windows
     }
 }
 

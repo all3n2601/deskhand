@@ -62,6 +62,7 @@ pub(crate) fn action_verb(a: &Action) -> &'static str {
         Action::Menu { .. } => "choose a menu item",
         Action::Undo => "undo",
         Action::Pointer(_) => "use the pointer",
+        Action::Window { .. } => "change a window", // wave3/windows
     }
 }
 

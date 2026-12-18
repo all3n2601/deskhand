@@ -42,6 +42,32 @@ impl FakeMenu {
     pub fn mark(mut self, m: &str) -> Self { self.item.mark = Some(m.into()); self }
 }
 
+// ---- wave3/windows ----
+/// One window of the fake app, with the ways a real app limits what can be done to it.
+#[derive(Debug, Clone)]
+pub struct FakeWindow {
+    pub info: crate::WindowInfo,
+    /// The smallest size the app lets the window have (a resize below it is clamped, like a real app's).
+    pub min_size: (i32, i32),
+    /// Operations (by `WindowOp::name`) the app accepts and then does nothing about.
+    pub ignores: Vec<&'static str>,
+    /// Operations the app does not allow at all (`unsupported`).
+    pub refuses: Vec<&'static str>,
+}
+
+impl FakeWindow {
+    pub fn new(title: &str) -> Self { Self { info: crate::WindowInfo::new("", title).at(100, 100, 800, 600), min_size: (0, 0), ignores: vec![], refuses: vec![] } }
+    pub fn at(mut self, x: i32, y: i32, w: i32, h: i32) -> Self { self.info = self.info.at(x, y, w, h); self }
+    pub fn main(mut self) -> Self { self.info.main = true; self.info.focused = true; self }
+    pub fn minimized(mut self) -> Self { self.info.minimized = true; self.info.on_screen = false; self }
+    pub fn fullscreen(mut self) -> Self { self.info.fullscreen = true; self }
+    pub fn close_label(mut self, l: &str) -> Self { self.info.close_label = Some(l.into()); self }
+    pub fn min_size(mut self, w: i32, h: i32) -> Self { self.min_size = (w, h); self }
+    pub fn ignores(mut self, op: &'static str) -> Self { self.ignores.push(op); self }
+    pub fn refuses(mut self, op: &'static str) -> Self { self.refuses.push(op); self }
+}
+// ---- end wave3/windows ----
+
 /// Scripted in-memory backend: a single app with a window, a button and a text
 /// area. Used by tests today; becomes the deterministic replay backend in M3.
 pub struct FakePlatform {
@@ -98,6 +124,18 @@ pub struct FakePlatform {
     pub menu_requests: RefCell<Vec<Vec<String>>>,
     /// What `take_user_stop` will report next: the person pressed Escape twice.
     stop_pending: std::cell::Cell<bool>,
+    // ---- wave3/windows ----
+    windows: RefCell<Vec<FakeWindow>>,
+    /// Every window write that reached the app, as (id, operation), in order.
+    pub window_writes: RefCell<Vec<(String, crate::WindowOp)>>,
+    /// The person is using the keyboard or mouse: a window operation is held back and given up on.
+    pub user_busy: std::cell::Cell<bool>,
+    /// A change shows only after this many more reads of the windows (an animation).
+    window_lag: std::cell::Cell<u32>,
+    pending_window: RefCell<Option<(u32, usize, crate::WindowOp)>>,
+    /// Milliseconds the read-back loop waited in all.
+    pub window_waited_ms: std::cell::Cell<u64>,
+    // ---- end wave3/windows ----
 }
 
 impl FakePlatform {
@@ -136,6 +174,12 @@ impl FakePlatform {
             chosen_menus: RefCell::new(vec![]),
             menu_requests: RefCell::new(vec![]),
             stop_pending: std::cell::Cell::new(false),
+            windows: RefCell::new(vec![FakeWindow::new("Untitled").main()]),
+            window_writes: RefCell::new(vec![]),
+            user_busy: std::cell::Cell::new(false),
+            window_lag: std::cell::Cell::new(0),
+            pending_window: RefCell::new(None),
+            window_waited_ms: std::cell::Cell::new(0),
             focus_script: RefCell::new(vec![]),
             focus_calls: RefCell::new(vec![]),
             focus_ends: std::cell::Cell::new(0),
@@ -205,6 +249,40 @@ impl FakePlatform {
         Ok(level.iter().enumerate().map(|(i, m)| { let mut p = at.to_vec(); p.push(i); (m.item.clone(), p) }).collect())
     }
 
+    // ---- wave3/windows ----
+    /// Give the fake app these windows (ids are their positions, `0`, `1`, ...).
+    pub fn with_windows(self, windows: Vec<FakeWindow>) -> Self { *self.windows.borrow_mut() = windows; self }
+    /// A window operation shows in the read-back only from the n-th read of the windows after the write (an animation).
+    pub fn with_window_lag(self, reads: u32) -> Self { self.window_lag.set(reads); self }
+    /// The windows as the app has them now (for a test to check what an operation did).
+    pub fn window_state(&self) -> Vec<crate::WindowInfo> { self.list_windows() }
+    /// Change the app's windows from outside, as the person or the app would.
+    pub fn edit_windows(&self, change: impl FnOnce(&mut Vec<FakeWindow>)) { change(&mut self.windows.borrow_mut()); }
+    fn list_windows(&self) -> Vec<crate::WindowInfo> {
+        self.windows.borrow().iter().enumerate().map(|(i, w)| { let mut info = w.info.clone(); info.id = i.to_string(); info }).collect()
+    }
+    fn apply_window_op(&self, i: usize, op: &crate::WindowOp) {
+        use crate::WindowOp as Op;
+        let mut ws = self.windows.borrow_mut();
+        if matches!(op, Op::Close) { ws.remove(i); return; }
+        if matches!(op, Op::Raise) {
+            for (j, w) in ws.iter_mut().enumerate() { w.info.main = j == i; w.info.focused = j == i; }
+            return;
+        }
+        let w = &mut ws[i];
+        let b = w.info.bounds.unwrap_or(crate::Bounds::new(0, 0, 0, 0));
+        match *op {
+            Op::Move { x, y } => w.info.bounds = Some(crate::Bounds::new(x, y, b.w, b.h)),
+            Op::Resize { w: nw, h: nh } => w.info.bounds = Some(crate::Bounds::new(b.x, b.y, nw.max(w.min_size.0), nh.max(w.min_size.1))),
+            Op::Minimize => { w.info.minimized = true; w.info.on_screen = false; }
+            Op::Restore => { w.info.minimized = false; w.info.on_screen = true; }
+            Op::Fullscreen => w.info.fullscreen = true,
+            Op::ExitFullscreen => w.info.fullscreen = false,
+            Op::Raise | Op::Close => {}
+        }
+    }
+    // ---- end wave3/windows ----
+
     /// Handle for emitting events from outside the platform.
     pub fn bus(&self) -> FakeBus { self.bus.clone() }
 
@@ -236,6 +314,10 @@ impl Platform for FakePlatform {
                 Ok(CapResult::Menu { path, items })
             }
             Capability::Browser { .. } => Err(ErrorCode::Unsupported), // wave2/browser: a native app has no tabs
+            Capability::Windows { app } => { // wave3/windows
+                if *app != self.app { return Err(ErrorCode::NotFound); }
+                Ok(CapResult::Windows { windows: crate::WindowSystem::windows(self)? })
+            }
             Capability::Screenshot { app, .. } => {
                 if *app != self.app { return Err(ErrorCode::NotFound); }
                 // a 1x1 transparent PNG
@@ -412,6 +494,11 @@ impl FakePlatform {
                 }
                 Ok(Outcome::new(format!("{}; effect not read back", p.describe()), false).with_delivery("event"))
             }
+            Action::Window { id, title, op } => {
+                drop(tree);
+                let idle = || if self.user_busy.get() { Err(ErrorCode::UserActive) } else { Ok(()) };
+                crate::apply_window(self, id, title.as_deref(), op, idle).map(|o| o.with_delivery("ax"))
+            }
             Action::Perform(ElementId(id), verb) => {
                 tree.find_by_id(id).ok_or(ErrorCode::NotFound)?;
                 Ok(Outcome::new(format!("{} {id}; effect not read back", verb.label()), false).with_delivery("ax"))
@@ -433,3 +520,23 @@ impl FakePlatform {
     }
 
 }
+
+// ---- wave3/windows ----
+impl crate::WindowSystem for FakePlatform {
+    fn windows(&self) -> Result<Vec<crate::WindowInfo>, ErrorCode> {
+        let due = { let mut p = self.pending_window.borrow_mut(); match p.take() { Some((0, i, op)) => Some((i, op)), Some((n, i, op)) => { *p = Some((n - 1, i, op)); None } None => None } };
+        if let Some((i, op)) = due { self.apply_window_op(i, &op); }
+        Ok(self.list_windows())
+    }
+    fn write(&self, id: &str, op: &crate::WindowOp) -> Result<(), ErrorCode> {
+        let i: usize = id.parse().map_err(|_| ErrorCode::NotFound)?;
+        let (refused, ignored) = { let ws = self.windows.borrow(); let w = ws.get(i).ok_or(ErrorCode::NotFound)?; (w.refuses.contains(&op.name()), w.ignores.contains(&op.name())) };
+        if refused { return Err(ErrorCode::Unsupported); }
+        self.window_writes.borrow_mut().push((id.to_string(), *op));
+        if ignored { return Ok(()); }
+        if self.window_lag.get() > 0 { *self.pending_window.borrow_mut() = Some((self.window_lag.get() - 1, i, *op)); } else { self.apply_window_op(i, op); }
+        Ok(())
+    }
+    fn pause(&self, ms: u64) { self.window_waited_ms.set(self.window_waited_ms.get() + ms); }
+}
+// ---- end wave3/windows ----

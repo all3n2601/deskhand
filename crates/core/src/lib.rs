@@ -29,6 +29,11 @@ mod stop;
 mod tree;
 mod undo;
 mod views;
+// ---- wave3/windows: window management (R3.6) ----
+pub mod window;
+#[cfg(test)]
+mod window_tests;
+// ---- end wave3/windows ----
 // ---- taint guard and shadow policy (wave 2) ----
 mod fake_desktop;
 mod guards;
@@ -49,7 +54,7 @@ pub use condition::{Cmp, Condition, Spec, Verdict, View};
 pub use engine::Engine;
 pub use error::ErrorCode;
 pub use events::{Event, EventKind, EventQueue, EventSink, Item, Subscription};
-pub use fake::{FakeBus, FakeMenu, FakePlatform};
+pub use fake::{FakeBus, FakeMenu, FakePlatform, FakeWindow};
 pub use fingerprint::{defaults_for as app_defaults, lesson as app_lesson, Fingerprints, Lesson, Traits as AppTraits, MAX_HINT_CHARS};
 pub use focus::{FocusCommand, FocusEvent, FocusWatch, GRACE as FOCUS_GRACE};
 pub use hub::{Hub, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
@@ -65,6 +70,9 @@ pub use pointer::{Anchor, AnchorError, Button, Fraction, Pointer, PointerArgs, S
 pub use policy::Policy;
 pub use risky::{risky_at_point, risky_label, risky_node, risky_title, PointRisk, RiskyHit, RiskyMode};
 pub use stop::{StopDetector, BOUNCE as STOP_BOUNCE, MAX_TAP as STOP_MAX_TAP, WINDOW as STOP_WINDOW};
+// ---- wave3/windows ----
+pub use window::{apply as apply_window, check as check_window, close_risk, failure_detail as window_failure_detail, resolve as resolve_window, CloseRisk, Resolution, WindowArgs, WindowInfo, WindowOp, WindowSystem};
+// ---- end wave3/windows ----
 pub use views::{Base, TreeRead, TreeReadWire, KEPT_VIEWS};
 pub use settle::{Recv, SettleConfig, SettleEnd, SettleReport, Settler, DEFAULT_CAP_MS, DEFAULT_QUIET_MS, EVENT_BUFFER, MAX_QUIET_MS};
 pub use tree::{child_id, Bounds, one_line, parse_path, quote, quote_title, shown, snippet, token, Node, INTERACTIVE_ROLES, MAX_TITLE_CHARS};
@@ -109,6 +117,12 @@ pub enum Action {
     /// action that can land somewhere other than on a named element, so a backend checks the point is in
     /// the app's own window, and where it needs the app in front it says `foreground_required`.
     Pointer(Pointer),
+    // ---- wave3/windows ----
+    /// Change one window of the app (see `window`): `id` is the window's id from `list_windows`, `title` the
+    /// title it was listed under (the engine fills it in, so a window that moved to another position is not
+    /// mistaken for it), and `op` what to do. Through accessibility only: no pointer, no keys.
+    Window { id: String, title: Option<String>, op: WindowOp },
+    // ---- end wave3/windows ----
 }
 
 impl Action {

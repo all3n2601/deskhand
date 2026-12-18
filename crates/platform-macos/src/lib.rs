@@ -12,6 +12,11 @@ const MAX_DEPTH: usize = 12;
 
 pub struct MacPlatform;
 
+// ---- wave3/windows: list, raise, move, resize, minimize, restore, close and full-screen a window ----
+#[cfg(target_os = "macos")]
+mod windows;
+// ---- end wave3/windows ----
+
 /// A screen rectangle, for deciding what is scrolled out of view.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -297,6 +302,26 @@ mod ax {
         let val = if v { CFBoolean::true_value() } else { CFBoolean::false_value() };
         unsafe { AXUIElementSetAttributeValue(el.as_CFTypeRef(), key.as_CFTypeRef(), val.as_CFTypeRef()) == 0 }
     }
+
+    // ---- wave3/windows ----
+    /// A window's place and size as (x, y, width, height), in screen points.
+    pub fn frame_of(el: &CFType) -> Option<(f64, f64, f64, f64)> {
+        let (x, y) = pair(&attr(el, "AXPosition"), 1)?;
+        let (w, h) = pair(&attr(el, "AXSize"), 2)?;
+        Some((x, y, w, h))
+    }
+
+    /// Write a point (`kind` 1, `AXPosition`) or a size (`kind` 2, `AXSize`). True when the app accepted it.
+    pub fn set_pair(el: &CFType, name: &str, kind: u32, a: f64, b: f64) -> bool {
+        let v = [a, b];
+        // SAFETY: `v` holds the two doubles a CGPoint or CGSize is made of; the value made from it is released by the wrapper.
+        let made = unsafe { AXValueCreate(kind, v.as_ptr().cast()) };
+        if made.is_null() { return false; }
+        let made = unsafe { CFType::wrap_under_create_rule(made) };
+        let key = CFString::new(name);
+        unsafe { AXUIElementSetAttributeValue(el.as_CFTypeRef(), key.as_CFTypeRef(), made.as_CFTypeRef()) == 0 }
+    }
+    // ---- end wave3/windows ----
 
     pub fn trusted() -> bool { unsafe { AXIsProcessTrusted() } }
     pub fn screen_recording() -> bool { unsafe { CGPreflightScreenCaptureAccess() } }
@@ -1197,7 +1222,7 @@ fn clipboard_capability(req: &Capability) -> Result<CapResult, ErrorCode> {
             if back == *text { Ok(CapResult::Done { summary: format!("copied {} characters; read back and matches", text.chars().count()), verified: true }) }
             else { Err(ErrorCode::VerifyFailed) }
         }
-        Capability::Screenshot { .. } | Capability::MenuList { .. } | Capability::Browser { .. } => Err(ErrorCode::Unsupported), // Browser: wave2/browser
+        Capability::Screenshot { .. } | Capability::MenuList { .. } | Capability::Browser { .. } | Capability::Windows { .. } => Err(ErrorCode::Unsupported), // Browser: wave2/browser; Windows: wave3/windows
     }
 }
 
@@ -2039,6 +2064,7 @@ fn act_ax(app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         Action::TypeText(text) => type_at_caret(app, text),
         Action::Key(spec) => press_chord(app, spec),
         Action::Pointer(p) => pointer_action(app, p),
+        Action::Window { id, title, op } => windows::act(app, id, title.as_deref(), op), // wave3/windows
         Action::Perform(ElementId(id), verb) => {
             let el = resolve(app, &parse_path(id).ok_or(ErrorCode::InvalidInput)?)?;
             perform_verb(&el, id, verb)
@@ -2235,6 +2261,7 @@ impl Platform for MacPlatform {
         match req {
             Capability::Screenshot { app, max_side } => screenshot_window(app, *max_side).map(CapResult::Image),
             Capability::MenuList { app, path } => menu_list(app, path),
+            Capability::Windows { app } => windows::list(app).map(|windows| CapResult::Windows { windows }), // wave3/windows
             _ => clipboard_capability(req),
         }
     }

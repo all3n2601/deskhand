@@ -2,7 +2,7 @@
 //! on. Elements are found by role and title (never by a hard-coded id), because ids are positions and the
 //! backends' fixtures differ in what they hold.
 use crate::{ensure, ensure_eq, Backend, Caps, Check, Must, Opts, Scenario, Subject, APP};
-use deskhand_core::{parse_path, Action, ElementId, ErrorCode, Node, Policy, Verb};
+use deskhand_core::{parse_path, Action, CapResult, Capability, ElementId, ErrorCode, Node, Policy, Verb, WindowOp};
 use std::collections::HashSet;
 
 pub const ALL: &[Scenario] = &[
@@ -25,6 +25,7 @@ pub const ALL: &[Scenario] = &[
     Scenario { name: "find_works_over_the_tree", claim: "title, value and role searches find the elements, with their place", run: find_works_over_the_tree },
     Scenario { name: "errors_use_the_documented_codes", claim: "unknown app, unknown id and malformed id are not_found / invalid_input, never a success or another code", run: errors_use_the_documented_codes },
     Scenario { name: "apps_diagnostics_and_metrics", claim: "the app is listed by a name a read accepts; doctor answers; the counters count what happened", run: apps_diagnostics_and_metrics },
+    Scenario { name: "window_management", claim: "windows are listed and moved, resized and closed with a read-back where claimed, an unknown window is not_found and a bad size invalid_input; unsupported (and nothing changed) elsewhere", run: window_management },
 ];
 
 fn id_of(t: &Node, role: &str, title: &str) -> Result<String, String> {
@@ -407,5 +408,38 @@ pub fn apps_diagnostics_and_metrics(b: &dyn Backend) -> Check {
     ensure_eq!(after.reads - before.reads, 2, "reads counted");
     ensure_eq!(after.actions - before.actions, 1, "actions counted");
     ensure_eq!(after.unverified_actions - before.unverified_actions, 1, "a press with no read-back is counted as unverified");
+    Ok(())
+}
+
+pub fn window_management(b: &dyn Backend) -> Check {
+    let caps = b.caps();
+    let mut s = open(b);
+    let list = s.capability(&Capability::Windows { app: APP.into() });
+    let move_to = |id: &str, x, y| Action::Window { id: id.into(), title: None, op: WindowOp::Move { x, y } };
+    if !caps.window_management {
+        list.must_fail(ErrorCode::Unsupported, "list_windows where it is not supported")?;
+        s.act(APP, &move_to("0", 10, 10)).must_fail(ErrorCode::Unsupported, "manage_window where it is not supported")?;
+        s.act(APP, &Action::Window { id: "0".into(), title: None, op: WindowOp::Close }).must_fail(ErrorCode::Unsupported, "closing a window where it is not supported")?;
+        let p = s.plan(APP, &move_to("0", 10, 10)).must("a dry run of a window move")?;
+        ensure_eq!((p.verdict, p.code.as_deref()), (deskhand_core::PlanVerdict::Refused, Some("unsupported")), "a dry run says unsupported, not that dry runs are");
+        return Ok(());
+    }
+    let Ok(CapResult::Windows { windows }) = list else { return Err(format!("list_windows: expected windows, got {list:?}")) };
+    let w = windows.first().ok_or("the fixture app lists no window")?;
+    ensure!(w.bounds.is_some() && !w.title.is_empty() && !w.id.is_empty(), "a window has an id, a title and a place: {w:?}");
+    let o = s.act(APP, &move_to(&w.id, 40, 60)).must("move a window")?;
+    ensure!(o.verified, "a move is read back: {o:?}");
+    let Ok(CapResult::Windows { windows: moved }) = s.capability(&Capability::Windows { app: APP.into() }) else { return Err("list_windows after a move".into()) };
+    ensure_eq!(moved[0].bounds.map(|b| (b.x, b.y)), Some((40, 60)), "the window is where it was moved");
+    let o = s.act(APP, &Action::Window { id: w.id.clone(), title: None, op: WindowOp::Resize { w: 300, h: 200 } }).must("resize a window")?;
+    ensure!(o.verified, "a resize is read back: {o:?}");
+    ensure_eq!(s.plan(APP, &move_to(&w.id, 1, 1)).must("a dry run of a window move")?.verdict, deskhand_core::PlanVerdict::Would, "a window move can be planned");
+    s.act(APP, &move_to("99", 0, 0)).must_fail(ErrorCode::NotFound, "move a window that does not exist")?;
+    s.act(APP, &Action::Window { id: w.id.clone(), title: None, op: WindowOp::Resize { w: 1, h: 1 } }).must_fail(ErrorCode::InvalidInput, "resize to a size no window can have")?;
+    s.capability(&Capability::Windows { app: "NoSuchApp".into() }).must_fail(ErrorCode::NotFound, "list the windows of an unknown app")?;
+    let o = s.act(APP, &Action::Window { id: w.id.clone(), title: None, op: WindowOp::Close }).must("close a window")?;
+    ensure!(o.verified, "a close is read back: {o:?}");
+    let Ok(CapResult::Windows { windows: left }) = s.capability(&Capability::Windows { app: APP.into() }) else { return Err("list_windows after a close".into()) };
+    ensure!(left.is_empty(), "the closed window is gone: {left:?}");
     Ok(())
 }
