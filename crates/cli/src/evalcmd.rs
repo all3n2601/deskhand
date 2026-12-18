@@ -1,8 +1,10 @@
-//! `deskhand eval` and `deskhand replay`.
+//! `deskhand eval` and `deskhand replay` (R7.2).
 use crate::args::{Cli, Command};
-use deskhand_core::Engine;
+use crate::exec::engine_for;
+use deskhand_core::FakePlatform;
 use deskhand_eval::{render, run_suite, tasks};
-use deskhand_trace::{replay, Trace};
+use deskhand_rpc::Client;
+use deskhand_trace::{render_html_with_replay, replay_trace, ReplayOptions, Trace, ViewOptions, MAX_STEPS, MAX_TRACE_BYTES, REPORT_FORMAT, REPORT_VERSION};
 use std::path::Path;
 
 pub fn run_eval(cli: &Cli) -> Result<(), String> {
@@ -27,29 +29,226 @@ pub fn run_eval(cli: &Cli) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run_replay(cli: &Cli) -> Result<(), String> {
+/// `deskhand replay <trace>`: run a recorded trace again through the engine, with every gate it has (policy,
+/// the risky-action gate, budgets, the taint guard, the user stop, secret bindings), under the flags of THIS
+/// command and not those of the run that recorded it. Prints a summary, or the JSON report with `--json`.
+/// Returns the exit code: 0 ok, 1 diverged, 2 refused, 3 error.
+pub fn run_replay(cli: &Cli) -> u8 {
+    match replay_inner(cli) {
+        Ok(code) => code,
+        Err(e) => {
+            if cli.json {
+                println!("{}", serde_json::json!({"format": REPORT_FORMAT, "version": REPORT_VERSION, "verdict": "error", "exit_code": 3, "error": e}));
+            }
+            eprintln!("error: {}", deskhand_core::one_line(&e));
+            3
+        }
+    }
+}
+
+/// Where a replay runs. The trace picks the app names and the steps, so it must never pick a less safe place
+/// than the person asked for: its header `backend` only selects the in-memory app of a fake scenario.
+#[derive(Debug, PartialEq, Eq)]
+enum Backend {
+    /// A running daemon, under its own policy and gates.
+    Daemon,
+    /// The in-memory app (the scenario of a fake trace, or the plain fake with `--fake`).
+    Fake,
+    /// This machine's real desktop, under this command's policy.
+    Live,
+}
+
+/// Decide where to replay, before anything is constructed or read. Pure, so it can be tested with no platform.
+/// The real desktop needs `--live` and an allow-list (`--dry-run` only reads, so it may skip `--live`, but it
+/// reads only apps the list names). Otherwise a downloaded or tampered trace could name any app and steps.
+fn choose_backend(cli: &Cli, header_backend: &str) -> Result<Backend, String> {
+    if cli.remote() { return Ok(Backend::Daemon); }
+    if cli.fake || header_backend == "fake" { return Ok(Backend::Fake); }
+    let how = "deskhand replay <trace> --live --allow <app>[,<app>]";
+    if !cli.live && !cli.dry_run {
+        return Err(format!("this trace was recorded on the {header_backend:?} backend, and replaying it would act on this machine's real desktop: pass --live and name the apps it may touch with --allow ({how}); or use --dry-run, --fake or --daemon"));
+    }
+    if !crate::exec::policy_for(cli).has_allow_list() {
+        return Err(format!("replay on the real desktop needs an allow-list, because a trace chooses its own apps and steps: pass --allow <app>[,<app>] ({how}); a daemon replays under its own policy"));
+    }
+    Ok(Backend::Live)
+}
+
+/// `--html` must not overwrite the trace being replayed, and must be somewhere a file can go.
+fn check_html_target(html: &str, trace_file: &str) -> Result<(), String> {
+    let html_path = std::path::Path::new(html);
+    let trace_path = std::fs::canonicalize(trace_file).map_err(|e| format!("cannot read {trace_file}: {e}"))?;
+    let dir = match html_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let dir_real = std::fs::canonicalize(&dir).map_err(|e| format!("--html {html}: cannot use the directory {}: {e}", dir.display()))?;
+    let same = match html_path.file_name() {
+        Some(name) => dir_real.join(name) == trace_path || std::fs::canonicalize(html_path).is_ok_and(|p| p == trace_path),
+        None => return Err(format!("--html {html} is not a file path")),
+    };
+    if same {
+        return Err(format!("--html {html} is the trace being replayed: it would overwrite it"));
+    }
+    if html_path.is_dir() {
+        return Err(format!("--html {html} is a directory"));
+    }
+    let meta = if html_path.exists() { std::fs::metadata(html_path) } else { std::fs::metadata(&dir_real) }.map_err(|e| format!("--html {html}: {e}"))?;
+    if meta.permissions().readonly() {
+        return Err(format!("--html {html} cannot be written (read-only)"));
+    }
+    Ok(())
+}
+
+fn replay_on<P: deskhand_core::Platform>(platform: P, trace: &Trace, cli: &Cli, opts: &ReplayOptions) -> deskhand_trace::ReplayReport {
+    replay_trace(trace, &mut engine_for(platform, cli), opts)
+}
+
+fn replay_inner(cli: &Cli) -> Result<u8, String> {
     let Command::Replay { file } = &cli.command else { return Err("not a replay command".into()) };
+    // a trace is data from somewhere else: not too big, and checked before anything is read from an app
+    let size = std::fs::metadata(file).map_err(|e| format!("cannot read {file}: {e}"))?.len();
+    if size > MAX_TRACE_BYTES {
+        return Err(format!("{file} is {size} bytes; a replay reads at most {MAX_TRACE_BYTES} (16 MiB)"));
+    }
     let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
     let trace = Trace::from_jsonl(&text)?;
-    if trace.header.backend != "fake" {
-        return Err(format!(
-            "this trace was recorded on the {:?} backend; replay currently runs only fake-backend traces \
-             (a real app would have to be put back in its recorded starting state first)",
-            trace.header.backend
-        ));
+    if trace.steps.len() > MAX_STEPS {
+        return Err(format!("{file} has {} steps; a replay takes at most {MAX_STEPS}", trace.steps.len()));
     }
-    let id = trace.header.scenario.clone().ok_or("trace has no scenario to replay against")?;
-    let task = tasks().into_iter().find(|t| t.id == id).ok_or_else(|| format!("unknown scenario {id:?}"))?;
-    let mut engine = Engine::new(task.platform(), task.policy.clone());
-    let report = replay(&trace, &mut engine);
-    println!("{file}: {} steps replayed against {id}", report.steps);
-    if report.identical() {
-        println!("identical: every result matched the recording");
-        Ok(())
-    } else {
-        for m in &report.mismatches {
-            println!("step {}: expected {:?}, got {:?}", m.step, m.expected, m.got);
+    // the gates the secrets need, checked now like `daemon` and `mcp` do, not at the first `type_secret`
+    if !cli.remote() {
+        if let Some(p) = &cli.secrets_file { deskhand_core::check_secrets_file(std::path::Path::new(p))?; }
+    }
+    // the page is the last thing written, so fail now, not after a replay that acted
+    if let Some(path) = &cli.html { check_html_target(path, file)?; }
+    let opts = ReplayOptions {
+        dry_run: cli.dry_run,
+        verify: cli.verify,
+        stop_on_diverge: cli.stop_on_diverge,
+        speed: cli.speed.map_or(1.0, |s| s.0),
+        // the risky gate cannot see keys; with it on (the in-process default) replay holds back Return and Delete
+        // itself, and through a daemon, whose setting this cannot know, it always does
+        refuse_commit_keys: cli.risky != deskhand_core::RiskyMode::Allow || cli.remote(),
+        allow_coordinates: cli.allow_coordinates,
+    };
+    opts.validate()?;
+    let backend = match choose_backend(cli, &trace.header.backend) {
+        Ok(b) => b,
+        Err(why) => {
+            // a refusal, not an error: nothing was read, nothing was done
+            if cli.json {
+                println!("{}", serde_json::json!({"format": REPORT_FORMAT, "version": REPORT_VERSION, "verdict": "refused", "exit_code": 2, "error": why}));
+            }
+            eprintln!("refused: {}", deskhand_core::one_line(&why));
+            return Ok(2);
         }
-        Err(format!("{} step(s) differ", report.mismatches.len()))
+    };
+    let report = match backend {
+        // the daemon's gates, not ours: it owns the policy, the budgets, the taint guard and the secrets
+        Backend::Daemon => {
+            let mut client = Client::connect_named(&crate::socket_path(cli), "replay")
+                .map(Client::without_reconnect) // a replay never carries on in a session it did not build up
+                .map_err(|code| format!("{code} (is `deskhand daemon` running at {}?)", crate::socket_path(cli).display()))?;
+            replay_trace(&trace, &mut client, &opts)
+        }
+        // a recording of the in-memory app starts from the scenario it names; anything else gets the plain fake
+        Backend::Fake => {
+            let platform = match trace.header.scenario.as_deref() {
+                None | Some("default") => FakePlatform::new("TextEdit"),
+                Some(id) if trace.header.backend == "fake" => tasks().into_iter().find(|t| t.id == id).ok_or_else(|| format!("unknown scenario {id:?}"))?.platform(),
+                Some(_) => FakePlatform::new("TextEdit"),
+            };
+            replay_on(platform, &trace, cli, &opts)
+        }
+        Backend::Live => replay_on(crate::desktop(), &trace, cli, &opts),
+    };
+    // the verdict is what matters: say it first, and a page that cannot be written changes neither it nor the exit code
+    if cli.json {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}: {}", deskhand_core::one_line(file), report.render());
+    }
+    if let Some(path) = &cli.html {
+        let page = render_html_with_replay(&trace, &report, ViewOptions { include_text: false });
+        match std::fs::write(path, page) {
+            Ok(()) => eprintln!("{}: replay laid over the trace (open as a local file)", deskhand_core::one_line(path)),
+            Err(e) => eprintln!("error: cannot write {}: {e} (the replay ran; its result is above)", deskhand_core::one_line(path)),
+        }
+    }
+    Ok(report.exit_code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::args::parse;
+    use deskhand_core::{Action, ErrorCode, Node, Outcome, Platform};
+    use deskhand_trace::{Header, Op, Res, Step, TraceAction, Verdict};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    fn cli(line: &str) -> Cli { parse(&line.split_whitespace().map(String::from).collect::<Vec<_>>()).unwrap() }
+
+    #[test]
+    fn a_trace_cannot_choose_the_real_desktop_for_itself() {
+        // header says macos, no flags: refused before anything is constructed
+        let e = choose_backend(&cli("replay t.jsonl"), "macos").unwrap_err();
+        assert!(e.contains("--live") && e.contains("--allow"), "{e}");
+        // an allow-list alone is not enough either: acting on the real desktop is asked for by name
+        let e = choose_backend(&cli("replay t.jsonl --allow Notes"), "macos").unwrap_err();
+        assert!(e.contains("--live"), "{e}");
+        // --live alone is not enough: no allow-list
+        let e = choose_backend(&cli("replay t.jsonl --live"), "macos").unwrap_err();
+        assert!(e.contains("--allow"), "{e}");
+        // a deny list names what is forbidden, not what is allowed
+        assert!(choose_backend(&cli("replay t.jsonl --live --deny Mail"), "macos").is_err());
+        // with both it goes ahead
+        assert_eq!(choose_backend(&cli("replay t.jsonl --live --allow Notes"), "macos"), Ok(Backend::Live));
+        // whatever the header says, it is the command line that decides
+        assert_eq!(choose_backend(&cli("replay t.jsonl --live --allow Notes"), "anything"), Ok(Backend::Live));
+        assert!(choose_backend(&cli("replay t.jsonl"), "anything").is_err());
+    }
+
+    #[test]
+    fn a_dry_run_needs_the_allow_list_but_not_live() {
+        assert!(choose_backend(&cli("replay t.jsonl --dry-run"), "macos").unwrap_err().contains("--allow"));
+        assert_eq!(choose_backend(&cli("replay t.jsonl --dry-run --allow Notes"), "macos"), Ok(Backend::Live));
+    }
+
+    #[test]
+    fn the_safe_places_need_no_live_flag() {
+        assert_eq!(choose_backend(&cli("replay t.jsonl"), "fake"), Ok(Backend::Fake));
+        assert_eq!(choose_backend(&cli("replay t.jsonl --fake"), "macos"), Ok(Backend::Fake));
+        assert_eq!(choose_backend(&cli("replay t.jsonl --daemon"), "macos"), Ok(Backend::Daemon));
+        assert_eq!(choose_backend(&cli("replay t.jsonl --socket /tmp/s.sock"), "linux"), Ok(Backend::Daemon));
+    }
+
+    /// A platform that counts every call that reaches it.
+    struct Counting { calls: Rc<Cell<usize>>, acts: Rc<Cell<usize>> }
+    impl Platform for Counting {
+        fn tree(&self, _: &str) -> Result<Node, ErrorCode> { self.calls.set(self.calls.get() + 1); Ok(Node::new("", "AXApplication")) }
+        fn act(&self, _: &str, _: &Action) -> Result<Outcome, ErrorCode> { self.calls.set(self.calls.get() + 1); self.acts.set(self.acts.get() + 1); Ok(Outcome::new("x", true)) }
+    }
+
+    #[test]
+    fn a_dry_run_on_the_real_desktop_never_reads_an_app_the_allow_list_leaves_out() {
+        let ok = Res::Ok(serde_json::to_value(Outcome::new("done", true)).unwrap());
+        let steps = vec![
+            Step { i: 0, t_ms: 0, op: Op::Tree { app: "Mail".into() }, result: Res::Ok(serde_json::to_value(Node::new("", "AXApplication")).unwrap()) },
+            Step { i: 1, t_ms: 0, op: Op::Act { app: "Mail".into(), action: TraceAction::Key { key: "Tab".into() } }, result: ok },
+        ];
+        let trace = Trace { header: Header::new("macos", None, 0), steps };
+        let c = cli("replay t.jsonl --dry-run --allow Notes");
+        let (calls, acts) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let opts = ReplayOptions { dry_run: true, speed: deskhand_trace::MAX_SPEED, ..ReplayOptions::default() };
+        let r = replay_on(Counting { calls: calls.clone(), acts: acts.clone() }, &trace, &c, &opts);
+        assert_eq!(r.verdict, Verdict::Refused, "{r:?}");
+        assert_eq!(calls.get(), 0, "the platform was never touched for an app the policy denies");
+        // and for an app it names, the dry run reads but acts on nothing
+        let trace = Trace { steps: trace.steps.iter().cloned().map(|mut s| { match &mut s.op { Op::Tree { app } | Op::Act { app, .. } => *app = "Notes".into() } s }).collect(), ..trace };
+        let r = replay_on(Counting { calls: calls.clone(), acts: acts.clone() }, &trace, &c, &opts);
+        assert_eq!(r.verdict, Verdict::Ok, "{r:?}");
+        assert!(calls.get() > 0 && acts.get() == 0, "it reads the allowed app and acts on nothing: {} calls, {} acts", calls.get(), acts.get());
     }
 }
