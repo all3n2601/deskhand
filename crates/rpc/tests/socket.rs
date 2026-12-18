@@ -630,16 +630,18 @@ fn a_client_settles_after_an_action_over_the_socket_and_ignores_a_ticking_source
     let bus = d.bus.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let s = Arc::clone(&stop);
-    // a clock: the same source firing every 10 ms, before and after the action
+    // a clock: the same source firing every 5 ms, before and after the action. The baseline window is half the
+    // quiet period (at most 100 ms), and a loaded CI runner can starve the ticker thread for tens of ms, so the
+    // quiet period is long enough (200 ms -> a 100 ms baseline) for the clock to be heard in it.
     let ticker = std::thread::spawn(move || {
         while !s.load(Ordering::Relaxed) {
             bus.emit(Event::new("TextEdit", EventKind::ValueChanged).with_id("0.9"));
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(5));
         }
     });
     std::thread::sleep(Duration::from_millis(30));
     let t0 = Instant::now();
-    let (o, r) = c.act_settled("TextEdit", &append("0.1", "hello"), &SettleConfig::quiet(60)).unwrap();
+    let (o, r) = c.act_settled("TextEdit", &append("0.1", "hello"), &SettleConfig::quiet(200)).unwrap();
     stop.store(true, Ordering::Relaxed);
     ticker.join().unwrap();
     assert!(o.verified);
