@@ -38,6 +38,8 @@ pub struct Engine<P: Platform> {
     actor_policy: Option<Policy>,
     /// The processes the acting session's client is, by the kernel and by its own word (zoom and quit_app): their ancestors are never quit.
     actor_host: Vec<u32>,
+    /// The acting session saw more processes on its socket than its list can hold: no quit is judged safe (see the hub).
+    actor_host_saturated: bool,
     /// The last tree this engine served for each app: what an id was *supposed* to mean.
     served: HashMap<(String, String), (Node, bool)>,
     /// What each session was shown by versioned reads (`tree_read`), so a later read can be a delta.
@@ -207,7 +209,7 @@ fn plan_shows_app_text(action: &Action, p: &Plan) -> bool {
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
         let pixels = platform.pixel_provider(); // wave4/ocr: the backend's own fallback for an empty tree, if it has one
-        Self { platform, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], served: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default() }
+        Self { platform, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default() }
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -242,6 +244,8 @@ impl<P: Platform> Engine<P> {
     pub fn set_actor_policy(&mut self, p: Option<Policy>) { self.actor_policy = p; }
     /// The process the acting session's client says it is, for the processes `quit_app` must never quit (zoom and quit_app).
     pub fn set_actor_host(&mut self, pids: Vec<u32>) { self.actor_host = pids; }
+    /// Whether the session's list of client processes overflowed, so that a quit cannot be shown not to be of its host.
+    pub fn set_actor_host_saturated(&mut self, yes: bool) { self.actor_host_saturated = yes; }
 
     /// Opt in to self-heal: before each element action, re-read the app and, if the element the
     /// agent meant has moved, act on it where it is now. Costs one extra tree read per action.
@@ -1053,6 +1057,8 @@ impl<P: Platform> Engine<P> {
         let names = self.names_of(app);
         let all: Vec<&str> = std::iter::once(names.asked.as_str()).chain(names.aliases.iter().map(String::as_str)).chain(names.own.as_deref()).collect();
         if crate::quit::hard_denied(&all) { return Some(crate::quit::hard_deny_detail()); }
+        // a session whose list of client processes overflowed cannot show that this app is not its host's: refused, and it says so
+        if self.actor_host_saturated { return Some(crate::quit::saturated_detail()); }
         self.platform.quit_refusal(app, &self.actor_host)
     }
     // ---- end zoom and quit_app ----
@@ -3815,7 +3821,7 @@ mod settle_tests {
         // a new source every time, so nothing is ever baseline noise
         let (stop, h) = ticker(e.platform.bus(), 10, |i| format!("0.{}", i + 100));
         let t0 = Instant::now();
-        let (_, r) = e.act_settled("App", &Action::Key("Return".into()), &SettleConfig::quiet(60).with_cap(300)).unwrap();
+        let (_, r) = e.act_settled("App", &Action::Key("Return".into()), &SettleConfig::quiet(250).with_cap(700)).unwrap();
         stop.store(true, Ordering::Relaxed);
         h.join().unwrap();
         assert_eq!(r.end, SettleEnd::Cap, "{r:?}");

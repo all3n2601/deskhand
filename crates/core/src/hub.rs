@@ -17,6 +17,9 @@ struct SessionState {
     /// platform can say) and the one the client names. `quit_app` never quits the app that runs either. The named one
     /// can only add to what the kernel gave, never take it away.
     host_pids: Vec<u32>,
+    /// More processes than `MAX_HOST_PIDS` were seen on the socket, so the list is no longer the whole chain: a quit is
+    /// refused for the session from then on (`host_chain_saturated`), and nothing was ever dropped to make room.
+    host_saturated: bool,
 }
 
 struct Lease {
@@ -170,25 +173,36 @@ impl<P: Platform> Hub<P> {
         let e = self.entry(&sid, "session.open", None, Some(detail), "ok");
         self.audit.append(e)?;
         self.next += 1;
-        self.sessions.insert(sid.clone(), SessionState { name: name.to_string(), policy, host_pids });
+        self.sessions.insert(sid.clone(), SessionState { name: name.to_string(), policy, host_pids, host_saturated: false });
         Ok(sid)
     }
 
     /// The kernel names this process as the one on the other end of the session's socket now. `LOCAL_PEERPID` is the
     /// last process to operate on the socket and the socket can be handed on, so it is read for every request, and a
     /// process not seen before is added to the ones this session is protected by (never one removed: a peer that is gone
-    /// or the old one back changes nothing). At most `MAX_HOST_PIDS` are kept: the first stays, the oldest after it goes.
+    /// or the old one back changes nothing). At most `MAX_HOST_PIDS` are kept, and none is ever evicted to make room: a
+    /// process that would be the ninth is not added, the session is marked saturated and refuses `quit_app` from then on
+    /// (written to the audit log once), because a list that dropped a pid could let the host's own app be quit.
     pub fn note_session_peer(&mut self, sid: &str, pid: Option<u32>) {
         let Some(p) = pid.filter(|p| *p > 0 && *p <= i32::MAX as u32) else { return };
         let Some(s) = self.sessions.get_mut(sid) else { return };
         if s.host_pids.contains(&p) { return; }
+        if s.host_pids.len() >= MAX_HOST_PIDS {
+            if !s.host_saturated {
+                s.host_saturated = true;
+                self.log(sid, "session.peer", None, Some(format!("host_chain_saturated: more than {MAX_HOST_PIDS} processes have operated on this socket (peer_pid={p} was not added); quit_app is refused for this session from now on")), "ok");
+            }
+            return;
+        }
         s.host_pids.push(p);
-        if s.host_pids.len() > MAX_HOST_PIDS { s.host_pids.remove(1); }
         self.log(sid, "session.peer", None, Some(format!("peer_pid={p} (the kernel now names another process on this socket; both are protected)")), "ok");
     }
 
     #[cfg(test)]
-    pub(crate) fn session_host_count(&self, sid: &str) -> usize { self.sessions.get(sid).map_or(0, |s| s.host_pids.len()) }
+    pub(crate) fn session_host_pids(&self, sid: &str) -> Vec<u32> { self.sessions.get(sid).map(|s| s.host_pids.clone()).unwrap_or_default() }
+
+    #[cfg(test)]
+    pub(crate) fn session_host_saturated(&self, sid: &str) -> bool { self.sessions.get(sid).is_some_and(|s| s.host_saturated) }
 
     /// Idempotent. Releases every lease the session holds.
     pub fn close_session(&mut self, sid: &str) {
@@ -316,11 +330,13 @@ impl<P: Platform> Hub<P> {
         self.engine.set_actor_policy(Some(policy)); // names in a focus note follow this session's policy
         self.engine.set_actor_host(self.session(sid)?.host_pids.clone()); // zoom and quit_app
         self.engine.set_approver_present(!self.approvers.is_empty()); // r4.2 approvals: nobody to ask means `ask` refuses
+        self.engine.set_actor_host_saturated(self.session(sid)?.host_saturated);
         self.scope(sid); // wave2/browser
         let r = self.engine.act(app, action);
         self.engine.set_actor_policy(None);
         self.engine.set_actor_host(vec![]);
         self.log_approvals(); // r4.2 approvals: a request parked, an approval used or lapsed, before the act's own line
+        self.engine.set_actor_host_saturated(false);
         if r.is_ok() {
             if let Some(l) = self.leases.get_mut(app) {
                 // activity renews: for as long as was asked if that is longer than the default, else the default
@@ -355,12 +371,14 @@ impl<P: Platform> Hub<P> {
             self.engine.set_actor_policy(Some(policy));
             self.engine.set_actor_host(self.session(sid)?.host_pids.clone()); // zoom and quit_app
             self.engine.set_approver_present(!self.approvers.is_empty()); // r4.2 approvals: only to word the forecast
+            self.engine.set_actor_host_saturated(self.session(sid)?.host_saturated);
             let held = self.leases.get(app).is_some_and(|l| l.owner == sid);
             self.scope(sid); // wave2/browser
             let r = self.engine.plan(app, action);
             self.engine.set_actor_policy(None);
             self.engine.set_actor_host(vec![]);
             self.log_approvals();
+            self.engine.set_actor_host_saturated(false);
             r.map(|mut p| {
                 if !held { p.notes.push("this session holds no lease on the app yet: acting needs one (the client takes it on the first action)".into()); }
                 p

@@ -1362,3 +1362,18 @@ fn an_agent_that_read_the_full_tree_and_a_backend_whose_compact_view_skips_rows_
         e.act("App", &click("0.2")).unwrap_or_else(|c| panic!("(agent read full: {agent_reads_full}) {c}: {:?}", e.take_detail()));
     }
 }
+
+#[test]
+fn a_saturated_session_is_refused_quit_app_even_when_a_rule_would_ask_and_nothing_is_parked() {
+    // the protection against quitting the app that runs the agent comes BEFORE the ask gate: an approval cannot lift it
+    let (mut e, _) = engine(asks(AskRules { actions: vec!["quit_app".into()], apps: vec!["App".into()], ..Default::default() }));
+    e.set_actor_host_saturated(true);
+    let err = e.act("App", &Action::Quit).unwrap_err();
+    assert_ne!(err, ErrorCode::ApprovalRequired, "refused, not held for a person to wave through");
+    assert!(e.take_detail().unwrap().contains("host_chain_saturated"));
+    assert!(pending(&mut e).is_empty() && e.metrics.approvals_requested == 0, "no request was parked");
+    assert!(!e.platform.has_quit());
+    // without the saturation, the same engine asks
+    e.set_actor_host_saturated(false);
+    assert_eq!(e.act("App", &Action::Quit).unwrap_err(), ErrorCode::ApprovalRequired);
+}
