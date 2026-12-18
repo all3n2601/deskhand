@@ -1081,7 +1081,7 @@ mod tests {
         assert_eq!(p.act(&name, &Action::Quit).unwrap_err(), ErrorCode::Unsupported);
         assert_eq!(p.capability(&deskhand_core::Capability::Zoom { app: name.clone(), x: 0.0, y: 0.0, w: 50.0, h: 50.0, max_side: None }).unwrap_err(), ErrorCode::Unsupported);
         assert_eq!(p.app_infos().unwrap(), p.apps().unwrap().into_iter().map(deskhand_core::AppInfo::named).collect::<Vec<_>>(), "names only, as before");
-        assert_eq!(p.quit_refusal(&name), None);
+        assert_eq!(p.quit_refusal(&name, Some(1)), None);
     }
 
     #[test]

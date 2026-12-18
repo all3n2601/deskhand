@@ -32,6 +32,8 @@ pub struct Engine<P: Platform> {
     focus_pending: Vec<(String, FocusEvent)>,
     /// The acting session's own policy (set by the daemon per call), applied to the names in a note.
     actor_policy: Option<Policy>,
+    /// The process the acting session's client says it is (zoom and quit_app): its ancestors are never quit.
+    actor_host: Option<u32>,
     /// The last tree this engine served for each app: what an id was *supposed* to mean.
     served: HashMap<(String, String), (Node, bool)>,
     /// What each session was shown by versioned reads (`tree_read`), so a later read can be a delta.
@@ -179,7 +181,7 @@ fn plan_shows_app_text(action: &Action, p: &Plan) -> bool {
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
         let pixels = platform.pixel_provider(); // wave4/ocr: the backend's own fallback for an empty tree, if it has one
-        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none() }
+        Self { platform, policy, metrics: Metrics::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: None, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none() }
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -207,6 +209,8 @@ impl<P: Platform> Engine<P> {
     /// The policy of whoever is calling now, beyond the engine's own: a note about the front app names
     /// only apps this policy allows. `None` = no extra narrowing.
     pub fn set_actor_policy(&mut self, p: Option<Policy>) { self.actor_policy = p; }
+    /// The process the acting session's client says it is, for the processes `quit_app` must never quit (zoom and quit_app).
+    pub fn set_actor_host(&mut self, pid: Option<u32>) { self.actor_host = pid; }
 
     /// Opt in to self-heal: before each element action, re-read the app and, if the element the
     /// agent meant has moved, act on it where it is now. Costs one extra tree read per action.
@@ -965,7 +969,7 @@ impl<P: Platform> Engine<P> {
     // ---- zoom and quit_app ----
     /// Quitting the process that runs deskhand, or the app that runs the agent, is refused (see `quit::protected`).
     fn refuse_quit_of_own_chain(&mut self, app: &str) -> Result<(), ErrorCode> {
-        match self.platform.quit_refusal(app) {
+        match self.platform.quit_refusal(app, self.actor_host) {
             None => Ok(()),
             Some(why) => {
                 self.metrics.policy_blocks += 1;
@@ -1396,7 +1400,7 @@ impl<P: Platform> Engine<P> {
             Action::Window { id, op, .. } => return self.plan_window(app, action, id, op, forecast), // wave3/windows
             // ---- zoom and quit_app: judged without reading the app (it is about to not be there)
             Action::Quit => {
-                if let Some(why) = self.platform.quit_refusal(app) {
+                if let Some(why) = self.platform.quit_refusal(app, self.actor_host) {
                     return Ok(Plan::refused(app, action, ErrorCode::PolicyBlocked, crate::quit::refusal_detail(&why)));
                 }
                 if self.risky == RiskyMode::Deny || self.guards.tracks() {

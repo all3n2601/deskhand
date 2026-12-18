@@ -157,6 +157,8 @@ pub struct FakePlatform {
     quit_done: std::cell::Cell<bool>,
     /// Set: quitting this app is refused for this reason (it runs the agent).
     quit_protected: RefCell<Option<String>>,
+    /// Set: quitting this app is refused for a client that says it is this process (the agent's host, seen by a daemon).
+    quit_protected_host: std::cell::Cell<Option<u32>>,
     /// What `app_infos` says about the app beyond its name.
     info: RefCell<Option<crate::AppInfo>>,
     /// The size of the fake window in points: what a zoom rectangle must lie inside.
@@ -222,6 +224,7 @@ impl FakePlatform {
             quit_behaviour: std::cell::Cell::new(FakeQuit::Exits),
             quit_done: std::cell::Cell::new(false),
             quit_protected: RefCell::new(None),
+            quit_protected_host: std::cell::Cell::new(None),
             info: RefCell::new(None),
             window_pt: (400.0, 300.0),
             zoom_requests: RefCell::new(vec![]),
@@ -253,6 +256,8 @@ impl FakePlatform {
     pub fn with_quit(self, b: FakeQuit) -> Self { self.quit_behaviour.set(b); self }
     /// Quitting this app is refused because it runs the agent (what a real platform finds from the process chain).
     pub fn with_quit_protected(self, why: &str) -> Self { *self.quit_protected.borrow_mut() = Some(why.to_string()); self }
+    /// Quitting this app is refused for a session whose client says it is process `pid` (the app runs that process's host).
+    pub fn with_quit_protected_host(self, pid: u32) -> Self { self.quit_protected_host.set(Some(pid)); self }
     /// What `list_apps` says about the app beyond its name.
     pub fn with_info(self, i: crate::AppInfo) -> Self { *self.info.borrow_mut() = Some(i); self }
     /// Whether the app quit.
@@ -467,8 +472,9 @@ impl Platform for FakePlatform {
         if self.quit_done.get() { return Ok(vec![]); }
         Ok(vec![self.info.borrow().clone().unwrap_or_else(|| crate::AppInfo::named(self.app.clone()))])
     }
-    fn quit_refusal(&self, app: &str) -> Option<String> {
+    fn quit_refusal(&self, app: &str, host_pid: Option<u32>) -> Option<String> {
         if app != self.app { return None; }
+        if host_pid.is_some() && host_pid == self.quit_protected_host.get() { return Some("that app is running this agent (the session's client is one of its processes)".into()); }
         self.quit_protected.borrow().clone()
     }
     // ---- end zoom and quit_app

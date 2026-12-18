@@ -501,6 +501,12 @@ fn a_protected_app_is_refused_through_the_daemon_with_the_reason_and_a_stopped_o
     assert_eq!(c.act("TextEdit", &Action::Quit).unwrap_err(), ErrorCode::PolicyBlocked);
     assert!(c.error_detail().unwrap().contains("never quits itself"));
     assert_eq!(c.plan("TextEdit", &Action::Quit).unwrap().code.as_deref(), Some("policy_blocked"));
+    // a client says which process it is when it connects, so the app that runs *it* is protected even though the
+    // daemon runs somewhere else (here the "app" is protected for this very test process)
+    let d = Daemon::start_platform("quithost", Policy::deny(vec![]), Box::new(MemoryLog::new()), FakePlatform::new("TextEdit").with_quit_protected_host(std::process::id()));
+    let mut c = Client::connect(&d.path).unwrap();
+    assert_eq!(c.act("TextEdit", &Action::Quit).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(c.error_detail().unwrap().contains("never quits itself"));
     // a session whose own policy blocks the app cannot quit it either
     let d = Daemon::start("quitsess", Policy::deny(vec![]));
     let mut narrow = Client::connect_with(&d.path, "n", None, &["TextEdit".to_string()]).unwrap();

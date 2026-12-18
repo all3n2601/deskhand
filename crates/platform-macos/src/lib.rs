@@ -1472,11 +1472,11 @@ fn ppid_of(pid: i32) -> Option<i32> {
     Some(buf[4] as i32)
 }
 
-/// The process that runs deskhand and every process above it, nearest first (at most 64): who may never be quit.
+/// A process and every process above it, nearest first (at most 64).
 #[cfg(target_os = "macos")]
-fn own_chain() -> Vec<deskhand_core::quit::ChainProc> {
+fn chain_from(start: i32) -> Vec<deskhand_core::quit::ChainProc> {
     let mut out = vec![];
-    let mut pid = std::process::id() as i32;
+    let mut pid = start;
     for _ in 0..64 {
         if pid <= 0 { break; }
         out.push(deskhand_core::quit::ChainProc { pid, exe: exe_path(pid).unwrap_or_default() });
@@ -1485,11 +1485,23 @@ fn own_chain() -> Vec<deskhand_core::quit::ChainProc> {
     out
 }
 
+/// The process that runs deskhand and every process above it, nearest first: who may never be quit. When a client
+/// has said which process it is (the MCP bridge of a daemon's session), the chain above that one follows: the app
+/// that runs the agent is up there, not above the daemon.
+#[cfg(target_os = "macos")]
+fn own_chain(host_pid: Option<u32>) -> Vec<deskhand_core::quit::ChainProc> {
+    let mut out = chain_from(std::process::id() as i32);
+    if let Some(h) = host_pid.filter(|h| *h > 0 && *h <= i32::MAX as u32) {
+        for p in chain_from(h as i32) { if !out.iter().any(|q| q.pid == p.pid) { out.push(p); } }
+    }
+    out
+}
+
 /// Why this app may not be quit (see `deskhand_core::quit::protected`), or `None`.
 #[cfg(target_os = "macos")]
-fn quit_refusal_of(app: &str) -> Option<String> {
+fn quit_refusal_of(app: &str, host_pid: Option<u32>) -> Option<String> {
     let pid = running_pid(app)?;
-    deskhand_core::quit::protected(pid, exe_path(pid).as_deref(), &own_chain())
+    deskhand_core::quit::protected(pid, exe_path(pid).as_deref(), &own_chain(host_pid))
 }
 
 /// Whether the process that was `exe` at `pid` is gone (the pid may have been taken by another program since).
@@ -1502,12 +1514,12 @@ fn process_gone(pid: i32, exe: Option<&str>) -> bool {
 /// result is `verified` only when the process is gone at the end of the wait; an app that is still there (an
 /// unsaved-document sheet, an app that declines) is `verify_failed`, said as `still_running` by the engine.
 #[cfg(target_os = "macos")]
-fn quit_app(app: &str) -> Result<Outcome, ErrorCode> {
+fn quit_app(app: &str, host_pid: Option<u32>) -> Result<Outcome, ErrorCode> {
     if !launchable_name(app) { return Err(ErrorCode::InvalidInput); }
     let pid = running_pid(app).ok_or(ErrorCode::NotFound)?;
     let exe = exe_path(pid);
     // the engine refused this before; checked again here, with the same pid, so no caller can reach the call below without it
-    if quit_refusal_of(app).is_some() { return Err(ErrorCode::PolicyBlocked); }
+    if quit_refusal_of(app, host_pid).is_some() { return Err(ErrorCode::PolicyBlocked); }
     // the person is using the app: ending it under their hands is the same as taking the keyboard from them
     if ax::front_pid() == Some(pid) { yield_to_human()?; }
     match cocoa::terminate(pid) {
@@ -2401,7 +2413,7 @@ fn act_ax(app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         }
         Action::Launch { activate } => launch_app(app, *activate),
         Action::Activate => activate_app(app),
-        Action::Quit => quit_app(app), // zoom and quit_app
+        Action::Quit => quit_app(app, None), // zoom and quit_app: the engine, which knows the session's host process, has already judged it
         Action::Menu { path } => choose_menu(app, path),
         Action::Undo => Err(ErrorCode::Unsupported), // the engine turns an undo into a write before it reaches here
         Action::TypeText(text) => type_at_caret(app, text),
@@ -2566,7 +2578,7 @@ impl Platform for MacPlatform {
         Ok(app_infos_from(&String::from_utf8_lossy(&o.stdout), pid_of, windows.as_deref()))
     }
 
-    fn quit_refusal(&self, app: &str) -> Option<String> { quit_refusal_of(app) }
+    fn quit_refusal(&self, app: &str, host_pid: Option<u32>) -> Option<String> { quit_refusal_of(app, host_pid) }
 
     fn frontmost(&self) -> Option<String> { frontmost_app() }
 
@@ -3473,14 +3485,14 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_chain_starts_with_this_process_and_climbs_to_its_parent() {
-        let chain = own_chain();
+        let chain = own_chain(None);
         assert_eq!(chain[0].pid, std::process::id() as i32);
         assert!(chain[0].exe.contains("deskhand") || !chain[0].exe.is_empty(), "this process's own path is known");
         assert_eq!(chain.get(1).map(|p| p.pid), Some(std::os::unix::process::parent_id() as i32));
         assert!(chain.len() <= 64);
         // this very process is never quit, whatever name it is asked for under
         let name = exe_name(std::process::id() as i32).unwrap();
-        assert!(quit_refusal_of(&name).is_some_and(|w| w.contains("own process")), "{name}");
+        assert!(quit_refusal_of(&name, None).is_some_and(|w| w.contains("own process")), "{name}");
         // and a pid that is gone is gone
         assert!(process_gone(i32::MAX - 7, Some("/x")));
         assert!(!process_gone(std::process::id() as i32, exe_path(std::process::id() as i32).as_deref()));
@@ -3489,13 +3501,31 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn a_client_that_says_which_process_it_is_adds_the_processes_above_it_to_those_never_quit() {
+        // a process that is not above this one (a daemon's client is not): its pid, and what is above it, join the chain
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let child_pid = child.id() as i32;
+        let chain = own_chain(Some(child.id()));
+        assert_eq!(chain[0].pid, std::process::id() as i32, "this process stays first");
+        assert!(chain.iter().any(|p| p.pid == child_pid), "the client's own process: {chain:?}");
+        assert!(chain.iter().filter(|p| p.pid == std::process::id() as i32).count() == 1, "each process once");
+        // so the app the child runs inside is protected, and a name that no process has is not
+        assert!(deskhand_core::quit::protected(child_pid, None, &chain).is_some());
+        // a pid that is not a process id adds nothing
+        for bad in [Some(0u32), Some(u32::MAX), Some(i32::MAX as u32 + 1), None] { assert_eq!(own_chain(bad).len(), own_chain(None).len(), "{bad:?}"); }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn a_name_that_is_not_an_app_is_never_asked_to_quit() {
-        assert_eq!(quit_app("-a").unwrap_err(), ErrorCode::InvalidInput);
+        assert_eq!(quit_app("-a", None).unwrap_err(), ErrorCode::InvalidInput);
         // the platform's own check, behind the engine's: this very process is refused before anything is asked of it
         // (without the check the answer would be `not_found`, as it is not an application)
         let me = exe_name(std::process::id() as i32).unwrap();
-        assert_eq!(quit_app(&me).unwrap_err(), ErrorCode::PolicyBlocked, "{me}");
-        assert_eq!(quit_app("no such app 7f3a").unwrap_err(), ErrorCode::NotFound);
-        assert_eq!(quit_app("../x").unwrap_err(), ErrorCode::InvalidInput);
+        assert_eq!(quit_app(&me, None).unwrap_err(), ErrorCode::PolicyBlocked, "{me}");
+        assert_eq!(quit_app("no such app 7f3a", None).unwrap_err(), ErrorCode::NotFound);
+        assert_eq!(quit_app("../x", None).unwrap_err(), ErrorCode::InvalidInput);
     }
 }

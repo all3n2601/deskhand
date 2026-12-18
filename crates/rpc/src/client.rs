@@ -95,7 +95,8 @@ impl Client {
         });
         let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new(), target: None, broken: false, reconnected: false, read_since_reconnect: HashSet::new(), last_detail: None };
         c.call("hello", json!({"protocol_version": PROTOCOL_VERSION}))?;
-        if session { c.call("session.open", json!({"name": name, "allow": allow, "deny": deny}))?; }
+        // the client's own pid goes with the session so a quit never takes the app that runs this process (zoom and quit_app)
+        if session { c.call("session.open", json!({"name": name, "allow": allow, "deny": deny, "pid": std::process::id()}))?; }
         Ok(c)
     }
 

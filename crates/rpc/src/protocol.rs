@@ -137,6 +137,9 @@ struct OpenParams {
     allow: Option<Vec<String>>,
     #[serde(default)]
     deny: Vec<String>,
+    /// The client's own process id, so `quit_app` never quits the app that runs it (additive, optional).
+    #[serde(default)]
+    pid: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -281,6 +284,7 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
             }
             match hub.open_session(&o.name, Policy::new(o.allow, o.deny)) {
                 Ok(sid) => {
+                    hub.set_session_host(&sid, o.pid); // zoom and quit_app
                     conn.session = Some(sid.clone());
                     ok(id, json!({"session": sid}))
                 }

@@ -13,6 +13,9 @@ struct SessionState {
     name: String,
     /// Can only narrow the daemon's policy: an app must pass both.
     policy: Policy,
+    /// The process the session's client said it is (the MCP bridge of an agent): `quit_app` never quits the app
+    /// that runs it. Self-reported, so a safety net against an honest mistake, not a boundary.
+    host_pid: Option<u32>,
 }
 
 struct Lease {
@@ -134,8 +137,14 @@ impl<P: Platform> Hub<P> {
         let e = self.entry(&sid, "session.open", None, Some(format!("name={name}")), "ok");
         self.audit.append(e)?;
         self.next += 1;
-        self.sessions.insert(sid.clone(), SessionState { name: name.to_string(), policy });
+        self.sessions.insert(sid.clone(), SessionState { name: name.to_string(), policy, host_pid: None });
         Ok(sid)
+    }
+
+    /// Record which process the session's client says it is (see `SessionState::host_pid`). Ignored for a session that
+    /// does not exist, and for a pid that is not a process id.
+    pub fn set_session_host(&mut self, sid: &str, pid: Option<u32>) {
+        if let Some(s) = self.sessions.get_mut(sid) { s.host_pid = pid.filter(|p| *p > 0 && *p <= i32::MAX as u32); }
     }
 
     /// Idempotent. Releases every lease the session holds.
@@ -262,9 +271,11 @@ impl<P: Platform> Hub<P> {
         self.engine.set_actor(sid);
         let policy = self.session(sid)?.policy.clone();
         self.engine.set_actor_policy(Some(policy)); // names in a focus note follow this session's policy
+        self.engine.set_actor_host(self.session(sid)?.host_pid); // zoom and quit_app
         self.scope(sid); // wave2/browser
         let r = self.engine.act(app, action);
         self.engine.set_actor_policy(None);
+        self.engine.set_actor_host(None);
         if r.is_ok() {
             if let Some(l) = self.leases.get_mut(app) {
                 // activity renews: for as long as was asked if that is longer than the default, else the default
@@ -297,10 +308,12 @@ impl<P: Platform> Hub<P> {
         } else {
             let policy = self.session(sid)?.policy.clone();
             self.engine.set_actor_policy(Some(policy));
+            self.engine.set_actor_host(self.session(sid)?.host_pid); // zoom and quit_app
             let held = self.leases.get(app).is_some_and(|l| l.owner == sid);
             self.scope(sid); // wave2/browser
             let r = self.engine.plan(app, action);
             self.engine.set_actor_policy(None);
+            self.engine.set_actor_host(None);
             r.map(|mut p| {
                 if !held { p.notes.push("this session holds no lease on the app yet: acting needs one (the client takes it on the first action)".into()); }
                 p

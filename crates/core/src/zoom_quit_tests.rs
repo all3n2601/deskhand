@@ -484,6 +484,71 @@ fn through_the_daemon_a_quit_needs_a_lease_is_written_down_first_and_follows_the
 }
 
 #[test]
+fn through_the_daemon_the_app_that_runs_the_clients_process_is_never_quit() {
+    // the daemon's own process chain says nothing about who is talking to it: the session says which process it is
+    let session = |host: Option<u32>| {
+        let (mut h, log) = hub(FakePlatform::new("Terminal").with_quit_protected_host(4242));
+        let s = h.open_session("s", Policy::deny(vec![])).unwrap();
+        h.set_session_host(&s, host);
+        h.lease(&s, "Terminal", None).unwrap();
+        (h, s, log)
+    };
+    let (mut h, s, log) = session(Some(4242));
+    assert_eq!(
+        h.act(&s, "Terminal", &Action::Quit).unwrap_err(),
+        ErrorCode::PolicyBlocked
+    );
+    assert_eq!(
+        h.platform().quit_requests.get(),
+        0,
+        "nothing was asked of the app"
+    );
+    assert_eq!(
+        h.plan(&s, "Terminal", &Action::Quit)
+            .unwrap()
+            .code
+            .as_deref(),
+        Some("policy_blocked"),
+        "a dry run says so too"
+    );
+    assert!(log.records().iter().any(|x| x.event == "act"
+        && x.detail.as_deref() == Some("quit")
+        && x.result == "policy_blocked"));
+    // a client that is another process, one that says nothing, and a pid that is not a process id: not held back by it
+    for host in [Some(77), None, Some(0), Some(u32::MAX)] {
+        let (mut h, s, _) = session(host);
+        assert!(
+            h.act(&s, "Terminal", &Action::Quit).unwrap().verified,
+            "{host:?}"
+        );
+    }
+    // a number that is not a process id is dropped when it is said, so it can never match anything
+    for odd in [0, u32::MAX] {
+        let (mut h, _) = hub(FakePlatform::new("Terminal").with_quit_protected_host(odd));
+        let s = h.open_session("s", Policy::deny(vec![])).unwrap();
+        h.set_session_host(&s, Some(odd));
+        h.lease(&s, "Terminal", None).unwrap();
+        assert!(
+            h.act(&s, "Terminal", &Action::Quit).unwrap().verified,
+            "{odd}"
+        );
+    }
+    // one session's client is not another's: the host pid is set for the call and cleared after it
+    let (mut h, a, _) = session(Some(4242));
+    let b = h.open_session("b", Policy::deny(vec![])).unwrap();
+    assert_eq!(
+        h.act(&a, "Terminal", &Action::Quit).unwrap_err(),
+        ErrorCode::PolicyBlocked
+    );
+    h.release(&a, "Terminal").unwrap();
+    h.lease(&b, "Terminal", None).unwrap();
+    assert!(
+        h.act(&b, "Terminal", &Action::Quit).unwrap().verified,
+        "b's client is not a's"
+    );
+}
+
+#[test]
 fn a_refused_quit_is_written_to_the_audit_log_with_its_reason_code() {
     let (mut h, log) =
         hub(FakePlatform::new("TextEdit").with_quit_protected("that app is running this agent"));

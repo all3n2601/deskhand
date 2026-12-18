@@ -161,7 +161,7 @@ pub struct Composite<P: Platform> {
 impl<P: Platform> Platform for Composite<P> {
     fn apps(&self) -> Result<Vec<String>, ErrorCode> { self.inner.apps() }
     fn app_infos(&self) -> Result<Vec<deskhand_core::AppInfo>, ErrorCode> { self.inner.app_infos() } // zoom and quit_app
-    fn quit_refusal(&self, app: &str) -> Option<String> { self.inner.quit_refusal(app) }
+    fn quit_refusal(&self, app: &str, host_pid: Option<u32>) -> Option<String> { self.inner.quit_refusal(app, host_pid) }
 
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
         if self.browser.handles(app) { self.browser.tree(app) } else { self.inner.tree(app) }
