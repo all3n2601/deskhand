@@ -31,6 +31,9 @@ pub struct Metrics {
     pub heal_reads: u64,
     /// Trees served from a `PixelProvider` because the platform returned an empty one.
     pub pixel_fallbacks: u64,
+    /// Times the OCR (pixel) provider ran: for an empty tree, for the `ocr` tool, or to find a text again before
+    /// a pointer action aimed at it.
+    pub pixel_reads: u64,
     /// Reads cut down to an open dialog or sheet.
     pub dialog_scoped: u64,
     /// Clipboard reads, clipboard writes and screenshots served.

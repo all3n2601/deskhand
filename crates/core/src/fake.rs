@@ -314,6 +314,7 @@ impl Platform for FakePlatform {
                 Ok(CapResult::Menu { path, items })
             }
             Capability::Browser { .. } => Err(ErrorCode::Unsupported), // wave2/browser: a native app has no tabs
+            Capability::Ocr { .. } => Err(ErrorCode::Unsupported), // wave4/ocr: the engine's pixel provider answers it, never the platform
             Capability::Windows { app } => { // wave3/windows
                 if *app != self.app { return Err(ErrorCode::NotFound); }
                 Ok(CapResult::Windows { windows: crate::WindowSystem::windows(self)? })

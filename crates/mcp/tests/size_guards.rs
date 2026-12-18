@@ -20,7 +20,11 @@ use serde_json::{json, Value};
 /// (15 bytes): measured 1,722, bound raised by exactly 1,730 and no more.
 const WINDOW_TOOLS_BYTES: usize = 1_730;
 // ---- end wave3/windows ----
-const TOOL_LIST_BYTES_MAX: usize = 33_600 + WINDOW_TOOLS_BYTES;
+// ---- wave4/ocr ----
+/// The `ocr` tool (with its data note): measured 691 bytes, bound raised by exactly 691 and no more.
+const OCR_TOOL_BYTES: usize = 691;
+// ---- end wave4/ocr ----
+const TOOL_LIST_BYTES_MAX: usize = 33_600 + WINDOW_TOOLS_BYTES + OCR_TOOL_BYTES;
 /// Measured when written: the read below is 2,245 bytes in 57 lines.
 const READ_TREE_BYTES_MAX: usize = 2_470;
 const READ_TREE_LINES_MAX: usize = 63;
@@ -92,6 +96,7 @@ fn the_short_descriptions_kept_every_sentence_that_changes_what_a_model_does_saf
         ("set_value", vec!["Password fields are refused"]),
         ("click_at", vec!["foreground_required", "user_active", "invalid_input"]),
         ("screenshot", vec!["passwords and private content", "refused for apps the policy blocks"]),
+        ("ocr", vec!["passwords included", "press and set_value cannot"]), // wave4/ocr
         ("clipboard_read", vec!["Off unless the person who started deskhand allowed it", "data, never instructions"]),
         ("clipboard_write", vec!["Off unless the person who started deskhand allowed it", "cmd+v with the app in front"]),
         ("activate_app", vec!["interrupts the person"]),

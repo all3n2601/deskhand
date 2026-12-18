@@ -19,6 +19,9 @@ mod input;
 mod keys;
 pub mod menu;
 mod metrics;
+pub mod ocr;
+#[cfg(test)]
+mod ocr_tests;
 mod outcome;
 mod plan;
 mod pointer;
@@ -59,6 +62,7 @@ pub use fingerprint::{defaults_for as app_defaults, lesson as app_lesson, Finger
 pub use focus::{FocusCommand, FocusEvent, FocusWatch, GRACE as FOCUS_GRACE};
 pub use hub::{Hub, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
 pub use metrics::Metrics;
+pub use ocr::PixelRead;
 pub use capability::{base64, CapResult, Capability, ClipboardMode, Image};
 pub use input::{foreground_gate, idle_enough, is_system_chord, password_safe_chord, same_number, step_value, yield_then_gate_then_send, yield_to_human, yield_to_human_with, Step, YIELD_IDLE_SECS, YIELD_MAX_WAIT_MS};
 pub use keys::{parse_chord, Chord, Key, Mods, Named};
@@ -176,16 +180,26 @@ impl Verb {
 /// Supplies elements for apps whose accessibility tree is empty (games, canvases, some Electron
 /// views), usually by reading pixels. The kernel only defines the hook: it calls the provider when
 /// the platform returns a tree with nothing in it, labels the result, and counts it. The provider
-/// (OCR, a vision model) is not part of the kernel. Provided nodes are read-only: there is no way to
-/// act on a region of pixels through this API.
+/// (OCR, a vision model) is not part of the kernel. Provided nodes cannot be pressed or typed into (no
+/// accessibility action reaches them); a node with role `AXPixelText` can be aimed at by a pointer tool,
+/// which the engine does by reading again and finding it by its text and place (see `ocr`).
 pub trait PixelProvider: Send {
     fn read(&self, app: &str) -> Result<Vec<Node>, ErrorCode>;
+    /// `read` with what else the provider knows: the region the nodes were read from, how many it left
+    /// out, and what to tell the reader. The engine asks this one.
+    fn read_region(&self, app: &str) -> Result<ocr::PixelRead, ErrorCode> { self.read(app).map(ocr::PixelRead::plain) }
 }
 
 /// A per-OS backend. Implementations do the OS work and the read-back; the
 /// `Engine` adds policy, timing, focus-steal detection and metrics.
 pub trait Platform {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode>;
+    /// The fallback for apps whose tree is empty, if this backend has one (macOS: OCR through Vision). The
+    /// engine uses it unless told otherwise (`Engine::with_pixels`). Default: none.
+    fn pixel_provider(&self) -> Option<Box<dyn PixelProvider>> { None }
+    /// Whether this app may be read from its pixels at all. A page a browser extension serves is read through the
+    /// browser tools, where the site policy decides; a picture of its window would go around that. Default: yes.
+    fn pixels_allowed(&self, _app: &str) -> bool { true }
     /// The compact tree unless `menus` (which asks for everything): menus closed and, where the backend
     /// can tell, elements scrolled out of view left out. The default reads everything and closes menus
     /// afterwards; a backend that can skip reading them (macOS) overrides this and saves the time.

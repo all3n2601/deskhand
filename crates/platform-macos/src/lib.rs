@@ -12,6 +12,10 @@ const MAX_DEPTH: usize = 12;
 
 pub struct MacPlatform;
 
+// ---- wave4/ocr: text read from a window picture with Vision ----
+#[cfg(target_os = "macos")]
+mod ocr;
+// ---- end wave4/ocr ----
 // ---- wave3/windows: list, raise, move, resize, minimize, restore, close and full-screen a window ----
 #[cfg(target_os = "macos")]
 mod windows;
@@ -1096,11 +1100,15 @@ mod cgwin {
     }
 }
 
+/// A photograph of one window: the PNG, its size in pixels, and the window it shows.
+#[cfg(target_os = "macos")]
+struct Capture { png: Vec<u8>, w_px: u32, h_px: u32, win: Win }
+
 /// Photograph one window of an app, by its window id, so nothing in front of it or behind it is in the
 /// picture and the app need not be in front. Shrunk (by `sips`) so the longer side is at most `max_side`
 /// pixels, because a full retina window costs a model far more than it can use.
 #[cfg(target_os = "macos")]
-fn screenshot_window(app: &str, max_side: Option<u32>) -> Result<Image, ErrorCode> {
+fn capture_window(app: &str, max_side: Option<u32>) -> Result<Capture, ErrorCode> {
     use std::process::{Command, Stdio};
     if !ax::screen_recording() { return Err(ErrorCode::PermissionDenied); }
     let pid = running_pid(app).ok_or(ErrorCode::NotFound)?;
@@ -1114,19 +1122,26 @@ fn screenshot_window(app: &str, max_side: Option<u32>) -> Result<Image, ErrorCod
     let result = (|| {
         // -x no sound, -o no shadow, -l one window by id
         if !run(Command::new("screencapture").args(["-x", "-o", "-t", "png", "-l", &win.id.to_string()]).arg(&path)) { return Err(ErrorCode::Unavailable); }
-        let (mut w, mut h) = png_size(&std::fs::read(&path).map_err(|_| ErrorCode::Unavailable)?).ok_or(ErrorCode::Unavailable)?;
+        let (w, h) = png_size(&std::fs::read(&path).map_err(|_| ErrorCode::Unavailable)?).ok_or(ErrorCode::Unavailable)?;
         if w.max(h) > max_side && !run(Command::new("sips").args(["-Z", &max_side.to_string()]).arg(&path)) {
             return Err(ErrorCode::Unavailable);
         }
-        let bytes = std::fs::read(&path).map_err(|_| ErrorCode::Unavailable)?;
-        (w, h) = png_size(&bytes).ok_or(ErrorCode::Unavailable)?;
-        Ok(Image {
-            width_px: w, height_px: h, origin_x: win.x, origin_y: win.y, width_pt: win.w, height_pt: win.h,
-            scale: f64::from(w) / win.w, title: win.title.clone(), png_b64: deskhand_core::base64(&bytes),
-        })
+        let png = std::fs::read(&path).map_err(|_| ErrorCode::Unavailable)?;
+        let (w_px, h_px) = png_size(&png).ok_or(ErrorCode::Unavailable)?;
+        Ok(Capture { png, w_px, h_px, win: win.clone() })
     })();
     let _ = std::fs::remove_dir_all(&dir);
     result
+}
+
+/// The main window of an app as a picture the model can look at.
+#[cfg(target_os = "macos")]
+fn screenshot_window(app: &str, max_side: Option<u32>) -> Result<Image, ErrorCode> {
+    let c = capture_window(app, max_side)?;
+    Ok(Image {
+        width_px: c.w_px, height_px: c.h_px, origin_x: c.win.x, origin_y: c.win.y, width_pt: c.win.w, height_pt: c.win.h,
+        scale: f64::from(c.w_px) / c.win.w, title: c.win.title.clone(), png_b64: deskhand_core::base64(&c.png),
+    })
 }
 
 /// A menu item from what accessibility says about one child of a menu or the menu bar. `None` for what is
@@ -1222,7 +1237,7 @@ fn clipboard_capability(req: &Capability) -> Result<CapResult, ErrorCode> {
             if back == *text { Ok(CapResult::Done { summary: format!("copied {} characters; read back and matches", text.chars().count()), verified: true }) }
             else { Err(ErrorCode::VerifyFailed) }
         }
-        Capability::Screenshot { .. } | Capability::MenuList { .. } | Capability::Browser { .. } | Capability::Windows { .. } => Err(ErrorCode::Unsupported), // Browser: wave2/browser; Windows: wave3/windows
+        Capability::Screenshot { .. } | Capability::Ocr { .. } | Capability::MenuList { .. } | Capability::Browser { .. } | Capability::Windows { .. } => Err(ErrorCode::Unsupported), // Browser: wave2/browser; Windows: wave3/windows; Ocr: wave4/ocr (the engine's pixel provider answers it)
     }
 }
 
@@ -2125,6 +2140,9 @@ fn doctor_checks(ax_ok: bool, sr_ok: bool, front: Option<&str>, lookup: bool) ->
 #[cfg(target_os = "macos")]
 impl Platform for MacPlatform {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.tree_view(app, true) }
+
+    /// An app with an empty accessibility tree is read from its window's pixels (wave4/ocr).
+    fn pixel_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> { Some(Box::new(ocr::MacOcr)) }
 
     /// With `menus` false a menu is not read at all (its children are only counted), which is most of
     /// a typical app's nodes and most of the time a read takes.

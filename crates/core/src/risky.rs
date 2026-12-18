@@ -167,6 +167,8 @@ const HARMLESS_ROLES: &[&str] = &[
     "AXApplication", "AXWindow", "AXSheet", "AXDialog", "AXPopover", "AXMenu", "AXMenuBar", "AXMenuBarItem", "AXScrollArea",
     "AXToolbar", "AXTabGroup", "AXSplitGroup", "AXList", "AXTable", "AXOutline", "AXTextField", "AXTextArea", "AXSecureTextField",
     "AXSearchField", "AXComboBox", "AXSlider", "AXScrollBar",
+    // the window of text read from pixels: structure. Each text in it (`AXPixelText`) is judged on its own.
+    "AXPixelRegion",
 ];
 
 /// How deep below an unlabelled control its text is looked for, and how many pieces are read: a button with

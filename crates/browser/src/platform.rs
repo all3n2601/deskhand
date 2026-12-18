@@ -191,6 +191,11 @@ impl<P: Platform> Platform for Composite<P> {
 
     fn frontmost(&self) -> Option<String> { self.inner.frontmost() }
 
+    // wave4/ocr: the desktop backend's pixel fallback, but never for a page the extension serves (the site policy
+    // judges those, through the browser tools; a picture of the window would go around it)
+    fn pixel_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> { self.inner.pixel_provider() }
+    fn pixels_allowed(&self, app: &str) -> bool { !self.browser.handles(app) }
+
     fn diagnostics(&self) -> Vec<Check> {
         let mut d = self.inner.diagnostics();
         d.extend(self.browser.diagnostics());

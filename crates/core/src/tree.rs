@@ -355,9 +355,10 @@ impl Node {
         }
     }
 
-    /// Worth a line of its own: something to act on, text to read, or a note that content is hidden here.
+    /// Worth a line of its own: something to act on, text to read, a note that content is hidden here, or a note
+    /// the reader must have (a region read from pixels says so on its own line).
     pub fn informative(&self) -> bool {
-        !self.title.is_empty() || self.value.is_some() || self.collapsed > 0 || INTERACTIVE_ROLES.contains(&self.role.as_str())
+        !self.title.is_empty() || self.value.is_some() || self.collapsed > 0 || self.note.is_some() || INTERACTIVE_ROLES.contains(&self.role.as_str())
     }
 
     /// What a model should read: `render` without the lines that say nothing (unlabelled groups, scroll
