@@ -414,6 +414,12 @@ impl<P: Platform> Engine<P> {
             let hit = path.last().and_then(|t| crate::risky_title(t));
             return (Ok(hit.map(|h| RiskyReason { what: h.explain(), refusal: "Choosing it was refused", quotes_label: true, hit: Some(h) })), 0);
         }
+        // ---- zoom and quit_app: a quit has no label of its own, so the app's name is what is judged (an app called
+        // "Send Money" is not quit under the gate); nothing is read
+        if let Action::Quit = action {
+            return (Ok(crate::risky_title(app).map(|h| RiskyReason { what: h.explain(), refusal: "Quitting it was refused", quotes_label: true, hit: Some(h) })), 0);
+        }
+        // ---- end zoom and quit_app
         // ---- wave3/windows: a close is judged by the window's title and its close button's label
         if let Action::Window { id, title, op: crate::WindowOp::Close } = action {
             return match self.window_list(app) {
@@ -523,8 +529,17 @@ impl<P: Platform> Engine<P> {
             Capability::ClipboardRead if !self.clipboard.can_read() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
             Capability::ClipboardWrite { .. } if !self.clipboard.can_write() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
             Capability::ClipboardWrite { text } if text.len() > MAX_CLIPBOARD_WRITE => return Err(ErrorCode::InvalidInput),
-            Capability::Screenshot { app, .. } | Capability::Ocr { app } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } => self.check(app)?,
+            Capability::Screenshot { app, .. } | Capability::Zoom { app, .. } | Capability::Ocr { app } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } => self.check(app)?,
             _ => {}
+        }
+        // zoom: the numbers are judged here, once the policy has said the app may be looked at and before it costs a
+        // read token or anything is photographed (whether the rectangle is inside the window is the platform's, which
+        // is the one that knows the window's size)
+        if let Capability::Zoom { x, y, w, h, .. } = req {
+            if let Err(why) = crate::zoom::ZoomRect::new(*x, *y, *w, *h).validate() {
+                self.last_detail = Some(format!("zoom: {why}"));
+                return Err(ErrorCode::InvalidInput);
+            }
         }
         // taint guard (wave 2): the clipboard belongs to no app, so a tainted session may not write it
         let warning = match req {
@@ -537,17 +552,22 @@ impl<P: Platform> Engine<P> {
             Capability::Browser { op, .. } if op.is_write() => self.spend_action()?, // wave2/browser
             Capability::Browser { .. } => self.check_read_budget()?, // wave2/browser
             Capability::ClipboardWrite { .. } => self.spend_action()?,
-            Capability::ClipboardRead | Capability::Screenshot { .. } | Capability::Ocr { .. } | Capability::MenuList { .. } | Capability::Windows { .. } => self.check_read_budget()?,
+            Capability::ClipboardRead | Capability::Screenshot { .. } | Capability::Zoom { .. } | Capability::Ocr { .. } | Capability::MenuList { .. } | Capability::Windows { .. } => self.check_read_budget()?,
         }
         if matches!(req, Capability::ClipboardWrite { .. }) { self.shadow_clipboard_write(); }
         let mut r = match req {
             Capability::Ocr { app } => self.ocr_read(app)?, // wave4/ocr: the engine's pixel provider, not the platform's capability
+            Capability::Zoom { .. } => match self.platform.capability(req) {
+                // the platform knows the window's size, so it is the one that finds the rectangle outside it
+                Err(ErrorCode::InvalidInput) => { self.last_detail = Some("zoom: the rectangle is not inside the window: x and y are measured from the window's top-left corner in points, and the window's size is in the screenshot's text".into()); return Err(ErrorCode::InvalidInput); }
+                other => other?,
+            },
             _ => self.platform.capability(req)?,
         };
         match req {
             Capability::ClipboardRead => self.metrics.clipboard_reads += 1,
             Capability::ClipboardWrite { .. } => self.metrics.clipboard_writes += 1,
-            Capability::Screenshot { .. } => self.metrics.screenshots += 1,
+            Capability::Screenshot { .. } | Capability::Zoom { .. } => self.metrics.screenshots += 1,
             Capability::MenuList { .. } | Capability::Windows { .. } | Capability::Ocr { .. } => {}
             Capability::Browser { op, .. } => { // wave2/browser
                 if matches!(op, crate::BrowserOp::Screenshot { .. }) { self.metrics.screenshots += 1; }
@@ -572,7 +592,7 @@ impl<P: Platform> Engine<P> {
         match req {
             Capability::ClipboardRead => self.note_read(Source::Clipboard),
             // tab titles, addresses and page pictures are the page's text: reading them counts as reading the browser
-            Capability::Screenshot { app, .. } | Capability::Ocr { app } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } => self.after_read_of(app),
+            Capability::Screenshot { app, .. } | Capability::Zoom { app, .. } | Capability::Ocr { app } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } => self.after_read_of(app),
             Capability::ClipboardWrite { .. } => {}
         }
         if let (Some(w), CapResult::Done { summary, .. }) = (&warning, &mut r) { *summary = format!("{summary} [{w}]"); }
@@ -735,6 +755,10 @@ impl<P: Platform> Engine<P> {
         // where a launch cannot be judged by what it starts, the session's own policy must permit the id before it
         // starts too (as the daemon's did above), not only afterwards
         if matches!(action, Action::Launch { .. }) && self.platform.launch_needs_allow() { self.check_actor(app)?; }
+        // ---- zoom and quit_app: deskhand's own process and the app that runs the agent are never quit, whatever the
+        // policy says; refused before it costs a budget token, like a policy block
+        if matches!(action, Action::Quit) { self.refuse_quit_of_own_chain(app)?; }
+        // ---- end zoom and quit_app
         // taint guard (wave 2): a session that read untrusted content may only act inside that app; refused
         // before it costs a budget token, like a policy block
         let mut warnings: Vec<String> = self.taint_gate_act(app, action)?.into_iter().collect();
@@ -797,7 +821,7 @@ impl<P: Platform> Engine<P> {
             let id = match &action {
                 Action::Click(ElementId(i)) | Action::AppendText(ElementId(i), _) | Action::SetValue(ElementId(i), _) | Action::Perform(ElementId(i), _) => Some(i.clone()),
                 Action::TypeText(_) | Action::Key(_) | Action::TypeSecret { .. } => None, // aimed at wherever the caret is, not at an element
-                Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo => None, // the app, not an element in it
+                Action::Launch { .. } | Action::Activate | Action::Quit | Action::Menu { .. } | Action::Undo => None, // the app, not an element in it
                 Action::Pointer(_) => None, // its elements were re-aimed above
                 Action::Window { .. } => None, // resolved by title above
             };
@@ -810,7 +834,7 @@ impl<P: Platform> Engine<P> {
                     Action::AppendText(_, t) => Action::AppendText(ElementId(new), t),
                     Action::SetValue(_, t) => Action::SetValue(ElementId(new), t),
                     Action::Perform(_, v) => Action::Perform(ElementId(new), v),
-                    other @ (Action::TypeText(_) | Action::Key(_) | Action::TypeSecret { .. } | Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo | Action::Pointer(_) | Action::Window { .. }) => other,
+                    other @ (Action::TypeText(_) | Action::Key(_) | Action::TypeSecret { .. } | Action::Launch { .. } | Action::Activate | Action::Quit | Action::Menu { .. } | Action::Undo | Action::Pointer(_) | Action::Window { .. }) => other,
                 };
             }
         }
@@ -846,7 +870,15 @@ impl<P: Platform> Engine<P> {
         let seq = self.act_seq;
         self.seq_actor.push((seq, self.actor.clone()));
         if self.seq_actor.len() > 64 { self.seq_actor.remove(0); }
-        let wants_front = action.wants_front();
+        // an action that moves the front by design is not watched for steals: activate, and quitting the app that is in
+        // front (the system hands the front to whichever app it picks next, and there is nothing to hand it back to).
+        // Quitting an app in the background is watched like any action: a save sheet that pulls it forward is a steal.
+        let quitting_front = matches!(action, Action::Quit) && before.as_deref().is_some_and(|b| {
+            let name = b.split_once(" [").map_or(b, |(n, _)| n);
+            let names = self.names_of(app);
+            name.eq_ignore_ascii_case(app) || names.aliases.iter().any(|a| name.eq_ignore_ascii_case(a))
+        });
+        let wants_front = action.wants_front() || quitting_front;
         if !wants_front { self.platform.focus_begin(app, seq, before.as_deref()); }
         let t0 = Instant::now();
         // ---- r4.5 secrets: type_secret loads the value here and never puts it on `action`
@@ -920,10 +952,29 @@ impl<P: Platform> Engine<P> {
                     if let Some(d) = crate::window_failure_detail(op, e, now.as_ref()) { self.last_detail = Some(d); }
                 }
                 // ---- end wave3/windows
+                // ---- zoom and quit_app: an app that was asked to quit and did not is still running, said plainly
+                if matches!(action, Action::Quit) {
+                    if let Some(d) = crate::quit::failure_detail(e) { self.last_detail = Some(d); }
+                }
+                // ---- end zoom and quit_app
                 Err(e)
             }
         }
     }
+
+    // ---- zoom and quit_app ----
+    /// Quitting the process that runs deskhand, or the app that runs the agent, is refused (see `quit::protected`).
+    fn refuse_quit_of_own_chain(&mut self, app: &str) -> Result<(), ErrorCode> {
+        match self.platform.quit_refusal(app) {
+            None => Ok(()),
+            Some(why) => {
+                self.metrics.policy_blocks += 1;
+                self.last_detail = Some(crate::quit::refusal_detail(&why));
+                Err(ErrorCode::PolicyBlocked)
+            }
+        }
+    }
+    // ---- end zoom and quit_app ----
 }
 
 // ---- wave4/ocr ----
@@ -1343,6 +1394,22 @@ impl<P: Platform> Engine<P> {
                 return Ok(plan::menu_plan(app, action, self.menu_walk(app, path, Goal::Choose)));
             }
             Action::Window { id, op, .. } => return self.plan_window(app, action, id, op, forecast), // wave3/windows
+            // ---- zoom and quit_app: judged without reading the app (it is about to not be there)
+            Action::Quit => {
+                if let Some(why) = self.platform.quit_refusal(app) {
+                    return Ok(Plan::refused(app, action, ErrorCode::PolicyBlocked, crate::quit::refusal_detail(&why)));
+                }
+                if self.risky == RiskyMode::Deny || self.guards.tracks() {
+                    if let Some(h) = crate::risky_title(app) {
+                        if self.risky == RiskyMode::Deny {
+                            return Ok(Plan::refused(app, action, ErrorCode::RiskyBlocked, format!("{}; the risky-action gate (--risky deny) would refuse quitting it", h.explain())));
+                        }
+                        *forecast = Some(h.explain());
+                    }
+                }
+                return Ok(plan::quit_plan(app, action));
+            }
+            // ---- end zoom and quit_app
             Action::Undo => {
                 let key = self.key(app);
                 let Some(rec) = self.undo.last(&key).cloned() else { return Ok(plan::undo_plan(app, action, None, Ok(()))) };
@@ -1653,6 +1720,7 @@ impl<P: Platform> Api for Engine<P> {
     fn settle(&mut self, app: &str, cfg: &SettleConfig) -> Result<SettleReport, ErrorCode> { Engine::settle(self, app, cfg) }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Ok(self.metrics_now()) }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { Engine::apps(self) }
+    fn app_infos(&mut self) -> Result<Vec<crate::AppInfo>, ErrorCode> { Engine::app_infos(self) }
     fn capability(&mut self, req: &Capability) -> Result<CapResult, ErrorCode> { Engine::capability(self, req) }
     fn resume(&mut self) -> Result<(), ErrorCode> { Engine::resume(self); Ok(()) }
     fn error_detail(&mut self) -> Option<String> { self.take_detail() }
@@ -1740,6 +1808,17 @@ impl<P: Platform> Engine<P> {
         names.sort();
         names.dedup();
         Ok(names)
+    }
+
+    /// `apps`, each with what the backend knows of it (bundle id, pid, window count): the same apps, the same
+    /// policy, the same order. A listing is not a read of any app, so it is not charged or counted as one.
+    pub fn app_infos(&mut self) -> Result<Vec<crate::AppInfo>, ErrorCode> {
+        let mut infos = self.platform.app_infos()?;
+        let policy = self.policy.clone();
+        infos.retain(|i| self.permits(&policy, &i.name));
+        infos.sort_by(|a, b| a.name.cmp(&b.name));
+        infos.dedup_by(|a, b| a.name == b.name);
+        Ok(infos)
     }
 }
 
@@ -2555,7 +2634,7 @@ mod plan_tests {
     fn a_plan_changes_nothing_and_counts_no_action() {
         let mut e = Engine::new(FakePlatform::new("App"), Policy::deny(vec![]));
         let before = e.platform.tree("App").unwrap();
-        for a in [set("0.1", "x"), Action::Click(ElementId("0.0".into())), Action::TypeText("x".into()), Action::Key("Return".into()), Action::Activate, Action::Launch { activate: false }, Action::Undo, Action::Menu { path: vec!["File".into(), "Save".into()] }] {
+        for a in [set("0.1", "x"), Action::Click(ElementId("0.0".into())), Action::TypeText("x".into()), Action::Key("Return".into()), Action::Activate, Action::Quit, Action::Launch { activate: false }, Action::Undo, Action::Menu { path: vec!["File".into(), "Save".into()] }] {
             e.plan("App", &a).unwrap();
         }
         assert_eq!(e.platform.tree("App").unwrap(), before, "nothing was written");
@@ -2780,13 +2859,13 @@ mod trust_tests {
         e.platform.press_escape_twice();
         for a in [
             click("0.1"), append("0.2", "x"), Action::SetValue(ElementId("0.2".into()), "x".into()), Action::Perform(ElementId("0.1".into()), Verb::Focus),
-            Action::TypeText("x".into()), Action::Key("Return".into()), Action::Launch { activate: false }, Action::Activate,
+            Action::TypeText("x".into()), Action::Key("Return".into()), Action::Launch { activate: false }, Action::Activate, Action::Quit,
             Action::TypeSecret { name: "vault".into() }, // r4.5 secrets: stopped before any value is loaded
         ] {
             assert_eq!(e.act("App", &a).unwrap_err(), ErrorCode::Stopped, "{a:?}");
         }
         assert_eq!(log(&e), "saved;", "nothing after the stop was delivered");
-        assert_eq!((e.metrics.user_stops, e.metrics.stopped_refusals, e.metrics.actions), (1, 9, 1));
+        assert_eq!((e.metrics.user_stops, e.metrics.stopped_refusals, e.metrics.actions), (1, 10, 1));
     }
 
     #[test]

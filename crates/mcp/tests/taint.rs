@@ -49,6 +49,7 @@ fn reads() -> Vec<(&'static str, &'static str, Value)> {
         ("read_text", "read_text", json!({"app": "Mail", "id": "0.1"})),
         ("element_at", "element_at", json!({"app": "Mail", "x": 1, "y": 1})),
         ("screenshot", "screenshot", json!({"app": "Mail"})),
+        ("zoom", "zoom", json!({"app": "Mail", "x": 0, "y": 0, "w": 100, "h": 100})),
         ("clipboard_read", "clipboard_read", json!({})),
         ("wait_for an element", "wait_for", json!({"app": "Mail", "condition": "element_appears", "role": "AXButton", "title": "Archive", "timeout_seconds": 1})),
         ("wait_for a window count", "wait_for", json!({"app": "Mail", "condition": "window_count", "count": 1, "timeout_seconds": 1})),
@@ -89,6 +90,8 @@ fn things_that_show_no_content_taint_nothing() {
         ("clipboard write", "clipboard_write", json!({"text": "x"})),
         ("launch_app returns no app text", "launch_app", json!({"app": "Mail"})),
         ("activate_app returns no app text", "activate_app", json!({"app": "Mail"})),
+        ("quit_app returns no app text", "quit_app", json!({"app": "Mail"})),
+        ("list_apps again, with details", "list_apps", json!({})),
         ("press_key returns no app text", "press_key", json!({"app": "Mail", "key": "return"})),
         ("a press that reports nothing back", "press", json!({"app": "Mail", "id": "0.2"})),
         ("a dry run of type_text names no element", "type_text", json!({"app": "Mail", "text": "x", "dry_run": true})),
@@ -104,6 +107,15 @@ fn things_that_show_no_content_taint_nothing() {
 fn the_refusal_tells_the_model_what_happened_that_nothing_was_done_and_how_the_person_lifts_it() {
     let mut b = backend(TaintMode::Enforce);
     call(&mut b, "read_tree", json!({"app": "Mail"}));
+    let (t, e) = call(&mut b, "launch_app", json!({"app": "Terminal"}));
+    assert!(e && t.starts_with("error: tainted: "), "{t}");
+    // quitting another app is acting in it
+    let (q, e) = call(&mut b, "quit_app", json!({"app": "Terminal"}));
+    assert!(e && q.starts_with("error: tainted: "), "{q}");
+    let (q, e) = call(&mut b, "run_steps", json!({"app": "Terminal", "steps": [{"tool": "quit_app"}]}));
+    assert!(e && q.contains("tainted"), "{q}");
+    let (q, _) = call(&mut b, "quit_app", json!({"app": "Terminal", "dry_run": true}));
+    assert!(q.contains("would be REFUSED (tainted)"), "{q}");
     let (t, e) = call(&mut b, "launch_app", json!({"app": "Terminal"}));
     assert!(e && t.starts_with("error: tainted: "), "{t}");
     for needle in ["read text from an app that carries other people's words", "Nothing was done", "Do not retry", "--taint-guard off", "new session", "Detail:", "Mail"] {

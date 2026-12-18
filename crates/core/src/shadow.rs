@@ -60,6 +60,7 @@ pub(crate) fn action_verb(a: &Action) -> &'static str {
         Action::Key(_) => "press a key",
         Action::Launch { .. } => "launch",
         Action::Activate => "bring to the front",
+        Action::Quit => "quit", // zoom and quit_app
         Action::Menu { .. } => "choose a menu item",
         Action::Undo => "undo",
         Action::Pointer(_) => "use the pointer",
@@ -217,7 +218,7 @@ mod tests {
         use crate::{ElementId, Verb};
         let id = || ElementId("0.9".into());
         for a in [Action::Click(id()), Action::AppendText(id(), "secret".into()), Action::SetValue(id(), "secret".into()), Action::Perform(id(), Verb::Focus),
-                  Action::TypeText("secret".into()), Action::Key("return".into()), Action::Launch { activate: false }, Action::Activate,
+                  Action::TypeText("secret".into()), Action::Key("return".into()), Action::Launch { activate: false }, Action::Activate, Action::Quit,
                   Action::Menu { path: vec!["secret".into()] }, Action::Undo] {
             let v = action_verb(&a);
             assert!(!v.contains("secret") && !v.contains("0.9"), "{v}");

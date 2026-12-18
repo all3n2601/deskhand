@@ -48,6 +48,7 @@ pub enum TraceAction {
     Key { key: String },
     Launch { activate: bool },
     Activate,
+    Quit, // zoom and quit_app
     Menu { path: Vec<String> },
     Undo,
     Pointer(PointerArgs),
@@ -68,6 +69,7 @@ impl From<&Action> for TraceAction {
             Action::Key(key) => Self::Key { key: key.clone() },
             Action::Launch { activate } => Self::Launch { activate: *activate },
             Action::Activate => Self::Activate,
+            Action::Quit => Self::Quit,
             Action::Menu { path } => Self::Menu { path: path.clone() },
             Action::Undo => Self::Undo,
             Action::Pointer(p) => Self::Pointer(p.args()),
@@ -89,6 +91,7 @@ impl TryFrom<&TraceAction> for Action {
             TraceAction::Key { key } => Action::Key(key.clone()),
             TraceAction::Launch { activate } => Action::Launch { activate: *activate },
             TraceAction::Activate => Action::Activate,
+            TraceAction::Quit => Action::Quit,
             TraceAction::Menu { path } => Action::Menu { path: path.clone() },
             TraceAction::Undo => Action::Undo,
             TraceAction::Pointer(a) => Action::Pointer(deskhand_core::Pointer::parse(a).map_err(|_| ())?),
@@ -286,6 +289,7 @@ impl<A: Api> Api for Recorder<A> {
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> {
         self.inner.apps()
     }
+    fn app_infos(&mut self) -> Result<Vec<deskhand_core::AppInfo>, ErrorCode> { self.inner.app_infos() }
 
     /// A stop is not an action to replay, and the detail of an error is not part of trace format v1: passed through.
     fn resume(&mut self) -> Result<(), ErrorCode> { self.inner.resume() }
@@ -495,6 +499,22 @@ mod tests {
         let text = t.to_jsonl();
         assert_eq!(text.lines().count(), 5);
         assert_eq!(Trace::from_jsonl(&text).unwrap(), t);
+    }
+
+    #[test]
+    fn a_quit_is_recorded_replayed_and_goes_through_the_file_unchanged() {
+        // zoom and quit_app: the action is a bare tag, and the end of the app is what a replay finds again
+        let mut rec = Recorder::new(engine());
+        rec.tree("TextEdit").unwrap();
+        rec.act("TextEdit", &Action::Quit).unwrap();
+        assert!(rec.tree("TextEdit").is_err(), "the app is gone");
+        let t = rec.into_trace(Header::new("fake", Some("default"), 0));
+        assert!(matches!(&t.steps[1].op, Op::Act { action: TraceAction::Quit, .. }));
+        assert!(t.to_jsonl().contains(r#""action":{"type":"quit"}"#), "{}", t.to_jsonl());
+        assert_eq!(Trace::from_jsonl(&t.to_jsonl()).unwrap(), t);
+        let report = replay(&t, &mut engine());
+        assert!(report.identical(), "{:?}", report.mismatches);
+        assert!(matches!(Action::try_from(&TraceAction::Quit), Ok(Action::Quit)));
     }
 
     #[test]

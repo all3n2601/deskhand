@@ -106,7 +106,7 @@ impl Platform for BrowserPlatform {
             Action::Key(spec) => press_key(&conn, &self.session(), spec),
             Action::Perform(ElementId(id), verb) => perform(&conn, &self.session(), id, verb),
             Action::Pointer(Pointer::Hover { at: Spot::Element(ElementId(id)) }) => hover(&conn, &self.session(), id),
-            Action::Pointer(_) | Action::TypeText(_) | Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo | Action::Window { .. } | Action::TypeSecret { .. } => Err(ErrorCode::Unsupported),
+            Action::Pointer(_) | Action::TypeText(_) | Action::Launch { .. } | Action::Activate | Action::Quit | Action::Menu { .. } | Action::Undo | Action::Window { .. } | Action::TypeSecret { .. } => Err(ErrorCode::Unsupported),
             Action::AppendText(ElementId(id), text) => {
                 let (i, el) = split_id(id)?;
                 let tab = tab_for(&conn, &self.session(), i)?;
@@ -160,6 +160,8 @@ pub struct Composite<P: Platform> {
 
 impl<P: Platform> Platform for Composite<P> {
     fn apps(&self) -> Result<Vec<String>, ErrorCode> { self.inner.apps() }
+    fn app_infos(&self) -> Result<Vec<deskhand_core::AppInfo>, ErrorCode> { self.inner.app_infos() } // zoom and quit_app
+    fn quit_refusal(&self, app: &str) -> Option<String> { self.inner.quit_refusal(app) }
 
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
         if self.browser.handles(app) { self.browser.tree(app) } else { self.inner.tree(app) }

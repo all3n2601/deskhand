@@ -32,6 +32,8 @@ pub trait Api {
     fn metrics(&mut self) -> Result<Metrics, ErrorCode>;
     /// Running apps the policy allows, by the exact names `tree` and `act` accept.
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// `apps` with what is known of each (bundle id, pid, window count: see `AppInfo`). Default: the names only.
+    fn app_infos(&mut self) -> Result<Vec<crate::AppInfo>, ErrorCode> { Ok(self.apps()?.into_iter().map(crate::AppInfo::named).collect()) }
     /// Lift a user stop (Escape twice) so actions are accepted again. Default: not supported.
     fn resume(&mut self) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
     /// What the last failed call can add to its error code: which word the risky-action gate matched, when

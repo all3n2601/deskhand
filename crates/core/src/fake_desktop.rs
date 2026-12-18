@@ -37,6 +37,8 @@ impl Platform for FakeDesktop {
     // ---- end r4.5 secrets ----
     fn foreground(&self, app: &str, action: &Action) -> Foreground { self.get(app).map_or(Foreground::NotNeeded, |p| p.foreground(app, action)) }
     fn apps(&self) -> Result<Vec<String>, ErrorCode> { Ok(self.apps.iter().map(|(n, _)| n.clone()).collect()) }
+    fn app_infos(&self) -> Result<Vec<crate::AppInfo>, ErrorCode> { Ok(self.apps.iter().flat_map(|(_, p)| p.app_infos().unwrap_or_default()).collect()) }
+    fn quit_refusal(&self, app: &str) -> Option<String> { self.get(app).and_then(|p| p.quit_refusal(app)) }
     fn aliases(&self, app: &str) -> Vec<String> { self.get(app).map(|p| p.aliases(app)).unwrap_or_default() }
     fn own_name(&self, app: &str) -> Option<String> { self.get(app).and_then(|p| p.own_name(app)) }
     fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {

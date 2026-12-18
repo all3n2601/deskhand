@@ -433,6 +433,7 @@ pub fn action_summary(action: &TraceAction) -> String {
         TraceAction::Key { key } => format!("key {key}"),
         TraceAction::Launch { activate } => format!("launch activate={activate}"),
         TraceAction::Activate => "activate".into(),
+        TraceAction::Quit => "quit".into(),
         TraceAction::Menu { path } => format!("menu {}", path.join(" > ")),
         TraceAction::Undo => "undo".into(),
         TraceAction::Pointer(a) => format!("pointer {}", a.kind),

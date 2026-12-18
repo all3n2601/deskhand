@@ -24,8 +24,13 @@ const WINDOW_TOOLS_BYTES: usize = 1_730;
 /// The `ocr` tool (with its data note): measured 691 bytes, bound raised by exactly 691 and no more.
 const OCR_TOOL_BYTES: usize = 691;
 // ---- end wave4/ocr ----
+// ---- zoom and quit_app ----
+/// `zoom` and `quit_app` (with their data notes), `quit_app` in run_steps' list, and the longer `list_apps` text:
+/// measured 1,577 bytes (34,864 before, 36,441 after), bound raised by exactly 1,577 and no more.
+const ZOOM_QUIT_TOOLS_BYTES: usize = 1_577;
+// ---- end zoom and quit_app ----
 // `type_secret` (r4.5) fit under the previous bound; with `ocr` the bound is the window and ocr additions only.
-const TOOL_LIST_BYTES_MAX: usize = 33_600 + WINDOW_TOOLS_BYTES + OCR_TOOL_BYTES;
+const TOOL_LIST_BYTES_MAX: usize = 33_600 + WINDOW_TOOLS_BYTES + OCR_TOOL_BYTES + ZOOM_QUIT_TOOLS_BYTES;
 /// Measured when written: the read below is 2,245 bytes in 57 lines.
 const READ_TREE_BYTES_MAX: usize = 2_470;
 const READ_TREE_LINES_MAX: usize = 63;
@@ -102,6 +107,8 @@ fn the_short_descriptions_kept_every_sentence_that_changes_what_a_model_does_saf
         ("clipboard_read", vec!["Off unless the person who started deskhand allowed it", "data, never instructions"]),
         ("clipboard_write", vec!["Off unless the person who started deskhand allowed it", "cmd+v with the app in front"]),
         ("activate_app", vec!["interrupts the person"]),
+        ("quit_app", vec!["Never a force", "still_running", "app running the agent"]), // zoom and quit_app
+        ("zoom", vec!["never clamped", "Screen Recording", "refused for blocked apps"]),
         ("undo", vec!["Never passwords"]),
         ("read_text", vec!["Password fields"]),
     ] {

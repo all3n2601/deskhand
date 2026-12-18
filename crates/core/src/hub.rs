@@ -49,6 +49,7 @@ pub(crate) fn describe(action: &Action) -> String {
         Action::Perform(ElementId(id), v) => format!("perform {} {id}", v.label()),
         Action::Launch { activate } => format!("launch (activate: {activate})"),
         Action::Activate => "activate".into(),
+        Action::Quit => "quit".into(), // zoom and quit_app
         // the titles are interface text, but a recent-files item can carry a file name: cut each short
         Action::Menu { path } => format!("menu {}", crate::menu::join(&path.iter().map(|t| crate::snippet(t, 60)).collect::<Vec<_>>())),
         Action::Undo => "undo".into(),
@@ -364,6 +365,19 @@ impl<P: Platform> Hub<P> {
         let r = self.engine.apps().map(|mut names| {
             names.retain(|n| self.engine.permits(&policy, n));
             names
+        });
+        self.log(sid, "apps", None, None, code_of(&r));
+        r
+    }
+
+    /// `apps` with what the backend knows of each (bundle id, pid, window count). The same apps, the same two
+    /// policies, audited as `apps`.
+    pub fn app_infos(&mut self, sid: &str) -> Result<Vec<crate::AppInfo>, ErrorCode> {
+        self.session(sid)?;
+        let policy = self.session(sid)?.policy.clone();
+        let r = self.engine.app_infos().map(|mut infos| {
+            infos.retain(|i| self.engine.permits(&policy, &i.name));
+            infos
         });
         self.log(sid, "apps", None, None, code_of(&r));
         r

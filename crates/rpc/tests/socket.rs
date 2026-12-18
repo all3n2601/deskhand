@@ -22,12 +22,16 @@ impl Daemon {
     }
 
     fn start_with(name: &str, policy: Policy, audit: Box<dyn deskhand_core::AuditSink>) -> Self {
-        let path = std::env::temp_dir().join(format!("dh-{name}-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let listener = bind(&path).unwrap();
         let platform = FakePlatform::new("TextEdit").with_menus(vec![FakeMenu::menu("File", vec![
             FakeMenu::item("Save").shortcut("cmd+s"), FakeMenu::item("Revert").disabled(), FakeMenu::item("Print…"), FakeMenu::item("print..."),
         ])]);
+        Self::start_platform(name, policy, audit, platform)
+    }
+
+    fn start_platform(name: &str, policy: Policy, audit: Box<dyn deskhand_core::AuditSink>, platform: FakePlatform) -> Self {
+        let path = std::env::temp_dir().join(format!("dh-{name}-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = bind(&path).unwrap();
         let bus = platform.bus();
         let hub = Hub::new(Engine::new(platform, policy), Box::new(SystemClock), audit);
         let hub = Arc::new(Mutex::new(hub));
@@ -463,6 +467,74 @@ fn subscribing_obeys_policy_and_responses_still_work_amid_events() {
 
 /// A scripted daemon: answers hello, session.open and tree. If `hang_up_after_trees` is set it closes
 /// the connection, without answering, when the next request after that many trees arrives.
+// ---- zoom and quit_app ----
+#[test]
+fn zoom_quit_and_the_richer_list_work_through_the_daemon() {
+    use deskhand_core::AppInfo;
+    let info = AppInfo::named("TextEdit").with_bundle_id("com.apple.TextEdit").with_pid(412).with_windows(1);
+    let d = Daemon::start_platform("zoomquit", Policy::deny(vec![]), Box::new(MemoryLog::new()), FakePlatform::new("TextEdit").with_info(info.clone()));
+    let mut c = Client::connect(&d.path).unwrap();
+    assert_eq!(c.app_infos().unwrap(), vec![info]);
+    assert_eq!(c.apps().unwrap(), ["TextEdit"], "the plain list is what it was");
+    // a zoom is a picture of just the rectangle, geometry included; a bad rectangle is invalid_input with the reason
+    let zoom = |x: f64, w: f64| Capability::Zoom { app: "TextEdit".into(), x, y: 10.0, w, h: 40.0, max_side: None };
+    match c.capability(&zoom(100.0, 200.0)).unwrap() {
+        CapResult::Image(i) => assert_eq!((i.origin_x, i.origin_y, i.width_pt, i.height_pt, i.scale), (110.0, 30.0, 200.0, 40.0, 2.0)),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(c.capability(&zoom(-1.0, 200.0)).unwrap_err(), ErrorCode::InvalidInput);
+    assert!(c.error_detail().unwrap().starts_with("zoom:"));
+    assert_eq!(c.capability(&zoom(350.0, 200.0)).unwrap_err(), ErrorCode::InvalidInput);
+    // a quit takes the lease like any action, is planned without being asked, and is read back
+    let p = c.plan("TextEdit", &Action::Quit).unwrap();
+    assert_eq!(p.verdict, PlanVerdict::Would);
+    let mut other = Client::connect(&d.path).unwrap();
+    let o = c.act("TextEdit", &Action::Quit).unwrap();
+    assert!(o.verified && o.summary.contains("quit"), "{o:?}");
+    assert!(c.apps().unwrap().is_empty() && other.app_infos().unwrap().is_empty());
+}
+
+#[test]
+fn a_protected_app_is_refused_through_the_daemon_with_the_reason_and_a_stopped_one_is_stopped() {
+    let d = Daemon::start_platform("quitprot", Policy::deny(vec![]), Box::new(MemoryLog::new()), FakePlatform::new("TextEdit").with_quit_protected("that app is running this agent"));
+    let mut c = Client::connect(&d.path).unwrap();
+    assert_eq!(c.act("TextEdit", &Action::Quit).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(c.error_detail().unwrap().contains("never quits itself"));
+    assert_eq!(c.plan("TextEdit", &Action::Quit).unwrap().code.as_deref(), Some("policy_blocked"));
+    // a session whose own policy blocks the app cannot quit it either
+    let d = Daemon::start("quitsess", Policy::deny(vec![]));
+    let mut narrow = Client::connect_with(&d.path, "n", None, &["TextEdit".to_string()]).unwrap();
+    assert_eq!(narrow.act("TextEdit", &Action::Quit).unwrap_err(), ErrorCode::PolicyBlocked);
+}
+
+#[test]
+fn a_client_of_an_older_daemon_gets_names_when_there_is_no_app_infos() {
+    let path = std::env::temp_dir().join(format!("dh-oldapps-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let listener = bind(&path).unwrap();
+    let daemon = std::thread::spawn(move || {
+        let stream = listener.accept().unwrap();
+        let mut out = stream.try_clone().unwrap();
+        for line in BufReader::new(stream).lines() {
+            let Ok(line) = line else { break };
+            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let reply = match req["method"].as_str().unwrap() {
+                "hello" => serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": {}}),
+                "session.open" => serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": {"session": "s0"}}),
+                "apps" => serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": ["Notes", "TextEdit"]}),
+                m => serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32601, "message": format!("unknown method {m}")}}),
+            };
+            writeln!(out, "{reply}").unwrap();
+        }
+    });
+    let mut c = Client::connect(&path).unwrap();
+    assert_eq!(c.app_infos().unwrap(), vec![deskhand_core::AppInfo::named("Notes"), deskhand_core::AppInfo::named("TextEdit")]);
+    drop(c);
+    daemon.join().unwrap();
+    let _ = std::fs::remove_file(&path);
+}
+// ---- end zoom and quit_app ----
+
 fn scripted_daemon(path: &Path, connections: usize, hang_up_after_trees: Option<usize>) -> std::thread::JoinHandle<()> {
     let listener = bind(path).unwrap();
     std::thread::spawn(move || {
