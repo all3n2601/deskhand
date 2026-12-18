@@ -32,8 +32,9 @@ pub trait Api {
     fn metrics(&mut self) -> Result<Metrics, ErrorCode>;
     /// Running apps the policy allows, by the exact names `tree` and `act` accept.
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { Err(ErrorCode::Unsupported) }
-    /// Whether the session behind this API was replaced since it was opened (a client that reconnected to a
-    /// daemon): a new session has read nothing, and its taint, budgets and undo history start again. Default: no.
+    /// Whether the session behind this API is gone: its connection dropped, or it was replaced by a new one (a
+    /// client that reconnected to a daemon). A new session has read nothing, and its taint, budgets, undo history
+    /// and leases start again, so a caller that depends on them asks BEFORE each call. Default: no.
     fn session_was_reset(&self) -> bool { false }
     /// Lift a user stop (Escape twice) so actions are accepted again. Default: not supported.
     fn resume(&mut self) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }

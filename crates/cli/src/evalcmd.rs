@@ -148,6 +148,7 @@ fn replay_inner(cli: &Cli) -> Result<u8, String> {
         // the daemon's gates, not ours: it owns the policy, the budgets, the taint guard and the secrets
         Backend::Daemon => {
             let mut client = Client::connect_named(&crate::socket_path(cli), "replay")
+                .map(Client::without_reconnect) // a replay never carries on in a session it did not build up
                 .map_err(|code| format!("{code} (is `deskhand daemon` running at {}?)", crate::socket_path(cli).display()))?;
             replay_trace(&trace, &mut client, &opts)
         }

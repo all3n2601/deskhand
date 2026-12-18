@@ -672,6 +672,12 @@ pub fn replay_trace<A: Api>(trace: &Trace, api: &mut A, opts: &ReplayOptions) ->
         };
         let mut sr = blank(step.i, op, app, &action);
         let mut hard_stop = false;
+        // before anything is sent for this step
+        if session_gone(api, &mut sr) {
+            report.steps.push(sr);
+            report.stopped_at = Some(step.i);
+            break;
+        }
         match (&step.result, &step.op) {
             (Res::Err(code), _) => {
                 if no_effect_when_recorded(code) {
@@ -703,13 +709,6 @@ pub fn replay_trace<A: Api>(trace: &Trace, api: &mut A, opts: &ReplayOptions) ->
         }
         if matches!((&step.op, &step.result), (Op::Tree { .. }, Res::Ok(_))) {
             cx.last_read.insert(app.to_string(), idx); // what the agent saw, whether or not it still matches
-        }
-        // a new session has read nothing, and its taint, budgets and undo history start again
-        if api.session_was_reset() {
-            sr.status = StepStatus::Error;
-            sr.code = Some("session_reset".into());
-            sr.reason = Some("the connection to the daemon was replaced, so this is a new session (taint, budgets and undo history start again); the run was stopped".into());
-            sr.divergence = None;
         }
         // from here on only element steps whose target is found again may run
         if !matches!(sr.status, StepStatus::Ok | StepStatus::Planned) {
@@ -749,6 +748,20 @@ pub fn replay_trace<A: Api>(trace: &Trace, api: &mut A, opts: &ReplayOptions) ->
     }
     report.exit_code = report.verdict.exit_code();
     report
+}
+
+/// Whether the session is gone (the connection dropped, or was replaced). Asked BEFORE every call: a client that is
+/// let to reconnect by itself would run the next action in a new session, where taint, budgets, undo and leases
+/// start again, before anyone could notice.
+fn session_gone<A: Api>(api: &A, sr: &mut StepReport) -> bool {
+    if !api.session_was_reset() {
+        return false;
+    }
+    sr.status = StepStatus::Error;
+    sr.code = Some("session_reset".into());
+    sr.reason = Some("the connection to the daemon dropped or was replaced, so the next call would run in a new session (taint, budgets and undo history start again); nothing more was sent and the run was stopped".into());
+    sr.divergence = None;
+    true
 }
 
 /// Recorded errors that are refusals made before anything happened. Any other code (`verify_failed`, `timeout`,
@@ -885,8 +898,8 @@ fn run_act<A: Api>(
             Ok(t) => t,
             Err(code) => return failed(api, sr, code, "read_failed"),
         };
-        if api.session_was_reset() {
-            return; // the caller records the reset; nothing is done in a session nobody has read in
+        if session_gone(api, sr) {
+            return; // nothing is done in a session nobody has read in
         }
         let mut map = HashMap::new();
         for id in &ids {
@@ -902,6 +915,9 @@ fn run_act<A: Api>(
             }
         }
         action = retarget(&action, &map);
+    }
+    if session_gone(api, sr) {
+        return;
     }
     if opts.dry_run {
         match api.plan(app, &action) {
@@ -2215,6 +2231,128 @@ mod tests {
             "{r:?}"
         );
         assert!(r.steps.len() < t.steps.len(), "and it did not go on: {r:?}");
+    }
+
+    /// A client whose connection drops after `drop_after` calls, and which then does what the daemon client does
+    /// when it is not stopped: opens a new session silently inside the next call, and does the call there.
+    struct Drops {
+        inner: Engine<FakePlatform>,
+        calls: usize,
+        drop_after: usize,
+        broken: bool,
+        reconnected: bool,
+        acts: usize,
+        acts_in_new_session: usize,
+    }
+    impl Drops {
+        fn new(drop_after: usize) -> Self {
+            Self {
+                inner: engine(form()),
+                calls: 0,
+                drop_after,
+                broken: false,
+                reconnected: false,
+                acts: 0,
+                acts_in_new_session: 0,
+            }
+        }
+        fn call(&mut self) {
+            if self.broken {
+                self.broken = false;
+                self.reconnected = true; // the silent reconnect
+            }
+            self.calls += 1;
+            if self.calls == self.drop_after {
+                self.broken = true; // the connection dies after this call
+            }
+        }
+    }
+    impl Api for Drops {
+        fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> {
+            self.call();
+            self.inner.tree(app)
+        }
+        fn act(&mut self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> {
+            self.call();
+            self.acts += 1;
+            if self.reconnected {
+                self.acts_in_new_session += 1;
+            }
+            self.inner.act(app, a)
+        }
+        fn plan(&mut self, app: &str, a: &Action) -> Result<deskhand_core::Plan, ErrorCode> {
+            self.call();
+            self.inner.plan(app, a)
+        }
+        fn diagnostics(&mut self) -> Result<Vec<deskhand_core::Check>, ErrorCode> {
+            Ok(vec![])
+        }
+        fn metrics(&mut self) -> Result<deskhand_core::Metrics, ErrorCode> {
+            Ok(Default::default())
+        }
+        fn session_was_reset(&self) -> bool {
+            self.broken || self.reconnected
+        }
+    }
+
+    #[test]
+    fn a_connection_that_drops_between_steps_ends_the_run_before_the_next_call_not_after_it() {
+        // three keys: the connection dies after the first; the second must never be sent
+        let t = hand(vec![
+            TraceAction::Key { key: "Tab".into() },
+            TraceAction::Key { key: "Tab".into() },
+            TraceAction::Key { key: "Tab".into() },
+        ]);
+        let mut api = Drops::new(1);
+        let r = replay_trace(&t, &mut api, &quick());
+        assert_eq!((r.verdict, r.exit_code), (Verdict::Error, 3), "{r:?}");
+        assert_eq!(
+            r.steps.last().unwrap().code.as_deref(),
+            Some("session_reset"),
+            "{r:?}"
+        );
+        assert_eq!(api.acts, 1, "nothing was sent after the drop");
+        assert_eq!(api.acts_in_new_session, 0);
+        assert_eq!(
+            r.steps.len(),
+            2,
+            "the run stopped at the step that would have used the new session: {r:?}"
+        );
+        // a dry run asks for a plan, which is a call too
+        let mut api = Drops::new(1);
+        let r = replay_trace(
+            &t,
+            &mut api,
+            &ReplayOptions {
+                dry_run: true,
+                ..quick()
+            },
+        );
+        assert_eq!(
+            r.steps.last().unwrap().code.as_deref(),
+            Some("session_reset"),
+            "{r:?}"
+        );
+        assert_eq!(api.calls, 1);
+        // and the same for a read that starts a step
+        let t = record(form());
+        let mut api = Drops::new(1);
+        let r = replay_trace(&t, &mut api, &quick());
+        assert_eq!(
+            r.steps.last().unwrap().code.as_deref(),
+            Some("session_reset"),
+            "{r:?}"
+        );
+        assert_eq!(api.calls, 1, "not even a read was made in the new session");
+        // dropped by the read that finds a target: the action that read was for is not sent
+        let mut api = Drops::new(2);
+        let r = replay_trace(&t, &mut api, &quick());
+        assert_eq!(
+            r.steps.last().unwrap().code.as_deref(),
+            Some("session_reset"),
+            "{r:?}"
+        );
+        assert_eq!((api.acts, api.calls), (0, 2));
     }
 
     #[test]
