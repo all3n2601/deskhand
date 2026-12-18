@@ -366,7 +366,12 @@ impl<P: Platform> Engine<P> {
             _ => {}
         }
         // taint guard (wave 2): the clipboard belongs to no app, so a tainted session may not write it
-        let warning = if matches!(req, Capability::ClipboardWrite { .. }) { self.taint_gate_clipboard()? } else { None };
+        let warning = match req {
+            Capability::ClipboardWrite { .. } => self.taint_gate_clipboard()?,
+            // a tab change in the browser is an action in that app: the same cross-app rule as `act`
+            Capability::Browser { app, op } if op.is_write() => self.taint_gate_named(app, "change a browser tab")?,
+            _ => None,
+        };
         match req {
             Capability::Browser { op, .. } if op.is_write() => self.spend_action()?, // wave2/browser
             Capability::Browser { .. } => self.check_read_budget()?, // wave2/browser
@@ -394,7 +399,8 @@ impl<P: Platform> Engine<P> {
         // taint guard and shadow policy (wave 2): what was read counts as read; a warning rides on the result
         match req {
             Capability::ClipboardRead => self.note_read(Source::Clipboard),
-            Capability::Screenshot { app, .. } | Capability::MenuList { app, .. } => self.after_read_of(app),
+            // tab titles, addresses and page pictures are the page's text: reading them counts as reading the browser
+            Capability::Screenshot { app, .. } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } => self.after_read_of(app),
             Capability::ClipboardWrite { .. } => {}
         }
         if let (Some(w), CapResult::Done { summary, .. }) = (&warning, &mut r) { *summary = format!("{summary} [{w}]"); }
@@ -877,6 +883,12 @@ impl<P: Platform> Engine<P> {
         if !self.guards.tracks() { return Ok(None); }
         let cross = self.guards.state.check_act(&self.actor, &self.names_of(app));
         self.taint_verdict(cross, format!("{} in {}", action_verb(action), shown(app)))
+    }
+
+    fn taint_gate_named(&mut self, app: &str, doing: &str) -> Result<Option<String>, ErrorCode> {
+        if !self.guards.tracks() { return Ok(None); }
+        let cross = self.guards.state.check_act(&self.actor, &self.names_of(app));
+        self.taint_verdict(cross, format!("{doing} in {}", shown(app)))
     }
 
     fn taint_gate_clipboard(&mut self) -> Result<Option<String>, ErrorCode> {

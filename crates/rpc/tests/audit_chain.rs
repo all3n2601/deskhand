@@ -445,6 +445,31 @@ fn follow_prints_the_tail_then_new_lines_and_goes_through_a_rotation() {
 }
 
 #[test]
+fn follow_never_skips_a_record_while_the_writer_rotates_continuously() {
+    let d = dir("follow-race");
+    let log = d.join("a.jsonl");
+    fill(&log, 1, AuditOptions { max_bytes: 700, keep: 0 });
+    let out = Shared::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let t = {
+        let (log, mut out, stop) = (log.clone(), out.clone(), Arc::clone(&stop));
+        std::thread::spawn(move || follow_audit(&log, 1, &mut out, &stop, Duration::from_millis(1)).unwrap())
+    };
+    eventually(|| out.seqs() == [1]);
+    // about three records per file: a rotation every few appends, name shifts all the time
+    let mut f = FileLog::open_with(&log, AuditOptions { max_bytes: 700, keep: 0 }).unwrap();
+    for i in 0..600 {
+        f.append(entry(i)).unwrap();
+        if i % 7 == 0 { std::thread::sleep(Duration::from_micros(300)); }
+    }
+    eventually(|| out.seqs().last() == Some(&601));
+    assert_eq!(out.seqs(), (1..=601).collect::<Vec<_>>(), "nothing skipped or repeated while the names kept shifting");
+    stop.store(true, Ordering::Relaxed);
+    t.join().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn follow_waits_for_a_log_that_does_not_exist_yet_and_stops_on_request() {
     let d = dir("follow-wait");
     let log = d.join("later.jsonl");
