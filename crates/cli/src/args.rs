@@ -109,6 +109,12 @@ pub struct Cli {
     /// `audit --shadow` / `shadow-report`: summarise the `shadow` events in the audit log.
     pub shadow_report: bool,
     // ---- end taint guard and shadow policy ----
+    // ---- r4.5 secrets ----
+    /// `mcp` / `daemon`: JSON object of secret name to value. Mode 0600, owned by the current user.
+    pub secrets_file: Option<String>,
+    /// `mcp` / `daemon`: `name=App1,App2`. A secret with no binding is refused.
+    pub secret_binds: Vec<(String, Vec<String>)>,
+    // ---- end r4.5 secrets ----
     /// `view`: output HTML path (default: input basename with `.html`).
     pub out: Option<String>,
     /// `view`: keep typed text and element values in the page (default: redact).
@@ -146,6 +152,7 @@ USAGE:
                [--risky deny] [--max-actions-per-minute N] [--max-read-bytes-per-minute N] [--max-focus-steals N]
                [--taint-guard off|warn|enforce [--taint-trust a,b] [--taint-untrusted a,b]]
                [--shadow-risky deny] [--shadow-taint enforce] [--shadow-allow a,b] [--shadow-deny a,b]
+               [--secrets-file path] [--secret-bind name=App1,App2]
   deskhand shadow-report [--audit <path>]
   deskhand eval [--json] [--traces <dir>]
   deskhand replay <trace.jsonl>
@@ -183,6 +190,11 @@ OPTIONS:
                    `mcp`/`daemon`: evaluate a stricter rule for every call WITHOUT enforcing it, count what it would
                    have blocked in `metrics` and write `shadow` audit events. Never changes an outcome.
   --shadow         audit: print the shadow-rule summary instead of the last records (same as `shadow-report`)
+  --secrets-file p `mcp`/`daemon`: JSON object of secret name to value. Must be mode 0600 and owned by you,
+                   or every `type_secret` is refused. The value is never sent to the model. The daemon owns this.
+  --secret-bind n=App1,App2
+                   `mcp`/`daemon`: apps allowed to receive secret `n` (repeatable). A secret with no binding is
+                   refused. Names match the way a deny list does (case and a trailing .app do not matter).
   --daemon         send the command to the running daemon (default socket)
   --socket <path>  same, at this socket (also where `daemon` listens)
   --audit <path>   audit log file (default: per-user state dir or $DESKHAND_AUDIT)
@@ -272,6 +284,10 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut shadow = deskhand_core::ShadowConfig::default();
     let mut shadow_report = false;
     // ---- end taint guard and shadow policy ----
+    // ---- r4.5 secrets ----
+    let mut secrets_file = None;
+    let mut secret_binds: Vec<(String, Vec<String>)> = vec![];
+    // ---- end r4.5 secrets ----
     let mut out = None;
     let mut include_text = false;
     let mut pos: Vec<String> = vec![];
@@ -325,6 +341,23 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--shadow-deny" => shadow.deny = list(it.next().ok_or("--shadow-deny needs a value")?),
             "--shadow" => shadow_report = true,
             // ---- end taint guard and shadow policy ----
+            // ---- r4.5 secrets ----
+            "--secrets-file" => {
+                if secrets_file.is_some() { return Err("--secrets-file is given twice".into()); }
+                secrets_file = Some(it.next().ok_or("--secrets-file needs a path")?.clone());
+            }
+            "--secret-bind" => {
+                let v = it.next().ok_or("--secret-bind needs name=App1,App2")?;
+                let (n, apps) = v.split_once('=').ok_or("--secret-bind needs name=App1,App2")?;
+                if !deskhand_core::valid_secret_name(n) {
+                    return Err(format!("--secret-bind name {n:?} must be 1 to 64 characters of letters, digits, '.', '_' or '-'"));
+                }
+                let apps: Vec<String> = list(apps).into_iter().filter(|a| !a.is_empty()).collect();
+                if apps.is_empty() { return Err("--secret-bind needs at least one app".into()); }
+                if secret_binds.iter().any(|(e, _)| e == n) { return Err(format!("--secret-bind {n} is given twice")); }
+                secret_binds.push((n.to_string(), apps));
+            }
+            // ---- end r4.5 secrets ----
             "--restore-focus" => restore_focus = true,
             "--no-restore-focus" => no_restore_focus = true,
             "--focus-settle-ms" => focus_settle_ms = it.next().ok_or("--focus-settle-ms needs a value")?.parse().map_err(|_| "--focus-settle-ms needs a number of milliseconds")?,
@@ -440,6 +473,11 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if clipboard != deskhand_core::ClipboardMode::Off && !matches!(command, Command::Mcp | Command::Daemon) {
         return Err("--clipboard only applies to `mcp` and `daemon`".into());
     }
+    // ---- r4.5 secrets ----
+    if (secrets_file.is_some() || !secret_binds.is_empty()) && !matches!(command, Command::Mcp | Command::Daemon) {
+        return Err("--secrets-file and --secret-bind only apply to `mcp` and `daemon`".into());
+    }
+    // ---- end r4.5 secrets ----
     let limited = !budgets.is_unlimited();
     if (risky != deskhand_core::RiskyMode::Allow || limited) && !matches!(command, Command::Mcp | Command::Daemon) {
         return Err("--risky and the --max-* limits only apply to `mcp` and `daemon`".into());
@@ -465,7 +503,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, out, include_text };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, out, include_text };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
     }
@@ -474,6 +512,11 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if cli.remote() && cli.command != Command::Daemon && (cli.risky != deskhand_core::RiskyMode::Allow || !cli.budgets.is_unlimited() || cli.clipboard != deskhand_core::ClipboardMode::Off) {
         return Err("--risky, the --max-* limits and --clipboard are set by the daemon: pass them to `deskhand daemon`, not to a client of it".into());
     }
+    // ---- r4.5 secrets: the daemon loads the value. A client flag would be ignored and look like it worked.
+    if cli.remote() && cli.command != Command::Daemon && (cli.secrets_file.is_some() || !cli.secret_binds.is_empty()) {
+        return Err("--secrets-file and --secret-bind are set by the daemon: pass them to `deskhand daemon`, not to a client of it".into());
+    }
+    // ---- end r4.5 secrets ----
     if cli.remote() && cli.command == Command::Mcp && (cli.taint.mode != deskhand_core::TaintMode::Off || !cli.shadow.is_off()) {
         return Err("the daemon owns the taint guard and the shadow rules: pass --taint-guard and --shadow-* to `deskhand daemon`, not to an `mcp` that attaches to it".into());
     }
@@ -506,6 +549,7 @@ mod tests {
         for line in [
             "mcp --daemon --risky deny", "mcp --socket /tmp/s --risky deny", "mcp --daemon --max-actions-per-minute 5",
             "mcp --daemon --max-read-bytes-per-minute 1000", "mcp --daemon --max-focus-steals 2", "mcp --daemon --clipboard read",
+            "mcp --daemon --secrets-file /tmp/v.json", "mcp --daemon --secret-bind github=Safari",
         ] {
             let e = p(line).unwrap_err();
             assert!(e.contains("daemon"), "{line}: {e}");
@@ -515,6 +559,21 @@ mod tests {
         assert!(p("mcp --risky deny --clipboard read").is_ok());
         assert!(p("mcp --daemon").is_ok());
         assert!(p("daemon --socket /tmp/s --risky deny").is_ok());
+    }
+
+    #[test]
+    fn secret_flags_belong_to_the_server_and_the_name_is_checked() {
+        let c = p("daemon --secrets-file /tmp/v.json --secret-bind github=Safari,Chrome --secret-bind vpn=Tunnelblick").unwrap();
+        assert_eq!(c.secrets_file.as_deref(), Some("/tmp/v.json"));
+        assert_eq!(c.secret_binds.len(), 2);
+        assert_eq!(c.secret_binds[0].1, ["Safari".to_string(), "Chrome".to_string()]);
+        assert!(p("mcp --secrets-file /tmp/v.json").is_ok());
+        assert!(p("doctor --secrets-file /tmp/v.json").unwrap_err().contains("mcp"));
+        assert!(p("mcp --secret-bind bad name=Safari").is_err());
+        assert!(p("mcp --secret-bind =Safari").is_err());
+        assert!(p("mcp --secret-bind github=").is_err());
+        assert!(p("mcp --secret-bind github=Safari --secret-bind github=Mail").is_err());
+        assert!(p("mcp --daemon --secret-bind github=Safari").unwrap_err().contains("daemon"));
     }
 
     #[test]

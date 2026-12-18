@@ -106,7 +106,7 @@ impl Platform for BrowserPlatform {
             Action::Key(spec) => press_key(&conn, &self.session(), spec),
             Action::Perform(ElementId(id), verb) => perform(&conn, &self.session(), id, verb),
             Action::Pointer(Pointer::Hover { at: Spot::Element(ElementId(id)) }) => hover(&conn, &self.session(), id),
-            Action::Pointer(_) | Action::TypeText(_) | Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo | Action::Window { .. } => Err(ErrorCode::Unsupported),
+            Action::Pointer(_) | Action::TypeText(_) | Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo | Action::Window { .. } | Action::TypeSecret { .. } => Err(ErrorCode::Unsupported),
             Action::AppendText(ElementId(id), text) => {
                 let (i, el) = split_id(id)?;
                 let tab = tab_for(&conn, &self.session(), i)?;
@@ -168,6 +168,12 @@ impl<P: Platform> Platform for Composite<P> {
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         if self.browser.handles(app) { self.browser.act(app, action) } else { self.inner.act(app, action) }
     }
+
+    // ---- r4.5 secrets: the desktop backend types; a bridged browser has no caret path, same as type_text
+    fn type_secret(&self, app: &str, secret: &deskhand_core::Secret) -> Result<Outcome, ErrorCode> {
+        if self.browser.handles(app) { self.browser.type_secret(app, secret) } else { self.inner.type_secret(app, secret) }
+    }
+    // ---- end r4.5 secrets ----
 
     fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
         if self.browser.handles(app) { self.browser.subscribe(app, sink) } else { self.inner.subscribe(app, sink) }

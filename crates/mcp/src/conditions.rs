@@ -73,25 +73,63 @@ fn read<'a, B: Backend>(b: &mut B, app: &str, menus: bool, slot: &'a mut Option<
 
 /// Judge every condition on a fresh read (at most one compact and one full read in all).
 pub fn evaluate<B: Backend>(b: &mut B, app: &str, conds: &[Condition]) -> Result<Vec<Verdict>, ErrorCode> {
+    evaluate_in(b, app, conds, false)
+}
+
+// ---- r4.5 secrets: `type_secret`'s expect still reads, but the text it shows has values replaced by lengths
+pub(crate) fn blank_for_secret(n: &mut deskhand_core::Node) { blank_values(n); }
+
+pub(crate) fn blank_delta(d: &mut deskhand_core::TreeDelta) {
+    for n in &mut d.changed { blank_values(n); }
+    for n in &mut d.added { blank_values(n); }
+    for g in &mut d.removed { blank_values(&mut g.node); }
+}
+
+fn blank_values(n: &mut deskhand_core::Node) {
+    if let Some(v) = n.value.as_mut() {
+        let nch = v.chars().count();
+        *v = format!("<redacted: {nch} chars>");
+    }
+    for c in &mut n.children { blank_values(c); }
+}
+
+fn judge(c: &Condition, tree: &deskhand_core::Node, redact: bool) -> Verdict {
+    if !redact { return c.check(tree); }
+    let mut owned = tree.clone();
+    blank_values(&mut owned);
+    c.check(&owned)
+}
+
+fn evaluate_in<B: Backend>(b: &mut B, app: &str, conds: &[Condition], redact: bool) -> Result<Vec<Verdict>, ErrorCode> {
     let (mut compact, mut full) = (None, None);
     let mut out = vec![];
     for c in conds {
         let v = match c.view() {
-            View::Full => c.check(read(b, app, true, &mut full)?),
+            View::Full => judge(c, read(b, app, true, &mut full)?, redact),
             View::Compact => {
-                let v = c.check(read(b, app, false, &mut compact)?);
+                let v = judge(c, read(b, app, false, &mut compact)?, redact);
                 // an element in a menu, off-screen or behind a dialog is not in the compact view: look everywhere before saying it is missing
-                if v.target_missing { c.check(read(b, app, true, &mut full)?) } else { v }
+                if v.target_missing { judge(c, read(b, app, true, &mut full)?, redact) } else { v }
             }
         };
         out.push(v);
     }
     Ok(out)
 }
+// ---- end r4.5 secrets ----
 
 /// The block appended to an action's result, and whether every expectation held.
 pub fn expect_block<B: Backend>(b: &mut B, app: &str, conds: &[Condition], settled: bool) -> (String, bool) {
-    let verdicts = match evaluate(b, app, conds) {
+    expect_block_in(b, app, conds, settled, false)
+}
+
+// ---- r4.5 secrets ----
+pub fn expect_block_redacted<B: Backend>(b: &mut B, app: &str, conds: &[Condition], settled: bool) -> (String, bool) {
+    expect_block_in(b, app, conds, settled, true)
+}
+
+fn expect_block_in<B: Backend>(b: &mut B, app: &str, conds: &[Condition], settled: bool, redact: bool) -> (String, bool) {
+    let verdicts = match evaluate_in(b, app, conds, redact) {
         Ok(v) => v,
         Err(c) => return (format!("expect: FAIL: could not read {app} to check ({c})"), false),
     };

@@ -136,6 +136,12 @@ pub struct FakePlatform {
     /// Milliseconds the read-back loop waited in all.
     pub window_waited_ms: std::cell::Cell<u64>,
     // ---- end wave3/windows ----
+    // ---- r4.5 secrets ----
+    /// Role of the control `type_secret` treats as focused. A button is refused; a secure field is typed
+    /// but not read back.
+    focus_role: RefCell<String>,
+    focus_hides_value: std::cell::Cell<bool>,
+    // ---- end r4.5 secrets ----
 }
 
 impl FakePlatform {
@@ -184,6 +190,8 @@ impl FakePlatform {
             focus_calls: RefCell::new(vec![]),
             focus_ends: std::cell::Cell::new(0),
             focus_restore_set: std::cell::Cell::new(None),
+            focus_role: RefCell::new("AXTextArea".into()),
+            focus_hides_value: std::cell::Cell::new(false),
         }
     }
 
@@ -204,6 +212,14 @@ impl FakePlatform {
     pub fn was_launched(&self) -> bool { self.launched.get() }
     pub fn with_own_name(mut self, n: &str) -> Self { self.own_name = Some(n.to_string()); self }
     pub fn with_alias(mut self, alias: &str) -> Self { self.aliases.push(alias.to_string()); self }
+
+    // ---- r4.5 secrets ----
+    /// What `type_secret` treats as the focused control.
+    pub fn set_focus(&self, role: &str, hides_value: bool) {
+        *self.focus_role.borrow_mut() = role.to_string();
+        self.focus_hides_value.set(hides_value);
+    }
+    // ---- end r4.5 secrets ----
 
     /// A fake app with your own tree (for scenarios and perturbation tests).
     pub fn with_tree(app: &str, tree: Node) -> Self {
@@ -408,6 +424,35 @@ impl Platform for FakePlatform {
     }
 
     fn diagnostics(&self) -> Vec<Check> { vec![Check::new("fake backend", true, "in-memory")] }
+
+    // ---- r4.5 secrets ----
+    fn type_secret(&self, app: &str, secret: &crate::Secret) -> Result<Outcome, ErrorCode> {
+        if app != self.app { return Err(ErrorCode::NotFound); }
+        let role = self.focus_role.borrow().clone();
+        let secure = role == "AXSecureTextField";
+        if !crate::accepts_secret(&role, secure.then_some("AXSecureTextField")) {
+            return Err(ErrorCode::Unsupported);
+        }
+        if secure || self.focus_hides_value.get() {
+            return Ok(Outcome::new("not read back", false).with_delivery("event"));
+        }
+        let text = secret.as_str();
+        if text.is_empty() { return Err(ErrorCode::InvalidInput); }
+        let mut tree = self.tree.borrow_mut();
+        let id = tree.find_first_role("AXTextArea").or_else(|| tree.find_first_role("AXTextField")).map(|n| n.id.clone()).ok_or(ErrorCode::NotFound)?;
+        let node = tree.find_by_id_mut(&id).ok_or(ErrorCode::NotFound)?;
+        let old_len = node.value.as_deref().map(|v| v.chars().count()).unwrap_or(0);
+        if self.corrupt_writes {
+            return Ok(Outcome::new("unverified", false).with_delivery("ax"));
+        }
+        let new = format!("{}{text}", node.value.clone().unwrap_or_default());
+        let verified = new.chars().count() == old_len + text.chars().count();
+        node.value = Some(new);
+        // no value on the event: a watcher must not be handed the secret
+        self.bus.emit(Event::new(&self.app, EventKind::ValueChanged).with_id(id).with_role(&role));
+        Ok(Outcome::new(if verified { "verified" } else { "unverified" }, verified).with_delivery("ax"))
+    }
+    // ---- end r4.5 secrets ----
 }
 
 impl FakePlatform {
@@ -467,6 +512,9 @@ impl FakePlatform {
                 *self.frontmost.borrow_mut() = Some(self.app.clone());
                 Ok(Outcome::new(format!("{} is in front", self.app), true).with_delivery("os"))
             }
+            // ---- r4.5 secrets: the value is not on the action; `type_secret` types it
+            Action::TypeSecret { .. } => Err(ErrorCode::Unsupported),
+            // ---- end r4.5 secrets ----
             Action::TypeText(text) => {
                 // the fake's "caret" is the end of the first text area
                 let id = tree.find_first_role("AXTextArea").map(|n| n.id.clone()).ok_or(ErrorCode::NotFound)?;

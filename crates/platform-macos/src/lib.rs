@@ -1497,10 +1497,11 @@ fn editable_text_role(role: &str) -> bool { matches!(role, "AXTextField" | "AXTe
 /// keeps it and takes a newline); anywhere else it may just not have moved *yet*, so the rest is not sent.
 /// Wherever it is, it must be a text control and not a password field.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn focus_verdict(key: u16, role_before: &str, moved: bool, role_now: &str, secure: bool) -> Result<(), StopWhy> {
+fn focus_verdict(key: u16, role_before: &str, moved: bool, role_now: &str, secure: bool, allow_secure: bool) -> Result<(), StopWhy> {
     let stays_put_by_design = key == KEY_RETURN && role_before == "AXTextArea";
     if !moved && !stays_put_by_design { return Err(StopWhy::NotSettled); }
-    if secure { return Err(StopWhy::Secure); }
+    if secure && !allow_secure { return Err(StopWhy::Secure); }
+    if secure { return Ok(()); }
     if !editable_text_role(role_now) { return Err(StopWhy::NotEditable); }
     Ok(())
 }
@@ -1579,7 +1580,7 @@ fn type_at_caret(app: &str, text: &str) -> Result<Outcome, ErrorCode> {
             let moved = focus_after_key(app, &cur);
             let now = moved.as_ref().unwrap_or(&cur);
             let f = ax::facts(now);
-            if let Err(why) = focus_verdict(key, &cur_role, moved.is_some(), &f.role, is_secure(&f.role, f.subrole.as_deref())) {
+            if let Err(why) = focus_verdict(key, &cur_role, moved.is_some(), &f.role, is_secure(&f.role, f.subrole.as_deref()), false) {
                 return stopped(i, match why {
                     StopWhy::NotSettled => "the focus had not moved after Return or Tab within 400 ms, so deskhand could not tell where the rest would go",
                     StopWhy::Secure => "the focus moved into a password field (passwords are for the person)",
@@ -1615,6 +1616,144 @@ fn type_at_caret(app: &str, text: &str) -> Result<Outcome, ErrorCode> {
         _ => Ok(Outcome::new(format!("typed {n} characters as key events; the control has no readable value, so not read back"), false).with_delivery("event")),
     }
 }
+
+// ---- r4.5 secrets ----
+/// Whether any of these roles (an element and its ancestors) is a web page's content area.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn roles_have_web_area(roles: &[&str]) -> bool { roles.contains(&"AXWebArea") }
+
+/// Whether the element sits inside a web page (a browser tab or an app's embedded web view).
+#[cfg(target_os = "macos")]
+fn inside_web_content(el: &core_foundation::base::CFType) -> bool {
+    let mut roles: Vec<String> = vec![];
+    let mut cur = el.clone();
+    for _ in 0..40 {
+        let Some(parent) = ax::attr(&cur, "AXParent") else { break };
+        roles.push(ax::string_attr(&parent, "AXRole").unwrap_or_default());
+        cur = parent;
+    }
+    let refs: Vec<&str> = roles.iter().map(String::as_str).collect();
+    roles_have_web_area(&refs)
+}
+
+/// Whether typing these steps would press a key that can move the focus (Return, Tab).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn secret_moves_focus(steps: &[TypeStep]) -> bool { steps.iter().any(|s| matches!(s, TypeStep::Key(_))) }
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn wipe_steps_early(steps: &mut [TypeStep]) {
+    for s in steps {
+        if let TypeStep::Chars(units) = s {
+            for u in units.iter_mut() { unsafe { std::ptr::write_volatile(u, 0); } }
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Type a secret at the caret. Same delivery as `type_at_caret` (accessibility insert, else key events,
+/// held while the person is at the keyboard), with two differences: a secure text field is allowed, and
+/// anything that is not a text field or a secure text field is refused. The outcome is one of three tokens
+/// (`verified`, `unverified`, `not read back`); the value is never copied into it.
+#[cfg(target_os = "macos")]
+fn type_secret_at_caret(app: &str, secret: &deskhand_core::Secret) -> Result<Outcome, ErrorCode> {
+    let text = secret.as_str();
+    if text.is_empty() { return Err(ErrorCode::InvalidInput); }
+    let (pid, el) = focused_element(app)?;
+    let f = ax::facts(&el);
+    if !deskhand_core::accepts_secret(&f.role, f.subrole.as_deref()) { return Err(ErrorCode::Unsupported); }
+    // A password field inside a web page belongs to whatever site the page is, and the page's address is not
+    // known here: a page the agent was steered to would receive the secret. Not typed into web content at all.
+    if inside_web_content(&el) { return Err(ErrorCode::Unsupported); }
+    yield_to_human()?;
+    // the wait can be long: the focus is judged again after it, on the same terms, before anything goes out
+    match focused_element(app) {
+        Ok((_, now)) if now == el && { let nf = ax::facts(&now); deskhand_core::accepts_secret(&nf.role, nf.subrole.as_deref()) } => {}
+        _ => return Err(ErrorCode::Unsupported),
+    }
+    let mut old = ax::string_attr(&el, "AXValue");
+    let old_len = old.as_ref().map(|s| s.chars().count());
+    let nchars = text.chars().count();
+    if let (Some(old_s), Some((at, len))) = (old.as_deref(), ax::selected_range(&el)) {
+        if let Some(mut want) = splice_utf16(old_s, at, len, text) {
+            let want_len = want.chars().count();
+            deskhand_core::wipe_string(&mut want);
+            if ax::set_string(&el, "AXSelectedText", text) {
+                if let Some(mut v) = ax::string_attr(&el, "AXValue") {
+                    let got = v.chars().count();
+                    deskhand_core::wipe_string(&mut v);
+                    if let Some(s) = old.as_mut() { deskhand_core::wipe_string(s); }
+                    if got == want_len {
+                        // verified only when the value grew by the secret's length (a replaced selection did not)
+                        let by = old_len.is_some_and(|n| got == n + nchars);
+                        return Ok(Outcome::new(if by { "verified" } else { "unverified" }, by).with_delivery("ax"));
+                    }
+                    if old_len.is_some_and(|n| got != n) {
+                        return Ok(Outcome::new("unverified", false).with_delivery("ax"));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(s) = old.as_mut() { deskhand_core::wipe_string(s); }
+    let Some(mut steps) = typing_steps(text) else { return Err(ErrorCode::InvalidInput); };
+    // A Tab or a newline in a secret would move the focus mid-way and the rest would go wherever it lands.
+    // A secret that needs one is not typed by this tool at all.
+    if secret_moves_focus(&steps) {
+        wipe_steps_early(&mut steps);
+        return Err(ErrorCode::InvalidInput);
+    }
+    let wipe_steps = |steps: &mut [TypeStep]| {
+        for s in steps {
+            if let TypeStep::Chars(units) = s {
+                for u in units.iter_mut() { unsafe { std::ptr::write_volatile(u, 0); } }
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    };
+    let (mut cur, mut cur_role) = (el.clone(), f.role.clone());
+    let mut last_key: Option<u16> = None;
+    for (i, step) in steps.iter().enumerate() {
+        if let (true, Some(key)) = (recheck_before(&steps, i), last_key) {
+            let moved = focus_after_key(app, &cur);
+            let now = moved.as_ref().unwrap_or(&cur);
+            let now_f = ax::facts(now);
+            if focus_verdict(key, &cur_role, moved.is_some(), &now_f.role, is_secure(&now_f.role, now_f.subrole.as_deref()), true).is_err() {
+                wipe_steps(&mut steps);
+                return Ok(Outcome::new("unverified", false).with_delivery("event"));
+            }
+            if let Some(m) = moved { cur_role = now_f.role; cur = m; }
+        }
+        if yield_to_human().is_err() {
+            wipe_steps(&mut steps);
+            return Err(ErrorCode::UserActive);
+        }
+        // right before every chunk: still the same element, and still a secure field
+        match focused_element(app) {
+            Ok((_, now)) if now == cur && { let nf = ax::facts(&now); deskhand_core::accepts_secret(&nf.role, nf.subrole.as_deref()) } => {}
+            _ => { wipe_steps(&mut steps); return Ok(Outcome::new("unverified", false).with_delivery("event")); }
+        }
+        let sent = match step {
+            TypeStep::Chars(units) => ax::post_key(pid, 0, 0, Some(units)),
+            TypeStep::Key(code) => ax::post_key(pid, *code, 0, None),
+        };
+        if !sent { wipe_steps(&mut steps); return Err(ErrorCode::Unavailable); }
+        last_key = match step { TypeStep::Key(code) => Some(*code), TypeStep::Chars(_) => None };
+        if matches!(step, TypeStep::Chars(_)) { std::thread::sleep(std::time::Duration::from_millis(4)); }
+    }
+    wipe_steps(&mut steps);
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    let new_len = ax::string_attr(&el, "AXValue").map(|mut v| {
+        let n = v.chars().count();
+        deskhand_core::wipe_string(&mut v);
+        n
+    });
+    match (old_len, new_len) {
+        (Some(o), Some(n)) if n == o + nchars => Ok(Outcome::new("verified", true).with_delivery("event")),
+        (Some(_), Some(_)) => Ok(Outcome::new("unverified", false).with_delivery("event")),
+        _ => Ok(Outcome::new("not read back", false).with_delivery("event")),
+    }
+}
+// ---- end r4.5 secrets ----
 
 /// Press one key or chord in an app without bringing it forward. Plain characters are refused in password
 /// fields. The effect of a key cannot be read back in general, so the result says so; if the focused
@@ -2077,6 +2216,9 @@ fn act_ax(app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         Action::Menu { path } => choose_menu(app, path),
         Action::Undo => Err(ErrorCode::Unsupported), // the engine turns an undo into a write before it reaches here
         Action::TypeText(text) => type_at_caret(app, text),
+        // ---- r4.5 secrets: the engine calls `type_secret`, which has the value. This arm fails closed.
+        Action::TypeSecret { .. } => Err(ErrorCode::Unsupported),
+        // ---- end r4.5 secrets ----
         Action::Key(spec) => press_chord(app, spec),
         Action::Pointer(p) => pointer_action(app, p),
         Action::Window { id, title, op } => windows::act(app, id, title.as_deref(), op), // wave3/windows
@@ -2197,6 +2339,12 @@ impl Platform for MacPlatform {
         // every action here goes through the accessibility API: no pointer, no key events
         act_ax(app, action).map(|o| if o.delivery.is_some() { o } else { o.with_delivery("ax") })
     }
+
+    // ---- r4.5 secrets ----
+    fn type_secret(&self, app: &str, secret: &deskhand_core::Secret) -> Result<Outcome, ErrorCode> {
+        type_secret_at_caret(app, secret)
+    }
+    // ---- end r4.5 secrets ----
 
     fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
         if !ax::trusted() { return Err(ErrorCode::PermissionDenied); }
@@ -2390,8 +2538,10 @@ mod tests {
             (KEY_RETURN, "AXComboBox", false, "AXComboBox", false, Err(NotSettled)),
             (KEY_RETURN, "", false, "", false, Err(NotSettled)),
         ] {
-            assert_eq!(focus_verdict(key, before, moved, now, secure), want, "key {key} in {before:?}, moved {moved}, now {now:?}, secure {secure}");
+            assert_eq!(focus_verdict(key, before, moved, now, secure, false), want, "key {key} in {before:?}, moved {moved}, now {now:?}, secure {secure}");
         }
+        assert_eq!(focus_verdict(KEY_TAB, "AXTextField", true, "AXSecureTextField", true, true), Ok(()), "type_secret may follow the focus into a secure field");
+        assert_eq!(focus_verdict(KEY_TAB, "AXTextField", true, "AXButton", false, true), Err(NotEditable), "a secret still does not follow the focus onto a button");
         assert!(["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].iter().all(|r| editable_text_role(r)));
         assert!(!["AXSecureTextField", "AXButton", "AXStaticText", "AXGroup", "AXWebArea", ""].iter().any(|r| editable_text_role(r)));
     }
@@ -2521,6 +2671,21 @@ mod tests {
         assert_eq!(png_size(&b), Some((640, 480)));
         assert_eq!(png_size(&b[..20]), None);
         assert_eq!(png_size(b"GIF89a................................"), None);
+    }
+
+    #[test]
+    fn a_web_page_is_recognised_by_its_content_area_in_the_ancestors() {
+        assert!(roles_have_web_area(&["AXGroup", "AXWebArea", "AXScrollArea", "AXWindow"]));
+        assert!(!roles_have_web_area(&["AXGroup", "AXSheet", "AXWindow", "AXApplication"]));
+        assert!(!roles_have_web_area(&[]));
+    }
+
+    #[test]
+    fn a_secret_with_a_tab_or_a_newline_is_not_typed_by_events() {
+        for (text, moves) in [("plain-secret-1", false), ("with\ttab", true), ("with\nnewline", true), ("crlf\r\n", true), ("unicod\u{e9}", false)] {
+            let steps = typing_steps(text).unwrap();
+            assert_eq!(secret_moves_focus(&steps), moves, "{text:?}");
+        }
     }
 
     #[test]

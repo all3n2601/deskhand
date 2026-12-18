@@ -53,6 +53,9 @@ pub(crate) fn describe(action: &Action) -> String {
         Action::Menu { path } => format!("menu {}", crate::menu::join(&path.iter().map(|t| crate::snippet(t, 60)).collect::<Vec<_>>())),
         Action::Undo => "undo".into(),
         Action::TypeText(t) => format!("type_text ({} chars)", t.chars().count()),
+        // ---- r4.5 secrets: the name only, never a value (the action does not carry one)
+        Action::TypeSecret { name } => format!("type_secret {name}"),
+        // ---- end r4.5 secrets ----
         // a single character may be part of something typed one key at a time, so it is not written out; nor is
         // anything that is not a key name or a chord at all (a caller that sent a password as a "key" over the
         // wire, where nothing has checked it yet)

@@ -93,6 +93,9 @@ fn run_shadow_report(path: &std::path::Path) -> Result<(), String> {
 // ---- end shadow policy ----
 
 fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<(), String> {
+    // ---- r4.5 secrets: a bad vault file refuses to start, rather than failing the first type_secret
+    if let Some(p) = &cli.secrets_file { deskhand_core::check_secrets_file(std::path::Path::new(p))?; }
+    // ---- end r4.5 secrets ----
     let path = socket_path(cli);
     // Fail closed: no audit log, no daemon.
     let log_path = audit_path(cli)?;
@@ -240,6 +243,14 @@ fn main() -> ExitCode {
     }
 
     if cli.command == Command::Mcp {
+        // ---- r4.5 secrets ----
+        if let Some(p) = &cli.secrets_file {
+            if let Err(e) = deskhand_core::check_secrets_file(std::path::Path::new(p)) {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+        // ---- end r4.5 secrets ----
         // stdout belongs to the protocol: every diagnostic goes to stderr
         let stdin = std::io::stdin().lock();
         let stdout = std::io::stdout().lock();

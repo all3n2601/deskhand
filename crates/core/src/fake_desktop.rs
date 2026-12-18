@@ -32,6 +32,9 @@ impl Default for FakeDesktop {
 impl Platform for FakeDesktop {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.need(app)?.tree(app) }
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { self.need(app)?.act(app, action) }
+    // ---- r4.5 secrets ----
+    fn type_secret(&self, app: &str, secret: &crate::Secret) -> Result<Outcome, ErrorCode> { self.need(app)?.type_secret(app, secret) }
+    // ---- end r4.5 secrets ----
     fn foreground(&self, app: &str, action: &Action) -> Foreground { self.get(app).map_or(Foreground::NotNeeded, |p| p.foreground(app, action)) }
     fn apps(&self) -> Result<Vec<String>, ErrorCode> { Ok(self.apps.iter().map(|(n, _)| n.clone()).collect()) }
     fn aliases(&self, app: &str) -> Vec<String> { self.get(app).map(|p| p.aliases(app)).unwrap_or_default() }

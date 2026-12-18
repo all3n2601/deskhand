@@ -82,7 +82,7 @@ pub enum Lesson {
 pub fn lesson(action: &Action, in_front: Option<bool>, result: Result<bool, ErrorCode>) -> Option<Lesson> {
     use ErrorCode::{ForegroundRequired, Unsupported, VerifyFailed};
     match (action, result) {
-        (Action::TypeText(_), r) if in_front == Some(false) => match r {
+        (Action::TypeText(_) | Action::TypeSecret { .. }, r) if in_front == Some(false) => match r {
             Ok(true) => Some(Lesson::TypedVerified),
             Ok(false) => Some(Lesson::TypedUnread),
             Err(VerifyFailed) => Some(Lesson::TypedFailed),

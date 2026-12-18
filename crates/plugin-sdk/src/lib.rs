@@ -81,6 +81,7 @@ impl Kernel<'_> {
             Action::SetValue(ElementId(id), text) => json!({"type": "set_value", "id": id, "text": text}),
             Action::Perform(ElementId(id), v) => json!({"type": "perform", "id": id, "verb": v.label()}),
             Action::TypeText(text) => json!({"type": "type_text", "text": text}),
+            Action::TypeSecret { name } => json!({"type": "type_secret", "name": name}), // r4.5 secrets
             Action::Key(key) => json!({"type": "key", "key": key}),
             Action::Launch { activate } => json!({"type": "launch", "activate": activate}),
             Action::Activate => json!({"type": "activate"}),
