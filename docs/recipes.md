@@ -1,0 +1,157 @@
+# Recipes: named, reusable step sequences (R7.7)
+
+A recipe is a TOML file that holds up to 20 steps for one app, with a few typed parameters filled in when it runs. It is the same step vocabulary as `run_steps`, so anything a recipe does, an agent could do with one `run_steps` call; a recipe is what you keep when the steps are worth keeping.
+
+```toml
+name = "textedit-append-text"
+description = "Add text at the end of the document that is open in TextEdit."
+app = "TextEdit"
+
+[params.text]
+type = "string"
+description = "The text to add at the end"
+max_len = 2000
+
+[[steps]]
+tool = "append_text"
+role = "AXTextArea"
+text = "{{text}}"
+```
+
+```
+deskhand recipe run textedit-append-text --param text="Meeting at 3"
+deskhand recipe run textedit-append-text --param text="Meeting at 3" --dry-run
+```
+
+A recipe is not a language. It has no conditions, no loops and no way to call anything, including another recipe. If you need that, drive deskhand from an SDK or a [workflow](plugins.md).
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `deskhand recipe list` | every recipe on the search path, with where it came from. A file that does not load is listed as `BROKEN` with its first error; a recipe hidden by an earlier one of the same name is marked. `--json` for scripts. |
+| `deskhand recipe show <name>` | what the recipe is for, its parameters and rules, and its steps with the placeholders as written. |
+| `deskhand recipe validate <file>` | check a file by path (the only command that takes a path). Exit 1 and the reason if it is wrong. |
+| `deskhand recipe run <name> [--param k=v]... [--dry-run] [--trust-project-recipes]` | fill in the parameters and run the steps. `--dry-run` asks `run_steps` for its own plan and executes nothing. |
+
+`--recipe-dir <dir>` (repeatable) adds directories at the front of the search path. `--json` works on `list`, `show` and `run`; `run --json` includes the `source` and `path` of the recipe it ran.
+
+**Search path**, first match wins: `--recipe-dir` directories, `~/.config/deskhand/recipes` (the user), the recipes built into the binary, and last `./recipes` (the project). A name is a plain word (`a-z`, `0-9`, `-`, `_`), never a path, and the file `<name>.toml` must hold a recipe called `<name>`. If the first file found is broken, that is an error: a later recipe of the same name is not used instead, so you never run something other than what you can see.
+
+**Project recipes are the least trusted.** `./recipes` is whatever directory you happen to be in, for example a repository you just cloned, so:
+
+- it comes last: it can never take the place of a built-in or a user recipe. If `./recipes/<name>.toml` has the name of one, `recipe run <name>` is refused with an error that names both paths (the file in `./recipes` and what it would have replaced), even with `--trust-project-recipes`;
+- a recipe found only in `./recipes` is listed and can be shown, but `recipe run` refuses it unless you pass `--trust-project-recipes`. Read it with `recipe show` first;
+- naming the directory yourself, `--recipe-dir ./recipes`, is the explicit way to use it: it is then a given directory, searched first, and needs no flag.
+
+`recipe run` prints where the recipe came from (its source and file path) on stderr, and with `--json` in the `source` and `path` fields.
+
+**What gates apply depends on where it runs.** `recipe run` hands the steps to the same engine `mcp` and `daemon` use, so the gates that engine was started with apply, and only those.
+
+- *In process* (the default, and `--fake`): there is no daemon, so **no audit log, no sessions and no per-app leases**. **With no flags there is no policy at all**: every app is allowed, the risky gate is off, there are no limits and the taint guard is off. Ask for what you want: `--allow`, `--deny`, `--risky deny`, the `--max-*` limits, `--taint-guard`, `--clipboard`, `--secrets-file`. The limits count within this one process, so each `recipe run` starts with full budgets. A stop (two Escapes) works as it does for any engine.
+- *Against a daemon* (`--daemon` or `--socket`): the daemon's policy, risky gate, budgets, taint guard and audit log apply, and its gate flags are refused on the client as for `mcp`. Each `recipe run` is a new session, so per-session budgets start fresh each time.
+
+`--fake` uses the in-memory TextEdit, for trying a recipe without touching an app.
+
+## File format
+
+Top level, all required except `params`: `name`, `description` (up to 500 characters), `app`, and `[[steps]]`. An unknown key anywhere is an error.
+
+### Parameters
+
+`[params.<name>]`, names are lowercase letters, digits and `_`, starting with a letter. Up to 16.
+
+| Key | Applies to | Meaning |
+| --- | --- | --- |
+| `type` | all | `string` (default), `int` or `bool` |
+| `description` | all | shown by `show` and in a missing-value error |
+| `default` | all | makes the parameter optional; it must satisfy the parameter's own rules |
+| `required` | all | true unless there is a default. `required = true` with a default is an error; `required = false` with no default means an empty string and is only for strings |
+| `max_len` | string | at most this many characters (1 to 2000) |
+| `choices` | string | the only values allowed |
+| `allowed_chars` | string | every character must be one of these |
+| `multiline` | string | allow newlines and tabs in a value (default: not allowed, see below) |
+| `min`, `max` | int | inclusive bounds |
+
+Every value, whatever its rules, is at most **2000 characters**, and may not contain a control character. **A string value is one line by default**: a newline in text a step types would press Return, and a tab moves to the next field, so a value cannot do that unless the recipe author opts in with `multiline = true` on that parameter (the built-in TextEdit recipes do; the Finder and Calculator ones do not). Even then a newline is only accepted where it will be typed (`text`), never in a title or a menu path. Ints are written back as plain decimals; bools are `true` or `false`. Values come from `--param name=value` (split at the first `=`); naming a parameter the recipe does not declare is an error.
+
+### Steps
+
+Each `[[steps]]` table has `tool` and that tool's arguments, exactly as `run_steps` takes them (see [tools.md](tools.md)): `press`, `append_text`, `set_value`, `type_text`, `type_secret`, `press_key`, `perform`, `menu_action`, `undo`, `launch_app`, `activate_app`, `click_at`, `hover`, `drag`, `scroll`, `manage_window`. A step does not repeat the app: the recipe's `app` is used. A step may name `app` only if it is the same app. A recipe works on one app.
+
+`return_state`, `state_mode` and `dry_run` are not allowed in a step: the person asks for a dry run, a recipe cannot.
+
+### Placeholders
+
+`{{name}}` (spaces inside are fine) puts a parameter's value in. It is allowed in exactly these places:
+
+- a step's `text`
+- a step's `title`
+- an item of a `menu_action` `path`
+- the `text` or `title` an `expect` looks for
+
+A parameter used in a menu `path` item, a `title` or an `expect`'s `title` picks *what is acted on*, so it must declare `choices`, a fixed list: otherwise the recipe is refused at load. (`text`, which is typed or looked for, takes any value that meets the parameter's rules.)
+
+It is refused everywhere else, at load time: `tool`, `app`, `key`, `verb`, `id`, `role`, `op`, `name` (the secret to type), coordinates and so on are written out in the recipe, so a value can never decide which tool, key, verb, element, window operation or secret a step uses. There is no escape for a literal `{{`; if you need one typed, pass it as a value.
+
+## What is checked, and when
+
+Everything is checked before any app is touched, when the file loads (`validate`, `show`, `list` and `run` all do this):
+
+- the file is a regular file (not a directory, pipe or device), opened once and read through a hard 64 KiB cap whatever size the file system reports, valid UTF-8 and TOML, with only known keys;
+- the name is a plain word, the app is a plain name and not a placeholder; the description, parameter descriptions, choices, allowed characters and the app contain no control or invisible characters (ESC, bidirectional and zero-width marks and the like), because they are printed later;
+- 1 to 20 steps (the `run_steps` cap), each with a known tool. `run_steps`, and anything that would call a recipe, is refused as recursion;
+- each step has only the fields its tool takes;
+- every placeholder is in a data field, is well formed, and names a declared parameter, and every declared parameter is used;
+- the recipe is filled in with sample values and each step passes `run_steps`' own checker (the same code, so "valid in a recipe" and "valid in `run_steps`" cannot drift apart: a bad key, an unknown verb, an `expect` that selects nothing).
+
+At run time the values are checked against their rules, the steps are filled in again, the result must pass `run_steps`' checker again, and only then is anything sent.
+
+## How a value is put in
+
+The steps are filled in as a structure, not by building text and parsing it: only the data fields above are touched, the value is inserted once and never read for placeholders again, and the result is compared with the template (same keys, same tool, same shape) before it is used. So a value that is `{{other}}`, a JSON fragment such as `x","tool":"press","id":"0.0`, a tool name, an app name, or several lines of text is just that text, typed or looked for as a string. There is no value that adds a step, changes a tool or reaches another app. A filled-in field is also capped at 8000 characters, so a template with many placeholders cannot add up to more than one field should hold.
+
+## How a recipe runs, and what it cannot do
+
+`recipe run` sends one `run_steps` call, nothing else. Whatever gates the engine has apply to every step as they do to a single call: the policy (a recipe for an app that is denied, or not allowed, is refused at its first step), the risky-action gate, budgets, the taint guard and the user's stop, and, against a daemon, the audit log. See "What gates apply" above for what an in-process run has and does not. A recipe has no way to grant itself a permission, switch a gate off, or run anything outside the step list. It cannot name a second app: the loader checks that no step names an app other than the recipe's own, and that no value can. That is a check on the file, **not a runtime guarantee** about what the steps do: the engine is simply given the steps, it does not know which app a recipe was "for", and what a step touches is up to the tool (a pointer click, a key sent to whatever has the keyboard, a menu item that opens another app). The behaviour of `run_steps` is unchanged: all steps are checked first, they stop at the first failure, earlier steps are not undone, and a recipe step's own `expect` stops the batch if unmet. A `--dry-run` says what each step would do against the app as it is now, and cannot forecast a step that depends on an earlier one's effect.
+
+What this does not promise:
+
+- A recipe is only as safe as its steps. A recipe cannot do more than `run_steps` can, but `press`, `type_text` and `menu_action` can still do what their steps say. Use `--allow`, `--risky deny` and the budgets as you would for an agent, and remember that an in-process run with no flags has no policy.
+- A project recipe is refused unless trusted, but `--trust-project-recipes` and `--recipe-dir ./recipes` are exactly the decision to run what that directory says. Read it first. A file you installed in `~/.config/deskhand/recipes` is trusted as much as you trust that directory.
+- What is printed is made safe, not what is typed: a value goes where the recipe puts it, even if that is a terminal. The shipped recipes are for apps with no shell.
+- A parameter value is data, but it is still typed where the recipe types it: a recipe that types `{{text}}` into a terminal types whatever the value says. The recipes shipped here are for apps with no shell.
+- Menu titles, element roles and keys are written for one version of an app and a language; a recipe can stop working after an update or on another language's system. It fails with a normal `run_steps` error, nothing is retried.
+
+## The built-in recipes
+
+Built into the binary from [`recipes/`](../recipes) (a project or user recipe of the same name wins). All are macOS apps that ship with the system and none types a secret or moves a window.
+
+| Name | App | What it does |
+| --- | --- | --- |
+| `textedit-new-document` | TextEdit | start a new empty document (File > New) and type text into it. Nothing is saved. |
+| `textedit-append-text` | TextEdit | add text at the end of the open document |
+| `textedit-replace-text` | TextEdit | replace the whole text of the open document (the `undo` tool takes it back) |
+| `finder-open-folder` | Finder | Go > Go to Folder, type a path, Return: opens a window, changes no file |
+| `calculator-compute` | Calculator | clear, type a sum (only digits, `+ - * / . % ( )` and spaces), Return |
+
+**What has and has not been checked.** Every recipe loads, is checked, plans and runs to the end on the in-memory fake backend, and is refused when policy denies its app (`crates/recipes/tests/builtin.rs`). **None has been run against the real app**: the menu titles (`File > New`, `Go > Go to Folder…` with its ellipsis character), whether a background `type_text` or `Escape` reaches Calculator, and whether TextEdit's new window has the keyboard focus when `type_text` runs were not exercised. Treat them as examples to be confirmed on your machine with `--dry-run` and then a scratch document.
+
+## Limits
+
+| What | Limit |
+| --- | --- |
+| recipe file | 64 KiB |
+| steps | 20 (the `run_steps` cap) |
+| parameters | 16 |
+| one parameter value | 2000 characters (less if `max_len` says so) |
+| one filled-in field | 8000 characters |
+| name | 64 characters, `a-z 0-9 - _` |
+| description | 500 characters |
+
+## Writing one
+
+1. Do the task once by hand with `read_tree`, then write the steps with `role` and `title` rather than ids where the UI will change.
+2. `deskhand recipe validate ./my-recipe.toml`.
+3. Put it in `~/.config/deskhand/recipes/<name>.toml` (or in `./recipes/`, which then needs `--trust-project-recipes` or `--recipe-dir ./recipes` to run, and may not reuse a built-in's name), and `deskhand recipe run <name> --param ... --dry-run`.
+4. Run it for real against a scratch document with `--allow <the app>` and, if it presses buttons, `--risky deny`.

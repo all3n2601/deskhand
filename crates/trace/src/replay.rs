@@ -2198,6 +2198,21 @@ mod tests {
     }
 
     #[test]
+    fn a_replay_meets_the_ask_gate_never_approves_and_reports_the_step_as_refused() {
+        // approvals (R4.2): a rule that asks holds the step; replay has no way to approve, so it is a refusal and nothing ran
+        let t = record(form());
+        let ask = deskhand_core::AskRules { apps: vec![APP.into()], ..Default::default() };
+        for approver in [true, false] {
+            let mut e = Engine::new(platform(form()), Policy::deny(vec![]).with_ask(ask.clone())).with_approver(approver);
+            let r = replay_trace(&t, &mut e, &quick());
+            let acts: Vec<_> = r.steps.iter().filter(|s| s.op == "act").collect();
+            assert!(!acts.is_empty() && acts.iter().any(|s| s.status == StepStatus::Refused), "{r:?}");
+            assert!(e.platform.tree(APP).unwrap().find("AXTextField", Some("Name")).unwrap().value.as_deref().unwrap_or("").is_empty(), "nothing was typed (approver connected: {approver})");
+            assert_eq!(r.exit_code, 2, "{r:?}");
+        }
+    }
+
+    #[test]
     fn a_session_that_was_replaced_midway_ends_the_run_with_session_reset() {
         struct Resets {
             inner: Engine<FakePlatform>,

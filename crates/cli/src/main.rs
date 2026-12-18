@@ -2,6 +2,7 @@ mod approvals;
 mod args;
 mod evalcmd;
 mod exec;
+mod recipecmd;
 mod viewcmd;
 mod fix;
 mod watch;
@@ -237,6 +238,14 @@ fn main() -> ExitCode {
     if let Command::Plugin { call } = &cli.command {
         return match run_plugin(&cli, call) {
             Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
+        };
+    }
+
+    if let Command::Recipe(c) = &cli.command {
+        return match recipecmd::run(&cli, c) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::from(1),
             Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
         };
     }

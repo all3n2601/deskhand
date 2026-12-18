@@ -1,0 +1,24 @@
+name = "calculator-compute"
+description = "Clear Calculator and enter a sum, then press equals. Read the result afterwards with read_tree."
+app = "Calculator"
+
+[params.expression]
+type = "string"
+description = "Arithmetic to enter, for example 12*(3+4)"
+max_len = 100
+allowed_chars = "0123456789+-*/.%() "
+
+[[steps]]
+tool = "launch_app"
+
+[[steps]]
+tool = "press_key"
+key = "Escape"
+
+[[steps]]
+tool = "type_text"
+text = "{{expression}}"
+
+[[steps]]
+tool = "press_key"
+key = "Return"
