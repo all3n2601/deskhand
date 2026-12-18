@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 /// name says the rest (a browser tool names its browser instead, see `browser_tools.rs`).
 pub(crate) fn app() -> Value { json!({"type": "string"}) }
 
-/// `id`: an element id from `read_tree` (said once in the server instructions).
+/// `id`: an element name from `read_tree` (said once in the server instructions).
 pub(crate) fn id() -> Value { json!({"type": "string"}) }
 
 /// `dry_run`: plan only. The name says it; the server instructions give the rest.

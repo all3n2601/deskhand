@@ -1,7 +1,7 @@
 use crate::legacy::{self, LegacyState};
 use crate::tools::{self, ToolResult};
 use deskhand_core::{
-    Action, Api, Base, CapResult, Capability, Check, Engine, ErrorCode, Event, EventKind, EventSink, Metrics, Node, Outcome, Platform, SettleConfig, SettleReport, TreeRead,
+    Action, Api, Base, CapResult, Capability, Check, Engine, ErrorCode, Event, EventKind, EventSink, Metrics, Node, Outcome, Platform, RefTable, SettleConfig, SettleReport, TreeRead,
 };
 use serde_json::Value;
 use deskhand_rpc::Client;
@@ -14,6 +14,9 @@ pub trait Backend: Api {
     /// Collect events for `app` until `max` arrive or `window` passes, whichever is first.
     fn watch(&mut self, app: &str, kinds: Option<Vec<EventKind>>, max: usize, window: Duration)
         -> Result<Vec<Event>, ErrorCode>;
+
+    /// The short names (`e12`) this session has given to elements it printed; see `deskhand_core::RefTable`.
+    fn refs(&mut self) -> &mut RefTable;
 
     /// What the server tells the model about how to use its tools.
     fn instructions(&self) -> &'static str { crate::protocol::INSTRUCTIONS }
@@ -55,6 +58,7 @@ impl<B: Backend> Api for Legacy<B> {
 }
 
 impl<B: Backend> Backend for Legacy<B> {
+    fn refs(&mut self) -> &mut RefTable { self.inner.refs() }
     fn watch(&mut self, app: &str, kinds: Option<Vec<EventKind>>, max: usize, window: Duration)
         -> Result<Vec<Event>, ErrorCode> {
         self.inner.watch(app, kinds, max, window)
@@ -86,6 +90,7 @@ impl<P: Platform> Api for Local<P> {
 }
 
 impl<P: Platform> Backend for Local<P> {
+    fn refs(&mut self) -> &mut RefTable { &mut self.0.refs }
     fn watch(&mut self, app: &str, kinds: Option<Vec<EventKind>>, max: usize, window: Duration)
         -> Result<Vec<Event>, ErrorCode> {
         self.0.check(app)?;
@@ -112,6 +117,7 @@ impl<P: Platform> Backend for Local<P> {
 }
 
 impl Backend for Client {
+    fn refs(&mut self) -> &mut RefTable { self.refs_mut() }
     fn watch(&mut self, app: &str, kinds: Option<Vec<EventKind>>, max: usize, window: Duration)
         -> Result<Vec<Event>, ErrorCode> {
         let sub = self.subscribe(app, kinds.as_deref())?;

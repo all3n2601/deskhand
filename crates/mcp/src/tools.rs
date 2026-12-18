@@ -1,6 +1,6 @@
 use crate::backend::Backend;
 use crate::conditions::{self, Expect};
-use deskhand_core::{menu, one_line, quote, quote_title, shown, token, Action, Base, CapResult, Capability, Check, Condition, ElementId, ErrorCode, Event, EventKind, Fraction, MenuError, Node, Outcome, Pointer, PointerArgs, SettleReport, TreeRead, Verb};
+use deskhand_core::{is_ref, long_role, menu, one_line, quote, quote_title, shown, token, Action, Base, CapResult, Capability, Check, Condition, ElementId, ErrorCode, Event, EventKind, Fmt, Fraction, MenuError, Node, Outcome, Pointer, PointerArgs, RefError, SettleReport, TreeRead, Verb};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -23,7 +23,7 @@ pub fn list() -> Value {
         {
             "name": "read_tree",
             "title": "Read UI tree",
-            "description": "Read the app's accessibility tree as indented text, one `[id] role \"title\" = \"value\"` line per element. Ids are positions: re-read after the UI changes. Line 1 gives `version N`; pass it as `since` on a later read for only what changed (a full read if that is not possible). `since` ignores max_depth and query.",
+            "description": "Read the app's accessibility tree as indented text, one `eN Role \"title\" = \"value\"` line per element (the role without its `AX`). Pass `eN` as `id`; positions (`0.2.1`) work too. Re-read after the UI changes. Line 1 gives `version N`; pass it as `since` on a later read for only what changed (a full read if that is not possible). `since` ignores max_depth and query.",
             "inputSchema": {"type": "object", "properties": {
                 "app": app(),
                 "max_depth": {"type": "integer", "minimum": 0, "description": "Levels below the app root"},
@@ -51,7 +51,7 @@ pub fn list() -> Value {
                 "app": app(),
                 "text": {"type": "string"},
                 "id": id(),
-                "role": {"type": "string", "description": "Instead of id, e.g. AXTextArea"},
+                "role": {"type": "string", "description": "Instead of id, e.g. TextArea"},
                 "title": {"type": "string", "description": "With role: exact title"},
                 "return_state": return_state(), "state_mode": state_mode(), "expect": expect(), "settle_ms": settle_ms(), "dry_run": dry_run()
             }, "required": ["app", "text"]},
@@ -65,7 +65,7 @@ pub fn list() -> Value {
                 "app": app(),
                 "text": {"type": "string", "description": "The new value"},
                 "id": id(),
-                "role": {"type": "string", "description": "Instead of id, e.g. AXTextField"},
+                "role": {"type": "string", "description": "Instead of id, e.g. TextField"},
                 "title": {"type": "string", "description": "With role: exact title"},
                 "return_state": return_state(), "state_mode": state_mode(), "expect": expect(), "settle_ms": settle_ms(), "dry_run": dry_run()
             }, "required": ["app", "text"]},
@@ -116,7 +116,7 @@ pub fn list() -> Value {
             "inputSchema": {"type": "object", "properties": {
                 "app": app(),
                 "text": {"type": "string"},
-                "role": {"type": "string", "description": "e.g. AXButton"},
+                "role": {"type": "string", "description": "e.g. Button"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Default 20"},
                 "include_menus": {"type": "boolean"}
             }, "required": ["app"]},
@@ -454,25 +454,41 @@ pub(crate) fn args<T: for<'de> Deserialize<'de>>(v: &Value) -> Result<T, ToolRes
 
 /// Render a tree for a model: lines that say nothing are left out (ids are explicit, so none change),
 /// optionally cut to a depth, filtered by `query`, and cut to a line budget, saying so when it cuts.
+#[cfg(test)]
 pub fn render_tree(tree: &Node, max_depth: Option<usize>, max_lines: usize, query: Option<&str>) -> String {
     render_tree_with(tree, max_depth, max_lines, query, false)
 }
 
 /// `render_tree`, with each element's place on screen (` @x,y wxh`, in points) when `bounds` is set.
 pub fn render_tree_with(tree: &Node, max_depth: Option<usize>, max_lines: usize, query: Option<&str>, bounds: bool) -> String {
+    render_tree_in(tree, max_depth, max_lines, query, bounds, &|_| false, &mut Fmt::canonical())
+}
+
+/// `render_tree_with`, written as `fmt` says. A model's read uses the compact form (R2.9). A line is kept when it
+/// contains the query (any case), when the query is a role written with its `AX` (`axbutton`, matching the role
+/// word the line now prints without it), or when `also` says so.
+pub fn render_tree_in(tree: &Node, max_depth: Option<usize>, max_lines: usize, query: Option<&str>, bounds: bool, also: &dyn Fn(&str) -> bool, fmt: &mut Fmt) -> String {
     let limited;
     let shown = match max_depth {
         Some(d) => { limited = tree.limited(d); &limited }
         None => tree,
     };
     let omitted_depth = tree.count() - shown.count();
-    let text = shown.render_view_with(bounds);
+    let text = shown.render_view_in(bounds, fmt);
     let q = query.map(str::to_lowercase).filter(|q| !q.is_empty());
+    // a role written the old way (`axbutton`) still finds the line that now says `Button`: only against the role word
+    let ax_role = if fmt.is_compact() { q.as_deref().and_then(|q| q.strip_prefix("ax")).filter(|r| !r.is_empty()).map(String::from) } else { None };
+    let keep = |l: &str| {
+        let lower = l.to_lowercase();
+        q.as_ref().is_none_or(|q| lower.contains(q.as_str()))
+            || ax_role.as_ref().is_some_and(|r| lower.split(' ').filter(|w| !w.is_empty()).nth(1).is_some_and(|w| w.starts_with(r.as_str())))
+            || also(l)
+    };
     let mut unmatched = 0usize;
     let mut lines: Vec<&str> = vec![];
     for (i, l) in text.lines().enumerate() {
         // the first line is the app itself: always kept, so the reader knows what it is looking at
-        if i > 0 && q.as_ref().is_some_and(|q| !l.to_lowercase().contains(q)) { unmatched += 1 } else { lines.push(l) }
+        if i > 0 && !keep(l) { unmatched += 1 } else { lines.push(l) }
     }
     let over = lines.len().saturating_sub(max_lines);
     lines.truncate(max_lines);
@@ -488,6 +504,80 @@ pub fn render_tree_with(tree: &Node, max_depth: Option<usize>, max_lines: usize,
         out.push_str(&format!("({over} more lines cut by max_lines; use max_depth or read a smaller app)\n"));
     }
     out
+}
+
+/// A read for a model: short names, short roles, the compact layout. `app` keys the names.
+pub(crate) fn render_for_model<B: Backend>(b: &mut B, app: &str, tree: &Node, max_depth: Option<usize>, max_lines: usize, query: Option<&str>, bounds: bool) -> String {
+    // a query shaped like a position (`0.4.2`) also selects what is at and below that position, which is how
+    // it worked when lines printed positions; the names are made first (a whole read), so they come in reading order
+    let below: Option<Vec<String>> = query.filter(|q| q.contains('.') && deskhand_core::parse_path(q).is_some()).and_then(|q| {
+        let at = tree.find_by_id(q)?;
+        fn paths(n: &Node, out: &mut Vec<String>) { out.push(n.id.clone()); for c in &n.children { paths(c, out); } }
+        let mut v = vec![];
+        paths(at, &mut v);
+        Some(v)
+    });
+    let refs = b.refs();
+    let mut name = |path: &str| refs.name(app, path);
+    let Some(below) = below else {
+        return render_tree_in(tree, max_depth, max_lines, query, bounds, &|_| false, &mut Fmt::compact(&mut name));
+    };
+    render_tree_in(tree, max_depth, usize::MAX, None, bounds, &|_| false, &mut Fmt::compact(&mut name));
+    let names: std::collections::HashSet<String> = below.iter().map(|p| name(p)).collect();
+    let in_subtree = |l: &str| l.trim_start().split(' ').next().is_some_and(|n| names.contains(n));
+    render_tree_in(tree, max_depth, max_lines, query, bounds, &in_subtree, &mut Fmt::compact(&mut name))
+}
+
+/// What a model reads after a delta read: the same layout and names as `render_for_model`.
+pub(crate) fn delta_for_model<B: Backend>(b: &mut B, app: &str, delta: &deskhand_core::TreeDelta) -> String {
+    let refs = b.refs();
+    let mut name = |path: &str| refs.name(app, path);
+    delta.render_in(&mut Fmt::compact(&mut name))
+}
+
+/// One element as a line of a model's read, with its place on screen when `bounds`.
+fn line_for_model<B: Backend>(b: &mut B, app: &str, n: &Node, bounds: bool) -> String {
+    let refs = b.refs();
+    let mut name = |path: &str| refs.name(app, path);
+    n.line_in(bounds, 0, &mut Fmt::compact(&mut name))
+}
+
+/// Turn the names a model sends back into what the engine knows: `e12` into its position (in whatever
+/// app it was given for), `Button` into `AXButton`. `None` when nothing needs turning. A name this session
+/// never gave out, or one that belongs to another app, is refused before anything runs (fail closed).
+fn from_model<B: Backend>(b: &mut B, arguments: &Value) -> Result<Option<Value>, String> {
+    fn walk(v: &mut Value, app: Option<&str>, refs: &deskhand_core::RefTable, changed: &mut bool) -> Result<(), String> {
+        match v {
+            Value::Array(a) => { for x in a { walk(x, app, refs, changed)?; } }
+            Value::Object(m) => {
+                let here = m.get("app").and_then(Value::as_str).map(String::from).or_else(|| app.map(String::from));
+                for (k, x) in m.iter_mut() {
+                    match (k.as_str(), &mut *x) {
+                        ("id" | "to_id", Value::String(s)) if is_ref(s) => {
+                            let path = refs.resolve(s, here.as_deref()).map_err(|e| match e {
+                                RefError::Unknown => format!("error: not_found: {s} is not a name this session gave out (names come from read_tree, find and return_state; read the app again, or use the position)"),
+                                RefError::OtherApp(owner) => format!("error: invalid_input: {s} names an element of {}, not of {}", shown(&owner), shown(here.as_deref().unwrap_or(""))),
+                            })?.to_string();
+                            *s = path;
+                            *changed = true;
+                        }
+                        ("role", Value::String(s)) => {
+                            let long = long_role(s);
+                            if long != *s { *s = long; *changed = true; }
+                        }
+                        (_, Value::Object(_) | Value::Array(_)) => walk(x, here.as_deref(), refs, changed)?,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    let mut v = arguments.clone();
+    let mut changed = false;
+    walk(&mut v, None, b.refs(), &mut changed)?;
+    Ok(changed.then_some(v))
 }
 
 /// The element to act on: the `id` given, else the first one with this role (and title).
@@ -524,7 +614,7 @@ fn state_text<B: Backend>(b: &mut B, app: &str, state: State, redact: bool) -> S
     match b.tree_read(app, false, base) {
         Ok(TreeRead::Full { version, mut tree }) => {
             if redact { crate::conditions::blank_for_secret(&mut tree); }
-            let tree = render_tree(&tree, None, DEFAULT_MAX_LINES, None);
+            let tree = render_for_model(b, app, &tree, None, DEFAULT_MAX_LINES, None, false);
             match (state, version) {
                 (State::Delta, Some(v)) => format!("version {v} (full read: nothing earlier to compare with, or the change was bigger than the whole tree)\n{tree}"),
                 _ => tree,
@@ -532,7 +622,7 @@ fn state_text<B: Backend>(b: &mut B, app: &str, state: State, redact: bool) -> S
         }
         Ok(TreeRead::Delta { version, base, mut delta }) => {
             if redact { crate::conditions::blank_delta(&mut delta); }
-            format!("version {version} (only what changed since version {base})\n{}", cut_lines(&delta.render(), DEFAULT_MAX_LINES))
+            format!("version {version} (only what changed since version {base})\n{}", cut_lines(&delta_for_model(b, app, &delta), DEFAULT_MAX_LINES))
         }
         Err(c) => format!("(could not re-read {}: {c})", shown(app)),
     }
@@ -968,6 +1058,14 @@ fn run_steps<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
 }
 
 pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<ToolResult> {
+    // names the model read (`e12`, `Button`) are turned back into positions and `AX` roles first, so everything below
+    // (and every trace and audit line) sees what it always saw
+    let rewritten;
+    let arguments = match from_model(b, arguments) {
+        Ok(Some(v)) => { rewritten = v; &rewritten }
+        Ok(None) => arguments,
+        Err(e) => return Some(ToolResult::err(e)),
+    };
     // an `expect` that nothing will check must not be taken for one that passed (run_steps says the same of a step)
     if matches!(name, "menu_action" | "undo" | "launch_app" | "activate_app" | "click_at" | "hover" | "drag" | "scroll") && arguments.get("expect").is_some() {
         return Some(ToolResult::err(format!("error: invalid_input: `expect` cannot be used with `{name}`: check the result with wait_for, or read the app afterwards")));
@@ -981,13 +1079,7 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
             let a: AtArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
             match b.tree_view(&a.app, false) {
                 Ok(t) => match t.at_point(a.x, a.y) {
-                    Some(n) => {
-                        let bd = n.bounds.map(|b| format!(" @{},{} {}x{}", b.x, b.y, b.w, b.h)).unwrap_or_default();
-                        let mut s = format!("[{}] {}", token(&n.id), token(&n.role));
-                        if !n.title.is_empty() { s.push_str(&format!(" {}", quote_title(&n.title))); }
-                        if let Some(v) = &n.value { s.push_str(&format!(" = {}", quote(&deskhand_core::snippet(v, 80)))); }
-                        ToolResult::ok(format!("{s}{bd}"))
-                    }
+                    Some(n) => ToolResult::ok(line_for_model(b, &a.app, n, true)),
                     None => ToolResult::ok(format!("nothing in {} at ({}, {}) (the window may be elsewhere, or off this view: try include_menus on read_tree)", shown(&a.app), a.x, a.y)),
                 },
                 Err(c) => fail(b, c, Some(&a.app)),
@@ -1045,9 +1137,9 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
                     let (hits, more) = t.search(a.text.as_deref(), a.role.as_deref(), limit);
                     if hits.is_empty() { return Some(ToolResult::ok(format!("no match in {}", shown(&a.app)))); }
                     let mut out: Vec<String> = hits.iter().map(|(n, ctx)| {
-                        let mut s = format!("[{}] {}", token(&n.id), token(&n.role));
-                        if !n.title.is_empty() { s.push_str(&format!(" {}", quote_title(&n.title))); }
-                        if let Some(v) = &n.value { s.push_str(&format!(" = {}", quote(&deskhand_core::snippet(v, 80)))); }
+                        let mut s = line_for_model(b, &a.app, n, false);
+                        // the place is worded like the read: `in Window "Docs"`, not `in AXWindow "Docs"`
+                        let ctx = ctx.strip_prefix("in AX").filter(|r| r.starts_with(|c: char| c.is_ascii_uppercase())).map_or(ctx.clone(), |r| format!("in {r}"));
                         if !ctx.is_empty() { s.push_str(&format!("  ({ctx})")); }
                         s
                     }).collect();
@@ -1068,13 +1160,14 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
             match view {
                 Ok(t) => {
                     let Some(n) = t.find_by_id(&a.id) else { return Some(ToolResult::err(explain(ErrorCode::NotFound, Some(&a.app)))) };
-                    let Some(v) = &n.value else { return Some(ToolResult::ok(format!("{} {} has no readable text", token(&n.role), token(&a.id)))) };
+                    let (role, name) = (token(deskhand_core::short_role(&n.role)), b.refs().name(&a.app, &a.id));
+                    let Some(v) = &n.value else { return Some(ToolResult::ok(format!("{role} {name} has no readable text"))) };
                     let total = v.chars().count();
                     let (off, len) = (a.offset.unwrap_or(0), a.length.unwrap_or(4000).clamp(1, 20000));
                     let page: String = v.chars().skip(off).take(len).collect();
                     let end = (off + page.chars().count()).min(total);
                     let tail = if end < total { format!("; next offset {end}") } else { "; end of text".to_string() };
-                    ToolResult::ok(format!("{} {} characters {off}..{end} of {total}{tail}\n{}", token(&n.role), token(&a.id), quote(&page)))
+                    ToolResult::ok(format!("{role} {name} characters {off}..{end} of {total}{tail}\n{}", quote(&page)))
                 }
                 Err(c) => fail(b, c, Some(&a.app)),
             }
@@ -1086,10 +1179,11 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
             let since = a.since.filter(|_| !bounds).map(Base::Version);
             match b.tree_read(&a.app, a.include_menus == Some(true), since) {
                 Ok(TreeRead::Delta { version, base, delta }) => {
-                    ToolResult::ok(format!("version {version} (only what changed since version {base})\n{}", cut_lines(&delta.render(), a.max_lines.unwrap_or(DEFAULT_MAX_LINES))))
+                    let text = delta_for_model(b, &a.app, &delta);
+                    ToolResult::ok(format!("version {version} (only what changed since version {base})\n{}", cut_lines(&text, a.max_lines.unwrap_or(DEFAULT_MAX_LINES))))
                 }
                 Ok(TreeRead::Full { version, tree }) => {
-                    let body = render_tree_with(&tree, a.max_depth, a.max_lines.unwrap_or(DEFAULT_MAX_LINES), a.query.as_deref(), bounds);
+                    let body = render_for_model(b, &a.app, &tree, a.max_depth, a.max_lines.unwrap_or(DEFAULT_MAX_LINES), a.query.as_deref(), bounds);
                     let head = match (version, a.since) {
                         (Some(v), None) => format!("version {v}\n"),
                         (Some(v), Some(_)) if bounds => format!("version {v} (full read: positions on screen are only in a full read)\n"),
@@ -1248,7 +1342,7 @@ mod delta_tests {
     fn every_read_says_its_version_first_and_the_same_view_keeps_it() {
         let mut b = backend(5);
         let (t1, e) = run(&mut b, "read_tree", json!({"app": "Form"}));
-        assert!(!e && t1.starts_with("version 1\n[] AXApplication"), "{t1}");
+        assert!(!e && t1.starts_with("version 1\ne1 Application"), "{t1}");
         let (t2, _) = run(&mut b, "read_tree", json!({"app": "Form"}));
         assert_eq!(t2, t1, "nothing changed: the same version and text");
         run(&mut b, "set_value", json!({"app": "Form", "id": "0.2", "text": "new"}));
@@ -1265,7 +1359,7 @@ mod delta_tests {
         let (delta, e) = run(&mut b, "read_tree", json!({"app": "Form", "since": v}));
         assert!(!e, "{delta}");
         assert!(delta.starts_with("version 2 (only what changed since version 1)\n"), "{delta}");
-        assert!(delta.contains("[0.7] AXTextField \"Field number 7\" = \"changed!\""), "{delta}");
+        assert!(delta.contains("e10 TextField \"Field number 7\" = \"changed!\""), "{delta}");
         assert!(!delta.contains("Field number 8"), "{delta}");
         assert!(delta.contains("1 changed, 0 added, 0 removed, 0 moved; 41 elements unchanged"), "{delta}");
         assert!(delta.len() * 8 < full.len(), "delta {} bytes, full {} bytes", delta.len(), full.len());
@@ -1292,7 +1386,7 @@ mod delta_tests {
         run(&mut b, "read_tree", json!({"app": "Form"}));
         let (t, e) = run(&mut b, "read_tree", json!({"app": "Form", "since": 99}));
         assert!(!e && t.starts_with("version 1 (full read: version 99 is not one kept"), "{t}");
-        assert!(t.contains("[0.19] AXTextField"), "the whole tree follows: {t}");
+        assert!(t.contains("e22 TextField"), "the whole tree follows: {t}");
         let (t, _) = run(&mut b, "read_tree", json!({"app": "Form", "since": 0}));
         assert!(t.contains("full read"), "{t}");
     }
@@ -1329,12 +1423,12 @@ mod delta_tests {
         let (t, e) = run(&mut b, "set_value", json!({"app": "Form", "id": "0.1", "text": "a", "return_state": true}));
         assert!(!e, "{t}");
         assert!(!t.contains("version"), "the old shape, not a line more: {t}");
-        assert!(t.contains("[] AXApplication") && t.contains("[0.19] AXTextField"), "{t}");
+        assert!(t.contains("e1 Application") && t.contains("e22 TextField"), "{t}");
         let (t, _) = run(&mut b, "set_value", json!({"app": "Form", "id": "0.1", "text": "b", "return_state": true, "state_mode": "full"}));
         assert!(!t.contains("version"), "{t}");
         // and a state_mode alone asks for no read
         let (t, _) = run(&mut b, "set_value", json!({"app": "Form", "id": "0.1", "text": "c", "state_mode": "delta"}));
-        assert!(!t.contains("AXApplication") && !t.contains("version"), "{t}");
+        assert!(!t.contains("Application") && !t.contains("version"), "{t}");
     }
 
     #[test]
@@ -1342,12 +1436,12 @@ mod delta_tests {
         let mut b = backend(30);
         let (t, _) = run(&mut b, "set_value", json!({"app": "Form", "id": "0.1", "text": "a", "return_state": true, "state_mode": "delta"}));
         assert!(t.contains("version 1 (full read: nothing earlier"), "{t}");
-        assert!(t.contains("[0.29] AXTextField"), "{t}");
+        assert!(t.contains("e32 TextField"), "{t}");
         let (t, _) = run(&mut b, "set_value", json!({"app": "Form", "id": "0.2", "text": "b", "return_state": true, "state_mode": "delta"}));
         assert!(t.contains("version 2 (only what changed since version 1)"), "{t}");
-        assert!(t.contains("[0.2] AXTextField \"Field number 2\" = \"b\""), "{t}");
+        assert!(t.contains("e5 TextField \"Field number 2\" = \"b\""), "{t}");
         assert!(!t.contains("Field number 3"), "{t}");
-        assert!(!t.contains("[0.1] "), "the earlier change was already shown: {t}");
+        assert!(!t.contains("e4 "), "the earlier change was already shown: {t}");
     }
 
     #[test]
@@ -1382,7 +1476,7 @@ mod delta_tests {
         ], "return_state": true, "state_mode": "delta"}));
         assert!(!e, "{t}");
         assert!(t.contains("ran all 2 steps") && t.contains("only what changed since version 1"), "{t}");
-        assert!(t.contains("[0.3] ") && t.contains("[0.4] ") && !t.contains("Field number 5"), "{t}");
+        assert!(t.contains("e6 TextField") && t.contains("e7 TextField") && !t.contains("Field number 5"), "{t}");
     }
 
     #[test]
@@ -1627,5 +1721,134 @@ mod menu_undo_dry_run_tests {
         ] {
             assert_eq!(plan_kind(text), kind, "{text}");
         }
+    }
+}
+
+#[cfg(test)]
+mod short_name_tests {
+    use super::*;
+    use crate::backend::Local;
+    use deskhand_core::{Engine, FakePlatform, Platform, Policy};
+
+    fn tree(app: &str) -> Node {
+        let mut t = Node::new("", "AXApplication").with_title(app).with_children(vec![Node::new("", "AXWindow").with_title("Main").with_children(vec![
+            Node::new("", "AXButton").with_title("Go"),
+            Node::new("", "AXTextField").with_title("Name").with_value("old"),
+        ])]);
+        t.assign_ids();
+        t
+    }
+    fn backend() -> Local<FakePlatform> { Local(Engine::new(FakePlatform::with_tree("Form", tree("Form")), Policy::deny(vec![]))) }
+    fn run(b: &mut Local<FakePlatform>, name: &str, args: Value) -> (String, bool) {
+        let r = call(b, name, &args).expect("a known tool");
+        (r.text, r.is_error)
+    }
+    fn name_of(text: &str, what: &str) -> String { text.lines().find(|l| l.contains(what)).unwrap().trim_start().split(' ').next().unwrap().to_string() }
+
+    #[test]
+    fn a_name_from_a_read_acts_on_the_element_it_named_and_a_position_still_does() {
+        let mut b = backend();
+        let (t, _) = run(&mut b, "read_tree", json!({"app": "Form"}));
+        let field = name_of(&t, "TextField \"Name\"");
+        let (t, e) = run(&mut b, "set_value", json!({"app": "Form", "id": field, "text": "new"}));
+        assert!(!e && t.contains("verified"), "{t}");
+        assert_eq!(b.0.platform.tree("Form").unwrap().find_by_id("0.1").unwrap().value.as_deref(), Some("new"));
+        let (_, e) = run(&mut b, "set_value", json!({"app": "Form", "id": "0.1", "text": "newer"}));
+        assert!(!e);
+        assert_eq!(b.0.platform.tree("Form").unwrap().find_by_id("0.1").unwrap().value.as_deref(), Some("newer"));
+    }
+
+    #[test]
+    fn a_name_nobody_gave_out_is_refused_and_nothing_runs() {
+        let mut b = backend();
+        let (t, e) = run(&mut b, "set_value", json!({"app": "Form", "id": "e7", "text": "zzz"}));
+        assert!(e && t.contains("not_found") && t.contains("e7"), "{t}");
+        let (t, _) = run(&mut b, "read_tree", json!({"app": "Form"}));
+        assert!(!t.contains("zzz"), "{t}");
+        // before any read, and for a ref inside a step or a condition too
+        let (t, e) = run(&mut b, "run_steps", json!({"app": "Form", "steps": [{"tool": "press", "id": "0.0"}, {"tool": "set_value", "id": "e40", "text": "zzz"}]}));
+        assert!(e && t.contains("not_found") && t.contains("e40"), "the whole call is refused before any step runs: {t}");
+        let (t, e) = run(&mut b, "wait_for", json!({"app": "Form", "condition": "value_equals", "id": "e41", "value": "x", "timeout_seconds": 0.2}));
+        assert!(e && t.contains("e41"), "{t}");
+        let (t, e) = run(&mut b, "press", json!({"app": "Form", "id": "0.0", "expect": {"value_contains": {"id": "e42", "text": "x"}}}));
+        assert!(e && t.contains("e42"), "{t}");
+    }
+
+    #[test]
+    fn a_name_given_for_one_app_is_not_taken_for_another() {
+        let mut b = Local(Engine::new(FakePlatform::with_tree("Form", tree("Form")), Policy::deny(vec![])));
+        let (t, _) = run(&mut b, "read_tree", json!({"app": "Form"}));
+        let go = name_of(&t, "Button \"Go\"");
+        let (t, e) = run(&mut b, "press", json!({"app": "Other", "id": go}));
+        assert!(e && t.contains("invalid_input") && t.contains("not of Other") && t.contains("Form"), "{t}");
+        // in a step that names its own app, too
+        let (t, e) = run(&mut b, "run_steps", json!({"app": "Form", "steps": [{"tool": "press", "app": "Other", "id": go}]}));
+        assert!(e && t.contains("Other"), "{t}");
+    }
+
+    #[test]
+    fn a_ref_works_inside_steps_conditions_and_expectations_and_short_roles_work_everywhere() {
+        let mut b = backend();
+        let (t, _) = run(&mut b, "read_tree", json!({"app": "Form"}));
+        let (field, go) = (name_of(&t, "TextField \"Name\""), name_of(&t, "Button \"Go\""));
+        let (t, e) = run(&mut b, "run_steps", json!({"app": "Form", "steps": [
+            {"tool": "set_value", "id": field, "text": "stepped", "expect": {"value_contains": {"id": field, "text": "stepped"}}},
+            {"tool": "set_value", "role": "TextField", "title": "Name", "text": "by role"},
+        ]}));
+        assert!(!e, "{t}");
+        let (t, e) = run(&mut b, "wait_for", json!({"app": "Form", "condition": "value_equals", "id": field, "value": "by role", "timeout_seconds": 1}));
+        assert!(!e, "{t}");
+        let (t, e) = run(&mut b, "wait_for", json!({"app": "Form", "condition": "element_appears", "role": "Button", "title": "Go", "timeout_seconds": 1}));
+        assert!(!e, "{t}");
+        let (t, e) = run(&mut b, "press", json!({"app": "Form", "id": go, "expect": {"element_exists": {"role": "Button", "title": "Go"}}}));
+        assert!(!e && t.contains("expect:"), "{t}");
+    }
+
+    #[test]
+    fn a_query_matches_the_printed_role_in_any_case_and_with_or_without_ax() {
+        let mut b = backend();
+        for q in ["Button", "button", "BUTTON", "axbutton", "AXButton", "AXbutton"] {
+            let (t, e) = run(&mut b, "read_tree", json!({"app": "Form", "query": q}));
+            assert!(!e && t.contains("Button \"Go\"") && !t.contains("TextField"), "{q}: {t}");
+        }
+        // `ax` in front of something that is not a role is just text: it must not select every line
+        let (t, _) = run(&mut b, "read_tree", json!({"app": "Form", "query": "axis"}));
+        assert!(!t.contains("Button \"Go\"") && !t.contains("TextField"), "{t}");
+    }
+
+    #[test]
+    fn a_query_that_is_a_position_selects_what_is_at_and_below_it() {
+        let mut b = backend();
+        let (whole, _) = run(&mut b, "read_tree", json!({"app": "Form"}));
+        let field = name_of(&whole, "TextField \"Name\"");
+        let (t, e) = run(&mut b, "read_tree", json!({"app": "Form", "query": "0.1"}));
+        assert!(!e && t.contains(&format!("{field} TextField \"Name\"")) && !t.contains("Button \"Go\""), "{t}");
+        // a position with something below it brings that too
+        let (t, _) = run(&mut b, "read_tree", json!({"app": "Form", "query": "0.0"}));
+        assert!(t.contains("Button \"Go\"") && !t.contains("TextField"), "{t}");
+        // and a query that only looks like one but is not a position is text
+        let (t, _) = run(&mut b, "read_tree", json!({"app": "Form", "query": "1.5"}));
+        assert!(!t.contains("Button") && !t.contains("TextField"), "{t}");
+    }
+
+    #[test]
+    fn a_delta_uses_the_same_names_as_the_read_it_follows() {
+        let mut b = backend();
+        let (t, _) = run(&mut b, "read_tree", json!({"app": "Form"}));
+        let field = name_of(&t, "TextField \"Name\"");
+        run(&mut b, "set_value", json!({"app": "Form", "id": "0.1", "text": "new"}));
+        let (d, e) = run(&mut b, "read_tree", json!({"app": "Form", "since": 1}));
+        assert!(!e && d.contains(&format!("{field} TextField \"Name\" = \"new\"")) && !d.contains("AX"), "{d}");
+    }
+
+    #[test]
+    fn find_and_element_at_and_read_text_say_the_same_names() {
+        let mut b = backend();
+        let (t, _) = run(&mut b, "read_tree", json!({"app": "Form"}));
+        let field = name_of(&t, "TextField \"Name\"");
+        let (f, _) = run(&mut b, "find", json!({"app": "Form", "text": "Name"}));
+        assert!(f.starts_with(&format!("{field} TextField \"Name\" = \"old\"  (in Window \"Main\")")), "{f}");
+        let (r, e) = run(&mut b, "read_text", json!({"app": "Form", "id": field}));
+        assert!(!e && r.starts_with(&format!("TextField {field} characters 0..3 of 3")), "{r}");
     }
 }
