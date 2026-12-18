@@ -99,6 +99,14 @@ pub struct Cli {
     pub budgets: deskhand_core::Budgets,
     /// `tree`: show everything (closed menus and elements scrolled out of view are left out by default; ids are the same either way).
     pub full: bool,
+    // ---- taint guard and shadow policy (wave 2) ----
+    /// `mcp` / `daemon`: the taint-tracking firewall (default off) and its two lists.
+    pub taint: deskhand_core::TaintConfig,
+    /// `mcp` / `daemon`: stricter rules to preview without enforcing them (default none).
+    pub shadow: deskhand_core::ShadowConfig,
+    /// `audit --shadow` / `shadow-report`: summarise the `shadow` events in the audit log.
+    pub shadow_report: bool,
+    // ---- end taint guard and shadow policy ----
 }
 
 impl Cli {
@@ -130,6 +138,9 @@ USAGE:
   deskhand browser uninstall --browser chrome|chromium|firefox|zen [--dir D]
   deskhand mcp [--daemon | --socket <path>] [--allow a,b] [--deny a,b] [--legacy-names] [--clipboard read|write|both]
                [--risky deny] [--max-actions-per-minute N] [--max-read-bytes-per-minute N] [--max-focus-steals N]
+               [--taint-guard off|warn|enforce [--taint-trust a,b] [--taint-untrusted a,b]]
+               [--shadow-risky deny] [--shadow-taint enforce] [--shadow-allow a,b] [--shadow-deny a,b]
+  deskhand shadow-report [--audit <path>]
   deskhand eval [--json] [--traces <dir>]
   deskhand replay <trace.jsonl>
   deskhand doctor [--fix]
@@ -154,6 +165,16 @@ OPTIONS:
                    label, not a security boundary. There is no `ask` until approvals exist.
   --max-actions-per-minute N, --max-read-bytes-per-minute N, --max-focus-steals N
                    `mcp`/`daemon`: per-session limits (off by default). Over one: `rate_limited`, with a retry hint.
+  --taint-guard m  `mcp`/`daemon`: off (default), warn or enforce. Once a session has read an app that carries other
+                   people's text (mail, chat, a browser, or the clipboard), enforce refuses its actions in any other
+                   app (`tainted`) and raises the risky gate to deny, for the rest of that session; warn only says so
+                   on each result. Per session, names and counters only. A heuristic on app names, not a boundary.
+  --taint-trust a,b       apps whose content does not taint (take a built-in mail, chat or browser app off the list)
+  --taint-untrusted a,b   apps to add to the built-in list (wins over --taint-trust)
+  --shadow-risky deny, --shadow-taint enforce, --shadow-allow a,b, --shadow-deny a,b
+                   `mcp`/`daemon`: evaluate a stricter rule for every call WITHOUT enforcing it, count what it would
+                   have blocked in `metrics` and write `shadow` audit events. Never changes an outcome.
+  --shadow         audit: print the shadow-rule summary instead of the last records (same as `shadow-report`)
   --daemon         send the command to the running daemon (default socket)
   --socket <path>  same, at this socket (also where `daemon` listens)
   --audit <path>   audit log file (default: per-user state dir or $DESKHAND_AUDIT)
@@ -238,6 +259,11 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut risky = deskhand_core::RiskyMode::Allow;
     let mut budgets = deskhand_core::Budgets::default();
     let mut full = false;
+    // ---- taint guard and shadow policy (wave 2) ----
+    let mut taint = deskhand_core::TaintConfig::default();
+    let mut shadow = deskhand_core::ShadowConfig::default();
+    let mut shadow_report = false;
+    // ---- end taint guard and shadow policy ----
     let mut pos: Vec<String> = vec![];
 
     let mut it = args.iter();
@@ -270,6 +296,25 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--max-actions-per-minute" => budgets.actions_per_minute = Some(positive(it.next(), "--max-actions-per-minute")?),
             "--max-read-bytes-per-minute" => budgets.read_bytes_per_minute = Some(positive(it.next(), "--max-read-bytes-per-minute")?),
             "--max-focus-steals" => budgets.max_focus_steals = Some(positive(it.next(), "--max-focus-steals")?),
+            // ---- taint guard and shadow policy (wave 2) ----
+            "--taint-guard" => taint.mode = deskhand_core::TaintMode::parse(it.next().ok_or("--taint-guard needs off, warn or enforce")?).ok_or("--taint-guard takes off, warn or enforce")?,
+            "--taint-trust" => taint.trusted = list(it.next().ok_or("--taint-trust needs a value")?),
+            "--taint-untrusted" => taint.untrusted = list(it.next().ok_or("--taint-untrusted needs a value")?),
+            "--shadow-risky" => shadow.risky = match it.next().ok_or("--shadow-risky needs deny or allow")?.as_str() {
+                "deny" => true,
+                "allow" => false,
+                _ => return Err("--shadow-risky takes deny or allow".into()),
+            },
+            "--shadow-taint" => shadow.taint = match it.next().ok_or("--shadow-taint needs enforce or off")?.as_str() {
+                "enforce" => true,
+                "off" => false,
+                "warn" => return Err("--shadow-taint warn would preview nothing (a warning blocks nothing): use enforce, or --taint-guard warn to see warnings".into()),
+                _ => return Err("--shadow-taint takes enforce or off".into()),
+            },
+            "--shadow-allow" => shadow.allow = Some(list(it.next().ok_or("--shadow-allow needs a value")?)),
+            "--shadow-deny" => shadow.deny = list(it.next().ok_or("--shadow-deny needs a value")?),
+            "--shadow" => shadow_report = true,
+            // ---- end taint guard and shadow policy ----
             "--restore-focus" => restore_focus = true,
             "--no-restore-focus" => no_restore_focus = true,
             "--focus-settle-ms" => focus_settle_ms = it.next().ok_or("--focus-settle-ms needs a value")?.parse().map_err(|_| "--focus-settle-ms needs a number of milliseconds")?,
@@ -323,7 +368,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         Some("mcp") => { need(1, "deskhand mcp [--daemon | --socket <path>]")?; Command::Mcp }
         Some("eval") => { need(1, "deskhand eval [--json] [--traces <dir>]")?; Command::Eval }
         Some("replay") => { need(2, "deskhand replay <trace.jsonl>")?; Command::Replay { file: pos[1].clone() } }
-        Some("audit") => { need(1, "deskhand audit [--audit <path>] [--follow | --verify]")?; Command::Audit }
+        Some("audit") => { need(1, "deskhand audit [--audit <path>] [--follow | --verify | --shadow]")?; Command::Audit }
+        // the shadow-rule summary: `audit --shadow` by another name (wave 2)
+        Some("shadow-report") => { need(1, "deskhand shadow-report [--audit <path>]")?; shadow_report = true; Command::Audit }
         Some("doctor") => { need(1, "deskhand doctor [--fix]")?; Command::Doctor { fix } }
         Some("resume") => { need(1, "deskhand resume (--daemon | --socket <path>)")?; Command::Resume }
         Some("watch") => { need(2, "deskhand watch <app> [--kinds ..] [--count N] [--for SECONDS]")?; Command::Watch { app: pos[1].clone() } }
@@ -356,6 +403,21 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if (audit_max_bytes.is_some() || audit_keep.is_some()) && command != Command::Daemon {
         return Err("--audit-max-bytes/--audit-keep only apply to `daemon`".into());
     }
+    // ---- taint guard and shadow policy (wave 2) ----
+    let serves = matches!(command, Command::Mcp | Command::Daemon);
+    if (taint.mode != deskhand_core::TaintMode::Off || !shadow.is_off()) && !serves {
+        return Err("--taint-guard and the --shadow-* rules only apply to `mcp` and `daemon`".into());
+    }
+    if (!taint.trusted.is_empty() || !taint.untrusted.is_empty()) && !(serves && (taint.mode != deskhand_core::TaintMode::Off || shadow.taint)) {
+        return Err("--taint-trust and --taint-untrusted need --taint-guard warn|enforce (or --shadow-taint enforce) on `mcp` or `daemon`: alone they change nothing".into());
+    }
+    if shadow_report && command != Command::Audit {
+        return Err("--shadow only applies to `audit`".into());
+    }
+    if shadow_report && (follow || verify) {
+        return Err("--shadow prints a summary: do not combine it with --follow or --verify".into());
+    }
+    // ---- end taint guard and shadow policy ----
     if full && !matches!(command, Command::Tree { .. }) {
         return Err("--full only applies to `tree`".into());
     }
@@ -387,9 +449,12 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
+    }
+    if cli.remote() && cli.command == Command::Mcp && (cli.taint.mode != deskhand_core::TaintMode::Off || !cli.shadow.is_off()) {
+        return Err("the daemon owns the taint guard and the shadow rules: pass --taint-guard and --shadow-* to `deskhand daemon`, not to an `mcp` that attaches to it".into());
     }
     if cli.remote() && cli.fake && cli.command != Command::Daemon {
         return Err("--fake picks the daemon's backend: pass it to `deskhand daemon`".into());
@@ -638,5 +703,64 @@ mod tests {
     #[test]
     fn no_args_is_help() {
         assert_eq!(p("").unwrap().command, Command::Help);
+    }
+
+    // ---- taint guard and shadow policy (wave 2) ----
+    #[test]
+    fn the_taint_guard_and_the_shadow_rules_are_off_unless_asked_for() {
+        for line in ["mcp", "daemon"] {
+            let c = p(line).unwrap();
+            assert_eq!(c.taint, deskhand_core::TaintConfig::default());
+            assert_eq!(c.taint.mode, deskhand_core::TaintMode::Off);
+            assert!(c.shadow.is_off() && !c.shadow_report);
+        }
+    }
+
+    #[test]
+    fn the_taint_guard_flags_parse_for_servers() {
+        let c = p("mcp --taint-guard enforce --taint-trust Safari,Mail --taint-untrusted Jira").unwrap();
+        assert_eq!(c.taint.mode, deskhand_core::TaintMode::Enforce);
+        assert_eq!((c.taint.trusted, c.taint.untrusted), (vec!["Safari".to_string(), "Mail".to_string()], vec!["Jira".to_string()]));
+        assert_eq!(p("daemon --taint-guard warn").unwrap().taint.mode, deskhand_core::TaintMode::Warn);
+        assert_eq!(p("daemon --taint-guard off").unwrap().taint.mode, deskhand_core::TaintMode::Off);
+    }
+
+    #[test]
+    fn bad_taint_flags_are_errors_with_a_reason() {
+        for bad in ["mcp --taint-guard", "mcp --taint-guard on", "mcp --taint-guard Enforce", "mcp --taint-trust", "mcp --taint-guard enforce --taint-untrusted"] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
+        assert!(p("mcp --taint-trust Safari").unwrap_err().contains("need --taint-guard"), "a list with no guard changes nothing");
+        assert!(p("mcp --taint-guard off --taint-untrusted Jira").is_err());
+        assert!(p("doctor --taint-guard enforce").is_err(), "client commands do not take server flags");
+        assert!(p("tree X --shadow-risky deny").is_err());
+        assert!(p("mcp --daemon --taint-guard enforce").unwrap_err().contains("daemon owns"), "the daemon's setting is the daemon's");
+        assert!(p("mcp --daemon --shadow-risky deny").is_err());
+    }
+
+    #[test]
+    fn the_shadow_flags_parse_and_say_why_when_they_would_preview_nothing() {
+        let c = p("daemon --shadow-risky deny --shadow-taint enforce --shadow-allow TextEdit,Notes --shadow-deny Mail").unwrap();
+        assert_eq!(c.shadow, deskhand_core::ShadowConfig { risky: true, taint: true, allow: Some(vec!["TextEdit".into(), "Notes".into()]), deny: vec!["Mail".into()] });
+        assert!(p("mcp --shadow-risky allow --shadow-taint off").unwrap().shadow.is_off());
+        assert!(p("mcp --shadow-taint warn").unwrap_err().contains("preview nothing"));
+        for bad in ["mcp --shadow-risky ask", "mcp --shadow-risky", "mcp --shadow-taint maybe", "mcp --shadow-allow", "mcp --shadow-deny"] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
+        // trust lists are used by the shadow taint rule too
+        assert!(p("mcp --shadow-taint enforce --taint-trust Safari").is_ok());
+    }
+
+    #[test]
+    fn the_shadow_report_is_an_audit_view() {
+        for line in ["shadow-report", "audit --shadow"] {
+            let c = p(line).unwrap();
+            assert_eq!((c.command, c.shadow_report), (Command::Audit, true), "{line}");
+        }
+        assert_eq!(p("shadow-report --audit /tmp/a.jsonl").unwrap().audit.as_deref(), Some("/tmp/a.jsonl"));
+        assert!(!p("audit").unwrap().shadow_report);
+        assert!(p("doctor --shadow").is_err());
+        assert!(p("audit --shadow --verify").is_err() && p("shadow-report --follow").is_err());
+        assert!(p("shadow-report extra").is_err());
     }
 }

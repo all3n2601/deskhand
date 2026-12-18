@@ -35,6 +35,10 @@ pub enum ErrorCode {
     /// This session is over a budget (actions or bytes read per minute, focus steals). The message says
     /// when to retry, or that waiting will not help. Nothing was done.
     RateLimited,
+    // ---- taint guard (wave 2) ----
+    /// The taint guard is on and this session has read an app that carries other people's text (mail, chat,
+    /// a web page), so it may not act in a different app now. Nothing was done.
+    Tainted,
 }
 
 impl ErrorCode {
@@ -57,6 +61,7 @@ impl ErrorCode {
             Self::Stopped => "stopped",
             Self::RiskyBlocked => "risky_blocked",
             Self::RateLimited => "rate_limited",
+            Self::Tainted => "tainted",
         }
     }
 
@@ -80,6 +85,7 @@ impl ErrorCode {
             "stopped" => Self::Stopped,
             "risky_blocked" => Self::RiskyBlocked,
             "rate_limited" => Self::RateLimited,
+            "tainted" => Self::Tainted,
             _ => return None,
         })
     }
@@ -105,6 +111,7 @@ mod tests {
             ErrorCode::InvalidInput, ErrorCode::Unavailable, ErrorCode::Locked, ErrorCode::NoLease,
             ErrorCode::NoSession, ErrorCode::Timeout, ErrorCode::UserActive, ErrorCode::Conflict,
             ErrorCode::Stopped, ErrorCode::RiskyBlocked, ErrorCode::RateLimited,
+            ErrorCode::Tainted,
         ] {
             assert_eq!(ErrorCode::from_code(c.as_str()), Some(c));
         }
