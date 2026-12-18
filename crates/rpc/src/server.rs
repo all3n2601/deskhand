@@ -146,6 +146,9 @@ fn request_loop<P: Platform>(
         if line.is_empty() {
             continue;
         }
+        // `LOCAL_PEERPID` is the last process to operate on the socket, which can have been handed on: ask again for every
+        // request, now that this one has been read, and keep the old answer when the kernel gives none (zoom and quit_app)
+        conn.peer_pid = fresh_peer(conn.peer_pid, reader.get_ref().peer_pid());
         if let Some(ext) = ext {
             if let Some(reply) = extension_reply(ext, conn, line) {
                 send(writer, &reply)?;
@@ -161,6 +164,9 @@ fn request_loop<P: Platform>(
         }
     }
 }
+
+/// The peer to use for a request: what the kernel names now, else what it named before.
+fn fresh_peer(before: Option<u32>, now: Option<u32>) -> Option<u32> { now.or(before) }
 
 /// If `line` is a request for a method the extension handles, answer it (outside the hub lock).
 /// `None` means "not ours": carry on with the normal protocol.
@@ -179,4 +185,17 @@ fn extension_reply(ext: &dyn Extension, conn: &ConnState, line: &str) -> Option<
         Ok(r) => ok(id, r),
         Err((code, msg)) => app_err(id, code, &msg),
     }.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fresh_peer;
+
+    #[test]
+    fn the_peer_is_the_one_the_kernel_names_now_and_a_silent_kernel_keeps_the_last() {
+        assert_eq!(fresh_peer(Some(1), Some(2)), Some(2));
+        assert_eq!(fresh_peer(Some(1), None), Some(1));
+        assert_eq!(fresh_peer(None, Some(2)), Some(2));
+        assert_eq!(fresh_peer(None, None), None);
+    }
 }

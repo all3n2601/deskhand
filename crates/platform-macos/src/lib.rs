@@ -897,7 +897,7 @@ fn parse_foreground_apps(list: &str) -> Vec<String> {
 /// One foreground app as `lsappinfo list` describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-struct LsEntry { name: String, bundle_id: Option<String>, pid: Option<i32> }
+struct LsEntry { name: String, bundle_id: Option<String>, bundle_path: Option<String>, exe_path: Option<String>, pid: Option<i32> }
 
 /// The foreground apps of `lsappinfo list` with the bundle identifier and pid each entry gives (`bundleID="com.apple.mail"`;
 /// `bundleID=[ NULL ]` is none; `pid = 412`), in the order listed. An entry whose name has a control character is
@@ -911,9 +911,13 @@ fn parse_foreground_entries(list: &str) -> Vec<LsEntry> {
         let t = line.trim_start();
         let head = t.split_once(") \"").filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
         if let Some((_, rest)) = head {
-            current = rest.split_once("\" ASN:").map(|(name, _)| LsEntry { name: name.to_string(), bundle_id: None, pid: None });
+            current = rest.split_once("\" ASN:").map(|(name, _)| LsEntry { name: name.to_string(), bundle_id: None, bundle_path: None, exe_path: None, pid: None });
         } else if let (Some(e), Some(v)) = (current.as_mut(), t.strip_prefix("bundleID=\"")) {
             e.bundle_id = v.split_once('"').map(|(id, _)| id.to_string()).filter(|id| !id.is_empty());
+        } else if let (Some(e), Some(v)) = (current.as_mut(), t.strip_prefix("bundle path=\"")) {
+            e.bundle_path = v.rsplit_once('"').map(|(p, _)| p.to_string()).filter(|p| !p.is_empty());
+        } else if let (Some(e), Some(v)) = (current.as_mut(), t.strip_prefix("executable path=\"")) {
+            e.exe_path = v.rsplit_once('"').map(|(p, _)| p.to_string()).filter(|p| !p.is_empty());
         } else if t.contains("type=\"Foreground\"") {
             if let Some(mut e) = current.take() {
                 e.pid = t.strip_prefix("pid = ").and_then(|r| r.split_whitespace().next()).and_then(|p| p.parse::<i32>().ok()).filter(|p| *p > 0);
@@ -936,14 +940,20 @@ fn count_windows(all: &[(i32, Win)], pid: i32) -> u32 {
 /// it has on screen. `windows` is `None` when the window server gave no list: then the count is left out, not
 /// reported as zero.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn app_infos_from(lsappinfo_list: &str, pid_of_name: impl Fn(&str) -> Option<i32>, windows: Option<&[(i32, Win)]>) -> Vec<deskhand_core::AppInfo> {
+fn app_infos_from(lsappinfo_list: &str, pid_of_name: impl Fn(&str) -> Option<i32>, exe_of_pid: impl Fn(i32) -> Option<String>, windows: Option<&[(i32, Win)]>) -> Vec<deskhand_core::AppInfo> {
     let mut out: Vec<deskhand_core::AppInfo> = vec![];
     for e in parse_foreground_entries(lsappinfo_list) {
         // the pid is the entry's own, and the entry must agree with the process table about whose it is: an entry that
         // a hostile name forged (another app's name, another pid) does not, and is not listed
         let Some(pid) = e.pid.filter(|p| pid_of_name(&e.name) == Some(*p)) else { continue };
+        // and so must the paths the entry gives: the executable is the one this pid runs and the bundle is around it, else
+        // the entry is somebody's story about this pid and none of it is believed
+        let Some(real) = exe_of_pid(pid) else { continue };
+        if e.exe_path.as_deref().is_some_and(|p| p != real) { continue; }
+        if e.bundle_path.as_deref().is_some_and(|b| !real.starts_with(&format!("{}/", b.trim_end_matches('/')))) { continue; }
         let mut i = deskhand_core::AppInfo::named(e.name).with_pid(pid as u32);
-        if let Some(b) = e.bundle_id { i = i.with_bundle_id(b); }
+        // an identifier is shown only when the entry's bundle was checked above: nothing else vouches for it
+        if let (Some(b), Some(_)) = (e.bundle_id, &e.bundle_path) { i = i.with_bundle_id(b); }
         if let Some(w) = windows { i = i.with_windows(count_windows(w, pid)); }
         out.push(i);
     }
@@ -1564,19 +1574,46 @@ fn chain_from(start: i32) -> Vec<deskhand_core::quit::ChainProc> {
 /// has said which process it is (the MCP bridge of a daemon's session), the chain above that one follows: the app
 /// that runs the agent is up there, not above the daemon.
 #[cfg(target_os = "macos")]
-fn own_chain(host_pids: &[u32]) -> Vec<deskhand_core::quit::ChainProc> {
-    let mut out = chain_from(std::process::id() as i32);
-    for h in host_pids.iter().filter(|h| **h > 0 && **h <= i32::MAX as u32) {
-        for p in chain_from(*h as i32) { if !out.iter().any(|q| q.pid == p.pid) { out.push(p); } }
+fn own_chain(host_pids: &[u32]) -> Vec<deskhand_core::quit::ChainProc> { chain_with(host_pids, responsible_pid) }
+
+/// `own_chain` with the system's attribution given as a function, so it is tested with answers of its own.
+#[cfg(target_os = "macos")]
+fn chain_with(host_pids: &[u32], responsible: impl Fn(i32) -> Option<i32>) -> Vec<deskhand_core::quit::ChainProc> {
+    let mut starts = vec![std::process::id() as i32];
+    starts.extend(host_pids.iter().filter(|h| **h > 0 && **h <= i32::MAX as u32).map(|h| *h as i32));
+    let mut out: Vec<deskhand_core::quit::ChainProc> = vec![];
+    for s in starts {
+        // the parents, and the process the system holds responsible for it: a program that started itself under another
+        // parent (a launcher that detached) is still attributed to the app that started it
+        let attributed = responsible(s).into_iter().flat_map(chain_from);
+        for p in chain_from(s).into_iter().chain(attributed) {
+            if !out.iter().any(|q| q.pid == p.pid) { out.push(p); }
+        }
     }
     out
+}
+
+/// The process macOS holds responsible for this one (`responsibility_get_pid_responsible_for_pid`, the attribution that
+/// Activity Monitor and the privacy prompts use, which survives a detached child), or `None` where the system does not
+/// have the call or has no answer. The call is not in a public header, so it is looked up by name at run time.
+#[cfg(target_os = "macos")]
+fn responsible_pid(pid: i32) -> Option<i32> {
+    use std::ffi::{c_char, c_int, c_void};
+    extern "C" { fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void; }
+    const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+    // SAFETY: the symbol, if there, is `pid_t responsibility_get_pid_responsible_for_pid(pid_t)`.
+    let f = unsafe { dlsym(RTLD_DEFAULT, c"responsibility_get_pid_responsible_for_pid".as_ptr()) };
+    if f.is_null() { return None; }
+    let f: extern "C" fn(c_int) -> c_int = unsafe { std::mem::transmute(f) };
+    let r = f(pid);
+    (r > 0 && r != pid).then_some(r)
 }
 
 /// Which process a quit was judged for: its path and when it started, so that "the same process" can be told from
 /// another program that was given the pid later.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-struct ProcIdent { pid: i32, exe: String, start: Option<(u64, u64)> }
+struct ProcIdent { pid: i32, exe: String, start: (u64, u64) }
 
 /// What one look at a pid found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1586,25 +1623,24 @@ enum Seen {
     Absent,
     /// The look failed for another reason (a permission, a busy table): nothing is known.
     Unreadable,
-    Present { exe: Option<String>, start: Option<(u64, u64)> },
+    Present { start: Option<(u64, u64)> },
 }
 
-/// Whether the process in `id` is known to be gone: no such process, or the pid now belongs to a different program or
-/// to the same program started again. A look that could not tell is not an exit.
+/// Whether the process in `id` is known to be gone: no such process, or the pid now has another start time (another
+/// process was given it, or the same program started again). Only the pid and the start time decide: a path follows an
+/// app that was renamed or replaced while it ran, and a process whose start time cannot be read is not shown to be gone.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn is_gone(seen: &Seen, id: &ProcIdent) -> bool {
     match seen {
         Seen::Absent => true,
         Seen::Unreadable => false,
-        Seen::Present { exe, start } => {
-            exe.as_deref().is_some_and(|e| e != id.exe) || matches!((start, id.start), (Some(a), Some(b)) if *a != b)
-        }
+        Seen::Present { start } => start.is_some_and(|s| s != id.start),
     }
 }
 
 #[cfg(target_os = "macos")]
 impl ProcIdent {
-    fn of(pid: i32) -> Option<Self> { Some(Self { pid, exe: exe_path(pid)?, start: start_time_of(pid) }) }
+    fn of(pid: i32) -> Option<Self> { Some(Self { pid, exe: exe_path(pid)?, start: start_time_of(pid)? }) }
 }
 
 /// Look at a pid now: `Absent` only when the kernel says `ESRCH`.
@@ -1614,13 +1650,10 @@ fn probe_pid(pid: i32) -> Seen {
     let mut buf = vec![0u8; 4096];
     // SAFETY: proc_pidpath writes at most `buffersize` bytes into `buf`.
     let n = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
-    let exe = if n > 0 { std::str::from_utf8(&buf[..n as usize]).ok().map(String::from) } else { None };
-    if exe.is_none() {
-        let errno = std::io::Error::last_os_error().raw_os_error();
-        if n <= 0 && errno == Some(3) && bsd_info(pid).is_none() { return Seen::Absent; } // ESRCH
-        if n <= 0 && bsd_info(pid).is_none() { return Seen::Unreadable; }
-    }
-    Seen::Present { exe, start: start_time_of(pid) }
+    let errno = std::io::Error::last_os_error().raw_os_error();
+    let start = start_time_of(pid);
+    if n > 0 || start.is_some() { return Seen::Present { start }; }
+    if errno == Some(3) { Seen::Absent } else { Seen::Unreadable } // 3 is ESRCH
 }
 
 /// Every name a process goes by for the list of system components: its bundle identifier, every app bundle around its
@@ -2746,7 +2779,7 @@ impl Platform for MacPlatform {
         let o = std::process::Command::new("lsappinfo").arg("list").output().map_err(|_| ErrorCode::Unavailable)?;
         if !o.status.success() { return Err(ErrorCode::Unavailable); }
         let windows = cgwin::all_windows();
-        Ok(app_infos_from(&String::from_utf8_lossy(&o.stdout), pid_of, windows.as_deref()))
+        Ok(app_infos_from(&String::from_utf8_lossy(&o.stdout), pid_of, exe_path, windows.as_deref()))
     }
 
     fn quit_refusal(&self, app: &str, host_pids: &[u32]) -> Option<String> { quit_refusal_of(app, host_pids) }
@@ -3526,10 +3559,10 @@ mod tests {
     // ---- zoom and quit_app: list_apps details ----
     const LIST: &str = concat!(
         " 1) \"loginwindow\" ASN:0x0-0x4004: \n    bundleID=\"com.apple.loginwindow\"\n    pid = 422 token=[x] type=\"UIElement\" flavor=3\n",
-        " 2) \"Mail\" ASN:0x0-0x5005: \n    bundleID=\"com.apple.mail\"\n    bundle path=\"/System/Applications/Mail.app\"\n    pid = 412 token=[x] type=\"Foreground\" flavor=3\n",
+        " 2) \"Mail\" ASN:0x0-0x5005: \n    bundleID=\"com.apple.mail\"\n    bundle path=\"/System/Applications/Mail.app\"\n    executable path=\"/System/Applications/Mail.app/Contents/MacOS/Mail\"\n    pid = 412 token=[x] type=\"Foreground\" flavor=3\n",
         " 3) \"Ghost App\" ASN:0x0-0x6006: \n    bundleID=[ NULL ] \n    pid = 9 token=[x] type=\"Foreground\" flavor=3\n",
         " 4) \"Hearth\" ASN:0x0-0x6007: \n    bundleID=\"\"\n    pid = 77 token=[x] type=\"Foreground\" flavor=3\n",
-        "10) \"Google Chrome\" ASN:0x0-0x7007: \n    bundleID=\"com.google.Chrome\"\n    pid = 977 token=[x] type=\"Foreground\" flavor=3\n",
+        "10) \"Google Chrome\" ASN:0x0-0x7007: \n    bundleID=\"com.google.Chrome\"\n    bundle path=\"/Applications/Google Chrome.app\"\n    executable path=\"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\"\n    pid = 977 token=[x] type=\"Foreground\" flavor=3\n",
     );
 
     #[test]
@@ -3548,17 +3581,32 @@ mod tests {
         assert_eq!((count_windows(&all, 412), count_windows(&all, 977), count_windows(&all, 5)), (2, 1, 0), "a menu-bar layer and a sliver are not windows");
     }
 
+    /// What the process table says each pid runs.
+    fn real_exes(pid: i32) -> Option<String> {
+        match pid {
+            412 => Some("/System/Applications/Mail.app/Contents/MacOS/Mail".into()),
+            977 => Some("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into()),
+            77 => Some("/Applications/Hearth.app/Contents/MacOS/Hearth".into()),
+            320 => Some("/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder".into()),
+            500 => Some("/Applications/Real.app/Contents/MacOS/Real".into()),
+            900 => Some("/Applications/Evil.app/Contents/MacOS/Evil".into()),
+            5 => Some("/Applications/X.app/Contents/MacOS/X".into()),
+            _ => None,
+        }
+    }
+
     #[test]
     fn the_list_has_the_pid_the_name_resolves_to_and_leaves_out_what_does_not_resolve() {
         let pids = |n: &str| match n { "Mail" => Some(412), "Google Chrome" => Some(977), "Hearth" => Some(77), _ => None };
+        let exes = real_exes;
         let all = vec![(412, w(0, 800.0, 600.0)), (977, w(0, 800.0, 600.0)), (977, w(0, 300.0, 300.0))];
-        let infos = app_infos_from(LIST, pids, Some(&all));
+        let infos = app_infos_from(LIST, pids, exes, Some(&all));
         assert_eq!(infos.iter().map(deskhand_core::AppInfo::line).collect::<Vec<_>>(),
             ["Google Chrome  (com.google.Chrome, pid 977, 2 windows)", "Hearth  (pid 77, 0 windows)", "Mail  (com.apple.mail, pid 412, 1 window)"], "sorted by name; Ghost App has no process of that name, as in list_apps");
         // the names are the ones `list_apps` gives
         assert_eq!(infos.iter().map(|i| i.name.clone()).collect::<Vec<_>>(), list_apps(LIST, |n| pids(n).is_some()));
         // no window list: the count is not claimed
-        let infos = app_infos_from(LIST, pids, None);
+        let infos = app_infos_from(LIST, pids, exes, None);
         assert!(infos.iter().all(|i| i.windows.is_none()) && infos.iter().all(|i| i.pid.is_some()));
     }
 
@@ -3673,22 +3721,18 @@ mod tests {
     }
 
     // ---- zoom and quit_app: review fixes ----
-    fn ident(exe: &str, start: Option<(u64, u64)>) -> ProcIdent { ProcIdent { pid: 7, exe: exe.into(), start } }
+    fn ident(exe: &str, start: (u64, u64)) -> ProcIdent { ProcIdent { pid: 7, exe: exe.into(), start } }
 
     #[test]
-    fn a_process_is_gone_only_when_it_is_known_to_be_gone() {
-        let id = ident("/A.app/Contents/MacOS/A", Some((100, 5)));
-        let here = |exe: Option<&str>, start| Seen::Present { exe: exe.map(String::from), start };
+    fn a_process_is_gone_only_when_it_is_known_to_be_gone_and_that_is_judged_by_its_start_time_not_its_path() {
+        let id = ident("/A.app/Contents/MacOS/A", (100, 5));
+        let here = |start| Seen::Present { start };
         assert!(is_gone(&Seen::Absent, &id), "the kernel says no such process");
         assert!(!is_gone(&Seen::Unreadable, &id), "a look that fails for another reason is not an exit");
-        assert!(!is_gone(&here(Some("/A.app/Contents/MacOS/A"), Some((100, 5))), &id), "the same process");
-        assert!(is_gone(&here(Some("/B.app/Contents/MacOS/B"), Some((100, 5))), &id), "the pid went to another program");
-        assert!(is_gone(&here(Some("/A.app/Contents/MacOS/A"), Some((200, 1))), &id), "the same program started again under the same pid: the one asked is gone");
-        assert!(is_gone(&here(None, Some((200, 1))), &id));
-        assert!(!is_gone(&here(None, Some((100, 5))), &id), "no path to compare, same start");
-        assert!(!is_gone(&here(None, None), &id), "nothing to tell it apart by");
-        let no_start = ident("/A", None);
-        assert!(!is_gone(&here(Some("/A"), Some((1, 1))), &no_start), "no start time was taken, so only the path counts");
+        assert!(!is_gone(&here(Some((100, 5))), &id), "the same process");
+        assert!(is_gone(&here(Some((200, 1))), &id), "another process under the same pid (a program started again, or another program): the one asked is gone");
+        assert!(is_gone(&here(Some((100, 6))), &id), "a microsecond apart is another process");
+        assert!(!is_gone(&here(None), &id), "no start time to read: nothing to tell it apart by, so not an exit");
     }
 
     #[cfg(target_os = "macos")]
@@ -3697,7 +3741,7 @@ mod tests {
         let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
         let pid = child.id() as i32;
         let id = ProcIdent::of(pid).expect("a running process has a path and a start time");
-        assert!(id.exe.ends_with("sleep") && id.start.is_some());
+        assert!(id.exe.ends_with("sleep"));
         assert!(!is_gone(&probe_pid(pid), &id));
         child.kill().unwrap();
         child.wait().unwrap();
@@ -3786,7 +3830,7 @@ mod tests {
         assert_eq!(id.pid, pid);
         // immediately before the request it is looked at again: a different identity at that pid is refused untouched...
         let mut other = id.clone();
-        other.start = Some((1, 1));
+        other.start = (1, 1);
         assert_eq!(terminate_checked(&other).unwrap_err(), ErrorCode::Conflict);
         let mut other = id.clone();
         other.exe = "/some/other/program".into();
@@ -3836,17 +3880,79 @@ mod tests {
         assert!(entries.iter().any(|e| e.name == "Finder" && e.pid == Some(1)), "the parser sees what the text says: {entries:?}");
         // Finder is really pid 320, so the forged one (pid 1) is not listed; the others are, with the pid of their own entry
         let pids = |n: &str| match n { "Evil" => Some(900), "Finder" => Some(320), "Real" => Some(500), _ => None };
-        let infos = app_infos_from(hostile, pids, None);
+        let infos = app_infos_from(hostile, pids, real_exes, None);
         assert_eq!(infos.iter().map(|i| (i.name.as_str(), i.pid)).collect::<Vec<_>>(), [("Evil", Some(900)), ("Real", Some(500))]);
         // a name with a control character is not an app name at all
         for bad in ["A\nB", "A\u{1b}B", "A\0B", "A\u{7f}"] {
             let list = format!(" 1) \"{bad}\" ASN:0x0-0x1: \n    bundleID=\"com.x\"\n    pid = 5 token=[x] type=\"Foreground\" flavor=3\n");
             assert!(parse_foreground_entries(&list).iter().all(|e| !e.name.chars().any(char::is_control)), "{bad:?}");
-            assert!(app_infos_from(&list, |_| Some(5), None).is_empty(), "{bad:?}");
+            assert!(app_infos_from(&list, |_| Some(5), real_exes, None).is_empty(), "{bad:?}");
         }
         // the name that closes its own quote and continues the header line
         let tricky = " 1) \"X\" ASN:0x0-0x9: \" ASN:0x0-0x1: \n    bundleID=\"com.x\"\n    pid = 5 token=[x] type=\"Foreground\" flavor=3\n";
-        assert_eq!(app_infos_from(tricky, |n| (n == "X").then_some(5), None).iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["X"]);
+        assert_eq!(app_infos_from(tricky, |n| (n == "X").then_some(5), real_exes, None).iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["X"]);
+    }
+
+    #[test]
+    fn an_entry_is_listed_only_if_its_own_paths_are_what_the_process_table_says_that_pid_runs() {
+        let entry = |name: &str, id: &str, bundle: Option<&str>, exe: Option<&str>, pid: i32| {
+            let mut t = format!(" 1) \"{name}\" ASN:0x0-0x1: \n    bundleID=\"{id}\"\n");
+            if let Some(b) = bundle { t.push_str(&format!("    bundle path=\"{b}\"\n")); }
+            if let Some(e) = exe { t.push_str(&format!("    executable path=\"{e}\"\n")); }
+            t.push_str(&format!("    pid = {pid} token=[x] type=\"Foreground\" flavor=3\n"));
+            t
+        };
+        let finder = "/System/Library/CoreServices/Finder.app";
+        let fexe = "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder";
+        let listed = |t: &str| app_infos_from(t, |n| (n == "Finder").then_some(320), real_exes, None).into_iter().map(|i| (i.name, i.bundle_id)).collect::<Vec<_>>();
+        // all three agree: listed, with the bundle id
+        assert_eq!(listed(&entry("Finder", "com.apple.finder", Some(finder), Some(fexe), 320)), [("Finder".to_string(), Some("com.apple.finder".to_string()))]);
+        // the right name and pid, but paths of another app (a forged entry for a real pid): dropped
+        assert!(listed(&entry("Finder", "com.apple.finder", Some("/Evil.app"), Some("/Evil.app/Contents/MacOS/Evil"), 320)).is_empty(), "both paths wrong");
+        assert!(listed(&entry("Finder", "com.apple.finder", Some(finder), Some("/Evil.app/Contents/MacOS/Evil"), 320)).is_empty(), "the executable is not the process's");
+        assert!(listed(&entry("Finder", "com.apple.finder", Some("/Evil.app"), Some(fexe), 320)).is_empty(), "the bundle is not around the process's executable");
+        assert!(listed(&entry("Finder", "com.apple.finder", Some("/System/Library/CoreServices/Fin"), Some(fexe), 320)).is_empty(), "a path prefix is not a bundle");
+        // a process that is not there is nothing to agree with
+        assert!(app_infos_from(&entry("Finder", "x", Some(finder), Some(fexe), 321), |_| Some(321), real_exes, None).is_empty());
+        // no path lines: still listed by name and pid, but the identifier is not shown, as nothing vouches for it
+        assert_eq!(listed(&entry("Finder", "com.apple.finder", None, None, 320)), [("Finder".to_string(), None)]);
+        assert_eq!(listed(&entry("Finder", "com.apple.finder", Some(finder), None, 320)), [("Finder".to_string(), Some("com.apple.finder".to_string()))]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_process_the_system_holds_responsible_is_in_the_chain_when_it_can_say() {
+        let me = std::process::id() as i32;
+        assert_eq!(responsible_pid(-5), None);
+        assert_eq!(responsible_pid(i32::MAX - 3), None);
+        match responsible_pid(me) {
+            // `None`: this system does not say (or this process is its own responsible one): nothing to add, and no failure
+            None => {}
+            Some(r) => {
+                assert!(r > 0 && r != me);
+                let chain = own_chain(&[]);
+                assert!(chain.iter().any(|p| p.pid == r), "responsible {r} is in {:?}", chain.iter().map(|p| p.pid).collect::<Vec<_>>());
+                // so is everything above it, and nothing twice
+                let mut pids: Vec<_> = chain.iter().map(|p| p.pid).collect();
+                pids.sort_unstable();
+                pids.dedup();
+                assert_eq!(pids.len(), chain.len());
+            }
+        }
+        // with answers of our own: a process the system says is responsible joins the chain, with what is above it, for this
+        // process and for a client's; where the system says nothing, nothing is added
+        let mut unrelated = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let mut client = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let (u, c) = (unrelated.id() as i32, client.id() as i32);
+        let plain = chain_with(&[client.id()], |_| None);
+        assert!(!plain.iter().any(|p| p.pid == u) && plain.iter().any(|p| p.pid == c));
+        let mine = std::process::id() as i32;
+        let with = chain_with(&[client.id()], |p| if p == mine { Some(u) } else { None });
+        assert!(with.iter().any(|p| p.pid == u), "this process's responsible process is protected");
+        let for_client = chain_with(&[client.id()], |p| if p == c { Some(u) } else { None });
+        assert!(for_client.iter().any(|p| p.pid == u), "so is the client's");
+        assert!(for_client.iter().filter(|p| p.pid == u).count() == 1);
+        for x in [&mut unrelated, &mut client] { let _ = x.kill(); let _ = x.wait(); }
     }
 
     #[cfg(target_os = "macos")]

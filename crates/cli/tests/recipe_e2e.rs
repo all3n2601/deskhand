@@ -617,3 +617,35 @@ fn a_hostile_file_name_cannot_put_an_escape_sequence_on_the_terminal() {
         out(&o)
     );
 }
+
+const QUITS: &str = "name = \"quits\"\ndescription = \"press, then quit\"\napp = \"TextEdit\"\n[[steps]]\ntool = \"press\"\nid = \"0.0\"\n[[steps]]\ntool = \"quit_app\"\n";
+
+#[test]
+fn a_recipe_that_quits_an_app_runs_only_with_allow_quit_and_a_dry_run_asks_nothing() {
+    let d = scratch("quit");
+    let dir = d.join("mine");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("quits.toml"), QUITS).unwrap();
+    let base = ["recipe", "run", "quits", "--fake", "--recipe-dir", dir.to_str().unwrap()];
+    // replay refuses a quit unless --risky allow, so a recipe must not be the road around that: refused, nothing ran
+    let o = deskhand(&d, &base);
+    assert_eq!(o.status.code(), Some(1), "{}{}", out(&o), err(&o));
+    assert!(err(&o).contains("--allow-quit") && err(&o).contains("quit_app") && out(&o).is_empty(), "{}", err(&o));
+    // under a daemon too (the flag is the person's, never the daemon's)
+    // a dry run only plans, and says that a real run needs the flag
+    let mut dry = base.to_vec();
+    dry.push("--dry-run");
+    let o = deskhand(&d, &dry);
+    assert!(o.status.success() && out(&o).contains("would ask TextEdit to quit"), "{}{}", out(&o), err(&o));
+    assert!(err(&o).contains("--allow-quit"), "{}", err(&o));
+    // with the flag it runs: the press ran and the app quit
+    let mut go = base.to_vec();
+    go.push("--allow-quit");
+    let o = deskhand(&d, &go);
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    assert!(out(&o).contains("quit_app"), "{}", out(&o));
+    // a recipe with no quit needs no flag
+    std::fs::write(dir.join("two.toml"), TWO_STEPS).unwrap();
+    let o = deskhand(&d, &["recipe", "run", "two", "--fake", "--param", "text=x", "--recipe-dir", dir.to_str().unwrap()]);
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+}
