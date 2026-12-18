@@ -1,10 +1,10 @@
 //! The daemon's end of the bridge: a socket that browser hosts connect to, and a per-browser
 //! connection that turns "ask the extension" into a blocking call with a timeout.
 use crate::site::SitePolicy;
-use deskhand_core::{ErrorCode, Event, EventKind, EventSink, Subscription};
+use deskhand_core::{ErrorCode, Event, EventKind, EventSink, Subscription, TabOwner};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use deskhand_rpc::{Listener, Stream};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -38,6 +38,15 @@ pub struct Tab {
 
 type Pending = Result<Value, String>;
 
+/// The tabs one session works in (wave2/browser). A tab it opened is `created`; a tab of the person's that it
+/// took over with `select_tab` is `adopted`. `current` is the one `tree` reads and keys and navigation go to.
+#[derive(Default)]
+struct Agent {
+    created: HashSet<i64>,
+    adopted: HashSet<i64>,
+    current: Option<i64>,
+}
+
 /// One connected browser.
 pub struct Conn {
     pub name: String,
@@ -49,6 +58,7 @@ pub struct Conn {
     tabs: Mutex<Vec<Tab>>,
     alive: AtomicBool,
     sites: SitePolicy,
+    agent: Mutex<HashMap<String, Agent>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|p| p.into_inner()) }
@@ -93,6 +103,72 @@ impl Conn {
     }
 
     pub fn sites(&self) -> &SitePolicy { &self.sites }
+
+    /// Send a command without waiting for the answer (which is then ignored): for cleanup while a lock is
+    /// held, where the browser being slow must not hold everything else up.
+    pub fn notify(&self, mut cmd: Value) {
+        if !self.alive() { return; }
+        cmd["id"] = json!(self.next.fetch_add(1, Ordering::SeqCst));
+        let _ = lock(&self.writer).write_all(format!("{cmd}\n").as_bytes());
+    }
+
+    // ---- wave2/browser: which tabs are each session's ----
+    // Keyed by session (the hub's session id; "" for an in-process engine with no sessions), so one agent
+    // cannot navigate, close, select or read through another agent's tabs.
+
+    /// Who opened `tab`, if it is one of `session`'s.
+    pub fn owner_of(&self, session: &str, tab: i64) -> Option<TabOwner> {
+        let a = lock(&self.agent);
+        let mine = a.get(session)?;
+        if mine.created.contains(&tab) { Some(TabOwner::Created) } else if mine.adopted.contains(&tab) { Some(TabOwner::Adopted) } else { None }
+    }
+
+    /// Whether some session other than `session` has `tab` as its own.
+    pub fn owned_by_other(&self, session: &str, tab: i64) -> bool {
+        lock(&self.agent).iter().any(|(s, t)| s != session && (t.created.contains(&tab) || t.adopted.contains(&tab)))
+    }
+
+    /// Record `tab` as `session`'s. A tab it created stays created even if it is selected later.
+    pub fn claim(&self, session: &str, tab: i64, owner: TabOwner) {
+        let mut a = lock(&self.agent);
+        let mine = a.entry(session.to_string()).or_default();
+        match owner {
+            TabOwner::Created => { mine.adopted.remove(&tab); mine.created.insert(tab); }
+            TabOwner::Adopted => if !mine.created.contains(&tab) { mine.adopted.insert(tab); },
+        }
+    }
+
+    /// Forget `tab` for `session` (closed, released, or reverted).
+    pub fn forget(&self, session: &str, tab: i64) {
+        let mut a = lock(&self.agent);
+        if let Some(mine) = a.get_mut(session) {
+            mine.created.remove(&tab);
+            mine.adopted.remove(&tab);
+            if mine.current == Some(tab) { mine.current = None; }
+        }
+    }
+
+    /// The tab `session` is working in, if one is chosen.
+    pub fn current_tab(&self, session: &str) -> Option<i64> { lock(&self.agent).get(session).and_then(|m| m.current) }
+
+    pub fn set_current(&self, session: &str, tab: i64) { lock(&self.agent).entry(session.to_string()).or_default().current = Some(tab); }
+
+    /// `session` no longer has a tab it is working in (its lease lapsed); the tabs stay its own.
+    pub fn clear_current(&self, session: &str) {
+        if let Some(mine) = lock(&self.agent).get_mut(session) { mine.current = None; }
+    }
+
+    /// Drop tabs the browser no longer has (the person closed them), so a reused id is never mistaken
+    /// for one of ours.
+    pub fn prune(&self, tabs: &[Tab]) {
+        let mut a = lock(&self.agent);
+        let live = |id: &i64| tabs.iter().any(|t| t.tab == *id);
+        for mine in a.values_mut() {
+            mine.created.retain(live);
+            mine.adopted.retain(live);
+            if mine.current.is_some_and(|c| !live(&c)) { mine.current = None; }
+        }
+    }
 
     /// The tab list as of the last `tabs()` call (what element ids in the last tree refer to).
     pub fn known_tabs(&self) -> Vec<Tab> { lock(&self.tabs).clone() }
@@ -245,6 +321,7 @@ impl BrowserBridge {
             tabs: Mutex::new(vec![]),
             alive: AtomicBool::new(true),
             sites: self.sites.clone(),
+            agent: Mutex::new(HashMap::new()),
         });
         // a newer connection replaces an older one for the same browser
         if let Some(old) = lock(&self.shared.browsers).insert(name.to_string(), Arc::clone(&conn)) {

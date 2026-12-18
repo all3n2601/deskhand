@@ -26,6 +26,23 @@
       <img src="data:," alt="Logo">
       <p>Some plain text that is not interactive.</p>
       <iframe srcdoc="<button>in a frame</button>"></iframe>
+      <!-- fill, select, hover and key fixtures -->
+      <form id="f2" onsubmit="window.log.push('f2-submit'); return false;">
+        <input id="revert" type="text" aria-label="Reverting field" value="orig">
+        <input id="revert-late" type="text" aria-label="Late reverting field" value="orig">
+        <input id="mail" type="email" aria-label="Mail field" value="">
+        <textarea id="area" aria-label="Notes area">old line 1&#10;old line 2</textarea>
+        <select id="dup" aria-label="Duplicates"><option value="a">Same</option><option value="b">Same</option><option value="c" disabled>Off</option><option value="d">Unique</option></select>
+        <select id="multi" multiple aria-label="Multi"><option>x</option><option>y</option></select>
+        <input id="news" type="checkbox" aria-label="Newsletter" checked>
+        <input id="blocked-box" type="checkbox" aria-label="Blocked box">
+        <input id="ra" type="radio" name="r" aria-label="Radio A"><input id="rb" type="radio" name="r" aria-label="Radio B" checked>
+        <input id="disabled-in" type="text" aria-label="Disabled field" value="d" disabled>
+        <div role="button" id="hov" aria-label="Hover target">hover me</div>
+        <input id="keys" type="text" aria-label="Key sink">
+        <input id="nokey" type="text" aria-label="Key refuser">
+        <input id="pw2" type="password" aria-label="Second password">
+      </form>
     </div></div>
   </main>
   <script>
@@ -33,6 +50,17 @@
     document.getElementById('submit').addEventListener('click', () => window.log.push('submit'));
     document.getElementById('name').addEventListener('input', e => window.log.push('name:' + e.target.value));
     document.getElementById('bio').addEventListener('change', () => window.log.push('bio-change'));
+    for (const id of ['revert']) document.getElementById(id).addEventListener('input', e => { e.target.value = 'orig'; });
+    document.getElementById('revert-late').addEventListener('input', e => { setTimeout(() => { e.target.value = 'orig'; }, 10); });
+    document.getElementById('blocked-box').addEventListener('click', e => e.preventDefault());
+    for (const id of ['dup', 'multi']) document.getElementById(id).addEventListener('change', e => window.log.push('sel:' + id + ':' + e.target.value));
+    document.getElementById('news').addEventListener('change', e => window.log.push('news:' + e.target.checked));
+    document.getElementById('mail').addEventListener('input', e => window.log.push('mail-input:' + e.inputType));
+    for (const t of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointermove', 'mousemove', 'click']) document.getElementById('hov').addEventListener(t, e => window.log.push('hov:' + t + ':' + e.isTrusted));
+    const flags = e => (e.ctrlKey ? 'c' : '') + (e.altKey ? 'a' : '') + (e.shiftKey ? 's' : '') + (e.metaKey ? 'm' : '');
+    for (const t of ['keydown', 'keypress', 'keyup']) document.getElementById('keys').addEventListener(t, e => window.log.push(t + ':' + e.key + ':' + e.code + ':' + e.keyCode + ':' + flags(e) + ':' + e.isTrusted));
+    for (const t of ['keydown', 'keypress', 'keyup']) document.getElementById('nokey').addEventListener(t, e => { window.log.push('nk-' + t + ':' + e.key); if (t === 'keydown') e.preventDefault(); });
+    for (const t of ['keydown', 'keypress', 'keyup']) document.getElementById('pw2').addEventListener(t, e => window.log.push('pw-' + t));
     document.getElementById('hidden-btn').addEventListener('click', () => window.log.push('HIDDEN CLICKED'));
   </script>
 </body></html>

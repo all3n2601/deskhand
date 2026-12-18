@@ -2,6 +2,7 @@
 mod api;
 mod capability;
 mod audit;
+mod browser;
 mod budget;
 mod clip;
 mod clock;
@@ -39,6 +40,7 @@ mod guard_tests;
 pub use api::Api;
 pub use clip::{clip_for_children, off_screen};
 pub use audit::{AuditRecord, AuditSink, MemoryLog, NewEntry};
+pub use browser::{origin_for_log, BrowserOp, TabInfo, TabOwner};
 pub use budget::{Budgets, Refusal, SessionBudget, TokenBucket};
 pub use delta::{diff, Gone, Moved, TreeDelta};
 pub use clock::{Clock, ManualClock, SystemClock};
@@ -216,6 +218,14 @@ pub trait Platform {
     /// can read the keyboard state without an event tap keeps a `StopDetector` and answers; the default
     /// never reports a stop, so a backend that cannot is unaffected.
     fn take_user_stop(&self) -> bool { false }
+    // ---- wave2/browser: which session is calling, for a backend that keeps per-session state (a browser's tabs) ----
+    /// The hub says which session the next call is for (`None`: no session, an in-process engine). A backend
+    /// with per-session state keys it by this. Default: nothing to do.
+    fn set_session(&self, _session: Option<&str>) {}
+    /// A session's lease on `app` lapsed or was released: forget what only a lease justified (a browser's
+    /// current tab). Default: nothing to do.
+    fn lease_ended(&self, _app: &str, _session: &str) {}
+    // ---- end wave2/browser ----
     /// Permission and environment checks for `deskhand doctor`.
     fn diagnostics(&self) -> Vec<Check> { vec![] }
     // --- app fingerprints: begin

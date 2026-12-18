@@ -21,7 +21,7 @@ Status: **have** = equivalent, **partial** = part of it, **missing** = nothing y
 | `list_displays` | yes | missing |  | R3.6 |
 | `right_click` | yes | partial | `click_at` with `button: right` (macOS; same rules; not yet checked live); `perform show_menu` opens an element's context menu through accessibility without a pointer | R1.3 |
 | `drag` | yes | partial | `drag` between two points or elements, in steps with the button held (macOS; same rules, both ends checked; not yet checked live; effect not read back) | R1.3 |
-| `set_value` | yes | have | `set_value`: replace and read back (macOS, Windows; Linux and the browser say unsupported) | R1.5 |
+| `set_value` | yes | have | `set_value`: replace and read back (macOS, Windows, and on a browser through the extension; Linux desktop says unsupported) | R1.5 |
 | `zoom` | yes | missing |  | R2.5 |
 | `hover` | yes | partial | `hover` moves the app's pointer to a point or element (macOS; same rules; not yet checked live; effect not read back) | R1.3 |
 | `point_at` | no | not planned | a visual pointer overlay; low value for task success | R7 (P3) |
@@ -32,31 +32,31 @@ Status: **have** = equivalent, **partial** = part of it, **missing** = nothing y
 | `clipboard_write` | yes | have | `clipboard_write`: off unless `--clipboard write` or `both`; read back and checked (macOS) | R3.7 |
 
 ## Browser tools
-Until these are built, `deskhand-mcp` stays the browser path (said in every doc). Our browser support today is the page tree, press and append on the current Chrome tab through the extension; Firefox and Zen are written but not verified in a real browser.
+Until these are built, `deskhand-mcp` stays the browser path (said in every doc). Our browser support today is, through the extension (no `debugger` permission, decision D2): the page tree, press, append, fill (replace, read back), select option, hover, press key and a picture of the visible tab, on the tab the agent opened or took over (or the one the person is on); tabs: list (`browser_tabs`), open, select, close, navigate, with every address checked against the site policy before and after redirects. Firefox and Zen are written but not verified in a real browser, and nothing here has been run in a signed-in everyday Chrome. The page agent (fill, select, hover, keys) is tested in a real headless Chromium; the tab commands and the picture are tested against a fake `chrome` object and a fake extension, not yet in a browser with the extension loaded.
 
 | Munim tool | deskhand-mcp | deskhand status | What we have | Roadmap |
 |---|---|---|---|---|
-| `browser_open_tab` | yes | missing |  | R6.1 |
-| `browser_list_tabs` | yes | missing |  | R6.1 |
+| `browser_open_tab` | yes | have | `browser_open_tab`: background tab, address checked before and after redirects, closed when the agent disconnects (extension) | R6.1 |
+| `browser_list_tabs` | yes | have | ours is `browser_tabs`: id, title, address, active, yours; forbidden tabs by id only | R6.1 |
 | `browser_use_tab` | yes | missing |  | R6.1 |
 | `browser_release_tab` | yes | missing |  | R6.1 |
-| `browser_select_tab` | yes | missing |  | R6.1 |
-| `browser_close_tab` | yes | missing |  | R6.1 |
+| `browser_select_tab` | yes | have | `browser_select_tab`: shows the tab and takes it over (released, not closed, at disconnect); forbidden sites refused | R6.1 |
+| `browser_close_tab` | yes | have | `browser_close_tab`: only tabs the agent opened or took over | R6.1 |
 | `browser_snapshot` | yes | partial | `read_tree` on the current Chrome page | R6.2 |
 | `browser_read` | yes | partial | `read_tree` on the current Chrome page | R6.2 |
-| `browser_screenshot` | yes | missing |  | R6.2 |
+| `browser_screenshot` | yes | partial | `browser_screenshot`: the visible tab only (`captureVisibleTab`, no new permission); no element or full-page capture | R6.2 |
 | `browser_page_errors` | yes | missing |  | R6.3 |
 | `browser_click` | yes | partial | `press` on the current Chrome page | R6.3 |
-| `browser_hover` | yes | missing |  | R6.3 |
+| `browser_hover` | yes | partial | `browser_hover`: synthetic pointer and mouse events (CSS `:hover` does not change) | R6.3 |
 | `browser_type` | yes | partial | `append_text` on the current Chrome page | R6.3 |
-| `browser_fill` | yes | partial | `append_text` only (no replace in the browser) | R6.3 |
-| `browser_select_option` | yes | missing |  | R6.3 |
+| `browser_fill` | yes | partial | `browser_fill`: replace and read back (text, textarea, rich text, checkbox); one field per call, no form snapshot, no frames | R6.3 |
+| `browser_select_option` | yes | have | `browser_select_option`: by label or value, read back; single select only | R6.3 |
 | `browser_upload_file` | yes | missing |  | R6.3 |
 | `browser_request_credentials` | yes | missing |  | R6.4 |
-| `browser_press_key` | yes | missing |  | R6.3 |
+| `browser_press_key` | yes | partial | `browser_press_key`: synthetic keydown, keypress, keyup (isTrusted false): handlers run, typing, Tab focus and Enter submit do not happen | R6.3 |
 | `browser_handle_dialog` | yes | missing |  | R6.3 |
 | `browser_close_all_tabs` | yes | missing |  | R6.1 |
-| `browser_navigate` | yes | missing |  | R6.1 |
+| `browser_navigate` | yes | have | `browser_navigate`: an agent tab, address checked before and after redirects (a forbidden landing blanks the tab) | R6.1 |
 
 **Tally against Munim's 42:** 10 have, 13 partial, 18 missing, 1 not planned.
 

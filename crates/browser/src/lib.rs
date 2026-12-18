@@ -10,6 +10,7 @@
 //! The element tree, actions and events look exactly like the desktop backends' (same `Node`,
 //! `Action`, `Event`), so policy, leases, audit, MCP and the eval harness work on web pages unchanged.
 pub mod bridge;
+pub mod domkey;
 pub mod host;
 pub mod install;
 mod platform;

@@ -3,7 +3,7 @@
 // click / append on elements by id. Ids are child-index paths in the most recent snapshot.
 //
 // Rules this file enforces on purpose:
-//  - password fields are never read and never written
+//  - password fields are never read and never written (fill, select and key presses all refuse them)
 //  - hidden elements (display:none, visibility:hidden, hidden, aria-hidden) are invisible to the agent
 //  - every write is read back; `verified` says whether the page actually took it
 (() => {
@@ -185,6 +185,129 @@
     return { ok: { before, after, verified: after === want } };
   }
 
+
+  // ---- fill, select, hover, focus, key ------------------------------------
+  // Everything here is a synthetic event: `isTrusted` is false. Page handlers run; the browser's own
+  // default actions for trusted input (typing a character, Tab moving focus, Enter submitting a form,
+  // CSS :hover) do not. Values are written the way frameworks expect (native setter, then input and
+  // change events) and every write is read back, once now and once after the page has had a moment to
+  // react, so a controlled input that reverts the value is reported as not verified.
+  const TEXT_TYPES = ["text", "email", "search", "url", "tel", "number", ""];
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const SETTLE_MS = 50;
+
+  function writeValue(el, value) {
+    const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value")?.set;
+    if (setter) setter.call(el, value); else el.value = value;
+  }
+
+  async function toggle(el, type, want) {
+    const w = want.trim().toLowerCase();
+    if (w !== "true" && w !== "false") return { err: "invalid_input" };
+    const desired = w === "true";
+    if (type === "radio" && !desired) return { err: "unsupported" }; // a radio is unchecked by choosing another
+    const before = String(el.checked);
+    if (el.checked !== desired) el.click(); // a real click: toggles, fires input and change, honours preventDefault
+    await sleep(SETTLE_MS);
+    const after = String(el.checked);
+    return { ok: { before, after, verified: after === String(desired), kind: type } };
+  }
+
+  async function selectOption(el, want) {
+    if (el.multiple) return { err: "unsupported" };
+    const norm = (t) => clean(t);
+    let hits = [...el.options].filter((o) => norm(o.label || o.textContent) === norm(want));
+    if (hits.length === 0) hits = [...el.options].filter((o) => o.value === want);
+    if (hits.length !== 1) return { err: "invalid_input" }; // no such option, or more than one by that name
+    const opt = hits[0];
+    if (opt.disabled) return { err: "unsupported" };
+    const label = () => norm(el.selectedOptions?.[0]?.label || el.selectedOptions?.[0]?.textContent);
+    const before = label();
+    opt.selected = true;
+    el.selectedIndex = opt.index;
+    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    await sleep(SETTLE_MS);
+    return { ok: { before, after: label(), verified: el.selectedIndex === opt.index, kind: "select" } };
+  }
+
+  async function set(id, want) {
+    const el = live(id);
+    if (!el) return { err: "not_found" };
+    if (isPassword(el)) return { err: "unsupported" }; // secrets go through human-in-the-loop, not the model
+    if (el.disabled || el.readOnly) return { err: "unsupported" };
+    const tag = el.tagName;
+    const type = (el.getAttribute("type") || "").toLowerCase();
+    if (tag === "SELECT") return selectOption(el, want);
+    if (tag === "INPUT" && (type === "checkbox" || type === "radio")) return toggle(el, type, want);
+    const field = tag === "TEXTAREA" || (tag === "INPUT" && TEXT_TYPES.includes(type));
+    if (!field && !isEditable(el)) return { err: "unsupported" };
+    const read = () => (field ? el.value : el.textContent ?? "");
+    const before = read();
+    if (field) writeValue(el, want); else el.textContent = want;
+    el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertReplacementText", data: want }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    const now = read();
+    await sleep(SETTLE_MS);
+    const after = read();
+    return { ok: { before, after, verified: now === want && after === want, kind: field ? (tag === "TEXTAREA" ? "textarea" : "text") : "rich text" } };
+  }
+
+  function hover(id) {
+    const el = live(id);
+    if (!el) return { err: "not_found" };
+    const r = el.getBoundingClientRect();
+    const at = { clientX: Math.round(r.left + r.width / 2), clientY: Math.round(r.top + r.height / 2), view: window, composed: true };
+    // enter events do not bubble, as in a browser
+    for (const type of ["pointerover", "pointerenter", "mouseover", "mouseenter", "pointermove", "mousemove"]) {
+      const init = { ...at, bubbles: !type.endsWith("enter"), cancelable: true };
+      el.dispatchEvent(type.startsWith("pointer") ? new PointerEvent(type, { ...init, pointerType: "mouse", isPrimary: true }) : new MouseEvent(type, init));
+    }
+    return { ok: {} };
+  }
+
+  const activeLeaf = () => {
+    let a = document.activeElement;
+    while (a?.shadowRoot?.activeElement) a = a.shadowRoot.activeElement; // open shadow roots only
+    return a;
+  };
+
+  function focus(id) {
+    const el = live(id);
+    if (!el) return { err: "not_found" };
+    el.focus({ preventScroll: true });
+    return { ok: { verified: activeLeaf() === el } };
+  }
+
+  function scrollTo(id) {
+    const el = live(id);
+    if (!el) return { err: "not_found" };
+    el.scrollIntoView({ block: "center", inline: "nearest" });
+    return { ok: { verified: false } };
+  }
+
+  // k: { key, code, key_code, ctrl, alt, shift, meta }, built by the daemon from a validated chord.
+  function press(k, textKey) {
+    if (typeof k.key !== "string" || !k.key) return { err: "invalid_input" };
+    const el = activeLeaf() ?? document.body;
+    if (isPassword(el) && textKey) return { err: "unsupported" }; // never put a character into a password field
+    const init = { key: k.key, code: k.code, keyCode: k.key_code, which: k.key_code, ctrlKey: !!k.ctrl, altKey: !!k.alt, shiftKey: !!k.shift, metaKey: !!k.meta,
+      bubbles: true, cancelable: true, composed: true, view: window };
+    const down = new KeyboardEvent("keydown", init);
+    el.dispatchEvent(down);
+    let prevented = down.defaultPrevented;
+    const prints = (k.key.length === 1 && !k.ctrl && !k.meta) || k.key === "Enter";
+    if (!prevented && prints) {
+      const code = k.key === "Enter" ? 13 : k.key.charCodeAt(0);
+      const kp = new KeyboardEvent("keypress", { ...init, charCode: code, keyCode: code, which: code });
+      el.dispatchEvent(kp);
+      prevented = kp.defaultPrevented;
+    }
+    el.dispatchEvent(new KeyboardEvent("keyup", init));
+    const role = roleOf(el);
+    return { ok: { default_prevented: prevented, target: `${role ?? el.tagName.toLowerCase()} ${role ? nameOf(el) : ""}`.trim() } };
+  }
+
   // ---- events -------------------------------------------------------------
   let watching = false;
   const send = (event) => { try { api.runtime.sendMessage({ type: "deskhand-event", event, url: location.href }); } catch (_) { /* extension reloaded */ } };
@@ -232,6 +355,11 @@
         case "snapshot": return { ok: snapshot() };
         case "click": return click(String(cmd.el));
         case "append": return append(String(cmd.el), String(cmd.text ?? ""));
+        case "set": return set(String(cmd.el), String(cmd.value ?? ""));
+        case "hover": return hover(String(cmd.el));
+        case "focus": return focus(String(cmd.el));
+        case "scroll": return scrollTo(String(cmd.el));
+        case "key": return press(cmd.key ?? {}, cmd.text_key === true);
         case "watch": return watch(cmd.on === true);
         default: return { err: "unsupported" };
       }

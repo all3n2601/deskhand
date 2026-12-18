@@ -36,7 +36,26 @@ pub fn host_of(url: &str) -> Option<String> {
         && !host.starts_with(['.', '-'])
         && host.split('.').all(|l| !l.is_empty())
         && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
-    ok.then_some(host)
+    if !ok || (ends_in_number(&host) && !is_plain_ipv4(&host)) {
+        return None;
+    }
+    Some(host)
+}
+
+/// A browser reads a host whose last label is a number (`2130706433`, `127.1`, `0x7f.1`) as an IPv4
+/// address and turns it into `a.b.c.d`; a policy that compares the text would then see a different name
+/// from the one the browser connects to.
+fn ends_in_number(host: &str) -> bool {
+    let last = host.rsplit('.').next().unwrap_or("");
+    let hex = last.strip_prefix("0x").or_else(|| last.strip_prefix("0X"));
+    last.bytes().all(|b| b.is_ascii_digit()) || hex.is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Exactly four decimal parts, 0 to 255, no leading zeros (`010` is octal to a browser): the one spelling
+/// that means the same to us and to the browser.
+fn is_plain_ipv4(host: &str) -> bool {
+    let parts: Vec<&str> = host.split('.').collect();
+    parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit()) && (*p == "0" || !p.starts_with('0')) && p.parse::<u16>().is_ok_and(|n| n <= 255))
 }
 
 fn matches(host: &str, entry: &str) -> bool {
@@ -102,6 +121,67 @@ mod tests {
                   "https://example.com\n.evil.com/", "https://exam\u{0}ple.com/", "https://-bad.com/", "https://a..b/",
                   "https://example.com:port/", "https://ex_ample.com/", "https://exämple.com/", "HTTPS://example.com/"] {
             assert_eq!(host_of(u), None, "{u:?}");
+        }
+    }
+
+    #[test]
+    fn hosts_a_browser_would_read_as_an_ip_address_must_be_spelled_plainly() {
+        let h = |u: &str| host_of(u);
+        assert_eq!(h("http://127.0.0.1/"), Some("127.0.0.1".into()));
+        assert_eq!(h("http://255.255.255.255:80/"), Some("255.255.255.255".into()));
+        for u in ["http://2130706433/", "http://127.1/", "http://0x7f.0.0.1/", "http://0x7f000001/", "http://017700000001/", "http://127.0.0.01/",
+                  "http://256.1.1.1/", "http://1.2.3/", "http://1.2.3.4.5/", "http://example.123/", "http://a.0x1/"] {
+            assert_eq!(h(u), None, "{u}: a browser would connect to a different name than the text says");
+        }
+        assert_eq!(h("http://1.2.3.4./"), Some("1.2.3.4".into()), "trailing dot");
+        assert_eq!(h("http://123.example.com/"), Some("123.example.com".into()), "a number that is not the last label is a name");
+        assert_eq!(h("http://x1.2/"), None);
+    }
+
+    #[test]
+    fn a_deny_entry_for_an_address_cannot_be_dodged_by_another_spelling() {
+        let p = SitePolicy::new(None, vec!["127.0.0.1".into()]);
+        assert!(!p.allows_url("http://127.0.0.1/"));
+        for u in ["http://2130706433/", "http://0x7f.1/", "http://127.1/", "http://0177.0.0.1/"] {
+            assert!(!p.allows_url(u), "{u}");
+        }
+    }
+
+    #[test]
+    fn look_alike_hosts_never_match_an_allowed_site() {
+        let p = SitePolicy::new(Some(vec!["example.com".into()]), vec![]);
+        for u in [
+            "https://example.com.evil.net/",            // the allowed name is only a prefix
+            "https://evil.net/example.com",             // ... or only in the path
+            "https://evil.net?example.com",
+            "https://evil.net#.example.com/",
+            "https://example.com@evil.net/",            // userinfo that looks like the host
+            "https://example.com:443@evil.net/",
+            "https://example.com:pw@evil.net:8443/x",
+            "https://example.com%2f@evil.net/",
+            "https://xn--exmple-cua.com/",              // punycode look-alike (xn-- label)
+            "https://example.com.xn--p1ai/",
+            "https://exampIe.com/",                     // capital i for l
+            "https://example-com.evil.net/",
+            "https://exampleXcom/",
+            "https://evil.net\\@example.com/",
+        ] {
+            assert!(!p.allows_url(u), "{u} must not match example.com");
+        }
+        for u in [
+            "https://example.com/",
+            "https://example.com:8443/x",
+            "https://example.com./",                    // trailing dot is the same host
+            "https://EXAMPLE.com/",
+            "https://login:pw@example.com/",            // userinfo in front of the real host
+            "https://sub.example.com/",
+            "https://example.com?x=@evil.net",
+            "https://example.com#@evil.net",
+            "https://example.com\\@evil.net/",          // a browser ends the host at the backslash
+            "https://example.com\\.evil.net/",          // ... so this is example.com with a odd path
+            "https://example.com./.evil.net@evil.net/",  // the '@' is in the path
+        ] {
+            assert!(p.allows_url(u), "{u} is example.com");
         }
     }
 
