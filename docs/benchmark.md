@@ -42,7 +42,7 @@ The first version of the shim wrote into the wrong window here too; the benchmar
 ## What this says
 - **Reads:** on this Finder state the compatibility-mode read is now a little smaller (3.0 KB against 3.2 KB) and faster (15 ms against 20 ms) than deskhand-mcp's; the native read is 3.7 KB because it keeps path ids and the `AX` role prefix, which are longer than `eN` ids. This is one app in one state: other apps (web views, big tables) may still differ, and we do not do what they do for dialogs and sheets (list only the dialog's controls) or OCR for apps with an empty tree. What closed the gap: no `ps` or `lsappinfo` subprocesses, one batched Accessibility call per element, not reading closed menus, folding list rows onto one line and leaving out what is scrolled out of view.
 - **Writes:** about 5x faster than deskhand-mcp here. Ours sets the value through accessibility and reads it back; theirs sends keystrokes and warns when the value did not change. Both verified, neither moved focus.
-- **Schema size is not like for like.** deskhand-mcp advertises 56 tools (about 22K tokens); we advertise 4 or 8 because we do far less (no pointer input, screenshots, browser tabs, key presses or menus). Our own schema grew from 4,197 B to 5,693 B with `set_value`, `query`, `include_menus` and `return_state`.
+- **Schema size is not like for like.** deskhand-mcp advertises 56 tools (about 22K tokens); we advertise 4 or 8 because we do far less (no pointer input, screenshots, browser tabs, key presses or menus). Our own schema grew from 4,197 B to 5,693 B with `set_value`, `query`, `include_menus` and `return_state`; with 38 tools it reached 45,201 B and was cut back to 31,109 B (see below).
 - **Stale ids:** with self-heal now the default for `mcp` and `daemon`, a shifted UI is handled by re-finding the element (same role, title and ancestors) or refusing, instead of acting on whatever sits at the old id. `--no-self-heal` restores the old behaviour.
 - deskhand-mcp did not write to the wrong place. It reported success with a warning and wrote nothing.
 
@@ -70,6 +70,16 @@ Run with `python3 bench/bench2.py --munim <binary> --mcp <deskhand-mcp binary> -
 - Munim's and deskhand-mcp's outputs are byte-identical here, which fits the second being a fork of the first.
 
 **Not measured:** 20,000 files, anything but Finder and TextEdit, a real tokenizer, task success, a quiet machine. One machine, one afternoon.
+
+## Tool-list size after the trim (2026-12-17)
+Every session pays for `tools/list` in tokens, so it was cut by 31% with no tool, argument, type, enum or required list removed. Measured as the benchmark does (`json.dumps(tools, separators=(",", ":"))` over the `tools` array, UTF-8 bytes; tokens are about bytes / 4, no tokenizer was run), from the committed snapshot `crates/mcp/tests/snapshots/tools.native.json`, which a test keeps equal to the real list:
+
+| | Munim 0.18.0 | deskhand-mcp | ours, before the trim | **ours now** |
+|---|---|---|---|---|
+| Tools | 42 | 56 | 38 | 38 |
+| `tools/list` size | 75,135 B | 91,006 B | 45,201 B (about 11,300 tokens) | **31,109 B (about 7,800 tokens)** |
+
+How: the arguments every acting tool repeats (`return_state`, `state_mode`, `settle_ms`, `expect`, `dry_run`, `app`, `id`) are written once, in a few words, in `crates/mcp/src/schema.rs`, and explained once in the server instructions and in [tools.md](tools.md); each description keeps what a model needs to choose and call the tool, and every refusal and safety sentence. Honest accounting: the instructions are sent once per session and grew from 573 B to 1,951 B, so a session saves about 12.7 KB net, not 14.1 KB. Our `read_tree` of the fixed fixture in `size_guards.rs` is unchanged at 2,255 B in 58 lines (a `version N` line, and a `-- hint:` on the root line only for apps with a known quirk). Munim's and deskhand-mcp's figures are from the runs above and were not re-measured. The tool list is not like for like with theirs: tools differ.
 
 ## Not measured
 - The Munim engine named in PLAN.md. Only deskhand-mcp was run.

@@ -9,6 +9,7 @@ mod browser_tools;
 mod conditions;
 mod legacy;
 mod protocol;
+mod schema;
 mod tools;
 
 pub use backend::{Backend, Legacy, Local};
