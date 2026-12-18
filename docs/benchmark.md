@@ -71,6 +71,20 @@ Run with `python3 bench/bench2.py --munim <binary> --mcp <deskhand-mcp binary> -
 
 **Not measured:** 20,000 files, anything but Finder and TextEdit, a real tokenizer, task success, a quiet machine. One machine, one afternoon.
 
+## Against Munim Computer Use 0.18.0, third run, after the shorter read format (2026-12-18, evening)
+Same method and harness (`bench/bench2.py`, warm servers, shuffled order, median of 12), same Munim release, current `main` (44 native tools), one real Finder window open, nothing else of the person's in the way. Load average 4.6 before and 3.5 after. Raw numbers: `bench/results4.json`. The Swift `deskhand-mcp` binary was not available on this machine, so the harness's third column ran our own `--legacy-names` mode through a wrapper and is not a `deskhand-mcp` number; it is left out of the table.
+
+| | Munim 0.18.0 | engine, native tools |
+|---|---|---|
+| tools / `tools/list` bytes | 42 / 75,135 | **44 / 36,497** |
+| start-up | 419 ms | **10 ms** |
+| Finder, one window, 100 / 1,000 / 5,000 files: median ms | 27.6 / 28.5 / 35.5 | **20.6 / 22.1 / 28.8** |
+| Finder read, bytes | 4,624 to 4,629 | **3,754 to 3,762** (19% smaller) |
+| Finder read, lines | 91 | 89 |
+| TextEdit write | 2.5 ms, **5 of 12 landed** | 44.9 ms, **12 of 12 verified** |
+
+What changed since the second run: the one row we lost, native read size (5,290 B against his 4,624 B), is now a win by 19% on a real Finder window; the fixture estimate in the previous section (3,862 B) was within 3% of the real figure. Reads are 25% faster at 100 files and 19% faster at 5,000. Munim's TextEdit write is fast because most of his writes did not land (5 of 12), which is the same pattern as in the second run; ours verifies every write by reading it back, and the 45 ms is that read-back. Not measured: task success, a real tokenizer, apps other than Finder and TextEdit.
+
 ## Against Munim Computer Use 0.18.0 again, after the feature work (2026-12-18)
 Same method as above (`bench/bench2.py`, his folder-of-N-files method, warm servers, shuffled order, median of 12), same Munim release, run on the current `main` with its 42 native tools. The machine was busy with the person's own apps: load average 9.4 before and 7.4 after (it was about 4 in the first run), so every number carries more noise than before and the margins matter more than the digits. Raw numbers: `bench/results3.json`.
 
