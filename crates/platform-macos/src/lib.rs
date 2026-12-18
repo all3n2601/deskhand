@@ -1197,7 +1197,7 @@ fn clipboard_capability(req: &Capability) -> Result<CapResult, ErrorCode> {
             if back == *text { Ok(CapResult::Done { summary: format!("copied {} characters; read back and matches", text.chars().count()), verified: true }) }
             else { Err(ErrorCode::VerifyFailed) }
         }
-        Capability::Screenshot { .. } | Capability::MenuList { .. } => Err(ErrorCode::Unsupported),
+        Capability::Screenshot { .. } | Capability::MenuList { .. } | Capability::Browser { .. } => Err(ErrorCode::Unsupported), // Browser: wave2/browser
     }
 }
 

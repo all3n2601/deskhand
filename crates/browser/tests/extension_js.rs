@@ -24,3 +24,11 @@ fn the_page_agent_works_in_a_real_browser() {
         _ => panic!("{}", String::from_utf8_lossy(&o.stdout)),
     }
 }
+
+/// The service worker against a fake `chrome` (no browser needed, only Node): tab ownership, what is
+/// reported after a redirect, and what is closed when the daemon goes away.
+#[test]
+fn the_service_worker_only_touches_tabs_it_was_given_and_cleans_up() {
+    let Some(o) = node("extension/test/background.mjs") else { eprintln!("SKIPPED: node is not installed"); return };
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+}

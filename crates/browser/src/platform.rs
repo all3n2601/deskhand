@@ -1,6 +1,8 @@
 use crate::bridge::{BrowserBridge, Conn, Tab};
+use crate::domkey::dom_key;
 use deskhand_core::{
-    parse_path, snippet, Action, Check, ElementId, ErrorCode, EventSink, Node, Outcome, Platform, Subscription,
+    parse_chord, parse_path, quote_title, snippet, Action, BrowserOp, CapResult, Capability, Check, ElementId, ErrorCode, EventSink, Image, Node, Outcome,
+    Platform, Pointer, Spot, Subscription, TabInfo, TabOwner, Verb,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -13,10 +15,14 @@ use std::sync::Arc;
 /// change, read again.
 pub struct BrowserPlatform {
     bridge: BrowserBridge,
+    /// The hub session the current call is for (see `Platform::set_session`); "" with no hub.
+    session: std::sync::Mutex<String>,
 }
 
 impl BrowserPlatform {
-    pub fn new(bridge: BrowserBridge) -> Self { Self { bridge } }
+    pub fn new(bridge: BrowserBridge) -> Self { Self { bridge, session: std::sync::Mutex::new(String::new()) } }
+
+    fn session(&self) -> String { self.session.lock().unwrap_or_else(|p| p.into_inner()).clone() }
 
     pub fn handles(&self, app: &str) -> bool { self.bridge.get(app).is_some() }
 
@@ -38,8 +44,10 @@ fn split_id(id: &str) -> Result<(usize, String), ErrorCode> {
 /// The tab an id refers to, re-checked right now: it must still exist, still be on the page the
 /// ids were read from, and that page must be allowed. (The extension checks the address again at
 /// the moment it acts, so the page we checked is the page that gets the action.)
-fn tab_for(conn: &Conn, index: usize) -> Result<Tab, ErrorCode> {
+fn tab_for(conn: &Conn, session: &str, index: usize) -> Result<Tab, ErrorCode> {
     let known = conn.known_tabs().get(index).cloned().ok_or(ErrorCode::NotFound)?; // never read, or the list changed
+    // wave2/browser: whatever way an id got here, a tab another session owns is not this session's to act on
+    if conn.owned_by_other(session, known.tab) { return Err(ErrorCode::NotFound); }
     let now = conn.fetch_tabs()?.into_iter().find(|t| t.tab == known.tab).ok_or(ErrorCode::NotFound)?;
     if !conn.sites().allows_url(&now.url) {
         return Err(ErrorCode::PolicyBlocked);
@@ -54,6 +62,11 @@ impl Platform for BrowserPlatform {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
         let conn = self.conn(app)?;
         let tabs = conn.tabs()?;
+        conn.prune(&tabs);
+        // the tab the agent chose (opened or selected) if it still exists, else the one the person is looking at
+        let session = self.session();
+        // the person's active tab is the fallback, unless another session owns it: then nothing is read for this one
+        let reading = conn.current_tab(&session).or_else(|| tabs.iter().find(|t| t.active && !conn.owned_by_other(&session, t.tab)).map(|t| t.tab));
         let mut root = Node::new("", "AXApplication").with_title(app);
         for t in &tabs {
             // A tab the site policy forbids is shown as a placeholder: no title, no address, no content.
@@ -62,7 +75,7 @@ impl Platform for BrowserPlatform {
                 continue;
             }
             let mut area = Node::new("", "AXWebArea").with_title(&t.title).with_value(&t.url);
-            if t.active {
+            if Some(t.tab) == reading {
                 let snap = conn.call(json!({"cmd": "snapshot", "tab": t.tab}))?;
                 let page: Node = serde_json::from_value(snap).map_err(|_| ErrorCode::Unavailable)?;
                 // The tab may have navigated between the list and the snapshot: judge the page we actually read.
@@ -83,16 +96,20 @@ impl Platform for BrowserPlatform {
         match action {
             Action::Click(ElementId(id)) => {
                 let (i, el) = split_id(id)?;
-                let tab = tab_for(&conn, i)?;
+                let tab = tab_for(&conn, &self.session(), i)?;
                 conn.call(json!({"cmd": "click", "tab": tab.tab, "el": el, "expect_url": tab.url}))?;
                 // a click's effect (navigation, a dialog, a toggle) is not generically readable back
                 Ok(Outcome::new(format!("clicked {id}; effect not read back"), false))
             }
-            // the extension has an append command only; replacing would be an approximation
-            Action::SetValue(..) | Action::Perform(..) | Action::TypeText(_) | Action::Key(_) | Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo | Action::Pointer(_) => Err(ErrorCode::Unsupported),
+            // wave2/browser: fill (replace, verified), a key press, focus and hover; the rest has no meaning in a page
+            Action::SetValue(ElementId(id), text) => set_value(&conn, &self.session(), id, text),
+            Action::Key(spec) => press_key(&conn, &self.session(), spec),
+            Action::Perform(ElementId(id), verb) => perform(&conn, &self.session(), id, verb),
+            Action::Pointer(Pointer::Hover { at: Spot::Element(ElementId(id)) }) => hover(&conn, &self.session(), id),
+            Action::Pointer(_) | Action::TypeText(_) | Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo => Err(ErrorCode::Unsupported),
             Action::AppendText(ElementId(id), text) => {
                 let (i, el) = split_id(id)?;
-                let tab = tab_for(&conn, i)?;
+                let tab = tab_for(&conn, &self.session(), i)?;
                 let r = conn.call(json!({"cmd": "append", "tab": tab.tab, "el": el, "text": text, "expect_url": tab.url}))?;
                 let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
                 if r.get("verified").and_then(Value::as_bool) != Some(true) {
@@ -105,6 +122,21 @@ impl Platform for BrowserPlatform {
 
     fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
         self.conn(app)?.subscribe(sink)
+    }
+
+    fn set_session(&self, session: Option<&str>) {
+        *self.session.lock().unwrap_or_else(|p| p.into_inner()) = session.unwrap_or_default().to_string();
+    }
+
+    fn lease_ended(&self, app: &str, session: &str) {
+        if let Some(conn) = self.bridge.get(app) { conn.clear_current(session); }
+    }
+
+    fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
+        match req {
+            Capability::Browser { app, op } => browser_op(&*self.conn(app)?, &self.session(), op),
+            _ => Err(ErrorCode::Unsupported),
+        }
     }
 
     fn diagnostics(&self) -> Vec<Check> {
@@ -141,6 +173,22 @@ impl<P: Platform> Platform for Composite<P> {
         if self.browser.handles(app) { self.browser.subscribe(app, sink) } else { self.inner.subscribe(app, sink) }
     }
 
+    // wave2/browser: tab requests go to the extension; clipboard, window screenshots and menus stay with the
+    // desktop backend (they were not forwarded at all before, so a daemon with the bridge on had none of them)
+    fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
+        match req {
+            Capability::Browser { .. } => self.browser.capability(req),
+            _ => self.inner.capability(req),
+        }
+    }
+
+    // the person's Escape-twice stop is read from the desktop backend: without this a daemon that has the
+    // bridge on could never be stopped, and now it can open, close and navigate tabs
+    fn take_user_stop(&self) -> bool { self.inner.take_user_stop() }
+
+    fn set_session(&self, session: Option<&str>) { self.browser.set_session(session); self.inner.set_session(session); }
+    fn lease_ended(&self, app: &str, session: &str) { self.browser.lease_ended(app, session); self.inner.lease_ended(app, session); }
+
     fn frontmost(&self) -> Option<String> { self.inner.frontmost() }
 
     fn diagnostics(&self) -> Vec<Check> {
@@ -148,6 +196,187 @@ impl<P: Platform> Platform for Composite<P> {
         d.extend(self.browser.diagnostics());
         d
     }
+}
+
+// ---- wave2/browser: forms, keys, hover, tabs, navigation, the visible page ----
+
+/// The longest text one fill may carry: the native-messaging channel to the extension is limited to 1 MiB.
+const MAX_FILL_CHARS: usize = 100_000;
+/// The biggest picture accepted from the extension (base64 text), which is allowed 16 MiB per message.
+const MAX_PICTURE_B64: usize = 12 << 20;
+const MAX_URL_BYTES: usize = 8192;
+
+fn str_of(r: &Value, k: &str) -> String { r.get(k).and_then(Value::as_str).unwrap_or_default().to_string() }
+
+/// Replace a field's value (text, textarea, rich text, a checkbox as "true"/"false", a select by its
+/// visible label or value) and read it back. Password fields are refused by the page agent.
+fn set_value(conn: &Conn, session: &str, id: &str, text: &str) -> Result<Outcome, ErrorCode> {
+    if text.chars().count() > MAX_FILL_CHARS { return Err(ErrorCode::InvalidInput); }
+    let (i, el) = split_id(id)?;
+    let tab = tab_for(conn, session, i)?;
+    let r = conn.call(json!({"cmd": "set", "tab": tab.tab, "el": el, "value": text, "expect_url": tab.url}))?;
+    if r.get("verified").and_then(Value::as_bool) != Some(true) {
+        return Err(ErrorCode::VerifyFailed);
+    }
+    let kind = str_of(&r, "kind");
+    Ok(Outcome::new(format!("set {id} ({}); verified", if kind.is_empty() { "field" } else { &kind }), true).with_diff(snippet(&str_of(&r, "before"), 200), snippet(&str_of(&r, "after"), 200)))
+}
+
+/// The tab keys and similar go to: the one the agent chose, else the one the person is looking at; its
+/// address read fresh and judged now. Returns the tab and the address that was judged.
+fn working_tab(conn: &Conn, session: &str) -> Result<Tab, ErrorCode> {
+    let tabs = conn.fetch_tabs()?;
+    let t = conn.current_tab(session).and_then(|c| tabs.iter().find(|t| t.tab == c)).or_else(|| tabs.iter().find(|t| t.active && !conn.owned_by_other(session, t.tab))).cloned().ok_or(ErrorCode::NotFound)?;
+    if !conn.sites().allows_url(&t.url) { return Err(ErrorCode::PolicyBlocked); }
+    Ok(t)
+}
+
+/// Send a key press to the page of the working tab. The page sees keydown, keypress (for a key that
+/// types a character, and Enter) and keyup, all with `isTrusted` false: handlers run, but the browser's own
+/// default actions for a key (typing a character, Tab moving focus, Enter submitting a form, shortcuts) are
+/// not performed. Say so rather than pretend.
+fn press_key(conn: &Conn, session: &str, spec: &str) -> Result<Outcome, ErrorCode> {
+    let chord = parse_chord(spec).ok_or(ErrorCode::InvalidInput)?;
+    let tab = working_tab(conn, session)?;
+    let k = dom_key(&chord);
+    let r = conn.call(json!({"cmd": "key", "tab": tab.tab, "key": k.to_json(), "text_key": chord.types_text(), "expect_url": tab.url}))?;
+    let prevented = r.get("default_prevented").and_then(Value::as_bool) == Some(true);
+    let target = str_of(&r, "target");
+    Ok(Outcome::new(
+        format!("sent {} to the page{}{}; synthetic key events (isTrusted false): the page's handlers saw it, the browser's own effect (typing, Tab focus, Enter submitting a form) did not happen",
+            snippet(spec, 40), if target.is_empty() { String::new() } else { format!(" (focused: {})", quote_title(&snippet(&target, 80))) }, if prevented { ", a handler cancelled it" } else { "" }),
+        false,
+    ))
+}
+
+fn perform(conn: &Conn, session: &str, id: &str, verb: &Verb) -> Result<Outcome, ErrorCode> {
+    let cmd = match verb { Verb::Focus => "focus", Verb::ScrollToVisible => "scroll", _ => return Err(ErrorCode::Unsupported) };
+    let (i, el) = split_id(id)?;
+    let tab = tab_for(conn, session, i)?;
+    let r = conn.call(json!({"cmd": cmd, "tab": tab.tab, "el": el, "expect_url": tab.url}))?;
+    let verified = r.get("verified").and_then(Value::as_bool) == Some(true);
+    Ok(Outcome::new(format!("{} {id}{}", verb.label(), if verified { "; verified" } else { "; effect not read back" }), verified))
+}
+
+fn hover(conn: &Conn, session: &str, id: &str) -> Result<Outcome, ErrorCode> {
+    let (i, el) = split_id(id)?;
+    let tab = tab_for(conn, session, i)?;
+    conn.call(json!({"cmd": "hover", "tab": tab.tab, "el": el, "expect_url": tab.url}))?;
+    Ok(Outcome::new(format!("sent pointer and mouse move events over {id} (synthetic, isTrusted false: scripted hover handlers run, the CSS :hover state does not change); effect not read back"), false))
+}
+
+/// A full address, or why not. Policy is decided here, on the text that will be sent, never by the extension.
+fn check_url(conn: &Conn, url: &str) -> Result<(), ErrorCode> {
+    if !url.contains("://") || url.len() > MAX_URL_BYTES { return Err(ErrorCode::InvalidInput); }
+    if !conn.sites().allows_url(url) { return Err(ErrorCode::PolicyBlocked); }
+    Ok(())
+}
+
+/// Where the browser said a tab ended up after opening or navigating.
+struct Landed { tab: i64, url: String, title: String, loading: bool }
+
+impl Landed {
+    fn parse(v: &Value) -> Result<Self, ErrorCode> {
+        Ok(Self {
+            tab: v.get("tab").and_then(Value::as_i64).ok_or(ErrorCode::Unavailable)?,
+            url: str_of(v, "url"),
+            title: str_of(v, "title"),
+            loading: v.get("loading").and_then(Value::as_bool) == Some(true),
+        })
+    }
+}
+
+/// Judge the address a tab actually ended up at, redirects included. The browser has already loaded it
+/// (without more permissions we cannot stop that), but a forbidden page is never read or acted on: it is
+/// closed if the agent opened the tab, and otherwise sent to a blank page.
+fn judge(conn: &Conn, session: &str, landed: &Landed, owner: TabOwner, close_if_blocked: bool) -> Result<CapResult, ErrorCode> {
+    if !conn.sites().allows_url(&landed.url) {
+        let _ = conn.call(json!({"cmd": "revert", "tab": landed.tab, "close": close_if_blocked}));
+        if close_if_blocked { conn.forget(session, landed.tab); }
+        return Err(ErrorCode::PolicyBlocked);
+    }
+    conn.claim(session, landed.tab, owner);
+    conn.set_current(session, landed.tab);
+    let owner = conn.owner_of(session, landed.tab);
+    Ok(CapResult::Tab(TabInfo { id: landed.tab, title: Some(landed.title.clone()), url: Some(landed.url.clone()), active: false, owner, loading: landed.loading }))
+}
+
+fn browser_op(conn: &Conn, session: &str, op: &BrowserOp) -> Result<CapResult, ErrorCode> {
+    match op {
+        BrowserOp::Tabs => {
+            let tabs = conn.fetch_tabs()?;
+            conn.prune(&tabs);
+            Ok(CapResult::Tabs { tabs: tabs.iter().map(|t| {
+                // a forbidden tab is a number and nothing else: no title, no address, not even the host
+                let ok = conn.sites().allows_url(&t.url);
+                TabInfo { id: t.tab, title: ok.then(|| t.title.clone()), url: ok.then(|| t.url.clone()), active: t.active, owner: conn.owner_of(session, t.tab), loading: false }
+            }).collect() })
+        }
+        BrowserOp::OpenTab { url } => {
+            check_url(conn, url)?;
+            let landed = Landed::parse(&conn.call(json!({"cmd": "open_tab", "url": url}))?)?;
+            // tracked before it is judged, so that even a tab that landed somewhere forbidden is ours to close
+            conn.claim(session, landed.tab, TabOwner::Created);
+            judge(conn, session, &landed, TabOwner::Created, true)
+        }
+        BrowserOp::Navigate { url, tab } => {
+            check_url(conn, url)?;
+            let target = tab.or_else(|| conn.current_tab(session)).ok_or(ErrorCode::NotFound)?;
+            let owner = conn.owner_of(session, target).ok_or(ErrorCode::NotFound)?; // not the agent's: not even acknowledged
+            let landed = Landed::parse(&conn.call(json!({"cmd": "navigate", "tab": target, "url": url}))?)?;
+            judge(conn, session, &landed, owner, false)
+        }
+        BrowserOp::SelectTab { tab } => {
+            if conn.owned_by_other(session, *tab) { return Err(ErrorCode::NotFound); } // another session's tab
+            let tabs = conn.fetch_tabs()?;
+            let t = tabs.iter().find(|t| t.tab == *tab).ok_or(ErrorCode::NotFound)?;
+            if !conn.sites().allows_url(&t.url) { return Err(ErrorCode::PolicyBlocked); }
+            let landed = Landed::parse(&conn.call(json!({"cmd": "select", "tab": tab, "expect_url": t.url}))?)?;
+            // the extension answered for the page it activated: if that moved, it is judged like any landing
+            if !conn.sites().allows_url(&landed.url) {
+                conn.notify(json!({"cmd": "release", "tab": tab})); // the extension adopted it before we could judge: undo that
+                return Err(ErrorCode::PolicyBlocked);
+            }
+            conn.claim(session, *tab, TabOwner::Adopted);
+            conn.set_current(session, *tab);
+            Ok(CapResult::Tab(TabInfo { id: *tab, title: Some(landed.title), url: Some(landed.url), active: true, owner: conn.owner_of(session, *tab), loading: landed.loading }))
+        }
+        BrowserOp::CloseTab { tab } => {
+            conn.owner_of(session, *tab).ok_or(ErrorCode::NotFound)?; // only what the agent opened or took over
+            conn.call(json!({"cmd": "close", "tab": tab}))?;
+            conn.forget(session, *tab);
+            Ok(CapResult::Done { summary: format!("closed tab {tab}"), verified: false })
+        }
+        BrowserOp::ReleaseTab { tab } => {
+            match conn.owner_of(session, *tab) {
+                Some(TabOwner::Created) => conn.notify(json!({"cmd": "close", "tab": tab})),
+                Some(TabOwner::Adopted) => conn.notify(json!({"cmd": "release", "tab": tab})),
+                None => {}
+            }
+            conn.forget(session, *tab);
+            Ok(CapResult::Done { summary: format!("let go of tab {tab}"), verified: false })
+        }
+        BrowserOp::Screenshot { max_side } => screenshot(conn, session, *max_side),
+    }
+}
+
+/// The visible page of the working tab. `captureVisibleTab` can only photograph the tab that is showing in its
+/// window, so the tab must be the visible one (we never switch tabs to take a picture). The address is judged
+/// before, the extension re-checks it as it captures, and it is judged again after: a picture taken of a page
+/// that moved to a forbidden site meanwhile is thrown away.
+fn screenshot(conn: &Conn, session: &str, max_side: Option<u32>) -> Result<CapResult, ErrorCode> {
+    let t = working_tab(conn, session)?;
+    if !t.active { return Err(ErrorCode::ForegroundRequired); }
+    let r = conn.call(json!({"cmd": "screenshot", "tab": t.tab, "expect_url": t.url, "max_side": max_side.unwrap_or(1568).clamp(64, 4096)}))?;
+    let after = conn.fetch_tabs()?;
+    let still = after.iter().find(|x| x.tab == t.tab).is_some_and(|x| x.active && x.url == t.url && conn.sites().allows_url(&x.url));
+    if !still { return Err(ErrorCode::PolicyBlocked); }
+    let png = str_of(&r, "png_b64");
+    let dim = |k: &str| r.get(k).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
+    let (Some(w), Some(h)) = (dim("width"), dim("height")) else { return Err(ErrorCode::Unavailable) };
+    if png.is_empty() || png.len() > MAX_PICTURE_B64 || !png.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')) { return Err(ErrorCode::Unavailable); }
+    // the picture's own pixels: it has no position on the screen, so origin is zero and a point is a pixel
+    Ok(CapResult::Image(Image { width_px: w, height_px: h, origin_x: 0.0, origin_y: 0.0, width_pt: f64::from(w), height_pt: f64::from(h), scale: 1.0, title: t.title, png_b64: png }))
 }
 
 #[cfg(test)]

@@ -35,11 +35,20 @@ This extension asks for access to **all sites** (`<all_urls>`) because it must b
 
 ## Limits
 
-- Only the active tab of the focused window is read; other tabs appear by title and address only. There is no way yet to switch tabs.
+- One tab is read at a time: the tab the agent opened or selected, else the active tab of the focused window. Other tabs appear by title and address only (and a tab on a forbidden site not even that).
 - Element ids are positions from your latest read and stop working after the page changes address. Read again.
-- `press` is a synthetic `click()` (`isTrusted: false`); sites that insist on trusted events may ignore it. Its effect is never read back, so it reports `NOT verified`.
-- Not handled yet: iframes, shadow DOM, drag and drop, file inputs, keyboard shortcuts, `<select>` changes (only reading).
-- Tested in Chrome for Testing and in a real Chromium page harness; **not** yet in Firefox/Zen or in a signed-in everyday Chrome.
+- Everything the agent does in a page is synthetic (`isTrusted: false`): `press` is `click()`, `browser_hover` sends pointer and mouse move events, `browser_press_key` sends keydown, keypress and keyup. Page handlers run; the browser's own defaults (typing a character, Tab moving focus, Enter submitting a form, CSS `:hover`, browser shortcuts) do not. Sites that insist on trusted events may ignore them. Effects of press, hover and keys are never read back.
+- `browser_fill` replaces a value and reads it back twice (now, and 50 ms later, so a field that reverts it is reported). Text, textarea, contenteditable, checkbox and radio (`true`/`false`) and single `<select>` (by label or value). Never password fields, read-only or disabled fields.
+- Not handled yet: iframes, shadow DOM (only the focused element inside an open shadow root), drag and drop, file inputs, `<select multiple>`, JS dialogs.
+- Tested in Chrome for Testing and in a real Chromium page harness (the page agent: snapshot, append, fill, select, hover, keys); the service worker's tab commands are tested against a fake `chrome` object (`extension/test/background.mjs`), not in a browser with the extension loaded; **not** yet in Firefox/Zen or in a signed-in everyday Chrome. `captureVisibleTab` and the real tab events have only been exercised by those fakes.
+
+## Tabs and pictures (what the extension asks for, and what it does not)
+
+No permission was added. The manifest already has `tabs` and `<all_urls>`; `tabs.captureVisibleTab` is allowed by `<all_urls>` (or `activeTab`), so `browser_screenshot` needs nothing more, and there is no `debugger`, `webRequest`, `webNavigation` or `declarativeNetRequest`.
+
+- The daemon opens and navigates tabs only after it has judged the address (`--allow-sites`). Without `webRequest` the extension cannot stop a redirect mid-flight, so the browser follows it, the extension reports the address the tab ended at, and the daemon judges that: a forbidden landing closes a tab the agent opened and blanks (`about:blank`) one it took over. The forbidden page was loaded by the browser but was never read, acted on or reported.
+- The extension closes only tabs the daemon had it open or take over, and closes the ones it opened when the daemon connection drops. The daemon also closes a session's tabs when that session ends.
+- A picture is of the visible tab only (the tab must be the one showing in its window: deskhand never switches tabs to take one), checked at the judged address before and after the capture. It shows everything rendered, including cross-origin frames the tree never enters.
 
 ## Tests
 

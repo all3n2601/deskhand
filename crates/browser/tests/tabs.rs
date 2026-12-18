@@ -1,0 +1,848 @@
+//! Tabs, navigation, forms, keys and pictures through the bridge, against a stand-in for the extension that
+//! keeps real state (a list of tabs, which of them it was given, where redirects lead) and records every
+//! command it receives. What each test is about: the daemon decides which sites are allowed, before it
+//! sends anything and again for where a tab actually landed; the extension only touches tabs it was given.
+use deskhand_browser::{BrowserBridge, BrowserPlatform, Composite, SitePolicy};
+use deskhand_core::{
+    Action, BrowserOp, CapResult, Capability, Engine, ErrorCode, ElementId, FakePlatform, Hub, MemoryLog, Platform, Policy, Pointer, Spot, SystemClock, TabInfo, TabOwner, Verb,
+};
+use deskhand_rpc::Stream;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+struct Rig {
+    bridge: BrowserBridge,
+    path: PathBuf,
+    stop: Arc<AtomicBool>,
+}
+
+impl Rig {
+    fn new(name: &str, sites: SitePolicy) -> Self {
+        let path = std::env::temp_dir().join(format!("dh-tabs-{name}-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = deskhand_rpc::bind(&path).unwrap();
+        let bridge = BrowserBridge::new(sites);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (b, s) = (bridge.clone(), Arc::clone(&stop));
+        std::thread::spawn(move || { let _ = b.serve(listener, s); });
+        Rig { bridge, path, stop }
+    }
+    fn platform(&self) -> BrowserPlatform { BrowserPlatform::new(self.bridge.clone()) }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FakeTab { id: i64, title: String, url: String, active: bool }
+
+/// The browser behind the extension.
+#[derive(Default)]
+struct Browser {
+    tabs: Mutex<Vec<FakeTab>>,
+    /// Tabs the "extension" was asked to open (created) or take over (adopted): the only ones it will close.
+    owned: Mutex<HashSet<i64>>,
+    next: Mutex<i64>,
+    redirects: Mutex<HashMap<String, String>>,
+    log: Mutex<Vec<Value>>,
+    /// Move the visible tab here the moment a picture has been taken.
+    move_after_capture: Mutex<Option<String>>,
+    /// What the page answers to a `set`.
+    set_reply: Mutex<Option<Value>>,
+    /// An error code the page answers to a `set` with (a password field, a read-only field).
+    set_err: Mutex<Option<String>>,
+    /// Where a `select` says the tab is (a page that moved between the daemon's look and the activation).
+    select_lands_at: Mutex<Option<String>>,
+    /// What a `screenshot` answers instead of a good picture.
+    shot_reply: Mutex<Option<Value>>,
+}
+
+impl Browser {
+    fn add(&self, title: &str, url: &str, active: bool) -> i64 {
+        let mut n = self.next.lock().unwrap();
+        *n += 1;
+        let id = 40 + *n;
+        self.tabs.lock().unwrap().push(FakeTab { id, title: title.into(), url: url.into(), active });
+        id
+    }
+    fn cmds(&self, name: &str) -> Vec<Value> { self.log.lock().unwrap().iter().filter(|c| c["cmd"] == name).cloned().collect() }
+    fn url_of(&self, id: i64) -> Option<String> { self.tabs.lock().unwrap().iter().find(|t| t.id == id).map(|t| t.url.clone()) }
+    fn has(&self, id: i64) -> bool { self.url_of(id).is_some() }
+    fn is_owned(&self, id: i64) -> bool { self.owned.lock().unwrap().contains(&id) }
+    fn redirect(&self, from: &str, to: &str) { self.redirects.lock().unwrap().insert(from.into(), to.into()); }
+
+    fn answer(&self, v: &Value) -> Value {
+        self.log.lock().unwrap().push(v.clone());
+        let id = v["id"].clone();
+        let tab = v["tab"].as_i64().unwrap_or(-1);
+        let err = |c: &str| json!({"id": id, "err": c});
+        let landed = |t: &FakeTab| json!({"id": id, "ok": {"tab": t.id, "url": t.url, "title": t.title, "loading": false}});
+        match v["cmd"].as_str().unwrap_or("") {
+            "tabs" => json!({"id": id, "ok": self.tabs.lock().unwrap().iter().map(|t| json!({"tab": t.id, "title": t.title, "url": t.url, "active": t.active})).collect::<Vec<_>>()}),
+            "snapshot" => match self.tabs.lock().unwrap().iter().find(|t| t.id == tab) {
+                Some(t) => json!({"id": id, "ok": {"id": "", "role": "AXWebArea", "title": t.title, "value": t.url, "children": [
+                    {"id": "0", "role": "AXTextField", "title": "Name", "value": ""}, {"id": "1", "role": "AXButton", "title": "Go"}]}}),
+                None => err("not_found"),
+            },
+            "open_tab" => {
+                let url = v["url"].as_str().unwrap().to_string();
+                let landed_at = self.redirects.lock().unwrap().get(&url).cloned().unwrap_or(url);
+                let tid = self.add(&format!("title of {landed_at}"), &landed_at, false);
+                self.owned.lock().unwrap().insert(tid);
+                landed(&self.tabs.lock().unwrap().iter().find(|t| t.id == tid).unwrap().clone())
+            }
+            "navigate" => {
+                if !self.is_owned(tab) { return err("not_found"); }
+                let url = v["url"].as_str().unwrap().to_string();
+                let landed_at = self.redirects.lock().unwrap().get(&url).cloned().unwrap_or(url);
+                let mut tabs = self.tabs.lock().unwrap();
+                let t = tabs.iter_mut().find(|t| t.id == tab).unwrap();
+                t.url = landed_at.clone();
+                t.title = format!("title of {landed_at}");
+                landed(t)
+            }
+            "select" => {
+                let mut tabs = self.tabs.lock().unwrap();
+                let Some(cur) = tabs.iter().find(|t| t.id == tab).cloned() else { return err("not_found") };
+                if v["expect_url"].as_str().is_some_and(|u| u != cur.url) { return err("not_found"); }
+                for t in tabs.iter_mut() { t.active = t.id == tab; }
+                self.owned.lock().unwrap().insert(tab);
+                let mut cur = cur;
+                if let Some(to) = self.select_lands_at.lock().unwrap().clone() { cur.url = to; }
+                landed(&cur)
+            }
+            "close" => {
+                if !self.is_owned(tab) { return err("not_found"); }
+                self.owned.lock().unwrap().remove(&tab);
+                self.tabs.lock().unwrap().retain(|t| t.id != tab);
+                json!({"id": id, "ok": {}})
+            }
+            "release" => { self.owned.lock().unwrap().remove(&tab); json!({"id": id, "ok": {}}) }
+            "revert" => {
+                if !self.is_owned(tab) { return err("not_found"); }
+                if v["close"] == true {
+                    self.owned.lock().unwrap().remove(&tab);
+                    self.tabs.lock().unwrap().retain(|t| t.id != tab);
+                } else if let Some(t) = self.tabs.lock().unwrap().iter_mut().find(|t| t.id == tab) {
+                    t.url = "about:blank".into();
+                }
+                json!({"id": id, "ok": {}})
+            }
+            "screenshot" => {
+                let mut tabs = self.tabs.lock().unwrap();
+                let Some(t) = tabs.iter_mut().find(|t| t.id == tab) else { return err("not_found") };
+                if !t.active || v["expect_url"].as_str().is_some_and(|u| u != t.url) { return err("not_found"); }
+                if let Some(to) = self.move_after_capture.lock().unwrap().take() { t.url = to; }
+                if let Some(r) = self.shot_reply.lock().unwrap().clone() { return json!({"id": id, "ok": r}); }
+                json!({"id": id, "ok": {"png_b64": "iVBORw0KGgo=", "width": 640, "height": 480}})
+            }
+            "set" if self.set_err.lock().unwrap().is_some() => err(&self.set_err.lock().unwrap().clone().unwrap()),
+            "set" => self.set_reply.lock().unwrap().clone().map(|r| json!({"id": id, "ok": r})).unwrap_or_else(|| {
+                json!({"id": id, "ok": {"before": "old", "after": v["value"], "verified": true, "kind": "text"}})
+            }),
+            "key" => json!({"id": id, "ok": {"default_prevented": false, "target": "AXTextField Name"}}),
+            "hover" | "focus" => json!({"id": id, "ok": {"verified": true}}),
+            "scroll" => json!({"id": id, "ok": {"verified": false}}), // like the page agent: a scroll is not read back
+            _ => err("unsupported"),
+        }
+    }
+}
+
+fn fake_extension(rig: &Rig, browser: &Arc<Browser>) -> Stream {
+    let s = Stream::connect(&rig.path).unwrap();
+    let mut w = s.try_clone().unwrap();
+    writeln!(w, "{}", json!({"type": "hello", "browser": "chrome"})).unwrap();
+    let br = Arc::clone(browser);
+    let mut reply = s.try_clone().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(s).lines() {
+            let Ok(line) = line else { break };
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["type"] == "ready" { continue; }
+            let _ = writeln!(reply, "{}", br.answer(&v));
+        }
+    });
+    let t0 = Instant::now();
+    while rig.bridge.get("Chrome").is_none() {
+        assert!(t0.elapsed() < Duration::from_secs(3), "Chrome never attached");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    w
+}
+
+/// A rig with the person's two tabs: `mine` (active, https://a.test/) and `theirs` (https://b.test/).
+struct Setup { rig: Rig, br: Arc<Browser>, p: BrowserPlatform, mine: i64, theirs: i64, _w: Stream }
+
+fn setup(name: &str, sites: SitePolicy) -> Setup {
+    let rig = Rig::new(name, sites);
+    let br = Arc::new(Browser::default());
+    let mine = br.add("Mine", "https://a.test/home", true);
+    let theirs = br.add("Theirs", "https://b.test/inbox", false);
+    let w = fake_extension(&rig, &br);
+    let p = rig.platform();
+    Setup { rig, br, p, mine, theirs, _w: w }
+}
+
+fn allow(hosts: &[&str]) -> SitePolicy { SitePolicy::new(Some(hosts.iter().map(|h| h.to_string()).collect()), vec![]) }
+
+fn cap(p: &BrowserPlatform, op: BrowserOp) -> Result<CapResult, ErrorCode> { p.capability(&Capability::Browser { app: "Chrome".into(), op }) }
+fn open(p: &BrowserPlatform, url: &str) -> Result<CapResult, ErrorCode> { cap(p, BrowserOp::OpenTab { url: url.into() }) }
+fn nav(p: &BrowserPlatform, url: &str) -> Result<CapResult, ErrorCode> { cap(p, BrowserOp::Navigate { url: url.into(), tab: None }) }
+fn tab_of(r: Result<CapResult, ErrorCode>) -> TabInfo { match r.unwrap() { CapResult::Tab(t) => t, other => panic!("not a tab: {other:?}") } }
+fn tabs_of(p: &BrowserPlatform) -> Vec<TabInfo> { match cap(p, BrowserOp::Tabs).unwrap() { CapResult::Tabs { tabs } => tabs, o => panic!("{o:?}") } }
+fn act(p: &BrowserPlatform, a: Action) -> Result<deskhand_core::Outcome, ErrorCode> { p.act("Chrome", &a) }
+fn id(s: &str) -> ElementId { ElementId(s.into()) }
+
+// ---------------------------------------------------------------- policy before and after navigation
+
+#[test]
+fn an_address_the_policy_forbids_is_refused_before_anything_is_sent() {
+    let s = setup("pre", allow(&["example.com", "a.test", "b.test"]));
+    let blocked = [
+        "https://evil.test/",
+        "https://example.com.evil.net/",       // the allowed name only as a prefix
+        "https://example.com@evil.net/",       // userinfo that looks like the host
+        "https://example.com:443@evil.net/",
+        "https://evil.net/https://example.com/",
+        "https://xn--exmple-cua.com/",          // punycode look-alike
+        "https://example.com.evil.net:8443/",
+        "https://evil.net\\@example.com/",     // a browser ends the host at the backslash
+        "http://127.0.0.1/",
+        "http://2130706433/",                    // someone else's address spelled as a number
+        "javascript://example.com/%0aalert(1)",
+        "data://example.com/",
+        "file://example.com/etc/passwd",
+        "https://exa mple.com/",
+        "https://example.com/\n.evil.net",
+    ];
+    for u in blocked {
+        assert_eq!(open(&s.p, u).unwrap_err(), ErrorCode::PolicyBlocked, "{u}");
+        assert_eq!(nav(&s.p, u).unwrap_err(), ErrorCode::PolicyBlocked, "{u}: judged before anything else, even with no agent tab to navigate");
+    }
+    assert!(s.br.cmds("open_tab").is_empty() && s.br.cmds("navigate").is_empty(), "nothing reached the extension");
+    assert_eq!(s.br.tabs.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn an_allowed_address_with_a_port_a_trailing_dot_or_userinfo_is_accepted() {
+    let s = setup("pre-ok", allow(&["example.com"]));
+    for (i, u) in ["https://example.com/", "https://example.com:8443/x?y=1#z", "https://example.com./", "https://user:pw@example.com/", "https://EXAMPLE.com/", "https://www.example.com/"].iter().enumerate() {
+        let t = tab_of(open(&s.p, u));
+        assert_eq!(t.owner, Some(TabOwner::Created), "{u}");
+        assert_eq!(s.br.cmds("open_tab").len(), i + 1);
+    }
+}
+
+#[test]
+fn something_that_is_not_an_address_is_invalid_input_not_a_policy_answer() {
+    let s = setup("invalid", SitePolicy::allow_all());
+    for u in ["example.com", "", "javascript:alert(1)", "about:blank", &format!("https://example.com/{}", "a".repeat(9000))] {
+        assert_eq!(open(&s.p, u).unwrap_err(), ErrorCode::InvalidInput, "{:?}", &u[..u.len().min(40)]);
+    }
+    assert!(s.br.cmds("open_tab").is_empty());
+}
+
+#[test]
+fn a_redirect_to_a_forbidden_site_closes_the_tab_and_says_policy_blocked() {
+    let s = setup("redirect-open", allow(&["a.test", "good.test"]));
+    s.br.redirect("https://good.test/go", "https://bank.test/login?token=SECRET");
+    assert_eq!(open(&s.p, "https://good.test/go").unwrap_err(), ErrorCode::PolicyBlocked);
+    assert_eq!(s.br.cmds("revert").len(), 1);
+    assert_eq!(s.br.cmds("revert")[0]["close"], true, "an agent-opened tab is closed");
+    assert_eq!(s.br.tabs.lock().unwrap().len(), 2, "the tab is gone");
+    assert!(s.br.owned.lock().unwrap().is_empty());
+    // and the agent has no claim on it: nothing to close, no current tab to read
+    assert_eq!(cap(&s.p, BrowserOp::CloseTab { tab: 43 }).unwrap_err(), ErrorCode::NotFound);
+    assert_eq!(nav(&s.p, "https://a.test/").unwrap_err(), ErrorCode::NotFound);
+    let tree = s.p.tree("Chrome").unwrap();
+    assert!(tree.children.iter().all(|c| !format!("{c:?}").contains("bank.test") && !format!("{c:?}").contains("SECRET")));
+}
+
+#[test]
+fn a_redirect_between_allowed_sites_is_fine_and_reports_where_it_ended() {
+    let s = setup("redirect-ok", allow(&["a.test", "good.test", "other.test"]));
+    s.br.redirect("https://good.test/go", "https://other.test/landing");
+    let t = tab_of(open(&s.p, "https://good.test/go"));
+    assert_eq!(t.url.as_deref(), Some("https://other.test/landing"));
+    assert!(s.br.cmds("revert").is_empty());
+}
+
+#[test]
+fn a_redirect_that_lands_on_a_look_alike_is_blocked_like_any_other() {
+    let s = setup("redirect-lookalike", allow(&["good.test"]));
+    for (i, landing) in ["https://good.test.evil.net/", "https://good.test@evil.net/", "https://xn--gd-xla.test/"].iter().enumerate() {
+        s.br.redirect(&format!("https://good.test/r{i}"), landing);
+        assert_eq!(open(&s.p, &format!("https://good.test/r{i}")).unwrap_err(), ErrorCode::PolicyBlocked, "{landing}");
+    }
+    assert_eq!(s.br.cmds("revert").len(), 3);
+}
+
+#[test]
+fn navigating_an_agent_tab_to_a_redirecting_forbidden_site_blanks_it_and_keeps_the_tab() {
+    let s = setup("redirect-nav", allow(&["a.test", "b.test", "good.test"]));
+    // an adopted tab: the person's own, so it is blanked rather than closed
+    cap(&s.p, BrowserOp::SelectTab { tab: s.theirs }).unwrap();
+    s.br.redirect("https://good.test/go", "https://bank.test/");
+    assert_eq!(nav(&s.p, "https://good.test/go").unwrap_err(), ErrorCode::PolicyBlocked);
+    let rev = s.br.cmds("revert");
+    assert_eq!((rev.len(), &rev[0]["close"]), (1, &json!(false)));
+    assert_eq!(s.br.url_of(s.theirs).as_deref(), Some("about:blank"), "the tab is still there, blank");
+    // it is still the agent's, and an allowed address works again
+    assert_eq!(tab_of(nav(&s.p, "https://good.test/fine")).url.as_deref(), Some("https://good.test/fine"));
+}
+
+#[test]
+fn navigate_goes_to_the_current_agent_tab_or_a_named_one_and_never_to_the_persons() {
+    let s = setup("nav", SitePolicy::allow_all());
+    assert_eq!(nav(&s.p, "https://c.test/").unwrap_err(), ErrorCode::NotFound, "no agent tab yet: the person's active tab is not navigated");
+    assert_eq!(cap(&s.p, BrowserOp::Navigate { url: "https://c.test/".into(), tab: Some(s.mine) }).unwrap_err(), ErrorCode::NotFound);
+    assert!(s.br.cmds("navigate").is_empty(), "refused by the daemon, not just by the extension");
+    let t = tab_of(open(&s.p, "https://one.test/"));
+    let t2 = tab_of(open(&s.p, "https://two.test/"));
+    assert_eq!(tab_of(nav(&s.p, "https://next.test/")).id, t2.id, "the newest tab is the current one");
+    assert_eq!(s.br.url_of(t2.id).as_deref(), Some("https://next.test/"));
+    assert_eq!(s.br.url_of(t.id).as_deref(), Some("https://one.test/"));
+    assert_eq!(tab_of(cap(&s.p, BrowserOp::Navigate { url: "https://named.test/".into(), tab: Some(t.id) })).id, t.id);
+    assert_eq!(s.br.url_of(s.mine).as_deref(), Some("https://a.test/home"));
+}
+
+// ---------------------------------------------------------------- listing, ownership, selecting, closing
+
+#[test]
+fn the_tab_list_shows_ownership_and_hides_forbidden_tabs_entirely() {
+    let s = setup("list", allow(&["a.test", "new.test"]));
+    let mine = s.mine;
+    let created = tab_of(open(&s.p, "https://new.test/page")).id;
+    let tabs = tabs_of(&s.p);
+    let by = |id: i64| tabs.iter().find(|t| t.id == id).unwrap().clone();
+    assert_eq!((by(mine).title.as_deref(), by(mine).url.as_deref(), by(mine).active, by(mine).owner), (Some("Mine"), Some("https://a.test/home"), true, None));
+    assert_eq!(by(created).owner, Some(TabOwner::Created));
+    let hidden = by(s.theirs);
+    assert_eq!((hidden.title, hidden.url, hidden.owner), (None, None, None), "b.test is not allowed: a number and nothing else");
+    assert!(!serde_json::to_string(&tabs).unwrap().contains("b.test") && !serde_json::to_string(&tabs).unwrap().contains("Theirs"));
+}
+
+#[test]
+fn select_tab_adopts_an_allowed_tab_and_refuses_a_forbidden_one_before_asking_the_browser() {
+    let s = setup("select", allow(&["a.test", "new.test"]));
+    assert_eq!(cap(&s.p, BrowserOp::SelectTab { tab: s.theirs }).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(s.br.cmds("select").is_empty());
+    assert_eq!(cap(&s.p, BrowserOp::SelectTab { tab: 9999 }).unwrap_err(), ErrorCode::NotFound);
+    // the person's own allowed tab: shown, taken over, and now the one that is read
+    let created = tab_of(open(&s.p, "https://new.test/")).id;
+    let t = tab_of(cap(&s.p, BrowserOp::SelectTab { tab: s.mine }));
+    assert_eq!((t.owner, t.active, t.url.as_deref()), (Some(TabOwner::Adopted), true, Some("https://a.test/home")));
+    assert_eq!(s.br.cmds("select")[0]["expect_url"], "https://a.test/home", "the extension is told which page was judged");
+    // selecting a tab the agent created keeps it `created`
+    assert_eq!(tab_of(cap(&s.p, BrowserOp::SelectTab { tab: created })).owner, Some(TabOwner::Created));
+}
+
+#[test]
+fn a_tab_that_moved_to_a_forbidden_site_between_the_look_and_the_select_is_not_adopted() {
+    let s = setup("select-race", allow(&["a.test", "b.test"]));
+    // the browser activates the tab but says it is now at a forbidden address
+    *s.br.select_lands_at.lock().unwrap() = Some("https://bank.test/".into());
+    assert_eq!(cap(&s.p, BrowserOp::SelectTab { tab: s.theirs }).unwrap_err(), ErrorCode::PolicyBlocked);
+    let t0 = Instant::now();
+    while s.br.is_owned(s.theirs) { assert!(t0.elapsed() < Duration::from_secs(2), "the extension kept its claim"); std::thread::sleep(Duration::from_millis(5)); }
+    assert_eq!(cap(&s.p, BrowserOp::CloseTab { tab: s.theirs }).unwrap_err(), ErrorCode::NotFound, "and the daemon never counted it as the agent's");
+    assert_eq!(s.p.tree("Chrome").unwrap().children.iter().filter(|c| !c.children.is_empty()).count(), 1, "the person's own tab is still the one read");
+    // a tab that is forbidden by the time the daemon looks is refused before the browser is asked
+    s.br.tabs.lock().unwrap().iter_mut().find(|t| t.id == s.mine).unwrap().url = "https://bank.test/".into();
+    let asked = s.br.cmds("select").len();
+    assert_eq!(cap(&s.p, BrowserOp::SelectTab { tab: s.mine }).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert_eq!(s.br.cmds("select").len(), asked);
+}
+
+#[test]
+fn close_tab_works_only_on_tabs_the_agent_opened_or_took_over() {
+    let s = setup("close", SitePolicy::allow_all());
+    assert_eq!(cap(&s.p, BrowserOp::CloseTab { tab: s.mine }).unwrap_err(), ErrorCode::NotFound, "the person's active tab");
+    assert_eq!(cap(&s.p, BrowserOp::CloseTab { tab: s.theirs }).unwrap_err(), ErrorCode::NotFound, "the person's other tab");
+    assert!(s.br.cmds("close").is_empty() && s.br.has(s.mine) && s.br.has(s.theirs), "refused by the daemon, nothing was sent");
+    let created = tab_of(open(&s.p, "https://x.test/")).id;
+    assert!(matches!(cap(&s.p, BrowserOp::CloseTab { tab: created }), Ok(CapResult::Done { .. })));
+    assert!(!s.br.has(created));
+    assert_eq!(cap(&s.p, BrowserOp::CloseTab { tab: created }).unwrap_err(), ErrorCode::NotFound, "already gone and forgotten");
+    cap(&s.p, BrowserOp::SelectTab { tab: s.theirs }).unwrap();
+    assert!(cap(&s.p, BrowserOp::CloseTab { tab: s.theirs }).is_ok(), "an adopted tab can be closed");
+    assert!(!s.br.has(s.theirs) && s.br.has(s.mine));
+}
+
+#[test]
+fn the_agents_tab_is_the_one_read_and_the_persons_tab_is_read_otherwise() {
+    let s = setup("reading", SitePolicy::allow_all());
+    let tree = s.p.tree("Chrome").unwrap();
+    assert!(tree.children[0].children.len() == 2 && tree.children[1].children.is_empty(), "no agent tab: the person's active tab");
+    let t = tab_of(open(&s.p, "https://agent.test/"));
+    let tree = s.p.tree("Chrome").unwrap();
+    let area = tree.children.iter().find(|c| c.value.as_deref() == Some("https://agent.test/")).unwrap();
+    assert!(!area.children.is_empty(), "the agent's tab is read");
+    assert!(tree.children.iter().filter(|c| !c.children.is_empty()).count() == 1, "and only that one");
+    assert_eq!(s.br.cmds("snapshot").last().unwrap()["tab"], t.id);
+    // the tab closes (by the person): the agent falls back to what the person sees
+    s.br.tabs.lock().unwrap().retain(|x| x.id != t.id);
+    let tree = s.p.tree("Chrome").unwrap();
+    assert!(!tree.children[0].children.is_empty());
+    assert_eq!(nav(&s.p, "https://x.test/").unwrap_err(), ErrorCode::NotFound, "a closed tab is no longer ours");
+}
+
+#[test]
+fn release_closes_what_the_agent_opened_and_only_lets_go_of_what_it_adopted() {
+    let s = setup("release", SitePolicy::allow_all());
+    let created = tab_of(open(&s.p, "https://x.test/")).id;
+    cap(&s.p, BrowserOp::SelectTab { tab: s.theirs }).unwrap();
+    for t in [created, s.theirs] { cap(&s.p, BrowserOp::ReleaseTab { tab: t }).unwrap(); }
+    let t0 = Instant::now();
+    while s.br.has(created) || s.br.is_owned(s.theirs) { assert!(t0.elapsed() < Duration::from_secs(2), "never closed or released"); std::thread::sleep(Duration::from_millis(5)); }
+    assert!(s.br.has(s.theirs), "an adopted tab stays open");
+    assert!(!s.br.is_owned(s.theirs), "but is no longer the agent's");
+    assert_eq!(s.br.cmds("release").len(), 1);
+    assert_eq!(cap(&s.p, BrowserOp::CloseTab { tab: s.theirs }).unwrap_err(), ErrorCode::NotFound);
+    // releasing a tab that was never ours does nothing
+    cap(&s.p, BrowserOp::ReleaseTab { tab: s.mine }).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(s.br.has(s.mine));
+}
+
+// ---------------------------------------------------------------- forms, hover, keys
+
+#[test]
+fn fill_replaces_and_reports_before_and_after() {
+    let s = setup("fill", SitePolicy::allow_all());
+    s.p.tree("Chrome").unwrap();
+    let o = act(&s.p, Action::SetValue(id("0.0"), "Ada".into())).unwrap();
+    assert!(o.verified);
+    assert_eq!((o.before.as_deref(), o.after.as_deref()), (Some("old"), Some("Ada")));
+    let sent = &s.br.cmds("set")[0];
+    assert_eq!((sent["tab"].as_i64(), sent["el"].as_str(), sent["value"].as_str(), sent["expect_url"].as_str()), (Some(s.mine), Some("0"), Some("Ada"), Some("https://a.test/home")));
+}
+
+#[test]
+fn a_fill_the_page_did_not_keep_is_verify_failed() {
+    let s = setup("fill-fail", SitePolicy::allow_all());
+    s.p.tree("Chrome").unwrap();
+    *s.br.set_reply.lock().unwrap() = Some(json!({"before": "old", "after": "old", "verified": false, "kind": "text"}));
+    assert_eq!(act(&s.p, Action::SetValue(id("0.0"), "x".into())).unwrap_err(), ErrorCode::VerifyFailed);
+}
+
+#[test]
+fn fill_is_refused_on_a_page_that_moved_to_a_forbidden_site_and_on_a_stale_page() {
+    let s = setup("fill-moved", allow(&["a.test"]));
+    s.p.tree("Chrome").unwrap();
+    s.br.tabs.lock().unwrap().iter_mut().find(|t| t.id == s.mine).unwrap().url = "https://bank.test/".into();
+    assert_eq!(act(&s.p, Action::SetValue(id("0.0"), "x".into())).unwrap_err(), ErrorCode::PolicyBlocked);
+    s.br.tabs.lock().unwrap().iter_mut().find(|t| t.id == s.mine).unwrap().url = "https://a.test/other".into();
+    assert_eq!(act(&s.p, Action::SetValue(id("0.0"), "x".into())).unwrap_err(), ErrorCode::NotFound, "ids belong to the page that was read");
+    assert!(s.br.cmds("set").is_empty());
+}
+
+#[test]
+fn fill_rejects_text_too_big_for_the_channel_and_never_sends_it() {
+    let s = setup("fill-big", SitePolicy::allow_all());
+    s.p.tree("Chrome").unwrap();
+    assert_eq!(act(&s.p, Action::SetValue(id("0.0"), "x".repeat(100_001))).unwrap_err(), ErrorCode::InvalidInput);
+    assert!(act(&s.p, Action::SetValue(id("0.0"), "x".repeat(100_000))).is_ok());
+    assert_eq!(act(&s.p, Action::SetValue(id("1"), "x".into())).unwrap_err(), ErrorCode::Unsupported, "a tab node is not a field");
+}
+
+#[test]
+fn a_refusal_from_the_page_comes_back_as_its_code_never_as_success() {
+    // the page agent refuses password, read-only and disabled fields (extension/test/run.mjs); the daemon passes that on
+    let s = setup("fill-refused", SitePolicy::allow_all());
+    s.p.tree("Chrome").unwrap();
+    for (code, want) in [("unsupported", ErrorCode::Unsupported), ("not_found", ErrorCode::NotFound), ("invalid_input", ErrorCode::InvalidInput)] {
+        *s.br.set_err.lock().unwrap() = Some(code.into());
+        assert_eq!(act(&s.p, Action::SetValue(id("0.0"), "hunter2".into())).unwrap_err(), want, "{code}");
+    }
+    assert_eq!(act(&s.p, Action::Perform(id("0.0"), Verb::Increment)).unwrap_err(), ErrorCode::Unsupported);
+    assert!(s.br.cmds("increment").is_empty(), "a verb with no meaning in a page is not sent");
+}
+
+#[test]
+fn hover_focus_and_scroll_go_to_the_element_and_nothing_else_is_pretended() {
+    let s = setup("hover", SitePolicy::allow_all());
+    s.p.tree("Chrome").unwrap();
+    let o = act(&s.p, Action::Pointer(Pointer::Hover { at: Spot::Element(id("0.1")) })).unwrap();
+    assert!(!o.verified && o.summary.contains("isTrusted false"), "{}", o.summary);
+    assert_eq!(s.br.cmds("hover")[0]["el"], "1");
+    assert_eq!(act(&s.p, Action::Pointer(Pointer::Hover { at: Spot::Point { x: 5, y: 5 } })).unwrap_err(), ErrorCode::Unsupported);
+    assert_eq!(act(&s.p, Action::Pointer(Pointer::Click { at: Spot::Element(id("0.1")), button: deskhand_core::Button::Left, count: 1 })).unwrap_err(), ErrorCode::Unsupported);
+    assert!(act(&s.p, Action::Perform(id("0.1"), Verb::Focus)).unwrap().verified);
+    assert!(!act(&s.p, Action::Perform(id("0.1"), Verb::ScrollToVisible)).unwrap().verified);
+    assert_eq!(s.br.cmds("focus").len() + s.br.cmds("scroll").len(), 2);
+    assert_eq!(act(&s.p, Action::TypeText("x".into())).unwrap_err(), ErrorCode::Unsupported, "typing into whatever has focus stays unsupported");
+}
+
+#[test]
+fn a_key_press_goes_to_the_working_tab_as_dom_names_and_says_what_it_cannot_do() {
+    let s = setup("key", SitePolicy::allow_all());
+    let o = act(&s.p, Action::Key("shift+a".into())).unwrap();
+    assert!(!o.verified, "a key's effect is never read back");
+    assert!(o.summary.contains("isTrusted false") && o.summary.contains("did not happen"), "{}", o.summary);
+    let c = &s.br.cmds("key")[0];
+    assert_eq!(c["tab"], s.mine, "the tab the person is on, when the agent has none");
+    assert_eq!((c["key"]["key"].as_str(), c["key"]["code"].as_str(), c["key"]["shift"].as_bool(), c["text_key"].as_bool()), (Some("A"), Some("KeyA"), Some(true), Some(true)));
+    act(&s.p, Action::Key("cmd+a".into())).unwrap();
+    assert_eq!(s.br.cmds("key")[1]["text_key"], false, "a shortcut is not text, so a password field may receive it");
+    act(&s.p, Action::Key("Return".into())).unwrap();
+    assert_eq!(s.br.cmds("key")[2]["key"]["key"], "Enter");
+    assert_eq!(act(&s.p, Action::Key("hyper+a".into())).unwrap_err(), ErrorCode::InvalidInput);
+    assert_eq!(s.br.cmds("key").len(), 3);
+    let t = tab_of(open(&s.p, "https://agent.test/"));
+    act(&s.p, Action::Key("Escape".into())).unwrap();
+    assert_eq!(s.br.cmds("key")[3]["tab"], t.id, "once the agent has a tab, keys go there");
+    assert_eq!(s.br.cmds("key")[3]["expect_url"], "https://agent.test/");
+}
+
+#[test]
+fn a_key_for_a_forbidden_page_is_never_sent() {
+    let s = setup("key-blocked", allow(&["elsewhere.test"]));
+    assert_eq!(act(&s.p, Action::Key("a".into())).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(s.br.cmds("key").is_empty());
+}
+
+#[test]
+fn page_text_in_the_answer_is_quoted_so_it_cannot_pose_as_an_instruction() {
+    // the focused element's name comes from the page; the summary may carry it, but only inside quotes
+    let s = setup("key-quote", SitePolicy::allow_all());
+    let o = act(&s.p, Action::Key("a".into())).unwrap();
+    assert!(o.summary.contains("(focused: \"AXTextField Name\")"), "{}", o.summary);
+}
+
+// ---------------------------------------------------------------- pictures
+
+#[test]
+fn a_picture_needs_the_visible_tab_at_an_allowed_address() {
+    let s = setup("shot", allow(&["a.test", "new.test"]));
+    let shot = |max| cap(&s.p, BrowserOp::Screenshot { max_side: max });
+    let CapResult::Image(img) = shot(Some(800)).unwrap() else { panic!() };
+    assert_eq!((img.width_px, img.height_px, img.title.as_str(), img.png_b64.as_str()), (640, 480, "Mine", "iVBORw0KGgo="));
+    assert_eq!(s.br.cmds("screenshot")[0]["max_side"], 800);
+    assert_eq!(s.br.cmds("screenshot")[0]["expect_url"], "https://a.test/home");
+    // a tab that is open in the background is not photographed: we do not switch tabs to take a picture
+    tab_of(open(&s.p, "https://new.test/"));
+    let before = s.br.cmds("screenshot").len();
+    assert_eq!(shot(None).unwrap_err(), ErrorCode::ForegroundRequired);
+    assert_eq!(s.br.cmds("screenshot").len(), before);
+    // once it is shown, it is
+    let background = s.br.tabs.lock().unwrap().last().unwrap().id;
+    cap(&s.p, BrowserOp::SelectTab { tab: background }).unwrap();
+    assert!(shot(None).is_ok());
+}
+
+#[test]
+fn a_picture_of_a_forbidden_page_is_never_asked_for() {
+    let s = setup("shot-blocked", allow(&["elsewhere.test"]));
+    assert_eq!(cap(&s.p, BrowserOp::Screenshot { max_side: None }).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(s.br.cmds("screenshot").is_empty());
+}
+
+#[test]
+fn a_picture_taken_while_the_page_moved_to_a_forbidden_site_is_thrown_away() {
+    let s = setup("shot-race", allow(&["a.test"]));
+    *s.br.move_after_capture.lock().unwrap() = Some("https://bank.test/account".into());
+    let r = cap(&s.p, BrowserOp::Screenshot { max_side: None });
+    assert_eq!(r.unwrap_err(), ErrorCode::PolicyBlocked, "the answer holds no picture");
+}
+
+#[test]
+fn a_malformed_picture_from_the_extension_is_not_passed_on() {
+    let s = setup("shot-bad", SitePolicy::allow_all());
+    let long = "A".repeat((12 << 20) + 4);
+    for (what, reply) in [
+        ("no dimensions", json!({"png_b64": "iVBORw0KGgo="})),
+        ("zero width", json!({"png_b64": "iVBORw0KGgo=", "width": 0, "height": 5})),
+        ("an empty picture", json!({"png_b64": "", "width": 5, "height": 5})),
+        ("text that is not base64", json!({"png_b64": "<script>alert(1)</script>", "width": 5, "height": 5})),
+        ("a picture over the limit", json!({"png_b64": long, "width": 5, "height": 5})),
+        ("a huge width", json!({"png_b64": "iVBORw0KGgo=", "width": 99999999999u64, "height": 5})),
+    ] {
+        *s.br.shot_reply.lock().unwrap() = Some(reply);
+        assert_eq!(cap(&s.p, BrowserOp::Screenshot { max_side: None }).unwrap_err(), ErrorCode::Unavailable, "{what}");
+    }
+}
+
+// ---------------------------------------------------------------- through the hub: lease, audit, disconnect, stop
+
+fn hub_over(rig: &Rig, sites: &str) -> (Hub<Composite<FakePlatform>>, MemoryLog) {
+    let _ = sites;
+    let platform = Composite { inner: FakePlatform::new("TextEdit"), browser: rig.platform() };
+    let log = MemoryLog::new();
+    let hub = Hub::new(Engine::new(platform, Policy::deny(vec![])), Box::new(SystemClock), Box::new(log.clone()));
+    (hub, log)
+}
+
+fn cap_req(op: BrowserOp) -> Capability { Capability::Browser { app: "Chrome".into(), op } }
+
+#[test]
+fn tab_operations_need_the_lease_and_are_audited_by_host_only() {
+    let s = setup("hub", SitePolicy::allow_all());
+    let (mut hub, log) = hub_over(&s.rig, "");
+    let sid = hub.open_session("agent", Policy::deny(vec![])).unwrap();
+    let url = "https://x.test/reset?token=SECRET123#frag";
+    assert_eq!(hub.capability(&sid, &cap_req(BrowserOp::OpenTab { url: url.into() })).unwrap_err(), ErrorCode::NoLease);
+    assert!(s.br.cmds("open_tab").is_empty());
+    // a read needs none
+    assert!(hub.capability(&sid, &cap_req(BrowserOp::Tabs)).is_ok());
+    hub.lease(&sid, "Chrome", None).unwrap();
+    let tab = match hub.capability(&sid, &cap_req(BrowserOp::OpenTab { url: url.into() })).unwrap() { CapResult::Tab(t) => t, o => panic!("{o:?}") };
+    assert_eq!(tab.owner, Some(TabOwner::Created));
+    let records = log.records();
+    assert!(records.iter().any(|r| r.event == "capability.request" && r.result == "pending"), "intent is written first");
+    let dump = format!("{records:?}");
+    assert!(dump.contains("open_tab https://x.test"), "{dump}");
+    assert!(!dump.contains("SECRET123") && !dump.contains("/reset"), "the audit log has the host, not the path or the token");
+}
+
+#[test]
+fn tabs_the_session_opened_are_closed_when_it_ends_and_adopted_ones_are_let_go() {
+    let s = setup("hub-end", SitePolicy::allow_all());
+    let (mut hub, log) = hub_over(&s.rig, "");
+    let sid = hub.open_session("agent", Policy::deny(vec![])).unwrap();
+    hub.lease(&sid, "Chrome", None).unwrap();
+    let created = match hub.capability(&sid, &cap_req(BrowserOp::OpenTab { url: "https://x.test/".into() })).unwrap() { CapResult::Tab(t) => t.id, o => panic!("{o:?}") };
+    let closed_by_hand = match hub.capability(&sid, &cap_req(BrowserOp::OpenTab { url: "https://y.test/".into() })).unwrap() { CapResult::Tab(t) => t.id, o => panic!("{o:?}") };
+    hub.capability(&sid, &cap_req(BrowserOp::SelectTab { tab: s.theirs })).unwrap();
+    hub.capability(&sid, &cap_req(BrowserOp::CloseTab { tab: closed_by_hand })).unwrap();
+    assert!(!s.br.has(closed_by_hand));
+    hub.close_session(&sid);
+    let t0 = Instant::now();
+    while s.br.has(created) { assert!(t0.elapsed() < Duration::from_secs(2), "the agent's tab was left open"); std::thread::sleep(Duration::from_millis(5)); }
+    while s.br.is_owned(s.theirs) { assert!(t0.elapsed() < Duration::from_secs(2), "the adopted tab was never released"); std::thread::sleep(Duration::from_millis(5)); }
+    assert!(s.br.has(s.theirs) && s.br.has(s.mine), "the person's tabs are untouched");
+    assert_eq!(s.br.cmds("close").len(), 2, "one by the agent, one at the end (not a second one for the tab it already closed)");
+    assert!(log.records().iter().any(|r| r.event == "browser.release_tab" && r.result == "ok"));
+}
+
+#[test]
+fn another_sessions_lease_keeps_a_session_from_changing_tabs() {
+    let s = setup("hub-lock", SitePolicy::allow_all());
+    let (mut hub, _) = hub_over(&s.rig, "");
+    let (a, b) = (hub.open_session("a", Policy::deny(vec![])).unwrap(), hub.open_session("b", Policy::deny(vec![])).unwrap());
+    hub.lease(&a, "Chrome", None).unwrap();
+    assert_eq!(hub.capability(&b, &cap_req(BrowserOp::OpenTab { url: "https://x.test/".into() })).unwrap_err(), ErrorCode::NoLease);
+    assert!(s.br.cmds("open_tab").is_empty());
+}
+
+#[test]
+fn a_session_policy_that_blocks_the_browser_blocks_its_tabs_too() {
+    let s = setup("hub-policy", SitePolicy::allow_all());
+    let (mut hub, _) = hub_over(&s.rig, "");
+    let sid = hub.open_session("a", Policy::deny(vec!["Chrome".into()])).unwrap();
+    assert_eq!(hub.capability(&sid, &cap_req(BrowserOp::Tabs)).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(s.br.cmds("tabs").is_empty());
+}
+
+#[test]
+fn a_user_stop_holds_back_opening_closing_and_navigating_but_not_listing() {
+    let s = setup("stop", SitePolicy::allow_all());
+    let platform = Composite { inner: FakePlatform::new("TextEdit"), browser: s.rig.platform() };
+    platform.inner.press_escape_twice();
+    let mut e = Engine::new(platform, Policy::deny(vec![]));
+    let req = |op| Capability::Browser { app: "Chrome".into(), op };
+    assert_eq!(e.capability(&req(BrowserOp::OpenTab { url: "https://x.test/".into() })).unwrap_err(), ErrorCode::Stopped);
+    assert_eq!(e.capability(&req(BrowserOp::Navigate { url: "https://x.test/".into(), tab: None })).unwrap_err(), ErrorCode::Stopped);
+    assert_eq!(e.capability(&req(BrowserOp::CloseTab { tab: 1 })).unwrap_err(), ErrorCode::Stopped);
+    assert_eq!(e.capability(&req(BrowserOp::SelectTab { tab: s.mine })).unwrap_err(), ErrorCode::Stopped);
+    assert!(s.br.cmds("open_tab").is_empty() && s.br.cmds("select").is_empty());
+    assert!(e.capability(&req(BrowserOp::Tabs)).is_ok(), "reads still work");
+    assert_eq!(e.act("Chrome", &Action::Key("a".into())).unwrap_err(), ErrorCode::Stopped, "and so does an ordinary action");
+}
+
+#[test]
+fn clipboard_and_window_screenshots_still_reach_the_desktop_backend_through_the_composite() {
+    let s = setup("composite-cap", SitePolicy::allow_all());
+    let c = Composite { inner: FakePlatform::new("TextEdit"), browser: s.rig.platform() };
+    c.capability(&Capability::ClipboardWrite { text: "hi".into() }).unwrap();
+    assert_eq!(c.capability(&Capability::ClipboardRead).unwrap(), CapResult::Text { text: "hi".into() });
+    assert!(matches!(c.capability(&Capability::Screenshot { app: "TextEdit".into(), max_side: None }), Ok(CapResult::Image(_))));
+    // a tab request is the browser's, and a desktop app has no tabs
+    assert!(c.capability(&cap_req(BrowserOp::Tabs)).is_ok());
+    let none = Composite { inner: FakePlatform::new("TextEdit"), browser: Rig::new("composite-none", SitePolicy::allow_all()).platform() };
+    assert_eq!(none.capability(&cap_req(BrowserOp::Tabs)).unwrap_err(), ErrorCode::NotFound, "no browser attached");
+}
+
+// ---------------------------------------------------------------- two sessions on one browser
+
+fn hub_clocked(rig: &Rig) -> (Hub<Composite<FakePlatform>>, MemoryLog, deskhand_core::ManualClock) {
+    let platform = Composite { inner: FakePlatform::new("TextEdit"), browser: rig.platform() };
+    let log = MemoryLog::new();
+    let clock = deskhand_core::ManualClock::new(1_000_000);
+    let hub = Hub::new(Engine::new(platform, Policy::deny(vec![])), Box::new(clock.clone()), Box::new(log.clone()));
+    (hub, log, clock)
+}
+
+fn opened(hub: &mut Hub<Composite<FakePlatform>>, sid: &str, url: &str) -> i64 {
+    match hub.capability(sid, &cap_req(BrowserOp::OpenTab { url: url.into() })).unwrap() { CapResult::Tab(t) => t.id, o => panic!("{o:?}") }
+}
+fn hub_tabs(hub: &mut Hub<Composite<FakePlatform>>, sid: &str) -> Vec<TabInfo> {
+    match hub.capability(sid, &cap_req(BrowserOp::Tabs)).unwrap() { CapResult::Tabs { tabs } => tabs, o => panic!("{o:?}") }
+}
+/// A takes the lease, does something, lets go, so B can take it.
+fn two_sessions(s: &Setup) -> (Hub<Composite<FakePlatform>>, MemoryLog, deskhand_core::ManualClock, String, String) {
+    let (mut hub, log, clock) = hub_clocked(&s.rig);
+    let a = hub.open_session("a", Policy::deny(vec![])).unwrap();
+    let b = hub.open_session("b", Policy::deny(vec![])).unwrap();
+    (hub, log, clock, a, b)
+}
+
+#[test]
+fn a_second_session_cannot_navigate_close_or_select_the_first_sessions_tabs() {
+    let s = setup("two-own", SitePolicy::allow_all());
+    let (mut hub, _, _, a, b) = two_sessions(&s);
+    hub.lease(&a, "Chrome", None).unwrap();
+    let a_created = opened(&mut hub, &a, "https://a-made.test/");
+    hub.capability(&a, &cap_req(BrowserOp::SelectTab { tab: s.theirs })).unwrap(); // A adopts the person's tab
+    hub.release(&a, "Chrome").unwrap();
+    hub.lease(&b, "Chrome", None).unwrap();
+    for tab in [a_created, s.theirs] {
+        for op in [BrowserOp::CloseTab { tab }, BrowserOp::SelectTab { tab }, BrowserOp::Navigate { url: "https://x.test/".into(), tab: Some(tab) }] {
+            assert_eq!(hub.capability(&b, &cap_req(op.clone())).unwrap_err(), ErrorCode::NotFound, "{op:?} on tab {tab}");
+        }
+    }
+    assert!(s.br.cmds("close").is_empty() && s.br.cmds("navigate").is_empty(), "nothing reached the extension");
+    assert_eq!(s.br.url_of(a_created).as_deref(), Some("https://a-made.test/"));
+    // A's `current` did not leak: B has no current tab, so navigating without naming one has nothing to go to
+    assert_eq!(hub.capability(&b, &cap_req(BrowserOp::Navigate { url: "https://x.test/".into(), tab: None })).unwrap_err(), ErrorCode::NotFound);
+}
+
+#[test]
+fn each_session_sees_only_its_own_tabs_as_its_own_and_reads_its_own_current_tab() {
+    let s = setup("two-list", SitePolicy::allow_all());
+    let (mut hub, _, _, a, b) = two_sessions(&s);
+    hub.lease(&a, "Chrome", None).unwrap();
+    let a_tab = opened(&mut hub, &a, "https://a-made.test/");
+    hub.release(&a, "Chrome").unwrap();
+    hub.lease(&b, "Chrome", None).unwrap();
+    let b_tab = opened(&mut hub, &b, "https://b-made.test/");
+    let owner = |tabs: &[TabInfo], id| tabs.iter().find(|t| t.id == id).unwrap().owner;
+    let (ta, tb) = (hub_tabs(&mut hub, &a), hub_tabs(&mut hub, &b));
+    assert_eq!((owner(&ta, a_tab), owner(&ta, b_tab)), (Some(TabOwner::Created), None));
+    assert_eq!((owner(&tb, a_tab), owner(&tb, b_tab)), (None, Some(TabOwner::Created)));
+    // each reads its own tab: B's is B's, and A (whose lease was released, which ends its current tab) is not
+    // pointed at B's tab either
+    let read = |hub: &mut Hub<Composite<FakePlatform>>, sid: &str| {
+        let t = hub.tree(sid, "Chrome").unwrap();
+        t.children.iter().filter(|c| !c.children.is_empty()).map(|c| c.value.clone().unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(read(&mut hub, &b), ["https://b-made.test/"]);
+    assert_eq!(read(&mut hub, &a), ["https://a.test/home"], "the person's tab, not B's");
+    assert_eq!(read(&mut hub, &b), ["https://b-made.test/"], "and B is unaffected by A reading");
+}
+
+#[test]
+fn ending_a_session_closes_its_tabs_and_releases_its_adopted_ones_and_leaves_the_others() {
+    let s = setup("two-end", SitePolicy::allow_all());
+    let (mut hub, _, _, a, b) = two_sessions(&s);
+    hub.lease(&a, "Chrome", None).unwrap();
+    let a_created = opened(&mut hub, &a, "https://a-made.test/");
+    hub.capability(&a, &cap_req(BrowserOp::SelectTab { tab: s.theirs })).unwrap();
+    hub.release(&a, "Chrome").unwrap();
+    hub.lease(&b, "Chrome", None).unwrap();
+    let b_created = opened(&mut hub, &b, "https://b-made.test/");
+    hub.close_session(&a);
+    let t0 = Instant::now();
+    while s.br.has(a_created) || s.br.is_owned(s.theirs) { assert!(t0.elapsed() < Duration::from_secs(2), "A's tabs were not let go"); std::thread::sleep(Duration::from_millis(5)); }
+    assert!(s.br.has(s.theirs) && s.br.has(s.mine), "the person's tabs stay");
+    assert!(s.br.has(b_created) && s.br.is_owned(b_created), "B's tab is untouched");
+    assert_eq!(s.br.cmds("close").len(), 1, "one close, for A's tab only");
+    // B still works on its own
+    assert!(hub.capability(&b, &cap_req(BrowserOp::Navigate { url: "https://b-next.test/".into(), tab: None })).is_ok());
+    hub.close_session(&b);
+    let t0 = Instant::now();
+    while s.br.has(b_created) { assert!(t0.elapsed() < Duration::from_secs(2)); std::thread::sleep(Duration::from_millis(5)); }
+}
+
+#[test]
+fn a_lapsed_lease_clears_that_sessions_current_tab_but_not_its_ownership() {
+    let s = setup("two-lapse", SitePolicy::allow_all());
+    let (mut hub, _, clock, a, _b) = two_sessions(&s);
+    hub.lease(&a, "Chrome", Some(1_000)).unwrap();
+    let a_tab = opened(&mut hub, &a, "https://a-made.test/");
+    let read = |hub: &mut Hub<Composite<FakePlatform>>| {
+        hub.tree(&a, "Chrome").unwrap().children.iter().filter(|c| !c.children.is_empty()).map(|c| c.value.clone().unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(read(&mut hub), ["https://a-made.test/"]);
+    clock.advance(31_000); // past the lease (renewal on activity is at least the default 30 s)
+    assert_eq!(read(&mut hub), ["https://a.test/home"], "no lease, no current tab: the person's tab is what is read");
+    // still A's tab: it is closed with the session, and no one else may touch it
+    hub.close_session(&a);
+    let t0 = Instant::now();
+    while s.br.has(a_tab) { assert!(t0.elapsed() < Duration::from_secs(2)); std::thread::sleep(Duration::from_millis(5)); }
+}
+
+#[test]
+fn a_session_with_no_current_tab_is_never_pointed_at_another_sessions_active_tab() {
+    let s = setup("two-active", SitePolicy::allow_all());
+    let (mut hub, _, _, a, b) = two_sessions(&s);
+    hub.lease(&a, "Chrome", None).unwrap();
+    let a_tab = opened(&mut hub, &a, "https://a-made.test/");
+    hub.capability(&a, &cap_req(BrowserOp::SelectTab { tab: a_tab })).unwrap(); // now A's tab is the active one
+    hub.release(&a, "Chrome").unwrap(); // A's current is gone, its tab is still A's and still active
+    hub.lease(&b, "Chrome", None).unwrap(); // B has no current tab: the fallback is the browser's active tab
+    let snapshots = s.br.cmds("snapshot").len();
+
+    // read: A's tab is not read for B (and the person's other tabs are not read in its place)
+    let tree = hub.tree(&b, "Chrome").unwrap();
+    assert_eq!(s.br.cmds("snapshot").len(), snapshots, "no page of A's was read for B");
+    let area = tree.children.iter().find(|c| c.value.as_deref() == Some("https://a-made.test/")).unwrap();
+    assert!(area.children.is_empty());
+    let idx = tree.children.iter().position(|c| c.value.as_deref() == Some("https://a-made.test/")).unwrap();
+    let el = format!("{idx}.0");
+
+    let before = s.br.log.lock().unwrap().len();
+    let refused = |r: Result<deskhand_core::Outcome, ErrorCode>, what: &str| assert_eq!(r.unwrap_err(), ErrorCode::NotFound, "{what}");
+    refused(hub.act(&b, "Chrome", &Action::SetValue(id(&el), "pwned".into())), "set_value / fill");
+    refused(hub.act(&b, "Chrome", &Action::Click(id(&el))), "click");
+    refused(hub.act(&b, "Chrome", &Action::AppendText(id(&el), "x".into())), "append");
+    refused(hub.act(&b, "Chrome", &Action::Perform(id(&el), Verb::Focus)), "perform");
+    refused(hub.act(&b, "Chrome", &Action::Pointer(Pointer::Hover { at: Spot::Element(id(&el)) })), "hover");
+    refused(hub.act(&b, "Chrome", &Action::Key("Enter".into())), "press_key");
+    assert_eq!(hub.capability(&b, &cap_req(BrowserOp::Screenshot { max_side: None })).unwrap_err(), ErrorCode::NotFound, "picture");
+    let sent: Vec<String> = s.br.log.lock().unwrap()[before..].iter().map(|c| c["cmd"].as_str().unwrap().to_string()).collect();
+    assert!(sent.iter().all(|c| c == "tabs"), "nothing but tab lists reached the extension: {sent:?}");
+
+    // the person's own (unowned) active tab is still readable and usable by B, as before
+    s.br.tabs.lock().unwrap().iter_mut().for_each(|t| t.active = t.id == s.mine);
+    let tree = hub.tree(&b, "Chrome").unwrap();
+    let mine = tree.children.iter().find(|c| c.value.as_deref() == Some("https://a.test/home")).unwrap();
+    assert!(!mine.children.is_empty());
+    assert!(hub.act(&b, "Chrome", &Action::SetValue(id(&format!("{}.0", mine.id)), "ok".into())).is_ok());
+    assert!(hub.act(&b, "Chrome", &Action::Key("Escape".into())).is_ok());
+}
+
+#[test]
+fn the_owning_session_still_reads_and_acts_on_its_own_active_tab() {
+    let s = setup("two-active-own", SitePolicy::allow_all());
+    let (mut hub, _, _, a, b) = two_sessions(&s);
+    hub.lease(&a, "Chrome", None).unwrap();
+    let a_tab = opened(&mut hub, &a, "https://a-made.test/");
+    hub.capability(&a, &cap_req(BrowserOp::SelectTab { tab: a_tab })).unwrap();
+    // A's own current tab
+    let tree = hub.tree(&a, "Chrome").unwrap();
+    let area = tree.children.iter().find(|c| c.value.as_deref() == Some("https://a-made.test/")).unwrap();
+    assert!(!area.children.is_empty());
+    let el = format!("{}.0", area.id);
+    assert!(hub.act(&a, "Chrome", &Action::SetValue(id(&el), "mine".into())).unwrap().verified);
+    assert!(hub.act(&a, "Chrome", &Action::Pointer(Pointer::Hover { at: Spot::Element(id(&el)) })).is_ok());
+    assert!(hub.act(&a, "Chrome", &Action::Perform(id(&el), Verb::Focus)).is_ok());
+    assert!(hub.act(&a, "Chrome", &Action::Key("Enter".into())).is_ok());
+    assert!(matches!(hub.capability(&a, &cap_req(BrowserOp::Screenshot { max_side: None })), Ok(CapResult::Image(_))));
+    // and still after its lease lapsed and the tab is the active one it owns (the fallback finds it, and it is A's)
+    hub.release(&a, "Chrome").unwrap();
+    hub.lease(&a, "Chrome", None).unwrap();
+    let tree = hub.tree(&a, "Chrome").unwrap();
+    let area = tree.children.iter().find(|c| c.value.as_deref() == Some("https://a-made.test/")).unwrap();
+    assert!(!area.children.is_empty(), "the active tab is A's own: readable by A");
+    let _ = b;
+}

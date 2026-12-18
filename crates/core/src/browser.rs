@@ -1,0 +1,138 @@
+//! Browser requests that are about tabs, not about one element: list, open, select, close, navigate and
+//! take a picture of the visible page. They ride on `Capability::Browser`, so they are additive on the wire.
+//!
+//! Element actions in a page (fill, select an option, hover, press a key) are ordinary `Action`s on the
+//! browser "app"; only what has no element to point at lives here.
+//!
+//! Which addresses are allowed is the daemon's decision (the site policy in `deskhand-browser`), never the
+//! page's and never the extension's. This module only carries the request and the answer.
+use serde::{Deserialize, Serialize};
+
+/// What to do with a browser's tabs. `app` (the browser) is on the `Capability`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum BrowserOp {
+    /// The browser's tabs. A tab on a site the policy forbids is listed without title or address.
+    Tabs,
+    /// A new background tab at `url`, tracked as the agent's. It becomes the tab `read_tree` reads.
+    OpenTab { url: String },
+    /// Make `tab` the one the agent works on: show it in its window and take it over (an "adopted" tab,
+    /// released, never closed, when the agent goes away). Refused for a tab on a forbidden site.
+    SelectTab { tab: i64 },
+    /// Close a tab the agent opened or adopted. Any other tab is refused.
+    CloseTab { tab: i64 },
+    /// Let go of a tab when the agent goes away: one the agent opened is closed, one it adopted is left
+    /// open and no longer the agent's. Sent by the daemon when a session ends, without waiting for the
+    /// browser; not offered to the model.
+    ReleaseTab { tab: i64 },
+    /// Go to `url` in an agent tab (`tab`, else the current one). The address is checked before, and the
+    /// address the browser ends up at (after redirects) is checked again.
+    Navigate { url: String, #[serde(default, skip_serializing_if = "Option::is_none")] tab: Option<i64> },
+    /// A picture of the page in the current agent tab, which must be the visible tab of its window.
+    Screenshot { #[serde(default, skip_serializing_if = "Option::is_none")] max_side: Option<u32> },
+}
+
+impl BrowserOp {
+    /// Whether this changes the browser (so it needs the lease, the action budget and honours a user stop)
+    /// rather than only reading it.
+    pub fn is_write(&self) -> bool {
+        !matches!(self, BrowserOp::Tabs | BrowserOp::Screenshot { .. })
+    }
+
+    /// A line for the audit log: the kind, the tab, and for an address only where it points (scheme and
+    /// host), never the path or query, which can carry tokens.
+    pub fn describe(&self) -> String {
+        match self {
+            BrowserOp::Tabs => "tabs".into(),
+            BrowserOp::OpenTab { url } => format!("open_tab {}", origin_for_log(url)),
+            BrowserOp::SelectTab { tab } => format!("select_tab {tab}"),
+            BrowserOp::CloseTab { tab } => format!("close_tab {tab}"),
+            BrowserOp::ReleaseTab { tab } => format!("release_tab {tab}"),
+            BrowserOp::Navigate { url, tab } => match tab {
+                Some(t) => format!("navigate {t} {}", origin_for_log(url)),
+                None => format!("navigate {}", origin_for_log(url)),
+            },
+            BrowserOp::Screenshot { max_side } => format!("browser_screenshot (max side {})", max_side.map_or("default".to_string(), |m| m.to_string())),
+        }
+    }
+}
+
+/// `scheme://host[:port]` of an address, cut short and with control characters made visible, for a log.
+/// Not a security decision (that is the site policy): it only has to be safe to write down and useful to read.
+pub fn origin_for_log(url: &str) -> String {
+    let (scheme, rest) = match url.split_once("://") {
+        Some((s, r)) if s.len() <= 10 && s.chars().all(|c| c.is_ascii_alphanumeric()) => (s, r),
+        _ => return format!("(not an address, {} chars)", url.chars().count()),
+    };
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit('@').next().unwrap_or(""); // userinfo can hold a password
+    let shown: String = hostport.chars().take(80).map(|c| if c.is_control() { '?' } else { c.to_ascii_lowercase() }).collect();
+    format!("{}://{shown}", scheme.to_ascii_lowercase())
+}
+
+/// Who opened a tab the agent works in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabOwner {
+    /// The agent opened it; it is closed when the agent goes away.
+    Created,
+    /// The person's tab, taken over with `SelectTab`; released, never closed, when the agent goes away.
+    Adopted,
+}
+
+/// One tab, as an agent may see it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabInfo {
+    /// The browser's id for the tab.
+    pub id: i64,
+    /// `None` for a tab on a site the policy forbids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// `None` for a tab on a site the policy forbids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub active: bool,
+    /// `Some` for a tab the agent opened or took over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<TabOwner>,
+    /// The page was still loading when the browser answered: read it again before relying on it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loading: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_and_reads_are_told_apart() {
+        assert!(!BrowserOp::Tabs.is_write());
+        assert!(!BrowserOp::Screenshot { max_side: None }.is_write());
+        for op in [BrowserOp::OpenTab { url: "https://a.test/".into() }, BrowserOp::SelectTab { tab: 1 }, BrowserOp::CloseTab { tab: 1 }, BrowserOp::ReleaseTab { tab: 1 }, BrowserOp::Navigate { url: "https://a.test/".into(), tab: None }] {
+            assert!(op.is_write(), "{op:?}");
+        }
+    }
+
+    #[test]
+    fn the_audit_line_names_the_host_never_the_path_or_credentials() {
+        let d = BrowserOp::OpenTab { url: "https://user:hunter2@Example.com:8443/reset?token=abc#frag".into() }.describe();
+        assert_eq!(d, "open_tab https://example.com:8443");
+        assert!(!d.contains("hunter2") && !d.contains("token"));
+        assert_eq!(BrowserOp::Navigate { url: "http://a.test/x".into(), tab: Some(4) }.describe(), "navigate 4 http://a.test");
+        assert_eq!(BrowserOp::CloseTab { tab: 9 }.describe(), "close_tab 9");
+        assert!(origin_for_log("javascript:alert(1)").starts_with("(not an address"));
+        assert!(!origin_for_log("https://a.test\n/x").contains('\n'));
+        assert!(origin_for_log(&format!("https://{}/", "a".repeat(500))).len() < 100, "cut short");
+    }
+
+    #[test]
+    fn wire_shape_is_stable() {
+        let j = serde_json::to_string(&BrowserOp::OpenTab { url: "https://a.test/".into() }).unwrap();
+        assert_eq!(j, r#"{"op":"open_tab","url":"https://a.test/"}"#);
+        assert_eq!(serde_json::from_str::<BrowserOp>(r#"{"op":"navigate","url":"https://a.test/"}"#).unwrap(), BrowserOp::Navigate { url: "https://a.test/".into(), tab: None });
+        assert_eq!(serde_json::to_string(&BrowserOp::Tabs).unwrap(), r#"{"op":"tabs"}"#);
+        let t = TabInfo { id: 3, title: None, url: None, active: false, owner: Some(TabOwner::Created), loading: false };
+        assert_eq!(serde_json::to_string(&t).unwrap(), r#"{"id":3,"active":false,"owner":"created"}"#);
+        assert_eq!(serde_json::from_str::<TabInfo>(r#"{"id":3,"active":false,"owner":"created"}"#).unwrap(), t);
+    }
+}

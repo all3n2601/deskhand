@@ -234,6 +234,7 @@ impl Platform for FakePlatform {
                 let (path, items) = menu::list(path, |h: Option<&Vec<usize>>| self.menu_level(h.map_or(&[][..], |v| v.as_slice()))).map_err(|e| e.code())?;
                 Ok(CapResult::Menu { path, items })
             }
+            Capability::Browser { .. } => Err(ErrorCode::Unsupported), // wave2/browser: a native app has no tabs
             Capability::Screenshot { app, .. } => {
                 if *app != self.app { return Err(ErrorCode::NotFound); }
                 // a 1x1 transparent PNG

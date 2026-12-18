@@ -36,6 +36,8 @@ pub struct Hub<P: Platform> {
     next: u64,
     sessions: HashMap<String, SessionState>,
     leases: HashMap<String, Lease>,
+    /// wave2/browser: the tabs each session opened or took over, as (app, tab), so they are let go when it ends.
+    browser_tabs: HashMap<String, Vec<(String, i64)>>,
 }
 
 pub(crate) fn describe(action: &Action) -> String {
@@ -64,7 +66,7 @@ fn code_of<T>(r: &Result<T, ErrorCode>) -> &'static str {
 impl<P: Platform> Hub<P> {
     pub fn new(engine: Engine<P>, clock: Box<dyn Clock>, audit: Box<dyn AuditSink>) -> Self {
         let boot_ms = clock.now_ms();
-        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new() }
+        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), browser_tabs: HashMap::new() }
     }
 
     fn entry(&self, session: &str, event: &str, app: Option<&str>, detail: Option<String>, result: &str) -> NewEntry {
@@ -104,8 +106,16 @@ impl<P: Platform> Hub<P> {
     fn drop_if_expired(&mut self, app: &str) {
         let now = self.clock.now_ms();
         if self.leases.get(app).is_some_and(|l| l.expires_ms <= now) {
-            self.leases.remove(app);
+            if let Some(l) = self.leases.remove(app) { self.engine.platform.lease_ended(app, &l.owner); } // wave2/browser
         }
+    }
+
+    /// wave2/browser: tell the backend which session the next call is for, after noticing leases that lapsed
+    /// meanwhile (nothing else looks at a lease that nobody asks about).
+    fn scope(&mut self, sid: &str) {
+        let apps: Vec<String> = self.leases.keys().cloned().collect();
+        for app in apps { self.drop_if_expired(&app); }
+        self.engine.platform.set_session(Some(sid));
     }
 
     /// Open a session. Fails closed: if the audit log cannot record it, no session exists.
@@ -125,8 +135,20 @@ impl<P: Platform> Hub<P> {
     pub fn close_session(&mut self, sid: &str) {
         let Some(s) = self.sessions.remove(sid) else { return };
         self.leases.retain(|_, l| l.owner != sid);
+        self.release_browser_tabs(sid); // wave2/browser
         self.engine.forget_actor(sid);
         self.log(sid, "session.close", None, Some(format!("name={}", s.name)), "ok");
+    }
+
+    /// wave2/browser: the session is over, so the tabs it opened are closed and the ones it took over are let
+    /// go. The browser is not waited for (the hub lock is held), and the answer is logged, not returned.
+    fn release_browser_tabs(&mut self, sid: &str) {
+        self.engine.platform.set_session(Some(sid));
+        for (app, tab) in self.browser_tabs.remove(sid).unwrap_or_default() {
+            let req = crate::Capability::Browser { app: app.clone(), op: crate::BrowserOp::ReleaseTab { tab } };
+            let r = self.engine.platform.capability(&req);
+            self.log(sid, "browser.release_tab", Some(&app), Some(format!("tab {tab}")), code_of(&r));
+        }
     }
 
     /// Take (or renew) the lease on `app`. Returns the lease length actually granted, in ms.
@@ -160,10 +182,21 @@ impl<P: Platform> Hub<P> {
         self.session(sid)?;
         self.drop_if_expired(app);
         match self.leases.get(app) {
-            Some(l) if l.owner == sid => { self.leases.remove(app); Ok(()) }
+            Some(l) if l.owner == sid => { self.leases.remove(app); self.engine.platform.lease_ended(app, sid); Ok(()) } // wave2/browser
             _ => Err(ErrorCode::NoLease),
         }
     }
+
+    // ---- shadow policy (wave 2) ----
+    /// Write what stricter shadow rules would have refused in the call that just ran as `shadow` events:
+    /// `rule: what`, result `would_block`. Nothing was refused. Counted, not returned, if the write fails.
+    fn log_shadow(&mut self, sid: &str) {
+        for h in self.engine.take_shadow_hits() {
+            let app = (!h.app.is_empty()).then(|| h.app.clone());
+            self.log(sid, "shadow", app.as_deref(), Some(h.detail()), "would_block");
+        }
+    }
+    // ---- end shadow policy ----
 
     /// Add a line to the audit log on behalf of an extension (plugins). Counted, not returned,
     /// if the write fails: whatever is being recorded has already happened.
@@ -185,16 +218,20 @@ impl<P: Platform> Hub<P> {
     pub fn tree_view(&mut self, sid: &str, app: &str, menus: bool) -> Result<Node, ErrorCode> {
         self.engine.clear_detail();
         self.engine.set_actor(sid);
+        self.scope(sid); // wave2/browser
         let r = self.check_session_policy(sid, app).and_then(|()| self.engine.tree_view(app, menus));
         self.log(sid, "tree", Some(app), None, code_of(&r));
+        self.log_shadow(sid);
         r
     }
 
     /// `tree_view`, numbered, with only what changed since an earlier read by this session when asked.
     pub fn tree_read(&mut self, sid: &str, app: &str, menus: bool, since: Option<Base>) -> Result<TreeRead, ErrorCode> {
         self.engine.set_actor(sid);
+        self.scope(sid); // wave2/browser
         let r = self.check_session_policy(sid, app).and_then(|()| self.engine.tree_read(app, menus, since));
         self.log(sid, "tree", Some(app), None, code_of(&r));
+        self.log_shadow(sid);
         r
     }
 
@@ -218,6 +255,7 @@ impl<P: Platform> Hub<P> {
         self.engine.set_actor(sid);
         let policy = self.session(sid)?.policy.clone();
         self.engine.set_actor_policy(Some(policy)); // names in a focus note follow this session's policy
+        self.scope(sid); // wave2/browser
         let r = self.engine.act(app, action);
         self.engine.set_actor_policy(None);
         if r.is_ok() {
@@ -229,10 +267,11 @@ impl<P: Platform> Hub<P> {
         let detail = match &r {
             Ok(o) if o.healed_from.is_some() => format!("{what} (self-heal: asked for {})", o.healed_from.as_deref().unwrap_or("?")),
             // why it was refused (the gate's rule, a budget's retry time): the label in it is escaped, never typed text
-            Err(ErrorCode::RiskyBlocked | ErrorCode::RateLimited) => match self.engine.peek_detail() { Some(d) => format!("{what} ({d})"), None => what },
+            Err(ErrorCode::RiskyBlocked | ErrorCode::RateLimited | ErrorCode::Tainted) => match self.engine.peek_detail() { Some(d) => format!("{what} ({d})"), None => what },
             _ => what,
         };
         self.log(sid, "act", Some(app), Some(detail), code_of(&r));
+        self.log_shadow(sid);
         r
     }
 
@@ -252,6 +291,7 @@ impl<P: Platform> Hub<P> {
             let policy = self.session(sid)?.policy.clone();
             self.engine.set_actor_policy(Some(policy));
             let held = self.leases.get(app).is_some_and(|l| l.owner == sid);
+            self.scope(sid); // wave2/browser
             let r = self.engine.plan(app, action);
             self.engine.set_actor_policy(None);
             r.map(|mut p| {
@@ -270,7 +310,13 @@ impl<P: Platform> Hub<P> {
             .check_session_policy(sid, app)
             .and_then(|()| self.engine.check(app))
             .and_then(|()| self.engine.platform.subscribe(app, sink));
+        if r.is_ok() {
+            // events carry values: a watch is a read of the app (taint guard, wave 2)
+            self.engine.set_actor(sid);
+            self.engine.note_events_read(app);
+        }
         self.log(sid, "subscribe", Some(app), None, code_of(&r));
+        self.log_shadow(sid);
         r
     }
 
@@ -326,9 +372,43 @@ impl<P: Platform> Hub<P> {
         if let Some(app) = req.app() {
             if !self.engine.permits(&policy, app) { self.log(sid, "capability", Some(app), Some(req.describe()), "policy_blocked"); return Err(ErrorCode::PolicyBlocked); }
         }
+        // wave2/browser: a tab operation changes the browser, so like an action it needs the lease, and its
+        // intent is written down before it runs (no record, no change)
+        let browser_write = matches!(req, crate::Capability::Browser { op, .. } if op.is_write());
+        if browser_write {
+            let app = req.app().unwrap_or_default().to_string();
+            self.drop_if_expired(&app);
+            if self.leases.get(&app).is_none_or(|l| l.owner != sid) {
+                self.log(sid, "capability", Some(&app), Some(req.describe()), ErrorCode::NoLease.as_str());
+                return Err(ErrorCode::NoLease);
+            }
+            let intent = self.entry(sid, "capability.request", Some(&app), Some(req.describe()), "pending");
+            self.audit.append(intent)?;
+        }
+        self.scope(sid); // wave2/browser
         let r = self.engine.capability(req);
+        if browser_write && r.is_ok() {
+            self.note_browser_tabs(sid, req, r.as_ref().ok());
+        }
         self.log(sid, "capability", req.app(), Some(req.describe()), code_of(&r));
+        self.log_shadow(sid);
         r
+    }
+
+    /// wave2/browser: keep the list of tabs this session must let go of, and renew its lease (activity does).
+    fn note_browser_tabs(&mut self, sid: &str, req: &crate::Capability, answer: Option<&crate::CapResult>) {
+        let crate::Capability::Browser { app, op } = req else { return };
+        if let Some(l) = self.leases.get_mut(app) {
+            l.expires_ms = self.clock.now_ms() + l.ttl_ms.max(DEFAULT_LEASE_MS);
+        }
+        let mine = self.browser_tabs.entry(sid.to_string()).or_default();
+        match (op, answer) {
+            (crate::BrowserOp::OpenTab { .. } | crate::BrowserOp::SelectTab { .. }, Some(crate::CapResult::Tab(t))) if t.owner.is_some() => {
+                if !mine.iter().any(|(a, id)| a == app && *id == t.id) { mine.push((app.clone(), t.id)); }
+            }
+            (crate::BrowserOp::CloseTab { tab } | crate::BrowserOp::ReleaseTab { tab }, _) => mine.retain(|(a, id)| !(a == app && id == tab)),
+            _ => {}
+        }
     }
 
     pub fn metrics(&mut self, sid: &str) -> Result<Metrics, ErrorCode> {

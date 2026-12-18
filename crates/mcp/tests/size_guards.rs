@@ -10,7 +10,10 @@ use deskhand_mcp::{handle, Backend, Local};
 use serde_json::{json, Value};
 
 /// Measured across 28 tools (with menus, undo, dry_run and pointer tools): 37,054 bytes (~10% headroom).
-const TOOL_LIST_BYTES_MAX: usize = 40_800;
+/// wave2/browser adds 10 browser tools (tabs, navigation, fill, select, hover, keys, a picture): +6,943 bytes
+/// (measured 43,997), so the bound is raised by 7,100. Each of the ten says what it cannot do, which is the
+/// point of them; the descriptions are kept under 700 bytes each by a test in tests/browser_tools.rs.
+const TOOL_LIST_BYTES_MAX: usize = 40_800 + 7_100;
 /// Measured when written: the read below is 2,245 bytes in 57 lines.
 const READ_TREE_BYTES_MAX: usize = 2_470;
 const READ_TREE_LINES_MAX: usize = 63;

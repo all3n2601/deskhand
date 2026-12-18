@@ -48,6 +48,7 @@ fn audit_path(cli: &Cli) -> Result<PathBuf, String> {
 /// Print the log's health and its last entries; `--verify` checks the whole chain, `--follow` streams.
 fn run_audit(cli: &Cli) -> Result<(), String> {
     let path = audit_path(cli)?;
+    if cli.shadow_report { return run_shadow_report(&path); }
     if cli.follow {
         let stop = AtomicBool::new(false);
         return follow_audit(&path, 20, &mut std::io::stdout().lock(), &stop, std::time::Duration::from_millis(250))
@@ -71,6 +72,24 @@ fn run_audit(cli: &Cli) -> Result<(), String> {
     }
     Ok(())
 }
+
+// ---- shadow policy (wave 2) ----
+/// `deskhand shadow-report` / `audit --shadow`: what the shadow rules would have blocked, by rule, from the
+/// `shadow` events in every file of the audit log (rotated ones too). Reads the log; changes nothing.
+fn run_shadow_report(path: &std::path::Path) -> Result<(), String> {
+    let report = verify_audit_chain(path)?;
+    let mut records = vec![];
+    for f in &report.files {
+        let text = std::fs::read_to_string(f).map_err(|e| format!("cannot read {}: {e}", f.display()))?;
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            records.push(serde_json::from_str::<deskhand_core::AuditRecord>(line).map_err(|e| format!("{}: not a valid record ({e})", f.display()))?);
+        }
+    }
+    if report.broken.is_some() { eprintln!("warning: the audit log's hash chain is broken (run `deskhand audit --verify`); counting what is there"); }
+    print!("{}", deskhand_core::ShadowReport::from_records(&records).render());
+    Ok(())
+}
+// ---- end shadow policy ----
 
 fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<(), String> {
     let path = socket_path(cli);

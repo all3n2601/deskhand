@@ -5,6 +5,7 @@
 //! `_meta`). It adds no capabilities of its own: every tool is one call into the engine
 //! (in-process) or into a running daemon (sessions, leases, audit log).
 mod backend;
+mod browser_tools;
 mod conditions;
 mod legacy;
 mod protocol;
