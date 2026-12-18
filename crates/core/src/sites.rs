@@ -59,6 +59,83 @@ pub fn normalize_sites(entries: Vec<String>) -> Vec<String> {
 }
 
 
+/// RFC 3492 (Punycode) encoding of one label's code points, without the `xn--` prefix.
+fn punycode(label: &str) -> Option<String> {
+    const BASE: u32 = 36;
+    const TMIN: u32 = 1;
+    const TMAX: u32 = 26;
+    const SKEW: u32 = 38;
+    const DAMP: u32 = 700;
+    fn digit(d: u32) -> char { if d < 26 { (b'a' + d as u8) as char } else { (b'0' + (d - 26) as u8) as char } }
+    fn adapt(mut delta: u32, n: u32, first: bool) -> u32 {
+        delta = if first { delta / DAMP } else { delta / 2 };
+        delta += delta / n;
+        let mut k = 0;
+        while delta > ((BASE - TMIN) * TMAX) / 2 { delta /= BASE - TMIN; k += BASE; }
+        k + (BASE - TMIN + 1) * delta / (delta + SKEW)
+    }
+    let cps: Vec<u32> = label.chars().map(|c| c as u32).collect();
+    let mut out: String = label.chars().filter(char::is_ascii).collect();
+    let basic = out.len() as u32;
+    let mut h = basic;
+    if basic > 0 { out.push('-'); }
+    let (mut n, mut delta, mut bias) = (128u32, 0u32, 72u32);
+    while (h as usize) < cps.len() {
+        let m = *cps.iter().filter(|&&c| c >= n).min()?;
+        delta = delta.checked_add((m - n).checked_mul(h + 1)?)?;
+        n = m;
+        for &c in &cps {
+            if c < n { delta = delta.checked_add(1)?; }
+            if c == n {
+                let mut q = delta;
+                let mut k = BASE;
+                loop {
+                    let t = if k <= bias { TMIN } else if k >= bias + TMAX { TMAX } else { k - bias };
+                    if q < t { break; }
+                    out.push(digit(t + (q - t) % (BASE - t)));
+                    q = (q - t) / (BASE - t);
+                    k += BASE;
+                }
+                out.push(digit(q));
+                bias = adapt(delta, h + 1, h == basic);
+                delta = 0;
+                h += 1;
+            }
+        }
+        delta += 1;
+        n += 1;
+    }
+    Some(out)
+}
+
+/// One entry of an `ask` rule for sites, as it will be compared with `host_of`: a bare host name (and what is under
+/// it), or `*.host`. Lower-cased; a name with letters outside ASCII is converted to its `xn--` form, which is what
+/// a browser connects to and what a URL carries. Anything that could never equal a host (a scheme, a port, a path,
+/// a leading or trailing dot, whitespace, an underscore, a bare number) is an error naming the entry, never a rule
+/// that quietly asks about nothing.
+pub fn normalize_site_entry(entry: &str) -> Result<String, String> {
+    let fail = |why: &str| Err(format!("site entry {entry:?} {why}: use a bare host name such as bank.example or *.bank.example"));
+    let e = entry.strip_prefix("*.").unwrap_or(entry);
+    if e.is_empty() { return fail("is empty"); }
+    if e.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}')) { return fail("has whitespace or an invisible character in it"); }
+    if e.contains("://") || e.contains('/') || e.contains('\\') || e.contains('?') || e.contains('#') || e.contains('@') { return fail("is an address or a path, not a host name"); }
+    let lowered = e.to_lowercase();
+    let host = if lowered.starts_with('[') {
+        lowered
+    } else {
+        if lowered.contains(':') { return fail("has a port in it (a rule is about the whole site)"); }
+        let mut labels = vec![];
+        for l in lowered.split('.') {
+            if l.is_ascii() { labels.push(l.to_string()); continue; }
+            match punycode(l) { Some(p) => labels.push(format!("xn--{p}")), None => return fail("cannot be converted to ASCII") }
+        }
+        labels.join(".")
+    };
+    // the real test: the text must be exactly the host a URL made from it would have
+    if host_of(&format!("https://{host}/")).as_deref() != Some(host.as_str()) { return fail("could never match a site's host"); }
+    Ok(host)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,5 +178,18 @@ mod tests {
         assert_eq!(h("http://1.2.3.4./"), Some("1.2.3.4".into()), "trailing dot");
         assert_eq!(h("http://123.example.com/"), Some("123.example.com".into()), "a number that is not the last label is a name");
         assert_eq!(h("http://x1.2/"), None);
+    }
+
+    #[test]
+    fn a_site_entry_is_a_bare_host_or_star_dot_host_and_anything_else_is_an_error() {
+        for (given, want) in [("bank.example", "bank.example"), ("Bank.Example", "bank.example"), ("*.bank.example", "bank.example"), ("localhost", "localhost"), ("127.0.0.1", "127.0.0.1"), ("[::1]", "[::1]"), ("bücher.example", "xn--bcher-kva.example"), ("*.Bücher.example", "xn--bcher-kva.example"), ("xn--bcher-kva.example", "xn--bcher-kva.example"), ("日本語.jp", "xn--wgv71a119e.jp")] {
+            assert_eq!(normalize_site_entry(given).as_deref(), Ok(want), "{given}");
+        }
+        for bad in ["https://bank.example", "http://bank.example/", "bank.example:8443", ".bank.example", "bank.example/login", "bank.example?x=1", "bank.example#f", "user@bank.example", "bank.example.", "", "  ", " bank.example", "bank .example", "*.", "*", "*.*.bank.example", "bank..example", "-bank.example", "ba_nk.example", "2130706433", "127.1", "bank.example\n", "bank.example\u{0}", "a\u{200b}b.example"] {
+            assert!(normalize_site_entry(bad).is_err(), "{bad:?} would never match a site, so it must not load");
+        }
+        // an entry that loads matches the host a browser connects to
+        assert!(host_matches(&host_of("https://xn--bcher-kva.example/").unwrap(), &normalize_site_entry("bücher.example").unwrap()));
+        assert!(host_matches(&host_of("https://shop.xn--bcher-kva.example/").unwrap(), &normalize_site_entry("*.bücher.example").unwrap()));
     }
 }

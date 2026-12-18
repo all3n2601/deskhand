@@ -17,7 +17,7 @@
 //!
 //! Nobody to ask means no. If no approver is connected a new request is refused (`approval_denied`) instead of
 //! being parked where nobody will see it: `ask` fails closed.
-use crate::{quote, shown, snippet, token, Action, Capability, ElementId, ErrorCode, Node, Pointer};
+use crate::{quote, shown, token, Action, Capability, ElementId, ErrorCode, Node, Pointer};
 use serde::{Deserialize, Serialize};
 
 /// How long a request waits for a person, and how long an approval stays usable once it is granted.
@@ -200,7 +200,7 @@ impl Approvals {
             };
         }
         if !q.approver_present {
-            return Resolution::Refused("nobody is connected to approve it, so it is refused rather than parked where no one will see it. The person can start `deskhand approvals --watch` (or an approval app) and the agent can try again".into());
+            return Resolution::Refused("nobody is connected to approve it, so it is refused rather than parked where no one will see it. Tell the person; once something is connected that can approve, the call can be tried again".into());
         }
         if self.pending_count(None) >= MAX_PENDING || self.pending_count(Some(q.session)) >= MAX_PENDING_PER_SESSION {
             return Resolution::Refused("too many requests are waiting for the person already; wait for them to be decided or to lapse".into());
@@ -264,6 +264,9 @@ impl Approvals {
             self.counters.approved += 1;
         } else {
             r.view.state = ApprovalState::Denied;
+            // a no is remembered for a whole fresh window from now, not what was left of the request's own: asking the
+            // same thing again within it is answered no without bothering the person
+            r.view.expires_ms = now.saturating_add(ttl);
             self.counters.denied += 1;
         }
         Ok(r.view.clone())
@@ -354,8 +357,9 @@ pub fn action_hash(session: &str, app: &str, action: &Action, target: Option<&st
     hash_parts(session, app, &canonical_action(action), target)
 }
 
-pub fn capability_hash(session: &str, req: &Capability) -> String {
-    hash_parts(session, req.app().unwrap_or(""), &format!("capability\x1f{}", serde_json::to_string(req).unwrap_or_default()), None)
+/// `target` is what the request is about beyond its own fields: the tab a select names, the host a redirect landed on.
+pub fn capability_hash(session: &str, req: &Capability, target: Option<&str>) -> String {
+    hash_parts(session, req.app().unwrap_or(""), &format!("capability\x1f{}", serde_json::to_string(req).unwrap_or_default()), target)
 }
 
 fn hash_parts(session: &str, app: &str, canonical: &str, target: Option<&str>) -> String {
@@ -381,9 +385,37 @@ pub fn element_ids(action: &Action) -> Vec<String> {
 /// `role title` of a node, one line, for the hash. Not shown to anyone.
 pub fn node_fingerprint(n: &Node) -> String { format!("{}\x1f{}", n.role, n.title) }
 
-/// A node as the person reads it: `[0.4] AXButton "Send"`.
+/// What an element was, with where it sat: the role and title of every ancestor from the app down, then its own.
+/// What an approval for an element is bound to, and what is checked again when it is used. `None` when there is no
+/// such element in `tree`.
+pub fn chain_fingerprint(tree: &Node, id: &str) -> Option<String> {
+    let node = tree.find_by_id(id)?;
+    let segs: Vec<&str> = if id.is_empty() { vec![] } else { id.split('.').collect() };
+    let mut parts = vec![];
+    for n in 0..segs.len() {
+        let above = if n == 0 { tree } else { tree.find_by_id(&segs[..n].join("."))? };
+        parts.push(node_fingerprint(above));
+    }
+    parts.push(node_fingerprint(node));
+    Some(parts.join("\x1e"))
+}
+
+/// The first `max` characters of `s` quoted, and, when it was longer, an ellipsis OUTSIDE the quotes and how much there was.
+/// `snippet` keeps the tail, which is what an append changes; a person asked to approve something has to see where it
+/// starts, and a label padded with spaces must not push the part that matters out of sight.
+pub fn head_quoted(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max { return quote(s); }
+    format!("{}… ({n} characters in all, the first {max} shown)", quote(&s.chars().take(max).collect::<String>()))
+}
+
+const LABEL_CHARS: usize = 100;
+const TEXT_CHARS: usize = 120;
+const MENU_ITEM_CHARS: usize = 60;
+
+/// A node as the person reads it: `[0.4] AXButton "Send"`, its title cut at the end, not the start, when it is long.
 pub fn node_label(n: &Node) -> String {
-    if n.title.is_empty() { format!("[{}] {}", token(&n.id), token(&n.role)) } else { format!("[{}] {} {}", token(&n.id), token(&n.role), quote(&snippet(&n.title, 80))) }
+    if n.title.is_empty() { format!("[{}] {}", token(&n.id), token(&n.role)) } else { format!("[{}] {} {}", token(&n.id), token(&n.role), head_quoted(&n.title, LABEL_CHARS)) }
 }
 
 /// Whether text typed into this element would be a password: its role says secure, or it is labelled as one.
@@ -394,7 +426,9 @@ pub fn looks_secret(n: &Node) -> bool {
 
 fn text_words(t: &str, hide: bool) -> String {
     let n = t.chars().count();
-    if hide { format!("{n} characters (not shown: the field looks like a password field)") } else { format!("{n} characters ({})", quote(&snippet(t, 80))) }
+    if hide { return format!("{n} characters (not shown: the field looks like a password field)"); }
+    if n <= TEXT_CHARS { return format!("{n} characters ({})", quote(t)); }
+    format!("{n} characters (the first {TEXT_CHARS} are: {}…)", quote(&t.chars().take(TEXT_CHARS).collect::<String>()))
 }
 
 /// Exactly what would happen, for the person who is asked. `target` is the labelled element the action names (as the
@@ -412,15 +446,22 @@ pub fn describe_for_person(app: &str, action: &Action, target: Option<&str>, sec
         Action::Key(_) => format!("send {} to {app_s}", crate::hub::describe(action)),
         Action::Launch { activate } => format!("launch {app_s}{}", if *activate { " and bring it to the front" } else { "" }),
         Action::Activate => format!("bring {app_s} to the front"),
-        Action::Menu { path } => format!("choose the menu item {} in {app_s}", quote(&path.iter().map(|t| snippet(t, 60)).collect::<Vec<_>>().join(" > "))),
+        Action::Menu { path } => {
+            let cut = path.iter().any(|t| t.chars().count() > MENU_ITEM_CHARS);
+            let items = path.iter().map(|t| t.chars().take(MENU_ITEM_CHARS).collect::<String>()).collect::<Vec<_>>().join(" > ");
+            format!("choose the menu item {}{} in {app_s}", quote(&items), if cut { format!("… (an item is longer than {MENU_ITEM_CHARS} characters; only its first {MENU_ITEM_CHARS} are shown)") } else { String::new() })
+        }
         Action::Undo => format!("undo the last change this session made in {app_s}"),
-        Action::Pointer(_) | Action::Window { .. } => format!("{} in {app_s}{}", crate::hub::describe(action), target.map(|t| format!(" (aimed at {t})")).unwrap_or_default()),
+        Action::Window { id, op, .. } => format!("{} {} in {app_s}", op.describe(), target.map(String::from).unwrap_or_else(|| format!("window {} (not listed through deskhand, so its title is unknown)", token(id)))),
+        Action::Pointer(_) => format!("{} in {app_s}{}", crate::hub::describe(action), target.map(|t| format!(" (aimed at {t})")).unwrap_or_default()),
     }
 }
 
-pub fn describe_capability_for_person(req: &Capability) -> String {
+/// `tab`: what the tab a select names is (its title and the host it is on), when the engine could list it.
+pub fn describe_capability_for_person(req: &Capability, tab: Option<&str>) -> String {
     match req {
         Capability::ClipboardWrite { text } => format!("replace the clipboard with {}", text_words(text, false)),
+        Capability::Browser { app, op: crate::BrowserOp::SelectTab { tab: id } } => format!("take over browser tab {id} in {}: {}", shown(app), tab.unwrap_or("what it shows is not known here")),
         Capability::Browser { app, op } => format!("{} in {}", op.describe(), shown(app)),
         other => other.describe(),
     }

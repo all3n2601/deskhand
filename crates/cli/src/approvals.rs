@@ -58,6 +58,18 @@ where
     }
 }
 
+/// Show what would be approved, in full, and have a person say yes. On a terminal that is a `y`; where stdin is not a terminal
+/// nobody can be asked, so it is refused unless `--yes` said so. `Ok(false)` is a person saying no.
+pub fn confirm_approval(v: &ApprovalView, tty: bool, yes: bool, input: &mut dyn std::io::BufRead, out: &mut dyn Write, now: u64) -> Result<bool, String> {
+    write!(out, "{}", render(v, now)).map_err(|e| e.to_string())?;
+    if yes { return Ok(true); }
+    if !tty { return Err("approving needs a person at a terminal to say yes: stdin here is not a terminal. Run it from one, or pass --yes if you mean it (and read the summary above)".into()); }
+    write!(out, "Approve this? [y/N] ").and_then(|()| out.flush()).map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    input.read_line(&mut line).map_err(|e| e.to_string())?;
+    Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+}
+
 pub fn run(cli: &Cli, op: &ApprovalsOp, socket: &std::path::Path, out: &mut dyn Write) -> Result<(), String> {
     let mut c = Client::connect_bare(socket).map_err(|e| format!("{e} (is `deskhand daemon` running at {}?)", socket.display()))?;
     let w = |e: std::io::Error| e.to_string();
@@ -75,11 +87,27 @@ pub fn run(cli: &Cli, op: &ApprovalsOp, socket: &std::path::Path, out: &mut dyn 
         }
         ApprovalsOp::Approve(id) | ApprovalsOp::Deny(id) => {
             let approve = matches!(op, ApprovalsOp::Approve(_));
+            if approve {
+                // what is about to be approved, in full, before anything is decided
+                let kept = c.approvals_list(None, true, CLIENT).map_err(explain)?;
+                let v = kept.iter().find(|v| v.id == *id).ok_or_else(|| explain(ErrorCode::NotFound))?;
+                match v.state {
+                    deskhand_core::ApprovalState::Pending => {}
+                    deskhand_core::ApprovalState::Expired => return Err(explain(ErrorCode::ApprovalExpired)),
+                    _ => return Err(explain(ErrorCode::Conflict)),
+                }
+                let stdin = std::io::stdin();
+                let tty = std::io::IsTerminal::is_terminal(&stdin);
+                if !confirm_approval(v, tty, cli.yes, &mut stdin.lock(), out, now_ms())? {
+                    writeln!(out, "not approved").map_err(w)?;
+                    return Ok(());
+                }
+            }
             let v = c.approvals_decide(id, approve, CLIENT).map_err(explain)?;
             if cli.json {
                 writeln!(out, "{}", serde_json::to_string(&v).unwrap_or_default()).map_err(w)?;
             } else {
-                writeln!(out, "{} {}: {}", if approve { "approved" } else { "denied" }, one_line(&v.id), one_line(&v.summary)).map_err(w)?;
+                writeln!(out, "{} {}: {}", if approve { "approved" } else { "denied" }, one_line(&v.id), one_line(&v.summary)).map_err(w)?; // the summary again, after
                 if approve { writeln!(out, "the agent can now repeat that exact call; the approval is good for one use, for {} s", v.expires_ms.saturating_sub(now_ms()).div_ceil(1000)).map_err(w)?; }
             }
         }
@@ -134,5 +162,27 @@ mod tests {
         assert_eq!((v["id"].as_str(), v["state"].as_str()), (Some("ap-1-abcdef"), Some("pending")));
         let e = watch(|_| Err(ErrorCode::Unavailable), &mut Vec::new(), false, None, None, Duration::ZERO).unwrap_err();
         assert!(e.contains("could not be reached"), "{e}");
+    }
+
+    #[test]
+    fn approving_shows_the_whole_summary_and_needs_a_yes_from_a_person_or_the_flag() {
+        let v = view(3, "press [0.4] AXButton \"Send\" in Mail");
+        // a terminal: the summary is shown, the question is asked, and only y or yes approves
+        for (answer, want) in [("y\n", true), ("YES\n", true), ("n\n", false), ("\n", false), ("maybe\n", false), ("", false)] {
+            let mut out = Vec::new();
+            let got = confirm_approval(&v, true, false, &mut answer.as_bytes(), &mut out, 0).unwrap();
+            let t = String::from_utf8(out).unwrap();
+            assert_eq!(got, want, "{answer:?}");
+            assert!(t.contains("press [0.4] AXButton \"Send\" in Mail") && t.contains("Approve this? [y/N]"), "{t}");
+        }
+        // not a terminal: refused unless --yes was given, and nothing is read
+        let mut out = Vec::new();
+        let e = confirm_approval(&v, false, false, &mut "y\n".as_bytes(), &mut out, 0).unwrap_err();
+        assert!(e.contains("--yes") && e.contains("terminal"), "{e}");
+        // --yes: no question, but the summary is still printed first
+        let mut out = Vec::new();
+        assert!(confirm_approval(&v, false, true, &mut "".as_bytes(), &mut out, 0).unwrap());
+        let t = String::from_utf8(out).unwrap();
+        assert!(t.contains("press [0.4]") && !t.contains("[y/N]"), "{t}");
     }
 }

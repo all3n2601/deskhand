@@ -41,6 +41,8 @@ impl<P: Platform> Api for Rig<P> {
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Api::metrics(&mut self.engine) }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { Api::apps(&mut self.engine) }
     fn capability(&mut self, req: &Capability) -> Result<CapResult, ErrorCode> { Api::capability(&mut self.engine, req) }
+    fn set_approval_id(&mut self, id: Option<String>) { Api::set_approval_id(&mut self.engine, id) }
+    fn approval_notice(&mut self) -> Option<deskhand_core::ApprovalNotice> { Api::approval_notice(&mut self.engine) }
     fn plan(&mut self, app: &str, action: &Action) -> Result<deskhand_core::Plan, ErrorCode> { Api::plan(&mut self.engine, app, action) } // wave3/windows: a dry run is part of the surface
 }
 

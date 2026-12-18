@@ -45,7 +45,9 @@ fn an_action_that_needs_approval_says_so_plainly_and_runs_after_it_is_given() {
     let mut b = ask_mail();
     let (t, e) = tool(&mut b, "append_text", json!({"app": "Mail", "id": "0.2", "text": "Dear Alex"}));
     assert!(e && t.starts_with("error: approval_required:"), "{t}");
-    assert!(t.contains("Nothing was done") && t.contains("deskhand approvals approve") && t.contains("repeat") && t.contains("look for another way"), "{t}");
+    assert!(t.contains("Nothing was done") && t.contains("a person must grant it") && t.contains("repeat") && t.contains("look for another way"), "{t}");
+    // an agent with a shell must not be handed the command that approves its own request
+    assert!(!t.to_lowercase().contains("deskhand approvals") && !t.contains("--daemon") && !t.contains("approvals approve"), "{t}");
     assert_eq!(body(&b), "");
     let id = id_in(&t);
     approve(&mut b, &id);
@@ -156,4 +158,24 @@ fn with_nobody_connected_the_model_is_told_there_is_nobody_to_ask() {
     let mut b = Local(Engine::new(FakePlatform::with_tree("Mail", mail()), Policy::deny(vec![]).with_ask(AskRules { apps: vec!["Mail".into()], ..Default::default() })));
     let (t, e) = tool(&mut b, "press", json!({"app": "Mail", "id": "0.1"}));
     assert!(e && t.starts_with("error: approval_denied:") && t.contains("nobody is connected") && t.contains("not retry"), "{t}");
+}
+
+#[test]
+fn no_tool_result_hands_the_model_a_command_that_approves() {
+    let mut b = ask_mail();
+    let mut seen = vec![];
+    seen.push(tool(&mut b, "press", json!({"app": "Mail", "id": "0.1"})).0);
+    seen.push(tool(&mut b, "press", json!({"app": "Mail", "id": "0.1", "dry_run": true})).0);
+    seen.push(tool(&mut b, "run_steps", json!({"app": "Mail", "steps": [{"tool": "press", "id": "0.1"}]})).0);
+    let id = id_in(&seen[0]);
+    b.0.decide_approval(&id, false, "approver-1").unwrap();
+    seen.push(tool(&mut b, "press", json!({"app": "Mail", "id": "0.1"})).0);
+    seen.push(tool(&mut b, "press", json!({"app": "Mail", "id": "0.1", "approval_id": "ap-77-000000"})).0);
+    let mut lone = Local(Engine::new(FakePlatform::with_tree("Mail", mail()), Policy::deny(vec![]).with_ask(AskRules { apps: vec!["Mail".into()], ..Default::default() })));
+    seen.push(tool(&mut lone, "press", json!({"app": "Mail", "id": "0.1"})).0);
+    seen.push(tool(&mut lone, "press", json!({"app": "Mail", "id": "0.1", "dry_run": true})).0);
+    for t in seen {
+        let l = t.to_lowercase();
+        assert!(!l.contains("deskhand approvals") && !l.contains("approvals approve") && !l.contains("--watch") && !l.contains("--daemon"), "{t}");
+    }
 }

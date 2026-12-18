@@ -246,6 +246,9 @@ impl Api for KernelApi<'_, '_> {
     }
     fn diagnostics(&mut self) -> Result<Vec<deskhand_core::Check>, ErrorCode> { Err(ErrorCode::Unsupported) }
     fn metrics(&mut self) -> Result<deskhand_core::Metrics, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// A plugin reaches the daemon as a session of its own and names no approval; an ask it meets is refused or held there.
+    fn set_approval_id(&mut self, _id: Option<String>) {}
+    fn approval_notice(&mut self) -> Option<deskhand_core::ApprovalNotice> { None }
 }
 
 /// Save/load workflows as `<dir>/<name>.json`.

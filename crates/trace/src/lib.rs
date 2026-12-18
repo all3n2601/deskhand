@@ -290,6 +290,10 @@ impl<A: Api> Api for Recorder<A> {
     /// A stop is not an action to replay, and the detail of an error is not part of trace format v1: passed through.
     fn resume(&mut self) -> Result<(), ErrorCode> { self.inner.resume() }
     fn error_detail(&mut self) -> Option<String> { self.inner.error_detail() }
+    /// An approval is not part of trace format v1 either: both pass straight through (a wrapper that swallowed the id would
+    /// make every retry of an approved action look unapproved).
+    fn set_approval_id(&mut self, id: Option<String>) { self.inner.set_approval_id(id) }
+    fn approval_notice(&mut self) -> Option<deskhand_core::ApprovalNotice> { self.inner.approval_notice() }
 
     /// Clipboard text and screenshots are private and not part of trace format v1: passed through, never recorded.
     fn capability(&mut self, r: &deskhand_core::Capability) -> Result<deskhand_core::CapResult, ErrorCode> {
@@ -382,6 +386,19 @@ mod tests {
     }
 
     fn engine() -> Engine<FakePlatform> { Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![])) }
+
+    #[test]
+    fn a_recorder_passes_the_approval_id_and_the_notice_through() {
+        // mutation check: swallow them (a no-op default) and the first assert fails
+        let ask = deskhand_core::AskRules { apps: vec!["TextEdit".into()], ..Default::default() };
+        let mut r = Recorder::new(Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![]).with_ask(ask)).with_approver(true));
+        let a = Action::AppendText(ElementId("0.1".into()), "hi".into());
+        assert_eq!(r.act("TextEdit", &a).unwrap_err(), ErrorCode::ApprovalRequired);
+        assert!(r.approval_notice().is_some(), "the typed notice came through the wrapper");
+        r.set_approval_id(Some("ap-9-000000".into()));
+        assert_eq!(r.act("TextEdit", &a).unwrap_err(), ErrorCode::ApprovalDenied);
+        assert!(r.error_detail().unwrap().contains("not one of this session's"), "the id reached the engine");
+    }
 
     fn record_session() -> Trace {
         let mut r = Recorder::new(engine());

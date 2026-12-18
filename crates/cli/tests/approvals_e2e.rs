@@ -87,7 +87,7 @@ fn ask_with_nobody_watching_is_refused_and_with_a_watcher_it_waits_for_the_perso
     // the person approves from another process; the agent repeats the call and it runs, once
     let mut keep = d.watcher("5"); // an approver stays connected while the decision is made
     std::thread::sleep(Duration::from_millis(300));
-    let (ok, out, err) = d.cli(&["approvals", "approve", &notice.id]);
+    let (ok, out, err) = d.cli(&["approvals", "approve", &notice.id, "--yes"]);
     assert!(ok, "{err}");
     assert!(out.contains(&format!("approved {}", notice.id)) && out.contains("good for one use"), "{out}");
     assert!(agent.act("TextEdit", &append("hello")).unwrap().verified);
@@ -117,9 +117,9 @@ fn deny_list_json_and_the_errors_the_person_can_get() {
     assert!(ok && out.starts_with(&format!("denied {id}")), "{out}{err}");
     assert_eq!(agent.act("TextEdit", &a).unwrap_err(), ErrorCode::ApprovalDenied);
     assert!(agent.error_detail().unwrap().contains("denied"));
-    let (ok, _, err) = d.cli(&["approvals", "approve", &id]);
+    let (ok, _, err) = d.cli(&["approvals", "approve", &id, "--yes"]);
     assert!(!ok && err.contains("already decided"), "{err}");
-    let (ok, _, err) = d.cli(&["approvals", "approve", "ap-99-000000"]);
+    let (ok, _, err) = d.cli(&["approvals", "approve", "ap-99-000000", "--yes"]);
     assert!(!ok && err.contains("no such request"), "{err}");
     let (ok, out, _) = d.cli(&["approvals", "list"]);
     assert!(ok && out.contains("nothing is waiting"), "{out}");
@@ -139,7 +139,7 @@ fn an_agents_own_connection_cannot_approve_and_the_audit_log_tells_the_whole_sto
         assert_eq!(agent.call(m, p).unwrap_err(), ErrorCode::PolicyBlocked, "{m}");
     }
     assert_eq!(agent.act("TextEdit", &append("hello")).unwrap_err(), ErrorCode::ApprovalRequired, "still not approved");
-    let (ok, _, err) = d.cli(&["approvals", "approve", &id]);
+    let (ok, _, err) = d.cli(&["approvals", "approve", &id, "--yes"]);
     assert!(ok, "{err}");
     agent.act("TextEdit", &append("hello")).unwrap();
     drop(agent);
@@ -161,6 +161,26 @@ fn an_agents_own_connection_cannot_approve_and_the_audit_log_tells_the_whole_sto
     // the hash chain holds across all of it
     let o = bin().args(["audit", "--verify", "--audit"]).arg(&d.audit).output().unwrap();
     assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("hash chain intact"), "{}", String::from_utf8_lossy(&o.stdout));
+}
+
+#[test]
+fn approving_without_a_terminal_needs_yes_and_prints_what_is_approved() {
+    let d = Daemon::start(&["--ask", "TextEdit"]);
+    let mut keep = d.watcher("20");
+    let mut agent = d.agent();
+    let a = append("sure?");
+    assert_eq!(act_when_asked(&mut agent, &a), ErrorCode::ApprovalRequired);
+    let id = agent.approval_notice().unwrap().id;
+    // stdin is not a terminal here: refused, with the summary printed, and nothing was approved
+    let (ok, out, err) = d.cli(&["approvals", "approve", &id]);
+    assert!(!ok && err.contains("--yes") && err.contains("terminal"), "{err}");
+    assert!(out.contains("append 5 characters (\"sure?\")"), "the whole summary comes first: {out}");
+    assert_eq!(agent.act("TextEdit", &a).unwrap_err(), ErrorCode::ApprovalRequired, "still waiting");
+    let (ok, out, _) = d.cli(&["approvals", "approve", &id, "--yes"]);
+    assert!(ok && out.matches("append 5 characters").count() == 2, "before and after: {out}");
+    assert!(agent.act("TextEdit", &a).is_ok());
+    let _ = keep.kill();
+    let _ = keep.wait();
 }
 
 #[test]

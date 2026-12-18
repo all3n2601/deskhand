@@ -55,10 +55,11 @@ impl AskRules {
         if let Some(bad) = self.actions.iter().find(|a| !ASK_KINDS.contains(&a.as_str())) {
             return Err(format!("{bad:?} is not an action kind to ask about (use: {})", ASK_KINDS.join(", ")));
         }
-        if self.apps.iter().chain(&self.sites).any(|e| e.trim().is_empty() || e.chars().any(char::is_control)) {
-            return Err("an app or site to ask about is empty or has a control character in it".into());
+        if self.apps.iter().any(|e| e.trim().is_empty() || e.chars().any(char::is_control)) {
+            return Err("an app to ask about is empty or has a control character in it".into());
         }
-        self.sites = crate::sites::normalize_sites(std::mem::take(&mut self.sites));
+        // a site entry that could never equal a host is an error, not a rule about nothing
+        self.sites = std::mem::take(&mut self.sites).iter().map(|e| crate::sites::normalize_site_entry(e)).collect::<Result<_, _>>()?;
         Ok(self)
     }
 
@@ -107,9 +108,10 @@ struct FileAsk {
 
 impl PolicyFile {
     pub fn parse(text: &str) -> Result<Self, String> {
-        let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("not a valid policy file: {e}"))?;
-        if !v.is_object() { return Err("not a valid policy file: it must be one JSON object".into()); }
-        let f: FileShape = serde_json::from_value(v).map_err(|e| format!("not a valid policy file: {e}"))?;
+        // straight into the structs, which refuse an unknown key and a repeated one (a `Value` would keep the last
+        // and hide the first); a list `[]` also parses as a struct, so the first character is checked
+        if !text.trim_start().starts_with('{') { return Err("not a valid policy file: it must be one JSON object".into()); }
+        let f: FileShape = serde_json::from_str(text).map_err(|e| format!("not a valid policy file: {e}"))?;
         if f.version.is_some_and(|v| v != 1) { return Err(format!("policy file version {} is not understood (this build reads version 1)", f.version.unwrap_or(0))); }
         let clean = |what: &str, v: &[String]| -> Result<(), String> {
             if v.iter().any(|e| e.trim().is_empty() || e.chars().any(char::is_control)) { return Err(format!("{what} has an empty entry or a control character in one")); }
@@ -139,7 +141,10 @@ impl Policy {
 
     /// The same policy with these `ask` rules (a broken policy stays broken: it blocks everything).
     pub fn with_ask(mut self, mut ask: AskRules) -> Self {
-        ask.sites = crate::sites::normalize_sites(ask.sites); // however it was built, sites are compared lower-case and bare
+        // however it was built, sites are compared lower-case, bare and in their ASCII form (the command line and the policy
+        // file go through `validated` first, which refuses what cannot match; an entry that is not valid is kept as it was
+        // written here, and matches nothing)
+        ask.sites = ask.sites.into_iter().map(|e| crate::sites::normalize_site_entry(&e).unwrap_or(e)).collect();
         if let Some(r) = &mut self.rules { r.ask = ask; }
         self
     }
@@ -347,7 +352,7 @@ mod tests {
 
     #[test]
     fn the_policy_file_reads_allow_deny_and_ask_and_rejects_anything_it_does_not_know() {
-        let f = PolicyFile::parse(r#"{"version":1,"allow":["Mail","TextEdit"],"deny":["Terminal"],"ask":{"apps":["Mail"],"sites":["*.Bank.example."],"actions":["type_text","press_key"],"risky":true}}"#).unwrap();
+        let f = PolicyFile::parse(r#"{"version":1,"allow":["Mail","TextEdit"],"deny":["Terminal"],"ask":{"apps":["Mail"],"sites":["*.Bank.example"],"actions":["type_text","press_key"],"risky":true}}"#).unwrap();
         assert_eq!(f.allow, Some(s(&["Mail", "TextEdit"])));
         assert_eq!(f.deny, s(&["Terminal"]));
         assert_eq!((f.ask.apps, f.ask.sites, f.ask.actions, f.risky_ask), (s(&["Mail"]), s(&["bank.example"]), s(&["type_text", "press_key"]), true));
@@ -364,6 +369,35 @@ mod tests {
         ] {
             assert!(PolicyFile::parse(bad).is_err(), "{bad:?} must not load");
         }
+    }
+
+    #[test]
+    fn site_entries_that_could_never_match_are_an_error_not_a_rule_about_nothing() {
+        // mutation check: stop validating and these load, asking about nothing
+        for bad in ["https://bank.example", "bank.example:8443", ".bank.example", "bank.example/login", "bank.example.", "a b"] {
+            let r = AskRules { sites: vec![bad.into()], ..Default::default() }.validated();
+            assert!(r.is_err(), "{bad:?}");
+            assert!(r.unwrap_err().contains(bad.trim()) || bad == "a b", "the error names the entry");
+            assert!(PolicyFile::parse(&format!(r#"{{"ask":{{"sites":["{bad}"]}}}}"#)).is_err(), "{bad:?} in a policy file");
+        }
+        let ok = AskRules { sites: vec!["Bücher.Example".into(), "*.bank.example".into()], ..Default::default() }.validated().unwrap();
+        assert_eq!(ok.sites, ["xn--bcher-kva.example", "bank.example"]);
+        let p = Policy::deny(vec![]).with_ask(ok);
+        assert_eq!(p.asks_site("https://xn--bcher-kva.example/x"), SiteAsk::Entry("xn--bcher-kva.example"));
+        assert_eq!(p.asks_site("https://login.bank.example/"), SiteAsk::Entry("bank.example"));
+    }
+
+    #[test]
+    fn a_policy_file_with_a_repeated_key_is_refused_at_any_level() {
+        for bad in [
+            r#"{"deny":["Mail"],"deny":["Notes"]}"#, r#"{"allow":["A"],"allow":["B"]}"#, r#"{"ask":{"apps":["A"]},"ask":{"apps":["B"]}}"#,
+            r#"{"ask":{"apps":["A"],"apps":["B"]}}"#, r#"{"ask":{"risky":true,"risky":false}}"#, r#"{"version":1,"version":1}"#,
+            r#"{"extra":1,"extra":2}"#, r#"{"ask":{"sites":[],"sites":["bank.example"]}}"#,
+        ] {
+            let e = PolicyFile::parse(bad).unwrap_err();
+            assert!(e.contains("duplicate") || e.contains("unknown field"), "{bad}: {e}");
+        }
+        assert!(PolicyFile::parse(r#"{"deny":["Mail"]}"#).is_ok());
     }
 
     #[test]

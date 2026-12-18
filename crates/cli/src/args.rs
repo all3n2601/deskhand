@@ -133,6 +133,8 @@ pub struct Cli {
     pub approval_ttl_ms: Option<u64>,
     /// `mcp` / `daemon`: a policy file was given (already merged into `allow`, `deny`, `ask` and `risky`).
     pub policy_file: Option<String>,
+    /// `approvals approve`: do not ask for a yes first (what a script that is not a terminal has to say).
+    pub yes: bool,
     // ---- end r4.2 approvals ----
     /// `view`: output HTML path (default: input basename with `.html`).
     pub out: Option<String>,
@@ -182,7 +184,7 @@ USAGE:
   deskhand view <trace.jsonl|audit.jsonl> [--out file.html] [--include-text]
   deskhand doctor [--fix]
   deskhand resume (--daemon | --socket <path>)
-  deskhand approvals (list | approve <id> | deny <id> | --watch) (--daemon | --socket <path>) [--json] [--count N] [--for SECONDS]
+  deskhand approvals (list | approve <id> [--yes] | deny <id> | --watch) (--daemon | --socket <path>) [--json] [--count N] [--for SECONDS]
   deskhand tree <app> [--json]
   deskhand watch <app> [--kinds k1,k2] [--count N] [--for SECONDS] [--json]
   deskhand press <app> <element-id>
@@ -213,6 +215,10 @@ OPTIONS:
                    above. Anything it does not understand makes the command refuse to start (see docs/trust.md)
   --approval-ttl N `mcp`/`daemon`: seconds a request waits for a person, and an approval stays usable (default 120)
   --watch          approvals: print each new request as it arrives (with --count N or --for SECONDS to stop by itself)
+  --yes            approvals approve: do not ask for a y first (required when stdin is not a terminal)
+                   Approving is meant to be a person's act, but the daemon cannot tell a person from an agent that has a
+                   shell on the same account and can run this command itself: this is NOT a boundary against such an
+                   agent (see docs/trust.md). It keeps an agent's tools, and its session, from approving its own request
   --max-actions-per-minute N, --max-read-bytes-per-minute N, --max-focus-steals N
                    `mcp`/`daemon`: per-session limits (off by default). Over one: `rate_limited`, with a retry hint.
   --taint-guard m  `mcp`/`daemon`: off (default), warn or enforce. Once a session has read an app that carries other
@@ -328,6 +334,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut approval_ttl_ms: Option<u64> = None;
     let mut policy_file: Option<String> = None;
     let mut watch_flag = false;
+    let mut yes = false;
     // ---- end r4.2 approvals ----
     let mut out = None;
     let mut include_text = false;
@@ -363,6 +370,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 policy_file = Some(it.next().ok_or("--policy-file needs a path")?.clone());
             }
             "--watch" => watch_flag = true,
+            "--yes" => yes = true,
             // ---- end r4.2 approvals ----
             "--max-actions-per-minute" => budgets.actions_per_minute = Some(positive(it.next(), "--max-actions-per-minute")?),
             "--max-read-bytes-per-minute" => budgets.read_bytes_per_minute = Some(positive(it.next(), "--max-read-bytes-per-minute")?),
@@ -540,6 +548,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         return Err("--risky and the --max-* limits only apply to `mcp` and `daemon`".into());
     }
     // ---- r4.2 approvals ----
+    if yes && !matches!(command, Command::Approvals { op: ApprovalsOp::Approve(_) }) {
+        return Err("--yes only applies to `approvals approve`".into());
+    }
     if watch_flag && !matches!(command, Command::Approvals { .. }) {
         return Err("--watch only applies to `approvals`".into());
     }
@@ -589,7 +600,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, policy_file, out, include_text };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, policy_file, yes, out, include_text };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty() || !cli.ask.is_empty() || cli.policy_file.is_some() || cli.approval_ttl_ms.is_some()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny/--ask/--policy-file to `deskhand daemon`".into());
     }
@@ -715,6 +726,19 @@ mod tests {
     }
 
     #[test]
+    fn site_entries_that_could_never_match_stop_the_command_and_unicode_names_become_punycode() {
+        for bad in ["https://bank.example", "bank.example:8443", ".bank.example", "bank.example/login", "bank.example."] {
+            let e = p(&format!("daemon --ask-sites {bad}")).unwrap_err();
+            assert!(e.contains(bad) && e.contains("bare host"), "{bad}: {e}");
+            assert!(p(&format!("mcp --ask-sites {bad}")).is_err());
+            let f = policy_file("badsite", &format!(r#"{{"ask":{{"sites":["{bad}"]}}}}"#));
+            assert!(p(&format!("daemon --policy-file {f}")).is_err(), "{bad} in a policy file");
+        }
+        let c = p("daemon --ask-sites bücher.example,*.Bank.Example").unwrap();
+        assert_eq!(c.ask.sites, ["xn--bcher-kva.example", "bank.example"]);
+    }
+
+    #[test]
     fn a_policy_file_is_merged_with_the_flags_and_one_that_is_not_understood_stops_the_command() {
         let good = policy_file("good", r#"{"allow":["Mail","Notes"],"deny":["Terminal"],"ask":{"apps":["Mail"],"actions":["type_text"],"risky":true}}"#);
         let c = p(&format!("daemon --policy-file {good} --deny Messages --ask Notes --allow Mail,TextEdit")).unwrap();
@@ -741,6 +765,14 @@ mod tests {
         assert!(p("daemon --policy-file /definitely/not/here.json").unwrap_err().contains("cannot read"));
         assert!(p(&format!("daemon --policy-file {good} --policy-file {good}")).is_err());
         assert!(p(&format!("doctor --policy-file {good}")).is_err() && p(&format!("tree X --daemon --policy-file {good}")).is_err());
+    }
+
+    #[test]
+    fn help_says_plainly_that_approving_is_not_a_boundary_against_an_agent_with_a_shell() {
+        assert!(USAGE.contains("NOT a boundary") && USAGE.contains("shell"), "{USAGE}");
+        assert!(p("approvals approve ap-1-abcdef --yes --daemon").unwrap().yes);
+        assert!(p("approvals deny ap-1-abcdef --yes --daemon").is_err());
+        assert!(p("doctor --yes").is_err() && p("approvals list --yes --daemon").is_err(), "--yes belongs to `approvals approve`");
     }
 
     #[test]
