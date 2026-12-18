@@ -31,9 +31,11 @@ const ZOOM_QUIT_TOOLS_BYTES: usize = 1_577;
 // ---- end zoom and quit_app ----
 // `type_secret` (r4.5) fit under the previous bound; with `ocr` the bound is the window and ocr additions only.
 const TOOL_LIST_BYTES_MAX: usize = 33_600 + WINDOW_TOOLS_BYTES + OCR_TOOL_BYTES + ZOOM_QUIT_TOOLS_BYTES;
-/// Measured when written: the read below is 2,245 bytes in 57 lines.
-const READ_TREE_BYTES_MAX: usize = 2_470;
-const READ_TREE_LINES_MAX: usize = 63;
+/// Measured: the read below is 1,710 bytes in 55 lines (R2.9: short `eN` names, no `AX`, one space of indent and
+/// closed menus folded into their menu bar item; it was 2,245 bytes in 57 lines). The Finder-shaped read in
+/// `finder_read.rs` is the guard that compares with Munim's.
+const READ_TREE_BYTES_MAX: usize = 1_880;
+const READ_TREE_LINES_MAX: usize = 61;
 
 fn fixed_app() -> Node {
     let menu = |i: usize, name: &str| {

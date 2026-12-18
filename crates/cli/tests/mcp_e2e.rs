@@ -63,9 +63,15 @@ fn a_client_can_handshake_list_and_call_tools_over_stdio() {
     assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 44); // 28 + 10 browser (wave2) + 2 window (wave3) + ocr (wave4) + type_secret (r4.5) + zoom, quit_app
 
     let (t, e) = m.tool("read_tree", json!({"app": "TextEdit"}));
-    assert!(!e && t.contains("AXTextArea"), "{t}");
-    let (t, e) = m.tool("append_text", json!({"app": "TextEdit", "role": "AXTextArea", "text": "via mcp"}));
+    assert!(!e && t.contains(" TextArea") && !t.contains("AX"), "{t}");
+    let area = t.lines().find(|l| l.contains(" TextArea")).unwrap().trim_start().split(' ').next().unwrap().to_string();
+    let (t, e) = m.tool("append_text", json!({"app": "TextEdit", "role": "TextArea", "text": "via mcp"}));
     assert!(!e && t.contains("verified"), "{t}");
+    // a name from the read acts on what it named, over the wire
+    let (t, e) = m.tool("set_value", json!({"app": "TextEdit", "id": area, "text": "by name"}));
+    assert!(!e && t.contains("verified"), "{t}");
+    let (t, e) = m.tool("set_value", json!({"app": "TextEdit", "id": "e999", "text": "x"}));
+    assert!(e && t.contains("not_found"), "{t}");
     let (t, e) = m.tool("read_tree", json!({"app": "Nope"}));
     assert!(e && t.contains("not_found"), "{t}");
     let err = m.finish();
@@ -111,6 +117,11 @@ fn through_the_daemon_mcp_holds_a_lease_and_other_agents_are_kept_out() {
 
     let (t, e) = m.tool("append_text", json!({"app": "TextEdit", "role": "AXTextArea", "text": "mcp was here"}));
     assert!(!e && t.contains("verified"), "{t}");
+    // names work through the daemon too (the client keeps its own table)
+    let (t, _) = m.tool("read_tree", json!({"app": "TextEdit"}));
+    let area = t.lines().find(|l| l.contains(" TextArea")).unwrap().trim_start().split(' ').next().unwrap().to_string();
+    let (t, e) = m.tool("press", json!({"app": "TextEdit", "id": area, "dry_run": true}));
+    assert!(!e && t.contains("TextArea"), "{t}");
 
     // the MCP session now holds TextEdit: a second agent cannot act on it...
     let o = bin().args(["append", "TextEdit", "--role", "AXTextArea", "intruder", "--socket", s]).output().unwrap();

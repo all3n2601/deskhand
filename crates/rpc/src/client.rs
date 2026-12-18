@@ -37,6 +37,9 @@ pub struct Client {
     /// an element id against (self-heal has nothing to compare with): until this client has read an app
     /// again, it will not act on it. Otherwise a stale id from before the break would be used as it is.
     reconnected: bool,
+    /// Short names for the elements this client has read (R2.9). They are aliases for positions, so they
+    /// stay good across a reconnect.
+    refs: deskhand_core::RefTable,
     read_since_reconnect: HashSet<String>,
     /// `error.data.detail` of the last failed call (see `Api::error_detail`).
     last_detail: Option<String>,
@@ -46,6 +49,9 @@ pub struct Client {
 struct Target { path: PathBuf, name: String, allow: Option<Vec<String>>, deny: Vec<String> }
 
 impl Client {
+    /// The names this client has given to elements (see `deskhand_core::RefTable`).
+    pub fn refs_mut(&mut self) -> &mut deskhand_core::RefTable { &mut self.refs }
+
     /// Connect, negotiate the protocol version and open a session named "client".
     pub fn connect(path: &Path) -> Result<Self, ErrorCode> {
         Self::connect_named(path, "client")
@@ -93,7 +99,7 @@ impl Client {
                 }
             }
         });
-        let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new(), target: None, broken: false, reconnected: false, read_since_reconnect: HashSet::new(), last_detail: None };
+        let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new(), target: None, broken: false, reconnected: false, refs: Default::default(), read_since_reconnect: HashSet::new(), last_detail: None };
         c.call("hello", json!({"protocol_version": PROTOCOL_VERSION}))?;
         // the client's own pid goes with the session so a quit never takes the app that runs this process (zoom and quit_app)
         if session { c.call("session.open", json!({"name": name, "allow": allow, "deny": deny, "pid": std::process::id()}))?; }

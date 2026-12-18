@@ -163,6 +163,41 @@ pub fn snippet(s: &str, max: usize) -> String {
     if n <= max { s.to_string() } else { format!("…{}", s.chars().skip(n - max).collect::<String>()) }
 }
 
+/// `AXButton` as `Button`: the `AX` every macOS role starts with says nothing a model can use. Anything that does
+/// not look like `AX` and a capital (a role from elsewhere) is left as it is.
+pub fn short_role(role: &str) -> &str {
+    match role.strip_prefix("AX") {
+        Some(rest) if rest.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && !rest.starts_with("AX") => rest,
+        _ => role,
+    }
+}
+
+/// The role a short one stands for: `Button` is `AXButton`, `AXButton` is itself. Used on what a model sends back.
+pub fn long_role(role: &str) -> String {
+    if role.starts_with("AX") || !role.chars().next().is_some_and(|c| c.is_ascii_uppercase()) { role.to_string() } else { format!("AX{role}") }
+}
+
+/// How a view of the tree is written. The canonical form is what traces, deltas and old clients know:
+/// `[0.4.1] AXButton "Save"` with two spaces of indent. The compact form is what a model reads (R2.9):
+/// `e12 Button "Save"`, one space of indent, a closed menu folded into its menu bar item, and a row's
+/// cells joined by a bare comma. It says the same, in about a fifth fewer bytes.
+pub struct Fmt<'a> {
+    names: Option<&'a mut dyn FnMut(&str) -> String>,
+}
+
+impl<'a> Fmt<'a> {
+    pub fn canonical() -> Fmt<'static> { Fmt { names: None } }
+    /// `name` turns an element's position into the short name printed for it (it is called once per printed
+    /// element, in reading order, so a table that numbers on first sight numbers in reading order).
+    pub fn compact(name: &'a mut dyn FnMut(&str) -> String) -> Self { Fmt { names: Some(name) } }
+    pub fn is_compact(&self) -> bool { self.names.is_some() }
+    pub(crate) fn id(&mut self, path: &str) -> String {
+        match &mut self.names { Some(f) => f(path), None => format!("[{}]", token(path)) }
+    }
+    fn role(&self, role: &str) -> String { if self.is_compact() { token(short_role(role)) } else { token(role) } }
+    fn indent(&self, depth: usize) -> String { if self.is_compact() { " ".repeat(depth) } else { "  ".repeat(depth) } }
+}
+
 impl Node {
     pub fn new(id: impl Into<String>, role: impl Into<String>) -> Self {
         Self { id: id.into(), role: role.into(), title: String::new(), value: None, children: vec![], collapsed: 0, bounds: None, note: None }
@@ -328,8 +363,13 @@ impl Node {
     pub(crate) fn line(&self) -> String { self.line_with(false) }
 
     /// `line`, and with `bounds` the element's place on screen: ` @x,y wxh`.
-    fn line_with(&self, bounds: bool) -> String {
-        let mut s = format!("[{}] {}", token(&self.id), token(&self.role));
+    fn line_with(&self, bounds: bool) -> String { self.line_in(bounds, 0, &mut Fmt::canonical()) }
+
+    /// `line_with` written as `fmt` says; `extra_hidden` is added to the count of what is left out below.
+    pub fn line_in(&self, bounds: bool, extra_hidden: usize, fmt: &mut Fmt) -> String {
+        let mut s = fmt.id(&self.id);
+        s.push(' ');
+        s.push_str(&fmt.role(&self.role));
         if !self.title.is_empty() {
             s.push(' ');
             s.push_str(&quote_title(&self.title));
@@ -338,8 +378,8 @@ impl Node {
             s.push_str(" = ");
             s.push_str(&quote(&snippet(v, 80)));
         }
-        if self.collapsed > 0 {
-            s.push_str(&format!(" (+{} hidden)", self.collapsed));
+        if self.collapsed + extra_hidden > 0 {
+            s.push_str(&format!(" (+{} hidden)", self.collapsed + extra_hidden));
         }
         if let (true, Some(b)) = (bounds, &self.bounds) { s.push_str(&format!(" @{},{} {}x{}", b.x, b.y, b.w, b.h)); }
         if let Some(n) = &self.note { s.push_str(&format!(" -- {}", one_line(n))); }
@@ -367,9 +407,12 @@ impl Node {
     pub fn render_view(&self) -> String { self.render_view_with(false) }
 
     /// `render_view`, with each element's bounds on its line when `bounds` is set.
-    pub fn render_view_with(&self, bounds: bool) -> String {
+    pub fn render_view_with(&self, bounds: bool) -> String { self.render_view_in(bounds, &mut Fmt::canonical()) }
+
+    /// `render_view_with`, written as `fmt` says.
+    pub fn render_view_in(&self, bounds: bool, fmt: &mut Fmt) -> String {
         let mut out = String::new();
-        self.view_into(0, true, bounds, &mut out);
+        self.view_into(0, true, bounds, fmt, &mut out);
         out
     }
 
@@ -395,49 +438,63 @@ impl Node {
     /// anything else as `Role "title" = "value"`, with the id in front for what can be acted on.
     /// `id_of` names an element given the nodes between the row and it (it may have side effects, such as
     /// numbering, and is called in tree order, once for each element that has a segment).
-    pub fn row_segments(&self, id_of: &mut dyn FnMut(&Node, &[&Node]) -> Option<String>) -> Vec<String> {
-        fn go<'a>(n: &'a Node, chain: &mut Vec<&'a Node>, id_of: &mut dyn FnMut(&Node, &[&Node]) -> Option<String>, out: &mut Vec<String>) {
+    pub fn row_segments(&self, id_of: &mut dyn FnMut(&Node, &[&Node]) -> Option<String>) -> Vec<String> { self.row_segments_in(false, id_of) }
+
+    /// `row_segments`, with roles as `fmt` writes them when `short` (the compact form).
+    fn row_segments_in(&self, short: bool, id_of: &mut dyn FnMut(&Node, &[&Node]) -> Option<String>) -> Vec<String> {
+        fn go<'a>(n: &'a Node, short: bool, chain: &mut Vec<&'a Node>, id_of: &mut dyn FnMut(&Node, &[&Node]) -> Option<String>, out: &mut Vec<String>) {
             for c in &n.children {
                 if c.informative() {
                     out.push(if c.role == "AXStaticText" && c.title.is_empty() && c.value.is_some() {
                         quote(&snippet(c.value.as_deref().unwrap_or_default(), 120))
                     } else {
                         let mut s = id_of(c, chain).map(|i| format!("{i} ")).unwrap_or_default();
-                        s.push_str(&token(&c.role));
+                        s.push_str(&token(if short { short_role(&c.role) } else { &c.role }));
                         if !c.title.is_empty() { s.push(' '); s.push_str(&quote_title(&c.title)); }
                         if let Some(v) = &c.value { s.push_str(" = "); s.push_str(&quote(&snippet(v, 80))); }
                         s
                     });
                 }
                 chain.push(c);
-                go(c, chain, id_of, out);
+                go(c, short, chain, id_of, out);
                 chain.pop();
             }
         }
         let mut out = vec![];
-        go(self, &mut vec![], id_of, &mut out);
+        go(self, short, &mut vec![], id_of, &mut out);
         out
     }
 
-    fn view_into(&self, depth: usize, root: bool, bounds: bool, out: &mut String) {
+    /// A closed menu with nothing to say but how much it holds: the compact form folds it into its parent.
+    fn closed_menu(&self) -> bool {
+        self.role == "AXMenu" && self.children.is_empty() && self.collapsed > 0 && self.title.is_empty() && self.value.is_none() && self.note.is_none()
+    }
+
+    fn view_into(&self, depth: usize, root: bool, bounds: bool, fmt: &mut Fmt, out: &mut String) {
         if self.foldable() {
-            let segs = self.row_segments(&mut |n, _| INTERACTIVE_ROLES.contains(&n.role.as_str()).then(|| format!("[{}]", token(&n.id))));
-            if root || self.informative() || !segs.is_empty() {
-                out.push_str(&"  ".repeat(depth));
-                out.push_str(&self.line_with(bounds));
-                if !segs.is_empty() { out.push_str(": "); out.push_str(&segs.join(", ")); }
+            let short = fmt.is_compact();
+            // find out whether the row prints before naming anything, so the row is named before its cells
+            let probe = self.row_segments_in(short, &mut |n, _| INTERACTIVE_ROLES.contains(&n.role.as_str()).then(String::new));
+            if root || self.informative() || !probe.is_empty() {
+                out.push_str(&fmt.indent(depth));
+                let head = self.line_in(bounds, 0, fmt);
+                out.push_str(&head);
+                let segs = self.row_segments_in(short, &mut |n, _| INTERACTIVE_ROLES.contains(&n.role.as_str()).then(|| fmt.id(&n.id)));
+                if !segs.is_empty() { out.push_str(": "); out.push_str(&segs.join(if short { "," } else { ", " })); }
                 out.push('\n');
             }
             return;
         }
         let show = root || self.informative();
+        let fold = show && fmt.is_compact() && self.children.len() == 1 && self.children[0].closed_menu();
         if show {
-            out.push_str(&"  ".repeat(depth));
-            out.push_str(&self.line_with(bounds));
+            out.push_str(&fmt.indent(depth));
+            out.push_str(&self.line_in(bounds, if fold { self.children[0].collapsed } else { 0 }, fmt));
             out.push('\n');
         }
+        if fold { return; }
         for c in &self.children {
-            c.view_into(if show { depth + 1 } else { depth }, false, bounds, out);
+            c.view_into(if show { depth + 1 } else { depth }, false, bounds, fmt, out);
         }
     }
 
@@ -777,5 +834,66 @@ mod tests {
     fn snippet_keeps_tail() {
         assert_eq!(snippet("abcdef", 3), "…def");
         assert_eq!(snippet("ab", 3), "ab");
+    }
+
+    fn counter() -> impl FnMut(&str) -> String {
+        let mut seen: Vec<String> = vec![];
+        move |p: &str| {
+            let i = seen.iter().position(|s| s == p).unwrap_or_else(|| { seen.push(p.to_string()); seen.len() - 1 });
+            format!("e{}", i + 1)
+        }
+    }
+
+    #[test]
+    fn short_and_long_roles_round_trip_and_leave_foreign_roles_alone() {
+        for (long, short) in [("AXButton", "Button"), ("AXTextField", "TextField"), ("AXApplication", "Application"), ("Unknown", "Unknown"), ("AX", "AX"), ("AXlower", "AXlower"), ("AXAXOdd", "AXAXOdd")] {
+            assert_eq!(short_role(long), short, "{long}");
+        }
+        assert_eq!(long_role("Button"), "AXButton");
+        assert_eq!(long_role("AXButton"), "AXButton");
+        assert_eq!(long_role("button"), "button", "a lower-case word is not a role of ours");
+        assert_eq!(long_role(""), "");
+        for r in ["AXButton", "AXScrollArea", "AXPopUpButton"] { assert_eq!(long_role(short_role(r)), r); }
+    }
+
+    #[test]
+    fn the_compact_view_says_what_the_canonical_one_says_with_short_names() {
+        let mut t = sample();
+        t.assign_ids();
+        let mut n = counter();
+        let c = t.render_view_in(false, &mut Fmt::compact(&mut n));
+        assert_eq!(c, "e1 Application\n e2 Window \"Untitled\"\n  e3 Button \"Close\"\n  e4 TextArea = \"hi\"\n");
+        assert_eq!(t.render_view(), "[] AXApplication\n  [0] AXWindow \"Untitled\"\n    [0.0] AXButton \"Close\"\n    [0.1] AXTextArea = \"hi\"\n", "the canonical form is untouched");
+    }
+
+    #[test]
+    fn a_folded_row_names_the_row_before_its_cells_and_joins_cells_tightly() {
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXTable").with_children(vec![
+            Node::new("", "AXRow").with_children(vec![
+                Node::new("", "AXCell").with_children(vec![Node::new("", "AXTextField").with_value("a.txt")]),
+                Node::new("", "AXCell").with_children(vec![Node::new("", "AXStaticText").with_value("1 KB")]),
+            ]),
+        ])]);
+        t.assign_ids();
+        let mut n = counter();
+        let c = t.render_view_in(false, &mut Fmt::compact(&mut n));
+        assert_eq!(c, "e1 Application\n e2 Row: e3 TextField = \"a.txt\",\"1 KB\"\n");
+        assert!(t.render_view().contains("[0.0] AXRow: [0.0.0.0] AXTextField = \"a.txt\", \"1 KB\""), "{}", t.render_view());
+    }
+
+    #[test]
+    fn a_closed_menu_folds_into_its_menu_bar_item_in_the_compact_view_only() {
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXMenuBarItem").with_title("File").with_children(vec![
+            Node::new("", "AXMenu").with_children(vec![Node::new("", "AXMenuItem").with_title("New"), Node::new("", "AXMenuItem").with_title("Open")]),
+        ])]);
+        t.assign_ids();
+        let closed = t.compact();
+        let mut n = counter();
+        assert_eq!(closed.render_view_in(false, &mut Fmt::compact(&mut n)), "e1 Application\n e2 MenuBarItem \"File\" (+2 hidden)\n");
+        assert!(closed.render_view().contains("[0.0] AXMenu (+2 hidden)"));
+        // an open menu is not folded
+        let mut n = counter();
+        let open = t.render_view_in(false, &mut Fmt::compact(&mut n));
+        assert!(open.contains("MenuItem \"New\"") && !open.contains("hidden"), "{open}");
     }
 }

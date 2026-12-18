@@ -475,7 +475,7 @@ fn return_state_after_a_batch_that_ends_in_a_quit_does_not_try_to_read_a_dead_ap
         "run_steps",
         json!({"steps": [{"tool": "quit_app", "app": "A"}, {"tool": "press", "app": "B", "id": "0.0"}], "return_state": true}),
     );
-    assert!(!e && t.contains("AXWindow"), "{t}");
+    assert!(!e && t.contains("Application \"B\""), "{t}");
 }
 
 #[test]

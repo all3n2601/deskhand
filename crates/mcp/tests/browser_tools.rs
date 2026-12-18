@@ -229,3 +229,53 @@ fn compatibility_mode_does_not_offer_them() {
     let legacy = deskhand_mcp::Legacy::new(b).tool_list();
     assert!(!legacy.as_array().unwrap().iter().any(|t| t["name"].as_str().unwrap().starts_with("browser_")));
 }
+
+// ---- R2.9: the names a read prints work in the browser tools too ----
+
+fn name_of(text: &str, what: &str) -> String { text.lines().find(|l| l.contains(what)).unwrap_or_else(|| panic!("{what} in {text}")).trim_start().split(' ').next().unwrap().to_string() }
+
+#[test]
+fn a_name_from_the_read_works_in_every_browser_tool_that_takes_an_element() {
+    let (mut b, seen) = backend();
+    let read = tool(&mut b, "read_tree", json!({"app": "Chrome"})).text;
+    let (plan, name) = (name_of(&read, "PopUpButton \"Plan\""), name_of(&read, "TextField \"Name\""));
+    assert!(deskhand_core::is_ref(&plan) && deskhand_core::is_ref(&name), "{read}");
+    let ids = |s: &Rc<RefCell<Seen>>| -> Vec<String> { s.borrow().actions.iter().map(|a| match a {
+        Action::SetValue(ElementId(i), _) | Action::Perform(ElementId(i), _) => i.clone(),
+        Action::Pointer(Pointer::Hover { at: Spot::Element(ElementId(i)) }) => i.clone(),
+        _ => String::new(),
+    }).collect() };
+    assert!(!tool(&mut b, "browser_fill", json!({"app": "Chrome", "id": name, "text": "Ada"})).is_error);
+    assert!(!tool(&mut b, "browser_select_option", json!({"app": "Chrome", "id": plan, "option": "Pro"})).is_error);
+    assert!(!tool(&mut b, "browser_hover", json!({"app": "Chrome", "id": name})).is_error);
+    assert!(!tool(&mut b, "browser_press_key", json!({"app": "Chrome", "id": name, "key": "Enter"})).is_error);
+    assert_eq!(ids(&seen), ["0.1", "0.0", "0.1", "0.1", ""], "the engine saw positions, never a name");
+}
+
+#[test]
+fn a_browser_name_nobody_gave_out_or_from_another_app_is_refused_before_anything_is_sent() {
+    let (mut b, seen) = backend();
+    let read = tool(&mut b, "read_tree", json!({"app": "Chrome"})).text;
+    let name = name_of(&read, "TextField \"Name\"");
+    for args in [json!({"app": "Chrome", "id": "e99", "text": "x"}), json!({"app": "Firefox", "id": name, "text": "x"})] {
+        let r = tool(&mut b, "browser_fill", args);
+        assert!(r.is_error && (r.text.contains("not_found") || r.text.contains("invalid_input")), "{}", r.text);
+    }
+    let r = tool(&mut b, "browser_press_key", json!({"app": "Chrome", "id": "e98", "key": "Enter"}));
+    assert!(r.is_error, "{}", r.text);
+    assert!(seen.borrow().actions.is_empty(), "nothing reached the page: {:?}", seen.borrow().actions);
+}
+
+#[test]
+fn steps_on_a_browser_resolve_a_name_once_with_the_right_app() {
+    let (mut b, seen) = backend();
+    let read = tool(&mut b, "read_tree", json!({"app": "Chrome"})).text;
+    let name = name_of(&read, "TextField \"Name\"");
+    let r = tool(&mut b, "run_steps", json!({"app": "Chrome", "steps": [{"tool": "set_value", "id": name, "text": "Ada"}, {"tool": "press", "id": name}]}));
+    assert!(!r.is_error, "{}", r.text);
+    let acts = seen.borrow().actions.clone();
+    assert!(matches!(&acts[0], Action::SetValue(ElementId(i), t) if i == "0.1" && t == "Ada"), "{acts:?}");
+    let r = tool(&mut b, "run_steps", json!({"app": "Chrome", "steps": [{"tool": "set_value", "app": "Firefox", "id": name, "text": "x"}]}));
+    assert!(r.is_error, "{}", r.text);
+    assert_eq!(seen.borrow().actions.len(), acts.len(), "nothing was sent for the wrong app");
+}
