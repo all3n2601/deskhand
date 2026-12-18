@@ -25,6 +25,7 @@ mod ocr_tests;
 mod outcome;
 mod plan;
 mod pointer;
+mod refs;
 mod policy;
 mod risky;
 mod settle;
@@ -75,6 +76,7 @@ pub use undo::{UndoRecord, MAX_DEPTH as UNDO_DEPTH};
 pub use outcome::{settings_url, Check, Outcome};
 pub use pointer::{Anchor, AnchorError, Button, Fraction, Pointer, PointerArgs, ScrollUnit, Spot, MAX_COORD, MAX_MARGIN, MAX_SCROLL_LINES, MAX_SCROLL_PIXELS};
 pub use policy::Policy;
+pub use refs::{is_ref, RefError, RefTable};
 pub use risky::{risky_at_point, risky_label, risky_node, risky_title, PointRisk, RiskyHit, RiskyMode};
 pub use stop::{StopDetector, BOUNCE as STOP_BOUNCE, MAX_TAP as STOP_MAX_TAP, WINDOW as STOP_WINDOW};
 // ---- r4.5 secrets ----
@@ -85,7 +87,7 @@ pub use window::{apply as apply_window, check as check_window, close_risk, failu
 // ---- end wave3/windows ----
 pub use views::{Base, TreeRead, TreeReadWire, KEPT_VIEWS};
 pub use settle::{Recv, SettleConfig, SettleEnd, SettleReport, Settler, DEFAULT_CAP_MS, DEFAULT_QUIET_MS, EVENT_BUFFER, MAX_QUIET_MS};
-pub use tree::{child_id, Bounds, one_line, parse_path, quote, quote_title, shown, snippet, token, Node, INTERACTIVE_ROLES, MAX_TITLE_CHARS};
+pub use tree::{child_id, long_role, short_role, Bounds, Fmt, one_line, parse_path, quote, quote_title, shown, snippet, token, Node, INTERACTIVE_ROLES, MAX_TITLE_CHARS};
 // ---- taint guard and shadow policy (wave 2) ----
 pub use fake_desktop::FakeDesktop;
 pub use shadow::{ShadowConfig, ShadowHit, ShadowReport, RULES as SHADOW_RULES};

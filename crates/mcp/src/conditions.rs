@@ -2,7 +2,7 @@
 //! after the action and the settle) and the `wait_for` tool (checked until it holds or time runs out).
 
 use crate::backend::Backend;
-use crate::tools::{fail, render_tree, ToolResult};
+use crate::tools::{fail, ToolResult};
 use deskhand_core::{Cmp, Condition, ErrorCode, Node, SettleConfig, SettleEnd, Spec, Verdict, View, MAX_QUIET_MS};
 use serde::Deserialize;
 use serde_json::Value;
@@ -197,7 +197,7 @@ fn parse(a: &WaitArgs) -> Result<Wait, String> {
 /// What the app shows now, as a size the model can weigh before reading it.
 fn state_size<B: Backend>(b: &mut B, app: &str) -> String {
     match b.tree_view(app, false) {
-        Ok(t) => format!("the app currently shows {} elements ({} lines in read_tree)", t.count(), render_tree(&t, None, usize::MAX, None).lines().count()),
+        Ok(t) => format!("the app currently shows {} elements ({} lines in read_tree)", t.count(), crate::tools::render_tree_in(&t, None, usize::MAX, None, false, &|_| false, &mut deskhand_core::Fmt::compact(&mut |_: &str| "e".to_string())).lines().count()),
         Err(c) => format!("could not re-read {app}: {c}"),
     }
 }
@@ -411,9 +411,9 @@ mod tests {
     fn return_state_waits_for_the_app_and_says_what_it_saw() {
         let mut b = fresh();
         let (t, e) = run(&mut b, "append_text", json!({"app": "TextEdit", "id": "0.1", "text": "x", "return_state": true, "settle_ms": 40}));
-        assert!(!e && t.contains("settled: no change for 40 ms") && t.contains("AXTextArea"), "{t}");
+        assert!(!e && t.contains("settled: no change for 40 ms") && t.contains(" TextArea"), "{t}");
         let (t, _) = run(&mut b, "append_text", json!({"app": "TextEdit", "id": "0.1", "text": "x", "return_state": true, "settle_ms": 0}));
-        assert!(!t.contains("settled") && !t.contains("not waited") && t.contains("AXTextArea"), "settle_ms 0 turns the wait off: {t}");
+        assert!(!t.contains("settled") && !t.contains("not waited") && t.contains(" TextArea"), "settle_ms 0 turns the wait off: {t}");
         let (t, _) = run(&mut b, "append_text", json!({"app": "TextEdit", "id": "0.1", "text": "x"}));
         assert!(!t.contains("settled"), "no return_state and no expect: no wait: {t}");
     }
@@ -472,7 +472,7 @@ mod tests {
     fn run_steps_return_state_reads_after_the_app_settles() {
         let mut b = fresh();
         let (t, e) = run(&mut b, "run_steps", json!({"app": "TextEdit", "steps": [{"tool": "set_value", "role": "AXTextArea", "text": "z"}], "return_state": true, "settle_ms": 30}));
-        assert!(!e && t.contains("settled: no change for 30 ms") && t.contains("AXTextArea"), "{t}");
+        assert!(!e && t.contains("settled: no change for 30 ms") && t.contains(" TextArea"), "{t}");
     }
 
     // ----- wait_for -----
