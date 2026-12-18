@@ -1,6 +1,7 @@
 mod args;
 mod evalcmd;
 mod exec;
+mod viewcmd;
 mod fix;
 mod watch;
 
@@ -271,8 +272,13 @@ fn main() -> ExitCode {
         };
     }
 
-    if cli.command == Command::Eval || matches!(cli.command, Command::Replay { .. }) {
-        let r = if cli.command == Command::Eval { evalcmd::run_eval(&cli) } else { evalcmd::run_replay(&cli) };
+    if cli.command == Command::Eval || matches!(cli.command, Command::Replay { .. } | Command::View { .. }) {
+        let r = match &cli.command {
+            Command::Eval => evalcmd::run_eval(&cli),
+            Command::Replay { .. } => evalcmd::run_replay(&cli),
+            Command::View { .. } => viewcmd::run_view(&cli),
+            _ => unreachable!(),
+        };
         return match r {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
