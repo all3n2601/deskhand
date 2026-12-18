@@ -48,6 +48,16 @@ pub struct Hub<P: Platform> {
     next_approver: u64,
 }
 
+/// How many processes a session is protected by at most (see `Hub::note_session_peer`).
+const MAX_HOST_PIDS: usize = 8;
+
+/// A session name for an audit record: as it is when it is a plain token, else quoted and escaped, so a name a client
+/// chose (`x peer_pid=1`, one with a line break) is one value and cannot add a field to the record.
+fn audit_name(name: &str) -> String {
+    let plain = !name.is_empty() && name.len() <= 128 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/' | '@' | '+'));
+    if plain { name.to_string() } else { crate::quote(name) }
+}
+
 pub(crate) fn describe(action: &Action) -> String {
     match action {
         Action::Click(ElementId(id)) => format!("click {id}"),
@@ -148,7 +158,7 @@ impl<P: Platform> Hub<P> {
         let sid = format!("{:x}-{}", self.boot_ms, self.next);
         let valid = |p: &u32| *p > 0 && *p <= i32::MAX as u32;
         let (peer, claimed) = (peer.filter(valid), claimed.filter(valid));
-        let mut detail = format!("name={name}");
+        let mut detail = format!("name={}", audit_name(name));
         if let Some(p) = peer { detail.push_str(&format!(" peer_pid={p}")); }
         match (peer, claimed) {
             (Some(p), Some(c)) if p == c => detail.push_str(&format!(" claimed_pid={c}")),
@@ -164,13 +174,29 @@ impl<P: Platform> Hub<P> {
         Ok(sid)
     }
 
+    /// The kernel names this process as the one on the other end of the session's socket now. `LOCAL_PEERPID` is the
+    /// last process to operate on the socket and the socket can be handed on, so it is read for every request, and a
+    /// process not seen before is added to the ones this session is protected by (never one removed: a peer that is gone
+    /// or the old one back changes nothing). At most `MAX_HOST_PIDS` are kept: the first stays, the oldest after it goes.
+    pub fn note_session_peer(&mut self, sid: &str, pid: Option<u32>) {
+        let Some(p) = pid.filter(|p| *p > 0 && *p <= i32::MAX as u32) else { return };
+        let Some(s) = self.sessions.get_mut(sid) else { return };
+        if s.host_pids.contains(&p) { return; }
+        s.host_pids.push(p);
+        if s.host_pids.len() > MAX_HOST_PIDS { s.host_pids.remove(1); }
+        self.log(sid, "session.peer", None, Some(format!("peer_pid={p} (the kernel now names another process on this socket; both are protected)")), "ok");
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_host_count(&self, sid: &str) -> usize { self.sessions.get(sid).map_or(0, |s| s.host_pids.len()) }
+
     /// Idempotent. Releases every lease the session holds.
     pub fn close_session(&mut self, sid: &str) {
         let Some(s) = self.sessions.remove(sid) else { return };
         self.leases.retain(|_, l| l.owner != sid);
         self.release_browser_tabs(sid); // wave2/browser
         self.engine.forget_actor(sid);
-        self.log(sid, "session.close", None, Some(format!("name={}", s.name)), "ok");
+        self.log(sid, "session.close", None, Some(format!("name={}", audit_name(&s.name))), "ok");
     }
 
     /// wave2/browser: the session is over, so the tabs it opened are closed and the ones it took over are let

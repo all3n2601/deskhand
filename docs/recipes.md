@@ -32,7 +32,7 @@ A recipe is not a language. It has no conditions, no loops and no way to call an
 | `deskhand recipe list` | every recipe on the search path, with where it came from. A file that does not load is listed as `BROKEN` with its first error; a recipe hidden by an earlier one of the same name is marked. `--json` for scripts. |
 | `deskhand recipe show <name>` | what the recipe is for, its parameters and rules, and its steps with the placeholders as written. |
 | `deskhand recipe validate <file>` | check a file by path (the only command that takes a path). Exit 1 and the reason if it is wrong. |
-| `deskhand recipe run <name> [--param k=v]... [--dry-run] [--trust-project-recipes]` | fill in the parameters and run the steps. `--dry-run` asks `run_steps` for its own plan and executes nothing. |
+| `deskhand recipe run <name> [--param k=v]... [--dry-run] [--trust-project-recipes] [--allow-quit]` | fill in the parameters and run the steps. `--dry-run` asks `run_steps` for its own plan and executes nothing. A recipe with a `quit_app` step (quitting can lose unsaved work; `replay` refuses it unless `--risky allow`) is not run without `--allow-quit`; a dry run needs no flag. |
 
 `--recipe-dir <dir>` (repeatable) adds directories at the front of the search path. `--json` works on `list`, `show` and `run`; `run --json` includes the `source` and `path` of the recipe it ran.
 

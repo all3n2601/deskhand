@@ -383,7 +383,7 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
                     _ => err(id, METHOD_NOT_FOUND, &format!("unknown method {method}"), None),
                 };
             };
-            session_method(hub, &sid, id, method, p)
+            session_method(hub, &sid, id, method, p, conn.peer_pid)
         }
     }
 }
@@ -436,7 +436,8 @@ fn approvals_method<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Val
     }
 }
 
-fn session_method<P: Platform>(hub: &mut Hub<P>, sid: &str, id: Value, method: &str, p: Option<Value>) -> Value {
+fn session_method<P: Platform>(hub: &mut Hub<P>, sid: &str, id: Value, method: &str, p: Option<Value>, peer_pid: Option<u32>) -> Value {
+    hub.note_session_peer(sid, peer_pid); // zoom and quit_app: the kernel's word for who is on the socket now, before anything is judged
     macro_rules! parse {
         ($t:ty) => {
             match params::<$t>(p) {
@@ -826,6 +827,29 @@ mod tests {
         assert_eq!((r["result"]["type"].as_str(), r["result"]["width_pt"].as_f64()), (Some("image"), Some(100.5)), "{r}");
         assert_eq!(call(&mut h, &mut c, &req(r#"{"type":"zoom","app":"TextEdit","x":10,"y":10,"w":-5,"h":50}"#))["error"]["data"]["code"], "invalid_input");
         assert_eq!(call(&mut h, &mut c, &req(r#"{"type":"zoom","app":"TextEdit","x":10,"y":10}"#))["error"]["code"], INVALID_PARAMS);
+    }
+
+    #[test]
+    fn every_call_notes_the_process_the_kernel_names_now_and_keeps_the_earlier_ones_protected() {
+        // `LOCAL_PEERPID` is the last process to operate on the socket, and the server re-reads it before each request
+        let mut h = Hub::new(Engine::new(FakePlatform::new("TextEdit").with_quit_protected_host(4242), Policy::deny(vec![])), Box::new(ManualClock::new(1_000)), Box::new(MemoryLog::new()));
+        let mut c = ConnState { peer_pid: Some(77), ..ConnState::default() };
+        let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":0,"method":"session.open","params":{"name":"t"}}"#);
+        assert!(r["result"]["session"].is_string(), "{r}");
+        call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":1,"method":"lease.acquire","params":{"app":"TextEdit"}}"#);
+        let quit = r#"{"jsonrpc":"2.0","id":2,"method":"act","params":{"app":"TextEdit","action":{"type":"quit"}}}"#;
+        // the socket is handed to another process: the next request is judged with its chain
+        c.peer_pid = Some(4242);
+        assert_eq!(call(&mut h, &mut c, quit)["error"]["data"]["code"], "policy_blocked");
+        // it goes away and the first one is back: still refused
+        c.peer_pid = Some(77);
+        assert_eq!(call(&mut h, &mut c, quit)["error"]["data"]["code"], "policy_blocked", "the union is kept for the life of the session");
+        // a plan, which asks nothing, notes it too
+        let (mut h2, mut c2) = (Hub::new(Engine::new(FakePlatform::new("TextEdit").with_quit_protected_host(4242), Policy::deny(vec![])), Box::new(ManualClock::new(1_000)), Box::new(MemoryLog::new())), ConnState::default());
+        call(&mut h2, &mut c2, r#"{"jsonrpc":"2.0","id":0,"method":"session.open","params":{"name":"t"}}"#);
+        c2.peer_pid = Some(4242);
+        let r = call(&mut h2, &mut c2, r#"{"jsonrpc":"2.0","id":3,"method":"plan","params":{"app":"TextEdit","action":{"type":"quit"}}}"#);
+        assert_eq!(r["result"]["code"], "policy_blocked", "{r}");
     }
 
     #[test]
