@@ -18,6 +18,13 @@ use std::sync::Arc;
 /// 0.12.0: tree nodes may carry `bounds` {x,y,w,h} in screen points (additive).
 /// 0.11.0: method `capability` (clipboard and window screenshots; additive).
 /// 0.10.0: `act` accepts `{"type":"launch","activate"}` and `{"type":"activate"}` (additive).
+///
+/// Approvals (R4.2) are additive on 0.12.0, with no version change: error codes `approval_required`,
+/// `approval_denied` and `approval_expired`; `error.data.approval` ({id, summary, expires_ms, expires_in_ms}) on
+/// `approval_required`; an optional `approval_id` in the params of `act` and `capability`; the plan verdict
+/// `would_ask`; and the methods `approvals.list` ({since?, all?, client?}) and `approvals.decide` ({id, decision:
+/// "approve"|"deny", client?}), accepted only on a connection that has never opened a session. A peer that
+/// knows none of this sees the new codes as unknown ones and reads them as a refusal.
 pub const PROTOCOL_VERSION: &str = "0.12.0";
 
 /// Largest accepted request line, in bytes.
@@ -128,7 +135,13 @@ struct TreeParams {
 }
 
 #[derive(Deserialize)]
-struct ActParams { app: String, action: WireAction }
+struct ActParams { app: String, action: WireAction, #[serde(default)] approval_id: Option<String> }
+
+#[derive(Deserialize)]
+struct ApprovalsListParams { #[serde(default)] since: Option<u64>, #[serde(default)] all: bool, #[serde(default)] client: Option<String> }
+
+#[derive(Deserialize)]
+struct ApprovalsDecideParams { id: String, decision: String, #[serde(default)] client: Option<String> }
 
 #[derive(Deserialize)]
 struct OpenParams {
@@ -154,6 +167,12 @@ struct LeaseParams {
 /// connection drops the server closes the session and frees its leases.
 pub struct ConnState {
     pub session: Option<String>,
+    /// The session this connection ever opened, kept after it closes: a connection that was an agent's does not
+    /// become an approver by closing its session (r4.2 approvals).
+    opened: Option<String>,
+    /// The name the audit log knows this connection by once it acts as an approver (`approver-N`). The server
+    /// detaches it when the connection ends.
+    pub approver: Option<String>,
     /// The process on the other end of the socket as the kernel reports it, where it can (set by the server).
     pub peer_pid: Option<u32>,
     /// Events for every subscription on this connection; the server drains it.
@@ -164,7 +183,7 @@ pub struct ConnState {
 
 impl Default for ConnState {
     fn default() -> Self {
-        Self { session: None, peer_pid: None, events: EventQueue::new(EVENT_QUEUE_CAP), subs: HashMap::new(), next_sub: 1 }
+        Self { session: None, opened: None, approver: None, peer_pid: None, events: EventQueue::new(EVENT_QUEUE_CAP), subs: HashMap::new(), next_sub: 1 }
     }
 }
 
@@ -217,11 +236,12 @@ pub(crate) fn app_err(id: Value, code: ErrorCode, message: &str) -> Value {
 
 /// An app error that also says why, in `error.data.detail`: which rule the risky-action gate matched, when a
 /// rate limit lifts. Additive: a client that does not know the field ignores it.
-fn app_err_detail(id: Value, code: ErrorCode, detail: Option<String>) -> Value {
-    match detail {
-        Some(d) => err(id, APP_ERROR, code.as_str(), Some(json!({"code": code.as_str(), "detail": d}))),
-        None => app_err(id, code, code.as_str()),
-    }
+fn app_err_detail(id: Value, code: ErrorCode, detail: Option<String>, approval: Option<deskhand_core::ApprovalNotice>) -> Value {
+    let mut data = json!({"code": code.as_str()});
+    if let Some(d) = detail { data["detail"] = json!(d); }
+    // the typed answer behind `approval_required` (r4.2): additive, ignored by a client that does not know it
+    if let Some(a) = approval { data["approval"] = serde_json::to_value(a).unwrap_or(Value::Null); }
+    err(id, APP_ERROR, code.as_str(), Some(data))
 }
 
 fn params<T: serde::de::DeserializeOwned>(p: Option<Value>) -> Result<T, String> {
@@ -281,6 +301,10 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
             if conn.session.is_some() {
                 return app_err(id, ErrorCode::InvalidInput, "a session is already open on this connection");
             }
+            // an approver is the person's, and never an agent's too (r4.2 approvals)
+            if conn.approver.is_some() {
+                return app_err(id, ErrorCode::PolicyBlocked, "this connection is an approver: it cannot also open a session");
+            }
             let o = parse!(OpenParams);
             if o.name.is_empty() || o.name.len() > 128 {
                 return err(id, INVALID_PARAMS, "invalid params: name must be 1-128 bytes", None);
@@ -288,6 +312,7 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
             match hub.open_session_with(&o.name, Policy::new(o.allow, o.deny), conn.peer_pid, o.pid) { // zoom and quit_app: the kernel's pid and the client's word, both written down
                 Ok(sid) => {
                     conn.session = Some(sid.clone());
+                    conn.opened = Some(sid.clone());
                     ok(id, json!({"session": sid}))
                 }
                 Err(c) => app_err(id, c, c.as_str()),
@@ -305,6 +330,8 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
             hub.resume_by_person();
             ok(id, json!({}))
         }
+        // Approving is the person's call, like resume: refused, and logged, on a connection that has or had a session
+        "approvals.list" | "approvals.decide" => approvals_method(hub, conn, id, method, p),
         "session.close" => {
             if let Some(sid) = conn.session.take() {
                 hub.close_session(&sid);
@@ -361,6 +388,54 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
     }
 }
 
+/// `approvals.list` and `approvals.decide` (r4.2). The narrowest rule that is honest: the connection must have
+/// never opened a session, which is how an agent's MCP bridge always connects first. The first such call
+/// registers the connection as an approver (what lets a new `ask` be parked instead of refused); the server
+/// detaches it when the connection ends. Anyone who can open the daemon's private socket as this user can still
+/// connect bare: that is the person's own account, not the agent's tool list (see docs/trust.md).
+fn approvals_method<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, method: &str, p: Option<Value>) -> Value {
+    if let Some(sid) = conn.opened.clone() {
+        hub.note_approver_refused(&sid, method);
+        return app_err(id, ErrorCode::PolicyBlocked, "approving is the person's: refused on a connection that has had a session");
+    }
+    macro_rules! parse {
+        ($t:ty) => {
+            match params::<$t>(p.clone()) {
+                Ok(x) => x,
+                Err(m) => return err(id, INVALID_PARAMS, &format!("invalid params: {m}"), None),
+            }
+        };
+    }
+    let (client, list, decide) = if method == "approvals.list" {
+        let l = parse!(ApprovalsListParams);
+        (l.client.clone(), Some(l), None)
+    } else {
+        let d = parse!(ApprovalsDecideParams);
+        if d.decision != "approve" && d.decision != "deny" {
+            return err(id, INVALID_PARAMS, "invalid params: decision must be \"approve\" or \"deny\"", None);
+        }
+        (d.client.clone(), None, Some(d))
+    };
+    if conn.approver.is_none() {
+        match hub.attach_approver(client.as_deref().unwrap_or("")) {
+            Ok(who) => conn.approver = Some(who),
+            Err(c) => return app_err(id, c, c.as_str()),
+        }
+    }
+    let who = conn.approver.clone().unwrap_or_default();
+    if let Some(l) = list {
+        return match hub.approvals_list(&who, l.since, l.all) {
+            Ok(v) => ok(id, json!({"approver": who, "approvals": v})),
+            Err(c) => app_err(id, c, c.as_str()),
+        };
+    }
+    let d = decide.expect("one of the two");
+    match hub.approvals_decide(&who, &d.id, d.decision == "approve") {
+        Ok(v) => ok(id, serde_json::to_value(v).unwrap_or(Value::Null)),
+        Err(c) => app_err(id, c, c.as_str()),
+    }
+}
+
 fn session_method<P: Platform>(hub: &mut Hub<P>, sid: &str, id: Value, method: &str, p: Option<Value>, peer_pid: Option<u32>) -> Value {
     hub.note_session_peer(sid, peer_pid); // zoom and quit_app: the kernel's word for who is on the socket now, before anything is judged
     macro_rules! parse {
@@ -375,7 +450,7 @@ fn session_method<P: Platform>(hub: &mut Hub<P>, sid: &str, id: Value, method: &
         ($r:expr) => {
             match $r {
                 Ok(v) => ok(id, serde_json::to_value(v).unwrap_or(Value::Null)),
-                Err(c) => app_err_detail(id, c, hub.take_detail()),
+                Err(c) => { let detail = hub.take_detail(); app_err_detail(id, c, detail, hub.take_approval_notice()) }
             }
         };
     }
@@ -400,7 +475,10 @@ fn session_method<P: Platform>(hub: &mut Hub<P>, sid: &str, id: Value, method: &
                 Ok(x) => x,
                 Err(m) => return err(id, INVALID_PARAMS, &format!("invalid params: {m}"), None),
             };
-            reply!(hub.act(sid, &a.app, &action))
+            hub.set_approval_id(a.approval_id); // for this call only (r4.2 approvals)
+            let r = hub.act(sid, &a.app, &action);
+            hub.set_approval_id(None);
+            reply!(r)
         }
         "plan" => {
             let a = parse!(ActParams);
@@ -423,8 +501,13 @@ fn session_method<P: Platform>(hub: &mut Hub<P>, sid: &str, id: Value, method: &
         "apps" => reply!(hub.apps(sid)),
         "app_infos" => reply!(hub.app_infos(sid)), // zoom and quit_app: `apps` with bundle id, pid and window count (additive)
         "capability" => {
+            // the approval id rides next to the request's own fields; the request itself ignores it
+            let approval_id = p.as_ref().and_then(|v| v.get("approval_id")).and_then(Value::as_str).map(String::from);
             let req = parse!(deskhand_core::Capability);
-            reply!(hub.capability(sid, &req))
+            hub.set_approval_id(approval_id);
+            let r = hub.capability(sid, &req);
+            hub.set_approval_id(None);
+            reply!(r)
         }
         _ => err(id, METHOD_NOT_FOUND, &format!("unknown method {method}"), None),
     }
@@ -894,6 +977,135 @@ mod tests {
         let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":2,"method":"metrics"}"#);
         assert_eq!(r["result"]["reads"], 1);
     }
+    // ---- r4.2 approvals ----
+    fn asking_hub() -> (Hub<FakePlatform>, MemoryLog) {
+        let log = MemoryLog::new();
+        let policy = Policy::deny(vec![]).with_ask(deskhand_core::AskRules { apps: vec!["TextEdit".into()], actions: vec!["clipboard_write".into()], ..Default::default() });
+        let engine = Engine::new(FakePlatform::new("TextEdit"), policy).with_clipboard(deskhand_core::ClipboardMode::ReadWrite);
+        (Hub::new(engine, Box::new(ManualClock::new(1_000)), Box::new(log.clone())), log)
+    }
+
+    fn rpc(h: &mut Hub<FakePlatform>, c: &mut ConnState, method: &str, params: Value) -> Value {
+        call(h, c, &json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params}).to_string())
+    }
+
+    fn append(text: &str) -> Value { json!({"app": "TextEdit", "action": {"type": "append_text", "id": "0.1", "text": text}}) }
+
+    fn agent(h: &mut Hub<FakePlatform>) -> ConnState {
+        let mut c = open(h, "agent");
+        rpc(h, &mut c, "lease.acquire", json!({"app": "TextEdit", "ttl_ms": 60_000}));
+        c
+    }
+
+    #[test]
+    fn an_agents_connection_can_neither_list_nor_decide_approvals_even_after_closing_its_session() {
+        // mutation check: drop the session test in `approvals_method` and the agent approves its own request
+        let (mut h, log) = asking_hub();
+        let mut approver = ConnState::default();
+        rpc(&mut h, &mut approver, "approvals.list", json!({}));
+        let mut a = agent(&mut h);
+        let r = rpc(&mut h, &mut a, "act", append("hi"));
+        assert_eq!(r["error"]["data"]["code"], "approval_required", "{r}");
+        let id = r["error"]["data"]["approval"]["id"].as_str().unwrap().to_string();
+        for m in ["approvals.list", "approvals.decide"] {
+            let r = rpc(&mut h, &mut a, m, json!({"id": id, "decision": "approve"}));
+            assert_eq!(r["error"]["data"]["code"], "policy_blocked", "{m}: {r}");
+        }
+        let l = rpc(&mut h, &mut approver, "approvals.list", json!({}));
+        assert_eq!(l["result"]["approvals"][0]["state"], "pending", "none of that approved it: {l}");
+        // close the session and try again on the same connection
+        rpc(&mut h, &mut a, "session.close", json!({}));
+        let r = rpc(&mut h, &mut a, "approvals.decide", json!({"id": id, "decision": "approve"}));
+        assert_eq!(r["error"]["data"]["code"], "policy_blocked", "a connection that had a session is the agent's for good: {r}");
+        assert!(a.approver.is_none());
+        // the refusals are on the record
+        assert!(log.records().iter().filter(|r| r.event.starts_with("approvals.") && r.result == "policy_blocked").count() >= 3, "{:?}", log.records());
+    }
+
+    #[test]
+    fn a_connection_with_no_session_lists_decides_and_the_agent_then_goes_through_once() {
+        let (mut h, log) = asking_hub();
+        let mut approver = ConnState::default();
+        let r = rpc(&mut h, &mut approver, "approvals.list", json!({"client": "cli"}));
+        assert_eq!((r["result"]["approver"].as_str(), r["result"]["approvals"].as_array().map(Vec::len)), (Some("approver-1"), Some(0)), "{r}");
+        let mut a = agent(&mut h);
+        let r = rpc(&mut h, &mut a, "act", append("hello"));
+        assert_eq!(r["error"]["data"]["code"], "approval_required");
+        let notice = &r["error"]["data"]["approval"];
+        assert!(r["error"]["data"]["detail"].as_str().unwrap().contains(notice["id"].as_str().unwrap()), "{r}");
+        assert!(notice["summary"].as_str().unwrap().contains("append 5 characters"), "{r}");
+        assert_eq!(notice["expires_in_ms"], 120_000);
+        let id = notice["id"].as_str().unwrap().to_string();
+        let l = rpc(&mut h, &mut approver, "approvals.list", json!({}));
+        assert_eq!(l["result"]["approvals"][0]["id"], id.as_str());
+        assert_eq!(l["result"]["approvals"][0]["session"], a.session.clone().unwrap().as_str());
+        // the second poll with a cursor sees nothing new
+        let seq = l["result"]["approvals"][0]["seq"].as_u64().unwrap();
+        assert_eq!(rpc(&mut h, &mut approver, "approvals.list", json!({"since": seq}))["result"]["approvals"].as_array().unwrap().len(), 0);
+        let d = rpc(&mut h, &mut approver, "approvals.decide", json!({"id": id, "decision": "approve"}));
+        assert_eq!((d["result"]["state"].as_str(), d["result"]["decided_by"].as_str()), (Some("approved"), Some("approver-1")), "{d}");
+        assert_eq!(rpc(&mut h, &mut a, "act", append("hello"))["result"]["verified"], true);
+        assert_eq!(rpc(&mut h, &mut a, "act", append("hello"))["error"]["data"]["code"], "approval_required", "single use, over the wire too");
+        let dec = log.records().into_iter().find(|r| r.event == "approval.decision").unwrap();
+        assert!(dec.detail.unwrap().contains("by approver-1 (client cli)"));
+        // deciding what is unknown, or again, or with a word that is not a decision
+        assert_eq!(rpc(&mut h, &mut approver, "approvals.decide", json!({"id": "ap-99", "decision": "approve"}))["error"]["data"]["code"], "not_found");
+        assert_eq!(rpc(&mut h, &mut approver, "approvals.decide", json!({"id": id, "decision": "approve"}))["error"]["data"]["code"], "conflict");
+        assert_eq!(rpc(&mut h, &mut approver, "approvals.decide", json!({"id": id, "decision": "maybe"}))["error"]["code"], INVALID_PARAMS);
+        assert_eq!(rpc(&mut h, &mut approver, "approvals.decide", json!({"id": id}))["error"]["code"], INVALID_PARAMS);
+    }
+
+    #[test]
+    fn without_an_approver_connected_ask_is_a_refusal_and_it_comes_back_when_one_leaves() {
+        let (mut h, _) = asking_hub();
+        let mut a = agent(&mut h);
+        assert_eq!(rpc(&mut h, &mut a, "act", append("x"))["error"]["data"]["code"], "approval_denied");
+        let mut approver = ConnState::default();
+        rpc(&mut h, &mut approver, "approvals.list", json!({}));
+        assert_eq!(rpc(&mut h, &mut a, "act", append("x"))["error"]["data"]["code"], "approval_required");
+        // what the server does when the approver's connection ends
+        h.detach_approver(&approver.approver.take().unwrap());
+        assert_eq!(rpc(&mut h, &mut a, "act", append("y"))["error"]["data"]["code"], "approval_denied");
+    }
+
+    #[test]
+    fn an_approver_connection_cannot_become_an_agent() {
+        let (mut h, _) = asking_hub();
+        let mut approver = ConnState::default();
+        rpc(&mut h, &mut approver, "approvals.list", json!({}));
+        let r = rpc(&mut h, &mut approver, "session.open", json!({"name": "sneaky"}));
+        assert_eq!(r["error"]["data"]["code"], "policy_blocked", "{r}");
+        assert!(approver.session.is_none());
+    }
+
+    #[test]
+    fn an_approval_id_names_the_request_and_is_checked_against_the_action() {
+        let (mut h, _) = asking_hub();
+        let mut approver = ConnState::default();
+        rpc(&mut h, &mut approver, "approvals.list", json!({}));
+        let mut a = agent(&mut h);
+        let id = rpc(&mut h, &mut a, "act", append("one"))["error"]["data"]["approval"]["id"].as_str().unwrap().to_string();
+        rpc(&mut h, &mut approver, "approvals.decide", json!({"id": id, "decision": "approve"}));
+        let mut other = append("two");
+        other["approval_id"] = json!(id);
+        assert_eq!(rpc(&mut h, &mut a, "act", other)["error"]["data"]["code"], "approval_denied", "another action cannot use it");
+        let mut same = append("one");
+        same["approval_id"] = json!(id);
+        assert_eq!(rpc(&mut h, &mut a, "act", same)["result"]["verified"], true);
+        // a dry run parks nothing and says would_ask
+        let p = rpc(&mut h, &mut a, "plan", append("three"));
+        assert_eq!((p["result"]["verdict"].as_str(), p["result"]["code"].as_str()), (Some("would_ask"), Some("approval_required")), "{p}");
+        let l = rpc(&mut h, &mut approver, "approvals.list", json!({}));
+        assert!(l["result"]["approvals"].as_array().unwrap().is_empty(), "{l}");
+        // the clipboard too: the id travels in the capability's params
+        let w = rpc(&mut h, &mut a, "capability", json!({"type": "clipboard_write", "text": "x"}));
+        assert_eq!(w["error"]["data"]["code"], "approval_required", "{w}");
+        let cid = w["error"]["data"]["approval"]["id"].as_str().unwrap().to_string();
+        rpc(&mut h, &mut approver, "approvals.decide", json!({"id": cid, "decision": "approve"}));
+        let ok = rpc(&mut h, &mut a, "capability", json!({"type": "clipboard_write", "text": "x", "approval_id": cid}));
+        assert!(ok["result"].is_object(), "{ok}");
+    }
+    // ---- end r4.2 approvals ----
     // ---- wave3/windows ----
     #[test]
     fn window_operations_and_the_window_list_go_over_the_wire_and_are_checked_on_arrival() {

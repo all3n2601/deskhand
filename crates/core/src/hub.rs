@@ -1,5 +1,5 @@
 use crate::{
-    Action, AuditSink, Base, Check, Clock, ElementId, Engine, ErrorCode, EventSink, Metrics, NewEntry, Node, Outcome, Plan, Platform,
+    ApprovalEvent, ApprovalState, ApprovalView, Action, AuditSink, Base, Check, Clock, ElementId, Engine, ErrorCode, EventSink, Metrics, NewEntry, Node, Outcome, Plan, Platform,
     Policy, Subscription, TreeRead,
 };
 use std::collections::HashMap;
@@ -45,6 +45,10 @@ pub struct Hub<P: Platform> {
     leases: HashMap<String, Lease>,
     /// wave2/browser: the tabs each session opened or took over, as (app, tab), so they are let go when it ends.
     browser_tabs: HashMap<String, Vec<(String, i64)>>,
+    /// r4.2 approvals: the connections that may decide a request (name to the client's own label), and the counter
+    /// that names them. Never a session: an agent's session cannot be one of these.
+    approvers: HashMap<String, String>,
+    next_approver: u64,
 }
 
 /// How many processes a session is protected by at most (see `Hub::note_session_peer`).
@@ -90,7 +94,7 @@ fn code_of<T>(r: &Result<T, ErrorCode>) -> &'static str {
 impl<P: Platform> Hub<P> {
     pub fn new(engine: Engine<P>, clock: Box<dyn Clock>, audit: Box<dyn AuditSink>) -> Self {
         let boot_ms = clock.now_ms();
-        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), browser_tabs: HashMap::new() }
+        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1 }
     }
 
     fn entry(&self, session: &str, event: &str, app: Option<&str>, detail: Option<String>, result: &str) -> NewEntry {
@@ -325,11 +329,13 @@ impl<P: Platform> Hub<P> {
         let policy = self.session(sid)?.policy.clone();
         self.engine.set_actor_policy(Some(policy)); // names in a focus note follow this session's policy
         self.engine.set_actor_host(self.session(sid)?.host_pids.clone()); // zoom and quit_app
+        self.engine.set_approver_present(!self.approvers.is_empty()); // r4.2 approvals: nobody to ask means `ask` refuses
         self.engine.set_actor_host_saturated(self.session(sid)?.host_saturated);
         self.scope(sid); // wave2/browser
         let r = self.engine.act(app, action);
         self.engine.set_actor_policy(None);
         self.engine.set_actor_host(vec![]);
+        self.log_approvals(); // r4.2 approvals: a request parked, an approval used or lapsed, before the act's own line
         self.engine.set_actor_host_saturated(false);
         if r.is_ok() {
             if let Some(l) = self.leases.get_mut(app) {
@@ -364,12 +370,14 @@ impl<P: Platform> Hub<P> {
             let policy = self.session(sid)?.policy.clone();
             self.engine.set_actor_policy(Some(policy));
             self.engine.set_actor_host(self.session(sid)?.host_pids.clone()); // zoom and quit_app
+            self.engine.set_approver_present(!self.approvers.is_empty()); // r4.2 approvals: only to word the forecast
             self.engine.set_actor_host_saturated(self.session(sid)?.host_saturated);
             let held = self.leases.get(app).is_some_and(|l| l.owner == sid);
             self.scope(sid); // wave2/browser
             let r = self.engine.plan(app, action);
             self.engine.set_actor_policy(None);
             self.engine.set_actor_host(vec![]);
+            self.log_approvals();
             self.engine.set_actor_host_saturated(false);
             r.map(|mut p| {
                 if !held { p.notes.push("this session holds no lease on the app yet: acting needs one (the client takes it on the first action)".into()); }
@@ -428,6 +436,11 @@ impl<P: Platform> Hub<P> {
     /// What the last refused call can add to its error code, once.
     pub fn take_detail(&mut self) -> Option<String> { self.engine.take_detail() }
 
+    /// r4.2 approvals: the approval id the next action of the caller names (for that call only), and the typed answer
+    /// behind the last `approval_required`.
+    pub fn set_approval_id(&mut self, id: Option<String>) { self.engine.set_approval_id(id); }
+    pub fn take_approval_notice(&mut self) -> Option<crate::ApprovalNotice> { self.engine.take_approval_notice() }
+
     /// Running apps, minus whatever the daemon's policy or this session's policy blocks.
     pub fn apps(&mut self, sid: &str) -> Result<Vec<String>, ErrorCode> {
         self.session(sid)?;
@@ -475,8 +488,10 @@ impl<P: Platform> Hub<P> {
             let intent = self.entry(sid, "capability.request", Some(&app), Some(req.describe()), "pending");
             self.audit.append(intent)?;
         }
+        self.engine.set_approver_present(!self.approvers.is_empty()); // r4.2 approvals
         self.scope(sid); // wave2/browser
         let r = self.engine.capability(req);
+        self.log_approvals();
         if browser_write && r.is_ok() {
             self.note_browser_tabs(sid, req, r.as_ref().ok());
         }
@@ -500,6 +515,93 @@ impl<P: Platform> Hub<P> {
             _ => {}
         }
     }
+
+    // ---- r4.2 approvals ----
+    /// Write what the engine says happened to approvals as audit lines, under the session the request belongs to.
+    /// Counted, not returned, if the write fails: it has already happened.
+    fn log_approvals(&mut self) {
+        for ev in self.engine.take_approval_events() {
+            match ev {
+                ApprovalEvent::Requested { view, audit } => {
+                    let app = (!view.app.is_empty()).then(|| view.app.clone());
+                    self.log(&view.session, "approval.request", app.as_deref(), Some(format!("id={} {audit} ({})", view.id, view.why)), "pending");
+                }
+                ApprovalEvent::Used(v) => {
+                    let app = (!v.app.is_empty()).then(|| v.app.clone());
+                    self.log(&v.session, "approval.used", app.as_deref(), Some(format!("id={}", v.id)), "ok");
+                }
+                ApprovalEvent::Expired(v) => {
+                    let app = (!v.app.is_empty()).then(|| v.app.clone());
+                    self.log(&v.session, "approval.expire", app.as_deref(), Some(format!("id={}", v.id)), "expired");
+                }
+            }
+        }
+    }
+
+    /// Register a connection as an approver and return the name the audit log knows it by. Fails closed: if the
+    /// log cannot record it, nobody is an approver. `client` is the caller's own label (`cli`, `menubar`): shown
+    /// in the log next to the name, never trusted for anything.
+    pub fn attach_approver(&mut self, client: &str) -> Result<String, ErrorCode> {
+        let who = format!("approver-{}", self.next_approver);
+        let label: String = client.chars().filter(|c| !c.is_control()).take(40).collect();
+        let e = self.entry(&who, "approver.attach", None, Some(format!("client={label}")), "ok");
+        self.audit.append(e)?;
+        self.next_approver += 1;
+        self.approvers.insert(who.clone(), label);
+        Ok(who)
+    }
+
+    /// Idempotent. When the last approver goes, a new `ask` is refused again (what is parked stays until it lapses).
+    pub fn detach_approver(&mut self, who: &str) {
+        if self.approvers.remove(who).is_some() {
+            self.log(who, "approver.detach", None, None, "ok");
+        }
+    }
+
+    pub fn approver_count(&self) -> usize { self.approvers.len() }
+
+    fn check_approver(&mut self, who: &str) -> Result<(), ErrorCode> {
+        if self.approvers.contains_key(who) { Ok(()) } else { Err(ErrorCode::PolicyBlocked) }
+    }
+
+    /// A session (an agent) asked to list or decide approvals: refused, and logged, like a resume it should not make.
+    pub fn note_approver_refused(&mut self, sid: &str, what: &str) {
+        self.log(sid, what, None, None, ErrorCode::PolicyBlocked.as_str());
+    }
+
+    /// The requests waiting for a person, or every record still kept with `all`, after `since`. Not audited: a watcher polls.
+    pub fn approvals_list(&mut self, who: &str, since: Option<u64>, all: bool) -> Result<Vec<ApprovalView>, ErrorCode> {
+        self.check_approver(who)?;
+        let v = self.engine.approvals_list(since, all);
+        self.log_approvals();
+        Ok(v)
+    }
+
+    /// A person's decision. The audit line is written first and the decision only takes effect if it was: no record, no decision.
+    pub fn approvals_decide(&mut self, who: &str, id: &str, approve: bool) -> Result<ApprovalView, ErrorCode> {
+        self.check_approver(who)?;
+        let result = match self.engine.approval_view(id) {
+            Some(v) if v.state == ApprovalState::Pending => {
+                let verdict = if approve { "approved" } else { "denied" };
+                let client = self.approvers.get(who).cloned().unwrap_or_default();
+                let app = (!v.app.is_empty()).then(|| v.app.clone());
+                let detail = format!("id={id} by {who} (client {client}) for session {}", v.session);
+                let e = self.entry(who, "approval.decision", app.as_deref(), Some(detail), verdict);
+                self.audit.append(e)?;
+                let r = self.engine.decide_approval(id, approve, who);
+                if let Err(c) = &r {
+                    // it lapsed in the instant between the record and the decision: say so on the record
+                    self.log(who, "approval.decision", app.as_deref(), Some(format!("id={id} not applied")), c.as_str());
+                }
+                r
+            }
+            // lapsed, decided already, used, or unknown: the engine says which, and nothing is recorded as a decision
+            _ => self.engine.decide_approval(id, approve, who),
+        };
+        self.log_approvals();
+        result
+    }
+    // ---- end r4.2 approvals ----
 
     pub fn metrics(&mut self, sid: &str) -> Result<Metrics, ErrorCode> {
         self.session(sid)?;

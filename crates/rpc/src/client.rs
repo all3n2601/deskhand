@@ -1,6 +1,6 @@
 use crate::protocol::{wire_action, APP_ERROR, INVALID_PARAMS, PROTOCOL_VERSION};
 use crate::transport::Stream;
-use deskhand_core::{Action, Api, Base, Check, ErrorCode, Event, EventKind, Metrics, Node, Outcome, Recv, SettleConfig, SettleReport, Settler, TreeRead, TreeReadWire};
+use deskhand_core::{Action, Api, ApprovalNotice, ApprovalView, Base, Check, ErrorCode, Event, EventKind, Metrics, Node, Outcome, Recv, SettleConfig, SettleReport, Settler, TreeRead, TreeReadWire};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
@@ -43,6 +43,10 @@ pub struct Client {
     read_since_reconnect: HashSet<String>,
     /// `error.data.detail` of the last failed call (see `Api::error_detail`).
     last_detail: Option<String>,
+    /// `error.data.approval` of the last call that came back `approval_required` (see `Api::approval_notice`).
+    last_approval: Option<ApprovalNotice>,
+    /// The approval id to send with the next `act` or `capability` (and only that one).
+    approval_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -107,7 +111,7 @@ impl Client {
                 }
             }
         });
-        let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new(), target: None, broken: false, reconnected: false, refs: Default::default(), read_since_reconnect: HashSet::new(), last_detail: None };
+        let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new(), target: None, broken: false, reconnected: false, refs: Default::default(), read_since_reconnect: HashSet::new(), last_detail: None, last_approval: None, approval_id: None };
         c.call("hello", json!({"protocol_version": PROTOCOL_VERSION}))?;
         // the client's own pid goes with the session so a quit never takes the app that runs this process (zoom and quit_app)
         if session { c.call("session.open", json!({"name": name, "allow": allow, "deny": deny, "pid": std::process::id()}))?; }
@@ -125,6 +129,21 @@ impl Client {
     pub fn release(&mut self, app: &str) -> Result<(), ErrorCode> {
         self.held.remove(app);
         self.call("lease.release", json!({"app": app})).map(|_| ())
+    }
+
+    /// The requests waiting for a person (or every one still kept, with `all`) after `since`, for an approver. Only a
+    /// connection with no session may ask (`connect_bare`): the daemon refuses an agent's, and logs it. The first
+    /// such call registers this connection as an approver for as long as it stays open. `client` is a label for
+    /// the audit log (`cli`, `menubar`), never trusted.
+    pub fn approvals_list(&mut self, since: Option<u64>, all: bool, client: &str) -> Result<Vec<ApprovalView>, ErrorCode> {
+        let v = self.call("approvals.list", json!({"since": since, "all": all, "client": client}))?;
+        serde_json::from_value(v["approvals"].clone()).map_err(|_| ErrorCode::Unavailable)
+    }
+
+    /// A person's decision on one request, final. See `approvals_list` for who may call it.
+    pub fn approvals_decide(&mut self, id: &str, approve: bool, client: &str) -> Result<ApprovalView, ErrorCode> {
+        let v = self.call("approvals.decide", json!({"id": id, "decision": if approve { "approve" } else { "deny" }, "client": client}))?;
+        serde_json::from_value(v).map_err(|_| ErrorCode::Unavailable)
     }
 
     /// Like `call`, keeping the server's message (plugin errors carry useful ones).
@@ -156,6 +175,7 @@ impl Client {
     fn call_inner(&mut self, method: &str, params: Value) -> Result<Value, (ErrorCode, Option<String>)> {
         let unavailable = (ErrorCode::Unavailable, None);
         self.last_detail = None;
+        self.last_approval = None;
         if self.broken { self.reconnect().map_err(|c| (c, None))?; }
         let mut id = self.next_id;
         self.next_id += 1;
@@ -182,6 +202,7 @@ impl Client {
         };
         if let Some(e) = resp.get("error") {
             self.last_detail = e["data"]["detail"].as_str().map(String::from);
+            self.last_approval = e["data"].get("approval").and_then(|a| serde_json::from_value(a.clone()).ok());
             return Err((decode_error(e), e["message"].as_str().map(String::from)));
         }
         resp.get("result").cloned().ok_or(unavailable)
@@ -295,6 +316,7 @@ impl Api for Client {
     /// Takes the lease on first use and retakes it once if it expired. The lease
     /// is held until `release` or until this client disconnects.
     fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
+        let approval_id = self.approval_id.take(); // for this call only, whether or not it gets as far as the daemon
         if self.broken { self.reconnect()?; } // so the check below sees the new session, not the dead one
         // the connection was re-made: an id from before it means nothing now, so the app must be read again.
         // An action that names no element (a launch, a key, a menu choice, a click at a point) has no id to be stale.
@@ -304,7 +326,8 @@ impl Api for Client {
         if !self.held.contains(app) {
             self.lease(app, None)?;
         }
-        let params = json!({"app": app, "action": wire_action(action)});
+        let mut params = json!({"app": app, "action": wire_action(action)});
+        if let Some(id) = approval_id { params["approval_id"] = json!(id); }
         match self.typed("act", params.clone()) {
             Err(ErrorCode::NoLease) => {
                 self.held.remove(app);
@@ -351,6 +374,8 @@ impl Api for Client {
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { self.typed("diagnostics", Value::Null) }
     fn resume(&mut self) -> Result<(), ErrorCode> { self.call("resume", Value::Null).map(|_| ()) }
     fn error_detail(&mut self) -> Option<String> { self.last_detail.take() }
+    fn set_approval_id(&mut self, id: Option<String>) { self.approval_id = id; }
+    fn approval_notice(&mut self) -> Option<ApprovalNotice> { self.last_approval.take() }
 
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { self.typed("metrics", Value::Null) }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { self.typed("apps", Value::Null) }
@@ -363,7 +388,9 @@ impl Api for Client {
         }
     }
     fn capability(&mut self, req: &deskhand_core::Capability) -> Result<deskhand_core::CapResult, ErrorCode> {
-        let r = self.typed("capability", serde_json::to_value(req).map_err(|_| ErrorCode::InvalidInput)?)?;
+        let mut params = serde_json::to_value(req).map_err(|_| ErrorCode::InvalidInput)?;
+        if let Some(id) = self.approval_id.take() { params["approval_id"] = json!(id); }
+        let r = self.typed("capability", params)?;
         // wave3/windows: a list of the windows is what a window id means, so it counts as a read for a reconnect
         if let deskhand_core::Capability::Windows { app } = req { self.read_since_reconnect.insert(app.clone()); }
         // wave4/ocr: the texts an OCR read lists are ids too (`oN`), and mean nothing across a reconnect

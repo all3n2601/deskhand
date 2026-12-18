@@ -216,3 +216,28 @@ fn a_value_that_breaks_a_rule_is_refused_before_any_app_is_touched() {
     assert!(e.contains("control"), "{e}");
     assert_eq!(b.0.metrics_now().actions, 0, "nothing reached the engine");
 }
+
+#[test]
+fn a_recipe_holds_at_a_step_an_ask_rule_asks_about_and_runs_after_it_is_approved() {
+    // approvals (R4.2): the same recipe, with an ask rule on TextEdit and a person connected, then not connected
+    let ask = Policy::deny(vec![]).with_ask(deskhand_core::AskRules { apps: vec!["TextEdit".into()], ..Default::default() });
+    let mut b = Local(engine(ask.clone()).with_approver(true));
+    let r = run(&mut b, &typing("TextEdit"), &with_text("hello"), false).unwrap();
+    assert!(r.is_error && r.text.contains("approval_required") && r.text.contains("stopped at step 1"), "{}", r.text);
+    assert_eq!(area(&b, "TextEdit"), "", "nothing was typed");
+    let id = b.0.approvals_list(None, false)[0].id.clone();
+    b.0.decide_approval(&id, true, "approver-1").unwrap();
+    let r = run(&mut b, &typing("TextEdit"), &with_text("hello"), false).unwrap();
+    assert!(!r.is_error, "{}", r.text);
+    assert_eq!(area(&b, "TextEdit"), "hello");
+    // a dry run says it would ask and parks nothing
+    let mut b = Local(engine(ask.clone()).with_approver(true));
+    let r = run(&mut b, &typing("TextEdit"), &with_text("hello"), true).unwrap();
+    assert!(r.text.contains("would ask the person for approval"), "{}", r.text);
+    assert!(b.0.approvals_list(None, true).is_empty());
+    // nobody to ask: refused
+    let mut b = Local(engine(ask));
+    let r = run(&mut b, &typing("TextEdit"), &with_text("hello"), false).unwrap();
+    assert!(r.is_error && r.text.contains("approval_denied"), "{}", r.text);
+    assert_eq!(area(&b, "TextEdit"), "");
+}

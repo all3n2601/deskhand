@@ -977,6 +977,10 @@ impl Api for NamesOnly {
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> {
         Ok(vec!["B".into(), "A".into()])
     }
+    fn set_approval_id(&mut self, _: Option<String>) {}
+    fn approval_notice(&mut self) -> Option<crate::ApprovalNotice> {
+        None
+    }
 }
 
 #[test]

@@ -332,6 +332,9 @@ pub fn classify(code: ErrorCode) -> StepStatus {
         | ErrorCode::RateLimited
         | ErrorCode::Stopped
         | ErrorCode::UserActive
+        | ErrorCode::ApprovalRequired
+        | ErrorCode::ApprovalDenied
+        | ErrorCode::ApprovalExpired
         | ErrorCode::ForegroundRequired => StepStatus::Refused,
         ErrorCode::NotFound | ErrorCode::VerifyFailed | ErrorCode::Conflict => StepStatus::Diverged,
         ErrorCode::PermissionDenied
@@ -357,6 +360,8 @@ fn why(code: ErrorCode) -> &'static str {
         ErrorCode::NotFound => "not found in the app now",
         ErrorCode::VerifyFailed => "the read-back did not match what was meant",
         ErrorCode::Conflict => "the app's state does not allow this now",
+        ErrorCode::ApprovalRequired => "held: a rule asks for a person's approval, and a replay never approves anything",
+        ErrorCode::ApprovalDenied | ErrorCode::ApprovalExpired => "refused: no approval for this step",
         _ => "could not be done",
     }
 }
@@ -2205,6 +2210,21 @@ mod tests {
     }
 
     #[test]
+    fn a_replay_meets_the_ask_gate_never_approves_and_reports_the_step_as_refused() {
+        // approvals (R4.2): a rule that asks holds the step; replay has no way to approve, so it is a refusal and nothing ran
+        let t = record(form());
+        let ask = deskhand_core::AskRules { apps: vec![APP.into()], ..Default::default() };
+        for approver in [true, false] {
+            let mut e = Engine::new(platform(form()), Policy::deny(vec![]).with_ask(ask.clone())).with_approver(approver);
+            let r = replay_trace(&t, &mut e, &quick());
+            let acts: Vec<_> = r.steps.iter().filter(|s| s.op == "act").collect();
+            assert!(!acts.is_empty() && acts.iter().any(|s| s.status == StepStatus::Refused), "{r:?}");
+            assert!(e.platform.tree(APP).unwrap().find("AXTextField", Some("Name")).unwrap().value.as_deref().unwrap_or("").is_empty(), "nothing was typed (approver connected: {approver})");
+            assert_eq!(r.exit_code, 2, "{r:?}");
+        }
+    }
+
+    #[test]
     fn a_session_that_was_replaced_midway_ends_the_run_with_session_reset() {
         struct Resets {
             inner: Engine<FakePlatform>,
@@ -2225,6 +2245,8 @@ mod tests {
             fn metrics(&mut self) -> Result<deskhand_core::Metrics, ErrorCode> {
                 Ok(Default::default())
             }
+            fn set_approval_id(&mut self, _id: Option<String>) {}
+            fn approval_notice(&mut self) -> Option<deskhand_core::ApprovalNotice> { None }
             fn session_was_reset(&self) -> bool {
                 self.calls >= 2
             }
@@ -2302,6 +2324,8 @@ mod tests {
         fn metrics(&mut self) -> Result<deskhand_core::Metrics, ErrorCode> {
             Ok(Default::default())
         }
+        fn set_approval_id(&mut self, _id: Option<String>) {}
+        fn approval_notice(&mut self) -> Option<deskhand_core::ApprovalNotice> { None }
         fn session_was_reset(&self) -> bool {
             self.broken || self.reconnected
         }

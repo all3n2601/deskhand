@@ -19,6 +19,8 @@ pub enum Verdict {
     Doubtful,
     /// It would fail; `Plan::code` says how.
     Refused,
+    /// An `ask` rule holds it: it would be parked for a person to approve (R4.2). Nothing was parked for the dry run.
+    WouldAsk,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +68,7 @@ impl Plan {
             Verdict::Would => format!("would {}", self.summary),
             Verdict::Doubtful => format!("would probably be refused or do nothing: {}", self.summary),
             Verdict::Refused => format!("would be REFUSED ({}): {}", self.code.as_deref().unwrap_or("refused"), self.summary),
+            Verdict::WouldAsk => format!("would ask the person for approval and wait: {}", self.summary),
         };
         let mut out = format!("{head}\n");
         for n in &self.notes { out.push_str(&format!("  - {n}\n")); }

@@ -227,6 +227,15 @@ pub(crate) fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Opti
                 return Some(ToolResult::err(format!("error: invalid_input: {:?} is not a key; use names like Enter, Escape, Tab, Left, F5 or chords like cmd+k", a.key)));
             }
             if let Some(id) = a.id {
+                // with an id this is two actions, focus and then the key. If a rule asks about either, doing the first and
+                // then holding the second would leave the first already done: so it is refused whole, and the model is told
+                // to make the two calls one at a time (each is then asked about, and approved, on its own).
+                let (focus, key) = (Action::Perform(ElementId(id.clone()), Verb::Focus), Action::Key(a.key.clone()));
+                for step in [&focus, &key] {
+                    if matches!(b.plan(&a.app, step), Ok(p) if p.verdict == deskhand_core::PlanVerdict::WouldAsk) {
+                        return Some(ToolResult::err("error: invalid_input: with an `id`, browser_press_key is two actions (focus the element, then press the key) and a rule asks a person to approve one of them, so neither was done. Call `perform` with verb focus, and then `browser_press_key` without an id, one at a time".into()));
+                    }
+                }
                 let focused = run_action_plain(b, &a.app, Action::Perform(ElementId(id), Verb::Focus), why);
                 if focused.is_error { return Some(focused); }
             }

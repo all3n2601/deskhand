@@ -40,7 +40,7 @@ fn the_action_limit_reaches_the_in_process_server_and_names_when_to_retry() {
 fn the_bytes_limit_and_the_flag_errors() {
     let r = mcp_calls(&["--max-read-bytes-per-minute", "10"], &[("read_tree", json!({"app": "TextEdit"})), ("read_tree", json!({"app": "TextEdit"}))]);
     assert!(!r[0].1 && r[1].1 && r[1].0.contains("rate_limited") && r[1].0.contains("bytes read per minute"), "{r:?}");
-    for bad in [&["--risky", "ask"][..], &["--max-actions-per-minute", "0"][..]] {
+    for bad in [&["--risky", "sometimes"][..], &["--max-actions-per-minute", "0"][..]] {
         let o = bin().arg("mcp").arg("--fake").args(bad).output().unwrap();
         assert_eq!(o.status.code(), Some(2), "{bad:?}");
     }

@@ -831,3 +831,20 @@ fn a_client_does_not_wait_where_the_daemon_refuses_the_subscription() {
     assert!(t0.elapsed() < Duration::from_millis(900));
     assert_eq!(c.settle("TextEdit", &SettleConfig::quiet(30)).unwrap().end, SettleEnd::Unsupported);
 }
+
+#[test]
+fn an_approval_id_is_for_one_call_even_when_the_call_never_reaches_the_daemon() {
+    // the call that carried it was refused for a lease held by another session: the id must not ride on the next call
+    let ask = deskhand_core::AskRules { apps: vec!["TextEdit".into()], ..Default::default() };
+    let d = Daemon::start("apprid", Policy::deny(vec![]).with_ask(ask));
+    let mut approver = Client::connect_bare(&d.path).unwrap();
+    approver.approvals_list(None, false, "test").unwrap(); // someone to ask
+    let mut holder = Client::connect_named(&d.path, "holder").unwrap();
+    holder.lease("TextEdit", Some(30_000)).unwrap();
+    let mut c = Client::connect_named(&d.path, "second").unwrap();
+    c.set_approval_id(Some("ap-1-000000".into()));
+    assert_eq!(c.act("TextEdit", &append("0.1", "x")).unwrap_err(), ErrorCode::Locked);
+    holder.release("TextEdit").unwrap();
+    // had the id stuck, this would be refused as "not one of this session's requests" (approval_denied)
+    assert_eq!(c.act("TextEdit", &append("0.1", "x")).unwrap_err(), ErrorCode::ApprovalRequired, "the id was dropped with the call that carried it");
+}

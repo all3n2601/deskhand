@@ -43,6 +43,14 @@ pub trait Api {
     /// What the last failed call can add to its error code: which word the risky-action gate matched, when
     /// to retry a rate limit. `None` when there is nothing more to say.
     fn error_detail(&mut self) -> Option<String> { None }
+    /// The approval id (from an earlier `approval_required`) the caller names for its next action, and only that
+    /// one: an engine uses it to find the approval, and refuses if it does not belong to this action. Deliberately
+    /// without a default: a wrapper that forgot to pass it on would swallow the id, and the retry would not find its
+    /// approval. A backend with no approvals says so by ignoring it.
+    fn set_approval_id(&mut self, id: Option<String>);
+    /// The typed answer behind the last `approval_required` (id, what would happen, when it lapses), once. No default,
+    /// for the same reason.
+    fn approval_notice(&mut self) -> Option<crate::ApprovalNotice>;
     /// Clipboard and screenshots. Default: not supported.
     fn capability(&mut self, _req: &Capability) -> Result<CapResult, ErrorCode> { Err(ErrorCode::Unsupported) }
 }

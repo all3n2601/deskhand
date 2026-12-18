@@ -1,5 +1,8 @@
 //! deskhand-core: platform-neutral types and the engine. No OS calls.
 mod api;
+pub mod approvals;
+#[cfg(test)]
+mod approval_tests;
 mod capability;
 mod audit;
 mod browser;
@@ -29,6 +32,8 @@ mod refs;
 mod policy;
 mod risky;
 mod settle;
+pub mod sha256;
+pub mod sites;
 mod stop;
 // ---- r4.5 secrets ----
 mod secrets;
@@ -58,6 +63,7 @@ mod guard_tests;
 mod zoom_quit_tests;
 
 pub use api::Api;
+pub use approvals::{ApprovalEvent, ApprovalNotice, ApprovalState, ApprovalView, Approvals, DEFAULT_TTL_MS as DEFAULT_APPROVAL_TTL_MS};
 pub use apps::AppInfo;
 pub use fake::FakeQuit;
 pub use zoom::ZoomRect;
@@ -85,7 +91,7 @@ pub use plan::{Facts as PlanFacts, Foreground, Heal, Plan, Verdict as PlanVerdic
 pub use undo::{UndoRecord, MAX_DEPTH as UNDO_DEPTH};
 pub use outcome::{settings_url, Check, Outcome};
 pub use pointer::{Anchor, AnchorError, Button, Fraction, Pointer, PointerArgs, ScrollUnit, Spot, MAX_COORD, MAX_MARGIN, MAX_SCROLL_LINES, MAX_SCROLL_PIXELS};
-pub use policy::Policy;
+pub use policy::{AskRules, Policy, PolicyFile, SiteAsk, ASK_KINDS};
 pub use refs::{is_ref, RefError, RefTable};
 pub use risky::{risky_at_point, risky_label, risky_node, risky_title, PointRisk, RiskyHit, RiskyMode};
 pub use stop::{StopDetector, BOUNCE as STOP_BOUNCE, MAX_TAP as STOP_MAX_TAP, WINDOW as STOP_WINDOW};

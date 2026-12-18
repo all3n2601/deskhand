@@ -1,6 +1,9 @@
 /// App-level policy. Fails closed: a broken policy blocks everything, a deny
 /// entry always wins, and a present allow-list blocks everything not on it.
-/// (Site rules and per-session grants arrive with sessions in M2b.)
+/// A third decision, `ask`, sits between the two: what an `ask` rule matches is held for a person's
+/// approval (see `approvals`). Deny beats ask, ask beats allow; an `ask` never grants what an allow-list
+/// or a deny entry refuses. (Site rules for the browser live in `deskhand-browser`; the `ask` rules for
+/// sites are here, because the engine is what holds an action back.)
 #[derive(Debug, Clone)]
 pub struct Policy {
     rules: Option<Rules>,
@@ -10,6 +13,116 @@ pub struct Policy {
 struct Rules {
     allow: Option<Vec<String>>,
     deny: Vec<String>,
+    ask: AskRules,
+}
+
+/// The kinds of action an `ask` rule can name: the tool that makes them, so a person writes what they see in
+/// the tool list. A press is `press`, a pointer click `click_at`, a menu choice `menu_action`.
+pub const ASK_KINDS: [&str; 22] = [
+    "press", "append_text", "set_value", "perform", "type_text", "type_secret", "press_key", "launch_app", "activate_app",
+    "menu_action", "undo", "click_at", "hover", "drag", "scroll", "manage_window", "quit_app", "zoom", "clipboard_write",
+    "browser_open_tab", "browser_select_tab", "browser_navigate",
+];
+
+/// What an `ask` rule for sites says about a web address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SiteAsk<'a> {
+    /// No rule holds it.
+    No,
+    /// This entry does.
+    Entry(&'a str),
+    /// There are rules for sites and the address cannot be read as a plain http(s) address.
+    Unreadable,
+}
+
+/// What the person wants asked about. Every list is independent: an action is held when ANY entry matches.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AskRules {
+    /// Apps to act in only with approval. Matched generously, like a deny (case, `.app`, accents, every alias
+    /// the app goes by): matching too much only asks too much.
+    pub apps: Vec<String>,
+    /// Sites (and their subdomains) a browser tab may be opened or navigated to only with approval.
+    pub sites: Vec<String>,
+    /// Kinds of action (see `ASK_KINDS`) to approve in every app.
+    pub actions: Vec<String>,
+}
+
+impl AskRules {
+    pub fn is_empty(&self) -> bool { self.apps.is_empty() && self.sites.is_empty() && self.actions.is_empty() }
+
+    /// `Err` names the first action kind that is not one of `ASK_KINDS`: a typo must not quietly ask about nothing.
+    pub fn validated(mut self) -> Result<Self, String> {
+        if let Some(bad) = self.actions.iter().find(|a| !ASK_KINDS.contains(&a.as_str())) {
+            return Err(format!("{bad:?} is not an action kind to ask about (use: {})", ASK_KINDS.join(", ")));
+        }
+        if self.apps.iter().any(|e| e.trim().is_empty() || e.chars().any(char::is_control)) {
+            return Err("an app to ask about is empty or has a control character in it".into());
+        }
+        // a site entry that could never equal a host is an error, not a rule about nothing
+        self.sites = std::mem::take(&mut self.sites).iter().map(|e| crate::sites::normalize_site_entry(e)).collect::<Result<_, _>>()?;
+        Ok(self)
+    }
+
+    /// Everything either list asks about (for combining a flag and a file).
+    pub fn merged(mut self, other: AskRules) -> AskRules {
+        for (mine, theirs) in [(&mut self.apps, other.apps), (&mut self.sites, other.sites), (&mut self.actions, other.actions)] {
+            for e in theirs { if !mine.contains(&e) { mine.push(e); } }
+        }
+        self
+    }
+}
+
+/// The policy file: JSON, one object. Unknown keys, wrong types and unknown action kinds are an error,
+/// and a caller that gets an error must refuse to start (fail closed), never fall back to "no rules".
+///
+/// ```json
+/// { "allow": ["TextEdit", "Mail"], "deny": ["Terminal"],
+///   "ask": { "apps": ["Mail"], "sites": ["bank.example"], "actions": ["type_text"], "risky": true } }
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PolicyFile {
+    pub allow: Option<Vec<String>>,
+    pub deny: Vec<String>,
+    pub ask: AskRules,
+    /// `ask.risky`: a press on a control labelled Send, Delete, Buy ... is asked about, as `--risky ask` does.
+    pub risky_ask: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileShape {
+    #[serde(default)] version: Option<u32>,
+    #[serde(default)] allow: Option<Vec<String>>,
+    #[serde(default)] deny: Vec<String>,
+    #[serde(default)] ask: Option<FileAsk>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileAsk {
+    #[serde(default)] apps: Vec<String>,
+    #[serde(default)] sites: Vec<String>,
+    #[serde(default)] actions: Vec<String>,
+    #[serde(default)] risky: bool,
+}
+
+impl PolicyFile {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        // straight into the structs, which refuse an unknown key and a repeated one (a `Value` would keep the last
+        // and hide the first); a list `[]` also parses as a struct, so the first character is checked
+        if !text.trim_start().starts_with('{') { return Err("not a valid policy file: it must be one JSON object".into()); }
+        let f: FileShape = serde_json::from_str(text).map_err(|e| format!("not a valid policy file: {e}"))?;
+        if f.version.is_some_and(|v| v != 1) { return Err(format!("policy file version {} is not understood (this build reads version 1)", f.version.unwrap_or(0))); }
+        let clean = |what: &str, v: &[String]| -> Result<(), String> {
+            if v.iter().any(|e| e.trim().is_empty() || e.chars().any(char::is_control)) { return Err(format!("{what} has an empty entry or a control character in one")); }
+            Ok(())
+        };
+        if let Some(a) = &f.allow { clean("allow", a)?; }
+        clean("deny", &f.deny)?;
+        let ask = f.ask.unwrap_or(FileAsk { apps: vec![], sites: vec![], actions: vec![], risky: false });
+        let rules = AskRules { apps: ask.apps, sites: ask.sites, actions: ask.actions }.validated().map_err(|e| format!("ask: {e}"))?;
+        Ok(Self { allow: f.allow, deny: f.deny, ask: rules, risky_ask: ask.risky })
+    }
 }
 
 impl Policy {
@@ -23,8 +136,48 @@ impl Policy {
     pub fn allow_only(allow: Vec<String>) -> Self { Self::new(Some(allow), vec![]) }
 
     pub fn new(allow: Option<Vec<String>>, deny: Vec<String>) -> Self {
-        Self { rules: Some(Rules { allow, deny }) }
+        Self { rules: Some(Rules { allow, deny, ask: AskRules::default() }) }
     }
+
+    /// The same policy with these `ask` rules (a broken policy stays broken: it blocks everything).
+    pub fn with_ask(mut self, mut ask: AskRules) -> Self {
+        // however it was built, sites are compared lower-case, bare and in their ASCII form (the command line and the policy
+        // file go through `validated` first, which refuses what cannot match; an entry that is not valid is kept as it was
+        // written here, and matches nothing)
+        ask.sites = ask.sites.into_iter().map(|e| crate::sites::normalize_site_entry(&e).unwrap_or(e)).collect();
+        if let Some(r) = &mut self.rules { r.ask = ask; }
+        self
+    }
+
+    /// The `ask` rules (none for a broken policy: it denies everything, there is nothing to ask).
+    pub fn ask_rules(&self) -> Option<&AskRules> { self.rules.as_ref().map(|r| &r.ask) }
+
+    /// Whether any `ask` rule exists.
+    pub fn has_ask(&self) -> bool { self.rules.as_ref().is_some_and(|r| !r.ask.is_empty()) }
+
+    /// The `ask` entry for an app that goes by these names, if one matches. Generous like a deny: the entry is
+    /// compared, folded, with every name given. Only meaningful for an app `allows_names` lets through (deny
+    /// beats ask, and an ask never grants).
+    pub fn asks_app(&self, names: &[&str]) -> Option<&str> {
+        let r = self.rules.as_ref()?;
+        r.ask.apps.iter().find(|a| names.iter().any(|n| folded(a) == folded(n))).map(String::as_str)
+    }
+
+    /// Whether this kind of action (see `ASK_KINDS`) is asked about in every app.
+    pub fn asks_kind(&self, kind: &str) -> bool {
+        self.rules.as_ref().is_some_and(|r| r.ask.actions.iter().any(|a| a == kind))
+    }
+
+    /// Whether a web address falls under an `ask` rule for sites: the entry it matches, or, when there are such rules
+    /// and the address cannot be read as a plain http(s) address, that it cannot be shown not to match (asked about).
+    pub fn asks_site(&self, url: &str) -> SiteAsk<'_> {
+        let Some(r) = self.rules.as_ref().filter(|r| !r.ask.sites.is_empty()) else { return SiteAsk::No };
+        let Some(host) = crate::sites::host_of(url) else { return SiteAsk::Unreadable };
+        match r.ask.sites.iter().find(|e| crate::sites::host_matches(&host, e)) { Some(e) => SiteAsk::Entry(e), None => SiteAsk::No }
+    }
+
+    /// Whether there are `ask` rules for sites.
+    pub fn has_site_asks(&self) -> bool { self.rules.as_ref().is_some_and(|r| !r.ask.sites.is_empty()) }
 
     /// Whether this policy limits anything: a broken one, an allow-list, or a deny entry. With none of those
     /// there is nothing to judge a launch against.
@@ -163,6 +316,94 @@ mod tests {
         assert!(!Policy::broken().allows_names(&["x"], &["x"]));
         let both = Policy::new(Some(s(&["Zen"])), s(&["zen"]));
         assert!(!both.allows_names(&["zen", "Zen"], &["zen", "Zen"]), "deny beats allow across names");
+    }
+
+    fn ask(apps: &[&str], sites: &[&str], actions: &[&str]) -> AskRules { AskRules { apps: s(apps), sites: s(sites), actions: s(actions) } }
+
+    #[test]
+    fn ask_rules_change_nothing_about_who_is_allowed() {
+        let p = Policy::deny(s(&["Mail"])).with_ask(ask(&["Notes", "Mail"], &[], &[]));
+        assert!(!p.allows("Mail") && p.allows("Notes"), "deny still wins and an ask grants nothing");
+        let q = Policy::allow_only(s(&["TextEdit"])).with_ask(ask(&["Notes"], &[], &[]));
+        assert!(!q.allows("Notes") && q.allows("TextEdit"));
+        assert!(!Policy::broken().with_ask(ask(&["Notes"], &[], &[])).has_ask(), "a broken policy stays broken: it has nothing to ask about, it denies");
+        assert!(!Policy::deny(vec![]).restricts() && !Policy::deny(vec![]).with_ask(ask(&["Notes"], &[], &[])).restricts(), "an ask is not a restriction (a launch is not held back by it)");
+    }
+
+    #[test]
+    fn an_ask_on_an_app_is_generous_like_a_deny() {
+        let p = Policy::deny(vec![]).with_ask(ask(&["TextEdit"], &[], &[]));
+        for name in ["textedit", "TEXTEDIT", "TextEdit.app", " TextEdit ", "T\u{200b}extEdit"] { assert_eq!(p.asks_app(&[name]), Some("TextEdit"), "{name:?}"); }
+        assert_eq!(p.asks_app(&["TextEdit2"]), None);
+        assert_eq!(p.asks_app(&["Pages", "textedit"]), Some("TextEdit"), "any of the app's names");
+    }
+
+    #[test]
+    fn sites_match_the_site_and_its_subdomains_and_an_unreadable_address_is_asked_about() {
+        let p = Policy::deny(vec![]).with_ask(ask(&[], &["Bank.Example"], &[]));
+        assert_eq!(p.asks_site("https://bank.example/x"), SiteAsk::Entry("bank.example"));
+        assert_eq!(p.asks_site("https://login.bank.example./"), SiteAsk::Entry("bank.example"));
+        assert_eq!(p.asks_site("https://bank.example.evil.net/"), SiteAsk::No);
+        assert_eq!(p.asks_site("https://notbank.example/"), SiteAsk::No);
+        assert_eq!(p.asks_site("javascript:alert(1)"), SiteAsk::Unreadable);
+        assert_eq!(p.asks_site("http://2130706433/"), SiteAsk::Unreadable);
+        assert_eq!(Policy::deny(vec![]).asks_site("javascript:alert(1)"), SiteAsk::No, "no site rules, nothing to ask");
+    }
+
+    #[test]
+    fn the_policy_file_reads_allow_deny_and_ask_and_rejects_anything_it_does_not_know() {
+        let f = PolicyFile::parse(r#"{"version":1,"allow":["Mail","TextEdit"],"deny":["Terminal"],"ask":{"apps":["Mail"],"sites":["*.Bank.example"],"actions":["type_text","press_key"],"risky":true}}"#).unwrap();
+        assert_eq!(f.allow, Some(s(&["Mail", "TextEdit"])));
+        assert_eq!(f.deny, s(&["Terminal"]));
+        assert_eq!((f.ask.apps, f.ask.sites, f.ask.actions, f.risky_ask), (s(&["Mail"]), s(&["bank.example"]), s(&["type_text", "press_key"]), true));
+        // a file with only what exists today
+        let old = PolicyFile::parse(r#"{"deny":["Mail"]}"#).unwrap();
+        assert_eq!((old.allow, old.deny, old.ask.is_empty(), old.risky_ask), (None, s(&["Mail"]), true, false));
+        assert_eq!(PolicyFile::parse("{}").unwrap(), PolicyFile::default());
+        // everything else fails closed: the caller must refuse to start
+        for bad in [
+            "", "[]", "null", "not json", r#"{"deny":"Mail"}"#, r#"{"allow":[1]}"#, r#"{"alow":["Mail"]}"#, r#"{"ask":["Mail"]}"#,
+            r#"{"ask":{"app":["Mail"]}}"#, r#"{"ask":{"apps":"Mail"}}"#, r#"{"ask":{"actions":["type_txt"]}}"#, r#"{"ask":{"risky":"yes"}}"#,
+            r#"{"version":2}"#, r#"{"deny":[""]}"#, r#"{"allow":["Mail\n"]}"#, r#"{"ask":{"apps":["  "]}}"#, r#"{"ask":{"sites":[""]}}"#,
+            r#"{"deny":["Mail"],"deny":["x"],"extra":1}"#,
+        ] {
+            assert!(PolicyFile::parse(bad).is_err(), "{bad:?} must not load");
+        }
+    }
+
+    #[test]
+    fn site_entries_that_could_never_match_are_an_error_not_a_rule_about_nothing() {
+        // mutation check: stop validating and these load, asking about nothing
+        for bad in ["https://bank.example", "bank.example:8443", ".bank.example", "bank.example/login", "bank.example.", "a b"] {
+            let r = AskRules { sites: vec![bad.into()], ..Default::default() }.validated();
+            assert!(r.is_err(), "{bad:?}");
+            assert!(r.unwrap_err().contains(bad.trim()) || bad == "a b", "the error names the entry");
+            assert!(PolicyFile::parse(&format!(r#"{{"ask":{{"sites":["{bad}"]}}}}"#)).is_err(), "{bad:?} in a policy file");
+        }
+        let ok = AskRules { sites: vec!["Bücher.Example".into(), "*.bank.example".into()], ..Default::default() }.validated().unwrap();
+        assert_eq!(ok.sites, ["xn--bcher-kva.example", "bank.example"]);
+        let p = Policy::deny(vec![]).with_ask(ok);
+        assert_eq!(p.asks_site("https://xn--bcher-kva.example/x"), SiteAsk::Entry("xn--bcher-kva.example"));
+        assert_eq!(p.asks_site("https://login.bank.example/"), SiteAsk::Entry("bank.example"));
+    }
+
+    #[test]
+    fn a_policy_file_with_a_repeated_key_is_refused_at_any_level() {
+        for bad in [
+            r#"{"deny":["Mail"],"deny":["Notes"]}"#, r#"{"allow":["A"],"allow":["B"]}"#, r#"{"ask":{"apps":["A"]},"ask":{"apps":["B"]}}"#,
+            r#"{"ask":{"apps":["A"],"apps":["B"]}}"#, r#"{"ask":{"risky":true,"risky":false}}"#, r#"{"version":1,"version":1}"#,
+            r#"{"extra":1,"extra":2}"#, r#"{"ask":{"sites":[],"sites":["bank.example"]}}"#,
+        ] {
+            let e = PolicyFile::parse(bad).unwrap_err();
+            assert!(e.contains("duplicate") || e.contains("unknown field"), "{bad}: {e}");
+        }
+        assert!(PolicyFile::parse(r#"{"deny":["Mail"]}"#).is_ok());
+    }
+
+    #[test]
+    fn every_action_kind_a_person_can_name_is_one_the_engine_can_produce() {
+        for k in ASK_KINDS { assert!(AskRules { actions: vec![k.to_string()], ..Default::default() }.validated().is_ok(), "{k}"); }
+        assert!(AskRules { actions: vec!["click".into()], ..Default::default() }.validated().unwrap_err().contains("press"), "the error lists what to use");
     }
 
     #[test]

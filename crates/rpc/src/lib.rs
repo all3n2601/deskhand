@@ -5,7 +5,6 @@
 pub mod protocol;
 mod client;
 mod filelog;
-mod sha256;
 mod server;
 mod transport;
 

@@ -1,3 +1,5 @@
+use crate::policy::SiteAsk;
+use crate::approvals::{self, ApprovalEvent, ApprovalNotice, ApprovalView, Approvals, Draft, Query, Resolution};
 use crate::menu::{self, Goal, MenuError};
 use crate::plan::{self, Facts, Heal};
 use crate::undo::{self, Refusal, Stacks};
@@ -79,7 +81,29 @@ pub struct Engine<P: Platform> {
     // ---- r4.5 secrets ----
     secrets: Secrets,
     // ---- end r4.5 secrets ----
+    // ---- r4.2 approvals ----
+    /// Actions parked for a person, and what was decided about them.
+    approvals: Approvals,
+    /// Whether anyone is connected to decide a new request (set by the hub from its approver connections; a
+    /// bare engine has none, so `ask` fails closed there).
+    approver_present: bool,
+    /// The approval id the agent says it is retrying with, for the next action only.
+    presented_approval: Option<String>,
+    /// The typed answer behind the last `approval_required`, once.
+    last_approval: Option<ApprovalNotice>,
+    /// Sites a session was asked about and approved a tab on (by session and host), so that being in such a tab is not asked
+    /// about again; see `tab_guard`.
+    approved_hosts: HashMap<(String, String), u64>,
+    /// The last listing of a browser's tabs for each (session, app) and when it was taken, and how long one is reused.
+    tab_cache: std::cell::RefCell<TabCache>,
+    tab_cache_ms: u64,
+    /// The approval clock: the wall and monotonic readings of the last look, and what the clock said then.
+    approval_clock: std::cell::Cell<Option<(u64, u64, u64)>>,
+    // ---- end r4.2 approvals ----
 }
+
+/// A browser's tabs as last listed, by session and app, with when (or why not).
+type TabCache = HashMap<(String, String), (u64, Result<Vec<crate::TabInfo>, ErrorCode>)>;
 
 /// What an element looked like when it was read: enough to find it again.
 struct Expected {
@@ -185,7 +209,7 @@ fn plan_shows_app_text(action: &Action, p: &Plan) -> bool {
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
         let pixels = platform.pixel_provider(); // wave4/ocr: the backend's own fallback for an empty tree, if it has one
-        Self { platform, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none() }
+        Self { platform, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default() }
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -208,6 +232,11 @@ impl<P: Platform> Engine<P> {
         self.guards.shadow_state.forget(who);
         self.windows_served.retain(|(a, _), _| a != who); // wave3/windows
         self.pixel_seen.retain(|(a, _), _| a != who); // wave4/ocr
+        let now = self.approvals_now();
+        self.approvals.forget_session(who, now); // r4.2 approvals: what a session asked ends with it
+        self.approved_hosts.retain(|(a, _), _| a != who); // and the hosts it was let into
+        self.tab_cache.borrow_mut().retain(|(a, _), _| a != who);
+        self.sync_approval_metrics();
     }
 
     /// The policy of whoever is calling now, beyond the engine's own: a note about the front app names
@@ -531,10 +560,12 @@ impl<P: Platform> Engine<P> {
     pub fn capability(&mut self, req: &Capability) -> Result<CapResult, ErrorCode> {
         const MAX_CLIPBOARD_WRITE: usize = 1_000_000;
         self.last_detail = None;
+        self.last_approval = None;
+        let presented = self.presented_approval.take();
         // writing the clipboard changes what a later paste does, so it is an action; reading it and taking a picture are reads
         if matches!(req, Capability::ClipboardWrite { .. }) { self.refuse_if_stopped()?; }
         // wave2/browser: opening, closing, selecting a tab or navigating changes the browser, so a user stop holds it back too
-        if matches!(req, Capability::Browser { op, .. } if op.is_write()) { self.refuse_if_stopped()?; }
+        if matches!(req, Capability::Browser { op, .. } if op.is_write()) { self.refuse_if_stopped()?; self.tab_cache.borrow_mut().clear(); }
         match req {
             Capability::ClipboardRead if !self.clipboard.can_read() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
             Capability::ClipboardWrite { .. } if !self.clipboard.can_write() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
@@ -564,6 +595,9 @@ impl<P: Platform> Engine<P> {
             Capability::ClipboardWrite { .. } => self.spend_action()?,
             Capability::ClipboardRead | Capability::Screenshot { .. } | Capability::Zoom { .. } | Capability::Ocr { .. } | Capability::MenuList { .. } | Capability::Windows { .. } => self.check_read_budget()?,
         }
+        // ---- r4.2 approvals: a clipboard write or a tab opened, selected or navigated, if a rule says ask
+        if let Some(why) = self.ask_capability_why(req) { self.ask_capability_gate(req, why, presented.clone())?; }
+        // ---- end r4.2 approvals ----
         if matches!(req, Capability::ClipboardWrite { .. }) { self.shadow_clipboard_write(); }
         let mut r = match req {
             Capability::Ocr { app } => self.ocr_read(app)?, // wave4/ocr: the engine's pixel provider, not the platform's capability
@@ -575,6 +609,8 @@ impl<P: Platform> Engine<P> {
             },
             _ => self.platform.capability(req)?,
         };
+        // r4.2 approvals: where a tab landed can differ from where it was sent
+        if let (Capability::Browser { .. }, CapResult::Tab(t)) = (req, &r) { self.ask_landing(req, t, presented)?; }
         match req {
             Capability::ClipboardRead => self.metrics.clipboard_reads += 1,
             Capability::ClipboardWrite { .. } => self.metrics.clipboard_writes += 1,
@@ -746,6 +782,9 @@ impl<P: Platform> Engine<P> {
 
     pub fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         self.last_detail = None;
+        self.last_approval = None;
+        let presented = self.presented_approval.take(); // for this call only, whatever happens to it
+        let original = action; // what the agent asked for, before self-heal and anchors move it: what an approval is bound to
         self.pixel_ctx = None; // wave4/ocr
         self.refuse_if_stopped()?;
         self.check(app)?;
@@ -849,6 +888,7 @@ impl<P: Platform> Engine<P> {
                 };
             }
         }
+        let aimed = action.clone(); // what is aimed at once self-heal has moved the ids: what the person is shown and what is bound
         // --- anchored pointer targets: begin. An anchor is turned into a point here, at act time, from the
         // element's bounds in a fresh read (after self-heal has re-aimed the id), never from an earlier read.
         // The backend only ever sees points, so its hit test, foreground and yield-to-human rules apply as usual.
@@ -862,8 +902,17 @@ impl<P: Platform> Engine<P> {
         }
         // --- anchored pointer targets: end
         let action = &action;
+        let mut risky_ask: Option<String> = None;
         if self.risky == RiskyMode::Deny || escalated {
             self.risky_check(app, action, &meant, self.risky != RiskyMode::Deny)?;
+        } else if self.risky == RiskyMode::Ask {
+            // the same verdict as deny's; a hit is asked about instead of refused, and a read that fails still refuses
+            let (v, reads) = self.risky_verdict(app, action, &meant);
+            self.metrics.risky_reads += reads;
+            if let Some(r) = v? {
+                if r.quotes_label { self.note_app_text(app); } // the reason quotes the label
+                risky_ask = Some(format!("the risky-action gate (--risky ask) matched: {}", r.what));
+            }
         } else if warn_risky {
             // warn mode: the same verdict, but a hit is a warning, and a read that fails is not a refusal
             let (v, reads) = self.risky_verdict(app, action, &meant);
@@ -874,6 +923,19 @@ impl<P: Platform> Engine<P> {
                 warnings.push(format!("taint warning: this session read content from {}, and --taint-guard enforce would have refused this press: {}", self.guards.state.cross_names(&self.actor), r.what));
             }
         }
+        // ---- r4.2 approvals: every gate above has passed, so this is an action that would run. If a rule says ask,
+        // it does not run until a person has approved exactly this action (and this is the one place that decides)
+        // The gate judges the action as it will be DISPATCHED (self-heal, window and undo resolution and anchors have all been
+        // applied above), not the one the agent typed, so what the person approves is what runs. Undo asks if either `undo` or
+        // `set_value` is asked about, since it writes a value.
+        self.tab_guard(app)?;
+        let mut asked_before = false;
+        let why = [approvals::kind_of(original), approvals::kind_of(action)].iter().find_map(|k| self.ask_policy_why(app, k)).or(risky_ask);
+        if let Some(why) = why {
+            asked_before = true;
+            self.ask_gate(app, AskedAction { dispatched: action, aimed: &aimed, healed_from: healed_from.as_deref(), undo: undoing.as_ref() }, why, presented)?;
+        }
+        // ---- end r4.2 approvals ----
         self.shadow_act(app, &meant, action, escalated); // preview of stricter rules; changes nothing
         self.absorb_focus(); // what the last action's window saw, now that it is over
         let before = self.platform.frontmost();
@@ -898,6 +960,7 @@ impl<P: Platform> Engine<P> {
             else { self.platform.act(app, action) };
         // ---- end r4.5 secrets ----
         let ms = t0.elapsed().as_millis() as u64;
+        self.tab_cache.borrow_mut().retain(|(a, _), _| *a != self.actor); // an action may have moved a tab: nothing listed before it holds
         let mut after = self.platform.frontmost();
         if !self.focus_settle.is_zero() && matches!(action, Action::Click(_)) && after == before {
             std::thread::sleep(self.focus_settle);
@@ -917,7 +980,7 @@ impl<P: Platform> Engine<P> {
         // A name that was not running could not be resolved before launching (and `open -a` takes names the
         // policy may spell differently). Now that it runs, ask again with every name it goes by.
         let result = match (&result, action) {
-            (Ok(_), Action::Launch { .. }) => self.check(app).and_then(|()| self.check_actor(app)).and(result),
+            (Ok(_), Action::Launch { .. }) => self.check(app).and_then(|()| self.check_actor(app)).and_then(|()| if asked_before { Ok(()) } else { self.launch_ask_recheck(app) }).and(result),
             _ => result,
         };
         // --- app fingerprints: what the result says about the app (kinds and flags only, never content)
@@ -1161,7 +1224,7 @@ impl<P: Platform> Engine<P> {
         };
         let aimed = Action::Pointer(resolved);
         let lines = ctx.lines.join("; ");
-        if self.risky == RiskyMode::Deny || self.guards.tracks() {
+        if self.risky != RiskyMode::Allow || self.guards.tracks() {
             let meant = risky_meant(action);
             self.pixel_ctx = Some(ctx);
             let (v, _) = self.risky_verdict(app, &aimed, &meant);
@@ -1226,7 +1289,7 @@ impl<P: Platform> Engine<P> {
         let w = &fresh[r.index];
         let at = format!("window [{}] {}", crate::token(&w.id), crate::quote_title(&w.title));
         if let Some((code, why)) = crate::window::refuse(op, w) { return Ok(Plan::refused(app, action, code, format!("{at}: {why}"))); }
-        if matches!(op, crate::WindowOp::Close) && (self.risky == RiskyMode::Deny || self.guards.tracks()) {
+        if matches!(op, crate::WindowOp::Close) && (self.risky != RiskyMode::Allow || self.guards.tracks()) {
             if let Some(risk) = crate::close_risk(w, Some(&w.title)) {
                 if self.risky == RiskyMode::Deny {
                     return Ok(Plan::refused(app, action, ErrorCode::RiskyBlocked, format!("{}; the risky-action gate (--risky deny) would refuse closing it", risk.what)));
@@ -1407,7 +1470,7 @@ impl<P: Platform> Engine<P> {
         self.check_read_budget()?;
         match action {
             Action::Menu { path } => {
-                if self.risky == RiskyMode::Deny || self.guards.tracks() {
+                if self.risky != RiskyMode::Allow || self.guards.tracks() {
                     if let Some(h) = path.last().and_then(|t| crate::risky_title(t)) {
                         if self.risky == RiskyMode::Deny {
                             return Ok(Plan::refused(app, action, ErrorCode::RiskyBlocked, format!("{}; the risky-action gate (--risky deny) would refuse choosing it", h.explain())));
@@ -1493,7 +1556,7 @@ impl<P: Platform> Engine<P> {
                 None => Heal::Gone,
             },
         };
-        if self.risky == RiskyMode::Deny || self.guards.tracks() {
+        if self.risky != RiskyMode::Allow || self.guards.tracks() {
             *forecast = self.risky_forecast(app, &tree, action, &heal);
             if let (RiskyMode::Deny, Some(why)) = (self.risky, forecast.as_ref()) {
                 return Ok(Plan::refused(app, action, ErrorCode::RiskyBlocked, format!("{why}; the risky-action gate (--risky deny) would refuse it")));
@@ -1560,7 +1623,7 @@ impl<P: Platform> Engine<P> {
     pub fn note_events_read(&mut self, app: &str) { self.after_read_of(app); }
 
     /// The served tree is the reference for what an id meant: kept when something will compare against it.
-    fn keeps_served(&self) -> bool { self.self_heal || self.risky == RiskyMode::Deny || self.guards.tracks() }
+    fn keeps_served(&self) -> bool { self.self_heal || self.risky != RiskyMode::Allow || self.guards.tracks() || self.policy.has_ask() }
 
     fn names_of(&self, app: &str) -> AppNames {
         AppNames { asked: app.to_string(), aliases: self.platform.aliases(app), own: self.platform.own_name(app) }
@@ -1714,6 +1777,7 @@ impl<P: Platform> Engine<P> {
         }
         let mut forecast = None;
         let mut p = self.plan_base(app, action, &mut forecast)?;
+        let risky_ask = if self.risky == RiskyMode::Ask { forecast.clone() } else { None }; // r4.2 approvals
         // a plan shows labels and values from the app it read: that is a read of the app, however it ends
         let shows = plan_shows_app_text(action, &p); // (a refused plan names no element, so a blocked app shows nothing)
         if let Some(n) = note { p.notes.push(n); }
@@ -1729,10 +1793,476 @@ impl<P: Platform> Engine<P> {
             }
         }
         if shows { self.note_app_text(app); }
+        // ---- r4.2 approvals: say it would ask (and park nothing); an unspent approval for exactly this action says it would run
+        if p.verdict != crate::PlanVerdict::Refused {
+            let why = self.ask_policy_why(app, approvals::kind_of(action)).or(risky_ask.map(|w| format!("the risky-action gate (--risky ask) would match: {w}")));
+            if let Some(why) = why { self.plan_ask(app, action, why, &mut p); }
+        }
+        self.sync_approval_metrics();
+        // ---- end r4.2 approvals ----
         Ok(p)
     }
 }
 // ---- end taint guard and shadow policy ----
+
+// ---- r4.2 approvals ----
+/// What one element an approval is about was when the approval was asked for, and what it is now.
+struct Bound {
+    id: String,
+    /// The role and title of it and of everything above it, as the agent last read them (or, for an element it never read,
+    /// as they were when the person was asked): what the hash covers.
+    bound: String,
+    live: String,
+    bound_label: Option<String>,
+    live_label: Option<String>,
+    bound_secret: bool,
+    live_secret: bool,
+}
+
+/// The action the ask gate judges: what will be dispatched, what it is aimed at once self-heal has moved the ids (before
+/// anchors become points), the id the agent used if self-heal moved it, and the undo record it puts back, if it is one.
+struct AskedAction<'a> { dispatched: &'a Action, aimed: &'a Action, healed_from: Option<&'a str>, undo: Option<&'a UndoRecord> }
+
+/// What an action's target looked like: for the hash (`hash_target`), for the person (`labels`, one per element named, and
+/// `secret`), and for the check made again when the approval is used (`elements`).
+struct AskTarget { hash_target: Option<String>, labels: Vec<Option<String>>, secret: bool, elements: Vec<Bound>, missing: Option<String> }
+
+impl AskTarget {
+    fn none() -> Self { Self { hash_target: None, labels: vec![], secret: false, elements: vec![], missing: None } }
+}
+
+/// Whether any node in `tree` satisfies `f`.
+fn tree_has(tree: &Node, f: &dyn Fn(&Node) -> bool) -> bool { f(tree) || tree.children.iter().any(|c| tree_has(c, f)) }
+
+impl<P: Platform> Engine<P> {
+    /// How long a request waits for a person, and how long an approval stays usable (default 120 s).
+    pub fn with_approval_ttl(mut self, ms: u64) -> Self { self.approvals.set_ttl(ms); self }
+
+    /// Whether anyone is connected who can decide a new request. Without one `ask` is a refusal.
+    pub fn with_approver(mut self, present: bool) -> Self { self.approver_present = present; self }
+
+    /// How long a FAILED listing of a browser's tabs is reused by the tab guard (default 1 s; 0 lists every time).
+    pub fn with_tab_cache_ms(mut self, ms: u64) -> Self { self.tab_cache_ms = ms; self }
+    pub fn set_approver_present(&mut self, present: bool) { self.approver_present = present; }
+
+    /// The approval id the agent names for its next action (and only that one), if it names one.
+    pub fn set_approval_id(&mut self, id: Option<String>) { self.presented_approval = id; }
+
+    /// The typed answer behind the last `approval_required`: id, what would happen, when it lapses. Once.
+    pub fn take_approval_notice(&mut self) -> Option<ApprovalNotice> { self.last_approval.take() }
+
+    /// What the audit log should hear about approvals (requests, uses, lapses), once.
+    pub fn take_approval_events(&mut self) -> Vec<ApprovalEvent> { self.approvals.take_events() }
+
+    /// The approval clock. Each time it is read it moves on by the LONGER of what the monotonic clock says has passed since
+    /// the last look and what the wall clock says, when the wall clock went forward: a machine that slept (the monotonic
+    /// clock stops while it sleeps) or a wall clock set forward lapses what was waiting; a wall clock set back moves nothing
+    /// (so it cannot give anything more time) and nothing is lapsed early by it. It never goes back.
+    fn approvals_now(&self) -> u64 {
+        let (wall, mono) = (self.clock.now_ms(), self.clock.monotonic_ms());
+        let (last_wall, last_mono, last_now) = self.approval_clock.get().unwrap_or((wall, mono, mono));
+        let step = mono.saturating_sub(last_mono).max(wall.saturating_sub(last_wall));
+        let now = last_now.saturating_add(step);
+        self.approval_clock.set(Some((wall, mono, now)));
+        now
+    }
+
+    /// A view with its times moved onto the wall clock, for a client to read. Display only: nothing is decided by them.
+    fn wall(&self, mut v: ApprovalView) -> ApprovalView {
+        let (wall, now) = (self.clock.now_ms() as i128, self.approvals_now() as i128);
+        let shift = |t: u64| (t as i128 + wall - now).max(0) as u64;
+        v.requested_ms = shift(v.requested_ms);
+        v.expires_ms = shift(v.expires_ms);
+        v
+    }
+
+    /// Requests waiting for a person (or every record still kept, with `all`), after `since` (a request's `seq`).
+    pub fn approvals_list(&mut self, since: Option<u64>, all: bool) -> Vec<ApprovalView> {
+        let now = self.approvals_now();
+        let v = self.approvals.list(now, since, all);
+        self.sync_approval_metrics();
+        v.into_iter().map(|v| self.wall(v)).collect()
+    }
+
+    pub fn approval_view(&mut self, id: &str) -> Option<ApprovalView> {
+        let now = self.approvals_now();
+        let v = self.approvals.get(now, id);
+        self.sync_approval_metrics();
+        v.map(|v| self.wall(v))
+    }
+
+    /// A person's decision, final. Whether `by` may decide is the hub's and the daemon's rule, not this one's.
+    pub fn decide_approval(&mut self, id: &str, approve: bool, by: &str) -> Result<ApprovalView, ErrorCode> {
+        let now = self.approvals_now();
+        let r = self.approvals.decide(now, id, approve, by);
+        self.sync_approval_metrics();
+        r.map(|v| self.wall(v))
+    }
+
+    fn sync_approval_metrics(&mut self) {
+        let c = self.approvals.counters();
+        self.metrics.approvals_requested = c.requested;
+        self.metrics.approvals_approved = c.approved;
+        self.metrics.approvals_denied = c.denied;
+        self.metrics.approvals_expired = c.expired;
+        self.metrics.approvals_used = c.used;
+    }
+
+    /// The policies that judge a call: the daemon's, and the acting session's own.
+    fn judges(&self) -> Vec<(&'static str, &Policy)> {
+        let mut v: Vec<(&'static str, &Policy)> = vec![("the policy", &self.policy)];
+        if let Some(p) = &self.actor_policy { v.push(("this session's policy", p)); }
+        v
+    }
+
+    /// Which `ask` rule, of the daemon's policy or the session's, holds this app or this kind of action; `None` when none does.
+    fn ask_policy_why(&self, app: &str, kind: &str) -> Option<String> {
+        if !self.judges().iter().any(|(_, p)| p.has_ask()) { return None; } // no rules, no cost: not even the app's aliases are looked up
+        let aliases = self.platform.aliases(app);
+        let names: Vec<&str> = std::iter::once(app).chain(aliases.iter().map(String::as_str)).collect();
+        for (who, p) in self.judges() {
+            if let Some(entry) = p.asks_app(&names) { return Some(format!("{who} asks about {}", shown(entry))); }
+            if p.asks_kind(kind) { return Some(format!("{who} asks about {kind}")); }
+        }
+        None
+    }
+
+    /// The `ask` rule that holds this capability (a clipboard write, a tab opened, selected or navigated), if one does.
+    fn ask_capability_why(&self, req: &Capability) -> Option<String> {
+        let kind = approvals::capability_kind(req)?;
+        if !self.judges().iter().any(|(_, p)| p.has_ask()) { return None; }
+        for (who, p) in self.judges() {
+            if p.asks_kind(kind) { return Some(format!("{who} asks about {kind}")); }
+        }
+        let app = req.app()?;
+        if matches!(req, Capability::Zoom { .. }) { return None; } // a picture is a read: only a rule that names `zoom` holds it
+        if let Some(w) = self.ask_policy_why(app, "") { return Some(w); } // an app the policy asks about (the kind was judged above)
+        let Capability::Browser { op, .. } = req else { return None };
+        for (who, p) in self.judges() {
+            match op {
+                crate::BrowserOp::OpenTab { url } | crate::BrowserOp::Navigate { url, .. } => match p.asks_site(url) {
+                    SiteAsk::Entry(entry) => return Some(format!("{who} asks about the site {}", shown(entry))),
+                    SiteAsk::No => {}
+                    SiteAsk::Unreadable => return Some(format!("{who} asks about sites, and this address cannot be read as a plain http(s) address")),
+                },
+                crate::BrowserOp::SelectTab { .. } if p.has_site_asks() => return Some(format!("{who} asks about sites, and which site a tab is on is not known here")),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// What the target of an action is, for the hash, for the person and for the check made again when the approval is used.
+    /// `aimed` is the action once self-heal has moved its ids (before anchors become points); `dispatched` is what will be
+    /// sent. An element is bound to what the agent last read of it and of its place (`chain_fingerprint`); one it never read
+    /// is bound to what it is NOW (one read, not shown to the model, not charged: like the risky gate's). A window is bound
+    /// to the title it has now (the engine has just listed it to resolve the id).
+    fn ask_target(&self, app: &str, aimed: &Action, dispatched: &Action, undo: Option<&UndoRecord>) -> Result<AskTarget, ErrorCode> {
+        let mut t = AskTarget::none();
+        if let Action::Window { id, title, .. } = dispatched {
+            let title = title.clone().or_else(|| self.windows_served.get(&self.key(app)).and_then(|l| l.iter().find(|w| w.id == *id)).map(|w| w.title.clone()));
+            return Ok(match title {
+                Some(title) => AskTarget { hash_target: Some(format!("window\x1f{title}")), labels: vec![Some(format!("window [{}] {}", approvals::id_text(id), approvals::head_quoted(&title, 100)))], ..t },
+                None => AskTarget { hash_target: Some("\0unlisted".into()), ..t },
+            });
+        }
+        if matches!(aimed, Action::Key(_)) {
+            // a single key may be a character of something being typed: it is shown unless a password field is on screen
+            let secret = self.served.get(&self.key(app)).is_some_and(|(tree, _)| tree_has(tree, &|n| approvals::looks_secret(n)));
+            return Ok(AskTarget { secret, ..t });
+        }
+        let ids = approvals::element_ids(aimed);
+        if ids.is_empty() { return Ok(t); }
+        // ONE view for both sides, as the risky gate reads: the live app is read the way the agent read it (compact or full),
+        // and, for an element only the full view has, in full. Nothing is converted from one view to the other (a backend's
+        // compact view can leave out rows a full one has, and then sibling places differ), so what is compared is always
+        // like with like.
+        let served_entry = self.served.get(&self.key(app));
+        let first_menus = served_entry.is_some_and(|(_, menus)| *menus);
+        let (live, full) = {
+            let first = self.platform.tree_view(app, first_menus)?;
+            if first_menus || ids.iter().all(|i| first.find_by_id(i).is_some()) { (first, first_menus) } else { (self.platform.tree_view(app, true)?, true) }
+        };
+        let served_view: Option<Node> = served_entry.and_then(|(tree, menus)| (*menus == full).then(|| tree.clone())); // the agent never saw what only the full view has
+        for (i, id) in ids.iter().enumerate() {
+            let Some(live_node) = live.find_by_id(id) else { t.missing = Some(id.clone()); return Ok(t); }; // in no read: nothing to bind to
+            let live_chain = approvals::chain_fingerprint(&live, id).unwrap_or_default();
+            let served = served_view.as_ref().and_then(|tr| approvals::chain_fingerprint(tr, id).map(|c| (c, tr.find_by_id(id).map(|n| (n, approvals::element_label(tr, id))))));
+            let live_label = approvals::element_label(&live, id);
+            let (bound, bound_node, bound_label) = match served { Some((c, Some((n, l)))) => (c, n, l), _ => (live_chain.clone(), live_node, live_label.clone()) };
+            if i == 0 { t.secret = approvals::looks_secret(bound_node); }
+            t.labels.push(bound_label.clone());
+            t.elements.push(Bound { id: id.clone(), bound, live: live_chain, bound_label, live_label, bound_secret: approvals::looks_secret(bound_node), live_secret: approvals::looks_secret(live_node) });
+        }
+        t.hash_target = Some(Self::hash_target_of(&t.elements, undo));
+        Ok(t)
+    }
+
+    /// The text the hash takes from the elements an action names (and, for an undo, the record it puts back).
+    fn hash_target_of(elements: &[Bound], undo: Option<&UndoRecord>) -> String {
+        let mut h = elements.iter().map(|b| b.bound.as_str()).collect::<Vec<_>>().join("\x1d");
+        if let Some(r) = undo { h.push_str(&format!("\x1dundo\x1f{}\x1f{}\x1f{}", r.id, crate::sha256::hex(r.before.as_bytes()), crate::sha256::hex(r.after.as_bytes()))); }
+        h
+    }
+
+    /// The approval was used (it is spent): it is only good for the element it was asked about. Self-heal being off does
+    /// not matter here: what is at the id NOW, and where it sits, must be what was approved, or nothing is done.
+    fn verify_bound(&mut self, app: &str, id: &str, t: &AskTarget) -> Result<(), ErrorCode> {
+        let Some(b) = t.elements.iter().find(|b| b.bound != b.live) else { return Ok(()) };
+        self.metrics.approval_refusals += 1;
+        let (was, now) = (b.bound_label.clone().unwrap_or_else(|| "no such element".into()), b.live_label.clone().unwrap_or_else(|| "no such element".into()));
+        self.last_detail = Some(format!("approval {id} was used up. Nothing was done: the element {} is no longer what was approved (it was {was}; it is now {now}), or its place changed. Read the app again and ask again", approvals::id_text(&b.id)));
+        self.note_app_text(app); // the labels are the app's text
+        Err(ErrorCode::ApprovalDenied)
+    }
+
+    /// What the agent last read no longer matches what is there. The person must be asked about what is there, not about
+    /// what the agent remembers, so a NEW request is made about the live element. The one exception is an approval that was
+    /// already granted for what the agent remembers (or named by its id): that is found, used up and refused (`verify_bound`).
+    fn rebind_to_live(&self, t: &mut AskTarget, undo: Option<&UndoRecord>) {
+        for b in &mut t.elements { b.bound = b.live.clone(); b.bound_label = b.live_label.clone(); b.bound_secret = b.live_secret; }
+        t.hash_target = Some(Self::hash_target_of(&t.elements, undo));
+        t.labels = t.elements.iter().map(|b| b.bound_label.clone()).collect();
+        t.secret = t.elements.first().is_some_and(|b| b.bound_secret);
+    }
+
+    fn ask_gate(&mut self, app: &str, g: AskedAction, why: String, presented: Option<String>) -> Result<(), ErrorCode> {
+        let AskedAction { dispatched, aimed, healed_from, undo } = g;
+        let mut t = self.ask_target(app, aimed, dispatched, undo)?;
+        if let Some(id) = &t.missing {
+            self.metrics.approval_refusals += 1;
+            self.last_detail = Some(format!("the element {} is not in anything deskhand can read of {} now, so there is nothing to ask the person about and nothing was done. Read the app again", approvals::id_text(id), approvals::app_words(app)));
+            return Err(ErrorCode::NotFound);
+        }
+        if t.elements.iter().any(|b| b.bound != b.live) {
+            let old = approvals::action_hash(&self.actor, app, dispatched, t.hash_target.as_deref());
+            let now = self.approvals_now();
+            if presented.is_none() && !self.approvals.has_approved(now, &self.actor, &old) { self.rebind_to_live(&mut t, undo); }
+        }
+        let hash = approvals::action_hash(&self.actor, app, dispatched, t.hash_target.as_deref());
+        let ctx = approvals::Ctx { labels: &t.labels, secret: t.secret, healed_from, undoing: undo.is_some() };
+        let draft = Draft { summary: approvals::describe_for_person(app, aimed, &ctx), audit: crate::hub::describe(dispatched), why };
+        let quotes = t.labels.iter().any(Option::is_some);
+        let id = self.resolve_ask(app, hash, presented, draft, quotes)?;
+        self.verify_bound(app, &id, &t)
+    }
+
+    /// The tabs of a browser as the platform lists them, reused for `tab_cache_ms` per session and app so that a slow or failing
+    /// browser is not waited for on every action. Cleared by anything that changes the browser's tabs.
+    fn listed_tabs(&self, app: &str) -> Result<Vec<crate::TabInfo>, ErrorCode> {
+        let (now, key) = (self.clock.monotonic_ms(), (self.actor.clone(), app.to_string()));
+        if let Some((at, Err(e))) = self.tab_cache.borrow().get(&key) {
+            // only a FAILURE is reused (a cooldown, so a browser that times out is not waited for on every action): a listing that
+            // worked is stale the moment an action is dispatched, and is never reused
+            if self.tab_cache_ms > 0 && now.saturating_sub(*at) < self.tab_cache_ms { return Err(*e); }
+        }
+        let r = match self.platform.capability(&Capability::Browser { app: app.into(), op: crate::BrowserOp::Tabs }) {
+            Ok(CapResult::Tabs { tabs }) => Ok(tabs),
+            Ok(_) => Err(ErrorCode::Unsupported),
+            Err(e) => Err(e),
+        };
+        match &r { Err(_) => { self.tab_cache.borrow_mut().insert(key, (now, r.clone())); } Ok(_) => { self.tab_cache.borrow_mut().remove(&key); } }
+        r
+    }
+
+    fn host_approved(&self, host: &str) -> bool {
+        self.approved_hosts.get(&(self.actor.clone(), host.to_string())).is_some_and(|until| self.approvals_now() < *until)
+    }
+
+    /// Hosts are let in for as long as an approval lasts (never more than ten minutes), not for the whole session.
+    fn approve_host(&mut self, host: String) {
+        let until = self.approvals_now().saturating_add(self.approvals.ttl_ms().min(600_000));
+        self.approved_hosts.insert((self.actor.clone(), host), until);
+    }
+
+    /// Before an action in a browser: no tab the agent opened or took over may be sitting on a site an `ask` rule holds that
+    /// nobody approved. A page that was still loading when it was opened (so the address checked was not where it ended up),
+    /// a script redirect that fires later, and a link that went somewhere else all end up here: the action is held until the
+    /// person has approved being in tabs on that host. Approving is remembered per host for as long as an approval lasts.
+    /// It FAILS CLOSED when there are site rules: a browser whose tabs cannot be listed (an error, a timeout), a tab whose
+    /// address is hidden or cannot be read, are held like a tab on an asked-about site. Only an app that is not a browser at
+    /// all (`unsupported`) is none of its business.
+    fn tab_guard(&mut self, app: &str) -> Result<(), ErrorCode> {
+        if !self.judges().iter().any(|(_, p)| p.has_site_asks()) { return Ok(()); }
+        let tabs = match self.listed_tabs(app) {
+            Ok(t) => t,
+            Err(ErrorCode::Unsupported | ErrorCode::NotFound) => return Ok(()),
+            Err(e) => {
+                self.metrics.approval_refusals += 1;
+                self.last_detail = Some(format!("the tabs of {} could not be listed ({e}), and the policy asks about sites, so nothing is done in a browser deskhand cannot see into. Nothing was done", approvals::app_words(app)));
+                return Err(ErrorCode::ApprovalDenied);
+            }
+        };
+        for t in tabs.iter().filter(|t| t.owner.is_some()) {
+            let (why, host, what) = match t.url.as_deref() {
+                None => ("the policy asks about sites, and the address of this tab is hidden".to_string(), "(address hidden)".to_string(), "an address that is hidden".to_string()),
+                Some(url) => match self.judges().into_iter().map(|(who, p)| (who, p.asks_site(url))).find(|(_, a)| *a != SiteAsk::No) {
+                    None => continue,
+                    Some((who, SiteAsk::Entry(e))) => (format!("{who} asks about the site {}, and this tab is on it", shown(e)), crate::sites::host_of(url).unwrap_or_else(|| "(address unreadable)".into()), crate::sites::host_of(url).unwrap_or_else(|| "an address that cannot be read".into())),
+                    Some((who, _)) => (format!("{who} asks about sites, and the address of this tab cannot be read"), "(address unreadable)".to_string(), "an address that cannot be read".to_string()),
+                },
+            };
+            // an address that could not be shown or read is no host: it is asked about EVERY time, bound to this tab and to the
+            // exact address, so approving one such tab never covers another
+            let placeholder = host.starts_with('(');
+            if !placeholder && self.host_approved(&host) { continue; }
+            let key = if placeholder { format!("{host}\x1ftab {}\x1f{}", t.id, crate::sha256::hex(t.url.as_deref().unwrap_or("").as_bytes())) } else { host.clone() };
+            let hash = approvals::host_hash(&self.actor, app, &key);
+            let draft = Draft { summary: format!("keep working in browser tab {} in {}: it is on {what}, which the policy asks about, and it was not approved when the tab got there (a page that was still loading, a redirect after the check, or a link)", t.id, approvals::app_words(app)), audit: format!("browser host {host}"), why };
+            self.resolve_ask(app, hash, None, draft, false)?;
+            if !placeholder { self.approve_host(host); }
+        }
+        Ok(())
+    }
+
+    /// What a tab is, for the person and for the hash: its title and the host it is on (never the rest of the address,
+    /// which can carry a token), and the host alone. `None` when the browser cannot list it.
+    fn tab_description(&self, app: &str, tab: i64) -> Option<(String, Option<String>)> {
+        let r = self.platform.capability(&Capability::Browser { app: app.into(), op: crate::BrowserOp::Tabs }).ok()?;
+        let CapResult::Tabs { tabs } = r else { return None };
+        let t = tabs.into_iter().find(|t| t.id == tab)?;
+        let host = t.url.as_deref().and_then(crate::sites::host_of);
+        Some((format!("{} on {}", t.title.as_deref().map_or("(no title shown)".to_string(), |x| approvals::head_quoted(x, 100)), host.clone().unwrap_or_else(|| "an address that is not shown".into())), host))
+    }
+
+    fn ask_capability_gate(&mut self, req: &Capability, why: String, presented: Option<String>) -> Result<(), ErrorCode> {
+        let tab = match req { Capability::Browser { app, op: crate::BrowserOp::SelectTab { tab } } => Some(self.tab_description(app, *tab)), _ => None };
+        let hash_tab = tab.as_ref().map(|d| d.as_ref().map_or("\0unknown tab".to_string(), |(t, _)| t.clone()));
+        let shown_tab = tab.as_ref().and_then(|d| d.as_ref()).map(|(t, _)| t.as_str());
+        let hash = approvals::capability_hash(&self.actor, req, hash_tab.as_deref());
+        let draft = Draft { summary: approvals::describe_capability_for_person(req, shown_tab), audit: req.describe(), why };
+        self.resolve_ask(req.app().unwrap_or(""), hash, presented, draft, shown_tab.is_some())?;
+        // being in tabs on this host was approved: the guard does not ask again for it
+        let host = match req {
+            Capability::Browser { op: crate::BrowserOp::OpenTab { url } | crate::BrowserOp::Navigate { url, .. }, .. } => crate::sites::host_of(url),
+            _ => tab.and_then(|d| d).and_then(|(_, h)| h),
+        };
+        if let Some(h) = host { self.approve_host(h); }
+        Ok(())
+    }
+
+    /// A tab that was opened or navigated landed somewhere other than where it was sent (a redirect). If the landing is a
+    /// site an `ask` rule holds and the address that was asked for was not, the tab is let go (closed if the agent opened
+    /// it, otherwise no longer the agent's, so nothing can act on it) and the person is asked about the landing host. The
+    /// same call, repeated after approval, lands there again and is let through. By then the request had already gone out
+    /// to the redirect target: that cannot be taken back. A tab still loading cannot be judged here: `tab_guard` judges it
+    /// before the next action.
+    fn ask_landing(&mut self, req: &Capability, t: &crate::TabInfo, presented: Option<String>) -> Result<(), ErrorCode> {
+        let Capability::Browser { app, op } = req else { return Ok(()) };
+        let (crate::BrowserOp::OpenTab { url } | crate::BrowserOp::Navigate { url, .. }) = op else { return Ok(()) };
+        let Some(landed) = t.url.as_deref() else { return Ok(()) };
+        let (asked_host, landed_host) = (crate::sites::host_of(url), crate::sites::host_of(landed));
+        if landed_host.is_some() && landed_host == asked_host { return Ok(()); }
+        let mut why = None;
+        for (who, p) in self.judges() {
+            match p.asks_site(landed) {
+                SiteAsk::Entry(entry) => { why = Some(format!("{who} asks about the site {}, which the address that was asked for redirected to", shown(entry))); break; }
+                SiteAsk::Unreadable => { why = Some(format!("{who} asks about sites, and the page the tab landed on has an address that cannot be read")); break; }
+                SiteAsk::No => {}
+            }
+        }
+        let Some(why) = why else { return Ok(()) };
+        let landing = landed_host.clone().unwrap_or_else(|| "an unreadable address".into());
+        let hash = approvals::capability_hash(&self.actor, req, Some(&format!("landing\x1f{landing}")));
+        let draft = Draft {
+            summary: format!("keep browser tab {} in {}: it was sent to {} and went on to {landing}", t.id, approvals::app_words(app), crate::origin_for_log(url)),
+            audit: format!("browser landing {}", crate::origin_for_log(landed)),
+            why,
+        };
+        let r = self.resolve_ask(app, hash, presented, draft, false);
+        match &r {
+            Ok(_) => { if let Some(h) = landed_host { self.approve_host(h); } }
+            Err(_) => {
+                let _ = self.platform.capability(&Capability::Browser { app: app.clone(), op: crate::BrowserOp::ReleaseTab { tab: t.id } });
+                let note = " The tab it opened was then redirected to a site that needs approval, so the tab was closed or let go and nothing in it was read; the request to that site had already gone out when the redirect was seen, which cannot be taken back";
+                self.last_detail = self.last_detail.take().map(|d| format!("{d}.{note}")).or_else(|| Some(note.trim().into()));
+            }
+        }
+        r.map(|_| ())
+    }
+
+    /// Find, spend or make the approval for `hash`; `Ok` carries the id of the one that was spent: a person approved exactly this.
+    fn resolve_ask(&mut self, app: &str, hash: String, presented: Option<String>, draft: Draft, quotes_app_text: bool) -> Result<String, ErrorCode> {
+        let now = self.approvals_now();
+        let actor = self.actor.clone();
+        let q = Query { session: &actor, app, hash: &hash, presented: presented.as_deref(), approver_present: self.approver_present };
+        let r = self.approvals.resolve(now, &q, || draft);
+        self.sync_approval_metrics();
+        match r {
+            Resolution::Proceed(v) => Ok(v.id),
+            Resolution::Wait(v) => {
+                let left = v.expires_ms.saturating_sub(now);
+                self.last_detail = Some(format!("approval {id} is waiting for the person ({why}): {summary}. Nothing was done. Approval is required and a person must grant it; you cannot, and nothing you can call will. Tell them it is waiting. It lapses in {secs} s. Once they have, repeat this exact call (optionally with approval_id {id}). Do not look for another way to do it", id = v.id, why = v.why, summary = v.summary, secs = left.div_ceil(1000)));
+                let v = self.wall(v);
+                self.last_approval = Some(ApprovalNotice { id: v.id.clone(), summary: v.summary.clone(), expires_ms: v.expires_ms, expires_in_ms: left });
+                if quotes_app_text { self.note_app_text(app); } // the summary quotes the element's label
+                Err(ErrorCode::ApprovalRequired)
+            }
+            Resolution::Denied(v) => {
+                self.metrics.approval_refusals += 1;
+                self.last_detail = Some(format!("the person denied approval {}: {}. Nothing was done. Do not retry it and do not look for another way to do it: tell the person what you wanted and why", v.id, v.summary));
+                if quotes_app_text { self.note_app_text(app); }
+                Err(ErrorCode::ApprovalDenied)
+            }
+            Resolution::Expired(v) => {
+                self.metrics.approval_refusals += 1;
+                self.last_detail = Some(format!("approval {} lapsed before it was used ({}). Nothing was done. To try again, repeat the call without an approval_id and the person will be asked again", v.id, v.summary));
+                if quotes_app_text { self.note_app_text(app); }
+                Err(ErrorCode::ApprovalExpired)
+            }
+            Resolution::Refused(why) => {
+                self.metrics.approval_refusals += 1;
+                self.last_detail = Some(why);
+                Err(ErrorCode::ApprovalDenied)
+            }
+        }
+    }
+
+    /// A launch has started an app that turns out to go by a name an `ask` rule holds, which could not be known before:
+    /// it cannot be taken back, so it is not reported as done and approved. Everything the agent does in it from here on asks.
+    fn launch_ask_recheck(&mut self, app: &str) -> Result<(), ErrorCode> {
+        let Some(why) = self.ask_policy_why(app, "") else { return Ok(()) };
+        self.metrics.approval_refusals += 1;
+        self.last_detail = Some(format!("{} was started, and it turned out to be an app that {why}: nothing has been approved for it. Every action in it from now on needs a person's approval first. Do not look for another way to use it", shown(app)));
+        Err(ErrorCode::ApprovalDenied)
+    }
+
+    /// The action a dry run would dispatch, for the hash: self-heal's re-aimed id, and an undo as the write it is.
+    fn plan_final(&self, app: &str, action: &Action, p: &Plan) -> (Action, Option<UndoRecord>) {
+        if matches!(action, Action::Undo) {
+            if let Some(rec) = self.undo.last(&self.key(app)).cloned() { return (Action::SetValue(ElementId(rec.id.clone()), rec.before.clone()), Some(rec)); }
+        }
+        let a = match (&p.healed_to, action) {
+            (Some(new), Action::Click(_)) => Action::Click(ElementId(new.clone())),
+            (Some(new), Action::AppendText(_, t)) => Action::AppendText(ElementId(new.clone()), t.clone()),
+            (Some(new), Action::SetValue(_, t)) => Action::SetValue(ElementId(new.clone()), t.clone()),
+            (Some(new), Action::Perform(_, v)) => Action::Perform(ElementId(new.clone()), v.clone()),
+            _ => action.clone(),
+        };
+        (a, None)
+    }
+
+    /// A dry run of an action an `ask` rule holds: it would ask (nothing is parked), or, when an approval for exactly this
+    /// action is waiting, it would run. Reads the store only.
+    fn plan_ask(&mut self, app: &str, action: &Action, why: String, p: &mut Plan) {
+        let now = self.approvals_now();
+        let (fin, undo) = self.plan_final(app, action, p);
+        let target = self.ask_target(app, &fin, &fin, undo.as_ref()).ok().and_then(|t| t.hash_target);
+        let hash = approvals::action_hash(&self.actor, app, &fin, target.as_deref());
+        if self.approvals.has_approved(now, &self.actor, &hash) {
+            p.notes.push(format!("{why}, and the person has approved exactly this action: it would run now, and the approval is used up when it does"));
+            return;
+        }
+        p.verdict = crate::PlanVerdict::WouldAsk;
+        p.code = Some(ErrorCode::ApprovalRequired.as_str().into());
+        p.notes.insert(0, format!("{why}: it would be held for the person, who has {} s to approve exactly this action before it lapses; nothing was held now", self.approvals.ttl_ms().div_ceil(1000)));
+        if !self.approver_present {
+            p.notes.push("nobody is connected to approve it right now, so it would be refused (approval_denied)".into());
+        }
+    }
+}
+// ---- end r4.2 approvals ----
+
 
 impl<P: Platform> Api for Engine<P> {
     fn plan(&mut self, app: &str, action: &Action) -> Result<Plan, ErrorCode> { Engine::plan(self, app, action) }
@@ -1748,6 +2278,8 @@ impl<P: Platform> Api for Engine<P> {
     fn capability(&mut self, req: &Capability) -> Result<CapResult, ErrorCode> { Engine::capability(self, req) }
     fn resume(&mut self) -> Result<(), ErrorCode> { Engine::resume(self); Ok(()) }
     fn error_detail(&mut self) -> Option<String> { self.take_detail() }
+    fn set_approval_id(&mut self, id: Option<String>) { Engine::set_approval_id(self, id) }
+    fn approval_notice(&mut self) -> Option<ApprovalNotice> { self.take_approval_notice() }
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Ok(self.diagnostics_now()) }
 }
 
