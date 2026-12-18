@@ -4,7 +4,10 @@
 //! built into the binary, and last `./recipes`. The project directory comes from whatever directory the command is
 //! run in (a cloned repository, say), so it can never take the place of a recipe the person installed or that comes
 //! with deskhand: a project recipe whose name is also a built-in's or a user recipe's is refused, with both paths
-//! named. Naming the directory with `--recipe-dir` is how a person chooses to use it.
+//! named. Naming the directory with `--recipe-dir` is how a person chooses to use it. A project file that is
+//! exactly the same text as the built-in or user recipe it is named after (line endings aside, so deskhand's own
+//! `recipes/` directory is harmless) takes nobody's place: it is not refused, the built-in or user recipe is what
+//! runs, and the copy is left out of the listing.
 use crate::builtin::builtin_recipes;
 use crate::recipe::{valid_recipe_name, Recipe, RecipeError, MAX_FILE_BYTES};
 use crate::text::safe_inline;
@@ -141,7 +144,10 @@ impl SearchPath {
             let path = dir.join(&file);
             if path.is_file() {
                 if let (Source::User, Some(p)) = (source, &project_file) {
-                    return Err(refuse(p, format!("{}", path.display())));
+                    let same = read_capped(&path).is_ok_and(|t| identical(p, &t));
+                    if !same {
+                        return Err(refuse(p, format!("{}", path.display())));
+                    }
                 }
                 return load_found(name, path, *source);
             }
@@ -149,7 +155,9 @@ impl SearchPath {
         if self.builtin {
             if let Some((_, text)) = builtin_recipes().iter().find(|(n, _)| *n == name) {
                 if let Some(p) = &project_file {
-                    return Err(refuse(p, format!("the built-in recipe {name}")));
+                    if !identical(p, text) {
+                        return Err(refuse(p, format!("the built-in recipe {name}")));
+                    }
                 }
                 let recipe = Recipe::parse(text)
                     .map_err(|e| RecipeError::new(format!("built-in recipe {name}: {e}")))?;
@@ -177,13 +185,23 @@ impl SearchPath {
     /// is listed with its problem, and a project file that would take another's place is listed as refused.
     pub fn list(&self) -> Vec<Entry> {
         let mut out: Vec<Entry> = vec![];
-        let mut seen: std::collections::BTreeMap<String, Source> = Default::default();
-        let mut push = |mut e: Entry| {
+        // name -> where it was first seen, and its text (line endings normalised) when it was read
+        let mut seen: std::collections::BTreeMap<String, (Source, Option<String>)> =
+            Default::default();
+        let mut push = |mut e: Entry, text: Option<String>| {
             match seen.get(&e.name) {
                 None => {
-                    seen.insert(e.name.clone(), e.source);
+                    seen.insert(e.name.clone(), (e.source, text));
                 }
-                Some(first) => {
+                Some((first, first_text)) => {
+                    // a project copy identical to the recipe that wins is not a shadow: leave it out, quietly
+                    if e.source == Source::Project
+                        && *first != Source::Given
+                        && text.is_some()
+                        && text == *first_text
+                    {
+                        return;
+                    }
                     e.shadowed = true;
                     if e.source == Source::Project && *first != Source::Given {
                         let by = if *first == Source::BuiltIn {
@@ -197,7 +215,7 @@ impl SearchPath {
             }
             out.push(e);
         };
-        let dir_entries = |source: Source, dir: &Path| -> Vec<Entry> {
+        let dir_entries = |source: Source, dir: &Path| -> Vec<(Entry, Option<String>)> {
             let Ok(rd) = std::fs::read_dir(dir) else {
                 return vec![];
             };
@@ -232,7 +250,8 @@ impl SearchPath {
                     } else {
                         safe_inline(&stem)
                     };
-                    match loaded {
+                    let text = read_capped(&path).ok().map(|t| normalized(&t));
+                    let entry = match loaded {
                         Ok(r) => Entry {
                             name,
                             source,
@@ -251,13 +270,14 @@ impl SearchPath {
                             problem: Some(e.to_string()),
                             shadowed: false,
                         },
-                    }
+                    };
+                    (entry, text)
                 })
                 .collect()
         };
-        let builtins = |push: &mut dyn FnMut(Entry)| {
+        let builtins = |push: &mut dyn FnMut(Entry, Option<String>)| {
             for (name, text) in builtin_recipes() {
-                push(match Recipe::parse(text) {
+                let entry = match Recipe::parse(text) {
                     Ok(r) => Entry {
                         name: name.to_string(),
                         source: Source::BuiltIn,
@@ -276,20 +296,21 @@ impl SearchPath {
                         problem: Some(e.to_string()),
                         shadowed: false,
                     },
-                });
+                };
+                push(entry, Some(normalized(text)));
             }
         };
         for (source, dir) in self.dirs.iter().filter(|(s, _)| *s != Source::Project) {
-            for e in dir_entries(*source, dir) {
-                push(e);
+            for (e, t) in dir_entries(*source, dir) {
+                push(e, t);
             }
         }
         if self.builtin {
             builtins(&mut push);
         }
         if let Some(dir) = self.project_dir() {
-            for e in dir_entries(Source::Project, dir) {
-                push(e);
+            for (e, t) in dir_entries(Source::Project, dir) {
+                push(e, t);
             }
         }
         out
@@ -339,6 +360,12 @@ fn open_without_blocking(path: &Path) -> std::io::Result<std::fs::File> {
 /// opened once, checked again as the open file, and read through a hard cap: the size the file system reports is
 /// never trusted, so a file that grows or a special file that never ends cannot make this read without limit.
 pub fn load_file(path: &Path) -> Result<Recipe, RecipeError> {
+    let text = read_capped(path)?;
+    Recipe::parse(&text).map_err(|e| RecipeError::new(format!("{}: {e}", path.display())))
+}
+
+/// The text of a recipe file, read under the rules `load_file` states.
+fn read_capped(path: &Path) -> Result<String, RecipeError> {
     let shown = path.display();
     let bad = |why: &str| RecipeError::new(format!("{shown}: {why}"));
     let meta = std::fs::metadata(path).map_err(|e| bad(&e.to_string()))?;
@@ -362,6 +389,17 @@ pub fn load_file(path: &Path) -> Result<Recipe, RecipeError> {
             "recipe is too large (the limit is {MAX_FILE_BYTES} bytes)"
         )));
     }
-    let text = String::from_utf8(bytes).map_err(|_| bad("is not valid UTF-8 text"))?;
-    Recipe::parse(&text).map_err(|e| bad(&e.to_string()))
+    String::from_utf8(bytes).map_err(|_| bad("is not valid UTF-8 text"))
+}
+
+/// Text as compared for "is this the same recipe": a Windows checkout may have turned LF into CRLF.
+fn normalized(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
+/// Whether the project file at `project` is exactly `other` (after line-ending normalisation and nothing else: a
+/// comment, a space or one letter makes it different). Such a copy takes nobody's place, so it is not a shadow.
+/// A file that cannot be read under the loader's rules is never identical.
+fn identical(project: &Path, other: &str) -> bool {
+    read_capped(project).is_ok_and(|t| normalized(&t) == normalized(other))
 }

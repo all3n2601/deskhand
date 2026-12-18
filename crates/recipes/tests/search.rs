@@ -1,5 +1,5 @@
 //! Finding recipes: the search path, precedence, and names that cannot be made into paths.
-use deskhand_recipes::{SearchPath, Source};
+use deskhand_recipes::{builtin_recipes, SearchPath, Source};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -295,4 +295,132 @@ fn the_standard_search_path_is_given_then_the_users_config_dir_then_built_ins_th
     let sp = SearchPath::standard(vec![PathBuf::from("./recipes")], None);
     assert_eq!(sp.dirs().len(), 1);
     assert_eq!(sp.dirs()[0].0, Source::Given);
+}
+
+fn builtin_text(name: &str) -> &'static str {
+    builtin_recipes()
+        .iter()
+        .find(|(n, _)| *n == name)
+        .unwrap()
+        .1
+}
+
+#[test]
+fn a_project_file_identical_to_the_built_in_is_not_a_shadow_and_the_built_in_runs() {
+    let project = scratch("same-builtin");
+    let name = "textedit-append-text";
+    put(&project, &format!("{name}.toml"), builtin_text(name));
+    let sp = SearchPath::new(vec![], Some(project), None, true);
+    let f = sp.find(name).expect("an identical copy is not a shadow");
+    assert_eq!(
+        (f.source, f.path),
+        (Source::BuiltIn, None),
+        "the built-in is what runs, so no trust is needed"
+    );
+    let rows: Vec<_> = sp.list().into_iter().filter(|e| e.name == name).collect();
+    assert_eq!(rows.len(), 1, "listed once: {rows:?}");
+    assert!(rows[0].source == Source::BuiltIn && rows[0].problem.is_none() && !rows[0].shadowed);
+}
+
+#[test]
+fn a_crlf_copy_of_the_built_in_is_still_identical() {
+    let project = scratch("crlf");
+    let name = "textedit-append-text";
+    put(
+        &project,
+        &format!("{name}.toml"),
+        &builtin_text(name).replace('\n', "\r\n"),
+    );
+    let sp = SearchPath::new(vec![], Some(project), None, true);
+    assert_eq!(sp.find(name).unwrap().source, Source::BuiltIn);
+    assert_eq!(sp.list().iter().filter(|e| e.name == name).count(), 1);
+}
+
+#[test]
+fn any_difference_at_all_stays_refused() {
+    let name = "textedit-append-text";
+    let text = builtin_text(name);
+    let variants = [
+        format!("{text}\n"),                              // one more line
+        format!("{text}# a comment\n"),                   // a comment
+        text.replacen("Add text", "Add Text", 1),         // one letter
+        text.replacen("\"TextEdit\"", "\"Terminal\"", 1), // another app
+        text.replace('\n', " \n"),                        // trailing spaces
+        text.replacen("name = ", "name  = ", 1),          // spacing
+        format!("\u{feff}{text}"),                        // a byte order mark
+    ];
+    for (i, v) in variants.iter().enumerate() {
+        let project = scratch(&format!("diff{i}"));
+        put(&project, &format!("{name}.toml"), v);
+        let sp = SearchPath::new(vec![], Some(project.clone()), None, true);
+        let e = sp
+            .find(name)
+            .err()
+            .unwrap_or_else(|| panic!("variant {i} was accepted"));
+        assert!(
+            e.to_string()
+                .contains("would take the place of the built-in"),
+            "{i}: {e}"
+        );
+        let row = sp
+            .list()
+            .into_iter()
+            .find(|e| e.source == Source::Project)
+            .unwrap();
+        assert!(row.problem.unwrap().contains("would shadow"), "{i}");
+    }
+}
+
+#[test]
+fn a_project_file_identical_to_a_user_recipe_is_not_a_shadow_either() {
+    let (project, user) = (scratch("same-user-p"), scratch("same-user-u"));
+    let text = recipe("mine", "from the user dir", "TextEdit");
+    put(&user, "mine.toml", &text);
+    put(&project, "mine.toml", &text);
+    let sp = SearchPath::new(vec![], Some(project.clone()), Some(user.clone()), true);
+    let f = sp.find("mine").unwrap();
+    assert_eq!(
+        (f.source, f.path),
+        (Source::User, Some(user.join("mine.toml")))
+    );
+    assert_eq!(sp.list().iter().filter(|e| e.name == "mine").count(), 1);
+    // and one byte different is the refusal again
+    put(&project, "mine.toml", &format!("{text}#\n"));
+    assert!(sp
+        .find("mine")
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("would take the place of"));
+}
+
+#[test]
+fn an_unreadable_or_broken_project_file_is_not_identical() {
+    let project = scratch("broken");
+    put(&project, "textedit-append-text.toml", "not toml at all");
+    let sp = SearchPath::new(vec![], Some(project), None, true);
+    assert!(sp.find("textedit-append-text").is_err());
+}
+
+#[test]
+fn the_repos_own_recipes_directory_is_fine_as_the_project_directory() {
+    // what happens when deskhand is run from its own checkout: recipes/ holds the files the built-ins come from
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("recipes");
+    let sp = SearchPath::new(vec![], Some(repo), None, true);
+    for (name, _) in builtin_recipes() {
+        assert_eq!(sp.find(name).unwrap().source, Source::BuiltIn, "{name}");
+    }
+    let list = sp.list();
+    assert!(
+        list.iter().all(|e| e.problem.is_none()),
+        "{:?}",
+        list.iter()
+            .filter(|e| e.problem.is_some())
+            .collect::<Vec<_>>()
+    );
+    assert!(list.iter().all(|e| e.source == Source::BuiltIn));
+    assert_eq!(list.len(), builtin_recipes().len());
 }
