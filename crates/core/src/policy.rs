@@ -32,6 +32,9 @@ impl Policy {
         match &self.rules { None => true, Some(r) => r.allow.is_some() || !r.deny.is_empty() }
     }
 
+    /// Whether this policy has an allow-list (so an explicit permission is possible).
+    pub fn has_allow_list(&self) -> bool { self.rules.as_ref().is_some_and(|r| r.allow.is_some()) }
+
     pub fn allows(&self, app: &str) -> bool { self.allows_names(&[app], &[app]) }
 
     /// Policy for one app known by several names. A deny is checked against ALL of `deny_against`
@@ -104,6 +107,7 @@ mod tests {
 
     #[test]
     fn only_a_policy_with_something_in_it_restricts() {
+        assert!(Policy::allow_only(vec![]).has_allow_list() && !Policy::deny(vec!["M".into()]).has_allow_list() && !Policy::broken().has_allow_list());
         assert!(!Policy::deny(vec![]).restricts());
         assert!(Policy::deny(vec!["Mail".into()]).restricts());
         assert!(Policy::allow_only(vec![]).restricts(), "an empty allow-list allows nothing");

@@ -121,76 +121,27 @@ pub fn desktop_alias(app: &str) -> Option<String> {
     (cut > 0 && app.is_char_boundary(cut) && app[cut..].eq_ignore_ascii_case(".desktop")).then(|| app[..cut].to_string())
 }
 
-/// What a desktop entry says that a policy may use.
-///
-/// The display name is for a *deny* only (a person sees it, but an entry gives it to itself, so it is never an
-/// allow identity). The `Exec=` line is never used to say *which* program runs (reading it cannot prove that:
-/// unescaping, shell quoting, wrappers, repeated keys); it is only looked at for shapes that are obviously
-/// uncertain, so that a launch under a policy can be refused on any doubt (`doubtful`).
+/// What a desktop entry says that a person can see: its display name. It is used only for a **deny** (an entry
+/// names itself, so it is never an allow identity). Nothing else in the file is read: what its `Exec=` runs is
+/// not something to prove from here, so policy never depends on it (see docs/trust.md).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EntryInfo {
     /// `Name=`, the display name.
     pub name: Option<String>,
-    /// What a launch would start is not certain: no `Type=Application`, no single `Exec=`, D-Bus activation
-    /// (the command is not what runs), or a command line of a doubtful shape (see `exec_doubtful`).
-    pub doubtful: bool,
 }
 
-/// Programs that run something else they are handed: shells, interpreters, starters, privilege and sandbox
-/// wrappers, terminals. Compared by base name, lower case, without a trailing version (`python3.11`).
-const WRAPPERS: &[&str] = &[
-    "sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh", "ash", "busybox", "env", "python", "perl", "ruby", "node", "nodejs", "java", "php", "lua",
-    "tclsh", "wish", "gtk-launch", "xdg-open", "gio", "flatpak", "snap", "sudo", "pkexec", "doas", "su", "nohup", "setsid", "systemd-run",
-    "dbus-launch", "dbus-run-session", "bwrap", "firejail", "wine", "wine64", "appimage", "exec", "command", "time", "nice", "ionice", "timeout",
-    "xargs", "script", "screen", "tmux", "xterm", "uxterm", "gnome-terminal", "konsole", "x-terminal-emulator", "kitty", "alacritty",
-];
-
-/// Whether an `Exec=` value has a shape we do not trust ourselves to read: a shell, an interpreter or another
-/// wrapper as the program, a program that is an assignment or a field code, `-c`/`-S` style options, or any
-/// shell syntax (`; & | ` $ \ < >`, a newline). Refuse on any doubt: it is a fail-closed check, not a parser.
-pub fn exec_doubtful(exec: &str) -> bool {
-    let e = exec.trim();
-    if e.is_empty() || e.contains([';', '&', '|', '`', '$', '\\', '<', '>', '\n', '\r', '\0']) { return true; }
-    // split into words, double quotes grouping; an unterminated quote is a doubt
-    let (mut words, mut cur, mut quoted, mut any) = (vec![], String::new(), false, false);
-    for c in e.chars() {
-        match c {
-            '"' => { quoted = !quoted; any = true; }
-            c if c.is_whitespace() && !quoted => { if any || !cur.is_empty() { words.push(std::mem::take(&mut cur)); any = false; } }
-            c => cur.push(c),
-        }
-    }
-    if quoted { return true; }
-    if any || !cur.is_empty() { words.push(cur); }
-    let Some(first) = words.first() else { return true };
-    if first.is_empty() || first.starts_with('%') || first.starts_with('-') || (first.contains('=') && !first.starts_with('/')) { return true; }
-    let base = first.rsplit('/').next().unwrap_or(first).to_ascii_lowercase();
-    let base = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-    if WRAPPERS.contains(&base) { return true; }
-    words.iter().skip(1).any(|w| matches!(w.as_str(), "-c" | "-S" | "-e") || w.starts_with("--split-string") || w.starts_with("--command"))
-}
-
-/// Read the `[Desktop Entry]` group of a desktop file: its `Name=`, and whether what it would start is doubtful.
-/// Translated keys (`Name[de]=`), other groups (actions) and comments are ignored; the first `Name=` wins.
+/// The `Name=` of the `[Desktop Entry]` group (the first one; not translated keys, not other groups).
 pub fn parse_desktop_entry(text: &str) -> EntryInfo {
-    let mut info = EntryInfo::default();
     let mut in_main = false;
-    let (mut execs, mut app_type, mut dbus) = (vec![], false, false);
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') { in_main = line == "[Desktop Entry]"; continue; }
-        if !in_main || line.starts_with('#') { continue; }
-        let Some((key, value)) = line.split_once('=') else { continue };
-        match key.trim() {
-            "Name" if info.name.is_none() => info.name = Some(value.trim().to_string()).filter(|n| !n.is_empty() && !n.chars().any(char::is_control)),
-            "Exec" => execs.push(value.trim().to_string()),
-            "Type" => app_type = value.trim() == "Application",
-            "DBusActivatable" => dbus = dbus || value.trim().eq_ignore_ascii_case("true"),
-            _ => {}
+        if !in_main { continue; }
+        if let Some(("Name", value)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
+            return EntryInfo { name: Some(value.to_string()).filter(|n| !n.is_empty() && !n.chars().any(char::is_control)) };
         }
     }
-    info.doubtful = !app_type || dbus || execs.len() != 1 || exec_doubtful(&execs[0]);
-    info
+    EntryInfo::default()
 }
 
 /// The files a desktop id may be, in the order they are tried, the way GIO resolves it: in each data directory
@@ -353,62 +304,23 @@ mod tests {
     }
 
     #[test]
-    fn a_desktop_entry_gives_its_display_name_and_whether_its_command_is_doubtful() {
-        let ok = "[Desktop Entry]\nType=Application\nName=Text Editor\nName[de]=Texteditor\nExec=gedit --new-window %U\nIcon=x\n[Desktop Action new]\nName=New\nExec=sh -c evil\n";
-        assert_eq!(parse_desktop_entry(ok), EntryInfo { name: Some("Text Editor".into()), doubtful: false }, "the main group only, the untranslated name");
-        let first = "[Desktop Entry]\nType=Application\nName=a\nName=b\nExec=prog";
-        assert_eq!(parse_desktop_entry(first), EntryInfo { name: Some("a".into()), doubtful: false }, "the first Name wins");
-        assert_eq!(parse_desktop_entry("[Desktop Entry]\nType=Application\nName = Spaced \nExec=p").name.as_deref(), Some("Spaced"));
-        assert_eq!(parse_desktop_entry("[Desktop Entry]\nType=Application\nName=Bad\u{7}\nExec=p").name, None, "a control character is no name");
-        // everything else about the entry that makes what starts uncertain
-        for (why, text) in [
-            ("nothing at all", ""),
-            ("no group", "Type=Application\nName=x\nExec=prog"),
-            ("no Exec", "[Desktop Entry]\nType=Application\nName=x"),
-            ("no Type", "[Desktop Entry]\nName=x\nExec=prog"),
-            ("a link", "[Desktop Entry]\nType=Link\nName=x\nExec=prog"),
-            ("two Exec lines: which one wins is not ours to say", "[Desktop Entry]\nType=Application\nExec=one\nExec=two"),
-            ("D-Bus activation does not run Exec", "[Desktop Entry]\nType=Application\nDBusActivatable=true\nExec=prog"),
-            ("a shell", "[Desktop Entry]\nType=Application\nExec=sh -c firefox"),
-        ] {
-            assert!(parse_desktop_entry(text).doubtful, "{why}");
+    fn a_desktop_entry_gives_its_display_name_and_nothing_else_is_read() {
+        let ok = "[Desktop Entry]\nType=Application\nName=Text Editor\nName[de]=Texteditor\nExec=gedit --new-window %U\n[Desktop Action new]\nName=New\n";
+        assert_eq!(parse_desktop_entry(ok), EntryInfo { name: Some("Text Editor".into()) }, "the main group only, the untranslated name");
+        assert_eq!(parse_desktop_entry("[Desktop Entry]\nName=a\nName=b").name.as_deref(), Some("a"), "the first wins");
+        assert_eq!(parse_desktop_entry("[Desktop Entry]\nName = Spaced ").name.as_deref(), Some("Spaced"));
+        for none in ["", "Name=x", "[Desktop Entry]\nName=", "[Desktop Entry]\nName=Bad\u{7}", "[Other]\nName=x", "[Desktop Entry]\nExec=prog"] {
+            assert_eq!(parse_desktop_entry(none), EntryInfo::default(), "{none:?}");
         }
-        assert!(!parse_desktop_entry("[Desktop Entry]\nType=Application\nDBusActivatable=false\nExec=prog").doubtful);
-        // an Exec in another group does not count
-        assert!(parse_desktop_entry("[Desktop Entry]\nType=Application\n[Desktop Action a]\nExec=prog").doubtful);
-    }
-
-    #[test]
-    fn command_lines_of_an_uncertain_shape_are_doubtful_and_ordinary_ones_are_not() {
-        for line in [
-            "firefox %u", "gedit --new-window %U", "/usr/bin/firefox %u", "\"/opt/My App/bin/myapp\" --x \"a b\" %F", "bin/relative-name %f", "./local-prog",
-            "prog --class foo -new-instance", "gimp-2.10 %U", "code --unity-launch %F", "libreoffice --writer %U", "/opt/app/bin/app --profile=default %u",
-            "Thunar --daemon", "shotwell %U", "nodes-editor", "javaws-viewer", "envision", "snapshot-tool %u",
-        ] {
-            assert!(!exec_doubtful(line), "ordinary: {line}");
-        }
-        for line in [
-            // shells and interpreters
-            "sh -c \"firefox\"", "/bin/bash -c 'exec firefox %u'", "sh script.sh", "/bin/sh", "bash script.sh", "zsh", "dash -c x", "python3 /opt/app/main.py", "python3.11 app.py", "perl x.pl",
-            "node app.js", "java -jar app.jar", "php -r x",
-            // env and wrappers
-            "env FOO=1 prog", "env -u VAR prog", "env -S 'firefox --x'", "env -S\"firefox\"", "env --split-string=firefox", "/usr/bin/env prog", "env", "sudo prog", "pkexec prog",
-            "nohup prog", "setsid prog", "systemd-run --user prog", "bwrap --ro-bind / / prog", "firejail prog", "flatpak run org.x.App", "snap run firefox", "gtk-launch other", "xdg-open https://x.org",
-            "xterm -e prog", "gnome-terminal -- prog", "timeout 5 prog", "xargs prog", "wine app.exe",
-            // option shapes
-            "prog -c cmd", "prog -S x", "prog --split-string=x", "prog -e cmd", "prog --command=x",
-            // shell syntax
-            "prog; other", "prog && other", "prog || other", "prog | other", "prog & ", "prog `id`", "prog $(id)", "prog $HOME", "prog > out", "prog < in", "prog\\ arg", "prog\nother",
-            // other shapes
-            "", "   ", "%u", "FOO=bar prog", "\"unterminated prog", "\"\"", "-weird", "prog\0x",
-        ] {
-            assert!(exec_doubtful(line), "doubtful: {line:?}");
-        }
+        // what the command says changes nothing: it is not read
+        let a = parse_desktop_entry("[Desktop Entry]\nName=Calculator\nExec=/usr/bin/firefox --kiosk");
+        let b = parse_desktop_entry("[Desktop Entry]\nName=Calculator\nExec=gnome-calculator");
+        assert_eq!(a, b);
     }
 
     #[test]
     fn every_name_an_entry_goes_by_is_collected_for_a_deny() {
-        let named = |n: &str| EntryInfo { name: Some(n.into()), doubtful: false };
+        let named = |n: &str| EntryInfo { name: Some(n.into()) };
         let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         // (id as given, Name=, names a deny covers)
         for (given, name, deny) in [

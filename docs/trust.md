@@ -81,14 +81,18 @@ macOS `doctor` now has a `user` check that fails with the cause when the process
 
 ## Launching an app under a policy (Linux, Windows)
 
-A launch is judged **on names a person can see**, before anything starts, and again by what really runs.
+**Linux.** `launch_app` takes a desktop entry id, and a launcher can start another program than the one it is named after, so deskhand does not try to prove what an entry runs (reading `Exec=` cannot be made reliable: GIO unescaping, shell quoting, wrappers, repeated keys). The rule is small and explicit:
 
-- **Linux.** `launch_app` takes a desktop entry id.
-  - A **deny** matching any of its names refuses the launch with nothing started: the id with and without `.desktop`, the id without its reverse-DNS prefix (`org.gnome.gedit` is `gedit`) and the entry's `Name=`.
-  - An **allow-list** permits it only if the **desktop id** is explicitly allowed (with or without `.desktop`). `Name=` and the shortened id never allow anything: an entry names itself, so a name it gives itself is not an identity.
-  - An id with no readable entry is `not_found`, whatever the policy; gtk-launch is only ever handed an entry deskhand has read.
-  - Under a policy with anything in it, an entry whose command is **doubtful** is refused before it starts: no `Type=Application`, more or fewer than one `Exec=`, D-Bus activation, or a command that is a shell, an interpreter, `env`, a sandbox or terminal wrapper, `flatpak` or `snap`, has `-c`/`-S`/`-e` or shell syntax (`; & | ` $ \ < >`), or starts with an assignment or field code. This is a short fail-closed check on obviously uncertain shapes, not a parser: `Exec=` is never used to say *which* program runs, and never as an allow identity.
-- **Windows.** The name must be a bare program name (see `launch_name`); `notepad.exe` and `notepad` are one name to a deny.
-- **After the launch** the engine applies the normal policy check again, with the names of what is now running. On Linux the applications that newly appeared on the accessibility bus because of the launch are remembered, and their process names and bus names join the entry's aliases, so an entry called `Calculator` that started `firefox` is refused to the agent (every later read and action says `policy_blocked`) if `firefox` is denied. If **no** new application can be tied to the launch, the name is closed to the agent while a policy is set (and the result says so) until an application with that name shows up and can be judged.
+| Policy | A launch |
+|---|---|
+| none (no allow-list, no deny entries) | goes ahead, as before |
+| an allow-list | only if the **desktop id** you typed (with or without `.desktop`) is on it. That is your explicit permission for that id; what the entry then runs is your choice. `Name=` and the id without its reverse-DNS prefix never allow anything |
+| deny entries and no allow-list | **refused** with `policy_blocked` and the message "launching cannot be checked against a deny list (a launcher can start another program); name the desktop id with --allow, or start the app yourself". Reading, acting on and activating apps that are already running are unaffected |
 
-**The limit, stated plainly.** A launcher entry can start a different program than its name suggests, and a denied program started that way **is started**: the check after the launch only refuses to let the agent drive it. If that is not acceptable, allow-list the ids you mean and keep entries from untrusted sources out of the data directories. On Windows a launcher stub that hands over to another program (for example `calc`) is the same: the program that really runs is judged by its own name when the agent reads or acts on it.
+A deny entry that matches the id (either spelling), the id without its prefix (`org.gnome.gedit` is `gedit`) or the entry's `Name=` refuses a launch even when the id is allowed (a generous deny). An id with no readable entry is `not_found`, whatever the policy; nothing is handed to `gtk-launch` that deskhand has not found. `Name=` is the only thing read from the file, and only for the deny.
+
+**After a launch** the engine's normal check applies to everything the agent does next: on the running app's names, which on Linux include the name of the process behind it on the accessibility bus. So with `--allow calc --deny firefox`, an entry `calc` that actually starts `firefox` is started (the id was allowed) and then refused to the agent: every later read and action says `policy_blocked`.
+
+**Windows.** The name must be a bare program name (see `launch_name`); `notepad.exe` and `notepad` are one name to a deny. A launcher stub that hands over to another program (for example `calc`) is judged, like any app, by its own name when the agent reads or acts on it.
+
+**The limit, stated plainly.** Allowing an id is trusting it: a launcher entry can start a different program than its name suggests, and a program started that way **is started**; the check after the launch only refuses to let the agent drive it. Allow-list the ids you mean and keep entries from untrusted sources out of the data directories.

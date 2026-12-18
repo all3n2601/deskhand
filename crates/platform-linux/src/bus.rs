@@ -96,19 +96,12 @@ fn run_tool(program: &str, args: &[&str]) -> Result<std::process::Output, ErrorC
 /// The installed desktop entry `id` (without `.desktop`), looked for in the data directories in order. Needs
 /// no bus connection, so a launch can be judged by policy even when the accessibility bus is down.
 fn read_entry(id: &str) -> Option<EntryInfo> {
-    use std::io::Read;
     // only a valid id names a file inside an applications folder (no `/`, no `..`)
     crate::input::desktop_id(id)?;
     let var = |k: &str| std::env::var(k).ok();
     let dirs = data_dirs(var("HOME").as_deref(), var("XDG_DATA_HOME").as_deref(), var("XDG_DATA_DIRS").as_deref());
     // as GIO finds an id: `kde4-foo` may be `kde4-foo.desktop` or `kde4/foo.desktop`
-    for path in entry_paths(id, &dirs) {
-        let Ok(file) = std::fs::File::open(&path) else { continue };
-        let mut text = String::new();
-        // an entry is a few hundred bytes; never read more than 64 KiB of one
-        if file.take(64 * 1024).read_to_string(&mut text).is_ok() { return Some(parse_desktop_entry(&text)); }
-    }
-    None
+    entry_paths(id, &dirs).into_iter().find_map(|path| std::fs::read_to_string(path).ok()).map(|text| parse_desktop_entry(&text))
 }
 
 fn has_tool(program: &str) -> bool {

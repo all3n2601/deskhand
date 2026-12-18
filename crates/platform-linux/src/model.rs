@@ -6,8 +6,7 @@ use deskhand_core::{
     child_id, clip_for_children, off_screen, parse_path, snippet, Action, Bounds, Check, ElementId, ErrorCode, Event, EventKind,
     EventSink, Foreground, Node, Outcome, Platform, Subscription,
 };
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// An element on the accessibility bus: (bus name, object path).
@@ -115,21 +114,11 @@ pub struct ValueRange {
 
 pub struct AtspiPlatform<B: A11y> {
     pub a11y: Arc<B>,
-    /// What launches started, by desktop id (without `.desktop`): see `Launches`.
-    pub(crate) launches: Mutex<Launches>,
 }
 
-/// What `launch_app` learned about the apps it started, so the policy can judge what really runs.
-#[derive(Default)]
-pub(crate) struct Launches {
-    /// The applications that newly appeared on the accessibility bus because of the launch.
-    pub apps: HashMap<String, Vec<El>>,
-    /// Launches after which no new application could be tied to the entry.
-    pub unidentified: HashSet<String>,
-}
 
 impl<B: A11y> AtspiPlatform<B> {
-    pub fn new(a11y: B) -> Self { Self { a11y: Arc::new(a11y), launches: Mutex::new(Launches::default()) } }
+    pub fn new(a11y: B) -> Self { Self { a11y: Arc::new(a11y) } }
 
     /// The application named exactly `app`. Names are compared as plain strings, so the name the
     /// policy checked is the name that gets resolved.
@@ -372,9 +361,8 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
 
     /// Every name a person sees for an app, so a deny written for any of them stops it: for a desktop entry its
     /// id with and without `.desktop` and the reverse-DNS prefix and its `Name=`; and for an app that is running,
-    /// or that a launch of this id started, the name of the process behind it and its name on the accessibility
-    /// bus (so a launcher entry that started some other program is judged by what really runs once it runs).
-    /// What an entry's `Exec=` says is not used for this: it cannot be proved.
+    /// the name of the process behind it (so an entry that started some other program is judged by what runs
+    /// once it runs). What an entry's `Exec=` says is not used for this: it cannot be proved.
     fn aliases(&self, app: &str) -> Vec<String> {
         let mut v: Vec<String> = match self.entry(app) {
             Some((_, info)) => entry_names(app, &info),
@@ -383,12 +371,8 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
         // the spelling with the suffix is the same entry (`notes` and `notes.desktop`)
         if desktop_id(app).is_some() && desktop_alias(app).is_none() { v.push(format!("{app}.desktop")); }
         let stem = desktop_alias(app).unwrap_or_else(|| app.to_string());
-        let mut running: Vec<El> = self.app_root(&stem).into_iter().collect();
-        running.extend(self.launches.lock().unwrap_or_else(|p| p.into_inner()).apps.get(&stem).cloned().unwrap_or_default());
-        for el in running {
-            for n in [self.a11y.process_name(&el), self.a11y.name(&el)].into_iter().flatten() {
-                if n != app && !n.is_empty() && !v.contains(&n) { v.push(n); }
-            }
+        if let Some(p) = self.app_root(&stem).ok().and_then(|root| self.a11y.process_name(&root)) {
+            if p != app && !v.contains(&p) { v.push(p); }
         }
         v
     }
@@ -400,22 +384,8 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
         Some(desktop_alias(app).unwrap_or_else(|| format!("{app}.desktop")))
     }
 
-    /// A launch is unresolved if its entry exists but what it would start is doubtful (see `exec_doubtful`).
-    /// An entry that is not there is not "unresolved": the launch says `not_found`. An app that is already
-    /// running is not started again, so there is nothing to judge.
-    fn launch_unresolved(&self, app: &str) -> bool {
-        let Some(id) = desktop_id(app) else { return false };
-        let stem = desktop_alias(&id).unwrap_or(id);
-        if self.app_root(&stem).is_ok() { return false; }
-        self.entry(app).is_some_and(|(_, i)| i.doubtful)
-    }
-
-    /// A launch that started something no new application could be tied to, and still nothing named like the
-    /// entry is running.
-    fn launched_unidentified(&self, app: &str) -> bool {
-        let stem = desktop_alias(app).unwrap_or_else(|| app.to_string());
-        self.launches.lock().unwrap_or_else(|p| p.into_inner()).unidentified.contains(&stem) && self.app_root(&stem).is_err()
-    }
+    /// A desktop entry runs whatever its command says, so a launch cannot be checked against a deny list.
+    fn launch_needs_allow(&self) -> bool { true }
 
     fn apps(&self) -> Result<Vec<String>, ErrorCode> {
         let mut names: Vec<String> = self.a11y.applications()?.iter().filter_map(|el| self.a11y.name(el)).filter(|n| !n.is_empty()).collect();
@@ -708,7 +678,7 @@ pub mod mock {
             self.launched.lock().unwrap().push(id.to_string());
             let id = id.strip_suffix(".desktop").unwrap_or(id);
             let (_, app) = self.entries.iter().find(|(e, _)| e == id).ok_or(ErrorCode::NotFound)?;
-            if *app != usize::MAX { self.started.lock().unwrap().push(*app); } // usize::MAX: starts, but no application appears
+            self.started.lock().unwrap().push(*app);
             Ok(())
         }
         fn process_name(&self, app: &El) -> Option<String> {

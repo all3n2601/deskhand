@@ -453,9 +453,6 @@ impl<P: Platform> Engine<P> {
             Ok(())
         } else {
             self.metrics.policy_blocks += 1;
-            if self.policy.restricts() && self.platform.launched_unidentified(app) {
-                self.last_detail = Some(format!("the launch of {app} started something deskhand could not identify as a running app, so the policy cannot judge it and it is refused while a policy is set"));
-            }
             Err(ErrorCode::PolicyBlocked)
         }
     }
@@ -467,8 +464,7 @@ impl<P: Platform> Engine<P> {
         // an allow reaches the name asked for and the app's own bundle name, not an outer app's or a helper's
         let own = self.platform.own_name(app);
         let allow: Vec<&str> = std::iter::once(app).chain(own.as_deref()).collect();
-        // a launch that started nothing we could tie to the app leaves nothing to judge: under a policy, closed
-        policy.allows_names(&deny, &allow) && !(policy.restricts() && self.platform.launched_unidentified(app))
+        policy.allows_names(&deny, &allow)
     }
 
     pub fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { self.tree_view(app, true) }
@@ -529,10 +525,10 @@ impl<P: Platform> Engine<P> {
         self.last_detail = None;
         self.refuse_if_stopped()?;
         self.check(app)?;
-        if matches!(action, Action::Launch { .. }) && self.policy.restricts() && self.platform.launch_unresolved(app) {
-            // what the entry would start cannot be told for certain (a shell, an interpreter, a wrapper): nothing to judge it on
+        if matches!(action, Action::Launch { .. }) && self.platform.launch_needs_allow() && self.policy.restricts() && !self.policy.has_allow_list() {
+            // a launcher can start another program than the one named, so a deny list cannot judge a launch
             self.metrics.policy_blocks += 1;
-            self.last_detail = Some(format!("the launch of {app} runs a command deskhand cannot tell the program of (a shell, an interpreter or a wrapper), so the policy cannot judge it and it is refused while a policy is set"));
+            self.last_detail = Some("launching cannot be checked against a deny list (a launcher can start another program); name the desktop id with --allow, or start the app yourself".into());
             return Err(ErrorCode::PolicyBlocked);
         }
         // taint guard (wave 2): a session that read untrusted content may only act inside that app; refused
@@ -1318,39 +1314,32 @@ mod heal_tests {
     }
 
     #[test]
-    fn a_launch_that_cannot_be_resolved_is_refused_under_a_policy_and_allowed_without_one() {
+    fn where_a_launch_cannot_be_checked_a_deny_list_alone_refuses_it_and_an_allow_list_permits_by_id() {
         let launch = Action::Launch { activate: false };
-        let mk = || FakePlatform::new("shelly").with_unresolved_launch();
-        for policy in [Policy::deny(vec!["Mail".into()]), Policy::allow_only(vec!["shelly".into()]), Policy::broken()] {
-            let mut e = Engine::new(mk(), policy);
-            assert_eq!(e.act("shelly", &launch).unwrap_err(), ErrorCode::PolicyBlocked);
-            assert!(!e.platform.was_launched(), "nothing started");
-        }
+        let mk = || FakePlatform::new("shelly").with_launch_needing_allow().with_own_name("shelly");
+        // deny-only: refused, nothing started, and it says what to do
         let mut e = Engine::new(mk(), Policy::deny(vec!["Mail".into()]));
-        assert!(e.peek_detail().is_none());
-        let _ = e.act("shelly", &launch);
-        assert!(e.peek_detail().is_some_and(|d| d.contains("cannot tell the program")), "and it says why");
+        assert_eq!(e.act("shelly", &launch).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert!(!e.platform.was_launched());
+        assert!(e.peek_detail().is_some_and(|d| d.contains("cannot be checked against a deny list") && d.contains("--allow")), "{:?}", e.peek_detail());
+        assert_eq!(e.metrics.policy_blocks, 1);
+        // the running app is unaffected: activating and reading it work under the same policy
+        assert!(e.act("shelly", &Action::Activate).is_ok() && e.tree("shelly").is_ok());
+        // an allow-list that names the id is the person's explicit permission
+        let mut e = Engine::new(mk(), Policy::allow_only(vec!["shelly".into()]));
+        assert!(e.act("shelly", &launch).is_ok() && e.platform.was_launched());
+        // and one that does not is refused as for any name
+        let mut e = Engine::new(mk(), Policy::allow_only(vec!["Mail".into()]));
+        assert_eq!(e.act("shelly", &launch).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert!(!e.platform.was_launched());
+        // allow plus deny: the deny still wins
+        let mut e = Engine::new(mk(), Policy::new(Some(vec!["shelly".into()]), vec!["shelly".into()]));
+        assert_eq!(e.act("shelly", &launch).unwrap_err(), ErrorCode::PolicyBlocked);
+        // no policy at all, or a platform whose launches can be judged: as before
         let mut e = Engine::new(mk(), Policy::deny(vec![]));
-        assert!(e.act("shelly", &launch).is_ok(), "no policy, nothing to judge");
-        // only a launch is held to this
-        let mut e = Engine::new(mk(), Policy::deny(vec!["Mail".into()]));
-        assert!(e.act("shelly", &Action::Activate).is_ok());
-    }
-
-    #[test]
-    fn a_launch_that_started_nothing_identifiable_closes_the_name_under_a_policy() {
-        let launch = Action::Launch { activate: false };
-        let mk = || FakePlatform::new("ghost").with_unidentified_launch();
-        // under a policy the launch itself is reported as refused (the process was started), and so is every later action
-        let mut e = Engine::new(mk(), Policy::deny(vec!["Mail".into()]));
-        assert_eq!(e.act("ghost", &launch).unwrap_err(), ErrorCode::PolicyBlocked);
-        assert!(e.platform.was_launched(), "the process was started: that is the limit");
-        assert!(e.peek_detail().is_some_and(|d| d.contains("could not identify")), "{:?}", e.peek_detail());
-        assert_eq!(e.act("ghost", &Action::Activate).unwrap_err(), ErrorCode::PolicyBlocked);
-        assert_eq!(e.tree("ghost").unwrap_err(), ErrorCode::PolicyBlocked);
-        // with no policy there is nothing to judge, and the name is open
-        let mut e = Engine::new(mk(), Policy::deny(vec![]));
-        assert!(e.act("ghost", &launch).is_ok() && e.tree("ghost").is_ok());
+        assert!(e.act("shelly", &launch).is_ok());
+        let mut e = Engine::new(FakePlatform::new("shelly"), Policy::deny(vec!["Mail".into()]));
+        assert!(e.act("shelly", &launch).is_ok());
     }
 
     #[test]
