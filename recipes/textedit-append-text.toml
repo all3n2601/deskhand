@@ -6,6 +6,7 @@ app = "TextEdit"
 type = "string"
 description = "The text to add at the end"
 max_len = 2000
+multiline = true
 
 [[steps]]
 tool = "append_text"

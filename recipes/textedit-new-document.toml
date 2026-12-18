@@ -6,6 +6,7 @@ app = "TextEdit"
 type = "string"
 description = "The text to type into the new document (a newline presses Return)"
 max_len = 2000
+multiline = true
 
 [[steps]]
 tool = "launch_app"

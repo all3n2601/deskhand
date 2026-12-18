@@ -460,3 +460,160 @@ fn a_recipe_run_against_a_daemon_meets_the_daemons_policy_and_leaves_audit_recor
         err(&o)
     );
 }
+
+fn project_with(d: &std::path::Path, name: &str, text: &str) {
+    std::fs::create_dir_all(d.join("recipes")).unwrap();
+    std::fs::write(d.join("recipes").join(format!("{name}.toml")), text).unwrap();
+}
+
+#[test]
+fn a_project_recipe_is_listed_and_shown_but_runs_only_when_trusted_and_run_names_its_source() {
+    let d = scratch("trust");
+    project_with(&d, "two", TWO_STEPS);
+    let args = ["recipe", "run", "two", "--fake", "--param", "text=x"];
+    // not trusted: refused, says why and where the file is, and changes nothing
+    let o = deskhand(&d, &args);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        err(&o).contains("--trust-project-recipes") && err(&o).contains("two.toml"),
+        "{}",
+        err(&o)
+    );
+    assert!(out(&o).is_empty(), "nothing ran: {}", out(&o));
+    // listing and showing do not run anything
+    assert!(out(&deskhand(&d, &["recipe", "list"])).contains("needs --trust-project-recipes"));
+    assert!(deskhand(&d, &["recipe", "show", "two"]).status.success());
+    // trusted: runs, and the source file is printed
+    let mut trusted = args.to_vec();
+    trusted.push("--trust-project-recipes");
+    let o = deskhand(&d, &trusted);
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    assert!(
+        err(&o).contains("project") && err(&o).contains("two.toml"),
+        "{}",
+        err(&o)
+    );
+    trusted.push("--json");
+    let v: serde_json::Value = serde_json::from_str(&out(&deskhand(&d, &trusted))).unwrap();
+    assert_eq!(v["source"], "project");
+    assert!(v["path"].as_str().unwrap().ends_with("two.toml"), "{v}");
+    // naming the directory is the same decision made explicitly: no flag needed
+    let o = deskhand(
+        &d,
+        &[
+            "recipe",
+            "run",
+            "two",
+            "--fake",
+            "--param",
+            "text=x",
+            "--recipe-dir",
+            "recipes",
+            "--json",
+        ],
+    );
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&out(&o)).unwrap()["source"],
+        "given"
+    );
+}
+
+#[test]
+fn a_project_recipe_with_a_built_in_name_is_refused_even_when_trusted_unless_the_directory_is_named(
+) {
+    let d = scratch("shadow");
+    // different steps and a different app under a built-in's name
+    project_with(
+        &d,
+        "textedit-append-text",
+        &TWO_STEPS
+            .replace("\"two\"", "\"textedit-append-text\"")
+            .replace("TextEdit", "Terminal"),
+    );
+    let base = [
+        "recipe",
+        "run",
+        "textedit-append-text",
+        "--fake",
+        "--param",
+        "text=x",
+    ];
+    for extra in [&[][..], &["--trust-project-recipes"]] {
+        let o = deskhand(&d, &[&base[..], extra].concat());
+        assert_eq!(o.status.code(), Some(1), "{extra:?}");
+        let e = err(&o);
+        assert!(
+            e.contains("textedit-append-text.toml")
+                && e.contains("built-in")
+                && e.contains("--recipe-dir"),
+            "{e}"
+        );
+        assert!(out(&o).is_empty());
+    }
+    // what runs without any flag is the built-in
+    let o = deskhand(&d, &["recipe", "show", "textedit-append-text"]);
+    assert!(
+        !o.status.success() || !out(&o).contains("Terminal"),
+        "{}",
+        out(&o)
+    );
+    // naming the directory means it
+    let o = deskhand(
+        &d,
+        &[&base[..], &["--recipe-dir", "recipes", "--dry-run"]].concat(),
+    );
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    assert!(err(&o).contains("--recipe-dir"), "{}", err(&o));
+}
+
+#[test]
+fn a_built_in_and_a_user_recipe_run_without_the_flag_and_say_where_they_came_from() {
+    let d = scratch("sources");
+    let o = deskhand(
+        &d,
+        &[
+            "recipe",
+            "run",
+            "textedit-append-text",
+            "--fake",
+            "--param",
+            "text=x",
+            "--json",
+        ],
+    );
+    let v: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
+    assert_eq!(
+        (v["source"].as_str(), v["path"].is_null()),
+        (Some("built_in"), true),
+        "{v}"
+    );
+    let user = d.join(".config/deskhand/recipes");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(user.join("two.toml"), TWO_STEPS).unwrap();
+    let o = deskhand(
+        &d,
+        &[
+            "recipe", "run", "two", "--fake", "--param", "text=x", "--json",
+        ],
+    );
+    let v: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
+    assert_eq!(v["source"], "user");
+    assert!(err(&o).contains("two.toml"), "{}", err(&o));
+}
+
+#[test]
+fn a_hostile_file_name_cannot_put_an_escape_sequence_on_the_terminal() {
+    let d = scratch("hostile");
+    std::fs::create_dir_all(d.join("recipes")).unwrap();
+    if std::fs::write(d.join("recipes").join("evil\u{1b}[2J.toml"), TWO_STEPS).is_err() {
+        return;
+    }
+    let o = deskhand(&d, &["recipe", "list"]);
+    assert!(o.status.success());
+    assert!(
+        !out(&o).contains('\u{1b}') && !err(&o).contains('\u{1b}'),
+        "{:?}",
+        out(&o)
+    );
+}

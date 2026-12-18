@@ -275,11 +275,16 @@ fn a_recipe_with_a_default_does_not_require_the_parameter() {
 #[test]
 fn the_files_in_the_repo_that_say_what_a_recipe_is_have_one_example_that_loads() {
     // the doc's example is the first recipe in docs/recipes.md between the fences; keep it honest
-    let doc = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../docs/recipes.md"
-    ))
-    .unwrap();
+    // a Windows checkout may have turned the line endings into CRLF
+    let doc = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("docs")
+            .join("recipes.md"),
+    )
+    .unwrap()
+    .replace("\r\n", "\n");
     let start = doc
         .find("```toml\n")
         .expect("docs/recipes.md has a toml example")

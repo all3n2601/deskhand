@@ -14,7 +14,7 @@ fn on_disk() -> Vec<(String, String)> {
         .map(|p| {
             (
                 p.file_stem().unwrap().to_string_lossy().into_owned(),
-                std::fs::read_to_string(&p).unwrap(),
+                std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n"),
             )
         })
         .collect();
@@ -58,7 +58,7 @@ fn between_three_and_five_recipes_ship_and_each_loads_with_a_name_matching_its_f
 fn the_built_in_copies_are_the_files_in_the_repo() {
     let built: Vec<(String, String)> = builtin_recipes()
         .iter()
-        .map(|(n, t)| (n.to_string(), t.to_string()))
+        .map(|(n, t)| (n.to_string(), t.replace("\r\n", "\n")))
         .collect();
     let mut built = built;
     built.sort();

@@ -22,8 +22,10 @@ const MAX_DESCRIPTION_CHARS: usize = 500;
 pub struct RecipeError(String);
 
 impl RecipeError {
+    /// Every message is made safe to print here, once: a recipe controls much of what an error quotes (a tool
+    /// name, a line of the file, a path), and a terminal obeys escape sequences.
     pub(crate) fn new(s: impl Into<String>) -> Self {
-        Self(s.into())
+        Self(crate::text::safe_block(&s.into()))
     }
 }
 
@@ -83,8 +85,9 @@ pub struct Param {
     pub max_len: Option<usize>,
     /// For a string: every character must be one of these.
     pub allowed_chars: Option<String>,
-    /// For a string: no newline or tab (a value typed as one line, such as a path).
-    pub single_line: bool,
+    /// For a string: whether a value may hold newlines and tabs. Off unless the recipe says so, because a
+    /// newline in text a step types presses Return and a tab moves to the next field.
+    pub multiline: bool,
     /// For an int: the bounds, inclusive.
     pub min: Option<i64>,
     pub max: Option<i64>,
@@ -102,6 +105,12 @@ impl Param {
                 self.name
             ));
         }
+        if self.kind == ParamKind::String && !self.multiline && value.contains(['\n', '\t']) {
+            return Err(format!(
+                "`{}` must be one line (no newline or tab); the recipe can allow several lines with `multiline = true` on the parameter",
+                self.name
+            ));
+        }
         if value
             .chars()
             .any(|c| c.is_control() && c != '\n' && c != '\t')
@@ -113,12 +122,6 @@ impl Param {
         }
         match self.kind {
             ParamKind::String => {
-                if self.single_line && value.contains(['\n', '\t']) {
-                    return Err(format!(
-                        "`{}` must be one line (no newline or tab)",
-                        self.name
-                    ));
-                }
                 if !self.choices.is_empty() && !self.choices.iter().any(|c| c == value) {
                     return Err(format!(
                         "`{}` must be one of: {}",
@@ -192,7 +195,7 @@ impl Param {
 
 /// A short, safe way to show a rejected value in a message.
 fn shown(v: &str) -> String {
-    let s: String = v.chars().take(40).flat_map(|c| c.escape_debug()).collect();
+    let s = crate::text::safe_inline(&v.chars().take(40).collect::<String>());
     if v.chars().count() > 40 {
         format!("\"{s}...\"")
     } else {
@@ -257,7 +260,7 @@ struct RawParam {
     choices: Option<Vec<String>>,
     max_len: Option<usize>,
     allowed_chars: Option<String>,
-    single_line: Option<bool>,
+    multiline: Option<bool>,
     min: Option<i64>,
     max: Option<i64>,
 }
@@ -336,10 +339,10 @@ impl Recipe {
         }
         if raw.description.trim().is_empty()
             || raw.description.chars().count() > MAX_DESCRIPTION_CHARS
-            || raw.description.chars().any(|c| c.is_control() && c != '\n')
+            || !crate::text::is_plain(&raw.description)
         {
             return fail(format!(
-                "`description` is 1 to {MAX_DESCRIPTION_CHARS} characters of plain text"
+                "`description` is 1 to {MAX_DESCRIPTION_CHARS} characters of plain text on one line (no control or invisible characters)"
             ));
         }
         check_app(&raw.app)?;
@@ -361,12 +364,23 @@ impl Recipe {
             ));
         }
         let declared: BTreeSet<&str> = params.iter().map(|p| p.name.as_str()).collect();
-        let mut used = BTreeSet::new();
+        let mut used = Usage::default();
         let mut steps = vec![];
         for (i, s) in raw.steps.into_iter().enumerate() {
             steps.push(check_step(i + 1, s, &raw.app, &declared, &mut used)?);
         }
-        if let Some(p) = params.iter().find(|p| !used.contains(p.name.as_str())) {
+        for (name, place) in &used.selectors {
+            if params
+                .iter()
+                .any(|p| &p.name == name && p.choices.is_empty())
+            {
+                return fail(format!("parameter `{name}` is used in {place}, which picks what is acted on, so it must declare `choices` (the fixed list of values it may take)"));
+            }
+        }
+        if let Some(p) = params
+            .iter()
+            .find(|p| !used.names.contains(p.name.as_str()))
+        {
             return fail(format!("parameter `{}` is declared but no step uses it (write `{{{{{}}}}}` where it goes, or remove it)", p.name, p.name));
         }
         let recipe = Recipe {
@@ -499,8 +513,8 @@ impl Recipe {
                 if let Some(a) = &p.allowed_chars {
                     rules.push(format!("characters {a:?}"));
                 }
-                if p.single_line {
-                    rules.push("one line".into());
+                if p.multiline {
+                    rules.push("several lines allowed".into());
                 }
                 if let (Some(a), Some(b)) = (p.min, p.max) {
                     rules.push(format!("{a} to {b}"));
@@ -532,7 +546,8 @@ impl Recipe {
                 args.join(" ")
             ));
         }
-        s
+        // a last pass over everything: nothing a recipe controls reaches the terminal unescaped
+        crate::text::safe_block(&s)
     }
 }
 
@@ -544,7 +559,7 @@ fn check_app(app: &str) -> Res<()> {
     }
     if app.trim().is_empty()
         || app.chars().count() > 100
-        || app.chars().any(char::is_control)
+        || !crate::text::is_plain(app)
         || app.starts_with('-')
         || app.contains('/')
         || app.contains('\\')
@@ -593,8 +608,8 @@ fn build_param(name: String, p: RawParam) -> Res<Param> {
         "a string",
     )?;
     on(
-        "single_line",
-        p.single_line.is_none() || kind == ParamKind::String,
+        "multiline",
+        p.multiline.is_none() || kind == ParamKind::String,
         "a string",
     )?;
     on("min", p.min.is_none() || kind == ParamKind::Int, "an int")?;
@@ -612,6 +627,26 @@ fn build_param(name: String, p: RawParam) -> Res<Param> {
                 "parameter `{name}`: `min` {a} is greater than `max` {b}"
             ));
         }
+    }
+    // everything a person will be shown (`show`, `list`, an error) is plain text: no control or invisible characters
+    let description = p.description.unwrap_or_default();
+    if !crate::text::is_plain(&description) || description.chars().count() > MAX_DESCRIPTION_CHARS {
+        return fail(format!("parameter `{name}`: `description` is up to {MAX_DESCRIPTION_CHARS} characters of plain text on one line (no control or invisible characters)"));
+    }
+    if p.choices
+        .iter()
+        .flatten()
+        .any(|c| !crate::text::is_plain(c) || c.chars().count() > MAX_VALUE_CHARS)
+    {
+        return fail(format!(
+            "parameter `{name}`: `choices` are plain text without control or invisible characters"
+        ));
+    }
+    if p.allowed_chars
+        .as_deref()
+        .is_some_and(|a| !crate::text::is_plain(a))
+    {
+        return fail(format!("parameter `{name}`: `allowed_chars` is plain text without control or invisible characters"));
     }
     let choices_given = p.choices.is_some();
     let choices = p.choices.unwrap_or_default();
@@ -646,15 +681,24 @@ fn build_param(name: String, p: RawParam) -> Res<Param> {
         required: default.is_none() && p.required != Some(false),
         name,
         kind,
-        description: p.description.unwrap_or_default(),
+        description,
         default,
         choices,
         max_len: p.max_len,
         allowed_chars: p.allowed_chars,
-        single_line: p.single_line.unwrap_or(false),
+        multiline: p.multiline.unwrap_or(false),
         min: p.min,
         max: p.max,
     };
+    if param.default.as_deref().is_some_and(|d| {
+        d.chars()
+            .any(|c| crate::text::is_hidden(c) && c != '\n' && c != '\t')
+    }) {
+        return fail(format!(
+            "default of `{}` has a control or invisible character",
+            param.name
+        ));
+    }
     if let Some(d) = &param.default {
         param
             .check(d)
@@ -663,13 +707,42 @@ fn build_param(name: String, p: RawParam) -> Res<Param> {
     Ok(param)
 }
 
+/// Which parameters the steps use, and which of them pick what is acted on.
+#[derive(Default)]
+struct Usage {
+    names: BTreeSet<String>,
+    /// parameter name -> where it picks something (a menu path, a title)
+    selectors: BTreeMap<String, String>,
+}
+
+impl Usage {
+    fn mark(&mut self, name: String, path: &[String]) {
+        if is_selector_field(path) {
+            self.selectors
+                .entry(name.clone())
+                .or_insert_with(|| format!("`{}`", describe_path(path)));
+        }
+        self.names.insert(name);
+    }
+}
+
+/// Fields that choose which element or menu item is acted on (as opposed to text that is typed or looked for).
+fn is_selector_field(path: &[String]) -> bool {
+    match path {
+        [k] => k == "title",
+        [k, i] => k == "path" && i == "[]",
+        [e, _, k] => e == "expect" && k == "title",
+        _ => false,
+    }
+}
+
 /// Check one step's shape and its placeholders (never its meaning: `run_steps`' checker does that).
 fn check_step(
     n: usize,
     mut s: Map<String, Value>,
     recipe_app: &str,
     declared: &BTreeSet<&str>,
-    used: &mut BTreeSet<String>,
+    used: &mut Usage,
 ) -> Res<Step> {
     let tool = match s.remove("tool") {
         Some(Value::String(t)) => t,
@@ -725,7 +798,7 @@ fn scan(
     v: &Value,
     path: &mut Vec<String>,
     declared: &BTreeSet<&str>,
-    used: &mut BTreeSet<String>,
+    used: &mut Usage,
 ) -> Res<()> {
     match v {
         Value::String(s) => {
@@ -742,7 +815,7 @@ fn scan(
                     if !declared.contains(p.as_str()) {
                         return fail(format!("step {n} ({tool}): `{}` uses `{{{{{p}}}}}` but the recipe declares no parameter `{p}`", describe_path(path)));
                     }
-                    used.insert(p);
+                    used.mark(p, path);
                 }
             }
             Ok(())

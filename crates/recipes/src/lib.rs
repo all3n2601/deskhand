@@ -4,7 +4,7 @@
 //! placeholders that are filled from typed parameters. It is not a language: it has no conditions, no loops and
 //! no way to call anything, including another recipe.
 //!
-//! Safety rests on four rules, each with tests:
+//! Safety rests on five rules, each with tests:
 //!
 //! 1. **Everything is checked before anything runs.** [`Recipe::parse`] refuses an unknown tool, an unknown field,
 //!    an unknown or unused parameter, a placeholder in a place that is not data, a step for another app,
@@ -16,14 +16,20 @@
 //!    and parsing it again, and a value is inserted once and never read for placeholders, so no value can add
 //!    a step, change a tool or reach another app. Values are length-capped and may not carry control characters.
 //! 3. **A recipe runs through `run_steps`.** [`run`] sends the filled-in steps to the backend's `run_steps` and
-//!    nothing else, so the policy, the risky gate, budgets, the taint guard, the user's stop and the audit log
-//!    apply exactly as they do to a single call. A recipe has no way to grant itself anything.
-//! 4. **A recipe is for one app**, named in the file. A step may not name a different one.
+//!    nothing else, so whatever gates the backend has (policy, the risky gate, budgets, the taint guard, the
+//!    user's stop, and a daemon's audit log) apply to each step as they do to a single call. A recipe has no way
+//!    to grant itself anything or to switch a gate off. It adds no gate of its own, and a backend with none allows it.
+//! 4. **A recipe names one app**, and the loader checks that no step names another. That is a check on the file, not
+//!    something the engine enforces while the steps run.
+//! 5. **What is printed is escaped, and project recipes are last.** Anything a recipe controls is escaped
+//!    ([`safe_inline`]) before it is shown. A recipe from `./recipes` never takes the place of a built-in or
+//!    user recipe (see [`SearchPath`]).
 mod builtin;
 mod recipe;
 mod run;
 mod search;
 mod template;
+mod text;
 
 pub use builtin::builtin_recipes;
 pub use recipe::{
@@ -32,3 +38,4 @@ pub use recipe::{
 };
 pub use run::{run, RunResult};
 pub use search::{load_file, Entry, Found, SearchPath, Source};
+pub use text::{is_hidden, is_plain, safe_block, safe_inline};

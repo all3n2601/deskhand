@@ -3,7 +3,9 @@ use crate::args::{Cli, RecipeCmd};
 use crate::exec;
 use deskhand_core::FakePlatform;
 use deskhand_mcp::{Backend, Local};
-use deskhand_recipes::{load_file, run as run_recipe, Entry, Recipe, SearchPath};
+use deskhand_recipes::{
+    load_file, run as run_recipe, safe_inline, Entry, Recipe, SearchPath, Source,
+};
 use deskhand_rpc::Client;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -42,7 +44,7 @@ pub fn run(cli: &Cli, cmd: &RecipeCmd) -> Result<bool, String> {
                     "\nfrom: {}{}",
                     f.source,
                     f.path
-                        .map(|p| format!(" ({})", p.display()))
+                        .map(|p| format!(" ({})", shown_path(&p)))
                         .unwrap_or_default()
                 );
             }
@@ -70,6 +72,11 @@ pub fn run(cli: &Cli, cmd: &RecipeCmd) -> Result<bool, String> {
     }
 }
 
+/// A path as it may be printed: a file name can carry an escape sequence.
+fn shown_path(p: &Path) -> String {
+    safe_inline(&p.display().to_string())
+}
+
 fn list(cli: &Cli, sp: &SearchPath) {
     let entries = sp.list();
     if cli.json {
@@ -90,18 +97,25 @@ fn list(cli: &Cli, sp: &SearchPath) {
 }
 
 fn row(e: &Entry, w: usize) -> String {
+    // nothing a recipe file says reaches the terminal unescaped, whatever the library already did
     let what = match &e.problem {
-        Some(p) => format!("BROKEN: {}", p.lines().next().unwrap_or("")),
-        None => format!("[{}] {}", e.app, e.description.lines().next().unwrap_or("")),
+        Some(p) => format!("BROKEN: {}", safe_inline(p.lines().next().unwrap_or(""))),
+        None => format!(
+            "[{}] {}",
+            safe_inline(&e.app),
+            safe_inline(e.description.lines().next().unwrap_or(""))
+        ),
     };
-    let tag = if e.shadowed {
-        " (hidden by an earlier recipe of the same name)".to_string()
-    } else {
-        String::new()
-    };
+    let mut tag = String::new();
+    if e.shadowed {
+        tag.push_str(" (hidden by an earlier recipe of the same name)");
+    }
+    if e.source == Source::Project && e.problem.is_none() && !e.shadowed {
+        tag.push_str(" (needs --trust-project-recipes to run)");
+    }
     format!(
         "{:w$}  {:9}  {what}{tag}",
-        e.name,
+        safe_inline(&e.name),
         e.source.to_string(),
         w = w
     )
@@ -118,6 +132,12 @@ fn dirs_text(sp: &SearchPath) -> String {
 
 fn run_named(cli: &Cli, name: &str) -> Result<bool, String> {
     let found = search_path(cli).find(name).map_err(|e| e.to_string())?;
+    if found.source == Source::Project && !cli.trust_project_recipes {
+        let path = found.path.as_deref().map(shown_path).unwrap_or_default();
+        return Err(format!(
+            "`{name}` is a project recipe ({path}): it comes with the directory you are in, so it is not run without your say-so. Read it with `deskhand recipe show {name}`, then run it with --trust-project-recipes, or name the directory with --recipe-dir"
+        ));
+    }
     let mut params = BTreeMap::new();
     for (k, v) in &cli.params {
         params.insert(k.clone(), v.clone());
@@ -129,12 +149,15 @@ fn run_named(cli: &Cli, name: &str) -> Result<bool, String> {
         found
             .path
             .as_ref()
-            .map(|p| format!(" ({})", p.display()))
+            .map(|p| format!(" ({})", shown_path(p)))
             .unwrap_or_default(),
         found.recipe.steps.len(),
         found.recipe.app,
         if cli.dry_run { " (dry run)" } else { "" }
     );
+    if !cli.remote() {
+        eprintln!("note: running in this process: there is no daemon, so no audit log, and the limits start fresh; only the gates given as flags apply (`--daemon` runs it where the daemon's policy and audit log are)");
+    }
     let result = if cli.remote() {
         let mut c =
             Client::connect_named(&crate::socket_path(cli), "cli-recipe").map_err(|code| {
@@ -162,7 +185,7 @@ fn run_named(cli: &Cli, name: &str) -> Result<bool, String> {
     if cli.json {
         println!(
             "{}",
-            serde_json::json!({"recipe": found.recipe.name, "dry_run": cli.dry_run, "ok": !result.is_error, "text": result.text})
+            serde_json::json!({"recipe": found.recipe.name, "source": found.source, "path": found.path, "dry_run": cli.dry_run, "ok": !result.is_error, "text": result.text})
         );
     } else {
         println!("{}", result.text);

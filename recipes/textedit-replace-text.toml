@@ -6,6 +6,7 @@ app = "TextEdit"
 type = "string"
 description = "The new text of the document"
 max_len = 2000
+multiline = true
 
 [[steps]]
 tool = "set_value"

@@ -6,7 +6,6 @@ app = "Finder"
 type = "string"
 description = "The folder, for example ~/Documents or /Applications"
 max_len = 500
-single_line = true
 
 [[steps]]
 tool = "launch_app"

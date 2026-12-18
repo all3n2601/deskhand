@@ -12,9 +12,11 @@ pub struct RunResult {
 
 /// Run `recipe` with these parameter values on `backend`, or (with `dry_run`) ask for the plan and run nothing.
 ///
-/// The only thing sent is a single `run_steps` call, so the backend's policy, risky gate, budgets, taint guard,
-/// stop and audit log apply to every step exactly as to a call made one at a time, and a refusal at one step
-/// stops the rest. A value that breaks a rule is an `Err` before anything is sent.
+/// The only thing sent is a single `run_steps` call, so each step meets whatever gates the backend has, exactly as
+/// a call made one at a time would, and a refusal at one step stops the rest. That is all this promises: an engine
+/// started with no policy and no gates, as `deskhand recipe run` does when it is given no flags, allows everything,
+/// and an in-process engine has no audit log (a daemon does). A value that breaks a rule is an `Err` before
+/// anything is sent.
 pub fn run<B: Backend>(
     backend: &mut B,
     recipe: &Recipe,

@@ -130,6 +130,8 @@ pub struct Cli {
     pub params: Vec<(String, String)>,
     /// `recipe run`: plan only (through `run_steps` with `dry_run`); nothing is executed.
     pub dry_run: bool,
+    /// `recipe run`: run a recipe found only in `./recipes` (a directory that comes with wherever you are).
+    pub trust_project_recipes: bool,
     /// `recipe`: extra directories searched before `./recipes` and `~/.config/deskhand/recipes` (repeatable).
     pub recipe_dirs: Vec<String>,
     /// `view`: output HTML path (default: input basename with `.html`).
@@ -178,7 +180,7 @@ USAGE:
                [--secrets-file path] [--secret-bind name=App1,App2]
   deskhand shadow-report [--audit <path>]
   deskhand recipe list | show <name> | validate <file> [--recipe-dir <dir>]...
-  deskhand recipe run <name> [--param k=v]... [--dry-run] [--recipe-dir <dir>]... [--allow ..] [--risky deny] [--daemon]
+  deskhand recipe run <name> [--param k=v]... [--dry-run] [--trust-project-recipes] [--recipe-dir <dir>]... [--allow ..] [--risky deny] [--daemon]
   deskhand eval [--json] [--traces <dir>]
   deskhand replay <trace.jsonl>
   deskhand view <trace.jsonl|audit.jsonl> [--out file.html] [--include-text]
@@ -223,8 +225,12 @@ OPTIONS:
   --param k=v      recipe run: a value for the recipe's parameter k (repeatable); values are data, checked against the
                    parameter's rules, and never change which tool or app a step uses
   --dry-run        recipe run: say what each step would do (through run_steps' own dry run) and run nothing
-  --recipe-dir d   recipe: search this directory first (repeatable), then ./recipes, ~/.config/deskhand/recipes
-                   and the recipes built into the binary. A recipe runs through run_steps, so every gate applies
+  --recipe-dir d   recipe: search this directory first (repeatable), then ~/.config/deskhand/recipes, the recipes
+                   built into the binary, and last ./recipes. A ./recipes file may not take the name of a built-in or
+                   user recipe, and runs only with --trust-project-recipes (naming the directory here counts as
+                   trusting it). A recipe runs through run_steps, so the gates the engine was given apply
+  --trust-project-recipes
+                   recipe run: allow a recipe found only in ./recipes (it came with the directory you are in)
   --daemon         send the command to the running daemon (default socket)
   --socket <path>  same, at this socket (also where `daemon` listens)
   --audit <path>   audit log file (default: per-user state dir or $DESKHAND_AUDIT)
@@ -320,6 +326,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     // ---- end r4.5 secrets ----
     let mut params: Vec<(String, String)> = vec![];
     let mut dry_run = false;
+    let mut trust_project_recipes = false;
     let mut recipe_dirs: Vec<String> = vec![];
     let mut out = None;
     let mut include_text = false;
@@ -426,6 +433,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 params.push((k.to_string(), val.to_string()));
             }
             "--dry-run" => dry_run = true,
+            "--trust-project-recipes" => trust_project_recipes = true,
             "--recipe-dir" => recipe_dirs.push(it.next().ok_or("--recipe-dir needs a directory")?.clone()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => pos.push(a.clone()),
@@ -533,6 +541,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if (!params.is_empty() || dry_run) && !matches!(command, Command::Recipe(RecipeCmd::Run(_))) {
         return Err("--param and --dry-run only apply to `recipe run`".into());
     }
+    if trust_project_recipes && !matches!(command, Command::Recipe(RecipeCmd::Run(_))) {
+        return Err("--trust-project-recipes only applies to `recipe run`".into());
+    }
     if !recipe_dirs.is_empty() && !matches!(command, Command::Recipe(_)) {
         return Err("--recipe-dir only applies to `recipe`".into());
     }
@@ -557,7 +568,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, params, dry_run, recipe_dirs, out, include_text };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, params, dry_run, trust_project_recipes, recipe_dirs, out, include_text };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
     }
@@ -671,6 +682,15 @@ mod tests {
         assert!(p("recipe list --param a=1").unwrap_err().contains("recipe run"));
         assert!(p("recipe show x --dry-run").unwrap_err().contains("recipe run"));
         assert!(p("tree TextEdit --dry-run").is_err() && p("tree TextEdit --param a=1").is_err() && p("tree TextEdit --recipe-dir /r").is_err());
+    }
+
+    #[test]
+    fn trusting_project_recipes_is_a_recipe_run_flag_and_off_by_default() {
+        assert!(!p("recipe run x").unwrap().trust_project_recipes);
+        assert!(p("recipe run x --trust-project-recipes").unwrap().trust_project_recipes);
+        for bad in ["recipe list --trust-project-recipes", "recipe show x --trust-project-recipes", "tree TextEdit --trust-project-recipes", "mcp --trust-project-recipes"] {
+            assert!(p(bad).unwrap_err().contains("recipe run"), "{bad}");
+        }
     }
 
     #[test]

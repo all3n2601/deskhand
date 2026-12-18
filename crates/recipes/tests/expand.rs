@@ -108,22 +108,51 @@ fn a_value_that_names_a_tool_or_an_app_changes_nothing_about_which_one_runs() {
 }
 
 #[test]
-fn newlines_are_kept_in_text_which_types_them_and_refused_where_they_are_a_label() {
-    let v = sent(&typing(), &[("text", "line one\nline two\tend")]);
-    assert_eq!(v["steps"][0]["text"], "say: line one\nline two\tend!");
-    let menu = recipe(
-        "[params.item]\ntype = \"string\"\n",
-        "[[steps]]\ntool = \"menu_action\"\npath = [\"File\", \"{{item}}\"]\n",
+fn a_text_parameter_is_one_line_unless_the_recipe_opts_in_with_multiline() {
+    // the default: no newline and no tab, so a value cannot press Return or Tab where the recipe typed text
+    for bad in ["a\nb", "a\tb", "a\r\nb"] {
+        let e = typing()
+            .expand(&args(&[("text", bad)]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("one line") && e.contains("multiline"),
+            "{bad:?}: {e}"
+        );
+    }
+    let multi = recipe(
+        "[params.text]\ntype = \"string\"\nmultiline = true\n",
+        "[[steps]]\ntool = \"type_text\"\ntext = \"say: {{text}}!\"\n",
     );
-    let e = menu
-        .expand(&args(&[("item", "New\nQuit")]))
+    assert_eq!(
+        sent(&multi, &[("text", "one\ntwo\tend")])["steps"][0]["text"],
+        "say: one\ntwo\tend!"
+    );
+    // multiline still does not allow other control characters
+    assert!(multi.expand(&args(&[("text", "a\u{1b}b")])).is_err());
+    // and a default is held to the same rule
+    let src = "name = \"t\"\ndescription = \"d\"\napp = \"TextEdit\"\n[params.text]\ntype = \"string\"\ndefault = \"a\\nb\"\n[[steps]]\ntool = \"type_text\"\ntext = \"{{text}}\"\n";
+    assert!(Recipe::parse(src)
         .unwrap_err()
-        .to_string();
-    assert!(e.contains("item") && e.contains("newline"), "{e}");
+        .to_string()
+        .contains("default"));
+}
+
+#[test]
+fn a_menu_item_or_title_parameter_must_come_from_a_fixed_list() {
+    let item = |decl: &str| {
+        recipe(
+            decl,
+            "[[steps]]\ntool = \"menu_action\"\npath = [\"File\", \"{{item}}\"]\n",
+        )
+    };
+    let menu = item("[params.item]\ntype = \"string\"\nchoices = [\"New\", \"Save\"]\n");
     assert_eq!(
         sent(&menu, &[("item", "New")])["steps"][0]["path"],
         json!(["File", "New"])
     );
+    assert!(menu.expand(&args(&[("item", "Quit")])).is_err());
+    assert!(menu.expand(&args(&[("item", "New\nQuit")])).is_err());
 }
 
 #[test]
@@ -246,7 +275,7 @@ fn allowed_chars_keep_a_value_to_a_known_alphabet() {
 #[test]
 fn parameters_work_in_menu_paths_titles_and_expectations_and_nowhere_else() {
     let r = recipe(
-        "[params.t]\ntype = \"string\"\n",
+        "[params.t]\ntype = \"string\"\nchoices = [\"Go\"]\n",
         "[[steps]]\ntool = \"append_text\"\nrole = \"AXTextArea\"\ntitle = \"{{t}}\"\ntext = \"{{t}}\"\nexpect = { value_contains = { role = \"AXTextArea\", text = \"{{t}}\" } }\n\n[[steps]]\ntool = \"menu_action\"\npath = [\"{{t}}\", \"Open {{t}}\"]\n",
     );
     let v = sent(&r, &[("t", "Go")]);
@@ -260,7 +289,7 @@ fn parameters_work_in_menu_paths_titles_and_expectations_and_nowhere_else() {
 fn a_step_that_would_not_pass_run_steps_after_filling_in_is_refused() {
     // an empty menu title is not a menu item
     let menu = recipe(
-        "[params.item]\ntype = \"string\"\ndefault = \"x\"\n",
+        "[params.item]\ntype = \"string\"\nchoices = [\"x\", \"Save\"]\ndefault = \"x\"\n",
         "[[steps]]\ntool = \"menu_action\"\npath = [\"{{item}}\"]\n",
     );
     sent(&menu, &[("item", "Save")]);
@@ -276,22 +305,4 @@ fn a_step_that_would_not_pass_run_steps_after_filling_in_is_refused() {
 fn expanding_the_same_values_twice_gives_the_same_steps() {
     let a = sent(&typing(), &[("text", "same")]);
     assert_eq!(a, sent(&typing(), &[("text", "same")]));
-}
-
-#[test]
-fn a_single_line_parameter_refuses_a_newline_or_tab_even_where_text_could_hold_it() {
-    let r = recipe(
-        "[params.p]\ntype = \"string\"\nsingle_line = true\n",
-        "[[steps]]\ntool = \"type_text\"\ntext = \"{{p}}\"\n",
-    );
-    sent(&r, &[("p", "~/Documents")]);
-    for bad in ["a\nb", "a\tb"] {
-        assert!(
-            r.expand(&args(&[("p", bad)]))
-                .unwrap_err()
-                .to_string()
-                .contains("one line"),
-            "{bad:?}"
-        );
-    }
 }
