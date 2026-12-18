@@ -84,7 +84,6 @@ pub struct FakePlatform {
     launch_alias: Option<String>,
     /// The names a launch resolves to before anything starts (a desktop entry's program).
     launch_names: Vec<String>,
-    launch_unresolved: bool,
     own_name: Option<String>,
     clipboard: RefCell<String>,
     launched: std::cell::Cell<bool>,
@@ -129,7 +128,6 @@ impl FakePlatform {
             aliases: vec![],
             launch_alias: None,
             launch_names: vec![],
-            launch_unresolved: false,
             own_name: None,
             clipboard: RefCell::new(String::new()),
             launched: std::cell::Cell::new(false),
@@ -157,7 +155,6 @@ impl FakePlatform {
     /// The app is also known by this name (as `Microsoft Teams` is for the process `MSTeams`).
     pub fn with_launch_alias(mut self, alias: &str) -> Self { self.launch_alias = Some(alias.to_string()); self }
     pub fn with_launch_names(mut self, names: &[&str]) -> Self { self.launch_names = names.iter().map(|n| n.to_string()).collect(); self }
-    pub fn with_unresolved_launch(mut self) -> Self { self.launch_unresolved = true; self }
     /// Whether a launch reached the platform.
     pub fn was_launched(&self) -> bool { self.launched.get() }
     pub fn with_own_name(mut self, n: &str) -> Self { self.own_name = Some(n.to_string()); self }
@@ -259,8 +256,6 @@ impl Platform for FakePlatform {
             _ => Foreground::NotNeeded,
         }
     }
-
-    fn launch_unresolved(&self, app: &str) -> bool { app == self.app && self.launch_unresolved }
 
     fn launch_names(&self, app: &str) -> Vec<String> { if app == self.app { self.launch_names.clone() } else { vec![] } }
 

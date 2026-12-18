@@ -26,12 +26,6 @@ impl Policy {
         Self { rules: Some(Rules { allow, deny }) }
     }
 
-    /// Whether this policy limits anything: a broken one, an allow-list, or a deny entry. With none of those
-    /// there is nothing to judge a launch against.
-    pub fn restricts(&self) -> bool {
-        match &self.rules { None => true, Some(r) => r.allow.is_some() || !r.deny.is_empty() }
-    }
-
     pub fn allows(&self, app: &str) -> bool { self.allows_names(&[app], &[app]) }
 
     /// Policy for one app known by several names. A deny is checked against ALL of `deny_against`
@@ -101,15 +95,6 @@ mod tests {
     use super::*;
 
     fn s(v: &[&str]) -> Vec<String> { v.iter().map(|x| x.to_string()).collect() }
-
-    #[test]
-    fn only_a_policy_with_something_in_it_restricts() {
-        assert!(!Policy::deny(vec![]).restricts());
-        assert!(Policy::deny(vec!["Mail".into()]).restricts());
-        assert!(Policy::allow_only(vec![]).restricts(), "an empty allow-list allows nothing");
-        assert!(Policy::allow_only(vec!["A".into()]).restricts());
-        assert!(Policy::broken().restricts());
-    }
 
     #[test]
     fn broken_policy_blocks_all() {

@@ -1,6 +1,6 @@
 //! Walking and acting on an accessibility tree, written against the `A11y` trait so it can be tested
 //! with an in-memory tree and run for real over D-Bus (`bus.rs`).
-use crate::input::{desktop_alias, desktop_id, entry_names, is_generic_launcher, EntryInfo, Session};
+use crate::input::{desktop_alias, desktop_id, entry_allow_names, entry_names, EntryInfo, Session};
 use crate::roles::{ax_role, has_state, STATE_ACTIVE, STATE_CHECKED, STATE_EDITABLE, STATE_MULTI_LINE, STATE_SHOWING};
 use deskhand_core::{
     child_id, clip_for_children, off_screen, parse_path, snippet, Action, Bounds, Check, ElementId, ErrorCode, Event, EventKind,
@@ -91,6 +91,8 @@ pub trait A11y: Send + Sync {
     fn app_pid(&self, _app: &El) -> Option<u32> { None }
     /// Ask the window manager to make this process's window the active one (`_NET_ACTIVE_WINDOW`). X11 only.
     fn activate_pid(&self, _pid: u32) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// The name of the program behind an application's bus connection (its executable's base name).
+    fn process_name(&self, _app: &El) -> Option<String> { None }
     /// Start a desktop entry by id (`gtk-launch`). `NotFound` if there is no such entry.
     fn launch_entry(&self, _id: &str) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
     /// The desktop entry with this id (without `.desktop`), if one is installed: what it is called and what
@@ -356,32 +358,35 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
         }
     }
 
-    /// Every name a desktop entry goes by, so a deny written for any of them stops the launch: `gedit.desktop`
-    /// and `gedit`, an id without its reverse-DNS prefix, the entry's `Name=` and the programs it runs.
+    /// Every name a person sees for an app, so a deny written for any of them stops it: for a desktop entry its
+    /// id with and without `.desktop` and the reverse-DNS prefix and its `Name=`; and for an app that is running,
+    /// the name of the process behind it (so a launcher entry that started some other program is judged by what
+    /// is really running once it runs). What an entry's `Exec=` says is not used: it cannot be proved.
     fn aliases(&self, app: &str) -> Vec<String> {
-        match self.entry(app) {
+        let mut v: Vec<String> = match self.entry(app) {
             Some((_, info)) => entry_names(app, &info),
             None => desktop_alias(app).into_iter().collect(),
+        };
+        // the spelling with the suffix is the same entry (`notes` and `notes.desktop`)
+        if desktop_id(app).is_some() && desktop_alias(app).is_none() { v.push(format!("{app}.desktop")); }
+        let name = desktop_alias(app).unwrap_or_else(|| app.to_string());
+        if let Some(p) = self.app_root(&name).ok().and_then(|root| self.a11y.process_name(&root)) {
+            if p != app && !v.contains(&p) { v.push(p); }
         }
+        v
     }
 
     /// The identity an allow-list compares an app with: the entry id it was started by (`gedit.desktop` is
-    /// `gedit`), as before. What an entry *runs* is not an identity (it would let a launcher name such as
-    /// `flatpak` or `sh` widen an allow-list); only a launch is judged on it (`launch_names`). A generic
-    /// launcher is never an identity, whatever the id says.
-    fn own_name(&self, app: &str) -> Option<String> {
-        desktop_alias(app).filter(|n| !is_generic_launcher(n))
-    }
+    /// `gedit`). Never what an entry runs: that is not provable, and a launcher name such as `flatpak` or `sh`
+    /// would widen an allow-list.
+    fn own_name(&self, app: &str) -> Option<String> { desktop_alias(app) }
 
-    fn launch_names(&self, app: &str) -> Vec<String> { self.entry(app).map(|(_, i)| i.programs).unwrap_or_default() }
-
-    /// A launch can be judged only if its entry is found and its command says for certain what it runs. An app
-    /// that is already running is not started again, so there is nothing to judge.
-    fn launch_unresolved(&self, app: &str) -> bool {
-        let Some(id) = desktop_id(app) else { return false }; // not an id: the launch itself will say so
-        let name = desktop_alias(&id).unwrap_or(id);
-        if self.app_root(&name).is_ok() { return false; }
-        !self.entry(app).is_some_and(|(_, i)| i.certain && !i.programs.is_empty())
+    /// The names an allow-list may permit a launch by: the entry id and its `Name=`.
+    fn launch_names(&self, app: &str) -> Vec<String> {
+        match self.entry(app) {
+            Some((_, info)) => entry_allow_names(app, &info),
+            None => vec![],
+        }
     }
 
     fn apps(&self) -> Result<Vec<String>, ErrorCode> {
@@ -479,6 +484,8 @@ pub mod mock {
         /// How many times `bounds` was asked, so a test can pin the cost of geometry.
         pub extents_calls: std::sync::atomic::AtomicUsize,
         pub session: Session,
+        /// The program each process id runs.
+        pub processes: Vec<(u32, String)>,
         /// Installed desktop entries by id.
         pub infos: Vec<(String, EntryInfo)>,
         /// `Text.CaretOffset` cannot be read.
@@ -519,6 +526,7 @@ pub mod mock {
                 extents_calls: Default::default(),
                 session: Session::X11,
                 infos: vec![],
+                processes: vec![],
                 blind_caret: false,
                 swallow_focus: false,
                 swallow_value: false,
@@ -674,6 +682,10 @@ pub mod mock {
             let (_, app) = self.entries.iter().find(|(e, _)| e == id).ok_or(ErrorCode::NotFound)?;
             self.started.lock().unwrap().push(*app);
             Ok(())
+        }
+        fn process_name(&self, app: &El) -> Option<String> {
+            let pid = self.item(app)?.pid?;
+            self.processes.iter().find(|(p, _)| *p == pid).map(|(_, n)| n.clone())
         }
         fn entry_info(&self, id: &str) -> Option<EntryInfo> { self.infos.iter().find(|(i, _)| i == id).map(|(_, e)| e.clone()) }
         fn sleep(&self, d: Duration) { *self.slept.lock().unwrap() += d; }

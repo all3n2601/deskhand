@@ -33,3 +33,13 @@ Per session, off by default. Over a limit a call is refused with `rate_limited`,
 ## Diagnostics that name the cause (R4.9, partly)
 
 macOS `doctor` now has a `user` check that fails with the cause when the process runs as a different account from the one logged in at the console (Accessibility and app lookup are per user), and a `user stop` line. Not done: telling "Accessibility granted but the app does not trust it" from "not granted", and tagging suspicious empty results with a cause; both need a real machine in the failing state to get right.
+
+## Launching an app under a policy (Linux, Windows)
+
+A launch is judged **on names a person can see**, before anything starts, and again by the name of what really runs.
+
+- **Linux.** `launch_app` takes a desktop entry id. A deny matching any of its names refuses the launch with nothing started: the id with and without `.desktop`, the id without its reverse-DNS prefix (`org.gnome.gedit` is `gedit`) and the entry's `Name=`. With an allow-list the launch is permitted only if the id (either spelling) or the `Name=` is explicitly allowed (the shortened id is not: allowing is stricter than denying). An id with no entry is `not_found`, whatever the policy.
+- **Windows.** The name must be a bare program name (see `launch_name`); `notepad.exe` and `notepad` are one name to a deny.
+- **After the launch** the engine checks the policy again with the app's names as they are once it runs. On Linux that adds the name of the process behind the app on the accessibility bus, so an entry called `Calculator` that starts `firefox` is refused to the agent (every later read and action says `policy_blocked`) if `firefox` is denied.
+
+**The limit, stated plainly.** What an entry's `Exec=` line runs is **not** used by the policy: reading it cannot prove which program starts (field-code and shell quoting, wrappers such as `sh -c`, `env`, `flatpak`, repeated keys), and a rule built on a guess is worse than none. So a launcher entry can start a different program than its name suggests, and a denied program started that way **is started**: the check after the launch only refuses to let the agent drive it. If that is not acceptable, allow-list the ids you mean and keep entries from untrusted sources out of the data directories. On Windows a launcher stub that hands over to another program (for example `calc`) is the same: the program that really runs is judged by its own name when the agent reads or acts on it.

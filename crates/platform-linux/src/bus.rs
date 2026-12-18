@@ -349,6 +349,14 @@ impl A11y for Bus {
 
     fn entry_info(&self, id: &str) -> Option<EntryInfo> { read_entry(id) }
 
+    fn process_name(&self, app: &El) -> Option<String> {
+        let pid = self.app_pid(app)?;
+        // the executable's name; the kernel's short name when the executable cannot be read
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().trim_end_matches(" (deleted)").to_string()));
+        exe.or_else(|| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok().map(|c| c.trim().to_string())).filter(|n| !n.is_empty())
+    }
+
     fn launch_entry(&self, id: &str) -> Result<(), ErrorCode> {
         // the id was validated by `desktop_id` (no option, no path); `--` ends options all the same
         let o = run_tool("gtk-launch", &["--", id])?;
@@ -464,6 +472,7 @@ impl A11y for LazyBus {
     fn app_pid(&self, app: &El) -> Option<u32> { self.bus().ok()?.app_pid(app) }
     fn activate_pid(&self, pid: u32) -> Result<(), ErrorCode> { self.bus()?.activate_pid(pid) }
     fn launch_entry(&self, id: &str) -> Result<(), ErrorCode> { self.bus()?.launch_entry(id) }
+    fn process_name(&self, app: &El) -> Option<String> { self.bus().ok()?.process_name(app) }
     fn entry_info(&self, id: &str) -> Option<EntryInfo> { read_entry(id) }
     fn diagnostics(&self) -> Vec<Check> {
         match Bus::connect() {

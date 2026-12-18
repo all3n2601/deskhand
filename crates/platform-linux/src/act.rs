@@ -771,7 +771,7 @@ mod tests {
         assert!(o.verified && o.summary.contains("`calc`"), "{o:?}");
         assert_eq!(*p.a11y.launched.lock().unwrap(), vec!["calc.desktop".to_string()]);
         assert_eq!(p.aliases("calc.desktop"), vec!["calc".to_string()]);
-        assert!(p.aliases("calc").is_empty());
+        assert_eq!(p.aliases("calc"), vec!["calc.desktop".to_string()], "and the other way round");
     }
 
     #[test]
@@ -824,10 +824,10 @@ mod tests {
     fn with_entries() -> Mock {
         use crate::input::EntryInfo;
         let mut m = mock();
-        // an innocent-looking entry that really runs `firefox`, and a reverse-DNS one that runs `gedit`
+        // `notes` is called Notes; its command may be anything. `org.gnome.gedit` is called Text Editor.
         m.infos = vec![
-            ("notes".into(), EntryInfo { name: Some("Notes".into()), programs: vec!["firefox".into()], certain: true }),
-            ("org.gnome.gedit".into(), EntryInfo { name: Some("Text Editor".into()), programs: vec!["gedit".into()], certain: true }),
+            ("notes".into(), EntryInfo { name: Some("Notes".into()) }),
+            ("org.gnome.gedit".into(), EntryInfo { name: Some("Text Editor".into()) }),
         ];
         m.entries.push(("notes".into(), 14));
         m.entries.push(("org.gnome.gedit".into(), 14));
@@ -835,47 +835,106 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_goes_by_every_name_it_resolves_to() {
+    fn an_entry_goes_by_the_names_a_person_can_see() {
         let p = AtspiPlatform::new(with_entries());
-        assert_eq!(p.aliases("notes"), ["Notes", "firefox"]);
-        assert_eq!(p.own_name("notes"), None, "what an entry runs is never an allow identity: only a launch is judged on it");
-        assert_eq!(p.launch_names("notes"), ["firefox"]);
-        assert_eq!(p.aliases("org.gnome.gedit"), ["gedit", "Text Editor"], "without its reverse-DNS prefix, its display name and its program");
+        assert_eq!(p.aliases("notes"), ["Notes", "notes.desktop"]);
+        assert_eq!(p.launch_names("notes"), ["Notes"], "an allow-list may permit it by its display name");
+        assert_eq!(p.aliases("org.gnome.gedit"), ["gedit", "Text Editor", "org.gnome.gedit.desktop"], "without its reverse-DNS prefix, and its display name");
+        assert_eq!(p.launch_names("org.gnome.gedit"), ["Text Editor"], "but allowing is stricter: not the shortened id");
         assert_eq!(p.aliases("org.gnome.gedit.desktop"), ["org.gnome.gedit", "gedit", "Text Editor"]);
-        // a name that is no entry resolves to nothing but its suffix spelling
-        assert!(p.aliases("Gedit").is_empty() && p.own_name("Gedit").is_none() && p.launch_names("Gedit").is_empty());
+        assert_eq!(p.own_name("org.gnome.gedit.desktop").as_deref(), Some("org.gnome.gedit"), "the id, as before");
+        assert_eq!(p.own_name("notes"), None);
+        // a name that is no entry resolves to nothing
+        assert!(p.aliases("Gedit") == ["Gedit.desktop"] && p.own_name("Gedit").is_none() && p.launch_names("Gedit").is_empty());
         assert_eq!(p.aliases("a b"), Vec::<String>::new(), "not an id: nothing is looked up");
     }
 
     #[test]
-    fn a_denied_program_cannot_be_launched_under_another_entry_name_and_nothing_starts() {
+    fn what_an_entry_would_run_takes_no_part_in_the_policy_before_the_launch() {
         use deskhand_core::{Engine, Policy};
-        for denied in ["firefox", "Firefox", "Notes"] {
+        // the entry is called Notes and (in its file, which is not read) runs firefox: the person sees `notes` and `Notes`
+        let launch = Action::Launch { activate: false };
+        // a deny of the program name does not stop the launch of the entry, and a deny of either visible name does
+        let mut e = Engine::new(AtspiPlatform::new(with_entries()), Policy::deny(vec!["firefox".into()]));
+        assert!(e.act("notes", &launch).is_ok());
+        for denied in ["notes", "Notes", "NOTES", "notes.desktop"] {
             let mut e = Engine::new(AtspiPlatform::new(with_entries()), Policy::deny(vec![denied.into()]));
-            assert_eq!(e.act("notes", &Action::Launch { activate: false }).unwrap_err(), ErrorCode::PolicyBlocked, "{denied}");
+            assert_eq!(e.act("notes", &launch).unwrap_err(), ErrorCode::PolicyBlocked, "{denied}");
             assert!(e.platform.a11y.launched.lock().unwrap().is_empty(), "{denied}: refused before gtk-launch ran");
         }
-        // and the other spellings of a launched id
-        let mut e = Engine::new(AtspiPlatform::new(with_entries()), Policy::deny(vec!["gedit".into()]));
-        for id in ["org.gnome.gedit", "org.gnome.gedit.desktop"] {
-            assert_eq!(e.act(id, &Action::Launch { activate: false }).unwrap_err(), ErrorCode::PolicyBlocked, "{id}");
+        // every spelling of the other entry
+        for denied in ["org.gnome.gedit", "gedit", "Text Editor"] {
+            for id in ["org.gnome.gedit", "org.gnome.gedit.desktop"] {
+                let mut e = Engine::new(AtspiPlatform::new(with_entries()), Policy::deny(vec![denied.into()]));
+                assert_eq!(e.act(id, &launch).unwrap_err(), ErrorCode::PolicyBlocked, "{denied} / {id}");
+                assert!(e.platform.a11y.launched.lock().unwrap().is_empty());
+            }
         }
-        assert!(e.platform.a11y.launched.lock().unwrap().is_empty());
         let mut e = Engine::new(AtspiPlatform::new(with_entries()), Policy::deny(vec!["Mail".into()]));
-        assert!(e.act("notes", &Action::Launch { activate: false }).is_ok(), "an unrelated deny changes nothing");
+        assert!(e.act("notes", &launch).is_ok(), "an unrelated deny changes nothing");
     }
 
     #[test]
-    fn an_allow_list_must_name_what_the_entry_runs_or_nothing_starts() {
+    fn an_allow_list_permits_a_launch_by_the_id_or_the_display_name_only() {
         use deskhand_core::{Engine, Policy};
-        // the id is allowed, what it runs is not
+        let launch = Action::Launch { activate: false };
+        for (allowed, id, ok) in [
+            ("notes", "notes", true),
+            ("Notes", "notes", true),
+            ("notes", "notes.desktop", true),
+            ("Notes", "notes.desktop", true),
+            ("firefox", "notes", false), // what it might run is not a way in
+            ("Mail", "notes", false),
+            ("notes", "org.gnome.gedit", false),
+            ("Text Editor", "org.gnome.gedit", true),
+            ("org.gnome.gedit", "org.gnome.gedit", true),
+            ("gedit", "org.gnome.gedit", false), // allowing is strict: not the id minus its prefix
+            ("Text Editor", "org.gnome.gedit.desktop", true),
+        ] {
+            let mut e = Engine::new(AtspiPlatform::new(with_entries()), Policy::allow_only(vec![allowed.into()]));
+            let r = e.act(id, &launch);
+            assert_eq!(r.is_ok(), ok, "allow {allowed:?}, launch {id}: {r:?}");
+            assert_eq!(e.platform.a11y.launched.lock().unwrap().is_empty(), !ok, "{allowed} / {id}: nothing starts unless it is allowed");
+        }
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_found_is_not_found_under_any_policy() {
+        use deskhand_core::{Engine, Policy};
+        let launch = Action::Launch { activate: false };
+        for policy in [Policy::deny(vec![]), Policy::deny(vec!["Mail".into()]), Policy::allow_only(vec!["nosuch".into()])] {
+            let mut e = Engine::new(AtspiPlatform::new(with_entries()), policy);
+            assert_eq!(e.act("nosuch", &launch).unwrap_err(), ErrorCode::NotFound);
+        }
+        // an allow-list that does not name it stops it first, as for any name
         let mut e = Engine::new(AtspiPlatform::new(with_entries()), Policy::allow_only(vec!["notes".into()]));
-        assert_eq!(e.act("notes", &Action::Launch { activate: false }).unwrap_err(), ErrorCode::PolicyBlocked);
-        assert!(e.platform.a11y.launched.lock().unwrap().is_empty());
-        // both are
-        let mut e = Engine::new(AtspiPlatform::new(with_entries()), Policy::allow_only(vec!["notes".into(), "firefox".into()]));
-        assert!(e.act("notes", &Action::Launch { activate: false }).is_ok());
-        assert_eq!(*e.platform.a11y.launched.lock().unwrap(), vec!["notes".to_string()]);
+        assert_eq!(e.act("nosuch", &launch).unwrap_err(), ErrorCode::PolicyBlocked);
+    }
+
+    /// An entry `decoy` that is called Calculator and whose process turns out to be `firefox`.
+    fn decoy() -> Mock {
+        use crate::input::EntryInfo;
+        let mut m = mock();
+        m.infos = vec![("calc".into(), EntryInfo { name: Some("Calculator".into()) })];
+        m.processes = vec![(300, "firefox".into())]; // the app the entry starts (pid 300, AT-SPI name `calc`)
+        m
+    }
+
+    #[test]
+    fn after_a_launch_the_running_process_is_judged_and_the_agent_may_not_drive_it() {
+        use deskhand_core::{Engine, Policy};
+        let launch = Action::Launch { activate: false };
+        let mut e = Engine::new(AtspiPlatform::new(decoy()), Policy::deny(vec!["firefox".into()]));
+        // before the launch nothing says it is firefox, so it starts; the check after it refuses to go on
+        assert_eq!(e.act("calc", &launch).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert_eq!(*e.platform.a11y.launched.lock().unwrap(), vec!["calc".to_string()], "the process was started: that is the limit (docs/trust.md)");
+        // and from then on it cannot be read or driven under its name
+        assert_eq!(e.tree("calc").unwrap_err(), ErrorCode::PolicyBlocked);
+        assert_eq!(e.act("calc", &Action::Activate).unwrap_err(), ErrorCode::PolicyBlocked);
+        // an app that really is Calculator is untouched by the same deny
+        let mut e = Engine::new(AtspiPlatform::new(decoy()), Policy::deny(vec!["Mail".into()]));
+        assert!(e.act("calc", &launch).is_ok());
+        assert!(e.tree("calc").is_ok());
     }
 
     // ---- fail closed ----
@@ -931,65 +990,6 @@ mod tests {
         assert_eq!(key(&p, "ctrl+v").unwrap_err(), ErrorCode::Unsupported);
         assert_eq!(typed(&p, "x").unwrap_err(), ErrorCode::Unsupported);
         key(&p, "Return").unwrap();
-    }
-
-    // ---- identities and unresolvable launches ----
-
-    #[test]
-    fn a_generic_launcher_is_never_an_apps_own_name() {
-        use crate::input::EntryInfo;
-        let mut m = mock();
-        for id in ["flatpak", "sh", "python3", "gtk-launch", "gedit"] {
-            m.infos.push((id.into(), EntryInfo { name: None, programs: vec!["whatever".into()], certain: true }));
-        }
-        let p = AtspiPlatform::new(m);
-        for generic in ["flatpak", "snap", "sh", "bash", "env", "python3", "java", "gtk-launch", "xdg-open"] {
-            assert_eq!(p.own_name(&format!("{generic}.desktop")), None, "{generic}");
-            assert_eq!(p.own_name(generic), None, "{generic}");
-        }
-        assert_eq!(p.own_name("gedit.desktop").as_deref(), Some("gedit"), "an ordinary entry's id is its identity, as before");
-        assert_eq!(p.own_name("gedit"), None);
-    }
-
-    fn unresolvable_entries() -> Mock {
-        use crate::input::{parse_desktop_entry, EntryInfo};
-        let mut m = mock();
-        m.entries.clear();
-        for (id, text) in [
-            ("shelly", "[Desktop Entry]\nName=Shelly\nExec=sh -c \"firefox\""),
-            ("envs", "[Desktop Entry]\nName=Envs\nExec=env -S \"firefox --x\""),
-            ("fine", "[Desktop Entry]\nName=Fine\nExec=env -u X /usr/bin/fine-app %U"),
-            ("empty", "[Desktop Entry]\nName=Empty"),
-        ] {
-            m.infos.push((id.into(), parse_desktop_entry(text)));
-            m.entries.push((id.into(), 14));
-        }
-        m.infos.push(("odd".into(), EntryInfo::default()));
-        m.entries.push(("gone".into(), 14)); // starts, but has no entry file we can read
-        m
-    }
-
-    #[test]
-    fn under_a_policy_a_launch_that_cannot_be_resolved_for_certain_is_refused_before_it_starts() {
-        use deskhand_core::{Engine, Policy};
-        let launch = Action::Launch { activate: false };
-        for policy in [Policy::deny(vec!["Mail".into()]), Policy::allow_only(vec!["shelly".into(), "envs".into(), "empty".into(), "gone".into(), "odd".into()])] {
-            for id in ["shelly", "envs", "empty", "gone", "odd"] {
-                let mut e = Engine::new(AtspiPlatform::new(unresolvable_entries()), policy.clone());
-                assert_eq!(e.act(id, &launch).unwrap_err(), ErrorCode::PolicyBlocked, "{id}");
-                assert!(e.platform.a11y.launched.lock().unwrap().is_empty(), "{id}: nothing started");
-            }
-        }
-        // with no policy at all there is nothing to judge, and the launch goes ahead
-        for id in ["shelly", "envs", "empty"] {
-            let mut e = Engine::new(AtspiPlatform::new(unresolvable_entries()), Policy::deny(vec![]));
-            assert!(e.act(id, &launch).is_ok(), "{id}");
-        }
-        // an entry that resolves for certain is judged on what it runs
-        let mut e = Engine::new(AtspiPlatform::new(unresolvable_entries()), Policy::deny(vec!["fine-app".into()]));
-        assert_eq!(e.act("fine", &launch).unwrap_err(), ErrorCode::PolicyBlocked);
-        let mut e = Engine::new(AtspiPlatform::new(unresolvable_entries()), Policy::deny(vec!["Mail".into()]));
-        assert!(e.act("fine", &launch).is_ok());
     }
 
     #[test]
