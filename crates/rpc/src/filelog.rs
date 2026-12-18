@@ -463,6 +463,26 @@ fn print_newer(bytes: &[u8], last_seq: &mut u64, out: &mut dyn Write) -> std::io
     Ok(complete)
 }
 
+/// The records newer than `last_seq` that the archive files hold, keyed by sequence number. `scan` returns the
+/// contents of every archive at one moment; it is called again (after `pause`) until the numbers run on from
+/// `last_seq` to the record before `first` (the start of the new active file) with no gap, or `passes` run out.
+/// Keying by number, not by file name, is what makes this safe: names shift while the writer rotates.
+fn gather(last_seq: u64, first: Option<u64>, passes: usize, mut scan: impl FnMut() -> Vec<Vec<u8>>, mut pause: impl FnMut()) -> std::collections::BTreeMap<u64, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    for _ in 0..passes {
+        for b in scan() {
+            let whole = b.iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
+            for l in b[..whole].split_inclusive(|&c| c == b'\n') {
+                if let Some(sq) = seq_of(l) { if sq > last_seq { found.entry(sq).or_insert_with(|| l.to_vec()); } }
+            }
+        }
+        let want_to = first.map_or(last_seq, |f| f.saturating_sub(1));
+        if (last_seq + 1..=want_to).all(|q| found.contains_key(&q)) { break; }
+        pause();
+    }
+    found
+}
+
 /// Print the last `last` lines of the log, then every line added after, until `stop` is set. Carries on
 /// across a rotation: the rest of the old file is printed first, then whatever rotated files hold
 /// records not printed yet (the log can rotate more than once between two polls), then the new file.
@@ -518,15 +538,14 @@ pub fn follow(path: &Path, last: usize, out: &mut dyn Write, stop: &AtomicBool, 
                 std::io::Read::read_to_end(&mut f, &mut bytes)?;
                 let whole = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
                 let first = bytes[..whole].split_inclusive(|&b| b == b'\n').next().and_then(seq_of);
-                for _ in 0..200 {
-                    let mut older: Vec<PathBuf> = archive_numbers(path).into_iter().map(|n| rotated(path, n)).collect();
-                    older.reverse();
-                    for f in older {
-                        if let Ok(b) = std::fs::read(&f) { print_newer(&b, &mut last_seq, out)?; }
-                    }
-                    if first.is_none_or(|f| last_seq + 1 >= f) { break; }
-                    std::thread::sleep(poll); // a rotation is in progress: give the writer a moment
-                }
+                // Archive names shift while the writer rotates, so a name read a moment after it was listed can
+                // be a different file. Records are therefore gathered by their sequence number from every
+                // archive, as many passes as it takes for the numbers to run on without a gap into the new
+                // file, and only then printed in order.
+                let found = gather(last_seq, first, 200, || {
+                    archive_numbers(path).into_iter().filter_map(|n| std::fs::read(rotated(path, n)).ok()).collect()
+                }, || std::thread::sleep(poll));
+                for (sq, l) in &found { out.write_all(l)?; last_seq = *sq; }
                 me = id;
                 print_newer(&bytes[..whole], &mut last_seq, out)?;
                 first_seq = first;
@@ -544,4 +563,44 @@ pub fn follow(path: &Path, last: usize, out: &mut dyn Write, stop: &AtomicBool, 
         sleep(stop);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod gather_tests {
+    use super::gather;
+
+    fn file(seqs: &[u64]) -> Vec<u8> { seqs.iter().map(|s| format!("{{\"seq\":{s}}}\n")).collect::<String>().into_bytes() }
+    fn seqs(m: &std::collections::BTreeMap<u64, Vec<u8>>) -> Vec<u64> { m.keys().copied().collect() }
+
+    #[test]
+    fn records_come_back_in_order_whatever_order_the_files_are_read_in() {
+        let m = gather(4, Some(13), 3, || vec![file(&[9, 10, 11, 12]), file(&[5, 6, 7, 8])], || {});
+        assert_eq!(seqs(&m), (5..=12).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_file_missed_because_the_names_shifted_is_found_on_the_next_pass() {
+        // pass 1: the writer rotated between the listing and the reads, so the file holding 5..8 was not seen;
+        // pass 2 sees everything. Before, the later file moved last_seq past the gap and 5..8 were lost.
+        let mut pass = 0;
+        let mut paused = 0;
+        let m = gather(4, Some(13), 5, || { pass += 1; if pass == 1 { vec![file(&[9, 10, 11, 12])] } else { vec![file(&[5, 6, 7, 8]), file(&[9, 10, 11, 12])] } }, || paused += 1);
+        assert_eq!(seqs(&m), (5..=12).collect::<Vec<_>>());
+        assert_eq!((pass, paused), (2, 1));
+    }
+
+    #[test]
+    fn it_gives_up_after_its_passes_and_returns_what_it_has() {
+        let m = gather(4, Some(13), 3, || vec![file(&[9, 10])], || {});
+        assert_eq!(seqs(&m), vec![9, 10]);
+    }
+
+    #[test]
+    fn nothing_new_and_an_empty_new_file_need_one_pass() {
+        let mut passes = 0;
+        let m = gather(4, None, 5, || { passes += 1; vec![file(&[1, 2, 3, 4])] }, || {});
+        assert!(m.is_empty() && passes == 1);
+        let m = gather(4, Some(5), 5, Vec::new, || {});
+        assert!(m.is_empty(), "the new file starts right after what was printed");
+    }
 }
