@@ -179,3 +179,21 @@ fn no_tool_result_hands_the_model_a_command_that_approves() {
         assert!(!l.contains("deskhand approvals") && !l.contains("approvals approve") && !l.contains("--watch") && !l.contains("--daemon"), "{t}");
     }
 }
+
+#[test]
+fn quit_app_and_zoom_are_held_by_ask_rules_and_say_what_they_would_do() {
+    let mut b = asking(AskRules { actions: vec!["quit_app".into(), "zoom".into()], ..Default::default() });
+    let (t, e) = tool(&mut b, "quit_app", json!({"app": "Mail"}));
+    assert!(e && t.starts_with("error: approval_required:") && t.contains("ask Mail to quit") && t.contains("unsaved work"), "{t}");
+    assert!(!b.0.platform.has_quit());
+    let (t, e) = tool(&mut b, "quit_app", json!({"app": "Mail", "dry_run": true}));
+    assert!(!e && t.contains("would ask the person for approval"), "{t}");
+    // inside run_steps it holds at the step like any other
+    let (t, e) = tool(&mut b, "run_steps", json!({"app": "Mail", "steps": [{"tool": "quit_app"}]}));
+    assert!(e && t.contains("1. quit_app: FAILED") && t.contains("approval_required"), "{t}");
+    let (t, e) = tool(&mut b, "zoom", json!({"app": "Mail", "x": 0, "y": 0, "w": 40, "h": 40}));
+    assert!(e && t.starts_with("error: approval_required:") && t.contains("close-up picture"), "{t}");
+    approve(&mut b, &id_in(&t));
+    let (t, _) = tool(&mut b, "zoom", json!({"app": "Mail", "x": 0, "y": 0, "w": 40, "h": 40}));
+    assert!(!t.starts_with("error: approval_required"), "{t}");
+}

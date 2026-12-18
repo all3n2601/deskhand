@@ -40,6 +40,7 @@ impl<P: Platform> Api for Rig<P> {
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Api::diagnostics(&mut self.engine) }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Api::metrics(&mut self.engine) }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { Api::apps(&mut self.engine) }
+    fn app_infos(&mut self) -> Result<Vec<deskhand_core::AppInfo>, ErrorCode> { Api::app_infos(&mut self.engine) }
     fn capability(&mut self, req: &Capability) -> Result<CapResult, ErrorCode> { Api::capability(&mut self.engine, req) }
     fn set_approval_id(&mut self, id: Option<String>) { Api::set_approval_id(&mut self.engine, id) }
     fn approval_notice(&mut self) -> Option<deskhand_core::ApprovalNotice> { Api::approval_notice(&mut self.engine) }

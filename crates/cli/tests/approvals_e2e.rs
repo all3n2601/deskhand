@@ -184,6 +184,24 @@ fn approving_without_a_terminal_needs_yes_and_prints_what_is_approved() {
 }
 
 #[test]
+fn json_output_is_one_json_document_and_nothing_else() {
+    let d = Daemon::start(&["--ask", "TextEdit"]);
+    let mut keep = d.watcher("20");
+    let mut agent = d.agent();
+    assert_eq!(act_when_asked(&mut agent, &append("one")), ErrorCode::ApprovalRequired);
+    let id = agent.approval_notice().unwrap().id;
+    let (ok, out, err) = d.cli(&["approvals", "approve", &id, "--yes", "--json"]);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("stdout is not one JSON document ({e}): {out:?}"));
+    assert_eq!((v["id"].as_str(), v["state"].as_str()), (Some(id.as_str()), Some("approved")));
+    assert!(err.contains("append 3 characters"), "the summary that was approved went to stderr: {err}");
+    let (ok, out, _) = d.cli(&["approvals", "list", "--json"]);
+    assert!(ok && serde_json::from_str::<serde_json::Value>(out.trim()).is_ok(), "{out}");
+    let _ = keep.kill();
+    let _ = keep.wait();
+}
+
+#[test]
 fn a_bad_policy_file_stops_the_daemon_and_a_good_one_asks() {
     let dir = std::env::temp_dir();
     let bad = dir.join(format!("dh-appr-bad-{}.json", std::process::id()));

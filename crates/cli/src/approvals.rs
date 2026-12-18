@@ -70,6 +70,12 @@ pub fn confirm_approval(v: &ApprovalView, tty: bool, yes: bool, input: &mut dyn 
     Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
 }
 
+/// `confirm_approval`, with a person's no turned into an error, so the command exits non-zero: a script must be able to tell
+/// that nothing was approved.
+pub fn require_approval(v: &ApprovalView, tty: bool, yes: bool, input: &mut dyn std::io::BufRead, out: &mut dyn Write, now: u64) -> Result<(), String> {
+    if confirm_approval(v, tty, yes, input, out, now)? { Ok(()) } else { Err(format!("not approved: {} is still waiting", one_line(&v.id))) }
+}
+
 pub fn run(cli: &Cli, op: &ApprovalsOp, socket: &std::path::Path, out: &mut dyn Write) -> Result<(), String> {
     let mut c = Client::connect_bare(socket).map_err(|e| format!("{e} (is `deskhand daemon` running at {}?)", socket.display()))?;
     let w = |e: std::io::Error| e.to_string();
@@ -98,10 +104,9 @@ pub fn run(cli: &Cli, op: &ApprovalsOp, socket: &std::path::Path, out: &mut dyn 
                 }
                 let stdin = std::io::stdin();
                 let tty = std::io::IsTerminal::is_terminal(&stdin);
-                if !confirm_approval(v, tty, cli.yes, &mut stdin.lock(), out, now_ms())? {
-                    writeln!(out, "not approved").map_err(w)?;
-                    return Ok(());
-                }
+                // with --json, stdout is one JSON document and nothing else: what is being approved goes to stderr
+                if cli.json { require_approval(v, tty, cli.yes, &mut stdin.lock(), &mut std::io::stderr(), now_ms())?; }
+                else { require_approval(v, tty, cli.yes, &mut stdin.lock(), out, now_ms())?; }
             }
             let v = c.approvals_decide(id, approve, CLIENT).map_err(explain)?;
             if cli.json {
@@ -162,6 +167,14 @@ mod tests {
         assert_eq!((v["id"].as_str(), v["state"].as_str()), (Some("ap-1-abcdef"), Some("pending")));
         let e = watch(|_| Err(ErrorCode::Unavailable), &mut Vec::new(), false, None, None, Duration::ZERO).unwrap_err();
         assert!(e.contains("could not be reached"), "{e}");
+    }
+
+    #[test]
+    fn a_no_at_the_prompt_is_an_error_so_the_command_exits_non_zero() {
+        let v = view(3, "press [0.4] AXButton \"Send\" in Mail");
+        let e = require_approval(&v, true, false, &mut "n\n".as_bytes(), &mut Vec::new(), 0).unwrap_err();
+        assert!(e.contains("not approved") && e.contains("ap-3-abcdef"), "{e}");
+        assert!(require_approval(&v, true, false, &mut "y\n".as_bytes(), &mut Vec::new(), 0).is_ok());
     }
 
     #[test]

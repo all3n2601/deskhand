@@ -17,7 +17,7 @@
 //!
 //! Nobody to ask means no. If no approver is connected a new request is refused (`approval_denied`) instead of
 //! being parked where nobody will see it: `ask` fails closed.
-use crate::{quote, shown, token, Action, Capability, ElementId, ErrorCode, Node, Pointer};
+use crate::{quote, shown, token, Action, Capability, ElementId, ErrorCode, Node, Pointer, Spot};
 use serde::{Deserialize, Serialize};
 
 /// How long a request waits for a person, and how long an approval stays usable once it is granted.
@@ -194,6 +194,8 @@ impl Approvals {
                     Resolution::Proceed(v)
                 }
                 ApprovalState::Pending => Resolution::Wait(view),
+                // a denial stands for its window; naming it after that is naming something that has lapsed
+                ApprovalState::Denied if now >= view.expires_ms => Resolution::Expired(view),
                 ApprovalState::Denied => Resolution::Denied(view),
                 ApprovalState::Expired => Resolution::Expired(view),
                 ApprovalState::Used => Resolution::Refused(format!("approval {} was already used for one action: an approval is good for one use", token(&view.id))),
@@ -307,6 +309,7 @@ pub fn kind_of(action: &Action) -> &'static str {
         Action::Key(_) => "press_key",
         Action::Launch { .. } => "launch_app",
         Action::Activate => "activate_app",
+        Action::Quit => "quit_app",
         Action::Menu { .. } => "menu_action",
         Action::Undo => "undo",
         Action::Pointer(Pointer::Click { .. }) => "click_at",
@@ -323,6 +326,7 @@ pub fn capability_kind(req: &Capability) -> Option<&'static str> {
     use crate::BrowserOp;
     match req {
         Capability::ClipboardWrite { .. } => Some("clipboard_write"),
+        Capability::Zoom { .. } => Some("zoom"),
         Capability::Browser { op: BrowserOp::OpenTab { .. }, .. } => Some("browser_open_tab"),
         Capability::Browser { op: BrowserOp::SelectTab { .. }, .. } => Some("browser_select_tab"),
         Capability::Browser { op: BrowserOp::Navigate { .. }, .. } => Some("browser_navigate"),
@@ -343,6 +347,7 @@ fn canonical_action(action: &Action) -> String {
         Action::Key(k) => format!("press_key\x1f{k}"),
         Action::Launch { activate } => format!("launch_app\x1f{activate}"),
         Action::Activate => "activate_app".into(),
+        Action::Quit => "quit_app".into(),
         Action::Menu { path } => format!("menu_action\x1f{}", path.join("\x1e")),
         Action::Undo => "undo".into(),
         Action::Pointer(p) => format!("pointer\x1f{}", args(&p.args())),
@@ -361,6 +366,9 @@ pub fn action_hash(session: &str, app: &str, action: &Action, target: Option<&st
 pub fn capability_hash(session: &str, req: &Capability, target: Option<&str>) -> String {
     hash_parts(session, req.app().unwrap_or(""), &format!("capability\x1f{}", serde_json::to_string(req).unwrap_or_default()), target)
 }
+
+/// What an approval to keep working in tabs on a host is bound to (see `Engine::tab_guard`).
+pub fn host_hash(session: &str, app: &str, host: &str) -> String { hash_parts(session, app, "tab-host", Some(host)) }
 
 fn hash_parts(session: &str, app: &str, canonical: &str, target: Option<&str>) -> String {
     let mut buf = String::new();
@@ -385,19 +393,44 @@ pub fn element_ids(action: &Action) -> Vec<String> {
 /// `role title` of a node, one line, for the hash. Not shown to anyone.
 pub fn node_fingerprint(n: &Node) -> String { format!("{}\x1f{}", n.role, n.title) }
 
-/// What an element was, with where it sat: the role and title of every ancestor from the app down, then its own.
-/// What an approval for an element is bound to, and what is checked again when it is used. `None` when there is no
-/// such element in `tree`.
+/// Whether a role is a dialog, a sheet or a popover: a title that says what the person is being asked.
+fn dialog_like(role: &str) -> bool {
+    let r = role.to_ascii_lowercase();
+    r.contains("sheet") || r.contains("dialog") || r.contains("popover")
+}
+
+/// What an element was, with where it sat: its role and title, which of the elements of that role under the same parent
+/// it is (so two untitled rows cannot be swapped), the ROLES of everything above it, and the title of any dialog, sheet
+/// or popover above it. What an approval for an element is bound to, and what is checked again when it is used.
+/// A window's own title is left out on purpose: it follows the document, the unread count and the clock ("Inbox (3)"),
+/// and binding to it would burn approvals for nothing. The cost is stated in docs/trust.md: renaming a window does not
+/// change the element, and an element whose meaning changes while its role, title and place do not is not noticed.
+/// `None` when there is no such element in `tree`.
 pub fn chain_fingerprint(tree: &Node, id: &str) -> Option<String> {
     let node = tree.find_by_id(id)?;
     let segs: Vec<&str> = if id.is_empty() { vec![] } else { id.split('.').collect() };
     let mut parts = vec![];
+    let mut parent = tree;
     for n in 0..segs.len() {
         let above = if n == 0 { tree } else { tree.find_by_id(&segs[..n].join("."))? };
-        parts.push(node_fingerprint(above));
+        parts.push(if dialog_like(&above.role) { format!("{}\x1f{}", above.role, above.title) } else { above.role.clone() });
+        parent = above;
     }
-    parts.push(node_fingerprint(node));
+    let index = if segs.is_empty() { 0 } else { parent.children.iter().filter(|c| c.role == node.role).position(|c| c.id == node.id).unwrap_or(usize::MAX) };
+    parts.push(format!("{}\x1f{}\x1f#{index}", node.role, node.title));
     Some(parts.join("\x1e"))
+}
+
+/// An element id for a person to read: bare when it is plain, quoted and cut (with its length) when it is not.
+pub fn id_text(id: &str) -> String {
+    let n = id.chars().count();
+    if n > 64 { head_quoted(id, 64) } else { token(id) }
+}
+
+/// An app's name for a person to read, with the whole length when it is long.
+pub fn app_words(app: &str) -> String {
+    let n = app.chars().count();
+    if n > 60 { head_quoted(app, 60) } else { shown(app) }
 }
 
 /// The first `max` characters of `s` quoted, and, when it was longer, an ellipsis OUTSIDE the quotes and how much there was.
@@ -431,30 +464,73 @@ fn text_words(t: &str, hide: bool) -> String {
     format!("{n} characters (the first {TEXT_CHARS} are: {}…)", quote(&t.chars().take(TEXT_CHARS).collect::<String>()))
 }
 
-/// Exactly what would happen, for the person who is asked. `target` is the labelled element the action names (as the
-/// agent last read it), if the engine knows it; `secret` says that element looks like a password field.
-pub fn describe_for_person(app: &str, action: &Action, target: Option<&str>, secret: bool) -> String {
-    let app_s = shown(app);
-    let el = |id: &str| target.map(String::from).unwrap_or_else(|| format!("element {} (not read through deskhand, so its label is unknown)", token(id)));
-    match action {
+/// What `describe_for_person` needs besides the action.
+#[derive(Default)]
+pub struct Ctx<'a> {
+    /// How each element the action names reads, in the order `element_ids` gives them (`None`: not known).
+    pub labels: &'a [Option<String>],
+    /// The first element looks like a password field (or, for a key, one is on screen).
+    pub secret: bool,
+    /// The id the agent used, when self-heal re-aimed the action at another element.
+    pub healed_from: Option<&'a str>,
+    /// This write is an undo putting a value back.
+    pub undoing: bool,
+}
+
+fn pointer_words(p: &Pointer, labels: &[Option<String>]) -> String {
+    let mut ix = 0usize;
+    let mut place = |s: &Spot| -> String {
+        match s {
+            Spot::Point { x, y } => format!("the point ({x}, {y})"),
+            Spot::Element(ElementId(id)) | Spot::Anchor(crate::Anchor { id: ElementId(id), .. }) => {
+                let l = labels.get(ix).cloned().flatten();
+                ix += 1;
+                let what = l.unwrap_or_else(|| format!("element {} (not read through deskhand, so its label is unknown)", id_text(id)));
+                match s { Spot::Anchor(a) => format!("{what}, at {}%,{}% of it", a.rx() * 100.0, a.ry() * 100.0), _ => format!("the centre of {what}") }
+            }
+        }
+    };
+    match p {
+        Pointer::Click { at, button, count } => format!("{} {} click on {}", count, if matches!(button, crate::Button::Right) { "right" } else { "left" }, place(at)),
+        Pointer::Hover { at } => format!("hover over {}", place(at)),
+        Pointer::Scroll { at, dx, dy, .. } => format!("scroll over {} by dx {dx}, dy {dy}", place(at)),
+        Pointer::Drag { from, to } => { let a = place(from); let b = place(to); format!("press at {a}, drag, and release at {b}") }
+    }
+}
+
+/// Exactly what would happen, for the person who is asked (see `Ctx`).
+pub fn describe_for_person(app: &str, action: &Action, c: &Ctx) -> String {
+    let app_s = app_words(app);
+    let el = |id: &str| c.labels.first().cloned().flatten().unwrap_or_else(|| format!("element {} (not read through deskhand, so its label is unknown)", id_text(id)));
+    let mut s = match action {
         Action::Click(ElementId(i)) => format!("press {} in {app_s}", el(i)),
-        Action::AppendText(ElementId(i), t) => format!("append {} to {} in {app_s}", text_words(t, secret), el(i)),
-        Action::SetValue(ElementId(i), t) => format!("replace the whole value of {} in {app_s} with {}", el(i), text_words(t, secret)),
+        Action::AppendText(ElementId(i), t) => format!("append {} to {} in {app_s}", text_words(t, c.secret), el(i)),
+        Action::SetValue(ElementId(i), t) if c.undoing => format!("undo the last change this session made to {} in {app_s}: put back a value of {}", el(i), text_words(t, c.secret)),
+        Action::SetValue(ElementId(i), t) => format!("replace the whole value of {} in {app_s} with {}", el(i), text_words(t, c.secret)),
         Action::Perform(ElementId(i), v) => format!("perform {} on {} in {app_s}", v.label(), el(i)),
         Action::TypeText(t) => format!("type {} at the caret in {app_s}", text_words(t, false)),
         Action::TypeSecret { name } => format!("type the secret {} at the caret in {app_s} (the value is never shown, here or to the agent)", quote(name)),
-        Action::Key(_) => format!("send {} to {app_s}", crate::hub::describe(action)),
+        Action::Key(k) => {
+            let n = k.chars().count();
+            if crate::parse_chord(k).is_some() && n > 1 { format!("send the key {} to {app_s}", quote(k)) }
+            else if n == 1 && !c.secret { format!("send the single key {} to {app_s}", quote(k)) }
+            else if n == 1 { format!("send a single key to {app_s} (not shown: a password field is on screen)") }
+            else { format!("send {n} characters as keys to {app_s} (not shown)") }
+        }
         Action::Launch { activate } => format!("launch {app_s}{}", if *activate { " and bring it to the front" } else { "" }),
         Action::Activate => format!("bring {app_s} to the front"),
+        Action::Quit => format!("ask {app_s} to quit: unsaved work in it can be lost, and deskhand does not answer a save sheet"),
         Action::Menu { path } => {
             let cut = path.iter().any(|t| t.chars().count() > MENU_ITEM_CHARS);
             let items = path.iter().map(|t| t.chars().take(MENU_ITEM_CHARS).collect::<String>()).collect::<Vec<_>>().join(" > ");
             format!("choose the menu item {}{} in {app_s}", quote(&items), if cut { format!("… (an item is longer than {MENU_ITEM_CHARS} characters; only its first {MENU_ITEM_CHARS} are shown)") } else { String::new() })
         }
         Action::Undo => format!("undo the last change this session made in {app_s}"),
-        Action::Window { id, op, .. } => format!("{} {} in {app_s}", op.describe(), target.map(String::from).unwrap_or_else(|| format!("window {} (not listed through deskhand, so its title is unknown)", token(id)))),
-        Action::Pointer(_) => format!("{} in {app_s}{}", crate::hub::describe(action), target.map(|t| format!(" (aimed at {t})")).unwrap_or_default()),
-    }
+        Action::Window { id, op, .. } => format!("{} {} in {app_s}", op.describe(), c.labels.first().cloned().flatten().unwrap_or_else(|| format!("window {} (not listed through deskhand, so its title is unknown)", id_text(id)))),
+        Action::Pointer(p) => format!("{} in {app_s}", pointer_words(p, c.labels)),
+    };
+    if let Some(h) = c.healed_from { s.push_str(&format!(" [you named element {}, which has moved: this is the element that is there now]", id_text(h))); }
+    s
 }
 
 /// `tab`: what the tab a select names is (its title and the host it is on), when the engine could list it.
@@ -462,7 +538,8 @@ pub fn describe_capability_for_person(req: &Capability, tab: Option<&str>) -> St
     match req {
         Capability::ClipboardWrite { text } => format!("replace the clipboard with {}", text_words(text, false)),
         Capability::Browser { app, op: crate::BrowserOp::SelectTab { tab: id } } => format!("take over browser tab {id} in {}: {}", shown(app), tab.unwrap_or("what it shows is not known here")),
-        Capability::Browser { app, op } => format!("{} in {}", op.describe(), shown(app)),
+        Capability::Browser { app, op } => format!("{} in {}", op.describe(), app_words(app)),
+        Capability::Zoom { app, x, y, w, h, .. } => format!("take a close-up picture of the region ({x}, {y}) {w}x{h} of {}'s window (what is on screen there, passwords it shows included)", app_words(app)),
         other => other.describe(),
     }
 }
@@ -599,15 +676,15 @@ mod tests {
 
     #[test]
     fn what_the_person_reads_shows_the_text_but_never_a_password_or_a_secret() {
-        let t = describe_for_person("Mail", &Action::TypeText("hello".into()), None, false);
+        let t = describe_for_person("Mail", &Action::TypeText("hello".into()), &Ctx::default());
         assert!(t.contains("5 characters") && t.contains("\"hello\""), "{t}");
-        let p = describe_for_person("Login", &Action::SetValue(ElementId("0.2".into()), "hunter2".into()), Some("[0.2] AXSecureTextField"), true);
+        let p = describe_for_person("Login", &Action::SetValue(ElementId("0.2".into()), "hunter2".into()), &Ctx { labels: &[Some("[0.2] AXSecureTextField".into())], secret: true, ..Default::default() });
         assert!(p.contains("7 characters") && !p.contains("hunter2"), "{p}");
-        let s = describe_for_person("Safari", &Action::TypeSecret { name: "github".into() }, None, false);
+        let s = describe_for_person("Safari", &Action::TypeSecret { name: "github".into() }, &Ctx::default());
         assert!(s.contains("\"github\"") && s.contains("never shown"), "{s}");
-        let long = describe_for_person("Mail", &Action::TypeText("y".repeat(1000)), None, false);
+        let long = describe_for_person("Mail", &Action::TypeText("y".repeat(1000)), &Ctx::default());
         assert!(long.contains("1000 characters") && long.len() < 300, "cut: {}", long.len());
-        let u = describe_for_person("Mail", &Action::Click(ElementId("0.9".into())), None, false);
+        let u = describe_for_person("Mail", &Action::Click(ElementId("0.9".into())), &Ctx::default());
         assert!(u.contains("label is unknown"), "{u}");
     }
 

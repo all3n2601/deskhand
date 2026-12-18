@@ -34,6 +34,7 @@ fn every_action() -> Vec<(&'static str, Action)> {
     vec![
         ("launch", Action::Launch { activate: false }),
         ("activate", Action::Activate),
+        ("quit", Action::Quit), // zoom and quit_app
         ("type_text", type_text("x")),
         ("press_key", Action::Key("return".into())),
         ("menu", Action::Menu { path: vec!["File".into(), "Save".into()] }),
@@ -138,12 +139,14 @@ fn which_reads_taint_a_session() {
         ("versioned read", Box::new(|e| { e.tree_read("Mail", false, None).unwrap(); }), true),
         ("delta read", Box::new(|e| { e.tree_read("Mail", false, None).unwrap(); e.tree_read("Mail", false, Some(Base::Latest)).unwrap(); }), true),
         ("screenshot", Box::new(|e| { e.capability(&Capability::Screenshot { app: "Mail".into(), max_side: None }).unwrap(); }), true),
+        ("zoom", Box::new(|e| { e.capability(&Capability::Zoom { app: "Mail".into(), x: 0.0, y: 0.0, w: 100.0, h: 100.0, max_side: None }).unwrap(); }), true),
         ("menu list", Box::new(|e| { let _ = e.capability(&Capability::MenuList { app: "Mail".into(), path: vec![] }); }), true),
         ("clipboard read", Box::new(|e| { e.capability(&Capability::ClipboardRead).unwrap(); }), true),
         ("a watch (events carry values)", Box::new(|e| e.note_events_read("Mail")), true),
         ("a read of a neutral app", Box::new(|e| { e.tree("TextEdit").unwrap(); }), false),
         ("a screenshot of a neutral app", Box::new(|e| { e.capability(&Capability::Screenshot { app: "TextEdit".into(), max_side: None }).unwrap(); }), false),
         ("the list of apps", Box::new(|e| { e.apps().unwrap(); }), false),
+        ("the list of apps with details", Box::new(|e| { e.app_infos().unwrap(); }), false),
         ("a read of an app that is not there", Box::new(|e| assert_eq!(e.tree("Safari2").unwrap_err(), ErrorCode::NotFound)), false),
         ("a plan that names an element (its label is the app's text)", Box::new(|e| { e.plan("Mail", &click("0.2")).unwrap(); }), true),
         ("a plan that names no element", Box::new(|e| { e.plan("Mail", &type_text("x")).unwrap(); }), false),
@@ -163,6 +166,7 @@ fn a_read_that_failed_or_was_blocked_showed_nothing_and_taints_nothing() {
     let mut e = Engine::new(desk(), Policy::deny(vec!["Mail".into()])).with_taint(taint(TaintMode::Enforce));
     assert_eq!(e.tree("Mail").unwrap_err(), ErrorCode::PolicyBlocked);
     assert_eq!(e.capability(&Capability::Screenshot { app: "Mail".into(), max_side: None }).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert_eq!(e.capability(&Capability::Zoom { app: "Mail".into(), x: 0.0, y: 0.0, w: 100.0, h: 100.0, max_side: None }).unwrap_err(), ErrorCode::PolicyBlocked);
     assert!(e.act("Terminal", &type_text("x")).is_ok());
     // over a read budget: refused before anything was read
     let mut b = Engine::new(desk(), Policy::deny(vec![])).with_taint(taint(TaintMode::Enforce))

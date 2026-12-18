@@ -113,7 +113,8 @@ impl Client {
         });
         let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new(), target: None, broken: false, reconnected: false, refs: Default::default(), read_since_reconnect: HashSet::new(), last_detail: None, last_approval: None, approval_id: None };
         c.call("hello", json!({"protocol_version": PROTOCOL_VERSION}))?;
-        if session { c.call("session.open", json!({"name": name, "allow": allow, "deny": deny}))?; }
+        // the client's own pid goes with the session so a quit never takes the app that runs this process (zoom and quit_app)
+        if session { c.call("session.open", json!({"name": name, "allow": allow, "deny": deny, "pid": std::process::id()}))?; }
         Ok(c)
     }
 
@@ -264,7 +265,7 @@ fn names_element(action: &Action) -> bool {
     match action {
         Action::Click(_) | Action::AppendText(..) | Action::SetValue(..) | Action::Perform(..) | Action::Window { .. } => true, // wave3/windows: a window id is a position too
         Action::Pointer(p) => p.spots().iter().any(|s| matches!(s, deskhand_core::Spot::Element(_))),
-        Action::TypeText(_) | Action::Key(_) | Action::TypeSecret { .. } | Action::Launch { .. } | Action::Activate | Action::Menu { .. } | Action::Undo => false,
+        Action::TypeText(_) | Action::Key(_) | Action::TypeSecret { .. } | Action::Launch { .. } | Action::Activate | Action::Quit | Action::Menu { .. } | Action::Undo => false,
     }
 }
 
@@ -315,6 +316,7 @@ impl Api for Client {
     /// Takes the lease on first use and retakes it once if it expired. The lease
     /// is held until `release` or until this client disconnects.
     fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
+        let approval_id = self.approval_id.take(); // for this call only, whether or not it gets as far as the daemon
         if self.broken { self.reconnect()?; } // so the check below sees the new session, not the dead one
         // the connection was re-made: an id from before it means nothing now, so the app must be read again.
         // An action that names no element (a launch, a key, a menu choice, a click at a point) has no id to be stale.
@@ -325,7 +327,7 @@ impl Api for Client {
             self.lease(app, None)?;
         }
         let mut params = json!({"app": app, "action": wire_action(action)});
-        if let Some(id) = self.approval_id.take() { params["approval_id"] = json!(id); }
+        if let Some(id) = approval_id { params["approval_id"] = json!(id); }
         match self.typed("act", params.clone()) {
             Err(ErrorCode::NoLease) => {
                 self.held.remove(app);
@@ -377,6 +379,14 @@ impl Api for Client {
 
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { self.typed("metrics", Value::Null) }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { self.typed("apps", Value::Null) }
+    /// An older daemon has no `app_infos`: it answers a method it does not know as `unsupported`, and the names it
+    /// does list are then all that is known.
+    fn app_infos(&mut self) -> Result<Vec<deskhand_core::AppInfo>, ErrorCode> {
+        match self.typed("app_infos", Value::Null) {
+            Err(ErrorCode::Unsupported) => Ok(self.apps()?.into_iter().map(deskhand_core::AppInfo::named).collect()),
+            other => other,
+        }
+    }
     fn capability(&mut self, req: &deskhand_core::Capability) -> Result<deskhand_core::CapResult, ErrorCode> {
         let mut params = serde_json::to_value(req).map_err(|_| ErrorCode::InvalidInput)?;
         if let Some(id) = self.approval_id.take() { params["approval_id"] = json!(id); }

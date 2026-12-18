@@ -52,6 +52,7 @@ impl<B: Backend> Api for Legacy<B> {
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { self.inner.diagnostics() }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { self.inner.metrics() }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { self.inner.apps() }
+    fn app_infos(&mut self) -> Result<Vec<deskhand_core::AppInfo>, ErrorCode> { self.inner.app_infos() }
     fn capability(&mut self, r: &Capability) -> Result<CapResult, ErrorCode> { self.inner.capability(r) }
     fn resume(&mut self) -> Result<(), ErrorCode> { self.inner.resume() }
     fn error_detail(&mut self) -> Option<String> { self.inner.error_detail() }
@@ -86,6 +87,7 @@ impl<P: Platform> Api for Local<P> {
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Ok(self.0.diagnostics_now()) }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Ok(self.0.metrics_now()) }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { self.0.apps() }
+    fn app_infos(&mut self) -> Result<Vec<deskhand_core::AppInfo>, ErrorCode> { self.0.app_infos() }
     fn capability(&mut self, r: &Capability) -> Result<CapResult, ErrorCode> { self.0.capability(r) }
     fn resume(&mut self) -> Result<(), ErrorCode> { self.0.resume(); Ok(()) }
     fn error_detail(&mut self) -> Option<String> { self.0.take_detail() }

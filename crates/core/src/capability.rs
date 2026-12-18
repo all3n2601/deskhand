@@ -4,7 +4,7 @@
 use crate::snippet;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Capability {
     ClipboardRead,
@@ -12,6 +12,10 @@ pub enum Capability {
     /// The main window of `app`, captured on its own (what is in front of it, or behind it, is not in the
     /// picture), scaled so its longer side is at most `max_side` pixels.
     Screenshot { app: String, max_side: Option<u32> },
+    /// One rectangle of the main window of `app` (see `zoom`), cut from a picture of the window taken at its own
+    /// resolution and shrunk only if its longer side passes `max_side` pixels. `x`, `y`, `w`, `h` are in window
+    /// points, from the window's top-left corner. A read of the app, exactly like a screenshot.
+    Zoom { app: String, x: f64, y: f64, w: f64, h: f64, max_side: Option<u32> },
     /// The text in the main window of `app`, read from its picture (see `ocr`): each piece with where it is.
     /// A read of the app, like a screenshot (it shows whatever is in the window); the policy applies, the
     /// answer counts against the read budget and as reading the app for the taint guard.
@@ -33,7 +37,7 @@ pub enum Capability {
 impl Capability {
     /// The app a request is about, for the policy; the clipboard belongs to no app.
     pub fn app(&self) -> Option<&str> {
-        match self { Capability::Screenshot { app, .. } | Capability::Ocr { app } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } => Some(app), _ => None }
+        match self { Capability::Screenshot { app, .. } | Capability::Zoom { app, .. } | Capability::Ocr { app } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } => Some(app), _ => None }
     }
 
     /// A line for the audit log. Never the text itself.
@@ -42,6 +46,7 @@ impl Capability {
             Capability::ClipboardRead => "clipboard_read".into(),
             Capability::ClipboardWrite { text } => format!("clipboard_write ({} chars)", text.chars().count()),
             Capability::Screenshot { max_side, .. } => format!("screenshot (max side {})", max_side.map_or("default".to_string(), |m| m.to_string())),
+            Capability::Zoom { x, y, w, h, .. } => format!("zoom ({},{} {}x{})", pt(*x), pt(*y), pt(*w), pt(*h)),
             Capability::Ocr { .. } => "ocr".into(),
             Capability::Browser { op, .. } => format!("browser {}", op.describe()),
             Capability::Windows { .. } => "list_windows".into(), // wave3/windows
@@ -49,6 +54,10 @@ impl Capability {
         }
     }
 }
+
+/// A number of points for the audit line: whole, bounded, and never longer than it should be (a request with
+/// nonsense numbers is written down before anything has judged it).
+fn pt(v: f64) -> String { if v.is_finite() { format!("{:.0}", v.clamp(-1.0e9, 1.0e9)) } else { "?".into() } }
 
 /// A picture of a window, with what is needed to turn a position in it back into a screen position:
 /// `origin` is the window's top-left corner and `width_pt`/`height_pt` its size in screen points (the unit

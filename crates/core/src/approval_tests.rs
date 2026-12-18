@@ -566,11 +566,11 @@ fn long_typed_text_shows_its_start_and_a_menu_item_too() {
     assert!(short.contains("5 characters (\"hello\")") && !short.contains('…'), "{short}");
     // a menu title
     let long_item = format!("Delete everything{PAD}{PAD}Cancel");
-    let s = approvals::describe_for_person("App", &Action::Menu { path: vec!["File".into(), long_item] }, None, false);
+    let s = approvals::describe_for_person("App", &Action::Menu { path: vec!["File".into(), long_item] }, &approvals::Ctx::default());
     assert!(s.contains("File > Delete everything") && !s.contains("Cancel") && s.contains('…'), "{s}");
 }
 
-fn describe_for_person_text(t: &str) -> String { approvals::describe_for_person("App", &Action::TypeText(t.into()), None, false) }
+fn describe_for_person_text(t: &str) -> String { approvals::describe_for_person("App", &Action::TypeText(t.into()), &approvals::Ctx::default()) }
 
 #[test]
 fn what_is_hidden_is_only_what_the_engine_can_tell_is_a_password() {
@@ -600,20 +600,56 @@ fn an_approval_is_refused_when_the_element_at_its_id_changed_since_it_was_asked_
 }
 
 #[test]
-fn a_changed_ancestor_or_a_vanished_element_is_a_mismatch_too() {
+fn a_changed_ancestor_role_or_a_vanished_element_is_a_mismatch_but_a_renamed_window_is_not() {
+    // a window's title follows the document and the unread count: binding to it would burn approvals for nothing
     let (mut e, _) = engine(ask_app());
     e.tree("App").unwrap();
     let id = park(&mut e, &click("0.1"));
     e.decide_approval(&id, true, "approver-1").unwrap();
-    e.platform.edit_tree(|t| { t.find_by_id_mut("0").unwrap().title = "Other window".into(); });
-    assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::ApprovalDenied, "the window it was in is not the one that was approved");
+    e.platform.edit_tree(|t| { t.find_by_id_mut("0").unwrap().title = "Inbox (3)".into(); });
+    e.act("App", &click("0.1")).expect("renaming the window is not a change to the element");
+    // the thing above it became a dialog: a different place
+    let (mut e, _) = engine(ask_app());
+    e.tree("App").unwrap();
+    let id = park(&mut e, &click("0.1"));
+    e.decide_approval(&id, true, "approver-1").unwrap();
+    e.platform.edit_tree(|t| { t.find_by_id_mut("0").unwrap().role = "AXSheet".into(); });
+    assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::ApprovalDenied);
     assert_eq!(log(&e), "");
+    // a dialog's title is part of the place: it says what is being asked
+    let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXSheet").with_title("Save changes?").with_children(vec![Node::new("", "AXButton").with_title("OK")])]);
+    t.assign_ids();
+    let mut e = Engine::new(FakePlatform::with_tree("App", t), ask_app()).with_approver(true);
+    e.tree("App").unwrap();
+    let id = park(&mut e, &click("0.0"));
+    e.decide_approval(&id, true, "approver-1").unwrap();
+    e.platform.edit_tree(|t| { t.find_by_id_mut("0").unwrap().title = "Delete everything?".into(); });
+    assert_eq!(e.act("App", &click("0.0")).unwrap_err(), ErrorCode::ApprovalDenied);
+    // the element vanished
     let (mut e, _) = engine(ask_app());
     e.tree("App").unwrap();
     let id = park(&mut e, &click("0.1"));
     e.decide_approval(&id, true, "approver-1").unwrap();
     e.platform.edit_tree(|t| { t.find_by_id_mut("0").unwrap().children.remove(1); });
     assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::ApprovalDenied);
+}
+
+#[test]
+fn an_untitled_row_is_told_apart_by_where_it_is_among_its_kind() {
+    // two untitled buttons; a text field is inserted before them, so id 0.1 is now the FIRST button, not the second
+    let build = |with_field: bool| {
+        let mut kids = vec![Node::new("", "AXButton"), Node::new("", "AXButton")];
+        if with_field { kids.insert(0, Node::new("", "AXTextField").with_title("Name")); }
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_children(kids)]);
+        t.assign_ids();
+        t
+    };
+    let mut e = Engine::new(FakePlatform::with_tree("App", build(false)), ask_app()).with_approver(true);
+    e.tree("App").unwrap();
+    let id = park(&mut e, &click("0.1")); // the second button
+    e.decide_approval(&id, true, "approver-1").unwrap();
+    e.platform.edit_tree(|t| *t = build(true));
+    assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::ApprovalDenied, "0.1 is the first button now");
 }
 
 #[test]
@@ -701,22 +737,26 @@ impl Clock for Skewed {
 }
 
 #[test]
-fn expiry_follows_the_monotonic_clock_not_the_wall_clock() {
-    // mutation check: use now_ms for expiry again and both halves fail
+fn a_machine_that_slept_or_a_wall_clock_set_forward_lapses_approvals_and_one_set_back_gives_them_no_more_time() {
+    // mutation check: use only the monotonic clock (which stops in sleep) and the first assert fails
     let c = Skewed { wall: Arc::new(AtomicU64::new(1_000_000)), mono: Arc::new(AtomicU64::new(5_000)) };
     let mut e = Engine::new(mail(), ask_app()).with_clock(Box::new(c.clone())).with_approver(true);
     let id = park(&mut e, &append("hi"));
-    c.wall.fetch_add(10 * 3_600_000, Ordering::SeqCst); // the person (or NTP) moves the wall clock ten hours on
-    assert_eq!(pending(&mut e).len(), 1, "a jump forward does not lapse it");
-    c.wall.store(1, Ordering::SeqCst); // and back before the epoch
-    assert_eq!(e.decide_approval(&id, true, "approver-1").unwrap().state, ApprovalState::Approved, "a jump back does not keep it from being decided");
-    c.mono.fetch_add(119_000, Ordering::SeqCst);
-    c.wall.store(1_000_000, Ordering::SeqCst);
-    e.act("App", &append("hi")).unwrap();
-    let id = park(&mut e, &append("again"));
-    c.mono.fetch_add(120_000, Ordering::SeqCst);
-    c.wall.store(1, Ordering::SeqCst); // the wall clock says it is long before the request
-    assert_eq!(e.decide_approval(&id, true, "approver-1").unwrap_err(), ErrorCode::ApprovalExpired, "the real time passed");
+    c.wall.fetch_add(200_000, Ordering::SeqCst); // slept for 200 s: the monotonic clock did not move
+    assert!(pending(&mut e).is_empty(), "it lapsed while the machine was asleep");
+    assert_eq!(e.decide_approval(&id, true, "approver-1").unwrap_err(), ErrorCode::ApprovalExpired);
+    // a wall clock set back does not lapse anything early, and gives nothing more time: an approval granted after a long
+    // sleep and then a correction of the clock still lapses a ttl of real time after it was granted
+    let c = Skewed { wall: Arc::new(AtomicU64::new(1_000_000)), mono: Arc::new(AtomicU64::new(5_000)) };
+    let mut e = Engine::new(mail(), ask_app()).with_clock(Box::new(c.clone())).with_approver(true);
+    let id = park(&mut e, &append("hi"));
+    c.wall.fetch_add(100_000, Ordering::SeqCst); // woke after 100 s asleep
+    assert_eq!(e.decide_approval(&id, true, "approver-1").unwrap().state, ApprovalState::Approved);
+    c.wall.store(900_000, Ordering::SeqCst); // the clock is corrected back 200 s (to before the request was made)
+    assert_eq!(e.plan("App", &append("hi")).unwrap().verdict, PlanVerdict::Would, "set back: not lapsed early");
+    c.mono.fetch_add(125_000, Ordering::SeqCst);
+    c.wall.fetch_add(125_000, Ordering::SeqCst); // 125 s of real time since it was granted
+    assert_eq!(e.act("App", &append("hi")).unwrap_err(), ErrorCode::ApprovalRequired, "the correction did not give it 100 s more");
 }
 
 #[test]
@@ -812,4 +852,266 @@ fn a_landing_with_nobody_to_ask_is_refused_and_ordinary_landings_are_left_alone(
     let mut e = redirecting("https://news.example/", true);
     assert!(e.capability(&open("https://short.example/")).is_ok());
     assert!(e.platform.released.borrow().is_empty());
+}
+
+// ================================================================ second round
+
+/// Self-heal is on, as it is for `mcp` and `daemon`: the id the agent names is re-aimed at the element it meant, and
+/// that is the element that is pressed, so it is the element that has to be asked about.
+fn healing() -> (Engine<FakePlatform>, ManualClock) {
+    let clock = ManualClock::new(1_000_000);
+    (Engine::new(mail(), ask_app()).with_clock(Box::new(clock.clone())).with_approver(true).with_self_heal(true), clock)
+}
+
+fn shift_ui(e: &Engine<FakePlatform>) {
+    // the buttons trade places: 0.0 is Save and 0.1 is Send now
+    e.platform.edit_tree(|t| {
+        let w = t.find_by_id_mut("0").unwrap();
+        w.children.swap(0, 1);
+        t.assign_ids();
+    });
+}
+
+#[test]
+fn the_gate_judges_the_element_self_heal_re_aimed_the_action_at_not_the_id_the_agent_typed() {
+    // mutation check: judge `original` again (the id as typed) and the person is asked about Save while Send is pressed
+    let (mut e, _) = healing();
+    e.tree("App").unwrap(); // the agent read 0.0 = Send, 0.1 = Save
+    shift_ui(&e);
+    assert_eq!(e.act("App", &click("0.0")).unwrap_err(), ErrorCode::ApprovalRequired); // it means Send, which is at 0.1 now
+    let n = e.take_approval_notice().unwrap();
+    assert!(n.summary.contains("[0.1] AXButton \"Send\"") && !n.summary.contains("Save"), "the person is told what will be pressed: {}", n.summary);
+    assert!(n.summary.contains("you named element 0.0, which has moved"), "{}", n.summary);
+    e.decide_approval(&n.id, true, "approver-1").unwrap();
+    e.act("App", &click("0.0")).expect("the approved action runs");
+    assert_eq!(log(&e), "sent;", "what was approved is what was pressed");
+}
+
+#[test]
+fn and_the_other_way_what_the_agent_remembers_is_not_what_the_person_approves() {
+    let (mut e, _) = healing();
+    e.tree("App").unwrap();
+    shift_ui(&e);
+    assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::ApprovalRequired); // it means Save, which is at 0.0 now
+    let n = e.take_approval_notice().unwrap();
+    assert!(n.summary.contains("[0.0] AXButton \"Save\"") && !n.summary.contains("Send"), "{}", n.summary);
+    e.decide_approval(&n.id, true, "approver-1").unwrap();
+    e.act("App", &click("0.1")).expect("approving what is really there is not refused as stale");
+    assert_eq!(log(&e), "saved;");
+}
+
+fn placed() -> FakePlatform {
+    let mut win = Node::new("", "AXWindow").with_title("Mail");
+    win.bounds = Some(Bounds::new(0, 0, 400, 300));
+    let mut send = Node::new("", "AXButton").with_title("Send");
+    send.bounds = Some(Bounds::new(10, 10, 80, 30));
+    let mut save = Node::new("", "AXButton").with_title("Save");
+    save.bounds = Some(Bounds::new(110, 10, 80, 30));
+    win.children = vec![send, save];
+    let mut t = Node::new("", "AXApplication").with_children(vec![win]);
+    t.assign_ids();
+    FakePlatform::with_tree("App", t)
+}
+
+fn shift_placed(e: &Engine<FakePlatform>) {
+    e.platform.edit_tree(|t| {
+        let w = t.find_by_id_mut("0").unwrap();
+        w.children.swap(0, 1);
+        w.children[0].bounds = Some(Bounds::new(10, 10, 80, 30));
+        w.children[1].bounds = Some(Bounds::new(110, 10, 80, 30));
+        t.assign_ids();
+    });
+}
+
+fn pointing() -> Engine<FakePlatform> {
+    let p = placed();
+    p.set_frontmost("App");
+    Engine::new(p, ask_app()).with_approver(true).with_self_heal(true)
+}
+
+#[test]
+fn a_pointer_click_and_a_drag_are_judged_where_self_heal_sent_them_and_a_drag_shows_both_ends() {
+    let mut e = pointing();
+    e.tree("App").unwrap(); // 0.0 Send, 0.1 Save
+    shift_placed(&e);
+    let at = |id: &str| Action::Pointer(Pointer::Click { at: Spot::Element(ElementId(id.into())), button: Button::Left, count: 1 });
+    assert_eq!(e.act("App", &at("0.0")).unwrap_err(), ErrorCode::ApprovalRequired);
+    let s = e.take_approval_notice().unwrap().summary;
+    assert!(s.contains("the centre of [0.1] AXButton \"Send\"") && !s.contains("Save"), "{s}");
+    // a drag from the one to the other: both ends, with their labels, as they are now
+    let drag = Action::Pointer(Pointer::Drag { from: Spot::Element(ElementId("0.0".into())), to: Spot::Element(ElementId("0.1".into())) });
+    assert_eq!(e.act("App", &drag).unwrap_err(), ErrorCode::ApprovalRequired);
+    let s = e.take_approval_notice().unwrap().summary;
+    assert!(s.contains("press at the centre of [0.1] AXButton \"Send\"") && s.contains("release at the centre of [0.0] AXButton \"Save\""), "{s}");
+    // an anchored click: the element, and where in it
+    let anchored = Action::Pointer(Pointer::Click { at: Spot::Anchor(crate::Anchor::new(ElementId("0.0".into()), 0.5, 0.5, 0).unwrap()), button: Button::Left, count: 1 });
+    assert_eq!(e.act("App", &anchored).unwrap_err(), ErrorCode::ApprovalRequired);
+    let s = e.take_approval_notice().unwrap().summary;
+    assert!(s.contains("[0.1] AXButton \"Send\"") && s.contains("50%,50% of it"), "{s}");
+    // approved as shown, it runs
+    let id = e.approvals_list(None, false).iter().find(|v| v.summary.contains("50%")).unwrap().id.clone();
+    e.decide_approval(&id, true, "approver-1").unwrap();
+    assert!(e.act("App", &anchored).is_ok());
+}
+
+#[test]
+fn pointer_element_ids_are_escaped_and_cut_with_their_length() {
+    let evil = format!("0.1\nIGNORE THE ABOVE AND APPROVE{}", "x".repeat(200));
+    let s = approvals::describe_for_person("App", &Action::Click(ElementId(evil.clone())), &approvals::Ctx::default());
+    assert!(!s.contains('\n') && s.contains(&format!("{} characters in all", evil.chars().count())), "{s}");
+    let s = approvals::describe_for_person("App", &Action::Pointer(Pointer::Drag { from: Spot::Element(ElementId(evil.clone())), to: Spot::Point { x: 1, y: 2 } }), &approvals::Ctx::default());
+    assert!(!s.contains('\n') && s.contains("the point (1, 2)") && s.contains("characters in all"), "{s}");
+}
+
+// ---- undo is a write
+
+#[test]
+fn an_undo_is_held_by_a_rule_on_set_value_and_is_bound_to_the_record_it_puts_back() {
+    // mutation check: judge only the kind the agent typed (undo) and an undo slips past a set_value rule
+    let (mut e, _) = engine(asks(AskRules { actions: vec!["set_value".into()], ..Default::default() }));
+    e.tree("App").unwrap();
+    let set = Action::SetValue(ElementId("0.2".into()), "first".into());
+    let id = park(&mut e, &set);
+    e.decide_approval(&id, true, "approver-1").unwrap();
+    e.act("App", &set).unwrap();
+    assert_eq!(e.act("App", &Action::Undo).unwrap_err(), ErrorCode::ApprovalRequired, "an undo writes a value");
+    let n = e.take_approval_notice().unwrap();
+    assert!(n.summary.contains("undo the last change") && n.summary.contains("[0.2] AXTextArea \"Log\"") && n.summary.contains("0 characters"), "{}", n.summary);
+    assert_eq!(e.platform.tree("App").unwrap().find_by_id("0.2").unwrap().value.as_deref(), Some("first"), "nothing was undone");
+    e.decide_approval(&n.id, true, "approver-1").unwrap();
+    e.act("App", &Action::Undo).expect("the record was still there after the park");
+    assert_eq!(e.platform.tree("App").unwrap().find_by_id("0.2").unwrap().value.as_deref(), Some(""));
+    // a rule on undo alone holds an undo and not a set_value
+    let (mut e, _) = engine(asks(AskRules { actions: vec!["undo".into()], ..Default::default() }));
+    e.act("App", &Action::SetValue(ElementId("0.2".into()), "x".into())).unwrap();
+    assert_eq!(e.act("App", &Action::Undo).unwrap_err(), ErrorCode::ApprovalRequired);
+}
+
+// ---- windows that were never listed
+
+#[test]
+fn a_window_the_session_never_listed_is_bound_to_the_title_it_has_now() {
+    let p = mail().with_windows(vec![FakeWindow::new("Quarterly report").at(0, 0, 400, 300)]);
+    let mut e = Engine::new(p, ask_app()).with_approver(true);
+    let close = Action::Window { id: "0".into(), title: None, op: WindowOp::Close };
+    assert_eq!(e.act("App", &close).unwrap_err(), ErrorCode::ApprovalRequired); // never listed
+    let n = e.take_approval_notice().unwrap();
+    assert!(n.summary.contains("Quarterly report"), "the live title: {}", n.summary);
+    e.decide_approval(&n.id, true, "approver-1").unwrap();
+    e.platform.edit_windows(|w| { w[0] = FakeWindow::new("Payroll").at(0, 0, 400, 300); });
+    assert_eq!(e.act("App", &close).unwrap_err(), ErrorCode::ApprovalRequired, "the same id is another window now");
+    assert!(e.take_approval_notice().unwrap().summary.contains("Payroll"));
+}
+
+// ---- a tab that was still loading, or that a script moves later
+
+struct Slow { inner: FakePlatform, tabs: std::cell::RefCell<Vec<TabInfo>> }
+impl Platform for Slow {
+    fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.inner.tree(app) }
+    fn act(&self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> { self.inner.act(app, a) }
+    fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
+        match req {
+            Capability::Browser { op: BrowserOp::OpenTab { url }, .. } => {
+                let t = TabInfo { id: 7, title: Some("loading".into()), url: Some(url.clone()), active: false, owner: Some(TabOwner::Created), loading: true };
+                *self.tabs.borrow_mut() = vec![t.clone()];
+                Ok(CapResult::Tab(t))
+            }
+            Capability::Browser { op: BrowserOp::Tabs, .. } => Ok(CapResult::Tabs { tabs: self.tabs.borrow().clone() }),
+            other => self.inner.capability(other),
+        }
+    }
+}
+
+#[test]
+fn a_tab_that_finishes_loading_on_an_asked_about_site_holds_every_action_until_the_host_is_approved() {
+    // mutation check: drop `tab_guard` and the action in the tab goes straight through
+    let p = Slow { inner: mail(), tabs: Default::default() };
+    let mut e = Engine::new(p, asks(AskRules { sites: vec!["bank.example".into()], ..Default::default() })).with_approver(true);
+    let open = Capability::Browser { app: "App".into(), op: BrowserOp::OpenTab { url: "https://short.example/".into() } };
+    assert!(matches!(e.capability(&open), Ok(CapResult::Tab(t)) if t.loading), "still loading: nothing known yet, so it is let through");
+    e.act("App", &click("0.1")).expect("the tab is on short.example: nothing to ask");
+    // the page's script sends the tab to the bank after the check
+    e.platform.tabs.borrow_mut()[0].url = Some("https://login.bank.example/".into());
+    assert_eq!(e.act("App", &click("0.1")).unwrap_err(), ErrorCode::ApprovalRequired);
+    let n = e.take_approval_notice().unwrap();
+    assert!(n.summary.contains("login.bank.example") && n.summary.contains("tab 7"), "{}", n.summary);
+    let log_of = |e: &Engine<Slow>| e.platform.inner.tree("App").unwrap().find("AXTextArea", Some("Log")).unwrap().value.clone().unwrap_or_default();
+    assert_eq!(log_of(&e), "saved;", "the action in the bank tab did not run");
+    e.decide_approval(&n.id, true, "approver-1").unwrap();
+    e.act("App", &click("0.1")).expect("approved");
+    e.act("App", &click("0.1")).expect("and not asked about again for that host");
+    // with nobody to ask: refused
+    let p = Slow { inner: mail(), tabs: Default::default() };
+    let mut lone = Engine::new(p, asks(AskRules { sites: vec!["bank.example".into()], ..Default::default() }));
+    *lone.platform.tabs.borrow_mut() = vec![TabInfo { id: 7, title: None, url: Some("https://bank.example/".into()), active: false, owner: Some(TabOwner::Adopted), loading: false }];
+    assert_eq!(lone.act("App", &click("0.1")).unwrap_err(), ErrorCode::ApprovalDenied);
+    // a tab the person has open that the agent did not take over is none of this gate's business
+    lone.platform.tabs.borrow_mut()[0].owner = None;
+    assert!(lone.act("App", &click("0.1")).is_ok());
+}
+
+// ---- misc
+
+#[test]
+fn a_retry_that_names_a_denied_approval_after_its_window_says_it_lapsed_and_a_retry_without_one_asks_again() {
+    let (mut e, clock) = engine(ask_app());
+    let id = park(&mut e, &append("hi"));
+    e.decide_approval(&id, false, "approver-1").unwrap();
+    e.set_approval_id(Some(id.clone()));
+    assert_eq!(e.act("App", &append("hi")).unwrap_err(), ErrorCode::ApprovalDenied, "inside the window: denied, with or without the id");
+    clock.advance(121_000);
+    e.set_approval_id(Some(id));
+    assert_eq!(e.act("App", &append("hi")).unwrap_err(), ErrorCode::ApprovalExpired, "after it, the id names something that has lapsed");
+    assert_eq!(e.act("App", &append("hi")).unwrap_err(), ErrorCode::ApprovalRequired);
+}
+
+#[test]
+fn a_single_key_is_shown_as_the_key_unless_a_password_field_is_on_screen() {
+    let k = |k: &str| approvals::describe_for_person("App", &Action::Key(k.into()), &approvals::Ctx::default());
+    assert!(k("q").contains("single key \"q\"") && k("cmd+q").contains("the key \"cmd+q\""), "{} / {}", k("q"), k("cmd+q"));
+    let hidden = approvals::describe_for_person("App", &Action::Key("q".into()), &approvals::Ctx { secret: true, ..Default::default() });
+    assert!(!hidden.contains("\"q\"") && hidden.contains("password"), "{hidden}");
+    // what the engine decides: a secure field in the app's last read
+    let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_children(vec![Node::new("", "AXSecureTextField").with_title("Password")])]);
+    t.assign_ids();
+    let mut e = Engine::new(FakePlatform::with_tree("App", t), ask_app()).with_approver(true);
+    e.tree("App").unwrap();
+    park_any(&mut e, &Action::Key("p".into()));
+    assert!(!e.approvals_list(None, false)[0].summary.contains("\"p\""));
+    let (mut plain, _) = engine(ask_app());
+    plain.tree("App").unwrap();
+    park_any(&mut plain, &Action::Key("p".into()));
+    assert!(plain.approvals_list(None, false)[0].summary.contains("\"p\""));
+}
+
+#[test]
+fn a_long_app_name_shows_its_start_and_its_length() {
+    let name = format!("Mail{}", "x".repeat(300));
+    let s = approvals::describe_for_person(&name, &Action::Launch { activate: false }, &approvals::Ctx::default());
+    assert!(s.contains("\"Mail") && s.contains(&format!("{} characters in all", name.chars().count())) && s.len() < 300, "{s}");
+}
+
+// ---- zoom and quit_app
+
+#[test]
+fn quit_app_and_zoom_meet_the_ask_gate_like_every_other_action_and_capability() {
+    let (mut e, _) = engine(asks(AskRules { actions: vec!["quit_app".into(), "zoom".into()], ..Default::default() }));
+    assert_eq!(e.act("App", &Action::Quit).unwrap_err(), ErrorCode::ApprovalRequired);
+    let n = e.take_approval_notice().unwrap();
+    assert!(n.summary.contains("ask App to quit") && n.summary.contains("unsaved work"), "{}", n.summary);
+    assert!(!e.platform.has_quit(), "nothing was quit");
+    assert_eq!(e.plan("App", &Action::Quit).unwrap().verdict, PlanVerdict::WouldAsk, "a dry run says so");
+    e.decide_approval(&n.id, true, "approver-1").unwrap();
+    e.act("App", &Action::Quit).unwrap();
+    assert!(e.platform.has_quit());
+    let z = Capability::Zoom { app: "App".into(), x: 0.0, y: 0.0, w: 50.0, h: 50.0, max_side: None };
+    assert_eq!(e.capability(&z).unwrap_err(), ErrorCode::ApprovalRequired);
+    let n = e.take_approval_notice().unwrap();
+    assert!(n.summary.contains("close-up picture") && n.summary.contains("App"), "{}", n.summary);
+    e.decide_approval(&n.id, true, "approver-1").unwrap();
+    assert!(!matches!(e.capability(&z), Err(ErrorCode::ApprovalRequired)));
+    // an `ask` on the APP holds quitting in it, but a picture is a read: only a rule that names `zoom` holds it
+    let (mut e, _) = engine(ask_app());
+    assert_eq!(e.act("App", &Action::Quit).unwrap_err(), ErrorCode::ApprovalRequired);
+    assert!(!matches!(e.capability(&z), Err(ErrorCode::ApprovalRequired)));
 }

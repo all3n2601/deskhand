@@ -18,9 +18,9 @@ struct Rules {
 
 /// The kinds of action an `ask` rule can name: the tool that makes them, so a person writes what they see in
 /// the tool list. A press is `press`, a pointer click `click_at`, a menu choice `menu_action`.
-pub const ASK_KINDS: [&str; 20] = [
+pub const ASK_KINDS: [&str; 22] = [
     "press", "append_text", "set_value", "perform", "type_text", "type_secret", "press_key", "launch_app", "activate_app",
-    "menu_action", "undo", "click_at", "hover", "drag", "scroll", "manage_window", "clipboard_write",
+    "menu_action", "undo", "click_at", "hover", "drag", "scroll", "manage_window", "quit_app", "zoom", "clipboard_write",
     "browser_open_tab", "browser_select_tab", "browser_navigate",
 ];
 

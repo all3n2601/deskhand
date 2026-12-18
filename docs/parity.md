@@ -9,7 +9,7 @@ Status: **have** = equivalent, **partial** = part of it, **missing** = nothing y
 ## Desktop tools
 | Munim tool | deskhand-mcp | deskhand status | What we have, what is missing | Roadmap |
 |---|---|---|---|---|
-| `list_apps` | yes | partial | names only; no bundle id, pid, window count, frontmost | R3.5 |
+| `list_apps` | yes | partial | the exact name first, then (macOS) the bundle id, the pid the name resolves to and the ordinary windows on screen (this Space only), e.g. `TextEdit  (com.apple.TextEdit, pid 412, 2 windows)`; other platforms give the bare name. Same apps, same policy as before; the daemon adds method `app_infos` and an older daemon is read as names only. Not yet: frontmost, several instances of one app | R3.5 |
 | `get_app_state` | yes | have | `read_tree`: compact view, `query`, closed menus, off-screen skipped, row folding. An app with an empty tree is read from its window's pixels (Vision OCR, macOS; `ocr` is the same read on request, and its texts can be aimed at by `click_at`, `hover`, `scroll` and `drag`; text only, positions approximate; Linux and Windows `unsupported`). Missing: dialog-first scoping, Electron opt-in, deltas | R2.1, R2.2, R2.7, R2.6 |
 | `click` | yes | partial | `press` by id (accessibility), and `click_at` at a screen point or an element's centre, single, double, triple or right (macOS; mouse events addressed to the app's process; only with the app in front, the point inside its own window, the person idle). Not yet checked against a live app | R1.3 |
 | `type_text` | yes | have | `type_text` at the caret (accessibility insert read back exactly; key events as fallback; held while you type; macOS). `type_secret` types a bound secret from the keychain or a mode-0600 vault file; the value is never returned (macOS; not checked live).  Windows: through the focused control's `ValuePattern` when the caret is known, else Unicode `SendInput` to the foreground app only (`foreground_required` otherwise); Linux: `EditableText.InsertText` at the caret, read back, a selection is refused (no safe replace). Windows and Linux are mock-tested, not yet checked on a real app. Also `append_text`, `set_value` | R1.5 |
@@ -22,7 +22,7 @@ Status: **have** = equivalent, **partial** = part of it, **missing** = nothing y
 | `right_click` | yes | partial | `click_at` with `button: right` (macOS; same rules; not yet checked live); `perform show_menu` opens an element's context menu through accessibility without a pointer | R1.3 |
 | `drag` | yes | partial | `drag` between two points or elements, in steps with the button held (macOS; same rules, both ends checked; not yet checked live; effect not read back) | R1.3 |
 | `set_value` | yes | have | `set_value`: replace and read back (macOS, Windows, and on a browser through the extension; Linux desktop says unsupported) | R1.5 |
-| `zoom` | yes | missing |  | R2.5 |
+| `zoom` | yes | partial | `zoom`: one rectangle (`x`, `y`, `w`, `h` in window points from the top-left corner, as a screenshot's pixel / scale gives them) of one app's main window, cut from a picture taken at the window's own resolution and shrunk only past `max_side`; the rectangle must lie inside the window (refused, never clamped), 4 to 4096 points a side. Same gates as `screenshot` (policy, read budget, taint guard); no display zoom (macOS; the cut is checked on a synthetic picture, not yet live) | R2.5 |
 | `hover` | yes | partial | `hover` moves the app's pointer to a point or element (macOS; same rules; not yet checked live; effect not read back) | R1.3 |
 | `point_at` | no | not planned | a visual pointer overlay; low value for task success | R7 (P3) |
 | `wait` | yes | have | `wait_for` (element appears or disappears, value matches, window count, idle; event-driven with a polling fallback) and `settle` after actions; wait by plain duration is not offered on purpose | R3.1, R3.2 |
@@ -58,7 +58,7 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 | `browser_close_all_tabs` | yes | missing |  | R6.1 |
 | `browser_navigate` | yes | have | `browser_navigate`: an agent tab, address checked before and after redirects (a forbidden landing blanks the tab) | R6.1 |
 
-**Tally against Munim's 42:** 10 have, 13 partial, 18 missing, 1 not planned.
+**Tally against Munim's 42:** 10 have, 14 partial, 17 missing, 1 not planned.
 
 ## What deskhand has that Munim's tool list does not
 | deskhand | What it is |
@@ -68,6 +68,7 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 | `menu_action` | choose a menu item by its title path through `AXPress`, without opening the menu; refuses an ambiguous title, a disabled item and a submenu; matches ignoring case and `...` for `…` (macOS, R1.6) |
 | `list_windows` | an app's windows through accessibility: id (its position under the app root, the id `read_tree` gives the window), title, place and size in points, main, focused, minimized, full screen, on screen; this Space only; a read, so titles count as text read from the app (macOS, R3.6) |
 | `manage_window` | raise (the app is not activated), move, resize (50 to 20000 points), minimize, restore, close (presses the close button, never a key), full screen and back, each read back and compared within 2 points; held while the person uses the keyboard or mouse; a window is checked by its listed title before it is touched (macOS, R3.6) |
+| `quit_app` | ask an app to quit the way cmd+q would (`NSRunningApplication terminate`, never a force) and wait up to 5 s to see whether it exited; an app that stays (an unsaved-document sheet) is reported `still_running`, not success. An action like any other: policy by the names launch and activate use, user stop, budgets, taint guard, risky gate on the app's name, lease and audit; never deskhand itself or the app running the agent (macOS, R3.5) |
 | `undo` | put back this session's last value change if the element still holds exactly what it left; refuses if it changed since; never records a password (R3.8) |
 | `dry_run` (on `press`, `append_text`, `set_value`, `type_text`, `type_secret`, `press_key`, `perform`, `menu_action`, `undo`, `run_steps`) | resolve the target against the app as it is and say what would happen or why it would be refused, changing nothing; a per-step plan for `run_steps` (R3.9) |
 | `wait_for` | wait until an element appears or disappears, a value equals or contains text, a window count holds, or the app is idle (no change but what was already firing); woken by change events, with a bounded polling fallback; times out with the size of what the app shows (R3.2). Covers the condition waits of Munim's `wait`, not a fixed sleep |

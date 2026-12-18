@@ -46,6 +46,11 @@ pub mod window;
 #[cfg(test)]
 mod window_tests;
 // ---- end wave3/windows ----
+// ---- zoom and quit_app (R2.5, R3.5) ----
+pub mod apps;
+pub mod quit;
+pub mod zoom;
+// ---- end zoom and quit_app ----
 // ---- taint guard and shadow policy (wave 2) ----
 mod fake_desktop;
 mod guards;
@@ -54,9 +59,14 @@ mod taint;
 #[cfg(test)]
 mod guard_tests;
 // ---- end taint guard and shadow policy ----
+#[cfg(test)]
+mod zoom_quit_tests;
 
 pub use api::Api;
 pub use approvals::{ApprovalEvent, ApprovalNotice, ApprovalState, ApprovalView, Approvals, DEFAULT_TTL_MS as DEFAULT_APPROVAL_TTL_MS};
+pub use apps::AppInfo;
+pub use fake::FakeQuit;
+pub use zoom::ZoomRect;
 pub use clip::{clip_for_children, off_screen};
 pub use audit::{AuditRecord, AuditSink, MemoryLog, NewEntry};
 pub use browser::{origin_for_log, BrowserOp, TabInfo, TabOwner};
@@ -128,6 +138,12 @@ pub enum Action {
     Launch { activate: bool },
     /// Bring the app to the front. The one action that asks for the front on purpose.
     Activate,
+    // ---- zoom and quit_app ----
+    /// Ask the app to quit, the way the person would (cmd+q), and wait up to `quit::WAIT_MS` to see whether it
+    /// did. Never a force: an app with unsaved documents may stay (then `verify_failed`; the MCP tool reports it as `still_running`).
+    /// Refused for deskhand's own process and the app that is running the agent (see `quit::protected`).
+    Quit,
+    // ---- end zoom and quit_app ----
     /// Choose a menu item by the titles that lead to it (`["File", "Save As…"]`), through accessibility and
     /// without opening the menu where the app allows. Titles match after trimming and, failing an exact
     /// match, ignoring case and `...` for `…`; an ambiguous match, a disabled item and a submenu are
@@ -242,6 +258,19 @@ pub trait Platform {
     /// Names of the running apps this backend can read, each exactly as `tree`/`act` accept it.
     /// Default: not supported.
     fn apps(&self) -> Result<Vec<String>, ErrorCode> { Err(ErrorCode::Unsupported) }
+    // ---- zoom and quit_app ----
+    /// `apps` with what the backend can say about each app besides its name (bundle id, pid, window count). The
+    /// default knows only the names; a backend that knows more overrides it and lists the same apps `apps` does.
+    fn app_infos(&self) -> Result<Vec<AppInfo>, ErrorCode> { Ok(self.apps()?.into_iter().map(AppInfo::named).collect()) }
+    /// Why this app may not be asked to quit, or `None`: it is deskhand itself or runs the agent (the process chain
+    /// that started deskhand, and the chains above the session's client: the process on the other end of the socket as
+    /// the kernel says, and the one the client names). The engine refuses before anything is sent and the platform checks again.
+    /// Default: nothing is protected (a platform that cannot quit refuses the request itself as `unsupported`).
+    fn quit_refusal(&self, _app: &str, _host_pids: &[u32]) -> Option<String> { None }
+    /// Ask the app to quit (`Action::Quit`), with the processes that run the session's client so the platform repeats its
+    /// protection with them, resolving the app once and judging and asking about that same process. Default: `act`.
+    fn quit(&self, app: &str, _host_pids: &[u32]) -> Result<Outcome, ErrorCode> { self.act(app, &Action::Quit) }
+    // ---- end zoom and quit_app ----
     /// Other names the same app goes by (e.g. the names on the `.app` bundles around its executable,
     /// outermost first, so the LAST is the app's own). A deny is checked against all of them; an allow
     /// only against the last. Default: none known.

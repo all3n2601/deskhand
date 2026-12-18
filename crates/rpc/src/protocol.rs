@@ -56,6 +56,7 @@ pub enum WireAction {
     Key { key: String },
     Launch { #[serde(default)] activate: bool },
     Activate,
+    Quit, // zoom and quit_app
     Menu { path: Vec<String> },
     Undo,
     Pointer(deskhand_core::PointerArgs),
@@ -80,6 +81,7 @@ impl TryFrom<WireAction> for Action {
             WireAction::Key { key } => Action::Key(key),
             WireAction::Launch { activate } => Action::Launch { activate },
             WireAction::Activate => Action::Activate,
+            WireAction::Quit => Action::Quit,
             WireAction::Menu { path } => Action::Menu { path },
             WireAction::Undo => Action::Undo,
             WireAction::Pointer(args) => Action::Pointer(deskhand_core::Pointer::parse(&args)?),
@@ -101,6 +103,7 @@ pub fn wire_action(a: &Action) -> Value {
         Action::Key(key) => json!({"type": "key", "key": key}),
         Action::Launch { activate } => json!({"type": "launch", "activate": activate}),
         Action::Activate => json!({"type": "activate"}),
+        Action::Quit => json!({"type": "quit"}),
         Action::Menu { path } => json!({"type": "menu", "path": path}),
         Action::Undo => json!({"type": "undo"}),
         Action::Pointer(p) => {
@@ -147,6 +150,10 @@ struct OpenParams {
     allow: Option<Vec<String>>,
     #[serde(default)]
     deny: Vec<String>,
+    /// The client's own process id, so `quit_app` never quits the app that runs it (additive, optional). It can only
+    /// add to what the kernel says about the peer, never replace it.
+    #[serde(default)]
+    pid: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -166,6 +173,8 @@ pub struct ConnState {
     /// The name the audit log knows this connection by once it acts as an approver (`approver-N`). The server
     /// detaches it when the connection ends.
     pub approver: Option<String>,
+    /// The process on the other end of the socket as the kernel reports it, where it can (set by the server).
+    pub peer_pid: Option<u32>,
     /// Events for every subscription on this connection; the server drains it.
     pub events: Arc<EventQueue<Delivery>>,
     subs: HashMap<String, (String, Subscription)>,
@@ -174,7 +183,7 @@ pub struct ConnState {
 
 impl Default for ConnState {
     fn default() -> Self {
-        Self { session: None, opened: None, approver: None, events: EventQueue::new(EVENT_QUEUE_CAP), subs: HashMap::new(), next_sub: 1 }
+        Self { session: None, opened: None, approver: None, peer_pid: None, events: EventQueue::new(EVENT_QUEUE_CAP), subs: HashMap::new(), next_sub: 1 }
     }
 }
 
@@ -300,7 +309,7 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
             if o.name.is_empty() || o.name.len() > 128 {
                 return err(id, INVALID_PARAMS, "invalid params: name must be 1-128 bytes", None);
             }
-            match hub.open_session(&o.name, Policy::new(o.allow, o.deny)) {
+            match hub.open_session_with(&o.name, Policy::new(o.allow, o.deny), conn.peer_pid, o.pid) { // zoom and quit_app: the kernel's pid and the client's word, both written down
                 Ok(sid) => {
                     conn.session = Some(sid.clone());
                     conn.opened = Some(sid.clone());
@@ -367,7 +376,7 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
             let Some(sid) = conn.session.clone() else {
                 // unknown methods are still "method not found", not "no session"
                 return match method {
-                    "tree" | "act" | "plan" | "diagnostics" | "metrics" | "apps" | "capability" | "lease.acquire" | "lease.release" | "subscribe"
+                    "tree" | "act" | "plan" | "diagnostics" | "metrics" | "apps" | "app_infos" | "capability" | "lease.acquire" | "lease.release" | "subscribe"
                     | "unsubscribe" => {
                         app_err(id, ErrorCode::NoSession, "open a session first (session.open)")
                     }
@@ -489,6 +498,7 @@ fn session_method<P: Platform>(hub: &mut Hub<P>, sid: &str, id: Value, method: &
         "diagnostics" => reply!(hub.diagnostics(sid)),
         "metrics" => reply!(hub.metrics(sid)),
         "apps" => reply!(hub.apps(sid)),
+        "app_infos" => reply!(hub.app_infos(sid)), // zoom and quit_app: `apps` with bundle id, pid and window count (additive)
         "capability" => {
             // the approval id rides next to the request's own fields; the request itself ignores it
             let approval_id = p.as_ref().and_then(|v| v.get("approval_id")).and_then(Value::as_str).map(String::from);
@@ -794,6 +804,28 @@ mod tests {
             let w: WireAction = serde_json::from_value(wire_action(&a)).unwrap();
             assert_eq!(format!("{:?}", Action::try_from(w).unwrap()), format!("{a:?}"));
         }
+    }
+
+    #[test]
+    fn quit_and_app_infos_are_additive_and_old_shapes_are_unchanged() {
+        // zoom and quit_app: `act` takes {"type":"quit"}, `app_infos` is a new method, `apps` still answers names
+        let w: WireAction = serde_json::from_value(json!({"type": "quit"})).unwrap();
+        assert!(matches!(Action::try_from(w).unwrap(), Action::Quit));
+        assert_eq!(wire_action(&Action::Quit), json!({"type": "quit"}));
+        let mut fresh = ConnState::default();
+        let mut h = hub();
+        assert_eq!(call(&mut h, &mut fresh, r#"{"jsonrpc":"2.0","id":1,"method":"app_infos"}"#)["error"]["data"]["code"], "no_session", "a known method, so it needs a session, not 'unknown method'");
+        let (mut h, mut c) = opened();
+        let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":2,"method":"app_infos"}"#);
+        assert_eq!(r["result"], json!([{"name": "TextEdit"}]), "{r}");
+        let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":3,"method":"apps"}"#);
+        assert_eq!(r["result"], json!(["TextEdit"]));
+        // a zoom is a capability: the rectangle is checked, and the picture says where it is
+        let req = |body: &str| format!(r#"{{"jsonrpc":"2.0","id":9,"method":"capability","params":{body}}}"#);
+        let r = call(&mut h, &mut c, &req(r#"{"type":"zoom","app":"TextEdit","x":10,"y":10,"w":100.5,"h":50}"#));
+        assert_eq!((r["result"]["type"].as_str(), r["result"]["width_pt"].as_f64()), (Some("image"), Some(100.5)), "{r}");
+        assert_eq!(call(&mut h, &mut c, &req(r#"{"type":"zoom","app":"TextEdit","x":10,"y":10,"w":-5,"h":50}"#))["error"]["data"]["code"], "invalid_input");
+        assert_eq!(call(&mut h, &mut c, &req(r#"{"type":"zoom","app":"TextEdit","x":10,"y":10}"#))["error"]["code"], INVALID_PARAMS);
     }
 
     #[test]

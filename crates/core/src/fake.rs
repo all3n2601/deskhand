@@ -42,6 +42,21 @@ impl FakeMenu {
     pub fn mark(mut self, m: &str) -> Self { self.item.mark = Some(m.into()); self }
 }
 
+/// What the fake app does when asked to quit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FakeQuit {
+    /// It exits.
+    Exits,
+    /// It stays running (an unsaved-document sheet).
+    Stays,
+    /// The system does not accept the request at all (the app is already quitting, or cannot be).
+    Declined,
+    /// The person pressed Escape twice while it was waited for.
+    StoppedWhileWaiting,
+    /// The platform cannot ask.
+    Unsupported,
+}
+
 // ---- wave3/windows ----
 /// One window of the fake app, with the ways a real app limits what can be done to it.
 #[derive(Debug, Clone)]
@@ -136,6 +151,29 @@ pub struct FakePlatform {
     /// Milliseconds the read-back loop waited in all.
     pub window_waited_ms: std::cell::Cell<u64>,
     // ---- end wave3/windows ----
+    // ---- zoom and quit_app ----
+    /// Every quit request that reached the platform (a refused one never does).
+    pub quit_requests: std::cell::Cell<u32>,
+    /// What a quit request does: the app exits (default), stays running (a "save changes?" sheet), or the platform
+    /// has no way to ask (`unsupported`).
+    quit_behaviour: std::cell::Cell<FakeQuit>,
+    /// The app is gone (it quit).
+    quit_done: std::cell::Cell<bool>,
+    /// Set: quitting this app is refused for this reason (it runs the agent).
+    quit_protected: RefCell<Option<String>>,
+    /// Set: quitting this app is refused for a client that says it is this process (the agent's host, seen by a daemon).
+    quit_protected_host: std::cell::Cell<Option<u32>>,
+    /// The hosts each quit request reached the platform with.
+    pub quit_hosts: RefCell<Vec<Vec<u32>>>,
+    /// What `app_infos` says about the app beyond its name.
+    info: RefCell<Option<crate::AppInfo>>,
+    /// The size of the fake window in points: what a zoom rectangle must lie inside.
+    window_pt: (f64, f64),
+    /// Make every zoom fail with this code (a window that moved while it was photographed, say).
+    zoom_error: std::cell::Cell<Option<ErrorCode>>,
+    /// Every zoom the platform was asked for, as (x, y, w, h).
+    pub zoom_requests: RefCell<Vec<(f64, f64, f64, f64)>>,
+    // ---- end zoom and quit_app ----
     // ---- r4.5 secrets ----
     /// Role of the control `type_secret` treats as focused. A button is refused; a secure field is typed
     /// but not read back.
@@ -190,6 +228,16 @@ impl FakePlatform {
             focus_calls: RefCell::new(vec![]),
             focus_ends: std::cell::Cell::new(0),
             focus_restore_set: std::cell::Cell::new(None),
+            quit_requests: std::cell::Cell::new(0),
+            quit_behaviour: std::cell::Cell::new(FakeQuit::Exits),
+            quit_done: std::cell::Cell::new(false),
+            quit_protected: RefCell::new(None),
+            quit_protected_host: std::cell::Cell::new(None),
+            quit_hosts: RefCell::new(vec![]),
+            info: RefCell::new(None),
+            window_pt: (400.0, 300.0),
+            zoom_requests: RefCell::new(vec![]),
+            zoom_error: std::cell::Cell::new(None),
             focus_role: RefCell::new("AXTextArea".into()),
             focus_hides_value: std::cell::Cell::new(false),
         }
@@ -212,6 +260,21 @@ impl FakePlatform {
     pub fn was_launched(&self) -> bool { self.launched.get() }
     pub fn with_own_name(mut self, n: &str) -> Self { self.own_name = Some(n.to_string()); self }
     pub fn with_alias(mut self, alias: &str) -> Self { self.aliases.push(alias.to_string()); self }
+
+    // ---- zoom and quit_app ----
+    /// What a quit request does (see `FakeQuit`).
+    pub fn with_quit(self, b: FakeQuit) -> Self { self.quit_behaviour.set(b); self }
+    /// Quitting this app is refused because it runs the agent (what a real platform finds from the process chain).
+    pub fn with_quit_protected(self, why: &str) -> Self { *self.quit_protected.borrow_mut() = Some(why.to_string()); self }
+    /// Quitting this app is refused for a session whose client says it is process `pid` (the app runs that process's host).
+    pub fn with_quit_protected_host(self, pid: u32) -> Self { self.quit_protected_host.set(Some(pid)); self }
+    /// What `list_apps` says about the app beyond its name.
+    pub fn with_info(self, i: crate::AppInfo) -> Self { *self.info.borrow_mut() = Some(i); self }
+    /// Make every zoom fail with this code.
+    pub fn with_zoom_error(self, c: ErrorCode) -> Self { self.zoom_error.set(Some(c)); self }
+    /// Whether the app quit.
+    pub fn has_quit(&self) -> bool { self.quit_done.get() }
+    // ---- end zoom and quit_app ----
 
     // ---- r4.5 secrets ----
     /// What `type_secret` treats as the focused control.
@@ -335,6 +398,14 @@ impl Platform for FakePlatform {
                 if *app != self.app { return Err(ErrorCode::NotFound); }
                 Ok(CapResult::Windows { windows: crate::WindowSystem::windows(self)? })
             }
+            Capability::Zoom { app, x, y, w, h, .. } => { // zoom: the fake window is `window_pt`, photographed at 2 pixels a point
+                if *app != self.app { return Err(ErrorCode::NotFound); }
+                self.zoom_requests.borrow_mut().push((*x, *y, *w, *h));
+                if let Some(c) = self.zoom_error.get() { return Err(c); }
+                let crop = crate::zoom::ZoomRect::new(*x, *y, *w, *h).crop(self.window_pt.0, self.window_pt.1, (self.window_pt.0 * 2.0) as u32, (self.window_pt.1 * 2.0) as u32).map_err(|_| ErrorCode::InvalidInput)?;
+                Ok(CapResult::Image(Image { width_px: crop.pw, height_px: crop.ph, origin_x: 10.0 + crop.x_pt, origin_y: 20.0 + crop.y_pt, width_pt: crop.w_pt, height_pt: crop.h_pt, scale: f64::from(crop.pw) / crop.w_pt, title: "fake".into(),
+                    png_b64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==".into() }))
+            }
             Capability::Screenshot { app, .. } => {
                 if *app != self.app { return Err(ErrorCode::NotFound); }
                 // a 1x1 transparent PNG
@@ -373,7 +444,7 @@ impl Platform for FakePlatform {
     }
 
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
-        if app != self.app { return Err(ErrorCode::NotFound); }
+        if app != self.app || self.quit_done.get() { return Err(ErrorCode::NotFound); }
         self.reads_done.set(self.reads_done.get() + 1);
         let due = self.read_drift.borrow().as_ref().is_some_and(|(n, _)| self.reads_done.get() >= *n);
         if due {
@@ -407,7 +478,23 @@ impl Platform for FakePlatform {
         }))
     }
 
-    fn apps(&self) -> Result<Vec<String>, ErrorCode> { Ok(vec![self.app.clone()]) }
+    fn apps(&self) -> Result<Vec<String>, ErrorCode> { Ok(if self.quit_done.get() { vec![] } else { vec![self.app.clone()] }) }
+
+    // ---- zoom and quit_app
+    fn app_infos(&self) -> Result<Vec<crate::AppInfo>, ErrorCode> {
+        if self.quit_done.get() { return Ok(vec![]); }
+        Ok(vec![self.info.borrow().clone().unwrap_or_else(|| crate::AppInfo::named(self.app.clone()))])
+    }
+    fn quit(&self, app: &str, host_pids: &[u32]) -> Result<Outcome, ErrorCode> {
+        self.quit_hosts.borrow_mut().push(host_pids.to_vec());
+        self.act(app, &Action::Quit)
+    }
+    fn quit_refusal(&self, app: &str, host_pids: &[u32]) -> Option<String> {
+        if app != self.app { return None; }
+        if self.quit_protected_host.get().is_some_and(|p| host_pids.contains(&p)) { return Some("that app is running this agent (the session's client is one of its processes)".into()); }
+        self.quit_protected.borrow().clone()
+    }
+    // ---- end zoom and quit_app
 
     fn shipped_app_hints(&self) -> bool { self.shipped_app_hints }
 
@@ -457,7 +544,7 @@ impl Platform for FakePlatform {
 
 impl FakePlatform {
     fn act_inner(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
-        if app != self.app { return Err(ErrorCode::NotFound); }
+        if app != self.app || (self.quit_done.get() && !matches!(action, Action::Launch { .. })) { return Err(ErrorCode::NotFound); }
         if self.steal_focus {
             *self.frontmost.borrow_mut() = Some(self.app.clone());
         }
@@ -512,6 +599,23 @@ impl FakePlatform {
                 *self.frontmost.borrow_mut() = Some(self.app.clone());
                 Ok(Outcome::new(format!("{} is in front", self.app), true).with_delivery("os"))
             }
+            // ---- zoom and quit_app
+            Action::Quit => {
+                self.quit_requests.set(self.quit_requests.get() + 1);
+                match self.quit_behaviour.get() {
+                    FakeQuit::Unsupported => Err(ErrorCode::Unsupported),
+                    FakeQuit::Stays => Err(ErrorCode::VerifyFailed),
+                    FakeQuit::Declined => Err(ErrorCode::Conflict),
+                    FakeQuit::StoppedWhileWaiting => Err(ErrorCode::Stopped),
+                    FakeQuit::Exits => {
+                        self.quit_done.set(true);
+                        // the app that was in front is gone and the system picks another (a real quit does the same)
+                        if self.frontmost.borrow().as_deref() == Some(app) { *self.frontmost.borrow_mut() = Some("Terminal".to_string()); }
+                        Ok(Outcome::new(format!("{} quit; it exited within 0.2 s", self.app), true).with_delivery("os"))
+                    }
+                }
+            }
+            // ---- end zoom and quit_app
             // ---- r4.5 secrets: the value is not on the action; `type_secret` types it
             Action::TypeSecret { .. } => Err(ErrorCode::Unsupported),
             // ---- end r4.5 secrets ----

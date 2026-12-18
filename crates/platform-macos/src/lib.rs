@@ -653,6 +653,65 @@ mod cocoa {
     /// `NSApplicationActivateIgnoringOtherApps`: needed from a process that is not itself in front.
     const IGNORING_OTHER_APPS: usize = 1 << 1;
 
+    /// What asking an app to quit came to.
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Terminate {
+        /// No application is registered under that process id (a daemon, a helper): never asked.
+        NotAnApp,
+        /// An application with no Dock icon or menu bar (the Dock itself, a menu-bar agent): never asked.
+        NotRegular,
+        /// Asked; `true` when the system accepted the request (the app may still decline or take its time).
+        Asked(bool),
+    }
+
+    /// Ask an ordinary application to quit, the polite way `NSRunningApplication terminate` does (the same request
+    /// as cmd+q, so an app with unsaved documents asks about them). Only applications with the regular activation
+    /// policy, the ones `list_apps` shows: system agents are never asked.
+    pub fn terminate(pid: i32) -> Terminate {
+        // SAFETY: as in `activate`: objc_msgSend with the argument and return types these selectors have.
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let r = (|| {
+                let cls = objc_getClass(c"NSRunningApplication".as_ptr());
+                if cls.is_null() { return Terminate::NotAnApp; }
+                let find: extern "C" fn(*mut c_void, *mut c_void, i32) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+                let app = find(cls, sel_registerName(c"runningApplicationWithProcessIdentifier:".as_ptr()), pid);
+                if app.is_null() { return Terminate::NotAnApp; }
+                let policy: extern "C" fn(*mut c_void, *mut c_void) -> isize = std::mem::transmute(objc_msgSend as *const ());
+                if policy(app, sel_registerName(c"activationPolicy".as_ptr())) != 0 { return Terminate::NotRegular; } // 0 is NSApplicationActivationPolicyRegular
+                let go: extern "C" fn(*mut c_void, *mut c_void) -> bool = std::mem::transmute(objc_msgSend as *const ());
+                Terminate::Asked(go(app, sel_registerName(c"terminate".as_ptr())))
+            })();
+            objc_autoreleasePoolPop(pool);
+            r
+        }
+    }
+
+    /// The bundle identifier of the application running as `pid` (`com.apple.finder`), or `None` for a process that is
+    /// not an application or has none. Read only.
+    pub fn bundle_id(pid: i32) -> Option<String> {
+        // SAFETY: as in `activate`: objc_msgSend with the types these selectors have; the string is copied before the pool drains.
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let r = (|| {
+                let cls = objc_getClass(c"NSRunningApplication".as_ptr());
+                if cls.is_null() { return None; }
+                let find: extern "C" fn(*mut c_void, *mut c_void, i32) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+                let app = find(cls, sel_registerName(c"runningApplicationWithProcessIdentifier:".as_ptr()), pid);
+                if app.is_null() { return None; }
+                let get: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+                let ns = get(app, sel_registerName(c"bundleIdentifier".as_ptr()));
+                if ns.is_null() { return None; }
+                let utf8: extern "C" fn(*mut c_void, *mut c_void) -> *const c_char = std::mem::transmute(objc_msgSend as *const ());
+                let p = utf8(ns, sel_registerName(c"UTF8String".as_ptr()));
+                if p.is_null() { return None; }
+                std::ffi::CStr::from_ptr(p).to_str().ok().map(String::from)
+            })();
+            objc_autoreleasePoolPop(pool);
+            r
+        }
+    }
+
     /// True if the app was found and the request was accepted (not that it took effect).
     pub fn activate(pid: i32) -> bool {
         // SAFETY: standard objc_msgSend calls with the argument types the selectors take; the pool
@@ -769,6 +828,12 @@ mod stop_monitor {
     static PENDING: AtomicBool = AtomicBool::new(false);
     static STARTED: OnceLock<()> = OnceLock::new();
 
+    /// Whether a stop is waiting, without clearing it (the engine's own look, at the next action, still finds it).
+    pub fn pending() -> bool {
+        STARTED.get_or_init(|| { let _ = std::thread::Builder::new().name("deskhand-stop".into()).spawn(run); });
+        PENDING.load(Ordering::SeqCst)
+    }
+
     /// Whether a stop happened since the last call (clears it), starting the watcher if it is not running.
     pub fn take() -> bool {
         STARTED.get_or_init(|| { let _ = std::thread::Builder::new().name("deskhand-stop".into()).spawn(run); });
@@ -826,17 +891,64 @@ fn frontmost_via_lsappinfo() -> Option<String> {
 /// Background-only agents and UI-element helpers are not apps an agent can usefully read.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_foreground_apps(list: &str) -> Vec<String> {
+    parse_foreground_entries(list).into_iter().map(|e| e.name).collect()
+}
+
+/// One foreground app as `lsappinfo list` describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct LsEntry { name: String, bundle_id: Option<String>, pid: Option<i32> }
+
+/// The foreground apps of `lsappinfo list` with the bundle identifier and pid each entry gives (`bundleID="com.apple.mail"`;
+/// `bundleID=[ NULL ]` is none; `pid = 412`), in the order listed. An entry whose name has a control character is
+/// not an app name and is left out: a name an app chose can carry a line break and with it the lines of a whole
+/// entry that is not there (see `app_infos_from`, which checks each entry against the process table).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_foreground_entries(list: &str) -> Vec<LsEntry> {
     let mut out = vec![];
-    let mut current: Option<String> = None;
+    let mut current: Option<LsEntry> = None;
     for line in list.lines() {
         let t = line.trim_start();
         let head = t.split_once(") \"").filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
         if let Some((_, rest)) = head {
-            current = rest.split_once("\" ASN:").map(|(name, _)| name.to_string());
+            current = rest.split_once("\" ASN:").map(|(name, _)| LsEntry { name: name.to_string(), bundle_id: None, pid: None });
+        } else if let (Some(e), Some(v)) = (current.as_mut(), t.strip_prefix("bundleID=\"")) {
+            e.bundle_id = v.split_once('"').map(|(id, _)| id.to_string()).filter(|id| !id.is_empty());
         } else if t.contains("type=\"Foreground\"") {
-            if let Some(n) = current.take() { out.push(n); }
+            if let Some(mut e) = current.take() {
+                e.pid = t.strip_prefix("pid = ").and_then(|r| r.split_whitespace().next()).and_then(|p| p.parse::<i32>().ok()).filter(|p| *p > 0);
+                if !e.name.chars().any(char::is_control) { out.push(e); }
+            }
         }
     }
+    out
+}
+
+/// Ordinary windows of a process among the window server's: layer 0 and not a sliver (the same test `pick_window`
+/// uses to choose a window to photograph).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn count_windows(all: &[(i32, Win)], pid: i32) -> u32 {
+    all.iter().filter(|(p, w)| *p == pid && w.layer == 0 && w.w >= 50.0 && w.h >= 50.0).count() as u32
+}
+
+/// `list_apps` with what is known: the apps `list_apps` lists, each with its bundle identifier (from the same
+/// `lsappinfo` entry), the pid its name resolves to (the process `tree` and `act` reach) and how many ordinary windows
+/// it has on screen. `windows` is `None` when the window server gave no list: then the count is left out, not
+/// reported as zero.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn app_infos_from(lsappinfo_list: &str, pid_of_name: impl Fn(&str) -> Option<i32>, windows: Option<&[(i32, Win)]>) -> Vec<deskhand_core::AppInfo> {
+    let mut out: Vec<deskhand_core::AppInfo> = vec![];
+    for e in parse_foreground_entries(lsappinfo_list) {
+        // the pid is the entry's own, and the entry must agree with the process table about whose it is: an entry that
+        // a hostile name forged (another app's name, another pid) does not, and is not listed
+        let Some(pid) = e.pid.filter(|p| pid_of_name(&e.name) == Some(*p)) else { continue };
+        let mut i = deskhand_core::AppInfo::named(e.name).with_pid(pid as u32);
+        if let Some(b) = e.bundle_id { i = i.with_bundle_id(b); }
+        if let Some(w) = windows { i = i.with_windows(count_windows(w, pid)); }
+        out.push(i);
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out.dedup_by(|a, b| a.name == b.name);
     out
 }
 
@@ -1027,6 +1139,31 @@ fn pick_window(wins: &[Win]) -> Option<&Win> {
     best
 }
 
+/// A new folder under the temp directory that only this user can enter (mode 0700), with a name no one else made: it is
+/// created, never reused, and creation fails if the name is already taken (a planted folder or link).
+#[cfg(target_os = "macos")]
+fn private_temp_dir(prefix: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    Ok(dir)
+}
+
+/// Whether a window is where and the size it was, to within a point: a picture taken meanwhile is of that window.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn geometry_unchanged(before: &Win, after: &Win) -> bool {
+    [(before.x, after.x), (before.y, after.y), (before.w, after.w), (before.h, after.h)].iter().all(|(a, b)| (a - b).abs() <= 1.0)
+}
+
+/// The arguments that make `sips` cut a picture in place to `c`: `-c HEIGHT WIDTH --cropOffset Y X`, the offset
+/// being the cut's top-left corner from the picture's top-left corner.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn sips_crop_args(c: &deskhand_core::zoom::Crop) -> Vec<String> {
+    ["-c".to_string(), c.ph.to_string(), c.pw.to_string(), "--cropOffset".to_string(), c.py.to_string(), c.px.to_string()].into()
+}
+
 /// Width and height of a PNG, from its header, so a picture never has to be decoded.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn png_size(b: &[u8]) -> Option<(u32, u32)> {
@@ -1076,64 +1213,95 @@ mod cgwin {
         out
     }
 
-    /// On-screen windows owned by `pid` (a window on another Space, or minimized, is not listed).
-    pub fn windows_of(pid: i32) -> Vec<Win> {
+    /// Every on-screen window with the pid that owns it, front to back; `None` when the window server gave no list
+    /// (so a caller can tell "no windows" from "could not look").
+    pub fn all_windows() -> Option<Vec<(i32, Win)>> {
         const ON_SCREEN_ONLY: u32 = 1;
         const EXCLUDE_DESKTOP: u32 = 1 << 4;
         // SAFETY: the call returns an owned CFArray of CFDictionary, or null.
         let raw = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0) };
-        if raw.is_null() { return vec![]; }
+        if raw.is_null() { return None; }
         let arr = unsafe { core_foundation::array::CFArray::<*const c_void>::wrap_under_create_rule(raw as _) };
         let mut out = vec![];
         for item in arr.iter() {
             // SAFETY: each element of the array is a CFDictionary that the array keeps alive.
             let d = unsafe { CFDictionary::<CFString, CFType>::wrap_under_get_rule(*item as CFDictionaryRef) };
-            if num(&d, "kCGWindowOwnerPID") != Some(f64::from(pid)) { continue; }
+            let Some(pid) = num(&d, "kCGWindowOwnerPID") else { continue };
             let Some(bounds) = d.find(CFString::new("kCGWindowBounds")) else { continue };
             // SAFETY: kCGWindowBounds is a CFDictionary of numbers.
             let b = unsafe { CFDictionary::<CFString, CFType>::wrap_under_get_rule(bounds.as_CFTypeRef() as CFDictionaryRef) };
             let title = d.find(CFString::new("kCGWindowName")).and_then(|v| v.downcast::<CFString>()).map(|s| s.to_string()).unwrap_or_default();
-            out.push(Win {
+            out.push((pid as i32, Win {
                 id: num(&d, "kCGWindowNumber").unwrap_or(0.0) as u32,
                 layer: num(&d, "kCGWindowLayer").unwrap_or(0.0) as i32,
                 x: num(&b, "X").unwrap_or(0.0), y: num(&b, "Y").unwrap_or(0.0),
                 w: num(&b, "Width").unwrap_or(0.0), h: num(&b, "Height").unwrap_or(0.0),
                 title,
-            });
+            }));
         }
-        out
+        Some(out)
+    }
+
+    /// On-screen windows owned by `pid` (a window on another Space, or minimized, is not listed).
+    pub fn windows_of(pid: i32) -> Vec<Win> {
+        all_windows().unwrap_or_default().into_iter().filter(|(p, _)| *p == pid).map(|(_, w)| w).collect()
     }
 }
 
-/// A photograph of one window: the PNG, its size in pixels, and the window it shows.
+/// A photograph of one window: the PNG, its size in pixels, the window it shows, and (for a zoom) which part of
+/// the window the picture is.
 #[cfg(target_os = "macos")]
-struct Capture { png: Vec<u8>, w_px: u32, h_px: u32, win: Win }
+struct Capture { png: Vec<u8>, w_px: u32, h_px: u32, win: Win, crop: Option<deskhand_core::zoom::Crop> }
 
 /// Photograph one window of an app, by its window id, so nothing in front of it or behind it is in the
 /// picture and the app need not be in front. Shrunk (by `sips`) so the longer side is at most `max_side`
 /// pixels, because a full retina window costs a model far more than it can use.
 #[cfg(target_os = "macos")]
-fn capture_window(app: &str, max_side: Option<u32>) -> Result<Capture, ErrorCode> {
+fn capture_window(app: &str, max_side: Option<u32>) -> Result<Capture, ErrorCode> { capture_window_part(app, max_side, None) }
+
+/// `capture_window`, or with `rect` only that rectangle of the window (in window points from its top-left corner):
+/// the photograph is of the window alone and is cut with `sips` before anything is shrunk, so the part keeps the
+/// window's own resolution. A rectangle that is not inside the window is `invalid_input`, judged on the window's
+/// size as the window server reports it, before anything is captured.
+#[cfg(target_os = "macos")]
+fn capture_window_part(app: &str, max_side: Option<u32>, rect: Option<&deskhand_core::ZoomRect>) -> Result<Capture, ErrorCode> {
     use std::process::{Command, Stdio};
     if !ax::screen_recording() { return Err(ErrorCode::PermissionDenied); }
     let pid = running_pid(app).ok_or(ErrorCode::NotFound)?;
     let wins = cgwin::windows_of(pid);
     let win = pick_window(&wins).ok_or(ErrorCode::NotFound)?.clone();
-    let max_side = max_side.unwrap_or(1568).clamp(64, 4096);
-    let dir = std::env::temp_dir().join(format!("deskhand-shot-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
-    std::fs::create_dir(&dir).map_err(|_| ErrorCode::Unavailable)?;
+    if let Some(r) = rect { r.check_in_window(win.w, win.h).map_err(|_| ErrorCode::InvalidInput)?; }
+    let max_side = deskhand_core::zoom::max_side(max_side);
+    let dir = private_temp_dir("deskhand-shot").map_err(|_| ErrorCode::Unavailable)?;
     let path = dir.join("w.png");
     let run = |cmd: &mut Command| cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
     let result = (|| {
         // -x no sound, -o no shadow, -l one window by id
         if !run(Command::new("screencapture").args(["-x", "-o", "-t", "png", "-l", &win.id.to_string()]).arg(&path)) { return Err(ErrorCode::Unavailable); }
+        // the pixels-per-point of the picture is its size over the window's, so the window must be the size it was when the
+        // picture was taken: read again now, and refused if it moved or resized meanwhile (a picture of a window in motion
+        // has no scale that can be trusted)
+        let after = cgwin::windows_of(pid).into_iter().find(|w| w.id == win.id).ok_or(ErrorCode::Conflict)?;
+        if !geometry_unchanged(&win, &after) { return Err(ErrorCode::Conflict); }
         let (w, h) = png_size(&std::fs::read(&path).map_err(|_| ErrorCode::Unavailable)?).ok_or(ErrorCode::Unavailable)?;
-        if w.max(h) > max_side && !run(Command::new("sips").args(["-Z", &max_side.to_string()]).arg(&path)) {
+        // a zoom: the cut is worked out on the picture's real size (a point is `w / win.w` pixels), widened to whole pixels
+        let crop = match rect {
+            None => None,
+            Some(r) => {
+                let c = r.crop(win.w, win.h, w, h).map_err(|_| ErrorCode::InvalidInput)?;
+                if !run(Command::new("sips").args(sips_crop_args(&c)).arg(&path)) { return Err(ErrorCode::Unavailable); }
+                Some(c)
+            }
+        };
+        let (cw, ch) = crop.map_or((w, h), |c| (c.pw, c.ph));
+        if cw.max(ch) > max_side && !run(Command::new("sips").args(["-Z", &max_side.to_string()]).arg(&path)) {
             return Err(ErrorCode::Unavailable);
         }
         let png = std::fs::read(&path).map_err(|_| ErrorCode::Unavailable)?;
         let (w_px, h_px) = png_size(&png).ok_or(ErrorCode::Unavailable)?;
-        Ok(Capture { png, w_px, h_px, win: win.clone() })
+        // what came out is what was asked for: the cut's size, or that shrunk to fit; anything else is not shown
+        if let Some(c) = crop { if !deskhand_core::zoom::is_shrink_of(c.pw, c.ph, w_px, h_px, max_side) { return Err(ErrorCode::Unavailable); } }
+        Ok(Capture { png, w_px, h_px, win: win.clone(), crop })
     })();
     let _ = std::fs::remove_dir_all(&dir);
     result
@@ -1146,6 +1314,19 @@ fn screenshot_window(app: &str, max_side: Option<u32>) -> Result<Image, ErrorCod
     Ok(Image {
         width_px: c.w_px, height_px: c.h_px, origin_x: c.win.x, origin_y: c.win.y, width_pt: c.win.w, height_pt: c.win.h,
         scale: f64::from(c.w_px) / c.win.w, title: c.win.title.clone(), png_b64: deskhand_core::base64(&c.png),
+    })
+}
+
+/// A rectangle of the main window of an app as a picture, at the window's own resolution (shrunk only if its longer
+/// side passes `max_side`). The picture's geometry is the part's: its origin is the screen point of the part's
+/// top-left corner, its size the part's in points, and `scale` the pixels per point it ended up with.
+#[cfg(target_os = "macos")]
+fn zoom_window(app: &str, rect: &deskhand_core::ZoomRect, max_side: Option<u32>) -> Result<Image, ErrorCode> {
+    let c = capture_window_part(app, max_side, Some(rect))?;
+    let crop = c.crop.ok_or(ErrorCode::Unavailable)?;
+    Ok(Image {
+        width_px: c.w_px, height_px: c.h_px, origin_x: c.win.x + crop.x_pt, origin_y: c.win.y + crop.y_pt, width_pt: crop.w_pt, height_pt: crop.h_pt,
+        scale: f64::from(c.w_px) / crop.w_pt, title: c.win.title.clone(), png_b64: deskhand_core::base64(&c.png),
     })
 }
 
@@ -1242,7 +1423,7 @@ fn clipboard_capability(req: &Capability) -> Result<CapResult, ErrorCode> {
             if back == *text { Ok(CapResult::Done { summary: format!("copied {} characters; read back and matches", text.chars().count()), verified: true }) }
             else { Err(ErrorCode::VerifyFailed) }
         }
-        Capability::Screenshot { .. } | Capability::Ocr { .. } | Capability::MenuList { .. } | Capability::Browser { .. } | Capability::Windows { .. } => Err(ErrorCode::Unsupported), // Browser: wave2/browser; Windows: wave3/windows; Ocr: wave4/ocr (the engine's pixel provider answers it)
+        Capability::Screenshot { .. } | Capability::Zoom { .. } | Capability::Ocr { .. } | Capability::MenuList { .. } | Capability::Browser { .. } | Capability::Windows { .. } => Err(ErrorCode::Unsupported), // Browser: wave2/browser; Windows: wave3/windows; Ocr: wave4/ocr (the engine's pixel provider answers it)
     }
 }
 
@@ -1340,6 +1521,191 @@ fn guard_quiet_launch(launched: i32, previous: i32) {
             }
         }
     });
+}
+
+/// `struct proc_bsdinfo` of a process as 32-bit words (`proc_pidinfo` with `PROC_PIDTBSDINFO`; 136 bytes, the fourth word
+/// is the pid asked about, checked), or `None` when there is no such process or it cannot be read.
+#[cfg(target_os = "macos")]
+fn bsd_info(pid: i32) -> Option<[u32; 34]> {
+    extern "C" { fn proc_pidinfo(pid: std::ffi::c_int, flavor: std::ffi::c_int, arg: u64, buffer: *mut std::ffi::c_void, buffersize: std::ffi::c_int) -> std::ffi::c_int; }
+    const PROC_PIDTBSDINFO: std::ffi::c_int = 3;
+    let mut buf = [0u32; 34];
+    // SAFETY: the call writes at most `buffersize` bytes into `buf`.
+    let n = unsafe { proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, buf.as_mut_ptr().cast(), std::mem::size_of_val(&buf) as std::ffi::c_int) };
+    (n as usize == std::mem::size_of_val(&buf) && buf[3] == pid as u32).then_some(buf)
+}
+
+/// The parent of a process, from the kernel (the fifth word of its `proc_bsdinfo`).
+#[cfg(target_os = "macos")]
+fn ppid_of(pid: i32) -> Option<i32> { bsd_info(pid).map(|b| b[4] as i32) }
+
+/// When a process started (seconds and microseconds, the last two 64-bit fields of its `proc_bsdinfo`).
+#[cfg(target_os = "macos")]
+fn start_time_of(pid: i32) -> Option<(u64, u64)> {
+    let b = bsd_info(pid)?;
+    let word = |i: usize| u64::from(b[i]) | (u64::from(b[i + 1]) << 32);
+    Some((word(30), word(32)))
+}
+
+/// A process and every process above it, nearest first (at most 64).
+#[cfg(target_os = "macos")]
+fn chain_from(start: i32) -> Vec<deskhand_core::quit::ChainProc> {
+    let mut out = vec![];
+    let mut pid = start;
+    for _ in 0..64 {
+        if pid <= 0 { break; }
+        out.push(deskhand_core::quit::ChainProc { pid, exe: exe_path(pid).unwrap_or_default() });
+        match ppid_of(pid) { Some(p) if p != pid && p > 0 => pid = p, _ => break }
+    }
+    out
+}
+
+/// The process that runs deskhand and every process above it, nearest first: who may never be quit. When a client
+/// has said which process it is (the MCP bridge of a daemon's session), the chain above that one follows: the app
+/// that runs the agent is up there, not above the daemon.
+#[cfg(target_os = "macos")]
+fn own_chain(host_pids: &[u32]) -> Vec<deskhand_core::quit::ChainProc> {
+    let mut out = chain_from(std::process::id() as i32);
+    for h in host_pids.iter().filter(|h| **h > 0 && **h <= i32::MAX as u32) {
+        for p in chain_from(*h as i32) { if !out.iter().any(|q| q.pid == p.pid) { out.push(p); } }
+    }
+    out
+}
+
+/// Which process a quit was judged for: its path and when it started, so that "the same process" can be told from
+/// another program that was given the pid later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct ProcIdent { pid: i32, exe: String, start: Option<(u64, u64)> }
+
+/// What one look at a pid found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+enum Seen {
+    /// The kernel says there is no such process (`ESRCH`).
+    Absent,
+    /// The look failed for another reason (a permission, a busy table): nothing is known.
+    Unreadable,
+    Present { exe: Option<String>, start: Option<(u64, u64)> },
+}
+
+/// Whether the process in `id` is known to be gone: no such process, or the pid now belongs to a different program or
+/// to the same program started again. A look that could not tell is not an exit.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_gone(seen: &Seen, id: &ProcIdent) -> bool {
+    match seen {
+        Seen::Absent => true,
+        Seen::Unreadable => false,
+        Seen::Present { exe, start } => {
+            exe.as_deref().is_some_and(|e| e != id.exe) || matches!((start, id.start), (Some(a), Some(b)) if *a != b)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl ProcIdent {
+    fn of(pid: i32) -> Option<Self> { Some(Self { pid, exe: exe_path(pid)?, start: start_time_of(pid) }) }
+}
+
+/// Look at a pid now: `Absent` only when the kernel says `ESRCH`.
+#[cfg(target_os = "macos")]
+fn probe_pid(pid: i32) -> Seen {
+    extern "C" { fn proc_pidpath(pid: std::ffi::c_int, buffer: *mut std::ffi::c_void, buffersize: u32) -> std::ffi::c_int; }
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: proc_pidpath writes at most `buffersize` bytes into `buf`.
+    let n = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    let exe = if n > 0 { std::str::from_utf8(&buf[..n as usize]).ok().map(String::from) } else { None };
+    if exe.is_none() {
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        if n <= 0 && errno == Some(3) && bsd_info(pid).is_none() { return Seen::Absent; } // ESRCH
+        if n <= 0 && bsd_info(pid).is_none() { return Seen::Unreadable; }
+    }
+    Seen::Present { exe, start: start_time_of(pid) }
+}
+
+/// Every name a process goes by for the list of system components: its bundle identifier, every app bundle around its
+/// executable and the executable's own name.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn judged_names(bundle_id: Option<String>, exe: Option<&str>) -> Vec<String> {
+    let mut names: Vec<String> = bundle_id.into_iter().collect();
+    if let Some(e) = exe {
+        names.extend(bundle_names(e));
+        names.extend(std::path::Path::new(e).file_name().map(|f| f.to_string_lossy().into_owned()));
+    }
+    names
+}
+
+/// Why this process may not be quit, or `None`: a system component (by its bundle identifier, its process name or any
+/// bundle name around it), deskhand's own process, or an app that runs the agent (see `deskhand_core::quit`).
+#[cfg(target_os = "macos")]
+fn judge_quit(pid: i32, host_pids: &[u32]) -> Option<String> {
+    let exe = exe_path(pid);
+    let names = judged_names(cocoa::bundle_id(pid), exe.as_deref());
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    if deskhand_core::quit::hard_denied(&refs) { return Some(deskhand_core::quit::hard_deny_detail()); }
+    deskhand_core::quit::protected(pid, exe.as_deref(), &own_chain(host_pids))
+}
+
+/// Why this app may not be quit, or `None` (the engine asks this before it spends anything).
+#[cfg(target_os = "macos")]
+fn quit_refusal_of(app: &str, host_pids: &[u32]) -> Option<String> {
+    judge_quit(running_pid(app)?, host_pids)
+}
+
+/// What asking an app to quit came to, as the answer of the call: only an accepted request is waited for.
+#[cfg(target_os = "macos")]
+fn terminate_result(t: cocoa::Terminate) -> Result<(), ErrorCode> {
+    match t {
+        cocoa::Terminate::NotAnApp => Err(ErrorCode::NotFound),
+        cocoa::Terminate::NotRegular => Err(ErrorCode::Unsupported),
+        cocoa::Terminate::Asked(false) => Err(ErrorCode::Conflict), // the system took no request: waiting would only wait
+        cocoa::Terminate::Asked(true) => Ok(()),
+    }
+}
+
+/// Resolve the app to a process, once, and judge that process; what comes back is the process that was judged.
+#[cfg(target_os = "macos")]
+fn prepare_quit(app: &str, host_pids: &[u32]) -> Result<ProcIdent, ErrorCode> {
+    let pid = running_pid(app).ok_or(ErrorCode::NotFound)?;
+    let id = ProcIdent::of(pid).ok_or(ErrorCode::NotFound)?;
+    if judge_quit(pid, host_pids).is_some() { return Err(ErrorCode::PolicyBlocked); }
+    Ok(id)
+}
+
+/// The request, to the process that was judged and to nothing else: its path and start time are looked at again
+/// immediately before, and a process that is not the one judged (the pid was taken by another program) is `conflict`.
+#[cfg(target_os = "macos")]
+fn terminate_checked(id: &ProcIdent) -> Result<(), ErrorCode> {
+    if ProcIdent::of(id.pid).as_ref() != Some(id) { return Err(ErrorCode::Conflict); }
+    terminate_result(cocoa::terminate(id.pid))
+}
+
+/// Ask an app to quit and wait to see whether it did. Never a force: only the system's own request is sent. The
+/// app is resolved to a process once; that process is judged (system components, deskhand's chain, the session's
+/// client's chain), and just before the request its path and start time are looked at again and must be what was judged.
+/// The person is waited for first, whichever app it is. The result is `verified` only when that process is gone at the end of
+/// the wait; one that is still there (an unsaved-document sheet, an app that declines) is `verify_failed`, said as
+/// `still_running` by the engine; Escape twice during the wait ends it at once.
+#[cfg(target_os = "macos")]
+fn quit_app(app: &str, host_pids: &[u32]) -> Result<Outcome, ErrorCode> {
+    if !launchable_name(app) { return Err(ErrorCode::InvalidInput); }
+    // ending an app under the person's hands is the same as taking the keyboard from them, whichever app it is
+    yield_to_human()?;
+    let id = prepare_quit(app, host_pids)?;
+    let pid = id.pid;
+    terminate_checked(&id)?;
+    let t = std::time::Instant::now();
+    let waited = deskhand_core::quit::wait(
+        deskhand_core::quit::WAIT_MS, 50,
+        || if stop_monitor::pending() { deskhand_core::quit::Probe::Stopped } else if is_gone(&probe_pid(pid), &id) { deskhand_core::quit::Probe::Gone } else { deskhand_core::quit::Probe::Running },
+        || t.elapsed().as_millis() as u64,
+        |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+    );
+    match waited {
+        deskhand_core::quit::Waited::Exited(ms) => Ok(Outcome::new(format!("{app} quit (pid {pid}); it exited after {ms} ms; verified"), true).with_delivery("os")),
+        deskhand_core::quit::Waited::Stopped => Err(ErrorCode::Stopped),
+        deskhand_core::quit::Waited::TimedOut => Err(ErrorCode::VerifyFailed),
+    }
 }
 
 /// Bring an app to the front on purpose, and check that it is there.
@@ -2218,6 +2584,7 @@ fn act_ax(app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         }
         Action::Launch { activate } => launch_app(app, *activate),
         Action::Activate => activate_app(app),
+        Action::Quit => quit_app(app, &[]), // zoom and quit_app: through `Platform::quit` the engine hands over the session's chain
         Action::Menu { path } => choose_menu(app, path),
         Action::Undo => Err(ErrorCode::Unsupported), // the engine turns an undo into a write before it reaches here
         Action::TypeText(text) => type_at_caret(app, text),
@@ -2375,6 +2742,18 @@ impl Platform for MacPlatform {
         Ok(list_apps(&String::from_utf8_lossy(&o.stdout), |n| pid_of(n).is_some()))
     }
 
+    fn app_infos(&self) -> Result<Vec<deskhand_core::AppInfo>, ErrorCode> {
+        let o = std::process::Command::new("lsappinfo").arg("list").output().map_err(|_| ErrorCode::Unavailable)?;
+        if !o.status.success() { return Err(ErrorCode::Unavailable); }
+        let windows = cgwin::all_windows();
+        Ok(app_infos_from(&String::from_utf8_lossy(&o.stdout), pid_of, windows.as_deref()))
+    }
+
+    fn quit_refusal(&self, app: &str, host_pids: &[u32]) -> Option<String> { quit_refusal_of(app, host_pids) }
+    fn quit(&self, app: &str, host_pids: &[u32]) -> Result<Outcome, ErrorCode> {
+        quit_app(app, host_pids).map(|o| if o.delivery.is_some() { o } else { o.with_delivery("os") })
+    }
+
     fn frontmost(&self) -> Option<String> { frontmost_app() }
 
     // --- app fingerprints: the shipped table was measured on this platform
@@ -2431,6 +2810,7 @@ impl Platform for MacPlatform {
     fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
         match req {
             Capability::Screenshot { app, max_side } => screenshot_window(app, *max_side).map(CapResult::Image),
+            Capability::Zoom { app, x, y, w, h, max_side } => zoom_window(app, &deskhand_core::ZoomRect::new(*x, *y, *w, *h), *max_side).map(CapResult::Image),
             Capability::MenuList { app, path } => menu_list(app, path),
             Capability::Windows { app } => windows::list(app).map(|windows| CapResult::Windows { windows }), // wave3/windows
             _ => clipboard_capability(req),
@@ -3141,5 +3521,361 @@ mod tests {
     #[test]
     fn diagnostics_always_reports() {
         assert!(!MacPlatform.diagnostics().is_empty());
+    }
+
+    // ---- zoom and quit_app: list_apps details ----
+    const LIST: &str = concat!(
+        " 1) \"loginwindow\" ASN:0x0-0x4004: \n    bundleID=\"com.apple.loginwindow\"\n    pid = 422 token=[x] type=\"UIElement\" flavor=3\n",
+        " 2) \"Mail\" ASN:0x0-0x5005: \n    bundleID=\"com.apple.mail\"\n    bundle path=\"/System/Applications/Mail.app\"\n    pid = 412 token=[x] type=\"Foreground\" flavor=3\n",
+        " 3) \"Ghost App\" ASN:0x0-0x6006: \n    bundleID=[ NULL ] \n    pid = 9 token=[x] type=\"Foreground\" flavor=3\n",
+        " 4) \"Hearth\" ASN:0x0-0x6007: \n    bundleID=\"\"\n    pid = 77 token=[x] type=\"Foreground\" flavor=3\n",
+        "10) \"Google Chrome\" ASN:0x0-0x7007: \n    bundleID=\"com.google.Chrome\"\n    pid = 977 token=[x] type=\"Foreground\" flavor=3\n",
+    );
+
+    #[test]
+    fn the_bundle_id_comes_from_the_same_lsappinfo_entry_as_the_name() {
+        let e: Vec<(String, Option<String>, Option<i32>)> = parse_foreground_entries(LIST).into_iter().map(|e| (e.name, e.bundle_id, e.pid)).collect();
+        assert_eq!(e, [("Mail".to_string(), Some("com.apple.mail".to_string()), Some(412)), ("Ghost App".to_string(), None, Some(9)), ("Hearth".to_string(), None, Some(77)), ("Google Chrome".to_string(), Some("com.google.Chrome".to_string()), Some(977))],
+            "a UIElement is not listed; `[ NULL ]` and an empty id are none; an id never leaks into the next entry");
+        assert_eq!(parse_foreground_apps(LIST), ["Mail", "Ghost App", "Hearth", "Google Chrome"], "the names are what they were");
+    }
+
+    fn w(layer: i32, wd: f64, h: f64) -> Win { Win { id: 1, layer, x: 0.0, y: 0.0, w: wd, h, title: String::new() } }
+
+    #[test]
+    fn windows_are_counted_per_pid_and_only_ordinary_ones() {
+        let all = vec![(412, w(0, 800.0, 600.0)), (412, w(0, 400.0, 300.0)), (412, w(25, 800.0, 20.0)), (412, w(0, 20.0, 20.0)), (977, w(0, 1000.0, 700.0))];
+        assert_eq!((count_windows(&all, 412), count_windows(&all, 977), count_windows(&all, 5)), (2, 1, 0), "a menu-bar layer and a sliver are not windows");
+    }
+
+    #[test]
+    fn the_list_has_the_pid_the_name_resolves_to_and_leaves_out_what_does_not_resolve() {
+        let pids = |n: &str| match n { "Mail" => Some(412), "Google Chrome" => Some(977), "Hearth" => Some(77), _ => None };
+        let all = vec![(412, w(0, 800.0, 600.0)), (977, w(0, 800.0, 600.0)), (977, w(0, 300.0, 300.0))];
+        let infos = app_infos_from(LIST, pids, Some(&all));
+        assert_eq!(infos.iter().map(deskhand_core::AppInfo::line).collect::<Vec<_>>(),
+            ["Google Chrome  (com.google.Chrome, pid 977, 2 windows)", "Hearth  (pid 77, 0 windows)", "Mail  (com.apple.mail, pid 412, 1 window)"], "sorted by name; Ghost App has no process of that name, as in list_apps");
+        // the names are the ones `list_apps` gives
+        assert_eq!(infos.iter().map(|i| i.name.clone()).collect::<Vec<_>>(), list_apps(LIST, |n| pids(n).is_some()));
+        // no window list: the count is not claimed
+        let infos = app_infos_from(LIST, pids, None);
+        assert!(infos.iter().all(|i| i.windows.is_none()) && infos.iter().all(|i| i.pid.is_some()));
+    }
+
+    // ---- zoom and quit_app: the cut ----
+    #[test]
+    fn sips_is_told_height_then_width_and_the_offset_as_y_then_x() {
+        let c = deskhand_core::ZoomRect::new(10.0, 5.0, 20.0, 10.0).crop(400.0, 300.0, 800, 600).unwrap();
+        assert_eq!(sips_crop_args(&c), ["-c", "20", "40", "--cropOffset", "10", "20"]);
+    }
+
+    /// A PNG of `w` x `h` pixels whose pixel (x, y) is the colour (x * 7, y * 9, 7), made by hand (stored deflate blocks).
+    #[cfg(target_os = "macos")]
+    fn test_png(w: u32, h: u32) -> Vec<u8> {
+        fn crc(data: &[u8]) -> u32 {
+            let mut c = 0xffff_ffffu32;
+            for &b in data { c ^= u32::from(b); for _ in 0..8 { c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 }; } }
+            !c
+        }
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+            out.extend((body.len() as u32).to_be_bytes());
+            let mut c = kind.to_vec();
+            c.extend(body);
+            out.extend(&c);
+            out.extend(crc(&c).to_be_bytes());
+        }
+        let mut raw = vec![];
+        for y in 0..h { raw.push(0); for x in 0..w { raw.extend([(x * 7) as u8, (y * 9) as u8, 7]); } }
+        let (mut a, mut b) = (1u32, 0u32);
+        for &v in &raw { a = (a + u32::from(v)) % 65521; b = (b + a) % 65521; }
+        let mut z = vec![0x78, 0x01];
+        let mut chunks = raw.chunks(60_000).peekable();
+        while let Some(c) = chunks.next() {
+            z.push(u8::from(chunks.peek().is_none()));
+            z.extend((c.len() as u16).to_le_bytes());
+            z.extend((!(c.len() as u16)).to_le_bytes());
+            z.extend(c);
+        }
+        z.extend(((b << 16) | a).to_be_bytes());
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = vec![];
+        ihdr.extend(w.to_be_bytes());
+        ihdr.extend(h.to_be_bytes());
+        ihdr.extend([8, 2, 0, 0, 0]);
+        chunk(&mut out, b"IHDR", &ihdr);
+        chunk(&mut out, b"IDAT", &z);
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    /// The colour of pixel (x, y) of a PNG, read by having `sips` write it as an uncompressed 24-bit BMP.
+    #[cfg(target_os = "macos")]
+    fn pixel(dir: &std::path::Path, png: &std::path::Path, x: u32, y: u32) -> (u8, u8, u8) {
+        let bmp = dir.join("p.bmp");
+        let ok = std::process::Command::new("sips").args(["-s", "format", "bmp"]).arg(png).arg("--out").arg(&bmp).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().unwrap().success();
+        assert!(ok);
+        let b = std::fs::read(&bmp).unwrap();
+        let off = u32::from_le_bytes(b[10..14].try_into().unwrap()) as usize;
+        let (w, h, bits) = (i32::from_le_bytes(b[18..22].try_into().unwrap()), i32::from_le_bytes(b[22..26].try_into().unwrap()), u16::from_le_bytes(b[28..30].try_into().unwrap()));
+        assert!(bits == 24 || bits == 32, "{bits} bits");
+        let bytes = usize::from(bits) / 8;
+        let stride = (w as usize * bytes).div_ceil(4) * 4;
+        let row = if h > 0 { h as usize - 1 - y as usize } else { y as usize }; // a positive height is stored bottom-up
+        let at = off + row * stride + x as usize * bytes;
+        (b[at + 2], b[at + 1], b[at])
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sips_cuts_exactly_the_part_asked_for_on_a_synthetic_picture() {
+        let dir = std::env::temp_dir().join(format!("deskhand-crop-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.png");
+        std::fs::write(&src, test_png(32, 24)).unwrap();
+        assert_eq!(png_size(&std::fs::read(&src).unwrap()), Some((32, 24)), "the fixture is the size it says");
+        assert_eq!(pixel(&dir, &src, 5, 4), (35, 36, 7), "and has the colours it says");
+        // a window of 16x12 points photographed at 2 pixels a point; the part at (3, 1) of 5x4 points is pixels (6, 2), 10x8
+        let crop = deskhand_core::ZoomRect::new(3.0, 1.0, 5.0, 4.0).crop(16.0, 12.0, 32, 24).unwrap();
+        assert_eq!((crop.px, crop.py, crop.pw, crop.ph), (6, 2, 10, 8));
+        let out = dir.join("cut.png");
+        std::fs::copy(&src, &out).unwrap();
+        let ok = std::process::Command::new("sips").args(sips_crop_args(&crop)).arg(&out).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().unwrap().success();
+        assert!(ok, "sips accepted the arguments");
+        assert_eq!(png_size(&std::fs::read(&out).unwrap()), Some((10, 8)), "the size of the part");
+        assert_eq!(pixel(&dir, &out, 0, 0), (6 * 7, 2 * 9, 7), "its top-left pixel is the source's (6, 2)");
+        assert_eq!(pixel(&dir, &out, 9, 7), (15 * 7, 9 * 9, 7), "its bottom-right pixel is the source's (15, 9)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- zoom and quit_app: who may not be quit ----
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_kernel_gives_the_parent_the_way_std_does() {
+        let me = std::process::id() as i32;
+        assert_eq!(ppid_of(me), Some(std::os::unix::process::parent_id() as i32));
+        assert_eq!(ppid_of(-5), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_chain_starts_with_this_process_and_climbs_to_its_parent() {
+        let chain = own_chain(&[]);
+        assert_eq!(chain[0].pid, std::process::id() as i32);
+        assert!(chain[0].exe.contains("deskhand") || !chain[0].exe.is_empty(), "this process's own path is known");
+        assert_eq!(chain.get(1).map(|p| p.pid), Some(std::os::unix::process::parent_id() as i32));
+        assert!(chain.len() <= 64);
+        // this very process is never quit, whatever name it is asked for under
+        let name = exe_name(std::process::id() as i32).unwrap();
+        assert!(quit_refusal_of(&name, &[]).is_some_and(|w| w.contains("own process")), "{name}");
+        // and this process is not gone, as itself
+        let id = ProcIdent::of(std::process::id() as i32).unwrap();
+        assert!(!is_gone(&probe_pid(id.pid), &id));
+    }
+
+    // ---- zoom and quit_app: review fixes ----
+    fn ident(exe: &str, start: Option<(u64, u64)>) -> ProcIdent { ProcIdent { pid: 7, exe: exe.into(), start } }
+
+    #[test]
+    fn a_process_is_gone_only_when_it_is_known_to_be_gone() {
+        let id = ident("/A.app/Contents/MacOS/A", Some((100, 5)));
+        let here = |exe: Option<&str>, start| Seen::Present { exe: exe.map(String::from), start };
+        assert!(is_gone(&Seen::Absent, &id), "the kernel says no such process");
+        assert!(!is_gone(&Seen::Unreadable, &id), "a look that fails for another reason is not an exit");
+        assert!(!is_gone(&here(Some("/A.app/Contents/MacOS/A"), Some((100, 5))), &id), "the same process");
+        assert!(is_gone(&here(Some("/B.app/Contents/MacOS/B"), Some((100, 5))), &id), "the pid went to another program");
+        assert!(is_gone(&here(Some("/A.app/Contents/MacOS/A"), Some((200, 1))), &id), "the same program started again under the same pid: the one asked is gone");
+        assert!(is_gone(&here(None, Some((200, 1))), &id));
+        assert!(!is_gone(&here(None, Some((100, 5))), &id), "no path to compare, same start");
+        assert!(!is_gone(&here(None, None), &id), "nothing to tell it apart by");
+        let no_start = ident("/A", None);
+        assert!(!is_gone(&here(Some("/A"), Some((1, 1))), &no_start), "no start time was taken, so only the path counts");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_real_process_is_seen_running_then_gone_and_a_pid_that_never_was_is_absent() {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id() as i32;
+        let id = ProcIdent::of(pid).expect("a running process has a path and a start time");
+        assert!(id.exe.ends_with("sleep") && id.start.is_some());
+        assert!(!is_gone(&probe_pid(pid), &id));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(is_gone(&probe_pid(pid), &id), "reaped: no such process");
+        assert!(matches!(probe_pid(i32::MAX - 3), Seen::Absent), "ESRCH is absent");
+        assert!(ProcIdent::of(i32::MAX - 3).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_request_the_system_would_not_take_is_refused_at_once() {
+        assert_eq!(terminate_result(cocoa::Terminate::Asked(true)), Ok(()));
+        assert_eq!(terminate_result(cocoa::Terminate::Asked(false)), Err(ErrorCode::Conflict), "no 5 s wait for a request nobody took");
+        assert_eq!(terminate_result(cocoa::Terminate::NotAnApp), Err(ErrorCode::NotFound));
+        assert_eq!(terminate_result(cocoa::Terminate::NotRegular), Err(ErrorCode::Unsupported));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_system_component_is_found_by_its_bundle_id_not_only_by_its_name() {
+        // read-only: asks Launch Services which application owns Finder's process (Finder always runs)
+        let pid = pid_of("Finder").expect("Finder runs");
+        assert_eq!(cocoa::bundle_id(pid).as_deref(), Some("com.apple.finder"));
+        assert!(judge_quit(pid, &[]).is_some_and(|w| w.starts_with("protected_app:")));
+        assert_eq!(cocoa::bundle_id(std::process::id() as i32), None, "this process is not an application");
+        // the process name alone is enough too (`loginwindow` and `Dock` are not reached by `running_pid` under another name)
+        assert!(judge_quit(pid_of("Dock").expect("the Dock runs"), &[]).is_some_and(|w| w.starts_with("protected_app:")));
+    }
+
+    #[test]
+    fn the_bundle_id_the_bundle_and_the_process_name_each_name_a_system_component() {
+        let hard = |b: Option<&str>, exe: &str| { let n = judged_names(b.map(String::from), Some(exe)); deskhand_core::quit::hard_denied(&n.iter().map(String::as_str).collect::<Vec<_>>()) };
+        assert!(hard(Some("com.apple.finder"), "/x/Weird.app/Contents/MacOS/Weird"), "by identifier alone");
+        assert!(hard(None, "/System/Library/CoreServices/Finder.app/Contents/MacOS/Weird"), "by the bundle around it");
+        assert!(hard(None, "/usr/libexec/Dock"), "by the process name alone");
+        assert!(!hard(Some("com.apple.TextEdit"), "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit"));
+        assert!(!hard(None, "/usr/bin/vim"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_judgement_is_of_the_process_it_is_given_and_includes_the_hosts() {
+        let me = std::process::id() as i32;
+        assert!(judge_quit(me, &[]).is_some_and(|w| w.contains("own process")));
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let other = child.id() as i32;
+        assert_eq!(judge_quit(other, &[]), None, "an unrelated process is not protected");
+        assert!(judge_quit(other, &[child.id()]).is_some(), "but is when it is a host's own process");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// What the copy of this test program that `victim` runs does: stay alive for a while (it is never run in a normal pass).
+    #[test]
+    #[ignore = "run only as the victim of another test"]
+    fn victim_sleeper() { std::thread::sleep(std::time::Duration::from_secs(60)); }
+
+    /// A copy of this test program under a name nothing else has, run as a child that only sleeps: a process that
+    /// `running_pid` finds by name. (A copy of a system binary is killed on sight by the code-signing checks.)
+    #[cfg(target_os = "macos")]
+    fn victim() -> (std::process::Child, String, std::path::PathBuf) {
+        let name = format!("dh-victim-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+        let dir = std::env::temp_dir().join(&name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), dir.join(&name)).unwrap();
+        let child = std::process::Command::new(dir.join(&name)).args(["--ignored", "--exact", "tests::victim_sleeper", "--test-threads=1"])
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().expect("a copy of the test program runs");
+        // a process that was only just started is not settled: wait until two looks 40 ms apart agree on what it is
+        let pid = child.id() as i32;
+        for _ in 0..100 {
+            let first = ProcIdent::of(pid);
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            if running_pid(&name) == Some(pid) && first.is_some() && first == ProcIdent::of(pid) { break; }
+        }
+        (child, name, dir)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_process_that_was_judged_is_the_one_that_is_asked_and_the_session_chain_is_in_the_judgement() {
+        let (mut child, name, dir) = victim();
+        let pid = child.id() as i32;
+        // resolved once, judged with the session's chain: an app that runs the client is refused, an unrelated one is judged
+        assert_eq!(prepare_quit(&name, &[child.id()]).unwrap_err(), ErrorCode::PolicyBlocked);
+        let id = prepare_quit(&name, &[]).expect("an unrelated process may be quit");
+        assert_eq!(id.pid, pid);
+        // immediately before the request it is looked at again: a different identity at that pid is refused untouched...
+        let mut other = id.clone();
+        other.start = Some((1, 1));
+        assert_eq!(terminate_checked(&other).unwrap_err(), ErrorCode::Conflict);
+        let mut other = id.clone();
+        other.exe = "/some/other/program".into();
+        assert_eq!(terminate_checked(&other).unwrap_err(), ErrorCode::Conflict);
+        // ...and the right one reaches the system, which declines it (a bare process is not an application) and kills nothing
+        assert_eq!(terminate_checked(&id).unwrap_err(), ErrorCode::NotFound);
+        assert!(child.try_wait().unwrap().is_none(), "nothing was killed");
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_private_temp_folder_is_for_its_owner_alone_and_never_reused() {
+        use std::os::unix::fs::PermissionsExt;
+        let a = private_temp_dir("deskhand-test").unwrap();
+        let b = private_temp_dir("deskhand-test").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o700);
+        // a folder that is already there (planted under a guessed name) is refused, not used
+        assert!(std::fs::DirBuilder::new().create(&a).is_err());
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn a_window_that_moved_or_resized_while_it_was_photographed_is_not_trusted() {
+        let w = |x, y, wd, h| Win { id: 4, layer: 0, x, y, w: wd, h, title: String::new() };
+        let before = w(10.0, 20.0, 400.0, 300.0);
+        assert!(geometry_unchanged(&before, &w(10.0, 20.0, 400.0, 300.0)));
+        assert!(geometry_unchanged(&before, &w(10.4, 19.6, 400.9, 299.1)), "within a point");
+        for (why, after) in [("moved", w(40.0, 20.0, 400.0, 300.0)), ("resized wider", w(10.0, 20.0, 420.0, 300.0)), ("resized shorter", w(10.0, 20.0, 400.0, 250.0)), ("moved down", w(10.0, 90.0, 400.0, 300.0))] {
+            assert!(!geometry_unchanged(&before, &after), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_forges_an_entry_is_dropped_and_what_survives_agrees_with_the_process_table() {
+        // an app whose name carries a line break and a whole fake entry for Finder with another pid
+        let hostile = concat!(
+            " 1) \"Evil\" ASN:0x0-0x1: \n    bundleID=\"com.evil\"\n    pid = 900 token=[x] type=\"Foreground\" flavor=3\n",
+            " 2) \"X\" ASN:0x0-0x2: \n 3) \"Finder\" ASN:0x0-0x3: \n    bundleID=\"com.apple.finder\"\n    pid = 1 token=[x] type=\"Foreground\" flavor=3\n",
+            " 4) \"Real\" ASN:0x0-0x4: \n    bundleID=\"com.real\"\n    pid = 500 token=[x] type=\"Foreground\" flavor=3\n",
+        );
+        let entries = parse_foreground_entries(hostile);
+        assert!(entries.iter().any(|e| e.name == "Finder" && e.pid == Some(1)), "the parser sees what the text says: {entries:?}");
+        // Finder is really pid 320, so the forged one (pid 1) is not listed; the others are, with the pid of their own entry
+        let pids = |n: &str| match n { "Evil" => Some(900), "Finder" => Some(320), "Real" => Some(500), _ => None };
+        let infos = app_infos_from(hostile, pids, None);
+        assert_eq!(infos.iter().map(|i| (i.name.as_str(), i.pid)).collect::<Vec<_>>(), [("Evil", Some(900)), ("Real", Some(500))]);
+        // a name with a control character is not an app name at all
+        for bad in ["A\nB", "A\u{1b}B", "A\0B", "A\u{7f}"] {
+            let list = format!(" 1) \"{bad}\" ASN:0x0-0x1: \n    bundleID=\"com.x\"\n    pid = 5 token=[x] type=\"Foreground\" flavor=3\n");
+            assert!(parse_foreground_entries(&list).iter().all(|e| !e.name.chars().any(char::is_control)), "{bad:?}");
+            assert!(app_infos_from(&list, |_| Some(5), None).is_empty(), "{bad:?}");
+        }
+        // the name that closes its own quote and continues the header line
+        let tricky = " 1) \"X\" ASN:0x0-0x9: \" ASN:0x0-0x1: \n    bundleID=\"com.x\"\n    pid = 5 token=[x] type=\"Foreground\" flavor=3\n";
+        assert_eq!(app_infos_from(tricky, |n| (n == "X").then_some(5), None).iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["X"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_client_that_says_which_process_it_is_adds_the_processes_above_it_to_those_never_quit() {
+        // a process that is not above this one (a daemon's client is not): its pid, and what is above it, join the chain
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let child_pid = child.id() as i32;
+        let chain = own_chain(&[child.id()]);
+        assert_eq!(chain[0].pid, std::process::id() as i32, "this process stays first");
+        assert!(chain.iter().any(|p| p.pid == child_pid), "the client's own process: {chain:?}");
+        assert!(chain.iter().filter(|p| p.pid == std::process::id() as i32).count() == 1, "each process once");
+        // so the app the child runs inside is protected, and a name that no process has is not
+        assert!(deskhand_core::quit::protected(child_pid, None, &chain).is_some());
+        // a pid that is not a process id adds nothing
+        for bad in [0u32, u32::MAX, i32::MAX as u32 + 1] { assert_eq!(own_chain(&[bad]).len(), own_chain(&[]).len(), "{bad:?}"); }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_name_that_is_not_an_app_is_never_asked_to_quit() {
+        assert_eq!(quit_app("-a", &[]).unwrap_err(), ErrorCode::InvalidInput);
+        // the platform's own check, behind the engine's: this very process is refused before anything is asked of it
+        // (without the check the answer would be `not_found`, as it is not an application)
+        let me = exe_name(std::process::id() as i32).unwrap();
+        assert_eq!(quit_app(&me, &[]).unwrap_err(), ErrorCode::PolicyBlocked, "{me}");
+        assert_eq!(quit_app("no such app 7f3a", &[]).unwrap_err(), ErrorCode::NotFound);
+        assert_eq!(quit_app("../x", &[]).unwrap_err(), ErrorCode::InvalidInput);
     }
 }

@@ -398,8 +398,8 @@ fn a_very_deep_tree_does_not_break_rendering() {
 fn names_echoed_in_errors_and_listings_cannot_add_lines() {
     for (name, p) in payloads() {
         let mut b = backend(tree_with("x", "y", "AXButton"));
-        for tool in ["read_tree", "find", "element_at", "read_text", "press", "launch_app", "activate_app", "watch_events", "menu_list", "menu_action", "undo"] {
-            let mut args = json!({"app": p, "id": "0.0", "text": "x", "x": 1, "y": 1, "seconds": 1, "path": ["File", "Save"]});
+        for tool in ["read_tree", "find", "element_at", "read_text", "press", "launch_app", "activate_app", "quit_app", "zoom", "watch_events", "menu_list", "menu_action", "undo"] {
+            let mut args = json!({"app": p, "id": "0.0", "text": "x", "x": 1, "y": 1, "w": 50, "h": 50, "seconds": 1, "path": ["File", "Save"]});
             if tool == "press" { args["id"] = "0.0".into(); }
             let (text, _) = call(&mut b, tool, args);
             assert_no_hidden(&format!("{tool} {name}"), &text);
@@ -577,6 +577,7 @@ fn the_tools_refuse_a_denied_name_in_any_spelling_before_they_touch_anything() {
             ("read_tree", json!({"app": n})), ("find", json!({"app": n, "text": "x"})), ("press", json!({"app": n, "id": "0.0"})),
             ("append_text", json!({"app": n, "id": "0.1", "text": "x"})), ("type_text", json!({"app": n, "text": "x"})),
             ("screenshot", json!({"app": n})), ("launch_app", json!({"app": n})), ("activate_app", json!({"app": n})),
+            ("zoom", json!({"app": n, "x": 0, "y": 0, "w": 50, "h": 50})), ("quit_app", json!({"app": n})), ("run_steps", json!({"app": n, "steps": [{"tool": "quit_app"}]})),
             ("read_text", json!({"app": n, "id": "0.1"})), ("element_at", json!({"app": n, "x": 1, "y": 1})),
             ("watch_events", json!({"app": n, "seconds": 1})), ("press_key", json!({"app": n, "key": "Return"})),
             ("run_steps", json!({"app": n, "steps": [{"tool": "press", "id": "0.0"}]})),

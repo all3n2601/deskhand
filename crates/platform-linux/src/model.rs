@@ -448,7 +448,7 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
             Action::Key(spec) => self.press_key(app, spec),
             Action::Launch { activate } => self.launch(app, *activate),
             Action::Activate => self.activate(app),
-            Action::SetValue(..) | Action::Menu { .. } | Action::Undo | Action::Pointer(_) | Action::Window { .. } | Action::TypeSecret { .. } => Err(ErrorCode::Unsupported), // Window: wave3/windows, macOS only for now; TypeSecret: r4.5, macOS only
+            Action::SetValue(..) | Action::Menu { .. } | Action::Undo | Action::Pointer(_) | Action::Window { .. } | Action::TypeSecret { .. } | Action::Quit => Err(ErrorCode::Unsupported), // Window: wave3/windows, macOS only for now; TypeSecret: r4.5, macOS only; Quit: macOS only for now
             Action::AppendText(ElementId(id), text) => {
                 let el = self.resolve(app, id)?;
                 let ifaces = self.a11y.interfaces(&el);
@@ -988,6 +988,17 @@ mod tests {
         assert!(!o.verified);
         assert_eq!(p.a11y.actions.lock().unwrap().get(&2), Some(&1));
         assert_eq!(p.act("Gedit", &Action::Click(ElementId("0.4".into()))).unwrap_err(), ErrorCode::Unsupported, "a label has no action");
+    }
+
+    // ---- zoom and quit_app: macOS only for now; these platforms say so and send nothing
+    #[test]
+    fn quit_and_zoom_and_the_richer_list_are_unsupported_or_names_only_here() {
+        let p = platform();
+        let name = p.apps().unwrap().into_iter().next().expect("one app");
+        assert_eq!(p.act(&name, &Action::Quit).unwrap_err(), ErrorCode::Unsupported);
+        assert_eq!(p.capability(&deskhand_core::Capability::Zoom { app: name.clone(), x: 0.0, y: 0.0, w: 50.0, h: 50.0, max_side: None }).unwrap_err(), ErrorCode::Unsupported);
+        assert_eq!(p.app_infos().unwrap(), p.apps().unwrap().into_iter().map(deskhand_core::AppInfo::named).collect::<Vec<_>>(), "names only, as before");
+        assert_eq!(p.quit_refusal(&name, &[1]), None);
     }
 
     #[test]

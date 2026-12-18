@@ -102,6 +102,7 @@ fn send(w: &Mutex<Stream>, line: &str) -> io::Result<()> {
 
 fn connection<P: Platform>(stream: Stream, hub: &Mutex<Hub<P>>, conn: &mut ConnState, ext: Option<&dyn Extension>) -> io::Result<()> {
     stream.set_nonblocking(false)?; // accepted sockets may inherit non-blocking
+    conn.peer_pid = stream.peer_pid(); // the kernel's word for who is on the other end (zoom and quit_app)
     let writer = Arc::new(Mutex::new(stream.try_clone()?));
     let mut reader = BufReader::new(stream);
 

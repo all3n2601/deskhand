@@ -47,6 +47,12 @@ impl Stream {
         self.inner.try_clone().map(|inner| Self { inner })
     }
 
+    /// The process on the other end of the socket, as the kernel says (macOS: `LOCAL_PEERPID`). `None` where the platform
+    /// cannot say; never a number the peer chose.
+    pub fn peer_pid(&self) -> Option<u32> {
+        self.inner.peer_pid()
+    }
+
     pub fn set_nonblocking(&self, yes: bool) -> io::Result<()> {
         self.inner.set_nonblocking(yes)
     }
@@ -187,6 +193,22 @@ mod imp {
         pub fn try_clone(&self) -> io::Result<Self> {
             self.0.try_clone().map(Stream)
         }
+        /// `getsockopt(SOL_LOCAL, LOCAL_PEERPID)`: the kernel's record of which process connected this socket.
+        #[cfg(target_os = "macos")]
+        pub fn peer_pid(&self) -> Option<u32> {
+            use std::os::fd::AsRawFd;
+            use std::ffi::{c_int, c_void};
+            extern "C" { fn getsockopt(fd: c_int, level: c_int, name: c_int, value: *mut c_void, len: *mut u32) -> c_int; }
+            const SOL_LOCAL: c_int = 0;
+            const LOCAL_PEERPID: c_int = 2;
+            let mut pid: c_int = 0;
+            let mut len = std::mem::size_of::<c_int>() as u32;
+            // SAFETY: the call writes at most `len` bytes into `pid`, which is that big.
+            let rc = unsafe { getsockopt(self.0.as_raw_fd(), SOL_LOCAL, LOCAL_PEERPID, (&mut pid as *mut c_int).cast(), &mut len) };
+            (rc == 0 && pid > 0).then_some(pid as u32)
+        }
+        #[cfg(not(target_os = "macos"))]
+        pub fn peer_pid(&self) -> Option<u32> { None }
         pub fn set_nonblocking(&self, yes: bool) -> io::Result<()> {
             self.0.set_nonblocking(yes)
         }
@@ -304,6 +326,8 @@ mod imp {
     }
 
     impl Stream {
+        pub fn peer_pid(&self) -> Option<u32> { None }
+
         fn from_socket(sock: SOCKET) -> Self {
             let peers = Arc::new(Handles { sockets: Mutex::new(vec![sock]), closed: AtomicBool::new(false) });
             Self { sock: Arc::new(Conn { sock, peers }) }

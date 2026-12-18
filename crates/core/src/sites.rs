@@ -108,6 +108,53 @@ fn punycode(label: &str) -> Option<String> {
     Some(out)
 }
 
+/// RFC 3492 decoding, the inverse of `punycode`: used to check that what was encoded decodes to what was written.
+fn punycode_decode(input: &str) -> Option<String> {
+    const BASE: u32 = 36;
+    const TMIN: u32 = 1;
+    const TMAX: u32 = 26;
+    const SKEW: u32 = 38;
+    const DAMP: u32 = 700;
+    fn adapt(mut delta: u32, n: u32, first: bool) -> u32 {
+        delta = if first { delta / DAMP } else { delta / 2 };
+        delta += delta / n;
+        let mut k = 0;
+        while delta > ((BASE - TMIN) * TMAX) / 2 { delta /= BASE - TMIN; k += BASE; }
+        k + (BASE - TMIN + 1) * delta / (delta + SKEW)
+    }
+    let (basic, rest) = match input.rfind('-') { Some(i) => (&input[..i], &input[i + 1..]), None => ("", input) };
+    let mut out: Vec<char> = basic.chars().collect();
+    let (mut n, mut i, mut bias) = (128u32, 0u32, 72u32);
+    let mut it = rest.chars().peekable();
+    while it.peek().is_some() {
+        let old = i;
+        let (mut w, mut k) = (1u32, BASE);
+        loop {
+            let c = it.next()?;
+            let d = match c { 'a'..='z' => c as u32 - 'a' as u32, 'A'..='Z' => c as u32 - 'A' as u32, '0'..='9' => c as u32 - '0' as u32 + 26, _ => return None };
+            i = i.checked_add(d.checked_mul(w)?)?;
+            let t = if k <= bias { TMIN } else if k >= bias + TMAX { TMAX } else { k - bias };
+            if d < t { break; }
+            w = w.checked_mul(BASE - t)?;
+            k += BASE;
+        }
+        let len = out.len() as u32 + 1;
+        bias = adapt(i - old, len, old == 0);
+        n = n.checked_add(i / len)?;
+        i %= len;
+        out.insert(i as usize, char::from_u32(n)?);
+        i += 1;
+    }
+    Some(out.into_iter().collect())
+}
+
+/// What a person typing a host name in a wide-character input method may have typed for the plain characters: the
+/// ideographic, fullwidth and halfwidth full stops are dots, and the fullwidth forms of ASCII are ASCII. (A table, not
+/// NFKC: anything else that is not ASCII is converted to `xn--` form and checked to survive the round trip.)
+fn map_wide(s: &str) -> String {
+    s.chars().map(|c| match c { '\u{3002}' | '\u{ff0e}' | '\u{ff61}' => '.', '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c), c => c }).collect()
+}
+
 /// One entry of an `ask` rule for sites, as it will be compared with `host_of`: a bare host name (and what is under
 /// it), or `*.host`. Lower-cased; a name with letters outside ASCII is converted to its `xn--` form, which is what
 /// a browser connects to and what a URL carries. Anything that could never equal a host (a scheme, a port, a path,
@@ -119,7 +166,7 @@ pub fn normalize_site_entry(entry: &str) -> Result<String, String> {
     if e.is_empty() { return fail("is empty"); }
     if e.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}')) { return fail("has whitespace or an invisible character in it"); }
     if e.contains("://") || e.contains('/') || e.contains('\\') || e.contains('?') || e.contains('#') || e.contains('@') { return fail("is an address or a path, not a host name"); }
-    let lowered = e.to_lowercase();
+    let lowered = map_wide(e).to_lowercase();
     let host = if lowered.starts_with('[') {
         lowered
     } else {
@@ -127,7 +174,11 @@ pub fn normalize_site_entry(entry: &str) -> Result<String, String> {
         let mut labels = vec![];
         for l in lowered.split('.') {
             if l.is_ascii() { labels.push(l.to_string()); continue; }
-            match punycode(l) { Some(p) => labels.push(format!("xn--{p}")), None => return fail("cannot be converted to ASCII") }
+            match punycode(l) {
+                // converted, and checked to come back as what was written: a name that does not survive is refused, not guessed at
+                Some(p) if punycode_decode(&p).as_deref() == Some(l) => labels.push(format!("xn--{p}")),
+                _ => return fail("cannot be converted to ASCII and back unchanged"),
+            }
         }
         labels.join(".")
     };
@@ -191,5 +242,16 @@ mod tests {
         // an entry that loads matches the host a browser connects to
         assert!(host_matches(&host_of("https://xn--bcher-kva.example/").unwrap(), &normalize_site_entry("bücher.example").unwrap()));
         assert!(host_matches(&host_of("https://shop.xn--bcher-kva.example/").unwrap(), &normalize_site_entry("*.bücher.example").unwrap()));
+    }
+
+    #[test]
+    fn wide_characters_are_mapped_and_a_name_must_survive_the_round_trip() {
+        for (given, want) in [("ｂａｎｋ。ｅｘａｍｐｌｅ", "bank.example"), ("bank．example", "bank.example"), ("bank｡example", "bank.example"), ("bücher。example", "xn--bcher-kva.example"), ("*.ＢＡＮＫ.example", "bank.example")] {
+            assert_eq!(normalize_site_entry(given).as_deref(), Ok(want), "{given}");
+        }
+        for name in ["bücher", "日本語", "münchen", "παράδειγμα", "пример", "a-ü-b"] {
+            assert_eq!(punycode_decode(&punycode(name).unwrap()).as_deref(), Some(name), "{name}");
+        }
+        assert!(punycode_decode("a-!").is_none());
     }
 }
