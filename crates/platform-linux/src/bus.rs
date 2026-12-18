@@ -252,6 +252,11 @@ impl A11y for Bus {
             .build()
             .map_err(unavailable)?;
         let raw = proxy.get_items().map_err(unavailable)?;
+        // An app's cache can be huge or lie about other applications' objects. Refuse a cache past the limit (the
+        // per-node path reads with its own budget) and keep only items on the app's own bus name, so a
+        // cached role, state or interface list is never taken from somewhere else (the password guard relies on
+        // the role of the element being the one the app reports for it).
+        if raw.len() > crate::model::MAX_CACHE_ITEMS { return Err(ErrorCode::Unavailable); }
         Ok(raw
             .into_iter()
             .map(|(obj, _app, parent, index_in_parent, child_count, ifaces, name, role, _desc, states)| {
@@ -269,6 +274,7 @@ impl A11y for Bus {
                     bounds: None,
                 }
             })
+            .filter(|it| it.el.0 == root.0)
             .collect())
     }
 
