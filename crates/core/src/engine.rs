@@ -119,6 +119,11 @@ fn risky_aims(action: &Action) -> Vec<Aim<'_>> {
     }
 }
 
+/// Why a pointer end that names an element cannot be judged at its centre point.
+fn unjudgeable_end(id: &str) -> String {
+    format!("the element {} is not in the app's read or reports no position, so deskhand cannot tell what a press at its centre would hit (with the gate on, a pointer press is refused unless the reported positions show what is there)", crate::token(id))
+}
+
 /// The ids the agent meant, per aim, before self-heal moves them (`None` for a point).
 fn risky_meant(action: &Action) -> Vec<Option<String>> {
     risky_aims(action).into_iter().map(|a| match a { Aim::Id(i) | Aim::PointerEl(i) => Some(i.to_string()), Aim::Anchor(a) => Some(a.id.0.clone()), Aim::Point(..) => None }).collect()
@@ -376,7 +381,12 @@ impl<P: Platform> Engine<P> {
                 }
                 Aim::Id(_) | Aim::Anchor(_) => None,
             };
-            let Some((x, y)) = point else { continue };
+            let Some((x, y)) = point else {
+                // a pointer end that names an element is pressed at its centre: with no element in the read, or
+                // no position for it, there is no point to judge, so the press is refused rather than let through
+                if let Aim::PointerEl(id) = &aim { return Err(self.risky_refusal(&format!("{}. The action was refused", unjudgeable_end(id)))); }
+                continue;
+            };
             if fresh.is_none() { self.metrics.risky_reads += 1; fresh = Some(self.platform.tree(app)?); }
             match crate::risky_at_point(fresh.as_ref().expect("just read"), x, y) {
                 crate::PointRisk::Clear => {}
@@ -863,8 +873,9 @@ impl<P: Platform> Engine<P> {
                     let meant_hit = self.served.get(&self.key(app)).and_then(|(t, _)| risky_node(t.find_by_id(meant)?));
                     if let Some(h) = meant_hit.or_else(|| tree.find_by_id(aimed).and_then(risky_node)) { return Some(h.explain()); }
                     if matches!(aim, Aim::PointerEl(_)) {
-                        if let Some((x, y)) = tree.find_by_id(aimed).and_then(|n| n.bounds).map(|b| b.center()) {
-                            if let Some(w) = judge_point(x, y) { return Some(w); }
+                        match tree.find_by_id(aimed).and_then(|n| n.bounds).map(|b| b.center()) {
+                            Some((x, y)) => { if let Some(w) = judge_point(x, y) { return Some(w); } }
+                            None => return Some(unjudgeable_end(aimed)),
                         }
                     }
                 }
@@ -2645,6 +2656,33 @@ mod integration_tests {
         e.platform.set_frontmost("App");
         assert_eq!(e.act("App", &pointer_click(anch("0.0", 0.5, 0.5))).unwrap_err(), ErrorCode::RiskyBlocked);
         assert!(e.take_detail().unwrap().contains("\"Send\""), "judged by what was read");
+    }
+
+    #[test]
+    fn a_pointer_end_whose_element_is_missing_or_has_no_position_is_refused_not_let_through() {
+        // Save (0.1) is the only element with no position; everything else is placed
+        let mut t = placed().tree("App").unwrap();
+        t.children[0].children[1].bounds = None;
+        let mut e = guarded(FakePlatform::with_tree("App", t));
+        for (a, why) in [
+            (pointer_click(el("0.1")), "no position"), (pointer_click(el("0.7")), "not in the read"),
+            (drag(pt(20, 60), el("0.1")), "drag end, no position"), (drag(el("0.7"), pt(20, 60)), "drag start, not in the read"),
+        ] {
+            assert_eq!(e.act("App", &a).unwrap_err(), ErrorCode::RiskyBlocked, "{why}");
+            let d = e.take_detail().unwrap();
+            assert!(d.contains("cannot tell") && d.contains("--risky allow"), "{why}: {d}");
+        }
+        assert_eq!(e.metrics.actions, 0);
+        // the dry run gives the same answer in the same cases
+        for a in [pointer_click(el("0.1")), pointer_click(el("0.7")), drag(pt(20, 60), el("0.1"))] {
+            let p = e.plan("App", &a).unwrap();
+            assert_eq!((p.verdict, p.code.as_deref()), (crate::PlanVerdict::Refused, Some("risky_blocked")), "{a:?}: {p:?}");
+            assert!(p.summary.contains("cannot"), "{}", p.summary);
+        }
+        // with the gate off the platform decides, as before
+        let mut off = Engine::new(placed(), Policy::deny(vec![]));
+        off.platform.set_frontmost("App");
+        assert_eq!(off.act("App", &pointer_click(el("0.7"))).unwrap_err(), ErrorCode::NotFound);
     }
 
     // ---- the point gate and the drag: fail closed ----
