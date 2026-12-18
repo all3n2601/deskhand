@@ -52,6 +52,8 @@ Tools: `list_apps`, `read_tree`, `press`, `append_text`, `watch_events`, `doctor
 
 `deskhand eval` runs a 22-task suite against an in-memory fake app and scores two simple agents (success, cost, recovery when the UI shifts); every run is recorded as a trace and replayed to prove it reproduces. See [docs/eval.md](docs/eval.md) for what that does and does not show.
 
+`deskhand recipe run <name> --param k=v` runs a saved, parameterised step sequence through `run_steps`, so every gate applies unchanged ([docs/recipes.md](docs/recipes.md)).
+
 `deskhand view <trace.jsonl|audit.jsonl>` turns a trace or audit log into one self-contained HTML file for offline inspection ([docs/trace-viewer.md](docs/trace-viewer.md)).
 
 The protocol is JSON-RPC 2.0, one JSON message per line, over a local `AF_UNIX` socket private to the current user (mode 0600 on Unix, a user-only ACL on Windows). Default path: `$DESKHAND_SOCKET`, else `$XDG_RUNTIME_DIR/deskhand.sock`, else the temp dir. On Windows the path must be under 108 bytes. `--fake` swaps in an in-memory backend that touches no real apps.
@@ -73,6 +75,7 @@ Flags: `--json`, `--metrics` (counters to stderr), `--allow a,b`, `--deny a,b`. 
 | `crates/browser` | browser bridge: extension protocol, native host relay, site policy |
 | `extension/` | the browser extension (page agent + service worker) |
 | `crates/plugins`, `crates/plugin-sdk`, `crates/plugin-workflows`, `crates/plugin-watchers` | plugin host, SDK for plugin authors, the `workflows` and `watchers` plugins |
+| `crates/recipes`, `recipes/` | recipes: named, parameterised `run_steps` sequences in TOML, and the built-in ones ([docs/recipes.md](docs/recipes.md)) |
 | `crates/cli` | the `deskhand` command |
 
 ## Credits

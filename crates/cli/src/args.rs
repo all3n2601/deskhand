@@ -6,6 +6,15 @@ pub enum Target {
     Role(String),
 }
 
+/// `recipe list|show <name>|validate <file>|run <name>`
+#[derive(Debug, PartialEq, Eq)]
+pub enum RecipeCmd {
+    List,
+    Show(String),
+    Validate(String),
+    Run(String),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Daemon,
@@ -17,6 +26,8 @@ pub enum Command {
     /// `browser install` / `browser uninstall`
     Browser { install: bool },
     Replay { file: String },
+    /// `recipe list|show|validate|run`: named, parameterised step sequences (see docs/recipes.md).
+    Recipe(RecipeCmd),
     /// `view <trace.jsonl|audit.jsonl> [--out file.html] [--include-text]`
     View { file: String },
     /// `doctor [--fix]`: `--fix` opens the System Settings pane for each failing permission (macOS).
@@ -115,10 +126,22 @@ pub struct Cli {
     /// `mcp` / `daemon`: `name=App1,App2`. A secret with no binding is refused.
     pub secret_binds: Vec<(String, Vec<String>)>,
     // ---- end r4.5 secrets ----
+    /// `recipe run`: `name=value` for each parameter (repeatable).
+    pub params: Vec<(String, String)>,
+    /// `recipe run`: plan only (through `run_steps` with `dry_run`); nothing is executed.
+    pub dry_run: bool,
+    /// `recipe`: extra directories searched before `./recipes` and `~/.config/deskhand/recipes` (repeatable).
+    pub recipe_dirs: Vec<String>,
     /// `view`: output HTML path (default: input basename with `.html`).
     pub out: Option<String>,
     /// `view`: keep typed text and element values in the page (default: redact).
     pub include_text: bool,
+}
+
+impl Command {
+    /// Commands that build an engine to act with, and so take the engine's gates (`--allow`, `--risky`, the
+    /// `--max-*` limits, the taint guard, the clipboard and secrets flags). A recipe run is one of them.
+    pub fn acts(&self) -> bool { matches!(self, Command::Mcp | Command::Daemon | Command::Recipe(RecipeCmd::Run(_))) }
 }
 
 impl Cli {
@@ -154,6 +177,8 @@ USAGE:
                [--shadow-risky deny] [--shadow-taint enforce] [--shadow-allow a,b] [--shadow-deny a,b]
                [--secrets-file path] [--secret-bind name=App1,App2]
   deskhand shadow-report [--audit <path>]
+  deskhand recipe list | show <name> | validate <file> [--recipe-dir <dir>]...
+  deskhand recipe run <name> [--param k=v]... [--dry-run] [--recipe-dir <dir>]... [--allow ..] [--risky deny] [--daemon]
   deskhand eval [--json] [--traces <dir>]
   deskhand replay <trace.jsonl>
   deskhand view <trace.jsonl|audit.jsonl> [--out file.html] [--include-text]
@@ -195,6 +220,11 @@ OPTIONS:
   --secret-bind n=App1,App2
                    `mcp`/`daemon`: apps allowed to receive secret `n` (repeatable). A secret with no binding is
                    refused. Names match the way a deny list does (case and a trailing .app do not matter).
+  --param k=v      recipe run: a value for the recipe's parameter k (repeatable); values are data, checked against the
+                   parameter's rules, and never change which tool or app a step uses
+  --dry-run        recipe run: say what each step would do (through run_steps' own dry run) and run nothing
+  --recipe-dir d   recipe: search this directory first (repeatable), then ./recipes, ~/.config/deskhand/recipes
+                   and the recipes built into the binary. A recipe runs through run_steps, so every gate applies
   --daemon         send the command to the running daemon (default socket)
   --socket <path>  same, at this socket (also where `daemon` listens)
   --audit <path>   audit log file (default: per-user state dir or $DESKHAND_AUDIT)
@@ -288,6 +318,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut secrets_file = None;
     let mut secret_binds: Vec<(String, Vec<String>)> = vec![];
     // ---- end r4.5 secrets ----
+    let mut params: Vec<(String, String)> = vec![];
+    let mut dry_run = false;
+    let mut recipe_dirs: Vec<String> = vec![];
     let mut out = None;
     let mut include_text = false;
     let mut pos: Vec<String> = vec![];
@@ -386,6 +419,14 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--role" => role = Some(it.next().ok_or("--role needs a value")?.clone()),
             "--out" => out = Some(it.next().ok_or("--out needs a value")?.clone()),
             "--include-text" => include_text = true,
+            "--param" => {
+                let v = it.next().ok_or("--param needs name=value")?;
+                let (k, val) = v.split_once('=').ok_or("--param needs name=value")?;
+                if params.iter().any(|(e, _)| e == k) { return Err(format!("--param {k} is given twice")); }
+                params.push((k.to_string(), val.to_string()));
+            }
+            "--dry-run" => dry_run = true,
+            "--recipe-dir" => recipe_dirs.push(it.next().ok_or("--recipe-dir needs a directory")?.clone()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => pos.push(a.clone()),
         }
@@ -417,6 +458,13 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         Some("audit") => { need(1, "deskhand audit [--audit <path>] [--follow | --verify | --shadow]")?; Command::Audit }
         // the shadow-rule summary: `audit --shadow` by another name (wave 2)
         Some("shadow-report") => { need(1, "deskhand shadow-report [--audit <path>]")?; shadow_report = true; Command::Audit }
+        Some("recipe") => match pos.get(1).map(String::as_str) {
+            Some("list") if pos.len() == 2 => Command::Recipe(RecipeCmd::List),
+            Some("show") if pos.len() == 3 => Command::Recipe(RecipeCmd::Show(pos[2].clone())),
+            Some("validate") if pos.len() == 3 => Command::Recipe(RecipeCmd::Validate(pos[2].clone())),
+            Some("run") if pos.len() == 3 => Command::Recipe(RecipeCmd::Run(pos[2].clone())),
+            _ => return Err("usage: deskhand recipe list | show <name> | validate <file> | run <name> [--param k=v]... [--dry-run]".into()),
+        },
         Some("doctor") => { need(1, "deskhand doctor [--fix]")?; Command::Doctor { fix } }
         Some("resume") => { need(1, "deskhand resume (--daemon | --socket <path>)")?; Command::Resume }
         Some("watch") => { need(2, "deskhand watch <app> [--kinds ..] [--count N] [--for SECONDS]")?; Command::Watch { app: pos[1].clone() } }
@@ -450,9 +498,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         return Err("--audit-max-bytes/--audit-keep only apply to `daemon`".into());
     }
     // ---- taint guard and shadow policy (wave 2) ----
-    let serves = matches!(command, Command::Mcp | Command::Daemon);
+    let serves = command.acts();
     if (taint.mode != deskhand_core::TaintMode::Off || !shadow.is_off()) && !serves {
-        return Err("--taint-guard and the --shadow-* rules only apply to `mcp` and `daemon`".into());
+        return Err("--taint-guard and the --shadow-* rules only apply to `mcp`, `daemon` and `recipe run`".into());
     }
     if (!taint.trusted.is_empty() || !taint.untrusted.is_empty()) && !(serves && (taint.mode != deskhand_core::TaintMode::Off || shadow.taint)) {
         return Err("--taint-trust and --taint-untrusted need --taint-guard warn|enforce (or --shadow-taint enforce) on `mcp` or `daemon`: alone they change nothing".into());
@@ -470,17 +518,23 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if (out.is_some() || include_text) && !matches!(command, Command::View { .. }) {
         return Err("--out and --include-text only apply to `view`".into());
     }
-    if clipboard != deskhand_core::ClipboardMode::Off && !matches!(command, Command::Mcp | Command::Daemon) {
-        return Err("--clipboard only applies to `mcp` and `daemon`".into());
+    if clipboard != deskhand_core::ClipboardMode::Off && !command.acts() {
+        return Err("--clipboard only applies to `mcp`, `daemon` and `recipe run`".into());
     }
     // ---- r4.5 secrets ----
-    if (secrets_file.is_some() || !secret_binds.is_empty()) && !matches!(command, Command::Mcp | Command::Daemon) {
-        return Err("--secrets-file and --secret-bind only apply to `mcp` and `daemon`".into());
+    if (secrets_file.is_some() || !secret_binds.is_empty()) && !command.acts() {
+        return Err("--secrets-file and --secret-bind only apply to `mcp`, `daemon` and `recipe run`".into());
     }
     // ---- end r4.5 secrets ----
     let limited = !budgets.is_unlimited();
-    if (risky != deskhand_core::RiskyMode::Allow || limited) && !matches!(command, Command::Mcp | Command::Daemon) {
-        return Err("--risky and the --max-* limits only apply to `mcp` and `daemon`".into());
+    if (risky != deskhand_core::RiskyMode::Allow || limited) && !command.acts() {
+        return Err("--risky and the --max-* limits only apply to `mcp`, `daemon` and `recipe run`".into());
+    }
+    if (!params.is_empty() || dry_run) && !matches!(command, Command::Recipe(RecipeCmd::Run(_))) {
+        return Err("--param and --dry-run only apply to `recipe run`".into());
+    }
+    if !recipe_dirs.is_empty() && !matches!(command, Command::Recipe(_)) {
+        return Err("--recipe-dir only applies to `recipe`".into());
     }
     if command == Command::Resume && !(daemon || socket.is_some() || fake) {
         return Err("`resume` lifts a stop held by a running daemon: pass --daemon or --socket <path>".into());
@@ -503,7 +557,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, out, include_text };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, params, dry_run, recipe_dirs, out, include_text };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny to `deskhand daemon`".into());
     }
@@ -517,8 +571,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         return Err("--secrets-file and --secret-bind are set by the daemon: pass them to `deskhand daemon`, not to a client of it".into());
     }
     // ---- end r4.5 secrets ----
-    if cli.remote() && cli.command == Command::Mcp && (cli.taint.mode != deskhand_core::TaintMode::Off || !cli.shadow.is_off()) {
-        return Err("the daemon owns the taint guard and the shadow rules: pass --taint-guard and --shadow-* to `deskhand daemon`, not to an `mcp` that attaches to it".into());
+    if cli.remote() && matches!(cli.command, Command::Mcp | Command::Recipe(_)) && (cli.taint.mode != deskhand_core::TaintMode::Off || !cli.shadow.is_off()) {
+        return Err("the daemon owns the taint guard and the shadow rules: pass --taint-guard and --shadow-* to `deskhand daemon`, not to an `mcp` or `recipe run` that attaches to it".into());
     }
     if cli.remote() && cli.fake && cli.command != Command::Daemon {
         return Err("--fake picks the daemon's backend: pass it to `deskhand daemon`".into());
@@ -599,6 +653,41 @@ mod tests {
         for bad in ["--max-actions-per-minute 0", "--max-actions-per-minute -1", "--max-actions-per-minute lots", "--max-read-bytes-per-minute 0", "--max-focus-steals 0", "--max-focus-steals"] {
             assert!(p(&format!("mcp {bad}")).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn recipe_commands_parse_and_their_flags_belong_to_them() {
+        assert_eq!(p("recipe list").unwrap().command, Command::Recipe(RecipeCmd::List));
+        assert_eq!(p("recipe show textedit-append-text").unwrap().command, Command::Recipe(RecipeCmd::Show("textedit-append-text".into())));
+        assert_eq!(p("recipe validate ./x.toml").unwrap().command, Command::Recipe(RecipeCmd::Validate("./x.toml".into())));
+        let c = p("recipe run x --param text=hello=world --param n=1 --dry-run --recipe-dir /r --recipe-dir /s").unwrap();
+        assert_eq!(c.command, Command::Recipe(RecipeCmd::Run("x".into())));
+        assert_eq!(c.params, [("text".to_string(), "hello=world".to_string()), ("n".to_string(), "1".to_string())]);
+        assert!(c.dry_run);
+        assert_eq!(c.recipe_dirs, ["/r", "/s"]);
+        for bad in ["recipe", "recipe list x", "recipe show", "recipe run", "recipe run a b", "recipe frob x", "recipe run x --param nope", "recipe run x --param a=1 --param a=2", "recipe run x --param"] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
+        assert!(p("recipe list --param a=1").unwrap_err().contains("recipe run"));
+        assert!(p("recipe show x --dry-run").unwrap_err().contains("recipe run"));
+        assert!(p("tree TextEdit --dry-run").is_err() && p("tree TextEdit --param a=1").is_err() && p("tree TextEdit --recipe-dir /r").is_err());
+    }
+
+    #[test]
+    fn a_recipe_run_takes_the_engines_gates_and_a_client_of_the_daemon_cannot_ask_for_one() {
+        let c = p("recipe run x --risky deny --max-actions-per-minute 3 --taint-guard enforce --allow TextEdit --deny Mail --clipboard read").unwrap();
+        assert_eq!(c.risky, deskhand_core::RiskyMode::Deny);
+        assert_eq!(c.budgets.actions_per_minute, Some(3));
+        assert_eq!(c.taint.mode, deskhand_core::TaintMode::Enforce);
+        // list, show and validate act on nothing, so a gate flag there would be ignored: refused
+        for line in ["recipe list --risky deny", "recipe show x --max-focus-steals 1", "recipe validate f --taint-guard warn"] {
+            assert!(p(line).is_err(), "{line}");
+        }
+        // the daemon owns its gates
+        for line in ["recipe run x --daemon --risky deny", "recipe run x --daemon --max-actions-per-minute 1", "recipe run x --socket /tmp/s --taint-guard enforce", "recipe run x --daemon --allow TextEdit", "recipe run x --daemon --secrets-file /tmp/v.json", "recipe run x --daemon --fake"] {
+            assert!(p(line).is_err(), "{line}");
+        }
+        assert!(p("recipe run x --daemon --param a=1 --dry-run").is_ok());
     }
 
     #[test]

@@ -1,0 +1,13 @@
+name = "textedit-append-text"
+description = "Add text at the end of the document that is open in TextEdit. Reads nothing back and changes nothing else."
+app = "TextEdit"
+
+[params.text]
+type = "string"
+description = "The text to add at the end"
+max_len = 2000
+
+[[steps]]
+tool = "append_text"
+role = "AXTextArea"
+text = "{{text}}"

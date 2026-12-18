@@ -1,0 +1,180 @@
+//! `deskhand recipe list|show|validate|run`. The library does the checking; this is the command line around it.
+use crate::args::{Cli, RecipeCmd};
+use crate::exec;
+use deskhand_core::FakePlatform;
+use deskhand_mcp::{Backend, Local};
+use deskhand_recipes::{load_file, run as run_recipe, Entry, Recipe, SearchPath};
+use deskhand_rpc::Client;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+fn search_path(cli: &Cli) -> SearchPath {
+    SearchPath::standard(
+        cli.recipe_dirs.iter().map(PathBuf::from).collect(),
+        home().as_deref(),
+    )
+}
+
+/// Returns whether the command succeeded; an `Err` is a problem with the command itself.
+pub fn run(cli: &Cli, cmd: &RecipeCmd) -> Result<bool, String> {
+    match cmd {
+        RecipeCmd::List => {
+            list(cli, &search_path(cli));
+            Ok(true)
+        }
+        RecipeCmd::Show(name) => {
+            let f = search_path(cli).find(name).map_err(|e| e.to_string())?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({"source": f.source, "path": f.path, "recipe": f.recipe})
+                );
+            } else {
+                print!("{}", f.recipe.render());
+                println!(
+                    "\nfrom: {}{}",
+                    f.source,
+                    f.path
+                        .map(|p| format!(" ({})", p.display()))
+                        .unwrap_or_default()
+                );
+            }
+            Ok(true)
+        }
+        RecipeCmd::Validate(file) => {
+            let r = load_file(Path::new(file)).map_err(|e| e.to_string())?;
+            let stem = Path::new(file)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if stem != r.name {
+                eprintln!("note: the file is {file} but the recipe is called {:?}; `recipe run` finds it only as {}.toml", r.name, r.name);
+            }
+            println!(
+                "ok: {} (app {}, {} step(s), {} parameter(s))",
+                r.name,
+                r.app,
+                r.steps.len(),
+                r.params.len()
+            );
+            Ok(true)
+        }
+        RecipeCmd::Run(name) => run_named(cli, name),
+    }
+}
+
+fn list(cli: &Cli, sp: &SearchPath) {
+    let entries = sp.list();
+    if cli.json {
+        let rows: Vec<_> = entries.iter().map(|e| serde_json::json!({
+            "name": e.name, "source": e.source, "path": e.path, "app": e.app, "description": e.description, "problem": e.problem, "shadowed": e.shadowed,
+        })).collect();
+        println!("{}", serde_json::Value::Array(rows));
+        return;
+    }
+    if entries.is_empty() {
+        println!("no recipes (searched: {})", dirs_text(sp));
+        return;
+    }
+    let w = entries.iter().map(|e| e.name.len()).max().unwrap_or(0);
+    for e in &entries {
+        println!("{}", row(e, w));
+    }
+}
+
+fn row(e: &Entry, w: usize) -> String {
+    let what = match &e.problem {
+        Some(p) => format!("BROKEN: {}", p.lines().next().unwrap_or("")),
+        None => format!("[{}] {}", e.app, e.description.lines().next().unwrap_or("")),
+    };
+    let tag = if e.shadowed {
+        " (hidden by an earlier recipe of the same name)".to_string()
+    } else {
+        String::new()
+    };
+    format!(
+        "{:w$}  {:9}  {what}{tag}",
+        e.name,
+        e.source.to_string(),
+        w = w
+    )
+}
+
+fn dirs_text(sp: &SearchPath) -> String {
+    sp.dirs()
+        .iter()
+        .map(|(_, d)| d.display().to_string())
+        .chain(std::iter::once("built-ins".to_string()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn run_named(cli: &Cli, name: &str) -> Result<bool, String> {
+    let found = search_path(cli).find(name).map_err(|e| e.to_string())?;
+    let mut params = BTreeMap::new();
+    for (k, v) in &cli.params {
+        params.insert(k.clone(), v.clone());
+    }
+    eprintln!(
+        "recipe {} from {}{}: {} step(s) on {}{}",
+        found.recipe.name,
+        found.source,
+        found
+            .path
+            .as_ref()
+            .map(|p| format!(" ({})", p.display()))
+            .unwrap_or_default(),
+        found.recipe.steps.len(),
+        found.recipe.app,
+        if cli.dry_run { " (dry run)" } else { "" }
+    );
+    let result = if cli.remote() {
+        let mut c =
+            Client::connect_named(&crate::socket_path(cli), "cli-recipe").map_err(|code| {
+                format!(
+                    "{code} (is `deskhand daemon` running at {}?)",
+                    crate::socket_path(cli).display()
+                )
+            })?;
+        run_on(&mut c, &found.recipe, &params, cli.dry_run)
+    } else if cli.fake {
+        run_on(
+            &mut Local(exec::engine_for(FakePlatform::new("TextEdit"), cli)),
+            &found.recipe,
+            &params,
+            cli.dry_run,
+        )
+    } else {
+        run_on(
+            &mut Local(exec::engine_for(crate::desktop(), cli)),
+            &found.recipe,
+            &params,
+            cli.dry_run,
+        )
+    }?;
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::json!({"recipe": found.recipe.name, "dry_run": cli.dry_run, "ok": !result.is_error, "text": result.text})
+        );
+    } else {
+        println!("{}", result.text);
+    }
+    Ok(!result.is_error)
+}
+
+fn run_on<B: Backend>(
+    b: &mut B,
+    recipe: &Recipe,
+    params: &BTreeMap<String, String>,
+    dry_run: bool,
+) -> Result<deskhand_recipes::RunResult, String> {
+    run_recipe(b, recipe, params, dry_run).map_err(|e| e.to_string())
+}

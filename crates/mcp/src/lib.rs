@@ -16,4 +16,5 @@ mod window_tools;
 // ---- end wave3/windows ----
 
 pub use backend::{Backend, Legacy, Local};
+pub use tools::{check_steps, MAX_STEPS, STEP_TOOLS};
 pub use protocol::{handle, serve_stdio, SUPPORTED_VERSIONS};
