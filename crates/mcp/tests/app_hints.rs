@@ -21,7 +21,7 @@ fn the_first_read_of_a_known_app_carries_one_short_hint_line_and_later_reads_do_
     let (first, e) = tool(&mut b, "read_tree", json!({"app": "TextEdit"}));
     assert!(!e, "{first}");
     let root = first.lines().nth(1).unwrap();
-    assert!(root.starts_with("[] AXApplication") && root.contains(" -- hint: cmd shortcuts need it in front"), "{root}");
+    assert!(root.starts_with("e1 Application") && root.contains(" -- hint: cmd shortcuts need it in front"), "{root}");
     let hint = root.split(" -- hint: ").nth(1).unwrap();
     assert!(hint.chars().count() <= 120, "{} chars: {hint}", hint.chars().count());
     let (second, _) = tool(&mut b, "read_tree", json!({"app": "TextEdit"}));

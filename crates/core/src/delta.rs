@@ -10,7 +10,7 @@
 //! value or action (an empty group) is invisible there, so a change in it is not a change here, and
 //! where a list row is folded onto one line the row is reported as a whole.
 
-use crate::tree::Node;
+use crate::tree::{Fmt, Node};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -53,7 +53,10 @@ impl TreeDelta {
     pub fn is_empty(&self) -> bool { self.changed.is_empty() && self.added.is_empty() && self.removed.is_empty() && self.moved.is_empty() }
 
     /// The delta as text for a model: a count line, then one section for each kind of change.
-    pub fn render(&self) -> String {
+    pub fn render(&self) -> String { self.render_in(&mut Fmt::canonical()) }
+
+    /// `render`, with elements written as `fmt` says.
+    pub fn render_in(&self, fmt: &mut Fmt) -> String {
         if self.is_empty() { return format!("no changes ({} elements unchanged)\n", self.unchanged); }
         let mut out = format!(
             "{} changed, {} added, {} removed, {} moved; {} elements unchanged. Ids below are current ones, except under `removed`.\n",
@@ -61,30 +64,27 @@ impl TreeDelta {
         );
         if !self.changed.is_empty() {
             out.push_str("changed:\n");
-            for n in &self.changed { out.push_str(&view(n)); }
+            for n in &self.changed { out.push_str(&n.render_view_in(false, fmt)); }
         }
         if !self.added.is_empty() {
             out.push_str("added:\n");
-            for n in &self.added { out.push_str(&view(n)); }
+            for n in &self.added { out.push_str(&n.render_view_in(false, fmt)); }
         }
         if !self.removed.is_empty() {
             out.push_str("removed (ids as they were before):\n");
             for g in &self.removed {
-                out.push_str(&g.node.line());
+                out.push_str(&g.node.line_in(false, 0, fmt));
                 if g.below > 0 { out.push_str(&format!(" (and {} below)", g.below)); }
                 out.push('\n');
             }
         }
         if !self.moved.is_empty() {
             out.push_str("moved (same content under a new id; ids below it moved the same way):\n");
-            for m in &self.moved { out.push_str(&format!("[{}] -> [{}]\n", m.from, m.to)); }
+            for m in &self.moved { let (from, to) = (fmt.id(&m.from), fmt.id(&m.to)); out.push_str(&format!("{from} -> {to}\n")); }
         }
         out
     }
 }
-
-/// One entry as the view would print it: a single line, or the folded row it is.
-fn view(n: &Node) -> String { n.render_view_with(false) }
 
 /// What of a node shows in the view: `None` for an element the view does not print.
 type Own<'a> = Option<(&'a str, &'a str, Option<&'a str>, usize, Option<&'a str>)>;
