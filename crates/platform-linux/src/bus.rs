@@ -1,5 +1,5 @@
 //! The real accessibility bus: AT-SPI over D-Bus, with zbus's blocking API.
-use crate::input::{data_dirs, input_note, parse_desktop_entry, parse_xprintidle, session_from_env, EntryInfo, Session};
+use crate::input::{data_dirs, entry_paths, input_note, parse_desktop_entry, parse_xprintidle, session_from_env, EntryInfo, Session};
 use crate::model::{A11y, AtspiPlatform, El, RawEvent, RawSink, ValueRange};
 use deskhand_core::{Bounds, Check, ErrorCode};
 use std::collections::HashMap;
@@ -97,11 +97,13 @@ fn run_tool(program: &str, args: &[&str]) -> Result<std::process::Output, ErrorC
 /// no bus connection, so a launch can be judged by policy even when the accessibility bus is down.
 fn read_entry(id: &str) -> Option<EntryInfo> {
     use std::io::Read;
-    // only a valid id names a file directly inside an applications folder (no `/`, no `..`)
+    // only a valid id names a file inside an applications folder (no `/`, no `..`)
     crate::input::desktop_id(id)?;
     let var = |k: &str| std::env::var(k).ok();
-    for dir in data_dirs(var("HOME").as_deref(), var("XDG_DATA_HOME").as_deref(), var("XDG_DATA_DIRS").as_deref()) {
-        let Ok(file) = std::fs::File::open(format!("{dir}/applications/{id}.desktop")) else { continue };
+    let dirs = data_dirs(var("HOME").as_deref(), var("XDG_DATA_HOME").as_deref(), var("XDG_DATA_DIRS").as_deref());
+    // as GIO finds an id: `kde4-foo` may be `kde4-foo.desktop` or `kde4/foo.desktop`
+    for path in entry_paths(id, &dirs) {
+        let Ok(file) = std::fs::File::open(&path) else { continue };
         let mut text = String::new();
         // an entry is a few hundred bytes; never read more than 64 KiB of one
         if file.take(64 * 1024).read_to_string(&mut text).is_ok() { return Some(parse_desktop_entry(&text)); }

@@ -184,6 +184,10 @@ pub trait Platform {
     /// program: the entry id says one thing and what it runs can be another). A deny covers each of them and an
     /// allow-list must name each of them, or the launch is refused with nothing started. Default: none known.
     fn launch_names(&self, _app: &str) -> Vec<String> { vec![] }
+    /// Whether what a launch of `app` would start cannot be worked out for certain (an entry that cannot be
+    /// found, or whose command hides the program: `sh -c`, `env -S`). Under a policy such a launch is refused,
+    /// because there is nothing to judge it on. Default: no, every launch is what its name says.
+    fn launch_unresolved(&self, _app: &str) -> bool { false }
     /// The app's own name, the only other name an allow-list may be compared with: the innermost bundle
     /// around the process, never an outer app's (a helper inside `Zen.app` is `Zen Helper`, not `Zen`) and
     /// never a process name that merely differs. Default: the last alias, for backends whose aliases end

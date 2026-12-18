@@ -18,6 +18,13 @@ const POLL: Duration = Duration::from_millis(40);
 /// The most elements looked at while searching for the one with the focus.
 const FOCUS_SEARCH_NODES: usize = 2000;
 
+/// What a search for the focused element found.
+struct Focus {
+    found: Vec<El>,
+    /// The search covered every showing element.
+    complete: bool,
+}
+
 fn num(n: f64) -> String { format!("{n}") }
 
 impl<B: A11y + 'static> AtspiPlatform<B> {
@@ -28,33 +35,39 @@ impl<B: A11y + 'static> AtspiPlatform<B> {
         yield_to_human_with(|| self.a11y.idle_secs(), || waited.get(), |d| { self.a11y.sleep(d); waited.set(waited.get() + d); })
     }
 
-    /// Every element under `root` that is showing and has the keyboard focus, in tree order.
-    fn focused_elements(&self, root: &El) -> Vec<El> {
-        let mut out = vec![];
+    /// The elements under `root` that are showing and have the keyboard focus, in tree order, and whether the
+    /// search covered everything. AT-SPI has no cheap "which element has the focus" for an app, so this walks
+    /// the tree; a walk that ran out of budget or hit an element it could not read has not shown that nothing
+    /// else is focused, and callers must treat it as unknown, never as "no password".
+    fn focused_elements(&self, root: &El) -> Focus {
+        let mut found = vec![];
+        let mut complete = true;
         let mut stack = vec![root.clone()];
         let mut budget = FOCUS_SEARCH_NODES;
         while let Some(el) = stack.pop() {
-            if budget == 0 { break; }
+            if budget == 0 { complete = false; break; }
             budget -= 1;
             let states = self.a11y.states(&el);
             // what is not showing is not where the keyboard is (and its subtree need not be read)
             if !states.is_empty() && !has_state(&states, STATE_SHOWING) && el != *root { continue; }
-            if has_state(&states, STATE_FOCUSED) { out.push(el.clone()); }
-            let mut kids = self.a11y.children(&el).unwrap_or_default();
-            kids.reverse(); // so the first child is popped first
-            stack.extend(kids);
+            if has_state(&states, STATE_FOCUSED) { found.push(el.clone()); }
+            match self.a11y.children(&el) {
+                Ok(mut kids) => { kids.reverse(); stack.extend(kids); } // reversed, so the first child is popped first
+                Err(_) => complete = false,
+            }
         }
-        out
+        Focus { found, complete }
     }
 
     fn is_password(&self, el: &El) -> bool { self.a11y.role_name(el).as_deref() == Some("password text") }
 
-    /// The focused control, if it is one that can be typed into, and never when a password has the focus.
+    /// The focused control, if it is one that can be typed into, and never when a password has the focus or the
+    /// focus could not be searched in full.
     fn typing_target(&self, app: &str) -> Result<El, ErrorCode> {
-        let focused = self.focused_elements(&self.app_root(app)?);
-        if focused.is_empty() { return Err(ErrorCode::NotFound); }
-        if focused.iter().any(|e| self.is_password(e)) { return Err(ErrorCode::Unsupported); } // passwords are for the person
-        focused.into_iter()
+        let focus = self.focused_elements(&self.app_root(app)?);
+        if focus.found.iter().any(|e| self.is_password(e)) || !focus.complete { return Err(ErrorCode::Unsupported); } // passwords are for the person
+        if focus.found.is_empty() { return Err(ErrorCode::NotFound); }
+        focus.found.into_iter()
             .find(|e| {
                 let ifaces = self.a11y.interfaces(e);
                 ifaces.iter().any(|i| i == "EditableText") && ifaces.iter().any(|i| i == "Text") && has_state(&self.a11y.states(e), STATE_EDITABLE)
@@ -63,11 +76,16 @@ impl<B: A11y + 'static> AtspiPlatform<B> {
     }
 
     /// With a password in the focus only moving and submitting keys may go out (no typing, pasting, cutting,
-    /// undoing or deleting: see `password_safe_chord`); a character with nothing focused has nowhere to go.
+    /// undoing or deleting: see `password_safe_chord`). It fails closed: when nothing was found focused, or the
+    /// search did not cover everything, a password may have the focus unseen, so only those keys go out then too
+    /// (a character with nothing focused is `not_found`).
     fn refuse_password_focus(&self, app: &str, chord: &deskhand_core::Chord) -> Result<(), ErrorCode> {
-        let focused = self.focused_elements(&self.app_root(app)?);
-        if focused.is_empty() { return if chord.types_text() { Err(ErrorCode::NotFound) } else { Ok(()) }; }
-        if focused.iter().any(|e| self.is_password(e)) && !password_safe_chord(chord) { Err(ErrorCode::Unsupported) } else { Ok(()) }
+        let focus = self.focused_elements(&self.app_root(app)?);
+        if focus.found.iter().any(|e| self.is_password(e)) && !password_safe_chord(chord) { return Err(ErrorCode::Unsupported); }
+        if (focus.found.is_empty() || !focus.complete) && !password_safe_chord(chord) {
+            return Err(if focus.found.is_empty() && focus.complete && chord.types_text() { ErrorCode::NotFound } else { ErrorCode::Unsupported });
+        }
+        Ok(())
     }
 
     pub(crate) fn activate(&self, app: &str) -> Result<Outcome, ErrorCode> {
@@ -243,7 +261,7 @@ impl<B: A11y + 'static> AtspiPlatform<B> {
         // refuse a background app at once, without making the person wait first; checked again after the wait
         foreground_gate(app, self.frontmost().as_deref())?;
         self.refuse_password_focus(app, &chord)?;
-        let target = self.focused_elements(&root).into_iter().find(|e| self.a11y.interfaces(e).iter().any(|i| i == "Text"));
+        let target = self.focused_elements(&root).found.into_iter().find(|e| self.a11y.interfaces(e).iter().any(|i| i == "Text"));
         let before = yield_then_gate_then_send(
             || self.wait_for_human(),
             || {
@@ -808,8 +826,8 @@ mod tests {
         let mut m = mock();
         // an innocent-looking entry that really runs `firefox`, and a reverse-DNS one that runs `gedit`
         m.infos = vec![
-            ("notes".into(), EntryInfo { name: Some("Notes".into()), programs: vec!["firefox".into()] }),
-            ("org.gnome.gedit".into(), EntryInfo { name: Some("Text Editor".into()), programs: vec!["gedit".into()] }),
+            ("notes".into(), EntryInfo { name: Some("Notes".into()), programs: vec!["firefox".into()], certain: true }),
+            ("org.gnome.gedit".into(), EntryInfo { name: Some("Text Editor".into()), programs: vec!["gedit".into()], certain: true }),
         ];
         m.entries.push(("notes".into(), 14));
         m.entries.push(("org.gnome.gedit".into(), 14));
@@ -820,7 +838,7 @@ mod tests {
     fn an_entry_goes_by_every_name_it_resolves_to() {
         let p = AtspiPlatform::new(with_entries());
         assert_eq!(p.aliases("notes"), ["Notes", "firefox"]);
-        assert_eq!(p.own_name("notes").as_deref(), Some("firefox"), "what it runs is its own name");
+        assert_eq!(p.own_name("notes"), None, "what an entry runs is never an allow identity: only a launch is judged on it");
         assert_eq!(p.launch_names("notes"), ["firefox"]);
         assert_eq!(p.aliases("org.gnome.gedit"), ["gedit", "Text Editor"], "without its reverse-DNS prefix, its display name and its program");
         assert_eq!(p.aliases("org.gnome.gedit.desktop"), ["org.gnome.gedit", "gedit", "Text Editor"]);
@@ -858,5 +876,128 @@ mod tests {
         let mut e = Engine::new(AtspiPlatform::new(with_entries()), Policy::allow_only(vec!["notes".into(), "firefox".into()]));
         assert!(e.act("notes", &Action::Launch { activate: false }).is_ok());
         assert_eq!(*e.platform.a11y.launched.lock().unwrap(), vec!["notes".to_string()]);
+    }
+
+    // ---- fail closed ----
+
+    /// A focused password at the end of a tree too big to search in full.
+    fn huge_tree_with_focused_password() -> AtspiPlatform<Mock> {
+        let p = platform();
+        {
+            let mut items = p.a11y.items.lock().unwrap();
+            for it in items.iter_mut() { it.states = clear_bit(&it.states, STATE_FOCUSED); }
+            let first = items.len();
+            for i in 0..(FOCUS_SEARCH_NODES + 50) { items.push(item(&format!("filler {i}"), "label")); }
+            // the password comes after every filler, where a walk that gives up never gets to
+            items[FRAME].children.retain(|c| *c != PASSWORD);
+            items[FRAME].children.extend(first..first + FOCUS_SEARCH_NODES + 50);
+            items[FRAME].children.push(PASSWORD);
+            items[PASSWORD].states = set_bit(&items[PASSWORD].states, STATE_FOCUSED);
+        }
+        p
+    }
+
+    #[test]
+    fn when_the_search_for_the_focus_runs_out_of_budget_only_moving_keys_go_out() {
+        let p = huge_tree_with_focused_password();
+        for k in ["ctrl+v", "ctrl+z", "Backspace", "a", "ctrl+a", "Delete"] { assert_eq!(key(&p, k).unwrap_err(), ErrorCode::Unsupported, "{k}"); }
+        assert_eq!(typed(&p, "x").unwrap_err(), ErrorCode::Unsupported, "typing too: the focus could not be searched in full");
+        assert!(chords(&p).is_empty());
+        for k in ["Return", "Tab", "Escape", "Left", "End"] { key(&p, k).unwrap(); }
+        assert_eq!(chords(&p).len(), 5);
+    }
+
+    #[test]
+    fn when_nothing_is_found_focused_only_moving_keys_go_out() {
+        let p = platform();
+        {
+            let mut items = p.a11y.items.lock().unwrap();
+            for it in items.iter_mut() { it.states = clear_bit(&it.states, STATE_FOCUSED); }
+        }
+        for k in ["ctrl+v", "ctrl+a", "Backspace", "Delete", "F5"] { assert_eq!(key(&p, k).unwrap_err(), ErrorCode::Unsupported, "{k}"); }
+        assert_eq!(key(&p, "a").unwrap_err(), ErrorCode::NotFound);
+        assert_eq!(typed(&p, "x").unwrap_err(), ErrorCode::NotFound);
+        assert!(chords(&p).is_empty());
+        for k in ["Return", "Tab", "Escape", "Up"] { key(&p, k).unwrap(); }
+    }
+
+    #[test]
+    fn an_element_that_cannot_be_read_makes_the_search_incomplete_and_closed() {
+        let p = platform();
+        {
+            let mut items = p.a11y.items.lock().unwrap();
+            items[FRAME].children.push(9999); // a child the bus cannot answer for
+        }
+        assert_eq!(key(&p, "ctrl+v").unwrap_err(), ErrorCode::Unsupported);
+        assert_eq!(typed(&p, "x").unwrap_err(), ErrorCode::Unsupported);
+        key(&p, "Return").unwrap();
+    }
+
+    // ---- identities and unresolvable launches ----
+
+    #[test]
+    fn a_generic_launcher_is_never_an_apps_own_name() {
+        use crate::input::EntryInfo;
+        let mut m = mock();
+        for id in ["flatpak", "sh", "python3", "gtk-launch", "gedit"] {
+            m.infos.push((id.into(), EntryInfo { name: None, programs: vec!["whatever".into()], certain: true }));
+        }
+        let p = AtspiPlatform::new(m);
+        for generic in ["flatpak", "snap", "sh", "bash", "env", "python3", "java", "gtk-launch", "xdg-open"] {
+            assert_eq!(p.own_name(&format!("{generic}.desktop")), None, "{generic}");
+            assert_eq!(p.own_name(generic), None, "{generic}");
+        }
+        assert_eq!(p.own_name("gedit.desktop").as_deref(), Some("gedit"), "an ordinary entry's id is its identity, as before");
+        assert_eq!(p.own_name("gedit"), None);
+    }
+
+    fn unresolvable_entries() -> Mock {
+        use crate::input::{parse_desktop_entry, EntryInfo};
+        let mut m = mock();
+        m.entries.clear();
+        for (id, text) in [
+            ("shelly", "[Desktop Entry]\nName=Shelly\nExec=sh -c \"firefox\""),
+            ("envs", "[Desktop Entry]\nName=Envs\nExec=env -S \"firefox --x\""),
+            ("fine", "[Desktop Entry]\nName=Fine\nExec=env -u X /usr/bin/fine-app %U"),
+            ("empty", "[Desktop Entry]\nName=Empty"),
+        ] {
+            m.infos.push((id.into(), parse_desktop_entry(text)));
+            m.entries.push((id.into(), 14));
+        }
+        m.infos.push(("odd".into(), EntryInfo::default()));
+        m.entries.push(("gone".into(), 14)); // starts, but has no entry file we can read
+        m
+    }
+
+    #[test]
+    fn under_a_policy_a_launch_that_cannot_be_resolved_for_certain_is_refused_before_it_starts() {
+        use deskhand_core::{Engine, Policy};
+        let launch = Action::Launch { activate: false };
+        for policy in [Policy::deny(vec!["Mail".into()]), Policy::allow_only(vec!["shelly".into(), "envs".into(), "empty".into(), "gone".into(), "odd".into()])] {
+            for id in ["shelly", "envs", "empty", "gone", "odd"] {
+                let mut e = Engine::new(AtspiPlatform::new(unresolvable_entries()), policy.clone());
+                assert_eq!(e.act(id, &launch).unwrap_err(), ErrorCode::PolicyBlocked, "{id}");
+                assert!(e.platform.a11y.launched.lock().unwrap().is_empty(), "{id}: nothing started");
+            }
+        }
+        // with no policy at all there is nothing to judge, and the launch goes ahead
+        for id in ["shelly", "envs", "empty"] {
+            let mut e = Engine::new(AtspiPlatform::new(unresolvable_entries()), Policy::deny(vec![]));
+            assert!(e.act(id, &launch).is_ok(), "{id}");
+        }
+        // an entry that resolves for certain is judged on what it runs
+        let mut e = Engine::new(AtspiPlatform::new(unresolvable_entries()), Policy::deny(vec!["fine-app".into()]));
+        assert_eq!(e.act("fine", &launch).unwrap_err(), ErrorCode::PolicyBlocked);
+        let mut e = Engine::new(AtspiPlatform::new(unresolvable_entries()), Policy::deny(vec!["Mail".into()]));
+        assert!(e.act("fine", &launch).is_ok());
+    }
+
+    #[test]
+    fn an_app_that_is_already_running_is_not_a_launch_to_judge() {
+        use deskhand_core::{Engine, Policy};
+        // `Gedit` runs; no entry is called that, but nothing would be started either
+        let mut e = Engine::new(AtspiPlatform::new(mock()), Policy::deny(vec!["Mail".into()]));
+        assert!(e.act(APP, &Action::Launch { activate: false }).is_ok());
+        assert!(e.platform.a11y.launched.lock().unwrap().is_empty());
     }
 }

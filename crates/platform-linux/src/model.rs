@@ -1,6 +1,6 @@
 //! Walking and acting on an accessibility tree, written against the `A11y` trait so it can be tested
 //! with an in-memory tree and run for real over D-Bus (`bus.rs`).
-use crate::input::{desktop_alias, desktop_id, entry_names, EntryInfo, Session};
+use crate::input::{desktop_alias, desktop_id, entry_names, is_generic_launcher, EntryInfo, Session};
 use crate::roles::{ax_role, has_state, STATE_ACTIVE, STATE_CHECKED, STATE_EDITABLE, STATE_MULTI_LINE, STATE_SHOWING};
 use deskhand_core::{
     child_id, clip_for_children, off_screen, parse_path, snippet, Action, Bounds, Check, ElementId, ErrorCode, Event, EventKind,
@@ -365,10 +365,24 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
         }
     }
 
-    /// What an entry runs is the name that matters to an allow-list.
-    fn own_name(&self, app: &str) -> Option<String> { self.entry(app).and_then(|(_, i)| i.programs.first().cloned()) }
+    /// The identity an allow-list compares an app with: the entry id it was started by (`gedit.desktop` is
+    /// `gedit`), as before. What an entry *runs* is not an identity (it would let a launcher name such as
+    /// `flatpak` or `sh` widen an allow-list); only a launch is judged on it (`launch_names`). A generic
+    /// launcher is never an identity, whatever the id says.
+    fn own_name(&self, app: &str) -> Option<String> {
+        desktop_alias(app).filter(|n| !is_generic_launcher(n))
+    }
 
     fn launch_names(&self, app: &str) -> Vec<String> { self.entry(app).map(|(_, i)| i.programs).unwrap_or_default() }
+
+    /// A launch can be judged only if its entry is found and its command says for certain what it runs. An app
+    /// that is already running is not started again, so there is nothing to judge.
+    fn launch_unresolved(&self, app: &str) -> bool {
+        let Some(id) = desktop_id(app) else { return false }; // not an id: the launch itself will say so
+        let name = desktop_alias(&id).unwrap_or(id);
+        if self.app_root(&name).is_ok() { return false; }
+        !self.entry(app).is_some_and(|(_, i)| i.certain && !i.programs.is_empty())
+    }
 
     fn apps(&self) -> Result<Vec<String>, ErrorCode> {
         let mut names: Vec<String> = self.a11y.applications()?.iter().filter_map(|el| self.a11y.name(el)).filter(|n| !n.is_empty()).collect();

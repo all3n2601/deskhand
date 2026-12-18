@@ -401,6 +401,11 @@ impl<P: Platform> Engine<P> {
     /// denied, and with an allow-list each must be named in it (the entry's own name being allowed is not
     /// enough if what it runs is not). Refused before the app starts.
     fn check_launch(&mut self, app: &str) -> Result<(), ErrorCode> {
+        // what the launch would start cannot be told, so under a policy there is nothing to judge it on
+        if self.policy.restricts() && self.platform.launch_unresolved(app) {
+            self.metrics.policy_blocks += 1;
+            return Err(ErrorCode::PolicyBlocked);
+        }
         let names = self.platform.launch_names(app);
         let aliases = self.platform.aliases(app);
         let deny: Vec<&str> = std::iter::once(app).chain(aliases.iter().map(String::as_str)).chain(names.iter().map(String::as_str)).collect();
@@ -1055,6 +1060,22 @@ mod heal_tests {
         assert!(e.act("calc", &launch).is_ok());
         let mut e = Engine::new(mk(), Policy::allow_only(vec!["calc".into()]));
         assert!(e.act("calc", &Action::Activate).is_ok(), "activating an app is judged on the name asked for, as before");
+    }
+
+    #[test]
+    fn a_launch_that_cannot_be_resolved_is_refused_under_a_policy_and_allowed_without_one() {
+        let launch = Action::Launch { activate: false };
+        let mk = || FakePlatform::new("shelly").with_unresolved_launch();
+        for policy in [Policy::deny(vec!["Mail".into()]), Policy::allow_only(vec!["shelly".into()]), Policy::broken()] {
+            let mut e = Engine::new(mk(), policy);
+            assert_eq!(e.act("shelly", &launch).unwrap_err(), ErrorCode::PolicyBlocked);
+            assert!(!e.platform.was_launched(), "nothing started");
+        }
+        let mut e = Engine::new(mk(), Policy::deny(vec![]));
+        assert!(e.act("shelly", &launch).is_ok(), "no policy, nothing to judge");
+        // only a launch is held to this
+        let mut e = Engine::new(mk(), Policy::deny(vec!["Mail".into()]));
+        assert!(e.act("shelly", &Action::Activate).is_ok());
     }
 
     #[test]

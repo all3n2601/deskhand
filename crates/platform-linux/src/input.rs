@@ -126,9 +126,13 @@ pub fn desktop_alias(app: &str) -> Option<String> {
 pub struct EntryInfo {
     /// `Name=`, the display name.
     pub name: Option<String>,
-    /// The programs `Exec=` runs: the first command (after `env` and variable assignments), by its base name,
-    /// and for `flatpak run <id>` the id too. These are what a launch really starts.
+    /// The programs `Exec=` runs: the command (after `env` and its options), by its base name, and for
+    /// `flatpak run <id>` / `snap run <name>` the id too. These are what a launch really starts.
     pub programs: Vec<String>,
+    /// Whether `programs` is known for certain. It is not when the command hides what it runs: a shell
+    /// (`sh -c ...`), an interpreter, `env -S`, `xdg-open`, an option we do not know the shape of, a missing
+    /// command. Then a policy cannot judge the launch, so a launch under a policy is refused.
+    pub certain: bool,
 }
 
 /// Split an `Exec=` line into words the way the desktop entry spec does (spaces separate, double quotes group).
@@ -151,11 +155,105 @@ fn exec_words(line: &str) -> Vec<String> {
 
 fn base_name(path: &str) -> &str { path.rsplit('/').next().unwrap_or(path) }
 
+/// Programs that run some other program or code they are handed: starters, shells, interpreters, privilege and
+/// sandbox wrappers. They say what a launch goes through, not what it is, so they are never an identity for an
+/// allow-list (`own_name`). Compared by base name, lower case, without a trailing version (`python3.11`).
+pub fn is_generic_launcher(name: &str) -> bool {
+    const GENERIC: &[&str] = &[
+        "flatpak", "snap", "sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh", "env", "python", "java", "perl", "ruby", "node", "nodejs",
+        "php", "lua", "gtk-launch", "xdg-open", "gio", "gnome-terminal", "xterm", "konsole", "sudo", "pkexec", "doas", "su", "nohup", "setsid",
+        "systemd-run", "dbus-launch", "dbus-run-session", "bwrap", "firejail", "wine", "wine64", "appimage", "exec", "command", "time",
+    ];
+    let n = base_name(name).to_ascii_lowercase();
+    let n = n.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    GENERIC.contains(&n)
+}
+
+fn is_assignment(w: &str) -> bool {
+    w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+/// Step over `env`'s options, starting after the word `env`; returns the index of the first word that is
+/// neither an option nor a `NAME=value`, or `None` when the options cannot be read with certainty (`-S`, an
+/// option we do not know, or a missing argument). GNU `env`: flags `-i -0 -v` (any cluster), `-u NAME`,
+/// `-C DIR`, `-a ARG0` (argument attached or the next word), long forms `--unset`, `--chdir`, `--argv0` with
+/// `=` or the next word, signal options with an attached value only, and `--` ending the options.
+fn skip_env_options(words: &[String], mut i: usize) -> Option<usize> {
+    while let Some(w) = words.get(i) {
+        if w == "--" { i += 1; break; }
+        if let Some(long) = w.strip_prefix("--") {
+            let (name, attached) = match long.split_once('=') { Some((n, _)) => (n, true), None => (long, false) };
+            match name {
+                "ignore-environment" | "null" | "debug" | "list-signal-handling" | "default-signal" | "ignore-signal" | "block-signal" => i += 1,
+                "unset" | "chdir" | "argv0" => i += if attached { 1 } else { 2 },
+                _ => return None, // `--split-string` re-splits a string into the command; anything else is unknown
+            }
+        } else if w.starts_with('-') && w.len() > 1 {
+            let mut chars = w[1..].chars();
+            let mut takes_next = false;
+            while let Some(c) = chars.next() {
+                match c {
+                    'i' | '0' | 'v' => {}
+                    'u' | 'C' | 'a' => { takes_next = chars.as_str().is_empty(); break; } // the rest of the word is the argument
+                    _ => return None, // -S, and anything we do not know
+                }
+            }
+            i += if takes_next { 2 } else { 1 };
+        } else if is_assignment(w) {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    (i <= words.len()).then_some(i)
+}
+
+/// The programs an `Exec=` line runs and whether that is certain. See `EntryInfo::certain`.
+fn resolve_exec(line: &str) -> (Vec<String>, bool) {
+    let words = exec_words(line);
+    let mut i = 0;
+    // `FOO=bar prog` (not valid in the spec, but seen) and `env ... prog`, possibly nested
+    let bin = loop {
+        let Some(w) = words.get(i) else { return (vec![], false) };
+        if is_assignment(w) { i += 1; continue; }
+        if base_name(w) == "env" {
+            match skip_env_options(&words, i + 1) { Some(next) => { i = next; continue; } None => return (vec![], false) }
+        }
+        break w;
+    };
+    if bin.starts_with('%') { return (vec![], false); } // a field code where the program should be
+    let name = base_name(bin).to_string();
+    if name.is_empty() || name.chars().any(char::is_control) { return (vec![], false); }
+    let args = &words[i + 1..];
+    match name.as_str() {
+        // `flatpak run [options] APP`: the app id is what runs; options we know the shape of are skipped
+        "flatpak" | "snap" => {
+            const NO_ARG: &[&str] = &["--user", "--system", "-v", "--verbose", "--sandbox", "--file-forwarding", "--no-a11y-bus", "--no-documents-portal",
+                "--die-with-parent", "--log-session-bus", "--log-system-bus", "--devel", "--unset-env", "--clear-env", "--share-after", "--no-session-bus"];
+            let Some(run) = args.iter().position(|a| a == "run") else { return (vec![name], false) };
+            for a in &args[run + 1..] {
+                if a == "--" { continue; }
+                if a.starts_with('-') {
+                    if a.contains('=') || NO_ARG.contains(&a.as_str()) || (name == "snap" && a.starts_with("--")) { continue; }
+                    return (vec![name], false); // an option that may take the next word as its value
+                }
+                let target = base_name(a).to_string();
+                return if target.is_empty() || target.starts_with('%') || target.chars().any(char::is_control) { (vec![name], false) } else { (vec![name, target], true) };
+            }
+            (vec![name], false)
+        }
+        // anything else generic runs something we cannot see (a shell's command, a script, a URL's handler)
+        _ if is_generic_launcher(&name) => (vec![name], false),
+        _ => (vec![name], true),
+    }
+}
+
 /// Read the `[Desktop Entry]` group of a desktop file: its `Name=` and the programs its `Exec=` runs.
 /// Translated keys (`Name[de]=`), other groups (actions) and comments are ignored.
 pub fn parse_desktop_entry(text: &str) -> EntryInfo {
     let mut info = EntryInfo::default();
     let mut in_main = false;
+    let mut exec_seen = false;
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') { in_main = line == "[Desktop Entry]"; continue; }
@@ -163,32 +261,35 @@ pub fn parse_desktop_entry(text: &str) -> EntryInfo {
         let Some((key, value)) = line.split_once('=') else { continue };
         match key.trim() {
             "Name" if info.name.is_none() => info.name = Some(value.trim().to_string()).filter(|n| !n.is_empty() && !n.chars().any(char::is_control)),
-            "Exec" if info.programs.is_empty() => {
-                let words = exec_words(value.trim());
-                // `env FOO=bar prog` and `FOO=bar prog` run `prog`
-                let mut rest = words.iter().skip_while(|w| w.starts_with('%'));
-                let mut first = rest.next();
-                if first.is_some_and(|w| base_name(w) == "env") {
-                    first = rest.by_ref().find(|w| !w.contains('=') && !w.starts_with('-'));
-                } else {
-                    while first.is_some_and(|w| w.contains('=') && !w.starts_with('/')) { first = rest.next(); }
-                }
-                if let Some(bin) = first {
-                    let bin = base_name(bin).to_string();
-                    let launcher = matches!(bin.as_str(), "flatpak" | "snap");
-                    info.programs.push(bin);
-                    // a launcher runs what it is told to: that is the program the person would call it
-                    if launcher {
-                        let args: Vec<&String> = rest.filter(|a| !a.starts_with('-') && !a.starts_with('%')).collect();
-                        if let Some(target) = args.get(usize::from(args.first().is_some_and(|a| *a == "run"))) { info.programs.push(base_name(target).to_string()); }
-                    }
-                }
-                info.programs.retain(|p| !p.is_empty() && !p.chars().any(char::is_control));
+            "Exec" if !exec_seen => {
+                exec_seen = true;
+                (info.programs, info.certain) = resolve_exec(value.trim());
             }
             _ => {}
         }
     }
     info
+}
+
+/// The files a desktop id may be, in the order they are tried, the way GIO resolves it: in each data directory
+/// first the id as it is (`kde4-foo.desktop`), then with dashes turned into folders (`kde4/foo.desktop`),
+/// fewest folders first. At most five dashes are tried; an id with more has no folders, so it is only looked
+/// for as it is (and a launch of an unresolved entry is refused under a policy anyway).
+pub fn entry_paths(stem: &str, dirs: &[String]) -> Vec<String> {
+    let dashes: Vec<usize> = stem.match_indices('-').map(|(i, _)| i).take(6).collect();
+    let usable = if dashes.len() > 5 { 0 } else { dashes.len() };
+    let mut names: Vec<(u32, String)> = vec![];
+    for mask in 0u32..(1 << usable) {
+        let mut n = stem.to_string();
+        for (b, pos) in dashes.iter().take(usable).enumerate() {
+            if mask & (1 << b) != 0 { n.replace_range(*pos..=*pos, "/"); }
+        }
+        // an empty folder name (`a--b`) or a hidden one is no folder
+        if n.split('/').any(|seg| seg.is_empty() || seg.starts_with('.')) { continue; }
+        names.push((mask.count_ones(), format!("{n}.desktop")));
+    }
+    names.sort_by_key(|(k, _)| *k);
+    dirs.iter().flat_map(|d| names.iter().map(move |(_, n)| format!("{d}/applications/{n}"))).collect()
 }
 
 /// Every name an entry goes by, for a deny: its id with and without `.desktop`, the id without its
@@ -331,30 +432,139 @@ mod tests {
         assert_eq!(desktop_alias(".desktop"), None);
     }
 
+    fn exec(line: &str) -> (Vec<String>, bool) {
+        let i = parse_desktop_entry(&format!("[Desktop Entry]\nExec={line}"));
+        (i.programs, i.certain)
+    }
+    fn known(progs: &[&str]) -> (Vec<String>, bool) { (progs.iter().map(|p| p.to_string()).collect(), true) }
+    fn unknown(progs: &[&str]) -> (Vec<String>, bool) { (progs.iter().map(|p| p.to_string()).collect(), false) }
+
     #[test]
     fn a_desktop_entry_says_what_it_is_and_what_it_runs() {
-        let e = |t: &str| parse_desktop_entry(t);
-        let info = e("[Desktop Entry]\nName=Text Editor\nName[de]=Texteditor\nExec=gedit --new-window %U\nIcon=x\n[Desktop Action new]\nName=New\nExec=other\n");
-        assert_eq!(info, EntryInfo { name: Some("Text Editor".into()), programs: vec!["gedit".into()] }, "the main group only, the untranslated name");
-        assert_eq!(e("[Desktop Entry]\nExec=/usr/bin/firefox %u").programs, ["firefox"]);
-        assert_eq!(e("[Desktop Entry]\nExec=\"/opt/My App/bin/myapp\" --x").programs, ["myapp"], "quoted paths with spaces");
-        assert_eq!(e("[Desktop Entry]\nExec=env GDK_BACKEND=x11 FOO=1 /usr/bin/gimp-2.10 %U").programs, ["gimp-2.10"], "env and assignments are skipped");
-        assert_eq!(e("[Desktop Entry]\nExec=FOO=bar prog").programs, ["prog"]);
-        assert_eq!(e("[Desktop Entry]\nExec=flatpak run --branch=stable org.mozilla.firefox @@u %u @@").programs, ["flatpak", "org.mozilla.firefox"], "a launcher also names what it runs");
-        assert_eq!(e("[Desktop Entry]\nExec=sh -c \"firefox\"").programs, ["sh"], "a shell wrapper is a shell: it must be allowed as such");
-        assert_eq!(e("# no group\nName=x\nExec=y"), EntryInfo::default());
-        assert_eq!(e("[Desktop Entry]\nName=\nExec="), EntryInfo::default());
-        assert_eq!(e("[Desktop Entry]\nName=a\nName=b\nExec=one\nExec=two"), EntryInfo { name: Some("a".into()), programs: vec!["one".into()] }, "the first wins");
-        assert_eq!(e("").programs.len(), 0);
+        let info = parse_desktop_entry("[Desktop Entry]\nName=Text Editor\nName[de]=Texteditor\nExec=gedit --new-window %U\nIcon=x\n[Desktop Action new]\nName=New\nExec=other\n");
+        assert_eq!(info, EntryInfo { name: Some("Text Editor".into()), programs: vec!["gedit".into()], certain: true }, "the main group only, the untranslated name");
+        assert_eq!(parse_desktop_entry("# no group\nName=x\nExec=y"), EntryInfo::default());
+        assert_eq!(parse_desktop_entry("[Desktop Entry]\nName=\nExec="), EntryInfo::default());
+        assert_eq!(parse_desktop_entry("[Desktop Entry]\nName=a\nName=b\nExec=one\nExec=two"), EntryInfo { name: Some("a".into()), programs: vec!["one".into()], certain: true }, "the first wins");
+        assert_eq!(parse_desktop_entry(""), EntryInfo::default());
+        assert!(!parse_desktop_entry("[Desktop Entry]\nName=No command").certain, "no Exec: not certain");
+    }
+
+    #[test]
+    fn exec_lines_resolve_to_the_program_they_run_or_are_not_certain() {
+        for (line, want) in [
+            // plain programs, field codes, paths, quoting
+            ("firefox %u", known(&["firefox"])),
+            ("gedit --new-window %U", known(&["gedit"])),
+            ("/usr/bin/firefox %u", known(&["firefox"])),
+            ("\"/opt/My App/bin/myapp\" --x \"a b\" %F", known(&["myapp"])),
+            ("bin/relative-name %f", known(&["relative-name"])),
+            ("./local-prog", known(&["local-prog"])),
+            ("prog \"quoted \\\" arg\" %i %c %k", known(&["prog"])),
+            // env, with and without options
+            ("env GDK_BACKEND=x11 FOO=1 /usr/bin/gimp-2.10 %U", known(&["gimp-2.10"])),
+            ("env -u VAR prog", known(&["prog"])),
+            ("env -uVAR prog", known(&["prog"])),
+            ("env --unset VAR prog", known(&["prog"])),
+            ("env --unset=VAR prog", known(&["prog"])),
+            ("env -C /some/dir prog %U", known(&["prog"])),
+            ("env -C/some/dir prog", known(&["prog"])),
+            ("env --chdir /some/dir prog", known(&["prog"])),
+            ("env -a name prog", known(&["prog"])),
+            ("env -i -0 -v FOO=1 prog", known(&["prog"])),
+            ("env -iu VAR prog", known(&["prog"])),
+            ("env -- prog", known(&["prog"])),
+            ("env -u A -u B -- -weird-name", known(&["-weird-name"])),
+            ("env -- FOO=1 prog", known(&["prog"])),
+            ("env FOO=1 env BAR=2 prog", known(&["prog"])),
+            ("/usr/bin/env -u X firefox", known(&["firefox"])),
+            ("FOO=bar prog", known(&["prog"])),
+            // env that cannot be read with certainty
+            ("env -S 'firefox --new-window'", unknown(&[])),
+            ("env -S\"firefox\"", unknown(&[])),
+            ("env --split-string=firefox", unknown(&[])),
+            ("env -x prog", unknown(&[])),
+            ("env --bogus prog", unknown(&[])),
+            ("env -u", unknown(&[])),
+            ("env", unknown(&[])),
+            ("env FOO=1", unknown(&[])),
+            // shells, interpreters and other launchers hide what runs
+            ("sh -c \"firefox\"", unknown(&["sh"])),
+            ("/bin/bash -c 'exec firefox %u'", unknown(&["bash"])),
+            ("env FOO=1 sh -c firefox", unknown(&["sh"])),
+            ("python3 /opt/app/main.py", unknown(&["python3"])),
+            ("python3.11 app.py", unknown(&["python3.11"])),
+            ("java -jar app.jar", unknown(&["java"])),
+            ("xdg-open https://example.org", unknown(&["xdg-open"])),
+            ("gtk-launch other", unknown(&["gtk-launch"])),
+            ("sudo prog", unknown(&["sudo"])),
+            // flatpak and snap name what they run
+            ("flatpak run --branch=stable --arch=x86_64 --command=firefox org.mozilla.firefox @@u %u @@", known(&["flatpak", "org.mozilla.firefox"])),
+            ("/usr/bin/flatpak run org.gnome.gedit", known(&["flatpak", "org.gnome.gedit"])),
+            ("flatpak run --user --file-forwarding org.x.App @@ %F @@", known(&["flatpak", "org.x.App"])),
+            ("flatpak run --branch stable org.mozilla.firefox", unknown(&["flatpak"])),
+            ("flatpak run", unknown(&["flatpak"])),
+            ("flatpak list", unknown(&["flatpak"])),
+            ("snap run firefox", known(&["snap", "firefox"])),
+            ("snap run --shell firefox", known(&["snap", "firefox"])),
+            ("snap run firefox.private-window", known(&["snap", "firefox.private-window"])),
+            // nothing to run
+            ("", unknown(&[])),
+            ("%u", unknown(&[])),
+            ("\"\"", unknown(&[])),
+        ] {
+            assert_eq!(exec(line), want, "Exec={line}");
+        }
+    }
+
+    #[test]
+    fn an_exec_that_runs_a_different_program_than_the_entry_is_called_is_caught_by_its_program() {
+        let info = parse_desktop_entry("[Desktop Entry]\nName=Calculator\nExec=/usr/bin/firefox --kiosk\n");
+        assert_eq!(info.name.as_deref(), Some("Calculator"));
+        assert_eq!(info.programs, ["firefox"]);
+        assert!(entry_names("calc", &info).contains(&"firefox".to_string()));
+    }
+
+    #[test]
+    fn generic_launchers_are_never_an_identity() {
+        for g in [
+            "flatpak", "snap", "sh", "bash", "dash", "zsh", "fish", "env", "python", "python3", "python3.11", "Python", "java", "perl", "ruby", "node", "gtk-launch", "xdg-open",
+            "/usr/bin/env", "/bin/sh", "sudo", "pkexec", "bwrap", "firejail", "wine", "systemd-run", "dbus-launch", "xterm", "gnome-terminal", "nohup", "setsid", "gio",
+        ] {
+            assert!(is_generic_launcher(g), "{g}");
+        }
+        for ok in ["firefox", "gedit", "code", "gimp-2.10", "org.gnome.gedit", "shotwell", "javaws-viewer", "shellcheck", "nodes", "snapshot", "envision"] {
+            assert!(!is_generic_launcher(ok), "{ok}");
+        }
+    }
+
+    #[test]
+    fn desktop_ids_are_resolved_as_gio_does_including_folders() {
+        let dirs = vec!["/home/a/.local/share".to_string(), "/usr/share".to_string()];
+        assert_eq!(entry_paths("gedit", &dirs), ["/home/a/.local/share/applications/gedit.desktop", "/usr/share/applications/gedit.desktop"]);
+        assert_eq!(entry_paths("kde4-foo", &["/usr/share".to_string()]), ["/usr/share/applications/kde4-foo.desktop", "/usr/share/applications/kde4/foo.desktop"]);
+        let p = entry_paths("a-b-c", &["/d".to_string()]);
+        assert_eq!(p.len(), 4);
+        assert_eq!(p[0], "/d/applications/a-b-c.desktop", "as it is first");
+        assert!(p.contains(&"/d/applications/a/b-c.desktop".to_string()) && p.contains(&"/d/applications/a-b/c.desktop".to_string()) && p.contains(&"/d/applications/a/b/c.desktop".to_string()));
+        assert_eq!(p[3], "/d/applications/a/b/c.desktop", "fewest folders first");
+        // no folder with an empty or hidden name, and never a way out of the folder
+        let p = entry_paths("a--b", &["/d".to_string()]);
+        assert_eq!(p, ["/d/applications/a--b.desktop", "/d/applications/a/-b.desktop", "/d/applications/a-/b.desktop"], "never a//b");
+        assert_eq!(entry_paths("a-.b", &["/d".to_string()]), ["/d/applications/a-.b.desktop"]);
+        for id in ["a-b-c-d", "kde4-foo", "x"] { assert!(entry_paths(id, &["/d".to_string()]).iter().all(|p| !p.contains("..") && p.starts_with("/d/applications/") && p.ends_with(".desktop")), "{id}"); }
+        // too many dashes: only the id as it is
+        assert_eq!(entry_paths("a-b-c-d-e-f-g", &["/d".to_string()]), ["/d/applications/a-b-c-d-e-f-g.desktop"]);
+        assert!(entry_paths("x", &[]).is_empty());
     }
 
     #[test]
     fn every_name_an_entry_goes_by_is_collected_for_a_deny() {
-        let info = EntryInfo { name: Some("Text Editor".into()), programs: vec!["gedit".into()] };
+        let info = EntryInfo { name: Some("Text Editor".into()), programs: vec!["gedit".into()], certain: true };
         assert_eq!(entry_names("org.gnome.gedit", &info), ["gedit", "Text Editor"], "the prefix dropped, the display name, the program");
         assert_eq!(entry_names("org.gnome.gedit.desktop", &info), ["org.gnome.gedit", "gedit", "Text Editor"], "with and without .desktop");
         assert_eq!(entry_names("gedit", &info), ["Text Editor"], "the id given is the caller's; nothing repeats");
-        let evil = EntryInfo { name: Some("Notes".into()), programs: vec!["firefox".into()] };
+        let evil = EntryInfo { name: Some("Notes".into()), programs: vec!["firefox".into()], certain: true };
         assert!(entry_names("notes", &evil).contains(&"firefox".to_string()), "an innocent id that runs a denied program is caught by it");
         assert_eq!(entry_names("x", &EntryInfo::default()), Vec::<String>::new());
     }
