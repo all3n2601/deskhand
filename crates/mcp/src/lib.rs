@@ -9,6 +9,7 @@ mod browser_tools;
 mod conditions;
 mod legacy;
 mod protocol;
+mod schema;
 mod tools;
 // ---- wave3/windows ----
 mod window_tools;

@@ -65,6 +65,7 @@ fn annotation_words(a: &Value) -> Vec<String> {
     match a["idempotentHint"].as_bool() {
         Some(true) => out.push("Idempotent: repeating the same call has no further effect.".to_string()),
         Some(false) => out.push("Not idempotent: repeating the call repeats its effect.".to_string()),
+        None if read_only != Some(true) => out.push("Not idempotent: repeating the call repeats its effect (the MCP default when a tool does not say).".to_string()),
         None => {}
     }
     match a["openWorldHint"].as_bool() {
@@ -107,6 +108,28 @@ fn arguments(schema: &Value, out: &mut String) {
     }
 }
 
+/// What the tool list leaves out to stay small (every session pays for it in tokens): the full meaning of the
+/// arguments many tools share and a few facts that do not change how a tool is chosen or called. The same
+/// explanation of the shared arguments is in the server instructions (`protocol.rs`), sent once per session.
+const SHARED: &str = "## Arguments many tools share\n\n\
+The tool list gives these a few words each; this is the whole rule. The server also sends the short form once per session in its instructions.\n\n\
+| Argument | Meaning |\n| --- | --- |\n\
+| `app` | The exact app name from `list_apps` (`launch_app` reports the exact name of what it started). A browser tool takes the browser's name. |\n\
+| `id` | An element id from `read_tree` or `find`. Ids are positions in one read and go stale when the UI changes. |\n\
+| `return_state` | After acting, wait for the app to settle, then append a fresh read of the app (menus closed), so one call both acts and shows the result. |\n\
+| `state_mode` | With `return_state`: `full` (default) is the whole read; `delta` is only what changed since your last read of this app in this session (a `read_tree` or an earlier delta), led by its `version N`, or the whole read when there is nothing to compare with or the change is bigger than the whole tree. |\n\
+| `settle_ms` | With `return_state` or `expect`: milliseconds of quiet to wait for first (default 250, 0 = none, at most 3 s in all). |\n\
+| `expect` | A check made once the app settles; if it is not met the call fails (a `run_steps` batch stops) and says what was found. `value_contains` is `{text}` plus `id` or `role`/`title` (default: the element acted on). `element_exists` and `element_absent` are `{role, title, text}`; `element_absent` looks everywhere, menus included. |\n\
+| `dry_run` | Plan only: say what would happen and change nothing. A dry run waits for nothing and checks nothing, so `return_state`, `state_mode`, `expect` and `settle_ms` are not applied. |\n\n\
+Left out of the descriptions because they do not change how a tool is chosen or called:\n\n\
+- `read_tree`: a read is full instead of a delta, and says so, when `since` is not a version this session was given (or is older than the last few), when the change is bigger than the whole tree, or with `include_bounds`. A delta lists changed, added, removed and moved elements with the ids that are current now.\n\
+- `wait_for`: it wakes on the app's change events and looks again at least every half second (every 0.2 s where the backend cannot report events); a timeout says the size of what the app shows now.\n\
+- `click_at`, `hover`, `drag`, `scroll`: delivered as mouse events addressed to the app's process, not by moving the real pointer. `scroll` reads the scroll bars before and after, when there are any, and says whether the position moved.\n\
+- `launch_app`: starting an app that is already running just reports it.\n\
+- `type_text`: the accessibility route keeps undo and is read back exactly; the key-event route is the fallback.\n\
+- `screenshot`: the picture is taken of the window on its own, so what is in front of it or behind it is not in it.\n\
+- `set_value`: not every platform can do it; an unsupported platform says so.\n\n";
+
 /// The whole page, from a `tools/list` array.
 fn render(list: &Value) -> String {
     let tools = list.as_array().expect("tools list is an array");
@@ -116,6 +139,7 @@ fn render(list: &Value) -> String {
     s.push_str(&format!("These are the {} tools `deskhand mcp` offers a model, exactly as it reads them. This page is generated from `tools/list`, and a test fails when it is out of date. ", tools.len()));
     s.push_str("`deskhand mcp --legacy-names` speaks a different, smaller set; see [migrating-from-deskhand-mcp.md](migrating-from-deskhand-mcp.md). ");
     s.push_str("What each call may touch is decided by the policy flags (`--allow`, `--deny`) and the clipboard switch (`--clipboard`), not by the model; see the [quick start](quickstart.md).\n\n");
+    s.push_str(SHARED);
     s.push_str("| Tool | What it does | Changes things |\n| --- | --- | --- |\n");
     for t in tools {
         let name = t["name"].as_str().unwrap_or("");
