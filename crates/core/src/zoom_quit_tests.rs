@@ -158,6 +158,23 @@ fn a_zoom_is_a_read_that_costs_a_token_and_its_size() {
     );
 }
 
+#[test]
+fn a_window_that_moved_while_it_was_photographed_says_so_and_is_a_conflict() {
+    let mut e = Engine::new(
+        FakePlatform::new("TextEdit").with_zoom_error(ErrorCode::Conflict),
+        Policy::deny(vec![]),
+    );
+    assert_eq!(
+        e.capability(&zoom("TextEdit", 0.0, 0.0, 100.0, 100.0))
+            .unwrap_err(),
+        ErrorCode::Conflict
+    );
+    assert!(e
+        .take_detail()
+        .unwrap()
+        .contains("moved or was resized while it was photographed"));
+}
+
 // ---------------------------------------------------------------- quit_app
 
 #[test]
@@ -485,56 +502,81 @@ fn through_the_daemon_a_quit_needs_a_lease_is_written_down_first_and_follows_the
 
 #[test]
 fn through_the_daemon_the_app_that_runs_the_clients_process_is_never_quit() {
-    // the daemon's own process chain says nothing about who is talking to it: the session says which process it is
-    let session = |host: Option<u32>| {
+    // the daemon's own process chain says nothing about who is talking to it: the kernel says which process is on the
+    // other end of the socket, and the client may name another process on top of that
+    let session = |peer: Option<u32>, claimed: Option<u32>| {
         let (mut h, log) = hub(FakePlatform::new("Terminal").with_quit_protected_host(4242));
-        let s = h.open_session("s", Policy::deny(vec![])).unwrap();
-        h.set_session_host(&s, host);
+        let s = h
+            .open_session_with("s", Policy::deny(vec![]), peer, claimed)
+            .unwrap();
         h.lease(&s, "Terminal", None).unwrap();
         (h, s, log)
     };
-    let (mut h, s, log) = session(Some(4242));
+    // the kernel's pid alone protects it, whatever the client says; the claimed pid alone adds protection too
+    for (peer, claimed) in [
+        (Some(4242), None),
+        (Some(4242), Some(77)),
+        (Some(4242), Some(4242)),
+        (None, Some(4242)),
+        (Some(77), Some(4242)),
+    ] {
+        let (mut h, s, log) = session(peer, claimed);
+        assert_eq!(
+            h.act(&s, "Terminal", &Action::Quit).unwrap_err(),
+            ErrorCode::PolicyBlocked,
+            "{peer:?} {claimed:?}"
+        );
+        assert_eq!(
+            h.platform().quit_requests.get(),
+            0,
+            "nothing was asked of the app"
+        );
+        assert_eq!(
+            h.plan(&s, "Terminal", &Action::Quit)
+                .unwrap()
+                .code
+                .as_deref(),
+            Some("policy_blocked"),
+            "a dry run says so too"
+        );
+        assert!(log.records().iter().any(|x| x.event == "act"
+            && x.detail.as_deref() == Some("quit")
+            && x.result == "policy_blocked"));
+    }
+    // a lie can only add: a client that names another process cannot take the kernel's pid out of the set
+    let (mut h, s, _) = session(Some(4242), Some(1));
     assert_eq!(
         h.act(&s, "Terminal", &Action::Quit).unwrap_err(),
-        ErrorCode::PolicyBlocked
+        ErrorCode::PolicyBlocked,
+        "claiming pid 1 did not remove 4242"
     );
-    assert_eq!(
-        h.platform().quit_requests.get(),
-        0,
-        "nothing was asked of the app"
-    );
-    assert_eq!(
-        h.plan(&s, "Terminal", &Action::Quit)
-            .unwrap()
-            .code
-            .as_deref(),
-        Some("policy_blocked"),
-        "a dry run says so too"
-    );
-    assert!(log.records().iter().any(|x| x.event == "act"
-        && x.detail.as_deref() == Some("quit")
-        && x.result == "policy_blocked"));
-    // a client that is another process, one that says nothing, and a pid that is not a process id: not held back by it
-    for host in [Some(77), None, Some(0), Some(u32::MAX)] {
-        let (mut h, s, _) = session(host);
+    // neither says the app's process: not held back by it. A number that is not a process id is dropped
+    for (peer, claimed) in [
+        (Some(77), None),
+        (None, None),
+        (Some(77), Some(78)),
+        (None, Some(0)),
+        (None, Some(u32::MAX)),
+    ] {
+        let (mut h, s, _) = session(peer, claimed);
         assert!(
             h.act(&s, "Terminal", &Action::Quit).unwrap().verified,
-            "{host:?}"
+            "{peer:?} {claimed:?}"
         );
     }
-    // a number that is not a process id is dropped when it is said, so it can never match anything
     for odd in [0, u32::MAX] {
         let (mut h, _) = hub(FakePlatform::new("Terminal").with_quit_protected_host(odd));
-        let s = h.open_session("s", Policy::deny(vec![])).unwrap();
-        h.set_session_host(&s, Some(odd));
+        let s = h
+            .open_session_with("s", Policy::deny(vec![]), Some(odd), Some(odd))
+            .unwrap();
         h.lease(&s, "Terminal", None).unwrap();
         assert!(
             h.act(&s, "Terminal", &Action::Quit).unwrap().verified,
             "{odd}"
         );
     }
-    // one session's client is not another's: the host pid is set for the call and cleared after it
-    let (mut h, a, _) = session(Some(4242));
+    // one session's client is not another's
+    let (mut h, a, _) = session(Some(4242), None);
     let b = h.open_session("b", Policy::deny(vec![])).unwrap();
     assert_eq!(
         h.act(&a, "Terminal", &Action::Quit).unwrap_err(),
@@ -545,6 +587,112 @@ fn through_the_daemon_the_app_that_runs_the_clients_process_is_never_quit() {
     assert!(
         h.act(&b, "Terminal", &Action::Quit).unwrap().verified,
         "b's client is not a's"
+    );
+}
+
+#[test]
+fn the_session_open_record_says_which_pid_was_used_and_whether_the_client_disagreed() {
+    let detail = |peer, claimed| {
+        let (mut h, log) = hub(FakePlatform::new("TextEdit"));
+        h.open_session_with("agent", Policy::deny(vec![]), peer, claimed)
+            .unwrap();
+        log.records()
+            .iter()
+            .find(|r| r.event == "session.open")
+            .and_then(|r| r.detail.clone())
+            .unwrap()
+    };
+    assert_eq!(
+        detail(Some(10), Some(10)),
+        "name=agent peer_pid=10 claimed_pid=10"
+    );
+    assert_eq!(
+        detail(Some(10), Some(99)),
+        "name=agent peer_pid=10 claimed_pid=99 (differs from the kernel's: both are protected)"
+    );
+    assert_eq!(detail(Some(10), None), "name=agent peer_pid=10");
+    assert_eq!(
+        detail(None, Some(99)),
+        "name=agent claimed_pid=99 (not confirmed by the kernel)"
+    );
+    assert_eq!(detail(None, None), "name=agent");
+}
+
+#[test]
+fn system_components_are_never_quit_by_name_or_alias_whatever_the_policy() {
+    for (asked, alias) in [
+        ("Finder", None),
+        ("finder.app", None),
+        ("Some Process", Some("Dock")),
+        ("System Settings", None),
+    ] {
+        let mut p = FakePlatform::new(asked);
+        if let Some(a) = alias {
+            p = p.with_alias(a);
+        }
+        let mut e = Engine::new(p, Policy::allow_only(vec![asked.into()])).with_budgets(Budgets {
+            actions_per_minute: Some(1),
+            ..Budgets::default()
+        });
+        assert_eq!(
+            e.act(asked, &Action::Quit).unwrap_err(),
+            ErrorCode::PolicyBlocked,
+            "{asked}"
+        );
+        assert!(
+            e.take_detail().unwrap().starts_with("protected_app:"),
+            "{asked}"
+        );
+        assert_eq!(e.platform.quit_requests.get(), 0);
+        assert_eq!(
+            e.plan(asked, &Action::Quit).unwrap().code.as_deref(),
+            Some("policy_blocked"),
+            "the dry run says so"
+        );
+        assert!(
+            e.act(asked, &click("0.0")).is_ok(),
+            "{asked}: the refusal cost no action token, and other actions in it are not affected"
+        );
+    }
+    // but the same name is only protected for a quit, and an ordinary app is not
+    let mut e = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![]));
+    assert!(e.act("TextEdit", &Action::Quit).is_ok());
+}
+
+#[test]
+fn a_quit_the_system_would_not_take_is_a_conflict_and_a_stop_during_the_wait_is_a_stop() {
+    let mut e = Engine::new(
+        FakePlatform::new("TextEdit").with_quit(FakeQuit::Declined),
+        Policy::deny(vec![]),
+    );
+    assert_eq!(
+        e.act("TextEdit", &Action::Quit).unwrap_err(),
+        ErrorCode::Conflict
+    );
+    assert!(e
+        .take_detail()
+        .unwrap()
+        .contains("did not accept the quit request"));
+    let mut e = Engine::new(
+        FakePlatform::new("TextEdit").with_quit(FakeQuit::StoppedWhileWaiting),
+        Policy::deny(vec![]),
+    );
+    assert_eq!(
+        e.act("TextEdit", &Action::Quit).unwrap_err(),
+        ErrorCode::Stopped
+    );
+    assert!(e.take_detail().unwrap().contains("had already been sent"));
+}
+
+#[test]
+fn the_platform_is_asked_with_the_same_hosts_the_engine_judged() {
+    let mut e = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![]));
+    e.set_actor_host(vec![5, 6]);
+    e.act("TextEdit", &Action::Quit).unwrap();
+    assert_eq!(
+        *e.platform.quit_hosts.borrow(),
+        vec![vec![5, 6]],
+        "the platform repeats its check with the session's chain, not with none"
     );
 }
 

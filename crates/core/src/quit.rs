@@ -21,7 +21,91 @@ pub fn still_running_detail() -> String {
 pub fn failure_detail(code: ErrorCode) -> Option<String> {
     match code {
         ErrorCode::VerifyFailed => Some(still_running_detail()),
+        ErrorCode::Conflict => Some("the system did not accept the quit request (the app is already quitting, or cannot be quit). Nothing was forced".into()),
+        ErrorCode::Stopped => Some("the person pressed Escape twice while the app was being waited for: the quit request had already been sent, and deskhand stopped waiting. Look at the app (list_apps) before doing anything else".into()),
         _ => None,
+    }
+}
+
+/// System components that are never quit, whatever the policy says: quitting them ends the person's session or
+/// their desktop, or interrupts an install or a disk operation. Names and bundle identifiers, compared the way a
+/// policy deny is (case, a `.app` suffix, look-alike letters and invisible characters folded), so no spelling of
+/// one gets through.
+pub const HARD_DENY: &[&str] = &[
+    "Finder",
+    "System Settings",
+    "System Preferences",
+    "Installer",
+    "Software Update",
+    "Migration Assistant",
+    "Disk Utility",
+    "loginwindow",
+    "SystemUIServer",
+    "Dock",
+    "WindowServer",
+    "com.apple.finder",
+    "com.apple.systempreferences",
+    "com.apple.installer",
+    "com.apple.SoftwareUpdate",
+    "com.apple.MigrationAssistant",
+    "com.apple.DiskUtility",
+    "com.apple.loginwindow",
+    "com.apple.systemuiserver",
+    "com.apple.dock",
+    "com.apple.WindowServer",
+];
+
+/// Whether any of these names or identifiers is a system component that is never quit (see `HARD_DENY`).
+pub fn hard_denied(names: &[&str]) -> bool {
+    let p = crate::Policy::deny(HARD_DENY.iter().map(|s| (*s).to_string()).collect());
+    !p.allows_names(names, names)
+}
+
+/// What a refusal for a system component says.
+pub fn hard_deny_detail() -> String {
+    "protected_app: that is a system component (Finder, System Settings, Dock, the login window and the like) that deskhand never quits, whatever the policy says. Ask the person to do it".into()
+}
+
+/// What `wait` saw at one look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Probe {
+    /// The process asked to quit is gone.
+    Gone,
+    /// It is there, or it could not be told (a look that fails is not an exit).
+    Running,
+    /// The person pressed Escape twice.
+    Stopped,
+}
+
+/// How a wait ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Waited {
+    /// Gone, after this many milliseconds.
+    Exited(u64),
+    Stopped,
+    TimedOut,
+}
+
+/// Look every `step_ms` until the process is gone, the person stops it, or `limit_ms` have passed. The stop is looked
+/// at on every round, before the process, so a wait never goes on after the person said stop. `elapsed` and `sleep`
+/// are the clock, so the loop is tested without waiting.
+pub fn wait(
+    limit_ms: u64,
+    step_ms: u64,
+    mut probe: impl FnMut() -> Probe,
+    mut elapsed: impl FnMut() -> u64,
+    mut sleep: impl FnMut(u64),
+) -> Waited {
+    loop {
+        match probe() {
+            Probe::Stopped => return Waited::Stopped,
+            Probe::Gone => return Waited::Exited(elapsed()),
+            Probe::Running => {}
+        }
+        if elapsed() >= limit_ms {
+            return Waited::TimedOut;
+        }
+        sleep(step_ms);
     }
 }
 
@@ -61,6 +145,9 @@ pub fn protected(target_pid: i32, target_exe: Option<&str>, chain: &[ChainProc])
 
 /// What a refused quit tells the caller.
 pub fn refusal_detail(why: &str) -> String {
+    if why.starts_with("protected_app:") {
+        return why.to_string();
+    }
     format!("quitting was refused: {why}. deskhand never quits itself or the app that is running the agent; ask the person to do it")
 }
 
@@ -168,6 +255,85 @@ mod tests {
             protected(300, Some("/Applications/X.app/Contents/MacOS/X"), &[]),
             None
         );
+    }
+
+    #[test]
+    fn system_components_are_never_quit_in_any_spelling() {
+        for n in [
+            "Finder",
+            "finder",
+            "Finder.app",
+            "FINDER.APP",
+            "System Settings",
+            "system settings.app",
+            "System Preferences",
+            "Installer",
+            "Software Update",
+            "Migration Assistant",
+            "Disk Utility",
+            "loginwindow",
+            "SystemUIServer",
+            "Dock",
+            "WindowServer",
+            "ＦＩＮＤＥＲ",
+            "Fin\u{200d}der",
+            "com.apple.finder",
+            "COM.APPLE.DOCK",
+        ] {
+            assert!(hard_denied(&[n]), "{n:?}");
+        }
+        // any of the names an app goes by is enough, and an ordinary app is not caught by a name that merely contains one
+        assert!(hard_denied(&["Some Helper", "Dock"]));
+        for n in [
+            "TextEdit",
+            "Finder Pro",
+            "Docker",
+            "Dock Tools",
+            "Installers",
+            "Notes",
+        ] {
+            assert!(!hard_denied(&[n]), "{n:?}");
+        }
+        assert!(!hard_denied(&[]));
+        assert!(hard_deny_detail().starts_with("protected_app:"));
+    }
+
+    #[test]
+    fn the_wait_ends_at_the_exit_the_stop_or_the_limit_and_a_stop_is_seen_before_an_exit() {
+        use std::cell::Cell;
+        let t = Cell::new(0u64);
+        let run = |script: Vec<Probe>, limit: u64| {
+            t.set(0);
+            let mut i = 0;
+            wait(
+                limit,
+                50,
+                || {
+                    let p = script.get(i).copied().unwrap_or(Probe::Running);
+                    i += 1;
+                    p
+                },
+                || t.get(),
+                |ms| t.set(t.get() + ms),
+            )
+        };
+        assert_eq!(run(vec![Probe::Gone], 5000), Waited::Exited(0));
+        assert_eq!(
+            run(vec![Probe::Running, Probe::Running, Probe::Gone], 5000),
+            Waited::Exited(100)
+        );
+        assert_eq!(
+            run(vec![], 5000),
+            Waited::TimedOut,
+            "a process that never goes"
+        );
+        assert_eq!(t.get(), 5000, "and the wait was no longer than the limit");
+        assert_eq!(
+            run(vec![Probe::Running, Probe::Stopped, Probe::Gone], 5000),
+            Waited::Stopped,
+            "stopped: not waited for any more"
+        );
+        assert_eq!(t.get(), 50);
     }
 
     #[test]

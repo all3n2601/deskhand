@@ -34,8 +34,8 @@ pub struct Engine<P: Platform> {
     focus_pending: Vec<(String, FocusEvent)>,
     /// The acting session's own policy (set by the daemon per call), applied to the names in a note.
     actor_policy: Option<Policy>,
-    /// The process the acting session's client says it is (zoom and quit_app): its ancestors are never quit.
-    actor_host: Option<u32>,
+    /// The processes the acting session's client is, by the kernel and by its own word (zoom and quit_app): their ancestors are never quit.
+    actor_host: Vec<u32>,
     /// The last tree this engine served for each app: what an id was *supposed* to mean.
     served: HashMap<(String, String), (Node, bool)>,
     /// What each session was shown by versioned reads (`tree_read`), so a later read can be a delta.
@@ -183,7 +183,7 @@ fn plan_shows_app_text(action: &Action, p: &Plan) -> bool {
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
         let pixels = platform.pixel_provider(); // wave4/ocr: the backend's own fallback for an empty tree, if it has one
-        Self { platform, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: None, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none() }
+        Self { platform, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], served: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none() }
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -212,7 +212,7 @@ impl<P: Platform> Engine<P> {
     /// only apps this policy allows. `None` = no extra narrowing.
     pub fn set_actor_policy(&mut self, p: Option<Policy>) { self.actor_policy = p; }
     /// The process the acting session's client says it is, for the processes `quit_app` must never quit (zoom and quit_app).
-    pub fn set_actor_host(&mut self, pid: Option<u32>) { self.actor_host = pid; }
+    pub fn set_actor_host(&mut self, pids: Vec<u32>) { self.actor_host = pids; }
 
     /// Opt in to self-heal: before each element action, re-read the app and, if the element the
     /// agent meant has moved, act on it where it is now. Costs one extra tree read per action.
@@ -565,6 +565,7 @@ impl<P: Platform> Engine<P> {
             Capability::Ocr { app } => self.ocr_read(app)?, // wave4/ocr: the engine's pixel provider, not the platform's capability
             Capability::Zoom { .. } => match self.platform.capability(req) {
                 // the platform knows the window's size, so it is the one that finds the rectangle outside it
+                Err(ErrorCode::Conflict) => { self.last_detail = Some("zoom: the window moved or was resized while it was photographed, so the picture's scale cannot be trusted: try again".into()); return Err(ErrorCode::Conflict); }
                 Err(ErrorCode::InvalidInput) => { self.last_detail = Some("zoom: the rectangle is not inside the window: x and y are measured from the window's top-left corner in points, and the window's size is in the screenshot's text".into()); return Err(ErrorCode::InvalidInput); }
                 other => other?,
             },
@@ -888,7 +889,9 @@ impl<P: Platform> Engine<P> {
         if !wants_front { self.platform.focus_begin(app, seq, before.as_deref()); }
         let t0 = Instant::now();
         // ---- r4.5 secrets: type_secret loads the value here and never puts it on `action`
-        let result = if let Action::TypeSecret { name } = action { self.dispatch_secret(app, name) } else { self.platform.act(app, action) };
+        let result = if let Action::TypeSecret { name } = action { self.dispatch_secret(app, name) }
+            else if let Action::Quit = action { self.platform.quit(app, &self.actor_host) } // zoom and quit_app: the platform repeats its check with the session's chain
+            else { self.platform.act(app, action) };
         // ---- end r4.5 secrets ----
         let ms = t0.elapsed().as_millis() as u64;
         let mut after = self.platform.frontmost();
@@ -971,7 +974,7 @@ impl<P: Platform> Engine<P> {
     // ---- zoom and quit_app ----
     /// Quitting the process that runs deskhand, or the app that runs the agent, is refused (see `quit::protected`).
     fn refuse_quit_of_own_chain(&mut self, app: &str) -> Result<(), ErrorCode> {
-        match self.platform.quit_refusal(app, self.actor_host) {
+        match self.quit_refusal_now(app) {
             None => Ok(()),
             Some(why) => {
                 self.metrics.policy_blocks += 1;
@@ -979,6 +982,15 @@ impl<P: Platform> Engine<P> {
                 Err(ErrorCode::PolicyBlocked)
             }
         }
+    }
+
+    /// Why this app may not be quit now, or `None`: a system component (by any name it goes by), or deskhand itself or
+    /// the app that runs the agent (by the processes above this one and above the session's client).
+    fn quit_refusal_now(&self, app: &str) -> Option<String> {
+        let names = self.names_of(app);
+        let all: Vec<&str> = std::iter::once(names.asked.as_str()).chain(names.aliases.iter().map(String::as_str)).chain(names.own.as_deref()).collect();
+        if crate::quit::hard_denied(&all) { return Some(crate::quit::hard_deny_detail()); }
+        self.platform.quit_refusal(app, &self.actor_host)
     }
     // ---- end zoom and quit_app ----
 }
@@ -1402,7 +1414,7 @@ impl<P: Platform> Engine<P> {
             Action::Window { id, op, .. } => return self.plan_window(app, action, id, op, forecast), // wave3/windows
             // ---- zoom and quit_app: judged without reading the app (it is about to not be there)
             Action::Quit => {
-                if let Some(why) = self.platform.quit_refusal(app, self.actor_host) {
+                if let Some(why) = self.quit_refusal_now(app) {
                     return Ok(Plan::refused(app, action, ErrorCode::PolicyBlocked, crate::quit::refusal_detail(&why)));
                 }
                 if self.risky == RiskyMode::Deny || self.guards.tracks() {

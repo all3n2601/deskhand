@@ -257,10 +257,13 @@ pub trait Platform {
     /// default knows only the names; a backend that knows more overrides it and lists the same apps `apps` does.
     fn app_infos(&self) -> Result<Vec<AppInfo>, ErrorCode> { Ok(self.apps()?.into_iter().map(AppInfo::named).collect()) }
     /// Why this app may not be asked to quit, or `None`: it is deskhand itself or runs the agent (the process chain
-    /// that started deskhand, and, when a client says which process it is, the chain above that one too: the MCP
-    /// bridge of a daemon's session). The engine refuses before anything is sent and the platform checks again.
+    /// that started deskhand, and the chains above the session's client: the process on the other end of the socket as
+    /// the kernel says, and the one the client names). The engine refuses before anything is sent and the platform checks again.
     /// Default: nothing is protected (a platform that cannot quit refuses the request itself as `unsupported`).
-    fn quit_refusal(&self, _app: &str, _host_pid: Option<u32>) -> Option<String> { None }
+    fn quit_refusal(&self, _app: &str, _host_pids: &[u32]) -> Option<String> { None }
+    /// Ask the app to quit (`Action::Quit`), with the processes that run the session's client so the platform repeats its
+    /// protection with them, resolving the app once and judging and asking about that same process. Default: `act`.
+    fn quit(&self, app: &str, _host_pids: &[u32]) -> Result<Outcome, ErrorCode> { self.act(app, &Action::Quit) }
     // ---- end zoom and quit_app ----
     /// Other names the same app goes by (e.g. the names on the `.app` bundles around its executable,
     /// outermost first, so the LAST is the app's own). A deny is checked against all of them; an allow

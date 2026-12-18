@@ -137,7 +137,8 @@ struct OpenParams {
     allow: Option<Vec<String>>,
     #[serde(default)]
     deny: Vec<String>,
-    /// The client's own process id, so `quit_app` never quits the app that runs it (additive, optional).
+    /// The client's own process id, so `quit_app` never quits the app that runs it (additive, optional). It can only
+    /// add to what the kernel says about the peer, never replace it.
     #[serde(default)]
     pid: Option<u32>,
 }
@@ -153,6 +154,8 @@ struct LeaseParams {
 /// connection drops the server closes the session and frees its leases.
 pub struct ConnState {
     pub session: Option<String>,
+    /// The process on the other end of the socket as the kernel reports it, where it can (set by the server).
+    pub peer_pid: Option<u32>,
     /// Events for every subscription on this connection; the server drains it.
     pub events: Arc<EventQueue<Delivery>>,
     subs: HashMap<String, (String, Subscription)>,
@@ -161,7 +164,7 @@ pub struct ConnState {
 
 impl Default for ConnState {
     fn default() -> Self {
-        Self { session: None, events: EventQueue::new(EVENT_QUEUE_CAP), subs: HashMap::new(), next_sub: 1 }
+        Self { session: None, peer_pid: None, events: EventQueue::new(EVENT_QUEUE_CAP), subs: HashMap::new(), next_sub: 1 }
     }
 }
 
@@ -282,9 +285,8 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
             if o.name.is_empty() || o.name.len() > 128 {
                 return err(id, INVALID_PARAMS, "invalid params: name must be 1-128 bytes", None);
             }
-            match hub.open_session(&o.name, Policy::new(o.allow, o.deny)) {
+            match hub.open_session_with(&o.name, Policy::new(o.allow, o.deny), conn.peer_pid, o.pid) { // zoom and quit_app: the kernel's pid and the client's word, both written down
                 Ok(sid) => {
-                    hub.set_session_host(&sid, o.pid); // zoom and quit_app
                     conn.session = Some(sid.clone());
                     ok(id, json!({"session": sid}))
                 }

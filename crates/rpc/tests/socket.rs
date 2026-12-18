@@ -513,6 +513,45 @@ fn a_protected_app_is_refused_through_the_daemon_with_the_reason_and_a_stopped_o
     assert_eq!(narrow.act("TextEdit", &Action::Quit).unwrap_err(), ErrorCode::PolicyBlocked);
 }
 
+#[cfg(target_os = "macos")]
+/// One line out, one line in, on a raw stream (so a client can leave out or lie about what the library client says).
+fn raw_call(s: &mut Stream, reader: &mut BufReader<Stream>, id: u32, method: &str, params: serde_json::Value) -> serde_json::Value {
+    writeln!(s, "{}", serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_kernel_names_the_process_on_the_other_end_of_a_socket() {
+    let (a, b) = Stream::pair().unwrap();
+    assert_eq!((a.peer_pid(), b.peer_pid()), (Some(std::process::id()), Some(std::process::id())), "both ends are this process");
+}
+
+/// A client that sends no pid, or a false one, is still protected by the one the kernel gives (macOS), and a false
+/// one adds protection instead of taking any away. The session's audit record says which pids were used.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_app_that_runs_a_client_is_protected_by_the_kernels_pid_not_by_the_clients_word() {
+    for (what, claim) in [("no claim", serde_json::json!({})), ("a lie", serde_json::json!({"pid": 1})), ("the truth", serde_json::json!({"pid": std::process::id()}))] {
+        let log = MemoryLog::new();
+        let d = Daemon::start_platform(&format!("peer{}", what.len()), Policy::deny(vec![]), Box::new(log.clone()), FakePlatform::new("TextEdit").with_quit_protected_host(std::process::id()));
+        let mut s = Stream::connect(&d.path).unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        raw_call(&mut s, &mut r, 1, "hello", serde_json::json!({"protocol_version": "0.12.0"}));
+        let mut params = serde_json::json!({"name": "raw"});
+        params.as_object_mut().unwrap().extend(claim.as_object().unwrap().clone());
+        assert!(raw_call(&mut s, &mut r, 2, "session.open", params)["result"]["session"].is_string(), "{what}");
+        raw_call(&mut s, &mut r, 3, "lease.acquire", serde_json::json!({"app": "TextEdit"}));
+        let reply = raw_call(&mut s, &mut r, 4, "act", serde_json::json!({"app": "TextEdit", "action": {"type": "quit"}}));
+        assert_eq!(reply["error"]["data"]["code"], "policy_blocked", "{what}: {reply}");
+        let open = log.records().into_iter().find(|x| x.event == "session.open").and_then(|x| x.detail).unwrap();
+        assert!(open.contains(&format!("peer_pid={}", std::process::id())), "{what}: {open}");
+        assert_eq!(open.contains("claimed_pid=1 (differs"), what == "a lie", "{what}: {open}");
+    }
+}
+
 #[test]
 fn a_client_of_an_older_daemon_gets_names_when_there_is_no_app_infos() {
     let path = std::env::temp_dir().join(format!("dh-oldapps-{}.sock", std::process::id()));

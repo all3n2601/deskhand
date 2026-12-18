@@ -13,9 +13,10 @@ struct SessionState {
     name: String,
     /// Can only narrow the daemon's policy: an app must pass both.
     policy: Policy,
-    /// The process the session's client said it is (the MCP bridge of an agent): `quit_app` never quits the app
-    /// that runs it. Self-reported, so a safety net against an honest mistake, not a boundary.
-    host_pid: Option<u32>,
+    /// The processes the session's client is: the one on the other end of the socket as the kernel says (when the
+    /// platform can say) and the one the client names. `quit_app` never quits the app that runs either. The named one
+    /// can only add to what the kernel gave, never take it away.
+    host_pids: Vec<u32>,
 }
 
 struct Lease {
@@ -130,21 +131,33 @@ impl<P: Platform> Hub<P> {
 
     /// Open a session. Fails closed: if the audit log cannot record it, no session exists.
     pub fn open_session(&mut self, name: &str, policy: Policy) -> Result<String, ErrorCode> {
+        self.open_session_with(name, policy, None, None)
+    }
+
+    /// `open_session`, with the client's process as the kernel reports it (`peer`) and as the client says (`claimed`).
+    /// Both are written in the audit record. Numbers that are not process ids are dropped. A claimed pid that differs
+    /// from the kernel's adds to the protected processes and never replaces the kernel's.
+    pub fn open_session_with(&mut self, name: &str, policy: Policy, peer: Option<u32>, claimed: Option<u32>) -> Result<String, ErrorCode> {
         if self.sessions.len() >= MAX_SESSIONS {
             return Err(ErrorCode::Unavailable);
         }
         let sid = format!("{:x}-{}", self.boot_ms, self.next);
-        let e = self.entry(&sid, "session.open", None, Some(format!("name={name}")), "ok");
+        let valid = |p: &u32| *p > 0 && *p <= i32::MAX as u32;
+        let (peer, claimed) = (peer.filter(valid), claimed.filter(valid));
+        let mut detail = format!("name={name}");
+        if let Some(p) = peer { detail.push_str(&format!(" peer_pid={p}")); }
+        match (peer, claimed) {
+            (Some(p), Some(c)) if p == c => detail.push_str(&format!(" claimed_pid={c}")),
+            (Some(_), Some(c)) => detail.push_str(&format!(" claimed_pid={c} (differs from the kernel's: both are protected)")),
+            (None, Some(c)) => detail.push_str(&format!(" claimed_pid={c} (not confirmed by the kernel)")),
+            _ => {}
+        }
+        let host_pids: Vec<u32> = peer.into_iter().chain(claimed.filter(|c| Some(*c) != peer)).collect();
+        let e = self.entry(&sid, "session.open", None, Some(detail), "ok");
         self.audit.append(e)?;
         self.next += 1;
-        self.sessions.insert(sid.clone(), SessionState { name: name.to_string(), policy, host_pid: None });
+        self.sessions.insert(sid.clone(), SessionState { name: name.to_string(), policy, host_pids });
         Ok(sid)
-    }
-
-    /// Record which process the session's client says it is (see `SessionState::host_pid`). Ignored for a session that
-    /// does not exist, and for a pid that is not a process id.
-    pub fn set_session_host(&mut self, sid: &str, pid: Option<u32>) {
-        if let Some(s) = self.sessions.get_mut(sid) { s.host_pid = pid.filter(|p| *p > 0 && *p <= i32::MAX as u32); }
     }
 
     /// Idempotent. Releases every lease the session holds.
@@ -271,11 +284,11 @@ impl<P: Platform> Hub<P> {
         self.engine.set_actor(sid);
         let policy = self.session(sid)?.policy.clone();
         self.engine.set_actor_policy(Some(policy)); // names in a focus note follow this session's policy
-        self.engine.set_actor_host(self.session(sid)?.host_pid); // zoom and quit_app
+        self.engine.set_actor_host(self.session(sid)?.host_pids.clone()); // zoom and quit_app
         self.scope(sid); // wave2/browser
         let r = self.engine.act(app, action);
         self.engine.set_actor_policy(None);
-        self.engine.set_actor_host(None);
+        self.engine.set_actor_host(vec![]);
         if r.is_ok() {
             if let Some(l) = self.leases.get_mut(app) {
                 // activity renews: for as long as was asked if that is longer than the default, else the default
@@ -308,12 +321,12 @@ impl<P: Platform> Hub<P> {
         } else {
             let policy = self.session(sid)?.policy.clone();
             self.engine.set_actor_policy(Some(policy));
-            self.engine.set_actor_host(self.session(sid)?.host_pid); // zoom and quit_app
+            self.engine.set_actor_host(self.session(sid)?.host_pids.clone()); // zoom and quit_app
             let held = self.leases.get(app).is_some_and(|l| l.owner == sid);
             self.scope(sid); // wave2/browser
             let r = self.engine.plan(app, action);
             self.engine.set_actor_policy(None);
-            self.engine.set_actor_host(None);
+            self.engine.set_actor_host(vec![]);
             r.map(|mut p| {
                 if !held { p.notes.push("this session holds no lease on the app yet: acting needs one (the client takes it on the first action)".into()); }
                 p
