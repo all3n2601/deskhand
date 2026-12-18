@@ -292,3 +292,28 @@ fn the_files_in_the_repo_that_say_what_a_recipe_is_have_one_example_that_loads()
     let end = start + doc[start..].find("```").unwrap();
     Recipe::parse(&doc[start..end]).unwrap();
 }
+
+#[test]
+fn a_recipe_may_quit_its_app_only_because_run_steps_may_and_never_zoom_or_force() {
+    // quit_app is a run_steps tool, so it is a recipe tool; it takes no argument but the app (which a recipe fixes)
+    let with_quit = |extra: &str| format!("{OK}\n[[steps]]\ntool = \"quit_app\"\n{extra}");
+    Recipe::parse(&with_quit("")).expect("a quit step loads");
+    for extra in [
+        "force = true",
+        "text = \"{{text}}\"",
+        "dry_run = true",
+        "expect = {}",
+    ] {
+        assert!(
+            Recipe::parse(&with_quit(extra)).is_err(),
+            "{extra}: quit_app takes nothing"
+        );
+    }
+    // zoom is a read, not a step of run_steps, so not of a recipe
+    let zoom = format!("{OK}\n[[steps]]\ntool = \"zoom\"\nx = 0\ny = 0\nw = 50\nh = 50\n");
+    assert!(err(&zoom).contains("`zoom` cannot be used in a recipe"));
+    assert!(
+        deskhand_mcp::STEP_TOOLS.contains(&"quit_app")
+            && !deskhand_mcp::STEP_TOOLS.contains(&"zoom")
+    );
+}

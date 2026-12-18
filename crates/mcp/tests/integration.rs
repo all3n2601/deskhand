@@ -240,7 +240,7 @@ fn an_expect_on_a_tool_that_cannot_check_it_is_refused_not_ignored() {
     b.0.platform.set_frontmost("Mail");
     for (name, args) in [
         ("menu_action", json!({"app": "Mail", "path": ["Edit", "Copy"]})), ("undo", json!({"app": "Mail"})),
-        ("launch_app", json!({"app": "Mail"})), ("activate_app", json!({"app": "Mail"})),
+        ("launch_app", json!({"app": "Mail"})), ("activate_app", json!({"app": "Mail"})), ("quit_app", json!({"app": "Mail"})),
         ("click_at", json!({"app": "Mail", "id": "0.1"})), ("hover", json!({"app": "Mail", "id": "0.1"})),
         ("scroll", json!({"app": "Mail", "id": "0.1", "dy": 1})), ("drag", json!({"app": "Mail", "id": "0.1", "to_id": "0.1"})),
     ] {

@@ -40,6 +40,7 @@ impl<P: Platform> Api for Rig<P> {
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Api::diagnostics(&mut self.engine) }
     fn metrics(&mut self) -> Result<Metrics, ErrorCode> { Api::metrics(&mut self.engine) }
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { Api::apps(&mut self.engine) }
+    fn app_infos(&mut self) -> Result<Vec<deskhand_core::AppInfo>, ErrorCode> { Api::app_infos(&mut self.engine) }
     fn capability(&mut self, req: &Capability) -> Result<CapResult, ErrorCode> { Api::capability(&mut self.engine, req) }
     fn plan(&mut self, app: &str, action: &Action) -> Result<deskhand_core::Plan, ErrorCode> { Api::plan(&mut self.engine, app, action) } // wave3/windows: a dry run is part of the surface
 }

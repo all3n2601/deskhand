@@ -16,7 +16,7 @@ pub fn list() -> Value {
         {
             "name": "list_apps",
             "title": "List running apps",
-            "description": "List the running apps you may use, by the exact names other tools accept.",
+            "description": "List the running apps you may use: the exact name other tools accept, then (macOS) bundle id, pid and window count in parentheses.",
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false}
         },
@@ -140,7 +140,7 @@ pub fn list() -> Value {
             "description": "Run up to 20 actions in order. All are checked first: if any is wrong nothing runs and the error names it. Then they stop at the first failure; earlier steps are not undone. A step is `{\"tool\": ..., ...its arguments}`; `app` may be given once at the top level. Ids in later steps must stay valid after earlier ones: use `role`/`title` where the UI will change. A step's own `return_state` is ignored (use the top-level one); a step's `expect` stops the batch if unmet.",
             "inputSchema": {"type": "object", "properties": {
                 "app": {"type": "string", "description": "Default app for steps without one"},
-                "steps": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"type": "object", "properties": {"tool": {"type": "string", "enum": ["press", "append_text", "set_value", "type_text", "type_secret", "press_key", "perform", "menu_action", "undo", "manage_window", "launch_app", "activate_app", "click_at", "hover", "drag", "scroll"]}}, "required": ["tool"], "additionalProperties": true}},
+                "steps": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"type": "object", "properties": {"tool": {"type": "string", "enum": ["press", "append_text", "set_value", "type_text", "type_secret", "press_key", "perform", "menu_action", "undo", "manage_window", "launch_app", "activate_app", "quit_app", "click_at", "hover", "drag", "scroll"]}}, "required": ["tool"], "additionalProperties": true}},
                 "return_state": return_state(),
                 "state_mode": state_mode(),
                 "settle_ms": settle_ms(),
@@ -365,6 +365,9 @@ pub fn list() -> Value {
     // ---- wave3/windows: list_windows and manage_window (see window_tools.rs) ----
     tools.as_array_mut().unwrap().extend(crate::window_tools::list().as_array().unwrap().iter().cloned());
     // ---- end wave3/windows ----
+    // ---- zoom and quit_app (see app_tools.rs) ----
+    tools.as_array_mut().unwrap().extend(crate::app_tools::list().as_array().unwrap().iter().cloned());
+    // ---- end zoom and quit_app ----
     tools
 }
 
@@ -861,7 +864,7 @@ fn pointer_for(tool: &str, a: &PointerToolArgs) -> Result<Pointer, String> {
 /// How many steps one `run_steps` call takes.
 pub const MAX_STEPS: usize = 20;
 /// The tools a `run_steps` step may name.
-pub const STEP_TOOLS: [&str; 16] = ["press", "append_text", "set_value", "type_text", "type_secret", "press_key", "perform", "menu_action", "undo", "launch_app", "activate_app", "click_at", "hover", "drag", "scroll", "manage_window"]; // type_secret: r4.5; manage_window: wave3/windows
+pub const STEP_TOOLS: [&str; 17] = ["press", "append_text", "set_value", "type_text", "type_secret", "press_key", "perform", "menu_action", "undo", "launch_app", "activate_app", "click_at", "hover", "drag", "scroll", "manage_window", "quit_app"]; // quit_app: zoom and quit_app; type_secret: r4.5; manage_window: wave3/windows
 
 #[derive(Deserialize)]
 struct AtArgs { app: String, x: i32, y: i32 }
@@ -975,6 +978,7 @@ fn step_arguments(step: &Value, default_app: Option<&str>) -> Result<(String, Va
             .and_then(|m| if m.path.is_empty() { Err("needs a `path` of at least one title".into()) } else { Ok(()) }),
         "undo" => serde_json::from_value::<UndoArgs>(a.clone()).map(|_| ()).map_err(|e| e.to_string()),
         "manage_window" => crate::window_tools::check_step(&a), // wave3/windows
+        "quit_app" => crate::app_tools::check_step(&a), // zoom and quit_app
         "launch_app" => serde_json::from_value::<LaunchArgs>(a.clone()).map(|_| ()).map_err(|e| e.to_string()),
         "click_at" | "hover" | "drag" | "scroll" => serde_json::from_value::<PointerToolArgs>(a.clone()).map_err(|e| e.to_string())
             .and_then(|p| pointer_for(tool, &p)).map(|_| ()),
@@ -1046,7 +1050,9 @@ fn run_steps<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
     }
     if a.dry_run == Some(true) { return plan_steps(b, &plan); }
     let mut lines = vec![];
-    let last_app = plan.last().and_then(|(_, v)| v.get("app").and_then(Value::as_str)).map(String::from);
+    // a batch that ends by quitting the app has nothing left to read: say so instead of trying (zoom and quit_app)
+    let quit_last = plan.last().filter(|(t, _)| t == "quit_app").and_then(|(_, v)| v.get("app").and_then(Value::as_str)).map(String::from);
+    let last_app = plan.last().filter(|(t, _)| t != "quit_app").and_then(|(_, v)| v.get("app").and_then(Value::as_str)).map(String::from);
     for (i, (tool, step)) in plan.iter().enumerate() {
         let r = call(b, tool, step).unwrap_or_else(|| ToolResult::err("error: unsupported".into()));
         if r.is_error {
@@ -1067,6 +1073,8 @@ fn run_steps<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
             }
             text.push_str("\n\n");
             text.push_str(&state_text(b, &app, state, plan.iter().any(|(t, _)| t == "type_secret")));
+        } else if let Some(app) = quit_last {
+            text.push_str(&format!("\n\n(no state to return: the last step, quit_app, has quit {}; list_apps shows what is running)", shown(&app)));
         }
     }
     ToolResult::ok(text)
@@ -1088,6 +1096,7 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
     Some(match name {
         n if crate::browser_tools::NAMES.contains(&n) => return crate::browser_tools::call(b, n, arguments), // wave2/browser
         n if crate::window_tools::NAMES.contains(&n) => return crate::window_tools::call(b, n, arguments), // wave3/windows
+        n if crate::app_tools::NAMES.contains(&n) => return crate::app_tools::call(b, n, arguments), // zoom and quit_app
         "run_steps" => run_steps(b, arguments),
         "wait_for" => conditions::wait_for(b, arguments),
         "element_at" => {
@@ -1297,9 +1306,9 @@ pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Tool
                 Err(c) => ToolResult::err(explain(c, Some(&a.app))),
             }
         }
-        "list_apps" => match b.apps() {
+        "list_apps" => match b.app_infos() {
             Ok(a) if a.is_empty() => ToolResult::ok("no apps are available to this session".into()),
-            Ok(a) => ToolResult::ok(a.iter().map(|n| shown(n)).collect::<Vec<_>>().join("\n")),
+            Ok(a) => ToolResult::ok(deskhand_core::apps::render(&a)),
             Err(c) => ToolResult::err(explain(c, None)),
         },
         "doctor" => match b.diagnostics() {

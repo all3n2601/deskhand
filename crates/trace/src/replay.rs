@@ -45,8 +45,8 @@ pub struct ReplayOptions {
     pub stop_on_diverge: bool,
     /// Settle waits (after each action, for the app to go quiet) last 1/`speed` as long. `> 0`.
     pub speed: f64,
-    /// Refuse `key` steps that commit or destroy (Return, Enter, Delete, Backspace, with any modifiers) and typed
-    /// text with a line break in it, as a keyboard-driven Send. The risky gate judges labels of pressed elements and
+    /// Refuse `key` steps that commit or destroy (Return, Enter, Delete, Backspace, with any modifiers), typed
+    /// text with a line break in it, as a keyboard-driven Send, and a `quit` of an app. The risky gate judges labels of pressed elements and
     /// cannot see these. On by default; the CLI turns it off for `--risky allow`.
     pub refuse_commit_keys: bool,
     /// Replay pointer steps aimed at a raw screen point. Off by default: a point is not re-resolved, so what is
@@ -818,6 +818,8 @@ fn commits_or_destroys(a: &Action) -> Option<&'static str> {
         {
             Some("typed text with a line break in it (a Return)")
         }
+        // a quit can lose unsaved work in an app that does not ask, and the risky gate can judge only the app's name
+        Action::Quit => Some("a quit of the app (it can lose unsaved work)"),
         _ => None,
     }
 }
@@ -855,7 +857,7 @@ fn run_act<A: Api>(
         if let Some(what) = commits_or_destroys(&action) {
             sr.status = StepStatus::Refused;
             sr.code = Some(ErrorCode::RiskyBlocked.as_str().into());
-            sr.reason = Some(format!("refused: {what} can send or destroy, and the risky gate cannot see keys; pass --risky allow to replay it"));
+            sr.reason = Some(format!("refused: {what} can send or destroy, and the risky gate cannot judge it; pass --risky allow to replay it"));
             return;
         }
     }
@@ -1882,6 +1884,16 @@ mod tests {
             );
             assert_eq!((r.verdict, acts), (Verdict::Refused, 0), "{text:?}");
         }
+        // a quit is destructive too: held back the same way, in a dry run as well, and never reaching the app
+        let q = hand(vec![TraceAction::Quit]);
+        let (r, acts) = run_counting(&q, &quick());
+        assert_eq!((r.verdict, r.exit_code, acts), (Verdict::Refused, 2, 0), "{r:?}");
+        assert!(r.steps[0].reason.as_deref().unwrap_or("").contains("a quit of the app") && r.steps[0].reason.as_deref().unwrap_or("").contains("--risky allow"), "{r:?}");
+        let (r, acts) = run_counting(&q, &ReplayOptions { dry_run: true, ..quick() });
+        assert_eq!((r.verdict, acts), (Verdict::Refused, 0));
+        let (r, acts) = run_counting(&q, &ReplayOptions { refuse_commit_keys: false, ..quick() });
+        assert_ne!(r.verdict, Verdict::Refused, "with the gate off a quit replays: {r:?}");
+        assert_eq!(acts, 1);
         // other keys and text are not held back, and with the gate off the commit keys are not either
         for key in ["Tab", "cmd+a", "Left", "Escape"] {
             let (r, acts) =

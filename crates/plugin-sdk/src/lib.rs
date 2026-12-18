@@ -85,6 +85,7 @@ impl Kernel<'_> {
             Action::Key(key) => json!({"type": "key", "key": key}),
             Action::Launch { activate } => json!({"type": "launch", "activate": activate}),
             Action::Activate => json!({"type": "activate"}),
+            Action::Quit => json!({"type": "quit"}), // zoom and quit_app
             Action::Menu { path } => json!({"type": "menu", "path": path}),
             Action::Undo => json!({"type": "undo"}),
             Action::Pointer(p) => {

@@ -32,6 +32,8 @@ pub trait Api {
     fn metrics(&mut self) -> Result<Metrics, ErrorCode>;
     /// Running apps the policy allows, by the exact names `tree` and `act` accept.
     fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// `apps` with what is known of each (bundle id, pid, window count: see `AppInfo`). Default: the names only.
+    fn app_infos(&mut self) -> Result<Vec<crate::AppInfo>, ErrorCode> { Ok(self.apps()?.into_iter().map(crate::AppInfo::named).collect()) }
     /// Whether the session behind this API is gone: its connection dropped, or it was replaced by a new one (a
     /// client that reconnected to a daemon). A new session has read nothing, and its taint, budgets, undo history
     /// and leases start again, so a caller that depends on them asks BEFORE each call. Default: no.

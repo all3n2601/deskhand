@@ -378,7 +378,9 @@ mod tests {
             // wave2/browser
             "browser_tabs", "browser_open_tab", "browser_select_tab", "browser_close_tab", "browser_navigate", "browser_fill", "browser_select_option", "browser_hover", "browser_press_key", "browser_screenshot",
             // wave3/windows
-            "list_windows", "manage_window"]);
+            "list_windows", "manage_window",
+            // zoom and quit_app
+            "zoom", "quit_app"]);
         for t in tools {
             assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
             assert!(t["description"].as_str().unwrap().len() > 20);

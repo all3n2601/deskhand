@@ -283,6 +283,13 @@ fn plan_untargeted(raw_app: &str, action: &Action, f: &Facts) -> Plan {
     }
 }
 
+/// The plan for `Action::Quit` (the engine has already judged who may and may not be quit).
+pub fn quit_plan(app: &str, action: &Action) -> Plan {
+    Plan::would(app, action, format!("ask {} to quit, as cmd+q would, and wait up to {} s to see whether it exited", shown(app), crate::quit::WAIT_MS / 1000))
+        .with_note("this is a polite request, never a force: an app with unsaved documents may stay open, and then the result is `still_running` (`verify_failed` on the wire)")
+        .with_note("a dry run does not ask anything, so it cannot say whether the app is running or will agree")
+}
+
 /// The plan for `Action::Menu`, from walking the menus the way the real act would (`found` is that walk's result).
 pub fn menu_plan<H>(app: &str, action: &Action, found: Result<Found<H>, MenuError>) -> Plan {
     match found {

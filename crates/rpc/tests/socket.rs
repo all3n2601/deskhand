@@ -22,12 +22,16 @@ impl Daemon {
     }
 
     fn start_with(name: &str, policy: Policy, audit: Box<dyn deskhand_core::AuditSink>) -> Self {
-        let path = std::env::temp_dir().join(format!("dh-{name}-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let listener = bind(&path).unwrap();
         let platform = FakePlatform::new("TextEdit").with_menus(vec![FakeMenu::menu("File", vec![
             FakeMenu::item("Save").shortcut("cmd+s"), FakeMenu::item("Revert").disabled(), FakeMenu::item("Print…"), FakeMenu::item("print..."),
         ])]);
+        Self::start_platform(name, policy, audit, platform)
+    }
+
+    fn start_platform(name: &str, policy: Policy, audit: Box<dyn deskhand_core::AuditSink>, platform: FakePlatform) -> Self {
+        let path = std::env::temp_dir().join(format!("dh-{name}-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = bind(&path).unwrap();
         let bus = platform.bus();
         let hub = Hub::new(Engine::new(platform, policy), Box::new(SystemClock), audit);
         let hub = Arc::new(Mutex::new(hub));
@@ -463,6 +467,119 @@ fn subscribing_obeys_policy_and_responses_still_work_amid_events() {
 
 /// A scripted daemon: answers hello, session.open and tree. If `hang_up_after_trees` is set it closes
 /// the connection, without answering, when the next request after that many trees arrives.
+// ---- zoom and quit_app ----
+#[test]
+fn zoom_quit_and_the_richer_list_work_through_the_daemon() {
+    use deskhand_core::AppInfo;
+    let info = AppInfo::named("TextEdit").with_bundle_id("com.apple.TextEdit").with_pid(412).with_windows(1);
+    let d = Daemon::start_platform("zoomquit", Policy::deny(vec![]), Box::new(MemoryLog::new()), FakePlatform::new("TextEdit").with_info(info.clone()));
+    let mut c = Client::connect(&d.path).unwrap();
+    assert_eq!(c.app_infos().unwrap(), vec![info]);
+    assert_eq!(c.apps().unwrap(), ["TextEdit"], "the plain list is what it was");
+    // a zoom is a picture of just the rectangle, geometry included; a bad rectangle is invalid_input with the reason
+    let zoom = |x: f64, w: f64| Capability::Zoom { app: "TextEdit".into(), x, y: 10.0, w, h: 40.0, max_side: None };
+    match c.capability(&zoom(100.0, 200.0)).unwrap() {
+        CapResult::Image(i) => assert_eq!((i.origin_x, i.origin_y, i.width_pt, i.height_pt, i.scale), (110.0, 30.0, 200.0, 40.0, 2.0)),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(c.capability(&zoom(-1.0, 200.0)).unwrap_err(), ErrorCode::InvalidInput);
+    assert!(c.error_detail().unwrap().starts_with("zoom:"));
+    assert_eq!(c.capability(&zoom(350.0, 200.0)).unwrap_err(), ErrorCode::InvalidInput);
+    // a quit takes the lease like any action, is planned without being asked, and is read back
+    let p = c.plan("TextEdit", &Action::Quit).unwrap();
+    assert_eq!(p.verdict, PlanVerdict::Would);
+    let mut other = Client::connect(&d.path).unwrap();
+    let o = c.act("TextEdit", &Action::Quit).unwrap();
+    assert!(o.verified && o.summary.contains("quit"), "{o:?}");
+    assert!(c.apps().unwrap().is_empty() && other.app_infos().unwrap().is_empty());
+}
+
+#[test]
+fn a_protected_app_is_refused_through_the_daemon_with_the_reason_and_a_stopped_one_is_stopped() {
+    let d = Daemon::start_platform("quitprot", Policy::deny(vec![]), Box::new(MemoryLog::new()), FakePlatform::new("TextEdit").with_quit_protected("that app is running this agent"));
+    let mut c = Client::connect(&d.path).unwrap();
+    assert_eq!(c.act("TextEdit", &Action::Quit).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(c.error_detail().unwrap().contains("never quits itself"));
+    assert_eq!(c.plan("TextEdit", &Action::Quit).unwrap().code.as_deref(), Some("policy_blocked"));
+    // a client says which process it is when it connects, so the app that runs *it* is protected even though the
+    // daemon runs somewhere else (here the "app" is protected for this very test process)
+    let d = Daemon::start_platform("quithost", Policy::deny(vec![]), Box::new(MemoryLog::new()), FakePlatform::new("TextEdit").with_quit_protected_host(std::process::id()));
+    let mut c = Client::connect(&d.path).unwrap();
+    assert_eq!(c.act("TextEdit", &Action::Quit).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(c.error_detail().unwrap().contains("never quits itself"));
+    // a session whose own policy blocks the app cannot quit it either
+    let d = Daemon::start("quitsess", Policy::deny(vec![]));
+    let mut narrow = Client::connect_with(&d.path, "n", None, &["TextEdit".to_string()]).unwrap();
+    assert_eq!(narrow.act("TextEdit", &Action::Quit).unwrap_err(), ErrorCode::PolicyBlocked);
+}
+
+#[cfg(target_os = "macos")]
+/// One line out, one line in, on a raw stream (so a client can leave out or lie about what the library client says).
+fn raw_call(s: &mut Stream, reader: &mut BufReader<Stream>, id: u32, method: &str, params: serde_json::Value) -> serde_json::Value {
+    writeln!(s, "{}", serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_kernel_names_the_process_on_the_other_end_of_a_socket() {
+    let (a, b) = Stream::pair().unwrap();
+    assert_eq!((a.peer_pid(), b.peer_pid()), (Some(std::process::id()), Some(std::process::id())), "both ends are this process");
+}
+
+/// A client that sends no pid, or a false one, is still protected by the one the kernel gives (macOS), and a false
+/// one adds protection instead of taking any away. The session's audit record says which pids were used.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_app_that_runs_a_client_is_protected_by_the_kernels_pid_not_by_the_clients_word() {
+    for (what, claim) in [("no claim", serde_json::json!({})), ("a lie", serde_json::json!({"pid": 1})), ("the truth", serde_json::json!({"pid": std::process::id()}))] {
+        let log = MemoryLog::new();
+        let d = Daemon::start_platform(&format!("peer{}", what.len()), Policy::deny(vec![]), Box::new(log.clone()), FakePlatform::new("TextEdit").with_quit_protected_host(std::process::id()));
+        let mut s = Stream::connect(&d.path).unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        raw_call(&mut s, &mut r, 1, "hello", serde_json::json!({"protocol_version": "0.12.0"}));
+        let mut params = serde_json::json!({"name": "raw"});
+        params.as_object_mut().unwrap().extend(claim.as_object().unwrap().clone());
+        assert!(raw_call(&mut s, &mut r, 2, "session.open", params)["result"]["session"].is_string(), "{what}");
+        raw_call(&mut s, &mut r, 3, "lease.acquire", serde_json::json!({"app": "TextEdit"}));
+        let reply = raw_call(&mut s, &mut r, 4, "act", serde_json::json!({"app": "TextEdit", "action": {"type": "quit"}}));
+        assert_eq!(reply["error"]["data"]["code"], "policy_blocked", "{what}: {reply}");
+        let open = log.records().into_iter().find(|x| x.event == "session.open").and_then(|x| x.detail).unwrap();
+        assert!(open.contains(&format!("peer_pid={}", std::process::id())), "{what}: {open}");
+        assert_eq!(open.contains("claimed_pid=1 (differs"), what == "a lie", "{what}: {open}");
+    }
+}
+
+#[test]
+fn a_client_of_an_older_daemon_gets_names_when_there_is_no_app_infos() {
+    let path = std::env::temp_dir().join(format!("dh-oldapps-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let listener = bind(&path).unwrap();
+    let daemon = std::thread::spawn(move || {
+        let stream = listener.accept().unwrap();
+        let mut out = stream.try_clone().unwrap();
+        for line in BufReader::new(stream).lines() {
+            let Ok(line) = line else { break };
+            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let reply = match req["method"].as_str().unwrap() {
+                "hello" => serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": {}}),
+                "session.open" => serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": {"session": "s0"}}),
+                "apps" => serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": ["Notes", "TextEdit"]}),
+                m => serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32601, "message": format!("unknown method {m}")}}),
+            };
+            writeln!(out, "{reply}").unwrap();
+        }
+    });
+    let mut c = Client::connect(&path).unwrap();
+    assert_eq!(c.app_infos().unwrap(), vec![deskhand_core::AppInfo::named("Notes"), deskhand_core::AppInfo::named("TextEdit")]);
+    drop(c);
+    daemon.join().unwrap();
+    let _ = std::fs::remove_file(&path);
+}
+// ---- end zoom and quit_app ----
+
 fn scripted_daemon(path: &Path, connections: usize, hang_up_after_trees: Option<usize>) -> std::thread::JoinHandle<()> {
     let listener = bind(path).unwrap();
     std::thread::spawn(move || {
