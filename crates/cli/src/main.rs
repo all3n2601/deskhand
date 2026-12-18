@@ -228,7 +228,8 @@ fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => {
             eprintln!("error: {e}\n\n{}", args::USAGE);
-            return ExitCode::from(2);
+            // `replay` has its own exit codes (0 ok, 1 diverged, 2 refused, 3 error): a bad command line is an error
+            return ExitCode::from(if argv.first().map(String::as_str) == Some("replay") { 3 } else { 2 });
         }
     };
 
@@ -301,10 +302,13 @@ fn main() -> ExitCode {
         };
     }
 
-    if cli.command == Command::Eval || matches!(cli.command, Command::Replay { .. } | Command::View { .. }) {
+    if matches!(cli.command, Command::Replay { .. }) {
+        return ExitCode::from(evalcmd::run_replay(&cli));
+    }
+
+    if cli.command == Command::Eval || matches!(cli.command, Command::View { .. }) {
         let r = match &cli.command {
             Command::Eval => evalcmd::run_eval(&cli),
-            Command::Replay { .. } => evalcmd::run_replay(&cli),
             Command::View { .. } => viewcmd::run_view(&cli),
             _ => unreachable!(),
         };

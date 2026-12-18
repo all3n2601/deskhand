@@ -118,6 +118,42 @@ pub fn render_html(input: &ViewInput, options: ViewOptions) -> String {
         ViewInput::Trace(t) => build_trace_payload(t, options),
         ViewInput::Audit { records, chain } => build_audit_payload(records, chain),
     };
+    render_page(payload)
+}
+
+/// The trace page with a replay of it laid over each step: what the replay did, found again, refused or
+/// found different, next to what was recorded. The report holds no typed text, so this adds none.
+pub fn render_html_with_replay(trace: &Trace, report: &crate::ReplayReport, options: ViewOptions) -> String {
+    let mut payload = build_trace_payload(trace, options);
+    payload.title = format!("{} · replay: {}", payload.title, serde_json::to_value(report.verdict).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default());
+    for row in &mut payload.timeline {
+        if let Some(sr) = report.steps.iter().find(|r| r.i == row.i) {
+            let status = serde_json::to_value(sr.status).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+            row.search.push(' ');
+            row.search.push_str(&status);
+            row.replay = Some(RowReplay {
+                status,
+                code: sr.code.clone(),
+                reason: sr.reason.clone(),
+                found: sr.resolved.iter().map(|r| format!("{} -> {} ({} {})", r.from, r.to, r.role, r.title)).collect(),
+                kind: sr.divergence.as_ref().map(|d| d.kind.clone()),
+            });
+        } else {
+            row.replay = Some(RowReplay { status: "not_run".into(), code: None, reason: Some("the replay stopped before this step".into()), found: vec![], kind: None });
+        }
+    }
+    payload.replay = Some(ReplayBlock {
+        verdict: serde_json::to_value(report.verdict).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
+        exit_code: report.exit_code,
+        dry_run: report.mode.dry_run,
+        verify: report.mode.verify,
+        error: report.error.clone(),
+        stopped_at: report.stopped_at,
+    });
+    render_page(payload)
+}
+
+fn render_page(payload: PagePayload) -> String {
     let json = embed_json(&payload);
     format!(
         r#"<!DOCTYPE html>
@@ -160,6 +196,11 @@ pre.tree {{ margin:0; white-space:pre-wrap; word-break:break-word; font:12px/1.4
 .diff-line.rem {{ background:var(--rem); text-decoration:line-through; }}
 .diff-line.chg {{ background:var(--chg); }}
 .note {{ font-size:12px; color:var(--muted); margin:8px 0; }}
+.rp {{ display:inline-block; margin-left:6px; padding:0 6px; border-radius:4px; font-size:11px; border:1px solid var(--line); }}
+.rp.ok, .rp.planned {{ color:var(--ok); border-color:var(--ok); }}
+.rp.diverged, .rp.refused, .rp.error {{ color:var(--err); border-color:var(--err); }}
+.rp.skipped, .rp.skipped_after_divergence, .rp.not_run {{ color:var(--muted); }}
+.replay-box {{ border:1px solid var(--line); border-radius:6px; padding:8px 12px; margin:10px 0; }}
 .ba {{ display:grid; grid-template-columns:1fr 1fr; gap:8px; margin:8px 0; }}
 .ba pre {{ margin:0; font:12px/1.35 ui-monospace,monospace; white-space:pre-wrap; }}
 </style>
@@ -193,6 +234,12 @@ pre.tree {{ margin:0; white-space:pre-wrap; word-break:break-word; font:12px/1.4
     b.textContent = c.intact ? 'hash chain intact' : ('chain broken: ' + (c.broken || '?'));
     b.className = 'badge ' + (c.intact ? 'ok' : 'bad');
   }}
+  if (D.replay) {{
+    const b = document.getElementById('chainBadge');
+    b.hidden = false;
+    b.textContent = 'replay: ' + D.replay.verdict + ' (exit ' + D.replay.exit_code + ')' + (D.replay.dry_run ? ' · dry run' : '') + (D.replay.verify ? ' · verify' : '');
+    b.className = 'badge ' + (D.replay.verdict === 'ok' ? 'ok' : 'bad');
+  }}
   const steps = document.getElementById('steps');
   const detail = document.getElementById('detail');
   const apps = new Set(), res = new Set(), evts = new Set();
@@ -218,7 +265,7 @@ pre.tree {{ margin:0; white-space:pre-wrap; word-break:break-word; font:12px/1.4
       const kind = r.event || r.kind || '';
       const act = r.action ? ' — ' + esc(r.action) : '';
       const rs = r.result === 'ok' ? '<span class="res-ok">ok</span>' : '<span class="res-err">' + esc(r.result) + '</span>';
-      li.innerHTML = '<div><strong>' + esc(head) + '</strong> ' + esc(kind) + (r.app ? ' · ' + esc(r.app) : '') + act + '</div><div class="meta">' + rs + '</div>';
+      li.innerHTML = '<div><strong>' + esc(head) + '</strong> ' + esc(kind) + (r.app ? ' · ' + esc(r.app) : '') + act + '</div><div class="meta">' + rs + (r.replay ? '<span class="rp ' + esc(r.replay.status) + '">replay: ' + esc(r.replay.status) + '</span>' : '') + '</div>';
       li.onclick = () => {{ sel = idx; renderList(); showDetail(r); }};
       steps.appendChild(li);
     }});
@@ -229,6 +276,13 @@ pre.tree {{ margin:0; white-space:pre-wrap; word-break:break-word; font:12px/1.4
   function showDetail(r) {{
     let html = '<h2>Step ' + esc(String(r.i)) + '</h2>';
     if (r.session) html += '<p class="meta">session: ' + esc(r.session) + '</p>';
+    if (r.replay) {{
+      const p = r.replay;
+      html += '<div class="replay-box"><strong>Replay: ' + esc(p.status) + '</strong>' + (p.code ? ' (' + esc(p.code) + ')' : '') + (p.kind ? ' · ' + esc(p.kind) : '');
+      if (p.reason) html += '<p>' + esc(p.reason) + '</p>';
+      (p.found || []).forEach(f => {{ html += '<p class="meta">found again: ' + esc(f) + '</p>'; }});
+      html += '</div>';
+    }}
     if (r.detail_full) html += '<p>' + esc(r.detail_full) + '</p>';
     if (r.before != null || r.after != null) {{
       html += '<div class="ba"><div><div class="meta">before</div><pre>' + esc(r.before || '') + '</pre></div><div><div class="meta">after</div><pre>' + esc(r.after || '') + '</pre></div></div>';
@@ -271,6 +325,32 @@ struct PagePayload {
     timeline: Vec<Row>,
     trees: Vec<TreeBlock>,
     diffs: Vec<Vec<DiffLine>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replay: Option<ReplayBlock>,
+}
+
+#[derive(Serialize)]
+struct ReplayBlock {
+    verdict: String,
+    exit_code: u8,
+    dry_run: bool,
+    verify: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stopped_at: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct RowReplay {
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    found: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -292,6 +372,8 @@ struct Row {
     tree_idx: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     diff_idx: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replay: Option<RowReplay>,
     search: String,
 }
 
@@ -353,11 +435,12 @@ fn build_trace_payload(trace: &Trace, options: ViewOptions) -> PagePayload {
             after,
             tree_idx,
             diff_idx,
+            replay: None,
             search,
         });
     }
 
-    PagePayload { kind: "trace", title, audit_chain: None, timeline, trees, diffs }
+    PagePayload { kind: "trace", title, audit_chain: None, timeline, trees, diffs, replay: None }
 }
 
 fn build_audit_payload(records: &[AuditRecord], chain: &AuditChainBadge) -> PagePayload {
@@ -383,11 +466,12 @@ fn build_audit_payload(records: &[AuditRecord], chain: &AuditChainBadge) -> Page
                 after: None,
                 tree_idx: None,
                 diff_idx: None,
+                replay: None,
                 search,
             }
         })
         .collect();
-    PagePayload { kind: "audit", title, audit_chain: Some(chain.clone()), timeline, trees: vec![], diffs: vec![] }
+    PagePayload { kind: "audit", title, audit_chain: Some(chain.clone()), timeline, trees: vec![], diffs: vec![], replay: None }
 }
 
 fn step_labels(s: &Step) -> (String, String, String) {
@@ -563,5 +647,24 @@ mod tests {
         ] {
             assert!(html.contains(needle), "missing {needle}");
         }
+    }
+
+    #[test]
+    fn a_replay_report_is_laid_over_the_original_steps_and_adds_no_typed_text() {
+        use crate::{replay_trace, ReplayOptions};
+        let mut r = Recorder::new(Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![])));
+        r.tree("TextEdit").unwrap();
+        r.act("TextEdit", &Action::AppendText(ElementId("0.1".into()), "secret-words".into())).unwrap();
+        let t = r.into_trace(Header::new("fake", Some("default"), 0));
+        // replayed where the app is gone: the run is refused at the first read, so the second step never runs
+        let mut strict = Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec!["TextEdit".into()]));
+        let report = replay_trace(&t, &mut strict, &ReplayOptions { speed: crate::MAX_SPEED, ..ReplayOptions::default() });
+        let html = render_html_with_replay(&t, &report, ViewOptions::default());
+        assert!(html.contains("\"replay\":{\"verdict\":\"refused\""), "the verdict is in the page");
+        assert!(html.contains("\"status\":\"refused\"") && html.contains("\"status\":\"not_run\""), "each step has its replay status");
+        assert!(!html.contains("secret-words"), "the page is redacted as usual");
+        assert!(!html.contains("src=\"http"), "still offline");
+        // a plain page is unchanged by the feature
+        assert!(!render_html(&ViewInput::Trace(t), ViewOptions::default()).contains("\"replay\""));
     }
 }

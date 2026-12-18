@@ -106,6 +106,10 @@ Policy has a third answer between allow and deny. What an `ask` rule matches is 
 - **Reads are not asked about.** An `ask` on an app holds actions in it, not reading it: use a deny, or an allow-list, for an app the agent must not even see.
 - **Not built:** hot reload of the policy (change it by restarting the daemon), per-capability rules beyond the action kinds above, and a push channel for approvers. Not exercised: a menu-bar app, and a real browser or app behind any of this (the tests use the fake backend and real sockets).
 
+## Replay goes through the same gates (R7.2)
+
+`deskhand replay` calls the engine's `tree`, `act` and `plan`, never a platform, so policy, the risky gate, budgets, the taint guard, the user stop and secret bindings apply to a replay under the replaying command's flags, not the recording's. In-process it defaults to `--risky deny`. A refusal ends the run (exit 2) and is never treated as a divergence. See [replay.md](replay.md).
+
 ## Diagnostics that name the cause (R4.9, partly)
 
 macOS `doctor` now has a `user` check that fails with the cause when the process runs as a different account from the one logged in at the console (Accessibility and app lookup are per user), and a `user stop` line. Not done: telling "Accessibility granted but the app does not trust it" from "not granted", and tagging suspicious empty results with a cause; both need a real machine in the failing state to get right.
