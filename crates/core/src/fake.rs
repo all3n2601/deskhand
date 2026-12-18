@@ -83,7 +83,8 @@ pub struct FakePlatform {
     /// A name the app only goes by once launched (like a process name that differs from the name asked for).
     launch_alias: Option<String>,
     /// The names a launch resolves to before anything starts (a desktop entry's program).
-    launch_names: Vec<String>,
+    launch_unresolved: bool,
+    launch_unidentified: bool,
     own_name: Option<String>,
     clipboard: RefCell<String>,
     launched: std::cell::Cell<bool>,
@@ -127,7 +128,8 @@ impl FakePlatform {
             acts_done: std::cell::Cell::new(0),
             aliases: vec![],
             launch_alias: None,
-            launch_names: vec![],
+            launch_unresolved: false,
+            launch_unidentified: false,
             own_name: None,
             clipboard: RefCell::new(String::new()),
             launched: std::cell::Cell::new(false),
@@ -154,7 +156,9 @@ impl FakePlatform {
 
     /// The app is also known by this name (as `Microsoft Teams` is for the process `MSTeams`).
     pub fn with_launch_alias(mut self, alias: &str) -> Self { self.launch_alias = Some(alias.to_string()); self }
-    pub fn with_launch_names(mut self, names: &[&str]) -> Self { self.launch_names = names.iter().map(|n| n.to_string()).collect(); self }
+    pub fn with_unresolved_launch(mut self) -> Self { self.launch_unresolved = true; self }
+    /// After a launch, nothing could be tied to the app.
+    pub fn with_unidentified_launch(mut self) -> Self { self.launch_unidentified = true; self }
     /// Whether a launch reached the platform.
     pub fn was_launched(&self) -> bool { self.launched.get() }
     pub fn with_own_name(mut self, n: &str) -> Self { self.own_name = Some(n.to_string()); self }
@@ -258,7 +262,9 @@ impl Platform for FakePlatform {
         }
     }
 
-    fn launch_names(&self, app: &str) -> Vec<String> { if app == self.app { self.launch_names.clone() } else { vec![] } }
+    fn launch_unresolved(&self, app: &str) -> bool { app == self.app && self.launch_unresolved }
+
+    fn launched_unidentified(&self, app: &str) -> bool { app == self.app && self.launch_unidentified && self.launched.get() }
 
     fn own_name(&self, app: &str) -> Option<String> {
         if app != self.app { return None; }

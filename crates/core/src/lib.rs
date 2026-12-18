@@ -195,11 +195,15 @@ pub trait Platform {
     /// Default: not supported.
     fn capability(&self, _req: &Capability) -> Result<CapResult, ErrorCode> { Err(ErrorCode::Unsupported) }
     fn aliases(&self, _app: &str) -> Vec<String> { vec![] }
-    /// Other names the person sees for what a launch of `app` starts, worked out before anything starts (a
-    /// desktop entry's id and its `Name=`; never what its command line says, which cannot be proved). A deny
-    /// covers each of them, and an allow-list permits the launch if any of them is explicitly allowed.
-    /// Default: none known.
-    fn launch_names(&self, _app: &str) -> Vec<String> { vec![] }
+    /// Whether a *launch* of `app` is one a policy cannot judge: what the entry would start is not certain
+    /// (its command is a shell, an interpreter, a wrapper, or has a shape we do not trust ourselves to read).
+    /// Under a policy with anything in it such a launch is refused before anything starts. It is never an
+    /// identity for an allow-list. Default: no.
+    fn launch_unresolved(&self, _app: &str) -> bool { false }
+    /// Whether `app` names a launch that started something that could not be identified as a running app (no
+    /// new application appeared that deskhand could tie to it). Under a policy with anything in it, further
+    /// actions on that name are refused, because nothing can be judged: fail closed. Default: no.
+    fn launched_unidentified(&self, _app: &str) -> bool { false }
     /// The app's own name, the only other name an allow-list may be compared with: the innermost bundle
     /// around the process, never an outer app's (a helper inside `Zen.app` is `Zen Helper`, not `Zen`) and
     /// never a process name that merely differs. Default: the last alias, for backends whose aliases end
