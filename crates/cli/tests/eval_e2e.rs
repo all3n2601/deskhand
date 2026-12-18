@@ -31,14 +31,29 @@ fn eval_scores_both_agents_and_every_saved_trace_replays_identically() {
     assert_eq!(row("read-once", true)["passed"], 4);
     assert_eq!(row("role", false)["passed"], 4);
 
-    // 44 traces on disk (22 tasks x 2 agents); replay each through the CLI
+    // 44 traces on disk (22 tasks x 2 agents); replay each through the CLI, comparing every read-back
     let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
     assert_eq!(files.len(), 44);
+    let (mut ok, mut blind) = (0, 0);
     for f in &files {
-        let r = bin().arg("replay").arg(f).output().unwrap();
-        assert!(r.status.success(), "{}: {}", f.display(), String::from_utf8_lossy(&r.stdout));
-        assert!(String::from_utf8_lossy(&r.stdout).contains("identical"));
+        let r = bin().arg("replay").arg(f).args(["--verify", "--risky", "allow"]).output().unwrap();
+        let out = String::from_utf8_lossy(&r.stdout);
+        let name = f.file_name().unwrap().to_string_lossy().to_string();
+        if name.starts_with("role.") {
+            // an agent that read the app first can be found again, step for step
+            assert_eq!(r.status.code(), Some(0), "{name}: {out}");
+            assert!(out.contains("result: ok"), "{name}: {out}");
+            ok += 1;
+        } else {
+            // the scripted agent never read the app, so what its ids meant is not in the trace: replay says so
+            // and does not guess (exit 1, diverged), it is never refused or an error
+            let code = r.status.code();
+            assert!(code == Some(0) || code == Some(1), "{name}: {code:?} {out}");
+            if code == Some(1) { assert!(out.contains("no_recorded_read"), "{name}: {out}"); blind += 1; }
+        }
     }
+    assert_eq!(ok, 22);
+    assert!(blind >= 10, "most blind recordings cannot be replayed safely: {blind}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -50,28 +65,29 @@ fn replay_catches_a_doctored_trace() {
     let text = std::fs::read_to_string(&f).unwrap();
     assert!(text.contains("Buy milk"));
     // Alter only a recorded *result* (what the app reported back), leaving the action alone:
-    // replay re-runs the action, gets "Buy milk", and must notice the recording says otherwise.
+    // replay re-runs the action, gets "Buy milk", and with --verify must notice the recording says otherwise.
     assert!(text.contains("\"after\":\"Buy milk\""));
     std::fs::write(&f, text.replace("\"after\":\"Buy milk\"", "\"after\":\"Buy beer\"")).unwrap();
-    let r = bin().arg("replay").arg(&f).output().unwrap();
-    assert!(!r.status.success());
-    assert!(String::from_utf8_lossy(&r.stdout).contains("step"), "should name the differing steps");
+    let r = bin().arg("replay").arg(&f).arg("--verify").output().unwrap();
+    assert_eq!(r.status.code(), Some(1), "diverged");
+    let out = String::from_utf8_lossy(&r.stdout);
+    assert!(out.contains("readback_differs") && out.contains("#1"), "should name the differing step: {out}");
+    assert!(!out.contains("Buy beer") && !out.contains("Buy milk"), "and never the text: {out}");
+    // without --verify the read-back is not looked at: the actions went through and nothing was refused
+    assert_eq!(bin().arg("replay").arg(&f).output().unwrap().status.code(), Some(0));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn replay_refuses_files_it_cannot_honestly_replay() {
+fn replay_exits_3_for_files_it_cannot_read() {
     let dir = tmp("refuse");
     std::fs::create_dir_all(&dir).unwrap();
-    let real = dir.join("real.jsonl");
-    std::fs::write(&real, "{\"format\":\"deskhand-trace\",\"version\":1,\"backend\":\"macos\",\"started_ms\":0}\n").unwrap();
-    let r = bin().arg("replay").arg(&real).output().unwrap();
-    assert!(!r.status.success());
-    assert!(String::from_utf8_lossy(&r.stderr).contains("starting state"));
-
     let junk = dir.join("junk.jsonl");
     std::fs::write(&junk, "not a trace\n").unwrap();
-    assert!(!bin().arg("replay").arg(&junk).output().unwrap().status.success());
-    assert!(!bin().args(["replay", "/definitely/not/here.jsonl"]).output().unwrap().status.success());
+    assert_eq!(bin().arg("replay").arg(&junk).output().unwrap().status.code(), Some(3));
+    assert_eq!(bin().args(["replay", "/definitely/not/here.jsonl"]).output().unwrap().status.code(), Some(3));
+    // a bad command line is an error too, not a refusal
+    assert_eq!(bin().args(["replay", "--speed", "0", "x.jsonl"]).output().unwrap().status.code(), Some(3));
+    assert_eq!(bin().args(["replay"]).output().unwrap().status.code(), Some(3));
     let _ = std::fs::remove_dir_all(&dir);
 }

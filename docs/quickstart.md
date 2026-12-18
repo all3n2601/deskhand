@@ -93,4 +93,8 @@ Every tool, argument and its annotations are in the [tool reference](tools.md) (
 - **Self-heal** (on for `mcp`) acts on the element the agent meant even if the UI moved, and refuses when it cannot tell.
 - To see what happened, run through the daemon (`deskhand daemon --allow ...`, then `deskhand mcp --daemon`) and read the log with `deskhand audit`.
 
+## Replaying a recorded run
+
+`deskhand replay <trace.jsonl>` runs a recorded trace again through the same engine and the same gates: it finds each element again by what it was (never by its recorded id), refuses what your policy refuses, and stops and says why if the app is not what the recording saw. `--dry-run` plans without acting. See [replay.md](replay.md).
+
 What has and has not been checked on real apps is in [manual-tests.md](manual-tests.md).
