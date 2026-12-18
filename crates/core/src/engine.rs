@@ -644,12 +644,17 @@ impl<P: Platform> Engine<P> {
         self.last_detail = None;
         self.refuse_if_stopped()?;
         self.check(app)?;
-        if matches!(action, Action::Launch { .. }) && self.platform.launch_needs_allow() && self.policy.restricts() && !self.policy.has_allow_list() {
+        // the daemon's policy and the acting session's own (which can be narrower) are held to the same rule
+        let unjudgeable = |p: &Policy| p.restricts() && !p.has_allow_list();
+        if matches!(action, Action::Launch { .. }) && self.platform.launch_needs_allow() && (unjudgeable(&self.policy) || self.actor_policy.as_ref().is_some_and(unjudgeable)) {
             // a launcher can start another program than the one named, so a deny list cannot judge a launch
             self.metrics.policy_blocks += 1;
             self.last_detail = Some("launching cannot be checked against a deny list (a launcher can start another program); name the desktop id with --allow, or start the app yourself".into());
             return Err(ErrorCode::PolicyBlocked);
         }
+        // where a launch cannot be judged by what it starts, the session's own policy must permit the id before it
+        // starts too (as the daemon's did above), not only afterwards
+        if matches!(action, Action::Launch { .. }) && self.platform.launch_needs_allow() { self.check_actor(app)?; }
         // taint guard (wave 2): a session that read untrusted content may only act inside that app; refused
         // before it costs a budget token, like a policy block
         let mut warnings: Vec<String> = self.taint_gate_act(app, action)?.into_iter().collect();
@@ -1496,6 +1501,48 @@ mod heal_tests {
         let mut e = Engine::new(mk(), Policy::allow_only(vec!["Calculator".into()]));
         assert_eq!(e.act("calc", &launch).unwrap_err(), ErrorCode::PolicyBlocked);
         assert!(!e.platform.was_launched());
+    }
+
+    #[test]
+    fn a_sessions_own_policy_is_held_to_the_same_launch_rule_as_the_daemons() {
+        let launch = Action::Launch { activate: false };
+        let mk = |daemon: Policy, session: Option<Policy>| {
+            let mut e = Engine::new(FakePlatform::new("shelly").with_launch_needing_allow().with_own_name("shelly"), daemon);
+            e.set_actor_policy(session);
+            e
+        };
+        // a session with a deny list only, under an unrestricted daemon: refused, nothing started, and it says what to do
+        let mut e = mk(Policy::deny(vec![]), Some(Policy::deny(vec!["Mail".into()])));
+        assert_eq!(e.act("shelly", &launch).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert!(!e.platform.was_launched());
+        assert!(e.peek_detail().is_some_and(|d| d.contains("cannot be checked against a deny list")), "{:?}", e.peek_detail());
+        // a daemon with a deny list only, under a session that has an allow-list: refused too
+        let mut e = mk(Policy::deny(vec!["Mail".into()]), Some(Policy::allow_only(vec!["shelly".into()])));
+        assert_eq!(e.act("shelly", &launch).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert!(!e.platform.was_launched());
+        // a session allow-list that omits the id: refused
+        let mut e = mk(Policy::deny(vec![]), Some(Policy::allow_only(vec!["Mail".into()])));
+        assert_eq!(e.act("shelly", &launch).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert!(!e.platform.was_launched());
+        // the daemon's allow-list omits it while the session's names it: refused (each policy that has one must allow it)
+        let mut e = mk(Policy::allow_only(vec!["Mail".into()]), Some(Policy::allow_only(vec!["shelly".into()])));
+        assert_eq!(e.act("shelly", &launch).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert!(!e.platform.was_launched());
+        // both present and both allowing the id: passes
+        let mut e = mk(Policy::allow_only(vec!["shelly".into()]), Some(Policy::allow_only(vec!["shelly".into()])));
+        assert!(e.act("shelly", &launch).is_ok() && e.platform.was_launched());
+        // an allow-list in the session under an unrestricted daemon, naming the id: passes
+        let mut e = mk(Policy::deny(vec![]), Some(Policy::allow_only(vec!["shelly".into()])));
+        assert!(e.act("shelly", &launch).is_ok());
+        // a session with no policy of its own, or an unrestricted one: as the daemon's alone
+        let mut e = mk(Policy::deny(vec![]), None);
+        assert!(e.act("shelly", &launch).is_ok());
+        let mut e = mk(Policy::deny(vec![]), Some(Policy::deny(vec![])));
+        assert!(e.act("shelly", &launch).is_ok());
+        // a platform whose launches can be judged is not held to it
+        let mut e = Engine::new(FakePlatform::new("shelly"), Policy::deny(vec![]));
+        e.set_actor_policy(Some(Policy::deny(vec!["Mail".into()])));
+        assert!(e.act("shelly", &launch).is_ok());
     }
 
     #[test]
