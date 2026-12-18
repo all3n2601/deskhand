@@ -3,7 +3,7 @@
 One set of scenarios, written once over `Api`, run against every backend (roadmap R5.1). It answers "does this backend behave like the others, and where it does not, is that written down?". No real app is touched: the backends run over in-memory trees.
 
 ```
-cargo test -p deskhand-conformance                       # 17 scenarios x 3 backends, one test each
+cargo test -p deskhand-conformance                       # 19 scenarios x 4 backends, one test each
 cargo test -p deskhand-conformance results_table -- --nocapture   # the table below, generated
 ```
 
@@ -13,7 +13,7 @@ cargo test -p deskhand-conformance results_table -- --nocapture   # the table be
 |---|---|
 | `Scenario` | a function `fn(&dyn Backend) -> Result<(), String>`; the list is `scenarios::ALL` |
 | `Backend` | a name, a `Caps`, and `subject(Opts)`: a fresh engine over that backend's version of the fixture app |
-| `Subject` | `Api` plus two things the *app* does: `shift_ui()` (a banner appears first in the window, so ids move) and `open_dialog()` |
+| `Subject` | `Api` plus three things the *app* or the person does: `shift_ui()` (a banner appears first in the window, so ids move), `open_dialog()` and `put_in_background()` (another app comes to the front) |
 | `Caps` | what the backend supports. A scenario asserts the feature works when it is claimed and is refused with `unsupported` when it is not; **nothing is skipped** |
 | `Opts` | policy, self-heal on or off, and `lossy_writes` (the app ignores writes, so a read-back cannot match) |
 
@@ -25,29 +25,37 @@ Every rig builds the same app, `Fixture`, in its own terms: a window `Main` hold
 
 ## Capabilities today
 
-| capability | fake | linux | windows | meaning |
-|---|---|---|---|---|
-| `checkbox_state` | yes | yes | **unsupported** | the tree shows `"true"`/`"false"` as a check box's value (UI Automation's toggle state is not read yet) |
-| `press_verified` | yes | **unsupported** | **unsupported** | pressing a toggle reads the new state back (`verified`); macOS does, AT-SPI and UIA say "effect not read back" |
-| `refuses_inert_press` | no | yes | yes | pressing something with no action is `unsupported`; the fake accepts any press |
-| `append_text` | yes | yes | yes | verified append |
-| `set_value` | yes | **unsupported** | yes | verified replace (AT-SPI has no safe replace) |
-| `type_text`, `key`, `perform` | yes | **unsupported** | **unsupported** | input beyond the tree (not built on Linux and Windows yet) |
-| `secure_fields` | no | yes | yes | a password has no value in the tree and refuses writes (the fake has no such field) |
-| `bounds` | yes | yes | yes | nodes carry `bounds` |
-| `offscreen_pruning` | no | yes | yes | the compact view leaves out what is outside the window or scrolled out of a scroll area, and says `(+N hidden)` (the fake does not prune) |
-| `dialog_scoping` | yes | **unsupported** | **unsupported** | an open sheet or popover narrows the compact view to itself (AT-SPI and UIA have no `AXSheet`/`AXPopover` mapping, so a dialog is just another window) |
+| capability | fake | linux (Wayland) | linux-x11 | windows | meaning |
+|---|---|---|---|---|---|
+| `checkbox_state` | yes | yes | yes | **unsupported** | the tree shows `"true"`/`"false"` as a check box's value (UI Automation's toggle state is not read yet) |
+| `press_verified` | yes | **unsupported** | **unsupported** | **unsupported** | pressing a toggle reads the new state back (`verified`); macOS does, AT-SPI and UIA say "effect not read back" |
+| `refuses_inert_press` | no | yes | yes | yes | pressing something with no action is `unsupported`; the fake accepts any press |
+| `append_text` | yes | yes | yes | yes | verified append |
+| `set_value` | yes | **unsupported** | **unsupported** | yes | verified replace (AT-SPI has no safe replace) |
+| `type_text` | yes | yes | yes | yes | text at the caret of the focused control, read back. Linux: `EditableText.InsertText` (a non-empty selection is refused: no safe replace). Windows: `ValuePattern` when the caret is known, else Unicode `SendInput` to the foreground app |
+| `perform` | yes | yes | yes | yes | `scroll_to_visible`, `focus`, `show_menu`, `increment`, `decrement`, `select`, through UIA patterns (Windows) or AT-SPI `Component`, `Action`, `Value` and `Text` (Linux), read back where the interface allows |
+| `key` | yes | **unsupported** | yes | yes | `press_key`. Wayland has no safe synthetic input, so it is `unsupported` there on purpose; X11 uses XTEST through `xdotool`; Windows uses `SendInput` |
+| `key_needs_front` | no | no | yes | yes | a key chord is refused with `foreground_required` unless the app is in front (input has no target but the foreground window; macOS and the fake only need it for `cmd`) |
+| `system_chords_refused` | no | no | yes | yes | the Windows or Super key and window switchers (`alt+Tab`) are never sent: they would send the next keys somewhere else |
+| `launch` | yes | yes | yes | yes | `launch_app`: Windows starts a program by bare name (system folders and `PATH`), Linux a desktop entry (`gtk-launch`); the name is validated before anything runs |
+| `activate` | yes | **unsupported** | yes | yes | `activate_app`: read back from the front. Windows may refuse (the foreground lock): then `verify_failed`. Wayland clients cannot take the front |
+| `secure_fields` | no | yes | yes | yes | a password has no value in the tree and refuses writes (the fake has no such field) |
+| `bounds` | yes | yes | yes | yes | nodes carry `bounds` |
+| `offscreen_pruning` | no | yes | yes | yes | the compact view leaves out what is outside the window or scrolled out of a scroll area, and says `(+N hidden)` (the fake does not prune) |
+| `dialog_scoping` | yes | **unsupported** | **unsupported** | **unsupported** | an open sheet or popover narrows the compact view to itself (AT-SPI and UIA have no `AXSheet`/`AXPopover` mapping, so a dialog is just another window) |
+
+These are what the *model* does over its mock. The Linux model has two rigs because what it can do depends on the session; what the real `xdotool`, `gtk-launch`, `SendInput`, UI Automation and AT-SPI calls do is not exercised by the suite (nor by CI: the CLI has no `type`, `key` or `perform` command to drive them), so those wire calls are marked "NOT verified outside CI" in `bus.rs` and the safety rules around them are unit-tested in `crates/platform-windows/src/act.rs` and `crates/platform-linux/src/act.rs`.
 
 The generated table in the test output is the source of truth; this one is kept by hand, so when a backend gains a feature, flip its `Caps` and the matching row here in the same PR.
 
 ## Scenarios
 
-`read_tree_has_a_root_app_node`, `ids_resolve_to_what_was_read`, `press_a_button`, `press_toggles_a_checkbox`, `append_text`, `set_value`, `input_beyond_the_tree`, `writes_that_do_not_stick_fail_verification`, `secure_fields_are_never_read_or_written`, `stale_ids_self_heal`, `policy_deny_blocks_reads_and_actions`, `compact_view_hides_closed_menus`, `dialog_scoping`, `bounds_and_offscreen_pruning`, `find_works_over_the_tree`, `errors_use_the_documented_codes`, `apps_diagnostics_and_metrics`. Each one's `claim` string (in `scenarios::ALL`) says what it protects.
+`read_tree_has_a_root_app_node`, `ids_resolve_to_what_was_read`, `press_a_button`, `press_toggles_a_checkbox`, `append_text`, `set_value`, `input_beyond_the_tree`, `keys_are_safe_to_send`, `launch_and_activate`, `writes_that_do_not_stick_fail_verification`, `secure_fields_are_never_read_or_written`, `stale_ids_self_heal`, `policy_deny_blocks_reads_and_actions`, `compact_view_hides_closed_menus`, `dialog_scoping`, `bounds_and_offscreen_pruning`, `find_works_over_the_tree`, `errors_use_the_documented_codes`, `apps_diagnostics_and_metrics`. Each one's `claim` string (in `scenarios::ALL`) says what it protects.
 
 ## Adding a backend
 
 1. Give the backend's crate a way to run over an in-memory tree. The Linux and Windows crates do it with a trait (`A11y`, `Uia`) and a `mock` module behind the `testing` feature; a backend with no such seam can use `FakePlatform` as its template and stay honest about what is real.
-2. Add `crates/conformance/src/rigs/<name>.rs`: build the fixture above in the backend's terms, return a `Caps` that tells the truth, and give `subject()` the two hooks (`shift_ui`: insert a label `Banner` first in the main window; `open_dialog`: add a dialog `Confirm` with a button `OK`). `Rig::boxed(engine, shift, dialog)` does the rest.
+2. Add `crates/conformance/src/rigs/<name>.rs`: build the fixture above in the backend's terms, return a `Caps` that tells the truth, and give `subject()` the three hooks (`shift_ui`: insert a label `Banner` first in the main window; `open_dialog`: add a dialog `Confirm` with a button `OK`; `put_in_background`: another app is now in front). `Rig::boxed(engine, shift, dialog, background)` does the rest.
 3. Add `pub use` in `rigs/mod.rs` and one `per_backend!(<name>, <Type>);` line plus the table entry in `tests/conformance.rs`.
 4. Run the suite. A failure is either a bug in the backend or a capability you have not declared; never edit a scenario to make a backend pass. If a scenario cannot hold for a good reason, add a `Caps` field and assert both sides.
 5. Update the capability table above.
@@ -62,6 +70,7 @@ Writing it exposed differences that are now named in `Caps` or in a scenario, no
 - The fake accepts a press on a label; Linux and Windows say `unsupported` (`refuses_inert_press`).
 - Windows shows no check box state, and neither Linux nor Windows read a toggle back.
 - Linux and Windows have no sheets, so an open dialog is not scoped (a real gap, not just a table entry).
+- Input differs by platform in ways a scenario can state exactly (R1.5): on Windows and X11 every key needs its app in front and the system's chords are refused; on Wayland there is no key at all. These are `key_needs_front`, `system_chords_refused` and `key`.
 
 ## Not covered
 

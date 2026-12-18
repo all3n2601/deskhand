@@ -44,6 +44,8 @@ for i in $(seq 1 10); do
   sleep 1
 done
 echo "=== focus"; echo "$DOC" | grep -i "focus" || true
+# informational: what doctor says about synthetic input in this session (no check: nothing here drives keys)
+echo "=== input"; echo "$DOC" | grep -i "synthetic input" || true
 check "the active window is the fixture's"     sh -c "echo '$DOC' | grep -q 'active window belongs to $APP'"
 
 # informational: what the toolkit itself calls each element (to keep roles.rs honest)

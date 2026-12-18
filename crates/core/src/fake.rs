@@ -82,6 +82,8 @@ pub struct FakePlatform {
     aliases: Vec<String>,
     /// A name the app only goes by once launched (like a process name that differs from the name asked for).
     launch_alias: Option<String>,
+    /// The names a launch resolves to before anything starts (a desktop entry's program).
+    launch_needs_allow: bool,
     own_name: Option<String>,
     clipboard: RefCell<String>,
     launched: std::cell::Cell<bool>,
@@ -125,6 +127,7 @@ impl FakePlatform {
             acts_done: std::cell::Cell::new(0),
             aliases: vec![],
             launch_alias: None,
+            launch_needs_allow: false,
             own_name: None,
             clipboard: RefCell::new(String::new()),
             launched: std::cell::Cell::new(false),
@@ -151,6 +154,10 @@ impl FakePlatform {
 
     /// The app is also known by this name (as `Microsoft Teams` is for the process `MSTeams`).
     pub fn with_launch_alias(mut self, alias: &str) -> Self { self.launch_alias = Some(alias.to_string()); self }
+    /// A launch here cannot be checked against a deny list (like a Linux desktop entry).
+    pub fn with_launch_needing_allow(mut self) -> Self { self.launch_needs_allow = true; self }
+    /// Whether a launch reached the platform.
+    pub fn was_launched(&self) -> bool { self.launched.get() }
     pub fn with_own_name(mut self, n: &str) -> Self { self.own_name = Some(n.to_string()); self }
     pub fn with_alias(mut self, alias: &str) -> Self { self.aliases.push(alias.to_string()); self }
 
@@ -251,6 +258,8 @@ impl Platform for FakePlatform {
             _ => Foreground::NotNeeded,
         }
     }
+
+    fn launch_needs_allow(&self) -> bool { self.launch_needs_allow }
 
     fn own_name(&self, app: &str) -> Option<String> {
         if app != self.app { return None; }

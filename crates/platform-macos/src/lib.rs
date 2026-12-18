@@ -1324,29 +1324,13 @@ fn splice_utf16(old: &str, at: usize, len: usize, ins: &str) -> Option<String> {
     String::from_utf16(&out).ok().filter(|_| String::from_utf16(&u[..at]).is_ok() && String::from_utf16(&u[end..]).is_ok())
 }
 
-/// How recently the person must have been idle before we send input, and how long we wait for that.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const YIELD_IDLE_SECS: f64 = 0.35;
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const YIELD_MAX_WAIT_MS: u64 = 5000;
-
-/// Whether input may go out now given how long the person has been idle. If the idle time cannot be read
-/// we go ahead (nothing to compare with); the focus guard has the same rule.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn idle_enough(idle: Option<f64>) -> bool { idle.is_none_or(|s| s >= YIELD_IDLE_SECS) }
-
-/// Hold until the person has stopped using the keyboard and mouse, for at most `YIELD_MAX_WAIT_MS`.
+/// Hold until the person has stopped using the keyboard and mouse, for at most five seconds.
 /// Input from us must never be mixed into their keystrokes (it would land in the wrong place or turn their
-/// shortcut into something else), so after the wait we give up and send nothing.
+/// shortcut into something else), so after the wait we give up and send nothing. The rule itself (idle at
+/// least 0.35 s, wait up to 5 s) lives in the core, shared with the Windows and Linux backends; here it is
+/// fed the system idle time.
 #[cfg(target_os = "macos")]
-fn yield_to_human() -> Result<(), ErrorCode> {
-    let start = std::time::Instant::now();
-    loop {
-        if idle_enough(ax::user_idle_secs()) { return Ok(()); }
-        if start.elapsed().as_millis() as u64 >= YIELD_MAX_WAIT_MS { return Err(ErrorCode::UserActive); }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-}
+fn yield_to_human() -> Result<(), ErrorCode> { deskhand_core::yield_to_human(ax::user_idle_secs) }
 
 /// US-layout key codes (the codes are positions on the keyboard, so a shortcut on another layout may
 /// press a different letter; plain text does not depend on this because it goes as characters).
@@ -1602,9 +1586,15 @@ fn press_chord(app: &str, spec: &str) -> Result<Outcome, ErrorCode> {
         // a key with no text in it (Escape, Return, an arrow) can go to an app with nothing focused
         if chord.types_text() { Err(e) } else { pid_of(app).map(|p| (p, None)).ok_or(e) }
     })?;
-    if chord.types_text() {
-        let f = ax::facts(el.as_ref().ok_or(ErrorCode::NotFound)?);
-        if is_secure(&f.role, f.subrole.as_deref()) { return Err(ErrorCode::Unsupported); }
+    // with a secure field in the focus only moving and submitting keys go out: not characters, and not paste,
+    // cut, undo or delete either (`ctrl/cmd+v` would put the clipboard into a password)
+    match el.as_ref() {
+        Some(e) => {
+            let f = ax::facts(e);
+            if is_secure(&f.role, f.subrole.as_deref()) && !deskhand_core::password_safe_chord(&chord) { return Err(ErrorCode::Unsupported); }
+        }
+        None if chord.types_text() => return Err(ErrorCode::NotFound),
+        None => {}
     }
     // Command shortcuts are looked up in the menu bar of the app that is in front, so posted to an app
     // in the background they do nothing (measured: cmd+a and cmd+z were ignored by a background TextEdit,
@@ -2277,6 +2267,7 @@ impl Platform for MacPlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deskhand_core::idle_enough;
 
     fn units(s: &str) -> Vec<u16> { s.encode_utf16().collect() }
 

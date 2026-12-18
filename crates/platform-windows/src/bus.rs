@@ -1,7 +1,8 @@
 //! UI Automation transport. Compiled on every OS; the COM calls exist only on Windows.
 #[cfg(windows)]
 mod live {
-    use crate::model::{El, RawEvent, RawSink, Uia, UiaPlatform};
+    use crate::input::{human_idle_ms, KeyCode, KeyEvent};
+    use crate::model::{El, RangeInfo, RawEvent, RawSink, Uia, UiaPlatform};
     use crate::roles::{self, process_app_name, WINDOW};
     use deskhand_core::{Bounds, Check, ErrorCode};
     use std::cell::RefCell;
@@ -26,10 +27,19 @@ mod live {
         TreeScope_Subtree, UIA_EVENT_ID, UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_ValueValuePropertyId,
         UIA_Window_WindowClosedEventId, UIA_Window_WindowOpenedEventId, UIA_InvokePatternId,
         UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+        ExpandCollapseState_Expanded, IUIAutomationExpandCollapsePattern, IUIAutomationRangeValuePattern,
+        IUIAutomationScrollItemPattern, IUIAutomationTextPattern, IUIAutomationTextRange, TextPatternRangeEndpoint_End,
+        TextPatternRangeEndpoint_Start, TextUnit_Character, UIA_ExpandCollapsePatternId, UIA_RangeValuePatternId,
+        UIA_ScrollItemPatternId, UIA_TextPatternId,
+    };
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetLastInputInfo, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, LASTINPUTINFO, VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, MsgWaitForMultipleObjects,
-        PeekMessageW, TranslateMessage, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_FOCUS, EVENT_OBJECT_NAMECHANGE,
+        DispatchMessageW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic,
+        MsgWaitForMultipleObjects, PeekMessageW, SetForegroundWindow, ShowWindow, GUITHREADINFO, SW_RESTORE, TranslateMessage, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_FOCUS, EVENT_OBJECT_NAMECHANGE,
         EVENT_OBJECT_VALUECHANGE, GWL_STYLE, MSG, PM_REMOVE, QS_ALLINPUT, WINEVENT_OUTOFCONTEXT,
     };
 
@@ -113,6 +123,8 @@ mod live {
     struct Bus {
         auto: IUIAutomation,
         cache: Mutex<HashMap<String, IUIAutomationElement>>,
+        /// `GetLastInputInfo`'s tick right after our own last `SendInput`: input at that tick is ours, not the person's.
+        own_input: Mutex<Option<u32>>,
     }
 
     // CUIAutomation is the free-threaded coclass. These pointers are only used on threads
@@ -136,7 +148,7 @@ mod live {
                     let _ = a2.SetTransactionTimeout(TRANSACTION_TIMEOUT_MS);
                 }
             }
-            Ok(Self { auto, cache: Mutex::new(HashMap::new()) })
+            Ok(Self { auto, cache: Mutex::new(HashMap::new()), own_input: Mutex::new(None) })
         }
 
         /// Forget elements read earlier, once there are many. Every element ever seen would otherwise
@@ -320,6 +332,162 @@ mod live {
                 }
             }
             Err(ErrorCode::Unsupported)
+        }
+
+        // ---- input beyond the tree ----------------------------------------------------------------
+        // NOT verified outside CI: these wire calls are exercised only by mocks here; the `windows-uia`
+        // job's real session runs the ones it can without disturbing the runner (see ci/).
+
+        fn scroll_into_view(&self, el: &El) -> Result<(), ErrorCode> {
+            let el = self.element(el).ok_or(ErrorCode::NotFound)?;
+            let p: IUIAutomationScrollItemPattern = unsafe { el.GetCurrentPatternAs(UIA_ScrollItemPatternId) }.map_err(|_| ErrorCode::Unsupported)?;
+            unsafe { p.ScrollIntoView() }.map_err(unavailable)
+        }
+
+        fn set_focus(&self, el: &El) -> Result<(), ErrorCode> {
+            let el = self.element(el).ok_or(ErrorCode::NotFound)?;
+            // an element that cannot take the focus fails here (UIA_E_NOTSUPPORTED), which is "unsupported"
+            unsafe { el.SetFocus() }.map_err(|_| ErrorCode::Unsupported)
+        }
+
+        fn has_focus(&self, el: &El) -> Option<bool> {
+            unsafe { self.element(el)?.CurrentHasKeyboardFocus() }.ok().map(|b| b.as_bool())
+        }
+
+        fn expand(&self, el: &El) -> Result<(), ErrorCode> {
+            let el = self.element(el).ok_or(ErrorCode::NotFound)?;
+            let p: IUIAutomationExpandCollapsePattern = unsafe { el.GetCurrentPatternAs(UIA_ExpandCollapsePatternId) }.map_err(|_| ErrorCode::Unsupported)?;
+            unsafe { p.Expand() }.map_err(unavailable)
+        }
+
+        fn is_expanded(&self, el: &El) -> Option<bool> {
+            let p: IUIAutomationExpandCollapsePattern = unsafe { self.element(el)?.GetCurrentPatternAs(UIA_ExpandCollapsePatternId) }.ok()?;
+            Some(unsafe { p.CurrentExpandCollapseState() }.ok()? == ExpandCollapseState_Expanded)
+        }
+
+        fn range(&self, el: &El) -> Option<RangeInfo> {
+            let p: IUIAutomationRangeValuePattern = unsafe { self.element(el)?.GetCurrentPatternAs(UIA_RangeValuePatternId) }.ok()?;
+            unsafe {
+                Some(RangeInfo {
+                    value: p.CurrentValue().ok()?,
+                    min: p.CurrentMinimum().ok()?,
+                    max: p.CurrentMaximum().ok()?,
+                    small_change: p.CurrentSmallChange().ok()?,
+                    read_only: p.CurrentIsReadOnly().ok()?.as_bool(),
+                })
+            }
+        }
+
+        fn set_range(&self, el: &El, value: f64) -> Result<(), ErrorCode> {
+            let el = self.element(el).ok_or(ErrorCode::NotFound)?;
+            let p: IUIAutomationRangeValuePattern = unsafe { el.GetCurrentPatternAs(UIA_RangeValuePatternId) }.map_err(|_| ErrorCode::Unsupported)?;
+            unsafe { p.SetValue(value) }.map_err(unavailable)
+        }
+
+        fn selection(&self, el: &El) -> Option<(usize, usize)> {
+            let tp: IUIAutomationTextPattern = unsafe { self.element(el)?.GetCurrentPatternAs(UIA_TextPatternId) }.ok()?;
+            unsafe {
+                let sel = tp.GetSelection().ok()?;
+                if sel.Length().ok()? < 1 { return None; }
+                let r = sel.GetElement(0).ok()?;
+                // UTF-16 units from the start of the document to the start of the selection, and in the selection
+                let head = tp.DocumentRange().ok()?.Clone().ok()?;
+                head.MoveEndpointByRange(TextPatternRangeEndpoint_End, &r, TextPatternRangeEndpoint_Start).ok()?;
+                Some((head.GetText(-1).ok()?.len(), r.GetText(-1).ok()?.len()))
+            }
+        }
+
+        fn select_text(&self, el: &El, start: usize, len: usize) -> Result<(), ErrorCode> {
+            let el = self.element(el).ok_or(ErrorCode::NotFound)?;
+            let tp: IUIAutomationTextPattern = unsafe { el.GetCurrentPatternAs(UIA_TextPatternId) }.map_err(|_| ErrorCode::Unsupported)?;
+            let (start, len) = (i32::try_from(start).map_err(|_| ErrorCode::InvalidInput)?, i32::try_from(len).map_err(|_| ErrorCode::InvalidInput)?);
+            unsafe {
+                let doc: IUIAutomationTextRange = tp.DocumentRange().map_err(unavailable)?;
+                // an empty range at the start of the document, then walked to `start`, then widened by `len`
+                let r = doc.Clone().map_err(unavailable)?;
+                r.MoveEndpointByRange(TextPatternRangeEndpoint_End, &doc, TextPatternRangeEndpoint_Start).map_err(unavailable)?;
+                // a range that cannot be walked as far as asked is not the range asked for: refuse, select nothing
+                if r.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, start).map_err(unavailable)? != start { return Err(ErrorCode::InvalidInput); }
+                if r.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, len).map_err(unavailable)? != len { return Err(ErrorCode::InvalidInput); }
+                r.Select().map_err(unavailable)
+            }
+        }
+
+        fn selected_text(&self, el: &El) -> Option<String> {
+            let tp: IUIAutomationTextPattern = unsafe { self.element(el)?.GetCurrentPatternAs(UIA_TextPatternId) }.ok()?;
+            unsafe {
+                let sel = tp.GetSelection().ok()?;
+                if sel.Length().ok()? < 1 { return None; }
+                Some(String::from_utf16_lossy(&sel.GetElement(0).ok()?.GetText(-1).ok()?))
+            }
+        }
+
+        fn focused(&self, app: &str) -> Option<El> {
+            // the system-wide focus, when it is the app's (that is the foreground app's control)
+            if let Ok(el) = unsafe { self.auto.GetFocusedElement() } {
+                let pid = unsafe { el.CurrentProcessId() }.unwrap_or(0);
+                if process_name(pid).as_deref() == Some(app) { return self.intern(&el); }
+            }
+            // an app in the background keeps its own focus: the focus window of its window's UI thread
+            for w in self.windows(app).ok()? {
+                let hwnd = unsafe { self.element(&w)?.CurrentNativeWindowHandle() }.ok()?;
+                if hwnd.is_invalid() { continue; }
+                let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+                let thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
+                if unsafe { GetGUIThreadInfo(thread, &mut info) }.is_err() || info.hwndFocus.is_invalid() { continue; }
+                let Ok(el) = (unsafe { self.auto.ElementFromHandle(info.hwndFocus) }) else { continue };
+                let pid = unsafe { el.CurrentProcessId() }.unwrap_or(0);
+                if process_name(pid).as_deref() == Some(app) { return self.intern(&el); }
+            }
+            None
+        }
+
+        fn idle_secs(&self) -> Option<f64> {
+            let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+            if !unsafe { GetLastInputInfo(&mut info) }.as_bool() { return None; }
+            let own = *self.own_input.lock().unwrap_or_else(|p| p.into_inner());
+            human_idle_ms(unsafe { GetTickCount() }, info.dwTime, own).map(|ms| ms as f64 / 1000.0)
+        }
+
+        fn send_keys(&self, events: &[KeyEvent]) -> Result<(), ErrorCode> {
+            let inputs: Vec<INPUT> = events.iter().map(|e| {
+                let (vk, scan, mut flags) = match e.code {
+                    KeyCode::Vk(v) => (v, 0, KEYBD_EVENT_FLAGS(0)),
+                    KeyCode::Unit(u) => (0, u, KEYEVENTF_UNICODE),
+                };
+                if e.extended { flags |= KEYEVENTF_EXTENDEDKEY; }
+                if e.up { flags |= KEYEVENTF_KEYUP; }
+                INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
+            }).collect();
+            // one call, so nothing of the person's is interleaved with the chord; it returns how many went in
+            let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+            // what Windows now calls the last input is ours: remember it, so it is not mistaken for the person's
+            let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+            if unsafe { GetLastInputInfo(&mut info) }.as_bool() { *self.own_input.lock().unwrap_or_else(|p| p.into_inner()) = Some(info.dwTime); }
+            if sent as usize == inputs.len() { Ok(()) } else { Err(ErrorCode::Unavailable) } // blocked: another thread's input, or an elevated target
+        }
+
+        fn activate_window(&self, el: &El) -> Result<(), ErrorCode> {
+            let el = self.element(el).ok_or(ErrorCode::NotFound)?;
+            let hwnd = unsafe { el.CurrentNativeWindowHandle() }.map_err(unavailable)?;
+            if hwnd.is_invalid() { return Err(ErrorCode::Unsupported); }
+            unsafe {
+                if IsIconic(hwnd).as_bool() { let _ = ShowWindow(hwnd, SW_RESTORE); }
+                // Windows refuses this unless we were the last to receive input (the foreground lock); the
+                // caller reads the foreground window afterwards, so the answer is not needed here
+                let _ = SetForegroundWindow(hwnd);
+            }
+            Ok(())
+        }
+
+        fn spawn(&self, program: &str) -> Result<u32, ErrorCode> {
+            // `CreateProcess` through std: a bare name is looked for in the system folders and `PATH`, never
+            // in the current directory, and no shell is involved (the name was validated by `launch_name`)
+            let child = std::process::Command::new(program)
+                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { ErrorCode::NotFound } else { ErrorCode::Unavailable })?;
+            Ok(child.id())
         }
 
         fn foreground(&self) -> Option<String> {
@@ -648,6 +816,21 @@ mod live {
         fn can_invoke(&self, el: &El) -> bool { self.bus().ok().is_some_and(|b| b.can_invoke(el)) }
         fn invoke(&self, el: &El) -> Result<(), ErrorCode> { self.bus()?.invoke(el) }
         fn foreground(&self) -> Option<String> { self.bus().ok()?.foreground() }
+        fn scroll_into_view(&self, el: &El) -> Result<(), ErrorCode> { self.bus()?.scroll_into_view(el) }
+        fn set_focus(&self, el: &El) -> Result<(), ErrorCode> { self.bus()?.set_focus(el) }
+        fn has_focus(&self, el: &El) -> Option<bool> { self.bus().ok()?.has_focus(el) }
+        fn expand(&self, el: &El) -> Result<(), ErrorCode> { self.bus()?.expand(el) }
+        fn is_expanded(&self, el: &El) -> Option<bool> { self.bus().ok()?.is_expanded(el) }
+        fn range(&self, el: &El) -> Option<RangeInfo> { self.bus().ok()?.range(el) }
+        fn set_range(&self, el: &El, value: f64) -> Result<(), ErrorCode> { self.bus()?.set_range(el, value) }
+        fn selection(&self, el: &El) -> Option<(usize, usize)> { self.bus().ok()?.selection(el) }
+        fn select_text(&self, el: &El, start: usize, len: usize) -> Result<(), ErrorCode> { self.bus()?.select_text(el, start, len) }
+        fn selected_text(&self, el: &El) -> Option<String> { self.bus().ok()?.selected_text(el) }
+        fn focused(&self, app: &str) -> Option<El> { self.bus().ok()?.focused(app) }
+        fn idle_secs(&self) -> Option<f64> { self.bus().ok()?.idle_secs() }
+        fn send_keys(&self, events: &[KeyEvent]) -> Result<(), ErrorCode> { self.bus()?.send_keys(events) }
+        fn activate_window(&self, el: &El) -> Result<(), ErrorCode> { self.bus()?.activate_window(el) }
+        fn spawn(&self, program: &str) -> Result<u32, ErrorCode> { self.bus()?.spawn(program) }
         fn diagnostics(&self) -> Vec<Check> {
             match Bus::connect() {
                 Ok(b) => b.diagnostics(),

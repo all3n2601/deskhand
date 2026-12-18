@@ -5,7 +5,7 @@ mod linux;
 mod windows;
 
 pub use fake::Fake;
-pub use linux::Linux;
+pub use linux::{Linux, LinuxX11};
 pub use windows::Windows;
 
 use crate::{Opts, Subject};
@@ -16,14 +16,15 @@ pub struct Rig<P: Platform> {
     pub engine: Engine<P>,
     pub shift: fn(&P),
     pub dialog: fn(&P),
+    pub background: fn(&P),
 }
 
 impl<P: Platform> Rig<P> {
-    pub fn boxed(engine: Engine<P>, shift: fn(&P), dialog: fn(&P)) -> Box<dyn Subject>
+    pub fn boxed(engine: Engine<P>, shift: fn(&P), dialog: fn(&P), background: fn(&P)) -> Box<dyn Subject>
     where
         P: 'static,
     {
-        Box::new(Self { engine, shift, dialog })
+        Box::new(Self { engine, shift, dialog, background })
     }
 }
 
@@ -45,4 +46,5 @@ impl<P: Platform> Api for Rig<P> {
 impl<P: Platform> Subject for Rig<P> {
     fn shift_ui(&mut self) { (self.shift)(&self.engine.platform) }
     fn open_dialog(&mut self) { (self.dialog)(&self.engine.platform) }
+    fn put_in_background(&mut self) { (self.background)(&self.engine.platform) }
 }

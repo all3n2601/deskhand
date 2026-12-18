@@ -42,6 +42,10 @@ impl Backend for Fake {
             type_text: true,
             key: true,
             perform: true,
+            key_needs_front: false,
+            system_chords_refused: false,
+            launch: true,
+            activate: true,
             secure_fields: false,
             bounds: true,
             offscreen_pruning: false,
@@ -62,6 +66,7 @@ impl Backend for Fake {
                 t.children[0].children.push(node("AXSheet", "Confirm").with_children(vec![node("AXButton", "OK")]));
                 t.assign_ids();
             }),
+            |p| p.set_frontmost("Terminal"),
         )
     }
 }

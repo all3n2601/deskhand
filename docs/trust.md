@@ -81,6 +81,24 @@ Every hit is counted in `metrics` (`shadow_would_block`, and per rule `shadow_ri
 
 macOS `doctor` now has a `user` check that fails with the cause when the process runs as a different account from the one logged in at the console (Accessibility and app lookup are per user), and a `user stop` line. Not done: telling "Accessibility granted but the app does not trust it" from "not granted", and tagging suspicious empty results with a cause; both need a real machine in the failing state to get right.
 
+## Launching an app under a policy (Linux, Windows)
+
+**Linux.** `launch_app` takes a desktop entry id, and a launcher can start another program than the one it is named after, so deskhand does not try to prove what an entry runs (reading `Exec=` cannot be made reliable: GIO unescaping, shell quoting, wrappers, repeated keys). The rule is small and explicit:
+
+| Policy | A launch |
+|---|---|
+| none (no allow-list, no deny entries) | goes ahead, as before |
+| an allow-list | only if the **desktop id** you typed (with or without `.desktop`) is on it. That is your explicit permission for that id; what the entry then runs is your choice. `Name=` and the id without its reverse-DNS prefix never allow anything |
+| deny entries and no allow-list | **refused** with `policy_blocked` and the message "launching cannot be checked against a deny list (a launcher can start another program); name the desktop id with --allow, or start the app yourself". Reading, acting on and activating apps that are already running are unaffected |
+
+A deny entry that matches the id (either spelling), the id without its prefix (`org.gnome.gedit` is `gedit`) or the entry's `Name=` refuses a launch even when the id is allowed (a generous deny). An id with no readable entry is `not_found`, whatever the policy; nothing is handed to `gtk-launch` that deskhand has not found. `Name=` is the only thing read from the file, and only for the deny.
+
+**After a launch** the engine's normal check applies to everything the agent does next: on the running app's names, which on Linux include the name of the process behind it on the accessibility bus. So with `--allow calc --deny firefox`, an entry `calc` that actually starts `firefox` is started (the id was allowed) and then refused to the agent: every later read and action says `policy_blocked`.
+
+**Windows.** The name must be a bare program name (see `launch_name`); `notepad.exe` and `notepad` are one name to a deny. A launcher stub that hands over to another program (for example `calc`) is judged, like any app, by its own name when the agent reads or acts on it.
+
+**The limit, stated plainly.** Allowing an id is trusting it: a launcher entry can start a different program than its name suggests, and a program started that way **is started**; the check after the launch only refuses to let the agent drive it. Allow-list the ids you mean and keep entries from untrusted sources out of the data directories.
+
 ## Where the risky gate reads, and what that means for the taint guard
 
 The gate (and its taint-raised, warn and shadow forms) judges every way to press with one function: a press or perform by label; a pointer click or drag end by label, at the element's centre point, or at the point itself; a menu choice by title. The tree reads it makes for itself (counted in `risky_reads`, or `shadow_reads` for the shadow rule) are like self-heal's and undo's: not charged to the read budget, not shown to the model, so **not a read of the app for the taint guard**. What a refusal or warning quotes of the app (a control's label) is shown to the model, so that **is** one (`note_app_text`); a refusal that says only that positions are missing quotes nothing and is not. With the taint guard raising the gate, drags, pointer clicks at a point and menu choices are therefore judged exactly as under `--risky deny`, including the fail-closed point gate.

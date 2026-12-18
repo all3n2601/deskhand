@@ -12,7 +12,7 @@ fn item(name: &str, control: u32, kids: &[usize]) -> Item {
     Item { name: name.into(), control, children: kids.to_vec(), ..Item::default() }
 }
 fn at(mut it: Item, x: i32, y: i32, w: i32, h: i32) -> Item { it.rect = Some(Bounds::new(x, y, w, h)); it }
-fn field(mut it: Item, value: &str) -> Item { it.can_value = true; it.value = Some(value.into()); it }
+fn field(mut it: Item, value: &str) -> Item { it.can_value = true; it.focusable = true; it.value = Some(value.into()); it }
 fn invokable(mut it: Item) -> Item { it.can_invoke = true; it }
 
 fn fixture(lossy: bool) -> UiaPlatform<Mock> {
@@ -34,6 +34,9 @@ fn fixture(lossy: bool) -> UiaPlatform<Mock> {
     ];
     let mut m = Mock::new(items, vec![(APP.into(), vec![0])]);
     m.swallow_sets = lossy;
+    // the fixture is the foreground app with its Name field focused, and the person is away from the keyboard
+    *m.foreground.lock().unwrap() = Some(APP.into());
+    *m.focus.lock().unwrap() = Some(3);
     UiaPlatform::new(m)
 }
 
@@ -47,9 +50,13 @@ impl Backend for Windows {
             refuses_inert_press: true,
             append_text: true,
             set_value: true,
-            type_text: false,
-            key: false,
-            perform: false,
+            type_text: true,
+            key: true,
+            perform: true,
+            key_needs_front: true,
+            system_chords_refused: true,
+            launch: true,
+            activate: true,
             secure_fields: true,
             bounds: true,
             offscreen_pruning: true,
@@ -74,6 +81,7 @@ impl Backend for Windows {
                 let dialog = items.len() - 1;
                 items[0].children.push(dialog);
             },
+            |p| *p.uia.foreground.lock().unwrap() = Some("Other".into()),
         )
     }
 }
