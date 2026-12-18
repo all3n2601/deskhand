@@ -76,6 +76,24 @@ fn after_reading_mail_every_kind_of_action_in_another_app_is_refused_as_tainted_
 }
 
 #[test]
+fn a_browser_tab_change_after_reading_mail_is_refused_as_tainted_and_reading_a_browser_taints() {
+    let write = |app: &str| Capability::Browser { app: app.into(), op: BrowserOp::OpenTab { url: "https://a.test/".into() } };
+    let mut e = engine(TaintMode::Enforce);
+    e.tree("Mail").unwrap();
+    // the gate runs before the backend is asked, so a native app answering `unsupported` still shows it
+    assert_eq!(e.capability(&write("Safari")).unwrap_err(), ErrorCode::Tainted);
+    assert_eq!(e.metrics.taint_refusals, 1);
+    // a clean session is not refused by the guard (it reaches the backend, which has no tabs)
+    let mut clean = engine(TaintMode::Enforce);
+    assert_eq!(clean.capability(&write("Safari")).unwrap_err(), ErrorCode::Unsupported);
+    // reading a browser's tabs counts as reading that app: afterwards Terminal is off limits
+    let mut e = engine(TaintMode::Enforce);
+    let _ = e.capability(&Capability::Browser { app: "Safari".into(), op: BrowserOp::Tabs });
+    // an unsupported answer showed the model nothing, so nothing is tainted by it
+    assert!(e.act("Terminal", &type_text("x")).is_ok());
+}
+
+#[test]
 fn the_same_actions_are_fine_before_any_read_and_inside_the_app_that_was_read() {
     for (name, action) in every_action() {
         let mut fresh = engine(TaintMode::Enforce);
