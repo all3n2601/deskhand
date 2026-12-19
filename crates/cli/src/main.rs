@@ -179,7 +179,7 @@ fn finish<P: Platform + Send + 'static>(mut hub: Hub<P>, listener: Listener, sto
     if let Some(dir) = &cli.record {
         let rec = deskhand_trace::LiveRecorder::new(std::path::Path::new(dir))?;
         hub.set_recorder(Some(Box::new(rec)));
-        eprintln!("recording: every session's reads and actions go to {dir} (one file per session, owner only). The files hold what was on screen and what was typed: keep them private, and use `deskhand view` (it redacts typed text and values by default) before sharing one");
+        eprintln!("recording: every session's reads and actions go to {dir} (one file per session; owner only on Unix). The files hold what was on screen and what was typed (browser, clipboard and screenshot calls are not recorded): keep them private, and read a `deskhand view` page (typed text and values are blanked, titles are not) before sharing one");
     }
     // ---- end r7.2 replay ----
     let hub = Arc::new(Mutex::new(hub));

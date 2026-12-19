@@ -364,6 +364,7 @@ impl<P: Platform> Hub<P> {
         if let (Some(rec), Some((name, now_ms))) = (self.recorder.as_mut(), self.sessions.get(sid).map(|s| (s.name.clone(), self.clock.now_ms()))) {
             rec.act(&StepWho { sid, name: &name, now_ms }, app, action, r.as_ref().map_err(|e| *e));
         }
+        if self.recorder.is_some() { let _ = self.engine.take_last_read(); } // an act's own reads are not recorded: do not hold the tree
         r
     }
 

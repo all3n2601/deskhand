@@ -4,9 +4,14 @@
 //! It is a copy of what the session read and did, not a gate: it cannot refuse an action, and when a write fails it says so
 //! once on stderr and stops writing that file; the session goes on.
 //!
+//! What is not in it: browser tool calls, clipboard reads and writes and screenshots (`capability` calls) are not recorded, so a
+//! session that used them is not replayed faithfully (a paste replays whatever is on the clipboard then). Text a refused action
+//! would have typed is blanked.
+//!
 //! What is in it: everything the agent typed (a secret only by name), and every tree the session read, as the app showed it
-//! (a password field's value is never in a tree). That is as private as the screen was. The files are created for their
-//! owner only (mode 0600) in a directory made for the owner only (0700), and `deskhand view` (redacting by default) removes typed text and
+//! (a password field's value is never in a tree). That is as private as the screen was. On Unix the files are created for their
+//! owner only (mode 0600) in a directory made for the owner only (0700); an existing directory is used as it is, and elsewhere
+//! the folder's own permissions are all there is, and `deskhand view` (redacting by default) removes typed text and
 //! values before a trace is shared.
 use crate::{Header, Op, Res, Step, TraceAction, MAX_STEPS, MAX_TRACE_BYTES};
 use deskhand_core::{Action, ErrorCode, Node, Outcome, StepSink, StepWho};
@@ -26,7 +31,12 @@ struct Live {
 pub struct LiveRecorder {
     dir: PathBuf,
     live: HashMap<String, Live>,
+    /// Bytes written by this recorder in all, over every session.
+    total: u64,
 }
+
+/// What one daemon run writes in all. A client that reconnects in a loop cannot fill the disk with files of 16 MiB each.
+pub const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 
 impl LiveRecorder {
     /// Make (or use) the directory. A directory made here is for its owner only.
@@ -40,7 +50,7 @@ impl LiveRecorder {
         }
         b.create(dir).map_err(|e| format!("cannot make the recording directory {}: {e}", dir.display()))?;
         if !dir.is_dir() { return Err(format!("{} is not a directory", dir.display())); }
-        Ok(Self { dir: dir.to_path_buf(), live: HashMap::new() })
+        Ok(Self { dir: dir.to_path_buf(), live: HashMap::new(), total: 0 })
     }
 
     /// The file a session is written to, once it has one.
@@ -49,7 +59,10 @@ impl LiveRecorder {
         self.dir.join(format!("deskhand-{started_ms}-{safe}.jsonl"))
     }
 
-    fn open(&self, who: &StepWho) -> std::io::Result<std::fs::File> {
+    fn open(&mut self, who: &StepWho) -> std::io::Result<std::fs::File> {
+        if self.total >= MAX_TOTAL_BYTES {
+            return Err(std::io::Error::other(format!("this daemon has already recorded {} MiB; restart it to record more", MAX_TOTAL_BYTES / (1024 * 1024))));
+        }
         let mut opts = std::fs::OpenOptions::new();
         // create_new: never write into a file (or through a link) that was already there
         opts.write(true).create_new(true);
@@ -64,6 +77,7 @@ impl LiveRecorder {
         let mut line = serde_json::to_string(&header).unwrap_or_default();
         line.push('\n');
         f.write_all(line.as_bytes())?;
+        self.total += line.len() as u64;
         Ok(f)
     }
 
@@ -76,7 +90,7 @@ impl LiveRecorder {
                     None
                 }
             };
-            self.live.insert(who.sid.to_string(), Live { file, started_ms: who.now_ms, steps: 0, bytes: 0 });
+            self.live.insert(who.sid.to_string(), Live { file, started_ms: who.now_ms, steps: 0, bytes: 1_024 /* the header, roughly */ });
         }
         let Some(l) = self.live.get_mut(who.sid) else { return };
         let Some(f) = l.file.as_mut() else { return };
@@ -84,6 +98,11 @@ impl LiveRecorder {
         let mut line = match serde_json::to_string(&step) { Ok(s) => s, Err(_) => return };
         line.push('\n');
         // a trace past these limits is refused by replay; what is written stops at the last step that fits
+        if self.total + line.len() as u64 > MAX_TOTAL_BYTES {
+            let _ = writeln!(std::io::stderr(), "recording: the daemon has recorded {} MiB in all; this file stops here", MAX_TOTAL_BYTES / (1024 * 1024));
+            l.file = None;
+            return;
+        }
         if l.steps >= MAX_STEPS as u64 || l.bytes + line.len() as u64 > MAX_TRACE_BYTES {
             let _ = writeln!(std::io::stderr(), "recording: a session passed the size a replay accepts ({MAX_STEPS} steps, {} MiB); the file stops here", MAX_TRACE_BYTES / (1024 * 1024));
             l.file = None;
@@ -96,6 +115,7 @@ impl LiveRecorder {
         }
         l.steps += 1;
         l.bytes += line.len() as u64;
+        self.total += line.len() as u64;
     }
 }
 
@@ -115,7 +135,13 @@ impl StepSink for LiveRecorder {
         self.push(who, Op::Tree { app: app.into() }, res(result));
     }
     fn act(&mut self, who: &StepWho, app: &str, action: &Action, result: Result<&Outcome, ErrorCode>) {
-        self.push(who, Op::Act { app: app.into(), action: TraceAction::from(action) }, res(result));
+        let mut a = TraceAction::from(action);
+        // a refused or failed action is not repeated by replay, and what it would have typed never reached the app
+        // (a password field refuses it, for one): the text is not kept
+        if result.is_err() {
+            if let TraceAction::AppendText { text, .. } | TraceAction::SetValue { text, .. } | TraceAction::TypeText { text } = &mut a { text.clear(); }
+        }
+        self.push(who, Op::Act { app: app.into(), action: a }, res(result));
     }
     fn closed(&mut self, sid: &str) { self.live.remove(sid); }
 }
@@ -206,6 +232,18 @@ mod tests {
         let t = Trace::from_jsonl(&std::fs::read_to_string(only_file(&d)).unwrap()).unwrap();
         assert_eq!(t.steps[0].result, Res::Err("no_lease".into()));
         h.close_session(&quiet);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn text_a_refused_action_would_have_typed_is_not_kept() {
+        let d = dir("blank");
+        let mut h = hub_with(LiveRecorder::new(&d).unwrap());
+        let sid = h.open_session("r", Policy::deny(vec![])).unwrap();
+        // no lease: refused before anything happened
+        assert!(h.act(&sid, "TextEdit", &Action::TypeText("hunter2-plaintext".into())).is_err());
+        let text = std::fs::read_to_string(only_file(&d)).unwrap();
+        assert!(text.contains("no_lease") && !text.contains("hunter2"), "{text}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
