@@ -365,6 +365,7 @@ version = "0.0.1"
 dependencies = [
  "deskhand-core",
  "deskhand-mcp",
+ "deskhand-trace",
  "serde",
  "serde_json",
  "toml",

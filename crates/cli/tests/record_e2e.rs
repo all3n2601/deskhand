@@ -108,3 +108,42 @@ fn record_only_applies_to_the_daemon() {
     assert_eq!(o.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&o.stderr).contains("--record only applies to `daemon`"), "{}", String::from_utf8_lossy(&o.stderr));
 }
+
+#[test]
+fn a_recording_becomes_a_recipe_that_runs_with_a_new_value() {
+    let d = Daemon::start("c");
+    {
+        let mut c = Client::connect_named(&d.sock, "recipe source").unwrap();
+        c.tree("TextEdit").unwrap();
+        assert!(c.act("TextEdit", &Action::AppendText(ElementId("0.1".into()), "hello recorded world".into())).unwrap().verified);
+    }
+    let file = wait_for_file(&d);
+    let dir = std::env::temp_dir().join(format!("dh-rec-{}-c-recipes", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("my-flow.toml");
+    let o = bin().args(["recipe", "from-trace"]).arg(&file).args(["--name", "my-flow", "--param", "who=recorded world", "--out"]).arg(&out).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let toml = std::fs::read_to_string(&out).unwrap();
+    assert!(toml.contains("hello {{who}}") && toml.contains("role = \"AXTextArea\"") && !toml.contains("id ="), "{toml}");
+    // an existing file is never overwritten
+    let again = bin().args(["recipe", "from-trace"]).arg(&file).args(["--name", "my-flow", "--out"]).arg(&out).output().unwrap();
+    assert!(!again.status.success() && String::from_utf8_lossy(&again.stderr).contains("never overwritten"), "{}", String::from_utf8_lossy(&again.stderr));
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), toml);
+    // the loader accepts it, and it runs on the in-memory app with another value
+    let o = bin().args(["recipe", "validate"]).arg(&out).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = bin().args(["recipe", "run", "my-flow", "--fake", "--param", "who=there", "--json", "--recipe-dir"]).arg(&dir).output().unwrap();
+    assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    // the flags mean nothing elsewhere, and the name is required
+    let o = bin().args(["recipe", "from-trace"]).arg(&file).output().unwrap();
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = bin().args(["recipe", "list", "--keep-ids"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    let _ = std::fs::remove_dir_all(&dir);
+}

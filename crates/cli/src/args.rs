@@ -13,6 +13,8 @@ pub enum RecipeCmd {
     Show(String),
     Validate(String),
     Run(String),
+    /// `recipe from-trace <trace>`: turn a recording into a recipe file.
+    FromTrace(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,7 +169,13 @@ pub struct Cli {
     pub allow_quit: bool,
     /// `recipe`: extra directories searched before `./recipes` and `~/.config/deskhand/recipes` (repeatable).
     pub recipe_dirs: Vec<String>,
-    /// `view`: output HTML path (default: input basename with `.html`).
+    /// `recipe from-trace`: the new recipe's name.
+    pub recipe_name: Option<String>,
+    /// `recipe from-trace`: the app (every step of the recording must be for it).
+    pub recipe_app: Option<String>,
+    /// `recipe from-trace`: write the recorded id for a step that cannot be named by role and title.
+    pub keep_ids: bool,
+    /// `view`: output HTML path (default: input basename with `.html`). `recipe from-trace`: the recipe file to write.
     pub out: Option<String>,
     /// `view`: keep typed text and element values in the page (default: redact).
     pub include_text: bool,
@@ -231,6 +239,7 @@ USAGE:
                [--policy-file path] [--ask a,b] [--ask-sites a.com,b.org] [--ask-actions type_text,press_key] [--approval-ttl SECONDS]
   deskhand shadow-report [--audit <path>]
   deskhand recipe list | show <name> | validate <file> [--recipe-dir <dir>]...
+  deskhand recipe from-trace <trace.jsonl> --name <name> [--app A] [--param name=text]... [--keep-ids] [--out file]
   deskhand recipe run <name> [--param k=v]... [--dry-run] [--trust-project-recipes] [--allow-quit] [--recipe-dir <dir>]... [--allow ..] [--risky deny] [--daemon]
   deskhand eval [--json] [--traces <dir>]
   deskhand replay <trace.jsonl> [--live] [--allow-coordinates] [--dry-run] [--verify] [--no-stop-on-diverge] [--speed N] [--json] [--html out.html]
@@ -296,6 +305,10 @@ OPTIONS:
                    refused. Names match the way a deny list does (case and a trailing .app do not matter).
   --param k=v      recipe run: a value for the recipe's parameter k (repeatable); values are data, checked against the
                    parameter's rules, and never change which tool or app a step uses
+  --name n         recipe from-trace: the new recipe's name (a-z 0-9 - _)
+  --app A          recipe from-trace: the app (the recording's steps must all be for it)
+  --keep-ids       recipe from-trace: write the recorded id for a press or an element that role and title cannot name (an id is a position)
+  --param n=text   recipe from-trace: the text typed in the recording becomes parameter n (its recorded value the default)
   --dry-run        recipe run: say what each step would do (through run_steps' own dry run) and run nothing
   --recipe-dir d   recipe: search this directory first (repeatable), then ~/.config/deskhand/recipes, the recipes
                    built into the binary, and last ./recipes. A ./recipes file may not take the name of a built-in or
@@ -427,6 +440,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut allow_quit = false;
     let mut recipe_dirs: Vec<String> = vec![];
     let mut out = None;
+    let mut recipe_name: Option<String> = None;
+    let mut recipe_app: Option<String> = None;
+    let mut keep_ids = false;
     let mut include_text = false;
     // ---- r7.2 replay ----
     let mut dry_run = false;
@@ -545,6 +561,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--fake" => fake = true,
             "--socket" => socket = Some(it.next().ok_or("--socket needs a value")?.clone()),
             "--role" => role = Some(it.next().ok_or("--role needs a value")?.clone()),
+            "--name" => recipe_name = Some(it.next().ok_or("--name needs a value")?.clone()),
+            "--app" => recipe_app = Some(it.next().ok_or("--app needs a value")?.clone()),
+            "--keep-ids" => keep_ids = true,
             "--out" => out = Some(it.next().ok_or("--out needs a value")?.clone()),
             "--include-text" => include_text = true,
             "--param" => {
@@ -607,7 +626,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             Some("show") if pos.len() == 3 => Command::Recipe(RecipeCmd::Show(pos[2].clone())),
             Some("validate") if pos.len() == 3 => Command::Recipe(RecipeCmd::Validate(pos[2].clone())),
             Some("run") if pos.len() == 3 => Command::Recipe(RecipeCmd::Run(pos[2].clone())),
-            _ => return Err("usage: deskhand recipe list | show <name> | validate <file> | run <name> [--param k=v]... [--dry-run]".into()),
+            Some("from-trace") if pos.len() == 3 => Command::Recipe(RecipeCmd::FromTrace(pos[2].clone())),
+            _ => return Err("usage: deskhand recipe list | show <name> | validate <file> | run <name> [--param k=v]... [--dry-run] | from-trace <trace> --name <name> [--app A] [--param name=text]... [--keep-ids] [--out file]".into()),
         },
         Some("doctor") => { need(1, "deskhand doctor [--fix]")?; Command::Doctor { fix } }
         Some("resume") => { need(1, "deskhand resume (--daemon | --socket <path>)")?; Command::Resume }
@@ -687,7 +707,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if full && !matches!(command, Command::Tree { .. }) {
         return Err("--full only applies to `tree`".into());
     }
-    if (out.is_some() || include_text) && !matches!(command, Command::View { .. }) {
+    let from_trace = matches!(command, Command::Recipe(RecipeCmd::FromTrace(_)));
+    if (out.is_some() || include_text) && !matches!(command, Command::View { .. }) && !(out.is_some() && !include_text && from_trace) {
         return Err("--out and --include-text only apply to `view`".into());
     }
     if clipboard != deskhand_core::ClipboardMode::Off && !command.acts() {
@@ -713,8 +734,14 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if (risky != deskhand_core::RiskyMode::Allow || limited) && !(command.acts() || replays) {
         return Err("--risky and the --max-* limits only apply to `mcp`, `daemon`, `replay` and `recipe run`".into());
     }
-    if !params.is_empty() && !matches!(command, Command::Recipe(RecipeCmd::Run(_))) {
-        return Err("--param only applies to `recipe run`".into());
+    if !params.is_empty() && !matches!(command, Command::Recipe(RecipeCmd::Run(_) | RecipeCmd::FromTrace(_))) {
+        return Err("--param only applies to `recipe run` and `recipe from-trace`".into());
+    }
+    if (recipe_name.is_some() || recipe_app.is_some() || keep_ids) && !from_trace {
+        return Err("--name, --app and --keep-ids only apply to `recipe from-trace`".into());
+    }
+    if from_trace && recipe_name.is_none() {
+        return Err("recipe from-trace needs --name <recipe name>".into());
     }
     if trust_project_recipes && !matches!(command, Command::Recipe(RecipeCmd::Run(_))) {
         return Err("--trust-project-recipes only applies to `recipe run`".into());
@@ -781,7 +808,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty() || !cli.ask.is_empty() || cli.policy_file.is_some() || cli.approval_ttl_ms.is_some()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny/--ask/--policy-file to `deskhand daemon`".into());
     }
@@ -1122,6 +1149,12 @@ mod tests {
         assert!(p("audit --follow").unwrap().follow && p("audit --verify").unwrap().verify);
         assert!(p("audit --follow --verify").is_err());
         assert!(p("doctor --follow").is_err() && p("tree TextEdit --verify").is_err());
+        let c = p("recipe from-trace t.jsonl --name my-flow --param who=Ada --keep-ids --out r.toml --app TextEdit").unwrap();
+        assert_eq!(c.command, Command::Recipe(RecipeCmd::FromTrace("t.jsonl".into())));
+        assert_eq!((c.recipe_name.as_deref(), c.recipe_app.as_deref(), c.keep_ids, c.out.as_deref()), (Some("my-flow"), Some("TextEdit"), true, Some("r.toml")));
+        assert_eq!(c.params, vec![("who".to_string(), "Ada".to_string())]);
+        assert!(p("recipe from-trace t.jsonl").is_err(), "the name is required");
+        assert!(p("recipe list --name x").is_err() && p("view t.jsonl --keep-ids").is_err() && p("recipe run x --app A").is_err());
         let c = p("daemon --record /tmp/rec").unwrap();
         assert_eq!(c.record.as_deref(), Some("/tmp/rec"));
         assert!(p("mcp --record /tmp/rec").is_err() && p("daemon --record").is_err());

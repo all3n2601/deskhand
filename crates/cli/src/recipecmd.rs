@@ -50,6 +50,7 @@ pub fn run(cli: &Cli, cmd: &RecipeCmd) -> Result<bool, String> {
             }
             Ok(true)
         }
+        RecipeCmd::FromTrace(file) => from_trace(cli, file),
         RecipeCmd::Validate(file) => {
             let r = load_file(Path::new(file)).map_err(|e| e.to_string())?;
             let stem = Path::new(file)
@@ -216,4 +217,39 @@ fn run_on<B: Backend>(
     dry_run: bool,
 ) -> Result<deskhand_recipes::RunResult, String> {
     run_recipe(b, recipe, params, dry_run).map_err(|e| e.to_string())
+}
+
+/// `recipe from-trace`: a recording becomes a recipe file (printed, or written with `--out`, for its owner only).
+fn from_trace(cli: &Cli, file: &str) -> Result<bool, String> {
+    let meta = std::fs::metadata(file).map_err(|e| format!("cannot read {file}: {e}"))?;
+    if !meta.is_file() || meta.len() > deskhand_trace::MAX_TRACE_BYTES {
+        return Err(format!("{file} is not a trace file of a size replay accepts"));
+    }
+    let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
+    let trace = deskhand_trace::Trace::from_jsonl(&text).map_err(|e| format!("{file}: {e}"))?;
+    let name = cli.recipe_name.as_deref().ok_or("recipe from-trace needs --name")?;
+    let made = deskhand_recipes::recipe_from_trace(
+        &trace,
+        &deskhand_recipes::FromTrace { name, app: cli.recipe_app.as_deref(), params: &cli.params, keep_ids: cli.keep_ids },
+    )?;
+    for n in &made.notes {
+        eprintln!("note: {}", safe_inline(n));
+    }
+    match &cli.out {
+        Some(out) => {
+            use std::io::Write;
+            let mut o = std::fs::OpenOptions::new();
+            // never over a file that is there: a recipe in ~/.config/deskhand/recipes is something to look at first
+            o.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                o.mode(0o600);
+            }
+            o.open(out).and_then(|mut f| f.write_all(made.toml.as_bytes())).map_err(|e| format!("cannot write {out}: {e} (an existing file is never overwritten)"))?;
+            eprintln!("wrote {} ({} step(s), app {}). It holds what was typed in the recording: keep it private. Read it, then `deskhand recipe validate {out}` and `deskhand recipe run {name} --recipe-dir <its directory> --dry-run`", shown_path(Path::new(out)), made.recipe.steps.len(), safe_inline(&made.recipe.app));
+        }
+        None => print!("{}", made.toml),
+    }
+    Ok(true)
 }
