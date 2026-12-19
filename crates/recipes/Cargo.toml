@@ -5,10 +5,11 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
+deskhand-core = { path = "../core" }
 deskhand-mcp = { path = "../mcp" }
+deskhand-trace = { path = "../trace" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = { version = "1.1", default-features = false, features = ["parse", "serde"] }
 
 [dev-dependencies]
-deskhand-core = { path = "../core" }

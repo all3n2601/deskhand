@@ -118,4 +118,5 @@ The summary and every error message neutralise control characters (ESC, CR, C0/C
 - The gates are the engine's, with the limits `docs/trust.md` lists for each of them. The risky gate is a heuristic on labels, not a boundary.
 - Run against a real app once, by hand: a scratch TextEdit session recorded with `daemon --record` and replayed with `--live --allow TextEdit` (launch, File > New, read, append, read: ok, the text area found again at a moved id). Everything else here is tested on the in-memory app and a counting platform wrapped around it.
 - A recording is only as replayable as the session was: an agent that used an id without ever reading the app leaves a step with `no_recorded_read`, and an action at a raw screen point is `unreplayable`.
-- Not done from R7.2: turning a trace into a workflow, running workflows on a schedule or on events, failure policies beyond stop-or-continue.
+- A recording can be turned into a recipe with `deskhand recipe from-trace` (see [recipes.md](recipes.md)).
+- Not done from R7.2: turning a trace into a workflow with presses (a recipe cannot name a button by title), running workflows on a schedule or on events, failure policies beyond stop-or-continue.

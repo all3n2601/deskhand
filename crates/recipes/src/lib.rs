@@ -25,6 +25,7 @@
 //!    ([`safe_inline`]) before it is shown. A recipe from `./recipes` never takes the place of a built-in or
 //!    user recipe (see [`SearchPath`]).
 mod builtin;
+mod from_trace;
 mod recipe;
 mod run;
 mod search;
@@ -32,6 +33,7 @@ mod template;
 mod text;
 
 pub use builtin::builtin_recipes;
+pub use from_trace::{recipe_from_trace, Converted, FromTrace};
 pub use recipe::{
     Expanded, Param, ParamKind, Recipe, RecipeError, Step, MAX_FIELD_CHARS, MAX_FILE_BYTES,
     MAX_PARAMS, MAX_STEPS, MAX_VALUE_CHARS,

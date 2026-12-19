@@ -32,6 +32,7 @@ A recipe is not a language. It has no conditions, no loops and no way to call an
 | `deskhand recipe list` | every recipe on the search path, with where it came from. A file that does not load is listed as `BROKEN` with its first error; a recipe hidden by an earlier one of the same name is marked. `--json` for scripts. |
 | `deskhand recipe show <name>` | what the recipe is for, its parameters and rules, and its steps with the placeholders as written. |
 | `deskhand recipe validate <file>` | check a file by path (the only command that takes a path). Exit 1 and the reason if it is wrong. |
+| `deskhand recipe from-trace <trace> --name <name> [--app A] [--param name=text]... [--keep-ids] [--out file]` | turn a recording (see [replay.md](replay.md), `daemon --record`) into a recipe file, printed or written with `--out` (owner only, never over an existing file). See "From a recording" below. |
 | `deskhand recipe run <name> [--param k=v]... [--dry-run] [--trust-project-recipes] [--allow-quit]` | fill in the parameters and run the steps. `--dry-run` asks `run_steps` for its own plan and executes nothing. A recipe with a `quit_app` step (quitting can lose unsaved work; `replay` refuses it unless `--risky allow`) is not run without `--allow-quit`; a dry run needs no flag. |
 
 `--recipe-dir <dir>` (repeatable) adds directories at the front of the search path. `--json` works on `list`, `show` and `run`; `run --json` includes the `source` and `path` of the recipe it ran.
@@ -123,6 +124,24 @@ What this does not promise:
 - What is printed is made safe, not what is typed: a value goes where the recipe puts it, even if that is a terminal. The shipped recipes are for apps with no shell.
 - A parameter value is data, but it is still typed where the recipe types it: a recipe that types `{{text}}` into a terminal types whatever the value says. The recipes shipped here are for apps with no shell.
 - Menu titles, element roles and keys are written for one version of an app and a language; a recipe can stop working after an update or on another language's system. It fails with a normal `run_steps` error, nothing is retried.
+
+## From a recording
+
+```sh
+deskhand daemon --record ~/traces            # an agent (or you, through a client) does the task once
+deskhand recipe from-trace ~/traces/deskhand-<time>-<session>.jsonl --name my-note --param who="the text I typed" --out ~/.config/deskhand/recipes/my-note.toml
+deskhand recipe run my-note --param who="something else" --dry-run
+```
+
+The result is an ordinary recipe, checked by the same loader as every other (it is parsed before anything is printed), so what comes out is something `recipe run` accepts and the same gates apply. Nothing here touches an app.
+
+- **What becomes a step:** the actions that succeeded in the recording: `append_text`, `set_value`, `type_text`, `type_secret` (the secret's name only), `press_key`, `menu_action`, `undo`, `launch_app`, `activate_app`. A step that failed or was refused is left out and listed on stderr.
+- **How an element is named:** `append_text` and `set_value` find their target by its role in the last read the recording holds (and its title, when the role alone is not enough), only when that names exactly **one** element there. When it names several the command stops and says so: a recipe's `press` and `perform` can only take an `id`, which is a position in one old read and can aim at something else after the app changes. A `press` or `perform` is therefore refused too, and the message points at `deskhand replay`, which finds the element again by role, title and ancestors. `--keep-ids` writes the recorded ids anyway, and says so in the recipe's description and on stderr; check those steps with `--dry-run`.
+- **Parameters:** `--param name=text` makes the text `text` a parameter wherever the recording typed it (`append_text`, `set_value`, `type_text`), longest first, in one pass; its recorded value becomes the default, so `recipe run` with no `--param` repeats the recording. A text that appears nowhere is an error, not a parameter that changes nothing. Only typed text can be a parameter, as for any recipe.
+- **Refused:** a quit (also `cmd+q` and its spellings and a menu item that begins with Quit: neither `--allow-quit` nor the risky gate would see a keystroke or a menu path), a pointer action, a window step, a redacted trace, steps for more than one app, more than 20 steps, a trace of over 10,000 steps, an empty result, an app name with characters outside ASCII unless `--app` confirms it (a lookalike letter can name another app), and text that would not come back out of the recipe as it was typed (typed text that looks like a placeholder).
+- **A read that was only part of the app** (a dialog scoped it, or nodes were cut) never makes a role "unique": the run-time match takes the first one in whatever the app shows then. Closed menus, which every read folds, do not count as partial. The recording's last read of the app is what is used; an action that changed the window since (a menu, a new document) leaves it stale, which is another reason to run the result with `--dry-run` first.
+- **Privacy:** the recipe holds what was typed in the recording, a parameter's default included. Treat the file as private as the recording was.
+- **Checked live:** a scratch TextEdit session was recorded, converted and run again with another value (dry run, then for real). A real recording that touches several identical elements (a document window next to a few other text areas) is refused until you narrow it.
 
 ## The built-in recipes
 
