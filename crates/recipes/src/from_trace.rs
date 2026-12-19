@@ -59,7 +59,11 @@ fn esc(s: &str) -> String {
             '\n' => o.push_str("\\n"),
             '\t' => o.push_str("\\t"),
             '\r' => o.push_str("\\r"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => o.push_str(&format!("\\u{:04X}", c as u32)),
+            // every control and invisible format character (C0, DEL, C1, bidi, zero-width, separators) is written as an
+            // escape, so the file printed to a terminal can neither move the cursor nor reorder what a person reads
+            c if crate::is_hidden(c) => {
+                if (c as u32) <= 0xFFFF { o.push_str(&format!("\\u{:04X}", c as u32)) } else { o.push_str(&format!("\\U{:08X}", c as u32)) }
+            }
             c => o.push(c),
         }
     }
@@ -336,6 +340,16 @@ mod tests {
         let c = recipe_from_trace(&trace(r), &opts(&[])).unwrap();
         assert_eq!(c.recipe.steps.len(), 1, "text cannot add a step: {}", c.toml);
         assert_eq!(typed(&c, &[]), vec![nasty]);
+    }
+
+    #[test]
+    fn controls_and_invisible_characters_in_what_was_typed_are_escaped_in_the_file_and_survive_the_round_trip() {
+        let sneaky = "a\u{1b}[31mred\u{85}\u{202e}rtl\u{200b}zw\u{2028}ls\u{7f}del\u{e0041}tag";
+        let mut r = rec();
+        r.act("TextEdit", &Action::TypeText(sneaky.into())).unwrap();
+        let c = recipe_from_trace(&trace(r), &opts(&[])).unwrap();
+        assert!(c.toml.chars().all(|ch| !crate::is_hidden(ch) || ch == '\n'), "a hidden character reached the printed file: {:?}", c.toml);
+        assert_eq!(typed(&c, &[]), vec![sneaky]);
     }
 
     #[test]

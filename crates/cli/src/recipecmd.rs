@@ -231,7 +231,9 @@ fn from_trace(cli: &Cli, file: &str) -> Result<bool, String> {
     let made = deskhand_recipes::recipe_from_trace(
         &trace,
         &deskhand_recipes::FromTrace { name, app: cli.recipe_app.as_deref(), params: &cli.params, keep_ids: cli.keep_ids },
-    )?;
+    )
+    // the messages quote what the trace holds (ids, verbs, app names, codes): none of it reaches a terminal raw
+    .map_err(|e| safe_inline(&e))?;
     for n in &made.notes {
         eprintln!("note: {}", safe_inline(n));
     }
