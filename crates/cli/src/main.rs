@@ -7,6 +7,7 @@ mod exec;
 mod prompt;
 mod recipecmd;
 mod schedulecmd;
+mod triggercmd;
 mod viewcmd;
 mod fix;
 mod watch;
@@ -306,6 +307,13 @@ fn main() -> ExitCode {
         };
     }
 
+    if let Command::Trigger(c) = &cli.command {
+        return match triggercmd::run(&cli, c) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::from(1),
+            Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
+        };
+    }
     if matches!(cli.command, Command::Schedule(_) | Command::Scheduler) {
         return match schedulecmd::run(&cli) {
             Ok(true) => ExitCode::SUCCESS,

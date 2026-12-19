@@ -28,7 +28,11 @@ impl Daemon {
     fn write(&self, name: &str, text: &str) { std::fs::write(self.dir.join(format!("{name}.toml")), text).unwrap(); }
 
     fn cmd(&self, args: &[&str]) -> std::process::Output {
-        bin().args(args).arg("--socket").arg(&self.sock).arg("--schedule-dir").arg(&self.dir).output().unwrap()
+        let mut c = bin();
+        c.args(args).arg("--socket").arg(&self.sock).arg("--schedule-dir").arg(&self.dir);
+        // never the real ~/.config/deskhand/triggers
+        if args[0] == "scheduler" { c.arg("--trigger-dir").arg(self.dir.join("no-triggers-here")); }
+        c.output().unwrap()
     }
 
     fn log(&self) -> String { std::fs::read_to_string(self.dir.join(".state").join("schedule-log.jsonl")).unwrap_or_default() }
@@ -135,7 +139,7 @@ fn the_scheduler_does_not_run_at_start_and_only_one_runs_per_directory() {
     let d = Daemon::start("lock", &[]);
     d.write("nightly", APPEND);
     d.write("broken", "recipe = ");
-    let first = bin().args(["scheduler", "--for", "4", "--socket"]).arg(&d.sock).arg("--schedule-dir").arg(&d.dir).stderr(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let first = bin().args(["scheduler", "--for", "4", "--socket"]).arg(&d.sock).arg("--schedule-dir").arg(&d.dir).arg("--trigger-dir").arg(d.dir.join("no-triggers-here")).stderr(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     std::thread::sleep(Duration::from_millis(1200));
     let o = d.cmd(&["scheduler", "--for", "1"]);
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));

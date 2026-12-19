@@ -192,6 +192,50 @@ deskhand schedule resume nightly                    # after fixing what made it 
 
 **Checked:** the state machine, files and loop on the in-memory app, and the real binary against a `--fake` daemon: a run goes through the daemon's policy (`--deny` makes it `policy_blocked`), nothing runs at start, a paused schedule stays paused, one scheduler per directory. Live, on a scratch TextEdit through a real daemon (`--allow TextEdit --risky deny`): `schedule run` and a scheduled run of `textedit-new-document` (the scheduler's first run came 64 s after it started, `every = "1m"`), both logged, state files `0600`, the front app unchanged. Not run on a real app: a failing or retried run, and a long unattended run.
 
+## When something changes
+
+A trigger runs a recipe when an app changes. It is a small file, `~/.config/deskhand/triggers/<name>.toml` (or any directory, with `--trigger-dir`):
+
+```toml
+recipe = "textedit-append-text"
+watch = "Notes"              # the app whose changes are watched
+on = ["value_changed"]       # optional; value_changed, title_changed, window_created, focus_changed, element_destroyed. Default: any
+contains = "urgent"          # optional: text the change's value or title must contain, in any case
+cooldown = "30s"             # 5s to 1h, default 30s
+max_per_hour = 20            # 1 to 120, default 20
+on_failure = "pause"         # pause (default) | skip
+max_failures = 3             # skip only: failed runs in a row before it is paused (1 to 10)
+
+[params]
+text = "something urgent changed"
+```
+
+```sh
+deskhand trigger validate ~/.config/deskhand/triggers/urgent.toml
+deskhand trigger run urgent --daemon --dry-run      # what it would do, once, now
+deskhand scheduler --daemon                          # also serves every trigger (and every schedule)
+deskhand trigger list                                # running or paused, and why
+deskhand trigger resume urgent
+```
+
+`deskhand scheduler` is the one long-running command for both: it runs schedules when they are due and triggers when an app changes, through the daemon, so the daemon's `--allow`/`--deny`, `--risky`, budgets, taint guard, approvals and audit log apply to every automatic run. Which apps may be **watched** is the daemon's policy too (a trigger whose app is denied is not run and says so). `trigger run` is a manual run, logged as `manual`, and counts for nothing.
+
+**Rules that keep an automatic run from running away with the machine:**
+
+- **What changed never reaches the recipe.** A change's text comes from the watched app, so from whoever wrote it. The parameters are fixed in the file. An event can start a run; it cannot put a word into it, choose the recipe, or pick the app it acts in. The log keeps the *kind* of change, never its text, and no parameter.
+- **A trigger cannot trigger itself for long.** Events during a run and for `cooldown` after it are ignored, and events that queued up during a run are thrown away when it ends. If it still fires `max_per_hour` times in an hour it is **paused**, not slowed: that is almost surely a recipe feeding itself. Fix what it changes, then `trigger resume`.
+- **A recipe that acts in the app it watches needs a filter.** With neither `on` nor `contains`, its own typing is the event, so such a trigger is refused. (A filter makes a loop unlikely, not impossible; the cap catches the rest.)
+- **A failure stops it, as for a schedule.** `pause` pauses at the first failed run; `skip` pauses after `max_failures` in a row. There is **no retry**: the moment that started it has passed. A refusal is a failure. The person's stop (Escape twice) holds a run without counting. A paused trigger stays paused across restarts until `trigger resume`; a damaged state file means paused.
+- **Nothing is made up.** Only changes heard while the scheduler runs count. The scheduler stops (and says so) if the daemon connection closes, rather than sit deaf.
+- **No quitting, no project recipes, no unsafe directory**, exactly as for a schedule. The recipe and parameters are checked again before every run.
+- State and the log (`<trigger dir>/.state/trigger-log.jsonl`) are owner-only; a state that cannot be saved stops the scheduler.
+
+**What an event is:** the daemon's change events (`deskhand watch <app>` prints them): a value changed, a title changed, a window created, focus moved, an element destroyed. `value` is a tail snippet of the text and `title` an element's title; `contains` looks at those two only. How much a given app reports depends on the app and the platform; run `deskhand watch <app>` first to see what it says.
+
+**Checked:** the decision logic and files on the in-memory app, and the real binary against a `--fake` daemon (a matching change runs the recipe once through the daemon, a second inside the cooldown does not, a denied app is not watched, the log holds no event text). Live, on a scratch TextEdit through a real daemon (`--allow TextEdit --risky deny`): an unrelated change ran nothing, a change containing the filter ran `textedit-append-text` once (and the recipe's own typing was dropped as an echo), and a second matching change inside the cooldown ran nothing; the front app did not change. Not run live: a failing run, the hourly-cap pause, and an app other than TextEdit.
+
+**Not here yet:** passing anything from the event into the recipe (deliberately: see above), reloading trigger files without a restart, and triggers on a time of day.
+
 ## The built-in recipes
 
 Built into the binary from [`recipes/`](../recipes) (a project or user recipe of the same name wins). All are macOS apps that ship with the system and none types a secret or moves a window.

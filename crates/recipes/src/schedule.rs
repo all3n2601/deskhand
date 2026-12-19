@@ -157,23 +157,10 @@ impl Schedule {
         Ok(Schedule { name: name.to_string(), recipe: raw.recipe, params: raw.params, every, on_failure, retries, retry_delay, max_failures })
     }
 
-    /// Check the schedule against the recipe it names: the recipe has no `quit_app`, and the parameters fill it in
+    /// Check the schedule against the recipe it names: the recipe cannot quit an app, and the parameters fill it in
     /// (every required one given, none unknown, every value within the recipe's rules). Nothing is run.
     pub fn check(&self, recipe: &Recipe) -> Result<(), RecipeError> {
-        let wrap = |e: RecipeError| RecipeError::new(format!("schedule {}: {}", self.name, safe_inline(&e.to_string())));
-        let expanded = recipe.expand(&self.params).map_err(wrap)?;
-        // judged as it will run, parameters filled in: a menu path or key could name a quit
-        let quits = expanded.steps.iter().any(|s| {
-            let tool = s.get("tool").and_then(|v| v.as_str()).unwrap_or("");
-            tool == "quit_app"
-                || (tool == "press_key" && s.get("key").and_then(|v| v.as_str()).is_some_and(crate::from_trace::quits))
-                || (tool == "menu_action"
-                    && s.get("path").and_then(|v| v.as_array()).and_then(|p| p.last()).and_then(|v| v.as_str()).is_some_and(|l| l.trim_start().to_lowercase().starts_with("quit")))
-        });
-        if quits {
-            return fail(format!("schedule {}: recipe {} can quit an app (a quit_app step, a cmd+q key or a Quit menu item), which can lose unsaved work, so it is not run unattended", self.name, safe_inline(&recipe.name)));
-        }
-        Ok(())
+        check_unattended("schedule", &self.name, recipe, &self.params)
     }
 
     /// A one-line description for a listing.
@@ -185,6 +172,23 @@ impl Schedule {
         };
         format!("{} every {}s ({policy})", safe_inline(&self.recipe), self.every.as_secs())
     }
+}
+
+/// What an unattended run needs of a recipe (a schedule or a trigger): the parameters fill it in, and it cannot quit
+/// an app. Judged as it will run, parameters filled in: a menu path or a key could name a quit.
+pub fn check_unattended(what: &str, name: &str, recipe: &Recipe, params: &BTreeMap<String, String>) -> Result<(), RecipeError> {
+    let expanded = recipe.expand(params).map_err(|e| RecipeError::new(format!("{what} {name}: {}", safe_inline(&e.to_string()))))?;
+    let quits = expanded.steps.iter().any(|s| {
+        let tool = s.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+        tool == "quit_app"
+            || (tool == "press_key" && s.get("key").and_then(|v| v.as_str()).is_some_and(crate::from_trace::quits))
+            || (tool == "menu_action"
+                && s.get("path").and_then(|v| v.as_array()).and_then(|p| p.last()).and_then(|v| v.as_str()).is_some_and(|l| l.trim_start().to_lowercase().starts_with("quit")))
+    });
+    if quits {
+        return fail(format!("{what} {name}: recipe {} can quit an app (a quit_app step, a cmd+q key or a Quit menu item), which can lose unsaved work, so it is not run unattended", safe_inline(&recipe.name)));
+    }
+    Ok(())
 }
 
 /// What one attempt came to.

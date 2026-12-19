@@ -26,6 +26,15 @@ pub enum ScheduleCmd {
     Resume(String),
 }
 
+/// `trigger list|validate <file>|run <name>|resume <name>`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerCmd {
+    List,
+    Validate(String),
+    Run(String),
+    Resume(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Daemon,
@@ -42,6 +51,8 @@ pub enum Command {
     Recipe(RecipeCmd),
     /// `schedule list|validate|run|resume`: recipes on a timer, with failure policies (see docs/recipes.md).
     Schedule(ScheduleCmd),
+    /// `trigger list|validate|run|resume`: recipes started by a change in an app (see docs/recipes.md).
+    Trigger(TriggerCmd),
     /// `scheduler [--for SECONDS]`: run every schedule when it is due, through a daemon.
     Scheduler,
     /// `view <trace.jsonl|audit.jsonl> [--out file.html] [--include-text]`
@@ -106,6 +117,8 @@ pub struct Cli {
     pub for_secs: Option<u64>,
     /// `schedule` and `scheduler`: the directory of schedule files (default `~/.config/deskhand/schedules`).
     pub schedule_dir: Option<String>,
+    /// `trigger` and `scheduler`: the directory of trigger files (default `~/.config/deskhand/triggers`).
+    pub trigger_dir: Option<String>,
     /// `eval`: write each run's trace into this directory.
     pub traces: Option<String>,
     /// `daemon`: also accept browser extensions on the bridge socket.
@@ -257,7 +270,8 @@ USAGE:
   deskhand recipe from-trace <trace.jsonl> --name <name> [--app A] [--param name=text]... [--keep-ids] [--out file]
   deskhand recipe run <name> [--param k=v]... [--dry-run] [--trust-project-recipes] [--allow-quit] [--recipe-dir <dir>]... [--allow ..] [--risky deny] [--daemon]
   deskhand schedule list | validate <file> | run <name> [--dry-run] | resume <name>   [--schedule-dir <dir>] [--recipe-dir <dir>]... [--json]
-  deskhand scheduler (--daemon | --socket <path>) [--for SECONDS] [--schedule-dir <dir>] [--recipe-dir <dir>]...
+  deskhand trigger list | validate <file> | run <name> [--dry-run] | resume <name>   [--trigger-dir <dir>] [--recipe-dir <dir>]... [--json]
+  deskhand scheduler (--daemon | --socket <path>) [--for SECONDS] [--schedule-dir <dir>] [--trigger-dir <dir>] [--recipe-dir <dir>]...
   deskhand eval [--json] [--traces <dir>]
   deskhand replay <trace.jsonl> [--live] [--allow-coordinates] [--dry-run] [--verify] [--no-stop-on-diverge] [--speed N] [--json] [--html out.html]
                   [--allow a,b] [--deny a,b] [--risky deny] [--max-actions-per-minute N] [--taint-guard enforce]
@@ -329,6 +343,9 @@ OPTIONS:
   --schedule-dir d schedule, scheduler: the directory of schedule files (default ~/.config/deskhand/schedules); state and the log
                    are kept in <d>/.state. A schedule runs a recipe every so often through a daemon, never at start-up, never
                    to catch up, never a recipe that quits an app or one from ./recipes; see docs/recipes.md
+  --trigger-dir d  trigger, scheduler: the directory of trigger files (default ~/.config/deskhand/triggers). A trigger runs a
+                   recipe when an app changes (what changed never reaches the recipe), at most max_per_hour times, then it is
+                   paused; see docs/recipes.md
   --dry-run        recipe run: say what each step would do (through run_steps' own dry run) and run nothing
   --recipe-dir d   recipe: search this directory first (repeatable), then ~/.config/deskhand/recipes, the recipes
                    built into the binary, and last ./recipes. A ./recipes file may not take the name of a built-in or
@@ -415,6 +432,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut count = None;
     let mut for_secs = None;
     let mut schedule_dir: Option<String> = None;
+    let mut trigger_dir: Option<String> = None;
     let mut traces = None;
     let mut browser_bridge = false;
     let mut browser = None;
@@ -585,6 +603,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--name" => recipe_name = Some(it.next().ok_or("--name needs a value")?.clone()),
             "--app" => recipe_app = Some(it.next().ok_or("--app needs a value")?.clone()),
             "--keep-ids" => keep_ids = true,
+            "--trigger-dir" => trigger_dir = Some(it.next().ok_or("--trigger-dir needs a directory")?.clone()),
             "--schedule-dir" => schedule_dir = Some(it.next().ok_or("--schedule-dir needs a directory")?.clone()),
             "--out" => out = Some(it.next().ok_or("--out needs a value")?.clone()),
             "--include-text" => include_text = true,
@@ -658,7 +677,14 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             Some("resume") if pos.len() == 3 => Command::Schedule(ScheduleCmd::Resume(pos[2].clone())),
             _ => return Err("usage: deskhand schedule list | validate <file> | run <name> [--dry-run] | resume <name> [--schedule-dir <dir>] [--recipe-dir <dir>]...".into()),
         },
-        Some("scheduler") => { need(1, "deskhand scheduler (--daemon | --socket <path>) [--for SECONDS] [--schedule-dir <dir>] [--recipe-dir <dir>]...")?; Command::Scheduler }
+        Some("trigger") => match pos.get(1).map(String::as_str) {
+            Some("list") if pos.len() == 2 => Command::Trigger(TriggerCmd::List),
+            Some("validate") if pos.len() == 3 => Command::Trigger(TriggerCmd::Validate(pos[2].clone())),
+            Some("run") if pos.len() == 3 => Command::Trigger(TriggerCmd::Run(pos[2].clone())),
+            Some("resume") if pos.len() == 3 => Command::Trigger(TriggerCmd::Resume(pos[2].clone())),
+            _ => return Err("usage: deskhand trigger list | validate <file> | run <name> [--dry-run] | resume <name> [--trigger-dir <dir>] [--recipe-dir <dir>]...".into()),
+        },
+        Some("scheduler") => { need(1, "deskhand scheduler (--daemon | --socket <path>) [--for SECONDS] [--schedule-dir <dir>] [--trigger-dir <dir>] [--recipe-dir <dir>]...")?; Command::Scheduler }
         Some("doctor") => { need(1, "deskhand doctor [--fix]")?; Command::Doctor { fix } }
         Some("resume") => { need(1, "deskhand resume (--daemon | --socket <path>)")?; Command::Resume }
         Some("approvals") => {
@@ -706,17 +732,19 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     }
     // ---- r7.2 replay ----
     let recipe_run = matches!(command, Command::Recipe(RecipeCmd::Run(_)));
-    let schedule_run = matches!(command, Command::Schedule(ScheduleCmd::Run(_)));
+    let schedule_run = matches!(command, Command::Schedule(ScheduleCmd::Run(_)) | Command::Trigger(TriggerCmd::Run(_)));
     if dry_run && !replays && !recipe_run && !schedule_run {
-        return Err("--dry-run only applies to `replay`, `recipe run` and `schedule run`".into());
+        return Err("--dry-run only applies to `replay`, `recipe run`, `schedule run` and `trigger run`".into());
     }
-    let scheduling = matches!(command, Command::Schedule(_) | Command::Scheduler);
-    if schedule_dir.is_some() && !scheduling {
+    if schedule_dir.is_some() && !matches!(command, Command::Schedule(_) | Command::Scheduler) {
         return Err("--schedule-dir only applies to `schedule` and `scheduler`".into());
     }
+    if trigger_dir.is_some() && !matches!(command, Command::Trigger(_) | Command::Scheduler) {
+        return Err("--trigger-dir only applies to `trigger` and `scheduler`".into());
+    }
     // an unattended run goes through a daemon, so its policy, gates and audit log apply: there is no in-process way to schedule
-    if matches!(command, Command::Scheduler | Command::Schedule(ScheduleCmd::Run(_))) && !(daemon || socket.is_some()) {
-        return Err("`scheduler` and `schedule run` run recipes through a daemon, so its policy, gates and audit log apply: pass --daemon or --socket <path>".into());
+    if matches!(command, Command::Scheduler | Command::Schedule(ScheduleCmd::Run(_)) | Command::Trigger(TriggerCmd::Run(_))) && !(daemon || socket.is_some()) {
+        return Err("`scheduler`, `schedule run` and `trigger run` run recipes through a daemon, so its policy, gates and audit log apply: pass --daemon or --socket <path>".into());
     }
     if for_secs.is_some() && command == Command::Scheduler && for_secs == Some(0) {
         return Err("--for needs at least 1 second".into());
@@ -791,8 +819,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_quit && !matches!(command, Command::Recipe(RecipeCmd::Run(_))) {
         return Err("--allow-quit only applies to `recipe run`".into());
     }
-    if !recipe_dirs.is_empty() && !matches!(command, Command::Recipe(_) | Command::Schedule(_) | Command::Scheduler) {
-        return Err("--recipe-dir only applies to `recipe`, `schedule` and `scheduler`".into());
+    if !recipe_dirs.is_empty() && !matches!(command, Command::Recipe(_) | Command::Schedule(_) | Command::Trigger(_) | Command::Scheduler) {
+        return Err("--recipe-dir only applies to `recipe`, `schedule`, `trigger` and `scheduler`".into());
     }
     // ---- r4.2 approvals ----
     if yes && !matches!(command, Command::Approvals { op: ApprovalsOp::Approve(_) }) {
@@ -850,7 +878,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, schedule_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, schedule_dir, trigger_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty() || !cli.ask.is_empty() || cli.policy_file.is_some() || cli.approval_ttl_ms.is_some()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny/--ask/--policy-file to `deskhand daemon`".into());
     }
@@ -1070,6 +1098,23 @@ mod tests {
         for bad in ["approvals", "approvals list", "approvals --watch", "approvals approve --daemon", "approvals approve a b --daemon", "approvals nope --daemon", "approvals list extra --daemon", "approvals approve x --watch --daemon", "approvals list --count 2 --daemon", "tree X --watch --daemon"] {
             assert!(p(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn trigger_commands_parse_and_their_flags_belong_to_them() {
+        let a = |v: &[&str]| parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(matches!(a(&["trigger", "list"]).unwrap().command, Command::Trigger(TriggerCmd::List)));
+        assert!(matches!(a(&["trigger", "validate", "f.toml", "--trigger-dir", "d"]).unwrap().command, Command::Trigger(TriggerCmd::Validate(_))));
+        assert!(matches!(a(&["trigger", "resume", "n"]).unwrap().command, Command::Trigger(TriggerCmd::Resume(_))));
+        assert!(a(&["trigger"]).is_err() && a(&["trigger", "run"]).is_err() && a(&["trigger", "frob"]).is_err());
+        assert!(a(&["trigger", "run", "n"]).unwrap_err().contains("daemon"));
+        assert!(a(&["trigger", "run", "n", "--daemon", "--dry-run"]).unwrap().dry_run);
+        assert!(a(&["trigger", "list", "--dry-run"]).is_err());
+        let c = a(&["scheduler", "--daemon", "--trigger-dir", "t", "--schedule-dir", "s"]).unwrap();
+        assert_eq!((c.trigger_dir.as_deref(), c.schedule_dir.as_deref()), (Some("t"), Some("s")));
+        assert!(a(&["schedule", "list", "--trigger-dir", "t"]).is_err() && a(&["trigger", "list", "--schedule-dir", "s"]).is_err());
+        assert!(a(&["trigger", "list", "--recipe-dir", "r"]).is_ok());
+        assert!(a(&["recipe", "list", "--trigger-dir", "t"]).is_err());
     }
 
     #[test]

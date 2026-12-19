@@ -6,8 +6,8 @@
 //! `<schedule dir>/.state`, owner-only.
 use crate::args::{Cli, Command, ScheduleCmd};
 use deskhand_recipes::{
-    classify, run as run_recipe, safe_inline, valid_schedule_name, Next, Outcome, Persisted, Recipe, Schedule,
-    SearchPath, Source, State, MAX_SCHEDULE_BYTES,
+    classify, run as run_recipe, safe_inline, valid_schedule_name, Next, Outcome, Persisted, Recipe, RecipeError,
+    Schedule, SearchPath, Source, State, MAX_SCHEDULE_BYTES,
 };
 use deskhand_rpc::Client;
 use serde_json::{json, Value};
@@ -19,9 +19,9 @@ const LOG_FILE: &str = "schedule-log.jsonl";
 const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
 /// Never more schedules than this: each is a file the person wrote by hand.
 const MAX_SCHEDULES: usize = 200;
-const TICK: Duration = Duration::from_millis(500);
+pub(crate) const TICK: Duration = Duration::from_millis(500);
 
-fn home() -> Option<PathBuf> {
+pub(crate) fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|h| !h.is_empty()).map(PathBuf::from)
 }
 
@@ -35,7 +35,7 @@ fn schedule_dir(cli: &Cli) -> Result<PathBuf, String> {
 }
 
 /// A schedule never runs a project recipe (`./recipes` is whatever directory the scheduler happened to start in).
-fn recipe_search(cli: &Cli) -> SearchPath {
+pub(crate) fn recipe_search(cli: &Cli) -> SearchPath {
     SearchPath::new(
         cli.recipe_dirs.iter().map(PathBuf::from).collect(),
         None,
@@ -44,11 +44,11 @@ fn recipe_search(cli: &Cli) -> SearchPath {
     )
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-fn private_dir(p: &Path) -> std::io::Result<()> {
+pub(crate) fn private_dir(p: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(p)?;
     #[cfg(unix)]
     {
@@ -58,7 +58,7 @@ fn private_dir(p: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn private_file(o: &mut std::fs::OpenOptions) {
+pub(crate) fn private_file(o: &mut std::fs::OpenOptions) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -68,32 +68,38 @@ fn private_file(o: &mut std::fs::OpenOptions) {
     let _ = o;
 }
 
-/// The files in a schedule directory: its state and log.
-struct Store {
-    dir: PathBuf,
+/// The files in a schedule (or trigger) directory: its state and log.
+pub(crate) struct Store {
+    pub(crate) dir: PathBuf,
+    /// `schedule` or `trigger`: what its messages call things.
+    kind: &'static str,
+    log_file: &'static str,
 }
 
 impl Store {
-    fn state_dir(&self) -> PathBuf { self.dir.join(".state") }
+    pub(crate) fn schedules(dir: PathBuf) -> Store { Store { dir, kind: "schedule", log_file: LOG_FILE } }
+    pub(crate) fn triggers(dir: PathBuf) -> Store { Store { dir, kind: "trigger", log_file: "trigger-log.jsonl" } }
 
-    fn ensure(&self) -> Result<(), String> {
+    pub(crate) fn state_dir(&self) -> PathBuf { self.dir.join(".state") }
+
+    pub(crate) fn ensure(&self) -> Result<(), String> {
         private_dir(&self.state_dir()).map_err(|e| format!("cannot make {}: {e}", self.state_dir().display()))
     }
 
     /// Missing: a schedule never run. Unreadable or not understood: paused, so a damaged file never means "run".
-    fn load_state(&self, name: &str) -> Persisted {
+    pub(crate) fn load_state(&self, name: &str) -> Persisted {
         let path = self.state_dir().join(format!("{name}.json"));
         match std::fs::read_to_string(&path) {
             Ok(t) => serde_json::from_str(&t).unwrap_or_else(|_| Persisted {
                 failures: 0,
-                paused: Some(format!("its state file {} is damaged; `deskhand schedule resume {name}` starts it afresh", safe_inline(&path.display().to_string()))),
+                paused: Some(format!("its state file {} is damaged; `deskhand {} resume {name}` starts it afresh", safe_inline(&path.display().to_string()), self.kind)),
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Persisted::default(),
-            Err(e) => Persisted { failures: 0, paused: Some(format!("its state file cannot be read ({e}); `deskhand schedule resume {name}` starts it afresh")) },
+            Err(e) => Persisted { failures: 0, paused: Some(format!("its state file cannot be read ({e}); `deskhand {} resume {name}` starts it afresh", self.kind)) },
         }
     }
 
-    fn save_state(&self, name: &str, p: &Persisted) -> Result<(), String> {
+    pub(crate) fn save_state(&self, name: &str, p: &Persisted) -> Result<(), String> {
         self.ensure()?;
         let path = self.state_dir().join(format!("{name}.json"));
         let tmp = self.state_dir().join(format!("{name}.json.tmp{}", std::process::id()));
@@ -106,13 +112,13 @@ impl Store {
         std::fs::rename(&tmp, &path).map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
 
-    fn log(&self, line: &Value) {
+    pub(crate) fn log(&self, line: &Value) {
         if self.ensure().is_err() {
             return;
         }
-        let path = self.state_dir().join(LOG_FILE);
+        let path = self.state_dir().join(self.log_file);
         if std::fs::metadata(&path).map(|m| m.len() > MAX_LOG_BYTES).unwrap_or(false) {
-            let _ = std::fs::rename(&path, self.state_dir().join(format!("{LOG_FILE}.1")));
+            let _ = std::fs::rename(&path, self.state_dir().join(format!("{}.1", self.log_file)));
         }
         let mut o = std::fs::OpenOptions::new();
         o.append(true).create(true);
@@ -124,7 +130,7 @@ impl Store {
 }
 
 /// Read one schedule file: a regular file (not a link), at most 16 KiB.
-fn read_schedule_file(path: &Path) -> Result<String, String> {
+pub(crate) fn read_schedule_file(path: &Path) -> Result<String, String> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
@@ -137,7 +143,7 @@ fn read_schedule_file(path: &Path) -> Result<String, String> {
 
 /// Every `*.toml` in the directory: its name and what came of reading it. Sorted by name.
 /// A schedule is a standing instruction to act on this machine: nobody but the owner may be able to add one.
-fn owner_only_writable(dir: &Path) -> Result<(), String> {
+pub(crate) fn owner_only_writable(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -152,11 +158,16 @@ fn owner_only_writable(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-type Loaded = Vec<(String, Result<Schedule, String>)>;
+pub(crate) type Loaded<T> = Vec<(String, Result<T, String>)>;
 
-fn load_schedules(dir: &Path) -> Result<Loaded, String> {
+fn load_schedules(dir: &Path) -> Result<Loaded<Schedule>, String> {
+    load_dir(dir, "schedule", &|n, t| Schedule::parse(n, t))
+}
+
+/// Every `*.toml` in the directory: its name and what came of reading it. Sorted by name.
+pub(crate) fn load_dir<T>(dir: &Path, kind: &str, parse: &dyn Fn(&str, &str) -> Result<T, RecipeError>) -> Result<Loaded<T>, String> {
     owner_only_writable(dir)?;
-    let rd = std::fs::read_dir(dir).map_err(|e| format!("cannot read the schedule directory {}: {e} (make it and put a <name>.toml in it; see docs/recipes.md)", dir.display()))?;
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("cannot read the {kind} directory {}: {e} (make it and put a <name>.toml in it; see docs/recipes.md)", dir.display()))?;
     let mut out = vec![];
     for e in rd.flatten() {
         let path = e.path();
@@ -166,42 +177,57 @@ fn load_schedules(dir: &Path) -> Result<Loaded, String> {
         let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let shown = safe_inline(&stem);
         let r = if !valid_schedule_name(&stem) {
-            Err(format!("{shown}.toml: not a schedule name (lowercase letters, digits, - and _)"))
+            Err(format!("{shown}.toml: not a {kind} name (lowercase letters, digits, - and _)"))
         } else {
-            read_schedule_file(&path).and_then(|t| Schedule::parse(&stem, &t).map_err(|e| e.to_string()))
+            read_schedule_file(&path).and_then(|t| parse(&stem, &t).map_err(|e| e.to_string()))
         };
         out.push((shown, r));
         if out.len() > MAX_SCHEDULES {
-            return Err(format!("more than {MAX_SCHEDULES} schedule files in {}", dir.display()));
+            return Err(format!("more than {MAX_SCHEDULES} {kind} files in {}", dir.display()));
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
 }
 
-/// The recipe a schedule names, read afresh (so an edit counts) and checked against the schedule.
-fn resolve(cli: &Cli, s: &Schedule) -> Result<Recipe, String> {
-    let found = recipe_search(cli).find(&s.recipe).map_err(|e| e.to_string())?;
+/// The recipe a schedule (or trigger) names, read afresh (so an edit counts) and checked against it. Never a project recipe.
+pub(crate) fn resolve_with(cli: &Cli, recipe: &str, check: &dyn Fn(&Recipe) -> Result<(), RecipeError>) -> Result<Recipe, String> {
+    let found = recipe_search(cli).find(recipe).map_err(|e| e.to_string())?;
     debug_assert!(found.source != Source::Project);
-    s.check(&found.recipe).map_err(|e| e.to_string())?;
+    check(&found.recipe).map_err(|e| e.to_string())?;
     Ok(found.recipe)
 }
 
+fn resolve(cli: &Cli, s: &Schedule) -> Result<Recipe, String> {
+    resolve_with(cli, &s.recipe, &|r| s.check(r))
+}
+
 /// One attempt: connect, run the recipe, read what it said.
-fn attempt(cli: &Cli, s: &Schedule, dry_run: bool) -> (Outcome, String) {
+pub(crate) fn attempt_recipe(
+    cli: &Cli,
+    who: &str,
+    recipe: &str,
+    params: &std::collections::BTreeMap<String, String>,
+    check: &dyn Fn(&Recipe) -> Result<(), RecipeError>,
+    dry_run: bool,
+) -> (Outcome, String) {
     let bad = |code: &str, detail: String| (Outcome::Failed { code: code.into(), retryable: false, detail: safe_inline(&detail.chars().take(200).collect::<String>()) }, String::new());
-    let recipe = match resolve(cli, s) {
+    let recipe = match resolve_with(cli, recipe, check) {
         Ok(r) => r,
         Err(e) => return bad("invalid_recipe", e),
     };
-    let mut c = match Client::connect_named(&crate::socket_path(cli), &format!("schedule-{}", s.name)) {
+    let mut c = match Client::connect_named(&crate::socket_path(cli), who) {
         Ok(c) => c,
         Err(code) => return bad("unavailable", format!("{code}: is `deskhand daemon` running at {}?", crate::socket_path(cli).display())),
     };
-    match run_recipe(&mut c, &recipe, &s.params, dry_run) {
+    match run_recipe(&mut c, &recipe, params, dry_run) {
         Ok(r) => (classify(&r.text, r.is_error), r.text),
         Err(e) => bad("invalid_recipe", e.to_string()),
     }
+}
+
+fn attempt(cli: &Cli, s: &Schedule, dry_run: bool) -> (Outcome, String) {
+    attempt_recipe(cli, &format!("schedule-{}", s.name), &s.recipe, &s.params, &|r| s.check(r), dry_run)
 }
 
 pub fn run(cli: &Cli) -> Result<bool, String> {
@@ -217,15 +243,15 @@ pub fn run(cli: &Cli) -> Result<bool, String> {
 
 fn list(cli: &Cli) -> Result<bool, String> {
     let dir = schedule_dir(cli)?;
-    let store = Store { dir: dir.clone() };
+    let store = Store::schedules(dir.clone());
     let all = load_schedules(&dir)?;
     if cli.json {
-        let rows: Vec<Value> = all.iter().map(|(n, r)| match r {
+        let rows: Vec<Value> = all.iter().map(|(n, r)| match r.clone().and_then(|s| resolve(cli, &s).map(|_| s)) {
             Ok(s) => {
                 let st = store.load_state(&s.name);
                 json!({"name": n, "recipe": s.recipe, "every_secs": s.every.as_secs(), "on_failure": s.on_failure, "paused": st.paused, "failures": st.failures})
             }
-            Err(e) => json!({"name": n, "problem": safe_inline(e)}),
+            Err(e) => json!({"name": n, "problem": safe_inline(&e)}),
         }).collect();
         println!("{}", Value::Array(rows));
         return Ok(true);
@@ -235,8 +261,8 @@ fn list(cli: &Cli) -> Result<bool, String> {
         return Ok(true);
     }
     let w = all.iter().map(|(n, _)| n.len()).max().unwrap_or(0);
-    for (n, r) in &all {
-        match r {
+    for (n, r) in all {
+        match r.and_then(|s| resolve(cli, &s).map(|_| s)) {
             Ok(s) => {
                 let st = store.load_state(&s.name);
                 let status = match &st.paused { Some(why) => format!("PAUSED: {}", safe_inline(why)), None => "running".to_string() };
@@ -264,7 +290,7 @@ fn load_one(cli: &Cli, name: &str) -> Result<(Store, Schedule), String> {
     let dir = schedule_dir(cli)?;
     owner_only_writable(&dir)?;
     let s = Schedule::parse(name, &read_schedule_file(&dir.join(format!("{name}.toml")))?).map_err(|e| e.to_string())?;
-    Ok((Store { dir }, s))
+    Ok((Store::schedules(dir), s))
 }
 
 /// One run now, through the daemon, as the scheduler would make it. It is not counted: a hand-made run neither
@@ -291,7 +317,7 @@ fn resume(cli: &Cli, name: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-fn describe(o: &Outcome) -> String {
+pub(crate) fn describe(o: &Outcome) -> String {
     match o {
         Outcome::Ok => "ok".into(),
         Outcome::Held => "held: the person's stop (Escape twice) is in force; nothing was run".into(),
@@ -312,43 +338,60 @@ fn log_line(s: &Schedule, kind: &str, attempt: u32, o: &Outcome, next: Option<&N
            "next": next.map(|n| match n { Next::Done => "done".into(), Next::Held => "held".into(), Next::Retry { attempt } => format!("retry {attempt}"), Next::Failed => "failed".into(), Next::Paused(_) => "paused".into() })})
 }
 
-fn scheduler(cli: &Cli) -> Result<bool, String> {
-    let dir = schedule_dir(cli)?;
-    let store = Store { dir: dir.clone() };
+/// One scheduler per directory: two would run everything twice. The lock is held as long as the file is kept open.
+fn lock_dir(store: &Store) -> Result<std::fs::File, String> {
     store.ensure()?;
-    // one scheduler per directory: two would run everything twice
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create(true).truncate(false);
     private_file(&mut o);
     let lock = o.open(store.state_dir().join("scheduler.lock")).map_err(|e| format!("cannot open the lock file: {e}"))?;
     match lock.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Err(format!("another `deskhand scheduler` is already running for {}", dir.display())),
-        Err(std::fs::TryLockError::Error(e)) => return Err(format!("cannot lock the scheduler: {e}")),
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!("another `deskhand scheduler` is already running for {}", store.dir.display())),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("cannot lock the scheduler: {e}")),
+    }
+}
+
+fn scheduler(cli: &Cli) -> Result<bool, String> {
+    let sstore = Store::schedules(schedule_dir(cli)?);
+    let tstore = Store::triggers(crate::triggercmd::trigger_dir(cli)?);
+    // either directory may be missing, not both: someone who only wants triggers has no schedules
+    let (have_s, have_t) = (sstore.dir.is_dir(), tstore.dir.is_dir());
+    if !have_s && !have_t {
+        return Err(format!("neither {} nor {} exists: make one and put a <name>.toml in it (see docs/recipes.md)", sstore.dir.display(), tstore.dir.display()));
+    }
+    let mut _locks = vec![];
+    for (have, store) in [(have_s, &sstore), (have_t, &tstore)] {
+        if have {
+            _locks.push(lock_dir(store)?);
+        }
     }
 
     let start = Instant::now();
     let ms = |t: Instant| t.duration_since(start).as_millis() as u64;
     let mut active: Vec<(Schedule, State)> = vec![];
-    for (n, r) in load_schedules(&dir)? {
-        match r.and_then(|s| resolve(cli, &s).map(|_| s)) {
-            Ok(s) => {
-                let st = State::start(&s, store.load_state(&s.name), 0);
-                active.push((s, st));
-            }
-            Err(e) => {
-                eprintln!("schedule {n}: not run: {}", safe_inline(e.lines().next().unwrap_or("")));
-                store.log(&json!({"ts_ms": now_ms(), "schedule": n, "outcome": "invalid", "detail": "not usable; `deskhand schedule list` and `deskhand schedule validate` say why"}));
+    if have_s {
+        for (n, r) in load_schedules(&sstore.dir)? {
+            match r.and_then(|s| resolve(cli, &s).map(|_| s)) {
+                Ok(s) => {
+                    let st = State::start(&s, sstore.load_state(&s.name), 0);
+                    active.push((s, st));
+                }
+                Err(e) => {
+                    eprintln!("schedule {n}: not run: {}", safe_inline(e.lines().next().unwrap_or("")));
+                    sstore.log(&json!({"ts_ms": now_ms(), "schedule": n, "outcome": "invalid", "detail": "not usable; `deskhand schedule list` and `deskhand schedule validate` say why"}));
+                }
             }
         }
     }
-    if active.is_empty() {
-        return Err(format!("no usable schedules in {} (`deskhand schedule list` says what is wrong with each)", dir.display()));
+    let mut triggers = if have_t { crate::triggercmd::Triggers::setup(cli, &tstore)? } else { crate::triggercmd::Triggers::none() };
+    if active.is_empty() && triggers.len() == 0 {
+        return Err(format!("nothing usable in {} or {} (`deskhand schedule list` and `deskhand trigger list` say what is wrong with each)", sstore.dir.display(), tstore.dir.display()));
     }
     for (s, st) in &active {
         eprintln!("schedule {}: {}{}", s.name, s.summary(), st.saved.paused.as_deref().map(|w| format!(" (PAUSED: {})", safe_inline(w))).unwrap_or_default());
     }
-    eprintln!("scheduler: {} schedule(s); the first run of each is its `every` from now; Ctrl-C stops it", active.len());
+    eprintln!("scheduler: {} schedule(s) (the first run of each is its `every` from now) and {} trigger(s) (nothing is made up for changes that happened before now); Ctrl-C stops it", active.len(), triggers.len());
     let end = match cli.for_secs {
         Some(s) => Some(start.checked_add(Duration::from_secs(s)).ok_or("--for is too large")?),
         None => None,
@@ -358,13 +401,14 @@ fn scheduler(cli: &Cli) -> Result<bool, String> {
         if end.is_some_and(|e| Instant::now() >= e) {
             return Ok(true);
         }
-        // a paused schedule is looked at on disk every couple of seconds: `schedule resume` is how it restarts
+        // a paused schedule or trigger is looked at on disk every couple of seconds: `resume` is how it restarts
         let poll = last_poll.elapsed() >= Duration::from_secs(2);
         if poll {
             last_poll = Instant::now();
         }
-        tick(&store, &mut active, &|| ms(Instant::now()), poll, &mut |s| attempt(cli, s, false).0, &mut |l| println!("{l}"))?;
-        std::thread::sleep(TICK);
+        tick(&sstore, &mut active, &|| ms(Instant::now()), poll, &mut |s| attempt(cli, s, false).0, &mut |l| println!("{l}"))?;
+        // waits up to a tick for a change in a watched app (or just sleeps one)
+        triggers.pump(cli, &tstore, &|| ms(Instant::now()), poll, &mut |l| println!("{l}"))?;
     }
 }
 
@@ -437,7 +481,7 @@ mod tests {
     #[test]
     fn a_due_schedule_runs_and_a_failure_is_kept_on_disk() {
         let dir = tmp("a");
-        let store = Store { dir: dir.clone() };
+        let store = Store::schedules(dir.clone());
         let s = sched("on_failure = \"skip\"\nmax_failures = 2\n");
         let mut active = vec![(s.clone(), State::start(&s, Persisted::default(), 0))];
         let now = Cell::new(0u64);
@@ -471,7 +515,7 @@ mod tests {
     #[test]
     fn resume_on_disk_restarts_a_paused_schedule_with_a_full_wait() {
         let dir = tmp("b");
-        let store = Store { dir };
+        let store = Store::schedules(dir);
         let s = sched("");
         let mut active = vec![(s.clone(), State::start(&s, Persisted::default(), 0))];
         let now = Cell::new(HOUR);
@@ -494,7 +538,7 @@ mod tests {
     #[test]
     fn a_retry_runs_again_after_the_delay_and_is_logged_without_params() {
         let dir = tmp("c");
-        let store = Store { dir: dir.clone() };
+        let store = Store::schedules(dir.clone());
         let s = Schedule::parse("nightly", "recipe = \"textedit-append-text\"\nevery = \"1h\"\non_failure = \"retry\"\nretry_delay = \"10s\"\n[params]\ntext = \"SECRET-PARAM-VALUE\"\n").unwrap();
         let mut active = vec![(s.clone(), State::start(&s, Persisted::default(), 0))];
         let now = Cell::new(HOUR);
@@ -516,7 +560,7 @@ mod tests {
     #[test]
     fn a_damaged_state_file_means_paused_not_run() {
         let dir = tmp("d");
-        let store = Store { dir: dir.clone() };
+        let store = Store::schedules(dir.clone());
         store.ensure().unwrap();
         std::fs::write(dir.join(".state").join("nightly.json"), "{not json").unwrap();
         let st = store.load_state("nightly");
@@ -530,7 +574,7 @@ mod tests {
     fn state_is_kept_private_and_a_state_that_cannot_be_saved_stops_the_scheduler() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tmp("e");
-        let store = Store { dir: dir.clone() };
+        let store = Store::schedules(dir.clone());
         store.save_state("nightly", &Persisted::default()).unwrap();
         assert_eq!(std::fs::metadata(dir.join(".state")).unwrap().permissions().mode() & 0o777, 0o700);
         assert_eq!(std::fs::metadata(dir.join(".state").join("nightly.json")).unwrap().permissions().mode() & 0o777, 0o600);
@@ -545,7 +589,7 @@ mod tests {
 
     #[test]
     fn resume_clears_the_count_of_a_schedule_that_is_running() {
-        let store = Store { dir: tmp("g") };
+        let store = Store::schedules(tmp("g"));
         let s = sched("on_failure = \"skip\"\nmax_failures = 3\n");
         let mut active = vec![(s.clone(), State::start(&s, Persisted::default(), 0))];
         let now = Cell::new(HOUR);
