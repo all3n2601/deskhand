@@ -117,7 +117,7 @@ fn partial(n: &Node) -> bool {
 }
 
 /// A chord that quits the app in front (cmd+q and its spellings).
-fn quits(key: &str) -> bool {
+pub(crate) fn quits(key: &str) -> bool {
     let parts: Vec<String> = key.split('+').map(|p| p.trim().to_lowercase()).collect();
     parts.last().is_some_and(|k| k == "q") && parts.iter().any(|p| matches!(p.as_str(), "cmd" | "command" | "meta" | "super" | "win"))
 }
