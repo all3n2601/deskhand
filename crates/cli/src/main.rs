@@ -160,10 +160,11 @@ fn native_dialog(auth: bool) -> Result<Arc<dyn prompt::Dialog>, String> {
 
 /// A `--fake` daemon (tests only) takes its dialog's answers from `DESKHAND_TEST_DIALOG=approve|deny|fail`.
 fn test_dialog() -> Result<Arc<dyn prompt::Dialog>, String> {
+    let delay = std::time::Duration::from_millis(std::env::var("DESKHAND_TEST_DIALOG_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
     Ok(match std::env::var("DESKHAND_TEST_DIALOG").as_deref() {
-        Ok("approve") => Arc::new(prompt::Scripted(prompt::Answer::Approve, false)),
-        Ok("fail") => Arc::new(prompt::Scripted(prompt::Answer::Deny, true)),
-        Ok("deny") => Arc::new(prompt::Scripted(prompt::Answer::Deny, false)),
+        Ok("approve") => Arc::new(prompt::Scripted(prompt::Answer::Approve, false, delay)),
+        Ok("fail") => Arc::new(prompt::Scripted(prompt::Answer::Deny, true, delay)),
+        Ok("deny") => Arc::new(prompt::Scripted(prompt::Answer::Deny, false, delay)),
         _ => return Err("with --fake, --approver prompt needs DESKHAND_TEST_DIALOG=approve, deny or fail".into()),
     })
 }

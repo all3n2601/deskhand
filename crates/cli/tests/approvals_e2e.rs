@@ -249,7 +249,7 @@ fn act_until_decided(c: &mut Client, a: &Action) -> Result<(), ErrorCode> {
 
 #[test]
 fn in_prompt_mode_the_dialog_decides_and_the_socket_cannot() {
-    let d = Daemon::start_env(&["--ask", "TextEdit", "--approver", "prompt"], &[("DESKHAND_TEST_DIALOG", "approve")]);
+    let d = Daemon::start_env(&["--ask", "TextEdit", "--approver", "prompt"], &[("DESKHAND_TEST_DIALOG", "approve"), ("DESKHAND_TEST_DIALOG_DELAY_MS", "1500")]); // still up while the socket tries
     let mut agent = d.agent();
     // the prompt is the approver, so the ask is parked at once (not refused for want of one)
     assert_eq!(agent.act("TextEdit", &append("hello")).unwrap_err(), ErrorCode::ApprovalRequired);
@@ -312,7 +312,7 @@ fn prompt_mode_has_to_be_asked_for_where_it_means_something() {
 
 #[test]
 fn auth_mode_decides_like_the_prompt_and_hides_the_authentication_processes_from_sessions() {
-    let d = Daemon::start_env(&["--ask", "TextEdit", "--approver", "auth"], &[("DESKHAND_TEST_DIALOG", "approve")]);
+    let d = Daemon::start_env(&["--ask", "TextEdit", "--approver", "auth"], &[("DESKHAND_TEST_DIALOG", "approve"), ("DESKHAND_TEST_DIALOG_DELAY_MS", "1500")]);
     let mut agent = d.agent();
     assert_eq!(agent.act("TextEdit", &append("hello")).unwrap_err(), ErrorCode::ApprovalRequired);
     let id = agent.approval_notice().unwrap().id;
