@@ -848,3 +848,23 @@ fn an_approval_id_is_for_one_call_even_when_the_call_never_reaches_the_daemon() 
     // had the id stuck, this would be refused as "not one of this session's requests" (approval_denied)
     assert_eq!(c.act("TextEdit", &append("0.1", "x")).unwrap_err(), ErrorCode::ApprovalRequired, "the id was dropped with the call that carried it");
 }
+
+/// A tab operation that changes the browser needs the lease, and an agent has no tool to take one: the client takes it on
+/// first use, as it does for an action. (Found in a real Zen: `browser_open_tab` as the first call answered `no_lease`.)
+#[test]
+fn a_browser_write_takes_the_lease_it_needs_and_a_read_does_not() {
+    let d = Daemon::start("brlease", Policy::deny(vec![]));
+    let mut c = Client::connect_named(&d.path, "agent").unwrap();
+    let open = Capability::Browser { app: "TextEdit".into(), op: deskhand_core::BrowserOp::OpenTab { url: "https://example.org/".into() } };
+    // the fake has no tabs, so the answer is `unsupported`: not `no_lease`, which is what a missing lease says
+    assert_eq!(c.capability(&open).unwrap_err(), ErrorCode::Unsupported);
+    // the lease is held now, so another session is refused it
+    let mut other = Client::connect_named(&d.path, "other").unwrap();
+    assert_eq!(other.act("TextEdit", &append("0.1", "x")).unwrap_err(), ErrorCode::Locked);
+    // a read of the tabs takes no lease
+    let d2 = Daemon::start("brlease2", Policy::deny(vec![]));
+    let mut c2 = Client::connect_named(&d2.path, "agent").unwrap();
+    assert_eq!(c2.capability(&Capability::Browser { app: "TextEdit".into(), op: deskhand_core::BrowserOp::Tabs }).unwrap_err(), ErrorCode::Unsupported);
+    let mut other2 = Client::connect_named(&d2.path, "other").unwrap();
+    assert!(other2.act("TextEdit", &append("0.1", "x")).is_ok(), "a read left the app free");
+}
