@@ -551,6 +551,8 @@ mod tests {
 
     #[test]
     fn wait_for_idle_times_out_on_an_app_that_keeps_changing() {
+        // the quiet time is far longer than the 10 ms between changes, so a runner that stalls the emitting thread for
+        // a while (a loaded CI machine) still never sees a quiet gap
         let mut b = fresh();
         let bus = b.0.platform.bus();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -563,7 +565,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         });
-        let (t, e) = run(&mut b, "wait_for", json!({"app": "TextEdit", "condition": "idle", "quiet_ms": 100, "timeout_seconds": 0.4}));
+        let (t, e) = run(&mut b, "wait_for", json!({"app": "TextEdit", "condition": "idle", "quiet_ms": 500, "timeout_seconds": 1.5}));
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         h.join().unwrap();
         assert!(e && t.contains("timed out") && t.contains("did not settle") && t.contains("the app currently shows"), "{t}");

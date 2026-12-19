@@ -55,4 +55,6 @@ The tools `deskhand mcp` offers, their arguments and their annotations are a pub
 
 `deskhand mcp --legacy-names` is a compatibility surface for people moving from `deskhand-mcp`. Its names and shapes are frozen: it only ever shrinks or stays the same.
 
+`deskhand mcp --compat` speaks the same old names for more tools and is meant to grow: a tool it offers keeps its old name and argument shapes (an argument is only ever added, never changed or removed), and a tool it does not yet offer may start being offered. The text a tool returns is the engine's and may change like any native tool's.
+
 Size matters too: `crates/mcp/tests/size_guards.rs` fails when the tool list or a read grows past a bound, because every session pays for that text.

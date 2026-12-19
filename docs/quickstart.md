@@ -64,6 +64,7 @@ Or in any client's JSON config (Claude Desktop, Cursor and others use this shape
 | `--clipboard read\|write\|both` | lets the agent use the clipboard (`clipboard_read`, `clipboard_write`). **Off by default**, because the clipboard often holds passwords and private text |
 | `--daemon` | use a running `deskhand daemon` instead: sessions, leases and an append-only audit log |
 | `--legacy-names` | speak `deskhand-mcp`'s tool names ([migrating](migrating-from-deskhand-mcp.md)) |
+| `--compat` | speak `deskhand-mcp`'s tool names and shapes for 26 of its tools, run through the engine ([migrating](migrating-from-deskhand-mcp.md)) |
 
 The policy is set by whoever starts deskhand, not by the model: the agent cannot change it, and a refused call says so.
 
