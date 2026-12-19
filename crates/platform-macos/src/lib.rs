@@ -2669,7 +2669,7 @@ fn doctor_checks(ax_ok: bool, sr_ok: bool, front: Option<&str>, lookup: bool) ->
             .with_fix(format!("open System Settings > Privacy & Security > Accessibility, click +, add the app that runs deskhand (your terminal, or the MCP client that launched it) and switch it on, then restart that app; {}", shortcut("accessibility"))),
         Check::new("screen recording", sr_ok,
             if sr_ok { "granted".to_string() } else {
-                "not granted (only needed for screenshots): System Settings > Privacy & Security > Screen Recording".to_string()
+                "not granted (needed for screenshot, zoom and ocr only; everything else works without it): System Settings > Privacy & Security > Screen Recording".to_string()
             })
             .with_fix(format!("open System Settings > Privacy & Security > Screen Recording and switch on the app that runs deskhand, then restart that app; {}", shortcut("screen recording"))),
         Check::new("focus detection", front.is_some(),

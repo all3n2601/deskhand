@@ -117,7 +117,7 @@ fn a_fallback_that_cannot_read_leaves_the_tree_empty_and_says_why() {
     *r.screen.fail.lock().unwrap() = Some(ErrorCode::PermissionDenied);
     let t = r.e.tree("Game").expect("an empty tree was never an error");
     assert!(t.children.is_empty());
-    assert!(t.note.as_deref().unwrap().contains("reading the pixels failed: permission_denied"), "{:?}", t.note);
+    assert!(t.note.as_deref().unwrap().contains("needs Screen Recording"), "{:?}", t.note);
     assert_eq!(r.e.metrics.pixel_fallbacks, 0);
     // and it can be tried again
     *r.screen.fail.lock().unwrap() = None;
