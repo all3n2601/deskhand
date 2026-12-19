@@ -153,6 +153,8 @@ pub struct Cli {
     pub no_restore_focus: bool,
     /// `mcp --legacy-names`: speak deskhand-mcp's tool names for the tools the engine can honour.
     pub legacy_names: bool,
+    /// `mcp --compat`: speak deskhand-mcp's tool names and shapes for everything the engine can do under them.
+    pub compat: bool,
     /// `mcp` / `daemon`: whether callers may use the clipboard (default off).
     pub clipboard: deskhand_core::ClipboardMode,
     /// `mcp` / `daemon`: refuse presses on Send, Delete, Buy ... (default: allow, i.e. no gate).
@@ -259,7 +261,7 @@ USAGE:
   deskhand plugin call <plugin> <tool> [json-args] --daemon
   deskhand browser install --browser chrome|chromium|firefox|zen [--extension-id ID] [--dir D] [--host-dir D]
   deskhand browser uninstall --browser chrome|chromium|firefox|zen [--dir D]
-  deskhand mcp [--daemon | --socket <path>] [--allow a,b] [--deny a,b] [--legacy-names] [--clipboard read|write|both]
+  deskhand mcp [--daemon | --socket <path>] [--allow a,b] [--deny a,b] [--legacy-names | --compat] [--clipboard read|write|both]
                [--risky deny] [--max-actions-per-minute N] [--max-read-bytes-per-minute N] [--max-focus-steals N]
                [--taint-guard off|warn|enforce [--taint-trust a,b] [--taint-untrusted a,b]]
                [--shadow-risky deny] [--shadow-taint enforce] [--shadow-allow a,b] [--shadow-deny a,b]
@@ -452,6 +454,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut no_restore_focus = false;
     let mut clipboard = deskhand_core::ClipboardMode::Off;
     let mut legacy_names = false;
+    let mut compat = false;
     let mut risky = deskhand_core::RiskyMode::Allow;
     let mut risky_given = false;
     let mut budgets = deskhand_core::Budgets::default();
@@ -577,6 +580,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--no-restore-focus" => no_restore_focus = true,
             "--focus-settle-ms" => focus_settle_ms = it.next().ok_or("--focus-settle-ms needs a value")?.parse().map_err(|_| "--focus-settle-ms needs a number of milliseconds")?,
             "--legacy-names" => legacy_names = true,
+            "--compat" => compat = true,
             "--full" => full = true,
             "--plugins" => plugins = Some(it.next().ok_or("--plugins needs a value")?.clone()),
             "--grant" => {
@@ -860,6 +864,12 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if command == Command::Resume && !(daemon || socket.is_some() || fake) {
         return Err("`resume` lifts a stop held by a running daemon: pass --daemon or --socket <path>".into());
     }
+    if compat && command != Command::Mcp {
+        return Err("--compat only applies to `mcp`".into());
+    }
+    if compat && legacy_names {
+        return Err("--compat and --legacy-names are two ways to speak deskhand-mcp's names: use one (--compat offers more)".into());
+    }
     if legacy_names && command != Command::Mcp {
         return Err("--legacy-names only applies to `mcp`".into());
     }
@@ -878,7 +888,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, schedule_dir, trigger_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, schedule_dir, trigger_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, compat, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty() || !cli.ask.is_empty() || cli.policy_file.is_some() || cli.approval_ttl_ms.is_some()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny/--ask/--policy-file to `deskhand daemon`".into());
     }
@@ -1291,6 +1301,15 @@ mod tests {
         assert!(p("tree X --full").unwrap().full);
         assert!(!p("tree X").unwrap().full);
         assert!(p("doctor --full").is_err());
+    }
+
+    #[test]
+    fn compat_flag_is_for_mcp_only_and_excludes_legacy_names() {
+        assert!(p("mcp --compat").unwrap().compat);
+        assert!(!p("mcp").unwrap().compat);
+        assert!(p("tree X --compat").is_err());
+        assert!(p("mcp --compat --legacy-names").is_err());
+        assert!(p("mcp --daemon --compat").unwrap().compat);
     }
 
     #[test]

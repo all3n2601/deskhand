@@ -1,0 +1,952 @@
+[
+ {
+  "name": "list_apps",
+  "title": "List running apps",
+  "inputSchema": {
+   "type": "object",
+   "properties": {}
+  },
+  "annotations": {
+   "openWorldHint": false,
+   "title": "List running apps",
+   "readOnlyHint": true,
+   "destructiveHint": false,
+   "idempotentHint": true
+  }
+ },
+ {
+  "name": "open_app",
+  "title": "Open app",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "app": {
+     "type": "string",
+     "description": "Installed app name, desktop/bundle id, or executable/app path"
+    },
+    "activate": {
+     "default": false,
+     "description": "Also bring the app to the foreground (default false). This interrupts the user's current app and is refused in background-only mode.",
+     "type": "boolean"
+    },
+    "wait_for_window_ms": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 30000,
+     "description": "After a successful open, wait up to this many milliseconds for a window (0 checks once, maximum 30000). The result then says whether one appeared."
+    }
+   },
+   "required": [
+    "app"
+   ]
+  },
+  "annotations": {
+   "destructiveHint": false,
+   "openWorldHint": true,
+   "title": "Open app",
+   "readOnlyHint": false,
+   "idempotentHint": true
+  }
+ },
+ {
+  "name": "get_app_state",
+  "title": "Read accessibility tree",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "ocr": {
+     "description": "Read on-screen text with OCR and list it with ids that click, hover, right_click and drag accept: auto (default) only when the app exposes no labelled controls to\u2026",
+     "type": "string",
+     "enum": [
+      "auto",
+      "always",
+      "never"
+     ]
+    },
+    "app": {
+     "type": "string",
+     "description": "App name, bundle id, or pid exactly as reported by list_apps, or \"frontmost\" for the app the user is looking at"
+    },
+    "max_elements": {
+     "type": "integer",
+     "description": "Maximum elements to emit before the outline is truncated (default 800). With `query`, the maximum matches to list instead: a query searches past this cap."
+    },
+    "max_depth": {
+     "description": "Maximum nesting depth to descend (default 18). Lower it for a quick overview of a large window.",
+     "type": "integer"
+    },
+    "query": {
+     "description": "Only list elements whose role, label or value contains this text (case-insensitive; a line break in the text matches a space). Ids stay valid.",
+     "type": "string"
+    },
+    "offscreen": {
+     "type": "boolean",
+     "description": "Also list elements scrolled out of view, such as every row of a long list (default false). Prefer scrolling or `query`: this can make the outline far larger."
+    },
+    "window": {
+     "type": [
+      "integer",
+      "string"
+     ],
+     "description": "Limit to one window: a 0-based index, or \"agent\" for the browser window this agent owns"
+    }
+   },
+   "required": [
+    "app"
+   ]
+  },
+  "annotations": {
+   "idempotentHint": true,
+   "destructiveHint": false,
+   "readOnlyHint": true,
+   "openWorldHint": false,
+   "title": "Read accessibility tree"
+  }
+ },
+ {
+  "name": "click",
+  "title": "Click",
+  "inputSchema": {
+   "properties": {
+    "element_id": {
+     "description": "Element id from the most recent get_app_state snapshot, e.g. e12. Preferred over coordinates.",
+     "type": "string"
+    },
+    "y": {
+     "type": "number",
+     "description": "Screen y coordinate in points, used together with x when no element_id is given"
+    },
+    "x": {
+     "description": "Screen x coordinate in points, used together with y when no element_id is given",
+     "type": "number"
+    },
+    "click_count": {
+     "description": "1 for a single click (default), 2 for a double-click",
+     "type": "integer"
+    },
+    "state_query": {
+     "description": "With return_state, list only elements whose role, label or value contains this text, like get_app_state's query",
+     "type": "string"
+    },
+    "return_state": {
+     "description": "After acting, wait for the app to finish reacting (up to 2 s) and append a fresh get_app_state of the app you last read, so you can check the result and pick the next\u2026",
+     "type": "boolean"
+    }
+   },
+   "type": "object"
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "title": "Click"
+  }
+ },
+ {
+  "name": "type_text",
+  "title": "Type text",
+  "inputSchema": {
+   "type": "object",
+   "required": [
+    "text"
+   ],
+   "properties": {
+    "state_query": {
+     "type": "string",
+     "description": "With return_state, list only elements whose role, label or value contains this text, like get_app_state's query"
+    },
+    "text": {
+     "description": "Exact text to type, character by character",
+     "type": "string"
+    },
+    "return_state": {
+     "type": "boolean",
+     "description": "After acting, wait for the app to finish reacting (up to 2 s) and append a fresh get_app_state of the app you last read, so you can check the result and pick the next\u2026"
+    },
+    "element_id": {
+     "description": "Element to focus before typing, from get_app_state. Omit to type into whatever currently has focus.",
+     "type": "string"
+    }
+   }
+  },
+  "annotations": {
+   "idempotentHint": false,
+   "destructiveHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": false,
+   "title": "Type text"
+  }
+ },
+ {
+  "name": "press_key",
+  "title": "Press key",
+  "inputSchema": {
+   "required": [
+    "key"
+   ],
+   "properties": {
+    "key": {
+     "type": "string",
+     "description": "Key name: a single character such as 's' or '/' (resolved through the current keyboard layout), or a named key: return, tab, escape, space, delete, backspace,\u2026"
+    },
+    "modifiers": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "Modifier keys to hold while pressing: any of cmd, shift, alt, ctrl, fn. cmd maps to the Windows/Super key off macOS."
+    },
+    "return_state": {
+     "type": "boolean",
+     "description": "After acting, wait for the app to finish reacting (up to 2 s) and append a fresh get_app_state of the app you last read, so you can check the result and pick the next\u2026"
+    },
+    "state_query": {
+     "type": "string",
+     "description": "With return_state, list only elements whose role, label or value contains this text, like get_app_state's query"
+    }
+   },
+   "type": "object"
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "idempotentHint": false,
+   "destructiveHint": true,
+   "openWorldHint": false,
+   "title": "Press key"
+  }
+ },
+ {
+  "name": "scroll",
+  "title": "Scroll",
+  "inputSchema": {
+   "properties": {
+    "direction": {
+     "type": "string",
+     "enum": [
+      "up",
+      "down",
+      "left",
+      "right"
+     ],
+     "description": "Scroll direction (default down)"
+    },
+    "return_state": {
+     "description": "After acting, wait for the app to finish reacting (up to 2 s) and append a fresh get_app_state of the app you last read, so you can check the result and pick the next\u2026",
+     "type": "boolean"
+    },
+    "x": {
+     "type": "number",
+     "description": "Screen x to scroll over. Remote control only: the pointer moves there first. Ignored otherwise."
+    },
+    "state_query": {
+     "description": "With return_state, list only elements whose role, label or value contains this text, like get_app_state's query",
+     "type": "string"
+    },
+    "element_id": {
+     "type": "string",
+     "description": "Element to scroll, from get_app_state; the nearest scrollable area around it moves."
+    },
+    "y": {
+     "description": "Screen y to scroll over. Remote control only: the pointer moves there first. Ignored otherwise.",
+     "type": "number"
+    },
+    "amount": {
+     "description": "Number of scroll lines, 1 to 100 (default 5)",
+     "type": "integer"
+    }
+   },
+   "type": "object"
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "idempotentHint": false,
+   "title": "Scroll",
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "activate_app",
+  "title": "Activate app",
+  "inputSchema": {
+   "required": [
+    "app"
+   ],
+   "properties": {
+    "app": {
+     "type": "string",
+     "description": "App name, bundle id, or pid exactly as reported by list_apps"
+    }
+   },
+   "type": "object"
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "openWorldHint": false,
+   "title": "Activate app",
+   "idempotentHint": true
+  }
+ },
+ {
+  "name": "screenshot",
+  "title": "Screenshot",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "app": {
+     "type": "string",
+     "description": "App name, bundle id, or pid exactly as reported by list_apps. Captures that app's largest window."
+    },
+    "max_width": {
+     "type": "integer",
+     "description": "Downscale the image to this width in pixels (default 1400). Lower it to save tokens."
+    },
+    "format": {
+     "type": "string",
+     "enum": [
+      "png",
+      "jpeg"
+     ],
+     "description": "Image encoding (default png). Use jpeg for live remote viewing."
+    },
+    "display": {
+     "description": "0-based display index from list_displays. Captures the whole display instead of an app window.",
+     "type": "integer"
+    },
+    "quality": {
+     "maximum": 100,
+     "type": "integer",
+     "minimum": 1,
+     "description": "JPEG quality from 1 to 100 (default 55). Ignored for png. Raise it when small text must stay sharp."
+    }
+   }
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "idempotentHint": true,
+   "title": "Screenshot",
+   "openWorldHint": false,
+   "destructiveHint": false
+  }
+ },
+ {
+  "name": "right_click",
+  "title": "Right-click",
+  "inputSchema": {
+   "properties": {
+    "state_query": {
+     "description": "With return_state, list only elements whose role, label or value contains this text, like get_app_state's query",
+     "type": "string"
+    },
+    "element_id": {
+     "description": "Element id from the most recent get_app_state snapshot, e.g. e12",
+     "type": "string"
+    },
+    "y": {
+     "type": "number",
+     "description": "Screen y coordinate in points, used together with x when no element_id is given"
+    },
+    "x": {
+     "type": "number",
+     "description": "Screen x coordinate in points, used together with y when no element_id is given"
+    },
+    "return_state": {
+     "description": "After acting, wait for the app to finish reacting (up to 2 s) and append a fresh get_app_state of the app you last read, so you can check the result and pick the next\u2026",
+     "type": "boolean"
+    }
+   },
+   "type": "object"
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "title": "Right-click"
+  }
+ },
+ {
+  "name": "drag",
+  "title": "Drag",
+  "inputSchema": {
+   "properties": {
+    "from_element_id": {
+     "description": "Element to start the drag on, from get_app_state",
+     "type": "string"
+    },
+    "to_x": {
+     "description": "Screen x to release at, used with to_y when no to_element_id is given",
+     "type": "number"
+    },
+    "to_element_id": {
+     "description": "Element to release on, from get_app_state",
+     "type": "string"
+    },
+    "to_y": {
+     "type": "number",
+     "description": "Screen y to release at, used with to_x when no to_element_id is given"
+    },
+    "from_y": {
+     "description": "Screen y to start at, used with from_x when no from_element_id is given",
+     "type": "number"
+    },
+    "from_x": {
+     "type": "number",
+     "description": "Screen x to start at, used with from_y when no from_element_id is given"
+    },
+    "return_state": {
+     "description": "After acting, wait for the app to finish reacting (up to 2 s) and append a fresh get_app_state of the app you last read, so you can check the result and pick the next\u2026",
+     "type": "boolean"
+    },
+    "state_query": {
+     "description": "With return_state, list only elements whose role, label or value contains this text, like get_app_state's query",
+     "type": "string"
+    }
+   },
+   "type": "object"
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "destructiveHint": true,
+   "title": "Drag"
+  }
+ },
+ {
+  "name": "set_value",
+  "title": "Set field value",
+  "inputSchema": {
+   "type": "object",
+   "required": [
+    "element_id",
+    "value"
+   ],
+   "properties": {
+    "state_query": {
+     "type": "string",
+     "description": "With return_state, list only elements whose role, label or value contains this text, like get_app_state's query"
+    },
+    "element_id": {
+     "description": "Text field to set, from get_app_state",
+     "type": "string"
+    },
+    "value": {
+     "type": "string",
+     "description": "New complete value for the field"
+    },
+    "return_state": {
+     "type": "boolean",
+     "description": "After acting, wait for the app to finish reacting (up to 2 s) and append a fresh get_app_state of the app you last read, so you can check the result and pick the next\u2026"
+    }
+   }
+  },
+  "annotations": {
+   "title": "Set field value",
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "idempotentHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "zoom",
+  "title": "Zoom into region",
+  "inputSchema": {
+   "type": "object",
+   "required": [
+    "x0",
+    "y0",
+    "x1",
+    "y1"
+   ],
+   "properties": {
+    "y1": {
+     "type": "number",
+     "description": "Bottom edge, screen coordinates"
+    },
+    "x1": {
+     "type": "number",
+     "description": "Right edge, screen coordinates"
+    },
+    "max_width": {
+     "description": "Downscale the zoomed image to this width in pixels (default 1400)",
+     "type": "integer"
+    },
+    "y0": {
+     "description": "Top edge, screen coordinates",
+     "type": "number"
+    },
+    "x0": {
+     "description": "Left edge, screen coordinates",
+     "type": "number"
+    }
+   }
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "destructiveHint": false,
+   "openWorldHint": false,
+   "title": "Zoom into region",
+   "idempotentHint": true
+  }
+ },
+ {
+  "name": "hover",
+  "title": "Hover",
+  "inputSchema": {
+   "properties": {
+    "x": {
+     "type": "number",
+     "description": "Screen x coordinate in points, used together with y when no element_id is given"
+    },
+    "y": {
+     "type": "number",
+     "description": "Screen y coordinate in points, used together with x when no element_id is given"
+    },
+    "element_id": {
+     "type": "string",
+     "description": "Element id from the most recent get_app_state snapshot, e.g. e12"
+    },
+    "return_state": {
+     "type": "boolean",
+     "description": "After acting, wait for the app to finish reacting (up to 2 s) and append a fresh get_app_state of the app you last read, so you can check the result and pick the next\u2026"
+    },
+    "state_query": {
+     "description": "With return_state, list only elements whose role, label or value contains this text, like get_app_state's query",
+     "type": "string"
+    }
+   },
+   "type": "object"
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "title": "Hover"
+  }
+ },
+ {
+  "name": "wait",
+  "title": "Wait",
+  "inputSchema": {
+   "properties": {
+    "seconds": {
+     "type": "number",
+     "description": "Seconds to wait (default 1, maximum 30)"
+    }
+   },
+   "type": "object"
+  },
+  "annotations": {
+   "openWorldHint": false,
+   "title": "Wait",
+   "readOnlyHint": true,
+   "destructiveHint": false,
+   "idempotentHint": true
+  }
+ },
+ {
+  "name": "run_steps",
+  "title": "Run steps",
+  "inputSchema": {
+   "type": "object",
+   "required": [
+    "steps"
+   ],
+   "properties": {
+    "steps": {
+     "type": "array",
+     "description": "The actions to run, in order",
+     "items": {
+      "type": "object",
+      "properties": {
+       "tool": {
+        "description": "Name of the tool to call, e.g. click, type_text, press_key, wait, browser_click",
+        "type": "string"
+       },
+       "args": {
+        "description": "That tool's arguments, as you would pass them to it directly",
+        "type": "object"
+       }
+      },
+      "required": [
+       "tool"
+      ]
+     }
+    },
+    "state_query": {
+     "description": "With return_state, list only elements whose role, label or value contains this text, like get_app_state's query",
+     "type": "string"
+    },
+    "return_state": {
+     "type": "boolean",
+     "description": "Pass return_state to the last step, so the result ends with the state after it (the app you last read, or the page for a browser step)"
+    }
+   }
+  },
+  "annotations": {
+   "title": "Run steps",
+   "idempotentHint": false,
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "openWorldHint": true
+  }
+ },
+ {
+  "name": "select_text",
+  "title": "Select text",
+  "inputSchema": {
+   "properties": {
+    "state_query": {
+     "description": "With return_state, list only elements whose role, label or value contains this text, like get_app_state's query",
+     "type": "string"
+    },
+    "start": {
+     "type": "integer",
+     "description": "Zero-based character offset to start the selection at (default 0)"
+    },
+    "return_state": {
+     "description": "After acting, wait for the app to finish reacting (up to 2 s) and append a fresh get_app_state of the app you last read, so you can check the result and pick the next\u2026",
+     "type": "boolean"
+    },
+    "element_id": {
+     "description": "Text element to select in, from get_app_state",
+     "type": "string"
+    },
+    "length": {
+     "description": "Number of characters to select (default: through the end of the value)",
+     "type": "integer"
+    }
+   },
+   "type": "object",
+   "required": [
+    "element_id"
+   ]
+  },
+  "annotations": {
+   "idempotentHint": true,
+   "readOnlyHint": false,
+   "openWorldHint": false,
+   "destructiveHint": false,
+   "title": "Select text"
+  }
+ },
+ {
+  "name": "read_text",
+  "title": "Read text",
+  "inputSchema": {
+   "properties": {
+    "element_id": {
+     "description": "Text field, text area or document from the most recent get_app_state snapshot. Reading it does not change any id.",
+     "type": "string"
+    },
+    "offset": {
+     "type": "integer",
+     "description": "Characters to skip before the page starts (default 0), counted the way select_text counts them. A cut-off result names the offset to continue from."
+    },
+    "max_chars": {
+     "type": "integer",
+     "description": "Maximum characters to return (default 20000, 1 to 200000)"
+    }
+   },
+   "type": "object",
+   "required": [
+    "element_id"
+   ]
+  },
+  "annotations": {
+   "openWorldHint": false,
+   "title": "Read text",
+   "destructiveHint": false,
+   "readOnlyHint": true,
+   "idempotentHint": true
+  }
+ },
+ {
+  "name": "clipboard_read",
+  "title": "Read clipboard",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "max_chars": {
+     "type": "integer",
+     "description": "Maximum characters to return (default 20000, maximum 200000). Longer text is cut off with a note giving its full length."
+    }
+   }
+  },
+  "annotations": {
+   "idempotentHint": true,
+   "destructiveHint": false,
+   "readOnlyHint": true,
+   "title": "Read clipboard",
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "clipboard_write",
+  "title": "Write clipboard",
+  "inputSchema": {
+   "properties": {
+    "text": {
+     "description": "Exact text to place on the clipboard, replacing its current contents",
+     "type": "string"
+    }
+   },
+   "required": [
+    "text"
+   ],
+   "type": "object"
+  },
+  "annotations": {
+   "openWorldHint": false,
+   "readOnlyHint": false,
+   "idempotentHint": true,
+   "title": "Write clipboard",
+   "destructiveHint": true
+  }
+ },
+ {
+  "name": "observe_app",
+  "title": "Observe app",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "max_width": {
+     "type": "integer",
+     "description": "Downscale the capture to at most this many pixels wide (default 1400, 0 = full resolution)"
+    },
+    "query": {
+     "description": "Only list elements whose role, label or value contains this text, like get_app_state's query",
+     "type": "string"
+    },
+    "max_elements": {
+     "description": "Maximum elements (or, with query, matches) to list (default 800)",
+     "type": "integer"
+    },
+    "screenshot": {
+     "type": "boolean",
+     "description": "Also capture the app's window (default true)",
+     "default": true
+    },
+    "app": {
+     "type": "string",
+     "description": "App name, bundle id, or pid exactly as reported by list_apps, or \"frontmost\""
+    }
+   },
+   "required": [
+    "app"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "idempotentHint": true,
+   "destructiveHint": false,
+   "title": "Observe app",
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "wait_for_state",
+  "title": "Wait for app state",
+  "inputSchema": {
+   "required": [
+    "app",
+    "query"
+   ],
+   "type": "object",
+   "properties": {
+    "query": {
+     "type": "string",
+     "description": "Text to look for in element roles, labels and values (case-insensitive), searched in full like get_app_state's query"
+    },
+    "timeout_ms": {
+     "description": "Give up after this many milliseconds (default 5000, 100 to 30000)",
+     "type": "integer"
+    },
+    "interval_ms": {
+     "type": "integer",
+     "description": "Milliseconds between reads (default 250, 50 to 5000)"
+    },
+    "app": {
+     "type": "string",
+     "description": "App name, bundle id, or pid exactly as reported by list_apps, or \"frontmost\""
+    },
+    "condition": {
+     "enum": [
+      "appears",
+      "disappears"
+     ],
+     "type": "string",
+     "description": "Wait for a match to appear (default) or for every match to be gone",
+     "default": "appears"
+    }
+   }
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "idempotentHint": true,
+   "destructiveHint": false,
+   "openWorldHint": false,
+   "title": "Wait for app state"
+  }
+ },
+ {
+  "name": "edit_text",
+  "title": "Edit text field",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "element_id": {
+     "type": "string",
+     "description": "Text field or text area from the most recent get_app_state snapshot"
+    },
+    "verify": {
+     "description": "Read the field back and fail on a mismatch (default true)",
+     "default": true,
+     "type": "boolean"
+    },
+    "return_state": {
+     "type": "boolean",
+     "description": "After acting, wait for the app to finish reacting (up to 2 s) and append a fresh get_app_state of the app you last read, so you can check the result and pick the next\u2026"
+    },
+    "state_query": {
+     "description": "With return_state, list only elements whose role, label or value contains this text, like get_app_state's query",
+     "type": "string"
+    },
+    "text": {
+     "type": "string",
+     "description": "Text to write; required unless mode is clear"
+    },
+    "mode": {
+     "type": "string",
+     "default": "replace",
+     "description": "replace the contents (default), append to them, or clear the field",
+     "enum": [
+      "replace",
+      "append",
+      "clear"
+     ]
+    }
+   },
+   "required": [
+    "element_id"
+   ]
+  },
+  "annotations": {
+   "destructiveHint": true,
+   "readOnlyHint": false,
+   "title": "Edit text field",
+   "idempotentHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "list_windows",
+  "title": "List windows",
+  "inputSchema": {
+   "properties": {
+    "app": {
+     "description": "App name, bundle id, or pid exactly as reported by list_apps, or \"frontmost\"",
+     "type": "string"
+    }
+   },
+   "required": [
+    "app"
+   ],
+   "type": "object"
+  },
+  "annotations": {
+   "openWorldHint": false,
+   "readOnlyHint": true,
+   "title": "List windows",
+   "destructiveHint": false,
+   "idempotentHint": true
+  }
+ },
+ {
+  "name": "manage_window",
+  "title": "Manage window",
+  "inputSchema": {
+   "required": [
+    "app",
+    "action"
+   ],
+   "type": "object",
+   "properties": {
+    "x": {
+     "type": "number",
+     "description": "With move: new left edge in screen points"
+    },
+    "height": {
+     "type": "number",
+     "description": "With resize: new height in points"
+    },
+    "app": {
+     "description": "App name, bundle id, or pid exactly as reported by list_apps",
+     "type": "string"
+    },
+    "window": {
+     "type": "integer",
+     "description": "Window index from list_windows (default 0)"
+    },
+    "action": {
+     "type": "string",
+     "enum": [
+      "minimize",
+      "restore",
+      "move",
+      "resize",
+      "close"
+     ],
+     "description": "What to do with the window"
+    },
+    "width": {
+     "type": "number",
+     "description": "With resize: new width in points"
+    },
+    "y": {
+     "type": "number",
+     "description": "With move: new top edge in screen points"
+    }
+   }
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "openWorldHint": false,
+   "title": "Manage window",
+   "idempotentHint": false
+  }
+ },
+ {
+  "name": "menu_action",
+  "title": "Menu command",
+  "inputSchema": {
+   "properties": {
+    "path": {
+     "type": "string",
+     "description": "Menu path separated by \">\", e.g. \"File > Export As PDF\"; a menu or submenu path lists its items, omit to list the menus"
+    },
+    "app": {
+     "type": "string",
+     "description": "App name, bundle id, or pid exactly as reported by list_apps"
+    }
+   },
+   "required": [
+    "app"
+   ],
+   "type": "object"
+  },
+  "annotations": {
+   "idempotentHint": false,
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "title": "Menu command",
+   "openWorldHint": false
+  }
+ }
+]
