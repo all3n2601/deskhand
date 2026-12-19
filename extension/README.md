@@ -40,7 +40,7 @@ This extension asks for access to **all sites** (`<all_urls>`) because it must b
 - Everything the agent does in a page is synthetic (`isTrusted: false`): `press` is `click()`, `browser_hover` sends pointer and mouse move events, `browser_press_key` sends keydown, keypress and keyup. Page handlers run; the browser's own defaults (typing a character, Tab moving focus, Enter submitting a form, CSS `:hover`, browser shortcuts) do not. Sites that insist on trusted events may ignore them. Effects of press, hover and keys are never read back.
 - `browser_fill` replaces a value and reads it back twice (now, and 50 ms later, so a field that reverts it is reported). Text, textarea, contenteditable, checkbox and radio (`true`/`false`) and single `<select>` (by label or value). Never password fields, read-only or disabled fields.
 - Not handled yet: iframes, shadow DOM (only the focused element inside an open shadow root), drag and drop, file inputs, `<select multiple>`, JS dialogs.
-- Tested in Chrome for Testing and in a real Chromium page harness (the page agent: snapshot, append, fill, select, hover, keys); the service worker's tab commands are tested against a fake `chrome` object (`extension/test/background.mjs`), not in a browser with the extension loaded; **not** yet in Firefox/Zen or in a signed-in everyday Chrome. `captureVisibleTab` and the real tab events have only been exercised by those fakes.
+- Tested in Chrome for Testing and in a real Chromium page harness (the page agent: snapshot, append, fill, select, hover, keys); the service worker's tab commands are tested against a fake `chrome` object (`extension/test/background.mjs`). **Firefox family:** the whole chain (extension, native host, daemon, `deskhand mcp`) is tested in a real headless **Zen 1.27b** (see "Firefox and Zen" below). Not tested: Firefox itself (not installed where this was written), a signed-in everyday Chrome or Zen, and the permanent install (needs Mozilla signing).
 
 ## Tabs and pictures (what the extension asks for, and what it does not)
 
@@ -49,6 +49,22 @@ No permission was added. The manifest already has `tabs` and `<all_urls>`; `tabs
 - The daemon opens and navigates tabs only after it has judged the address (`--allow-sites`). Without `webRequest` the extension cannot stop a redirect mid-flight, so the browser follows it, the extension reports the address the tab ended at, and the daemon judges that: a forbidden landing closes a tab the agent opened and blanks (`about:blank`) one it took over. The forbidden page was loaded by the browser but was never read, acted on or reported.
 - The extension closes only tabs the daemon had it open or take over, and closes the ones it opened when the daemon connection drops. The daemon also closes a session's tabs when that session ends.
 - A picture is of the visible tab only (the tab must be the one showing in its window: deskhand never switches tabs to take one), checked at the judged address before and after the capture. It shows everything rendered, including cross-origin frames the tree never enters.
+
+## Firefox and Zen
+
+`node extension/test/firefox.mjs [browser binary]` (also `DESKHAND_FIREFOX=...`; exit 77 if there is no browser) starts the browser **headless with its own throwaway profile and `--no-remote`** (your own Firefox or Zen is not touched), installs `extension/build.sh firefox` as a temporary add-on over WebDriver BiDi, starts a private daemon and bridge socket, serves `extension/test/page.html` from `127.0.0.1`, and drives the `browser_*` tools through `deskhand mcp`, checking the result in the real page over BiDi:
+
+- the extension connects through the native host to the daemon;
+- open a tab on an allowed page; a snapshot lists the form, but not a password's value or hidden elements;
+- fill a text field, a select, a checkbox and a contenteditable, each read back in the page; a password field is refused and unchanged;
+- press runs the page's handler; hover and a key press reach the page as events;
+- navigate within an allowed host; a host the policy does not list is refused for open and for navigate;
+- a screenshot is refused for a background tab and works once the tab is selected;
+- close a tab; the tabs a session opened close when it ends.
+
+It needs `dev.deskhand.engine.json` in `~/Library/Application Support/Mozilla/NativeMessagingHosts` (Firefox and Zen both read it): if it is not there the test installs it with `deskhand browser install --browser firefox` and removes it at the end; if it is there it is used and left. **Result:** 12 of 12 passed on Zen 1.27b (twice in a row); Firefox itself has not been run. It is opt-in (it starts a browser), not part of `cargo test`.
+
+Found by it: over a daemon, the tab operations that change the browser (open, navigate, select, close) need the app lease, and the client took it only for ordinary actions, so an agent's first `browser_open_tab` answered `no_lease` with no tool to recover (fixed: the client takes the lease on first use, as it does for an action).
 
 ## Tests
 

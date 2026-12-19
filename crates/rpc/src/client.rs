@@ -409,7 +409,24 @@ impl Api for Client {
     fn capability(&mut self, req: &deskhand_core::Capability) -> Result<deskhand_core::CapResult, ErrorCode> {
         let mut params = serde_json::to_value(req).map_err(|_| ErrorCode::InvalidInput)?;
         if let Some(id) = self.approval_id.take() { params["approval_id"] = json!(id); }
-        let r = self.typed("capability", params)?;
+        // a tab operation that changes the browser needs the lease, like an action (the daemon refuses it without
+        // one), and an agent has no other way to take it: take it on first use and once more if it expired
+        let write_app = match req {
+            deskhand_core::Capability::Browser { app, op, .. } if op.is_write() => Some(app.clone()),
+            _ => None,
+        };
+        if let Some(app) = &write_app {
+            if self.broken { self.reconnect()?; }
+            if !self.held.contains(app) { self.lease(app, None)?; }
+        }
+        let r = match (self.typed("capability", params.clone()), &write_app) {
+            (Err(ErrorCode::NoLease), Some(app)) => {
+                self.held.remove(app);
+                self.lease(app, None)?;
+                self.typed("capability", params)?
+            }
+            (r, _) => r?,
+        };
         // wave3/windows: a list of the windows is what a window id means, so it counts as a read for a reconnect
         if let deskhand_core::Capability::Windows { app } = req { self.read_since_reconnect.insert(app.clone()); }
         // wave4/ocr: the texts an OCR read lists are ids too (`oN`), and mean nothing across a reconnect
