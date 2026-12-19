@@ -221,11 +221,16 @@ fn run_on<B: Backend>(
 
 /// `recipe from-trace`: a recording becomes a recipe file (printed, or written with `--out`, for its owner only).
 fn from_trace(cli: &Cli, file: &str) -> Result<bool, String> {
-    let meta = std::fs::metadata(file).map_err(|e| format!("cannot read {file}: {e}"))?;
-    if !meta.is_file() || meta.len() > deskhand_trace::MAX_TRACE_BYTES {
-        return Err(format!("{file} is not a trace file of a size replay accepts"));
+    // opened once and read through a hard cap, whatever the file system says its size is (a pipe, a /proc file)
+    let f = std::fs::File::open(file).map_err(|e| format!("cannot read {file}: {e}"))?;
+    if !f.metadata().map_err(|e| format!("cannot read {file}: {e}"))?.is_file() {
+        return Err(format!("{file} is not a regular file"));
     }
-    let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut std::io::Read::take(f, deskhand_trace::MAX_TRACE_BYTES + 1), &mut text).map_err(|e| format!("cannot read {file}: {e}"))?;
+    if text.len() as u64 > deskhand_trace::MAX_TRACE_BYTES {
+        return Err(format!("{file} is larger than the 16 MiB a trace may be"));
+    }
     let trace = deskhand_trace::Trace::from_jsonl(&text).map_err(|e| format!("{file}: {e}"))?;
     let name = cli.recipe_name.as_deref().ok_or("recipe from-trace needs --name")?;
     let made = deskhand_recipes::recipe_from_trace(
@@ -248,7 +253,13 @@ fn from_trace(cli: &Cli, file: &str) -> Result<bool, String> {
                 use std::os::unix::fs::OpenOptionsExt;
                 o.mode(0o600);
             }
-            o.open(out).and_then(|mut f| f.write_all(made.toml.as_bytes())).map_err(|e| format!("cannot write {out}: {e} (an existing file is never overwritten)"))?;
+            let mut f = o.open(out).map_err(|e| format!("cannot write {out}: {e} (an existing file is never overwritten)"))?;
+            if let Err(e) = f.write_all(made.toml.as_bytes()) {
+                // the file is ours (it was just created): a half-written one is taken away, so the name is free for the next try
+                drop(f);
+                let _ = std::fs::remove_file(out);
+                return Err(format!("cannot write {out}: {e}"));
+            }
             eprintln!("wrote {} ({} step(s), app {}). It holds what was typed in the recording: keep it private. Read it, then `deskhand recipe validate {out}` and `deskhand recipe run {name} --recipe-dir <its directory> --dry-run`", shown_path(Path::new(out)), made.recipe.steps.len(), safe_inline(&made.recipe.app));
         }
         None => print!("{}", made.toml),

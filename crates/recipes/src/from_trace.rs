@@ -48,6 +48,8 @@ enum V {
 struct Out {
     tool: &'static str,
     fields: Vec<(&'static str, V)>,
+    /// The text the recording typed in this step, to check the recipe gives it back with the defaults.
+    recorded: Option<String>,
 }
 
 fn esc(s: &str) -> String {
@@ -104,6 +106,22 @@ fn parameterise(text: &str, params: &[(String, String)], hits: &mut [usize]) -> 
     out
 }
 
+/// Whether a read is only part of the app (a dialog scoped it, or nodes were cut): a role seen once in it may not be
+/// the only one there when the recipe runs. Closed menus are folded in every read and do not count.
+fn partial(n: &Node) -> bool {
+    let menu = matches!(n.role.as_str(), "AXMenuBar" | "AXMenu" | "AXMenuItem" | "AXMenuBarItem" | "AXMenuBarItem ");
+    if !menu && (n.collapsed > 0 || n.note.is_some()) {
+        return true;
+    }
+    n.children.iter().any(partial)
+}
+
+/// A chord that quits the app in front (cmd+q and its spellings).
+fn quits(key: &str) -> bool {
+    let parts: Vec<String> = key.split('+').map(|p| p.trim().to_lowercase()).collect();
+    parts.last().is_some_and(|k| k == "q") && parts.iter().any(|p| matches!(p.as_str(), "cmd" | "command" | "meta" | "super" | "win"))
+}
+
 fn valid_param_name(s: &str) -> bool {
     let mut c = s.chars();
     matches!(c.next(), Some('a'..='z')) && s.len() <= 32 && c.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_'))
@@ -130,6 +148,9 @@ pub fn recipe_from_trace(trace: &Trace, o: &FromTrace) -> Result<Converted, Stri
         return Err("a parameter name is given twice".into());
     }
 
+    if trace.steps.len() > deskhand_trace::MAX_STEPS {
+        return Err(format!("the trace has {} steps; at most {} are read", trace.steps.len(), deskhand_trace::MAX_STEPS));
+    }
     let mut last: HashMap<&str, Node> = HashMap::new();
     let mut outs: Vec<Out> = vec![];
     let mut notes: Vec<String> = vec![];
@@ -157,7 +178,7 @@ pub fn recipe_from_trace(trace: &Trace, o: &FromTrace) -> Result<Converted, Stri
                 let mut text_of = |t: &str| parameterise(t, o.params, &mut hits);
                 let pick = |id: &str, tool: &'static str| -> Result<Vec<(&'static str, V)>, String> {
                     // by role (and title) when that names one element in the last read the recording has
-                    if let Some(tree) = last.get(app.as_str()) {
+                    if let Some(tree) = last.get(app.as_str()).filter(|t| !partial(t)) {
                         if let Some(el) = find(tree, id) {
                             let by_role = count(tree, &|n| n.role == el.role);
                             if by_role == 1 {
@@ -173,41 +194,54 @@ pub fn recipe_from_trace(trace: &Trace, o: &FromTrace) -> Result<Converted, Stri
                     }
                     Err(format!("step {i} ({tool}): the element {id} cannot be named by its role and title (more than one looks alike, or the recording has no read of it). A recipe would have to use its id, which is a position that can aim at something else later; run `deskhand replay` for this recording instead, or pass --keep-ids to write the id anyway"))
                 };
-                let mut push = |tool: &'static str, fields: Vec<(&'static str, V)>| {
+                if outs.len() >= crate::MAX_STEPS {
+                    return Err(format!("the recording has more than {} steps and a recipe holds at most that many: record a shorter session", crate::MAX_STEPS));
+                }
+                let mut push = |tool: &'static str, fields: Vec<(&'static str, V)>, recorded: Option<&str>| {
                     if fields.iter().any(|(k, _)| *k == "id") {
                         kept_ids += 1;
                     }
-                    outs.push(Out { tool, fields });
+                    outs.push(Out { tool, fields, recorded: recorded.map(String::from) });
                 };
                 match action {
                     TraceAction::AppendText { id, text } => {
                         let mut f = pick(id, "append_text")?;
                         f.push(("text", V::S(text_of(text))));
-                        push("append_text", f);
+                        push("append_text", f, Some(text));
                     }
                     TraceAction::SetValue { id, text } => {
                         let mut f = pick(id, "set_value")?;
                         f.push(("text", V::S(text_of(text))));
-                        push("set_value", f);
+                        push("set_value", f, Some(text));
                     }
-                    TraceAction::TypeText { text } => push("type_text", vec![("text", V::S(text_of(text)))]),
-                    TraceAction::TypeSecret { name } => push("type_secret", vec![("name", V::S(name.clone()))]),
-                    TraceAction::Key { key } => push("press_key", vec![("key", V::S(key.clone()))]),
-                    TraceAction::Launch { activate } => push("launch_app", if *activate { vec![("activate", V::B(true))] } else { vec![] }),
-                    TraceAction::Activate => push("activate_app", vec![]),
-                    TraceAction::Menu { path } => push("menu_action", vec![("path", V::A(path.clone()))]),
-                    TraceAction::Undo => push("undo", vec![]),
+                    TraceAction::TypeText { text } => push("type_text", vec![("text", V::S(text_of(text)))], Some(text)),
+                    TraceAction::TypeSecret { name } => push("type_secret", vec![("name", V::S(name.clone()))], None),
+                    TraceAction::Key { key } => {
+                        if quits(key) {
+                            return Err(format!("step {i} (key {key}): that key quits the app, and a recipe from a recording never quits an app; run `deskhand replay --risky allow` if you mean it"));
+                        }
+                        push("press_key", vec![("key", V::S(key.clone()))], None)
+                    }
+                    TraceAction::Launch { activate } => push("launch_app", if *activate { vec![("activate", V::B(true))] } else { vec![] }, None),
+                    TraceAction::Activate => push("activate_app", vec![], None),
+                    TraceAction::Menu { path } => {
+                        if path.last().is_some_and(|l| l.trim_start().to_lowercase().starts_with("quit")) {
+                            return Err(format!("step {i} (menu {}): that menu item quits the app, and a recipe from a recording never quits an app; run `deskhand replay --risky allow` if you mean it", path.join(" > ")));
+                        }
+                        push("menu_action", vec![("path", V::A(path.clone()))], None)
+                    }
+                    TraceAction::Undo => push("undo", vec![], None),
                     TraceAction::Click { id } => {
                         if !o.keep_ids {
                             return Err(format!("step {i} (press): a recipe can only name a button by its id, a position in one old read that can aim at something else later. Run `deskhand replay` for this recording (it finds the element again by role and title), or pass --keep-ids to write the id anyway"));
                         }
-                        push("press", vec![("id", V::S(id.clone()))]);
+                        push("press", vec![("id", V::S(id.clone()))], None);
                     }
                     TraceAction::Perform { id, verb } => {
                         if !o.keep_ids {
                             return Err(format!("step {i} (perform {verb}): a recipe can only name an element by its id, a position that can aim at something else later. Run `deskhand replay` for this recording, or pass --keep-ids to write the id anyway"));
                         }
-                        push("perform", vec![("id", V::S(id.clone())), ("verb", V::S(verb.clone()))]);
+                        push("perform", vec![("id", V::S(id.clone())), ("verb", V::S(verb.clone()))], None);
                     }
                     TraceAction::Quit => return Err(format!("step {i} (quit): a recipe from a recording never quits an app; run `deskhand replay --risky allow` if you mean it")),
                     TraceAction::Pointer(_) => return Err(format!("step {i} (pointer): a click or drag at a screen point cannot be made into a recipe; use `deskhand replay --allow-coordinates`")),
@@ -225,6 +259,7 @@ pub fn recipe_from_trace(trace: &Trace, o: &FromTrace) -> Result<Converted, Stri
     let app = match (o.app, apps.as_slice()) {
         (Some(a), found) if found.iter().all(|f| *f == a) => a.to_string(),
         (Some(a), found) => return Err(format!("--app {a} but the recording acts on {}: a recipe works on one app", found.join(", "))),
+        (None, [one]) if !one.is_ascii() => return Err(format!("the recording's app name {:?} has characters outside ASCII, which can look like another app's name: pass --app with the name you mean to confirm it", one)),
         (None, [one]) => one.to_string(),
         (None, found) => return Err(format!("the recording acts on {} apps ({}): a recipe works on one app, so record each separately", found.len(), found.join(", "))),
     };
@@ -261,6 +296,16 @@ pub fn recipe_from_trace(trace: &Trace, o: &FromTrace) -> Result<Converted, Stri
         notes.push(format!("{kept_ids} step(s) use a recorded id (a position): check them with --dry-run before running"));
     }
     let recipe = Recipe::parse(&t).map_err(|e| format!("the recording does not make a valid recipe: {e}"))?;
+    // with its own defaults the recipe must type exactly what the recording typed (typed text that looked like a placeholder would not)
+    let defaults: std::collections::BTreeMap<String, String> = o.params.iter().cloned().collect();
+    let again = recipe.expand(&defaults).map_err(|e| format!("the recipe does not expand with its recorded values: {e}"))?;
+    for (k, (got, want)) in again.steps.iter().zip(&outs).enumerate() {
+        if let Some(rec) = &want.recorded {
+            if got["text"].as_str() != Some(rec.as_str()) {
+                return Err(format!("step {}: the recipe would not type what the recording typed (text that looks like a placeholder, for example)", k + 1));
+            }
+        }
+    }
     Ok(Converted { toml: t, recipe, notes })
 }
 
@@ -423,5 +468,62 @@ mod tests {
         r.act("TextEdit", &Action::TypeText("ab abc".into())).unwrap();
         let c = recipe_from_trace(&trace(r), &opts(&[("short".into(), "ab".into()), ("long".into(), "abc".into())])).unwrap();
         assert!(c.toml.contains("{{short}} {{long}}"), "{}", c.toml);
+    }
+
+    #[test]
+    fn a_key_or_menu_item_that_quits_is_refused_like_a_quit() {
+        for key in ["cmd+q", "Command+Q", "meta+q", "super+shift+q"] {
+            let mut r = rec();
+            r.act("TextEdit", &Action::Key(key.into())).unwrap_or_else(|_| panic!("the fake takes {key}"));
+            let e = recipe_from_trace(&trace(r), &opts(&[])).err().unwrap_or_else(|| panic!("{key} was accepted"));
+            assert!(e.contains("quits the app"), "{key}: {e}");
+        }
+        let mut r = rec();
+        r.act("TextEdit", &Action::Key("cmd+s".into())).unwrap();
+        assert!(recipe_from_trace(&trace(r), &opts(&[])).is_ok(), "other chords are fine");
+        let mut r = rec();
+        r.act("TextEdit", &Action::Menu { path: vec!["TextEdit".into(), "Quit TextEdit".into()] }).ok();
+        let mut t = trace(r);
+        t.steps.clear();
+        t.steps.push(deskhand_trace::Step { i: 0, t_ms: 0, op: Op::Act { app: "TextEdit".into(), action: TraceAction::Menu { path: vec!["TextEdit".into(), "Quit TextEdit".into()] } }, result: Res::Ok(serde_json::json!({})) });
+        assert!(recipe_from_trace(&t, &opts(&[])).err().unwrap().contains("quits the app"));
+    }
+
+    #[test]
+    fn a_partial_read_does_not_make_a_role_unique_and_a_closed_menu_does_not_make_it_partial() {
+        let mut r = rec();
+        let id = text_area(&mut r);
+        r.act("TextEdit", &Action::AppendText(id, "x".into())).unwrap();
+        let t = trace(r);
+        assert!(recipe_from_trace(&t, &opts(&[])).is_ok());
+        let mut cut = t.clone();
+        // the recorded read says part of the window was left out
+        for st in cut.steps.iter_mut() {
+            if let (Op::Tree { .. }, Res::Ok(v)) = (&st.op, &mut st.result) { v["collapsed"] = serde_json::json!(40); }
+        }
+        let e = recipe_from_trace(&cut, &opts(&[])).err().unwrap();
+        assert!(e.contains("cannot be named by its role"), "{e}");
+        assert!(recipe_from_trace(&cut, &FromTrace { keep_ids: true, ..opts(&[]) }).is_ok());
+    }
+
+    #[test]
+    fn typed_text_that_looks_like_a_placeholder_is_refused_not_reinterpreted() {
+        let mut r = rec();
+        r.act("TextEdit", &Action::TypeText("hello {{who}} and bob".into())).unwrap();
+        // "{{" in recorded text fails the loader or the round trip: either way no recipe comes out
+        assert!(recipe_from_trace(&trace(r), &opts(&[("who".into(), "bob".into())])).is_err());
+    }
+
+    #[test]
+    fn an_app_name_outside_ascii_needs_to_be_confirmed_with_app() {
+        let mut t = {
+            let mut r = rec();
+            r.act("TextEdit", &Action::TypeText("x".into())).unwrap();
+            trace(r)
+        };
+        t.steps[0].op = Op::Act { app: "T\u{0435}xtEdit".into(), action: TraceAction::TypeText { text: "x".into() } };
+        let e = recipe_from_trace(&t, &opts(&[])).err().unwrap();
+        assert!(e.contains("--app"), "{e}");
+        assert!(recipe_from_trace(&t, &FromTrace { app: Some("T\u{0435}xtEdit"), ..opts(&[]) }).is_ok());
     }
 }
