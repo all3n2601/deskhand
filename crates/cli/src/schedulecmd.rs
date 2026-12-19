@@ -429,6 +429,8 @@ fn tick(
     say: &mut dyn FnMut(String),
 ) -> Result<u32, String> {
     let mut ran = 0;
+    // lateness is judged from when this pass began: another schedule's long run is not this one's fault
+    let pass_wall = wall();
     for (s, st) in active.iter_mut() {
         if poll {
             let disk = store.load_state(&s.name);
@@ -446,7 +448,7 @@ fn tick(
             continue;
         }
         // a time of day that went by while the machine slept (or the scheduler was busy) is not made up for
-        if st.missed(wall()) {
+        if st.missed(pass_wall) {
             st.skip_missed(s, clock(), wall());
             store.log(&json!({"ts_ms": now_ms(), "schedule": s.name, "recipe": s.recipe, "kind": "scheduled", "outcome": "missed", "detail": "the time had passed by more than 5 minutes; not run"}));
             say(format!("schedule {}: missed its time (the machine was asleep or busy); not run, waiting for the next one", s.name));

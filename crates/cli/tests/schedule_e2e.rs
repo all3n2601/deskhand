@@ -153,28 +153,41 @@ fn the_scheduler_does_not_run_at_start_and_only_one_runs_per_directory() {
     assert!(!d.log().contains("\"kind\":\"scheduled\""), "{}", d.log());
 }
 
-/// `at = "HH:MM"` for the next minute on this machine's clock.
+/// `at = "HH:MM"` for the next minute on this machine's clock, started with at least 25 seconds to spare (the setup
+/// that follows takes well under a second). `None` when that minute is next to a clock change (it may not exist).
 #[cfg(unix)]
-fn next_minute_local() -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-    let local = now + deskhand_recipes::local_offset_secs(now).unwrap();
-    let minute = (local.div_euclid(60) + 1).rem_euclid(24 * 60);
-    format!("{:02}:{:02}", minute / 60, minute % 60)
+fn next_minute_local() -> Option<String> {
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    if now() % 60 > 35 {
+        std::thread::sleep(Duration::from_secs((60 - now() % 60) as u64 + 1));
+    }
+    let t = now();
+    let target = (t / 60 + 1) * 60;
+    let off = |x: i64| deskhand_recipes::local_offset_secs(x).unwrap();
+    if [t - 7200, t + 7200, target + 3600, target - 3600].iter().any(|x| off(*x) != off(t)) {
+        return None;
+    }
+    let local = target + off(t);
+    let minute = local.div_euclid(60).rem_euclid(24 * 60);
+    Some(format!("{:02}:{:02}", minute / 60, minute % 60))
 }
 
 #[cfg(unix)]
 #[test]
 fn a_time_of_day_schedule_runs_at_its_time_and_once() {
     let d = Daemon::start("at", &[]);
-    let at = next_minute_local();
+    let Some(at) = next_minute_local() else {
+        eprintln!("skipped: a clock change is within two hours");
+        return;
+    };
     d.write("morning", &format!("recipe = \"textedit-append-text\"\nat = \"{at}\"\n[params]\ntext = \"scheduled-hello\"\n"));
     let o = d.cmd(&["schedule", "list"]);
     assert!(text(&o).contains(&format!("at {at}")), "{}", text(&o));
     let o = d.cmd(&["schedule", "list", "--json"]);
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v[0]["at"], at.as_str());
-    // up to a minute away: the scheduler stays up for 75 seconds and runs it once, not at start
-    let o = d.cmd(&["scheduler", "--for", "75"]);
+    // at most 35 seconds away: the scheduler stays up for 70 and runs it once, not at start
+    let o = d.cmd(&["scheduler", "--for", "70"]);
     assert!(o.status.success(), "{}", text(&o));
     let log = d.log();
     assert_eq!(log.matches("\"kind\":\"scheduled\"").count(), 1, "{log}\n{}", text(&o));

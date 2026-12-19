@@ -61,12 +61,20 @@ impl At {
                 continue;
             }
             let local = day * 86_400 + i64::from(self.minute_of_day) * 60;
-            let o1 = offset(local - off0)?;
-            let mut at = local - o1;
-            let o2 = offset(at)?;
-            if o2 != o1 {
-                at = local - o2;
+            // the clocks show `local` at an instant `c` when the zone's offset at `c` is `local - c`. Around a change
+            // the day before and the day after have different offsets, so try both:
+            //  - one instant (an ordinary day);
+            //  - two (the clocks repeat an hour): the run is the first, so a restart in the second pass does not run it twice;
+            //  - none (the clocks skip an hour): the run happens at the same offset as the day before, an hour late.
+            let (before, later) = (offset(local - 86_400)?, offset(local + 86_400)?);
+            let mut shown = None;
+            for o in [before, later] {
+                let c = local - o;
+                if offset(c)? == o && shown.is_none_or(|s| c < s) {
+                    shown = Some(c);
+                }
             }
+            let at = shown.unwrap_or(local - before);
             if at > after {
                 return Some(at);
             }
@@ -96,13 +104,23 @@ pub const fn local_time_supported() -> bool {
     cfg!(unix)
 }
 
+#[cfg(unix)]
+extern "C" {
+    /// POSIX; the `libc` crate does not bind it on every unix.
+    fn tzset();
+}
+
 /// The local zone's offset from UTC in seconds at Unix time `t`, daylight saving included.
 #[cfg(unix)]
 pub fn local_offset_secs(t: i64) -> Option<i64> {
-    let t = t as libc::time_t;
-    // SAFETY: `localtime_r` writes only into the `tm` we pass, and reads `t`.
+    let t = libc::time_t::try_from(t).ok()?;
+    // SAFETY: `tzset` takes no arguments (it re-reads TZ and the zone file, which glibc's `localtime_r` does not do
+    // by itself), and `localtime_r` writes only into the `tm` we pass and reads `t`.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let r = unsafe { libc::localtime_r(&t, &mut tm) };
+    let r = unsafe {
+        tzset();
+        libc::localtime_r(&t, &mut tm)
+    };
     if r.is_null() {
         None
     } else {
@@ -178,6 +196,25 @@ mod tests {
         assert_eq!(a.next_after(MON - 86_400 + 15 * H, &zone), Some(MON + 13 * H));
         // the day before the change it was 14:00 UTC
         assert_eq!(a.next_after(MON - 86_400 + H, &zone), Some(MON - 86_400 + 14 * H));
+    }
+
+    #[test]
+    fn the_hour_a_clock_change_skips_runs_an_hour_late_and_the_hour_it_repeats_runs_once() {
+        // spring forward: UTC-5 until Monday 07:00 UTC (02:00 on the clocks), then UTC-4. 02:30 does not exist.
+        let spring = move |t: i64| Some(if t < MON + 7 * H { -5 * H } else { -4 * H });
+        let a = At::parse("02:30", None).unwrap();
+        let skipped = MON + 7 * H + H / 2; // 03:30 on the clocks, an hour after 02:30 EST would have been
+        assert_eq!(a.next_after(MON - 86_400 + 12 * H, &spring), Some(skipped));
+        // still due when looked at after the change but before the late run
+        assert_eq!(a.next_after(MON + 7 * H + H / 6, &spring), Some(skipped));
+        // fall back: UTC-4 until Monday 06:00 UTC (02:00 on the clocks), then UTC-5: 01:30 is shown twice
+        let fall = move |t: i64| Some(if t < MON + 6 * H { -4 * H } else { -5 * H });
+        let b = At::parse("01:30", None).unwrap();
+        let first = MON + 5 * H + H / 2;
+        assert_eq!(b.next_after(MON + 4 * H, &fall), Some(first));
+        // a restart in the second pass (01:10 EST) does not run it again: the next is tomorrow's
+        assert_eq!(b.next_after(MON + 6 * H + H / 6, &fall), Some(MON + 86_400 + 6 * H + H / 2));
+        assert_eq!(b.next_after(first, &fall), Some(MON + 86_400 + 6 * H + H / 2));
     }
 
     #[test]
