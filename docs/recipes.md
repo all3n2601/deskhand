@@ -149,7 +149,9 @@ A schedule runs a recipe every so often, through a daemon, with a rule for what 
 
 ```toml
 recipe = "textedit-append-text"
-every = "30m"             # 1m to 30d: a number and s, m, h or d
+every = "30m"             # 1m to 30d: a number and s, m, h or d. Or, instead of every, a time of day:
+# at = "09:00"            # 24 hour HH:MM in this machine's local time (macOS and Linux)
+# days = ["mon", "fri"]   # with at only; mon..sun; omitted means every day
 on_failure = "retry"      # pause (the default) | skip | retry
 retries = 2               # retry only: 1 to 3, default 2
 retry_delay = "1m"        # retry only: 5s to 10m, default 30s
@@ -180,6 +182,7 @@ deskhand schedule resume nightly                    # after fixing what made it 
 
 **Rules that make unattended runs safe enough to allow:**
 
+- **A time of day (`at`) is read on the wall clock, in the machine's local time.** `at = "09:00"` runs at 09:00 on the clock, on the days in `days` (every day if omitted), and the clock changes of daylight saving are followed (an `at` that falls in the hour a change skips runs an hour later). It needs the local time zone, so it is not available on Windows yet (such a schedule is `BROKEN` there and says so); use `every`. A schedule is `every` or `at`, never both. **A time that went by is not made up**: if the machine was asleep at 09:00 and wakes at 09:40, the run is skipped (more than 5 minutes late), logged as `missed`, and the next time is waited for. A start never runs at once. A retry (`on_failure = "retry"`) waits its `retry_delay` and then the schedule goes back to its time of day.
 - **A start never runs at once, and a missed run is not made up.** The first run is `every` after the scheduler starts, and each later run is `every` after the one before. If the scheduler was off, nothing is made up. The interval is counted on the system's monotonic clock, which on macOS and Linux does not advance while the machine sleeps: a run due during sleep comes later than its wall-clock time, never twice.
 - **A failure never repeats an action.** A recipe that stops at step 3 has already done steps 1 and 2, so running it again would type the text twice. `retry` therefore tries again only a run that **stopped at step 1** with a code that says nothing was done and that waiting can fix: `user_active` (the person was using the machine), `locked`, `rate_limited`, `not_found`. Any other failure, or the same code at a later step, counts as a failed run at once.
 - **A refusal is a failure, never a puzzle to wait out.** `policy_blocked`, `risky_blocked`, `tainted`, `permission_denied`, `approval_required`, `verify_failed`, `timeout` and the rest are not retried. A schedule never waits for an approval: a parked action is a failed run.

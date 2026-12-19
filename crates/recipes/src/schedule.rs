@@ -4,7 +4,7 @@
 //!
 //! ```toml
 //! recipe = "textedit-append-text"
-//! every = "30m"
+//! every = "30m"             # or, instead, a time of day: at = "09:00" (local, 24 hour), days = ["mon", "fri"]
 //! on_failure = "retry"      # pause (default) | skip | retry
 //! retries = 2               # retry only
 //! retry_delay = "1m"        # retry only
@@ -29,9 +29,11 @@
 //!   `retry` pause after `max_failures` failed runs in a row. A paused schedule stays paused, across restarts,
 //!   until `deskhand schedule resume <name>`.
 //! - **No catching up.** A run that was due while the machine slept or the scheduler was off is not made up for.
-//!   Each run is `every` after the one before, and a start never runs at once.
+//!   Each run is `every` after the one before, and a start never runs at once. An `at` run that is more than
+//!   [`LATE_GRACE`] late (the machine woke at 09:40 for a 09:00 schedule) is skipped and logged as missed.
 //! - **No quitting and no project recipes.** A recipe with a `quit_app` step can lose unsaved work, so it is not
 //!   run unattended; a recipe from `./recipes` is only ever the working directory's, so a schedule never uses one.
+use crate::localtime::{local_time_supported, At};
 use crate::recipe::{valid_recipe_name, Recipe, RecipeError};
 use crate::text::safe_inline;
 use serde::{Deserialize, Serialize};
@@ -40,6 +42,8 @@ use std::time::Duration;
 
 pub const MIN_EVERY: Duration = Duration::from_secs(60);
 pub const MAX_EVERY: Duration = Duration::from_secs(30 * 24 * 3600);
+/// An `at` run this late or later is not run: the time has passed, and a stale run is not what was asked for.
+pub const LATE_GRACE: Duration = Duration::from_secs(5 * 60);
 pub const MIN_RETRY_DELAY: Duration = Duration::from_secs(5);
 pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(10 * 60);
 pub const MAX_RETRIES: u32 = 3;
@@ -65,7 +69,10 @@ pub struct Schedule {
     pub name: String,
     pub recipe: String,
     pub params: BTreeMap<String, String>,
+    /// The gap between runs; zero for an `at` schedule.
     pub every: Duration,
+    /// A time of day instead of a gap.
+    pub at: Option<At>,
     pub on_failure: OnFailure,
     pub retries: u32,
     pub retry_delay: Duration,
@@ -76,7 +83,9 @@ pub struct Schedule {
 #[serde(deny_unknown_fields)]
 struct Raw {
     recipe: String,
-    every: String,
+    every: Option<String>,
+    at: Option<String>,
+    days: Option<Vec<String>>,
     #[serde(default)]
     params: BTreeMap<String, String>,
     on_failure: Option<OnFailure>,
@@ -124,10 +133,27 @@ impl Schedule {
         if !valid_recipe_name(&raw.recipe) {
             return fail(format!("schedule {name}: recipe {} is not a recipe name", safe_inline(&raw.recipe)));
         }
-        let every = parse_duration(&raw.every).map_err(|e| RecipeError::new(format!("schedule {name}: every: {}", safe_inline(&e))))?;
-        if every < MIN_EVERY || every > MAX_EVERY {
-            return fail(format!("schedule {name}: every must be between 1m and 30d"));
-        }
+        let (every, at) = match (&raw.every, &raw.at) {
+            (Some(_), Some(_)) => return fail(format!("schedule {name}: give every or at, not both")),
+            (None, None) => return fail(format!("schedule {name}: give every (a gap, like 30m) or at (a time of day, like 09:00)")),
+            (Some(e), None) => {
+                if raw.days.is_some() {
+                    return fail(format!("schedule {name}: days only goes with at"));
+                }
+                let every = parse_duration(e).map_err(|e| RecipeError::new(format!("schedule {name}: every: {}", safe_inline(&e))))?;
+                if every < MIN_EVERY || every > MAX_EVERY {
+                    return fail(format!("schedule {name}: every must be between 1m and 30d"));
+                }
+                (every, None)
+            }
+            (None, Some(t)) => {
+                if !local_time_supported() {
+                    return fail(format!("schedule {name}: at is not available on this system yet (it needs the local time zone); use every"));
+                }
+                let at = At::parse(t, raw.days.as_deref()).map_err(|e| RecipeError::new(format!("schedule {name}: at: {}", safe_inline(&e))))?;
+                (Duration::ZERO, Some(at))
+            }
+        };
         let on_failure = raw.on_failure.unwrap_or(OnFailure::Pause);
         if on_failure != OnFailure::Retry && (raw.retries.is_some() || raw.retry_delay.is_some()) {
             return fail(format!("schedule {name}: retries and retry_delay only apply with on_failure = \"retry\""));
@@ -154,7 +180,7 @@ impl Schedule {
             (_, Some(_)) => return fail(format!("schedule {name}: max_failures is between 1 and {MAX_FAILURES_LIMIT}")),
             (_, None) => DEFAULT_MAX_FAILURES,
         };
-        Ok(Schedule { name: name.to_string(), recipe: raw.recipe, params: raw.params, every, on_failure, retries, retry_delay, max_failures })
+        Ok(Schedule { name: name.to_string(), recipe: raw.recipe, params: raw.params, every, at, on_failure, retries, retry_delay, max_failures })
     }
 
     /// Check the schedule against the recipe it names: the recipe cannot quit an app, and the parameters fill it in
@@ -170,7 +196,15 @@ impl Schedule {
             OnFailure::Skip => format!("skip failures, pause after {}", self.max_failures),
             OnFailure::Retry => format!("retry {}x after {}s, pause after {} failed runs", self.retries, self.retry_delay.as_secs(), self.max_failures),
         };
-        format!("{} every {}s ({policy})", safe_inline(&self.recipe), self.every.as_secs())
+        format!("{} {} ({policy})", safe_inline(&self.recipe), self.when())
+    }
+
+    /// "every 1800s" or "at 09:00 on mon,fri".
+    pub fn when(&self) -> String {
+        match &self.at {
+            Some(a) => format!("at {a}"),
+            None => format!("every {}s", self.every.as_secs()),
+        }
     }
 }
 
@@ -255,8 +289,11 @@ pub struct Persisted {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct State {
     pub saved: Persisted,
-    /// Milliseconds on the scheduler's clock when the next attempt is due.
+    /// Milliseconds on the scheduler's clock when the next attempt is due (an `every` schedule, or a retry).
     pub due_ms: u64,
+    /// For an `at` schedule: the wall-clock time (Unix milliseconds) of the next run. Wall time, so a sleeping machine
+    /// still wakes up to the right moment. A retry is on `due_ms` and clears this until the retry is done.
+    pub due_wall_ms: Option<u64>,
     /// Retries already used in this run.
     pub retries_used: u32,
 }
@@ -277,39 +314,75 @@ pub enum Next {
 }
 
 impl State {
-    /// A schedule that starts now: its first run is `every` away, never at once.
-    pub fn start(s: &Schedule, saved: Persisted, now_ms: u64) -> State {
-        State { saved, due_ms: now_ms.saturating_add(s.every.as_millis() as u64), retries_used: 0 }
+    /// A schedule that starts now: its first run is `every` away (or the next `at`), never at once. `wall_ms` is the
+    /// wall clock in Unix milliseconds.
+    pub fn start(s: &Schedule, saved: Persisted, now_ms: u64, wall_ms: u64) -> State {
+        let mut st = State { saved, due_ms: now_ms.saturating_add(s.every.as_millis() as u64), due_wall_ms: None, retries_used: 0 };
+        st.schedule_next(s, now_ms, wall_ms);
+        st
     }
 
-    pub fn is_due(&self, now_ms: u64) -> bool {
-        self.saved.paused.is_none() && now_ms >= self.due_ms
+    /// Set when the next regular run is due.
+    fn schedule_next(&mut self, s: &Schedule, now_ms: u64, wall_ms: u64) {
+        match &s.at {
+            None => {
+                self.due_ms = now_ms.saturating_add(s.every.as_millis() as u64);
+                self.due_wall_ms = None;
+            }
+            Some(at) => {
+                // a zone that cannot be read leaves the schedule a day away rather than running it at a wrong time
+                let next = at.next_local((wall_ms / 1000) as i64).map(|t| t as u64 * 1000).unwrap_or_else(|| wall_ms.saturating_add(86_400_000));
+                self.due_wall_ms = Some(next);
+                self.due_ms = u64::MAX;
+            }
+        }
+    }
+
+    pub fn is_due(&self, now_ms: u64, wall_ms: u64) -> bool {
+        if self.saved.paused.is_some() {
+            return false;
+        }
+        match self.due_wall_ms {
+            Some(w) => wall_ms >= w,
+            None => now_ms >= self.due_ms,
+        }
+    }
+
+    /// An `at` run that is due but later than [`LATE_GRACE`]: it is not run.
+    pub fn missed(&self, wall_ms: u64) -> bool {
+        self.due_wall_ms.is_some_and(|w| wall_ms >= w.saturating_add(LATE_GRACE.as_millis() as u64))
+    }
+
+    /// Skip a missed `at` run: the next is the next time of day.
+    pub fn skip_missed(&mut self, s: &Schedule, now_ms: u64, wall_ms: u64) {
+        self.retries_used = 0;
+        self.schedule_next(s, now_ms, wall_ms);
     }
 
     /// Record one attempt's outcome and set when the next is due.
-    pub fn apply(&mut self, s: &Schedule, o: &Outcome, now_ms: u64) -> Next {
-        let every = s.every.as_millis() as u64;
+    pub fn apply(&mut self, s: &Schedule, o: &Outcome, now_ms: u64, wall_ms: u64) -> Next {
         match o {
             Outcome::Ok => {
                 self.saved.failures = 0;
                 self.retries_used = 0;
-                self.due_ms = now_ms.saturating_add(every);
+                self.schedule_next(s, now_ms, wall_ms);
                 Next::Done
             }
             Outcome::Held => {
                 self.retries_used = 0;
-                self.due_ms = now_ms.saturating_add(every);
+                self.schedule_next(s, now_ms, wall_ms);
                 Next::Held
             }
             Outcome::Failed { code, retryable, .. } => {
                 if s.on_failure == OnFailure::Retry && *retryable && self.retries_used < s.retries {
                     self.retries_used += 1;
+                    self.due_wall_ms = None;
                     self.due_ms = now_ms.saturating_add(s.retry_delay.as_millis() as u64);
                     return Next::Retry { attempt: self.retries_used + 1 };
                 }
                 self.retries_used = 0;
                 self.saved.failures += 1;
-                self.due_ms = now_ms.saturating_add(every);
+                self.schedule_next(s, now_ms, wall_ms);
                 if self.saved.failures >= s.max_failures {
                     let why = format!("{} failed run(s) in a row; the last was {code}", self.saved.failures);
                     self.saved.paused = Some(why.clone());
@@ -462,71 +535,71 @@ mod tests {
     #[test]
     fn a_start_never_runs_at_once_and_does_not_catch_up() {
         let s = sched("");
-        let mut st = State::start(&s, Persisted::default(), 1_000);
-        assert!(!st.is_due(1_000));
-        assert!(!st.is_due(1_000 + 3_599_999));
-        assert!(st.is_due(1_000 + 3_600_000));
+        let mut st = State::start(&s, Persisted::default(), 1_000, 0);
+        assert!(!st.is_due(1_000, 0));
+        assert!(!st.is_due(1_000 + 3_599_999, 0));
+        assert!(st.is_due(1_000 + 3_600_000, 0));
         // a long sleep: one run, then a full interval from when it finished
         let late = 1_000 + 10 * 3_600_000;
-        assert!(st.is_due(late));
-        assert_eq!(st.apply(&s, &Outcome::Ok, late), Next::Done);
-        assert!(!st.is_due(late + 3_599_999) && st.is_due(late + 3_600_000));
+        assert!(st.is_due(late, 0));
+        assert_eq!(st.apply(&s, &Outcome::Ok, late, 0), Next::Done);
+        assert!(!st.is_due(late + 3_599_999, 0) && st.is_due(late + 3_600_000, 0));
     }
 
     #[test]
     fn pause_stops_the_schedule_at_the_first_failure() {
         let s = sched("");
-        let mut st = State::start(&s, Persisted::default(), 0);
-        let n = st.apply(&s, &failed("conflict", false), 10);
+        let mut st = State::start(&s, Persisted::default(), 0, 0);
+        let n = st.apply(&s, &failed("conflict", false), 10, 0);
         assert!(matches!(n, Next::Paused(_)));
         assert!(st.saved.paused.is_some());
-        assert!(!st.is_due(u64::MAX), "a paused schedule is never due");
+        assert!(!st.is_due(u64::MAX, 0), "a paused schedule is never due");
     }
 
     #[test]
     fn skip_carries_on_until_the_failures_in_a_row_reach_the_limit() {
         let s = sched("on_failure = \"skip\"\nmax_failures = 3\n");
-        let mut st = State::start(&s, Persisted::default(), 0);
-        assert_eq!(st.apply(&s, &failed("conflict", false), 10), Next::Failed);
-        assert_eq!(st.apply(&s, &failed("conflict", false), 20), Next::Failed);
+        let mut st = State::start(&s, Persisted::default(), 0, 0);
+        assert_eq!(st.apply(&s, &failed("conflict", false), 10, 0), Next::Failed);
+        assert_eq!(st.apply(&s, &failed("conflict", false), 20, 0), Next::Failed);
         // a success resets the count
-        assert_eq!(st.apply(&s, &Outcome::Ok, 30), Next::Done);
+        assert_eq!(st.apply(&s, &Outcome::Ok, 30, 0), Next::Done);
         assert_eq!(st.saved.failures, 0);
-        assert_eq!(st.apply(&s, &failed("conflict", false), 40), Next::Failed);
-        assert_eq!(st.apply(&s, &failed("conflict", false), 50), Next::Failed);
-        assert!(matches!(st.apply(&s, &failed("conflict", false), 60), Next::Paused(_)));
+        assert_eq!(st.apply(&s, &failed("conflict", false), 40, 0), Next::Failed);
+        assert_eq!(st.apply(&s, &failed("conflict", false), 50, 0), Next::Failed);
+        assert!(matches!(st.apply(&s, &failed("conflict", false), 60, 0), Next::Paused(_)));
     }
 
     #[test]
     fn retry_waits_then_tries_again_and_only_for_a_run_that_did_nothing() {
         let s = sched("on_failure = \"retry\"\nretries = 2\nretry_delay = \"10s\"\nmax_failures = 2\n");
-        let mut st = State::start(&s, Persisted::default(), 0);
+        let mut st = State::start(&s, Persisted::default(), 0, 0);
         let busy = failed("user_active", true);
-        assert_eq!(st.apply(&s, &busy, 100), Next::Retry { attempt: 2 });
+        assert_eq!(st.apply(&s, &busy, 100, 0), Next::Retry { attempt: 2 });
         assert_eq!(st.due_ms, 100 + 10_000);
-        assert_eq!(st.apply(&s, &busy, 10_200), Next::Retry { attempt: 3 });
+        assert_eq!(st.apply(&s, &busy, 10_200, 0), Next::Retry { attempt: 3 });
         // out of retries: one failed run
-        assert_eq!(st.apply(&s, &busy, 20_300), Next::Failed);
+        assert_eq!(st.apply(&s, &busy, 20_300, 0), Next::Failed);
         assert_eq!((st.saved.failures, st.retries_used), (1, 0));
         assert_eq!(st.due_ms, 20_300 + 3_600_000);
         // a failure that is not retryable is a failed run at once
-        assert!(matches!(st.apply(&s, &failed("verify_failed", false), 4_000_000), Next::Paused(_)));
+        assert!(matches!(st.apply(&s, &failed("verify_failed", false), 4_000_000, 0), Next::Paused(_)));
     }
 
     #[test]
     fn a_retry_that_works_clears_everything() {
         let s = sched("on_failure = \"retry\"\n");
-        let mut st = State::start(&s, Persisted { failures: 1, paused: None }, 0);
-        st.apply(&s, &failed("locked", true), 5);
-        assert_eq!(st.apply(&s, &Outcome::Ok, 40_000), Next::Done);
+        let mut st = State::start(&s, Persisted { failures: 1, paused: None }, 0, 0);
+        st.apply(&s, &failed("locked", true), 5, 0);
+        assert_eq!(st.apply(&s, &Outcome::Ok, 40_000, 0), Next::Done);
         assert_eq!((st.saved.failures, st.retries_used), (0, 0));
     }
 
     #[test]
     fn a_hold_is_not_a_failure() {
         let s = sched("");
-        let mut st = State::start(&s, Persisted::default(), 0);
-        assert_eq!(st.apply(&s, &Outcome::Held, 10), Next::Held);
+        let mut st = State::start(&s, Persisted::default(), 0, 0);
+        assert_eq!(st.apply(&s, &Outcome::Held, 10, 0), Next::Held);
         assert_eq!(st.saved, Persisted::default());
         assert_eq!(st.due_ms, 10 + 3_600_000);
     }
@@ -534,15 +607,81 @@ mod tests {
     #[test]
     fn a_paused_schedule_stays_paused_when_loaded_again() {
         let s = sched("");
-        let st = State::start(&s, Persisted { failures: 1, paused: Some("x".into()) }, 0);
-        assert!(!st.is_due(u64::MAX));
+        let st = State::start(&s, Persisted { failures: 1, paused: Some("x".into()) }, 0, 0);
+        assert!(!st.is_due(u64::MAX, 0));
     }
 
     #[test]
     fn arithmetic_does_not_overflow() {
         let s = sched("");
-        let mut st = State::start(&s, Persisted::default(), u64::MAX - 5);
+        let mut st = State::start(&s, Persisted::default(), u64::MAX - 5, 0);
         assert_eq!(st.due_ms, u64::MAX);
-        assert_eq!(st.apply(&s, &Outcome::Ok, u64::MAX), Next::Done);
+        assert_eq!(st.apply(&s, &Outcome::Ok, u64::MAX, 0), Next::Done);
+    }
+
+    #[cfg(unix)]
+    fn at_schedule(extra: &str) -> Schedule {
+        Schedule::parse("morning", &format!("recipe = \"x\"\nat = \"09:00\"\n{extra}")).unwrap()
+    }
+
+    #[test]
+    fn a_schedule_is_every_or_at_not_both_and_not_neither() {
+        assert!(Schedule::parse("a", "recipe = \"x\"\n").is_err());
+        assert!(Schedule::parse("a", "recipe = \"x\"\nevery = \"1h\"\nat = \"09:00\"\n").is_err());
+        assert!(Schedule::parse("a", "recipe = \"x\"\nevery = \"1h\"\ndays = [\"mon\"]\n").is_err());
+        assert!(Schedule::parse("a", "recipe = \"x\"\nat = \"9am\"\n").is_err());
+        assert!(Schedule::parse("a", "recipe = \"x\"\nat = \"09:00\"\ndays = []\n").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_at_schedule_reads_and_describes_itself() {
+        let s = at_schedule("days = [\"mon\", \"fri\"]\n");
+        assert_eq!(s.every, Duration::ZERO);
+        assert_eq!(s.when(), "at 09:00 on mon,fri");
+        assert_eq!(at_schedule("").when(), "at 09:00");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_at_schedule_runs_at_its_time_by_the_wall_clock_and_never_at_start() {
+        let s = at_schedule("");
+        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let mut st = State::start(&s, Persisted::default(), 0, wall);
+        let due = st.due_wall_ms.unwrap();
+        assert!(due > wall && due <= wall + 25 * 3_600_000);
+        assert!(!st.is_due(u64::MAX, wall), "the monotonic clock does not matter to an at schedule");
+        assert!(st.is_due(0, due));
+        assert!(!st.missed(due + 299_999) && st.missed(due + 300_000));
+        // a run that works moves it to the next day, not the next minute
+        assert_eq!(st.apply(&s, &Outcome::Ok, 5, due + 1_000), Next::Done);
+        let next = st.due_wall_ms.unwrap();
+        assert!(next > due + 1_000 && next <= due + 1_000 + 25 * 3_600_000 && next >= due + 23 * 3_600_000 - 1);
+        assert!(!st.is_due(0, due + 2_000));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missed_at_run_is_skipped_to_the_next_time() {
+        let s = at_schedule("");
+        let mut st = State::start(&s, Persisted::default(), 0, 1_000_000_000_000);
+        let due = st.due_wall_ms.unwrap();
+        let woke = due + 40 * 60_000;
+        assert!(st.is_due(0, woke) && st.missed(woke));
+        st.skip_missed(&s, 0, woke);
+        assert!(st.due_wall_ms.unwrap() > woke && !st.is_due(0, woke));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_at_retry_waits_on_the_retry_delay_then_returns_to_the_time_of_day() {
+        let s = at_schedule("on_failure = \"retry\"\nretry_delay = \"10s\"\n");
+        let mut st = State::start(&s, Persisted::default(), 0, 1_000_000_000_000);
+        let due = st.due_wall_ms.unwrap();
+        let busy = Outcome::Failed { code: "locked".into(), retryable: true, detail: String::new() };
+        assert_eq!(st.apply(&s, &busy, 100, due), Next::Retry { attempt: 2 });
+        assert!(st.due_wall_ms.is_none() && !st.is_due(5_000, due) && st.is_due(10_100, due));
+        assert_eq!(st.apply(&s, &Outcome::Ok, 10_200, due + 10_000), Next::Done);
+        assert!(st.due_wall_ms.unwrap() > due + 10_000);
     }
 }

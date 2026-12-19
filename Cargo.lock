@@ -366,6 +366,7 @@ dependencies = [
  "deskhand-core",
  "deskhand-mcp",
  "deskhand-trace",
+ "libc",
  "serde",
  "serde_json",
  "toml",
