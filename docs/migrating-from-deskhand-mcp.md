@@ -1,6 +1,6 @@
 # Migrating from `deskhand-mcp`
 
-`deskhand mcp --compat` speaks `deskhand-mcp`'s tool names and argument shapes (the schemas were taken from its `tools/list`) and runs every call through the engine's own tools, so the policy, leases, taint guard, risky-action gate, budgets, approvals and audit log apply exactly as they do natively. It offers **26 of the 56** old tools. The rest are not advertised, and calling one says so (`error: unsupported: ...`) instead of failing vaguely.
+`deskhand mcp --compat` speaks `deskhand-mcp`'s tool names and argument shapes (the schemas were taken from its `tools/list`) and runs every call through the engine's own tools, so the policy, leases, taint guard, risky-action gate, budgets, approvals and audit log apply exactly as they do natively. It offers **37 of the 56** old tools (26 desktop, 11 browser). The rest are not advertised, and calling one says so (`error: unsupported: ...`) instead of failing vaguely.
 
 ```
 deskhand mcp --compat [--daemon | --socket <path>] [--allow a,b] [--deny a,b] [--clipboard read|write|both] ...
@@ -33,6 +33,10 @@ deskhand mcp --compat [--daemon | --socket <path>] [--allow a,b] [--deny a,b] [-
 | `list_windows`, `manage_window` | `list_windows`, `manage_window` | `window` is the position in the list (a whole number, from 0), looked up when `manage_window` runs, so list again after a window opens or closes. |
 | `menu_action` | `menu_action`, `menu_list` | `"File > Save As…"` is split on `>`. A path to a submenu lists it. |
 | `clipboard_read`, `clipboard_write` | the same | Off unless the person started deskhand with `--clipboard`. What is read is untrusted content (taint guard). |
+| `browser_open_tab`, `browser_list_tabs`, `browser_select_tab`, `browser_close_tab`, `browser_close_all_tabs`, `browser_navigate` | `browser_open_tab`, `browser_tabs`, `browser_select_tab`, `browser_close_tab`, `browser_navigate` | `browser` is `chrome` (default, the extension attached as Chrome) or `zen` (Firefox family). The engine has **one current tab per session**: the one last opened or selected. A call that names another `tab_id` is refused and says to `browser_select_tab` it, never run on the current one. `browser_select_tab` shows the tab (the engine cannot take it over without showing it) and `index` is not supported. `session_id` is ignored. |
+| `browser_snapshot` | `read_tree` | Numbers each element `[12]`, as the old server did (the engine's `e12`); `index` in the tools below is that number. `wait_for_selector`, `changes_only`, `offset` are ignored. |
+| `browser_click`, `browser_hover`, `browser_select_option` | `press`, `browser_hover`, `browser_select_option` | By index only: `x, y` is refused. These are scripted events on the page's own element, as in the engine's own browser tools. `expect_label` is checked against the element's line first and nothing is clicked if it does not match. One `values` entry only. `return_state` adds a snapshot after the page goes quiet. |
+| `browser_screenshot` | `browser_screenshot` | Only the tab that is showing in its window (`browser_select_tab` it first); deskhand will not switch tabs for a picture. |
 
 The action tools take no `app`, as before: they act on the app last named (`get_app_state`, `open_app`, `activate_app`, `observe_app`, ...). `return_state` and `state_query` append a fresh read of it, after the app has been quiet for 150 ms (at most 2 s); a read that fails after the action worked is a note, not an error. Only `get_app_state`, `open_app`, `activate_app`, `observe_app` and `wait_for_state` change which app that is, and only when they succeed: a refused or failed call cannot redirect the calls after it. Element ids are the engine's session names (`e12`): stable for the same position during the session, not renumbered per snapshot.
 
@@ -42,7 +46,8 @@ The action tools take no `app`, as before: they act on the app last named (`get_
 |---|---|---|
 | Display and system | `list_displays`, `open_resource` | Display capture and opening URLs or files need a policy decision of their own. |
 | Media and file pickers | `get_media_state`, `media_control`, `file_picker_state`, `file_picker_choose` | Not built. |
-| Browser (24 tools) | every `browser_*` tool | The engine has its own browser tools (run `deskhand mcp` without `--compat`), which the old shapes will map onto in a later change. |
+| Browser, needs new extension work | `browser_use_tab`, `browser_release_tab`, `browser_preserve_tab` (take over a tab without showing it), `browser_read` (page text), `browser_form_snapshot` and `browser_fill` (form fields with validation state), `browser_type` (into the focused element), `browser_frames` | Not built yet; each needs a new command in the extension. |
+| Browser, needs a decision | `browser_press_key` (the engine's key presses are scripted events: Enter does not submit, Tab does not move focus), `browser_handle_dialog`, `browser_page_errors`, `browser_upload_file`, `browser_request_credentials` | These need the browser's `debugger` permission or trusted input, which the engine's extension does not ask for. |
 
 ## Differences that are on purpose
 
