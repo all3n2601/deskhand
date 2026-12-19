@@ -58,9 +58,18 @@ fn scheduler(d: &Daemon, secs: &str) -> Child {
 }
 
 fn type_somewhere(d: &Daemon, what: &str) {
-    let mut c = Client::connect_named(&d.sock, "the person").unwrap();
-    c.tree("TextEdit").unwrap();
-    c.act("TextEdit", &Action::AppendText(ElementId("0.1".into()), what.into())).unwrap();
+    // the recipe the trigger started may still hold TextEdit's lease for a moment: the person tries again, as a person would
+    let mut last = String::new();
+    for _ in 0..40 {
+        let mut c = Client::connect_named(&d.sock, "the person").unwrap();
+        let done = c.tree("TextEdit").map_err(|e| format!("{e:?}")).and_then(|_| c.act("TextEdit", &Action::AppendText(ElementId("0.1".into()), what.into())).map(|_| ()).map_err(|e| format!("{e:?}")));
+        match done {
+            Ok(()) => return,
+            Err(e) => last = e,
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("could not type into TextEdit: {last}");
 }
 
 #[test]
