@@ -20,6 +20,15 @@ pub struct ClientEvent {
     pub event: Event,
 }
 
+/// What `Client::wait_event` found.
+#[derive(Debug)]
+pub enum EventWait {
+    Event(ClientEvent),
+    Timeout,
+    /// The connection is closed: no event will ever come.
+    Closed,
+}
+
 /// Blocking RPC client. Implements `Api`, so it can stand in for a local `Engine`.
 pub struct Client {
     writer: Stream,
@@ -222,6 +231,16 @@ impl Client {
     /// Wait up to `timeout` for the next event. `None` on timeout or if the connection closed.
     pub fn next_event(&mut self, timeout: Duration) -> Option<ClientEvent> {
         self.events.recv_timeout(timeout).ok()
+    }
+
+    /// Like `next_event`, but says when the connection has closed (the daemon went away), which `next_event` does
+    /// not: a caller that lives on events must stop rather than wait for ever.
+    pub fn wait_event(&mut self, timeout: Duration) -> EventWait {
+        match self.events.recv_timeout(timeout) {
+            Ok(e) => EventWait::Event(e),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => EventWait::Timeout,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => EventWait::Closed,
+        }
     }
 
     /// Wait up to `timeout` for the next event of this subscription, skipping others (an earlier

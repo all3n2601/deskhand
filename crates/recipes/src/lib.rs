@@ -32,6 +32,7 @@ mod schedule;
 mod search;
 mod template;
 mod text;
+mod trigger;
 
 pub use builtin::builtin_recipes;
 pub use from_trace::{recipe_from_trace, Converted, FromTrace};
@@ -41,8 +42,9 @@ pub use recipe::{
 };
 pub use run::{run, RunResult};
 pub use schedule::{
-    classify, parse_duration, valid_schedule_name, Next, OnFailure, Outcome, Persisted, Schedule, State,
+    check_unattended, classify, parse_duration, valid_schedule_name, Next, OnFailure, Outcome, Persisted, Schedule, State,
     MAX_SCHEDULE_BYTES,
 };
 pub use search::{load_file, Entry, Found, SearchPath, Source};
 pub use text::{is_hidden, is_plain, safe_block, safe_inline};
+pub use trigger::{Decision, TState, Trigger};
