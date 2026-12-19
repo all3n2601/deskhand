@@ -93,6 +93,7 @@ pub(crate) fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Opti
                     r
                 }
                 Ok(_) => ToolResult::err("error: unsupported: unexpected answer".into()),
+                Err(ErrorCode::PermissionDenied) => crate::tools::screen_recording_needed(),
                 Err(c) => fail(b, c, Some(&a.app)),
             }
         }

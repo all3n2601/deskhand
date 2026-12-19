@@ -25,7 +25,7 @@ deskhand doctor --fix    # opens System Settings at the pane for each missing pe
 | Permission | Needed for | Where |
 | --- | --- | --- |
 | Accessibility | everything (reading and acting) | System Settings > Privacy & Security > Accessibility |
-| Screen Recording | the `screenshot` tool only | System Settings > Privacy & Security > Screen Recording |
+| Screen Recording | the picture tools only: `screenshot`, `zoom` and `ocr` (and `read_tree`'s picture fallback) | System Settings > Privacy & Security > Screen Recording |
 
 Switch the app on, then **restart that app** so it picks the permission up, and run `deskhand doctor` again. A failing line looks like this, with the exact thing to do under it:
 

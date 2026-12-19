@@ -406,6 +406,13 @@ impl ToolResult {
     pub(crate) fn err(text: String) -> Self { Self { text, is_error: true, images: vec![] } }
 }
 
+/// What a refused picture says. The picture tools (`screenshot`, `zoom`, and the `ocr` that `read_tree` can fall
+/// back on) need Screen Recording, not Accessibility, and the person has to be the one to grant it: saying
+/// Accessibility here would send them to the wrong pane.
+pub(crate) fn screen_recording_needed() -> ToolResult {
+    ToolResult::err("error: permission_denied: reading a window's picture (screenshot, zoom, ocr) needs Screen Recording for the app that runs deskhand. The person must switch it on in System Settings > Privacy & Security > Screen Recording and restart that app (`deskhand doctor --fix` opens the page). Accessibility is not the problem and the other tools still work. Do not retry until they say it is done".into())
+}
+
 /// Tool errors the model can act on: the code plus what to do about it.
 pub(crate) fn explain(code: ErrorCode, app: Option<&str>) -> String {
     let hint = match code {
@@ -1138,6 +1145,7 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
                     r
                 }
                 Ok(_) => ToolResult::err("error: unsupported: unexpected answer".into()),
+                Err(ErrorCode::PermissionDenied) => screen_recording_needed(),
                 Err(c) => fail(b, c, Some(&a.app)),
             }
         }
@@ -1146,7 +1154,7 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
             match b.capability(&Capability::Ocr { app: a.app.clone() }) {
                 Ok(CapResult::Pixels { tree }) => ToolResult::ok(render_tree_with(&tree, None, DEFAULT_MAX_LINES, None, true)),
                 Ok(_) => ToolResult::err("error: unsupported: unexpected answer".into()),
-                Err(ErrorCode::PermissionDenied) => ToolResult::err("error: permission_denied: reading pixels needs Screen Recording for deskhand (System Settings > Privacy & Security > Screen Recording; `doctor` checks)".into()),
+                Err(ErrorCode::PermissionDenied) => screen_recording_needed(),
                 Err(c) => fail(b, c, Some(&a.app)),
             }
         }

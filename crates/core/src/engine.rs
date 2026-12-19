@@ -753,6 +753,7 @@ impl<P: Platform> Engine<P> {
                         self.metrics.pixel_fallbacks += 1;
                         from_pixels = true;
                     }
+                    Err(ErrorCode::PermissionDenied) => node.note = Some("no accessibility tree, and reading the window's picture needs Screen Recording for the app that runs deskhand: the person can switch it on in System Settings > Privacy & Security > Screen Recording and restart that app (`deskhand doctor --fix` opens the page)".to_string()),
                     Err(code) => node.note = Some(format!("no accessibility tree, and reading the pixels failed: {code}")),
                 }
             }
