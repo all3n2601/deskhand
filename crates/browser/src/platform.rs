@@ -314,7 +314,7 @@ fn judge(conn: &Conn, session: &str, landed: &Landed, owner: TabOwner, close_if_
     conn.claim(session, landed.tab, owner);
     conn.set_current(session, landed.tab);
     let owner = conn.owner_of(session, landed.tab);
-    Ok(CapResult::Tab(TabInfo { id: landed.tab, title: Some(landed.title.clone()), url: Some(landed.url.clone()), active: false, owner, loading: landed.loading }))
+    Ok(CapResult::Tab(TabInfo { id: landed.tab, title: Some(landed.title.clone()), url: Some(landed.url.clone()), active: false, owner, loading: landed.loading, current: false }))
 }
 
 fn browser_op(conn: &Conn, session: &str, op: &BrowserOp) -> Result<CapResult, ErrorCode> {
@@ -325,7 +325,7 @@ fn browser_op(conn: &Conn, session: &str, op: &BrowserOp) -> Result<CapResult, E
             Ok(CapResult::Tabs { tabs: tabs.iter().map(|t| {
                 // a forbidden tab is a number and nothing else: no title, no address, not even the host
                 let ok = conn.sites().allows_url(&t.url);
-                TabInfo { id: t.tab, title: ok.then(|| t.title.clone()), url: ok.then(|| t.url.clone()), active: t.active, owner: conn.owner_of(session, t.tab), loading: false }
+                TabInfo { id: t.tab, title: ok.then(|| t.title.clone()), url: ok.then(|| t.url.clone()), active: t.active, owner: conn.owner_of(session, t.tab), loading: false, current: conn.current_tab(session) == Some(t.tab) }
             }).collect() })
         }
         BrowserOp::OpenTab { url } => {
@@ -355,7 +355,7 @@ fn browser_op(conn: &Conn, session: &str, op: &BrowserOp) -> Result<CapResult, E
             }
             conn.claim(session, *tab, TabOwner::Adopted);
             conn.set_current(session, *tab);
-            Ok(CapResult::Tab(TabInfo { id: *tab, title: Some(landed.title), url: Some(landed.url), active: true, owner: conn.owner_of(session, *tab), loading: landed.loading }))
+            Ok(CapResult::Tab(TabInfo { id: *tab, title: Some(landed.title), url: Some(landed.url), active: true, owner: conn.owner_of(session, *tab), loading: landed.loading, current: false }))
         }
         BrowserOp::CloseTab { tab } => {
             conn.owner_of(session, *tab).ok_or(ErrorCode::NotFound)?; // only what the agent opened or took over

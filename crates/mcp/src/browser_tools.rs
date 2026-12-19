@@ -135,6 +135,7 @@ struct ShotArgs { app: String, max_side: Option<u32> }
 fn tab_line(t: &TabInfo) -> String {
     let mut s = format!("tab {}", t.id);
     if t.active { s.push_str(" [active]"); }
+    if t.current { s.push_str(" [current]"); }
     match t.owner {
         Some(TabOwner::Created) => s.push_str(" [yours: you opened it]"),
         Some(TabOwner::Adopted) => s.push_str(" [yours: you took it over]"),

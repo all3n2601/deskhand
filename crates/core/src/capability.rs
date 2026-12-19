@@ -198,10 +198,10 @@ mod tests {
         assert_eq!(serde_json::from_str::<Capability>(&j).unwrap(), c);
         assert_eq!(c.app(), Some("Chrome"));
         assert_eq!(c.describe(), "browser open_tab https://a.test");
-        let r = CapResult::Tabs { tabs: vec![TabInfo { id: 1, title: Some("T".into()), url: Some("https://a.test/".into()), active: true, owner: Some(TabOwner::Adopted), loading: false }] };
+        let r = CapResult::Tabs { tabs: vec![TabInfo { id: 1, title: Some("T".into()), url: Some("https://a.test/".into()), active: true, owner: Some(TabOwner::Adopted), loading: false, current: false }] };
         assert_eq!(serde_json::to_string(&r).unwrap(), r#"{"type":"tabs","tabs":[{"id":1,"title":"T","url":"https://a.test/","active":true,"owner":"adopted"}]}"#);
         assert_eq!(serde_json::from_str::<CapResult>(&serde_json::to_string(&r).unwrap()).unwrap(), r);
-        let one = CapResult::Tab(TabInfo { id: 2, title: None, url: None, active: false, owner: None, loading: true });
+        let one = CapResult::Tab(TabInfo { id: 2, title: None, url: None, active: false, owner: None, loading: true, current: false });
         assert_eq!(serde_json::from_str::<CapResult>(&serde_json::to_string(&one).unwrap()).unwrap(), one);
     }
 }
