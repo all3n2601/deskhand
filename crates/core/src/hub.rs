@@ -29,6 +29,23 @@ struct Lease {
     ttl_ms: u64,
 }
 
+/// Who a recorded step came from.
+pub struct StepWho<'a> {
+    pub sid: &'a str,
+    /// The name the client gave the session (client-chosen: data, never trusted).
+    pub name: &'a str,
+    pub now_ms: u64,
+}
+
+/// A live recording (`deskhand daemon --record <dir>`): every read and action of every session, with its result, as the
+/// session saw it. It is a copy for replay, not a gate: it cannot refuse anything and a failure to write is its own to report.
+pub trait StepSink: Send {
+    fn tree(&mut self, who: &StepWho, app: &str, result: Result<&Node, ErrorCode>);
+    fn act(&mut self, who: &StepWho, app: &str, action: &Action, result: Result<&Outcome, ErrorCode>);
+    /// The session is over; its file is complete.
+    fn closed(&mut self, sid: &str);
+}
+
 /// The daemon's shared state: one engine, plus sessions, leases and the audit log.
 ///
 /// Leases are per app today (the Api has no window ids yet); window-level locks
@@ -52,6 +69,8 @@ pub struct Hub<P: Platform> {
     /// r4.2 approvals, prompt mode: the one approver whose decision counts (the daemon's own on-screen prompt). While it is
     /// set, a decision from any other connection is refused, so an agent that can reach the socket cannot approve itself.
     decider: Option<String>,
+    /// A live recording, when asked for.
+    recorder: Option<Box<dyn StepSink>>,
 }
 
 /// How many processes a session is protected by at most (see `Hub::note_session_peer`).
@@ -97,7 +116,7 @@ fn code_of<T>(r: &Result<T, ErrorCode>) -> &'static str {
 impl<P: Platform> Hub<P> {
     pub fn new(engine: Engine<P>, clock: Box<dyn Clock>, audit: Box<dyn AuditSink>) -> Self {
         let boot_ms = clock.now_ms();
-        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None }
+        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None, recorder: None }
     }
 
     fn entry(&self, session: &str, event: &str, app: Option<&str>, detail: Option<String>, result: &str) -> NewEntry {
@@ -214,6 +233,7 @@ impl<P: Platform> Hub<P> {
         self.release_browser_tabs(sid); // wave2/browser
         self.engine.forget_actor(sid);
         self.log(sid, "session.close", None, Some(format!("name={}", audit_name(&s.name))), "ok");
+        if let Some(r) = self.recorder.as_mut() { r.closed(sid); }
     }
 
     /// wave2/browser: the session is over, so the tabs it opened are closed and the ones it took over are let
@@ -291,7 +311,21 @@ impl<P: Platform> Hub<P> {
 
     pub fn tree(&mut self, sid: &str, app: &str) -> Result<Node, ErrorCode> { self.tree_view(sid, app, true) }
 
+    /// Start (or stop, with `None`) copying every read and action to a recording.
+    pub fn set_recorder(&mut self, r: Option<Box<dyn StepSink>>) {
+        self.engine.keep_reads(r.is_some());
+        self.recorder = r;
+    }
+
     pub fn tree_view(&mut self, sid: &str, app: &str, menus: bool) -> Result<Node, ErrorCode> {
+        let r = self.tree_view_inner(sid, app, menus);
+        if let (Some(rec), Some((name, now_ms))) = (self.recorder.as_mut(), self.sessions.get(sid).map(|s| (s.name.clone(), self.clock.now_ms()))) {
+            rec.tree(&StepWho { sid, name: &name, now_ms }, app, r.as_ref().map_err(|e| *e));
+        }
+        r
+    }
+
+    fn tree_view_inner(&mut self, sid: &str, app: &str, menus: bool) -> Result<Node, ErrorCode> {
         self.engine.clear_detail();
         self.engine.set_actor(sid);
         self.scope(sid); // wave2/browser
@@ -303,6 +337,20 @@ impl<P: Platform> Hub<P> {
 
     /// `tree_view`, numbered, with only what changed since an earlier read by this session when asked.
     pub fn tree_read(&mut self, sid: &str, app: &str, menus: bool, since: Option<Base>) -> Result<TreeRead, ErrorCode> {
+        let r = self.tree_read_inner(sid, app, menus, since);
+        if self.recorder.is_some() {
+            // a delta does not hold the whole tree, and replay finds ids in the whole tree: the engine kept it
+            let full = self.engine.take_last_read();
+            if let (Some(rec), Some((name, now_ms))) = (self.recorder.as_mut(), self.sessions.get(sid).map(|s| (s.name.clone(), self.clock.now_ms()))) {
+                // an ok read always left its tree; if it somehow did not, there is nothing true to write down
+                let res = match (&r, full.as_ref()) { (Ok(_), Some(t)) => Some(Ok(t)), (Ok(_), None) => None, (Err(e), _) => Some(Err(*e)) };
+                if let Some(res) = res { rec.tree(&StepWho { sid, name: &name, now_ms }, app, res); }
+            }
+        }
+        r
+    }
+
+    fn tree_read_inner(&mut self, sid: &str, app: &str, menus: bool, since: Option<Base>) -> Result<TreeRead, ErrorCode> {
         self.engine.set_actor(sid);
         self.scope(sid); // wave2/browser
         let r = self.check_session_policy(sid, app).and_then(|()| self.engine.tree_read(app, menus, since));
@@ -312,6 +360,14 @@ impl<P: Platform> Hub<P> {
     }
 
     pub fn act(&mut self, sid: &str, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
+        let r = self.act_inner(sid, app, action);
+        if let (Some(rec), Some((name, now_ms))) = (self.recorder.as_mut(), self.sessions.get(sid).map(|s| (s.name.clone(), self.clock.now_ms()))) {
+            rec.act(&StepWho { sid, name: &name, now_ms }, app, action, r.as_ref().map_err(|e| *e));
+        }
+        r
+    }
+
+    fn act_inner(&mut self, sid: &str, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         self.session(sid)?;
         self.engine.clear_detail();
         let what = describe(action);

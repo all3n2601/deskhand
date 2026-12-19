@@ -175,6 +175,13 @@ fn finish<P: Platform + Send + 'static>(mut hub: Hub<P>, listener: Listener, sto
         Some(_) => Some(hub.attach_prompt_approver().map_err(|c| format!("cannot start the approval prompt: {c} (is the audit log writable?)"))?),
         None => None,
     };
+    // ---- r7.2 replay: a live recording, when asked for. A copy of each session for `deskhand replay`; it gates nothing.
+    if let Some(dir) = &cli.record {
+        let rec = deskhand_trace::LiveRecorder::new(std::path::Path::new(dir))?;
+        hub.set_recorder(Some(Box::new(rec)));
+        eprintln!("recording: every session's reads and actions go to {dir} (one file per session, owner only). The files hold what was on screen and what was typed: keep them private, and use `deskhand view` (it redacts typed text and values by default) before sharing one");
+    }
+    // ---- end r7.2 replay ----
     let hub = Arc::new(Mutex::new(hub));
     if let (Some(who), Some(d)) = (prompt_who, dialog) {
         let (h, s) = (Arc::clone(&hub), Arc::clone(&stop));

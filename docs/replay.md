@@ -1,4 +1,4 @@
-# Replay: `deskhand replay <trace>` (R7.2, first part)
+# Replay: `deskhand replay <trace>` and `deskhand daemon --record` (R7.2)
 
 Run a recorded trace again, through the engine, with every gate the engine has. The point is a run that needs no model: the steps were chosen once, and replay only repeats them if the app is still what the recording saw.
 
@@ -30,6 +30,20 @@ Exit codes: **0** ok, **1** diverged, **2** refused, **3** error (an unreadable 
 - **Nothing replayed is not a pass.** An empty trace, or one whose every step was skipped, ends `error: nothing_replayed` (exit 3).
 - **Limits on a trace**: at most 16 MiB and 10,000 steps; beyond that it is refused (exit 3) before anything is read from an app.
 
+## Recording a live session
+
+```sh
+deskhand daemon --record ~/deskhand-traces       # one trace file per session, written as it goes
+deskhand replay ~/deskhand-traces/deskhand-<time>-<session>.jsonl --live --allow TextEdit
+```
+
+`--record <dir>` is a `daemon` option. Every read and every action of every session is copied to a file `deskhand-<time>-<session id>.jsonl` in `<dir>`, line by line, so a daemon that dies leaves a trace that replays up to the last step. The header says `backend: live` and carries the session's own name as `scenario` (a client-chosen name: shown escaped, never trusted). A session that did nothing leaves no file.
+
+- **What a file holds:** the same format as every trace, so `replay`, `view` and `eval --traces` read it unchanged. A read is written as the **whole** tree even when the agent was given only a delta, because replay finds an id in the whole tree it was recorded in. A refused or failed step is written with its error code, as it happened. Typed text is in the file, and so is everything a read showed (a password field's value is not in a tree). **A secret is written by name only.** So the file is as private as the screen was: the directory is made `0700` and each file `0600`, a file that already exists is never written into, and `deskhand view` redacts typed text and values by default before you share one.
+- **It is a copy, not a gate.** Recording cannot refuse an action or change one. If a write fails, or a session passes what replay accepts (10,000 steps, 16 MiB), it says so once on stderr and that file stops; the session goes on.
+- **Only the daemon records.** In-process `mcp` has no sessions to name files after: run `deskhand daemon --record` and point `mcp` at it with `--daemon`.
+- **Replaying it is the same as any trace:** the command line, not the file, decides the backend, so the real desktop needs `--live` and `--allow`, risky actions and commit keys are refused by default, and a window or a document name that changed between recording and replay is a divergence, not a guess (see "Limits").
+
 ## Divergences
 
 A step is `diverged` (exit 1) when the app is not what the recording saw. `divergence.kind` is one of:
@@ -53,7 +67,7 @@ By default the run **stops at the first divergence** (`--stop-on-diverge`). `--n
 ## Modes
 
 - **`--dry-run`** plans each step with the engine's dry run (`plan`) and executes none. Reads are still made, because finding a target needs one (and a read can taint a session or cost read budget, as it would live). A plan the engine refuses is a `refused` or `diverged` step with its code. A dry run does not carry state forward: step 3 is planned against the app as it is now, not as step 2 would have left it, so it can report a divergence a real run would not.
-- **`--verify`** also compares, per step, the recorded read-back with the one replay got: whether the change was verified and the value read back (compared and reported as lengths, never as text), and, for each recorded `tree` step, the shape of the app (roles and titles in order, not values). Without it a different starting value is not looked at.
+- **`--verify`** also compares, per step, the recorded read-back with the one replay got: whether the change was verified and the value read back (compared and reported as lengths, never as text), and, for each recorded `tree` step, the shape of the app (roles and titles in order, not values; **not for a live recording**, whose reads are the compact ones an agent is given while replay reads the whole app with its menu bar, so the shapes would always differ). Without it a different starting value is not looked at.
 - **`--speed N`** shortens the settle wait after each action (the wait for the app to go quiet, 250 ms by default) to 1/N. From about 500 up it rounds to nothing and is off; 1000 is the most allowed. Recorded timing (`t_ms`) is never replayed.
 - **`--json`** prints the report on stdout instead of the summary; `--html file` also writes the viewer page with the replay laid over each step (see [trace-viewer.md](trace-viewer.md)).
 
@@ -92,11 +106,11 @@ The summary and every error message neutralise control characters (ESC, CR, C0/C
 
 ## Limits
 
-- **Recording a live session is not part of this.** Traces come from the eval suite, from `Recorder` in the library, or are written by hand. A `deskhand daemon --trace` style recorder is still to do; until then there is little to replay on a real desktop.
 - **A blind recording cannot be replayed.** A trace of an agent that used ids without reading the app has nothing to find them by, so every such step is `no_recorded_read`.
 - **The starting state is yours to restore.** Replay does not open the right document, log in or put the app in its recorded state. If the app is not there, the first read says so (`not_found`, diverged).
 - **Matching is by role, title and ancestors.** A window title that changes between runs (a document name) changes the ancestors and the element will not be found; that is a divergence, not a guess. Elements with no title are matched by role and ancestors alone, so two of them under one parent are ambiguous.
 - Window steps are not replayed (above). Typed text and keys go where the caret is, so a replay is only as right as the focus the earlier steps left.
 - The gates are the engine's, with the limits `docs/trust.md` lists for each of them. The risky gate is a heuristic on labels, not a boundary.
-- Nothing here has been run against a real app yet; the tests use the in-memory app and a counting platform wrapped around it.
+- Run against a real app once, by hand: a scratch TextEdit session recorded with `daemon --record` and replayed with `--live --allow TextEdit` (launch, File > New, read, append, read: ok, the text area found again at a moved id). Everything else here is tested on the in-memory app and a counting platform wrapped around it.
+- A recording is only as replayable as the session was: an agent that used an id without ever reading the app leaves a step with `no_recorded_read`, and an action at a raw screen point is `unreplayable`.
 - Not done from R7.2: turning a trace into a workflow, running workflows on a schedule or on events, failure policies beyond stop-or-continue.
