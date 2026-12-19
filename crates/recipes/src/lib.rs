@@ -28,6 +28,7 @@ mod builtin;
 mod from_trace;
 mod recipe;
 mod run;
+mod schedule;
 mod search;
 mod template;
 mod text;
@@ -39,5 +40,9 @@ pub use recipe::{
     MAX_PARAMS, MAX_STEPS, MAX_VALUE_CHARS,
 };
 pub use run::{run, RunResult};
+pub use schedule::{
+    classify, parse_duration, valid_schedule_name, Next, OnFailure, Outcome, Persisted, Schedule, State,
+    MAX_SCHEDULE_BYTES,
+};
 pub use search::{load_file, Entry, Found, SearchPath, Source};
 pub use text::{is_hidden, is_plain, safe_block, safe_inline};

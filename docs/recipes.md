@@ -143,6 +143,55 @@ The result is an ordinary recipe, checked by the same loader as every other (it 
 - **Privacy:** the recipe holds what was typed in the recording, a parameter's default included. Treat the file as private as the recording was.
 - **Checked live:** a scratch TextEdit session was recorded, converted and run again with another value (dry run, then for real). A real recording that touches several identical elements (a document window next to a few other text areas) is refused until you narrow it.
 
+## On a schedule
+
+A schedule runs a recipe every so often, through a daemon, with a rule for what a failure means. It is a small file, `~/.config/deskhand/schedules/<name>.toml` (or any directory, with `--schedule-dir`):
+
+```toml
+recipe = "textedit-append-text"
+every = "30m"             # 1m to 30d: a number and s, m, h or d
+on_failure = "retry"      # pause (the default) | skip | retry
+retries = 2               # retry only: 1 to 3, default 2
+retry_delay = "1m"        # retry only: 5s to 10m, default 30s
+max_failures = 3          # skip and retry only: failed runs in a row before it is paused (1 to 10, default 3)
+
+[params]
+text = "still here"
+```
+
+```sh
+deskhand daemon --allow TextEdit --risky deny --audit ~/deskhand-audit.jsonl   # the policy for every unattended run
+deskhand schedule validate ~/.config/deskhand/schedules/nightly.toml
+deskhand schedule run nightly --daemon --dry-run    # what it would do, once, now
+deskhand scheduler --daemon                         # run every schedule when it is due (Ctrl-C stops it)
+deskhand schedule list                              # which are running or paused, and why
+deskhand schedule resume nightly                    # after fixing what made it fail
+```
+
+| Command | What it does |
+| --- | --- |
+| `deskhand scheduler (--daemon \| --socket p) [--for SECONDS]` | the loop. Reads every `*.toml` in the schedule directory once, at start, and runs each when it is due. A file that does not load is reported and skipped; no usable schedule is an error. One scheduler per directory (a second says so and exits). |
+| `deskhand schedule list [--json]` | each schedule, `running` or `PAUSED: <why>`, and its policy. |
+| `deskhand schedule validate <file>` | the file, the recipe it names and the parameters, checked. Nothing runs. |
+| `deskhand schedule run <name> [--dry-run]` | one run now, through the daemon, printed. It is logged as `manual` and does not count as one of the schedule's runs: it neither pauses a schedule nor clears a failure. |
+| `deskhand schedule resume <name>` | clear a pause and the failure count. A running scheduler notices within a few seconds and waits a full `every` before the next run. |
+
+**Everything runs through a daemon**, so its `--allow`, `--deny`, `--risky`, budgets, taint guard, approvals and audit log apply to each unattended run exactly as to an agent's. `schedule run` and `scheduler` refuse to start without `--daemon` or `--socket`: there is no in-process way to schedule. Each attempt is its own session.
+
+**Rules that make unattended runs safe enough to allow:**
+
+- **A start never runs at once, and a missed run is not made up.** The first run is `every` after the scheduler starts, and each later run is `every` after the one before. If the machine slept or the scheduler was off, one run happens when it is next due, not one per missed time.
+- **A failure never repeats an action.** A recipe that stops at step 3 has already done steps 1 and 2, so running it again would type the text twice. `retry` therefore tries again only a run that **stopped at step 1** with a code that says nothing was done and that waiting can fix: `user_active` (the person was using the machine), `locked`, `rate_limited`, `not_found`. Any other failure, or the same code at a later step, counts as a failed run at once.
+- **A refusal is a failure, never a puzzle to wait out.** `policy_blocked`, `risky_blocked`, `tainted`, `permission_denied`, `approval_required`, `verify_failed`, `timeout` and the rest are not retried. A schedule never waits for an approval: a parked action is a failed run.
+- **The person's stop holds a run; it does not fail it.** While Escape-twice is in force the run is skipped, not counted, and tried again at the next time.
+- **A schedule that keeps failing stops.** `pause` pauses at the first failed run. `skip` and `retry` log a failed run and carry on, and pause after `max_failures` failed runs in a row (a success resets the count). A paused schedule stays paused, across restarts, until `schedule resume`. A damaged state file also means paused, never "run".
+- **A schedule never quits an app and never uses a project recipe.** A recipe with a `quit_app` step can lose unsaved work, so a schedule naming one is refused. Recipes come from `--recipe-dir`, `~/.config/deskhand/recipes` and the built-ins only; `./recipes` is whatever directory the scheduler happened to start in. The recipe and parameters are checked again before every run, so an edited recipe that no longer fits is a failed run.
+- **The log has no parameter values.** `<schedule dir>/.state/schedule-log.jsonl` (rotated at 4 MiB) has one line per attempt: time, schedule, recipe, attempt, outcome, error code, and the first line of the failure (cut to 200 characters). What the recipe typed is in the daemon's audit log, which is where it is governed. `.state` is owner-only, and a state file that cannot be saved stops the scheduler rather than run on a count that is lost.
+
+**Not here yet:** a time of day (`at = "09:00"`; only intervals), reloading schedule files without a restart, and event-driven recipe runs (the `watchers` plugin runs the older workflows, not recipes).
+
+**Checked:** the state machine, files and loop on the in-memory app, and the real binary against a `--fake` daemon: a run goes through the daemon's policy (`--deny` makes it `policy_blocked`), nothing runs at start, a paused schedule stays paused, one scheduler per directory. Live, on a scratch TextEdit through a real daemon (`--allow TextEdit --risky deny`): `schedule run` and a scheduled run of `textedit-new-document` (the scheduler's first run came 64 s after it started, `every = "1m"`), both logged, state files `0600`, the front app unchanged. Not run on a real app: a failing or retried run, and a long unattended run.
+
 ## The built-in recipes
 
 Built into the binary from [`recipes/`](../recipes) (a project or user recipe of the same name wins). All are macOS apps that ship with the system and none types a secret or moves a window.

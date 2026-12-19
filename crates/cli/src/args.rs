@@ -17,6 +17,15 @@ pub enum RecipeCmd {
     FromTrace(String),
 }
 
+/// `schedule list|validate <file>|run <name>|resume <name>`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleCmd {
+    List,
+    Validate(String),
+    Run(String),
+    Resume(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Daemon,
@@ -31,6 +40,10 @@ pub enum Command {
     Replay { file: String },
     /// `recipe list|show|validate|run`: named, parameterised step sequences (see docs/recipes.md).
     Recipe(RecipeCmd),
+    /// `schedule list|validate|run|resume`: recipes on a timer, with failure policies (see docs/recipes.md).
+    Schedule(ScheduleCmd),
+    /// `scheduler [--for SECONDS]`: run every schedule when it is due, through a daemon.
+    Scheduler,
     /// `view <trace.jsonl|audit.jsonl> [--out file.html] [--include-text]`
     View { file: String },
     /// `doctor [--fix]`: `--fix` opens the System Settings pane for each failing permission (macOS).
@@ -91,6 +104,8 @@ pub struct Cli {
     pub count: Option<u64>,
     /// `watch`: stop after this many seconds.
     pub for_secs: Option<u64>,
+    /// `schedule` and `scheduler`: the directory of schedule files (default `~/.config/deskhand/schedules`).
+    pub schedule_dir: Option<String>,
     /// `eval`: write each run's trace into this directory.
     pub traces: Option<String>,
     /// `daemon`: also accept browser extensions on the bridge socket.
@@ -241,6 +256,8 @@ USAGE:
   deskhand recipe list | show <name> | validate <file> [--recipe-dir <dir>]...
   deskhand recipe from-trace <trace.jsonl> --name <name> [--app A] [--param name=text]... [--keep-ids] [--out file]
   deskhand recipe run <name> [--param k=v]... [--dry-run] [--trust-project-recipes] [--allow-quit] [--recipe-dir <dir>]... [--allow ..] [--risky deny] [--daemon]
+  deskhand schedule list | validate <file> | run <name> [--dry-run] | resume <name>   [--schedule-dir <dir>] [--recipe-dir <dir>]... [--json]
+  deskhand scheduler (--daemon | --socket <path>) [--for SECONDS] [--schedule-dir <dir>] [--recipe-dir <dir>]...
   deskhand eval [--json] [--traces <dir>]
   deskhand replay <trace.jsonl> [--live] [--allow-coordinates] [--dry-run] [--verify] [--no-stop-on-diverge] [--speed N] [--json] [--html out.html]
                   [--allow a,b] [--deny a,b] [--risky deny] [--max-actions-per-minute N] [--taint-guard enforce]
@@ -309,6 +326,9 @@ OPTIONS:
   --app A          recipe from-trace: the app (the recording's steps must all be for it)
   --keep-ids       recipe from-trace: write the recorded id for a press or an element that role and title cannot name (an id is a position)
   --param n=text   recipe from-trace: the text typed in the recording becomes parameter n (its recorded value the default)
+  --schedule-dir d schedule, scheduler: the directory of schedule files (default ~/.config/deskhand/schedules); state and the log
+                   are kept in <d>/.state. A schedule runs a recipe every so often through a daemon, never at start-up, never
+                   to catch up, never a recipe that quits an app or one from ./recipes; see docs/recipes.md
   --dry-run        recipe run: say what each step would do (through run_steps' own dry run) and run nothing
   --recipe-dir d   recipe: search this directory first (repeatable), then ~/.config/deskhand/recipes, the recipes
                    built into the binary, and last ./recipes. A ./recipes file may not take the name of a built-in or
@@ -394,6 +414,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut kinds = None;
     let mut count = None;
     let mut for_secs = None;
+    let mut schedule_dir: Option<String> = None;
     let mut traces = None;
     let mut browser_bridge = false;
     let mut browser = None;
@@ -564,6 +585,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--name" => recipe_name = Some(it.next().ok_or("--name needs a value")?.clone()),
             "--app" => recipe_app = Some(it.next().ok_or("--app needs a value")?.clone()),
             "--keep-ids" => keep_ids = true,
+            "--schedule-dir" => schedule_dir = Some(it.next().ok_or("--schedule-dir needs a directory")?.clone()),
             "--out" => out = Some(it.next().ok_or("--out needs a value")?.clone()),
             "--include-text" => include_text = true,
             "--param" => {
@@ -629,6 +651,14 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             Some("from-trace") if pos.len() == 3 => Command::Recipe(RecipeCmd::FromTrace(pos[2].clone())),
             _ => return Err("usage: deskhand recipe list | show <name> | validate <file> | run <name> [--param k=v]... [--dry-run] | from-trace <trace> --name <name> [--app A] [--param name=text]... [--keep-ids] [--out file]".into()),
         },
+        Some("schedule") => match pos.get(1).map(String::as_str) {
+            Some("list") if pos.len() == 2 => Command::Schedule(ScheduleCmd::List),
+            Some("validate") if pos.len() == 3 => Command::Schedule(ScheduleCmd::Validate(pos[2].clone())),
+            Some("run") if pos.len() == 3 => Command::Schedule(ScheduleCmd::Run(pos[2].clone())),
+            Some("resume") if pos.len() == 3 => Command::Schedule(ScheduleCmd::Resume(pos[2].clone())),
+            _ => return Err("usage: deskhand schedule list | validate <file> | run <name> [--dry-run] | resume <name> [--schedule-dir <dir>] [--recipe-dir <dir>]...".into()),
+        },
+        Some("scheduler") => { need(1, "deskhand scheduler (--daemon | --socket <path>) [--for SECONDS] [--schedule-dir <dir>] [--recipe-dir <dir>]...")?; Command::Scheduler }
         Some("doctor") => { need(1, "deskhand doctor [--fix]")?; Command::Doctor { fix } }
         Some("resume") => { need(1, "deskhand resume (--daemon | --socket <path>)")?; Command::Resume }
         Some("approvals") => {
@@ -676,8 +706,20 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     }
     // ---- r7.2 replay ----
     let recipe_run = matches!(command, Command::Recipe(RecipeCmd::Run(_)));
-    if dry_run && !replays && !recipe_run {
-        return Err("--dry-run only applies to `replay` and `recipe run`".into());
+    let schedule_run = matches!(command, Command::Schedule(ScheduleCmd::Run(_)));
+    if dry_run && !replays && !recipe_run && !schedule_run {
+        return Err("--dry-run only applies to `replay`, `recipe run` and `schedule run`".into());
+    }
+    let scheduling = matches!(command, Command::Schedule(_) | Command::Scheduler);
+    if schedule_dir.is_some() && !scheduling {
+        return Err("--schedule-dir only applies to `schedule` and `scheduler`".into());
+    }
+    // an unattended run goes through a daemon, so its policy, gates and audit log apply: there is no in-process way to schedule
+    if matches!(command, Command::Scheduler | Command::Schedule(ScheduleCmd::Run(_))) && !(daemon || socket.is_some()) {
+        return Err("`scheduler` and `schedule run` run recipes through a daemon, so its policy, gates and audit log apply: pass --daemon or --socket <path>".into());
+    }
+    if for_secs.is_some() && command == Command::Scheduler && for_secs == Some(0) {
+        return Err("--for needs at least 1 second".into());
     }
     if (speed.is_some() || html.is_some() || !stop_on_diverge || live || allow_coordinates) && !replays {
         return Err("--speed, --html, --live, --allow-coordinates and --no-stop-on-diverge only apply to `replay`".into());
@@ -749,8 +791,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_quit && !matches!(command, Command::Recipe(RecipeCmd::Run(_))) {
         return Err("--allow-quit only applies to `recipe run`".into());
     }
-    if !recipe_dirs.is_empty() && !matches!(command, Command::Recipe(_)) {
-        return Err("--recipe-dir only applies to `recipe`".into());
+    if !recipe_dirs.is_empty() && !matches!(command, Command::Recipe(_) | Command::Schedule(_) | Command::Scheduler) {
+        return Err("--recipe-dir only applies to `recipe`, `schedule` and `scheduler`".into());
     }
     // ---- r4.2 approvals ----
     if yes && !matches!(command, Command::Approvals { op: ApprovalsOp::Approve(_) }) {
@@ -808,7 +850,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, schedule_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty() || !cli.ask.is_empty() || cli.policy_file.is_some() || cli.approval_ttl_ms.is_some()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny/--ask/--policy-file to `deskhand daemon`".into());
     }
@@ -1028,6 +1070,27 @@ mod tests {
         for bad in ["approvals", "approvals list", "approvals --watch", "approvals approve --daemon", "approvals approve a b --daemon", "approvals nope --daemon", "approvals list extra --daemon", "approvals approve x --watch --daemon", "approvals list --count 2 --daemon", "tree X --watch --daemon"] {
             assert!(p(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn schedule_commands_parse_and_their_flags_belong_to_them() {
+        let a = |v: &[&str]| parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(matches!(a(&["schedule", "list"]).unwrap().command, Command::Schedule(ScheduleCmd::List)));
+        assert!(matches!(a(&["schedule", "validate", "f.toml"]).unwrap().command, Command::Schedule(ScheduleCmd::Validate(_))));
+        assert!(matches!(a(&["schedule", "resume", "n", "--schedule-dir", "d"]).unwrap().command, Command::Schedule(ScheduleCmd::Resume(_))));
+        assert!(a(&["schedule"]).is_err() && a(&["schedule", "frobnicate"]).is_err() && a(&["schedule", "run"]).is_err());
+        // an unattended run goes through a daemon
+        assert!(a(&["schedule", "run", "n"]).unwrap_err().contains("daemon"));
+        assert!(a(&["scheduler"]).unwrap_err().contains("daemon"));
+        let c = a(&["scheduler", "--daemon", "--for", "5", "--recipe-dir", "r"]).unwrap();
+        assert_eq!((c.command, c.for_secs), (Command::Scheduler, Some(5)));
+        assert!(a(&["scheduler", "--daemon", "--for", "0"]).is_err());
+        assert!(a(&["schedule", "run", "n", "--daemon", "--dry-run"]).unwrap().dry_run);
+        assert!(a(&["schedule", "list", "--dry-run"]).is_err(), "--dry-run is for run");
+        // no gate flags on a client, and the schedule directory belongs to these commands
+        assert!(a(&["scheduler", "--daemon", "--allow", "TextEdit"]).is_err());
+        assert!(a(&["recipe", "list", "--schedule-dir", "d"]).is_err());
+        assert!(a(&["scheduler", "--daemon", "--trust-project-recipes"]).is_err(), "a schedule never runs a project recipe");
     }
 
     #[test]
