@@ -80,7 +80,7 @@ pub use events::{Event, EventKind, EventQueue, EventSink, Item, Subscription};
 pub use fake::{FakeBus, FakeMenu, FakePlatform, FakeWindow};
 pub use fingerprint::{defaults_for as app_defaults, lesson as app_lesson, Fingerprints, Lesson, Traits as AppTraits, MAX_HINT_CHARS};
 pub use focus::{FocusCommand, FocusEvent, FocusWatch, GRACE as FOCUS_GRACE};
-pub use hub::{Hub, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
+pub use hub::{Hub, StepSink, StepWho, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
 pub use metrics::Metrics;
 pub use ocr::PixelRead;
 pub use capability::{base64, CapResult, Capability, ClipboardMode, Image};

@@ -4,7 +4,9 @@
 //! one call an agent made and exactly what it got back. Replaying a trace re-issues the
 //! calls against a backend and compares every result with the recorded one, so
 //! "the agent run is reproducible" becomes a checkable statement rather than a hope.
+pub mod live;
 pub mod replay;
+pub use live::LiveRecorder;
 pub mod view;
 pub use replay::{replay_trace, Divergence, ModeInfo, ReplayOptions, ReplayReport, Resolved, StepReport, StepStatus, TraceInfo, Verdict, MAX_SPEED, MAX_STEPS, MAX_TRACE_BYTES, REPORT_FORMAT, REPORT_VERSION};
 pub use view::{diff_lines, load_view_input, render_html, render_html_with_replay, trace_looks_redacted, AuditChainBadge, DiffLine, ViewInput, ViewOptions, TREE_LINE_CAP};
@@ -197,6 +199,12 @@ impl Trace {
     }
 
     pub fn from_jsonl(text: &str) -> Result<Self, String> {
+        // A recording whose writer died mid-line ends without a newline and with half a step: that last piece is dropped, so
+        // what was complete still replays. Any other bad line is an error, as before.
+        let text = match (text.ends_with('\n'), text.rfind('\n')) {
+            (false, Some(cut)) if serde_json::from_str::<Step>(&text[cut + 1..]).is_err() => &text[..=cut],
+            _ => text,
+        };
         let mut lines = text.lines().filter(|l| !l.trim().is_empty());
         let header: Header = serde_json::from_str(lines.next().ok_or("empty trace")?).map_err(|e| format!("header: {e}"))?;
         if header.format != FORMAT {
@@ -377,6 +385,21 @@ mod tests {
         let text = r.into_trace(Header::new("fake", None, 0)).to_jsonl();
         assert!(text.contains("type_secret") && text.contains("vault"), "{text}");
         assert!(!text.contains(secret), "trace leaked ({} bytes)", text.len());
+    }
+
+    #[test]
+    fn a_half_written_last_line_is_dropped_and_a_bad_line_elsewhere_is_still_an_error() {
+        let full = record_session().to_jsonl();
+        let n = full.lines().count();
+        let cut = &full[..full.len() - 7]; // no final newline, the last step cut short
+        let t = Trace::from_jsonl(cut).unwrap();
+        assert_eq!(t.steps.len(), n - 2, "the header and the broken step are not steps");
+        // a complete final line that is bad is not forgiven, nor is a bad line in the middle
+        let bad_end = format!("{}\n{{\"nope\":1}}\n", full.trim_end());
+        assert!(Trace::from_jsonl(&bad_end).is_err());
+        let mut lines: Vec<&str> = full.lines().collect();
+        lines[1] = "{broken";
+        assert!(Trace::from_jsonl(&lines.join("\n")).is_err());
     }
 
     #[cfg(unix)]

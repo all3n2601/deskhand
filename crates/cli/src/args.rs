@@ -77,6 +77,8 @@ pub struct Cli {
     pub audit_max_bytes: Option<u64>,
     /// `daemon`: previous audit files to keep when rotating.
     pub audit_keep: Option<usize>,
+    /// `daemon`: write every session's reads and actions to a trace file in this directory (R7.2).
+    pub record: Option<String>,
     /// `audit`: stream new records as they are written.
     pub follow: bool,
     /// `audit`: check the whole chain (all rotated files) and exit non-zero if it is broken.
@@ -307,6 +309,7 @@ OPTIONS:
   --socket <path>  same, at this socket (also where `daemon` listens)
   --audit <path>   audit log file (default: per-user state dir or $DESKHAND_AUDIT)
   --audit-max-bytes N  daemon: rotate the audit log at N bytes (default 10485760; 0 never)
+  --record <dir>   daemon: write each session's reads and actions to a trace file in <dir> (owner-only; it holds what was on screen and what was typed); replay it with `deskhand replay <file> --live --allow <app>`
   --audit-keep N   daemon: keep only the newest N rotated audit files and DELETE older ones (default 0: keep every file)
   --follow         audit: print the newest records, then each new one as it is written
   --verify         audit: check the hash chain across all rotated files; exit 1 if it is broken.
@@ -372,6 +375,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut audit = None;
     let mut audit_max_bytes = None;
     let mut audit_keep = None;
+    let mut record: Option<String> = None;
     let mut follow = false;
     let mut verify = false;
     let mut kinds = None;
@@ -533,6 +537,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--traces" => traces = Some(it.next().ok_or("--traces needs a value")?.clone()),
             "--audit" => audit = Some(it.next().ok_or("--audit needs a value")?.clone()),
             "--audit-max-bytes" => audit_max_bytes = Some(it.next().ok_or("--audit-max-bytes needs a value")?.parse().map_err(|_| "--audit-max-bytes needs a number of bytes (0 turns rotation off)")?),
+            "--record" => record = Some(it.next().ok_or("--record needs a directory")?.clone()),
             "--audit-keep" => audit_keep = Some(it.next().ok_or("--audit-keep needs a value")?.parse().map_err(|_| "--audit-keep needs a number of files")?),
             "--follow" => follow = true,
             "--verify" => verify = true,
@@ -661,6 +666,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if (audit_max_bytes.is_some() || audit_keep.is_some()) && command != Command::Daemon {
         return Err("--audit-max-bytes/--audit-keep only apply to `daemon`".into());
     }
+    if record.is_some() && command != Command::Daemon {
+        return Err("--record only applies to `daemon` (it writes one trace file per session; replay it with `deskhand replay`)".into());
+    }
     // ---- taint guard and shadow policy (wave 2) ----
     let serves = command.acts() || replays;
     if (taint.mode != deskhand_core::TaintMode::Off || !shadow.is_off()) && !serves {
@@ -773,7 +781,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty() || !cli.ask.is_empty() || cli.policy_file.is_some() || cli.approval_ttl_ms.is_some()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny/--ask/--policy-file to `deskhand daemon`".into());
     }
@@ -1114,6 +1122,9 @@ mod tests {
         assert!(p("audit --follow").unwrap().follow && p("audit --verify").unwrap().verify);
         assert!(p("audit --follow --verify").is_err());
         assert!(p("doctor --follow").is_err() && p("tree TextEdit --verify").is_err());
+        let c = p("daemon --record /tmp/rec").unwrap();
+        assert_eq!(c.record.as_deref(), Some("/tmp/rec"));
+        assert!(p("mcp --record /tmp/rec").is_err() && p("daemon --record").is_err());
         assert!(p("audit --audit-max-bytes 5").is_err() && p("daemon --audit-max-bytes lots").is_err());
     }
 

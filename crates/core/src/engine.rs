@@ -60,6 +60,9 @@ pub struct Engine<P: Platform> {
     clock: Box<dyn Clock>,
     /// What the last refusal can add to its error code (see `Api::error_detail`).
     last_detail: Option<String>,
+    /// A recording is on: the last full read is kept so the hub can hand it to the recorder (a delta read does not hold the whole tree).
+    keep_read: bool,
+    last_read: Option<Node>,
     /// What this process has learned about how each app behaves, boiled down to a hint (see `fingerprint`).
     fingerprints: Fingerprints,
     /// Taint guard and shadow policy state (wave 2): see `taint` and `shadow`.
@@ -209,7 +212,7 @@ fn plan_shows_app_text(action: &Action, p: &Plan) -> bool {
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
         let pixels = platform.pixel_provider(); // wave4/ocr: the backend's own fallback for an empty tree, if it has one
-        Self { platform, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default() }
+        Self { platform, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, keep_read: false, last_read: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default() }
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -383,6 +386,10 @@ impl<P: Platform> Engine<P> {
 
     /// What the last refusal can add to its error code, once (taken, so it cannot leak into a later error).
     pub fn take_detail(&mut self) -> Option<String> { self.last_detail.take() }
+    /// Keep each full read for `take_last_read` (a live recording asks for this).
+    pub fn keep_reads(&mut self, on: bool) { self.keep_read = on; if !on { self.last_read = None; } }
+    /// The full tree of the last read, once; `None` when it failed or reads are not kept.
+    pub fn take_last_read(&mut self) -> Option<Node> { self.last_read.take() }
     pub fn clear_detail(&mut self) { self.last_detail = None; }
     pub fn peek_detail(&self) -> Option<&str> { self.last_detail.as_deref() }
 
@@ -721,6 +728,7 @@ impl<P: Platform> Engine<P> {
     /// The tree with menus closed unless `menus`.
     pub fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
         self.last_detail = None;
+        self.last_read = None;
         self.check(app)?;
         self.check_read_budget()?;
         let t0 = Instant::now();
@@ -758,6 +766,7 @@ impl<P: Platform> Engine<P> {
         self.metrics.read_bytes += bytes as u64;
         self.charge_read(bytes);
         self.after_read_of(app); // taint guard and shadow policy (wave 2)
+        if self.keep_read { self.last_read = Some(node.clone()); }
         Ok(node)
     }
 

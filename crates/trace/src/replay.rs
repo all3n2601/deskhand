@@ -697,7 +697,9 @@ pub fn replay_trace<A: Api>(trace: &Trace, api: &mut A, opts: &ReplayOptions) ->
             }
             (Res::Ok(rec), Op::Tree { app }) => match api.tree(app) {
                 Ok(fresh) => {
-                    if opts.verify {
+                    // a live recording holds the compact reads an agent is usually given (no menu bar); replay reads the whole
+                    // app, so comparing the two would "find" the menus every time. Read-backs are still compared.
+                    if opts.verify && trace.header.backend != "live" {
                         if let Some(diff) = serde_json::from_value::<Node>(rec.clone())
                             .ok()
                             .and_then(|r| tree_difference(&r, &fresh))
