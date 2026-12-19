@@ -20,21 +20,21 @@ deskhand mcp --compat [--daemon | --socket <path>] [--allow a,b] [--deny a,b] [-
 | `type_text` | `type_text` (after `perform focus` when `element_id` is given) | Keystrokes into the focused element, not an insert at a caret with read-back. Use `set_value` or `edit_text` for a verified change. |
 | `set_value` | `set_value` | |
 | `edit_text` | `set_value` (replace, clear) or `append_text` | No select-all fallback: an element that cannot take a value is refused. |
-| `select_text`, `read_text` | `perform select`, `read_text` | |
+| `select_text`, `read_text` | `perform select`, `read_text` | `select_text` selects `length` characters from `start` (default 0); a missing or 0 `length` puts the caret there, it does not select to the end. `read_text` defaults to 4000 characters (at most 20000). |
 | `press_key` | `press_key` | `modifiers` are joined (`cmd+shift+s`). `delete` is backspace and `forwarddelete` is the engine's `delete`. `fn` is not supported. `cmd` chords need the app in front. |
 | `scroll` | `scroll` (lines) | Needs an `element_id` or `x, y`, and the app in front. |
 | `activate_app` | `activate_app` | |
 | `screenshot` | `screenshot` | One app's window, PNG. `display` is refused: there is no display capture, so a blocked app can never appear in a picture. Needs Screen Recording. |
-| `zoom` | `zoom` | Corners are screen coordinates, turned into the main window's own; the rectangle must lie inside it (refused, never clamped). |
+| `zoom` | `zoom` | Corners are screen coordinates, turned into the photographed window's own (a small picture of it is taken first to learn its corner); the rectangle must lie inside it (refused, never clamped). |
 | `observe_app` | `read_tree` (+ `screenshot`) | |
 | `wait_for_state` | `wait_for` (+ `read_tree`) | Matches the element's title or value, not its role. `interval_ms` is ignored. |
 | `wait` | sleeps in the server | At most 30 s. |
-| `run_steps` | each step through this table | Up to 20 steps, every step checked first, stops at the first failure, earlier steps are not undone. Steps are `{tool, args}` as before; `run_steps` cannot nest. |
-| `list_windows`, `manage_window` | `list_windows`, `manage_window` | `window` is the index in the list. |
+| `run_steps` | each step through this table | Up to 20 steps. Before anything runs each step's tool and required arguments are checked, and the batch may wait at most 60 s in all; then it stops at the first failure and earlier steps are not undone. Steps are `{tool, args}` as before; `run_steps` cannot nest. |
+| `list_windows`, `manage_window` | `list_windows`, `manage_window` | `window` is the position in the list (a whole number, from 0), looked up when `manage_window` runs, so list again after a window opens or closes. |
 | `menu_action` | `menu_action`, `menu_list` | `"File > Save As…"` is split on `>`. A path to a submenu lists it. |
 | `clipboard_read`, `clipboard_write` | the same | Off unless the person started deskhand with `--clipboard`. What is read is untrusted content (taint guard). |
 
-The action tools take no `app`, as before: they act on the app last named (`get_app_state`, `open_app`, `activate_app`, `observe_app`, ...). `return_state` and `state_query` append a fresh read of it. Element ids are the engine's session names (`e12`): stable for the same position during the session, not renumbered per snapshot.
+The action tools take no `app`, as before: they act on the app last named (`get_app_state`, `open_app`, `activate_app`, `observe_app`, ...). `return_state` and `state_query` append a fresh read of it, after the app has been quiet for 150 ms (at most 2 s); a read that fails after the action worked is a note, not an error. Only `get_app_state`, `open_app`, `activate_app`, `observe_app` and `wait_for_state` change which app that is, and only when they succeed: a refused or failed call cannot redirect the calls after it. Element ids are the engine's session names (`e12`): stable for the same position during the session, not renumbered per snapshot.
 
 ## What is not offered (yet)
 

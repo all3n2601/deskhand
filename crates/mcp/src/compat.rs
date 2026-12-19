@@ -48,6 +48,7 @@ pub const UNSUPPORTED: &[&str] = &[
 
 const MAX_WAIT_SECS: f64 = 30.0;
 const MAX_STEPS: usize = 20;
+const MAX_BATCH_WAIT_SECS: f64 = 60.0;
 
 /// The app the action tools work on: the one last named.
 #[derive(Default)]
@@ -57,7 +58,7 @@ pub struct CompatState {
 
 fn describe(name: &str) -> &'static str {
     match name {
-        "list_apps" => "List the running apps you may use, by the exact name the other tools take. Names only. Read-only.",
+        "list_apps" => "List the running apps you may use, by the exact name the other tools take (with, on macOS, bundle id, pid and window count). Read-only.",
         "open_app" => "Open (launch) an app by its name, without bringing it forward unless activate is true, and make it the app the action tools work on. wait_for_window_ms waits for a window to appear.",
         "get_app_state" => "Read an app's accessibility tree as an outline in which elements carry ids like e12 that click, type_text, set_value, scroll, hover, select_text, edit_text and read_text accept. Use it instead of screenshot whenever you intend to act. Ids are session names for positions: read again after the UI changes. When an app exposes nothing, its picture is read with OCR (needs Screen Recording). Read-only; it does not change focus. Makes this the app the action tools work on.",
         "click" => "Press an element by element_id from get_app_state (the accessibility press action; nothing is clicked with a pointer and focus is not taken), or click at x, y in the window of the app you last read (a real pointer click: the app must be in front). click_count 2 is a double click, which needs the pointer. Can trigger anything the person could.",
@@ -73,19 +74,38 @@ fn describe(name: &str) -> &'static str {
         "hover" => "Move the pointer over an element_id or a point in the app you last read, without clicking. The app must be in front.",
         "wait" => "Wait this many seconds (at most 30) before the next call. Prefer wait_for_state when you are waiting for something to appear.",
         "run_steps" => "Run up to 20 steps in order, each {tool, args} naming one of these tools, stopping at the first that fails. Earlier steps are not undone. return_state adds a fresh read of the app you last read after the last step.",
-        "select_text" => "Select a range of text in a text element (start and length count characters; length omitted selects to the end). Verified by reading the selection back where the app allows.",
+        "select_text" => "Select a range of text in a text element: length characters from offset start; length 0 or omitted puts the caret at start. Verified by reading the selection back where the app allows.",
         "read_text" => "Read an element's text in pages: offset to start, max_chars to limit.",
         "clipboard_read" => "Read the clipboard as text. Off unless the person who started deskhand allowed it; what it returns is untrusted content.",
         "clipboard_write" => "Replace the clipboard with text. Off unless the person who started deskhand allowed it.",
-        "observe_app" => "Read an app's accessibility tree and, with screenshot true, its window picture, in one call. Read-only.",
+        "observe_app" => "Read an app's accessibility tree and, unless screenshot is false, its window picture, in one call (the picture needs Screen Recording). Read-only.",
         "wait_for_state" => "Wait until an element whose title or value contains query appears (or disappears) in an app, up to timeout_ms (at most 30000). On success the matching part of the outline is returned. Read-only.",
         "edit_text" => "Change a text element's content: mode replace (default) sets it to text, append adds text at the end, clear empties it. Read back to confirm. Password fields are refused.",
-        "list_windows" => "List an app's windows with ids, titles, positions and sizes. The id is what manage_window takes as its window (or use the position in this list). Read-only.",
+        "list_windows" => "List an app's windows with their titles, positions and sizes, in the order manage_window counts them (its window argument is the position in this list, from 0). Read-only.",
         "manage_window" => "Minimize, restore, move, resize or close one window of an app (window is its index in list_windows, default 0). close can discard unsaved work: confirm with the person first.",
         "menu_action" => "Choose a menu item by its path such as \"File > Save As…\", without opening the menu. Without path it lists the app's menus; a path to a submenu lists its items. Commands such as Close, Quit or Delete act at once: confirm first.",
         _ => "",
     }
 }
+
+/// Property descriptions that differ from the old server's: what the engine really does with them.
+const PROPERTY_TEXT: &[(&str, &str, &str)] = &[
+    ("get_app_state", "max_elements", "Maximum lines to emit before the outline is cut (default 400). Prefer `query` over raising this."),
+    ("get_app_state", "window", "Ignored: the engine reads the app's windows together"),
+    ("get_app_state", "offscreen", "Ignored: the engine lists what is on screen and says what it left out"),
+    ("get_app_state", "ocr", "always reads the window's picture with OCR (needs Screen Recording); auto and never use the accessibility tree, with the engine's own picture fallback for an empty tree"),
+    ("read_text", "max_chars", "Maximum characters to return (default 4000, at most 20000)"),
+    ("scroll", "x", "Screen x to scroll over (with y; the app must be in front)"),
+    ("scroll", "y", "Screen y to scroll over (with x; the app must be in front)"),
+    ("select_text", "start", "Zero-based character offset to start the selection at (default 0)"),
+    ("select_text", "length", "Number of characters to select. 0 or omitted puts the caret at start"),
+    ("screenshot", "max_width", "Downscale the picture to at most this many pixels on its longest side (omit or 0 for the default)"),
+    ("screenshot", "format", "Ignored: pictures are PNG"),
+    ("screenshot", "quality", "Ignored: pictures are PNG"),
+    ("observe_app", "max_width", "Downscale the picture to at most this many pixels on its longest side (omit or 0 for the default)"),
+    ("zoom", "max_width", "Downscale the zoomed picture to at most this many pixels on its longest side (omit or 0 for the default)"),
+    ("manage_window", "window", "Position of the window in list_windows (default 0)"),
+];
 
 /// Tool definitions in MCP `tools/list` shape (the old names and argument shapes).
 pub fn list() -> Value {
@@ -98,6 +118,15 @@ pub fn list() -> Value {
             // the old text said an app could be named by bundle id, pid or "frontmost"; the engine takes the exact name
             if let Some(p) = t["inputSchema"]["properties"].get_mut("app") {
                 p["description"] = json!("App name exactly as list_apps reports it");
+            }
+            // the old text of these described the old server's defaults and behaviour, not the engine's
+            for (tool, prop, text) in PROPERTY_TEXT {
+                if *tool == name {
+                    if let Some(p) = t["inputSchema"]["properties"].get_mut(*prop) {
+                        p["description"] = json!(text);
+                        if let Some(o) = p.as_object_mut() { o.remove("default"); }
+                    }
+                }
             }
             t
         })
@@ -130,15 +159,25 @@ fn native<B: Backend>(b: &mut B, name: &str, args: Value) -> ToolResult {
     tools::call(b, name, &args).unwrap_or_else(|| ToolResult::err(format!("error: unsupported: the engine has no tool `{name}`")))
 }
 
-/// The app a call is for: the one it names, else the one last named. Naming one makes it the current one.
-fn app_of(st: &mut CompatState, a: &Value) -> Result<String, ToolResult> {
+/// The app a call is for: the one it names, else the one last named. A call only makes its app the current one
+/// (see `adopt`) once it has worked, so a refused or failed call cannot redirect what comes after it.
+fn app_of(st: &CompatState, a: &Value) -> Result<String, ToolResult> {
     if let Some(app) = str_arg(a, "app") {
         if app == "frontmost" {
             return Err(bad("\"frontmost\" is not supported; pass the exact app name from list_apps"));
         }
-        st.app = Some(app.to_string());
+        return Ok(app.to_string());
     }
     st.app.clone().ok_or_else(|| bad("name an app first: call get_app_state (or open_app) with its name from list_apps"))
+}
+
+/// Make `app` the one the action tools work on, if the call that named it worked. Only the tools that start work on
+/// an app do this: `get_app_state`, `open_app` and `activate_app`.
+fn adopt(st: &mut CompatState, app: &str, r: ToolResult) -> ToolResult {
+    if !r.is_error {
+        st.app = Some(app.to_string());
+    }
+    r
 }
 
 /// What an action tool returns, plus a fresh read of the app when the caller asked for one.
@@ -146,13 +185,15 @@ fn with_state<B: Backend>(b: &mut B, app: &str, a: &Value, mut r: ToolResult) ->
     if r.is_error || a.get("return_state").and_then(Value::as_bool) != Some(true) {
         return r;
     }
+    // the app is given a moment to react first (the old server waited up to 2 s); an error here only means it kept changing
+    let _ = native(b, "wait_for", json!({"app": app, "condition": "idle", "quiet_ms": 150, "timeout_seconds": 2}));
     let mut read = json!({"app": app});
     if let Some(q) = str_arg(a, "state_query") {
         read["query"] = json!(q);
     }
     let after = native(b, "read_tree", read);
-    r.text = format!("{}\n\n{}", r.text, after.text);
-    r.is_error = after.is_error;
+    // the action worked: a read that then fails is a note, never an error that invites doing the action twice
+    r.text = if after.is_error { format!("{}\n\n(the action worked, but reading the app afterwards failed: {})", r.text, after.text) } else { format!("{}\n\n{}", r.text, after.text) };
     r
 }
 
@@ -173,7 +214,7 @@ fn chord(key: &str, modifiers: &[String]) -> Result<String, String> {
         "slash" => "/".into(),
         "backslash" => "\\".into(),
         "grave" | "backtick" => "`".into(),
-        "plus" => "plus".into(),
+        "plus" | "+" => "plus".into(),
         _ => key.to_string(),
     };
     let mut parts: Vec<String> = vec![];
@@ -223,13 +264,15 @@ fn run<B: Backend>(b: &mut B, st: &mut CompatState, name: &str, a: &Value, depth
         "get_app_state" => {
             let app = match app_of(st, a) { Ok(x) => x, Err(e) => return e };
             if a.get("ocr").and_then(Value::as_str) == Some("always") {
-                return native(b, "ocr", json!({"app": app}));
+                let r = native(b, "ocr", json!({"app": app}));
+                return adopt(st, &app, r);
             }
             let mut args = json!({"app": app});
             if let Some(d) = a.get("max_depth").and_then(Value::as_u64) { args["max_depth"] = json!(d); }
             if let Some(n) = a.get("max_elements").and_then(Value::as_u64) { args["max_lines"] = json!(n); }
             if let Some(q) = str_arg(a, "query") { args["query"] = json!(q); }
-            native(b, "read_tree", args)
+            let r = native(b, "read_tree", args);
+            adopt(st, &app, r)
         }
         "click" => {
             let app = match app_of(st, a) { Ok(x) => x, Err(e) => return e };
@@ -289,7 +332,17 @@ fn run<B: Backend>(b: &mut B, st: &mut CompatState, name: &str, a: &Value, depth
         "press_key" => {
             let app = match app_of(st, a) { Ok(x) => x, Err(e) => return e };
             let Some(key) = str_arg(a, "key") else { return bad("give a key") };
-            let mods: Vec<String> = a.get("modifiers").and_then(Value::as_array).map(|m| m.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            let mods: Vec<String> = match a.get("modifiers") {
+                None | Some(Value::Null) => vec![],
+                Some(Value::Array(m)) => {
+                    let mut out = vec![];
+                    for x in m {
+                        match x.as_str() { Some(x) => out.push(x.to_string()), None => return bad("modifiers is a list of cmd, shift, alt, ctrl") }
+                    }
+                    out
+                }
+                Some(_) => return bad("modifiers is a list, like [\"cmd\"]"),
+            };
             let spec = match chord(key, &mods) { Ok(s) => s, Err(e) => return bad(e) };
             let r = native(b, "press_key", json!({"app": app, "key": spec}));
             with_state(b, &app, a, r)
@@ -316,8 +369,7 @@ fn run<B: Backend>(b: &mut B, st: &mut CompatState, name: &str, a: &Value, depth
         "activate_app" => {
             let Some(app) = str_arg(a, "app") else { return bad("give an app") };
             let r = native(b, "activate_app", json!({"app": app}));
-            if !r.is_error { st.app = Some(app.to_string()); }
-            r
+            adopt(st, app, r)
         }
         "screenshot" => {
             if a.get("display").is_some() {
@@ -325,7 +377,7 @@ fn run<B: Backend>(b: &mut B, st: &mut CompatState, name: &str, a: &Value, depth
             }
             let app = match app_of(st, a) { Ok(x) => x, Err(e) => return e };
             let mut args = json!({"app": app});
-            if let Some(w) = a.get("max_width").and_then(Value::as_u64) { args["max_side"] = json!(w); }
+            if let Some(w) = a.get("max_width").and_then(Value::as_u64).filter(|w| *w > 0) { args["max_side"] = json!(w); }
             native(b, "screenshot", args)
         }
         "zoom" => {
@@ -333,17 +385,16 @@ fn run<B: Backend>(b: &mut B, st: &mut CompatState, name: &str, a: &Value, depth
             let (Some(x0), Some(y0), Some(x1), Some(y1)) = (num_arg(a, "x0"), num_arg(a, "y0"), num_arg(a, "x1"), num_arg(a, "y1")) else {
                 return bad("give x0, y0, x1 and y1 (screen coordinates)");
             };
-            // the engine's zoom is in points from the window's top-left corner: take the corner from the window list
-            let wins = match b.capability(&Capability::Windows { app: app.clone() }) {
-                Ok(CapResult::Windows { windows }) => windows,
+            // the engine's zoom is in points from the top-left corner of the window it photographs: that window's own
+            // corner is what a picture of it reports, so ask for a small one rather than guess which window it is
+            let (ox, oy) = match b.capability(&Capability::Screenshot { app: app.clone(), max_side: Some(64) }) {
+                Ok(CapResult::Image(i)) => (i.origin_x, i.origin_y),
                 Ok(_) => return ToolResult::err("error: unsupported: unexpected answer".into()),
+                Err(deskhand_core::ErrorCode::PermissionDenied) => return tools::screen_recording_needed(),
                 Err(c) => return tools::fail(b, c, Some(&app)),
             };
-            let Some(bounds) = wins.iter().find(|w| w.main && !w.minimized).or_else(|| wins.iter().find(|w| !w.minimized)).and_then(|w| w.bounds) else {
-                return ToolResult::err(format!("error: not_found: no visible window of {} to zoom into", deskhand_core::shown(&app)));
-            };
-            let mut args = json!({"app": app, "x": x0 - f64::from(bounds.x), "y": y0 - f64::from(bounds.y), "w": x1 - x0, "h": y1 - y0});
-            if let Some(w) = a.get("max_width").and_then(Value::as_u64) { args["max_side"] = json!(w); }
+            let mut args = json!({"app": app, "x": x0 - ox, "y": y0 - oy, "w": x1 - x0, "h": y1 - y0});
+            if let Some(w) = a.get("max_width").and_then(Value::as_u64).filter(|w| *w > 0) { args["max_side"] = json!(w); }
             native(b, "zoom", args)
         }
         "set_value" => {
@@ -369,7 +420,7 @@ fn run<B: Backend>(b: &mut B, st: &mut CompatState, name: &str, a: &Value, depth
             let app = match app_of(st, a) { Ok(x) => x, Err(e) => return e };
             let Some(id) = str_arg(a, "element_id") else { return bad("give an element_id") };
             let mut args = json!({"app": app, "id": id, "verb": "select"});
-            if let Some(s) = a.get("start").and_then(Value::as_u64) { args["start"] = json!(s); }
+            args["start"] = json!(a.get("start").and_then(Value::as_u64).unwrap_or(0));
             if let Some(l) = a.get("length").and_then(Value::as_u64) { args["length"] = json!(l); }
             let r = native(b, "perform", args);
             with_state(b, &app, a, r)
@@ -401,14 +452,14 @@ fn run<B: Backend>(b: &mut B, st: &mut CompatState, name: &str, a: &Value, depth
             if let Some(q) = str_arg(a, "query") { args["query"] = json!(q); }
             if let Some(n) = a.get("max_elements").and_then(Value::as_u64) { args["max_lines"] = json!(n); }
             let mut r = native(b, "read_tree", args);
-            if !r.is_error && a.get("screenshot").and_then(Value::as_bool) == Some(true) {
+            if !r.is_error && a.get("screenshot").and_then(Value::as_bool) != Some(false) {
                 let mut s = json!({"app": app});
-                if let Some(w) = a.get("max_width").and_then(Value::as_u64) { s["max_side"] = json!(w); }
+                if let Some(w) = a.get("max_width").and_then(Value::as_u64).filter(|w| *w > 0) { s["max_side"] = json!(w); }
                 let shot = native(b, "screenshot", s);
                 r.text = format!("{}\n\n{}", r.text, shot.text);
                 r.images = shot.images;
             }
-            r
+            adopt(st, &app, r)
         }
         "wait_for_state" => {
             let app = match app_of(st, a) { Ok(x) => x, Err(e) => return e };
@@ -424,7 +475,7 @@ fn run<B: Backend>(b: &mut B, st: &mut CompatState, name: &str, a: &Value, depth
                 return r;
             }
             let read = native(b, "read_tree", json!({"app": app, "query": query}));
-            ToolResult { text: format!("{}\n\n{}", r.text, read.text), is_error: read.is_error, images: vec![] }
+            adopt(st, &app, ToolResult { text: format!("{}\n\n{}", r.text, read.text), is_error: read.is_error, images: vec![] })
         }
         "wait" => {
             let secs = num_arg(a, "seconds").unwrap_or(1.0);
@@ -445,7 +496,10 @@ fn run<B: Backend>(b: &mut B, st: &mut CompatState, name: &str, a: &Value, depth
             if !["minimize", "restore", "move", "resize", "close"].contains(&action) {
                 return bad("action is minimize, restore, move, resize or close");
             }
-            let index = a.get("window").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let index = match a.get("window") {
+                None | Some(Value::Null) => 0,
+                Some(v) => match v.as_u64() { Some(i) => i as usize, None => return bad("window is a whole number: the position in list_windows, from 0") },
+            };
             let wins = match b.capability(&Capability::Windows { app: app.clone() }) {
                 Ok(CapResult::Windows { windows }) => windows,
                 Ok(_) => return ToolResult::err("error: unsupported: unexpected answer".into()),
@@ -487,7 +541,7 @@ fn run_steps<B: Backend>(b: &mut B, st: &mut CompatState, a: &Value, depth: usiz
     if steps.len() > MAX_STEPS {
         return bad(format!("at most {MAX_STEPS} steps"));
     }
-    // every step is checked before anything runs: a typo in step 7 must not leave steps 1 to 6 done
+    // every step's tool is checked before anything runs: a typo in step 7 must not leave steps 1 to 6 done
     for (i, s) in steps.iter().enumerate() {
         match s.get("tool").and_then(Value::as_str) {
             Some(t) if NAMES.contains(&t) && t != "run_steps" => {}
@@ -495,6 +549,27 @@ fn run_steps<B: Backend>(b: &mut B, st: &mut CompatState, a: &Value, depth: usiz
             Some(t) => return bad(format!("step {}: `{t}` is not a tool this mode runs in a batch", i + 1)),
             None => return bad(format!("step {}: name a tool", i + 1)),
         }
+    }
+    // and so is what a step must be given, and how long the batch may wait in all: 20 steps of 30 s would hold the server
+    // (and the person's session) for ten minutes
+    let schemas = list();
+    let mut waits = 0.0;
+    for (i, s) in steps.iter().enumerate() {
+        let tool = s["tool"].as_str().unwrap_or_default();
+        let args = s.get("args").cloned().unwrap_or_else(|| json!({}));
+        let required = schemas.as_array().and_then(|l| l.iter().find(|t| t["name"] == tool)).and_then(|t| t["inputSchema"]["required"].as_array().cloned()).unwrap_or_default();
+        if let Some(missing) = required.iter().filter_map(Value::as_str).find(|k| args.get(*k).is_none_or(Value::is_null)) {
+            return bad(format!("step {} {tool}: `{missing}` is required; nothing was run", i + 1));
+        }
+        waits += match tool {
+            "wait" => num_arg(&args, "seconds").unwrap_or(1.0).clamp(0.0, MAX_WAIT_SECS),
+            "wait_for_state" => args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(5000).clamp(100, 30_000) as f64 / 1000.0,
+            "open_app" => args.get("wait_for_window_ms").and_then(Value::as_u64).unwrap_or(0).min(30_000) as f64 / 1000.0,
+            _ => 0.0,
+        };
+    }
+    if waits > MAX_BATCH_WAIT_SECS {
+        return bad(format!("the steps wait up to {waits:.0} s in all; a batch may wait at most {MAX_BATCH_WAIT_SECS:.0} s. Nothing was run"));
     }
     let mut lines = vec![];
     for (i, s) in steps.iter().enumerate() {
@@ -662,5 +737,53 @@ mod tests {
         assert!(err && text.contains("policy_blocked"), "{text}");
         let (err, text) = tool(&mut b, "screenshot", json!({"app": "TextEdit"}));
         assert!(err && text.contains("policy_blocked"), "{text}");
+    }
+
+    #[test]
+    fn a_failed_call_does_not_retarget_the_calls_after_it() {
+        let mut b = server();
+        let (err, _) = tool(&mut b, "get_app_state", json!({"app": "TextEdit"}));
+        assert!(!err);
+        // a refused read of another app, and a reading tool that names one, leave TextEdit the target
+        let (err, _) = tool(&mut b, "get_app_state", json!({"app": "Nope"}));
+        assert!(err);
+        let (_, _) = tool(&mut b, "list_windows", json!({"app": "Nope"}));
+        let (err, text) = tool(&mut b, "set_value", json!({"element_id": "e4", "value": "still TextEdit"}));
+        assert!(!err, "{text}");
+    }
+
+    #[test]
+    fn arguments_that_would_be_misread_are_refused_not_dropped() {
+        let mut b = server();
+        tool(&mut b, "get_app_state", json!({"app": "TextEdit"}));
+        for (n, args) in [
+            ("press_key", json!({"key": "w", "modifiers": "cmd"})),
+            ("press_key", json!({"key": "w", "modifiers": [1]})),
+            ("manage_window", json!({"action": "close", "window": "1"})),
+            ("manage_window", json!({"action": "close", "window": -1})),
+        ] {
+            let (err, text) = tool(&mut b, n, args.clone());
+            assert!(err && text.contains("invalid_input"), "{n} {args}: {text}");
+        }
+        assert_eq!(chord("+", &["cmd".into()]).unwrap(), "cmd+plus");
+    }
+
+    #[test]
+    fn a_batch_is_checked_for_missing_arguments_and_for_how_long_it_would_wait_before_it_runs() {
+        let mut b = server();
+        tool(&mut b, "get_app_state", json!({"app": "TextEdit"}));
+        let (err, text) = tool(&mut b, "run_steps", json!({"steps": [{"tool": "wait", "args": {"seconds": 0}}, {"tool": "set_value", "args": {"element_id": "e4"}}]}));
+        assert!(err && text.contains("step 2") && text.contains("`value` is required") && text.contains("nothing was run"), "{text}");
+        let waits: Vec<Value> = (0..3).map(|_| json!({"tool": "wait", "args": {"seconds": 30}})).collect();
+        let (err, text) = tool(&mut b, "run_steps", json!({"steps": waits}));
+        assert!(err && text.contains("at most 60 s") && text.contains("Nothing was run"), "{text}");
+    }
+
+    #[test]
+    fn return_state_reads_after_the_action_and_a_failed_read_is_not_an_error() {
+        let mut b = server();
+        tool(&mut b, "get_app_state", json!({"app": "TextEdit"}));
+        let (err, text) = tool(&mut b, "set_value", json!({"element_id": "e4", "value": "x", "return_state": true}));
+        assert!(!err && text.contains("verified") && text.contains("TextArea"), "{text}");
     }
 }
