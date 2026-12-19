@@ -120,10 +120,12 @@ impl Dialog for Osascript {
 }
 
 /// Test dialog for a `--fake` daemon, chosen by `DESKHAND_TEST_DIALOG=approve|deny|fail`. Never reachable on a real desktop.
-pub struct Scripted(pub Answer, pub bool);
+/// The third field is how long it takes to answer (`DESKHAND_TEST_DIALOG_DELAY_MS`), so a test can act while a dialog is still up.
+pub struct Scripted(pub Answer, pub bool, pub Duration);
 
 impl Dialog for Scripted {
     fn ask(&self, _: &ApprovalView, _: Duration) -> Result<Answer, String> {
+        std::thread::sleep(self.2);
         if self.1 { Err("scripted failure".into()) } else { Ok(self.0) }
     }
 }
