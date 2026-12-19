@@ -98,6 +98,10 @@ pub struct TabInfo {
     /// The page was still loading when the browser answered: read it again before relying on it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub loading: bool,
+    /// The tab this session reads and acts on now (`read_tree`, `press` and the rest), if one is chosen. Set only by
+    /// the tab list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub current: bool,
 }
 
 #[cfg(test)]
@@ -131,7 +135,7 @@ mod tests {
         assert_eq!(j, r#"{"op":"open_tab","url":"https://a.test/"}"#);
         assert_eq!(serde_json::from_str::<BrowserOp>(r#"{"op":"navigate","url":"https://a.test/"}"#).unwrap(), BrowserOp::Navigate { url: "https://a.test/".into(), tab: None });
         assert_eq!(serde_json::to_string(&BrowserOp::Tabs).unwrap(), r#"{"op":"tabs"}"#);
-        let t = TabInfo { id: 3, title: None, url: None, active: false, owner: Some(TabOwner::Created), loading: false };
+        let t = TabInfo { id: 3, title: None, url: None, active: false, owner: Some(TabOwner::Created), loading: false, current: false };
         assert_eq!(serde_json::to_string(&t).unwrap(), r#"{"id":3,"active":false,"owner":"created"}"#);
         assert_eq!(serde_json::from_str::<TabInfo>(r#"{"id":3,"active":false,"owner":"created"}"#).unwrap(), t);
     }

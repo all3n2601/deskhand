@@ -948,5 +948,519 @@
    "title": "Menu command",
    "openWorldHint": false
   }
+ },
+ {
+  "name": "browser_open_tab",
+  "title": "Open browser tab",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "url": {
+     "type": "string",
+     "description": "Absolute URL to open (default about:blank)"
+    },
+    "browser": {
+     "description": "Which browser to act in: \"chrome\" (default) or \"zen\". Zen needs the Zen extension, has no agent tab group, takes tab_id values from browser_list_tabs with browser \"zen\",\u2026",
+     "type": "string",
+     "enum": [
+      "chrome",
+      "zen"
+     ]
+    },
+    "session_id": {
+     "description": "Stable task or thread ID. Pass the same value on every browser call for this task. Different IDs isolate tabs and cleanup within one MCP process.",
+     "minLength": 1,
+     "maxLength": 128,
+     "type": "string"
+    }
+   }
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "openWorldHint": true,
+   "destructiveHint": false,
+   "idempotentHint": false,
+   "title": "Open browser tab"
+  }
+ },
+ {
+  "name": "browser_list_tabs",
+  "title": "List browser tabs",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "all": {
+     "type": "boolean",
+     "description": "List every tab in the browser, not just the agent's (default false)"
+    },
+    "session_id": {
+     "description": "Stable task or thread ID. Pass the same value on every browser call for this task. Different IDs isolate tabs and cleanup within one MCP process.",
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 128
+    },
+    "browser": {
+     "type": "string",
+     "description": "Which browser to read: \"chrome\" (default) or \"zen\". Zen needs the Zen extension, has no agent tab group and takes tab_id values from browser_list_tabs with browser \"zen\".",
+     "enum": [
+      "chrome",
+      "zen"
+     ]
+    }
+   }
+  },
+  "annotations": {
+   "destructiveHint": false,
+   "title": "List browser tabs",
+   "readOnlyHint": true,
+   "openWorldHint": false,
+   "idempotentHint": true
+  }
+ },
+ {
+  "name": "browser_select_tab",
+  "title": "Select browser tab",
+  "inputSchema": {
+   "properties": {
+    "index": {
+     "type": "integer",
+     "description": "1-based position within the agent's tabs; fallback mode only, when tab_id is unavailable"
+    },
+    "session_id": {
+     "description": "Stable task or thread ID. Pass the same value on every browser call for this task. Different IDs isolate tabs and cleanup within one MCP process.",
+     "maxLength": 128,
+     "type": "string",
+     "minLength": 1
+    },
+    "tab_id": {
+     "type": "integer",
+     "description": "tab_id of one of the agent's tabs, from browser_open_tab or browser_list_tabs"
+    },
+    "bring_to_front": {
+     "type": "boolean",
+     "description": "Show the tab and raise its Chrome window even when the user is on one of their own tabs. Default false: the tab is only shown when the user is already on an agent tab."
+    }
+   },
+   "type": "object"
+  },
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "title": "Select browser tab",
+   "readOnlyHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "browser_close_tab",
+  "title": "Close browser tab",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "session_id": {
+     "type": "string",
+     "maxLength": 128,
+     "minLength": 1,
+     "description": "Stable task or thread ID. Pass the same value on every browser call for this task. Different IDs isolate tabs and cleanup within one MCP process."
+    },
+    "browser": {
+     "enum": [
+      "chrome",
+      "zen"
+     ],
+     "type": "string",
+     "description": "Which browser to act in: \"chrome\" (default) or \"zen\". In Zen, tabs opened with browser_open_tab are closed, a tab taken over with browser_use_tab is released instead,\u2026"
+    },
+    "index": {
+     "type": "integer",
+     "description": "1-based position within the agent's tabs; fallback mode only, when tab_id is unavailable"
+    },
+    "tab_id": {
+     "type": "integer",
+     "description": "tab_id of one of the agent's tabs, from browser_open_tab or browser_list_tabs"
+    }
+   }
+  },
+  "annotations": {
+   "openWorldHint": false,
+   "readOnlyHint": false,
+   "idempotentHint": true,
+   "title": "Close browser tab",
+   "destructiveHint": true
+  }
+ },
+ {
+  "name": "browser_navigate",
+  "title": "Navigate browser tab",
+  "inputSchema": {
+   "properties": {
+    "changes_only": {
+     "description": "Requires return_state=true. Return only what changed on the page since this caller last saw it (added, changed and removed elements) instead of the full list.",
+     "type": "boolean"
+    },
+    "tab_id": {
+     "description": "tab_id of one of the agent's tabs, from browser_open_tab or browser_list_tabs",
+     "type": "integer"
+    },
+    "wait_for_selector": {
+     "type": "string",
+     "description": "Wait for any visible element matching this CSS selector in the page, including open shadow roots (web components);",
+     "minLength": 1,
+     "maxLength": 2000
+    },
+    "browser": {
+     "enum": [
+      "chrome",
+      "zen"
+     ],
+     "type": "string",
+     "description": "Which browser to act in: \"chrome\" (default) or \"zen\". Zen needs the Zen extension, has no agent tab group, takes tab_id values from browser_list_tabs with browser \"zen\",\u2026"
+    },
+    "session_id": {
+     "type": "string",
+     "description": "Stable task or thread ID. Pass the same value on every browser call for this task. Different IDs isolate tabs and cleanup within one MCP process.",
+     "maxLength": 128,
+     "minLength": 1
+    },
+    "url": {
+     "description": "Absolute URL to load in the tab",
+     "type": "string"
+    },
+    "return_state": {
+     "description": "Append a current snapshot and readiness status after acting. Without wait_for_selector, only a short pause and bounded navigation wait are used;",
+     "type": "boolean"
+    },
+    "wait_timeout_ms": {
+     "type": "integer",
+     "maximum": 10000,
+     "description": "Bound for wait_for_selector in milliseconds (default 8000, maximum 10000; 0 checks once). Requires wait_for_selector.",
+     "minimum": 0
+    }
+   },
+   "required": [
+    "tab_id",
+    "url"
+   ],
+   "type": "object"
+  },
+  "annotations": {
+   "destructiveHint": true,
+   "readOnlyHint": false,
+   "idempotentHint": false,
+   "openWorldHint": true,
+   "title": "Navigate browser tab"
+  }
+ },
+ {
+  "name": "browser_snapshot",
+  "title": "Snapshot page elements",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 250,
+     "description": "Maximum controls returned per page (default 250, maximum 250)."
+    },
+    "wait_timeout_ms": {
+     "description": "Bound for wait_for_selector in milliseconds (default 8000, maximum 10000; 0 checks once). Requires wait_for_selector.",
+     "type": "integer",
+     "maximum": 10000,
+     "minimum": 0
+    },
+    "wait_for_selector": {
+     "type": "string",
+     "maxLength": 2000,
+     "minLength": 1,
+     "description": "Wait for any visible element matching this CSS selector in the page, including open shadow roots (web components);"
+    },
+    "offset": {
+     "minimum": 0,
+     "description": "Control offset for pagination (default 0). Use the continuation offset from the previous result on an unchanged UI.",
+     "maximum": 2147483647,
+     "type": "integer"
+    },
+    "tab_id": {
+     "type": "integer",
+     "description": "tab_id of one of the agent's tabs, from browser_open_tab or browser_list_tabs"
+    },
+    "session_id": {
+     "maxLength": 128,
+     "minLength": 1,
+     "type": "string",
+     "description": "Stable task or thread ID. Pass the same value on every browser call for this task. Different IDs isolate tabs and cleanup within one MCP process."
+    },
+    "browser": {
+     "enum": [
+      "chrome",
+      "zen"
+     ],
+     "description": "Which browser to read: \"chrome\" (default) or \"zen\". Zen needs the Zen extension, has no agent tab group and takes tab_id values from browser_list_tabs with browser \"zen\".",
+     "type": "string"
+    },
+    "changes_only": {
+     "type": "boolean",
+     "description": "List only what changed since this caller last saw this page (added, changed and removed elements) instead of every element."
+    }
+   },
+   "required": [
+    "tab_id"
+   ]
+  },
+  "annotations": {
+   "title": "Snapshot page elements",
+   "destructiveHint": false,
+   "readOnlyHint": true,
+   "idempotentHint": true,
+   "openWorldHint": true
+  }
+ },
+ {
+  "name": "browser_click",
+  "title": "Click in browser",
+  "inputSchema": {
+   "properties": {
+    "wait_for_selector": {
+     "minLength": 1,
+     "description": "Wait for any visible element matching this CSS selector in the page, including open shadow roots (web components);",
+     "maxLength": 2000,
+     "type": "string"
+    },
+    "expect_label": {
+     "type": "string",
+     "maxLength": 1000,
+     "description": "The label this element has in the browser_snapshot you are acting on. Pass it whenever you reuse a number from an earlier snapshot."
+    },
+    "x": {
+     "description": "Page x coordinate in CSS pixels, used together with y when no index is given",
+     "type": "number"
+    },
+    "browser": {
+     "enum": [
+      "chrome",
+      "zen"
+     ],
+     "type": "string",
+     "description": "Which browser to act in: \"chrome\" (default) or \"zen\". Zen needs the Zen extension and takes tab_id values from browser_list_tabs with browser \"zen\";"
+    },
+    "tab_id": {
+     "type": "integer",
+     "description": "tab_id of one of the agent's tabs, from browser_open_tab or browser_list_tabs"
+    },
+    "session_id": {
+     "maxLength": 128,
+     "type": "string",
+     "minLength": 1,
+     "description": "Stable task or thread ID. Pass the same value on every browser call for this task. Different IDs isolate tabs and cleanup within one MCP process."
+    },
+    "index": {
+     "description": "Element index from the latest browser_snapshot of this tab. Preferred over coordinates.",
+     "type": "integer"
+    },
+    "changes_only": {
+     "type": "boolean",
+     "description": "Requires return_state=true. Return only what changed on the page since this caller last saw it (added, changed and removed elements) instead of the full list."
+    },
+    "wait_timeout_ms": {
+     "maximum": 10000,
+     "type": "integer",
+     "minimum": 0,
+     "description": "Bound for wait_for_selector in milliseconds (default 8000, maximum 10000; 0 checks once). Requires wait_for_selector."
+    },
+    "y": {
+     "description": "Page y coordinate in CSS pixels, used together with x when no index is given",
+     "type": "number"
+    },
+    "return_state": {
+     "type": "boolean",
+     "description": "Append a current snapshot and readiness status after acting. Without wait_for_selector, only a short pause and bounded navigation wait are used;"
+    }
+   },
+   "type": "object",
+   "required": [
+    "tab_id"
+   ]
+  },
+  "annotations": {
+   "openWorldHint": true,
+   "readOnlyHint": false,
+   "idempotentHint": false,
+   "title": "Click in browser",
+   "destructiveHint": true
+  }
+ },
+ {
+  "name": "browser_select_option",
+  "title": "Choose a select option",
+  "inputSchema": {
+   "required": [
+    "tab_id",
+    "index",
+    "values"
+   ],
+   "type": "object",
+   "properties": {
+    "expect_label": {
+     "type": "string",
+     "maxLength": 1000,
+     "description": "The label this element has in the browser_snapshot you are acting on. Pass it whenever you reuse a number from an earlier snapshot."
+    },
+    "session_id": {
+     "maxLength": 128,
+     "type": "string",
+     "minLength": 1,
+     "description": "Stable task or thread ID. Pass the same value on every browser call for this task. Different IDs isolate tabs and cleanup within one MCP process."
+    },
+    "values": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 100,
+     "items": {
+      "type": "string"
+     },
+     "description": "Option values or visible labels to select. One entry for a normal select. Several only when the select allows multiple."
+    },
+    "browser": {
+     "description": "Which browser to act in: \"chrome\" (default) or \"zen\". Zen needs the Zen extension and takes tab_id values from browser_list_tabs with browser \"zen\".",
+     "enum": [
+      "chrome",
+      "zen"
+     ],
+     "type": "string"
+    },
+    "tab_id": {
+     "description": "tab_id of one of the agent's tabs, from browser_open_tab or browser_list_tabs",
+     "type": "integer"
+    },
+    "index": {
+     "minimum": 0,
+     "type": "integer",
+     "description": "Index of the select from the latest browser_snapshot of this tab"
+    }
+   }
+  },
+  "annotations": {
+   "title": "Choose a select option",
+   "openWorldHint": true,
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "idempotentHint": true
+  }
+ },
+ {
+  "name": "browser_hover",
+  "title": "Hover a page element",
+  "inputSchema": {
+   "properties": {
+    "session_id": {
+     "maxLength": 128,
+     "type": "string",
+     "minLength": 1,
+     "description": "Stable task or thread ID. Pass the same value on every browser call for this task. Different IDs isolate tabs and cleanup within one MCP process."
+    },
+    "expect_label": {
+     "maxLength": 1000,
+     "type": "string",
+     "description": "The label this element has in the browser_snapshot you are acting on. Pass it whenever you reuse a number from an earlier snapshot."
+    },
+    "index": {
+     "type": "integer",
+     "description": "Element index from the latest browser_snapshot of this tab",
+     "minimum": 0
+    },
+    "browser": {
+     "description": "Which browser to act in: \"chrome\" (default) or \"zen\". Zen needs the Zen extension and takes tab_id values from browser_list_tabs with browser \"zen\";",
+     "type": "string",
+     "enum": [
+      "chrome",
+      "zen"
+     ]
+    },
+    "tab_id": {
+     "type": "integer",
+     "description": "tab_id of one of the agent's tabs, from browser_open_tab or browser_list_tabs"
+    }
+   },
+   "required": [
+    "tab_id",
+    "index"
+   ],
+   "type": "object"
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": true,
+   "title": "Hover a page element"
+  }
+ },
+ {
+  "name": "browser_screenshot",
+  "title": "Screenshot a browser tab",
+  "inputSchema": {
+   "properties": {
+    "browser": {
+     "type": "string",
+     "enum": [
+      "chrome",
+      "zen"
+     ],
+     "description": "Which browser to read: \"chrome\" (default) or \"zen\". Zen needs the Zen extension and takes tab_id values from browser_list_tabs with browser \"zen\";"
+    },
+    "tab_id": {
+     "type": "integer",
+     "description": "tab_id of one of the agent's tabs, from browser_open_tab or browser_list_tabs"
+    },
+    "session_id": {
+     "type": "string",
+     "maxLength": 128,
+     "minLength": 1,
+     "description": "Stable task or thread ID. Pass the same value on every browser call for this task. Different IDs isolate tabs and cleanup within one MCP process."
+    }
+   },
+   "required": [
+    "tab_id"
+   ],
+   "type": "object"
+  },
+  "annotations": {
+   "idempotentHint": true,
+   "destructiveHint": false,
+   "readOnlyHint": true,
+   "title": "Screenshot a browser tab",
+   "openWorldHint": true
+  }
+ },
+ {
+  "name": "browser_close_all_tabs",
+  "title": "Close all agent tabs",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "session_id": {
+     "minLength": 1,
+     "maxLength": 128,
+     "type": "string",
+     "description": "Stable task or thread ID. Pass the same value on every browser call for this task. Different IDs isolate tabs and cleanup within one MCP process."
+    },
+    "browser": {
+     "type": "string",
+     "description": "Which browser to clean up: \"chrome\" (default) or \"zen\". In Zen, closes the tabs Deskhand opened there and releases the tabs it took over with browser_use_tab.",
+     "enum": [
+      "chrome",
+      "zen"
+     ]
+    }
+   }
+  },
+  "annotations": {
+   "title": "Close all agent tabs",
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "openWorldHint": false,
+   "idempotentHint": true
+  }
  }
 ]
