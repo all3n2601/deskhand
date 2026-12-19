@@ -44,7 +44,8 @@ pub const MAX_COOLDOWN: Duration = Duration::from_secs(3600);
 pub const DEFAULT_COOLDOWN: Duration = Duration::from_secs(30);
 pub const MAX_PER_HOUR_LIMIT: u32 = 120;
 pub const DEFAULT_MAX_PER_HOUR: u32 = 20;
-pub const MAX_NEEDLE_CHARS: usize = 200;
+/// An event's `value` is the tail of the text (about 80 characters), so a longer needle could only match a title.
+pub const MAX_NEEDLE_CHARS: usize = 80;
 const HOUR_MS: u64 = 3_600_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,8 +142,21 @@ impl Trigger {
     /// the app the trigger watches is only allowed with a filter (`on` or `contains`).
     pub fn check(&self, recipe: &Recipe) -> Result<(), RecipeError> {
         check_unattended("trigger", &self.name, recipe, &self.params)?;
-        if recipe.app.trim().eq_ignore_ascii_case(self.watch.trim()) && self.on.is_none() && self.contains.is_none() {
-            return fail(format!("trigger {}: recipe {} acts in {}, the app it watches, so with no `on` and no `contains` its own typing would start it again. Say which changes count", self.name, safe_inline(&recipe.name), safe_inline(&self.watch)));
+        if recipe.app.trim().eq_ignore_ascii_case(self.watch.trim()) {
+            let own = |m: String| fail(format!("trigger {}: recipe {} acts in {}, the app it watches, so {m}. Say which changes count", self.name, safe_inline(&recipe.name), safe_inline(&self.watch)));
+            let changes_text = |k: &EventKind| matches!(k, EventKind::ValueChanged | EventKind::TitleChanged);
+            match (&self.on, &self.contains) {
+                (None, None) => return own("with no `on` and no `contains` its own typing would start it again".into()),
+                // typing is a value change: only a text filter tells it apart from its own typing
+                (Some(on), None) if on.iter().any(changes_text) => return own("with `on` naming value or title changes and no `contains` its own typing would start it again".into()),
+                (_, Some(needle)) => {
+                    let needle = needle.to_lowercase();
+                    if let Some((k, _)) = self.params.iter().find(|(_, v)| v.to_lowercase().contains(&needle)) {
+                        return own(format!("its parameter {k} contains the text the trigger looks for, so it would start itself"));
+                    }
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -275,7 +289,7 @@ mod tests {
     fn defaults_and_limits() {
         let t = trig("");
         assert_eq!((t.cooldown, t.max_per_hour, t.on_failure, t.max_failures), (DEFAULT_COOLDOWN, 20, OnFailure::Pause, 1));
-        for bad in ["cooldown = \"4s\"", "cooldown = \"2h\"", "max_per_hour = 0", "max_per_hour = 121", "on = []", "on = [\"overflow\"]", "contains = \"\"", "on_failure = \"retry\"", "on_failure = \"pause\"\nmax_failures = 2", "on_failure = \"skip\"\nmax_failures = 11", "at = \"09:00\"", "watch = \"\""] {
+        for bad in ["cooldown = \"4s\"", "cooldown = \"2h\"", "max_per_hour = 0", "max_per_hour = 121", "on = []", "on = [\"overflow\"]", "contains = \"\"", "contains = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", "on_failure = \"retry\"", "on_failure = \"pause\"\nmax_failures = 2", "on_failure = \"skip\"\nmax_failures = 11", "at = \"09:00\"", "watch = \"\""] {
             let r = Trigger::parse("t", &format!("recipe = \"x\"\nwatch = \"Notes\"\n{bad}\n"));
             assert!(r.is_err(), "{bad}");
         }
@@ -303,13 +317,20 @@ mod tests {
     }
 
     #[test]
-    fn a_recipe_that_acts_where_it_watches_needs_a_filter() {
+    fn a_recipe_that_acts_where_it_watches_needs_a_filter_that_its_own_typing_does_not_pass() {
         let r = Recipe::parse(crate::builtin_recipes().iter().find(|(n, _)| *n == "textedit-append-text").unwrap().1).unwrap();
+        let same = |extra: &str, text: &str| Trigger::parse("t", &format!("recipe = \"textedit-append-text\"\nwatch = \"textedit\"\n{extra}[params]\ntext = \"{text}\"\n")).unwrap();
+        assert!(same("", "x").check(&r).unwrap_err().to_string().contains("its own typing"));
+        // typing is a value change: naming value changes alone does not tell it from itself
+        assert!(same("on = [\"value_changed\"]\n", "x").check(&r).is_err());
+        assert!(same("on = [\"title_changed\", \"focus_changed\"]\n", "x").check(&r).is_err());
+        same("on = [\"window_created\"]\n", "x").check(&r).unwrap();
+        same("contains = \"go\"\n", "x").check(&r).unwrap();
+        // a text filter that the recipe's own text passes is a loop
+        let e = same("contains = \"URGENT\"\n", "this is urgent").check(&r).unwrap_err().to_string();
+        assert!(e.contains("parameter text") && e.contains("start itself"), "{e}");
+        // another app: no filter needed
         let p = "[params]\ntext = \"x\"\n";
-        let same = |extra: &str| Trigger::parse("t", &format!("recipe = \"textedit-append-text\"\nwatch = \"textedit\"\n{extra}{p}")).unwrap();
-        assert!(same("").check(&r).unwrap_err().to_string().contains("its own typing"));
-        same("contains = \"go\"\n").check(&r).unwrap();
-        same("on = [\"window_created\"]\n").check(&r).unwrap();
         Trigger::parse("t", &format!("recipe = \"textedit-append-text\"\nwatch = \"Notes\"\n{p}")).unwrap().check(&r).unwrap();
         // the parameters must fit, as for a schedule
         assert!(Trigger::parse("t", "recipe = \"textedit-append-text\"\nwatch = \"Notes\"\n").unwrap().check(&r).is_err());

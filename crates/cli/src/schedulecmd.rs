@@ -302,7 +302,7 @@ fn run_one(cli: &Cli, name: &str) -> Result<bool, String> {
     if !cli.dry_run {
         store.log(&log_line(&s, "manual", 1, &outcome, None));
     }
-    println!("{}", if text.is_empty() { describe(&outcome) } else { text });
+    println!("{}", if text.is_empty() { describe(&outcome) } else { deskhand_recipes::safe_block(&text) });
     Ok(outcome == Outcome::Ok)
 }
 
@@ -406,7 +406,11 @@ fn scheduler(cli: &Cli) -> Result<bool, String> {
         if poll {
             last_poll = Instant::now();
         }
-        tick(&sstore, &mut active, &|| ms(Instant::now()), poll, &mut |s| attempt(cli, s, false).0, &mut |l| println!("{l}"))?;
+        let ran = tick(&sstore, &mut active, &|| ms(Instant::now()), poll, &mut |s| attempt(cli, s, false).0, &mut |l| println!("{l}"))?;
+        // what a schedule did to a watched app is no reason to start a trigger
+        if ran > 0 && triggers.discard_pending(&tstore) > 0 {
+            println!("scheduler: changes made while a schedule ran were not acted on");
+        }
         // waits up to a tick for a change in a watched app (or just sleeps one)
         triggers.pump(cli, &tstore, &|| ms(Instant::now()), poll, &mut |l| println!("{l}"))?;
     }
@@ -422,7 +426,8 @@ fn tick(
     poll: bool,
     run: &mut dyn FnMut(&Schedule) -> Outcome,
     say: &mut dyn FnMut(String),
-) -> Result<(), String> {
+) -> Result<u32, String> {
+    let mut ran = 0;
     for (s, st) in active.iter_mut() {
         if poll {
             let disk = store.load_state(&s.name);
@@ -440,6 +445,7 @@ fn tick(
             continue;
         }
         let attempt_no = st.retries_used + 1;
+        ran += 1;
         let outcome = run(s);
         let next = st.apply(s, &outcome, clock());
         let what = match (&outcome, &next) {
@@ -453,7 +459,7 @@ fn tick(
         store.log(&log_line(s, "scheduled", attempt_no, &outcome, Some(&next)));
         say(format!("schedule {}: {what}", s.name));
     }
-    Ok(())
+    Ok(ran)
 }
 
 #[cfg(test)]

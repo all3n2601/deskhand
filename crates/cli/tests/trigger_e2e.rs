@@ -96,8 +96,9 @@ fn the_daemons_policy_decides_what_may_be_watched() {
     let d = Daemon::start("deny", &["--deny", "TextEdit"]);
     d.write("auto", TRIGGER);
     let o = d.cmd(&["scheduler", "--for", "2"]);
-    assert_eq!(o.status.code(), Some(1), "nothing usable is an error: {}", text(&o));
-    assert!(text(&o).contains("cannot watch") || text(&o).contains("not run"), "{}", text(&o));
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("cannot watch TextEdit yet") && text(&o).contains("trying again every 30s"), "{}", text(&o));
+    assert!(d.log().contains("subscribe_failed"), "{}", d.log());
 }
 
 #[test]
@@ -107,6 +108,9 @@ fn a_trigger_that_would_feed_itself_is_refused_and_a_quitting_recipe_too() {
     let o = d.cmd(&["trigger", "validate", d.tdir.join("loop.toml").to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     assert!(text(&o).contains("its own typing"), "{}", text(&o));
+    // typing is a value change: naming value changes alone is not a filter
+    d.write("loop2", "recipe = \"textedit-append-text\"\nwatch = \"TextEdit\"\non = [\"value_changed\"]\n[params]\ntext = \"x\"\n");
+    assert_eq!(d.cmd(&["trigger", "validate", d.tdir.join("loop2.toml").to_str().unwrap()]).status.code(), Some(1));
     d.write("fine", TRIGGER);
     let o = d.cmd(&["trigger", "validate", d.tdir.join("fine.toml").to_str().unwrap()]);
     assert!(o.status.success(), "{}", text(&o));

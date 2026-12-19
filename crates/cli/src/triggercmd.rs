@@ -10,11 +10,11 @@ use crate::schedulecmd::{
 };
 use deskhand_core::Event;
 use deskhand_recipes::{safe_inline, valid_schedule_name, Decision, Outcome, Persisted, TState, Trigger};
-use deskhand_rpc::{Client, EventWait};
+use deskhand_rpc::{Client, ClientEvent, EventWait};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) fn trigger_dir(cli: &Cli) -> Result<PathBuf, String> {
     match &cli.trigger_dir {
@@ -109,7 +109,7 @@ fn run_one(cli: &Cli, name: &str) -> Result<bool, String> {
     if !cli.dry_run {
         store.log(&log_line(&t, "manual", None, &outcome, 0));
     }
-    println!("{}", if text.is_empty() { describe(&outcome) } else { text });
+    println!("{}", if text.is_empty() { describe(&outcome) } else { deskhand_recipes::safe_block(&text) });
     Ok(outcome == Outcome::Ok)
 }
 
@@ -136,23 +136,60 @@ fn log_line(t: &Trigger, how: &str, event_kind: Option<&Event>, o: &Outcome, ign
     json!({"ts_ms": now_ms(), "trigger": t.name, "recipe": t.recipe, "how": how, "change": event_kind.map(|e| &e.kind), "outcome": outcome, "code": code, "detail": detail, "ignored_during_run": ignored_during})
 }
 
+/// How often a trigger whose app could not be watched is tried again.
+const RESUBSCRIBE_EVERY: Duration = Duration::from_secs(30);
+/// Never discard more than this many queued events after a run: a source that never stops is not drained for ever.
+const MAX_DRAIN: usize = 10_000;
+
 /// The triggers a scheduler is serving: their state, and the one connection that hears the daemon's events.
 pub(crate) struct Triggers {
     items: Vec<(Trigger, TState)>,
-    /// subscription id -> the triggers (by index) that watch that app
+    /// subscription id -> the triggers (by index into `items`) that watch that app
     subs: HashMap<String, Vec<usize>>,
+    /// watched app -> subscription id
+    by_app: HashMap<String, String>,
+    /// triggers whose app could not be watched (not running, or the daemon's policy), tried again now and then
+    waiting: Vec<(Trigger, TState)>,
+    /// events that arrived while another trigger's run was being drained: theirs to act on, not to throw away
+    backlog: VecDeque<ClientEvent>,
+    last_retry: Instant,
     client: Option<Client>,
 }
 
 impl Triggers {
     pub(crate) fn none() -> Self {
-        Triggers { items: vec![], subs: HashMap::new(), client: None }
+        Triggers { items: vec![], subs: HashMap::new(), by_app: HashMap::new(), waiting: vec![], backlog: VecDeque::new(), last_retry: Instant::now(), client: None }
     }
 
-    pub(crate) fn len(&self) -> usize { self.items.len() }
+    /// Triggers that are watching, and those waiting for their app.
+    pub(crate) fn len(&self) -> usize { self.items.len() + self.waiting.len() }
 
-    /// Load every trigger, drop the ones that do not check or whose app the daemon will not let us watch, and
-    /// subscribe once per app.
+    /// Subscribe a trigger to its app (once per app). Failing is not fatal: the trigger waits and is tried again.
+    fn bind(&mut self, store: &Store, t: Trigger, st: TState, first: bool) {
+        let Some(client) = self.client.as_mut() else { return };
+        let sub = match self.by_app.get(&t.watch) {
+            Some(s) => Ok(s.clone()),
+            None => client.subscribe(&t.watch, None).inspect(|s| {
+                self.by_app.insert(t.watch.clone(), s.clone());
+            }),
+        };
+        match sub {
+            Ok(sub) => {
+                eprintln!("trigger {}: {}{}", t.name, t.summary(), st.saved.paused.as_deref().map(|w| format!(" (PAUSED: {})", safe_inline(w))).unwrap_or_default());
+                self.subs.entry(sub).or_default().push(self.items.len());
+                self.items.push((t, st));
+            }
+            Err(code) => {
+                if first {
+                    eprintln!("trigger {}: cannot watch {} yet: {code} (is it running? does the daemon's policy allow it?); trying again every 30s", t.name, safe_inline(&t.watch));
+                    store.log(&json!({"ts_ms": now_ms(), "trigger": t.name, "outcome": "subscribe_failed", "code": code.to_string()}));
+                }
+                self.waiting.push((t, st));
+            }
+        }
+    }
+
+    /// Load every trigger, drop the ones that do not check, and subscribe once per app.
     pub(crate) fn setup(cli: &Cli, store: &Store) -> Result<Self, String> {
         let mut usable: Vec<(Trigger, TState)> = vec![];
         for (n, r) in load_dir(&store.dir, "trigger", &|n, t| Trigger::parse(n, t))? {
@@ -170,64 +207,81 @@ impl Triggers {
         if usable.is_empty() {
             return Ok(Triggers::none());
         }
-        let mut client = Client::connect_named(&crate::socket_path(cli), "scheduler-triggers")
-            .map_err(|code| format!("{code} (is `deskhand daemon` running at {}?)", crate::socket_path(cli).display()))?;
-        let mut by_app: HashMap<String, String> = HashMap::new(); // watched app -> subscription id
-        let mut items = vec![];
-        let mut subs: HashMap<String, Vec<usize>> = HashMap::new();
+        // no quiet reconnect: a daemon that went away and came back has forgotten every subscription, and ids would
+        // be handed out afresh; a closed connection must be seen as closed
+        let client = Client::connect_named(&crate::socket_path(cli), "scheduler-triggers")
+            .map_err(|code| format!("{code} (is `deskhand daemon` running at {}?)", crate::socket_path(cli).display()))?
+            .without_reconnect();
+        let mut me = Triggers::none();
+        me.client = Some(client);
         for (t, st) in usable {
-            let sub = match by_app.get(&t.watch) {
-                Some(s) => s.clone(),
-                None => match client.subscribe(&t.watch, None) {
-                    Ok(s) => {
-                        by_app.insert(t.watch.clone(), s.clone());
-                        s
-                    }
-                    Err(code) => {
-                        eprintln!("trigger {}: not run: cannot watch {}: {code} (the daemon's policy decides which apps may be watched)", t.name, safe_inline(&t.watch));
-                        store.log(&json!({"ts_ms": now_ms(), "trigger": t.name, "outcome": "subscribe_failed", "code": code.to_string()}));
-                        continue;
-                    }
-                },
-            };
-            eprintln!("trigger {}: {}{}", t.name, t.summary(), st.saved.paused.as_deref().map(|w| format!(" (PAUSED: {})", safe_inline(w))).unwrap_or_default());
-            subs.entry(sub).or_default().push(items.len());
-            items.push((t, st));
+            me.bind(store, t, st, true);
         }
-        Ok(Triggers { items, subs, client: Some(client) })
+        Ok(me)
     }
 
-    /// One turn: pick up a `trigger resume`, then wait up to a tick for an event and act on it. When there is
-    /// no connection this is just the tick's sleep.
+    /// One turn: pick up a `trigger resume`, try again for an app that was not there, then act on an event: one
+    /// held back, or the next to arrive within a tick. With no connection this is just the tick's sleep.
     pub(crate) fn pump(&mut self, cli: &Cli, store: &Store, clock: &dyn Fn() -> u64, poll: bool, say: &mut dyn FnMut(String)) -> Result<(), String> {
-        let Some(client) = self.client.as_mut() else {
+        if self.client.is_none() {
             std::thread::sleep(TICK);
             return Ok(());
-        };
+        }
         if poll {
             resume_from_disk(store, &mut self.items, say);
         }
-        match client.wait_event(TICK) {
-            EventWait::Timeout => Ok(()),
-            EventWait::Closed => Err("lost the connection to the daemon, so no change can be heard any more; stopping (start the scheduler again once the daemon is back)".into()),
-            EventWait::Event(ev) => {
-                if ev.subscription.is_empty() {
-                    say("trigger: the daemon dropped events (overflow); some changes were not seen".to_string());
-                    store.log(&json!({"ts_ms": now_ms(), "outcome": "overflow", "dropped": ev.event.dropped}));
-                    return Ok(());
+        if !self.waiting.is_empty() && self.last_retry.elapsed() >= RESUBSCRIBE_EVERY {
+            self.last_retry = Instant::now();
+            for (t, st) in std::mem::take(&mut self.waiting) {
+                let before = self.items.len();
+                self.bind(store, t, st, false);
+                if self.items.len() > before {
+                    say(format!("trigger {}: now watching", self.items[before].0.name));
                 }
-                let Some(idx) = self.subs.get(&ev.subscription).cloned() else { return Ok(()) };
-                let mut drain = || {
-                    let mut n = 0u64;
-                    while let EventWait::Event(_) = client.wait_event(Duration::ZERO) {
-                        n += 1;
-                    }
-                    n
-                };
-                on_event(store, &mut self.items, &idx, &ev.event, clock, &mut |t| attempt(cli, t, false).0, &mut drain, say)
             }
         }
+        let ev = match self.backlog.pop_front() {
+            Some(e) => e,
+            None => match self.client.as_mut().map(|c| c.wait_event(TICK)) {
+                Some(EventWait::Event(e)) => e,
+                Some(EventWait::Timeout) | None => return Ok(()),
+                Some(EventWait::Closed) => return Err("lost the connection to the daemon, so no change can be heard any more; stopping (start the scheduler again once the daemon is back)".into()),
+            },
+        };
+        if ev.subscription.is_empty() {
+            say("trigger: the daemon dropped events (overflow); some changes were not seen".to_string());
+            store.log(&json!({"ts_ms": now_ms(), "outcome": "overflow", "dropped": ev.event.dropped}));
+            return Ok(());
+        }
+        let Some(idx) = self.subs.get(&ev.subscription).cloned() else { return Ok(()) };
+        let client = self.client.as_mut().expect("checked above");
+        let mut drain = || take_pending(client);
+        on_event(store, &mut self.items, &idx, &ev, clock, &mut |t| attempt(cli, t, false).0, &mut drain, &mut self.backlog, say)
     }
+
+    /// A schedule just ran, and what it did to a watched app is no reason to start a trigger: throw away what
+    /// queued up meanwhile. Returns how many.
+    pub(crate) fn discard_pending(&mut self, store: &Store) -> u64 {
+        let Some(client) = self.client.as_mut() else { return 0 };
+        let n = (take_pending(client).len() + self.backlog.len()) as u64;
+        self.backlog.clear();
+        if n > 0 {
+            store.log(&json!({"ts_ms": now_ms(), "outcome": "ignored_during_schedule_run", "events": n}));
+        }
+        n
+    }
+}
+
+/// Everything queued on the connection right now (at most `MAX_DRAIN`).
+fn take_pending(client: &mut Client) -> Vec<ClientEvent> {
+    let mut v = vec![];
+    while v.len() < MAX_DRAIN {
+        match client.wait_event(Duration::ZERO) {
+            EventWait::Event(e) => v.push(e),
+            _ => break,
+        }
+    }
+    v
 }
 
 /// A trigger resumed on disk starts again, and a running one has its failure count cleared.
@@ -243,18 +297,20 @@ fn resume_from_disk(store: &Store, items: &mut [(Trigger, TState)], say: &mut dy
     }
 }
 
-/// One event, for the triggers (by index) that watch the app it came from. A run is made on the spot; events that
-/// queued up while it ran are thrown away afterwards (`drain` says how many), because a change the run made itself
-/// must not start it again. An `Err` is a state that could not be kept, which ends the scheduler.
+/// One event, for the triggers (by index) that watch the app it came from. A run is made on the spot; the events
+/// that queued up while it ran and came from the same app are thrown away afterwards (a change the run made itself
+/// must not start it again); the rest belong to other triggers and are held back for them. An `Err` is a state that
+/// could not be kept, which ends the scheduler.
 #[allow(clippy::too_many_arguments)]
 fn on_event(
     store: &Store,
     items: &mut [(Trigger, TState)],
     which: &[usize],
-    event: &Event,
+    ev: &ClientEvent,
     clock: &dyn Fn() -> u64,
     run: &mut dyn FnMut(&Trigger) -> Outcome,
-    drain: &mut dyn FnMut() -> u64,
+    drain: &mut dyn FnMut() -> Vec<ClientEvent>,
+    backlog: &mut VecDeque<ClientEvent>,
     say: &mut dyn FnMut(String),
 ) -> Result<(), String> {
     let keep = |store: &Store, t: &Trigger, st: &TState| {
@@ -262,7 +318,7 @@ fn on_event(
     };
     for &i in which {
         let (t, st) = &mut items[i];
-        match st.decide(t, event, clock()) {
+        match st.decide(t, &ev.event, clock()) {
             Decision::NoMatch | Decision::Paused | Decision::Cooldown => {}
             Decision::CapReached(why) => {
                 keep(store, t, st)?;
@@ -271,12 +327,19 @@ fn on_event(
             }
             Decision::Fire => {
                 let outcome = run(t);
-                let ignored = drain();
+                let mut ignored = 0u64;
+                for e in drain() {
+                    if e.subscription == ev.subscription {
+                        ignored += 1;
+                    } else {
+                        backlog.push_back(e);
+                    }
+                }
                 st.ignored += ignored;
                 let paused = st.finished(t, &outcome, clock());
                 // the state first: a log line or a print that fails must not lose a pause
                 keep(store, t, st)?;
-                store.log(&log_line(t, "triggered", Some(event), &outcome, ignored));
+                store.log(&log_line(t, "triggered", Some(&ev.event), &outcome, ignored));
                 say(match paused {
                     Some(why) => format!("trigger {}: {}; PAUSED: {why}. `deskhand trigger resume {}` restarts it", t.name, describe(&outcome), t.name),
                     None => format!("trigger {}: {}", t.name, describe(&outcome)),
@@ -304,66 +367,68 @@ mod tests {
         Trigger::parse("t", &format!("recipe = \"textedit-append-text\"\nwatch = \"Notes\"\ncooldown = \"5s\"\n{extra}")).unwrap()
     }
 
-    fn event(value: &str) -> Event {
-        Event::new("Notes", EventKind::ValueChanged).with_value(value)
+    fn ev(sub: &str, value: &str) -> ClientEvent {
+        ClientEvent { subscription: sub.into(), event: Event::new("Notes", EventKind::ValueChanged).with_value(value) }
     }
 
     fn failed() -> Outcome {
         Outcome::Failed { code: "conflict".into(), retryable: false, detail: "d".into() }
     }
 
+    /// `on_event` with nothing queued behind it.
+    fn once(store: &Store, items: &mut [(Trigger, TState)], which: &[usize], e: &ClientEvent, now: u64, run: &mut dyn FnMut(&Trigger) -> Outcome, say: &mut dyn FnMut(String)) -> Result<(), String> {
+        on_event(store, items, which, e, &|| now, run, &mut Vec::new, &mut VecDeque::new(), say)
+    }
+
     #[test]
     fn a_matching_event_runs_the_recipe_and_the_queued_echo_is_thrown_away() {
         let dir = tmp("a");
         let store = Store::triggers(dir.clone());
-        let t = trig("contains = \"go\"\n");
-        let mut items = vec![(t, TState::start(Persisted::default()))];
-        let now = Cell::new(1_000u64);
+        let mut items = vec![(trig("contains = \"go\"\n"), TState::start(Persisted::default()))];
         let runs = Cell::new(0);
         let mut said = vec![];
-        let go = |ev: &Event, items: &mut Vec<(Trigger, TState)>, said: &mut Vec<String>| {
-            on_event(&store, items, &[0], ev, &|| now.get(), &mut |_| { runs.set(runs.get() + 1); Outcome::Ok }, &mut || 3, &mut |l| said.push(l)).unwrap();
+        let mut backlog = VecDeque::new();
+        let go = |e: &ClientEvent, now: u64, items: &mut Vec<(Trigger, TState)>, said: &mut Vec<String>, backlog: &mut VecDeque<ClientEvent>| {
+            // three events queued while the recipe ran: two echoes from the same app, one from another
+            let mut drain = || vec![ev("sub-1", "echo"), ev("sub-9", "other app"), ev("sub-1", "echo 2")];
+            on_event(&store, items, &[0], e, &|| now, &mut |_| { runs.set(runs.get() + 1); Outcome::Ok }, &mut drain, backlog, &mut |l| said.push(l)).unwrap();
         };
-        go(&event("nothing"), &mut items, &mut said);
+        go(&ev("sub-1", "nothing"), 1_000, &mut items, &mut said, &mut backlog);
         assert_eq!(runs.get(), 0);
-        go(&event("GO now"), &mut items, &mut said);
+        go(&ev("sub-1", "GO now"), 1_000, &mut items, &mut said, &mut backlog);
         assert_eq!(runs.get(), 1);
         assert_eq!(said, vec!["trigger t: ok"]);
-        // inside the cooldown after the run
-        now.set(4_000);
-        go(&event("go again"), &mut items, &mut said);
+        assert_eq!(backlog.len(), 1, "another app's event is kept for its trigger, not thrown away");
+        assert_eq!(backlog[0].subscription, "sub-9");
+        go(&ev("sub-1", "go again"), 4_000, &mut items, &mut said, &mut backlog); // inside the cooldown
         assert_eq!(runs.get(), 1);
-        now.set(20_000);
-        go(&event("go later"), &mut items, &mut said);
+        go(&ev("sub-1", "go later"), 20_000, &mut items, &mut said, &mut backlog);
         assert_eq!(runs.get(), 2);
         let log = std::fs::read_to_string(dir.join(".state").join("trigger-log.jsonl")).unwrap();
         assert_eq!(log.lines().count(), 2);
-        assert!(log.contains("\"ignored_during_run\":3") && log.contains("\"change\":\"value_changed\""), "{log}");
-        assert!(!log.to_lowercase().contains("go now") && !log.contains("go later"), "what changed is never logged: {log}");
+        assert!(log.contains("\"ignored_during_run\":2") && log.contains("\"change\":\"value_changed\""), "{log}");
+        assert!(!log.to_lowercase().contains("go now") && !log.contains("go later") && !log.contains("echo"), "what changed is never logged: {log}");
     }
 
     #[test]
     fn a_failure_pauses_and_is_kept_on_disk_before_anything_is_printed() {
-        let dir = tmp("b");
-        let store = Store::triggers(dir);
+        let store = Store::triggers(tmp("b"));
         let mut items = vec![(trig(""), TState::start(Persisted::default()))];
         let mut said = vec![];
-        on_event(&store, &mut items, &[0], &event("x"), &|| 1_000, &mut |_| failed(), &mut || 0, &mut |l| said.push(l)).unwrap();
+        once(&store, &mut items, &[0], &ev("s", "x"), 1_000, &mut |_| failed(), &mut |l| said.push(l)).unwrap();
         assert!(said[0].contains("PAUSED") && said[0].contains("trigger resume t"), "{said:?}");
         assert!(store.load_state("t").paused.is_some());
-        // paused: nothing runs
-        on_event(&store, &mut items, &[0], &event("x"), &|| 100_000, &mut |_| panic!("paused"), &mut || 0, &mut |_| {}).unwrap();
+        once(&store, &mut items, &[0], &ev("s", "x"), 100_000, &mut |_| panic!("paused"), &mut |_| {}).unwrap();
     }
 
     #[test]
     fn the_hourly_cap_pauses_and_says_so() {
-        let dir = tmp("c");
-        let store = Store::triggers(dir);
+        let store = Store::triggers(tmp("c"));
         let mut items = vec![(trig("max_per_hour = 2\n"), TState::start(Persisted::default()))];
         let mut said = vec![];
         let mut now = 0u64;
         for _ in 0..3 {
-            on_event(&store, &mut items, &[0], &event("x"), &|| now, &mut |_| Outcome::Ok, &mut || 0, &mut |l| said.push(l)).unwrap();
+            once(&store, &mut items, &[0], &ev("s", "x"), now, &mut |_| Outcome::Ok, &mut |l| said.push(l)).unwrap();
             now += 10_000;
         }
         assert!(said.last().unwrap().contains("PAUSED") && said.last().unwrap().contains("starting itself"), "{said:?}");
@@ -375,12 +440,11 @@ mod tests {
         let store = Store::triggers(tmp("d"));
         let mut items = vec![(trig("on_failure = \"skip\"\nmax_failures = 3\n"), TState::start(Persisted::default()))];
         let mut said = vec![];
-        on_event(&store, &mut items, &[0], &event("x"), &|| 1_000, &mut |_| failed(), &mut || 0, &mut |_| {}).unwrap();
+        once(&store, &mut items, &[0], &ev("s", "x"), 1_000, &mut |_| failed(), &mut |_| {}).unwrap();
         assert_eq!(items[0].1.saved.failures, 1);
         store.save_state("t", &Persisted::default()).unwrap(); // `trigger resume` on a running trigger
         resume_from_disk(&store, &mut items, &mut |l| said.push(l));
         assert_eq!(items[0].1.saved.failures, 0);
-        // paused, then resumed
         items[0].1.saved.paused = Some("x".into());
         store.save_state("t", &Persisted { failures: 1, paused: Some("x".into()) }).unwrap();
         resume_from_disk(&store, &mut items, &mut |l| said.push(l));
@@ -393,11 +457,10 @@ mod tests {
     #[test]
     fn two_triggers_on_one_app_each_decide_for_themselves() {
         let store = Store::triggers(tmp("e"));
-        let a = trig("contains = \"alpha\"\n");
         let b = Trigger::parse("u", "recipe = \"textedit-append-text\"\nwatch = \"Notes\"\ncooldown = \"5s\"\ncontains = \"beta\"\n").unwrap();
-        let mut items = vec![(a, TState::start(Persisted::default())), (b, TState::start(Persisted::default()))];
+        let mut items = vec![(trig("contains = \"alpha\"\n"), TState::start(Persisted::default())), (b, TState::start(Persisted::default()))];
         let mut ran = vec![];
-        on_event(&store, &mut items, &[0, 1], &event("beta only"), &|| 1_000, &mut |t| { ran.push(t.name.clone()); Outcome::Ok }, &mut || 0, &mut |_| {}).unwrap();
+        once(&store, &mut items, &[0, 1], &ev("s", "beta only"), 1_000, &mut |t| { ran.push(t.name.clone()); Outcome::Ok }, &mut |_| {}).unwrap();
         assert_eq!(ran, vec!["u"]);
     }
 
@@ -408,7 +471,6 @@ mod tests {
         store.ensure().unwrap();
         std::fs::create_dir(dir.join(".state").join("t.json")).unwrap();
         let mut items = vec![(trig(""), TState::start(Persisted::default()))];
-        let r = on_event(&store, &mut items, &[0], &event("x"), &|| 1_000, &mut |_| Outcome::Ok, &mut || 0, &mut |_| {});
-        assert!(r.is_err());
+        assert!(once(&store, &mut items, &[0], &ev("s", "x"), 1_000, &mut |_| Outcome::Ok, &mut |_| {}).is_err());
     }
 }
