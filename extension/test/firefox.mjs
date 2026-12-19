@@ -14,6 +14,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import { homedir, tmpdir, platform } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -32,7 +33,8 @@ if (!browserPath || !existsSync(deskhand) || typeof WebSocket === "undefined" ||
   process.exit(SKIP);
 }
 
-const work = mkdtempSync(join(tmpdir(), "dhff-"));
+// a unix socket path must fit in ~100 bytes: a long TMPDIR would break the bridge, so fall back to /tmp
+const work = mkdtempSync(join(tmpdir().length > 40 ? "/tmp" : tmpdir(), "dhff-"));
 const profile = join(work, "profile");
 mkdirSync(profile);
 const bridge = join(work, "b.sock");
@@ -41,10 +43,26 @@ const extDir = join(work, "ext");
 const results = [];
 const cleanups = [];
 const say = (s) => console.log(s);
+let socket, server, finishing = false;
+// every exit goes through here: it stops what this script started and removes what it installed, whatever went wrong
+const finish = async (code) => {
+  if (finishing) return new Promise(() => {});
+  finishing = true;
+  for (const c of cleanups.reverse()) { try { c(); } catch {} }
+  try { socket?.close(); } catch {}
+  try { server?.closeAllConnections?.(); server?.close(); } catch {}
+  await delay(300);
+  try { rmSync(work, { recursive: true, force: true }); } catch {}
+  process.exit(code);
+};
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => { console.log(`\n${sig}: cleaning up`); finish(130); });
+process.on("uncaughtException", (e) => { console.log("uncaught:", e?.stack ?? e); finish(1); });
+process.on("unhandledRejection", (e) => { console.log("unhandled rejection:", e?.stack ?? e); finish(1); });
+setTimeout(() => { console.log("timed out after 5 minutes"); finish(1); }, 300_000).unref();
 
 // ---- the page the tests run against, and a second host the site policy must refuse ----
 const page = readFileSync(join(here, "page.html"), "utf8");
-const server = http.createServer((req, res) => {
+server = http.createServer((req, res) => {
   res.setHeader("content-type", "text/html; charset=utf-8");
   if (req.url.startsWith("/other")) return res.end("<title>Other</title><p>the other host</p>");
   res.end(page);
@@ -58,16 +76,18 @@ const URL_BLOCKED = `http://localhost:${port}/other`; // same server, a host the
 const manifest = join(homedir(), "Library/Application Support/Mozilla/NativeMessagingHosts/dev.deskhand.engine.json");
 const hadManifest = existsSync(manifest);
 if (!hadManifest) {
-  const r = spawnSync(deskhand, ["browser", "install", "--browser", "firefox"], { encoding: "utf8" });
-  if (r.status !== 0) { console.log("cannot install the native host manifest:", r.stderr || r.stdout); process.exit(1); }
+  // the host binary goes into the work directory, not into the person's own deskhand directory (Chrome's manifests use that)
   cleanups.push(() => spawnSync(deskhand, ["browser", "uninstall", "--browser", "firefox"]));
+  const r = spawnSync(deskhand, ["browser", "install", "--browser", "firefox", "--host-dir", join(work, "host")], { encoding: "utf8" });
+  if (r.status !== 0) { console.log("cannot install the native host manifest:", r.stderr || r.stdout); await finish(1); }
   say(`installed ${manifest} (removed again at the end)`);
 } else {
   say(`using the existing ${manifest} (left in place)`);
 }
 
 // ---- the extension ----
-spawnSync("sh", [join(root, "extension/build.sh"), "firefox", extDir]);
+const built = spawnSync("sh", [join(root, "extension/build.sh"), "firefox", extDir], { encoding: "utf8" });
+if (built.status !== 0) { console.log("extension build failed:", built.stderr || built.stdout); await finish(1); }
 
 // ---- daemon ----
 const daemon = spawn(deskhand, ["daemon", "--socket", sock, "--audit", join(work, "audit.jsonl"), "--browser-bridge", "--bridge", bridge, "--allow", "Firefox", "--allow-sites", "127.0.0.1"], { stdio: ["ignore", "ignore", "pipe"] });
@@ -83,30 +103,23 @@ writeFileSync(join(profile, "user.js"), [
   'user_pref("datareporting.policy.dataSubmissionEnabled", false);',
   'user_pref("app.update.auto", false);',
 ].join("\n"));
-const bport = 9400 + Math.floor(Math.random() * 500);
+// a free port, asked of the OS, so this can never reach another browser's debugging port
+const bport = await new Promise((r) => { const s = net.createServer(); s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
 const browser = spawn(browserPath, ["--headless", "--no-remote", "--profile", profile, "--remote-debugging-port", String(bport)], {
   env: { ...process.env, MOZ_HEADLESS: "1", DESKHAND_BRIDGE: bridge },
   stdio: "ignore", detached: true,
 });
 cleanups.push(() => { try { process.kill(-browser.pid, "SIGKILL"); } catch {} });
-let socket;
-for (let i = 0; i < 100 && !socket; i++) {
+for (let i = 0; i < 100 && !socket && browser.exitCode === null; i++) {
   await delay(200);
   socket = await new Promise((r) => { const s = new WebSocket(`ws://127.0.0.1:${bport}/session`); s.onopen = () => r(s); s.onerror = () => r(null); });
 }
-const finish = async (code) => {
-  for (const c of cleanups.reverse()) { try { c(); } catch {} }
-  try { socket?.close(); } catch {}
-  server.closeAllConnections?.(); server.close();
-  await delay(300);
-  rmSync(work, { recursive: true, force: true });
-  process.exit(code);
-};
 if (!socket) { console.log("the browser's BiDi endpoint did not come up"); await finish(1); }
 const replies = new Map(); let bid = 0;
 socket.onmessage = (e) => { const m = JSON.parse(e.data); replies.get(m.id)?.(m); };
-const bidi = (method, params = {}) => new Promise((r) => { const id = ++bid; replies.set(id, r); socket.send(JSON.stringify({ id, method, params })); });
-await bidi("session.new", { capabilities: {} });
+const bidi = (method, params = {}) => new Promise((r) => { const id = ++bid; replies.set(id, r); socket.send(JSON.stringify({ id, method, params })); setTimeout(() => r({ error: "timeout", message: `${method} timed out` }), 30_000); });
+const session = await bidi("session.new", { capabilities: {} });
+if (session.error) { console.log("the browser refused a BiDi session:", JSON.stringify(session)); await finish(1); }
 const installed = await bidi("webExtension.install", { extensionData: { type: "path", path: extDir } });
 if (installed.error) { console.log("extension install failed:", JSON.stringify(installed)); await finish(1); }
 
@@ -118,18 +131,14 @@ const mcp = spawn(deskhand, ["mcp", "--socket", sock], { stdio: ["pipe", "pipe",
 cleanups.push(() => mcp.kill("SIGKILL"));
 const waiting = new Map(); let mid = 0;
 createInterface({ input: mcp.stdout }).on("line", (l) => { try { const m = JSON.parse(l); waiting.get(m.id)?.(m); } catch {} });
-const rpc = (method, params = {}) => new Promise((r) => { const id = ++mid; waiting.set(id, r); mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n"); });
+const rpc = (method, params = {}) => new Promise((r) => { const id = ++mid; waiting.set(id, r); mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n"); setTimeout(() => r({ error: { message: `${method} timed out` } }), 60_000); });
 await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "ff-e2e", version: "0" } });
 mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
 const tool = async (name, args = {}) => {
-  for (let attempt = 0; ; attempt++) {
-    const r = await rpc("tools/call", { name, arguments: { app: "Firefox", ...args } });
-    const content = r.result?.content ?? [];
-    const text = content.filter((c) => c.type === "text").map((c) => c.text).join("\n") || JSON.stringify(r);
-    // "the lease on this app lapsed; retry" is what the first call after a long wait answers: the message says to retry
-    if (r.result?.isError && /no_lease/.test(text) && attempt < 2) continue;
-    return { text, error: r.result?.isError === true, content };
-  }
+  const r = await rpc("tools/call", { name, arguments: { app: "Firefox", ...args } });
+  const content = r.result?.content ?? [];
+  const text = content.filter((c) => c.type === "text").map((c) => c.text).join("\n") || JSON.stringify(r);
+  return { text, error: r.result?.isError === true || !!r.error, content };
 };
 
 // the extension connects to the host, which connects to the daemon: wait for the browser to appear
@@ -160,7 +169,8 @@ let tab;
 await check("open a tab on an allowed page", async () => {
   const r = await tool("browser_open_tab", { url: URL_OK });
   assert(!r.error, r.text);
-  tab = Number(/tab[_ =:]*(\d+)/i.exec(r.text)?.[1] ?? /(\d+)/.exec(r.text)?.[1]);
+  tab = Number(/tab[_ =:]*(\d+)/i.exec(r.text)?.[1]);
+  assert(Number.isInteger(tab), "no tab number in: " + r.text.slice(0, 160));
   for (let i = 0; i < 30 && !(await pageContext()); i++) await delay(200);
   assert(await pageContext(), "the page never loaded in the browser");
   return r.text.split("\n")[0].slice(0, 100);
@@ -207,7 +217,8 @@ await check("select an option, tick a checkbox, fill a contenteditable", async (
 });
 
 await check("a password field cannot be filled", async () => {
-  const r = await tool("browser_fill", { id: find("Password"), text: "x" });
+  const pwId = find("Password"); assert(pwId, "no id for the password field");
+  const r = await tool("browser_fill", { id: pwId, text: "x" });
   assert(r.error, "a password field accepted text: " + r.text);
   assert((await evalIn(await pageContext(), "document.getElementById('pw').value")) === "hunter2-secret", "the password field changed");
   return r.text.split("\n")[0].slice(0, 80);
@@ -230,7 +241,7 @@ await check("hover and a key press reach the page as events", async () => {
   r = await tool("browser_press_key", { key: "Enter", id: find("Key sink") });
   assert(!r.error, r.text);
   const seen = await evalIn(ctx, "JSON.stringify(window.__seen)");
-  assert(seen.includes("mouseover") || seen.includes("pointerover"), "no hover event: " + seen);
+  assert(seen.includes("mouseover"), "no hover event: " + seen);
   assert(seen.includes("key:Enter"), "no key event: " + seen);
   return seen;
 });
@@ -252,9 +263,10 @@ await check("navigate inside an allowed host, then to a refused one", async () =
 
 await check("a tab on a host the policy does not list is refused", async () => {
   const r = await tool("browser_open_tab", { url: URL_BLOCKED });
-  assert(r.error || /block|policy/i.test(r.text), "it opened: " + r.text);
-  const tabs = (await tool("browser_tabs")).text;
-  assert(!tabs.includes("the other host") && !/localhost/.test(tabs.replace(/blocked/g, "")) || /blocked|policy/i.test(tabs), "the blocked page shows in the list:\n" + tabs);
+  assert(r.error && /policy/i.test(r.text), "it was not refused by the site policy: " + r.text.slice(0, 160));
+  await delay(500);
+  const loaded = (await contexts()).find((c) => c.url.includes("localhost"));
+  assert(!loaded, "the refused host was loaded in the browser: " + loaded?.url);
   return r.text.split("\n")[0].slice(0, 90);
 });
 
