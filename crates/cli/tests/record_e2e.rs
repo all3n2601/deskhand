@@ -14,7 +14,7 @@ struct Daemon { child: Child, sock: PathBuf, audit: PathBuf, rec: PathBuf, _stde
 impl Daemon {
     fn start(tag: &str) -> Self {
         let id = format!("dh-rec-{}-{tag}", std::process::id());
-        let sock = PathBuf::from(format!("/tmp/{id}.sock"));
+        let sock = std::env::temp_dir().join(format!("{id}.sock"));
         let audit = std::env::temp_dir().join(format!("{id}.audit.jsonl"));
         let rec = std::env::temp_dir().join(format!("{id}-traces"));
         let _ = (std::fs::remove_file(&sock), std::fs::remove_file(&audit), std::fs::remove_dir_all(&rec));
