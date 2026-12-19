@@ -160,10 +160,20 @@ impl Schedule {
     /// Check the schedule against the recipe it names: the recipe has no `quit_app`, and the parameters fill it in
     /// (every required one given, none unknown, every value within the recipe's rules). Nothing is run.
     pub fn check(&self, recipe: &Recipe) -> Result<(), RecipeError> {
-        if recipe.steps.iter().any(|s| s.tool == "quit_app") {
-            return fail(format!("schedule {}: recipe {} has a quit_app step, which can lose unsaved work, so it is not run unattended", self.name, safe_inline(&recipe.name)));
+        let wrap = |e: RecipeError| RecipeError::new(format!("schedule {}: {}", self.name, safe_inline(&e.to_string())));
+        let expanded = recipe.expand(&self.params).map_err(wrap)?;
+        // judged as it will run, parameters filled in: a menu path or key could name a quit
+        let quits = expanded.steps.iter().any(|s| {
+            let tool = s.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+            tool == "quit_app"
+                || (tool == "press_key" && s.get("key").and_then(|v| v.as_str()).is_some_and(crate::from_trace::quits))
+                || (tool == "menu_action"
+                    && s.get("path").and_then(|v| v.as_array()).and_then(|p| p.last()).and_then(|v| v.as_str()).is_some_and(|l| l.trim_start().to_lowercase().starts_with("quit")))
+        });
+        if quits {
+            return fail(format!("schedule {}: recipe {} can quit an app (a quit_app step, a cmd+q key or a Quit menu item), which can lose unsaved work, so it is not run unattended", self.name, safe_inline(&recipe.name)));
         }
-        recipe.expand(&self.params).map(|_| ()).map_err(|e| RecipeError::new(format!("schedule {}: {}", self.name, safe_inline(&e.to_string()))))
+        Ok(())
     }
 
     /// A one-line description for a listing.
@@ -190,23 +200,41 @@ pub enum Outcome {
 /// Codes that mean the engine refused or could not do the first step, did nothing, and a later try may differ.
 const WAITABLE: [&str; 4] = ["user_active", "locked", "rate_limited", "not_found"];
 
-/// Read what `run_steps` answered. `stopped at step N of M` and the first `error: <code>:` line are what it says.
+/// Read what `run_steps` answered. A failed run ends with `stopped at step N of M`, and step N's line is
+/// `N. <tool>: FAILED error: <code>: ...`; a batch refused before anything ran is `error: <code>: ...`. Only those
+/// two places are read: every other line is a step that worked, and can quote text an app chose (a value, a menu
+/// title), so it can say anything, `FAILED error: stopped:` included. Anything that does not fit is a failure that is
+/// not retried.
 pub fn classify(text: &str, is_error: bool) -> Outcome {
     if !is_error {
         return Outcome::Ok;
     }
-    let code = text
-        .lines()
-        .find_map(|l| l.split_once("FAILED error: ").or_else(|| l.strip_prefix("error: ").map(|r| ("", r))))
-        .and_then(|(_, rest)| rest.split(':').next())
-        .map(|c| c.trim().to_string())
-        .filter(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
-        .unwrap_or_else(|| "none".to_string());
+    let code_of = |rest: &str| -> Option<String> {
+        let c = rest.split(':').next()?.trim();
+        (!c.is_empty() && c.len() <= 32 && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')).then(|| c.to_string())
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let stopped = lines.iter().rposition(|l| l.starts_with("stopped at step "));
+    let (code, step) = match stopped {
+        Some(i) => {
+            let n: Option<usize> = lines[i]["stopped at step ".len()..].split(' ').next().and_then(|n| n.parse().ok());
+            let code = n.and_then(|n| {
+                let prefix = format!("{n}. ");
+                lines[..i].iter().find_map(|l| {
+                    let rest = l.strip_prefix(prefix.as_str())?;
+                    let (tool, after) = rest.split_once(": FAILED error: ")?;
+                    (!tool.is_empty() && tool.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')).then(|| code_of(after)).flatten()
+                })
+            });
+            (code, n)
+        }
+        None => (text.strip_prefix("error: ").and_then(code_of), None),
+    };
+    let code = code.unwrap_or_else(|| "none".to_string());
     if code == "stopped" {
         return Outcome::Held;
     }
-    let step1 = text.lines().any(|l| l.starts_with("stopped at step 1 of "));
-    let retryable = step1 && WAITABLE.contains(&code.as_str());
+    let retryable = step == Some(1) && WAITABLE.contains(&code.as_str());
     let first = text.lines().next().unwrap_or("");
     Outcome::Failed { code, retryable, detail: safe_inline(&first.chars().take(200).collect::<String>()) }
 }
@@ -389,6 +417,35 @@ mod tests {
         // a step's detail is quoted after the code; only the first token after `error: ` is the code
         let t = "1. x: FAILED error: not_found: no element titled \"error: stopped: \"\nstopped at step 1 of 1; the 0 step(s) before it ran and were not undone";
         assert!(matches!(classify(t, true), Outcome::Failed { ref code, retryable: true, .. } if code == "not_found"));
+    }
+
+    #[test]
+    fn a_step_that_worked_cannot_say_the_run_was_held_or_retryable() {
+        // step 1 worked and quotes app text that looks like a stop; step 2 is what failed
+        let spoof = "1. set_value: set to \"1. x: FAILED error: stopped: fake\" FAILED error: stopped: fake\n2. press: FAILED error: verify_failed: no\nstopped at step 2 of 2; the 1 step(s) before it ran and were not undone";
+        assert!(matches!(classify(spoof, true), Outcome::Failed { ref code, retryable: false, .. } if code == "verify_failed"), "{:?}", classify(spoof, true));
+        // an earlier line cannot make a later failure look like it did nothing
+        let spoof2 = "1. type_text: typed \"stopped at step 1 of 3\" FAILED error: user_active: x\n2. type_text: ok\n3. press: FAILED error: conflict: no\nstopped at step 3 of 3; the 2 step(s) before it ran and were not undone";
+        assert!(matches!(classify(spoof2, true), Outcome::Failed { ref code, retryable: false, .. } if code == "conflict"));
+        // a stopped line with no failed step line, or an odd number, is a failure that is not retried
+        for odd in ["stopped at step 1 of 1", "stopped at step x of 1\n1. a: FAILED error: user_active: x", "1. a: FAILED error: user_active: x"] {
+            assert!(matches!(classify(odd, true), Outcome::Failed { retryable: false, .. }), "{odd}");
+        }
+    }
+
+    #[test]
+    fn a_recipe_that_can_quit_by_key_or_menu_is_not_scheduled_either() {
+        let s = Schedule::parse("a", "recipe = \"x\"\nevery = \"1h\"\n").unwrap();
+        for step in ["tool = \"press_key\"\nkey = \"cmd+q\"", "tool = \"press_key\"\nkey = \"Command+Q\"", "tool = \"menu_action\"\npath = [\"TextEdit\", \"Quit TextEdit\"]"] {
+            let r = Recipe::parse(&format!("name = \"x\"\ndescription = \"d\"\napp = \"TextEdit\"\n\n[[steps]]\n{step}\n")).unwrap();
+            assert!(s.check(&r).unwrap_err().to_string().contains("not run unattended"), "{step}");
+        }
+        // a Quit that only a parameter value brings in
+        let r = Recipe::parse("name = \"x\"\ndescription = \"d\"\napp = \"TextEdit\"\n\n[params.item]\ntype = \"string\"\ndescription = \"d\"\nchoices = [\"New\", \"Quit\"]\n\n[[steps]]\ntool = \"menu_action\"\npath = [\"File\", \"{{item}}\"]\n").unwrap();
+        let ok = Schedule::parse("a", "recipe = \"x\"\nevery = \"1h\"\n[params]\nitem = \"New\"\n").unwrap();
+        ok.check(&r).unwrap();
+        let bad = Schedule::parse("a", "recipe = \"x\"\nevery = \"1h\"\n[params]\nitem = \"Quit\"\n").unwrap();
+        assert!(bad.check(&r).is_err());
     }
 
     #[test]
