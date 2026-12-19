@@ -26,6 +26,7 @@
 //!    user recipe (see [`SearchPath`]).
 mod builtin;
 mod from_trace;
+mod localtime;
 mod recipe;
 mod run;
 mod schedule;
@@ -40,6 +41,7 @@ pub use recipe::{
     Expanded, Param, ParamKind, Recipe, RecipeError, Step, MAX_FIELD_CHARS, MAX_FILE_BYTES,
     MAX_PARAMS, MAX_STEPS, MAX_VALUE_CHARS,
 };
+pub use localtime::{local_offset_secs, local_time_supported, At};
 pub use run::{run, RunResult};
 pub use schedule::{
     check_unattended, classify, parse_duration, valid_schedule_name, Next, OnFailure, Outcome, Persisted, Schedule, State,

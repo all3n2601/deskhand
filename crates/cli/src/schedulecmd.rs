@@ -249,7 +249,7 @@ fn list(cli: &Cli) -> Result<bool, String> {
         let rows: Vec<Value> = all.iter().map(|(n, r)| match r.clone().and_then(|s| resolve(cli, &s).map(|_| s)) {
             Ok(s) => {
                 let st = store.load_state(&s.name);
-                json!({"name": n, "recipe": s.recipe, "every_secs": s.every.as_secs(), "on_failure": s.on_failure, "paused": st.paused, "failures": st.failures})
+                json!({"name": n, "recipe": s.recipe, "every_secs": s.every.as_secs(), "at": s.at.map(|a| a.to_string()), "on_failure": s.on_failure, "paused": st.paused, "failures": st.failures})
             }
             Err(e) => json!({"name": n, "problem": safe_inline(&e)}),
         }).collect();
@@ -311,7 +311,7 @@ fn resume(cli: &Cli, name: &str) -> Result<bool, String> {
     let before = store.load_state(&s.name);
     store.save_state(&s.name, &Persisted::default())?;
     match before.paused {
-        Some(why) => println!("schedule {}: resumed (it was paused: {}). A running scheduler picks it up within seconds; its next run is {}s after that", s.name, safe_inline(&why), s.every.as_secs()),
+        Some(why) => println!("schedule {}: resumed (it was paused: {}). A running scheduler picks it up within seconds; its next run is {} after that", s.name, safe_inline(&why), if s.at.is_some() { format!("at its next time ({})", s.when()) } else { format!("{}s", s.every.as_secs()) }),
         None => println!("schedule {}: it was not paused; its failure count is cleared", s.name),
     }
     Ok(true)
@@ -374,7 +374,7 @@ fn scheduler(cli: &Cli) -> Result<bool, String> {
         for (n, r) in load_schedules(&sstore.dir)? {
             match r.and_then(|s| resolve(cli, &s).map(|_| s)) {
                 Ok(s) => {
-                    let st = State::start(&s, sstore.load_state(&s.name), 0);
+                    let st = State::start(&s, sstore.load_state(&s.name), 0, now_ms());
                     active.push((s, st));
                 }
                 Err(e) => {
@@ -391,7 +391,7 @@ fn scheduler(cli: &Cli) -> Result<bool, String> {
     for (s, st) in &active {
         eprintln!("schedule {}: {}{}", s.name, s.summary(), st.saved.paused.as_deref().map(|w| format!(" (PAUSED: {})", safe_inline(w))).unwrap_or_default());
     }
-    eprintln!("scheduler: {} schedule(s) (the first run of each is its `every` from now) and {} trigger(s) (nothing is made up for changes that happened before now); Ctrl-C stops it", active.len(), triggers.len());
+    eprintln!("scheduler: {} schedule(s) (the first run of each is its `every` from now, or its next `at` time) and {} trigger(s) (nothing is made up for changes that happened before now); Ctrl-C stops it", active.len(), triggers.len());
     let end = match cli.for_secs {
         Some(s) => Some(start.checked_add(Duration::from_secs(s)).ok_or("--for is too large")?),
         None => None,
@@ -406,7 +406,7 @@ fn scheduler(cli: &Cli) -> Result<bool, String> {
         if poll {
             last_poll = Instant::now();
         }
-        let ran = tick(&sstore, &mut active, &|| ms(Instant::now()), poll, &mut |s| attempt(cli, s, false).0, &mut |l| println!("{l}"))?;
+        let ran = tick(&sstore, &mut active, &|| ms(Instant::now()), &now_ms, poll, &mut |s| attempt(cli, s, false).0, &mut |l| println!("{l}"))?;
         // what a schedule did to a watched app is no reason to start a trigger
         if ran > 0 && triggers.discard_pending(&tstore) > 0 {
             println!("scheduler: changes made while a schedule ran were not acted on");
@@ -423,16 +423,19 @@ fn tick(
     store: &Store,
     active: &mut [(Schedule, State)],
     clock: &dyn Fn() -> u64,
+    wall: &dyn Fn() -> u64,
     poll: bool,
     run: &mut dyn FnMut(&Schedule) -> Outcome,
     say: &mut dyn FnMut(String),
 ) -> Result<u32, String> {
     let mut ran = 0;
+    // lateness is judged from when this pass began: another schedule's long run is not this one's fault
+    let pass_wall = wall();
     for (s, st) in active.iter_mut() {
         if poll {
             let disk = store.load_state(&s.name);
             if st.saved.paused.is_some() && disk.paused.is_none() {
-                *st = State::start(s, Persisted::default(), clock());
+                *st = State::start(s, Persisted::default(), clock(), wall());
                 say(format!("schedule {}: resumed", s.name));
                 continue;
             }
@@ -441,13 +444,20 @@ fn tick(
                 st.saved.failures = disk.failures;
             }
         }
-        if !st.is_due(clock()) {
+        if !st.is_due(clock(), wall()) {
+            continue;
+        }
+        // a time of day that went by while the machine slept (or the scheduler was busy) is not made up for
+        if st.missed(pass_wall) {
+            st.skip_missed(s, clock(), wall());
+            store.log(&json!({"ts_ms": now_ms(), "schedule": s.name, "recipe": s.recipe, "kind": "scheduled", "outcome": "missed", "detail": "the time had passed by more than 5 minutes; not run"}));
+            say(format!("schedule {}: missed its time (the machine was asleep or busy); not run, waiting for the next one", s.name));
             continue;
         }
         let attempt_no = st.retries_used + 1;
         ran += 1;
         let outcome = run(s);
-        let next = st.apply(s, &outcome, clock());
+        let next = st.apply(s, &outcome, clock(), wall());
         let what = match (&outcome, &next) {
             (Outcome::Ok, _) => "ok".to_string(),
             (_, Next::Retry { attempt }) => format!("{}; trying again (attempt {attempt}) in {}s", describe(&outcome), s.retry_delay.as_secs()),
@@ -489,12 +499,12 @@ mod tests {
         let dir = tmp("a");
         let store = Store::schedules(dir.clone());
         let s = sched("on_failure = \"skip\"\nmax_failures = 2\n");
-        let mut active = vec![(s.clone(), State::start(&s, Persisted::default(), 0))];
+        let mut active = vec![(s.clone(), State::start(&s, Persisted::default(), 0, 0))];
         let now = Cell::new(0u64);
         let runs = Cell::new(0);
         let mut said = vec![];
         let mut go = |outcome: Outcome, said: &mut Vec<String>| {
-            tick(&store, &mut active, &|| now.get(), false, &mut |_| { runs.set(runs.get() + 1); outcome.clone() }, &mut |l| said.push(l)).unwrap();
+            tick(&store, &mut active, &|| now.get(), &|| 0, false, &mut |_| { runs.set(runs.get() + 1); outcome.clone() }, &mut |l| said.push(l)).unwrap();
         };
         go(Outcome::Ok, &mut said);
         assert_eq!(runs.get(), 0, "nothing runs at the start");
@@ -518,26 +528,57 @@ mod tests {
         assert_eq!(runs.get(), 2);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_at_schedule_runs_at_its_time_and_skips_one_that_was_slept_through() {
+        let dir = tmp("at");
+        let store = Store::schedules(dir.clone());
+        let s = Schedule::parse("morning", "recipe = \"textedit-append-text\"\nat = \"09:00\"\n").unwrap();
+        let wall0 = 1_800_000_000_000u64;
+        let mut active = vec![(s.clone(), State::start(&s, Persisted::default(), 0, wall0))];
+        let due = active[0].1.due_wall_ms.unwrap();
+        let wall = Cell::new(wall0);
+        let runs = Cell::new(0);
+        let mut said = vec![];
+        let mut go = |said: &mut Vec<String>| {
+            tick(&store, &mut active, &|| 0, &|| wall.get(), false, &mut |_| { runs.set(runs.get() + 1); Outcome::Ok }, &mut |l| said.push(l)).unwrap();
+        };
+        go(&mut said);
+        assert_eq!(runs.get(), 0, "not at the start");
+        wall.set(due + 2_000);
+        go(&mut said);
+        assert_eq!(runs.get(), 1);
+        // the next day's time passes while the machine sleeps: it wakes 45 minutes late and does not run
+        let next = due + 24 * HOUR;
+        wall.set(next + 45 * 60_000);
+        go(&mut said);
+        assert_eq!(runs.get(), 1);
+        assert!(said.last().unwrap().contains("missed its time"), "{said:?}");
+        let log = std::fs::read_to_string(dir.join(".state").join(LOG_FILE)).unwrap_or_default();
+        assert!(log.contains("\"outcome\":\"missed\""), "{log}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn resume_on_disk_restarts_a_paused_schedule_with_a_full_wait() {
         let dir = tmp("b");
         let store = Store::schedules(dir);
         let s = sched("");
-        let mut active = vec![(s.clone(), State::start(&s, Persisted::default(), 0))];
+        let mut active = vec![(s.clone(), State::start(&s, Persisted::default(), 0, 0))];
         let now = Cell::new(HOUR);
         let mut said = vec![];
-        tick(&store, &mut active, &|| now.get(), false, &mut |_| failed("conflict", false), &mut |l| said.push(l)).unwrap();
+        tick(&store, &mut active, &|| now.get(), &|| 0, false, &mut |_| failed("conflict", false), &mut |l| said.push(l)).unwrap();
         assert!(store.load_state("nightly").paused.is_some());
         // still paused on disk: a poll changes nothing
         now.set(2 * HOUR);
-        tick(&store, &mut active, &|| now.get(), true, &mut |_| panic!("must not run"), &mut |l| said.push(l)).unwrap();
+        tick(&store, &mut active, &|| now.get(), &|| 0, true, &mut |_| panic!("must not run"), &mut |l| said.push(l)).unwrap();
         // the person resumes it
         store.save_state("nightly", &Persisted::default()).unwrap();
-        tick(&store, &mut active, &|| now.get(), true, &mut |_| panic!("a resumed schedule waits a full interval"), &mut |l| said.push(l)).unwrap();
+        tick(&store, &mut active, &|| now.get(), &|| 0, true, &mut |_| panic!("a resumed schedule waits a full interval"), &mut |l| said.push(l)).unwrap();
         assert!(said.last().unwrap().contains("resumed"));
         now.set(3 * HOUR);
         let mut ran = false;
-        tick(&store, &mut active, &|| now.get(), true, &mut |_| { ran = true; Outcome::Ok }, &mut |l| said.push(l)).unwrap();
+        tick(&store, &mut active, &|| now.get(), &|| 0, true, &mut |_| { ran = true; Outcome::Ok }, &mut |l| said.push(l)).unwrap();
         assert!(ran);
     }
 
@@ -546,15 +587,15 @@ mod tests {
         let dir = tmp("c");
         let store = Store::schedules(dir.clone());
         let s = Schedule::parse("nightly", "recipe = \"textedit-append-text\"\nevery = \"1h\"\non_failure = \"retry\"\nretry_delay = \"10s\"\n[params]\ntext = \"SECRET-PARAM-VALUE\"\n").unwrap();
-        let mut active = vec![(s.clone(), State::start(&s, Persisted::default(), 0))];
+        let mut active = vec![(s.clone(), State::start(&s, Persisted::default(), 0, 0))];
         let now = Cell::new(HOUR);
         let mut said = vec![];
-        tick(&store, &mut active, &|| now.get(), false, &mut |_| failed("user_active", true), &mut |l| said.push(l)).unwrap();
+        tick(&store, &mut active, &|| now.get(), &|| 0, false, &mut |_| failed("user_active", true), &mut |l| said.push(l)).unwrap();
         assert!(said[0].contains("trying again (attempt 2) in 10s"), "{said:?}");
         now.set(HOUR + 5_000);
-        tick(&store, &mut active, &|| now.get(), false, &mut |_| panic!("too early"), &mut |l| said.push(l)).unwrap();
+        tick(&store, &mut active, &|| now.get(), &|| 0, false, &mut |_| panic!("too early"), &mut |l| said.push(l)).unwrap();
         now.set(HOUR + 10_000);
-        tick(&store, &mut active, &|| now.get(), false, &mut |_| Outcome::Ok, &mut |l| said.push(l)).unwrap();
+        tick(&store, &mut active, &|| now.get(), &|| 0, false, &mut |_| Outcome::Ok, &mut |l| said.push(l)).unwrap();
         assert_eq!(said[1], "schedule nightly: ok");
         assert_eq!(store.load_state("nightly"), Persisted::default());
         let log = std::fs::read_to_string(dir.join(".state").join(LOG_FILE)).unwrap();
@@ -588,8 +629,8 @@ mod tests {
         std::fs::remove_file(dir.join(".state").join("nightly.json")).unwrap();
         std::fs::create_dir(dir.join(".state").join("nightly.json")).unwrap();
         let s = sched("");
-        let mut active = vec![(s.clone(), State::start(&s, Persisted::default(), 0))];
-        let r = tick(&store, &mut active, &|| HOUR, false, &mut |_| Outcome::Ok, &mut |_| {});
+        let mut active = vec![(s.clone(), State::start(&s, Persisted::default(), 0, 0))];
+        let r = tick(&store, &mut active, &|| HOUR, &|| 0, false, &mut |_| Outcome::Ok, &mut |_| {});
         assert!(r.is_err());
     }
 
@@ -597,14 +638,14 @@ mod tests {
     fn resume_clears_the_count_of_a_schedule_that_is_running() {
         let store = Store::schedules(tmp("g"));
         let s = sched("on_failure = \"skip\"\nmax_failures = 3\n");
-        let mut active = vec![(s.clone(), State::start(&s, Persisted::default(), 0))];
+        let mut active = vec![(s.clone(), State::start(&s, Persisted::default(), 0, 0))];
         let now = Cell::new(HOUR);
-        tick(&store, &mut active, &|| now.get(), false, &mut |_| failed("conflict", false), &mut |_| {}).unwrap();
+        tick(&store, &mut active, &|| now.get(), &|| 0, false, &mut |_| failed("conflict", false), &mut |_| {}).unwrap();
         assert_eq!(store.load_state("nightly").failures, 1);
         store.save_state("nightly", &Persisted::default()).unwrap(); // `schedule resume`
-        tick(&store, &mut active, &|| now.get(), true, &mut |_| panic!("not due"), &mut |_| {}).unwrap();
+        tick(&store, &mut active, &|| now.get(), &|| 0, true, &mut |_| panic!("not due"), &mut |_| {}).unwrap();
         now.set(2 * HOUR);
-        tick(&store, &mut active, &|| now.get(), false, &mut |_| failed("conflict", false), &mut |_| {}).unwrap();
+        tick(&store, &mut active, &|| now.get(), &|| 0, false, &mut |_| failed("conflict", false), &mut |_| {}).unwrap();
         assert_eq!(store.load_state("nightly").failures, 1, "the count started again from the resume");
     }
 

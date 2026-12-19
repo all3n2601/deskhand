@@ -149,7 +149,9 @@ A schedule runs a recipe every so often, through a daemon, with a rule for what 
 
 ```toml
 recipe = "textedit-append-text"
-every = "30m"             # 1m to 30d: a number and s, m, h or d
+every = "30m"             # 1m to 30d: a number and s, m, h or d. Or, instead of every, a time of day:
+# at = "09:00"            # 24 hour HH:MM in this machine's local time (macOS and Linux)
+# days = ["mon", "fri"]   # with at only; mon..sun; omitted means every day
 on_failure = "retry"      # pause (the default) | skip | retry
 retries = 2               # retry only: 1 to 3, default 2
 retry_delay = "1m"        # retry only: 5s to 10m, default 30s
@@ -180,6 +182,7 @@ deskhand schedule resume nightly                    # after fixing what made it 
 
 **Rules that make unattended runs safe enough to allow:**
 
+- **A time of day (`at`) is read on the wall clock, in the machine's local time.** `at = "09:00"` runs at 09:00 on the clock, on the days in `days` (every day if omitted), and the clock changes of daylight saving are followed (an `at` that falls in the hour a change skips runs an hour later). It needs the local time zone, so it is not available on Windows yet (such a schedule is `BROKEN` there and says so); use `every`. A schedule is `every` or `at`, never both. **A time that went by is not made up**: if the machine was asleep at 09:00 and wakes at 09:40, the run is skipped (more than 5 minutes late), logged as `missed`, and the next time is waited for. A start never runs at once. A retry (`on_failure = "retry"`) waits its `retry_delay` and then the schedule goes back to its time of day.
 - **A start never runs at once, and a missed run is not made up.** The first run is `every` after the scheduler starts, and each later run is `every` after the one before. If the scheduler was off, nothing is made up. The interval is counted on the system's monotonic clock, which on macOS and Linux does not advance while the machine sleeps: a run due during sleep comes later than its wall-clock time, never twice.
 - **A failure never repeats an action.** A recipe that stops at step 3 has already done steps 1 and 2, so running it again would type the text twice. `retry` therefore tries again only a run that **stopped at step 1** with a code that says nothing was done and that waiting can fix: `user_active` (the person was using the machine), `locked`, `rate_limited`, `not_found`. Any other failure, or the same code at a later step, counts as a failed run at once.
 - **A refusal is a failure, never a puzzle to wait out.** `policy_blocked`, `risky_blocked`, `tainted`, `permission_denied`, `approval_required`, `verify_failed`, `timeout` and the rest are not retried. A schedule never waits for an approval: a parked action is a failed run.
@@ -188,7 +191,7 @@ deskhand schedule resume nightly                    # after fixing what made it 
 - **A schedule never quits an app and never uses a project recipe.** A recipe that can quit an app can lose unsaved work, so a schedule naming one is refused: a `quit_app` step, a `cmd+q` key, a menu item that begins with Quit, judged with the schedule's parameters filled in. Recipes come from `--recipe-dir`, `~/.config/deskhand/recipes` and the built-ins only; `./recipes` is whatever directory the scheduler happened to start in. The recipe and parameters are checked again before every run, so an edited recipe that no longer fits is a failed run.
 - **The log has no parameter values.** `<schedule dir>/.state/schedule-log.jsonl` (rotated at 4 MiB) has one line per attempt: time, schedule, recipe, attempt, outcome, error code, and the first line of the failure (cut to 200 characters). What the recipe typed is in the daemon's audit log, which is where it is governed. `.state` is owner-only, a schedule directory that others can write to is refused (anything put there would run unattended), and a state file that cannot be saved stops the scheduler rather than run on a count that is lost.
 
-**Not here yet:** a time of day (`at = "09:00"`; only intervals), reloading schedule files without a restart, and event-driven recipe runs (the `watchers` plugin runs the older workflows, not recipes).
+**Not here yet:** reloading schedule files without a restart, and an `at` schedule on Windows.
 
 **Checked:** the state machine, files and loop on the in-memory app, and the real binary against a `--fake` daemon: a run goes through the daemon's policy (`--deny` makes it `policy_blocked`), nothing runs at start, a paused schedule stays paused, one scheduler per directory. Live, on a scratch TextEdit through a real daemon (`--allow TextEdit --risky deny`): `schedule run` and a scheduled run of `textedit-new-document` (the scheduler's first run came 64 s after it started, `every = "1m"`), both logged, state files `0600`, the front app unchanged. Not run on a real app: a failing or retried run, and a long unattended run.
 
