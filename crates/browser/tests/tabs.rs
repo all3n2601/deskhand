@@ -177,6 +177,10 @@ impl Browser {
             "set" => self.set_reply.lock().unwrap().clone().map(|r| json!({"id": id, "ok": r})).unwrap_or_else(|| {
                 json!({"id": id, "ok": {"before": "old", "after": v["value"], "verified": true, "kind": "text"}})
             }),
+            "type" if self.set_err.lock().unwrap().is_some() => err(&self.set_err.lock().unwrap().clone().unwrap()),
+            "type" => self.set_reply.lock().unwrap().clone().map(|r| json!({"id": id, "ok": r})).unwrap_or_else(|| {
+                json!({"id": id, "ok": {"before": "Ad", "after": format!("Ad{}", v["text"].as_str().unwrap_or("")), "verified": true}})
+            }),
             "key" => json!({"id": id, "ok": {"default_prevented": false, "target": "AXTextField Name"}}),
             "hover" | "focus" => json!({"id": id, "ok": {"verified": true}}),
             "scroll" => json!({"id": id, "ok": {"verified": false}}), // like the page agent: a scroll is not read back
@@ -508,7 +512,56 @@ fn hover_focus_and_scroll_go_to_the_element_and_nothing_else_is_pretended() {
     assert!(act(&s.p, Action::Perform(id("0.1"), Verb::Focus)).unwrap().verified);
     assert!(!act(&s.p, Action::Perform(id("0.1"), Verb::ScrollToVisible)).unwrap().verified);
     assert_eq!(s.br.cmds("focus").len() + s.br.cmds("scroll").len(), 2);
-    assert_eq!(act(&s.p, Action::TypeText("x".into())).unwrap_err(), ErrorCode::Unsupported, "typing into whatever has focus stays unsupported");
+}
+
+#[test]
+fn typing_goes_to_the_agents_own_tab_as_one_command_and_is_read_back() {
+    let s = setup("type", SitePolicy::allow_all());
+    // with no tab the agent chose, the person's own tab is never typed into
+    assert_eq!(act(&s.p, Action::TypeText("a".into())).unwrap_err(), ErrorCode::NotFound);
+    assert!(s.br.cmds("type").is_empty());
+    let t = tab_of(open(&s.p, "https://agent.test/"));
+    let o = act(&s.p, Action::TypeText("a".into())).unwrap();
+    assert!(o.verified && o.summary.contains("typed 1 characters"), "{}", o.summary);
+    let c = &s.br.cmds("type")[0];
+    assert_eq!((c["tab"].clone(), c["text"].as_str(), c["expect_url"].as_str()), (t.id.into(), Some("a"), Some("https://agent.test/")));
+}
+
+#[test]
+fn typing_that_is_empty_or_too_long_is_never_sent() {
+    let s = setup("type-bad", SitePolicy::allow_all());
+    tab_of(open(&s.p, "https://agent.test/"));
+    assert_eq!(act(&s.p, Action::TypeText(String::new())).unwrap_err(), ErrorCode::InvalidInput);
+    assert_eq!(act(&s.p, Action::TypeText("x".repeat(100_001))).unwrap_err(), ErrorCode::InvalidInput);
+    assert!(s.br.cmds("type").is_empty());
+}
+
+#[test]
+fn typing_is_judged_on_the_agents_tab_not_the_persons() {
+    // the person's tab is at a forbidden address: it is not what typing goes to, and not what judges it
+    let s = setup("type-blocked", allow(&["agent.test"]));
+    let t = tab_of(open(&s.p, "https://agent.test/"));
+    act(&s.p, Action::TypeText("a".into())).unwrap();
+    assert_eq!(s.br.cmds("type")[0]["tab"], t.id);
+    assert_eq!(s.br.cmds("type").len(), 1);
+}
+
+#[test]
+fn typing_the_page_did_not_take_is_an_error_and_a_cancelled_edit_is_said_so() {
+    let s = setup("type-unverified", SitePolicy::allow_all());
+    tab_of(open(&s.p, "https://agent.test/"));
+    *s.br.set_reply.lock().unwrap() = Some(json!({"before": "Ad", "after": "Ad", "verified": false}));
+    assert_eq!(act(&s.p, Action::TypeText("a".into())).unwrap_err(), ErrorCode::VerifyFailed);
+    *s.br.set_reply.lock().unwrap() = Some(json!({"before": "Ad", "after": "Ad", "verified": false, "cancelled": true}));
+    let o = act(&s.p, Action::TypeText("a".into())).unwrap();
+    assert!(!o.verified && o.summary.contains("nothing was typed"), "{}", o.summary);
+    *s.br.set_reply.lock().unwrap() = Some(json!({"before": "Ad", "after": "Ada", "verified": false, "cancelled": true, "changed": true}));
+    let o = act(&s.p, Action::TypeText("a".into())).unwrap();
+    assert!(!o.verified && o.summary.contains("took over the edit"), "{}", o.summary);
+    for (code, want) in [("unsupported", ErrorCode::Unsupported), ("not_found", ErrorCode::NotFound), ("invalid_input", ErrorCode::InvalidInput)] {
+        *s.br.set_err.lock().unwrap() = Some(code.into());
+        assert_eq!(act(&s.p, Action::TypeText("a".into())).unwrap_err(), want, "{code}");
+    }
 }
 
 #[test]

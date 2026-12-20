@@ -46,9 +46,9 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 | `browser_read` | yes | have | `browser_read`: the page's words in reading order, paged, with `query` and `include_links`; hidden elements and field values left out; no frames or shadow DOM | R6.2 |
 | `browser_screenshot` | yes | partial | `browser_screenshot`: a tab the agent opened (it lives in a window of its own, shown there for the picture) or a taken-over tab that is already showing (`captureVisibleTab`, no new permission; the old server photographed any background tab through the debugger); no element or full-page capture | R6.2 |
 | `browser_page_errors` | yes | missing |  | R6.3 |
-| `browser_click` | yes | partial | `press` on the current Chrome page | R6.3 |
+| `browser_click` | yes | partial | `press` on the current Chrome page; a click also moves focus (a text field gets the caret at its end) | R6.3 |
 | `browser_hover` | yes | partial | `browser_hover`: synthetic pointer and mouse events (CSS `:hover` does not change) | R6.3 |
-| `browser_type` | yes | partial | `append_text` on the current Chrome page | R6.3 |
+| `browser_type` | yes | have | `type_text` on the current page (`browser_type` under `--compat`): inserted at the caret of the focused field (a click on a text field puts it there), replacing a selection, read back; only in a tab the agent opened or took over; synthetic input, so the page sees an edit and not key presses; never a password, code or card field, nor a read-only one; a line break only in a multi-line field | R6.3 |
 | `browser_fill` | yes | partial | `browser_fill`: replace and read back (text, textarea, rich text, checkbox); one field per call (the batch fill with a snapshot is the `--compat` tool of the same name, over `browser_form_snapshot`); no frames | R6.3 |
 | `browser_select_option` | yes | have | `browser_select_option`: by label or value, read back; a multiple select takes a list (`options`) and ends up with exactly those chosen | R6.3 |
 | `browser_upload_file` | yes | missing |  | R6.3 |

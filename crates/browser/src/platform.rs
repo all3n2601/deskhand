@@ -108,7 +108,8 @@ impl Platform for BrowserPlatform {
             Action::Key(spec) => press_key(&conn, &self.session(), spec),
             Action::Perform(ElementId(id), verb) => perform(&conn, &self.session(), id, verb),
             Action::Pointer(Pointer::Hover { at: Spot::Element(ElementId(id)) }) => hover(&conn, &self.session(), id),
-            Action::Pointer(_) | Action::TypeText(_) | Action::Launch { .. } | Action::Activate | Action::Quit | Action::Menu { .. } | Action::Undo | Action::Window { .. } | Action::TypeSecret { .. } => Err(ErrorCode::Unsupported),
+            Action::TypeText(text) => type_text(&conn, &self.session(), text),
+            Action::Pointer(_) | Action::Launch { .. } | Action::Activate | Action::Quit | Action::Menu { .. } | Action::Undo | Action::Window { .. } | Action::TypeSecret { .. } => Err(ErrorCode::Unsupported),
             Action::AppendText(ElementId(id), text) => {
                 let (i, el) = split_id(id)?;
                 let tab = tab_for(&conn, &self.session(), i)?;
@@ -254,6 +255,31 @@ fn working_tab(conn: &Conn, session: &str) -> Result<Tab, ErrorCode> {
     };
     if !conn.sites().allows_url(&t.url) { return Err(ErrorCode::PolicyBlocked); }
     Ok(t)
+}
+
+/// Type text where the caret is in the page of the working tab: the control that has focus (`browser_click` puts it there).
+/// The page agent inserts it at the caret, tells the page it was an edit, and reads what the field holds afterwards. It
+/// refuses a password, a code, a card detail, a read-only field and a control that is not for text. Synthetic input: the
+/// page's handlers see an edit, but no key events, and a line break is only typed into a multi-line field.
+fn type_text(conn: &Conn, session: &str, text: &str) -> Result<Outcome, ErrorCode> {
+    if text.is_empty() || text.chars().count() > MAX_FILL_CHARS { return Err(ErrorCode::InvalidInput); }
+    // never the person's own tab: with no tab the agent chose, whatever field the person has focused (a half-written
+    // message) would take the text, and nothing here has judged that field. A key press has no such risk of leaving words.
+    if conn.current_tab(session).is_none() { return Err(ErrorCode::NotFound); }
+    let tab = working_tab(conn, session)?;
+    let r = conn.call(json!({"cmd": "type", "tab": tab.tab, "text": text, "expect_url": tab.url}))?;
+    if r.get("cancelled").and_then(Value::as_bool) == Some(true) {
+        let msg = if r.get("changed").and_then(Value::as_bool) == Some(true) {
+            "a page handler took over the edit and the field changed: read the field before typing again"
+        } else {
+            "a page handler cancelled the edit: nothing was typed"
+        };
+        return Ok(Outcome::new(msg.to_string(), false).with_diff(snippet(&str_of(&r, "before"), 200), snippet(&str_of(&r, "after"), 200)));
+    }
+    if r.get("verified").and_then(Value::as_bool) != Some(true) {
+        return Err(ErrorCode::VerifyFailed);
+    }
+    Ok(Outcome::new(format!("typed {} characters at the caret; verified", text.chars().count()), true).with_diff(snippet(&str_of(&r, "before"), 200), snippet(&str_of(&r, "after"), 200)))
 }
 
 /// Send a key press to the page of the working tab. The page sees keydown, keypress (for a key that
