@@ -28,6 +28,8 @@ struct Seen {
     fail_write_at: Option<usize>,
     /// How many times the engine read the page's outline.
     tree_reads: usize,
+    /// Typing is refused with this (no field has focus, or it is one that is never typed into).
+    type_fails: Option<ErrorCode>,
 }
 
 impl Default for Seen {
@@ -45,6 +47,7 @@ impl Default for Seen {
             form_url: "https://a.test/".into(),
             fail_write_at: None,
             tree_reads: 0,
+            type_fails: None,
         }
     }
 }
@@ -95,6 +98,9 @@ impl Platform for Browser {
         let mut s = self.seen.borrow_mut();
         if matches!(a, Action::Click(_)) {
             s.loading_polls = 3;
+        }
+        if matches!(a, Action::TypeText(_)) {
+            if let Some(e) = s.type_fails { return Err(e); }
         }
         if let Action::SetValue(ElementId(id), text) = a {
             let nth = s.actions.iter().filter(|x| matches!(x, Action::SetValue(..))).count() + 1;
@@ -299,7 +305,7 @@ fn what_cannot_be_honoured_is_refused_not_dropped() {
         let (err, text) = tool(&mut b, n, args.clone());
         assert!(err && text.starts_with("error: "), "{n} {args}: {text}");
     }
-    for n in ["browser_type", "browser_press_key", "browser_upload_file", "browser_handle_dialog"] {
+    for n in ["browser_press_key", "browser_upload_file", "browser_handle_dialog"] {
         let (err, text) = tool(&mut b, n, json!({}));
         assert!(err && text.contains("unsupported"), "{n}: {text}");
     }
@@ -706,4 +712,46 @@ fn an_option_whose_label_was_cut_in_the_snapshot_is_named_by_its_value_and_value
     let tags = index_of(&s2, "PopUpButton \"Tags\"");
     let (err, t) = tool(&mut b, "browser_select_option", json!({"tab_id": 7, "index": tags, "values": ["Alpha", 1]}));
     assert!(err && t.contains("strings"), "{t}");
+}
+
+#[test]
+fn browser_type_types_at_the_caret_of_the_current_tab_and_nowhere_else() {
+    let (mut b, seen) = server();
+    tool(&mut b, "browser_open_tab", json!({"url": "https://a.test/"}));
+    let (err, text) = tool(&mut b, "browser_type", json!({"tab_id": 7, "text": "hello there"}));
+    assert!(!err, "{text}");
+    let typed = |seen: &Rc<RefCell<Seen>>| -> Vec<String> { seen.borrow().actions.iter().filter_map(|a| if let Action::TypeText(t) = a { Some(t.clone()) } else { None }).collect() };
+    assert_eq!(typed(&seen), ["hello there"]);
+    // the text is exactly what was given: spaces and line breaks are not trimmed
+    tool(&mut b, "browser_type", json!({"text": "  a\nb "}));
+    assert_eq!(typed(&seen), ["hello there", "  a\nb "]);
+    // not another tab, not nothing, not a non-string
+    let n = seen.borrow().actions.len();
+    for args in [json!({"tab_id": 99, "text": "x"}), json!({"tab_id": 7}), json!({"tab_id": 7, "text": ""}), json!({"tab_id": 7, "text": 5})] {
+        let (err, text) = tool(&mut b, "browser_type", args.clone());
+        assert!(err, "{args}: {text}");
+    }
+    assert_eq!(seen.borrow().actions.len(), n, "nothing was typed");
+    // return_state adds a numbered snapshot
+    let (err, text) = tool(&mut b, "browser_type", json!({"text": "x", "return_state": true}));
+    assert!(!err && text.contains("] Button \"Save\""), "{text}");
+}
+
+#[test]
+fn browser_type_explains_each_refusal_the_page_gives() {
+    let (mut b, seen) = server();
+    tool(&mut b, "browser_open_tab", json!({"url": "https://a.test/"}));
+    for (code, want) in [
+        (ErrorCode::NotFound, "browser_click the text field first"),
+        (ErrorCode::Unsupported, "never a password, code or card field"),
+        (ErrorCode::InvalidInput, "a line break in a single-line field"),
+        (ErrorCode::VerifyFailed, "read the field before typing again"),
+    ] {
+        seen.borrow_mut().type_fails = Some(code);
+        let (err, text) = tool(&mut b, "browser_type", json!({"text": "x"}));
+        assert!(err && text.contains(want), "{code:?}: {text}");
+    }
+    seen.borrow_mut().type_fails = Some(ErrorCode::PolicyBlocked);
+    let (err, text) = tool(&mut b, "browser_type", json!({"text": "x"}));
+    assert!(err && !text.contains("browser_click the text field") && !text.contains("never a password"), "{text}");
 }

@@ -33,7 +33,7 @@ fn kind(v: &Value) -> String {
 /// A field wrongly taken for one is only "ask the person", never a wrong write.
 fn name_looks_secret(name: &str) -> bool {
     let n = name.to_lowercase();
-    ["password", "passcode", "one-time", "one time", "verification code", "security code", "card number", "cvv", "cvc", "social security", "ssn"].iter().any(|w| n.contains(w))
+    ["password", "passcode", "passphrase", "one-time", "one time", "verification code", "security code", "authentication code", "auth code", "sms code", "recovery code", "backup code", "2fa", "mfa", "two-factor", "two factor", "card number", "credit card", "cvv", "cvc", "social security", "ssn"].iter().any(|w| n.contains(w))
         || n.split(|c: char| !c.is_alphanumeric()).any(|w| w == "pin" || w == "otp")
 }
 
@@ -150,11 +150,16 @@ mod tests {
             {"id": "2", "kind": "text", "name": "Card number", "value": "4111"},
             {"id": "3", "kind": "text", "name": "Pinterest board", "value": "ok"},
             {"id": "4", "kind": "select", "name": "Expiry", "secret": true, "options": [{"value": "01", "label": "01"}]},
+            {"id": "5", "kind": "text", "name": "Your 2FA code", "value": "1"},
+            {"id": "6", "kind": "text", "name": "SMS code", "value": "2"},
+            {"id": "7", "kind": "text", "name": "Recovery code", "value": "3"},
+            {"id": "8", "kind": "text", "name": "Credit card", "value": "4"},
         ]}), 0);
         assert!(f[0].secret && f[0].value.is_none() && f[0].validation.is_none() && f[0].unsupported.is_some());
         assert!(f[1].secret && f[1].value.is_none() && f[2].secret && f[2].value.is_none());
         assert!(!f[3].secret && f[3].value.as_deref() == Some("ok"), "a word that only contains pin is not a PIN");
         assert!(f[4].secret && f[4].options.is_empty());
+        assert!(f[5..].iter().all(|x| x.secret && x.value.is_none()), "codes and cards by any of their common names");
     }
 
     #[test]

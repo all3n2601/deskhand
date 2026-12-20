@@ -55,6 +55,32 @@
   const locked = (el) => el.readOnly === true || (typeof el.matches === "function" && el.matches(":disabled"));
   const isEditable = (el) => el.isContentEditable && el.getAttribute("contenteditable") !== null;
 
+  // What markup does not always say: a field that shows dots (CSS masking) or whose label, name, id, placeholder, title or
+  // description speaks of a password, a code or a card. Judged on everything a person or a password manager would read, never
+  // on a rich editor's own words. Used before anything is written; a miss here is still caught by `isSecret` for the
+  // markup that says so, and by the daemon's own label check for what it lists.
+  const SECRET_WORDS = /password|passcode|passphrase|one ?time|verification code|security code|auth(entication)? code|sms code|recovery code|backup code|2fa|mfa|two ?factor|card number|card no\b|credit card|cvv|cvc|social security|ssn|secret|\b(pin|otp)\b/i;
+  const labelWords = (el) => {
+    const root = el.getRootNode?.() ?? document;
+    const parts = ["aria-label", "placeholder", "title", "name", "id", "autocomplete"].map((a) => el.getAttribute(a));
+    for (const attr of ["aria-labelledby", "aria-describedby"]) {
+      for (const i of (el.getAttribute(attr) || "").split(/\s+/)) if (i) parts.push((root.getElementById?.(i) ?? document.getElementById(i))?.textContent);
+    }
+    if (el.labels) for (const l of el.labels) parts.push(l.textContent);
+    // camelCase and separators read as words: cardNumber, current_password, one-time
+    return parts.filter(Boolean).join(" ").replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_.\-]+/g, " ");
+  };
+  const masked = (el) => {
+    try {
+      const cs = getComputedStyle(el);
+      const v = cs.getPropertyValue("-webkit-text-security") || cs.webkitTextSecurity || "";
+      return v !== "" && v !== "none";
+    } catch { return false; }
+  };
+  const textEntry = (el) => el.tagName === "TEXTAREA" || (el.tagName === "INPUT" && TEXT_TYPES.includes((el.getAttribute("type") || "").toLowerCase())) || isEditable(el);
+  // (a checkbox labelled "remember my password" is not a secret: only what takes typed text is judged by its words)
+  const secretLike = (el) => isSecret(el) || (textEntry(el) && (SECRET_WORDS.test(labelWords(el)) || masked(el)));
+
   function roleOf(el) {
     const explicit = clean(el.getAttribute("role")).split(" ")[0];
     if (explicit && ARIA_ROLES[explicit]) return ARIA_ROLES[explicit];
@@ -265,14 +291,46 @@
   function click(id) {
     const el = live(id);
     if (!el) return { err: "not_found" };
+    const was = document.activeElement;
     el.click();
+    if (document.activeElement === was) focusField(el); // unless the page's own handler moved focus (a picker, a dialog)
     return { ok: {} };
+  }
+
+  // A click moves focus, as a person's does; a scripted `click()` alone does not, and then text meant for the field that was
+  // clicked would go to the one that still had focus. The clicked control takes focus (a text field with its caret at the
+  // end of what it holds); a click on something that cannot take focus takes it from the field it was in. A field that
+  // already has focus is left as it is, caret and all.
+  function focusField(el) {
+    if (!el.isConnected || activeLeaf() === el) return;
+    el.focus({ preventScroll: true });
+    if (activeLeaf() !== el) {
+      const was = activeLeaf();
+      if (was && was !== document.body && was !== document.documentElement) was.blur();
+      return;
+    }
+    const tag = el.tagName;
+    const field = tag === "TEXTAREA" || (tag === "INPUT" && TEXT_TYPES.includes((el.getAttribute("type") || "").toLowerCase()));
+    if (!field && !isEditable(el)) return;
+    try {
+      if (field) {
+        const n = el.value.length;
+        if (el.selectionStart !== null) el.setSelectionRange(n, n);
+      } else {
+        const r = document.createRange();
+        r.selectNodeContents(el);
+        r.collapse(false);
+        const sel = getSelection();
+        sel.removeAllRanges();
+        sel.addRange(r);
+      }
+    } catch { /* a type with no caret */ }
   }
 
   function append(id, text) {
     const el = live(id);
     if (!el) return { err: "not_found" };
-    if (isSecret(el)) return { err: "unsupported" }; // secrets go through human-in-the-loop, not the model
+    if (secretLike(el)) return { err: "unsupported" }; // secrets go through human-in-the-loop, not the model
     const tag = el.tagName;
     if ((tag === "INPUT" && !["text", "email", "search", "url", "tel", "number", ""].includes((el.getAttribute("type") || "").toLowerCase())) || (tag !== "INPUT" && tag !== "TEXTAREA" && !isEditable(el))) {
       return { err: "unsupported" };
@@ -380,7 +438,7 @@
   async function set(id, want) {
     const el = live(id);
     if (!el) return { err: "not_found" };
-    if (isSecret(el)) return { err: "unsupported" }; // secrets go through human-in-the-loop, not the model
+    if (secretLike(el)) return { err: "unsupported" }; // secrets go through human-in-the-loop, not the model
     if (locked(el)) return { err: "unsupported" };
     const tag = el.tagName;
     const type = (el.getAttribute("type") || "").toLowerCase();
@@ -452,6 +510,74 @@
     el.dispatchEvent(new KeyboardEvent("keyup", init));
     const role = roleOf(el);
     return { ok: { default_prevented: prevented, target: `${role ?? el.tagName.toLowerCase()} ${role ? nameOf(el) : ""}`.trim() } };
+  }
+
+  // Text typed where the caret is, in the control that has focus: it goes in at the caret (replacing a selection), the
+  // page is told as an edit (beforeinput then input on a text field; the browser's own edit events on a rich editor),
+  // and what the field holds afterwards is read back. Never a password, a one-time code, a card detail or a field the
+  // page marks read-only; a line break is only typed into a multi-line field, since in a single-line one it would have
+  // to submit the form. Synthetic: `isTrusted` is false.
+  const squash = (t) => t.replace(/\s+/g, "");
+
+  async function typeText(raw) {
+    const el = activeLeaf();
+    if (!el || el === document.body || el === document.documentElement) return { err: "not_found" }; // nothing has focus
+    if (secretLike(el)) return { err: "unsupported" };
+    if (locked(el) || el.getAttribute("aria-readonly") === "true" || el.getAttribute("aria-disabled") === "true") return { err: "unsupported" };
+    const tag = el.tagName;
+    const type = (el.getAttribute("type") || "").toLowerCase();
+    const field = tag === "TEXTAREA" || (tag === "INPUT" && TEXT_TYPES.includes(type));
+    if (!field && !isEditable(el)) return { err: "unsupported" };
+    const text = raw.replace(/\r\n?/g, "\n");
+    if (tag === "INPUT" && text.includes("\n")) return { err: "invalid_input" };
+    if (!field && text.includes("\n") && el.getAttribute("aria-multiline") === "false") return { err: "invalid_input" };
+    if (field) {
+      const before = el.value;
+      let s = before.length, e = before.length;
+      try { if (el.selectionStart !== null) { s = el.selectionStart; e = el.selectionEnd; } } catch { /* no caret in this type: the text is added at the end */ }
+      const want = before.slice(0, s) + text + before.slice(e);
+      if (el.maxLength >= 0 && want.length > el.maxLength) return { err: "invalid_input" }; // a person's typing would stop at the limit
+      if (!el.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, composed: true, inputType: "insertText", data: text }))) {
+        // a page that takes over its own edits (an input mask, an editor): we do not write, but it may have
+        await sleep(SETTLE_MS);
+        return { ok: { before, after: el.value, verified: false, cancelled: true, changed: el.value !== before } };
+      }
+      writeValue(el, want);
+      if (el.value !== want) { // the browser would not hold it (a number or email field given text it cannot take): leave the field as it was
+        writeValue(el, before);
+        try { if (el.selectionStart !== null) el.setSelectionRange(s, e); } catch { /* ignore */ }
+        return { ok: { before, after: el.value, verified: false } };
+      }
+      try { if (el.selectionStart !== null) el.setSelectionRange(s + text.length, s + text.length); } catch { /* ignore */ }
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertText", data: text }));
+      const now = el.value;
+      await sleep(SETTLE_MS);
+      const after = el.value;
+      return { ok: { before, after, verified: now === want && after === want } };
+    }
+    // a rich text editor: the caret must be inside it. The browser's own edit command tells the page (beforeinput,
+    // input); a line break is a soft one (shift+Enter's), never a paragraph, which editors read as Enter (send).
+    const sel = getSelection();
+    if (!sel.rangeCount || !el.contains(sel.anchorNode)) {
+      const r = document.createRange();
+      r.selectNodeContents(el);
+      r.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(r);
+    }
+    const before = el.textContent ?? "";
+    const replaced = squash(sel.toString());
+    let done = true;
+    text.split("\n").forEach((line, i) => {
+      if (!done) return;
+      if (i > 0) done = document.execCommand("insertLineBreak");
+      if (done && line) done = document.execCommand("insertText", false, line);
+    });
+    await sleep(SETTLE_MS);
+    const after = el.textContent ?? "";
+    if (!done) return { ok: { before, after, verified: false, cancelled: after === before, changed: after !== before } };
+    const want = squash(before).length - replaced.length + squash(text).length;
+    return { ok: { before, after, verified: squash(text) === "" ? after !== before : squash(after).length === want } };
   }
 
   // ---- forms ----------------------------------------------------------------
@@ -583,6 +709,7 @@
         case "hover": return hover(String(cmd.el));
         case "focus": return focus(String(cmd.el));
         case "scroll": return scrollTo(String(cmd.el));
+        case "type": return typeText(String(cmd.text ?? ""));
         case "key": return press(cmd.key ?? {}, cmd.text_key === true);
         case "watch": return watch(cmd.on === true);
         default: return { err: "unsupported" };

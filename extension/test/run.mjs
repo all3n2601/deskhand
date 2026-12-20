@@ -365,6 +365,136 @@ check("a field nested deeper than the walk goes is not listed, and the list says
 await evaluate(`document.getElementById("deepf").remove(); true`);
 check("the form counts the page's frames without entering them", formOf.frames === 1);
 
+// ---- typing at the caret ----
+await evaluate(`document.body.insertAdjacentHTML("beforeend", '<div id="typef">' +
+  '<input id="t1" type="text" aria-label="Typed" value="ab">' +
+  '<textarea id="t2" aria-label="Typed area"></textarea>' +
+  '<div id="t3" contenteditable="true" aria-label="Typed rich">xy</div>' +
+  '<input id="t4" type="text" aria-label="Short" maxlength="3" value="ab">' +
+  '<input id="t5" type="text" aria-label="Card number" value="">' +
+  '<input id="t6" type="text" aria-label="Frozen" value="q" readonly>' +
+  '<input id="t7" type="checkbox" aria-label="Box">' +
+  '<button id="t8" type="button">Plain</button>' +
+  '<input id="t9" type="number" aria-label="Count" value="1">' +
+  '<input id="t10" type="text" aria-label="Vetoed" value="v">' +
+  '<input id="t11" type="text" aria-label="Your PIN" value="">' +
+  '<input id="t12" type="text" aria-label="Wide" value="">' +
+  '<input id="s1" type="text" aria-label="Search" placeholder="Password" value="">' +
+  '<input id="s2" type="text" aria-label="Code" name="cardNumber" value="">' +
+  '<input id="s3" type="text" aria-label="Value" id="x" style="-webkit-text-security: disc" value="">' +
+  '<input id="s4" type="text" aria-label="Field" aria-describedby="s4d" value=""><span id="s4d">Enter your recovery code</span>' +
+  '<input id="s5" type="text" aria-label="Field" value=""><label for="s5">Your 2FA code</label>' +
+  '<input id="s6" type="text" aria-label="Notes" name="current_password" value="">' +
+  '<div id="t13" contenteditable="true" role="textbox" aria-label="Composer"></div>' +
+  '<div id="t14" contenteditable="true" role="textbox" aria-multiline="false" aria-label="One line">q</div>' +
+  '<div id="t15" contenteditable="true" role="textbox" aria-readonly="true" aria-label="Frozen rich">r</div>' +
+  '<div id="t16" contenteditable="true" role="textbox" aria-label="Notes about billing">password reset</div>' +
+  '<input id="t17" type="email" aria-label="Mail address" value="a@b.c">' +
+  '<input id="t18" type="text" aria-label="Masked by the page" value="">' +
+  '<input id="t19" type="text" aria-label="Opener" value=""><div id="t19host"></div>' +
+  '</div>');
+  const lg = (id) => ["beforeinput", "input", "change"].forEach((t) => document.getElementById(id).addEventListener(t, (e) => window.log.push(t + ":" + id + ":" + (e.inputType ?? "") + ":" + e.isTrusted)));
+  lg("t1"); lg("t2"); lg("t3");
+  document.getElementById("t10").addEventListener("beforeinput", (e) => e.preventDefault());
+  document.getElementById("t18").addEventListener("beforeinput", (e) => { e.preventDefault(); e.target.value += "<" + e.data + ">"; });
+  for (const t of ["input"]) document.getElementById("t13").addEventListener(t, (e) => window.log.push(t + ":" + e.inputType));
+  document.getElementById("t19").addEventListener("click", () => document.getElementById("t12").focus());
+  { const h = document.getElementById("t19host").attachShadow({ mode: "open" }); h.innerHTML = '<input id="sh" type="text" aria-label="In shadow" value="ab"><input id="shp" type="text" aria-label="Pass word" name="password" value="">'; }
+  document.getElementById("t10").addEventListener("input", () => window.log.push("t10-input"));
+  true`);
+let snapT;
+const typeSnap = (await run({ cmd: "snapshot" })).ok;
+const tid = (role, title) => findNode(typeSnap, role, title).id;
+const typed = (text, extra = {}) => run({ cmd: "type", text, ...extra });
+const field = (id) => evaluate(`(() => { const e = document.getElementById(${JSON.stringify(id)}); return e.value ?? e.textContent; })()`);
+const focused = () => evaluate(`document.activeElement?.id ?? ""`);
+await evaluate(`document.activeElement?.blur(); window.log.length = 0; true`);
+check("typing with nothing focused is refused", (await typed("x")).err === "not_found");
+check("a click on a text field puts the caret in it, at the end", (await run({ cmd: "click", el: tid("AXTextField", "Typed") })).ok && (await focused()) === "t1" && (await evaluate(`document.getElementById("t1").selectionStart`)) === 2);
+r = await typed("cd");
+check("text goes in at the caret, is read back, and moves the caret on", r.ok?.verified === true && (await field("t1")) === "abcd" && r.ok.before === "ab" && r.ok.after === "abcd" && (await evaluate(`document.getElementById("t1").selectionStart`)) === 4, JSON.stringify(r));
+const events = await evaluate(`window.log.filter((l) => l.includes(":t1:"))`);
+check("the page is told of an edit (beforeinput, then input), and no change before blur", events.join() === "beforeinput:t1:insertText:false,input:t1:insertText:false", events.join());
+await evaluate(`document.getElementById("t1").setSelectionRange(1, 3); true`);
+r = await typed("Z");
+check("typing over a selection replaces it", r.ok?.verified === true && (await field("t1")) === "aZd", JSON.stringify(r));
+r = await typed("1\n2");
+check("a line break is never typed into a single-line field, and nothing changes", r.err === "invalid_input" && (await field("t1")) === "aZd");
+await evaluate(`document.getElementById("t2").focus(); true`);
+r = await typed("one\ntwo");
+check("a text area takes line breaks", r.ok?.verified === true && (await field("t2")) === "one\ntwo", JSON.stringify(r));
+check("a focused text area is typed into without a click", (await focused()) === "t2");
+check("a click on a rich text editor puts the caret at its end", (await run({ cmd: "click", el: tid("AXTextArea", "Typed rich") })).ok && (await focused()) === "t3");
+r = await typed("!");
+check("a rich text editor is typed into and read back", r.ok?.verified === true && (await field("t3")) === "xy!", JSON.stringify(r));
+await evaluate(`{ const e = document.getElementById("t3"); const rg = document.createRange(); rg.selectNodeContents(e); getSelection().removeAllRanges(); getSelection().addRange(rg); } true`);
+r = await typed("new");
+check("typing over a selected rich text replaces it", r.ok?.verified === true && (await field("t3")) === "new", JSON.stringify(r));
+await evaluate(`document.getElementById("t4").focus(); document.getElementById("t4").setSelectionRange(2, 2); true`);
+check("text past the field's own limit is refused whole", (await typed("cd")).err === "invalid_input" && (await field("t4")) === "ab");
+check("text up to the limit goes in", (await typed("c")).ok?.verified === true && (await field("t4")) === "abc");
+await evaluate(`document.getElementById("t9").focus(); true`);
+r = await typed("5");
+check("a number field gets the text at its end", r.ok?.verified === true && (await field("t9")) === "15", JSON.stringify(r));
+r = await typed("x");
+check("text a number field cannot hold is reported as not taken, and the field keeps what it had", r.ok?.verified === false && (await field("t9")) === "15", JSON.stringify(r));
+await evaluate(`document.getElementById("t17").focus(); true`);
+r = await typed(" x");
+check("an email field gets the text at its end or is left as it was, never emptied", (await field("t17")) === "a@b.c" || (r.ok?.verified === true && (await field("t17")).startsWith("a@b.c")), JSON.stringify(r) + (await field("t17")));
+for (const [id, what] of [["s1", "a field whose placeholder says password"], ["s2", "a field whose name is cardNumber"], ["s3", "a field the page masks with CSS"], ["s4", "a field whose description says recovery code"], ["s5", "a field whose label says 2FA code"], ["s6", "a field named current_password"], ["pw", "a password"], ["otp", "a one-time code"], ["card", "a card number"], ["t5", "a field named Card number"], ["t11", "a field named PIN"], ["t6", "a read-only field"], ["disabled-in", "a disabled field"], ["fs", "a field in a disabled fieldset"], ["t7", "a checkbox"], ["t8", "a button"]]) {
+  await evaluate(`document.getElementById(${JSON.stringify(id)}).focus(); true`);
+  const before = await field(id);
+  const rr = await typed("secret");
+  check(`typing is refused for ${what}`, rr.err === "unsupported" && (await field(id)) === before, JSON.stringify(rr));
+}
+await evaluate(`document.getElementById("sh") ?? true; true`);
+await evaluate(`document.getElementById("t19host").shadowRoot.getElementById("shp").focus(); true`);
+r = await typed("secret");
+check("typing is refused for a password-named field in a shadow root", r.err === "unsupported" && (await evaluate(`document.getElementById("t19host").shadowRoot.getElementById("shp").value`)) === "");
+await evaluate(`{ const i = document.getElementById("t19host").shadowRoot.getElementById("sh"); i.focus(); i.setSelectionRange(2, 2); } true`);
+r = await typed("cd");
+check("a field in a shadow root is typed into", r.ok?.verified === true && (await evaluate(`document.getElementById("t19host").shadowRoot.getElementById("sh").value`)) === "abcd", JSON.stringify(r));
+await evaluate(`document.getElementById("t14").focus(); true`);
+check("a line break is refused in a rich editor marked single-line", (await typed("a\nb")).err === "invalid_input");
+for (const [id, what] of [["t15", "a rich editor marked read-only"]]) {
+  await evaluate(`document.getElementById(${JSON.stringify(id)}).focus(); true`);
+  check(`typing is refused for ${what}`, (await typed("x")).err === "unsupported" && (await field(id)) === "r");
+}
+await evaluate(`document.getElementById("t16").focus(); true`);
+r = await typed("x");
+check("a rich editor is judged by its label, not by the words it holds", r.ok?.verified === true && (await field("t16")) === "xpassword reset", JSON.stringify(r));
+await evaluate(`document.getElementById("t13").focus(); window.log.length = 0; true`);
+r = await typed("one\r\ntwo");
+check("a line break in a rich editor is a soft break, never a paragraph", r.ok?.verified === true && (await evaluate(`document.getElementById("t13").innerHTML`)).replace(/<br>/g, "|") === "one|two" && (await evaluate(`window.log.filter((l) => l.startsWith("input:")).join()`)) === "input:insertText,input:insertLineBreak,input:insertText", JSON.stringify(r) + (await evaluate(`document.getElementById("t13").innerHTML + window.log.join()`)));
+await evaluate(`document.getElementById("t2").focus(); document.getElementById("t2").value = ""; true`);
+r = await typed("a\r\nb");
+check("a text area gets \\n for \\r\\n and is read back as such", r.ok?.verified === true && (await field("t2")) === "a\nb", JSON.stringify(r));
+await evaluate(`document.getElementById("t18").focus(); true`);
+r = await typed("k");
+check("a page that takes over the edit is told apart from one that cancelled it", r.ok?.cancelled === true && r.ok.changed === true && r.ok.verified === false && (await field("t18")) === "<k>", JSON.stringify(r));
+await evaluate(`document.getElementById("t12").value = ""; document.getElementById("t12").blur(); true`);
+await run({ cmd: "click", el: (await run({ cmd: "snapshot" })).ok && findNode((await run({ cmd: "snapshot" })).ok, "AXTextField", "Opener").id });
+check("a click whose handler moved focus elsewhere is left there", (await focused()) === "t12");
+// a click moves focus, so text meant for the field clicked is never typed into the one that had it before
+await evaluate(`document.getElementById("t12").focus(); true`);
+snapT = (await run({ cmd: "snapshot" })).ok;
+await run({ cmd: "click", el: findNode(snapT, "AXTextField", "Password").id });
+check("a click on a password field takes focus there, so typing meant for it is refused, not put in the field before", (await focused()) === "pw" && (await typed("hunter3")).err === "unsupported" && (await field("t12")) === "");
+await evaluate(`document.getElementById("t12").focus(); true`);
+await run({ cmd: "click", el: findNode(snapT, "AXHeading", "Sign up").id });
+check("a click on something that cannot take focus takes it from the field it was in", (await focused()) === "");
+await evaluate(`document.getElementById("t10").focus(); window.log.length = 0; true`);
+r = await typed("w");
+check("an edit the page cancels is reported, and nothing is written", r.ok?.cancelled === true && r.ok.verified === false && (await field("t10")) === "v" && !(await evaluate(`window.log.includes("t10-input")`)), JSON.stringify(r));
+await evaluate(`document.getElementById("revert").focus(); document.getElementById("revert").setSelectionRange(4, 4); true`);
+r = await typed("zz");
+check("text the page puts back is reported as not taken", r.ok?.verified === false, JSON.stringify(r));
+await evaluate(`document.getElementById("t12").focus(); true`);
+check("typing meant for another address is refused", (await typed("x", { expect_url: "https://other.test/" })).err === "not_found" && (await field("t12")) === "");
+r = await typed("😀 日本");
+check("any text, emoji included, goes in whole", r.ok?.verified === true && (await field("t12")) === "😀 日本", JSON.stringify(r));
+await evaluate(`document.getElementById("typef").remove(); document.activeElement?.blur(); true`);
+
 // ---- size guard ----
 await evaluate(`document.body.insertAdjacentHTML('beforeend', '<ul id="big">' + Array.from({length: 5000}, (_, i) => '<li><a href="/p' + i + '">link number ' + i + ' with some words</a></li>').join('') + '</ul>'); true`);
 const big = (await run({ cmd: "snapshot" })).ok;
