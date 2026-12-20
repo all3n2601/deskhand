@@ -16,6 +16,8 @@ struct Seen {
     tabs: Vec<(i64, Option<TabOwner>, String)>,
     /// The browser is not attached: every browser request fails.
     detached: bool,
+    /// Tab lists the current tab still reads as loading in (a click starts a navigation).
+    loading_polls: u32,
 }
 
 impl Default for Seen {
@@ -27,6 +29,7 @@ impl Default for Seen {
             current: None,
             tabs: vec![(1, None, "Inbox".into()), (7, Some(TabOwner::Created), "Page".into()), (8, Some(TabOwner::Adopted), "Taken".into())],
             detached: false,
+            loading_polls: 0,
         }
     }
 }
@@ -43,7 +46,11 @@ impl Platform for Browser {
         ])]))
     }
     fn act(&self, _: &str, a: &Action) -> Result<Outcome, ErrorCode> {
-        self.seen.borrow_mut().actions.push(a.clone());
+        let mut s = self.seen.borrow_mut();
+        if matches!(a, Action::Click(_)) {
+            s.loading_polls = 3;
+        }
+        s.actions.push(a.clone());
         Ok(Outcome::new("did it; effect not read back", false))
     }
     fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
@@ -56,10 +63,14 @@ impl Platform for Browser {
         }
         let tab = |s: &Seen, id: i64| {
             let (_, owner, title) = s.tabs.iter().find(|t| t.0 == id).cloned().unwrap_or((id, Some(TabOwner::Created), "Page".into()));
-            TabInfo { id, title: Some(title), url: Some("https://a.test/".into()), active: false, owner, loading: false, current: s.current == Some(id) }
+            TabInfo { id, title: Some(title), url: Some("https://a.test/".into()), active: false, owner, loading: s.loading_polls > 0 && s.current == Some(id), current: s.current == Some(id) }
         };
         Ok(match op {
-            BrowserOp::Tabs => CapResult::Tabs { tabs: s.tabs.iter().map(|t| tab(&s, t.0)).collect() },
+            BrowserOp::Tabs => {
+                let r = CapResult::Tabs { tabs: s.tabs.iter().map(|t| tab(&s, t.0)).collect() };
+                s.loading_polls = s.loading_polls.saturating_sub(1);
+                r
+            }
             BrowserOp::OpenTab { .. } => {
                 s.current = Some(7);
                 CapResult::Tab(tab(&s, 7))
@@ -311,4 +322,19 @@ fn list_and_screenshot_go_to_the_engine() {
     assert!(!err && text.lines().any(|l| l.starts_with("tab 7") && l.contains("[current]")), "{text}");
     let (err, text) = tool(&mut b, "browser_screenshot", json!({"tab_id": 7}));
     assert!(!err, "{text}");
+}
+
+#[test]
+fn return_state_waits_for_the_navigation_the_action_started() {
+    let (mut b, seen) = server();
+    tool(&mut b, "browser_open_tab", json!({"url": "https://a.test/"}));
+    let (_, snap) = tool(&mut b, "browser_snapshot", json!({}));
+    let save = index_of(&snap, "Button \"Save\"");
+    let tabs_before = seen.borrow().ops.iter().filter(|o| matches!(o, BrowserOp::Tabs)).count();
+    let (err, text) = tool(&mut b, "browser_click", json!({"index": save, "return_state": true}));
+    assert!(!err, "{text}");
+    assert_eq!(seen.borrow().loading_polls, 0, "the page was read only once the tab stopped loading");
+    // one list to check the tab, one to see it was loading, then until it stopped
+    let tabs_after = seen.borrow().ops.iter().filter(|o| matches!(o, BrowserOp::Tabs)).count();
+    assert!(tabs_after - tabs_before >= 4, "{} lists", tabs_after - tabs_before);
 }

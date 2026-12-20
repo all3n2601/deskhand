@@ -34,6 +34,9 @@ pub struct Tab {
     pub url: String,
     #[serde(default)]
     pub active: bool,
+    /// The browser says the tab is still loading a page.
+    #[serde(default)]
+    pub loading: bool,
 }
 
 type Pending = Result<Value, String>;

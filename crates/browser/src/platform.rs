@@ -325,7 +325,7 @@ fn browser_op(conn: &Conn, session: &str, op: &BrowserOp) -> Result<CapResult, E
             Ok(CapResult::Tabs { tabs: tabs.iter().map(|t| {
                 // a forbidden tab is a number and nothing else: no title, no address, not even the host
                 let ok = conn.sites().allows_url(&t.url);
-                TabInfo { id: t.tab, title: ok.then(|| t.title.clone()), url: ok.then(|| t.url.clone()), active: t.active, owner: conn.owner_of(session, t.tab), loading: false, current: conn.current_tab(session) == Some(t.tab) }
+                TabInfo { id: t.tab, title: ok.then(|| t.title.clone()), url: ok.then(|| t.url.clone()), active: t.active, owner: conn.owner_of(session, t.tab), loading: ok && t.loading, current: conn.current_tab(session) == Some(t.tab) }
             }).collect() })
         }
         BrowserOp::OpenTab { url } => {

@@ -117,6 +117,9 @@ async function ask(b, msg) {
   r = await ask(b, { cmd: "navigate", tab: opened, url: "https://slow.test/" });
   check("a page that does not finish in time is reported as still loading, with its address", r.ok?.loading === true && r.ok?.url === "https://slow.test/", JSON.stringify(r));
 
+  r = await ask(b, { cmd: "tabs" });
+  check("the tab list says which tab is still loading, so a read after an action can wait for it", r.ok.find((t) => t.tab === opened)?.loading === true && r.ok.filter((t) => t.loading).length === 1, JSON.stringify(r));
+
   // ownership
   check("navigate refuses a tab it was not given", (await ask(b, { cmd: "navigate", tab: theirs, url: "https://a.test/" })).err === "not_found" && b.tabs.get(theirs).url === "https://theirs.test/");
   check("close refuses a tab it was not given", (await ask(b, { cmd: "close", tab: theirs })).err === "not_found" && b.tabs.has(theirs) && !b.log.removed.includes(theirs));

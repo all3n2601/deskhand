@@ -43,7 +43,7 @@ async function listTabs() {
   const focusedId = focused[0]?.id;
   const tabs = await api.tabs.query({});
   tabs.sort((a, b) => a.windowId - b.windowId || a.index - b.index);
-  return tabs.map((t) => ({ tab: t.id, title: t.title ?? "", url: t.url ?? "", active: t.id === focusedId }));
+  return tabs.map((t) => ({ tab: t.id, title: t.title ?? "", url: t.url ?? "", active: t.id === focusedId, loading: t.status === "loading" }));
 }
 
 // Run a command in a tab's page agent, injecting it first if needed. Pages the browser

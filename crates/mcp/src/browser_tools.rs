@@ -136,6 +136,7 @@ fn tab_line(t: &TabInfo) -> String {
     let mut s = format!("tab {}", t.id);
     if t.active { s.push_str(" [active]"); }
     if t.current { s.push_str(" [current]"); }
+    if t.loading { s.push_str(" [loading]"); }
     match t.owner {
         Some(TabOwner::Created) => s.push_str(" [yours: you opened it]"),
         Some(TabOwner::Adopted) => s.push_str(" [yours: you took it over]"),
