@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>deskhand browser bridge: options</title>
+<style>
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 38rem; margin: 3rem auto; padding: 0 1rem; color: #1b1b1f; }
+  h1 { font-size: 1.3rem; }
+  button { font: inherit; padding: .45rem 1rem; }
+  #state { font-weight: 600; }
+  p.small { color: #555; font-size: .9rem; }
+</style>
+<h1>deskhand browser bridge</h1>
+<p>Advanced browser control is <span id="state">off</span>.</p>
+<p>When on, deskhand can press keys the browser treats as yours (an Enter that really submits a form, Tab that moves focus), answer a
+JavaScript dialog (<code>alert</code>, <code>confirm</code>, <code>prompt</code>), report a page's errors, and attach files you named to a form. It uses
+the browser's debugger, so Chrome shows a "deskhand is debugging this browser" bar on the tabs deskhand works in. It only ever attaches to tabs
+deskhand opened or you handed it, and lets go when it is done. Request headers, cookies and response bodies are never read.</p>
+<p><button id="toggle" type="button">Turn on</button></p>
+<p class="small">Off by default. Even on, it does nothing unless a deskhand daemon is running and allowed to use this browser. Chrome lists the debugger permission when you install the extension because it cannot be made optional; this switch is what decides whether it is ever used.</p>
+<script src="options.js"></script>

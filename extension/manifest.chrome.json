@@ -7,8 +7,14 @@
   "permissions": [
     "nativeMessaging",
     "scripting",
-    "tabs"
+    "storage",
+    "tabs",
+    "debugger"
   ],
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
   "host_permissions": [
     "<all_urls>"
   ],

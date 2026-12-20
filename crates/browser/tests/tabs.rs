@@ -70,6 +70,14 @@ struct Browser {
     text_reply: Mutex<Option<Value>>,
     /// What a `form` answers instead of the default two fields (fields of the answer; `url` and `title` default to the tab's).
     form_reply: Mutex<Option<Value>>,
+    /// What `page_state` answers (None: the browser has no debugger API, so "unsupported").
+    state_reply: Mutex<Option<Value>>,
+    /// What `key_probe` says the focused control is (fields of the answer).
+    probe_reply: Mutex<Option<Value>>,
+    /// Whether a Tab moved focus.
+    stuck: Mutex<bool>,
+    /// What `page_errors` answers.
+    errors_reply: Mutex<Option<Value>>,
 }
 
 impl Browser {
@@ -186,6 +194,15 @@ impl Browser {
                 json!({"id": id, "ok": {"id": "1.2", "role": "AXButton", "title": "Save"}})
             }),
             "key" => json!({"id": id, "ok": {"default_prevented": false, "target": "AXTextField Name"}}),
+            "page_state" => match self.state_reply.lock().unwrap().clone() { Some(r) => json!({"id": id, "ok": r}), None => err("unsupported") },
+            "key_probe" => {
+                let mut ok = json!({"target": "AXTextField Name", "secret": false, "submit": "Save", "focused": true, "kind": "field", "field_name": "Name"});
+                if let Some(over) = self.probe_reply.lock().unwrap().clone() { for (k, x) in over.as_object().unwrap() { ok[k] = x.clone(); } }
+                json!({"id": id, "ok": ok})
+            }
+            "trusted_key" => json!({"id": id, "ok": {"target": "AXTextField Name", "submit": v["expect_submit"], "dialog": false, "moved": !*self.stuck.lock().unwrap()}}),
+            "dialog" => json!({"id": id, "ok": {}}),
+            "page_errors" => json!({"id": id, "ok": self.errors_reply.lock().unwrap().clone().unwrap_or(json!({"entries": [], "dropped": 0}))}),
             "hover" | "focus" => json!({"id": id, "ok": {"verified": true}}),
             "scroll" => json!({"id": id, "ok": {"verified": false}}), // like the page agent: a scroll is not read back
             _ => err("unsupported"),
@@ -1176,4 +1193,191 @@ fn the_fields_of_a_tab_later_in_the_list_are_positions_in_that_tab() {
     assert_eq!(fields.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["1.0", "1.1.2"]);
     act(&s.p, Action::SetValue(id(&fields[0].id), "x".into())).unwrap();
     assert_eq!(s.br.cmds("set")[0]["tab"], s.theirs, "the id acts on the tab the fields were read from");
+}
+
+// ---------------------------------------------------------------- the debugger: real keys, dialogs, page errors
+
+fn debugger_on(br: &Browser, dialog: Option<Value>) {
+    let mut st = json!({"debugger": true, "attached": true});
+    if let Some(d) = dialog { st["dialog"] = d; }
+    *br.state_reply.lock().unwrap() = Some(st);
+}
+
+fn working(name: &str) -> (Setup, i64) {
+    let s = setup(name, allow(&["a.test", "b.test", "good.test"]));
+    let t = tab_of(open(&s.p, "https://good.test/form")).id;
+    (s, t)
+}
+
+#[test]
+fn without_the_debugger_a_key_is_still_the_synthetic_one() {
+    let (s, _) = working("key-synthetic");
+    let o = act(&s.p, Action::Key("Return".into())).unwrap();
+    assert!(o.summary.contains("synthetic"), "{}", o.summary);
+    assert_eq!((s.br.cmds("key").len(), s.br.cmds("trusted_key").len()), (1, 0));
+    // the same with the switch off, and where the browser has no debugger API at all
+    *s.br.state_reply.lock().unwrap() = Some(json!({"debugger": false}));
+    assert!(act(&s.p, Action::Key("Tab".into())).unwrap().summary.contains("synthetic"));
+    *s.br.state_reply.lock().unwrap() = None;
+    assert!(act(&s.p, Action::Key("Tab".into())).unwrap().summary.contains("synthetic"));
+    assert!(s.br.cmds("trusted_key").is_empty());
+}
+
+#[test]
+fn with_the_debugger_enter_is_a_real_key_bound_to_the_button_it_presses() {
+    let (s, t) = working("key-enter");
+    debugger_on(&s.br, None);
+    let o = act(&s.p, Action::Key("Enter".into())).unwrap();
+    assert!(o.summary.contains("pressed Enter as a real key") && o.summary.contains("\"Save\""), "{}", o.summary);
+    let sent = s.br.cmds("trusted_key");
+    assert_eq!(sent.len(), 1);
+    assert_eq!((sent[0]["tab"].as_i64(), sent[0]["key"].as_str(), sent[0]["expect_submit"].as_str()), (Some(t), Some("Enter"), Some("Save")), "the button that was judged is the one the extension must find");
+    assert_eq!(sent[0]["expect_url"], "https://good.test/form");
+    assert!(s.br.cmds("key").is_empty(), "no synthetic key as well");
+    // Return, with the same effect
+    act(&s.p, Action::Key("Return".into())).unwrap();
+    assert_eq!(s.br.cmds("trusted_key").len(), 2);
+}
+
+#[test]
+fn a_chord_or_another_key_is_never_sent_as_a_real_one() {
+    let (s, _) = working("key-chords");
+    debugger_on(&s.br, None);
+    for k in ["cmd+Return", "ctrl+a", "shift+Tab", "a", "F5", "Left", "Delete"] {
+        assert!(act(&s.p, Action::Key(k.into())).unwrap().summary.contains("synthetic"), "{k}");
+    }
+    assert!(s.br.cmds("trusted_key").is_empty() && s.br.cmds("page_state").is_empty() && s.br.cmds("key_probe").is_empty());
+}
+
+#[test]
+fn an_enter_that_would_press_a_risky_button_is_refused_before_it_is_sent() {
+    let (s, _) = working("key-risky");
+    debugger_on(&s.br, None);
+    for label in ["Delete account", "Buy now", "Send", "Pay $20"] {
+        *s.br.probe_reply.lock().unwrap() = Some(json!({"submit": label}));
+        assert_eq!(act(&s.p, Action::Key("Enter".into())).unwrap_err(), ErrorCode::RiskyBlocked, "{label}");
+    }
+    // the focused field's own label is judged too (a chat box that sends on Enter)
+    *s.br.probe_reply.lock().unwrap() = Some(json!({"submit": "", "field_name": "Send a message"}));
+    assert_eq!(act(&s.p, Action::Key("Enter".into())).unwrap_err(), ErrorCode::RiskyBlocked);
+    assert!(s.br.cmds("trusted_key").is_empty());
+    // Tab and Escape do not press anything: the label does not matter to them
+    act(&s.p, Action::Key("Escape".into())).unwrap();
+    assert_eq!(s.br.cmds("trusted_key").len(), 1);
+}
+
+#[test]
+fn an_open_dialog_stops_a_key_and_tab_must_move_focus() {
+    let (s, _) = working("key-dialog");
+    debugger_on(&s.br, Some(json!({"id": "d1", "kind": "confirm", "message": "Sure?"})));
+    assert_eq!(act(&s.p, Action::Key("Enter".into())).unwrap_err(), ErrorCode::Conflict);
+    assert!(s.br.cmds("trusted_key").is_empty(), "nothing is sent behind a dialog");
+    debugger_on(&s.br, None);
+    let o = act(&s.p, Action::Key("Tab".into())).unwrap();
+    assert!(o.summary.contains("focus is now on"), "{}", o.summary);
+    *s.br.stuck.lock().unwrap() = true;
+    assert_eq!(act(&s.p, Action::Key("Tab".into())).unwrap_err(), ErrorCode::Conflict, "focus that did not move is an error, not a success");
+}
+
+#[test]
+fn backspace_needs_a_focused_field_that_is_not_a_secret() {
+    let (s, _) = working("key-backspace");
+    debugger_on(&s.br, None);
+    *s.br.probe_reply.lock().unwrap() = Some(json!({"secret": true}));
+    assert_eq!(act(&s.p, Action::Key("Backspace".into())).unwrap_err(), ErrorCode::Unsupported);
+    *s.br.probe_reply.lock().unwrap() = Some(json!({"focused": false, "target": ""}));
+    assert_eq!(act(&s.p, Action::Key("Backspace".into())).unwrap_err(), ErrorCode::Unsupported);
+    assert!(s.br.cmds("trusted_key").is_empty());
+    *s.br.probe_reply.lock().unwrap() = None;
+    assert!(act(&s.p, Action::Key("Backspace".into())).is_ok());
+}
+
+#[test]
+fn page_state_says_whether_the_debugger_is_on_and_what_dialog_is_open() {
+    let (s, _) = working("state");
+    assert_eq!(cap(&s.p, BrowserOp::PageState).unwrap(), CapResult::PageState { debugger: false, dialog: None }, "no debugger API: nothing, not an error");
+    debugger_on(&s.br, Some(json!({"id": "d2", "kind": "alert", "message": "Hi\u{200b} there"})));
+    match cap(&s.p, BrowserOp::PageState).unwrap() {
+        CapResult::PageState { debugger: true, dialog: Some(d) } => assert_eq!((d.id.as_str(), d.kind.as_str(), d.message.as_str()), ("d2", "alert", "Hi there"), "the page's words are cleaned"),
+        o => panic!("{o:?}"),
+    }
+    // an id that is not one the extension counts is no dialog
+    debugger_on(&s.br, Some(json!({"id": "x; drop", "kind": "alert", "message": "m"})));
+    assert_eq!(cap(&s.p, BrowserOp::PageState).unwrap(), CapResult::PageState { debugger: true, dialog: None });
+}
+
+#[test]
+fn a_dialog_is_answered_by_its_own_id_and_accepting_a_risky_question_is_refused() {
+    let (s, t) = working("dialog");
+    let handle = |id: &str, accept: bool, text: Option<&str>| cap(&s.p, BrowserOp::HandleDialog { id: id.into(), accept, prompt_text: text.map(String::from) });
+    assert_eq!(handle("d1", true, None).unwrap_err(), ErrorCode::Unsupported, "a browser with no debugger API");
+    *s.br.state_reply.lock().unwrap() = Some(json!({"debugger": false}));
+    assert_eq!(handle("d1", true, None).unwrap_err(), ErrorCode::PermissionDenied, "the switch is off");
+    debugger_on(&s.br, None);
+    assert_eq!(handle("d1", true, None).unwrap_err(), ErrorCode::NotFound, "no dialog is open");
+    debugger_on(&s.br, Some(json!({"id": "d1", "kind": "prompt", "message": "Your name?"})));
+    assert_eq!(handle("d7", true, None).unwrap_err(), ErrorCode::NotFound, "a different dialog");
+    assert!(s.br.cmds("dialog").is_empty());
+    assert!(matches!(handle("d1", true, Some("Ada")).unwrap(), CapResult::Done { .. }));
+    let sent = s.br.cmds("dialog");
+    assert_eq!((sent[0]["tab"].as_i64(), sent[0]["dialog"].as_str(), sent[0]["accept"].as_bool(), sent[0]["prompt_text"].as_str()), (Some(t), Some("d1"), Some(true), Some("Ada")));
+    debugger_on(&s.br, Some(json!({"id": "d2", "kind": "confirm", "message": "Delete all your files?"})));
+    assert_eq!(handle("d2", true, None).unwrap_err(), ErrorCode::RiskyBlocked, "that is a person's decision");
+    assert_eq!(s.br.cmds("dialog").len(), 1);
+    assert!(handle("d2", false, None).is_ok(), "saying no is always allowed");
+    assert_eq!(s.br.cmds("dialog").len(), 2);
+}
+
+#[test]
+fn page_errors_are_cleaned_and_the_debugger_tools_never_touch_the_persons_own_tab() {
+    let (s, _) = working("errors");
+    *s.br.errors_reply.lock().unwrap() = Some(json!({"entries": [
+        {"kind": "exception", "text": "TypeError:\u{200b} x", "url": "https://user:pw@good.test/app.js?token=SECRET#frag"},
+        {"kind": "request", "text": "Not Found", "url": "https://good.test/missing?x=1", "status": 404},
+        {"kind": "request", "text": "net::ERR", "url": "javascript:alert(1)", "status": 0},
+        {"kind": "weird", "text": "dropped"},
+    ], "dropped": 3}));
+    match cap(&s.p, BrowserOp::PageErrors).unwrap() {
+        CapResult::PageErrors { entries, dropped } => {
+            assert_eq!(dropped, 3);
+            assert_eq!(entries.len(), 3, "an unknown kind is dropped");
+            assert_eq!((entries[0].kind.as_str(), entries[0].text.as_str(), entries[0].url.as_deref()), ("exception", "TypeError: x", Some("https://good.test/app.js")));
+            assert_eq!((entries[1].status, entries[1].url.as_deref()), (Some(404), Some("https://good.test/missing")));
+            assert_eq!(entries[2].url, None, "not an http(s) address: none");
+            assert!(!format!("{entries:?}").contains("SECRET") && !format!("{entries:?}").contains("pw@"));
+        }
+        o => panic!("{o:?}"),
+    }
+    // with no tab the agent chose, none of them touch the person's active tab
+    let s = setup("errors-own", allow(&["a.test", "b.test"]));
+    for op in [BrowserOp::PageState, BrowserOp::PageErrors, BrowserOp::HandleDialog { id: "d1".into(), accept: false, prompt_text: None }] {
+        assert_eq!(cap(&s.p, op).unwrap_err(), ErrorCode::NotFound);
+    }
+    assert!(s.br.cmds("page_state").is_empty() && s.br.cmds("page_errors").is_empty());
+}
+
+#[test]
+fn enter_is_refused_where_what_it_would_do_cannot_be_named() {
+    let (s, _) = working("key-unknown");
+    debugger_on(&s.br, None);
+    for (what, probe) in [
+        ("inside a frame", json!({"kind": "frame", "submit": "", "target": "iframe"})),
+        ("in a text area with no form button", json!({"kind": "multiline", "submit": ""})),
+        ("on a control with no name", json!({"kind": "button", "submit": ""})),
+    ] {
+        *s.br.probe_reply.lock().unwrap() = Some(probe);
+        assert_eq!(act(&s.p, Action::Key("Enter".into())).unwrap_err(), ErrorCode::Unsupported, "{what}");
+    }
+    assert!(s.br.cmds("trusted_key").is_empty(), "nothing was sent");
+    // a text area WITH a named form button, a named widget, and a single field with no button at all are judged, not refused
+    for probe in [json!({"kind": "multiline", "submit": "Save"}), json!({"kind": "button", "submit": "Expand"}), json!({"kind": "field", "submit": ""})] {
+        *s.br.probe_reply.lock().unwrap() = Some(probe.clone());
+        assert!(act(&s.p, Action::Key("Enter".into())).is_ok(), "{probe}");
+    }
+    // the kind that was judged is the kind that must be pressed
+    let sent = s.br.cmds("trusted_key");
+    assert_eq!((sent.last().unwrap()["expect_kind"].as_str(), sent.last().unwrap()["expect_submit"].as_str()), (Some("field"), Some("")));
+    // Backspace never goes into a frame
+    *s.br.probe_reply.lock().unwrap() = Some(json!({"kind": "frame"}));
+    assert_eq!(act(&s.p, Action::Key("Backspace".into())).unwrap_err(), ErrorCode::Unsupported);
 }

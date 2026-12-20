@@ -46,7 +46,7 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 | `browser_snapshot` | yes | partial | `read_tree` on the current Chrome page (under `--compat`, only the controls with title and address, paged, as the old tool) | R6.2 |
 | `browser_read` | yes | have | `browser_read`: the page's words in reading order, paged, with `query` and `include_links`; hidden elements and field values left out; no frames or shadow DOM | R6.2 |
 | `browser_screenshot` | yes | partial | `browser_screenshot`: a tab the agent opened (it lives in a window of its own, shown there for the picture) or a taken-over tab that is already showing (`captureVisibleTab`, no new permission; the old server photographed any background tab through the debugger); no element or full-page capture | R6.2 |
-| `browser_page_errors` | yes | missing |  | R6.3 |
+| `browser_page_errors` | yes | have | `browser_page_errors`: uncaught exceptions, console errors and failed requests (400 and up), the newest 50, addresses without query, fragment or credentials, never headers, cookies or bodies; needs the extension's debugger switch (off by default; Chrome only) | R6.3 |
 | `browser_click` | yes | partial | `press` on the current Chrome page; a click also moves focus (a text field gets the caret at its end); at a point, `browser_element_at` finds the control painted there and `press` presses it (a canvas or plain div is refused) | R6.3 |
 | `browser_hover` | yes | partial | `browser_hover`: synthetic pointer and mouse events (CSS `:hover` does not change) | R6.3 |
 | `browser_type` | yes | have | `type_text` on the current page (`browser_type` under `--compat`): inserted at the caret of the focused field (a click on a text field puts it there), replacing a selection, read back; only in a tab the agent opened or took over; synthetic input, so the page sees an edit and not key presses; never a password, code or card field, nor a read-only one; a line break only in a multi-line field | R6.3 |
@@ -54,17 +54,18 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 | `browser_select_option` | yes | have | `browser_select_option`: by label or value, read back; a multiple select takes a list (`options`) and ends up with exactly those chosen | R6.3 |
 | `browser_upload_file` | yes | missing |  | R6.3 |
 | `browser_request_credentials` | yes | missing |  | R6.4 |
-| `browser_press_key` | yes | partial | `browser_press_key`: synthetic keydown, keypress, keyup (isTrusted false): handlers run, typing, Tab focus and Enter submit do not happen | R6.3 |
-| `browser_handle_dialog` | yes | missing |  | R6.3 |
+| `browser_press_key` | yes | have | `browser_press_key`: with the extension's debugger switch on (off by default; Chrome only) a bare Enter, Tab, Escape or Backspace is a real key: Enter submits, Tab moves focus and says where (refused if it did not), Enter on a button labelled Send, Delete, Buy... is refused, Backspace is refused in a password field. Without the switch it is the synthetic key press (`--compat` says `permission_denied`) | R6.3 |
+| `browser_handle_dialog` | yes | have | `browser_dialog` shows the open dialog and its id (under `--compat`, `browser_snapshot` does), `browser_handle_dialog` accepts or dismisses it by id; accepting a question that asks about deleting, sending or buying is refused; needs the debugger switch | R6.3 |
 | `browser_close_all_tabs` | yes | missing |  | R6.1 |
 | `browser_navigate` | yes | have | `browser_navigate`: an agent tab, address checked before and after redirects (a forbidden landing blanks the tab) | R6.1 |
 
-**Tally against Munim's 42:** 10 have, 14 partial, 17 missing, 1 not planned.
+**Tally against Munim's 42:** 25 have, 12 partial, 4 missing, 1 not planned.
 
 ## What deskhand has that Munim's tool list does not
 | deskhand | What it is |
 |---|---|
 | `watch_events` | wait for accessibility change events instead of polling |
+| `browser_dialog` | whether the extension's debugger switch is on and the JavaScript dialog the current tab shows (id, kind, the page's words); needs the switch to see a dialog |
 | `browser_element_at` | the control painted at a point of the current tab's page (CSS pixels from the top-left of the viewport): its id for `press` and `browser_hover`, role and label; only a control the last `read_tree` named (a container, a frame, a shadow root and a point outside the page are refused; page pixels, not screenshot pixels); nothing is clicked |
 | `browser_form_snapshot` | the page's form fields (text, textarea, rich text, select with its options, checkbox, radio) with each field's label kept apart from its value, whether it is required or invalid and what the browser says is wrong, and whether a fill can write it; a secret's value (password, one-time code, card number) is never listed; same-origin frames are counted, not entered. Read-only (R6.3) |
 | `menu_list` | the items of one menu, read on its own without opening it: disabled state, submenu and mark, the shortcut spelled as `press_key` takes it (macOS, R1.6) |

@@ -330,6 +330,7 @@ pub fn capability_kind(req: &Capability) -> Option<&'static str> {
         Capability::Browser { op: BrowserOp::OpenTab { .. }, .. } => Some("browser_open_tab"),
         Capability::Browser { op: BrowserOp::SelectTab { .. }, .. } => Some("browser_select_tab"),
         Capability::Browser { op: BrowserOp::Navigate { .. }, .. } => Some("browser_navigate"),
+        Capability::Browser { op: BrowserOp::HandleDialog { .. }, .. } => Some("browser_handle_dialog"),
         _ => None,
     }
 }
@@ -570,6 +571,7 @@ pub fn describe_capability_for_person(req: &Capability, tab: Option<&str>) -> St
     match req {
         Capability::ClipboardWrite { text } => format!("replace the clipboard with {}", text_words(text, false)),
         Capability::Browser { app, op: crate::BrowserOp::SelectTab { tab: id, show } } => format!("take over browser tab {id} in {}{}: {}", shown(app), if *show { "" } else { " without showing it (it stays where it is and the page is driven in the background, while you may be looking at it)" }, tab.unwrap_or("what it shows is not known here")),
+        Capability::Browser { app, op: crate::BrowserOp::HandleDialog { id, accept, .. } } => format!("{} the JavaScript dialog {id} that the tab deskhand is working in in {} is showing (browser_dialog says what it asks; accepting a question can submit, delete or leave a page)", if *accept { "accept" } else { "dismiss" }, app_words(app)),
         Capability::Browser { app, op } => format!("{} in {}", op.describe(), app_words(app)),
         Capability::Zoom { app, x, y, w, h, .. } => format!("take a close-up picture of the region ({x}, {y}) {w}x{h} of {}'s window (what is on screen there, passwords it shows included)", app_words(app)),
         other => other.describe(),
