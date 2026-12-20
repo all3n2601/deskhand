@@ -571,7 +571,7 @@
     } else if (el.tagName === "TEXTAREA" || isEditable(el)) {
       kind = "multiline";
       if (el.form) { const b = defaultButton(el.form); if (b) submit = nameOf(b) || clean(b.textContent); }
-    } else if (["BUTTON", "A", "SUMMARY"].includes(el.tagName) || WIDGET_ROLES.includes(role) || ["button", "submit", "reset", "image", "checkbox", "radio"].includes(inputType) || el.tagName === "LABEL" || (el.hasAttribute("tabindex") && !el.matches("input, select, textarea"))) {
+    } else if (["BUTTON", "A", "SUMMARY"].includes(el.tagName) || WIDGET_ROLES.includes(role) || ["button", "submit", "reset", "image"].includes(inputType) || el.tagName === "LABEL" || (el.hasAttribute("tabindex") && !el.matches("input, select, textarea"))) {
       kind = "button";
       submit = nameOf(el) || clean(el.textContent);
     } else if (el.form) {
