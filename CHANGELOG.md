@@ -7,6 +7,7 @@ No version has been tagged yet: every crate is still `0.0.1` and the wire protoc
 ## [Unreleased]
 
 ### Fixed
+- `--compat` browser tools with `return_state` read the page the action led to, not the one it left: the tab list now says which tab is still loading (`[loading]`, `TabInfo.loading`; the extension reports the browser's tab status) and the read waits for it, up to 8 s. Before, a click that navigated returned a snapshot of the old page.
 - A refused picture now says Screen Recording, not Accessibility: `screenshot` and `zoom` answered `permission_denied` with the Accessibility text (so a person without Screen Recording was sent to the wrong pane); they now say Screen Recording, the pane, `deskhand doctor --fix` and to restart the app, as `ocr` already did. `read_tree`'s note when an empty tree could not be read from its picture says the same instead of a bare code. `doctor`'s screen recording line says what it is for (screenshot, zoom and ocr) and that nothing else needs it, and the quick start table lists all of them. No wire or tool change.
 
 ### Added

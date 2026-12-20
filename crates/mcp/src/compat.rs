@@ -626,6 +626,8 @@ fn bracket_ids(text: &str) -> String {
 struct TabRow {
     id: i64,
     current: bool,
+    /// The browser says the page is still loading.
+    loading: bool,
     /// `Some(true)` the session opened it, `Some(false)` it took it over, `None` it is not its own.
     opened: Option<bool>,
 }
@@ -635,12 +637,13 @@ fn tab_row(line: &str) -> Option<TabRow> {
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     let id = digits.parse().ok()?;
     rest = &rest[digits.len()..];
-    let mut row = TabRow { id, current: false, opened: None };
+    let mut row = TabRow { id, current: false, loading: false, opened: None };
     while let Some(after) = rest.strip_prefix(" [") {
         let Some((tag, tail)) = after.split_once(']') else { break };
         match tag {
             "active" => {}
             "current" => row.current = true,
+            "loading" => row.loading = true,
             "yours: you opened it" => row.opened = Some(true),
             "yours: you took it over" => row.opened = Some(false),
             _ => break,
@@ -710,10 +713,29 @@ fn expect_label<B: Backend>(b: &mut B, app: &str, id: &str, a: &Value) -> Result
     }
 }
 
+/// How long an action's `return_state` waits for a navigation the action started: it must see the page the action led
+/// to, not the one it left. A click's navigation begins a moment after the click returns, so wait that moment first.
+const NAV_START: std::time::Duration = std::time::Duration::from_millis(250);
+const NAV_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+const NAV_LIMIT: std::time::Duration = std::time::Duration::from_secs(8);
+
+fn wait_loaded<B: Backend>(b: &mut B, app: &str) {
+    std::thread::sleep(NAV_START);
+    let started = std::time::Instant::now();
+    while started.elapsed() < NAV_LIMIT {
+        // an unreadable tab list is not a reason to wait: the read after this says what is wrong
+        match tab_rows(b, app) {
+            Ok(rows) if rows.iter().any(|r| r.current && r.loading) => std::thread::sleep(NAV_POLL),
+            _ => return,
+        }
+    }
+}
+
 fn browser_state<B: Backend>(b: &mut B, app: &str, mut r: ToolResult) -> ToolResult {
     if r.is_error {
         return r;
     }
+    wait_loaded(b, app);
     let _ = native(b, "wait_for", json!({"app": app, "condition": "idle", "quiet_ms": 300, "timeout_seconds": 3}));
     let after = native(b, "read_tree", json!({"app": app}));
     r.text = if after.is_error { format!("{}\n\n(the action worked, but reading the page afterwards failed: {})", r.text, after.text) } else { format!("{}\n\n{}", r.text, bracket_ids(&after.text)) };
