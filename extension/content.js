@@ -322,15 +322,46 @@
     return { ok: { before, after, verified: after === String(desired), kind: type } };
   }
 
-  async function selectOption(el, want) {
-    if (el.multiple) return { err: "unsupported" };
-    const norm = (t) => clean(t);
-    let hits = [...el.options].filter((o) => norm(o.label || o.textContent) === norm(want));
+  // The option `want` names: the one whose label is it, else the one whose value is. Exactly one, and not disabled.
+  function pickOption(el, want) {
+    let hits = [...el.options].filter((o) => clean(o.label || o.textContent) === clean(want));
     if (hits.length === 0) hits = [...el.options].filter((o) => o.value === want);
     if (hits.length !== 1) return { err: "invalid_input" }; // no such option, or more than one by that name
-    const opt = hits[0];
-    if (opt.disabled) return { err: "unsupported" };
-    const label = () => norm(el.selectedOptions?.[0]?.label || el.selectedOptions?.[0]?.textContent);
+    if (hits[0].disabled) return { err: "unsupported" };
+    return { opt: hits[0] };
+  }
+
+  const chosenLabels = (el) => [...el.selectedOptions].map((o) => clean(o.label || o.textContent));
+
+  // A multiple select takes its options as a JSON list of strings (the engine's value is one string), or one name that
+  // is not a list: it ends up with exactly those chosen and the rest not.
+  async function selectMany(el, want) {
+    let list = [want];
+    try { const j = JSON.parse(want); if (Array.isArray(j)) list = j; } catch (_) { /* one name */ }
+    if (list.length === 0 || list.length > 100 || !list.every((x) => typeof x === "string")) return { err: "invalid_input" };
+    const chosen = new Set();
+    for (const w of list) {
+      const r = pickOption(el, w);
+      if (r.err) return r;
+      if (chosen.has(r.opt)) return { err: "invalid_input" }; // two names for one option
+      chosen.add(r.opt);
+    }
+    const before = chosenLabels(el).join(", ");
+    for (const o of el.options) o.selected = chosen.has(o);
+    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    await sleep(SETTLE_MS);
+    const now = new Set([...el.selectedOptions]);
+    const verified = now.size === chosen.size && [...chosen].every((o) => now.has(o));
+    return { ok: { before, after: chosenLabels(el).join(", "), verified, kind: "multiple select" } };
+  }
+
+  async function selectOption(el, want) {
+    if (el.multiple) return selectMany(el, want);
+    const r = pickOption(el, want);
+    if (r.err) return r;
+    const opt = r.opt;
+    const label = () => chosenLabels(el)[0] ?? "";
     const before = label();
     opt.selected = true;
     el.selectedIndex = opt.index;
@@ -462,7 +493,7 @@
     if (tag === "SELECT") {
       f.kind = "select";
       f.value = cutTo(clean(el.selectedOptions?.[0]?.label || el.selectedOptions?.[0]?.textContent), 120);
-      if (el.multiple) { f.multiple = true; f.unsupported = "multiple select: not filled"; }
+      if (el.multiple) { f.multiple = true; f.value = cutTo(chosenLabels(el).join(", "), 500); }
       f.options = [...el.options].slice(0, MAX_OPTIONS).map((o) => {
         const x = { value: cutTo(o.value, 120), label: cutTo(clean(o.label || o.textContent), 120) };
         if (o.selected) x.selected = true;

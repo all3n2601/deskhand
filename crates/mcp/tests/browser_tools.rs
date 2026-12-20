@@ -328,3 +328,20 @@ fn browser_form_snapshot_lists_the_fields_by_name_and_never_a_secret_value() {
     let r = tool(&mut b, "browser_fill", json!({"app": "Chrome", "id": used, "text": "Bob"}));
     assert!(!r.is_error, "a field's name from the list is an id browser_fill takes: {}", r.text);
 }
+
+#[test]
+fn select_option_takes_one_name_or_a_list_for_a_multiple_select() {
+    let (mut b, seen) = backend();
+    let r = tool(&mut b, "browser_select_option", json!({"app": "Chrome", "id": "0.0", "option": "Pro"}));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(matches!(seen.borrow().actions.last().unwrap(), Action::SetValue(_, v) if v == "Pro"));
+    let r = tool(&mut b, "browser_select_option", json!({"app": "Chrome", "id": "0.0", "options": ["A \"b\"", "C"]}));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(matches!(seen.borrow().actions.last().unwrap(), Action::SetValue(_, v) if v == "[\"A \\\"b\\\"\",\"C\"]"), "{:?}", seen.borrow().actions.last());
+    let n = seen.borrow().actions.len();
+    for bad in [json!({"app": "Chrome", "id": "0.0"}), json!({"app": "Chrome", "id": "0.0", "option": "a", "options": ["b"]}), json!({"app": "Chrome", "id": "0.0", "options": []}), json!({"app": "Chrome", "id": "0.0", "options": (0..101).map(|i| i.to_string()).collect::<Vec<_>>()}), json!({"app": "Chrome", "id": "0.0", "options": [1]})] {
+        let r = tool(&mut b, "browser_select_option", bad.clone());
+        assert!(r.is_error, "{bad}: {}", r.text);
+    }
+    assert_eq!(seen.borrow().actions.len(), n, "a refused call does nothing");
+}
