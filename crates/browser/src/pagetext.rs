@@ -8,6 +8,20 @@ pub const MAX_CHARS: usize = 200_000;
 /// How many links `include_links` may add (the extension reads at most this many too).
 pub const MAX_LINKS: usize = 150;
 
+/// A character a person cannot see on a page but a model reads: format and bidi controls, zero-width characters,
+/// the "tag" block (U+E0000..E007F, which can spell out hidden instructions), private use, and control characters
+/// other than the line break. They are dropped from the page's words, never passed on.
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{e000}'..='\u{f8ff}' | '\u{e0000}'..='\u{e0fff}' | '\u{f0000}'..='\u{10ffff}')
+        || (c.is_control() && c != '\n')
+}
+
+/// The page's words without the characters a person cannot see (see `invisible`).
+pub fn clean(text: &str) -> String { text.chars().filter(|c| !invisible(*c)).collect() }
+
+/// The query as the page's lines are written: no invisible characters, runs of white space made one space.
+pub fn clean_query(q: &str) -> String { clean(q).split_whitespace().collect::<Vec<_>>().join(" ") }
+
 pub struct Page {
     /// What to show.
     pub text: String,
@@ -64,8 +78,10 @@ pub fn slice(text: &str, offset: usize, chars: usize) -> Page {
 /// The page's lines, narrowed by `query` if given, then one page of them.
 pub fn select(full: &str, offset: usize, max_chars: Option<usize>, query: Option<&str>) -> Page {
     let chars = max_chars.unwrap_or(DEFAULT_CHARS).clamp(1, MAX_CHARS);
-    match query.filter(|q| !q.is_empty()) {
-        Some(q) => slice(&filter_lines(full, q), offset, chars),
+    // the page's lines are written with single spaces and no invisible characters, so the query must be too
+    let q = query.map(clean_query).filter(|q| !q.is_empty());
+    match q {
+        Some(q) => slice(&filter_lines(full, &q), offset, chars),
         None => slice(full, offset, chars),
     }
 }
@@ -90,6 +106,22 @@ mod tests {
         assert_eq!(f, "## Support\nemail us\nphone us\n");
         let f = filter_lines("a\nx1\nb\nc\nd\ne\nx2\nf", "x");
         assert_eq!(f, "a\nx1\nb\n...\ne\nx2\nf\n");
+    }
+
+    #[test]
+    fn what_a_person_cannot_see_is_dropped_from_the_pages_words() {
+        // bidi override, zero-width space, a "tag" spelling hidden letters, a bell, a private-use character
+        let sneaky = "hello\u{202e}dlrow\u{200b} \u{e0049}\u{e0067}\u{e006e}ore\u{7}\u{e001}!";
+        assert_eq!(clean(sneaky), "hellodlrow ore!");
+        assert_eq!(clean("two\nlines\there"), "two\nlineshere", "a tab is a control character too (the page's own spacing was collapsed before)");
+        assert_eq!(clean("plain ascii, ünïcode and 日本語"), "plain ascii, ünïcode and 日本語");
+    }
+
+    #[test]
+    fn a_query_is_matched_the_way_the_page_was_written() {
+        assert_eq!(clean_query("  pro \n  plan\u{200b} "), "pro plan");
+        let p = select("a\nthe pro plan\nb", 0, None, Some("pro   plan"));
+        assert!(p.text.contains("the pro plan"), "{}", p.text);
     }
 
     #[test]
