@@ -38,8 +38,9 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 |---|---|---|---|---|
 | `browser_open_tab` | yes | have | `browser_open_tab`: a tab in a window of its own (not focused), address checked before and after redirects, closed when the agent disconnects (extension) | R6.1 |
 | `browser_list_tabs` | yes | have | ours is `browser_tabs`: id, title, address, active, yours; forbidden tabs by id only | R6.1 |
-| `browser_use_tab` | yes | missing |  | R6.1 |
-| `browser_release_tab` | yes | missing |  | R6.1 |
+| `browser_use_tab` | yes | have | `browser_select_tab` with `show` false: takes the tab over and leaves it where it is (not shown, not moved, not reloaded); forbidden sites refused | R6.1 |
+| `browser_release_tab` | yes | have | `browser_release_tab`: a tab the agent opened or took over stays open and is no longer the agent's | R6.1 |
+| `browser_preserve_tab` | yes | have | `browser_release_tab` on any tab of the agent's: it stays open (in the window it was opened in) and the agent loses it; under `--compat` the address is given back without query, fragment or credentials | R6.1 |
 | `browser_select_tab` | yes | have | `browser_select_tab`: shows the tab and takes it over (released, not closed, at disconnect); forbidden sites refused | R6.1 |
 | `browser_close_tab` | yes | have | `browser_close_tab`: only tabs the agent opened or took over | R6.1 |
 | `browser_snapshot` | yes | partial | `read_tree` on the current Chrome page (under `--compat`, only the controls with title and address, paged, as the old tool) | R6.2 |

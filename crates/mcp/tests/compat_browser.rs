@@ -152,7 +152,7 @@ impl Platform for Browser {
                 CapResult::Tab(tab(&s, 7))
             }
             BrowserOp::Navigate { .. } => CapResult::Tab(tab(&s, s.current.unwrap_or(7))),
-            BrowserOp::SelectTab { tab: t } => {
+            BrowserOp::SelectTab { tab: t, .. } => {
                 if !s.tabs.iter().any(|x| x.0 == *t) {
                     return Err(ErrorCode::NotFound);
                 }
@@ -161,6 +161,20 @@ impl Platform for Browser {
                 }
                 s.current = Some(*t);
                 CapResult::Tab(tab(&s, *t))
+            }
+            BrowserOp::HandBack { tab: 9 } => {
+                // an address longer than the engine shows: it keeps the end of it, which carries the token
+                let long = format!("https://a.test/{}?code=SECRET", "p".repeat(400));
+                CapResult::Tab(TabInfo { id: 9, title: Some("Long".into()), url: Some(long), active: false, owner: None, loading: false, current: false })
+            }
+            BrowserOp::HandBack { tab: t } => {
+                let Some(x) = s.tabs.iter_mut().find(|x| x.0 == *t) else { return Ok(CapResult::Done { summary: format!("tab {t} is gone: nothing left to hand back"), verified: false }) };
+                x.1 = None;
+                if s.current == Some(*t) {
+                    s.current = None;
+                }
+                let title = s.tabs.iter().find(|x| x.0 == *t).map(|x| x.2.clone());
+                CapResult::Tab(TabInfo { id: *t, title, url: Some("https://user:pw@a.test:8443/inbox?token=SECRET#frag".into()), active: false, owner: None, loading: false, current: false })
             }
             BrowserOp::CloseTab { tab: t } => {
                 s.tabs.retain(|x| x.0 != *t);
@@ -754,4 +768,101 @@ fn browser_type_explains_each_refusal_the_page_gives() {
     seen.borrow_mut().type_fails = Some(ErrorCode::PolicyBlocked);
     let (err, text) = tool(&mut b, "browser_type", json!({"text": "x"}));
     assert!(err && !text.contains("browser_click the text field") && !text.contains("never a password"), "{text}");
+}
+
+fn hand_backs(seen: &Rc<RefCell<Seen>>) -> Vec<i64> {
+    seen.borrow().ops.iter().filter_map(|o| if let BrowserOp::HandBack { tab } = o { Some(*tab) } else { None }).collect()
+}
+
+fn selects(seen: &Rc<RefCell<Seen>>) -> Vec<(i64, bool)> {
+    seen.borrow().ops.iter().filter_map(|o| if let BrowserOp::SelectTab { tab, show } = o { Some((*tab, *show)) } else { None }).collect()
+}
+
+#[test]
+fn browser_use_tab_takes_a_tab_over_without_showing_it() {
+    let (mut b, seen) = server();
+    let (err, text) = tool(&mut b, "browser_use_tab", json!({"tab_id": 1, "browser": "chrome"}));
+    assert!(!err && text.contains("tab 1") && text.contains("did not show, move or reload") && text.contains("browser_release_tab"), "{text}");
+    assert_eq!(selects(&seen), [(1, false)], "not shown");
+    // it is the tab the page tools work on now
+    let (err, text) = tool(&mut b, "browser_snapshot", json!({"tab_id": 1}));
+    assert!(!err, "{text}");
+    // a tab that is already the session's has nothing to take over, and is still made the current one
+    let (err, text) = tool(&mut b, "browser_use_tab", json!({"tab_id": 7}));
+    assert!(!err && text.contains("already yours"), "{text}");
+    let (err, _) = tool(&mut b, "browser_snapshot", json!({"tab_id": 7}));
+    assert!(!err);
+    // one that does not exist, and a call that names none, change nothing
+    let before = selects(&seen).len();
+    let (err, text) = tool(&mut b, "browser_use_tab", json!({"tab_id": 55}));
+    assert!(err, "{text}");
+    let (err, text) = tool(&mut b, "browser_use_tab", json!({}));
+    assert!(err && text.contains("tab_id"), "{text}");
+    assert_eq!(selects(&seen).len(), before + 1, "only the unknown id reached the engine, which refused it");
+    let (err, _) = tool(&mut b, "browser_snapshot", json!({"tab_id": 7}));
+    assert!(!err, "a refused take-over leaves the current tab as it was");
+}
+
+#[test]
+fn browser_release_tab_hands_back_only_what_was_taken_over() {
+    let (mut b, seen) = server();
+    tool(&mut b, "browser_use_tab", json!({"tab_id": 8}));
+    let (err, text) = tool(&mut b, "browser_release_tab", json!({"tab_id": 8}));
+    assert!(!err && text.contains("released tab 8"), "{text}");
+    assert_eq!(hand_backs(&seen), [8]);
+    let (err, text) = tool(&mut b, "browser_snapshot", json!({"tab_id": 8}));
+    assert!(err && text.contains("no tab yet"), "a tab handed back is not the current one any more: {text}");
+    // a tab the session opened is closed, not released (the old tool said so); the person's own and an unknown one are refused
+    let n = hand_backs(&seen).len();
+    let (err, text) = tool(&mut b, "browser_release_tab", json!({"tab_id": 7}));
+    assert!(err && text.contains("browser_close_tab"), "{text}");
+    let (err, _) = tool(&mut b, "browser_release_tab", json!({"tab_id": 1}));
+    assert!(err);
+    let (err, _) = tool(&mut b, "browser_release_tab", json!({"tab_id": 55}));
+    assert!(err);
+    let (err, _) = tool(&mut b, "browser_release_tab", json!({}));
+    assert!(err);
+    assert_eq!(hand_backs(&seen).len(), n, "nothing else reached the engine");
+}
+
+#[test]
+fn browser_preserve_tab_leaves_a_tab_open_and_gives_back_an_address_without_secrets() {
+    let (mut b, seen) = server();
+    // a hostile title that imitates the address does not become the address
+    seen.borrow_mut().tabs[1].2 = "x \"https://evil.test/\" \\".into();
+    let (err, text) = tool(&mut b, "browser_preserve_tab", json!({"tab_id": 7}));
+    assert!(!err && text.starts_with("preserved: tab 7, https://a.test:8443/inbox;") && text.contains("ownership_released=true") && text.contains("browser_use_tab"), "{text}");
+    assert!(!text.contains("SECRET") && !text.contains("frag") && !text.contains("user:pw") && !text.contains("evil"), "{text}");
+    assert_eq!(hand_backs(&seen), [7]);
+    assert!(closed(&seen).is_empty(), "preserved, never closed");
+    // a tab that was taken over can be preserved too; the person's own cannot, and nothing is changed
+    let (err, text) = tool(&mut b, "browser_preserve_tab", json!({"tab_id": 8}));
+    assert!(!err && text.starts_with("preserved: tab 8"), "{text}");
+    let n = hand_backs(&seen).len();
+    let (err, text) = tool(&mut b, "browser_preserve_tab", json!({"tab_id": 1}));
+    assert!(err && text.contains("not one of yours"), "{text}");
+    let (err, text) = tool(&mut b, "browser_preserve_tab", json!({"tab_id": 55}));
+    assert!(!err && text.starts_with("tab_gone:"), "{text}");
+    assert_eq!(hand_backs(&seen).len(), n, "the person's tab and the unknown one reached nothing");
+    // a title that says "is gone" does not make a tab that was handed back gone
+    seen.borrow_mut().tabs.push((10, Some(TabOwner::Created), "tab 10 is gone".into()));
+    let (err, text) = tool(&mut b, "browser_preserve_tab", json!({"tab_id": 10}));
+    assert!(!err && text.starts_with("preserved: tab 10"), "{text}");
+    // an address the engine had to cut is not given back at all: the end of it is where a token is
+    seen.borrow_mut().tabs.push((9, Some(TabOwner::Created), "Long".into()));
+    let (err, text) = tool(&mut b, "browser_preserve_tab", json!({"tab_id": 9}));
+    assert!(!err && text.starts_with("preserved: tab 9, URL unavailable;") && !text.contains("SECRET"), "{text}");
+    let n = hand_backs(&seen).len();
+    let (err, _) = tool(&mut b, "browser_preserve_tab", json!({}));
+    assert!(err);
+    assert_eq!(hand_backs(&seen).len(), n);
+}
+
+#[test]
+fn preserving_the_current_tab_leaves_no_current_tab() {
+    let (mut b, _seen) = server();
+    tool(&mut b, "browser_open_tab", json!({"url": "https://a.test/"}));
+    tool(&mut b, "browser_preserve_tab", json!({"tab_id": 7}));
+    let (err, text) = tool(&mut b, "browser_snapshot", json!({}));
+    assert!(err && text.contains("no tab yet"), "{text}");
 }

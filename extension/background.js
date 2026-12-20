@@ -192,7 +192,9 @@ async function tabCommand(msg) {
     case "select": {
       const t = await api.tabs.get(msg.tab);
       if (typeof msg.expect_url === "string" && t.url !== msg.expect_url) return { err: "not_found" }; // moved since the daemon looked
-      await api.tabs.update(msg.tab, { active: true }); // shows the tab in its window; the window is not brought to the front
+      // shows the tab in its window (the window is not brought to the front), unless the daemon said to leave it where
+      // it is: then the person's view is untouched and the page is driven in the background
+      if (msg.show !== false) await api.tabs.update(msg.tab, { active: true });
       if (!created.has(msg.tab)) adopted.add(msg.tab);
       return { ok: await landed(msg.tab, false) };
     }

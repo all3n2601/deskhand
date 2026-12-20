@@ -16,15 +16,19 @@ pub enum BrowserOp {
     Tabs,
     /// A new background tab at `url`, tracked as the agent's. It becomes the tab `read_tree` reads.
     OpenTab { url: String },
-    /// Make `tab` the one the agent works on: show it in its window and take it over (an "adopted" tab,
-    /// released, never closed, when the agent goes away). Refused for a tab on a forbidden site.
-    SelectTab { tab: i64 },
+    /// Make `tab` the one the agent works on and take it over (an "adopted" tab, released, never closed, when the
+    /// agent goes away). `show` (the default) also shows it in its window; without it the tab stays exactly where it
+    /// is, as the person left it, and cannot be photographed until they show it. Refused for a tab on a forbidden site.
+    SelectTab { tab: i64, #[serde(default = "yes", skip_serializing_if = "is_true")] show: bool },
     /// Close a tab the agent opened or adopted. Any other tab is refused.
     CloseTab { tab: i64 },
     /// Let go of a tab when the agent goes away: one the agent opened is closed, one it adopted is left
     /// open and no longer the agent's. Sent by the daemon when a session ends, without waiting for the
     /// browser; not offered to the model.
     ReleaseTab { tab: i64 },
+    /// Hand a tab the agent opened or took over back to the person: it stays open, as it is, and is no longer the
+    /// agent's (nothing is closed when the agent goes away). Any other tab is refused.
+    HandBack { tab: i64 },
     /// Go to `url` in an agent tab (`tab`, else the current one). The address is checked before, and the
     /// address the browser ends up at (after redirects) is checked again.
     Navigate { url: String, #[serde(default, skip_serializing_if = "Option::is_none")] tab: Option<i64> },
@@ -60,9 +64,11 @@ impl BrowserOp {
         match self {
             BrowserOp::Tabs => "tabs".into(),
             BrowserOp::OpenTab { url } => format!("open_tab {}", origin_for_log(url)),
-            BrowserOp::SelectTab { tab } => format!("select_tab {tab}"),
+            BrowserOp::SelectTab { tab, show: true } => format!("select_tab {tab}"),
+            BrowserOp::SelectTab { tab, show: false } => format!("select_tab {tab} (not shown)"),
             BrowserOp::CloseTab { tab } => format!("close_tab {tab}"),
             BrowserOp::ReleaseTab { tab } => format!("release_tab {tab}"),
+            BrowserOp::HandBack { tab } => format!("hand_back_tab {tab}"),
             BrowserOp::Navigate { url, tab } => match tab {
                 Some(t) => format!("navigate {t} {}", origin_for_log(url)),
                 None => format!("navigate {}", origin_for_log(url)),
@@ -193,7 +199,7 @@ mod tests {
         assert!(!BrowserOp::Screenshot { max_side: None }.is_write());
         assert!(!BrowserOp::ReadText { offset: 0, max_chars: None, query: None, include_links: false }.is_write());
         assert!(!BrowserOp::FormSnapshot.is_write());
-        for op in [BrowserOp::OpenTab { url: "https://a.test/".into() }, BrowserOp::SelectTab { tab: 1 }, BrowserOp::CloseTab { tab: 1 }, BrowserOp::ReleaseTab { tab: 1 }, BrowserOp::Navigate { url: "https://a.test/".into(), tab: None }] {
+        for op in [BrowserOp::OpenTab { url: "https://a.test/".into() }, BrowserOp::SelectTab { tab: 1, show: true }, BrowserOp::HandBack { tab: 1 }, BrowserOp::CloseTab { tab: 1 }, BrowserOp::ReleaseTab { tab: 1 }, BrowserOp::Navigate { url: "https://a.test/".into(), tab: None }] {
             assert!(op.is_write(), "{op:?}");
         }
     }

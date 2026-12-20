@@ -569,7 +569,7 @@ pub fn describe_for_person(app: &str, action: &Action, c: &Ctx) -> String {
 pub fn describe_capability_for_person(req: &Capability, tab: Option<&str>) -> String {
     match req {
         Capability::ClipboardWrite { text } => format!("replace the clipboard with {}", text_words(text, false)),
-        Capability::Browser { app, op: crate::BrowserOp::SelectTab { tab: id } } => format!("take over browser tab {id} in {}: {}", shown(app), tab.unwrap_or("what it shows is not known here")),
+        Capability::Browser { app, op: crate::BrowserOp::SelectTab { tab: id, show } } => format!("take over browser tab {id} in {}{}: {}", shown(app), if *show { "" } else { " without showing it (it stays where it is and the page is driven in the background, while you may be looking at it)" }, tab.unwrap_or("what it shows is not known here")),
         Capability::Browser { app, op } => format!("{} in {}", op.describe(), app_words(app)),
         Capability::Zoom { app, x, y, w, h, .. } => format!("take a close-up picture of the region ({x}, {y}) {w}x{h} of {}'s window (what is on screen there, passwords it shows included)", app_words(app)),
         other => other.describe(),

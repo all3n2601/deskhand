@@ -571,7 +571,7 @@ impl<P: Platform> Hub<P> {
             (crate::BrowserOp::OpenTab { .. } | crate::BrowserOp::SelectTab { .. }, Some(crate::CapResult::Tab(t))) if t.owner.is_some() => {
                 if !mine.iter().any(|(a, id)| a == app && *id == t.id) { mine.push((app.clone(), t.id)); }
             }
-            (crate::BrowserOp::CloseTab { tab } | crate::BrowserOp::ReleaseTab { tab }, _) => mine.retain(|(a, id)| !(a == app && id == tab)),
+            (crate::BrowserOp::CloseTab { tab } | crate::BrowserOp::ReleaseTab { tab } | crate::BrowserOp::HandBack { tab }, _) => mine.retain(|(a, id)| !(a == app && id == tab)),
             _ => {}
         }
     }

@@ -367,7 +367,7 @@ fn the_clipboard_and_the_browser_are_held_too() {
 
     let open = |url: &str| Capability::Browser { app: "App".into(), op: BrowserOp::OpenTab { url: url.into() } };
     let nav = |url: &str| Capability::Browser { app: "App".into(), op: BrowserOp::Navigate { url: url.into(), tab: None } };
-    for c in [open("https://bank.example/login"), open("https://www.Bank.Example./x"), nav("https://sub.bank.example/"), open("javascript:alert(1)"), Capability::Browser { app: "App".into(), op: BrowserOp::SelectTab { tab: 3 } }] {
+    for c in [open("https://bank.example/login"), open("https://www.Bank.Example./x"), nav("https://sub.bank.example/"), open("javascript:alert(1)"), Capability::Browser { app: "App".into(), op: BrowserOp::SelectTab { tab: 3, show: true } }] {
         let mut lone = Engine::new(mail(), asks(AskRules { sites: vec!["bank.example".into()], ..Default::default() }));
         assert_eq!(lone.capability(&c).unwrap_err(), ErrorCode::ApprovalDenied, "{c:?}: held (no approver here, so refused outright)");
     }
@@ -697,10 +697,35 @@ impl Platform for Tabbed {
 }
 
 #[test]
+fn taking_a_tab_over_without_showing_it_says_so_and_is_a_different_request() {
+    let p = Tabbed(mail(), std::cell::RefCell::new("Bank login".into()));
+    let mut e = Engine::new(p, asks(AskRules { sites: vec!["bank.example".into()], ..Default::default() })).with_approver(true);
+    let (shown, quiet) = (Capability::Browser { app: "App".into(), op: BrowserOp::SelectTab { tab: 3, show: true } }, Capability::Browser { app: "App".into(), op: BrowserOp::SelectTab { tab: 3, show: false } });
+    assert_eq!(e.capability(&quiet).unwrap_err(), ErrorCode::ApprovalRequired);
+    let n = e.take_approval_notice().unwrap();
+    assert!(n.summary.contains("without showing it") && n.summary.contains("Bank login") && n.summary.contains("bank.example"), "{}", n.summary);
+    e.decide_approval(&n.id, true, "approver-1").unwrap();
+    // what was approved was the quiet take-over: showing the tab is another request, and the other way round
+    assert_eq!(e.capability(&shown).unwrap_err(), ErrorCode::ApprovalRequired);
+    assert!(!e.take_approval_notice().unwrap().summary.contains("without showing"));
+    assert_ne!(e.capability(&quiet).unwrap_err(), ErrorCode::ApprovalRequired, "the approved one goes through (to the platform, which refuses here)");
+}
+
+#[test]
+fn handing_a_tab_back_is_never_held_by_a_stop_or_a_budget_but_closing_one_is() {
+    let mut e = Engine::new(Tabbed(mail(), std::cell::RefCell::new("T".into())), Policy::deny(vec![]));
+    e.stop();
+    let hand = Capability::Browser { app: "App".into(), op: BrowserOp::HandBack { tab: 3 } };
+    let close = Capability::Browser { app: "App".into(), op: BrowserOp::CloseTab { tab: 3 } };
+    assert_eq!(e.capability(&close).unwrap_err(), ErrorCode::Stopped);
+    assert_ne!(e.capability(&hand).unwrap_err(), ErrorCode::Stopped, "it only gives up what the agent had");
+}
+
+#[test]
 fn selecting_a_tab_names_the_tab_and_binds_the_approval_to_it() {
     let p = Tabbed(mail(), std::cell::RefCell::new("Bank login".into()));
     let mut e = Engine::new(p, asks(AskRules { sites: vec!["bank.example".into()], ..Default::default() })).with_approver(true);
-    let sel = Capability::Browser { app: "App".into(), op: BrowserOp::SelectTab { tab: 3 } };
+    let sel = Capability::Browser { app: "App".into(), op: BrowserOp::SelectTab { tab: 3, show: true } };
     assert_eq!(e.capability(&sel).unwrap_err(), ErrorCode::ApprovalRequired);
     let n = e.take_approval_notice().unwrap();
     assert!(n.summary.contains("Bank login") && n.summary.contains("bank.example") && !n.summary.contains("token"), "{}", n.summary);
