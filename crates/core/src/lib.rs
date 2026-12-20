@@ -69,7 +69,7 @@ pub use fake::FakeQuit;
 pub use zoom::ZoomRect;
 pub use clip::{clip_for_children, off_screen};
 pub use audit::{AuditRecord, AuditSink, MemoryLog, NewEntry};
-pub use browser::{origin_for_log, BrowserOp, TabInfo, TabOwner};
+pub use browser::{origin_for_log, BrowserOp, FormField, FormOption, TabInfo, TabOwner};
 pub use budget::{Budgets, Refusal, SessionBudget, TokenBucket};
 pub use delta::{diff, Gone, Moved, TreeDelta};
 pub use clock::{Clock, ManualClock, SystemClock};

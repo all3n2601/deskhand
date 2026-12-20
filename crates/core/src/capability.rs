@@ -96,6 +96,9 @@ pub enum CapResult {
     Tabs { tabs: Vec<crate::TabInfo> },
     /// One tab, after opening, selecting or navigating it.
     Tab(crate::TabInfo),
+    /// The fields of the current tab's page (see `BrowserOp::FormSnapshot`). `truncated`: the page has more than
+    /// were listed. `frames`: embedded frames, which are not entered.
+    Form { title: String, url: String, fields: Vec<crate::FormField>, truncated: bool, frames: u32 },
     // ---- end wave2/browser ----
 }
 

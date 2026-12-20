@@ -1,6 +1,6 @@
 //! The old browser tool names under `--compat`: they work on the one tab the engine has as current, number the
 //! snapshot as the old server did, and refuse what they cannot honour instead of acting on the wrong tab.
-use deskhand_core::{Action, BrowserOp, CapResult, Capability, Engine, ElementId, ErrorCode, Image, Node, Outcome, Platform, Policy, TabInfo, TabOwner};
+use deskhand_core::{Action, BrowserOp, CapResult, Capability, Engine, ElementId, ErrorCode, FormField, FormOption, Image, Node, Outcome, Platform, Policy, TabInfo, TabOwner};
 use deskhand_mcp::{handle, Compat, Local};
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -18,6 +18,14 @@ struct Seen {
     detached: bool,
     /// Tab lists the current tab still reads as loading in (a click starts a navigation).
     loading_polls: u32,
+    /// The page has a form (see `form_fields`), and what its fields hold now.
+    form: Option<Vec<FormField>>,
+    /// After this many writes to the form, a dependent field appears.
+    reveal_after: Option<usize>,
+    /// The page the form is on.
+    form_url: String,
+    /// The nth write to the form (1 is the first) is refused by the page.
+    fail_write_at: Option<usize>,
 }
 
 impl Default for Seen {
@@ -30,27 +38,83 @@ impl Default for Seen {
             tabs: vec![(1, None, "Inbox".into()), (7, Some(TabOwner::Created), "Page".into()), (8, Some(TabOwner::Adopted), "Taken".into())],
             detached: false,
             loading_polls: 0,
+            form: None,
+            reveal_after: None,
+            form_url: "https://a.test/".into(),
+            fail_write_at: None,
         }
     }
 }
 
 struct Browser { seen: Rc<RefCell<Seen>> }
 
+fn base() -> FormField {
+    FormField { id: String::new(), kind: String::new(), name: String::new(), value: None, checked: None, option: None, group: None, options: vec![], options_cut: None, multiple: false, required: false, invalid: false, validation: None, editable: true, secret: false, unsupported: None }
+}
+
+/// A small form on tab 0 of the page: a name, a plan, an agreement, two radios, a password, a multiple select.
+/// The ids are positions in the scripted tree (see `Browser::tree`).
+fn form_fields() -> Vec<FormField> {
+    let opt = |v: &str, l: &str, sel: bool, dis: bool| FormOption { value: v.into(), label: l.into(), selected: sel, disabled: dis };
+    vec![
+        FormField { id: "0.2".into(), kind: "text".into(), name: "Name".into(), value: Some("".into()), required: true, ..base() },
+        FormField { id: "0.1".into(), kind: "select".into(), name: "Plan".into(), value: Some("Pro".into()), options: vec![opt("f", "Free", false, false), opt("pro", "Pro", true, false), opt("ent", "Enterprise", false, true)], ..base() },
+        FormField { id: "0.6".into(), kind: "checkbox".into(), name: "Agree".into(), checked: Some(false), ..base() },
+        FormField { id: "0.7".into(), kind: "radio".into(), name: "Red".into(), option: Some("Red".into()), group: Some("color".into()), checked: Some(false), ..base() },
+        FormField { id: "0.8".into(), kind: "radio".into(), name: "Blue".into(), option: Some("Blue".into()), group: Some("color".into()), checked: Some(true), ..base() },
+        FormField { id: "0.9".into(), kind: "password".into(), name: "Password".into(), secret: true, unsupported: Some("secret: ask the person to enter it".into()), ..base() },
+        FormField { id: "0.10".into(), kind: "select".into(), name: "Tags".into(), multiple: true, unsupported: Some("multiple select: not filled".into()), ..base() },
+        FormField { id: "0.11".into(), kind: "text".into(), name: "Locked".into(), value: Some("x".into()), editable: false, ..base() },
+    ]
+}
+
 impl Platform for Browser {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
-        Ok(Node::new("", "AXApplication").with_title(app).with_children(vec![Node::new("0", "AXWebArea").with_title("page").with_children(vec![
+        let mut kids = vec![
             Node::new("0.0", "AXButton").with_title("Save"),
             Node::new("0.1", "AXPopUpButton").with_title("Plan").with_value("Pro"),
             Node::new("0.2", "AXTextField").with_title("Name").with_value(""),
             Node::new("0.3", "AXLink").with_title("Delete button"),
             Node::new("0.4", "AXStaticText").with_value("Some page prose that is not a control"),
             Node::new("0.5", "AXHeading").with_title("A heading"),
-        ])]))
+        ];
+        if let Some(form) = &self.seen.borrow().form {
+            // what the form's other fields are in the tree: the ones a fill acts on
+            for f in form.iter().filter(|f| !matches!(f.id.as_str(), "0.1" | "0.2")) {
+                let role = match f.kind.as_str() { "checkbox" => "AXCheckBox", "radio" => "AXRadioButton", "select" => "AXPopUpButton", _ => "AXTextField" };
+                kids.push(Node::new(&f.id, role).with_title(&f.name));
+            }
+        }
+        Ok(Node::new("", "AXApplication").with_title(app).with_children(vec![Node::new("0", "AXWebArea").with_title("page").with_children(kids)]))
     }
     fn act(&self, _: &str, a: &Action) -> Result<Outcome, ErrorCode> {
         let mut s = self.seen.borrow_mut();
         if matches!(a, Action::Click(_)) {
             s.loading_polls = 3;
+        }
+        if let Action::SetValue(ElementId(id), text) = a {
+            let nth = s.actions.iter().filter(|x| matches!(x, Action::SetValue(..))).count() + 1;
+            if s.fail_write_at == Some(nth) {
+                s.actions.push(a.clone());
+                return Err(ErrorCode::VerifyFailed);
+            }
+            if let Some(f) = s.form.as_mut().and_then(|f| f.iter_mut().find(|f| &f.id == id)) {
+                match f.kind.as_str() {
+                    "checkbox" => f.checked = Some(text == "true"),
+                    "radio" => f.checked = Some(true),
+                    "select" => f.value = Some(text.clone()),
+                    _ => f.value = Some(text.clone()),
+                }
+                if f.kind == "radio" {
+                    let group = f.group.clone();
+                    let me = f.id.clone();
+                    for o in s.form.as_mut().unwrap().iter_mut().filter(|o| o.kind == "radio" && o.group == group && o.id != me) { o.checked = Some(false); }
+                }
+            }
+            let writes = s.actions.iter().filter(|x| matches!(x, Action::SetValue(..))).count() + 1;
+            if s.reveal_after == Some(writes) {
+                s.form.as_mut().unwrap().push(FormField { id: "0.12".into(), kind: "text".into(), name: "Company".into(), value: Some("".into()), required: true, ..base() });
+            }
         }
         s.actions.push(a.clone());
         Ok(Outcome::new("did it; effect not read back", false))
@@ -96,6 +160,7 @@ impl Platform for Browser {
                 CapResult::Done { summary: format!("closed tab {t}"), verified: false }
             }
             BrowserOp::ReadText { .. } => CapResult::Text { text: "page text of \"Page\"\n# A heading\nprose".into() },
+            BrowserOp::FormSnapshot => CapResult::Form { title: "Sign up".into(), url: s.form_url.clone(), fields: s.form.clone().unwrap_or_default(), truncated: false, frames: 0 },
             BrowserOp::Screenshot { .. } => CapResult::Image(Image { width_px: 10, height_px: 10, origin_x: 0.0, origin_y: 0.0, width_pt: 10.0, height_pt: 10.0, scale: 1.0, title: "Page".into(), png_b64: "AA==".into() }),
             _ => return Err(ErrorCode::Unsupported),
         })
@@ -230,7 +295,7 @@ fn what_cannot_be_honoured_is_refused_not_dropped() {
         let (err, text) = tool(&mut b, n, args.clone());
         assert!(err && text.starts_with("error: "), "{n} {args}: {text}");
     }
-    for n in ["browser_type", "browser_fill", "browser_press_key", "browser_form_snapshot", "browser_upload_file", "browser_handle_dialog"] {
+    for n in ["browser_type", "browser_press_key", "browser_upload_file", "browser_handle_dialog"] {
         let (err, text) = tool(&mut b, n, json!({}));
         assert!(err && text.contains("unsupported"), "{n}: {text}");
     }
@@ -391,4 +456,170 @@ fn browser_read_asks_for_the_text_and_passes_what_it_was_given() {
     seen.borrow_mut().current = None;
     let (err, text) = tool(&mut b, "browser_read", json!({}));
     assert!(err && text.contains("no longer the tab"), "{text}");
+}
+
+// ---------------------------------------------------------------- forms
+
+fn with_form() -> (Compat<Local<Browser>>, Rc<RefCell<Seen>>) {
+    let (mut b, seen) = server();
+    seen.borrow_mut().form = Some(form_fields());
+    tool(&mut b, "browser_open_tab", json!({"url": "https://a.test/"}));
+    (b, seen)
+}
+
+fn snapshot_id(text: &str) -> String {
+    text.lines().find_map(|l| l.strip_prefix("snapshot_id: ")).unwrap().to_string()
+}
+
+fn sets(seen: &Rc<RefCell<Seen>>) -> Vec<(String, String)> {
+    seen.borrow().actions.iter().filter_map(|a| if let Action::SetValue(ElementId(i), t) = a { Some((i.clone(), t.clone())) } else { None }).collect()
+}
+
+#[test]
+fn the_form_snapshot_numbers_the_fields_and_never_shows_a_secret() {
+    let (mut b, _) = with_form();
+    let (err, t) = tool(&mut b, "browser_form_snapshot", json!({"tab_id": 7}));
+    assert!(!err, "{t}");
+    assert!(t.starts_with("\"Sign up\"  [https://a.test/]\nsnapshot_id: f1\nfields: 8\n"), "{t}");
+    assert!(t.contains("  [0] text \"Name\" value=\"\" editable required\n"), "{t}");
+    assert!(t.contains("  [1] select \"Plan\" value=\"Pro\" editable options=f|Free, pro|Pro, ent|Enterprise (disabled)\n"), "{t}");
+    assert!(t.contains("  [2] checkbox \"Agree\" checked=false editable\n"), "{t}");
+    assert!(t.contains("  [3] radio \"Red\" checked=false option=\"Red\" group=\"color\" editable\n"), "{t}");
+    assert!(t.contains("  [5] password \"Password\" secret (value omitted) editable unsupported=\"secret: ask the person to enter it\"\n"), "{t}");
+    assert!(t.contains("  [6] select \"Tags\" editable multiple unsupported="), "{t}");
+    assert!(t.contains("  [7] text \"Locked\" value=\"x\" not editable\n"), "{t}");
+    assert!(!t.lines().any(|l| l.trim_start().starts_with('e')), "no engine-style ids: {t}");
+    // a second snapshot is a new one
+    let (_, t2) = tool(&mut b, "browser_form_snapshot", json!({}));
+    assert_eq!(snapshot_id(&t2), "f2");
+}
+
+#[test]
+fn a_fill_sets_each_field_through_the_engines_own_actions_and_never_submits() {
+    let (mut b, seen) = with_form();
+    let (_, snap) = tool(&mut b, "browser_form_snapshot", json!({"tab_id": 7}));
+    let id = snapshot_id(&snap);
+    let (err, t) = tool(&mut b, "browser_fill", json!({"tab_id": 7, "snapshot_id": id, "entries": [
+        {"index": 0, "value": "Ada"}, {"index": 1, "value": "free"}, {"index": 2, "value": true}, {"index": 3, "value": "Blue"}]}));
+    assert!(!err, "{t}");
+    assert!(t.starts_with("filled 4 field(s) in tab 7; values retained; no validation errors; form was not submitted"), "{t}");
+    // the radio named by its option is the one chosen, whichever radio of the group the index pointed at
+    assert_eq!(sets(&seen), [("0.2".into(), "Ada".into()), ("0.1".into(), "Free".into()), ("0.6".into(), "true".into()), ("0.8".into(), "true".into())]);
+    assert!(!seen.borrow().actions.iter().any(|a| matches!(a, Action::Key(_) | Action::Click(_))), "nothing was pressed: {:?}", seen.borrow().actions);
+    // the same snapshot can be used again while the page's fields are the same ones
+    let (err, t) = tool(&mut b, "browser_fill", json!({"tab_id": 7, "snapshot_id": id, "entries": [{"index": 0, "value": "Bob"}]}));
+    assert!(!err, "{t}");
+}
+
+#[test]
+fn a_plan_that_cannot_be_carried_out_is_refused_before_anything_changes() {
+    let (mut b, seen) = with_form();
+    let (_, snap) = tool(&mut b, "browser_form_snapshot", json!({"tab_id": 7}));
+    let id = snapshot_id(&snap);
+    for (entries, why) in [
+        (json!([{"index": 0, "value": "ok"}, {"index": 5, "value": "hunter2"}]), "secret"),
+        (json!([{"index": 0, "value": "ok"}, {"index": 7, "value": "x"}]), "read-only or disabled"),
+        (json!([{"index": 0, "value": "ok"}, {"index": 6, "value": "x"}]), "multiple select"),
+        (json!([{"index": 0, "value": "ok"}, {"index": 2, "value": "yes"}]), "true or false"),
+        (json!([{"index": 0, "value": "ok"}, {"index": 0, "value": "again"}]), "duplicate index 0"),
+        (json!([{"index": 0, "value": "ok"}, {"index": 99, "value": "x"}]), "not in this snapshot"),
+        (json!([{"index": 0, "value": "ok"}, {"index": 1, "value": "Gold"}]), "not one of the options"),
+        (json!([{"index": 0, "value": "ok"}, {"index": 1, "value": "Enterprise"}]), "disabled"),
+        (json!([{"index": 0, "value": "ok"}, {"index": 3, "value": false}]), "choose another"),
+        (json!([{"index": 0, "value": "ok"}, {"index": 3, "value": "Green"}]), "not an option of its group"),
+        (json!([{"index": 0, "value": true}]), "takes text"),
+        (json!([{"index": 0, "value": ["a"]}]), "multiple select"),
+        (json!([{"index": 0}]), "unsupported value"),
+        (json!([]), "1 to 40"),
+        (json!((0..41).map(|i| json!({"index": i, "value": "x"})).collect::<Vec<_>>()), "1 to 40"),
+    ] {
+        let (err, t) = tool(&mut b, "browser_fill", json!({"tab_id": 7, "snapshot_id": id, "entries": entries}));
+        assert!(err && t.contains(why), "{why}: {t}");
+    }
+    assert!(sets(&seen).is_empty(), "nothing was set by any refused plan: {:?}", sets(&seen));
+    let (err, t) = tool(&mut b, "browser_fill", json!({"tab_id": 7, "snapshot_id": "", "entries": [{"index": 0, "value": "x"}]}));
+    assert!(err && t.contains("snapshot_id"), "{t}");
+    let (err, t) = tool(&mut b, "browser_fill", json!({"tab_id": 7, "snapshot_id": id, "frame_id": "zf1", "entries": [{"index": 0, "value": "x"}]}));
+    assert!(err && t.contains("frames are not supported"), "{t}");
+}
+
+#[test]
+fn a_snapshot_of_a_page_that_has_changed_fills_nothing_and_is_forgotten() {
+    let (mut b, seen) = with_form();
+    let (_, snap) = tool(&mut b, "browser_form_snapshot", json!({"tab_id": 7}));
+    let id = snapshot_id(&snap);
+    seen.borrow_mut().form.as_mut().unwrap().push(FormField { id: "0.12".into(), kind: "text".into(), name: "Company".into(), required: true, ..base() });
+    let (err, t) = tool(&mut b, "browser_fill", json!({"tab_id": 7, "snapshot_id": id, "entries": [{"index": 0, "value": "Ada"}]}));
+    assert!(err && t.contains("stale_snapshot") && t.contains("nothing was filled") && t.contains("browser_form_snapshot"), "{t}");
+    let (err, t) = tool(&mut b, "browser_fill", json!({"tab_id": 7, "snapshot_id": id, "entries": [{"index": 0, "value": "Ada"}]}));
+    assert!(err && t.contains("not one this server gave out"), "a stale snapshot is dropped: {t}");
+    // another page entirely
+    let (_, snap) = tool(&mut b, "browser_form_snapshot", json!({"tab_id": 7}));
+    let id = snapshot_id(&snap);
+    seen.borrow_mut().form_url = "https://a.test/elsewhere".into();
+    let (err, t) = tool(&mut b, "browser_fill", json!({"tab_id": 7, "snapshot_id": id, "entries": [{"index": 0, "value": "Ada"}]}));
+    assert!(err && t.contains("another page"), "{t}");
+    assert!(sets(&seen).is_empty());
+}
+
+#[test]
+fn a_snapshot_only_fills_the_tab_it_was_taken_of() {
+    let (mut b, seen) = with_form();
+    let (_, snap) = tool(&mut b, "browser_form_snapshot", json!({"tab_id": 7}));
+    let id = snapshot_id(&snap);
+    tool(&mut b, "browser_select_tab", json!({"tab_id": 8}));
+    let (err, t) = tool(&mut b, "browser_fill", json!({"tab_id": 8, "snapshot_id": id, "entries": [{"index": 0, "value": "Ada"}]}));
+    assert!(err && t.contains("another tab"), "{t}");
+    assert!(sets(&seen).is_empty());
+}
+
+#[test]
+fn a_fill_stops_when_a_new_field_appears_and_says_what_was_kept() {
+    let (mut b, seen) = with_form();
+    let (_, snap) = tool(&mut b, "browser_form_snapshot", json!({"tab_id": 7}));
+    let id = snapshot_id(&snap);
+    seen.borrow_mut().reveal_after = Some(1); // the first write makes a "Company" field appear
+    let (err, t) = tool(&mut b, "browser_fill", json!({"tab_id": 7, "snapshot_id": id, "entries": [
+        {"index": 0, "value": "Ada"}, {"index": 1, "value": "Free"}, {"index": 2, "value": true}]}));
+    assert!(err, "{t}");
+    assert!(t.contains("stopped; applied index 0 kept (not rolled back); remaining index 1, 2 not applied; the page's fields changed after that one; new field \"Company\" (text, required); take a new browser_form_snapshot before filling anything else"), "{t}");
+    assert_eq!(sets(&seen).len(), 1, "the rest was not tried");
+    let (err, t) = tool(&mut b, "browser_fill", json!({"tab_id": 7, "snapshot_id": id, "entries": [{"index": 1, "value": "Free"}]}));
+    assert!(err && t.contains("not one this server gave out"), "the snapshot is no use after a stop: {t}");
+}
+
+#[test]
+fn a_refused_write_stops_the_batch_and_earlier_fields_stay() {
+    let (mut b, seen) = with_form();
+    let (_, snap) = tool(&mut b, "browser_form_snapshot", json!({"tab_id": 7}));
+    let id = snapshot_id(&snap);
+    seen.borrow_mut().fail_write_at = Some(2);
+    let (err, t) = tool(&mut b, "browser_fill", json!({"tab_id": 7, "snapshot_id": id, "entries": [
+        {"index": 0, "value": "Ada"}, {"index": 1, "value": "Free"}, {"index": 2, "value": true}]}));
+    assert!(err && t.contains("stopped; applied index 0 kept (not rolled back); remaining index 1, 2 not applied; error: verify_failed"), "{t}");
+    assert_eq!(sets(&seen).len(), 2, "the third was not tried");
+}
+
+#[test]
+fn a_fill_needs_a_current_tab_and_the_engine_to_still_hold_it() {
+    let (mut b, seen) = with_form();
+    let (_, snap) = tool(&mut b, "browser_form_snapshot", json!({"tab_id": 7}));
+    let id = snapshot_id(&snap);
+    seen.borrow_mut().current = None;
+    for (n, args) in [("browser_form_snapshot", json!({})), ("browser_fill", json!({"snapshot_id": id, "entries": [{"index": 0, "value": "x"}]}))] {
+        let (err, t) = tool(&mut b, n, args);
+        assert!(err && t.contains("no longer the tab"), "{n}: {t}");
+    }
+    assert!(sets(&seen).is_empty());
+}
+
+#[test]
+fn a_secret_is_never_filled_even_when_the_page_calls_it_something_else() {
+    let (mut b, seen) = with_form();
+    // a one-time code the page agent marked secret
+    seen.borrow_mut().form.as_mut().unwrap().push(FormField { id: "0.13".into(), kind: "text".into(), name: "Verification".into(), secret: true, value: None, unsupported: Some("secret: ask the person to enter it".into()), ..base() });
+    let (_, snap) = tool(&mut b, "browser_form_snapshot", json!({}));
+    assert!(snap.contains("[8] text \"Verification\" secret (value omitted)"), "{snap}");
+    let (err, t) = tool(&mut b, "browser_fill", json!({"snapshot_id": snapshot_id(&snap), "entries": [{"index": 8, "value": "123456"}]}));
+    assert!(err && t.contains("secret") && sets(&seen).is_empty(), "{t}");
 }

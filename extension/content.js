@@ -3,7 +3,7 @@
 // click / append on elements by id. Ids are child-index paths in the most recent snapshot.
 //
 // Rules this file enforces on purpose:
-//  - password fields are never read and never written (fill, select and key presses all refuse them)
+//  - secret fields (passwords, one-time codes, card details) are never read and never written (fill, select and key presses all refuse them)
 //  - hidden elements (display:none, visibility:hidden, hidden, aria-hidden) are invisible to the agent
 //  - every write is read back; `verified` says whether the page actually took it
 (() => {
@@ -46,7 +46,11 @@
     const cs = getComputedStyle(el);
     return cs.display === "none" || cs.visibility === "hidden";
   }
-  const isPassword = (el) => el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "password";
+  // A field whose value is a secret: a password, or one the page says is a one-time code, a card detail or a password
+  // for a manager (`autocomplete`). Its value is never read and nothing is ever written to it.
+  const SECRET_AUTOCOMPLETE = /(^|\s)(one-time-code|current-password|new-password|cc-[a-z-]+)(\s|$)/;
+  const isSecret = (el) => (el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "password")
+    || ((el.tagName === "INPUT" || el.tagName === "TEXTAREA") && SECRET_AUTOCOMPLETE.test((el.getAttribute("autocomplete") || "").toLowerCase()));
   const isEditable = (el) => el.isContentEditable && el.getAttribute("contenteditable") !== null;
 
   function roleOf(el) {
@@ -84,7 +88,7 @@
   }
 
   function valueOf(el, role) {
-    if (isPassword(el)) return undefined; // secrets never leave the page
+    if (isSecret(el)) return undefined; // secrets never leave the page
     if (el.tagName === "INPUT") {
       const t = (el.getAttribute("type") || "text").toLowerCase();
       if (t === "checkbox" || t === "radio") return String(el.checked);
@@ -132,15 +136,18 @@
     return out;
   }
 
+  let treeCut = false; // the last snapshot left elements out
   function snapshot() {
     // Messages to the browser are limited to 1 MiB: shrink the tree until it fits.
     let max = 2000, out;
+    treeCut = false;
     for (let i = 0; i < 5; i++) {
       elements = new Map(); ids = new WeakMap();
       const budget = { left: max };
       const kids = build(document.body ?? document.documentElement, 0, budget);
       const root = { role: "AXWebArea", title: document.title, value: location.href, children: kids };
       out = finalize(root, "");
+      treeCut = budget.left <= 0 || max < 2000;
       if (budget.left <= 0) out.children.push({ id: String(out.children.length), role: "AXStaticText", value: "[page truncated: too many elements]", children: [] });
       if (JSON.stringify(out).length < 900000) return out;
       max = Math.floor(max / 2);
@@ -260,7 +267,7 @@
   function append(id, text) {
     const el = live(id);
     if (!el) return { err: "not_found" };
-    if (isPassword(el)) return { err: "unsupported" }; // secrets go through human-in-the-loop, not the model
+    if (isSecret(el)) return { err: "unsupported" }; // secrets go through human-in-the-loop, not the model
     const tag = el.tagName;
     if ((tag === "INPUT" && !["text", "email", "search", "url", "tel", "number", ""].includes((el.getAttribute("type") || "").toLowerCase())) || (tag !== "INPUT" && tag !== "TEXTAREA" && !isEditable(el))) {
       return { err: "unsupported" };
@@ -331,7 +338,7 @@
   async function set(id, want) {
     const el = live(id);
     if (!el) return { err: "not_found" };
-    if (isPassword(el)) return { err: "unsupported" }; // secrets go through human-in-the-loop, not the model
+    if (isSecret(el)) return { err: "unsupported" }; // secrets go through human-in-the-loop, not the model
     if (el.disabled || el.readOnly) return { err: "unsupported" };
     const tag = el.tagName;
     const type = (el.getAttribute("type") || "").toLowerCase();
@@ -387,7 +394,7 @@
   function press(k, textKey) {
     if (typeof k.key !== "string" || !k.key) return { err: "invalid_input" };
     const el = activeLeaf() ?? document.body;
-    if (isPassword(el) && textKey) return { err: "unsupported" }; // never put a character into a password field
+    if (isSecret(el) && textKey) return { err: "unsupported" }; // never put a character into a password field
     const init = { key: k.key, code: k.code, keyCode: k.key_code, which: k.key_code, ctrlKey: !!k.ctrl, altKey: !!k.alt, shiftKey: !!k.shift, metaKey: !!k.meta,
       bubbles: true, cancelable: true, composed: true, view: window };
     const down = new KeyboardEvent("keydown", init);
@@ -405,6 +412,81 @@
     return { ok: { default_prevented: prevented, target: `${role ?? el.tagName.toLowerCase()} ${role ? nameOf(el) : ""}`.trim() } };
   }
 
+  // ---- forms ----------------------------------------------------------------
+  // The page's fields as a list for a form fill: what each is called (its label, kept apart from its value), its
+  // kind, whether it is required or invalid and what the browser says is wrong, the options of a select. Read-only.
+  // The ids are the ones a snapshot of this moment gives (the page is read again here), so they name the same
+  // elements `set` acts on. A secret's value is never listed, and nor is a file's.
+  const FIELD_ROLES = new Set(["AXTextField", "AXTextArea", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXSlider"]);
+  const MAX_FIELDS = 300;
+  const MAX_OPTIONS = 100;
+  const FORM_BUDGET = 600000; // characters of JSON: a message to the browser is limited to 1 MiB
+  const cutTo = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
+
+  function fieldInfo(el, id, role) {
+    const tag = el.tagName;
+    const f = { id, name: nameOf(el), kind: "custom" };
+    const native = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+    if (el.disabled || el.readOnly) f.editable = false;
+    if (el.required || el.getAttribute("aria-required") === "true") f.required = true;
+    if ((el.validity && !el.validity.valid) || el.getAttribute("aria-invalid") === "true") {
+      f.invalid = true;
+      const m = clean(el.validationMessage);
+      if (m) f.validation = cutTo(m, 200);
+    }
+    if (!native && !isEditable(el)) { f.unsupported = "custom widget: use browser_click"; return f; }
+    if (isSecret(el)) { f.kind = "password"; f.secret = true; f.unsupported = "secret: ask the person to enter it"; return f; }
+    if (tag === "INPUT") {
+      const type = el.type || "text";
+      f.kind = type;
+      if (type === "file") { f.unsupported = "file input: not filled"; return f; }
+      if (type === "checkbox" || type === "radio") {
+        f.checked = el.checked;
+        if (type === "radio") {
+          f.option = cutTo(clean(f.name || el.value), 80);
+          if (el.name) f.group = cutTo(clean(el.name), 80);
+        }
+        return f;
+      }
+      if (!TEXT_TYPES.includes(type)) f.unsupported = `input type ${type}: not filled`;
+      f.value = cutTo(el.value, 500);
+      return f;
+    }
+    if (tag === "TEXTAREA") { f.kind = "textarea"; f.value = cutTo(el.value, 500); return f; }
+    if (tag === "SELECT") {
+      f.kind = "select";
+      f.value = cutTo(clean(el.selectedOptions?.[0]?.label || el.selectedOptions?.[0]?.textContent), 120);
+      if (el.multiple) { f.multiple = true; f.unsupported = "multiple select: not filled"; }
+      f.options = [...el.options].slice(0, MAX_OPTIONS).map((o) => {
+        const x = { value: cutTo(o.value, 120), label: cutTo(clean(o.label || o.textContent), 120) };
+        if (o.selected) x.selected = true;
+        if (o.disabled) x.disabled = true;
+        return x;
+      });
+      if (el.options.length > MAX_OPTIONS) f.options_cut = el.options.length;
+      return f;
+    }
+    f.kind = "rich text"; // contenteditable
+    f.value = cutTo(clean(el.textContent), 500);
+    return f;
+  }
+
+  function form() {
+    snapshot();
+    const fields = [];
+    let size = 0;
+    let truncated = treeCut;
+    for (const [id, el] of elements) {
+      const role = roleOf(el);
+      if (!FIELD_ROLES.has(role)) continue;
+      if (fields.length >= MAX_FIELDS || size > FORM_BUDGET) { truncated = true; break; }
+      const f = fieldInfo(el, id, role);
+      size += JSON.stringify(f).length;
+      fields.push(f);
+    }
+    return { title: document.title, url: location.href, fields, truncated, frames: document.querySelectorAll("iframe,frame").length };
+  }
+
   // ---- events -------------------------------------------------------------
   let watching = false;
   const send = (event) => { try { api.runtime.sendMessage({ type: "deskhand-event", event, url: location.href }); } catch (_) { /* extension reloaded */ } };
@@ -417,12 +499,12 @@
   };
   const onInput = (ev) => {
     const el = ev.target;
-    if (!(el instanceof Element) || isPassword(el)) return;
+    if (!(el instanceof Element) || isSecret(el)) return;
     const v = valueOf(el, roleOf(el));
     send({ kind: "value_changed", ...describe(el), value: v === undefined ? undefined : cut(v.slice(-80)) });
   };
   const onFocus = (ev) => {
-    if (ev.target instanceof Element && !isPassword(ev.target)) send({ kind: "focus_changed", ...describe(ev.target) });
+    if (ev.target instanceof Element && !isSecret(ev.target)) send({ kind: "focus_changed", ...describe(ev.target) });
   };
   let titleObserver = null;
   function watch(on) {
@@ -450,6 +532,7 @@
       if (typeof cmd.expect_url === "string" && cmd.expect_url !== location.href) return { err: "not_found" };
       switch (cmd.cmd) {
         case "snapshot": return { ok: snapshot() };
+        case "form": return { ok: form() };
         case "text": return { ok: { ...pageText(), title: document.title, url: location.href, links: cmd.links === true ? pageLinks(150) : [] } };
         case "click": return click(String(cmd.el));
         case "append": return append(String(cmd.el), String(cmd.text ?? ""));

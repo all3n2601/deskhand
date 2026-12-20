@@ -68,6 +68,8 @@ struct Browser {
     shot_reply: Mutex<Option<Value>>,
     /// What a `text` answers instead of the page's default words (fields of the answer; `url` and `title` default to the tab's).
     text_reply: Mutex<Option<Value>>,
+    /// What a `form` answers instead of the default two fields (fields of the answer; `url` and `title` default to the tab's).
+    form_reply: Mutex<Option<Value>>,
 }
 
 impl Browser {
@@ -159,6 +161,16 @@ impl Browser {
                 if v["expect_url"].as_str().is_some_and(|u| u != t.url) { return err("not_found"); }
                 let mut ok = json!({"text": "# Hello\nworld", "title": t.title, "url": t.url, "truncated": false, "links": []});
                 if let Some(over) = self.text_reply.lock().unwrap().clone() { for (k, x) in over.as_object().unwrap() { ok[k] = x.clone(); } }
+                json!({"id": id, "ok": ok})
+            }
+            "form" => {
+                let tabs = self.tabs.lock().unwrap();
+                let Some(t) = tabs.iter().find(|t| t.id == tab) else { return err("not_found") };
+                if v["expect_url"].as_str().is_some_and(|u| u != t.url) { return err("not_found"); }
+                let mut ok = json!({"title": t.title, "url": t.url, "truncated": false, "frames": 0, "fields": [
+                    {"id": "0", "kind": "text", "name": "Full name", "value": "Ada", "required": true},
+                    {"id": "1.2", "kind": "password", "name": "Password", "secret": true, "unsupported": "secret: ask the person to enter it"}]});
+                if let Some(over) = self.form_reply.lock().unwrap().clone() { for (k, x) in over.as_object().unwrap() { ok[k] = x.clone(); } }
                 json!({"id": id, "ok": ok})
             }
             "set" if self.set_err.lock().unwrap().is_some() => err(&self.set_err.lock().unwrap().clone().unwrap()),
@@ -951,4 +963,56 @@ fn a_page_cut_short_by_the_extension_says_so() {
     *s.br.text_reply.lock().unwrap() = Some(json!({"truncated": true}));
     let t = read(&s.p, 0, None, None, false).unwrap();
     assert!(t.contains("longer than the extension reads"), "{t}");
+}
+
+// ---------------------------------------------------------------- the page's fields
+
+fn form(p: &BrowserPlatform) -> Result<(String, Vec<deskhand_core::FormField>, bool, u32), ErrorCode> {
+    match cap(p, BrowserOp::FormSnapshot)? {
+        CapResult::Form { url, fields, truncated, frames, .. } => Ok((url, fields, truncated, frames)),
+        other => panic!("not a form: {other:?}"),
+    }
+}
+
+#[test]
+fn the_fields_come_back_as_positions_in_the_tab_list_and_the_address_is_checked_both_ways() {
+    let s = setup("form", allow(&["a.test", "new.test"]));
+    let (url, fields, cut, frames) = form(&s.p).unwrap();
+    assert_eq!(url, "https://a.test/home");
+    // tab 0 of the list is the working one (the person's active tab): positions are "<tab index>.<path>", as read_tree gives them
+    assert_eq!(fields.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["0.0", "0.1.2"]);
+    assert!(fields[0].required && fields[0].value.as_deref() == Some("Ada") && !cut && frames == 0);
+    assert!(fields[1].secret && fields[1].value.is_none());
+    assert_eq!(s.br.cmds("form")[0]["expect_url"], "https://a.test/home", "the extension is told which address was judged");
+    // the page moved to a forbidden site while it was read: nothing of it is returned
+    *s.br.form_reply.lock().unwrap() = Some(json!({"url": "https://bank.test/account", "fields": [{"id": "0", "kind": "text", "name": "Balance", "value": "1000"}]}));
+    assert_eq!(form(&s.p).unwrap_err(), ErrorCode::PolicyBlocked);
+}
+
+#[test]
+fn a_forbidden_page_is_never_asked_for_its_fields() {
+    let s = setup("form-blocked", allow(&["elsewhere.test"]));
+    assert_eq!(form(&s.p).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(s.br.cmds("form").is_empty());
+}
+
+#[test]
+fn a_field_a_page_made_up_cannot_carry_a_secret_a_forged_position_or_invisible_words() {
+    let s = setup("form-clean", allow(&["a.test"]));
+    *s.br.form_reply.lock().unwrap() = Some(json!({"frames": 2, "truncated": true, "fields": [
+        {"id": "../9", "kind": "text", "name": "forged"},
+        {"id": "3", "kind": "text", "secret": true, "name": "Code", "value": "424242"},
+        {"id": "4", "kind": "text", "name": "Na\u{200b}me\u{e0041}", "value": "v\u{202e}al"}]}));
+    let (_, fields, cut, frames) = form(&s.p).unwrap();
+    assert_eq!(fields.len(), 2, "{fields:?}");
+    assert!(fields[0].secret && fields[0].value.is_none());
+    assert_eq!((fields[1].name.as_str(), fields[1].value.as_deref()), ("Name", Some("val")));
+    assert!(cut && frames == 2);
+}
+
+#[test]
+fn reading_fields_is_a_read_not_a_write() {
+    let s = setup("form-read", allow(&["a.test"]));
+    form(&s.p).unwrap();
+    assert!(s.br.cmds("set").is_empty() && s.br.cmds("click").is_empty());
 }

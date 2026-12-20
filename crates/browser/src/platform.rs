@@ -1,5 +1,6 @@
 use crate::bridge::{BrowserBridge, Conn, Tab};
 use crate::domkey::dom_key;
+use crate::forms;
 use crate::pagetext;
 use deskhand_core::{
     parse_chord, parse_path, quote_title, snippet, Action, BrowserOp, CapResult, Capability, Check, ElementId, ErrorCode, EventSink, Image, Node, Outcome,
@@ -382,7 +383,25 @@ fn browser_op(conn: &Conn, session: &str, op: &BrowserOp) -> Result<CapResult, E
         }
         BrowserOp::Screenshot { max_side } => screenshot(conn, session, *max_side),
         BrowserOp::ReadText { offset, max_chars, query, include_links } => read_text(conn, session, *offset as usize, max_chars.map(|m| m as usize), query.as_deref(), *include_links),
+        BrowserOp::FormSnapshot => form_snapshot(conn, session),
     }
+}
+
+/// The fields of the working tab's page. Like `read_text`: the address is judged before, the extension re-checks it as
+/// it reads, and the address the page reports is judged again. The fields' ids are positions in the tab list as it is
+/// now (as `read_tree` numbers them: the list is read again here, so a tab opened or closed since renumbers them), so
+/// they name what `set_value` and `press` act on. What comes back is the page's: see `forms`.
+fn form_snapshot(conn: &Conn, session: &str) -> Result<CapResult, ErrorCode> {
+    let t = working_tab(conn, session)?;
+    let tabs = conn.tabs()?;
+    conn.prune(&tabs);
+    let index = tabs.iter().position(|x| x.tab == t.tab).ok_or(ErrorCode::NotFound)?;
+    let r = conn.call(json!({"cmd": "form", "tab": t.tab, "expect_url": t.url}))?;
+    let url = str_of(&r, "url");
+    if !conn.sites().allows_url(&url) { return Err(ErrorCode::PolicyBlocked); }
+    let (fields, cut) = forms::fields(&r, index);
+    let frames = r.get("frames").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+    Ok(CapResult::Form { title: pagetext::clean(&str_of(&r, "title")), url: snippet(&pagetext::clean(&url), 300), fields, truncated: cut, frames })
 }
 
 /// The visible page of the working tab. `captureVisibleTab` can only photograph the tab that is showing in its

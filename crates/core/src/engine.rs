@@ -639,6 +639,7 @@ impl<P: Platform> Engine<P> {
                     self.windows_served.insert(k, windows.clone());
                 }
             }
+            CapResult::Form { fields, title, url, .. } => self.charge_read(title.len() + url.len() + fields.iter().map(|f| 60 + f.name.len() + f.value.as_ref().map_or(0, String::len) + f.options.iter().map(|o| 8 + o.value.len() + o.label.len()).sum::<usize>()).sum::<usize>()),
             CapResult::Tabs { tabs } => self.charge_read(tabs.iter().map(|t| 40 + t.title.as_ref().map_or(0, String::len) + t.url.as_ref().map_or(0, String::len)).sum()), // wave2/browser
             _ => {}
         }
