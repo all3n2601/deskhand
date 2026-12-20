@@ -48,7 +48,7 @@ No permission was added. The manifest already has `tabs` and `<all_urls>`; `tabs
 
 - The daemon opens and navigates tabs only after it has judged the address (`--allow-sites`). Without `webRequest` the extension cannot stop a redirect mid-flight, so the browser follows it, the extension reports the address the tab ended at, and the daemon judges that: a forbidden landing closes a tab the agent opened and blanks (`about:blank`) one it took over. The forbidden page was loaded by the browser but was never read, acted on or reported.
 - The extension closes only tabs the daemon had it open or take over, and closes the ones it opened when the daemon connection drops. The daemon also closes a session's tabs when that session ends.
-- A picture is of the visible tab only (the tab must be the one showing in its window: deskhand never switches tabs to take one), checked at the judged address before and after the capture. It shows everything rendered, including cross-origin frames the tree never enters.
+- A picture is of a tab that is showing in its window: a tab the agent opened lives in a window of its own (opened without focus) and is shown there for the picture, a tab of the person's is never switched to (it must already be showing), checked at the judged address before and after the capture. It shows everything rendered, including cross-origin frames the tree never enters.
 
 ## Firefox and Zen
 

@@ -198,6 +198,13 @@ async function ask(b, msg) {
   const taken = b.log.captured.length;
   check("a tab of the person's that is not showing is never brought forward for a picture", (await ask(b, { cmd: "screenshot", tab: theirs, expect_url: "https://theirs.test/" })).err === "not_found" && b.log.captured.length === taken && b.tabs.get(mine).active);
   const gone = b.tabs.get(a1).windowId;
+  {
+    // two opens at once (two sessions, no window yet) make one window
+    const c = makeBrowser();
+    c.add({ url: "https://mine.test/", title: "mine", active: true });
+    const [x, y] = await Promise.all([ask(c, { cmd: "open_tab", url: "https://x.test/" }), ask(c, { cmd: "open_tab", url: "https://y.test/" })]);
+    check("two opens at once make one agent window", c.log.windows.length === 1 && c.tabs.get(x.ok.tab).windowId === c.tabs.get(y.ok.tab).windowId, JSON.stringify(c.log.windows));
+  }
   for (const id of [a1, a2]) await ask(b, { cmd: "close", tab: id });
   r = await ask(b, { cmd: "open_tab", url: "https://three.test/" });
   check("once the agent window is gone a new one is opened", r.ok?.tab && b.log.windows.length === 2 && b.tabs.get(r.ok.tab).windowId !== gone, JSON.stringify(r) + JSON.stringify(b.log.windows));

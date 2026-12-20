@@ -77,12 +77,19 @@ async function agentWindowId() {
   try { await api.windows.get(agentWindow); return agentWindow; } catch (_) { agentWindow = null; return null; }
 }
 
-async function openForAgent(url) {
-  const w = await agentWindowId();
-  if (w !== null) return api.tabs.create({ url, windowId: w, active: true });
-  const win = await api.windows.create({ url, focused: false });
-  agentWindow = win.id;
-  return win.tabs?.[0] ?? (await api.tabs.query({ windowId: win.id }))[0];
+// Opens go one at a time: two at once (two sessions, no window yet) must not make two windows.
+let openChain = Promise.resolve();
+
+function openForAgent(url) {
+  const run = openChain.then(async () => {
+    const w = await agentWindowId();
+    if (w !== null) return api.tabs.create({ url, windowId: w, active: true });
+    const win = await api.windows.create({ url, focused: false });
+    agentWindow = win.id;
+    return win.tabs?.[0] ?? (await api.tabs.query({ windowId: win.id }))[0];
+  });
+  openChain = run.catch(() => {});
+  return run;
 }
 
 function closeCreated() {

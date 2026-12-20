@@ -858,3 +858,23 @@ fn the_owning_session_still_reads_and_acts_on_its_own_active_tab() {
     assert!(!area.children.is_empty(), "the active tab is A's own: readable by A");
     let _ = b;
 }
+
+#[test]
+fn a_current_tab_that_is_gone_is_never_replaced_by_the_persons_own() {
+    let s = setup("gone", allow(&["a.test", "new.test"]));
+    let opened = tab_of(open(&s.p, "https://new.test/")).id;
+    s.br.tabs.lock().unwrap().retain(|t| t.id != opened);
+    let before = s.br.cmds("screenshot").len();
+    assert_eq!(cap(&s.p, BrowserOp::Screenshot { max_side: None }).unwrap_err(), ErrorCode::NotFound, "not the tab the person is on");
+    assert_eq!(s.br.cmds("screenshot").len(), before);
+    assert_eq!(act(&s.p, Action::Key("a".into())).map(|_| ()).unwrap_err(), ErrorCode::NotFound, "and the same for a key: the refusal stays until the agent opens or selects a tab");
+}
+
+#[test]
+fn an_extension_that_does_not_say_which_tab_is_showing_is_read_by_active() {
+    use deskhand_browser::bridge::Tab;
+    let old = Tab { tab: 1, title: String::new(), url: String::new(), active: true, loading: false, showing: None };
+    assert!(old.is_showing());
+    assert!(!Tab { active: false, ..old.clone() }.is_showing());
+    assert!(!Tab { showing: Some(false), ..old }.is_showing(), "when it says, it decides");
+}

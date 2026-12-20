@@ -106,6 +106,7 @@ fn why(code: ErrorCode, app: Option<&str>) -> String {
         ErrorCode::ForegroundRequired => "only the tab that is showing in its window can be photographed (a tab you opened is shown in its own window for the picture; one of the person's is never switched to): browser_select_tab it first (that changes what the person sees) or ask them",
         ErrorCode::Unsupported => "the page does not allow that (a password field, a read-only or disabled field, an element that is not a field), or this browser has no such command",
         ErrorCode::VerifyFailed => "the page did not keep the value (the field reverted it or changed it); read_tree to see what it holds before retrying",
+        ErrorCode::Conflict => "another session showed one of its tabs in the shared agent window while this one was photographed, so the picture cannot be vouched for: try again",
         ErrorCode::Unavailable => "the browser did not answer: is the deskhand extension installed and the browser open? (`doctor` says if one is attached)",
         _ => return explain(code, app),
     };
