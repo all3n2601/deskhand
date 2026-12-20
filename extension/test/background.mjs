@@ -62,7 +62,24 @@ function makeBrowser() {
       captureVisibleTab: async (windowId, opts) => { log.captured.push([windowId, opts.format]); return "data:image/png;base64," + b.png; },
       onUpdated: { addListener: (f) => updated.push(f), removeListener: (f) => { const i = updated.indexOf(f); if (i >= 0) updated.splice(i, 1); } },
       onActivated: { addListener() {} },
+      onRemoved: { addListener() {} },
     },
+    storage: { local: { get: async (k) => (b.switchOn ? { [k]: true } : {}) }, onChanged: { addListener: (f) => b.storageListeners.push(f) } },
+    get debugger() { return debuggerApi; },
+  };
+  const debuggerApi = {
+      attach: async ({ tabId }) => { if (b.attachDelay) await new Promise((r) => setTimeout(r, b.attachDelay)); if (b.attachFails) throw new Error("Another debugger is already attached"); if (b.attached.has(tabId)) throw new Error("already attached"); b.attached.add(tabId); },
+      detach: async ({ tabId }) => { b.attached.delete(tabId); b.dbgLog.push(["detach", tabId]); },
+      sendCommand: async ({ tabId }, method, params) => {
+        b.dbgLog.push([method, params, tabId]);
+        if (method === "Input.dispatchKeyEvent" && b.keyOpensDialog && params.type !== "keyUp") { b.emit("Page.javascriptDialogOpening", { type: "confirm", message: "Really?" }, tabId); await new Promise((res) => (b.releaseKey = res)); } // not answered until the dialog is
+        if (method === "Page.handleJavaScriptDialog") { b.emit("Page.javascriptDialogClosed", {}, tabId); b.releaseKey?.(); }
+        return {};
+      },
+      onEvent: { addListener: (f) => b.eventListeners.push(f) },
+      onDetach: { addListener: (f) => b.detachListeners.push(f) },
+  };
+  Object.assign(chrome, {
     windows: {
       create: async ({ url, focused }) => {
         const id = ++b.lastWindow; log.windows.push({ id, focused });
@@ -71,13 +88,15 @@ function makeBrowser() {
       },
       get: async (id) => { if (![...tabs.values()].some((t) => t.windowId === id) && id !== 1) throw new Error("No window with id: " + id); return { id }; },
     },
-    scripting: { executeScript: async () => { throw new Error("not scriptable in this fake"); } },
-  };
+    scripting: { executeScript: async ({ func, args }) => { if (!func) return []; if (!b.pageAnswer) throw new Error("not scriptable in this fake"); const r = await b.pageAnswer(args[0]); return [{ result: r }]; } },
+  });
+  b.switchOn = false; b.storageListeners = []; b.attached = new Set(); b.dbgLog = []; b.eventListeners = []; b.detachListeners = []; b.attachFails = false;
+  b.emit = (method, params, tabId) => b.eventListeners.forEach((f) => f({ tabId: tabId ?? b.eventTab }, method, params));
   b.png = Buffer.from("PNGBYTES").toString("base64");
   // timers run 50x faster so the 8 s load limit is a fraction of a second
   const fast = (f, ms, ...a) => setTimeout(f, Math.max(1, Math.floor((ms ?? 0) / 50)), ...a);
   const ctx = vm.createContext({
-    chrome, navigator: { userAgent: "Chrome" }, setTimeout: fast, clearTimeout, console, Uint8Array, Blob, atob, btoa, String, Math, Number, Set, Map, Promise, Array, Object,
+    chrome, navigator: { userAgent: "Chrome" }, setTimeout: fast, clearTimeout, console, Uint8Array, Blob, atob, btoa, String, Math, Number, Set, Map, URL, Promise, Array, Object,
     createImageBitmap: async () => ({ width: b.picture.w, height: b.picture.h }),
     OffscreenCanvas: class { constructor(w, h) { this.w = w; this.h = h; b.canvas = [w, h]; } getContext() { return { drawImage() {} }; } async convertToBlob() { return new Blob([Buffer.from("SMALLER")]); } },
   });
@@ -232,6 +251,179 @@ async function ask(b, msg) {
   Object.defineProperty(b, "png", { get() { real.get(id).url = "https://bank.test/"; return Buffer.from("X").toString("base64"); } });
   const r = await ask(b, { cmd: "screenshot", tab: id, expect_url: "https://s.test/" });
   check("a picture of a page that moved while it was taken is dropped", r.err === "not_found" && !JSON.stringify(r).includes("WA"), JSON.stringify(r));
+}
+
+
+// ---- the debugger: off unless the person turned it on ----
+{
+  const b = makeBrowser();
+  const t = (await ask(b, { cmd: "open_tab", url: "https://d.test/" })).ok.tab;
+  b.eventTab = t;
+  let r = await ask(b, { cmd: "page_state", tab: t });
+  check("with the switch off nothing is attached, and the state says so", r.ok?.debugger === false && r.ok?.dialog === null && b.attached.size === 0, JSON.stringify(r));
+  for (const cmd of ["trusted_key", "dialog", "page_errors"]) {
+    r = await ask(b, { cmd, tab: t, key: "Enter", dialog: "d1", accept: true });
+    check(`${cmd} with the switch off is permission_denied and attaches nothing`, r.err === "permission_denied" && b.attached.size === 0 && b.dbgLog.length === 0, JSON.stringify(r));
+  }
+}
+{
+  const b = makeBrowser();
+  b.switchOn = true;
+  const mine = b.add({ url: "https://mine.test/", title: "mine", active: true });
+  const t = (await ask(b, { cmd: "open_tab", url: "https://d.test/" })).ok.tab;
+  b.eventTab = t;
+  check("with the switch on, a tab the daemon opens is attached to, with only what it needs enabled", b.attached.has(t) && ["Page.enable", "Runtime.enable", "Log.enable", "Network.enable"].every((m) => b.dbgLog.some((l) => l[0] === m)));
+  check("a tab of the person's that was not handed over is never attached", !b.attached.has(mine) && (await ask(b, { cmd: "page_errors", tab: mine })).err === "not_found" && (await ask(b, { cmd: "trusted_key", tab: mine, key: "Enter" })).err === "not_found");
+  check("a key the tool does not offer is refused before anything is sent", (await ask(b, { cmd: "trusted_key", tab: t, key: "F5" })).err === "invalid_input" && (await ask(b, { cmd: "trusted_key", tab: t, key: "a" })).err === "invalid_input");
+
+  // errors: exceptions, console errors and failed requests, at most 50, no query strings
+  b.emit("Runtime.exceptionThrown", { exceptionDetails: { text: "Uncaught", exception: { description: "TypeError: x is undefined\n    at foo (https://d.test/app.js:1:2)" }, url: "https://d.test/app.js?token=SECRET#frag" } });
+  b.emit("Runtime.consoleAPICalled", { type: "error", args: [{ type: "string", value: "boom" }, { type: "object", description: "Error: bad" }] });
+  b.emit("Runtime.consoleAPICalled", { type: "log", args: [{ type: "string", value: "just a log" }] });
+  b.emit("Network.requestWillBeSent", { requestId: "r1", request: { url: "https://user:pw@api.d.test/x?key=SECRET" } });
+  b.emit("Network.loadingFailed", { requestId: "r1", errorText: "net::ERR_CONNECTION_REFUSED", canceled: false });
+  b.emit("Network.loadingFailed", { requestId: "r2", errorText: "net::ERR_ABORTED", canceled: true });
+  b.emit("Network.responseReceived", { requestId: "r3", response: { url: "https://d.test/missing?x=1", status: 404, statusText: "Not Found", headers: { "set-cookie": "SECRET" } } });
+  b.emit("Network.responseReceived", { requestId: "r4", response: { url: "https://d.test/ok", status: 200 } });
+  b.emit("Log.entryAdded", { entry: { level: "error", source: "network", text: "Failed to load resource", url: "https://d.test/missing" } });
+  b.emit("Log.entryAdded", { entry: { level: "error", source: "javascript", text: "from the log domain", url: "https://d.test/l.js?q=1" } });
+  let r = await ask(b, { cmd: "page_errors", tab: t });
+  const kinds = (r.ok?.entries ?? []).map((e) => e.kind + ":" + (e.status ?? "") + ":" + e.url).join("|");
+  check("errors are kept by kind, with the address stripped of query, fragment and credentials, and nothing that was not an error",
+    r.ok?.entries.length === 5 && kinds === "exception::https://d.test/app.js|console::undefined|request:0:https://api.d.test/x|request:404:https://d.test/missing|console::https://d.test/l.js", kinds);
+  check("no header, cookie or secret from the page is in what is reported", !JSON.stringify(r).includes("SECRET") && !JSON.stringify(r).includes("pw@") && !JSON.stringify(r).includes("just a log"), JSON.stringify(r));
+  for (let i = 0; i < 70; i++) b.emit("Runtime.exceptionThrown", { exceptionDetails: { text: "e" + i } });
+  r = await ask(b, { cmd: "page_errors", tab: t });
+  check("at most 50 are kept, the newest, and the rest are counted", r.ok.entries.length === 50 && r.ok.entries.at(-1).text === "e69" && r.ok.dropped > 0, JSON.stringify(r.ok).slice(0, 200));
+
+  // dialogs
+  b.emit("Page.javascriptDialogOpening", { type: "confirm", message: "Delete everything?", url: "https://d.test/" });
+  r = await ask(b, { cmd: "page_state", tab: t });
+  check("an open dialog is reported with an id, its kind and its message", r.ok?.dialog?.id === "d1" && r.ok.dialog.kind === "confirm" && r.ok.dialog.message === "Delete everything?" && r.ok.debugger === true, JSON.stringify(r));
+  b.pageAnswer = async () => { throw new Error("a page command ran behind an open dialog"); };
+  check("a page command behind an open dialog answers conflict instead of hanging", (await ask(b, { cmd: "snapshot", tab: t })).err === "conflict" && (await ask(b, { cmd: "trusted_key", tab: t, key: "Tab" })).err === "conflict");
+  check("a dialog is answered only by its own id", (await ask(b, { cmd: "dialog", tab: t, dialog: "d9", accept: true })).err === "not_found" && !b.dbgLog.some((l) => l[0] === "Page.handleJavaScriptDialog"));
+  r = await ask(b, { cmd: "dialog", tab: t, dialog: "d1", accept: false });
+  const handled = b.dbgLog.find((l) => l[0] === "Page.handleJavaScriptDialog");
+  check("dismiss answers it through the debugger, and the dialog is gone", r.ok !== undefined && handled?.[1].accept === false && (await ask(b, { cmd: "page_state", tab: t })).ok.dialog === null, JSON.stringify(r));
+  b.emit("Page.javascriptDialogOpening", { type: "prompt", message: "Name?", defaultPrompt: "" });
+  r = await ask(b, { cmd: "dialog", tab: t, dialog: "d2", accept: true, prompt_text: "Ada" });
+  check("accepting a prompt sends the text", r.ok !== undefined && b.dbgLog.filter((l) => l[0] === "Page.handleJavaScriptDialog").at(-1)[1].promptText === "Ada");
+  // a command that is already waiting when a dialog opens does not hang
+  b.pageAnswer = () => new Promise(() => {});
+  const waiting = ask(b, { cmd: "snapshot", tab: t });
+  await sleep(20);
+  b.emit("Page.javascriptDialogOpening", { type: "alert", message: "hi" });
+  check("a page command that is waiting when a dialog opens is answered conflict", (await waiting).err === "conflict");
+  await ask(b, { cmd: "dialog", tab: t, dialog: "d3", accept: true });
+
+  // trusted keys
+  const sentKeys = () => b.dbgLog.filter((l) => l[0] === "Input.dispatchKeyEvent");
+  b.pageAnswer = async (c) => c.cmd === "key_probe" && c.moved ? { ok: { moved: true, target: "AXTextField Email" } } : { ok: { target: "AXTextField Email", secret: false, submit: "Save", focused: true, kind: "field" } };
+  r = await ask(b, { cmd: "trusted_key", tab: t, key: "Enter", expect_submit: "Save", expect_kind: "field" });
+  check("Enter is pressed as a real key: key down with its text, then key up", r.ok?.submit === "Save" && sentKeys().length === 2 && sentKeys()[0][1].type === "keyDown" && sentKeys()[0][1].text === "\r" && sentKeys()[0][1].windowsVirtualKeyCode === 13 && sentKeys()[1][1].type === "keyUp", JSON.stringify(r) + JSON.stringify(sentKeys()));
+  const n0 = sentKeys().length;
+  check("if the control Enter would press is not the one the daemon judged, nothing is sent", (await ask(b, { cmd: "trusted_key", tab: t, key: "Enter", expect_submit: "Cancel", expect_kind: "field" })).err === "conflict" && sentKeys().length === n0);
+  r = await ask(b, { cmd: "trusted_key", tab: t, key: "Tab" });
+  check("Tab is a raw key down and up, and says where focus went", r.ok?.moved === true && r.ok?.target === "AXTextField Email" && sentKeys().at(-2)[1].type === "rawKeyDown" && sentKeys().at(-2)[1].text === undefined, JSON.stringify(r));
+  b.pageAnswer = async () => ({ ok: { target: "AXTextField Password", secret: true, submit: "", focused: true, kind: "field" } });
+  const n1 = sentKeys().length;
+  check("Backspace in a password field is refused and sends nothing", (await ask(b, { cmd: "trusted_key", tab: t, key: "Backspace" })).err === "unsupported" && sentKeys().length === n1);
+  check("Enter in a password field is allowed when it is the judged control (it submits what the person typed)", (await ask(b, { cmd: "trusted_key", tab: t, key: "Enter", expect_submit: "", expect_kind: "field" })).ok !== undefined);
+  check("Enter that was not judged first (no label bound) sends nothing", (await ask(b, { cmd: "trusted_key", tab: t, key: "Enter" })).err === "conflict" && (await ask(b, { cmd: "trusted_key", tab: t, key: "Enter", expect_submit: "", expect_kind: "button" })).err === "conflict");
+  b.pageAnswer = async () => ({ ok: { target: "iframe", secret: false, submit: "", focused: true, kind: "frame" } });
+  const nf = sentKeys().length;
+  check("Enter and Backspace inside a frame are refused and send nothing", (await ask(b, { cmd: "trusted_key", tab: t, key: "Enter", expect_submit: "", expect_kind: "frame" })).err === "unsupported" && (await ask(b, { cmd: "trusted_key", tab: t, key: "Backspace" })).err === "unsupported" && sentKeys().length === nf);
+  b.pageAnswer = async () => ({ ok: { target: "AXTextField Email", secret: false, submit: "Save", focused: true, kind: "field" } });
+  check("a key for a page that has moved is refused", (await ask(b, { cmd: "trusted_key", tab: t, key: "Escape", expect_url: "https://elsewhere.test/" })).err === "not_found");
+
+  // let go
+  b.dbgLog.length = 0;
+  await ask(b, { cmd: "release", tab: t });
+  check("letting go of a tab detaches the debugger", b.dbgLog.some((l) => l[0] === "detach" && l[1] === t) && !b.attached.has(t));
+  check("a released tab is no longer reachable by the debugger commands", (await ask(b, { cmd: "page_errors", tab: t })).err === "not_found");
+}
+{
+  // the debugger is detached when the daemon goes away, and a tab is adopted without anything attached when it is refused
+  const b = makeBrowser();
+  b.switchOn = true;
+  const c = (await ask(b, { cmd: "open_tab", url: "https://c.test/" })).ok.tab;
+  const person = b.add({ url: "https://p.test/", title: "p" });
+  await ask(b, { cmd: "select", tab: person, expect_url: "https://p.test/", show: false });
+  check("a tab handed over is attached too", b.attached.has(c) && b.attached.has(person));
+  for (const f of b.listeners.disconnect) f();
+  await sleep(20);
+  check("when the daemon goes away every tab is detached", b.attached.size === 0);
+  const d = makeBrowser();
+  d.switchOn = true; d.attachFails = true;
+  const t = (await ask(d, { cmd: "open_tab", url: "https://x.test/" })).ok.tab;
+  check("a browser that will not attach (another debugger is on the tab) leaves the tab working, and the tools say unavailable", (await ask(d, { cmd: "trusted_key", tab: t, key: "Tab" })).err === "unavailable" && (await ask(d, { cmd: "page_state", tab: t })).ok.attached === false);
+}
+{
+  // the switch is turned on after the service worker started: it works from then on
+  const b = makeBrowser();
+  const t = (await ask(b, { cmd: "open_tab", url: "https://late.test/" })).ok.tab;
+  b.eventTab = t;
+  check("with the switch never turned on every debugger command is permission_denied", (await ask(b, { cmd: "page_errors", tab: t })).err === "permission_denied" && (await ask(b, { cmd: "page_state", tab: t })).ok.debugger === false);
+  b.switchOn = true;
+  check("a tab opened before the switch was turned on is attached when it is used, and events are heard", (await ask(b, { cmd: "page_errors", tab: t })).ok?.entries.length === 0 && b.attached.has(t));
+  b.emit("Runtime.exceptionThrown", { exceptionDetails: { text: "late" } });
+  check("events are heard from then on", (await ask(b, { cmd: "page_errors", tab: t })).ok?.entries[0]?.text === "late");
+  b.switchOn = false;
+  b.storageListeners.forEach((f) => f({ debugger: { newValue: false } }, "local"));
+  await sleep(10);
+  check("turning the switch off lets go of every tab at once, and the tools say permission_denied again", b.attached.size === 0 && (await ask(b, { cmd: "page_errors", tab: t })).err === "permission_denied");
+}
+
+{
+  // what the review asked to be proved: races, a cancelled bar, a key that opens a dialog, errors that outlive a page
+  const b = makeBrowser();
+  b.switchOn = true; b.attachDelay = 30;
+  const person = b.add({ url: "https://p.test/", title: "p" });
+  const taking = ask(b, { cmd: "select", tab: person, expect_url: "https://p.test/", show: false });
+  await sleep(10);
+  await ask(b, { cmd: "release", tab: person });
+  await taking;
+  check("a tab let go while the debugger was still attaching is not left attached", !b.attached.has(person) && b.dbgLog.some((l) => l[0] === "detach" && l[1] === person));
+  b.attachDelay = 0;
+  const t = (await ask(b, { cmd: "open_tab", url: "https://r.test/" })).ok.tab;
+  b.eventTab = t;
+  b.detachListeners.forEach((f) => f({ tabId: t }, "canceled_by_user"));
+  b.attached.delete(t);
+  check("after the person cancels the debugging bar the tab is not attached again behind their back", (await ask(b, { cmd: "page_errors", tab: t })).err === "unavailable" && (await ask(b, { cmd: "page_state", tab: t })).ok.attached === false && !b.attached.has(t));
+  b.storageListeners.forEach((f) => f({ debugger: { newValue: true } }, "local"));
+  check("turning the switch off and on again is the person asking for it", (await ask(b, { cmd: "page_errors", tab: t })).ok !== undefined && b.attached.has(t));
+
+  // a page that was loaded before the switch went on is not attached by a read of its state
+  const c = makeBrowser();
+  const u = (await ask(c, { cmd: "open_tab", url: "https://early.test/" })).ok.tab;
+  c.switchOn = true;
+  check("page_state reads and attaches nothing", (await ask(c, { cmd: "page_state", tab: u })).ok.debugger === true && c.attached.size === 0);
+
+  // a key that opens a dialog is not acknowledged until the dialog is answered: the answer is that one is open
+  b.pageAnswer = async (cmd) => cmd.moved ? { ok: { moved: true, target: "x" } } : { ok: { target: "AXTextField Email", secret: false, submit: "Save", focused: true, kind: "field" } };
+  b.keyOpensDialog = true;
+  const r = await ask(b, { cmd: "trusted_key", tab: t, key: "Enter", expect_submit: "Save", expect_kind: "field" });
+  check("a key whose handler opens a dialog answers that a dialog is open instead of hanging", r.ok?.dialog === true && (await ask(b, { cmd: "page_state", tab: t })).ok.dialog?.message === "Really?", JSON.stringify(r));
+  await ask(b, { cmd: "dialog", tab: t, dialog: "d1", accept: false });
+  b.keyOpensDialog = false;
+
+  // errors belong to the page that said them
+  b.emit("Runtime.exceptionThrown", { exceptionDetails: { text: "old page" } });
+  b.emit("Runtime.consoleAPICalled", { type: "error", args: [{ type: "string", value: "Refused https://shop.test/pay?card=SECRET#x to load" }] });
+  let e = await ask(b, { cmd: "page_errors", tab: t });
+  check("an address inside a message is cut to scheme, host and path", e.ok.entries.length === 2 && !JSON.stringify(e).includes("SECRET") && e.ok.entries[1].text === "Refused https://shop.test/pay to load", JSON.stringify(e));
+  b.emit("Network.requestWillBeSent", { requestId: "n1", loaderId: "n1", type: "Document", request: { url: "https://next.test/" } });
+  e = await ask(b, { cmd: "page_errors", tab: t });
+  check("a new page starts with no errors: the last page's are gone", e.ok.entries.length === 0 && e.ok.dropped === 0, JSON.stringify(e));
+  b.emit("Network.responseReceived", { requestId: "n1", response: { url: "https://next.test/", status: 404, statusText: "Not Found" } });
+  check("but the new page's own 404 is kept", (await ask(b, { cmd: "page_errors", tab: t })).ok.entries[0]?.status === 404);
+  b.emit("Runtime.exceptionThrown", { exceptionDetails: { text: "before blank" } });
+  b.emit("Page.frameNavigated", { frame: { url: "about:blank" } });
+  check("a tab sent to a blank page keeps nothing of the page it left", (await ask(b, { cmd: "page_errors", tab: t })).ok.entries.length === 0);
+  b.emit("Runtime.exceptionThrown", { exceptionDetails: { text: "forbidden page" } });
+  await ask(b, { cmd: "revert", tab: t, close: false });
+  check("a tab reverted by the daemon keeps nothing the page said", (await ask(b, { cmd: "page_errors", tab: t })).ok.entries.length === 0);
 }
 
 console.log(failed === 0 ? "\nall checks passed" : `\n${failed} check(s) failed`);

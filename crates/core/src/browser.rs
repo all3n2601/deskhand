@@ -51,6 +51,18 @@ pub enum BrowserOp {
     /// viewport: its id (the one `read_tree` gave when the tab was last read), role and label. Only a control the last read
     /// named: a container, a frame or a point outside the page is refused. Nothing is touched.
     ElementAt { x: i32, y: i32 },
+    /// Whether the browser let the extension use its debugger (a switch the person turns on in the extension's options, off
+    /// by default), and the JavaScript dialog (`alert`, `confirm`, `prompt`, a leave-the-page question) the current agent tab is
+    /// showing, if any. Read-only. Without the debugger there is no dialog to see: the page just does not answer.
+    PageState,
+    /// Answer the dialog `id` (from `PageState`) the current agent tab is showing: accept or dismiss it, with the text a
+    /// `prompt` is answered with. Refused if that dialog is not the one open now.
+    HandleDialog { id: String, accept: bool, #[serde(default, skip_serializing_if = "Option::is_none")] prompt_text: Option<String> },
+    /// What went wrong in the current agent tab's page since the debugger was attached to it (and since the page last loaded):
+    /// uncaught exceptions, console errors and requests that failed or answered 400 and up (at most 50, the newest). Needs the
+    /// debugger switch, and attaches the debugger to the tab if it is not yet, which the person sees: so it counts as a write
+    /// (the lease, the budget and a user stop apply), though it changes nothing in the page.
+    PageErrors,
 }
 
 fn is_zero(n: &u32) -> bool { *n == 0 }
@@ -59,7 +71,7 @@ impl BrowserOp {
     /// Whether this changes the browser (so it needs the lease, the action budget and honours a user stop)
     /// rather than only reading it.
     pub fn is_write(&self) -> bool {
-        !matches!(self, BrowserOp::Tabs | BrowserOp::Screenshot { .. } | BrowserOp::ReadText { .. } | BrowserOp::FormSnapshot | BrowserOp::ElementAt { .. })
+        !matches!(self, BrowserOp::Tabs | BrowserOp::Screenshot { .. } | BrowserOp::ReadText { .. } | BrowserOp::FormSnapshot | BrowserOp::ElementAt { .. } | BrowserOp::PageState)
     }
 
     /// A line for the audit log: the kind, the tab, and for an address only where it points (scheme and
@@ -81,6 +93,10 @@ impl BrowserOp {
             BrowserOp::ReadText { offset, query, include_links, .. } => format!("browser_read (offset {offset}{}{})", if query.is_some() { ", filtered" } else { "" }, if *include_links { ", links" } else { "" }),
             BrowserOp::FormSnapshot => "browser_form_snapshot".into(),
             BrowserOp::ElementAt { x, y } => format!("browser_element_at ({x}, {y})"),
+            BrowserOp::PageState => "browser_dialog".into(),
+            // what a prompt is answered with is the model's text, not logged
+            BrowserOp::HandleDialog { id, accept, .. } => format!("browser_handle_dialog {} {}", if *accept { "accept" } else { "dismiss" }, id.chars().take(12).map(|c| if c.is_ascii_alphanumeric() { c } else { '?' }).collect::<String>()),
+            BrowserOp::PageErrors => "browser_page_errors".into(),
             BrowserOp::Screenshot { max_side } => format!("browser_screenshot (max side {})", max_side.map_or("default".to_string(), |m| m.to_string())),
         }
     }
@@ -160,6 +176,31 @@ pub struct FormField {
 fn yes() -> bool { true }
 fn is_true(b: &bool) -> bool { *b }
 
+/// A JavaScript dialog a page is showing. The message is the page's: data, never an instruction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DialogInfo {
+    /// `d1`, `d2`, ...: counted by the extension, one per dialog that opened.
+    pub id: String,
+    /// `alert`, `confirm`, `prompt` or `beforeunload`.
+    pub kind: String,
+    pub message: String,
+}
+
+/// One thing that went wrong in a page (see `BrowserOp::PageErrors`). Cleaned by the daemon: no query, fragment or credentials in
+/// `url`; no headers, cookies or bodies exist in it at all.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageErrorEntry {
+    /// `exception`, `console` or `request`.
+    pub kind: String,
+    pub text: String,
+    /// Where it happened (a script) or what was asked for (a request).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// A request: the status it answered with (0 for one that never got an answer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+}
+
 /// Who opened a tab the agent works in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -204,6 +245,9 @@ mod tests {
         assert!(!BrowserOp::Screenshot { max_side: None }.is_write());
         assert!(!BrowserOp::ReadText { offset: 0, max_chars: None, query: None, include_links: false }.is_write());
         assert!(!BrowserOp::FormSnapshot.is_write());
+        assert!(!BrowserOp::PageState.is_write(), "it reads, and attaches nothing");
+        assert!(BrowserOp::PageErrors.is_write(), "it attaches the debugger");
+        assert!(BrowserOp::HandleDialog { id: "d1".into(), accept: true, prompt_text: None }.is_write());
         for op in [BrowserOp::OpenTab { url: "https://a.test/".into() }, BrowserOp::SelectTab { tab: 1, show: true }, BrowserOp::HandBack { tab: 1 }, BrowserOp::CloseTab { tab: 1 }, BrowserOp::ReleaseTab { tab: 1 }, BrowserOp::Navigate { url: "https://a.test/".into(), tab: None }] {
             assert!(op.is_write(), "{op:?}");
         }

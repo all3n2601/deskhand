@@ -44,7 +44,7 @@ This extension asks for access to **all sites** (`<all_urls>`) because it must b
 
 ## Tabs and pictures (what the extension asks for, and what it does not)
 
-No permission was added. The manifest already has `tabs` and `<all_urls>`; `tabs.captureVisibleTab` is allowed by `<all_urls>` (or `activeTab`), so `browser_screenshot` needs nothing more, and there is no `debugger`, `webRequest`, `webNavigation` or `declarativeNetRequest`.
+No permission was added for the picture. The manifest already has `tabs` and `<all_urls>`; `tabs.captureVisibleTab` is allowed by `<all_urls>` (or `activeTab`), so `browser_screenshot` needs nothing more, and there is no `webRequest`, `webNavigation` or `declarativeNetRequest`. The `debugger` permission is held (Chrome cannot make it optional) but unused until the person turns the switch on in the options page (see the last section).
 
 - The daemon opens and navigates tabs only after it has judged the address (`--allow-sites`). Without `webRequest` the extension cannot stop a redirect mid-flight, so the browser follows it, the extension reports the address the tab ended at, and the daemon judges that: a forbidden landing closes a tab the agent opened and blanks (`about:blank`) one it took over. The forbidden page was loaded by the browser but was never read, acted on or reported.
 - The extension closes only tabs the daemon had it open or take over, and closes the ones it opened when the daemon connection drops. The daemon also closes a session's tabs when that session ends.
@@ -69,3 +69,9 @@ Found by it: over a daemon, the tab operations that change the browser (open, na
 ## Tests
 
 `node extension/test/run.mjs` runs the page agent in a real Chromium over the DevTools protocol (needs Node 22+ and a Chromium; Playwright's cached one is found automatically, or set `DESKHAND_CHROMIUM`). `cargo test` runs it too and prints SKIPPED if it cannot.
+
+## The debugger switch (Chrome only)
+
+`browser_press_key` (a real Enter, Tab, Escape or Backspace), `browser_handle_dialog` and `browser_page_errors` need Chrome's `debugger` permission. Chrome does not allow that permission to be optional, so the manifest declares it (with `storage`) and Chrome lists it when the extension is installed. What keeps it unused is a switch on the extension's options page (`options.html`): `debugger` in extension storage, **off until the person turns it on**. The service worker reads it before every use; turning it off detaches every tab at once. While it is on, the extension attaches the debugger to a tab the moment the daemon opens or takes over that tab, enables only `Page`, `Runtime`, `Log` and `Network` (the last for addresses and statuses: no headers, cookies or bodies are read), and detaches when the tab is released, closed, or the daemon disconnects. Chrome shows its "is debugging this browser" bar on those tabs. Firefox has no such API and answers `unsupported`.
+
+Tests turn the switch on by writing `{debugger: true}` to the extension's storage from its options page over the DevTools protocol. `node extension/test/background.mjs` checks the debugger code against a fake `chrome.debugger`; the real thing is checked by hand in headless Chrome for Testing.

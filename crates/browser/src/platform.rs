@@ -3,8 +3,8 @@ use crate::domkey::dom_key;
 use crate::forms;
 use crate::pagetext;
 use deskhand_core::{
-    parse_chord, parse_path, quote_title, snippet, Action, BrowserOp, CapResult, Capability, Check, ElementId, ErrorCode, EventSink, Image, Node, Outcome,
-    Platform, Pointer, Spot, Subscription, TabInfo, TabOwner, Verb,
+    parse_chord, parse_path, quote_title, risky_label, snippet, Action, BrowserOp, CapResult, Capability, Check, Chord, DialogInfo, ElementId, ErrorCode, EventSink, Image,
+    Key, Mods, Named, Node, Outcome, PageErrorEntry, Platform, Pointer, Spot, Subscription, TabInfo, TabOwner, Verb,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -289,6 +289,9 @@ fn type_text(conn: &Conn, session: &str, text: &str) -> Result<Outcome, ErrorCod
 fn press_key(conn: &Conn, session: &str, spec: &str) -> Result<Outcome, ErrorCode> {
     let chord = parse_chord(spec).ok_or(ErrorCode::InvalidInput)?;
     let tab = working_tab(conn, session)?;
+    if let Some(name) = trusted_name(&chord) {
+        if let Some(out) = trusted_key(conn, &tab, name)? { return Ok(out); }
+    }
     let k = dom_key(&chord);
     let r = conn.call(json!({"cmd": "key", "tab": tab.tab, "key": k.to_json(), "text_key": chord.types_text(), "expect_url": tab.url}))?;
     let prevented = r.get("default_prevented").and_then(Value::as_bool) == Some(true);
@@ -298,6 +301,62 @@ fn press_key(conn: &Conn, session: &str, spec: &str) -> Result<Outcome, ErrorCod
             snippet(spec, 40), if target.is_empty() { String::new() } else { format!(" (focused: {})", quote_title(&snippet(&target, 80))) }, if prevented { ", a handler cancelled it" } else { "" }),
         false,
     ))
+}
+
+/// The keys the browser's debugger can press as a person's (no modifiers).
+fn trusted_name(chord: &Chord) -> Option<&'static str> {
+    if chord.mods != Mods::default() { return None; }
+    match chord.key {
+        Key::Named(Named::Return) => Some("Enter"),
+        Key::Named(Named::Tab) => Some("Tab"),
+        Key::Named(Named::Escape) => Some("Escape"),
+        Key::Named(Named::Backspace) => Some("Backspace"),
+        _ => None,
+    }
+}
+
+/// A real key press, when the person has turned the debugger on and the tab is one the agent holds: `Ok(None)` means "not
+/// possible here", and the caller sends the synthetic one. Before an Enter the control it would press (the focused button or
+/// link, or the form's default button) is read and judged like any button the agent presses: one labelled Send, Delete, Buy...
+/// is refused, and what was judged is bound to what is pressed (the extension sends nothing if the page changed it).
+fn trusted_key(conn: &Conn, tab: &Tab, name: &str) -> Result<Option<Outcome>, ErrorCode> {
+    let state = match conn.call(json!({"cmd": "page_state", "tab": tab.tab})) {
+        Ok(s) => s,
+        Err(ErrorCode::Unsupported | ErrorCode::NotFound | ErrorCode::PermissionDenied) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if state.get("debugger").and_then(Value::as_bool) != Some(true) { return Ok(None); } // the switch is off: the synthetic key, as before
+    if state.get("dialog").is_some_and(|d| d.is_object()) { return Err(ErrorCode::Conflict); } // a dialog is waiting: answer it first
+    let probe = conn.call(json!({"cmd": "key_probe", "tab": tab.tab, "expect_url": tab.url}))?;
+    let (submit, kind, field) = (str_of(&probe, "submit"), str_of(&probe, "kind"), str_of(&probe, "field_name"));
+    let secret = probe.get("secret").and_then(Value::as_bool) == Some(true);
+    let focused = probe.get("focused").and_then(Value::as_bool) == Some(true);
+    if name == "Backspace" && (secret || !focused || kind == "frame") { return Err(ErrorCode::Unsupported); }
+    if name == "Enter" {
+        // What Enter would do is only judged where it can be named: the control it presses (a focused button, link or widget, or
+        // the form's default button) and the field's own label. Where it cannot (inside a frame, in a text area or rich editor with
+        // no form button, on a control with no name) it is refused, and the agent presses the button it means with a click, which
+        // the engine judges like any press.
+        let unknown = kind == "frame" || (matches!(kind.as_str(), "button" | "multiline") && submit.is_empty());
+        if unknown { return Err(ErrorCode::Unsupported); }
+        if risky_label(&submit).is_some() || risky_label(&field).is_some() { return Err(ErrorCode::RiskyBlocked); }
+    }
+    let mut cmd = json!({"cmd": "trusted_key", "tab": tab.tab, "key": name, "expect_url": tab.url});
+    if name == "Enter" { cmd["expect_submit"] = json!(submit); cmd["expect_kind"] = json!(kind); }
+    let r = conn.call(cmd)?;
+    let target = snippet(&pagetext::clean(&str_of(&r, "target")), 80);
+    let focused = if target.is_empty() { String::new() } else { format!(" (focused: {})", quote_title(&target)) };
+    let mut said = format!("pressed {name} as a real key{focused}");
+    if name == "Enter" && !submit.is_empty() { said.push_str(&format!("; it presses {}", quote_title(&snippet(&pagetext::clean(&submit), 60)))); }
+    if name == "Tab" {
+        match r.get("moved").and_then(Value::as_bool) {
+            Some(true) => said.push_str(&format!("; focus is now on {}", quote_title(&snippet(&pagetext::clean(&str_of(&r, "target")), 80)))),
+            Some(false) => return Err(ErrorCode::Conflict), // focus did not move: it is where it was
+            None => {}
+        }
+    }
+    if r.get("dialog").and_then(Value::as_bool) == Some(true) { said.push_str("; the page opened a dialog: read it (browser_dialog) and answer it before anything else"); }
+    Ok(Some(Outcome::new(said, false)))
 }
 
 fn perform(conn: &Conn, session: &str, id: &str, verb: &Verb) -> Result<Outcome, ErrorCode> {
@@ -424,7 +483,77 @@ fn browser_op(conn: &Conn, session: &str, op: &BrowserOp) -> Result<CapResult, E
         BrowserOp::ReadText { offset, max_chars, query, include_links } => read_text(conn, session, *offset as usize, max_chars.map(|m| m as usize), query.as_deref(), *include_links),
         BrowserOp::FormSnapshot => form_snapshot(conn, session),
         BrowserOp::ElementAt { x, y } => element_at(conn, session, *x, *y),
+        BrowserOp::PageState => page_state(conn, session),
+        BrowserOp::HandleDialog { id, accept, prompt_text } => handle_dialog(conn, session, id, *accept, prompt_text.as_deref()),
+        BrowserOp::PageErrors => page_errors(conn, session),
     }
+}
+
+/// The tab the debugger tools work on: one the agent chose (never the person's own tab by default), at an address the policy allows.
+fn chosen_tab(conn: &Conn, session: &str) -> Result<Tab, ErrorCode> {
+    if conn.current_tab(session).is_none() { return Err(ErrorCode::NotFound); }
+    working_tab(conn, session)
+}
+
+fn dialog_of(r: &Value) -> Option<DialogInfo> {
+    let d = r.get("dialog").filter(|d| d.is_object())?;
+    let clean = |k: &str, n: usize| snippet(&pagetext::clean(&str_of(d, k)), n);
+    let id = str_of(d, "id");
+    // an id is what the extension counted: `d` and digits. Anything else is not one of its ids.
+    if id.len() > 12 || !id.starts_with('d') || !id[1..].chars().all(|c| c.is_ascii_digit()) || id.len() < 2 { return None; }
+    Some(DialogInfo { id, kind: clean("kind", 20), message: clean("message", 500) })
+}
+
+/// Whether the extension may use the debugger, and the dialog the agent's tab is showing. Nothing is sent to the page.
+fn page_state(conn: &Conn, session: &str) -> Result<CapResult, ErrorCode> {
+    let t = chosen_tab(conn, session)?;
+    match conn.call(json!({"cmd": "page_state", "tab": t.tab})) {
+        Ok(r) => Ok(CapResult::PageState { debugger: r.get("debugger").and_then(Value::as_bool) == Some(true), dialog: dialog_of(&r) }),
+        // a browser without the debugger API (Firefox) or a tab the extension does not hold: no debugger, no dialog
+        Err(ErrorCode::Unsupported | ErrorCode::NotFound) => Ok(CapResult::PageState { debugger: false, dialog: None }),
+        Err(e) => Err(e),
+    }
+}
+
+/// Answer the dialog the agent's tab is showing, if it is the one named. Accepting a dialog that asks about something risky
+/// (its words are the page's, judged like a button's label) is refused here: that is a person's decision. Dismissing never is.
+fn handle_dialog(conn: &Conn, session: &str, id: &str, accept: bool, prompt_text: Option<&str>) -> Result<CapResult, ErrorCode> {
+    if prompt_text.is_some_and(|t| t.chars().count() > MAX_FILL_CHARS) { return Err(ErrorCode::InvalidInput); }
+    let t = chosen_tab(conn, session)?;
+    let state = conn.call(json!({"cmd": "page_state", "tab": t.tab}))?;
+    if state.get("debugger").and_then(Value::as_bool) != Some(true) { return Err(ErrorCode::PermissionDenied); } // the switch is off
+    let open = dialog_of(&state).ok_or(ErrorCode::NotFound)?;
+    if open.id != id { return Err(ErrorCode::NotFound); }
+    if accept && risky_label(&open.message).is_some() { return Err(ErrorCode::RiskyBlocked); }
+    conn.call(json!({"cmd": "dialog", "tab": t.tab, "dialog": id, "accept": accept, "prompt_text": prompt_text}))?;
+    Ok(CapResult::Done { summary: format!("{} the {} dialog {id}", if accept { "accepted" } else { "dismissed" }, open.kind), verified: false })
+}
+
+/// What went wrong in the agent's tab since the debugger was attached to it, cleaned: the page's words, no invisible
+/// characters, addresses without query, fragment or credentials (the extension strips them, and so does this).
+fn page_errors(conn: &Conn, session: &str) -> Result<CapResult, ErrorCode> {
+    let t = chosen_tab(conn, session)?;
+    let r = conn.call(json!({"cmd": "page_errors", "tab": t.tab}))?;
+    let entries = r.get("entries").and_then(Value::as_array).map(|a| a.iter().take(50).filter_map(|e| {
+        let kind = str_of(e, "kind");
+        if !["exception", "console", "request"].contains(&kind.as_str()) { return None; }
+        let url = Some(str_of(e, "url")).filter(|u| !u.is_empty()).map(|u| snippet(&pagetext::clean(&strip_url(&u)), 200)).filter(|u| !u.is_empty());
+        let status = e.get("status").and_then(Value::as_u64).and_then(|n| u16::try_from(n).ok());
+        Some(PageErrorEntry { kind, text: snippet(&pagetext::clean(&str_of(e, "text")), 300), url, status })
+    }).collect()).unwrap_or_default();
+    let dropped = r.get("dropped").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+    Ok(CapResult::PageErrors { entries, dropped })
+}
+
+/// An address as `scheme://host/path`: no credentials, query or fragment. Not an address: nothing.
+fn strip_url(u: &str) -> String {
+    let Some((scheme, rest)) = u.split_once("://") else { return String::new() };
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") { return String::new(); }
+    let end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let (auth_path, _) = rest.split_at(end);
+    let slash = auth_path.find('/').unwrap_or(auth_path.len());
+    let (auth, path) = auth_path.split_at(slash);
+    format!("{scheme}://{}{path}", auth.rsplit('@').next().unwrap_or(""))
 }
 
 /// The control at a point of the agent's tab, as the last read of it named it: the id is the one `read_tree` gave (the tab's

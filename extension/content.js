@@ -539,6 +539,48 @@
     return { ok: { default_prevented: prevented, target: `${role ?? el.tagName.toLowerCase()} ${role ? nameOf(el) : ""}`.trim() } };
   }
 
+  // What a real (trusted) key press would land on, read without sending anything. `mark` remembers the element that has focus, so
+  // that `moved` can say whether a Tab went anywhere. For Enter the answer says what it would act on, so the daemon can judge it
+  // like any press: `kind` is `frame` (focus is inside an embedded frame, which is not entered), `button` (a button, link or widget:
+  // `submit` is its own label), `field` (a single-line field or a select: `submit` is the label of the form's default button, "" if
+  // there is none) or `multiline` (a text area or rich editor, which Enter may send); `field_name` is the focused control's own
+  // label (never a secret's). The form's default button is the first submit button among `form.elements` (which includes buttons
+  // tied to the form from outside with `form=`).
+  let marked = null;
+  const describeFocus = (el) => `${roleOf(el) ?? el.tagName.toLowerCase()} ${secretLike(el) ? "" : nameOf(el)}`.trim();
+  const WIDGET_ROLES = ["button", "link", "menuitem", "menuitemcheckbox", "menuitemradio", "tab", "option", "switch", "checkbox", "radio", "treeitem", "gridcell", "row"];
+  const defaultButton = (form) => {
+    for (const c of form.elements) {
+      if ((c.tagName === "BUTTON" && c.type === "submit") || (c.tagName === "INPUT" && ["submit", "image"].includes(c.type))) return c;
+    }
+    return null;
+  };
+  function keyProbe(cmd) {
+    const el = activeLeaf();
+    const none = !el || el === document.body || el === document.documentElement;
+    if (cmd.moved === true) return { ok: { moved: !none && el !== marked, target: none ? "" : describeFocus(el) } };
+    if (cmd.mark === true) marked = el;
+    if (none) return { ok: { target: "", secret: false, submit: "", focused: false, kind: "none", field_name: "" } };
+    const secret = secretLike(el);
+    const role = (el.getAttribute("role") || "").split(" ")[0];
+    const inputType = el.tagName === "INPUT" ? (el.getAttribute("type") || "text").toLowerCase() : "";
+    let kind = "field";
+    let submit = "";
+    if (["IFRAME", "FRAME", "OBJECT", "EMBED"].includes(el.tagName)) {
+      kind = "frame";
+    } else if (el.tagName === "TEXTAREA" || isEditable(el)) {
+      kind = "multiline";
+      if (el.form) { const b = defaultButton(el.form); if (b) submit = nameOf(b) || clean(b.textContent); }
+    } else if (["BUTTON", "A", "SUMMARY"].includes(el.tagName) || WIDGET_ROLES.includes(role) || ["button", "submit", "reset", "image", "checkbox", "radio"].includes(inputType) || el.tagName === "LABEL" || (el.hasAttribute("tabindex") && !el.matches("input, select, textarea"))) {
+      kind = "button";
+      submit = nameOf(el) || clean(el.textContent);
+    } else if (el.form) {
+      const b = defaultButton(el.form);
+      if (b) submit = nameOf(b) || clean(b.textContent);
+    }
+    return { ok: { target: describeFocus(el), secret, submit: cut(submit), focused: true, kind, field_name: secret ? "" : cut(nameOf(el) || clean(el.getAttribute("placeholder"))) } };
+  }
+
   // Text typed where the caret is, in the control that has focus: it goes in at the caret (replacing a selection), the
   // page is told as an edit (beforeinput then input on a text field; the browser's own edit events on a rich editor),
   // and what the field holds afterwards is read back. Never a password, a one-time code, a card detail or a field the
@@ -739,6 +781,7 @@
         case "scroll": return scrollTo(String(cmd.el));
         case "type": return typeText(String(cmd.text ?? ""));
         case "key": return press(cmd.key ?? {}, cmd.text_key === true);
+        case "key_probe": return keyProbe(cmd);
         case "watch": return watch(cmd.on === true);
         default: return { err: "unsupported" };
       }

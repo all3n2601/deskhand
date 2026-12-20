@@ -522,6 +522,48 @@ r = await run({ cmd: "at", ...(JSON.parse(await evaluate(`(() => { const r = doc
 check("a point inside a shadow root is refused, not answered with something around the host", r.err === "unsupported", JSON.stringify(r));
 await evaluate(`document.getElementById("atbox").remove(); true`);
 
+// ---- what a real key press would land on ----
+await evaluate(`document.body.insertAdjacentHTML('beforeend', '<div id="kpbox"><form id="kpform" onsubmit="return false"><input id="kpemail" type="text" aria-label="Email"><input id="kppass" type="password" aria-label="Pass"><textarea id="kptext" aria-label="Notes"></textarea><button id="kpsave" type="submit">Save changes</button><button id="kpdel" type="button">Delete account</button></form><form id="kpnone"><input id="kplone" type="text" aria-label="Lone" placeholder="Send a message"></form><a id="kplink" href="#kp">Read more</a><div id="kpmenu" role="menuitem" tabindex="0">Delete everything</div><div id="kpbare" tabindex="0"></div><textarea id="kpchat" aria-label="Chat"></textarea><div id="kpedit" contenteditable="true" role="textbox" aria-label="Composer"></div><iframe id="kpframe" style="width:50px;height:30px" srcdoc="<input id=inner>"></iframe><form id="kpweird"><input id="kpw" type="text" aria-label="Weird"><button type="foo">Weird default</button></form><input id="kpout" type="text" aria-label="Outside" form="kpafar"><form id="kpafar"></form><button id="kpfar" type="submit" form="kpafar">Far away button</button><form id="kpmany"><input id="kpm" type="text" aria-label="Many"><button type="button">Not submit</button><button type="reset">Reset</button><button id="kpsecond" type="submit">Real default</button></form></div>'); true`);
+const probe = async (focus, opts = {}) => { await evaluate(focus ? `document.getElementById(${JSON.stringify(focus)}).focus(); true` : `document.activeElement?.blur(); true`); return run({ cmd: "key_probe", ...opts }); };
+r = await probe("kpemail");
+check("a text field says what it is and names the form's default button as what Enter would press", r.ok?.focused === true && r.ok.target === "AXTextField Email" && r.ok.secret === false && r.ok.submit === "Save changes" && r.ok.kind === "field" && r.ok.field_name === "Email", JSON.stringify(r));
+r = await probe("kppass");
+check("a password field is secret, its label is not given, and Enter would still press the form's button", r.ok?.secret === true && r.ok.target === "AXTextField" && r.ok.submit === "Save changes" && r.ok.field_name === "", JSON.stringify(r));
+r = await probe("kpdel");
+check("a focused button is what Enter presses, whatever the form's default button is", r.ok?.submit === "Delete account" && r.ok.kind === "button", JSON.stringify(r));
+r = await probe("kplink");
+check("a focused link is what Enter follows", r.ok?.submit === "Read more" && r.ok.kind === "button", JSON.stringify(r));
+r = await probe("kpmenu");
+check("a widget made of a div (menu item, tab, option) is named by its own label", r.ok?.submit === "Delete everything" && r.ok.kind === "button", JSON.stringify(r));
+r = await probe("kpbare");
+check("a focusable thing with no name has nothing to judge: kind button, no label", r.ok?.kind === "button" && r.ok.submit === "", JSON.stringify(r));
+r = await probe("kptext");
+check("a text area is multi-line: it names the form's button, which is what sends it", r.ok?.kind === "multiline" && r.ok.submit === "Save changes", JSON.stringify(r));
+r = await probe("kpchat");
+check("a text area outside any form is multi-line with no button to name", r.ok?.kind === "multiline" && r.ok.submit === "", JSON.stringify(r));
+r = await probe("kpedit");
+check("a rich editor is multi-line too", r.ok?.kind === "multiline" && r.ok.submit === "", JSON.stringify(r));
+r = await probe("kplone");
+check("a lone field in a form with no button: no label for the button, the field's own label for the judge", r.ok?.kind === "field" && r.ok.submit === "" && r.ok.field_name === "Lone", JSON.stringify(r));
+await evaluate(`document.getElementById("kpframe").focus(); true`);
+r = await run({ cmd: "key_probe" });
+check("focus inside a frame is a frame: not entered, nothing in it is named", r.ok?.kind === "frame" && r.ok.submit === "", JSON.stringify(r));
+r = await probe("kpw");
+check("an invalid button type is a submit button, as the browser treats it", r.ok?.submit === "Weird default", JSON.stringify(r));
+r = await probe("kpout");
+check("a button tied to the form from outside with form= is its default button", r.ok?.submit === "Far away button", JSON.stringify(r));
+r = await probe("kpm");
+check("the default button is the first submit button, not the first button", r.ok?.submit === "Real default", JSON.stringify(r));
+r = await probe(null);
+check("with nothing focused it says so", r.ok?.focused === false && r.ok.target === "" && r.ok.kind === "none", JSON.stringify(r));
+await probe("kpemail", { mark: true });
+check("after marking, focus that has not moved says so", (await run({ cmd: "key_probe", moved: true })).ok?.moved === false);
+await evaluate(`document.getElementById("kppass").focus(); true`);
+r = await run({ cmd: "key_probe", moved: true });
+check("and focus that has moved says where it is, without a secret's label", r.ok?.moved === true && r.ok.target === "AXTextField", JSON.stringify(r));
+check("a page that has moved is not probed", (await run({ cmd: "key_probe", expect_url: "https://elsewhere.test/" })).err === "not_found");
+await evaluate(`document.getElementById("kpbox").remove(); document.activeElement?.blur(); true`);
+
 // ---- size guard ----
 await evaluate(`document.body.insertAdjacentHTML('beforeend', '<ul id="big">' + Array.from({length: 5000}, (_, i) => '<li><a href="/p' + i + '">link number ' + i + ' with some words</a></li>').join('') + '</ul>'); true`);
 const big = (await run({ cmd: "snapshot" })).ok;

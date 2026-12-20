@@ -9,4 +9,7 @@ case "$target" in chrome|firefox) ;; *) echo "unknown target $target" >&2; exit 
 rm -rf "$out"; mkdir -p "$out"
 cp "$here/manifest.$target.json" "$out/manifest.json"
 cp "$here/background.js" "$here/content.js" "$out/"
+if [ "$target" = chrome ]; then
+  cp "$here/options.html" "$here/options.js" "$out/"
+fi
 echo "$out"

@@ -101,6 +101,10 @@ pub enum CapResult {
     Form { title: String, url: String, fields: Vec<crate::FormField>, truncated: bool, frames: u32 },
     /// The control under a point of the current tab's page (see `BrowserOp::ElementAt`): its id as `read_tree` gives it.
     Element { id: String, role: String, title: Option<String> },
+    /// The debugger switch and the open dialog (see `BrowserOp::PageState`).
+    PageState { debugger: bool, dialog: Option<crate::DialogInfo> },
+    /// What went wrong in the page (see `BrowserOp::PageErrors`): the entries, oldest first, and how many older ones were dropped.
+    PageErrors { entries: Vec<crate::PageErrorEntry>, dropped: u32 },
     // ---- end wave2/browser ----
 }
 

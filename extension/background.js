@@ -93,6 +93,8 @@ function openForAgent(url) {
 }
 
 function closeCreated() {
+  for (const id of [...created, ...adopted]) detach(id);
+  declined.clear();
   for (const id of created) api.tabs.remove(id).catch(() => {});
   created.clear();
   adopted.clear();
@@ -176,13 +178,238 @@ async function screenshot(msg) {
   return { ok: pic };
 }
 
+// ---- the debugger (optional) ------------------------------------------------------------------------------
+// Chrome does not allow `debugger` as an optional permission, so the extension holds it, and uses it only while the person has
+// turned the switch on in the extension's options page (`debugger` in extension storage, off until then). With it the extension can do what a page script cannot: press a key the browser treats as a person's (Enter that submits a form, Tab
+// that moves focus), answer a JavaScript dialog, and keep what went wrong in the page. It is attached only to tabs the daemon
+// opened or took over, detached when they are let go, and it never reads a request's headers, cookies or body: only the
+// address and the status. Firefox has no such API: everything here answers "unsupported" there.
+const MAX_PAGE_ERRORS = 50;
+const declined = new Set(); // tabs the person cancelled the "debugging this browser" bar on: not attached again until they are let go or the switch is toggled
+const dbg = new Map();      // tab id -> { dialog, dialogs, errors, dropped, urls, waiters }
+const attaching = new Map(); // tab id -> promise of the state, while the attach is under way
+const debuggerSupported = () => BROWSER === "chrome";
+
+let wired = false;
+function wireDebugger() {
+  if (wired) return true;
+  if (!debuggerSupported() || !api.debugger) return false;
+  api.debugger.onEvent.addListener(onDebugEvent);
+  api.debugger.onDetach.addListener((src, reason) => { // the person closed the "debugging this browser" bar, or the tab went away
+    if (reason === "canceled_by_user") declined.add(src.tabId);
+    const st = dbg.get(src.tabId);
+    dbg.delete(src.tabId);
+    for (const w of st?.waiters ?? []) w();
+  });
+  wired = true;
+  return true;
+}
+
+// On only if the person turned the switch on, read fresh every time, and the API is there.
+async function debuggerOn() {
+  if (!debuggerSupported() || !api.storage?.local) return false;
+  try { return (await api.storage.local.get("debugger")).debugger === true && wireDebugger(); } catch (_) { return false; }
+}
+
+// Text the page wrote can hold an address with a query or credentials in it: every address in it is cut to scheme, host and path.
+const scrub = (t) => String(t ?? "").replace(/https?:\/\/[^\s"'<>)\]]+/gi, (m) => noQuery(m) || "[address]");
+const noQuery = (u) => { try { const x = new URL(u); return `${x.protocol}//${x.host}${x.pathname}`; } catch (_) { return ""; } };
+const short = (t, n = 300) => scrub(String(t ?? "").replace(/\s+/g, " ").trim()).slice(0, n);
+
+function note(st, entry) {
+  st.errors.push(entry);
+  if (st.errors.length > MAX_PAGE_ERRORS) { st.errors.shift(); st.dropped++; }
+}
+
+function onDebugEvent(src, method, p) {
+  const st = dbg.get(src.tabId);
+  if (!st) return;
+  switch (method) {
+    case "Page.javascriptDialogOpening":
+      st.dialog = { id: `d${++st.dialogs}`, kind: short(p.type, 20), message: short(p.message, 500) };
+      for (const w of [...st.waiters]) w();
+      break;
+    case "Page.javascriptDialogClosed": st.dialog = null; break;
+    case "Runtime.exceptionThrown": {
+      const d = p.exceptionDetails ?? {};
+      note(st, { kind: "exception", text: short((d.exception?.description || d.text || "").split("\n")[0]), url: noQuery(d.url) });
+      break;
+    }
+    case "Runtime.consoleAPICalled":
+      if (p.type === "error") note(st, { kind: "console", text: short((p.args ?? []).map((a) => a.value ?? a.description ?? a.type).join(" ")) });
+      break;
+    case "Log.entryAdded": {
+      const e = p.entry ?? {};
+      if (e.level === "error" && e.source !== "network") note(st, { kind: "console", text: short(e.text), url: noQuery(e.url) });
+      break;
+    }
+    case "Page.frameNavigated":
+      if (!p.frame?.parentId && p.frame?.url === "about:blank") { st.errors.length = 0; st.dropped = 0; } // a tab sent to a blank page keeps nothing of the page it left
+      break;
+    case "Network.requestWillBeSent":
+      if (p.type === "Document" && p.requestId === p.loaderId) { st.errors.length = 0; st.dropped = 0; st.urls.clear(); } // a new page: what it says is not the last page's
+      st.urls.set(p.requestId, noQuery(p.request?.url));
+      if (st.urls.size > 300) st.urls.delete(st.urls.keys().next().value);
+      break;
+    case "Network.responseReceived": {
+      const status = Number(p.response?.status);
+      if (status >= 400) note(st, { kind: "request", text: short(p.response?.statusText || "error response", 100), url: noQuery(p.response?.url), status });
+      break;
+    }
+    case "Network.loadingFailed":
+      if (!p.canceled) note(st, { kind: "request", text: short(p.errorText || "failed", 100), url: st.urls.get(p.requestId) ?? "", status: 0 });
+      break;
+    default: break;
+  }
+}
+
+wireDebugger();
+// turning the switch off lets go of every tab at once
+api.storage?.onChanged?.addListener((changes, area) => {
+  if (area !== "local" || !changes.debugger) return;
+  declined.clear();
+  if (changes.debugger.newValue !== true) for (const id of [...dbg.keys()]) detach(id);
+});
+// the switch is only ever flipped from the options page: not by a content script in a web page's world
+try { api.storage?.local?.setAccessLevel?.({ accessLevel: "TRUSTED_CONTEXTS" }); } catch (_) { /* older browsers */ }
+// a restarted service worker has forgotten which tabs it held: let go of anything the browser still shows as attached to us
+(async () => {
+  if (!(await debuggerOn())) return;
+  try { for (const t of await api.debugger.getTargets()) if (t.attached && t.tabId !== undefined) Promise.resolve(api.debugger.detach({ tabId: t.tabId })).catch(() => {}); } catch (_) { /* none */ }
+})();
+
+// Attach to a tab the daemon owns, if the person allowed the debugger. Null when it is not allowed or cannot be done.
+function attach(tabId) {
+  if (dbg.has(tabId)) return Promise.resolve(dbg.get(tabId));
+  if (attaching.has(tabId)) return attaching.get(tabId);
+  const run = (async () => {
+    if (!owned(tabId) || declined.has(tabId) || !(await debuggerOn())) return null;
+    try { await api.debugger.attach({ tabId }, "1.3"); } catch (_) { return null; }
+    // the tab may have been let go, or the switch turned off, while the attach was under way: then it is not kept
+    if (!owned(tabId) || !(await debuggerOn())) { Promise.resolve(api.debugger.detach({ tabId })).catch(() => {}); return null; }
+    const st = { dialog: null, dialogs: 0, errors: [], dropped: 0, urls: new Map(), waiters: new Set() };
+    dbg.set(tabId, st);
+    const send = (m, params) => api.debugger.sendCommand({ tabId }, m, params).catch(() => {});
+    await send("Page.enable");
+    await send("Runtime.enable");
+    await send("Log.enable");
+    await send("Network.enable", { maxTotalBufferSize: 1024, maxResourceBufferSize: 1024 }); // only addresses and statuses are kept
+    await send("Emulation.setFocusEmulationEnabled", { enabled: true }); // a tab in the background still takes keys
+    return st;
+  })().finally(() => attaching.delete(tabId));
+  attaching.set(tabId, run);
+  return run;
+}
+
+function detach(tabId) {
+  const st = dbg.get(tabId);
+  if (!st) return;
+  dbg.delete(tabId);
+  for (const w of st.waiters) w();
+  Promise.resolve(api.debugger.detach({ tabId })).catch(() => {});
+}
+
+// A page command that would hang behind an open dialog answers "conflict" instead (the daemon says a dialog is open).
+async function unlessDialog(tabId, work) {
+  const st = dbg.get(tabId);
+  if (!st) return work();
+  if (st.dialog) return { err: "conflict" };
+  let wake;
+  const opened = new Promise((res) => { wake = () => res({ err: "conflict" }); st.waiters.add(wake); });
+  try { return await Promise.race([work(), opened]); } finally { st.waiters.delete(wake); }
+}
+
+const KEYS = {
+  Enter: { key: "Enter", code: "Enter", vk: 13, text: "\r" },
+  Tab: { key: "Tab", code: "Tab", vk: 9 },
+  Escape: { key: "Escape", code: "Escape", vk: 27 },
+  Backspace: { key: "Backspace", code: "Backspace", vk: 8 },
+};
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// The debugger tabs the daemon may use: its own, with the switch on. Anything else is refused before it is touched.
+async function debugTab(msg) {
+  if (!debuggerSupported()) return { err: "unsupported" };
+  if (!owned(msg.tab)) return { err: "not_found" };
+  if (!(await debuggerOn())) return { err: "permission_denied" };
+  if (typeof msg.expect_url === "string") {
+    let t; try { t = await api.tabs.get(msg.tab); } catch (_) { return { err: "not_found" }; }
+    if (t.url !== msg.expect_url) return { err: "not_found" };
+  }
+  const st = await attach(msg.tab);
+  return st ? { st } : { err: "unavailable" };
+}
+
+async function trustedKey(msg) {
+  const k = KEYS[msg.key];
+  if (!k) return { err: "invalid_input" };
+  const d = await debugTab(msg);
+  if (d.err) return d;
+  if (d.st.dialog) return { err: "conflict" };
+  const probe = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "key_probe", mark: true, expect_url: msg.expect_url }));
+  if (probe.err) return probe;
+  const seen = probe.ok;
+  if (msg.key === "Backspace" && (seen.secret || !seen.focused || seen.kind === "frame")) return { err: seen.focused && !seen.secret && seen.kind !== "frame" ? "not_found" : "unsupported" }; // never into a password field, nor into a frame
+  if (msg.key === "Enter" && seen.kind === "frame") return { err: "unsupported" };
+  // the control Enter would press is the one the daemon judged: if the page changed it since, nothing is sent
+  if (msg.key === "Enter" && (typeof msg.expect_submit !== "string" || seen.submit !== msg.expect_submit || seen.kind !== msg.expect_kind)) return { err: "conflict" };
+  const send = (type, extra = {}) => api.debugger.sendCommand({ tabId: msg.tab }, "Input.dispatchKeyEvent", { type, key: k.key, code: k.code, windowsVirtualKeyCode: k.vk, nativeVirtualKeyCode: k.vk, ...extra });
+  // a key that opens a dialog (a form's onsubmit asking confirm()) is not acknowledged until the dialog is answered: the answer is that it is open
+  const pressed = await unlessDialog(msg.tab, async () => {
+    try {
+      await send(k.text ? "keyDown" : "rawKeyDown", k.text ? { text: k.text, unmodifiedText: k.text } : {});
+      await send("keyUp");
+      return { ok: true };
+    } catch (_) { return { err: "unavailable" }; }
+  });
+  if (pressed.err === "conflict") return { ok: { target: seen.target, submit: seen.submit, dialog: true } };
+  if (pressed.err) return pressed;
+  await wait(200); // let the page act on it
+  let moved;
+  if (msg.key === "Tab") {
+    const after = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "key_probe", moved: true }));
+    if (after.ok) moved = { moved: after.ok.moved, target: after.ok.target };
+  }
+  return { ok: { target: seen.target, submit: seen.submit, dialog: !!dbg.get(msg.tab)?.dialog, ...(moved ?? {}) } };
+}
+
+async function debugCommand(msg) {
+  switch (msg.cmd) {
+    case "trusted_key": return trustedKey(msg);
+    case "page_state": {
+      if (!owned(msg.tab)) return { err: "not_found" };
+      const on = await debuggerOn(); // reads only: nothing is attached for this
+      const dialog = dbg.get(msg.tab)?.dialog ?? null;
+      return { ok: { debugger: on, attached: dbg.has(msg.tab), dialog } };
+    }
+    case "dialog": {
+      const d = await debugTab({ ...msg, expect_url: undefined }); // a dialog blocks the page: its address is read only to be judged by the daemon
+      if (d.err) return d;
+      if (!d.st.dialog || d.st.dialog.id !== msg.dialog) return { err: "not_found" };
+      try {
+        await api.debugger.sendCommand({ tabId: msg.tab }, "Page.handleJavaScriptDialog", { accept: msg.accept === true, ...(typeof msg.prompt_text === "string" ? { promptText: msg.prompt_text } : {}) });
+      } catch (_) { return { err: "unavailable" }; }
+      d.st.dialog = null;
+      return { ok: {} };
+    }
+    case "page_errors": {
+      const d = await debugTab({ ...msg, expect_url: undefined });
+      if (d.err) return d;
+      return { ok: { entries: d.st.errors, dropped: d.st.dropped } };
+    }
+    default: return null;
+  }
+}
+
 async function tabCommand(msg) {
   switch (msg.cmd) {
     case "open_tab": {
       if (!isWeb(msg.url)) return { err: "invalid_input" };
       const t = await openForAgent(msg.url);
       created.add(t.id);
-      return { ok: await landed(t.id, await settle(t.id, t.status === "loading")) };
+      const settling = settle(t.id, t.status === "loading"); // started first: the page may finish loading while the debugger attaches
+      await attach(t.id); // so a dialog the page opens while it loads is seen (only if the person turned the switch on)
+      return { ok: await landed(t.id, await settling) };
     }
     case "navigate": {
       if (!isWeb(msg.url) || !owned(msg.tab)) return { err: isWeb(msg.url) ? "not_found" : "invalid_input" };
@@ -196,25 +423,33 @@ async function tabCommand(msg) {
       // it is: then the person's view is untouched and the page is driven in the background
       if (msg.show !== false) await api.tabs.update(msg.tab, { active: true });
       if (!created.has(msg.tab)) adopted.add(msg.tab);
+      await attach(msg.tab);
       return { ok: await landed(msg.tab, false) };
     }
     case "close": {
       if (!owned(msg.tab)) return { err: "not_found" }; // never a tab we were not given
       created.delete(msg.tab);
       adopted.delete(msg.tab);
+      detach(msg.tab);
+      declined.delete(msg.tab);
       await api.tabs.remove(msg.tab);
       return { ok: {} };
     }
     case "release": {
       created.delete(msg.tab);
       adopted.delete(msg.tab);
+      detach(msg.tab);
+      declined.delete(msg.tab);
       return { ok: {} };
     }
     case "revert": { // the daemon found the tab somewhere it may not be: close it, or blank it
       if (!owned(msg.tab)) return { err: "not_found" };
+      const held = dbg.get(msg.tab);
+      if (held) { held.errors.length = 0; held.dropped = 0; held.dialog = null; } // nothing the page it was on said is kept
       if (msg.close === true) {
         created.delete(msg.tab);
         adopted.delete(msg.tab);
+        detach(msg.tab);
         await api.tabs.remove(msg.tab);
       } else {
         await api.tabs.update(msg.tab, { url: "about:blank" });
@@ -242,8 +477,12 @@ async function onCommand(msg) {
       const r = await tabCommand(msg);
       return reply(id, r.err ? { err: r.err } : { ok: r.ok });
     }
-    if (["snapshot", "text", "form", "at", "click", "append", "set", "hover", "key", "type", "focus", "scroll"].includes(cmd)) {
-      const r = await inPage(msg.tab, msg);
+    if (["trusted_key", "page_state", "dialog", "page_errors"].includes(cmd)) {
+      const r = await debugCommand(msg);
+      return reply(id, r.err ? { err: r.err } : { ok: r.ok });
+    }
+    if (["snapshot", "text", "form", "at", "click", "append", "set", "hover", "key", "key_probe", "type", "focus", "scroll"].includes(cmd)) {
+      const r = await unlessDialog(msg.tab, () => inPage(msg.tab, msg));
       return reply(id, r.err ? { err: r.err } : { ok: r.ok });
     }
     reply(id, { err: "unsupported" });
@@ -263,6 +502,7 @@ api.runtime.onMessage.addListener((m, sender) => {
 async function rewatch(tabId) {
   if (watching && tabId !== undefined) await inPage(tabId, { cmd: "watch", on: true });
 }
+api.tabs.onRemoved.addListener((tabId) => { created.delete(tabId); adopted.delete(tabId); dbg.delete(tabId); });
 api.tabs.onActivated.addListener(({ tabId }) => rewatch(tabId));
 api.tabs.onUpdated.addListener((tabId, info, tab) => { if (info.status === "complete" && tab.active) rewatch(tabId); });
 
