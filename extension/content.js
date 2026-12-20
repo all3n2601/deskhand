@@ -148,6 +148,103 @@
     return out;
   }
 
+  // ---- page text -------------------------------------------------------------
+  // The words on the page in reading order, as lines: headings marked with #, list items with -, table rows with
+  // cells joined by |, preformatted text with its line breaks. The same rules as the snapshot: hidden elements
+  // (display:none, visibility:hidden, hidden, aria-hidden) are not read, and neither are scripts, styles or
+  // iframes. A field's typed value is not page text, and a password's never leaves the page. `truncated` says the
+  // page was longer than this reads (too many characters, or nested deeper than the walk goes).
+  const TEXT_LIMIT = 400000;
+  const BLOCK = new Set(["ADDRESS", "ARTICLE", "ASIDE", "BLOCKQUOTE", "DD", "DETAILS", "DIALOG", "DIV", "DL", "DT", "FIELDSET", "FIGCAPTION", "FIGURE", "FOOTER", "FORM", "H1", "H2", "H3", "H4", "H5", "H6", "HEADER", "HR", "LI", "MAIN", "NAV", "OL", "P", "PRE", "SECTION", "SUMMARY", "TABLE", "TR", "UL", "BR"]);
+  const INLINE_DISPLAY = new Set(["inline", "contents", "inline-block", "inline-flex", "inline-grid", "inline-table", "ruby", "none"]);
+  // an element's tag, in capitals also for SVG and other elements the browser names in lower case
+  const tagOf = (el) => el.tagName.toUpperCase();
+  const skipped = (el) => SKIP.has(tagOf(el)) || isHidden(el);
+  const isField = (tag) => tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+  // a break before and after: by its tag, or by how the page lays it out (a link styled display:block is a line)
+  const isBlock = (el) => BLOCK.has(tagOf(el)) || !INLINE_DISPLAY.has(getComputedStyle(el).display);
+
+  // The words inside one element as running text, with the same rules (not `textContent`, which would also carry
+  // hidden elements and scripts). `keepBreaks` keeps a preformatted block's line breaks.
+  function wordsOf(el, depth, state) {
+    if (depth > MAX_DEPTH) { state.truncated = true; return ""; }
+    if (el.nodeType === Node.TEXT_NODE) return el.nodeValue;
+    if (el.nodeType !== Node.ELEMENT_NODE || skipped(el) || isField(tagOf(el))) return "";
+    if (tagOf(el) === "BR") return "\n";
+    let s = "";
+    for (const c of el.childNodes) s += wordsOf(c, depth + 1, state);
+    return isBlock(el) ? `\n${s}\n` : s;
+  }
+
+  function pageText() {
+    const lines = [];
+    const state = { truncated: false };
+    let cur = "";
+    let mark = ""; // "# " or "- " waiting for the first words of its element
+    let size = 0;
+    const push = (t) => {
+      if (state.truncated && size >= TEXT_LIMIT) return;
+      const room = TEXT_LIMIT - size;
+      if (t.length > room) { t = t.slice(0, Math.max(room, 0)); state.truncated = true; }
+      if (!t) return;
+      size += t.length + 1;
+      lines.push(t);
+    };
+    const flush = () => {
+      const t = cur.replace(/[ \t\r\n\u00a0]+/g, " ").trim();
+      cur = "";
+      if (!t) return; // an empty element keeps no line, and its mark waits for the next words
+      push(mark + t);
+      mark = "";
+    };
+    const walk = (el, depth) => {
+      if (size >= TEXT_LIMIT) { state.truncated = true; return; }
+      if (depth > MAX_DEPTH) { state.truncated = true; return; }
+      if (el.nodeType === Node.TEXT_NODE) { cur += el.nodeValue; return; }
+      if (el.nodeType !== Node.ELEMENT_NODE || skipped(el)) return;
+      const tag = tagOf(el);
+      if (isField(tag)) return; // values are not page text (see the snapshot)
+      const block = isBlock(el);
+      if (block) flush();
+      const own = /^H[1-6]$/.test(tag) ? "#".repeat(Number(tag[1])) + " " : tag === "LI" ? "- " : "";
+      if (own) mark = own;
+      if (tag === "PRE") {
+        for (const l of wordsOf(el, depth, state).split("\n")) { const t = l.replace(/\s+$/, ""); if (t.trim()) push(mark + t); mark = ""; }
+        return;
+      }
+      if (tag === "TR") {
+        const cells = [];
+        for (const c of el.children) {
+          if ((c.tagName !== "TD" && c.tagName !== "TH") || skipped(c)) continue;
+          cells.push(clean(wordsOf(c, depth + 1, state)));
+        }
+        cur += cells.join(" | ");
+        flush();
+        return;
+      }
+      for (const c of el.childNodes) walk(c, depth + 1);
+      if (block) flush();
+      if (own) mark = ""; // an element with no words of its own does not hand its mark to the next one
+    };
+    walk(document.body ?? document.documentElement, 0);
+    flush();
+    return { text: lines.join("\n"), truncated: state.truncated };
+  }
+
+  function pageLinks(max) {
+    const out = [];
+    for (const a of document.querySelectorAll("a[href]")) {
+      if (out.length >= max) break;
+      const href = a.href;
+      if (!/^https?:/i.test(href)) continue;
+      let hidden = false;
+      for (let p = a; p && !hidden; p = p.parentElement) hidden = skipped(p);
+      if (hidden) continue;
+      out.push({ text: cut(clean(wordsOf(a, 0, { truncated: false }))), href });
+    }
+    return out;
+  }
+
   const live = (id) => {
     const el = elements.get(id);
     return el && el.isConnected ? el : null;
@@ -353,6 +450,7 @@
       if (typeof cmd.expect_url === "string" && cmd.expect_url !== location.href) return { err: "not_found" };
       switch (cmd.cmd) {
         case "snapshot": return { ok: snapshot() };
+        case "text": return { ok: { ...pageText(), title: document.title, url: location.href, links: cmd.links === true ? pageLinks(150) : [] } };
         case "click": return click(String(cmd.el));
         case "append": return append(String(cmd.el), String(cmd.text ?? ""));
         case "set": return set(String(cmd.el), String(cmd.value ?? ""));

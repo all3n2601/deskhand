@@ -1462,5 +1462,58 @@
    "openWorldHint": false,
    "idempotentHint": true
   }
+ },
+ {
+  "name": "browser_read",
+  "title": "Read page text",
+  "inputSchema": {
+   "properties": {
+    "tab_id": {
+     "description": "tab_id of one of the agent's tabs, from browser_open_tab or browser_list_tabs",
+     "type": "integer"
+    },
+    "max_chars": {
+     "description": "Characters to return (default 20000, at most 200000)",
+     "type": "integer"
+    },
+    "browser": {
+     "description": "Which browser to read: \"chrome\" (default) or \"zen\". Zen needs the Zen extension, has no agent tab group and takes tab_id values from browser_list_tabs with browser \"zen\".",
+     "enum": [
+      "chrome",
+      "zen"
+     ],
+     "type": "string"
+    },
+    "query": {
+     "type": "string",
+     "description": "Only return lines containing this text (case-insensitive), each with its neighbouring lines and the heading above it"
+    },
+    "include_links": {
+     "type": "boolean",
+     "description": "Also list the page's links as text and URL (up to 150)"
+    },
+    "offset": {
+     "type": "integer",
+     "description": "Character offset to start from, to continue a page that was cut off (default 0)"
+    },
+    "session_id": {
+     "maxLength": 128,
+     "minLength": 1,
+     "type": "string",
+     "description": "Stable task or thread ID. Pass the same value on every browser call for this task. Different IDs isolate tabs and cleanup within one MCP process. Omit for the default process session."
+    }
+   },
+   "required": [
+    "tab_id"
+   ],
+   "type": "object"
+  },
+  "annotations": {
+   "openWorldHint": true,
+   "title": "Read page text",
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "readOnlyHint": true
+  }
  }
 ]

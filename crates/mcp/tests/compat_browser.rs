@@ -43,6 +43,8 @@ impl Platform for Browser {
             Node::new("0.1", "AXPopUpButton").with_title("Plan").with_value("Pro"),
             Node::new("0.2", "AXTextField").with_title("Name").with_value(""),
             Node::new("0.3", "AXLink").with_title("Delete button"),
+            Node::new("0.4", "AXStaticText").with_value("Some page prose that is not a control"),
+            Node::new("0.5", "AXHeading").with_title("A heading"),
         ])]))
     }
     fn act(&self, _: &str, a: &Action) -> Result<Outcome, ErrorCode> {
@@ -93,6 +95,7 @@ impl Platform for Browser {
                 }
                 CapResult::Done { summary: format!("closed tab {t}"), verified: false }
             }
+            BrowserOp::ReadText { .. } => CapResult::Text { text: "page text of \"Page\"\n# A heading\nprose".into() },
             BrowserOp::Screenshot { .. } => CapResult::Image(Image { width_px: 10, height_px: 10, origin_x: 0.0, origin_y: 0.0, width_pt: 10.0, height_pt: 10.0, scale: 1.0, title: "Page".into(), png_b64: "AA==".into() }),
             _ => return Err(ErrorCode::Unsupported),
         })
@@ -227,7 +230,7 @@ fn what_cannot_be_honoured_is_refused_not_dropped() {
         let (err, text) = tool(&mut b, n, args.clone());
         assert!(err && text.starts_with("error: "), "{n} {args}: {text}");
     }
-    for n in ["browser_type", "browser_fill", "browser_press_key", "browser_read", "browser_form_snapshot", "browser_upload_file", "browser_handle_dialog"] {
+    for n in ["browser_type", "browser_fill", "browser_press_key", "browser_form_snapshot", "browser_upload_file", "browser_handle_dialog"] {
         let (err, text) = tool(&mut b, n, json!({}));
         assert!(err && text.contains("unsupported"), "{n}: {text}");
     }
@@ -337,4 +340,55 @@ fn return_state_waits_for_the_navigation_the_action_started() {
     // one list to check the tab, one to see it was loading, then until it stopped
     let tabs_after = seen.borrow().ops.iter().filter(|o| matches!(o, BrowserOp::Tabs)).count();
     assert!(tabs_after - tabs_before >= 4, "{} lists", tabs_after - tabs_before);
+}
+
+#[test]
+fn the_snapshot_lists_the_controls_and_not_the_pages_words() {
+    let (mut b, _) = server();
+    tool(&mut b, "browser_open_tab", json!({"url": "https://a.test/"}));
+    let (err, snap) = tool(&mut b, "browser_snapshot", json!({}));
+    assert!(!err, "{snap}");
+    assert!(snap.starts_with("page "), "{snap}");
+    assert!(snap.contains("Save") && snap.contains("Plan") && snap.contains("Name") && snap.contains("Delete button"), "{snap}");
+    assert!(!snap.contains("prose") && !snap.contains("A heading"), "page text is browser_read's: {snap}");
+    assert!(snap.contains("4 control(s)") && snap.contains("showing 1-4"), "{snap}");
+    // the same numbers the click takes
+    let save = index_of(&snap, "Button \"Save\"");
+    let (err, text) = tool(&mut b, "browser_click", json!({"index": save, "expect_label": "save"}));
+    assert!(!err, "{text}");
+}
+
+#[test]
+fn a_long_list_of_controls_comes_in_pages() {
+    let (mut b, _) = server();
+    tool(&mut b, "browser_open_tab", json!({"url": "https://a.test/"}));
+    let (_, first) = tool(&mut b, "browser_snapshot", json!({"limit": 2}));
+    assert!(first.contains("showing 1-2") && first.contains("more: browser_snapshot with offset 2"), "{first}");
+    let (_, second) = tool(&mut b, "browser_snapshot", json!({"limit": 2, "offset": 2}));
+    assert!(second.contains("showing 3-4") && !second.contains("more:"), "{second}");
+    assert!(!second.contains("Save"), "the first page's controls are not repeated: {second}");
+    let (_, past) = tool(&mut b, "browser_snapshot", json!({"offset": 40}));
+    assert!(past.contains("past the last one"), "{past}");
+    let (err, text) = tool(&mut b, "browser_snapshot", json!({"offset": -1}));
+    assert!(err && text.contains("whole number"), "{text}");
+}
+
+#[test]
+fn browser_read_asks_for_the_text_and_passes_what_it_was_given() {
+    let (mut b, seen) = server();
+    let (err, text) = tool(&mut b, "browser_read", json!({}));
+    assert!(err && text.contains("no tab yet"), "{text}");
+    tool(&mut b, "browser_open_tab", json!({"url": "https://a.test/"}));
+    let (err, text) = tool(&mut b, "browser_read", json!({"tab_id": 7, "offset": 5, "max_chars": 100, "query": "pro", "include_links": true}));
+    assert!(!err && text.contains("# A heading"), "{text}");
+    let op = seen.borrow().ops.iter().rev().find(|o| matches!(o, BrowserOp::ReadText { .. })).cloned().unwrap();
+    assert_eq!(op, BrowserOp::ReadText { offset: 5, max_chars: Some(100), query: Some("pro".into()), include_links: true });
+    for bad in [json!({"offset": -1}), json!({"max_chars": "many"}), json!({"offset": 1.5})] {
+        let (err, text) = tool(&mut b, "browser_read", bad.clone());
+        assert!(err && text.contains("whole number"), "{bad}: {text}");
+    }
+    // a tab the engine no longer works in is refused like every page call
+    seen.borrow_mut().current = None;
+    let (err, text) = tool(&mut b, "browser_read", json!({}));
+    assert!(err && text.contains("no longer the tab"), "{text}");
 }

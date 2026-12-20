@@ -42,8 +42,8 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 | `browser_release_tab` | yes | missing |  | R6.1 |
 | `browser_select_tab` | yes | have | `browser_select_tab`: shows the tab and takes it over (released, not closed, at disconnect); forbidden sites refused | R6.1 |
 | `browser_close_tab` | yes | have | `browser_close_tab`: only tabs the agent opened or took over | R6.1 |
-| `browser_snapshot` | yes | partial | `read_tree` on the current Chrome page | R6.2 |
-| `browser_read` | yes | partial | `read_tree` on the current Chrome page | R6.2 |
+| `browser_snapshot` | yes | partial | `read_tree` on the current Chrome page (under `--compat`, only the controls with title and address, paged, as the old tool) | R6.2 |
+| `browser_read` | yes | have | `browser_read`: the page's words in reading order, paged, with `query` and `include_links`; hidden elements and field values left out; no frames or shadow DOM | R6.2 |
 | `browser_screenshot` | yes | partial | `browser_screenshot`: a tab the agent opened (it lives in a window of its own, shown there for the picture) or a taken-over tab that is already showing (`captureVisibleTab`, no new permission; the old server photographed any background tab through the debugger); no element or full-page capture | R6.2 |
 | `browser_page_errors` | yes | missing |  | R6.3 |
 | `browser_click` | yes | partial | `press` on the current Chrome page | R6.3 |
