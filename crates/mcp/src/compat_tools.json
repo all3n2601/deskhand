@@ -1515,5 +1515,157 @@
    "idempotentHint": true,
    "readOnlyHint": true
   }
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "title": "Read browser form",
+   "readOnlyHint": true,
+   "openWorldHint": true,
+   "idempotentHint": true
+  },
+  "title": "Read browser form",
+  "name": "browser_form_snapshot",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "tab_id": {
+     "type": "integer",
+     "description": "tab_id of one of the agent's tabs, from browser_open_tab or browser_list_tabs"
+    },
+    "frame_id": {
+     "minLength": 1,
+     "type": "string",
+     "description": "frame_id from browser_frames for one inspectable same-origin frame. Omit to use the top-level document. A snapshot from one document cannot fill another.",
+     "maxLength": 64
+    },
+    "wait_for_selector": {
+     "minLength": 1,
+     "description": "Wait for any visible element matching this CSS selector in the page, including open shadow roots (web components); child frames are not searched, and a timeout says how many were visible. On actions requires return_state=true. Returns readiness met, timeout or error; only this condition is checked, not general app readiness. Prefer a selector specific to the expected new UI.",
+     "type": "string",
+     "maxLength": 2000
+    },
+    "session_id": {
+     "minLength": 1,
+     "type": "string",
+     "description": "Stable task or thread ID. Pass the same value on every browser call for this task. Different IDs isolate tabs and cleanup within one MCP process. Omit for the default process session.",
+     "maxLength": 128
+    },
+    "browser": {
+     "type": "string",
+     "description": "Which browser to read: \"chrome\" (default) or \"zen\". Zen needs the Zen extension, has no agent tab group and takes tab_id values from browser_list_tabs with browser \"zen\".",
+     "enum": [
+      "chrome",
+      "zen"
+     ]
+    },
+    "wait_timeout_ms": {
+     "minimum": 0,
+     "type": "integer",
+     "maximum": 10000,
+     "description": "Bound for wait_for_selector in milliseconds (default 8000, maximum 10000; 0 checks once). Requires wait_for_selector. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action."
+    },
+    "return_state": {
+     "type": "boolean",
+     "description": "Append a current snapshot and readiness status after acting. Without wait_for_selector, only a short pause and bounded navigation wait are used; SPA readiness is not guaranteed. An element keeps its number until the result reports it gone; after navigating to a different page, take a new browser_snapshot. A timeout does not mean the action failed: re-observe with browser_snapshot before repeating it."
+    }
+   },
+   "required": [
+    "tab_id"
+   ]
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "title": "Fill browser form",
+   "readOnlyHint": false,
+   "openWorldHint": true,
+   "idempotentHint": false
+  },
+  "title": "Fill browser form",
+  "name": "browser_fill",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "changes_only": {
+     "type": "boolean",
+     "description": "Requires return_state=true. Return only what changed on the page since this caller last saw it (added, changed and removed elements) instead of the full list. The first look at a page, and one where most of it changed, is a full list and says why."
+    },
+    "tab_id": {
+     "type": "integer",
+     "description": "tab_id of one of the agent's tabs, from browser_open_tab or browser_list_tabs"
+    },
+    "wait_for_selector": {
+     "minLength": 1,
+     "description": "Wait for any visible element matching this CSS selector in the page, including open shadow roots (web components); child frames are not searched, and a timeout says how many were visible. On actions requires return_state=true. Returns readiness met, timeout or error; only this condition is checked, not general app readiness. Prefer a selector specific to the expected new UI.",
+     "type": "string",
+     "maxLength": 2000
+    },
+    "snapshot_id": {
+     "minLength": 1,
+     "description": "snapshot_id from browser_form_snapshot for this tab and document",
+     "type": "string",
+     "maxLength": 200
+    },
+    "frame_id": {
+     "minLength": 1,
+     "description": "frame_id from browser_frames for one inspectable same-origin frame. Omit to use the top-level document. A snapshot from one document cannot fill another.",
+     "type": "string",
+     "maxLength": 64
+    },
+    "session_id": {
+     "minLength": 1,
+     "type": "string",
+     "description": "Stable task or thread ID. Pass the same value on every browser call for this task. Different IDs isolate tabs and cleanup within one MCP process. Omit for the default process session.",
+     "maxLength": 128
+    },
+    "browser": {
+     "type": "string",
+     "description": "Which browser to act in: \"chrome\" (default) or \"zen\". Zen needs the Zen extension, has no agent tab group, takes tab_id values from browser_list_tabs with browser \"zen\", and only navigates tabs opened with browser_open_tab or taken over with browser_use_tab.",
+     "enum": [
+      "chrome",
+      "zen"
+     ]
+    },
+    "return_state": {
+     "type": "boolean",
+     "description": "Append a current snapshot and readiness status after acting. Without wait_for_selector, only a short pause and bounded navigation wait are used; SPA readiness is not guaranteed. An element keeps its number until the result reports it gone; after navigating to a different page, take a new browser_snapshot. A timeout does not mean the action failed: re-observe with browser_snapshot before repeating it."
+    },
+    "wait_timeout_ms": {
+     "minimum": 0,
+     "description": "Bound for wait_for_selector in milliseconds (default 8000, maximum 10000; 0 checks once). Requires wait_for_selector. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action.",
+     "type": "integer",
+     "maximum": 10000
+    },
+    "entries": {
+     "minItems": 1,
+     "items": {
+      "type": "object",
+      "properties": {
+       "value": {
+        "description": "String for text, textarea, radio option and single select. Boolean for checkbox. Array of strings for a multiple select."
+       },
+       "index": {
+        "type": "integer",
+        "description": "Field index from browser_form_snapshot"
+       }
+      },
+      "required": [
+       "index",
+       "value"
+      ]
+     },
+     "type": "array",
+     "description": "Fields to replace, in order. Each index comes from the same browser_form_snapshot.",
+     "maxItems": 40
+    }
+   },
+   "required": [
+    "tab_id",
+    "snapshot_id",
+    "entries"
+   ]
+  }
  }
 ]

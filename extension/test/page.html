@@ -43,10 +43,28 @@
         <input id="nokey" type="text" aria-label="Key refuser">
         <input id="pw2" type="password" aria-label="Second password">
       </form>
+      <!-- form listing fixtures -->
+      <form id="f3">
+        <input id="req" type="text" aria-label="Required name" required>
+        <input id="pat" type="text" aria-label="Pattern field" pattern="[0-9]+" value="abc">
+        <input id="aria-inv" type="text" aria-label="Aria invalid field" aria-invalid="true">
+        <input id="otp" type="text" aria-label="Verification code" autocomplete="one-time-code" value="424242">
+        <input id="card" type="text" aria-label="Card number" autocomplete="cc-number" value="4111111111111111">
+        <input id="file" type="file" aria-label="Resume">
+        <input id="when" type="date" aria-label="Start date" value="2026-01-02">
+        <select id="size" aria-label="Size"><option value="s">Small</option><option value="m" selected>Medium</option><option value="x" disabled>Huge</option></select>
+        <input id="rg1" type="radio" name="color" value="red" aria-label="Red"><input id="rg2" type="radio" name="color" value="blue" aria-label="Blue" checked>
+        <div id="cw" role="combobox" aria-label="Custom combo" tabindex="0">pick</div>
+        <input id="hid" type="hidden" name="token" value="HIDDENTOKEN">
+        <input id="off" type="text" aria-label="Off field" value="no" disabled>
+        <select id="ccm" aria-label="Expiry month" autocomplete="cc-exp-month"><option>01</option><option>02</option></select>
+        <fieldset disabled><input id="fs" type="text" aria-label="Fieldset field" value="z"></fieldset>
+      </form>
     </div></div>
   </main>
   <script>
     window.log = [];
+    document.getElementById('pw').setCustomValidity("Password 'Summer2024!' is breached");
     document.getElementById('submit').addEventListener('click', () => window.log.push('submit'));
     document.getElementById('name').addEventListener('input', e => window.log.push('name:' + e.target.value));
     document.getElementById('bio').addEventListener('change', () => window.log.push('bio-change'));

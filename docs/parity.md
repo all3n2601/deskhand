@@ -49,7 +49,7 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 | `browser_click` | yes | partial | `press` on the current Chrome page | R6.3 |
 | `browser_hover` | yes | partial | `browser_hover`: synthetic pointer and mouse events (CSS `:hover` does not change) | R6.3 |
 | `browser_type` | yes | partial | `append_text` on the current Chrome page | R6.3 |
-| `browser_fill` | yes | partial | `browser_fill`: replace and read back (text, textarea, rich text, checkbox); one field per call, no form snapshot, no frames | R6.3 |
+| `browser_fill` | yes | partial | `browser_fill`: replace and read back (text, textarea, rich text, checkbox); one field per call (the batch fill with a snapshot is the `--compat` tool of the same name, over `browser_form_snapshot`); no frames | R6.3 |
 | `browser_select_option` | yes | have | `browser_select_option`: by label or value, read back; single select only | R6.3 |
 | `browser_upload_file` | yes | missing |  | R6.3 |
 | `browser_request_credentials` | yes | missing |  | R6.4 |
@@ -64,6 +64,7 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 | deskhand | What it is |
 |---|---|
 | `watch_events` | wait for accessibility change events instead of polling |
+| `browser_form_snapshot` | the page's form fields (text, textarea, rich text, select with its options, checkbox, radio) with each field's label kept apart from its value, whether it is required or invalid and what the browser says is wrong, and whether a fill can write it; a secret's value (password, one-time code, card number) is never listed; same-origin frames are counted, not entered. Read-only (R6.3) |
 | `menu_list` | the items of one menu, read on its own without opening it: disabled state, submenu and mark, the shortcut spelled as `press_key` takes it (macOS, R1.6) |
 | `menu_action` | choose a menu item by its title path through `AXPress`, without opening the menu; refuses an ambiguous title, a disabled item and a submenu; matches ignoring case and `...` for `…` (macOS, R1.6) |
 | `list_windows` | an app's windows through accessibility: id (its position under the app root, the id `read_tree` gives the window), title, place and size in points, main, focused, minimized, full screen, on screen; this Space only; a read, so titles count as text read from the app (macOS, R3.6) |

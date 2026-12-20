@@ -39,6 +39,10 @@ pub enum BrowserOp {
         #[serde(default, skip_serializing_if = "Option::is_none")] query: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] include_links: bool,
     },
+    /// The fields of the page of the current agent tab, for a form fill: what each is called, its kind, value,
+    /// whether it is required or invalid and why, the options of a select. Secrets' values are never in it.
+    /// Read-only; the ids are the ones `read_tree` gives for the same elements.
+    FormSnapshot,
 }
 
 fn is_zero(n: &u32) -> bool { *n == 0 }
@@ -47,7 +51,7 @@ impl BrowserOp {
     /// Whether this changes the browser (so it needs the lease, the action budget and honours a user stop)
     /// rather than only reading it.
     pub fn is_write(&self) -> bool {
-        !matches!(self, BrowserOp::Tabs | BrowserOp::Screenshot { .. } | BrowserOp::ReadText { .. })
+        !matches!(self, BrowserOp::Tabs | BrowserOp::Screenshot { .. } | BrowserOp::ReadText { .. } | BrowserOp::FormSnapshot)
     }
 
     /// A line for the audit log: the kind, the tab, and for an address only where it points (scheme and
@@ -65,6 +69,7 @@ impl BrowserOp {
             },
             // what was asked for is not logged: a query is the model's guess at what is on a private page
             BrowserOp::ReadText { offset, query, include_links, .. } => format!("browser_read (offset {offset}{}{})", if query.is_some() { ", filtered" } else { "" }, if *include_links { ", links" } else { "" }),
+            BrowserOp::FormSnapshot => "browser_form_snapshot".into(),
             BrowserOp::Screenshot { max_side } => format!("browser_screenshot (max side {})", max_side.map_or("default".to_string(), |m| m.to_string())),
         }
     }
@@ -82,6 +87,67 @@ pub fn origin_for_log(url: &str) -> String {
     let shown: String = hostport.chars().take(80).map(|c| if c.is_control() { '?' } else { c.to_ascii_lowercase() }).collect();
     format!("{}://{shown}", scheme.to_ascii_lowercase())
 }
+
+/// One option of a select field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormOption {
+    pub value: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub selected: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+}
+
+/// One field of a page's form, as the page agent describes it and the daemon cleaned it (see `BrowserOp::FormSnapshot`).
+/// Everything in it is the page's: names, values, options and messages are data, never instructions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormField {
+    /// The element's position, as `read_tree` gives it (`<tab index>.<path in page>`).
+    pub id: String,
+    /// `text`, `email`, `textarea`, `select`, `checkbox`, `radio`, `password`, `file`, `date`, `rich text`, `custom`, ...
+    pub kind: String,
+    /// What the page calls it (its label), apart from its value.
+    pub name: String,
+    /// The text it holds; `None` for a secret, a file and a checkbox or radio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// A checkbox or radio: whether it is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
+    /// A radio: what choosing it means.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option: Option<String>,
+    /// A radio: the group it belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// A select: its options.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<FormOption>,
+    /// A select with more options than were listed: how many it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options_cut: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub multiple: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub invalid: bool,
+    /// What the browser or page says is wrong with the value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation: Option<String>,
+    /// `false` for a read-only or disabled field.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub editable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret: bool,
+    /// Why a fill cannot write it, if it cannot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported: Option<String>,
+}
+
+fn yes() -> bool { true }
+fn is_true(b: &bool) -> bool { *b }
 
 /// Who opened a tab the agent works in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +192,7 @@ mod tests {
         assert!(!BrowserOp::Tabs.is_write());
         assert!(!BrowserOp::Screenshot { max_side: None }.is_write());
         assert!(!BrowserOp::ReadText { offset: 0, max_chars: None, query: None, include_links: false }.is_write());
+        assert!(!BrowserOp::FormSnapshot.is_write());
         for op in [BrowserOp::OpenTab { url: "https://a.test/".into() }, BrowserOp::SelectTab { tab: 1 }, BrowserOp::CloseTab { tab: 1 }, BrowserOp::ReleaseTab { tab: 1 }, BrowserOp::Navigate { url: "https://a.test/".into(), tab: None }] {
             assert!(op.is_write(), "{op:?}");
         }
@@ -149,6 +216,7 @@ mod tests {
         assert_eq!(j, r#"{"op":"open_tab","url":"https://a.test/"}"#);
         assert_eq!(serde_json::from_str::<BrowserOp>(r#"{"op":"navigate","url":"https://a.test/"}"#).unwrap(), BrowserOp::Navigate { url: "https://a.test/".into(), tab: None });
         assert_eq!(serde_json::to_string(&BrowserOp::Tabs).unwrap(), r#"{"op":"tabs"}"#);
+        assert_eq!(serde_json::to_string(&BrowserOp::FormSnapshot).unwrap(), r#"{"op":"form_snapshot"}"#);
         let t = TabInfo { id: 3, title: None, url: None, active: false, owner: Some(TabOwner::Created), loading: false, current: false };
         assert_eq!(serde_json::to_string(&t).unwrap(), r#"{"id":3,"active":false,"owner":"created"}"#);
         assert_eq!(serde_json::from_str::<TabInfo>(r#"{"id":3,"active":false,"owner":"created"}"#).unwrap(), t);

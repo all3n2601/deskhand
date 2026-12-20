@@ -32,8 +32,11 @@ const ZOOM_QUIT_TOOLS_BYTES: usize = 1_577;
 /// `browser_read` (its description and four arguments): measured 1,189 bytes as written, bound raised by exactly that and
 /// no more. It replaces nothing: `read_tree` of a browser tab lists every text node, which is not the same job.
 const BROWSER_READ_TOOL_BYTES: usize = 1_189;
+/// `browser_form_snapshot` (its description and one argument): measured 653 bytes as written, bound raised by exactly that
+/// and no more. The old-name `browser_fill` and `browser_form_snapshot` are in `--compat` only and cost nothing here.
+const BROWSER_FORM_TOOL_BYTES: usize = 653;
 // `type_secret` (r4.5) fit under the previous bound; with `ocr` the bound is the window and ocr additions only.
-const TOOL_LIST_BYTES_MAX: usize = 33_600 + WINDOW_TOOLS_BYTES + OCR_TOOL_BYTES + ZOOM_QUIT_TOOLS_BYTES + BROWSER_READ_TOOL_BYTES;
+const TOOL_LIST_BYTES_MAX: usize = 33_600 + WINDOW_TOOLS_BYTES + OCR_TOOL_BYTES + ZOOM_QUIT_TOOLS_BYTES + BROWSER_READ_TOOL_BYTES + BROWSER_FORM_TOOL_BYTES;
 /// Measured: the read below is 1,710 bytes in 55 lines (R2.9: short `eN` names, no `AX`, one space of indent and
 /// closed menus folded into their menu bar item; it was 2,245 bytes in 57 lines). The Finder-shaped read in
 /// `finder_read.rs` is the guard that compares with Munim's.

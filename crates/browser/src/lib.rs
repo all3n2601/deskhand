@@ -13,6 +13,7 @@ pub mod bridge;
 pub mod domkey;
 pub mod host;
 pub mod install;
+mod forms;
 mod pagetext;
 mod platform;
 pub mod site;

@@ -307,6 +307,47 @@ check("with nothing focused, the key goes to the page body", (await press("Escap
 r = await run({ cmd: "scroll", el: id3("AXButton", "Hover target") });
 check("scroll into view is accepted and says it is not read back", r.ok?.verified === false, JSON.stringify(r));
 
+// ---- form listing ----
+const formOf = (await run({ cmd: "form" })).ok;
+const fld = (name, kind) => formOf.fields.find((f) => f.name === name && (kind === undefined || f.kind === kind));
+check("the form lists the page's fields with the page's title and address", formOf.title === (await evaluate("document.title")) && formOf.url.endsWith("page.html") && formOf.fields.length > 10 && formOf.truncated === false, JSON.stringify(formOf).slice(0, 200));
+check("a label is the name, kept apart from the value", fld("Full name")?.kind === "text" && fld("Full name")?.value === (await valueOfId("name")) && fld("Email address")?.value === "a@b.c" && fld("Email address")?.kind === "email");
+check("buttons, links and other controls are not fields", !formOf.fields.some((f) => ["Create account", "Go", "Fake button", "Home"].includes(f.name)));
+check("a hidden input and a hidden element are not listed, nor its value", !JSON.stringify(formOf).includes("HIDDENTOKEN") && !formOf.fields.some((f) => /Secret admin|Invisible/.test(f.name)));
+check("a password is listed as a secret, with no value and no way to fill it", fld("Password")?.secret === true && fld("Password")?.value === undefined && !!fld("Password")?.unsupported && !JSON.stringify(formOf).includes("hunter2"));
+check("a one-time code and a card number are secrets too", fld("Verification code")?.secret === true && fld("Card number")?.secret === true && !JSON.stringify(formOf).includes("424242") && !JSON.stringify(formOf).includes("4111111111111111"));
+check("fill refuses a one-time code and a card number", (await run({ cmd: "set", el: fld("Verification code").id, value: "1" })).err === "unsupported" && (await run({ cmd: "set", el: fld("Card number").id, value: "1" })).err === "unsupported" && (await valueOfId("otp")) === "424242");
+check("a card select is a secret too: no options, not filled", fld("Expiry month")?.secret === true && fld("Expiry month")?.options === undefined && (await run({ cmd: "set", el: fld("Expiry month").id, value: "02" })).err === "unsupported" && (await evaluate("document.getElementById('ccm').value")) === "01");
+check("what the page says is wrong with a secret never reaches the list", !JSON.stringify(formOf).includes("Summer2024") && fld("Password")?.validation === undefined && fld("Password")?.invalid === undefined, JSON.stringify(fld("Password")));
+check("a control inside a disabled fieldset is not editable and is not filled", fld("Fieldset field")?.editable === false && (await run({ cmd: "set", el: fld("Fieldset field").id, value: "q" })).err === "unsupported" && (await valueOfId("fs")) === "z");
+check("a required field says so", fld("Required name")?.required === true && fld("Pattern field")?.required === undefined);
+check("a field that fails its own rules is invalid, with the browser's message", fld("Pattern field")?.invalid === true && /match|format|pattern/i.test(fld("Pattern field")?.validation ?? "") && fld("Required name")?.invalid === true, JSON.stringify(fld("Pattern field")));
+check("aria-invalid counts as invalid", fld("Aria invalid field")?.invalid === true);
+check("a valid field is not marked invalid", fld("Full name")?.invalid === undefined);
+check("a select lists its options and the chosen one", fld("Size")?.kind === "select" && fld("Size")?.value === "Medium" && JSON.stringify(fld("Size")?.options) === JSON.stringify([{ value: "s", label: "Small" }, { value: "m", label: "Medium", selected: true }, { value: "x", label: "Huge", disabled: true }]), JSON.stringify(fld("Size")));
+check("a multiple select is listed and marked not filled", fld("Multi")?.multiple === true && /multiple/.test(fld("Multi")?.unsupported ?? ""));
+check("checkboxes carry their checked state as it is now", fld("I agree")?.checked === (await evaluate("document.getElementById('agree').checked")) && fld("Newsletter", "checkbox")?.checked === (await evaluate("document.getElementById('news').checked")));
+check("a radio carries its option, its group and checked", fld("Red")?.option === "Red" && fld("Red")?.group === "color" && fld("Red")?.checked === false && fld("Blue")?.checked === true);
+check("a read-only or disabled field is not editable", fld("Locked field")?.editable === false && fld("Off field")?.editable === false && fld("Full name")?.editable === undefined);
+check("a file input is listed, not filled, without a value", fld("Resume")?.kind === "file" && !!fld("Resume")?.unsupported && fld("Resume")?.value === undefined);
+check("a type the fill does not write is marked", fld("Start date")?.kind === "date" && /date/.test(fld("Start date")?.unsupported ?? ""));
+check("a custom widget is listed as one, to be clicked", fld("Custom combo")?.kind === "custom" && /custom widget/.test(fld("Custom combo")?.unsupported ?? ""));
+check("a contenteditable is a rich text field with its words", fld("Notes", "rich text")?.value !== undefined && fld("Notes", "rich text")?.kind === "rich text");
+check("textarea has its value", fld("Notes area")?.kind === "textarea");
+const snapNow = (await run({ cmd: "snapshot" })).ok;
+const nodeById = (n, id) => all(n).find((x) => x.id === id);
+check("every listed field's id names the same element in a snapshot taken now", formOf.fields.every((f) => { const n = nodeById(snapNow, f.id); return n && (n.title ?? "") === f.name; }), formOf.fields.filter((f) => (nodeById(snapNow, f.id)?.title ?? "") !== f.name).map((f) => f.id + ":" + f.name).join(","));
+await evaluate(`document.body.insertAdjacentHTML("beforeend", '<div id="manyf"></div>'); for (let i = 0; i < 400; i++) { const e = document.createElement("input"); e.setAttribute("aria-label", "bulk " + i); document.getElementById("manyf").appendChild(e); } true`);
+const many = (await run({ cmd: "form" })).ok;
+check("more fields than the list holds says it was cut", many.fields.length === 300 && many.truncated === true, `${many.fields.length} ${many.truncated}`);
+await evaluate(`document.getElementById("manyf").remove(); true`);
+check("a form for another address is refused", (await run({ cmd: "form", expect_url: "https://other.test/" })).err === "not_found");
+await evaluate(`{ const top = document.createElement("div"); top.id = "deepf"; let cur = top; for (let k = 0; k < 60; k++) { const n = document.createElement("div"); cur.appendChild(n); cur = n; } const inp = document.createElement("input"); inp.setAttribute("aria-label", "buried"); cur.appendChild(inp); document.body.appendChild(top); } true`);
+const buried = (await run({ cmd: "form" })).ok;
+check("a field nested deeper than the walk goes is not listed, and the list says it may be incomplete", !buried.fields.some((f) => f.name === "buried") && buried.truncated === true);
+await evaluate(`document.getElementById("deepf").remove(); true`);
+check("the form counts the page's frames without entering them", formOf.frames === 1);
+
 // ---- size guard ----
 await evaluate(`document.body.insertAdjacentHTML('beforeend', '<ul id="big">' + Array.from({length: 5000}, (_, i) => '<li><a href="/p' + i + '">link number ' + i + ' with some words</a></li>').join('') + '</ul>'); true`);
 const big = (await run({ cmd: "snapshot" })).ok;
