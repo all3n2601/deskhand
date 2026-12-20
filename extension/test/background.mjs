@@ -157,6 +157,20 @@ async function ask(b, msg) {
   check("release lets go of an adopted tab without closing it", (await ask(b, { cmd: "release", tab: adoptedAgain })).ok !== undefined && b.tabs.has(adoptedAgain));
   check("a released tab can no longer be closed", (await ask(b, { cmd: "close", tab: adoptedAgain })).err === "not_found");
 
+  // select without showing: the person's view is not touched, the tab is still taken over
+  const still = b.add({ url: "https://still.test/", title: "still" });
+  const viewBefore = [...b.tabs.values()].filter((t) => t.active).map((t) => t.id).sort().join();
+  r = await ask(b, { cmd: "select", tab: still, expect_url: "https://still.test/", show: false });
+  check("select with show:false adopts the tab and answers with its address", r.ok?.url === "https://still.test/", JSON.stringify(r));
+  check("and shows nothing: the tab was not activated and no other tab changed", b.tabs.get(still).active === false && [...b.tabs.values()].filter((t) => t.active).map((t) => t.id).sort().join() === viewBefore);
+  check("a tab taken over that way is the agent's: it can be navigated", (await ask(b, { cmd: "navigate", tab: still, url: "https://still2.test/" })).ok?.url === "https://still2.test/");
+  check("and let go, left open", (await ask(b, { cmd: "release", tab: still })).ok !== undefined && b.tabs.has(still) && (await ask(b, { cmd: "navigate", tab: still, url: "https://a.test/" })).err === "not_found");
+  // letting go of a tab the agent opened leaves it open too (the daemon asks for this to preserve a tab)
+  const kept = (await ask(b, { cmd: "open_tab", url: "https://kept.test/" })).ok.tab;
+  b.log.removed.length = 0;
+  check("release of an agent's own tab keeps it open", (await ask(b, { cmd: "release", tab: kept })).ok !== undefined && b.tabs.has(kept) && !b.log.removed.includes(kept));
+  check("it is no longer the agent's, so it cannot be closed or navigated", (await ask(b, { cmd: "close", tab: kept })).err === "not_found" && (await ask(b, { cmd: "navigate", tab: kept, url: "https://a.test/" })).err === "not_found");
+
   // disconnect
   const keepAdopted = b.add({ url: "https://keep.test/", title: "keep" });
   await ask(b, { cmd: "select", tab: keepAdopted, expect_url: "https://keep.test/" });

@@ -377,12 +377,12 @@ fn browser_op(conn: &Conn, session: &str, op: &BrowserOp) -> Result<CapResult, E
             let landed = Landed::parse(&conn.call(json!({"cmd": "navigate", "tab": target, "url": url}))?)?;
             judge(conn, session, &landed, owner, false)
         }
-        BrowserOp::SelectTab { tab } => {
+        BrowserOp::SelectTab { tab, show } => {
             if conn.owned_by_other(session, *tab) { return Err(ErrorCode::NotFound); } // another session's tab
             let tabs = conn.fetch_tabs()?;
             let t = tabs.iter().find(|t| t.tab == *tab).ok_or(ErrorCode::NotFound)?;
             if !conn.sites().allows_url(&t.url) { return Err(ErrorCode::PolicyBlocked); }
-            let landed = Landed::parse(&conn.call(json!({"cmd": "select", "tab": tab, "expect_url": t.url}))?)?;
+            let landed = Landed::parse(&conn.call(json!({"cmd": "select", "tab": tab, "expect_url": t.url, "show": show}))?)?;
             // the extension answered for the page it activated: if that moved, it is judged like any landing
             if !conn.sites().allows_url(&landed.url) {
                 conn.notify(json!({"cmd": "release", "tab": tab})); // the extension adopted it before we could judge: undo that
@@ -390,7 +390,20 @@ fn browser_op(conn: &Conn, session: &str, op: &BrowserOp) -> Result<CapResult, E
             }
             conn.claim(session, *tab, TabOwner::Adopted);
             conn.set_current(session, *tab);
-            Ok(CapResult::Tab(TabInfo { id: *tab, title: Some(landed.title), url: Some(landed.url), active: true, owner: conn.owner_of(session, *tab), loading: landed.loading, current: false }))
+            Ok(CapResult::Tab(TabInfo { id: *tab, title: Some(landed.title), url: Some(landed.url), active: t.active || *show, owner: conn.owner_of(session, *tab), loading: landed.loading, current: false }))
+        }
+        BrowserOp::HandBack { tab } => {
+            conn.owner_of(session, *tab).ok_or(ErrorCode::NotFound)?; // only what the agent opened or took over
+            conn.call(json!({"cmd": "release", "tab": tab}))?; // the extension stops treating it as the agent's: it is not closed
+            conn.forget(session, *tab);
+            // still there, and where: the address only if the policy lets the agent see it (it may have moved since)
+            Ok(match conn.fetch_tabs().map(|ts| ts.into_iter().find(|t| t.tab == *tab)) {
+                Ok(Some(t)) if conn.sites().allows_url(&t.url) => CapResult::Tab(TabInfo { id: *tab, title: Some(t.title), url: Some(t.url), active: t.active, owner: None, loading: false, current: false }),
+                Ok(Some(_)) => CapResult::Tab(TabInfo { id: *tab, title: None, url: None, active: false, owner: None, loading: false, current: false }),
+                Ok(None) => CapResult::Done { summary: format!("tab {tab} is gone: nothing left to hand back"), verified: false },
+                // handed back all the same: only where the tab is now could not be read
+                Err(_) => CapResult::Done { summary: format!("handed back tab {tab}; the browser did not say where it is now"), verified: false },
+            })
         }
         BrowserOp::CloseTab { tab } => {
             conn.owner_of(session, *tab).ok_or(ErrorCode::NotFound)?; // only what the agent opened or took over

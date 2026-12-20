@@ -13,8 +13,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 /// The names of the tools here, for the dispatcher.
-pub(crate) const NAMES: [&str; 12] = [
-    "browser_tabs", "browser_open_tab", "browser_select_tab", "browser_close_tab", "browser_navigate",
+pub(crate) const NAMES: [&str; 13] = [
+    "browser_tabs", "browser_open_tab", "browser_select_tab", "browser_release_tab", "browser_close_tab", "browser_navigate",
     "browser_fill", "browser_select_option", "browser_hover", "browser_press_key", "browser_screenshot",
     "browser_read", "browser_form_snapshot",
 ];
@@ -42,7 +42,14 @@ pub(crate) fn list() -> Value {
         {
             "name": "browser_select_tab",
             "title": "Switch tab",
-            "description": "Show a tab in its window (this changes what the person sees) and take it over as the tab read_tree and the other browser_ tools use. Refused for a forbidden site. Released, not closed, on disconnect.",
+            "description": "Take a tab over as the tab read_tree and the other browser_ tools use, and by default show it in its window (this changes what the person sees; `show` false leaves it exactly where it is, but then it cannot be photographed). Refused for a forbidden site. Released, not closed, on disconnect.",
+            "inputSchema": {"type": "object", "properties": {"app": app, "tab": tab, "show": {"type": "boolean", "description": "Show the tab in its window (default true)"}}, "required": ["app", "tab"]},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "browser_release_tab",
+            "title": "Hand a tab back",
+            "description": "Hand a tab you opened or took over back to the person: it stays open as it is and is no longer yours. Any other tab is refused.",
             "inputSchema": {"type": "object", "properties": {"app": app, "tab": tab}, "required": ["app", "tab"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
         },
@@ -141,6 +148,8 @@ struct OpenArgs { app: String, url: String }
 #[derive(Deserialize)]
 struct TabArgs { app: String, tab: i64 }
 #[derive(Deserialize)]
+struct SelectArgs { app: String, tab: i64, show: Option<bool> }
+#[derive(Deserialize)]
 struct NavArgs { app: String, url: String, tab: Option<i64> }
 #[derive(Deserialize)]
 struct FillArgs { app: String, id: String, text: String }
@@ -208,8 +217,18 @@ pub(crate) fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Opti
             }
         }
         "browser_select_tab" => {
+            let a: SelectArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
+            let show = a.show.unwrap_or(true);
+            match request(b, &a.app, BrowserOp::SelectTab { tab: a.tab, show }) { Ok(r) => tab_answer(r, if show { "now showing and working in" } else { "now working in (left where it is, not shown)" }), Err(e) => e }
+        }
+        "browser_release_tab" => {
             let a: TabArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
-            match request(b, &a.app, BrowserOp::SelectTab { tab: a.tab }) { Ok(r) => tab_answer(r, "now showing and working in"), Err(e) => e }
+            match request(b, &a.app, BrowserOp::HandBack { tab: a.tab }) {
+                Ok(CapResult::Tab(t)) => ToolResult::ok(format!("handed back, still open and no longer yours: {}", tab_line(&t))),
+                Ok(CapResult::Done { summary, .. }) => ToolResult::ok(summary),
+                Ok(_) => ToolResult::err("error: unsupported: unexpected answer".into()),
+                Err(e) => e,
+            }
         }
         "browser_close_tab" => {
             let a: TabArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };

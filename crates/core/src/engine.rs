@@ -562,6 +562,13 @@ impl<P: Platform> Engine<P> {
         }
     }
 
+    /// A hand-back of a tab the session took over (the browser says whose it is; when it cannot say, it is held like any write).
+    fn gives_up_a_taken_over_tab(&self, req: &Capability) -> bool {
+        let Capability::Browser { app, op: crate::BrowserOp::HandBack { tab } } = req else { return false };
+        let Ok(CapResult::Tabs { tabs }) = self.platform.capability(&Capability::Browser { app: app.clone(), op: crate::BrowserOp::Tabs }) else { return false };
+        tabs.iter().any(|t| t.id == *tab && t.owner == Some(crate::TabOwner::Adopted))
+    }
+
     /// Clipboard and screenshot requests, after the checks that belong to the engine: the clipboard mode,
     /// a size limit on what is written, and the app policy for a screenshot.
     pub fn capability(&mut self, req: &Capability) -> Result<CapResult, ErrorCode> {
@@ -572,7 +579,10 @@ impl<P: Platform> Engine<P> {
         // writing the clipboard changes what a later paste does, so it is an action; reading it and taking a picture are reads
         if matches!(req, Capability::ClipboardWrite { .. }) { self.refuse_if_stopped()?; }
         // wave2/browser: opening, closing, selecting a tab or navigating changes the browser, so a user stop holds it back too
-        if matches!(req, Capability::Browser { op, .. } if op.is_write()) { self.refuse_if_stopped()?; self.tab_cache.borrow_mut().clear(); }
+        // handing back a tab the agent only took over gives up what it had: a stop, a taint or an empty budget never holds
+        // it. A tab the agent opened would be left open after it goes, which is a change like any other.
+        let hands_back = self.gives_up_a_taken_over_tab(req);
+        if matches!(req, Capability::Browser { op, .. } if op.is_write()) { if !hands_back { self.refuse_if_stopped()?; } self.tab_cache.borrow_mut().clear(); }
         match req {
             Capability::ClipboardRead if !self.clipboard.can_read() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
             Capability::ClipboardWrite { .. } if !self.clipboard.can_write() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
@@ -593,11 +603,12 @@ impl<P: Platform> Engine<P> {
         let warning = match req {
             Capability::ClipboardWrite { .. } => self.taint_gate_clipboard()?,
             // a tab change in the browser is an action in that app: the same cross-app rule as `act`
-            Capability::Browser { app, op } if op.is_write() => self.taint_gate_named(app, "change a browser tab")?,
+            Capability::Browser { app, op } if op.is_write() && !hands_back => self.taint_gate_named(app, "change a browser tab")?,
             _ => None,
         };
         match req {
-            Capability::Browser { op, .. } if op.is_write() => self.spend_action()?, // wave2/browser
+            Capability::Browser { op, .. } if op.is_write() && !hands_back => self.spend_action()?, // wave2/browser
+            Capability::Browser { .. } if hands_back => {}
             Capability::Browser { .. } => self.check_read_budget()?, // wave2/browser
             Capability::ClipboardWrite { .. } => self.spend_action()?,
             Capability::ClipboardRead | Capability::Screenshot { .. } | Capability::Zoom { .. } | Capability::Ocr { .. } | Capability::MenuList { .. } | Capability::Windows { .. } => self.check_read_budget()?,
@@ -2137,7 +2148,7 @@ impl<P: Platform> Engine<P> {
     }
 
     fn ask_capability_gate(&mut self, req: &Capability, why: String, presented: Option<String>) -> Result<(), ErrorCode> {
-        let tab = match req { Capability::Browser { app, op: crate::BrowserOp::SelectTab { tab } } => Some(self.tab_description(app, *tab)), _ => None };
+        let tab = match req { Capability::Browser { app, op: crate::BrowserOp::SelectTab { tab, .. } } => Some(self.tab_description(app, *tab)), _ => None };
         let hash_tab = tab.as_ref().map(|d| d.as_ref().map_or("\0unknown tab".to_string(), |(t, _)| t.clone()));
         let shown_tab = tab.as_ref().and_then(|d| d.as_ref()).map(|(t, _)| t.as_str());
         let hash = approvals::capability_hash(&self.actor, req, hash_tab.as_deref());
