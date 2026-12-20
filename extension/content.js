@@ -156,6 +156,18 @@
   const TEXT_LIMIT = 400000;
   const BLOCK = new Set(["ADDRESS", "ARTICLE", "ASIDE", "BLOCKQUOTE", "DD", "DETAILS", "DIALOG", "DIV", "DL", "DT", "FIELDSET", "FIGCAPTION", "FIGURE", "FOOTER", "FORM", "H1", "H2", "H3", "H4", "H5", "H6", "HEADER", "HR", "LI", "MAIN", "NAV", "OL", "P", "PRE", "SECTION", "SUMMARY", "TABLE", "TR", "UL", "BR"]);
 
+  // One table cell's words, by the same rules as the rest of the page: not `textContent`, which would also carry
+  // hidden elements and scripts.
+  function cellText(el, depth) {
+    if (depth > MAX_DEPTH) return "";
+    if (el.nodeType === Node.TEXT_NODE) return el.nodeValue;
+    if (el.nodeType !== Node.ELEMENT_NODE || SKIP.has(el.tagName) || isHidden(el)) return "";
+    if (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT") return "";
+    let s = "";
+    for (const c of el.childNodes) s += cellText(c, depth + 1);
+    return BLOCK.has(el.tagName) ? ` ${s} ` : s;
+  }
+
   function pageText() {
     const lines = [];
     let cur = "";
@@ -186,7 +198,7 @@
         for (const c of el.children) {
           if (c.tagName !== "TD" && c.tagName !== "TH") continue;
           if (isHidden(c)) continue;
-          cells.push(clean(c.textContent ?? ""));
+          cells.push(clean(cellText(c, 0)));
         }
         cur += cells.join(" | ");
         flush();

@@ -23,14 +23,17 @@ pub fn filter_lines(text: &str, query: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let q = query.to_lowercase();
     let mut keep = vec![false; lines.len()];
+    // one pass: the heading above a line is the last one seen, so a page of many lines is not searched again for each
+    let mut heading: Option<usize> = None;
     for (i, l) in lines.iter().enumerate() {
+        if l.starts_with('#') { heading = Some(i); }
         if !l.to_lowercase().contains(&q) {
             continue;
         }
         keep[i] = true;
         if i > 0 { keep[i - 1] = true; }
         if i + 1 < lines.len() { keep[i + 1] = true; }
-        if let Some(h) = lines[..i].iter().rposition(|x| x.starts_with('#')) { keep[h] = true; }
+        if let Some(h) = heading { keep[h] = true; }
     }
     let mut out = String::new();
     let mut last: Option<usize> = None;
