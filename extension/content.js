@@ -148,6 +148,73 @@
     return out;
   }
 
+  // ---- page text -------------------------------------------------------------
+  // The words on the page in reading order, as lines: headings marked with #, list items with -, table rows with
+  // cells joined by |. The same rules as the snapshot: hidden elements (display:none, visibility:hidden, hidden,
+  // aria-hidden) are not read, and neither are scripts, styles or iframes. A field's typed value is not page text,
+  // and a password's never leaves the page.
+  const TEXT_LIMIT = 400000;
+  const BLOCK = new Set(["ADDRESS", "ARTICLE", "ASIDE", "BLOCKQUOTE", "DD", "DETAILS", "DIALOG", "DIV", "DL", "DT", "FIELDSET", "FIGCAPTION", "FIGURE", "FOOTER", "FORM", "H1", "H2", "H3", "H4", "H5", "H6", "HEADER", "HR", "LI", "MAIN", "NAV", "OL", "P", "PRE", "SECTION", "SUMMARY", "TABLE", "TR", "UL", "BR"]);
+
+  function pageText() {
+    const lines = [];
+    let cur = "";
+    let size = 0;
+    let over = false;
+    const flush = () => {
+      const t = cur.replace(/[ \t\r\n\u00a0]+/g, " ").trim();
+      cur = "";
+      if (!t) return;
+      if (size + t.length > TEXT_LIMIT) { over = true; return; }
+      size += t.length + 1;
+      lines.push(t);
+    };
+    const walk = (el, depth) => {
+      if (over || depth > MAX_DEPTH) return;
+      if (el.nodeType === Node.TEXT_NODE) { cur += el.nodeValue; return; }
+      if (el.nodeType !== Node.ELEMENT_NODE || SKIP.has(el.tagName) || isHidden(el)) return;
+      const tag = el.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return; // values are not page text (see the snapshot)
+      const block = BLOCK.has(tag);
+      if (block) flush();
+      let mark = "";
+      if (/^H[1-6]$/.test(tag)) mark = "#".repeat(Number(tag[1])) + " ";
+      else if (tag === "LI") mark = "- ";
+      cur += mark;
+      if (tag === "TR") {
+        const cells = [];
+        for (const c of el.children) {
+          if (c.tagName !== "TD" && c.tagName !== "TH") continue;
+          if (isHidden(c)) continue;
+          cells.push(clean(c.textContent ?? ""));
+        }
+        cur += cells.join(" | ");
+        flush();
+        return;
+      }
+      for (const c of el.childNodes) walk(c, depth + 1);
+      if (block) flush();
+    };
+    walk(document.body ?? document.documentElement, 0);
+    flush();
+    return { text: lines.join("\n"), truncated: over };
+  }
+
+  function pageLinks(max) {
+    const out = [];
+    for (const a of document.querySelectorAll("a[href]")) {
+      if (out.length >= max) break;
+      if (isHidden(a)) continue;
+      const href = a.href;
+      if (!/^https?:/i.test(href)) continue;
+      let hidden = false;
+      for (let p = a.parentElement; p && !hidden; p = p.parentElement) hidden = isHidden(p);
+      if (hidden) continue;
+      out.push({ text: cut(clean(a.textContent ?? "")), href });
+    }
+    return out;
+  }
+
   const live = (id) => {
     const el = elements.get(id);
     return el && el.isConnected ? el : null;
@@ -353,6 +420,7 @@
       if (typeof cmd.expect_url === "string" && cmd.expect_url !== location.href) return { err: "not_found" };
       switch (cmd.cmd) {
         case "snapshot": return { ok: snapshot() };
+        case "text": return { ok: { ...pageText(), title: document.title, url: location.href, links: cmd.links === true ? pageLinks(150) : [] } };
         case "click": return click(String(cmd.el));
         case "append": return append(String(cmd.el), String(cmd.text ?? ""));
         case "set": return set(String(cmd.el), String(cmd.value ?? ""));

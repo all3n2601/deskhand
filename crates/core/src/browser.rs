@@ -30,13 +30,24 @@ pub enum BrowserOp {
     Navigate { url: String, #[serde(default, skip_serializing_if = "Option::is_none")] tab: Option<i64> },
     /// A picture of the page in the current agent tab, which must be the visible tab of its window.
     Screenshot { #[serde(default, skip_serializing_if = "Option::is_none")] max_side: Option<u32> },
+    /// The words on the page of the current agent tab, in reading order (headings marked `#`, list items `-`), in
+    /// pages: `offset` and `max_chars` are in characters. `query` keeps only the lines that mention it, with their
+    /// neighbours and the heading above; `include_links` adds the page's links. Read-only.
+    ReadText {
+        #[serde(default, skip_serializing_if = "is_zero")] offset: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")] max_chars: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] query: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] include_links: bool,
+    },
 }
+
+fn is_zero(n: &u32) -> bool { *n == 0 }
 
 impl BrowserOp {
     /// Whether this changes the browser (so it needs the lease, the action budget and honours a user stop)
     /// rather than only reading it.
     pub fn is_write(&self) -> bool {
-        !matches!(self, BrowserOp::Tabs | BrowserOp::Screenshot { .. })
+        !matches!(self, BrowserOp::Tabs | BrowserOp::Screenshot { .. } | BrowserOp::ReadText { .. })
     }
 
     /// A line for the audit log: the kind, the tab, and for an address only where it points (scheme and
@@ -52,6 +63,8 @@ impl BrowserOp {
                 Some(t) => format!("navigate {t} {}", origin_for_log(url)),
                 None => format!("navigate {}", origin_for_log(url)),
             },
+            // what was asked for is not logged: a query is the model's guess at what is on a private page
+            BrowserOp::ReadText { offset, query, include_links, .. } => format!("browser_read (offset {offset}{}{})", if query.is_some() { ", filtered" } else { "" }, if *include_links { ", links" } else { "" }),
             BrowserOp::Screenshot { max_side } => format!("browser_screenshot (max side {})", max_side.map_or("default".to_string(), |m| m.to_string())),
         }
     }
@@ -112,6 +125,7 @@ mod tests {
     fn writes_and_reads_are_told_apart() {
         assert!(!BrowserOp::Tabs.is_write());
         assert!(!BrowserOp::Screenshot { max_side: None }.is_write());
+        assert!(!BrowserOp::ReadText { offset: 0, max_chars: None, query: None, include_links: false }.is_write());
         for op in [BrowserOp::OpenTab { url: "https://a.test/".into() }, BrowserOp::SelectTab { tab: 1 }, BrowserOp::CloseTab { tab: 1 }, BrowserOp::ReleaseTab { tab: 1 }, BrowserOp::Navigate { url: "https://a.test/".into(), tab: None }] {
             assert!(op.is_write(), "{op:?}");
         }
