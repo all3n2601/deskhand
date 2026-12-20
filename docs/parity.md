@@ -50,7 +50,7 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 | `browser_hover` | yes | partial | `browser_hover`: synthetic pointer and mouse events (CSS `:hover` does not change) | R6.3 |
 | `browser_type` | yes | partial | `append_text` on the current Chrome page | R6.3 |
 | `browser_fill` | yes | partial | `browser_fill`: replace and read back (text, textarea, rich text, checkbox); one field per call (the batch fill with a snapshot is the `--compat` tool of the same name, over `browser_form_snapshot`); no frames | R6.3 |
-| `browser_select_option` | yes | have | `browser_select_option`: by label or value, read back; single select only | R6.3 |
+| `browser_select_option` | yes | have | `browser_select_option`: by label or value, read back; a multiple select takes a list (`options`) and ends up with exactly those chosen | R6.3 |
 | `browser_upload_file` | yes | missing |  | R6.3 |
 | `browser_request_credentials` | yes | missing |  | R6.4 |
 | `browser_press_key` | yes | partial | `browser_press_key`: synthetic keydown, keypress, keyup (isTrusted false): handlers run, typing, Tab focus and Enter submit do not happen | R6.3 |

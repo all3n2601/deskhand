@@ -39,7 +39,7 @@ pub(super) struct Forms {
 fn shape(v: &FormView) -> Vec<String> {
     v.fields.iter().map(|(e, f)| {
         let options: Vec<String> = f.options.iter().map(|o| format!("{}={}{}", o.value, o.label, if o.disabled { "!" } else { "" })).collect();
-        format!("{e}|{}|{}|{}|{}|{}", f.kind, f.name, f.option.as_deref().unwrap_or(""), f.group.as_deref().unwrap_or(""), options.join(";"))
+        format!("{e}|{}{}|{}|{}|{}|{}", f.kind, if f.multiple { "+" } else { "" }, f.name, f.option.as_deref().unwrap_or(""), f.group.as_deref().unwrap_or(""), options.join(";"))
     }).collect()
 }
 
@@ -97,6 +97,8 @@ enum Step {
     Text { field: usize, value: String },
     /// `browser_select_option` with this option.
     Select { field: usize, option: String },
+    /// `browser_select_option` with these options, for a multiple select.
+    SelectMany { field: usize, options: Vec<String> },
 }
 
 const TEXT_KINDS: &[&str] = &["text", "email", "search", "url", "tel", "number", "textarea", "rich text"];
@@ -110,6 +112,8 @@ fn option_for(f: &FormField, want: &str) -> Result<String, String> {
     if hits.is_empty() { hits = by(&|o| o.value == want); }
     match hits.as_slice() {
         [o] if o.disabled => Err(format!("option {} is disabled", text(want))),
+        // a label the snapshot had to cut (120 characters, ending in …) no longer names the option to the page: its value does
+        [o] if o.label.chars().count() >= 120 => Ok(o.value.clone()),
         [o] => Ok(o.label.clone()),
         [] if f.options_cut.is_some() => Err(format!("{} is not among the {} options listed (the select has more)", text(want), f.options.len())),
         [] => Err(format!("{} is not one of the options", text(want))),
@@ -152,6 +156,21 @@ fn plan(v: &FormView, entries: &[(usize, &Value)]) -> Result<Vec<Step>, String> 
                 if r.secret || r.unsupported.is_some() || !r.editable { return Err(format!("{who}: that option cannot be chosen (read-only or disabled)")); }
                 steps.push(Step::Text { field: target, value: "true".into() });
             }
+            "select" if f.multiple => {
+                let wants: Vec<&str> = match value {
+                    Value::String(one) => vec![one.as_str()],
+                    Value::Array(l) if !l.is_empty() && l.iter().all(Value::is_string) => l.iter().filter_map(Value::as_str).collect(),
+                    _ => return Err(format!("{who} is a multiple select: its value is an option's text, or a list of them")),
+                };
+                if wants.len() > 100 { return Err(format!("{who}: at most 100 options")); }
+                let mut chosen: Vec<String> = vec![];
+                for w in wants {
+                    let label = option_for(f, w).map_err(|e| format!("{who}: {e}"))?;
+                    if chosen.contains(&label) { return Err(format!("{who}: {} is named twice", text(w))); }
+                    chosen.push(label);
+                }
+                steps.push(Step::SelectMany { field: i, options: chosen });
+            }
             "select" => {
                 let Some(want) = value.as_str() else { return Err(format!("{who} is a select: its value is the option's text")) };
                 steps.push(Step::Select { field: i, option: option_for(f, want).map_err(|e| format!("{who}: {e}"))? });
@@ -177,7 +196,6 @@ fn entries(a: &Value) -> Result<Vec<(usize, &Value)>, String> {
         let i = usize::try_from(i).map_err(|_| "index is too large".to_string())?;
         if !seen.insert(i) { return Err(format!("duplicate index {i}: each field may be filled once")); }
         let value = e.get("value").filter(|v| v.is_string() || v.is_boolean() || v.is_array()).ok_or_else(|| format!("index {i} has an unsupported value"))?;
-        if value.is_array() { return Err(format!("index {i}: a list of values is for a multiple select, which is not supported")); }
         out.push((i, value));
     }
     Ok(out)
@@ -219,13 +237,14 @@ pub(super) fn fill<B: Backend>(b: &mut B, st: &mut CompatState, app: &str, a: &V
         let call = match step {
             Step::Text { field, value } => native(b, "browser_fill", json!({"app": app, "id": view.fields[*field].0, "text": value})),
             Step::Select { field, option } => native(b, "browser_select_option", json!({"app": app, "id": view.fields[*field].0, "option": option})),
+            Step::SelectMany { field, options } => native(b, "browser_select_option", json!({"app": app, "id": view.fields[*field].0, "options": options})),
         };
         if call.is_error {
             // the page may have taken the value and not kept it: the field is neither applied nor untouched
             let why = format!("index {} was tried and failed ({}): it may have been partly changed, so look at it before trying it again", list[n].0, first_line(&call.text));
             return stopped(st, sid, &applied, &list[n + 1..], &why, &[]);
         }
-        applied.push(match step { Step::Text { field, .. } | Step::Select { field, .. } => *field });
+        applied.push(match step { Step::Text { field, .. } | Step::Select { field, .. } | Step::SelectMany { field, .. } => *field });
         // not refreshed: while the shape is the same the positions are the ones read above, and a changed one stops the fill
         view = match form_view(b, app, false) {
             Ok(v) => v,

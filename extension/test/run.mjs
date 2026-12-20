@@ -260,7 +260,24 @@ check("select by option value when no label matches", r.ok?.after === "Unique" &
 check("a label shared by two options is ambiguous, not guessed", (await set("AXPopUpButton", "Duplicates", "Same")).err === "invalid_input");
 check("an option that does not exist is invalid_input", (await set("AXPopUpButton", "Duplicates", "Nope")).err === "invalid_input");
 check("a disabled option is refused", (await set("AXPopUpButton", "Duplicates", "Off")).err === "unsupported");
-check("a multiple select is unsupported", (await set("AXPopUpButton", "Multi", "x")).err === "unsupported");
+check("a multiple select refuses what is neither a name nor a list of names", (await set("AXPopUpButton", "Multi", "nope")).err === "invalid_input" && (await set("AXPopUpButton", "Multi", "{}")).err === "invalid_input" && (await set("AXPopUpButton", "Multi", "[]")).err === "invalid_input" && (await set("AXPopUpButton", "Multi", "[1]")).err === "invalid_input");
+const multiSel = () => evaluate("[...document.getElementById('multi').selectedOptions].filter((o) => o.text !== 'keep').map((o) => o.text).join()");
+const keepSel = () => evaluate("[...document.getElementById('multi').options].find((o) => o.text === 'keep').selected");
+r = await set("AXPopUpButton", "Multi", '["x","z"]');
+check("a multiple select ends up with exactly the options named, read back", r.ok?.verified === true && r.ok?.kind === "multiple select" && r.ok?.before === "keep" && r.ok?.after === "x, z, keep" && (await multiSel()) === "x,z", JSON.stringify(r));
+check("the page sees change once", (await pageLog()).filter((l) => l.startsWith("sel:multi")).length === 1);
+r = await set("AXPopUpButton", "Multi", '["y"]');
+check("a second fill replaces the choice, not adds to it", r.ok?.before === "x, z, keep" && r.ok?.after === "y, keep" && (await multiSel()) === "y", JSON.stringify(r));
+// from "y" chosen, every refused list names an option that is not chosen (x or z) first: if it were applied before the refusal it would show
+check("an option that does not exist, or is named twice, is refused and nothing changes", (await set("AXPopUpButton", "Multi", '["x","nope"]')).err === "invalid_input" && (await set("AXPopUpButton", "Multi", '["z","z"]')).err === "invalid_input" && (await set("AXPopUpButton", "Multi", '["x","X"]')).err === "invalid_input" && (await multiSel()) === "y");
+check("a disabled option, alone or in a disabled group, is refused and nothing changes", (await set("AXPopUpButton", "Multi", '["x","w"]')).err === "unsupported" && (await set("AXPopUpButton", "Multi", '["x","g"]')).err === "unsupported" && (await multiSel()) === "y");
+check("a locked, preselected option stays as it is through a fill", (await keepSel()) === true);
+check("one name that is not a list chooses just that option", (await set("AXPopUpButton", "Multi", "x")).ok?.verified === true && (await multiSel()) === "x");
+check("an option can be chosen by its value too", (await set("AXPopUpButton", "Multi", '["x"]')).ok?.verified === true);
+await evaluate("document.getElementById('multi').addEventListener('change', (e) => { e.target.options[0].selected = false; }, { once: true }); true");
+r = await set("AXPopUpButton", "Multi", '["x","y"]');
+check("a page that undoes part of the choice is reported as not verified", r.ok?.verified === false && r.ok?.after === "y, keep", JSON.stringify(r));
+check("a list of 101 options is refused", (await set("AXPopUpButton", "Multi", JSON.stringify(Array.from({ length: 101 }, (_, i) => "o" + i)))).err === "invalid_input");
 check("the refused selects were left as they were", (await evaluate("document.getElementById('dup').value")) === "d");
 
 // hover
@@ -325,7 +342,7 @@ check("a field that fails its own rules is invalid, with the browser's message",
 check("aria-invalid counts as invalid", fld("Aria invalid field")?.invalid === true);
 check("a valid field is not marked invalid", fld("Full name")?.invalid === undefined);
 check("a select lists its options and the chosen one", fld("Size")?.kind === "select" && fld("Size")?.value === "Medium" && JSON.stringify(fld("Size")?.options) === JSON.stringify([{ value: "s", label: "Small" }, { value: "m", label: "Medium", selected: true }, { value: "x", label: "Huge", disabled: true }]), JSON.stringify(fld("Size")));
-check("a multiple select is listed and marked not filled", fld("Multi")?.multiple === true && /multiple/.test(fld("Multi")?.unsupported ?? ""));
+check("a multiple select is listed with what is chosen and can be filled", fld("Multi")?.multiple === true && fld("Multi")?.unsupported === undefined && fld("Multi")?.value === (await evaluate("[...document.getElementById('multi').selectedOptions].map((o) => o.text).join(', ')")) && fld("Multi")?.options.filter((o) => o.selected).map((o) => o.label).join() === (await evaluate("[...document.getElementById('multi').selectedOptions].map((o) => o.text).join()")) && fld("Multi")?.options.find((o) => o.label === "w")?.disabled === true && fld("Multi")?.options.find((o) => o.label === "g")?.disabled === true, JSON.stringify(fld("Multi")));
 check("checkboxes carry their checked state as it is now", fld("I agree")?.checked === (await evaluate("document.getElementById('agree').checked")) && fld("Newsletter", "checkbox")?.checked === (await evaluate("document.getElementById('news').checked")));
 check("a radio carries its option, its group and checked", fld("Red")?.option === "Red" && fld("Red")?.group === "color" && fld("Red")?.checked === false && fld("Blue")?.checked === true);
 check("a read-only or disabled field is not editable", fld("Locked field")?.editable === false && fld("Off field")?.editable === false && fld("Full name")?.editable === undefined);

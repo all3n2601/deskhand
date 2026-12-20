@@ -66,7 +66,7 @@ fn form_fields() -> Vec<FormField> {
         FormField { id: "0.7".into(), kind: "radio".into(), name: "Red".into(), option: Some("Red".into()), group: Some("color".into()), checked: Some(false), ..base() },
         FormField { id: "0.8".into(), kind: "radio".into(), name: "Blue".into(), option: Some("Blue".into()), group: Some("color".into()), checked: Some(true), ..base() },
         FormField { id: "0.9".into(), kind: "password".into(), name: "Password".into(), secret: true, unsupported: Some("secret: ask the person to enter it".into()), ..base() },
-        FormField { id: "0.10".into(), kind: "select".into(), name: "Tags".into(), multiple: true, unsupported: Some("multiple select: not filled".into()), ..base() },
+        FormField { id: "0.10".into(), kind: "select".into(), name: "Tags".into(), multiple: true, value: Some("".into()), options: vec![opt("a", "Alpha", false, false), opt("b", "Beta", false, false), opt("c", "Gamma", false, true)], ..base() },
         FormField { id: "0.11".into(), kind: "text".into(), name: "Locked".into(), value: Some("x".into()), editable: false, ..base() },
     ]
 }
@@ -291,7 +291,7 @@ fn what_cannot_be_honoured_is_refused_not_dropped() {
     for (n, args) in [
         ("browser_click", json!({"tab_id": 7, "x": 1, "y": 2})),
         ("browser_click", json!({"tab_id": 7})),
-        ("browser_select_option", json!({"tab_id": 7, "index": 2, "values": ["a", "b"]})),
+        ("browser_select_option", json!({"tab_id": 7, "index": 2, "values": (0..101).map(|i| i.to_string()).collect::<Vec<_>>()})),
         ("browser_select_option", json!({"tab_id": 7, "index": 2, "values": []})),
         ("browser_open_tab", json!({"browser": "safari", "url": "https://a.test/"})),
         ("browser_open_tab", json!({})),
@@ -490,7 +490,7 @@ fn the_form_snapshot_numbers_the_fields_and_never_shows_a_secret() {
     assert!(t.contains("  [2] checkbox \"Agree\" checked=false editable\n"), "{t}");
     assert!(t.contains("  [3] radio \"Red\" checked=false option=\"Red\" group=\"color\" editable\n"), "{t}");
     assert!(t.contains("  [5] password \"Password\" secret (value omitted) editable unsupported=\"secret: ask the person to enter it\"\n"), "{t}");
-    assert!(t.contains("  [6] select \"Tags\" editable multiple unsupported="), "{t}");
+    assert!(t.contains("  [6] select \"Tags\" value=\"\" editable options=\"Alpha\" (\"a\"), \"Beta\" (\"b\"), \"Gamma\" (\"c\") (disabled) multiple\n"), "{t}");
     assert!(t.contains("  [7] text \"Locked\" value=\"x\" not editable\n"), "{t}");
     assert!(!t.lines().any(|l| l.trim_start().starts_with('e')), "no engine-style ids: {t}");
     // a second snapshot is a new one
@@ -523,7 +523,11 @@ fn a_plan_that_cannot_be_carried_out_is_refused_before_anything_changes() {
     for (entries, why) in [
         (json!([{"index": 0, "value": "ok"}, {"index": 5, "value": "hunter2"}]), "secret"),
         (json!([{"index": 0, "value": "ok"}, {"index": 7, "value": "x"}]), "read-only or disabled"),
-        (json!([{"index": 0, "value": "ok"}, {"index": 6, "value": "x"}]), "multiple select"),
+        (json!([{"index": 0, "value": "ok"}, {"index": 6, "value": ["Alpha", "Nope"]}]), "not one of the options"),
+        (json!([{"index": 0, "value": "ok"}, {"index": 6, "value": ["Alpha", "a"]}]), "named twice"),
+        (json!([{"index": 0, "value": "ok"}, {"index": 6, "value": ["Gamma"]}]), "disabled"),
+        (json!([{"index": 0, "value": "ok"}, {"index": 6, "value": true}]), "multiple select: its value"),
+        (json!([{"index": 0, "value": "ok"}, {"index": 1, "value": ["Free", "Pro"]}]), "is a select: its value is the option's text"),
         (json!([{"index": 0, "value": "ok"}, {"index": 2, "value": "yes"}]), "true or false"),
         (json!([{"index": 0, "value": "ok"}, {"index": 0, "value": "again"}]), "duplicate index 0"),
         (json!([{"index": 0, "value": "ok"}, {"index": 99, "value": "x"}]), "not in this snapshot"),
@@ -532,7 +536,7 @@ fn a_plan_that_cannot_be_carried_out_is_refused_before_anything_changes() {
         (json!([{"index": 0, "value": "ok"}, {"index": 3, "value": false}]), "choose another"),
         (json!([{"index": 0, "value": "ok"}, {"index": 3, "value": "Green"}]), "not an option of its group"),
         (json!([{"index": 0, "value": true}]), "takes text"),
-        (json!([{"index": 0, "value": ["a"]}]), "multiple select"),
+        (json!([{"index": 0, "value": ["a"]}]), "takes text, not a list"),
         (json!([{"index": 0}]), "unsupported value"),
         (json!([]), "1 to 40"),
         (json!((0..41).map(|i| json!({"index": i, "value": "x"})).collect::<Vec<_>>()), "1 to 40"),
@@ -660,4 +664,46 @@ fn what_the_page_says_is_wrong_with_a_field_and_labels_that_look_like_a_secret_a
     seen.borrow_mut().form.as_mut().unwrap().push(FormField { id: "0.14".into(), kind: "text".into(), name: "A \"quoted\", label|x".into(), value: Some("v".into()), ..base() });
     let (_, snap) = tool(&mut b, "browser_form_snapshot", json!({}));
     assert!(snap.contains("[8] text \"A \\\"quoted\\\", label|x\" value=\"v\""), "{snap}");
+}
+
+#[test]
+fn a_multiple_select_is_filled_with_a_list_and_a_single_value_stays_one_option() {
+    let (mut b, seen) = with_form();
+    let (_, snap) = tool(&mut b, "browser_form_snapshot", json!({"tab_id": 7}));
+    let id = snapshot_id(&snap);
+    let (err, t) = tool(&mut b, "browser_fill", json!({"tab_id": 7, "snapshot_id": id, "entries": [{"index": 6, "value": ["alpha", "b"]}, {"index": 1, "value": "free"}]}));
+    assert!(!err, "{t}");
+    // the engine's value is one string: a list travels as JSON, with the options as the page names them
+    assert_eq!(sets(&seen), [("0.10".into(), "[\"Alpha\",\"Beta\"]".into()), ("0.1".into(), "Free".into())]);
+    let (err, t) = tool(&mut b, "browser_fill", json!({"tab_id": 7, "snapshot_id": id, "entries": [{"index": 6, "value": "Beta"}]}));
+    assert!(!err, "{t}");
+    assert_eq!(sets(&seen).last().unwrap(), &("0.10".into(), "[\"Beta\"]".into()), "one name for a multiple select is a list of one");
+}
+
+#[test]
+fn browser_select_option_with_several_values_sends_them_as_a_list() {
+    let (mut b, seen) = with_form();
+    let (_, snap) = tool(&mut b, "browser_snapshot", json!({"tab_id": 7}));
+    let tags = index_of(&snap, "PopUpButton \"Tags\"");
+    let (err, t) = tool(&mut b, "browser_select_option", json!({"tab_id": 7, "index": tags, "values": ["Alpha", "Beta"]}));
+    assert!(!err, "{t}");
+    assert_eq!(sets(&seen), [("0.10".into(), "[\"Alpha\",\"Beta\"]".into())]);
+    let (err, _) = tool(&mut b, "browser_select_option", json!({"tab_id": 7, "index": tags, "values": ["Alpha"]}));
+    assert!(!err);
+    assert_eq!(sets(&seen).last().unwrap().1, "Alpha", "one value is sent as the plain name, as before");
+}
+
+#[test]
+fn an_option_whose_label_was_cut_in_the_snapshot_is_named_by_its_value_and_values_are_strings() {
+    let (mut b, seen) = with_form();
+    let long = format!("{}…", "L".repeat(119)); // what the page agent lists for a longer label
+    seen.borrow_mut().form.as_mut().unwrap().iter_mut().find(|f| f.id == "0.10").unwrap().options[0] = FormOption { value: "long-one".into(), label: long, selected: false, disabled: false };
+    let (_, snap) = tool(&mut b, "browser_form_snapshot", json!({}));
+    let (err, t) = tool(&mut b, "browser_fill", json!({"snapshot_id": snapshot_id(&snap), "entries": [{"index": 6, "value": ["long-one", "Beta"]}]}));
+    assert!(!err, "{t}");
+    assert_eq!(sets(&seen).last().unwrap().1, "[\"long-one\",\"Beta\"]", "the cut label is not sent: it would match nothing");
+    let (_, s2) = tool(&mut b, "browser_snapshot", json!({"tab_id": 7}));
+    let tags = index_of(&s2, "PopUpButton \"Tags\"");
+    let (err, t) = tool(&mut b, "browser_select_option", json!({"tab_id": 7, "index": tags, "values": ["Alpha", 1]}));
+    assert!(err && t.contains("strings"), "{t}");
 }
