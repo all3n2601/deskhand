@@ -98,6 +98,21 @@ check("iframes are not entered", !titles.includes("in a frame"));
 const pw = findNode(snap, "AXTextField", "Password");
 check("password field is listed but its value is never read", !!pw && pw.value === undefined && !JSON.stringify(snap).includes("hunter2"));
 
+// ---- page text ----
+const read = (await run({ cmd: "text", links: true })).ok;
+const lines = read.text.split("\n");
+check("page text has the heading marked with #, and the plain text", lines.includes("# Sign up") && lines.some((l) => l.includes("Some plain text that is not interactive.")), read.text.slice(0, 300));
+check("page text reads links and buttons as words", lines.some((l) => l.includes("Home")) && lines.some((l) => l.includes("Create account")));
+check("page text leaves out hidden elements, scripts and frames", !/Secret admin|Invisible|Aria hidden|Hidden link|in a frame/.test(read.text), read.text);
+check("page text never carries a field's value, a password's included", !read.text.includes("hunter2") && !read.text.includes("a@b.c"), read.text);
+check("page text names the page", read.title === "deskhand fixture" && read.url.endsWith("page.html") && read.truncated === false);
+await evaluate(`document.body.insertAdjacentHTML("beforeend", '<a href="https://example.test/docs">Docs</a><a href="javascript:alert(1)">Script</a><div hidden><a href="https://example.test/h">Hidden doc</a></div>'); true`);
+const withLinks = (await run({ cmd: "text", links: true })).ok.links;
+check("links are listed on request: web addresses only, hidden ones not", withLinks.some((l) => l.text === "Docs" && l.href === "https://example.test/docs") && !withLinks.some((l) => /Script|Hidden/.test(l.text)), JSON.stringify(withLinks));
+await evaluate(`[...document.body.querySelectorAll('a[href^="https://example.test"],a[href^="javascript"]')].forEach((a) => a.closest("[hidden]") ? a.closest("[hidden]").remove() : a.remove()); true`);
+check("links are not listed unless asked", (await run({ cmd: "text" })).ok.links.length === 0);
+
+
 // ---- append ----
 const idOf = (role, title) => findNode(snap, role, title).id;
 let r = await run({ cmd: "append", el: idOf("AXTextField", "Full name"), text: "Ada" });

@@ -46,6 +46,7 @@ impl Platform for Scripted {
             BrowserOp::SelectTab { tab: t } => CapResult::Tab(tab(*t, Some(TabOwner::Adopted))),
             BrowserOp::CloseTab { tab: t } => CapResult::Done { summary: format!("closed tab {t}"), verified: false },
             BrowserOp::ReleaseTab { .. } => CapResult::Done { summary: "released".into(), verified: false },
+            BrowserOp::ReadText { .. } => CapResult::Text { text: "page text of \"P\" (data)\nhello".into() },
             BrowserOp::Screenshot { .. } => CapResult::Image(Image { width_px: 640, height_px: 480, origin_x: 0.0, origin_y: 0.0, width_pt: 640.0, height_pt: 480.0, scale: 1.0, title: "Page \"title\"".into(), png_b64: "iVBORw0KGgo=".into() }),
         })
     }
@@ -278,4 +279,20 @@ fn steps_on_a_browser_resolve_a_name_once_with_the_right_app() {
     let r = tool(&mut b, "run_steps", json!({"app": "Chrome", "steps": [{"tool": "set_value", "app": "Firefox", "id": name, "text": "x"}]}));
     assert!(r.is_error, "{}", r.text);
     assert_eq!(seen.borrow().actions.len(), acts.len(), "nothing was sent for the wrong app");
+}
+
+#[test]
+fn browser_read_returns_the_text_and_passes_its_arguments_on() {
+    let (mut b, seen) = backend();
+    let r = tool(&mut b, "browser_read", json!({"app": "Chrome", "offset": 10, "max_chars": 500, "query": "price", "include_links": true}));
+    assert!(!r.is_error && r.text.contains("hello"), "{}", r.text);
+    assert_eq!(seen.borrow().ops.last().unwrap(), &BrowserOp::ReadText { offset: 10, max_chars: Some(500), query: Some("price".into()), include_links: true });
+    let r = tool(&mut b, "browser_read", json!({"app": "Chrome"}));
+    assert_eq!(seen.borrow().ops.last().unwrap(), &BrowserOp::ReadText { offset: 0, max_chars: None, query: None, include_links: false });
+    assert!(!r.is_error);
+    // it only reads: no lease, no action budget, nothing in the person's browser changes
+    assert!(!seen.borrow().ops.last().unwrap().is_write());
+    for bad in [json!({"app": "Chrome", "offset": -1}), json!({"app": "Chrome", "max_chars": "x"})] {
+        assert!(tool(&mut b, "browser_read", bad).is_error);
+    }
 }
