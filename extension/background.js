@@ -242,7 +242,7 @@ async function onCommand(msg) {
       const r = await tabCommand(msg);
       return reply(id, r.err ? { err: r.err } : { ok: r.ok });
     }
-    if (["snapshot", "text", "form", "click", "append", "set", "hover", "key", "type", "focus", "scroll"].includes(cmd)) {
+    if (["snapshot", "text", "form", "at", "click", "append", "set", "hover", "key", "type", "focus", "scroll"].includes(cmd)) {
       const r = await inPage(msg.tab, msg);
       return reply(id, r.err ? { err: r.err } : { ok: r.ok });
     }

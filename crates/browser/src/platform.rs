@@ -423,7 +423,21 @@ fn browser_op(conn: &Conn, session: &str, op: &BrowserOp) -> Result<CapResult, E
         BrowserOp::Screenshot { max_side } => screenshot(conn, session, *max_side),
         BrowserOp::ReadText { offset, max_chars, query, include_links } => read_text(conn, session, *offset as usize, max_chars.map(|m| m as usize), query.as_deref(), *include_links),
         BrowserOp::FormSnapshot => form_snapshot(conn, session),
+        BrowserOp::ElementAt { x, y } => element_at(conn, session, *x, *y),
     }
+}
+
+/// The control at a point of the agent's tab, as the last read of it named it: the id is the one `read_tree` gave (the tab's
+/// place in the tab list as of that read, then the page agent's path). The tab must be one the agent chose, still the
+/// one that read was of, at an address the policy allows: never the person's own tab by default.
+fn element_at(conn: &Conn, session: &str, x: i32, y: i32) -> Result<CapResult, ErrorCode> {
+    let cur = conn.current_tab(session).ok_or(ErrorCode::NotFound)?;
+    let index = conn.known_tabs().iter().position(|t| t.tab == cur).ok_or(ErrorCode::NotFound)?; // never read
+    let tab = tab_for(conn, session, index)?;
+    let r = conn.call(json!({"cmd": "at", "tab": tab.tab, "x": x, "y": y, "expect_url": tab.url}))?;
+    let path = r.get("id").and_then(Value::as_str).filter(|p| !p.is_empty() && p.split('.').all(|n| n.parse::<usize>().is_ok())).ok_or(ErrorCode::Unavailable)?;
+    let title = r.get("title").and_then(Value::as_str).filter(|t| !t.is_empty()).map(String::from);
+    Ok(CapResult::Element { id: format!("{index}.{path}"), role: str_of(&r, "role"), title })
 }
 
 /// The fields of the working tab's page. Like `read_text`: the address is judged before, the extension re-checks it as

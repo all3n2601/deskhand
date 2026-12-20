@@ -495,6 +495,33 @@ r = await typed("😀 日本");
 check("any text, emoji included, goes in whole", r.ok?.verified === true && (await field("t12")) === "😀 日本", JSON.stringify(r));
 await evaluate(`document.getElementById("typef").remove(); document.activeElement?.blur(); true`);
 
+// ---- the control at a point ----
+await evaluate(`document.body.insertAdjacentHTML('beforeend', '<div id="atbox" style="position:fixed;left:10px;top:300px;width:300px;height:200px;background:#eee"><button id="atbtn" style="position:absolute;left:10px;top:10px;width:120px;height:40px"><span id="atspan">Press <b>me</b></span></button><div id="atplain" style="position:absolute;left:150px;top:10px;width:100px;height:40px">plain div</div><a id="atlink" href="#x" style="position:absolute;left:10px;top:80px">a link</a><iframe id="atframe" style="position:absolute;left:150px;top:80px;width:140px;height:60px"></iframe><div id="atcover" style="position:absolute;left:10px;top:150px;width:100px;height:40px"><button id="under" style="width:100px;height:40px">Under</button></div></div>'); true`);
+const snapAt = (await run({ cmd: "snapshot" })).ok;
+const centre = async (id) => JSON.parse(await evaluate(`(() => { const r = document.getElementById(${JSON.stringify(id)}).getBoundingClientRect(); return JSON.stringify({ x: r.left + r.width / 2, y: r.top + r.height / 2 }); })()`));
+const at = async (id, off = {}) => { const c = await centre(id); return run({ cmd: "at", x: c.x + (off.dx ?? 0), y: c.y + (off.dy ?? 0) }); };
+r = await at("atbtn");
+check("the control under a point is named by its id, role and label", r.ok?.id === findNode(snapAt, "AXButton", "Press me")?.id && r.ok.role === "AXButton" && r.ok.title === "Press me", JSON.stringify(r));
+r = await at("atspan");
+check("a point on text inside a button is the button", r.ok?.id === findNode(snapAt, "AXButton", "Press me")?.id, JSON.stringify(r));
+r = await at("atlink");
+check("a link is a control too", r.ok?.role === "AXLink" && r.ok.title === "a link", JSON.stringify(r));
+check("a plain div is no control: nothing to press, and not the container around it either", (await at("atplain")).err === "not_found");
+check("a frame cannot be entered", (await at("atframe")).err === "unsupported");
+await evaluate(`document.getElementById("atcover").insertAdjacentHTML('beforeend', '<div id="veil" style="position:absolute;left:0;top:0;width:100px;height:40px;background:rgba(0,0,0,.1)"></div>'); true`);
+check("what is painted on top is what is meant: a button under an overlay is not found", (await at("under")).err === "not_found");
+const outside = [await run({ cmd: "at", x: -1, y: 5 }), await run({ cmd: "at", x: 5, y: 999999 }), await run({ cmd: "at", y: 5 })];
+check("a point outside the page is refused", outside.every((o) => o.err === "invalid_input"), JSON.stringify(outside));
+await evaluate(`document.getElementById("atbtn").insertAdjacentHTML('afterend', '<button id="late" style="position:absolute;left:200px;top:150px">Late</button>'); true`);
+r = await at("late");
+check("an element the last snapshot never saw is not named (read the page again)", r.err === "not_found", JSON.stringify(r));
+await evaluate(`document.getElementById("atbox").insertAdjacentHTML('beforeend', '<nav id="atnav" style="position:absolute;left:150px;top:150px;width:100px;height:40px">only words in a nav</nav><div id="athost" style="position:absolute;left:10px;top:200px;width:120px;height:40px"></div>'); const h = document.getElementById("athost").attachShadow({ mode: "open" }); h.innerHTML = '<button id="shbtn" style="width:120px;height:40px">In shadow</button>'; true`);
+await run({ cmd: "snapshot" });
+check("a point on words inside a navigation group is not a control: the group is not pressed", (await at("atnav")).err === "unsupported");
+r = await run({ cmd: "at", ...(JSON.parse(await evaluate(`(() => { const r = document.getElementById("athost").shadowRoot.getElementById("shbtn").getBoundingClientRect(); return JSON.stringify({ x: r.left + 5, y: r.top + 5 }); })()`))) });
+check("a point inside a shadow root is refused, not answered with something around the host", r.err === "unsupported", JSON.stringify(r));
+await evaluate(`document.getElementById("atbox").remove(); true`);
+
 // ---- size guard ----
 await evaluate(`document.body.insertAdjacentHTML('beforeend', '<ul id="big">' + Array.from({length: 5000}, (_, i) => '<li><a href="/p' + i + '">link number ' + i + ' with some words</a></li>').join('') + '</ul>'); true`);
 const big = (await run({ cmd: "snapshot" })).ok;

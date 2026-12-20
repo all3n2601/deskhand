@@ -99,6 +99,8 @@ pub enum CapResult {
     /// The fields of the current tab's page (see `BrowserOp::FormSnapshot`). `truncated`: the page has more than
     /// were listed. `frames`: embedded frames, which are not entered.
     Form { title: String, url: String, fields: Vec<crate::FormField>, truncated: bool, frames: u32 },
+    /// The control under a point of the current tab's page (see `BrowserOp::ElementAt`): its id as `read_tree` gives it.
+    Element { id: String, role: String, title: Option<String> },
     // ---- end wave2/browser ----
 }
 

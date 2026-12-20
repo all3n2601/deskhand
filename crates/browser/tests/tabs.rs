@@ -181,6 +181,10 @@ impl Browser {
             "type" => self.set_reply.lock().unwrap().clone().map(|r| json!({"id": id, "ok": r})).unwrap_or_else(|| {
                 json!({"id": id, "ok": {"before": "Ad", "after": format!("Ad{}", v["text"].as_str().unwrap_or("")), "verified": true}})
             }),
+            "at" if self.set_err.lock().unwrap().is_some() => err(&self.set_err.lock().unwrap().clone().unwrap()),
+            "at" => self.set_reply.lock().unwrap().clone().map(|r| json!({"id": id, "ok": r})).unwrap_or_else(|| {
+                json!({"id": id, "ok": {"id": "1.2", "role": "AXButton", "title": "Save"}})
+            }),
             "key" => json!({"id": id, "ok": {"default_prevented": false, "target": "AXTextField Name"}}),
             "hover" | "focus" => json!({"id": id, "ok": {"verified": true}}),
             "scroll" => json!({"id": id, "ok": {"verified": false}}), // like the page agent: a scroll is not read back
@@ -376,6 +380,49 @@ fn select_tab_adopts_an_allowed_tab_and_refuses_a_forbidden_one_before_asking_th
     assert_eq!(s.br.cmds("select")[0]["expect_url"], "https://a.test/home", "the extension is told which page was judged");
     // selecting a tab the agent created keeps it `created`
     assert_eq!(tab_of(cap(&s.p, BrowserOp::SelectTab { tab: created, show: true })).owner, Some(TabOwner::Created));
+}
+
+fn element_at(s: &Setup, x: i32, y: i32) -> Result<CapResult, ErrorCode> { cap(&s.p, BrowserOp::ElementAt { x, y }) }
+
+#[test]
+fn the_control_at_a_point_is_named_by_the_id_the_last_read_gave() {
+    let s = setup("at", SitePolicy::allow_all());
+    // no tab the agent chose: never the person's own tab
+    s.p.tree("Chrome").unwrap();
+    assert_eq!(element_at(&s, 5, 5).unwrap_err(), ErrorCode::NotFound);
+    assert!(s.br.cmds("at").is_empty(), "nothing was asked of the page");
+    let t = tab_of(open(&s.p, "https://agent.test/"));
+    // not read yet: its place in the tab list is not known
+    assert_eq!(element_at(&s, 5, 5).unwrap_err(), ErrorCode::NotFound);
+    let tree = s.p.tree("Chrome").unwrap();
+    let index = tree.children.iter().position(|c| c.value.as_deref() == Some("https://agent.test/")).unwrap();
+    match element_at(&s, 5, 7).unwrap() {
+        CapResult::Element { id, role, title } => assert_eq!((id.as_str(), role.as_str(), title.as_deref()), (format!("{index}.1.2").as_str(), "AXButton", Some("Save"))),
+        o => panic!("{o:?}"),
+    }
+    let sent = &s.br.cmds("at")[0];
+    assert_eq!((sent["tab"].as_i64(), sent["x"].as_i64(), sent["y"].as_i64(), sent["expect_url"].as_str()), (Some(t.id), Some(5), Some(7), Some("https://agent.test/")));
+    // what the page says no to is passed on
+    for (code, want) in [("unsupported", ErrorCode::Unsupported), ("not_found", ErrorCode::NotFound), ("invalid_input", ErrorCode::InvalidInput)] {
+        *s.br.set_err.lock().unwrap() = Some(code.into());
+        assert_eq!(element_at(&s, 5, 7).unwrap_err(), want);
+    }
+    *s.br.set_err.lock().unwrap() = None;
+    // an answer that is not an id is no answer (it would be sent back as the id of a press)
+    for bad in [json!({"id": "", "role": "AXButton"}), json!({"id": "1; drop", "role": "AXButton"}), json!({"id": "1..2", "role": "AXButton"}), json!({"role": "AXButton"})] {
+        *s.br.set_reply.lock().unwrap() = Some(bad.clone());
+        assert_eq!(element_at(&s, 5, 7).unwrap_err(), ErrorCode::Unavailable, "{bad}");
+    }
+}
+
+#[test]
+fn the_control_at_a_point_of_a_page_that_moved_is_not_asked() {
+    let s = setup("at-moved", allow(&["a.test", "agent.test"]));
+    let t = tab_of(open(&s.p, "https://agent.test/"));
+    s.p.tree("Chrome").unwrap();
+    s.br.tabs.lock().unwrap().iter_mut().find(|x| x.id == t.id).unwrap().url = "https://bank.test/".into();
+    assert!(element_at(&s, 5, 7).is_err(), "the page the read was of is not the page there now");
+    assert!(s.br.cmds("at").is_empty(), "the page was not asked");
 }
 
 #[test]

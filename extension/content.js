@@ -288,6 +288,33 @@
     return el && el.isConnected ? el : null;
   };
 
+  // The control a person would be pressing at a point of the viewport (CSS pixels from its top-left corner): what is painted
+  // there, and then the nearest element above it, in the page's own tree, that the last snapshot gave an id. Only a control
+  // counts (a button, link, field, heading, image ...): a group, list or table at that point is not something to press, a
+  // frame cannot be entered, and neither can a shadow root (the snapshot does not list what is inside one: a point there is
+  // refused, not answered with the host's nearest link). Nothing is touched; the id then goes through the same gates as any press.
+  const NOT_CONTROLS = new Set(["AXGroup", "AXList", "AXTable", "AXWebArea"]);
+  function elementAt(x, y) {
+    if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return { err: "invalid_input" };
+    let hit = document.elementFromPoint(x, y);
+    while (hit && hit.shadowRoot) {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    if (!hit) return { err: "not_found" };
+    if (["IFRAME", "FRAME", "OBJECT", "EMBED"].includes(hit.tagName)) return { err: "unsupported" };
+    if (hit.getRootNode() !== document) return { err: "unsupported" }; // inside a shadow root: nothing there was listed
+    for (let el = hit; el; el = el.parentElement) {
+      const id = ids.get(el);
+      if (id === undefined) continue;
+      const role = roleOf(el);
+      if (!role || NOT_CONTROLS.has(role)) return { err: "unsupported" }; // the nearest named thing is a container, not what was meant
+      return { ok: { id, role, title: nameOf(el) } };
+    }
+    return { err: "not_found" }; // nothing there that the last snapshot named
+  }
+
   function click(id) {
     const el = live(id);
     if (!el) return { err: "not_found" };
@@ -704,6 +731,7 @@
         case "form": return { ok: form() };
         case "text": return { ok: { ...pageText(), title: document.title, url: location.href, links: cmd.links === true ? pageLinks(150) : [] } };
         case "click": return click(String(cmd.el));
+        case "at": return elementAt(Number(cmd.x), Number(cmd.y));
         case "append": return append(String(cmd.el), String(cmd.text ?? ""));
         case "set": return set(String(cmd.el), String(cmd.value ?? ""));
         case "hover": return hover(String(cmd.el));

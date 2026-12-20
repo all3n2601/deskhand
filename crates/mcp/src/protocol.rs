@@ -376,7 +376,7 @@ mod tests {
         let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["list_apps", "read_tree", "press", "append_text", "set_value", "element_at", "screenshot", "ocr", "clipboard_read", "clipboard_write", "find", "read_text", "run_steps", "launch_app", "activate_app", "type_text", "type_secret", "press_key", "perform", "menu_list", "menu_action", "undo", "click_at", "hover", "drag", "scroll", "watch_events", "wait_for", "doctor", "metrics",
             // wave2/browser
-            "browser_tabs", "browser_open_tab", "browser_select_tab", "browser_release_tab", "browser_close_tab", "browser_navigate", "browser_fill", "browser_select_option", "browser_hover", "browser_press_key", "browser_screenshot", "browser_read", "browser_form_snapshot",
+            "browser_tabs", "browser_open_tab", "browser_select_tab", "browser_release_tab", "browser_close_tab", "browser_navigate", "browser_fill", "browser_select_option", "browser_hover", "browser_press_key", "browser_screenshot", "browser_read", "browser_element_at", "browser_form_snapshot",
             // wave3/windows
             "list_windows", "manage_window",
             // zoom and quit_app
