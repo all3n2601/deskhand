@@ -123,7 +123,7 @@ fn why(code: ErrorCode, app: Option<&str>) -> String {
     let hint = match code {
         ErrorCode::PolicyBlocked => "the site policy does not allow that address, or the page redirected somewhere it does not allow (that tab was closed or blanked and never read). The person who started deskhand chooses the sites; do not retry or look for another route",
         ErrorCode::NotFound => "no such tab, or it is not one you opened or took over (browser_tabs shows which are yours), or the element id is stale: read_tree again, and after browser_navigate or a page change ids are gone. If there is no tab yet, browser_open_tab first",
-        ErrorCode::InvalidInput => "the arguments were not valid: an address must be a full http:// or https:// URL; a select option must be one visible option; a checkbox takes true or false; a key must be a name like Enter or a chord like cmd+k",
+        ErrorCode::InvalidInput => "the arguments were not valid: an address must be a full http:// or https:// URL; a select option must be one visible option (a list in `options` is only for a multiple select); a checkbox takes true or false; a key must be a name like Enter or a chord like cmd+k",
         ErrorCode::ForegroundRequired => "only the tab that is showing in its window can be photographed (a tab you opened is shown in its own window for the picture; one of the person's is never switched to): browser_select_tab it first (that changes what the person sees) or ask them",
         ErrorCode::Unsupported => "the page does not allow that (a password field, a read-only or disabled field, an element that is not a field), or this browser has no such command",
         ErrorCode::VerifyFailed => "the page did not keep the value (the field reverted it or changed it); read_tree to see what it holds before retrying",
@@ -235,8 +235,10 @@ pub(crate) fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Opti
             // one name, or a list (for a multiple select): a list travels as a JSON list in the one string a value is
             let value = match (a.option, a.options) {
                 (Some(one), None) => one,
-                (None, Some(list)) if (1..=100).contains(&list.len()) && list.iter().all(|o| o.chars().count() <= 500) => serde_json::to_string(&list).unwrap_or_default(),
-                _ => return Some(ToolResult::err("error: invalid_input: give `option` (one name) or `options` (1 to 100 names, for a multiple select), not both and not neither".into())),
+                (None, Some(list)) if !(1..=100).contains(&list.len()) => return Some(ToolResult::err("error: invalid_input: `options` is 1 to 100 names".into())),
+                (None, Some(list)) if list.iter().any(|o| o.chars().count() > 500) => return Some(ToolResult::err("error: invalid_input: an option name is at most 500 characters".into())),
+                (None, Some(list)) => serde_json::to_string(&list).unwrap_or_default(),
+                _ => return Some(ToolResult::err("error: invalid_input: give `option` (one name) or `options` (names, for a multiple select), not both and not neither".into())),
             };
             // the page agent would also set a text field to whatever it is given, so say what this tool is for
             match b.tree_view(&a.app, false) {

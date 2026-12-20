@@ -911,7 +911,9 @@ fn browser<B: Backend>(b: &mut B, st: &mut CompatState, name: &str, a: &Value) -
         }
         "browser_select_option" => {
             let id = match element(a) { Ok(i) => i, Err(e) => return e };
-            let values: Vec<&str> = a.get("values").and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            let raw = a.get("values").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+            let values: Vec<&str> = raw.iter().filter_map(Value::as_str).collect();
+            if values.len() != raw.len() { return bad("values are strings: the options' visible text"); }
             // one value is one option; several are for a multiple select (a single select refuses them: the page agent finds
             // no option named by the list)
             let chosen = match values.as_slice() {

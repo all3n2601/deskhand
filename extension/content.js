@@ -322,12 +322,15 @@
     return { ok: { before, after, verified: after === String(desired), kind: type } };
   }
 
+  // an option is disabled by itself or by a disabled optgroup around it (`o.disabled` is false inside one)
+  const optionLocked = (o) => o.disabled || o.matches(":disabled");
+
   // The option `want` names: the one whose label is it, else the one whose value is. Exactly one, and not disabled.
   function pickOption(el, want) {
     let hits = [...el.options].filter((o) => clean(o.label || o.textContent) === clean(want));
     if (hits.length === 0) hits = [...el.options].filter((o) => o.value === want);
     if (hits.length !== 1) return { err: "invalid_input" }; // no such option, or more than one by that name
-    if (hits[0].disabled) return { err: "unsupported" };
+    if (optionLocked(hits[0])) return { err: "unsupported" };
     return { opt: hits[0] };
   }
 
@@ -347,12 +350,15 @@
       chosen.add(r.opt);
     }
     const before = chosenLabels(el).join(", ");
-    for (const o of el.options) o.selected = chosen.has(o);
+    // a disabled option is the page's to set (a locked, preselected one stays as it is): only the others are changed
+    for (const o of el.options) if (!optionLocked(o)) o.selected = chosen.has(o);
+    const want_ix = [...chosen].map((o) => o.index).sort((a, b) => a - b).join();
     el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
     await sleep(SETTLE_MS);
-    const now = new Set([...el.selectedOptions]);
-    const verified = now.size === chosen.size && [...chosen].every((o) => now.has(o));
+    // by position, not by node: a page that re-renders its options still passes if the same ones are chosen
+    const enabled = [...el.options].filter((o) => !optionLocked(o));
+    const verified = enabled.filter((o) => o.selected).map((o) => o.index).join() === want_ix;
     return { ok: { before, after: chosenLabels(el).join(", "), verified, kind: "multiple select" } };
   }
 
@@ -497,7 +503,7 @@
       f.options = [...el.options].slice(0, MAX_OPTIONS).map((o) => {
         const x = { value: cutTo(o.value, 120), label: cutTo(clean(o.label || o.textContent), 120) };
         if (o.selected) x.selected = true;
-        if (o.disabled) x.disabled = true;
+        if (optionLocked(o)) x.disabled = true;
         return x;
       });
       if (el.options.length > MAX_OPTIONS) f.options_cut = el.options.length;

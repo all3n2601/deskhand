@@ -692,3 +692,18 @@ fn browser_select_option_with_several_values_sends_them_as_a_list() {
     assert!(!err);
     assert_eq!(sets(&seen).last().unwrap().1, "Alpha", "one value is sent as the plain name, as before");
 }
+
+#[test]
+fn an_option_whose_label_was_cut_in_the_snapshot_is_named_by_its_value_and_values_are_strings() {
+    let (mut b, seen) = with_form();
+    let long = format!("{}…", "L".repeat(119)); // what the page agent lists for a longer label
+    seen.borrow_mut().form.as_mut().unwrap().iter_mut().find(|f| f.id == "0.10").unwrap().options[0] = FormOption { value: "long-one".into(), label: long, selected: false, disabled: false };
+    let (_, snap) = tool(&mut b, "browser_form_snapshot", json!({}));
+    let (err, t) = tool(&mut b, "browser_fill", json!({"snapshot_id": snapshot_id(&snap), "entries": [{"index": 6, "value": ["long-one", "Beta"]}]}));
+    assert!(!err, "{t}");
+    assert_eq!(sets(&seen).last().unwrap().1, "[\"long-one\",\"Beta\"]", "the cut label is not sent: it would match nothing");
+    let (_, s2) = tool(&mut b, "browser_snapshot", json!({"tab_id": 7}));
+    let tags = index_of(&s2, "PopUpButton \"Tags\"");
+    let (err, t) = tool(&mut b, "browser_select_option", json!({"tab_id": 7, "index": tags, "values": ["Alpha", 1]}));
+    assert!(err && t.contains("strings"), "{t}");
+}

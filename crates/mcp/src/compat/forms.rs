@@ -112,6 +112,8 @@ fn option_for(f: &FormField, want: &str) -> Result<String, String> {
     if hits.is_empty() { hits = by(&|o| o.value == want); }
     match hits.as_slice() {
         [o] if o.disabled => Err(format!("option {} is disabled", text(want))),
+        // a label the snapshot had to cut (120 characters, ending in …) no longer names the option to the page: its value does
+        [o] if o.label.chars().count() >= 120 => Ok(o.value.clone()),
         [o] => Ok(o.label.clone()),
         [] if f.options_cut.is_some() => Err(format!("{} is not among the {} options listed (the select has more)", text(want), f.options.len())),
         [] => Err(format!("{} is not one of the options", text(want))),
