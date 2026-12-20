@@ -317,6 +317,9 @@ check("a hidden input and a hidden element are not listed, nor its value", !JSON
 check("a password is listed as a secret, with no value and no way to fill it", fld("Password")?.secret === true && fld("Password")?.value === undefined && !!fld("Password")?.unsupported && !JSON.stringify(formOf).includes("hunter2"));
 check("a one-time code and a card number are secrets too", fld("Verification code")?.secret === true && fld("Card number")?.secret === true && !JSON.stringify(formOf).includes("424242") && !JSON.stringify(formOf).includes("4111111111111111"));
 check("fill refuses a one-time code and a card number", (await run({ cmd: "set", el: fld("Verification code").id, value: "1" })).err === "unsupported" && (await run({ cmd: "set", el: fld("Card number").id, value: "1" })).err === "unsupported" && (await valueOfId("otp")) === "424242");
+check("a card select is a secret too: no options, not filled", fld("Expiry month")?.secret === true && fld("Expiry month")?.options === undefined && (await run({ cmd: "set", el: fld("Expiry month").id, value: "02" })).err === "unsupported" && (await evaluate("document.getElementById('ccm').value")) === "01");
+check("what the page says is wrong with a secret never reaches the list", !JSON.stringify(formOf).includes("Summer2024") && fld("Password")?.validation === undefined && fld("Password")?.invalid === undefined, JSON.stringify(fld("Password")));
+check("a control inside a disabled fieldset is not editable and is not filled", fld("Fieldset field")?.editable === false && (await run({ cmd: "set", el: fld("Fieldset field").id, value: "q" })).err === "unsupported" && (await valueOfId("fs")) === "z");
 check("a required field says so", fld("Required name")?.required === true && fld("Pattern field")?.required === undefined);
 check("a field that fails its own rules is invalid, with the browser's message", fld("Pattern field")?.invalid === true && /match|format|pattern/i.test(fld("Pattern field")?.validation ?? "") && fld("Required name")?.invalid === true, JSON.stringify(fld("Pattern field")));
 check("aria-invalid counts as invalid", fld("Aria invalid field")?.invalid === true);
@@ -339,6 +342,10 @@ const many = (await run({ cmd: "form" })).ok;
 check("more fields than the list holds says it was cut", many.fields.length === 300 && many.truncated === true, `${many.fields.length} ${many.truncated}`);
 await evaluate(`document.getElementById("manyf").remove(); true`);
 check("a form for another address is refused", (await run({ cmd: "form", expect_url: "https://other.test/" })).err === "not_found");
+await evaluate(`{ const top = document.createElement("div"); top.id = "deepf"; let cur = top; for (let k = 0; k < 60; k++) { const n = document.createElement("div"); cur.appendChild(n); cur = n; } const inp = document.createElement("input"); inp.setAttribute("aria-label", "buried"); cur.appendChild(inp); document.body.appendChild(top); } true`);
+const buried = (await run({ cmd: "form" })).ok;
+check("a field nested deeper than the walk goes is not listed, and the list says it may be incomplete", !buried.fields.some((f) => f.name === "buried") && buried.truncated === true);
+await evaluate(`document.getElementById("deepf").remove(); true`);
 check("the form counts the page's frames without entering them", formOf.frames === 1);
 
 // ---- size guard ----

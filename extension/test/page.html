@@ -57,11 +57,14 @@
         <div id="cw" role="combobox" aria-label="Custom combo" tabindex="0">pick</div>
         <input id="hid" type="hidden" name="token" value="HIDDENTOKEN">
         <input id="off" type="text" aria-label="Off field" value="no" disabled>
+        <select id="ccm" aria-label="Expiry month" autocomplete="cc-exp-month"><option>01</option><option>02</option></select>
+        <fieldset disabled><input id="fs" type="text" aria-label="Fieldset field" value="z"></fieldset>
       </form>
     </div></div>
   </main>
   <script>
     window.log = [];
+    document.getElementById('pw').setCustomValidity("Password 'Summer2024!' is breached");
     document.getElementById('submit').addEventListener('click', () => window.log.push('submit'));
     document.getElementById('name').addEventListener('input', e => window.log.push('name:' + e.target.value));
     document.getElementById('bio').addEventListener('change', () => window.log.push('bio-change'));

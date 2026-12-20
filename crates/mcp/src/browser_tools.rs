@@ -290,7 +290,7 @@ pub(crate) fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Opti
         }
         "browser_form_snapshot" => {
             let a: AppArg = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
-            match form_view(b, &a.app) {
+            match form_view(b, &a.app, true) {
                 Ok(v) => ToolResult::ok(v.render()),
                 Err(e) => e,
             }
@@ -309,7 +309,19 @@ pub(crate) struct FormView {
     pub frames: u32,
 }
 
-pub(crate) fn form_view<B: Backend>(b: &mut B, app: &str) -> Result<FormView, ToolResult> {
+/// The page's fields now. With `refresh`, the outline of the page is read again right after, so that what the engine
+/// remembers the agent last saw (the reference self-heal re-aims a stale id by) is this page and not an older read:
+/// the fields' ids are positions in the page as it is now, and an older outline would make a heal redirect them to
+/// wherever its elements have moved since.
+pub(crate) fn form_view<B: Backend>(b: &mut B, app: &str, refresh: bool) -> Result<FormView, ToolResult> {
+    let view = form_fields(b, app)?;
+    if refresh {
+        if let Err(c) = b.tree_view(app, false) { return Err(ToolResult::err(why(c, Some(app)))); }
+    }
+    Ok(view)
+}
+
+fn form_fields<B: Backend>(b: &mut B, app: &str) -> Result<FormView, ToolResult> {
     match request(b, app, BrowserOp::FormSnapshot)? {
         CapResult::Form { title, url, fields, truncated, frames } => {
             let refs = b.refs();

@@ -28,21 +28,31 @@ fn kind(v: &Value) -> String {
     if !k.is_empty() && k.len() <= 20 && k.chars().all(|c| c.is_ascii_lowercase() || c == '-' || c == ' ') { k } else { "custom".into() }
 }
 
+/// Words in a field's label that mean its value is a secret, whatever the page's markup says: a backstop for what the
+/// page agent cannot see (a "show password" toggle that made the field plain text, a PIN box with no `autocomplete`).
+/// A field wrongly taken for one is only "ask the person", never a wrong write.
+fn name_looks_secret(name: &str) -> bool {
+    let n = name.to_lowercase();
+    ["password", "passcode", "one-time", "one time", "verification code", "security code", "card number", "cvv", "cvc", "social security", "ssn"].iter().any(|w| n.contains(w))
+        || n.split(|c: char| !c.is_alphanumeric()).any(|w| w == "pin" || w == "otp")
+}
+
 /// One field of the extension's list for the tab at `tab_index`, or `None` when it is not well-formed.
 fn field(v: &Value, tab_index: usize) -> Option<FormField> {
     let path = v.get("id")?.as_str()?;
     parse_path(path)?;
     let kind = kind(v);
-    let secret = flag(v, "secret") || kind == "password";
+    let name = text(v, "name", MAX_NAME).unwrap_or_default();
+    let secret = flag(v, "secret") || kind == "password" || name_looks_secret(&name);
     let value = if secret || kind == "file" { None } else { text(v, "value", MAX_VALUE) };
     let checked = if secret { None } else { v.get("checked").and_then(Value::as_bool) };
-    let options = v.get("options").and_then(Value::as_array).map(|a| a.iter().take(MAX_OPTIONS).filter_map(|o| {
+    let options = if secret { vec![] } else { v.get("options").and_then(Value::as_array).map(|a| a.iter().take(MAX_OPTIONS).filter_map(|o| {
         Some(FormOption { value: text(o, "value", 120)?, label: text(o, "label", 120)?, selected: flag(o, "selected"), disabled: flag(o, "disabled") })
-    }).collect()).unwrap_or_default();
+    }).collect()).unwrap_or_default() };
     Some(FormField {
         id: format!("{tab_index}.{path}"),
         kind,
-        name: text(v, "name", MAX_NAME).unwrap_or_default(),
+        name,
         value,
         checked,
         option: text(v, "option", 80),
@@ -52,10 +62,11 @@ fn field(v: &Value, tab_index: usize) -> Option<FormField> {
         multiple: flag(v, "multiple"),
         required: flag(v, "required"),
         invalid: flag(v, "invalid"),
-        validation: text(v, "validation", MAX_NOTE).filter(|t| !t.is_empty()),
+        // what the page says is wrong with a secret can quote it
+        validation: text(v, "validation", MAX_NOTE).filter(|t| !t.is_empty() && !secret),
         editable: v.get("editable").and_then(Value::as_bool) != Some(false),
         secret,
-        unsupported: text(v, "unsupported", MAX_NOTE).filter(|t| !t.is_empty()),
+        unsupported: text(v, "unsupported", MAX_NOTE).filter(|t| !t.is_empty()).or_else(|| secret.then(|| "secret: ask the person to enter it".to_string())),
     })
 }
 
@@ -129,6 +140,21 @@ mod tests {
         assert_eq!(f.len(), MAX_FIELDS);
         assert!(cut);
         assert!(fields(&json!({"fields": [], "truncated": true}), 0).1);
+    }
+
+    #[test]
+    fn a_secret_by_its_label_is_one_too_and_says_nothing_else_about_itself() {
+        let (f, _) = fields(&json!({"fields": [
+            {"id": "0", "kind": "text", "name": "Show Password", "value": "hunter2", "validation": "Password 'Summer2024!' is breached", "invalid": true},
+            {"id": "1", "kind": "text", "name": "Your PIN", "value": "1234"},
+            {"id": "2", "kind": "text", "name": "Card number", "value": "4111"},
+            {"id": "3", "kind": "text", "name": "Pinterest board", "value": "ok"},
+            {"id": "4", "kind": "select", "name": "Expiry", "secret": true, "options": [{"value": "01", "label": "01"}]},
+        ]}), 0);
+        assert!(f[0].secret && f[0].value.is_none() && f[0].validation.is_none() && f[0].unsupported.is_some());
+        assert!(f[1].secret && f[1].value.is_none() && f[2].secret && f[2].value.is_none());
+        assert!(!f[3].secret && f[3].value.as_deref() == Some("ok"), "a word that only contains pin is not a PIN");
+        assert!(f[4].secret && f[4].options.is_empty());
     }
 
     #[test]

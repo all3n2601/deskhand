@@ -58,9 +58,10 @@ fn line(i: usize, f: &FormField) -> String {
     if f.invalid { s.push_str(" invalid"); }
     if let Some(v) = &f.validation { s.push_str(&format!(" validation={}", text(v))); }
     if !f.options.is_empty() {
+        // each one quoted, as the page wrote it: a label with a comma or a bar in it cannot pass for two options
         let list: Vec<String> = f.options.iter().map(|o| {
             let mark = if o.disabled { " (disabled)" } else { "" };
-            if o.label == o.value || o.label.is_empty() { format!("{}{mark}", o.value) } else { format!("{}|{}{mark}", o.value, o.label) }
+            if o.label == o.value || o.label.is_empty() { format!("{}{mark}", text(&o.value)) } else { format!("{} ({}){mark}", text(&o.label), text(&o.value)) }
         }).collect();
         s.push_str(&format!(" options={}", list.join(", ")));
         if let Some(n) = f.options_cut { s.push_str(&format!(" (of {n}: the rest are not listed)")); }
@@ -75,7 +76,7 @@ pub(super) fn snapshot<B: Backend>(b: &mut B, st: &mut CompatState, app: &str, a
         return bad("frames are not supported: browser_form_snapshot reads the page's own document");
     }
     let tab = match current_tab(b, st, app, a) { Ok(()) => st.tabs.get(app).copied().unwrap_or(0), Err(e) => return e };
-    let v = match form_view(b, app) { Ok(v) => v, Err(e) => return e };
+    let v = match form_view(b, app, true) { Ok(v) => v, Err(e) => return e };
     st.forms.next += 1;
     let id = format!("f{}", st.forms.next);
     let mut out = format!("{}  [{}]\nsnapshot_id: {id}\nfields: {}", quote_title(&v.title), deskhand_core::snippet(&v.url, 300), v.fields.len());
@@ -207,7 +208,7 @@ pub(super) fn fill<B: Backend>(b: &mut B, st: &mut CompatState, app: &str, a: &V
         ToolResult::err(format!("error: stale_snapshot: {why}; nothing was filled; take a new browser_form_snapshot"))
     };
     // the page now, against the page then
-    let mut view = match form_view(b, app) { Ok(v) => v, Err(e) => return e };
+    let mut view = match form_view(b, app, true) { Ok(v) => v, Err(e) => return e };
     if view.url != snap_url { return stale(st, "the tab is on another page than the snapshot was taken of"); }
     if shape(&view) != snap_shape { return stale(st, "the page's fields are not the ones in the snapshot any more"); }
     let steps = match plan(&view, &list) { Ok(s) => s, Err(e) => return bad(format!("{e}; nothing was filled")) };
@@ -220,10 +221,13 @@ pub(super) fn fill<B: Backend>(b: &mut B, st: &mut CompatState, app: &str, a: &V
             Step::Select { field, option } => native(b, "browser_select_option", json!({"app": app, "id": view.fields[*field].0, "option": option})),
         };
         if call.is_error {
-            return stopped(st, sid, &applied, &list[n..], &first_line(&call.text), &[]);
+            // the page may have taken the value and not kept it: the field is neither applied nor untouched
+            let why = format!("index {} was tried and failed ({}): it may have been partly changed, so look at it before trying it again", list[n].0, first_line(&call.text));
+            return stopped(st, sid, &applied, &list[n + 1..], &why, &[]);
         }
-        applied.push(list[n].0);
-        view = match form_view(b, app) {
+        applied.push(match step { Step::Text { field, .. } | Step::Select { field, .. } => *field });
+        // not refreshed: while the shape is the same the positions are the ones read above, and a changed one stops the fill
+        view = match form_view(b, app, false) {
             Ok(v) => v,
             Err(e) => return stopped(st, sid, &applied, &list[n + 1..], &format!("the page's fields could not be read again: {}", first_line(&e.text)), &[]),
         };
@@ -233,7 +237,7 @@ pub(super) fn fill<B: Backend>(b: &mut B, st: &mut CompatState, app: &str, a: &V
             return stopped(st, sid, &applied, &list[n + 1..], "the page's fields changed after that one", &fresh);
         }
     }
-    let notes: Vec<String> = list.iter().filter_map(|&(i, _)| view.fields.get(i).and_then(|(_, f)| f.validation.as_ref().filter(|_| f.invalid).map(|m| format!("[{i}] {}", text(m))))).collect();
+    let notes: Vec<String> = applied.iter().filter_map(|&i| view.fields.get(i).and_then(|(_, f)| f.validation.as_ref().filter(|_| f.invalid).map(|m| format!("[{i}] {}", text(m))))).collect();
     let mut out = format!("filled {} field(s) in tab {tab}; values retained", applied.len());
     if notes.is_empty() { out.push_str("; no validation errors"); } else { out.push_str(&format!("; validation: {}", notes.join("; "))); }
     out.push_str("; form was not submitted");

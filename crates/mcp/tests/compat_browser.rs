@@ -26,6 +26,8 @@ struct Seen {
     form_url: String,
     /// The nth write to the form (1 is the first) is refused by the page.
     fail_write_at: Option<usize>,
+    /// How many times the engine read the page's outline.
+    tree_reads: usize,
 }
 
 impl Default for Seen {
@@ -42,6 +44,7 @@ impl Default for Seen {
             reveal_after: None,
             form_url: "https://a.test/".into(),
             fail_write_at: None,
+            tree_reads: 0,
         }
     }
 }
@@ -70,6 +73,7 @@ fn form_fields() -> Vec<FormField> {
 
 impl Platform for Browser {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
+        self.seen.borrow_mut().tree_reads += 1;
         let mut kids = vec![
             Node::new("0.0", "AXButton").with_title("Save"),
             Node::new("0.1", "AXPopUpButton").with_title("Plan").with_value("Pro"),
@@ -482,7 +486,7 @@ fn the_form_snapshot_numbers_the_fields_and_never_shows_a_secret() {
     assert!(!err, "{t}");
     assert!(t.starts_with("\"Sign up\"  [https://a.test/]\nsnapshot_id: f1\nfields: 8\n"), "{t}");
     assert!(t.contains("  [0] text \"Name\" value=\"\" editable required\n"), "{t}");
-    assert!(t.contains("  [1] select \"Plan\" value=\"Pro\" editable options=f|Free, pro|Pro, ent|Enterprise (disabled)\n"), "{t}");
+    assert!(t.contains("  [1] select \"Plan\" value=\"Pro\" editable options=\"Free\" (\"f\"), \"Pro\" (\"pro\"), \"Enterprise\" (\"ent\") (disabled)\n"), "{t}");
     assert!(t.contains("  [2] checkbox \"Agree\" checked=false editable\n"), "{t}");
     assert!(t.contains("  [3] radio \"Red\" checked=false option=\"Red\" group=\"color\" editable\n"), "{t}");
     assert!(t.contains("  [5] password \"Password\" secret (value omitted) editable unsupported=\"secret: ask the person to enter it\"\n"), "{t}");
@@ -596,7 +600,7 @@ fn a_refused_write_stops_the_batch_and_earlier_fields_stay() {
     seen.borrow_mut().fail_write_at = Some(2);
     let (err, t) = tool(&mut b, "browser_fill", json!({"tab_id": 7, "snapshot_id": id, "entries": [
         {"index": 0, "value": "Ada"}, {"index": 1, "value": "Free"}, {"index": 2, "value": true}]}));
-    assert!(err && t.contains("stopped; applied index 0 kept (not rolled back); remaining index 1, 2 not applied; error: verify_failed"), "{t}");
+    assert!(err && t.contains("stopped; applied index 0 kept (not rolled back); remaining index 2 not applied; index 1 was tried and failed (error: verify_failed"), "{t}");
     assert_eq!(sets(&seen).len(), 2, "the third was not tried");
 }
 
@@ -622,4 +626,38 @@ fn a_secret_is_never_filled_even_when_the_page_calls_it_something_else() {
     assert!(snap.contains("[8] text \"Verification\" secret (value omitted)"), "{snap}");
     let (err, t) = tool(&mut b, "browser_fill", json!({"snapshot_id": snapshot_id(&snap), "entries": [{"index": 8, "value": "123456"}]}));
     assert!(err && t.contains("secret") && sets(&seen).is_empty(), "{t}");
+}
+
+#[test]
+fn the_outline_the_engine_remembers_is_refreshed_by_a_form_read_so_a_heal_cannot_aim_at_an_older_page() {
+    let (mut b, seen) = with_form();
+    let reads = |seen: &Rc<RefCell<Seen>>| seen.borrow().tree_reads;
+    let before = reads(&seen);
+    let (_, snap) = tool(&mut b, "browser_form_snapshot", json!({"tab_id": 7}));
+    assert_eq!(reads(&seen) - before, 1, "a form snapshot reads the outline once more, so the ids it hands out are what the engine last served");
+    let id = snapshot_id(&snap);
+    let before = reads(&seen);
+    let (err, t) = tool(&mut b, "browser_fill", json!({"tab_id": 7, "snapshot_id": id, "entries": [{"index": 0, "value": "a"}, {"index": 1, "value": "Free"}, {"index": 2, "value": true}]}));
+    assert!(!err, "{t}");
+    // one refresh at the start, and the select's own "is this a select" check: the fields read again after each of the
+    // three writes only look at the fields (the same shape means the same positions), so they add none
+    assert_eq!(reads(&seen) - before, 2);
+}
+
+#[test]
+fn a_radio_chosen_by_name_is_reported_as_the_radio_that_was_set() {
+    let (mut b, seen) = with_form();
+    let (_, snap) = tool(&mut b, "browser_form_snapshot", json!({"tab_id": 7}));
+    // the entry points at "Red" (3) and names "Blue" (4): Blue is what is clicked and what is kept
+    seen.borrow_mut().fail_write_at = Some(2);
+    let (err, t) = tool(&mut b, "browser_fill", json!({"snapshot_id": snapshot_id(&snap), "entries": [{"index": 3, "value": "Blue"}, {"index": 0, "value": "Ada"}]}));
+    assert!(err && t.contains("applied index 4 kept") && t.contains("index 0 was tried and failed"), "{t}");
+}
+
+#[test]
+fn what_the_page_says_is_wrong_with_a_field_and_labels_that_look_like_a_secret_are_handled() {
+    let (mut b, seen) = with_form();
+    seen.borrow_mut().form.as_mut().unwrap().push(FormField { id: "0.14".into(), kind: "text".into(), name: "A \"quoted\", label|x".into(), value: Some("v".into()), ..base() });
+    let (_, snap) = tool(&mut b, "browser_form_snapshot", json!({}));
+    assert!(snap.contains("[8] text \"A \\\"quoted\\\", label|x\" value=\"v\""), "{snap}");
 }

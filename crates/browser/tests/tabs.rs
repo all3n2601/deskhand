@@ -1016,3 +1016,15 @@ fn reading_fields_is_a_read_not_a_write() {
     form(&s.p).unwrap();
     assert!(s.br.cmds("set").is_empty() && s.br.cmds("click").is_empty());
 }
+
+#[test]
+fn the_fields_of_a_tab_later_in_the_list_are_positions_in_that_tab() {
+    let s = setup("form-second", allow(&["a.test", "b.test"]));
+    cap(&s.p, BrowserOp::SelectTab { tab: s.theirs }).unwrap();
+    let (url, fields, _, _) = form(&s.p).unwrap();
+    assert_eq!(url, "https://b.test/inbox");
+    // the second tab of the list: "1.<path>", the id read_tree gives the same element, and the one act() takes
+    assert_eq!(fields.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["1.0", "1.1.2"]);
+    act(&s.p, Action::SetValue(id(&fields[0].id), "x".into())).unwrap();
+    assert_eq!(s.br.cmds("set")[0]["tab"], s.theirs, "the id acts on the tab the fields were read from");
+}

@@ -50,7 +50,9 @@
   // for a manager (`autocomplete`). Its value is never read and nothing is ever written to it.
   const SECRET_AUTOCOMPLETE = /(^|\s)(one-time-code|current-password|new-password|cc-[a-z-]+)(\s|$)/;
   const isSecret = (el) => (el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "password")
-    || ((el.tagName === "INPUT" || el.tagName === "TEXTAREA") && SECRET_AUTOCOMPLETE.test((el.getAttribute("autocomplete") || "").toLowerCase()));
+    || ((el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT") && SECRET_AUTOCOMPLETE.test((el.getAttribute("autocomplete") || "").toLowerCase()));
+  // disabled by itself or by a disabled fieldset around it (`el.disabled` is false for a control inside one), or read-only
+  const locked = (el) => el.readOnly === true || (typeof el.matches === "function" && el.matches(":disabled"));
   const isEditable = (el) => el.isContentEditable && el.getAttribute("contenteditable") !== null;
 
   function roleOf(el) {
@@ -104,8 +106,10 @@
   }
 
   // Build nodes; a node remembers its element in `el` until ids are assigned.
+  let depthCut = false; // the last snapshot did not go below MAX_DEPTH somewhere
   function build(el, depth, budget) {
-    if (budget.left <= 0 || depth > MAX_DEPTH) return [];
+    if (depth > MAX_DEPTH) { depthCut = true; return []; }
+    if (budget.left <= 0) return [];
     if (el.nodeType === Node.TEXT_NODE) {
       const t = clean(el.nodeValue);
       if (!t) return [];
@@ -141,6 +145,7 @@
     // Messages to the browser are limited to 1 MiB: shrink the tree until it fits.
     let max = 2000, out;
     treeCut = false;
+    depthCut = false;
     for (let i = 0; i < 5; i++) {
       elements = new Map(); ids = new WeakMap();
       const budget = { left: max };
@@ -272,7 +277,7 @@
     if ((tag === "INPUT" && !["text", "email", "search", "url", "tel", "number", ""].includes((el.getAttribute("type") || "").toLowerCase())) || (tag !== "INPUT" && tag !== "TEXTAREA" && !isEditable(el))) {
       return { err: "unsupported" };
     }
-    if (el.disabled || el.readOnly) return { err: "unsupported" };
+    if (locked(el)) return { err: "unsupported" };
     const read = () => (tag === "INPUT" || tag === "TEXTAREA" ? el.value : el.textContent ?? "");
     const before = read();
     const want = before + text;
@@ -339,7 +344,7 @@
     const el = live(id);
     if (!el) return { err: "not_found" };
     if (isSecret(el)) return { err: "unsupported" }; // secrets go through human-in-the-loop, not the model
-    if (el.disabled || el.readOnly) return { err: "unsupported" };
+    if (locked(el)) return { err: "unsupported" };
     const tag = el.tagName;
     const type = (el.getAttribute("type") || "").toLowerCase();
     if (tag === "SELECT") return selectOption(el, want);
@@ -427,15 +432,16 @@
     const tag = el.tagName;
     const f = { id, name: nameOf(el), kind: "custom" };
     const native = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
-    if (el.disabled || el.readOnly) f.editable = false;
+    if (locked(el)) f.editable = false;
+    if (!native && !isEditable(el)) { f.unsupported = "custom widget: use browser_click"; return f; }
+    // a secret is judged before anything else is read from it: not its value, and not what the page says is wrong with it
+    if (isSecret(el)) { f.kind = "password"; f.secret = true; f.unsupported = "secret: ask the person to enter it"; return f; }
     if (el.required || el.getAttribute("aria-required") === "true") f.required = true;
     if ((el.validity && !el.validity.valid) || el.getAttribute("aria-invalid") === "true") {
       f.invalid = true;
       const m = clean(el.validationMessage);
       if (m) f.validation = cutTo(m, 200);
     }
-    if (!native && !isEditable(el)) { f.unsupported = "custom widget: use browser_click"; return f; }
-    if (isSecret(el)) { f.kind = "password"; f.secret = true; f.unsupported = "secret: ask the person to enter it"; return f; }
     if (tag === "INPUT") {
       const type = el.type || "text";
       f.kind = type;
@@ -475,7 +481,7 @@
     snapshot();
     const fields = [];
     let size = 0;
-    let truncated = treeCut;
+    let truncated = treeCut || depthCut;
     for (const [id, el] of elements) {
       const role = roleOf(el);
       if (!FIELD_ROLES.has(role)) continue;
