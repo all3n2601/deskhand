@@ -36,7 +36,7 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 
 | Munim tool | deskhand-mcp | deskhand status | What we have | Roadmap |
 |---|---|---|---|---|
-| `browser_open_tab` | yes | have | `browser_open_tab`: background tab, address checked before and after redirects, closed when the agent disconnects (extension) | R6.1 |
+| `browser_open_tab` | yes | have | `browser_open_tab`: a tab in a window of its own (not focused), address checked before and after redirects, closed when the agent disconnects (extension) | R6.1 |
 | `browser_list_tabs` | yes | have | ours is `browser_tabs`: id, title, address, active, yours; forbidden tabs by id only | R6.1 |
 | `browser_use_tab` | yes | missing |  | R6.1 |
 | `browser_release_tab` | yes | missing |  | R6.1 |

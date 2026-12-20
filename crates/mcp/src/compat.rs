@@ -91,7 +91,7 @@ fn describe(name: &str) -> &'static str {
         "list_windows" => "List an app's windows with their titles, positions and sizes, in the order manage_window counts them (its window argument is the position in this list, from 0). Read-only.",
         "manage_window" => "Minimize, restore, move, resize or close one window of an app (window is its index in list_windows, default 0). close can discard unsaved work: confirm with the person first.",
         "menu_action" => "Choose a menu item by its path such as \"File > Save As…\", without opening the menu. Without path it lists the app's menus; a path to a submenu lists its items. Commands such as Close, Quit or Delete act at once: confirm first.",
-        "browser_open_tab" => "Open a background tab at url in the browser's extension-driven session and make it the tab the other browser_ tools work on. The address is checked against the allowed sites before and after redirects. The tab closes when you disconnect.",
+        "browser_open_tab" => "Open a tab at url in a window of its own that is not focused (the person's windows and tabs are not touched) and make it the tab the other browser_ tools work on. The address is checked against the allowed sites before and after redirects. The tab closes when you disconnect.",
         "browser_list_tabs" => "List the browser's tabs: id, title, address, which is active, which is the current one (the tab the other browser_ tools work on) and which are yours (opened, or taken over with browser_select_tab). A tab on a forbidden site is listed by id only.",
         "browser_select_tab" => "Show a tab in its window and make it the tab the other browser_ tools work on (this changes what the person sees: the engine cannot take a tab over without showing it). Use the tab_id from browser_list_tabs.",
         "browser_close_tab" => "Close a tab you opened (default: the current one). A tab you only took over with browser_select_tab, and any tab that is not yours, is never closed.",
@@ -100,7 +100,7 @@ fn describe(name: &str) -> &'static str {
         "browser_click" => "Click the element with this index from browser_snapshot (a scripted click on the page's own element: coordinates are not supported). expect_label, when given, must be part of the element's title or value or nothing is clicked. return_state adds a fresh snapshot.",
         "browser_select_option" => "Choose one option of a select element by its visible text (index from browser_snapshot). Exactly one value; a multiple select is not supported. expect_label, when given, must be part of the select's title or value or nothing is done.",
         "browser_hover" => "Hover the element with this index from browser_snapshot (scripted events: CSS :hover does not change). expect_label, when given, must be part of the element's title or value or nothing is done.",
-        "browser_screenshot" => "A picture of the page, only when the tab is the one showing in its window (browser_select_tab it first; deskhand will not switch tabs for a picture).",
+        "browser_screenshot" => "A picture of the page. A tab you opened is photographed where it is (it is shown in its own window for the picture); a tab of the person's you took over must already be the one showing in its window.",
         "browser_close_all_tabs" => "Close every tab you opened in this session. Tabs you only took over with browser_select_tab, and tabs that are not yours, are left open.",
         _ => "",
     }

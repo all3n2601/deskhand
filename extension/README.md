@@ -59,7 +59,7 @@ No permission was added. The manifest already has `tabs` and `<all_urls>`; `tabs
 - fill a text field, a select, a checkbox and a contenteditable, each read back in the page; a password field is refused and unchanged;
 - press runs the page's handler; hover and a key press reach the page as events;
 - navigate within an allowed host; a host the policy does not list is refused for open and for navigate;
-- a screenshot is refused for a background tab and works once the tab is selected;
+- a screenshot of a tab the agent opened works without selecting it (it lives in a window of its own);
 - close a tab; the tabs a session opened close when it ends.
 
 It needs `dev.deskhand.engine.json` in `~/Library/Application Support/Mozilla/NativeMessagingHosts` (Firefox and Zen both read it): if it is not there the test installs it with `deskhand browser install --browser firefox` and removes it at the end; if it is there it is used and left. **Result:** 12 of 12 passed on Zen 1.27b (twice in a row); Firefox itself has not been run. It is opt-in (it starts a browser), not part of `cargo test`.

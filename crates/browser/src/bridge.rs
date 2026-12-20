@@ -34,6 +34,9 @@ pub struct Tab {
     pub url: String,
     #[serde(default)]
     pub active: bool,
+    /// The tab is the one showing in its window (not necessarily the focused window): it can be photographed.
+    #[serde(default)]
+    pub showing: bool,
     /// The browser says the tab is still loading a page.
     #[serde(default)]
     pub loading: bool,
