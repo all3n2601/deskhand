@@ -711,14 +711,36 @@ fn taking_a_tab_over_without_showing_it_says_so_and_is_a_different_request() {
     assert_ne!(e.capability(&quiet).unwrap_err(), ErrorCode::ApprovalRequired, "the approved one goes through (to the platform, which refuses here)");
 }
 
+/// A browser with three tabs: 1 the person's, 2 one the agent took over, 3 one it opened. Handing back answers.
+struct Owned { inner: FakePlatform, lists: bool }
+impl Platform for Owned {
+    fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.inner.tree(app) }
+    fn act(&self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> { self.inner.act(app, a) }
+    fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
+        let tab = |id, owner| TabInfo { id, title: Some("T".into()), url: Some("https://a.test/".into()), active: false, owner, loading: false, current: false };
+        match req {
+            Capability::Browser { op: BrowserOp::Tabs, .. } if self.lists => Ok(CapResult::Tabs { tabs: vec![tab(1, None), tab(2, Some(TabOwner::Adopted)), tab(3, Some(TabOwner::Created))] }),
+            Capability::Browser { op: BrowserOp::Tabs, .. } => Err(ErrorCode::Unavailable),
+            Capability::Browser { op: BrowserOp::HandBack { .. } | BrowserOp::CloseTab { .. }, .. } => Ok(CapResult::Done { summary: "done".into(), verified: false }),
+            other => self.inner.capability(other),
+        }
+    }
+}
+
 #[test]
-fn handing_a_tab_back_is_never_held_by_a_stop_or_a_budget_but_closing_one_is() {
-    let mut e = Engine::new(Tabbed(mail(), std::cell::RefCell::new("T".into())), Policy::deny(vec![]));
+fn handing_back_a_tab_that_was_only_taken_over_is_never_held_by_a_stop_but_every_other_change_is() {
+    let browser = |op: BrowserOp| Capability::Browser { app: "App".into(), op };
+    let mut e = Engine::new(Owned { inner: mail(), lists: true }, Policy::deny(vec![]));
     e.stop();
-    let hand = Capability::Browser { app: "App".into(), op: BrowserOp::HandBack { tab: 3 } };
-    let close = Capability::Browser { app: "App".into(), op: BrowserOp::CloseTab { tab: 3 } };
-    assert_eq!(e.capability(&close).unwrap_err(), ErrorCode::Stopped);
-    assert_ne!(e.capability(&hand).unwrap_err(), ErrorCode::Stopped, "it only gives up what the agent had");
+    assert_eq!(e.capability(&browser(BrowserOp::CloseTab { tab: 2 })).unwrap_err(), ErrorCode::Stopped);
+    assert!(e.capability(&browser(BrowserOp::HandBack { tab: 2 })).is_ok(), "it only gives up what the agent took over");
+    // a tab the agent opened would stay open after it goes: held like any change; so is one that is not the agent's
+    assert_eq!(e.capability(&browser(BrowserOp::HandBack { tab: 3 })).unwrap_err(), ErrorCode::Stopped);
+    assert_eq!(e.capability(&browser(BrowserOp::HandBack { tab: 1 })).unwrap_err(), ErrorCode::Stopped);
+    // when the browser cannot say whose a tab is, nothing is let through
+    let mut e = Engine::new(Owned { inner: mail(), lists: false }, Policy::deny(vec![]));
+    e.stop();
+    assert_eq!(e.capability(&browser(BrowserOp::HandBack { tab: 2 })).unwrap_err(), ErrorCode::Stopped);
 }
 
 #[test]

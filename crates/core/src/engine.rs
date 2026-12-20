@@ -562,6 +562,13 @@ impl<P: Platform> Engine<P> {
         }
     }
 
+    /// A hand-back of a tab the session took over (the browser says whose it is; when it cannot say, it is held like any write).
+    fn gives_up_a_taken_over_tab(&self, req: &Capability) -> bool {
+        let Capability::Browser { app, op: crate::BrowserOp::HandBack { tab } } = req else { return false };
+        let Ok(CapResult::Tabs { tabs }) = self.platform.capability(&Capability::Browser { app: app.clone(), op: crate::BrowserOp::Tabs }) else { return false };
+        tabs.iter().any(|t| t.id == *tab && t.owner == Some(crate::TabOwner::Adopted))
+    }
+
     /// Clipboard and screenshot requests, after the checks that belong to the engine: the clipboard mode,
     /// a size limit on what is written, and the app policy for a screenshot.
     pub fn capability(&mut self, req: &Capability) -> Result<CapResult, ErrorCode> {
@@ -572,8 +579,9 @@ impl<P: Platform> Engine<P> {
         // writing the clipboard changes what a later paste does, so it is an action; reading it and taking a picture are reads
         if matches!(req, Capability::ClipboardWrite { .. }) { self.refuse_if_stopped()?; }
         // wave2/browser: opening, closing, selecting a tab or navigating changes the browser, so a user stop holds it back too
-        // handing a tab back only gives up what the agent had: a stop, a taint or an empty budget never holds it
-        let hands_back = matches!(req, Capability::Browser { op: crate::BrowserOp::HandBack { .. }, .. });
+        // handing back a tab the agent only took over gives up what it had: a stop, a taint or an empty budget never holds
+        // it. A tab the agent opened would be left open after it goes, which is a change like any other.
+        let hands_back = self.gives_up_a_taken_over_tab(req);
         if matches!(req, Capability::Browser { op, .. } if op.is_write()) { if !hands_back { self.refuse_if_stopped()?; } self.tab_cache.borrow_mut().clear(); }
         match req {
             Capability::ClipboardRead if !self.clipboard.can_read() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
