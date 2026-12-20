@@ -19,7 +19,7 @@ function makeBrowser() {
   const tabs = new Map();
   let nextId = 100;
   const updated = [];
-  const log = { removed: [], captured: [] };
+  const log = { removed: [], captured: [], windows: [] };
   const fire = (id, info) => updated.slice().forEach((f) => f(id, info, tabs.get(id)));
   const sent = [];
   const listeners = { message: [], disconnect: [] };
@@ -34,6 +34,7 @@ function makeBrowser() {
     hang: new Set(),        // urls that never finish loading
     add: (t) => { const id = t.id ?? nextId++; tabs.set(id, { id, windowId: 1, index: id, active: false, status: "complete", title: "", ...t }); return id; },
     fire,
+    lastWindow: 1,
   };
   const land = (id, url) => {
     const t = tabs.get(id);
@@ -50,17 +51,25 @@ function makeBrowser() {
     tabs: {
       query: async () => [...tabs.values()],
       get: async (id) => { if (!tabs.has(id)) throw new Error("No tab with id: " + id); return { ...tabs.get(id) }; },
-      create: async ({ url, active }) => { const id = b.add({ url: "", active: !!active, status: "loading", pendingUrl: url }); land(id, url); return { ...tabs.get(id) }; },
+      create: async ({ url, active, windowId }) => { const id = b.add({ url: "", active: !!active, status: "loading", pendingUrl: url, windowId: windowId ?? 1 }); if (active) for (const t of tabs.values()) if (t.windowId === (windowId ?? 1)) t.active = t.id === id; land(id, url); return { ...tabs.get(id) }; },
       update: async (id, props) => {
         if (!tabs.has(id)) throw new Error("No tab with id: " + id);
         if (props.url) land(id, props.url);
-        if (props.active) for (const t of tabs.values()) t.active = t.id === id;
+        if (props.active) { const w = tabs.get(id).windowId; for (const t of tabs.values()) if (t.windowId === w) t.active = t.id === id; }
         return { ...tabs.get(id) };
       },
       remove: async (id) => { log.removed.push(id); tabs.delete(id); },
       captureVisibleTab: async (windowId, opts) => { log.captured.push([windowId, opts.format]); return "data:image/png;base64," + b.png; },
       onUpdated: { addListener: (f) => updated.push(f), removeListener: (f) => { const i = updated.indexOf(f); if (i >= 0) updated.splice(i, 1); } },
       onActivated: { addListener() {} },
+    },
+    windows: {
+      create: async ({ url, focused }) => {
+        const id = ++b.lastWindow; log.windows.push({ id, focused });
+        const tid = b.add({ url: "", active: true, status: "loading", pendingUrl: url, windowId: id }); land(tid, url);
+        return { id, tabs: [{ ...tabs.get(tid) }] };
+      },
+      get: async (id) => { if (![...tabs.values()].some((t) => t.windowId === id) && id !== 1) throw new Error("No window with id: " + id); return { id }; },
     },
     scripting: { executeScript: async () => { throw new Error("not scriptable in this fake"); } },
   };
@@ -99,8 +108,11 @@ async function ask(b, msg) {
 
   // open
   let r = await ask(b, { cmd: "open_tab", url: "https://a.test/page" });
-  check("open_tab opens a background tab and answers once it has loaded", r.ok?.url === "https://a.test/page" && r.ok?.title === "title of https://a.test/page" && r.ok?.loading === false && b.tabs.get(r.ok.tab).active === false, JSON.stringify(r));
+  check("open_tab opens a tab in a window of its own, without focus, and answers once it has loaded", r.ok?.url === "https://a.test/page" && r.ok?.title === "title of https://a.test/page" && r.ok?.loading === false && b.tabs.get(r.ok.tab).windowId !== 1 && b.log.windows.length === 1 && b.log.windows[0].focused === false && b.tabs.get(mine).active === true, JSON.stringify(r));
   const opened = r.ok.tab;
+  const second = (await ask(b, { cmd: "open_tab", url: "https://a.test/second" })).ok.tab;
+  check("the next tab goes to the same window, and the person's window is never touched", b.log.windows.length === 1 && b.tabs.get(second).windowId === b.tabs.get(opened).windowId && b.tabs.get(mine).active === true && b.tabs.get(theirs).windowId === 1);
+  await ask(b, { cmd: "close", tab: second });
   check("it refuses anything but http(s), even if the daemon forgot to", (await ask(b, { cmd: "open_tab", url: "javascript:alert(1)" })).err === "invalid_input" && (await ask(b, { cmd: "open_tab", url: "file:///etc/passwd" })).err === "invalid_input" && (await ask(b, { cmd: "navigate", tab: opened, url: "chrome://settings" })).err === "invalid_input");
   check("those refusals created no tab", [...b.tabs.keys()].length === 3);
 
@@ -170,6 +182,32 @@ async function ask(b, msg) {
   const taken = b.log.captured.length;
   check("a tab that is not showing is never captured", (await ask(b, { cmd: "screenshot", tab: hidden, expect_url: "https://h.test/" })).err === "not_found" && b.log.captured.length === taken);
   check("a tab that has moved since the daemon looked is never captured", (await ask(b, { cmd: "screenshot", tab: shown, expect_url: "https://elsewhere.test/" })).err === "not_found" && b.log.captured.length === taken);
+}
+{
+  // tabs the daemon opened sit in a window of their own: any of them can be shown there and photographed
+  const b = makeBrowser();
+  const mine = b.add({ url: "https://mine.test/", title: "mine", active: true });
+  const a1 = (await ask(b, { cmd: "open_tab", url: "https://one.test/" })).ok.tab;
+  const a2 = (await ask(b, { cmd: "open_tab", url: "https://two.test/" })).ok.tab;
+  check("the newest tab of the agent window is showing, the older one is behind it", b.tabs.get(a2).active && !b.tabs.get(a1).active);
+  let r = await ask(b, { cmd: "screenshot", tab: a1, expect_url: "https://one.test/", max_side: 1568 });
+  check("a tab the daemon opened is photographed even when another tab of its window is in front", r.ok?.png_b64 === b.png && b.tabs.get(a1).active && b.tabs.get(mine).active && b.log.captured.length === 1 && b.log.captured[0][0] === b.tabs.get(a1).windowId, JSON.stringify(r).slice(0, 200));
+  const theirs = b.add({ url: "https://theirs.test/", title: "theirs", active: false });
+  await ask(b, { cmd: "select", tab: theirs });
+  b.tabs.get(mine).active = true; b.tabs.get(theirs).active = false;
+  const taken = b.log.captured.length;
+  check("a tab of the person's that is not showing is never brought forward for a picture", (await ask(b, { cmd: "screenshot", tab: theirs, expect_url: "https://theirs.test/" })).err === "not_found" && b.log.captured.length === taken && b.tabs.get(mine).active);
+  const gone = b.tabs.get(a1).windowId;
+  {
+    // two opens at once (two sessions, no window yet) make one window
+    const c = makeBrowser();
+    c.add({ url: "https://mine.test/", title: "mine", active: true });
+    const [x, y] = await Promise.all([ask(c, { cmd: "open_tab", url: "https://x.test/" }), ask(c, { cmd: "open_tab", url: "https://y.test/" })]);
+    check("two opens at once make one agent window", c.log.windows.length === 1 && c.tabs.get(x.ok.tab).windowId === c.tabs.get(y.ok.tab).windowId, JSON.stringify(c.log.windows));
+  }
+  for (const id of [a1, a2]) await ask(b, { cmd: "close", tab: id });
+  r = await ask(b, { cmd: "open_tab", url: "https://three.test/" });
+  check("once the agent window is gone a new one is opened", r.ok?.tab && b.log.windows.length === 2 && b.tabs.get(r.ok.tab).windowId !== gone, JSON.stringify(r) + JSON.stringify(b.log.windows));
 }
 {
   // the page moves to another address while the capture is in flight

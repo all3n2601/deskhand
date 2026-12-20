@@ -51,6 +51,8 @@ struct Browser {
     tabs: Mutex<Vec<FakeTab>>,
     /// Tabs the "extension" was asked to open (created) or take over (adopted): the only ones it will close.
     owned: Mutex<HashSet<i64>>,
+    /// The ones among them it opened itself, in a window of their own (shown there on demand).
+    opened: Mutex<HashSet<i64>>,
     next: Mutex<i64>,
     redirects: Mutex<HashMap<String, String>>,
     log: Mutex<Vec<Value>>,
@@ -87,7 +89,7 @@ impl Browser {
         let err = |c: &str| json!({"id": id, "err": c});
         let landed = |t: &FakeTab| json!({"id": id, "ok": {"tab": t.id, "url": t.url, "title": t.title, "loading": false}});
         match v["cmd"].as_str().unwrap_or("") {
-            "tabs" => json!({"id": id, "ok": self.tabs.lock().unwrap().iter().map(|t| json!({"tab": t.id, "title": t.title, "url": t.url, "active": t.active})).collect::<Vec<_>>()}),
+            "tabs" => json!({"id": id, "ok": self.tabs.lock().unwrap().iter().map(|t| json!({"tab": t.id, "title": t.title, "url": t.url, "active": t.active, "showing": t.active})).collect::<Vec<_>>()}),
             "snapshot" => match self.tabs.lock().unwrap().iter().find(|t| t.id == tab) {
                 Some(t) => json!({"id": id, "ok": {"id": "", "role": "AXWebArea", "title": t.title, "value": t.url, "children": [
                     {"id": "0", "role": "AXTextField", "title": "Name", "value": ""}, {"id": "1", "role": "AXButton", "title": "Go"}]}}),
@@ -98,6 +100,7 @@ impl Browser {
                 let landed_at = self.redirects.lock().unwrap().get(&url).cloned().unwrap_or(url);
                 let tid = self.add(&format!("title of {landed_at}"), &landed_at, false);
                 self.owned.lock().unwrap().insert(tid);
+                self.opened.lock().unwrap().insert(tid);
                 landed(&self.tabs.lock().unwrap().iter().find(|t| t.id == tid).unwrap().clone())
             }
             "navigate" => {
@@ -140,7 +143,10 @@ impl Browser {
             "screenshot" => {
                 let mut tabs = self.tabs.lock().unwrap();
                 let Some(t) = tabs.iter_mut().find(|t| t.id == tab) else { return err("not_found") };
-                if !t.active || v["expect_url"].as_str().is_some_and(|u| u != t.url) { return err("not_found"); }
+                if v["expect_url"].as_str().is_some_and(|u| u != t.url) { return err("not_found"); }
+                // a tab it opened is in a window of its own: showing it there changes nothing the person sees
+                if !t.active && self.opened.lock().unwrap().contains(&tab) { t.active = true; }
+                if !t.active { return err("not_found"); }
                 if let Some(to) = self.move_after_capture.lock().unwrap().take() { t.url = to; }
                 if let Some(r) = self.shot_reply.lock().unwrap().clone() { return json!({"id": id, "ok": r}); }
                 json!({"id": id, "ok": {"png_b64": "iVBORw0KGgo=", "width": 640, "height": 480}})
@@ -529,15 +535,21 @@ fn a_picture_needs_the_visible_tab_at_an_allowed_address() {
     assert_eq!((img.width_px, img.height_px, img.title.as_str(), img.png_b64.as_str()), (640, 480, "Mine", "iVBORw0KGgo="));
     assert_eq!(s.br.cmds("screenshot")[0]["max_side"], 800);
     assert_eq!(s.br.cmds("screenshot")[0]["expect_url"], "https://a.test/home");
-    // a tab that is open in the background is not photographed: we do not switch tabs to take a picture
-    tab_of(open(&s.p, "https://new.test/"));
-    let before = s.br.cmds("screenshot").len();
-    assert_eq!(shot(None).unwrap_err(), ErrorCode::ForegroundRequired);
-    assert_eq!(s.br.cmds("screenshot").len(), before);
-    // once it is shown, it is
-    let background = s.br.tabs.lock().unwrap().last().unwrap().id;
-    cap(&s.p, BrowserOp::SelectTab { tab: background }).unwrap();
+    // a tab the agent opened is photographed where it is, in its window of its own
+    let opened = tab_of(open(&s.p, "https://new.test/")).id;
     assert!(shot(None).is_ok());
+    assert_eq!(s.br.cmds("screenshot").last().unwrap()["tab"], opened);
+}
+
+#[test]
+fn a_tab_of_the_persons_that_is_not_showing_is_never_photographed() {
+    let s = setup("shot-theirs", allow(&["a.test", "b.test"]));
+    // the person's other tab, taken over but then left behind another one: we do not switch their tabs for a picture
+    cap(&s.p, BrowserOp::SelectTab { tab: s.theirs }).unwrap();
+    s.br.tabs.lock().unwrap().iter_mut().for_each(|t| t.active = t.id == s.mine);
+    let before = s.br.cmds("screenshot").len();
+    assert_eq!(cap(&s.p, BrowserOp::Screenshot { max_side: None }).unwrap_err(), ErrorCode::ForegroundRequired);
+    assert_eq!(s.br.cmds("screenshot").len(), before);
 }
 
 #[test]
@@ -845,4 +857,24 @@ fn the_owning_session_still_reads_and_acts_on_its_own_active_tab() {
     let area = tree.children.iter().find(|c| c.value.as_deref() == Some("https://a-made.test/")).unwrap();
     assert!(!area.children.is_empty(), "the active tab is A's own: readable by A");
     let _ = b;
+}
+
+#[test]
+fn a_current_tab_that_is_gone_is_never_replaced_by_the_persons_own() {
+    let s = setup("gone", allow(&["a.test", "new.test"]));
+    let opened = tab_of(open(&s.p, "https://new.test/")).id;
+    s.br.tabs.lock().unwrap().retain(|t| t.id != opened);
+    let before = s.br.cmds("screenshot").len();
+    assert_eq!(cap(&s.p, BrowserOp::Screenshot { max_side: None }).unwrap_err(), ErrorCode::NotFound, "not the tab the person is on");
+    assert_eq!(s.br.cmds("screenshot").len(), before);
+    assert_eq!(act(&s.p, Action::Key("a".into())).map(|_| ()).unwrap_err(), ErrorCode::NotFound, "and the same for a key: the refusal stays until the agent opens or selects a tab");
+}
+
+#[test]
+fn an_extension_that_does_not_say_which_tab_is_showing_is_read_by_active() {
+    use deskhand_browser::bridge::Tab;
+    let old = Tab { tab: 1, title: String::new(), url: String::new(), active: true, loading: false, showing: None };
+    assert!(old.is_showing());
+    assert!(!Tab { active: false, ..old.clone() }.is_showing());
+    assert!(!Tab { showing: Some(false), ..old }.is_showing(), "when it says, it decides");
 }

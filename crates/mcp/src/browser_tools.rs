@@ -34,7 +34,7 @@ pub(crate) fn list() -> Value {
         {
             "name": "browser_open_tab",
             "title": "Open a tab",
-            "description": "Open a background tab at `url` and make it the tab read_tree and the other browser_ tools use. Checked against the allowed sites before opening and after redirects (a forbidden landing closes the tab: policy_blocked). Closed when you disconnect.",
+            "description": "Open a tab at `url`, in a window of its own that is not focused (the person's windows and tabs are not touched), and make it the tab read_tree and the other browser_ tools use. Checked against the allowed sites before opening and after redirects (a forbidden landing closes the tab: policy_blocked). Closed when you disconnect.",
             "inputSchema": {"type": "object", "properties": {"app": app, "url": url}, "required": ["app", "url"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": true}
         },
@@ -90,7 +90,7 @@ pub(crate) fn list() -> Value {
         {
             "name": "browser_screenshot",
             "title": "Page screenshot",
-            "description": "A picture of the page in the current tab, which must be the visible one (browser_select_tab first). It shows everything rendered, passwords too if the page reveals them; refused for forbidden sites and dropped if the page moves to one meanwhile. Pixels are picture pixels, not screen points.",
+            "description": "A picture of the page in the current tab: a tab you opened is shown in its own window for the picture; a tab of the person's must already be the visible one (browser_select_tab first, which changes what they see). It shows everything rendered, passwords too if the page reveals them; refused for forbidden sites and dropped if the page moves to one meanwhile. Pixels are picture pixels, not screen points.",
             "inputSchema": {"type": "object", "properties": {"app": app, "max_side": {"type": "integer", "minimum": 64, "maximum": 4096, "description": "Longest side in pixels (default 1568)"}}, "required": ["app"]},
             "annotations": {"readOnlyHint": true, "openWorldHint": false}
         }
@@ -103,9 +103,10 @@ fn why(code: ErrorCode, app: Option<&str>) -> String {
         ErrorCode::PolicyBlocked => "the site policy does not allow that address, or the page redirected somewhere it does not allow (that tab was closed or blanked and never read). The person who started deskhand chooses the sites; do not retry or look for another route",
         ErrorCode::NotFound => "no such tab, or it is not one you opened or took over (browser_tabs shows which are yours), or the element id is stale: read_tree again, and after browser_navigate or a page change ids are gone. If there is no tab yet, browser_open_tab first",
         ErrorCode::InvalidInput => "the arguments were not valid: an address must be a full http:// or https:// URL; a select option must be one visible option; a checkbox takes true or false; a key must be a name like Enter or a chord like cmd+k",
-        ErrorCode::ForegroundRequired => "only the tab that is showing in its window can be photographed, and deskhand will not switch tabs for a picture: browser_select_tab it first (that changes what the person sees) or ask them",
+        ErrorCode::ForegroundRequired => "only the tab that is showing in its window can be photographed (a tab you opened is shown in its own window for the picture; one of the person's is never switched to): browser_select_tab it first (that changes what the person sees) or ask them",
         ErrorCode::Unsupported => "the page does not allow that (a password field, a read-only or disabled field, an element that is not a field), or this browser has no such command",
         ErrorCode::VerifyFailed => "the page did not keep the value (the field reverted it or changed it); read_tree to see what it holds before retrying",
+        ErrorCode::Conflict => "another session showed one of its tabs in the shared agent window while this one was photographed, so the picture cannot be vouched for: try again",
         ErrorCode::Unavailable => "the browser did not answer: is the deskhand extension installed and the browser open? (`doctor` says if one is attached)",
         _ => return explain(code, app),
     };
@@ -179,7 +180,7 @@ pub(crate) fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Opti
         "browser_open_tab" => {
             let a: OpenArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
             match request(b, &a.app, BrowserOp::OpenTab { url: a.url }) {
-                Ok(r) => { let mut t = tab_answer(r, "opened (in the background; now the tab read_tree reads, closed when you disconnect)"); if !t.is_error { t.text.push_str("\nread_tree to see the page"); } t }
+                Ok(r) => { let mut t = tab_answer(r, "opened (in a window of its own, not focused; now the tab read_tree reads, closed when you disconnect)"); if !t.is_error { t.text.push_str("\nread_tree to see the page"); } t }
                 Err(e) => e,
             }
         }

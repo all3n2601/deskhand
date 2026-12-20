@@ -271,11 +271,7 @@ await check("a tab on a host the policy does not list is refused", async () => {
 });
 
 await check("a screenshot of the visible tab", async () => {
-  // only the tab showing in its window can be photographed and deskhand never switches tabs for a picture
-  const first = await tool("browser_screenshot", { max_side: 600 });
-  assert(first.error && /foreground_required/.test(first.text), "a background tab was photographed or refused for another reason: " + first.text.slice(0, 160));
-  const sel = await tool("browser_select_tab", { tab });
-  assert(!sel.error, sel.text);
+  // a tab the agent opened lives in a window of its own: it is shown there for the picture, without selecting it
   const r = await tool("browser_screenshot", { max_side: 600 });
   const img = r.content.find((c) => c.type === "image");
   assert(!r.error && img, "no picture: " + r.text.slice(0, 200));

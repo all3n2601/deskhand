@@ -36,7 +36,7 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 
 | Munim tool | deskhand-mcp | deskhand status | What we have | Roadmap |
 |---|---|---|---|---|
-| `browser_open_tab` | yes | have | `browser_open_tab`: background tab, address checked before and after redirects, closed when the agent disconnects (extension) | R6.1 |
+| `browser_open_tab` | yes | have | `browser_open_tab`: a tab in a window of its own (not focused), address checked before and after redirects, closed when the agent disconnects (extension) | R6.1 |
 | `browser_list_tabs` | yes | have | ours is `browser_tabs`: id, title, address, active, yours; forbidden tabs by id only | R6.1 |
 | `browser_use_tab` | yes | missing |  | R6.1 |
 | `browser_release_tab` | yes | missing |  | R6.1 |
@@ -44,7 +44,7 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 | `browser_close_tab` | yes | have | `browser_close_tab`: only tabs the agent opened or took over | R6.1 |
 | `browser_snapshot` | yes | partial | `read_tree` on the current Chrome page | R6.2 |
 | `browser_read` | yes | partial | `read_tree` on the current Chrome page | R6.2 |
-| `browser_screenshot` | yes | partial | `browser_screenshot`: the visible tab only (`captureVisibleTab`, no new permission); no element or full-page capture | R6.2 |
+| `browser_screenshot` | yes | partial | `browser_screenshot`: a tab the agent opened (it lives in a window of its own, shown there for the picture) or a taken-over tab that is already showing (`captureVisibleTab`, no new permission; the old server photographed any background tab through the debugger); no element or full-page capture | R6.2 |
 | `browser_page_errors` | yes | missing |  | R6.3 |
 | `browser_click` | yes | partial | `press` on the current Chrome page | R6.3 |
 | `browser_hover` | yes | partial | `browser_hover`: synthetic pointer and mouse events (CSS `:hover` does not change) | R6.3 |

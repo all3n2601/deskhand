@@ -242,7 +242,14 @@ fn set_value(conn: &Conn, session: &str, id: &str, text: &str) -> Result<Outcome
 /// address read fresh and judged now. Returns the tab and the address that was judged.
 fn working_tab(conn: &Conn, session: &str) -> Result<Tab, ErrorCode> {
     let tabs = conn.fetch_tabs()?;
-    let t = conn.current_tab(session).and_then(|c| tabs.iter().find(|t| t.tab == c)).or_else(|| tabs.iter().find(|t| t.active && !conn.owned_by_other(session, t.tab))).cloned().ok_or(ErrorCode::NotFound)?;
+    let t = match conn.current_tab(session) {
+        Some(c) => match tabs.iter().find(|t| t.tab == c) {
+            Some(t) => t.clone(),
+            // the tab the agent chose is gone (the person closed it, or its window): never the person's own tab instead
+            None => return Err(ErrorCode::NotFound),
+        },
+        None => tabs.iter().find(|t| t.active && !conn.owned_by_other(session, t.tab)).cloned().ok_or(ErrorCode::NotFound)?,
+    };
     if !conn.sites().allows_url(&t.url) { return Err(ErrorCode::PolicyBlocked); }
     Ok(t)
 }
@@ -377,16 +384,21 @@ fn browser_op(conn: &Conn, session: &str, op: &BrowserOp) -> Result<CapResult, E
 }
 
 /// The visible page of the working tab. `captureVisibleTab` can only photograph the tab that is showing in its
-/// window, so the tab must be the visible one (we never switch tabs to take a picture). The address is judged
+/// window, so the tab must be showing, or one the agent opened: those live in a window of their own, where the
+/// extension shows it for the picture without touching anything the person sees. The address is judged
 /// before, the extension re-checks it as it captures, and it is judged again after: a picture taken of a page
 /// that moved to a forbidden site meanwhile is thrown away.
 fn screenshot(conn: &Conn, session: &str, max_side: Option<u32>) -> Result<CapResult, ErrorCode> {
     let t = working_tab(conn, session)?;
-    if !t.active { return Err(ErrorCode::ForegroundRequired); }
+    if !t.is_showing() && conn.owner_of(session, t.tab) != Some(TabOwner::Created) { return Err(ErrorCode::ForegroundRequired); }
     let r = conn.call(json!({"cmd": "screenshot", "tab": t.tab, "expect_url": t.url, "max_side": max_side.unwrap_or(1568).clamp(64, 4096)}))?;
     let after = conn.fetch_tabs()?;
-    let still = after.iter().find(|x| x.tab == t.tab).is_some_and(|x| x.active && x.url == t.url && conn.sites().allows_url(&x.url));
-    if !still { return Err(ErrorCode::PolicyBlocked); }
+    let now = after.iter().find(|x| x.tab == t.tab);
+    // the page moved, or somewhere not allowed: the picture is thrown away and the refusal says why
+    if !now.is_some_and(|x| x.url == t.url && conn.sites().allows_url(&x.url)) { return Err(ErrorCode::PolicyBlocked); }
+    // another session showed one of its tabs in the shared agent window between the capture and this look: not a policy
+    // matter, and the picture cannot be vouched for
+    if !now.is_some_and(Tab::is_showing) { return Err(ErrorCode::Conflict); }
     let png = str_of(&r, "png_b64");
     let dim = |k: &str| r.get(k).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
     let (Some(w), Some(h)) = (dim("width"), dim("height")) else { return Err(ErrorCode::Unavailable) };

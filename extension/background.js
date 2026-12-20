@@ -43,7 +43,7 @@ async function listTabs() {
   const focusedId = focused[0]?.id;
   const tabs = await api.tabs.query({});
   tabs.sort((a, b) => a.windowId - b.windowId || a.index - b.index);
-  return tabs.map((t) => ({ tab: t.id, title: t.title ?? "", url: t.url ?? "", active: t.id === focusedId, loading: t.status === "loading" }));
+  return tabs.map((t) => ({ tab: t.id, title: t.title ?? "", url: t.url ?? "", active: t.id === focusedId, showing: !!t.active, loading: t.status === "loading" }));
 }
 
 // Run a command in a tab's page agent, injecting it first if needed. Pages the browser
@@ -66,6 +66,31 @@ async function inPage(tabId, cmd) {
 // ---- wave2/browser: tabs, navigation and the visible page ----------------------------------------
 const LOAD_WAIT_MS = 8000; // the daemon waits 10 s for an answer
 const isWeb = (u) => typeof u === "string" && /^https?:\/\//i.test(u); // sanity only: which sites are allowed is the daemon's decision
+
+// The tabs the daemon opens live in a window of their own, opened without focus. A tab can only be photographed
+// while it is showing in its window, and in a window of its own the agent can show whichever of its tabs it wants
+// without changing anything the person sees or types into.
+let agentWindow = null;
+
+async function agentWindowId() {
+  if (agentWindow === null) return null;
+  try { await api.windows.get(agentWindow); return agentWindow; } catch (_) { agentWindow = null; return null; }
+}
+
+// Opens go one at a time: two at once (two sessions, no window yet) must not make two windows.
+let openChain = Promise.resolve();
+
+function openForAgent(url) {
+  const run = openChain.then(async () => {
+    const w = await agentWindowId();
+    if (w !== null) return api.tabs.create({ url, windowId: w, active: true });
+    const win = await api.windows.create({ url, focused: false });
+    agentWindow = win.id;
+    return win.tabs?.[0] ?? (await api.tabs.query({ windowId: win.id }))[0];
+  });
+  openChain = run.catch(() => {});
+  return run;
+}
 
 function closeCreated() {
   for (const id of created) api.tabs.remove(id).catch(() => {});
@@ -132,8 +157,16 @@ async function shrink(dataUrl, maxSide) {
 // capture; a picture of anything else is dropped. Needs the host permission <all_urls> the extension already
 // has (captureVisibleTab asks for "activeTab" or <all_urls>): no permission was added for this.
 async function screenshot(msg) {
-  const before = await api.tabs.get(msg.tab);
-  if (!before.active || (typeof msg.expect_url === "string" && before.url !== msg.expect_url)) return { err: "not_found" };
+  let before = await api.tabs.get(msg.tab);
+  if (typeof msg.expect_url === "string" && before.url !== msg.expect_url) return { err: "not_found" };
+  if (!before.active) {
+    // only a tab the daemon opened, in the window it opened it in: never one of the person's
+    if (!created.has(msg.tab) || before.windowId !== agentWindow) return { err: "not_found" };
+    await api.tabs.update(msg.tab, { active: true });
+    await new Promise((r) => setTimeout(r, 150)); // let the window paint it
+    before = await api.tabs.get(msg.tab);
+    if (!before.active || (typeof msg.expect_url === "string" && before.url !== msg.expect_url)) return { err: "not_found" };
+  }
   const dataUrl = await api.tabs.captureVisibleTab(before.windowId, { format: "png" });
   const after = await api.tabs.get(msg.tab);
   if (!after.active || after.url !== before.url) return { err: "not_found" };
@@ -147,7 +180,7 @@ async function tabCommand(msg) {
   switch (msg.cmd) {
     case "open_tab": {
       if (!isWeb(msg.url)) return { err: "invalid_input" };
-      const t = await api.tabs.create({ url: msg.url, active: false });
+      const t = await openForAgent(msg.url);
       created.add(t.id);
       return { ok: await landed(t.id, await settle(t.id, t.status === "loading")) };
     }

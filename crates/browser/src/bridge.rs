@@ -34,9 +34,17 @@ pub struct Tab {
     pub url: String,
     #[serde(default)]
     pub active: bool,
+    /// The tab is the one showing in its window (not necessarily the focused window): it can be photographed.
+    /// `None` from an extension that predates it: then the tab's `active` stands in.
+    #[serde(default)]
+    pub showing: Option<bool>,
     /// The browser says the tab is still loading a page.
     #[serde(default)]
     pub loading: bool,
+}
+
+impl Tab {
+    pub fn is_showing(&self) -> bool { self.showing.unwrap_or(self.active) }
 }
 
 type Pending = Result<Value, String>;

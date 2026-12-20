@@ -48,7 +48,7 @@ No permission was added. The manifest already has `tabs` and `<all_urls>`; `tabs
 
 - The daemon opens and navigates tabs only after it has judged the address (`--allow-sites`). Without `webRequest` the extension cannot stop a redirect mid-flight, so the browser follows it, the extension reports the address the tab ended at, and the daemon judges that: a forbidden landing closes a tab the agent opened and blanks (`about:blank`) one it took over. The forbidden page was loaded by the browser but was never read, acted on or reported.
 - The extension closes only tabs the daemon had it open or take over, and closes the ones it opened when the daemon connection drops. The daemon also closes a session's tabs when that session ends.
-- A picture is of the visible tab only (the tab must be the one showing in its window: deskhand never switches tabs to take one), checked at the judged address before and after the capture. It shows everything rendered, including cross-origin frames the tree never enters.
+- A picture is of a tab that is showing in its window: a tab the agent opened lives in a window of its own (opened without focus) and is shown there for the picture, a tab of the person's is never switched to (it must already be showing), checked at the judged address before and after the capture. It shows everything rendered, including cross-origin frames the tree never enters.
 
 ## Firefox and Zen
 
@@ -59,7 +59,7 @@ No permission was added. The manifest already has `tabs` and `<all_urls>`; `tabs
 - fill a text field, a select, a checkbox and a contenteditable, each read back in the page; a password field is refused and unchanged;
 - press runs the page's handler; hover and a key press reach the page as events;
 - navigate within an allowed host; a host the policy does not list is refused for open and for navigate;
-- a screenshot is refused for a background tab and works once the tab is selected;
+- a screenshot of a tab the agent opened works without selecting it (it lives in a window of its own);
 - close a tab; the tabs a session opened close when it ends.
 
 It needs `dev.deskhand.engine.json` in `~/Library/Application Support/Mozilla/NativeMessagingHosts` (Firefox and Zen both read it): if it is not there the test installs it with `deskhand browser install --browser firefox` and removes it at the end; if it is there it is used and left. **Result:** 12 of 12 passed on Zen 1.27b (twice in a row); Firefox itself has not been run. It is opt-in (it starts a browser), not part of `cargo test`.
