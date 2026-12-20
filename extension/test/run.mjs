@@ -105,6 +105,10 @@ check("page text has the heading marked with #, and the plain text", lines.inclu
 check("page text reads links and buttons as words", lines.some((l) => l.includes("Home")) && lines.some((l) => l.includes("Create account")));
 check("page text leaves out hidden elements, scripts and frames", !/Secret admin|Invisible|Aria hidden|Hidden link|in a frame/.test(read.text), read.text);
 check("page text never carries a field's value, a password's included", !read.text.includes("hunter2") && !read.text.includes("a@b.c"), read.text);
+await evaluate(`document.body.insertAdjacentHTML("beforeend", '<table id="t"><tr><td>Plan</td><td>Pro<span hidden> SECRETCELL</span><script>var CELLSCRIPT = 1</script><input value="CELLVALUE"></td></tr></table>'); true`);
+const table = (await run({ cmd: "text" })).ok.text;
+check("a table row reads its visible cell words only", table.split("\n").includes("Plan | Pro") && !/SECRETCELL|CELLSCRIPT|CELLVALUE/.test(table), table);
+await evaluate(`document.getElementById("t").remove(); true`);
 check("page text names the page", read.title === "deskhand fixture" && read.url.endsWith("page.html") && read.truncated === false);
 await evaluate(`document.body.insertAdjacentHTML("beforeend", '<a href="https://example.test/docs">Docs</a><a href="javascript:alert(1)">Script</a><div hidden><a href="https://example.test/h">Hidden doc</a></div>'); true`);
 const withLinks = (await run({ cmd: "text", links: true })).ok.links;
