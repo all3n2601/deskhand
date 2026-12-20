@@ -47,6 +47,10 @@ pub enum BrowserOp {
     /// whether it is required or invalid and why, the options of a select. Secrets' values are never in it.
     /// Read-only; the ids are the ones `read_tree` gives for the same elements.
     FormSnapshot,
+    /// The control painted at a point of the current agent tab's page, in CSS pixels from the top-left corner of its
+    /// viewport: its id (the one `read_tree` gave when the tab was last read), role and label. Only a control the last read
+    /// named: a container, a frame or a point outside the page is refused. Nothing is touched.
+    ElementAt { x: i32, y: i32 },
 }
 
 fn is_zero(n: &u32) -> bool { *n == 0 }
@@ -55,7 +59,7 @@ impl BrowserOp {
     /// Whether this changes the browser (so it needs the lease, the action budget and honours a user stop)
     /// rather than only reading it.
     pub fn is_write(&self) -> bool {
-        !matches!(self, BrowserOp::Tabs | BrowserOp::Screenshot { .. } | BrowserOp::ReadText { .. } | BrowserOp::FormSnapshot)
+        !matches!(self, BrowserOp::Tabs | BrowserOp::Screenshot { .. } | BrowserOp::ReadText { .. } | BrowserOp::FormSnapshot | BrowserOp::ElementAt { .. })
     }
 
     /// A line for the audit log: the kind, the tab, and for an address only where it points (scheme and
@@ -76,6 +80,7 @@ impl BrowserOp {
             // what was asked for is not logged: a query is the model's guess at what is on a private page
             BrowserOp::ReadText { offset, query, include_links, .. } => format!("browser_read (offset {offset}{}{})", if query.is_some() { ", filtered" } else { "" }, if *include_links { ", links" } else { "" }),
             BrowserOp::FormSnapshot => "browser_form_snapshot".into(),
+            BrowserOp::ElementAt { x, y } => format!("browser_element_at ({x}, {y})"),
             BrowserOp::Screenshot { max_side } => format!("browser_screenshot (max side {})", max_side.map_or("default".to_string(), |m| m.to_string())),
         }
     }

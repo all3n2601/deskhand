@@ -47,7 +47,7 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 | `browser_read` | yes | have | `browser_read`: the page's words in reading order, paged, with `query` and `include_links`; hidden elements and field values left out; no frames or shadow DOM | R6.2 |
 | `browser_screenshot` | yes | partial | `browser_screenshot`: a tab the agent opened (it lives in a window of its own, shown there for the picture) or a taken-over tab that is already showing (`captureVisibleTab`, no new permission; the old server photographed any background tab through the debugger); no element or full-page capture | R6.2 |
 | `browser_page_errors` | yes | missing |  | R6.3 |
-| `browser_click` | yes | partial | `press` on the current Chrome page; a click also moves focus (a text field gets the caret at its end) | R6.3 |
+| `browser_click` | yes | partial | `press` on the current Chrome page; a click also moves focus (a text field gets the caret at its end); at a point, `browser_element_at` finds the control painted there and `press` presses it (a canvas or plain div is refused) | R6.3 |
 | `browser_hover` | yes | partial | `browser_hover`: synthetic pointer and mouse events (CSS `:hover` does not change) | R6.3 |
 | `browser_type` | yes | have | `type_text` on the current page (`browser_type` under `--compat`): inserted at the caret of the focused field (a click on a text field puts it there), replacing a selection, read back; only in a tab the agent opened or took over; synthetic input, so the page sees an edit and not key presses; never a password, code or card field, nor a read-only one; a line break only in a multi-line field | R6.3 |
 | `browser_fill` | yes | partial | `browser_fill`: replace and read back (text, textarea, rich text, checkbox); one field per call (the batch fill with a snapshot is the `--compat` tool of the same name, over `browser_form_snapshot`); no frames | R6.3 |
@@ -65,6 +65,7 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 | deskhand | What it is |
 |---|---|
 | `watch_events` | wait for accessibility change events instead of polling |
+| `browser_element_at` | the control painted at a point of the current tab's page (CSS pixels from the top-left of the viewport): its id for `press` and `browser_hover`, role and label; only a control the last `read_tree` named (a container, a frame, a shadow root and a point outside the page are refused; page pixels, not screenshot pixels); nothing is clicked |
 | `browser_form_snapshot` | the page's form fields (text, textarea, rich text, select with its options, checkbox, radio) with each field's label kept apart from its value, whether it is required or invalid and what the browser says is wrong, and whether a fill can write it; a secret's value (password, one-time code, card number) is never listed; same-origin frames are counted, not entered. Read-only (R6.3) |
 | `menu_list` | the items of one menu, read on its own without opening it: disabled state, submenu and mark, the shortcut spelled as `press_key` takes it (macOS, R1.6) |
 | `menu_action` | choose a menu item by its title path through `AXPress`, without opening the menu; refuses an ambiguous title, a disabled item and a submenu; matches ignoring case and `...` for `…` (macOS, R1.6) |
