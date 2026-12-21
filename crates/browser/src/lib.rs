@@ -17,7 +17,9 @@ mod forms;
 mod pagetext;
 mod platform;
 pub mod site;
+pub mod upload;
 
 pub use bridge::{bridge_path, BrowserBridge};
 pub use platform::{BrowserPlatform, Composite};
 pub use site::SitePolicy;
+pub use upload::UploadPolicy;

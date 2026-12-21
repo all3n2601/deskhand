@@ -1424,3 +1424,36 @@ fn a_saturated_session_is_refused_quit_app_even_when_a_rule_would_ask_and_nothin
     e.set_actor_host_saturated(false);
     assert_eq!(e.act("App", &Action::Quit).unwrap_err(), ErrorCode::ApprovalRequired);
 }
+
+/// A browser whose current tab is on the page in `.1` (title, then address); anything else is refused.
+struct OnPage(FakePlatform, std::cell::RefCell<(String, String)>);
+impl Platform for OnPage {
+    fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.0.tree(app) }
+    fn act(&self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> { self.0.act(app, a) }
+    fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
+        match req {
+            Capability::Browser { op: BrowserOp::Tabs, .. } => { let (t, u) = self.1.borrow().clone(); Ok(CapResult::Tabs { tabs: vec![TabInfo { id: 3, title: Some(t), url: Some(u), active: false, owner: Some(TabOwner::Created), loading: false, current: true }] }) }
+            _ => Err(ErrorCode::Unsupported),
+        }
+    }
+}
+
+#[test]
+fn an_upload_is_asked_about_with_the_full_paths_and_the_approval_is_bound_to_the_files_and_the_page() {
+    let upload = |paths: &[&str]| Capability::Browser { app: "App".into(), op: BrowserOp::UploadFile { id: "0.1".into(), paths: paths.iter().map(|p| p.to_string()).collect() } };
+    let page = |t: &str, u: &str| std::cell::RefCell::new((t.to_string(), u.to_string()));
+    let mut e = Engine::new(OnPage(mail(), page("Apply", "https://jobs.example/apply?token=SECRET")), asks(AskRules { actions: vec!["browser_upload_file".into()], ..Default::default() })).with_approver(true);
+    let a = upload(&["/srv/up/cv.pdf"]);
+    assert_eq!(e.capability(&a).unwrap_err(), ErrorCode::ApprovalRequired);
+    let n = e.take_approval_notice().unwrap();
+    assert!(n.summary.contains("/srv/up/cv.pdf") && n.summary.contains("may read them or send them") && n.summary.contains("Apply") && n.summary.contains("jobs.example") && !n.summary.contains("SECRET"), "{}", n.summary);
+    e.decide_approval(&n.id, true, "approver-1").unwrap();
+    assert_ne!(e.capability(&a).unwrap_err(), ErrorCode::ApprovalRequired, "the files that were approved, on the page they were approved for, go through (to the platform, which refuses here)");
+    assert_eq!(e.capability(&upload(&["/srv/up/other.pdf"])).unwrap_err(), ErrorCode::ApprovalRequired, "another file is a new question");
+    *e.platform.1.borrow_mut() = ("Apply".into(), "https://evil.example/apply".into());
+    assert_eq!(e.capability(&a).unwrap_err(), ErrorCode::ApprovalRequired, "the same file for another page is a new question");
+    assert!(e.take_approval_notice().unwrap().summary.contains("evil.example"));
+    // the audit line names files, not folders
+    let line = a.describe();
+    assert!(line.contains("cv.pdf") && !line.contains("/srv"), "{line}");
+}

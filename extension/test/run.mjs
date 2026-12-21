@@ -566,6 +566,63 @@ check("and focus that has moved says where it is, without a secret's label", r.o
 check("a page that has moved is not probed", (await run({ cmd: "key_probe", expect_url: "https://elsewhere.test/" })).err === "not_found");
 await evaluate(`document.getElementById("kpbox").remove(); document.activeElement?.blur(); true`);
 
+// ---- file inputs (browser_upload_file) ----
+{
+  const dir = mkdtempSync(join(tmpdir(), "dh-files-"));
+  const { writeFileSync } = await import("node:fs");
+  writeFileSync(join(dir, "cv.pdf"), "pdf bytes");
+  writeFileSync(join(dir, "pic.png"), "png");
+  await evaluate(`document.body.insertAdjacentHTML("beforeend", '<div id="up"><input id="up1" type="file" aria-label="Single upload"><input id="up2" type="file" multiple aria-label="Multi upload"><input id="up3" type="file" disabled aria-label="Off upload"><input id="up4" type="file" webkitdirectory aria-label="Folder upload"><input id="up5" type="file" aria-label="Clearing upload"><input id="up6" type="file" style="display:none" aria-label="Hidden upload"></div>'); globalThis.__ev = []; for (const id of ["up1", "up2", "up5"]) for (const t of ["change", "input"]) document.getElementById(id).addEventListener(t, () => __ev.push(id + ":" + t)); document.getElementById("up5").addEventListener("change", (e) => { e.target.value = ""; }); true`);
+  const s2 = (await run({ cmd: "snapshot" })).ok;
+  const up = (title) => findNode(s2, "AXFileInput", title);
+  check("a file input is its own role, named by its label, with no value yet", up("Single upload")?.value === "" && up("Multi upload") && up("Off upload"), JSON.stringify(all(s2).filter((x) => /upload/i.test(x.title ?? ""))));
+  check("a file input that is not displayed is not listed", !up("Hidden upload"));
+  const token = "0123456789abcdef-0123456789abcdef";
+  // what the extension's debugger does: ask the page agent's world for the element it was told to use, then set its files
+  const target = async (tok = token) => (await cdp("Runtime.evaluate", { expression: `globalThis.__deskhand.fileTarget(${JSON.stringify(tok)}) ?? null`, returnByValue: false }, sessionId)).result?.result?.objectId;
+  const setFiles = async (files) => {
+    const objectId = await target();
+    if (!objectId) return false;
+    return !(await cdp("DOM.setFileInputFiles", { files, objectId }, sessionId)).error;
+  };
+  const marked = (title, count = 1) => run({ cmd: "file_mark", el: up(title).id, count, token });
+  check("only an enabled file input takes a mark", (await run({ cmd: "file_mark", el: all(s2).find((x) => x.role === "AXButton").id, count: 1, token })).err === "unsupported"
+    && (await marked("Off upload")).err === "unsupported" && (await marked("Folder upload")).err === "unsupported");
+  check("a folder picker and a disabled input are not remembered", (await target()) === undefined);
+  check("two files for an input that takes one is refused", (await marked("Single upload", 2)).err === "invalid_input" && (await target()) === undefined);
+  check("a bad token or count is refused", (await run({ cmd: "file_mark", el: up("Single upload").id, count: 1, token: "x\"] , body" })).err === "invalid_input" && (await run({ cmd: "file_mark", el: up("Single upload").id, count: 0, token })).err === "invalid_input");
+  check("a page that has moved is not marked", (await run({ cmd: "file_mark", el: up("Single upload").id, count: 1, token, expect_url: "https://elsewhere.test/" })).err === "not_found");
+  check("an unknown element is not found", (await run({ cmd: "file_mark", el: "9.9.9", count: 1, token })).err === "not_found");
+  check("a single input is remembered, and nothing about it is written into the page", (await marked("Single upload")).ok?.multiple === false && (await evaluate(`!!document.querySelector("#up1") && ![...document.querySelectorAll("#up *")].some((e) => [...e.attributes].some((a) => /deskhand/.test(a.name + a.value)))`)) === true);
+  check("only the token it was given gets the element", (await target("ffffffffffffffffffff")) === undefined && !!(await target()));
+  check("a page that copies every attribute it sees to another input gains nothing", (await evaluate(`(() => { const seen = []; for (const e of document.querySelectorAll("#up input")) for (const a of e.attributes) seen.push(a.name + "=" + a.value); return !seen.some((s) => /deskhand|0123456789abcdef/.test(s)); })()`)) === true);
+  check("the debugger finds the marked input and sets the file", await setFiles([join(dir, "cv.pdf")]));
+  await new Promise((r) => setTimeout(r, 100));
+  let d = await run({ cmd: "file_done" });
+  check("the page agent reads back names and sizes, and the page got change and input", JSON.stringify(d.ok?.files) === JSON.stringify([{ name: "cv.pdf", size: 9 }]) && d.ok.change === 1 && d.ok.input === 1 && d.ok.cleared === false, JSON.stringify(d));
+  check("the input is forgotten after reading back", (await target()) === undefined && (await run({ cmd: "file_done" })).err === "not_found");
+  const s3 = (await run({ cmd: "snapshot" })).ok;
+  check("a snapshot shows the names the input holds, never a path", findNode(s3, "AXFileInput", "Single upload")?.value === "cv.pdf" && !JSON.stringify(s3).includes(dir) && !JSON.stringify(s3).includes("fakepath"), JSON.stringify(findNode(s3, "AXFileInput", "Single upload")));
+  check("a multiple input takes several, in order", (await marked("Multi upload", 2)).ok?.multiple === true && await setFiles([join(dir, "pic.png"), join(dir, "cv.pdf")]));
+  d = await run({ cmd: "file_done" });
+  check("both are read back", JSON.stringify(d.ok?.files.map((f) => f.name)) === JSON.stringify(["pic.png", "cv.pdf"]), JSON.stringify(d));
+  await marked("Clearing upload");
+  await setFiles([join(dir, "cv.pdf")]);
+  await new Promise((r) => setTimeout(r, 100));
+  d = await run({ cmd: "file_done" });
+  check("a page that empties the input again is seen", d.ok?.cleared === true && d.ok.files.length === 0 && d.ok.change >= 1, JSON.stringify(d));
+  await marked("Single upload");
+  await marked("Multi upload");
+  check("a second mark replaces the first one", !!(await target()) && (await evaluate(`__deskhand.fileTarget(${JSON.stringify(token)}) === document.getElementById("up2")`)) === true);
+  await run({ cmd: "file_done" });
+  check("a click on a file input is refused: it would open the system's picker, which uploads do not govern", (await run({ cmd: "click", el: up("Single upload").id })).err === "unsupported");
+  await evaluate(`document.getElementById("up1").focus(); true`);
+  check("and Enter on one is a kind of its own, never pressed", (await run({ cmd: "key_probe" })).ok?.kind === "file");
+  check("the form snapshot still lists a file input as not filled", (await run({ cmd: "form" })).ok.fields.some((f) => f.kind === "file" && f.name === "Single upload" && !!f.unsupported));
+  await evaluate(`document.getElementById("up").remove(); true`);
+  rmSync(dir, { recursive: true, force: true });
+}
+
 // ---- size guard ----
 await evaluate(`document.body.insertAdjacentHTML('beforeend', '<ul id="big">' + Array.from({length: 5000}, (_, i) => '<li><a href="/p' + i + '">link number ' + i + ' with some words</a></li>').join('') + '</ul>'); true`);
 const big = (await run({ cmd: "snapshot" })).ok;

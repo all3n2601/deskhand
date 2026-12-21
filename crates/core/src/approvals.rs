@@ -331,6 +331,7 @@ pub fn capability_kind(req: &Capability) -> Option<&'static str> {
         Capability::Browser { op: BrowserOp::SelectTab { .. }, .. } => Some("browser_select_tab"),
         Capability::Browser { op: BrowserOp::Navigate { .. }, .. } => Some("browser_navigate"),
         Capability::Browser { op: BrowserOp::HandleDialog { .. }, .. } => Some("browser_handle_dialog"),
+        Capability::Browser { op: BrowserOp::UploadFile { .. }, .. } => Some("browser_upload_file"),
         _ => None,
     }
 }
@@ -572,6 +573,7 @@ pub fn describe_capability_for_person(req: &Capability, tab: Option<&str>) -> St
         Capability::ClipboardWrite { text } => format!("replace the clipboard with {}", text_words(text, false)),
         Capability::Browser { app, op: crate::BrowserOp::SelectTab { tab: id, show } } => format!("take over browser tab {id} in {}{}: {}", shown(app), if *show { "" } else { " without showing it (it stays where it is and the page is driven in the background, while you may be looking at it)" }, tab.unwrap_or("what it shows is not known here")),
         Capability::Browser { app, op: crate::BrowserOp::HandleDialog { id, accept, .. } } => format!("{} the JavaScript dialog {id} that the tab deskhand is working in in {} is showing (browser_dialog says what it asks; accepting a question can submit, delete or leave a page)", if *accept { "accept" } else { "dismiss" }, app_words(app)),
+        Capability::Browser { app, op: crate::BrowserOp::UploadFile { paths, .. } } => format!("choose {} in a file field of the page {} in {}. The page is told as soon as they are chosen and may read them or send them on its own, before any button is pressed: {}", if paths.len() == 1 { "this file".to_string() } else { format!("these {} files", paths.len()) }, tab.unwrap_or("the tab deskhand is working in (which page it is is not known here)"), app_words(app), paths.iter().take(20).map(|p| quote(p)).collect::<Vec<_>>().join(", ")),
         Capability::Browser { app, op } => format!("{} in {}", op.describe(), app_words(app)),
         Capability::Zoom { app, x, y, w, h, .. } => format!("take a close-up picture of the region ({x}, {y}) {w}x{h} of {}'s window (what is on screen there, passwords it shows included)", app_words(app)),
         other => other.describe(),

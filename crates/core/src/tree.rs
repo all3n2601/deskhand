@@ -49,7 +49,7 @@ impl Bounds {
 /// Roles an agent can act on. Everything else is structure, shown only when it carries a label or a value.
 pub const INTERACTIVE_ROLES: &[&str] = &[
     "AXButton", "AXTextField", "AXTextArea", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXSlider",
-    "AXLink", "AXMenuItem", "AXMenuBarItem", "AXMenuButton", "AXComboBox",
+    "AXLink", "AXMenuItem", "AXMenuBarItem", "AXMenuButton", "AXComboBox", "AXFileInput",
 ];
 
 /// Roles that stand between the user and the rest of the app until dismissed.

@@ -13,7 +13,7 @@
   const MAX_TEXT = 120;
   const MAX_DEPTH = 40;
   const SKIP = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "HEAD", "META", "LINK", "TITLE", "IFRAME", "OBJECT", "EMBED"]);
-  const LEAF_ROLES = new Set(["AXButton", "AXLink", "AXHeading", "AXCheckBox", "AXRadioButton", "AXTextField", "AXTextArea", "AXPopUpButton", "AXSlider", "AXImage"]);
+  const LEAF_ROLES = new Set(["AXButton", "AXLink", "AXHeading", "AXCheckBox", "AXRadioButton", "AXTextField", "AXTextArea", "AXPopUpButton", "AXSlider", "AXImage", "AXFileInput"]);
 
   const ARIA_ROLES = {
     button: "AXButton", link: "AXLink", textbox: "AXTextField", searchbox: "AXTextField", checkbox: "AXCheckBox",
@@ -34,6 +34,7 @@
       if (t === "checkbox") return "AXCheckBox";
       if (t === "radio") return "AXRadioButton";
       if (t === "range") return "AXSlider";
+      if (t === "file") return "AXFileInput"; // browser_upload_file puts files in it; its value is the names it holds
       return "AXTextField"; // text, email, search, url, tel, password, number, ...
     },
   };
@@ -121,6 +122,7 @@
       const t = (el.getAttribute("type") || "text").toLowerCase();
       if (t === "checkbox" || t === "radio") return String(el.checked);
       if (["button", "submit", "reset", "image"].includes(t)) return undefined;
+      if (t === "file") return [...(el.files ?? [])].map((f) => f.name).join(", "); // names only, never a path
       return el.value;
     }
     if (el.tagName === "TEXTAREA") return el.value;
@@ -318,6 +320,8 @@
   function click(id) {
     const el = live(id);
     if (!el) return { err: "not_found" };
+    // a click on a file input opens the system's file picker, which this does not govern: browser_upload_file is the way in
+    if (el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "file") return { err: "unsupported" };
     const was = document.activeElement;
     el.click();
     if (document.activeElement === was) focusField(el); // unless the page's own handler moved focus (a picker, a dialog)
@@ -568,6 +572,8 @@
     let submit = "";
     if (["IFRAME", "FRAME", "OBJECT", "EMBED"].includes(el.tagName)) {
       kind = "frame";
+    } else if (inputType === "file") {
+      kind = "file"; // Enter opens the system's file picker: not a key this sends
     } else if (el.tagName === "TEXTAREA" || isEditable(el)) {
       kind = "multiline";
       if (el.form) { const b = defaultButton(el.form); if (b) submit = nameOf(b) || clean(b.textContent); }
@@ -654,7 +660,7 @@
   // kind, whether it is required or invalid and what the browser says is wrong, the options of a select. Read-only.
   // The ids are the ones a snapshot of this moment gives (the page is read again here), so they name the same
   // elements `set` acts on. A secret's value is never listed, and nor is a file's.
-  const FIELD_ROLES = new Set(["AXTextField", "AXTextArea", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXSlider"]);
+  const FIELD_ROLES = new Set(["AXTextField", "AXTextArea", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXSlider", "AXFileInput"]);
   const MAX_FIELDS = 300;
   const MAX_OPTIONS = 100;
   const FORM_BUDGET = 600000; // characters of JSON: a message to the browser is limited to 1 MiB
@@ -764,7 +770,46 @@
     return { ok: {} };
   }
 
+  // ---- file inputs (browser_upload_file) ------------------------------------------------------------
+  // A page script cannot set a file input's files, so the extension's debugger does it (see background.js). This marks the
+  // input for it, counts the events the page gets, and reads back what the input holds (names and sizes, never paths). The
+  // debugger asks for the element by `fileTarget`, from this world: nothing is written into the page, where its script could
+  // see a mark and move it to another input.
+  let upload = null; // { el, count of events, how to stop listening }
+  function endUpload() {
+    if (!upload) return null;
+    const u = upload;
+    upload = null;
+    u.el.removeEventListener("change", u.on, true);
+    u.el.removeEventListener("input", u.on, true);
+    return u;
+  }
+  function fileMark(id, count, token) {
+    const el = live(id);
+    if (!el) return { err: "not_found" };
+    if (typeof token !== "string" || !/^[0-9a-f-]{20,64}$/.test(token) || !Number.isInteger(count) || count < 1) return { err: "invalid_input" };
+    if (el.tagName !== "INPUT" || (el.getAttribute("type") || "").toLowerCase() !== "file") return { err: "unsupported" };
+    if (el.matches(":disabled") || el.hasAttribute("webkitdirectory") || el.hasAttribute("directory")) return { err: "unsupported" }; // a folder picker is another thing
+    if (count > 1 && !el.multiple) return { err: "invalid_input" };
+    endUpload();
+    const u = { el, token, change: 0, input: 0, on: null };
+    u.on = (e) => { if (e.type === "change") u.change++; else u.input++; };
+    el.addEventListener("change", u.on, true);
+    el.addEventListener("input", u.on, true);
+    upload = u;
+    return { ok: { multiple: el.multiple } };
+  }
+  // the element a marked upload is for, to the debugger and only if it holds the token it was given
+  const fileTarget = (token) => (upload && upload.token === token && upload.el.isConnected ? upload.el : null);
+  function fileDone() {
+    const u = endUpload();
+    if (!u) return { err: "not_found" };
+    const files = [...(u.el.files ?? [])].map((f) => ({ name: f.name, size: f.size }));
+    return { ok: { files, change: u.change, input: u.input, cleared: files.length === 0 } };
+  }
+
   globalThis.__deskhand = {
+    fileTarget,
     run(cmd) {
       // Act only on the page the daemon checked: if the address moved since, refuse.
       if (typeof cmd.expect_url === "string" && cmd.expect_url !== location.href) return { err: "not_found" };
@@ -782,6 +827,8 @@
         case "type": return typeText(String(cmd.text ?? ""));
         case "key": return press(cmd.key ?? {}, cmd.text_key === true);
         case "key_probe": return keyProbe(cmd);
+        case "file_mark": return fileMark(String(cmd.el), Number(cmd.count), cmd.token);
+        case "file_done": return fileDone();
         case "watch": return watch(cmd.on === true);
         default: return { err: "unsupported" };
       }

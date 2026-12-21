@@ -52,14 +52,14 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 | `browser_type` | yes | have | `type_text` on the current page (`browser_type` under `--compat`): inserted at the caret of the focused field (a click on a text field puts it there), replacing a selection, read back; only in a tab the agent opened or took over; synthetic input, so the page sees an edit and not key presses; never a password, code or card field, nor a read-only one; a line break only in a multi-line field | R6.3 |
 | `browser_fill` | yes | partial | `browser_fill`: replace and read back (text, textarea, rich text, checkbox); one field per call (the batch fill with a snapshot is the `--compat` tool of the same name, over `browser_form_snapshot`); no frames | R6.3 |
 | `browser_select_option` | yes | have | `browser_select_option`: by label or value, read back; a multiple select takes a list (`options`) and ends up with exactly those chosen | R6.3 |
-| `browser_upload_file` | yes | missing |  | R6.3 |
+| `browser_upload_file` | yes | have | `browser_upload_file`: chooses local files in a file field (`FileInput` in the tree) through the debugger, reads back names and sizes; the page is told as the files are chosen, so a page that uploads on change does so at once. Only files from folders the person named with `daemon --upload-dirs` (none by default), ordinary readable files up to 100 MB, at most 20, never keys or credentials or a link that leaves the folder; asked about like any change (`--ask-actions browser_upload_file`); needs the debugger switch; no frames, no folder pickers | R6.3 |
 | `browser_request_credentials` | yes | missing |  | R6.4 |
 | `browser_press_key` | yes | have | `browser_press_key`: with the extension's debugger switch on (off by default; Chrome only) a bare Enter, Tab, Escape or Backspace is a real key: Enter submits, Tab moves focus and says where (refused if it did not), Enter on a button labelled Send, Delete, Buy... is refused, Backspace is refused in a password field. Without the switch it is the synthetic key press (`--compat` says `permission_denied`) | R6.3 |
 | `browser_handle_dialog` | yes | have | `browser_dialog` shows the open dialog and its id (under `--compat`, `browser_snapshot` does), `browser_handle_dialog` accepts or dismisses it by id; accepting a question that asks about deleting, sending or buying is refused; needs the debugger switch | R6.3 |
 | `browser_close_all_tabs` | yes | missing |  | R6.1 |
 | `browser_navigate` | yes | have | `browser_navigate`: an agent tab, address checked before and after redirects (a forbidden landing blanks the tab) | R6.1 |
 
-**Tally against Munim's 42:** 25 have, 12 partial, 4 missing, 1 not planned.
+**Tally against Munim's 42:** 26 have, 12 partial, 3 missing, 1 not planned.
 
 ## What deskhand has that Munim's tool list does not
 | deskhand | What it is |

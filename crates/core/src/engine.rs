@@ -2143,12 +2143,28 @@ impl<P: Platform> Engine<P> {
         let r = self.platform.capability(&Capability::Browser { app: app.into(), op: crate::BrowserOp::Tabs }).ok()?;
         let CapResult::Tabs { tabs } = r else { return None };
         let t = tabs.into_iter().find(|t| t.id == tab)?;
+        Self::describe_tab(&t)
+    }
+
+    /// The same for the tab the agent is working in (what an upload goes into), `None` when the browser cannot say which.
+    fn current_tab_description(&self, app: &str) -> Option<(String, Option<String>)> {
+        let r = self.platform.capability(&Capability::Browser { app: app.into(), op: crate::BrowserOp::Tabs }).ok()?;
+        let CapResult::Tabs { tabs } = r else { return None };
+        Self::describe_tab(tabs.iter().find(|t| t.current)?)
+    }
+
+    fn describe_tab(t: &crate::TabInfo) -> Option<(String, Option<String>)> {
         let host = t.url.as_deref().and_then(crate::sites::host_of);
         Some((format!("{} on {}", t.title.as_deref().map_or("(no title shown)".to_string(), |x| approvals::head_quoted(x, 100)), host.clone().unwrap_or_else(|| "an address that is not shown".into())), host))
     }
 
     fn ask_capability_gate(&mut self, req: &Capability, why: String, presented: Option<String>) -> Result<(), ErrorCode> {
-        let tab = match req { Capability::Browser { app, op: crate::BrowserOp::SelectTab { tab, .. } } => Some(self.tab_description(app, *tab)), _ => None };
+        // what a person is asked about names the page it lands on: a file approved for one page is not approved for another
+        let tab = match req {
+            Capability::Browser { app, op: crate::BrowserOp::SelectTab { tab, .. } } => Some(self.tab_description(app, *tab)),
+            Capability::Browser { app, op: crate::BrowserOp::UploadFile { .. } } => Some(self.current_tab_description(app)),
+            _ => None,
+        };
         let hash_tab = tab.as_ref().map(|d| d.as_ref().map_or("\0unknown tab".to_string(), |(t, _)| t.clone()));
         let shown_tab = tab.as_ref().and_then(|d| d.as_ref()).map(|(t, _)| t.as_str());
         let hash = approvals::capability_hash(&self.actor, req, hash_tab.as_deref());
@@ -2157,7 +2173,8 @@ impl<P: Platform> Engine<P> {
         // being in tabs on this host was approved: the guard does not ask again for it
         let host = match req {
             Capability::Browser { op: crate::BrowserOp::OpenTab { url } | crate::BrowserOp::Navigate { url, .. }, .. } => crate::sites::host_of(url),
-            _ => tab.and_then(|d| d).and_then(|(_, h)| h),
+            Capability::Browser { op: crate::BrowserOp::SelectTab { .. }, .. } => tab.and_then(|d| d).and_then(|(_, h)| h),
+            _ => None, // an upload into a page says nothing about the person being fine with the site otherwise
         };
         if let Some(h) = host { self.approve_host(h); }
         Ok(())
