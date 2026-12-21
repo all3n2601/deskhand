@@ -1498,7 +1498,9 @@ fn a_resource_is_judged_before_the_system_is_asked_and_what_is_handed_over_is_th
     std::fs::write(&note, "x").unwrap();
     let mut e = opens(Policy::deny(vec![]), Some("TextEdit"));
     // a file URL becomes the path, a web address stays as it is
-    e.capability(&open(&format!("file://{}", note.display()), None)).unwrap();
+    // (a file URL is spelled `file:///path`; on Windows a drive path has no such spelling here, so the plain path is given)
+    let given = if cfg!(windows) { note.display().to_string() } else { format!("file://{}", note.display()) };
+    e.capability(&open(&given, None)).unwrap();
     e.capability(&open(" https://a.test/p?q=1 ", Some(" Safari "))).unwrap();
     let seen = e.platform.seen.borrow().clone();
     // what is opened is the place the path really is (a link swapped in afterwards leads nowhere new)
