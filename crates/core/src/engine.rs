@@ -2305,9 +2305,10 @@ impl<P: Platform> Engine<P> {
             Capability::Browser { app, op: crate::BrowserOp::SelectTab { tab, .. } } => Some(self.tab_description(app, *tab)),
             Capability::Browser { app, op: crate::BrowserOp::UploadFile { .. } | crate::BrowserOp::RequestCredentials { .. } } => Some(self.current_tab_description(app)),
             // a file chosen in a browser's panel goes to the page the panel belongs to: the approval names it and is good for that page only
-            Capability::FilePickerChoose { app, picker_id, path: Some(_), .. } => self.platform.picker_page(app, picker_id)
-                .and_then(|u| crate::sites::host_of(&u))
-                .map(|h| Some((format!("a page on {h}"), Some(h)))),
+            Capability::FilePickerChoose { app, picker_id, path: Some(_), .. } => match self.platform.picker_page(app, picker_id) {
+                crate::PickerPage::Page(u) => crate::sites::host_of(&u).map(|h| Some((format!("a page on {h}"), Some(h)))),
+                _ => None,
+            },
             _ => None,
         };
         let hash_tab = tab.as_ref().map(|d| d.as_ref().map_or("\0unknown tab".to_string(), |(t, _)| t.clone()));

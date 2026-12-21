@@ -2917,7 +2917,7 @@ impl Platform for MacPlatform {
     }
 
     fn default_opener(&self, argument: &str) -> Option<String> { default_opener_of(argument) }
-    fn picker_page(&self, app: &str, picker_id: &str) -> Option<String> { picker::page_of(app, picker_id) }
+    fn picker_page(&self, app: &str, picker_id: &str) -> deskhand_core::PickerPage { picker::page_of(app, picker_id) }
 
     fn own_name(&self, app: &str) -> Option<String> {
         own_bundle_name(&exe_path(running_pid(app)?)?)

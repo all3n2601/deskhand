@@ -4,7 +4,7 @@
 //! sends anything and again for where a tab actually landed; the extension only touches tabs it was given.
 use deskhand_browser::{BrowserBridge, BrowserPlatform, Composite, SitePolicy, UploadPolicy};
 use deskhand_core::{
-    Action, BrowserOp, CapResult, Capability, Engine, ErrorCode, ElementId, FakePlatform, Hub, MemoryLog, Platform, Policy, Pointer, Spot, SystemClock, TabInfo, TabOwner, Verb,
+    Action, BrowserOp, CapResult, Capability, Engine, ErrorCode, ElementId, FakePlatform, Hub, MemoryLog, PickerPage, Platform, Policy, Pointer, Spot, SystemClock, TabInfo, TabOwner, Verb,
 };
 use deskhand_rpc::Stream;
 use serde_json::{json, Value};
@@ -1824,7 +1824,7 @@ impl Platform for Panel {
     fn tree(&self, app: &str) -> Result<deskhand_core::Node, ErrorCode> { self.inner.tree(app) }
     fn act(&self, app: &str, a: &deskhand_core::Action) -> Result<deskhand_core::Outcome, ErrorCode> { self.inner.act(app, a) }
     fn capability(&self, _: &Capability) -> Result<CapResult, ErrorCode> { Ok(CapResult::Done { summary: "chosen".into(), verified: false }) }
-    fn picker_page(&self, _: &str, _: &str) -> Option<String> { self.page.map(String::from) }
+    fn picker_page(&self, _: &str, _: &str) -> PickerPage { self.page.map_or(PickerPage::Native, |p| if p.is_empty() { PickerPage::Unknown } else { PickerPage::Page(p.into()) }) }
 }
 
 #[test]
@@ -1841,6 +1841,8 @@ fn a_file_may_only_go_to_an_open_panel_from_the_upload_folders_and_a_page_the_si
     // the page the panel belongs to is judged by the site rules
     assert_eq!(choose(&on(Some("https://bad.test/form")), &ok.join("cv.pdf")).unwrap_err(), ErrorCode::PolicyBlocked);
     assert_eq!(choose(&on(None), &ok.join("cv.pdf")).unwrap_err(), ErrorCode::PolicyBlocked, "a browser's panel whose page cannot be told is not given a file");
+    // a page that could not be told (several origins, an address that could not be read) is never given a file, in a browser or not
+    assert_eq!(choose(&on(Some("")), &ok.join("cv.pdf")).unwrap_err(), ErrorCode::PolicyBlocked, "an unclear page");
     let native = on(None).capability(&Capability::FilePickerChoose { app: "TextEdit".into(), picker_id: "abc".into(), path: Some(ok.join("cv.pdf").to_string_lossy().into_owned()), timeout_ms: 5000 });
     assert!(native.is_ok(), "a panel of a native app has no page to judge");
     // cancelling hands over no file, so no site is told anything

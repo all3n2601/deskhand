@@ -4,7 +4,7 @@ use crate::forms;
 use crate::pagetext;
 use deskhand_core::{
     parse_chord, parse_path, quote, quote_title, risky_label, snippet, Action, BrowserOp, CapResult, Capability, Check, Chord, CredentialField, CredentialOutcome, DialogInfo, ElementId, ErrorCode, EventSink, Image,
-    Key, Mods, Named, Node, Outcome, PageErrorEntry, Platform, Pointer, Spot, Subscription, TabInfo, TabOwner, Verb,
+    Key, Mods, Named, Node, Outcome, PageErrorEntry, PickerPage, Platform, Pointer, Spot, Subscription, TabInfo, TabOwner, Verb,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -204,9 +204,12 @@ impl<P: Platform> Platform for Composite<P> {
             // a file chosen in an app's Open panel goes to whatever page that panel belongs to: the page is judged by the same site rules
             Capability::FilePickerChoose { app, picker_id, path: Some(_), .. } => {
                 match self.inner.picker_page(app, picker_id) {
-                    Some(page) => if !self.browser.sites().allows_url(&page) { return Err(ErrorCode::PolicyBlocked); },
-                    // a browser's panel whose page cannot be told is not given a file: the site rules could not judge where it goes
-                    None => if self.browser.handles(app) || looks_like_browser(app) { return Err(ErrorCode::PolicyBlocked); },
+                    PickerPage::Page(page) => if !self.browser.sites().allows_url(&page) { return Err(ErrorCode::PolicyBlocked); },
+                    // a panel whose page cannot be told (several pages or origins in the window, an address that could not be read) is
+                    // not given a file: the site rules could not judge where it goes
+                    PickerPage::Unknown => return Err(ErrorCode::PolicyBlocked),
+                    // a panel with no web content in it: a native app's. A browser by name is still held to the site rules.
+                    PickerPage::Native => if self.browser.handles(app) || looks_like_browser(app) { return Err(ErrorCode::PolicyBlocked); },
                 }
                 self.inner.capability(req)
             }
@@ -220,7 +223,7 @@ impl<P: Platform> Platform for Composite<P> {
         let files = self.browser.uploads().check_all(&[path.to_string()]).map_err(|r| r.code())?;
         files.into_iter().next().map(|p| p.to_string_lossy().into_owned()).ok_or(ErrorCode::PolicyBlocked)
     }
-    fn picker_page(&self, app: &str, picker_id: &str) -> Option<String> { self.inner.picker_page(app, picker_id) }
+    fn picker_page(&self, app: &str, picker_id: &str) -> PickerPage { self.inner.picker_page(app, picker_id) }
 
     // the person's Escape-twice stop is read from the desktop backend: without this a daemon that has the
     // bridge on could never be stopped, and now it can open, close and navigate tabs

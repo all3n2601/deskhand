@@ -60,6 +60,41 @@ pub fn file_url_matches(raw: &str, expected: &str) -> bool {
     decoded == expected
 }
 
+/// The origin (`scheme://host[:port]`, lower case) of an http(s) address, or nothing for any other kind of address.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn origin_of(url: &str) -> Option<String> {
+    let u = url.trim();
+    let (scheme, rest) = u.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" { return None; }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') { return None; }
+    Some(format!("{scheme}://{}", authority.to_ascii_lowercase()))
+}
+
+/// What the web pages in a panel's window say about where a file would go: one origin (the page), none at all (a native panel), or
+/// something that cannot be judged: a page whose address was not readable, or several origins at once (a frame, a docked tool, a side panel).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+pub enum Pages { None, One(String), Unclear }
+
+/// `addresses` holds, for every web area (and the window itself), what was read as its address: `None` when it could not be read.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn pages(web_areas: usize, addresses: &[Option<String>]) -> Pages {
+    if web_areas == 0 && addresses.iter().all(Option::is_none) { return Pages::None; }
+    let mut origin: Option<String> = None;
+    let mut first: Option<String> = None;
+    for a in addresses {
+        let Some(a) = a else { if web_areas > 0 { return Pages::Unclear; } else { continue } };
+        let Some(o) = origin_of(a) else { return Pages::Unclear };
+        match &origin { None => { origin = Some(o); first = Some(a.clone()); } Some(known) if *known == o => {} Some(_) => return Pages::Unclear }
+    }
+    match (web_areas, first) {
+        (_, Some(f)) => Pages::One(f),
+        _ => Pages::Unclear,
+    }
+}
+
 /// Whether a closed panel is known to be gone: its element is invalid *and* a complete read of the app's windows no longer holds it.
 /// Anything else (a timeout, a partial read) is not known.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -214,19 +249,32 @@ mod live {
         Ok(l)
     }
 
-    /// The origin of the web page the panel was opened from (an `http(s)` address on the window or its web area), nothing else of it.
-    pub fn page_of(app: &str, id: &str) -> Option<String> {
-        let l = lease_of(app, id).ok()?;
-        let p = live(&l)?;
-        for n in std::iter::once(p.window.clone()).chain(nodes(&p.window, NODE_LIMIT).into_iter().filter(|n| role(n) == "AXWebArea")) {
+    /// Where a file chosen in the panel would go, as far as the panel's window says: the one page it holds, nothing web at all (a native
+    /// panel), or unclear (no such panel, an unreadable address, or more than one origin: the caller gives such a panel no file).
+    pub fn page_of(app: &str, id: &str) -> deskhand_core::PickerPage {
+        use deskhand_core::PickerPage;
+        let Ok(l) = lease_of(app, id) else { return PickerPage::Unknown };
+        let Some(p) = live(&l) else { return PickerPage::Unknown };
+        let all = nodes(&p.window, NODE_LIMIT);
+        // a window too big to read all of is one that may hold more than was seen
+        if all.len() >= NODE_LIMIT { return PickerPage::Unknown; }
+        let address = |n: &CFType| -> Option<String> {
             for attr in ["AXDocument", "AXURL"] {
-                let Some(v) = ax::attr(&n, attr) else { continue };
+                let Some(v) = ax::attr(n, attr) else { continue };
                 let s = v.downcast::<CFURL>().map(|u| u.get_string().to_string()).or_else(|| v.downcast::<CFString>().map(|s| s.to_string())).unwrap_or_default();
-                let low = s.to_ascii_lowercase();
-                if low.starts_with("http://") || low.starts_with("https://") { return Some(s); }
+                if !s.is_empty() { return Some(s); }
             }
+            None
+        };
+        let areas: Vec<&CFType> = all.iter().filter(|n| role(n) == "AXWebArea").collect();
+        let mut addresses: Vec<Option<String>> = areas.iter().map(|n| address(n)).collect();
+        // the window's own address (Safari gives its page there) counts too, when it has one
+        if let Some(w) = address(&p.window) { addresses.push(Some(w)); }
+        match pages(areas.len(), &addresses) {
+            Pages::None => PickerPage::Native,
+            Pages::One(url) => PickerPage::Page(url),
+            Pages::Unclear => PickerPage::Unknown,
         }
-        None
     }
 
     fn button(root: &CFType, names: &[&str]) -> Option<CFType> {
@@ -248,15 +296,23 @@ mod live {
     /// Whether the panel shows exactly the file selected, and nothing else: every selected row's address is that file's, and at least one is.
     /// Open hands the app everything that is selected, so a second selected row (a multiple-selection panel) would go along with it.
     fn exact_selected(root: &CFType, expected: &str) -> bool {
+        let all = nodes(root, NODE_LIMIT);
+        // a panel too big to read all of may hold a selected row that was not seen
+        if all.len() >= NODE_LIMIT { return false; }
         let mut seen = 0usize;
-        for n in nodes(root, NODE_LIMIT) {
+        for n in all {
             if ax::bool_attr(&n, "AXSelected") != Some(true) { continue; }
+            let row = matches!(role(&n).as_str(), "AXRow" | "AXOutlineRow");
+            let mut urls = 0usize;
             for c in nodes(&n, 100) {
                 let Some(v) = ax::attr(&c, "AXURL") else { continue };
                 let s = v.downcast::<CFURL>().map(|u| u.get_string().to_string()).or_else(|| v.downcast::<CFString>().map(|s| s.to_string())).unwrap_or_default();
                 if !file_url_matches(&s, expected) { return false; }
-                seen += 1;
+                urls += 1;
             }
+            // a selected row whose file cannot be read is a file that may go along with the chosen one
+            if row && urls == 0 { return false; }
+            seen += urls;
         }
         seen > 0
     }
@@ -398,6 +454,21 @@ mod tests {
             assert!(!file_url_matches(&link_url, &real));
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_pages_in_a_window_are_one_origin_or_none_and_anything_else_is_unclear() {
+        let s = |x: &str| Some(x.to_string());
+        assert_eq!(pages(0, &[]), Pages::None, "a native panel");
+        assert_eq!(pages(1, &[s("https://a.test/x?y")]), Pages::One("https://a.test/x?y".into()));
+        assert_eq!(pages(2, &[s("https://a.test/x"), s("https://A.test/other")]), Pages::One("https://a.test/x".into()), "the same origin twice is the one page");
+        assert_eq!(pages(2, &[s("https://a.test/x"), s("https://b.test/")]), Pages::Unclear, "a frame or tool from another origin");
+        assert_eq!(pages(2, &[s("https://a.test/x"), None]), Pages::Unclear, "an address that could not be read");
+        assert_eq!(pages(1, &[s("file:///tmp/x.html")]), Pages::Unclear, "not an http(s) page");
+        assert_eq!(pages(1, &[None]), Pages::Unclear);
+        assert_eq!(pages(1, &[s("https://u:p@a.test/")]), Pages::Unclear, "an address with credentials is not read as an origin");
+        assert_eq!(origin_of("HTTPS://Example.com:8443/a/b"), Some("https://example.com:8443".into()));
+        assert_eq!(origin_of("javascript:alert(1)"), None);
     }
 
     #[test]
