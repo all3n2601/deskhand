@@ -108,7 +108,18 @@ impl UploadPolicy {
         if p.is_empty() || p.len() > 4096 || p.chars().any(char::is_control) { return Err(Refusal::Malformed); }
         let raw = Path::new(p);
         if !raw.is_absolute() || raw.components().any(|c| matches!(c, Component::ParentDir)) { return Err(Refusal::Malformed); }
-        let c = plain(raw.canonicalize().map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { Refusal::Missing } else { Refusal::NotUploadable })?);
+        // a network share, a device or a verbatim path is never looked at: resolving one could reach out to a host
+        if matches!(raw.components().next(), Some(Component::Prefix(p)) if !matches!(p.kind(), std::path::Prefix::Disk(_))) { return Err(Refusal::Outside); }
+        // What the answer says about a path outside the allowed folders is always the same, whether it exists or not: the
+        // agent must not be able to use this to find out what is on the disk. Only inside them is a missing file "missing".
+        let c = match raw.canonicalize() {
+            Ok(c) => plain(c),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let inside = raw.ancestors().skip(1).find_map(|a| a.canonicalize().ok()).is_some_and(|a| self.dirs.iter().any(|d| plain(a.clone()).starts_with(d)));
+                return Err(if inside { Refusal::Missing } else { Refusal::Outside });
+            }
+            Err(_) => return Err(Refusal::Outside),
+        };
         if !self.dirs.iter().any(|d| c.starts_with(d)) { return Err(Refusal::Outside); }
         if sensitive(&c) { return Err(Refusal::Sensitive); }
         let meta = std::fs::metadata(&c).map_err(|_| Refusal::NotUploadable)?;
@@ -163,7 +174,11 @@ mod tests {
         let p = UploadPolicy::new(&[s(&a)]).unwrap();
         assert_eq!(p.check_all(&[s(&a.join("cv.pdf")), s(&a.join("sub").join("deep.txt"))]).unwrap().len(), 2);
         assert_eq!(p.check_all(&[s(&b.join("other.txt"))]), Err(Refusal::Outside));
-        assert_eq!(p.check_all(&[s(&a.join("missing.txt"))]), Err(Refusal::Missing));
+        assert_eq!(p.check_all(&[s(&a.join("missing.txt"))]), Err(Refusal::Missing), "inside the folders a missing file says so");
+        assert_eq!(p.check_all(&[s(&a.join("no-dir").join("x.txt"))]), Err(Refusal::Missing));
+        // outside them the answer is the same for a file that is there and one that is not: nothing to learn about the disk
+        assert_eq!(p.check_all(&[s(&b.join("nothing-here.txt"))]), p.check_all(&[s(&b.join("other.txt"))]));
+        assert_eq!(p.check_all(&["/no/such/place/at/all.txt".to_string()]), Err(Refusal::Outside));
         // a sibling that only shares a name prefix is not inside
         let sibling = PathBuf::from(format!("{}-more", s(&a)));
         fs::create_dir_all(&sibling).unwrap();
