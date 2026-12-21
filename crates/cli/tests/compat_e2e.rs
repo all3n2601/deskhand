@@ -63,7 +63,7 @@ fn old_names_reach_the_engine_through_the_daemon_and_are_audited() {
         ("get_app_state", serde_json::json!({"app": "TextEdit"})),
         ("set_value", serde_json::json!({"element_id": "e4", "value": "via compat"})),
         ("edit_text", serde_json::json!({"element_id": "e4", "text": "!", "mode": "append", "return_state": true, "state_query": "TextArea"})),
-        ("browser_upload_file", serde_json::json!({"tab_id": 1, "files": ["x"]})),
+        ("browser_frames", serde_json::json!({"tab_id": 1})),
     ]);
     assert!(!r[0].0 && r[0].1.contains("TextArea"), "{:?}", r[0]);
     assert!(!r[1].0 && r[1].1.contains("verified"), "{:?}", r[1]);
