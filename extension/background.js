@@ -355,6 +355,7 @@ async function trustedKey(msg) {
   const seen = probe.ok;
   if (msg.key === "Backspace" && (seen.secret || !seen.focused || seen.kind === "frame")) return { err: seen.focused && !seen.secret && seen.kind !== "frame" ? "not_found" : "unsupported" }; // never into a password field, nor into a frame
   if (msg.key === "Enter" && (seen.kind === "frame" || seen.kind === "file")) return { err: "unsupported" };
+  if (msg.key === "Tab" && seen.kind === "frame") return { err: "unsupported" }; // focus inside a frame: where Tab would go cannot be told
   // the control Enter would press is the one the daemon judged: if the page changed it since, nothing is sent
   if (msg.key === "Enter" && (typeof msg.expect_submit !== "string" || seen.submit !== msg.expect_submit || seen.kind !== msg.expect_kind)) return { err: "conflict" };
   const send = (type, extra = {}) => api.debugger.sendCommand({ tabId: msg.tab }, "Input.dispatchKeyEvent", { type, key: k.key, code: k.code, windowsVirtualKeyCode: k.vk, nativeVirtualKeyCode: k.vk, ...extra });
@@ -529,7 +530,7 @@ async function onCommand(msg) {
       const r = await debugCommand(msg);
       return reply(id, r.err ? { err: r.err } : { ok: r.ok });
     }
-    if (["snapshot", "text", "form", "at", "click", "append", "set", "hover", "key", "key_probe", "type", "focus", "scroll"].includes(cmd)) {
+    if (["snapshot", "text", "form", "frames", "at", "click", "append", "set", "hover", "key", "key_probe", "type", "focus", "scroll"].includes(cmd)) {
       const r = await unlessDialog(msg.tab, () => inPage(msg.tab, msg));
       return reply(id, r.err ? { err: r.err } : { ok: r.ok });
     }

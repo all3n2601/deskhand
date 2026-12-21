@@ -332,6 +332,7 @@ fn trusted_key(conn: &Conn, tab: &Tab, name: &str) -> Result<Option<Outcome>, Er
     let secret = probe.get("secret").and_then(Value::as_bool) == Some(true);
     let focused = probe.get("focused").and_then(Value::as_bool) == Some(true);
     if name == "Backspace" && (secret || !focused || kind == "frame") { return Err(ErrorCode::Unsupported); }
+    if name == "Tab" && kind == "frame" { return Err(ErrorCode::Unsupported); } // focus is inside a frame: where Tab would go cannot be told
     if name == "Enter" {
         // What Enter would do is only judged where it can be named: the control it presses (a focused button, link or widget, or
         // the form's default button) and the field's own label. Where it cannot (inside a frame, in a text area or rich editor with
@@ -482,6 +483,7 @@ fn browser_op(conn: &Conn, session: &str, op: &BrowserOp) -> Result<CapResult, E
         BrowserOp::Screenshot { max_side } => screenshot(conn, session, *max_side),
         BrowserOp::ReadText { offset, max_chars, query, include_links } => read_text(conn, session, *offset as usize, max_chars.map(|m| m as usize), query.as_deref(), *include_links),
         BrowserOp::FormSnapshot => form_snapshot(conn, session),
+        BrowserOp::Frames => frames(conn, session),
         BrowserOp::ElementAt { x, y } => element_at(conn, session, *x, *y),
         BrowserOp::PageState => page_state(conn, session),
         BrowserOp::HandleDialog { id, accept, prompt_text } => handle_dialog(conn, session, id, *accept, prompt_text.as_deref()),
@@ -614,7 +616,27 @@ fn form_snapshot(conn: &Conn, session: &str) -> Result<CapResult, ErrorCode> {
     if !conn.sites().allows_url(&url) { return Err(ErrorCode::PolicyBlocked); }
     let (fields, cut) = forms::fields(&r, index);
     let frames = r.get("frames").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
-    Ok(CapResult::Form { title: pagetext::clean(&str_of(&r, "title")), url: snippet(&pagetext::clean(&url), 300), fields, truncated: cut, frames })
+    Ok(CapResult::Form { title: pagetext::clean(&str_of(&r, "title")), url: snippet(&pagetext::clean(&url), 300), fields, truncated: cut, frames, entered: forms::frame_ids(&r, index) })
+}
+
+/// The frames of the working tab's page. Like `form_snapshot`: the address is judged before, the extension re-checks it
+/// as it reads, and the ids are positions in the tab list as it is now. The page agent enters only frames of the page's own
+/// origin, so what is listed for those is the page's own; for the others it reports only the address the page gave the frame,
+/// and that address is judged by the policy like any other (a frame to a site the policy forbids is listed by its reason
+/// alone: no host, no path).
+fn frames(conn: &Conn, session: &str) -> Result<CapResult, ErrorCode> {
+    let t = working_tab(conn, session)?;
+    let tabs = conn.tabs()?;
+    conn.prune(&tabs);
+    let index = tabs.iter().position(|x| x.tab == t.tab).ok_or(ErrorCode::NotFound)?;
+    let r = conn.call(json!({"cmd": "frames", "tab": t.tab, "expect_url": t.url}))?;
+    // the page the extension read is judged by the address it reports, as `form_snapshot` does
+    let url = str_of(&r, "url");
+    if !conn.sites().allows_url(&url) { return Err(ErrorCode::PolicyBlocked); }
+    // shown as origin and path; a path too long to show leaves the origin
+    let page = Some(forms::address(&str_of(&r, "parentOrigin"), &str_of(&r, "parentPath"))).filter(|p| !p.is_empty()).unwrap_or_else(|| forms::address(&str_of(&r, "parentOrigin"), "/"));
+    let (list, more) = forms::frames(&r, index, |a| conn.sites().allows_url(a));
+    Ok(CapResult::Frames { page: snippet(&pagetext::clean(&page), 300), frames: list, more })
 }
 
 /// The visible page of the working tab. `captureVisibleTab` can only photograph the tab that is showing in its

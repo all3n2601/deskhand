@@ -29,7 +29,7 @@ This extension asks for access to **all sites** (`<all_urls>`) because it must b
 - Tabs on other sites show up as `[blocked by site policy]`: no title, no address, no content. Their pages are never read.
 - Before every action the daemon re-checks the tab's current address, and the extension re-checks it again at the moment it acts, so a page that navigates (or redirects) after you read it cannot receive an action meant for the previous page.
 - Password fields are listed but their values are never sent, and the agent cannot type into them. They also produce no events.
-- Hidden elements (`display:none`, `visibility:hidden`, `hidden`, `aria-hidden`) are invisible to the agent. iframes are not entered.
+- Hidden elements (`display:none`, `visibility:hidden`, `hidden`, `aria-hidden`) are invisible to the agent. A same-origin iframe of the page (not sandboxed, one level deep) is read and acted in as part of the page; any other frame is listed by `browser_frames` and never entered.
 - Only http(s) pages. `file:`, `chrome:`, `about:` and extension pages are never allowed.
 - Use a **separate browser profile** for agent work. Policy limits sites, but a profile with nothing sensitive logged in is the stronger boundary.
 
@@ -39,7 +39,7 @@ This extension asks for access to **all sites** (`<all_urls>`) because it must b
 - Element ids are positions from your latest read and stop working after the page changes address. Read again.
 - Everything the agent does in a page is synthetic (`isTrusted: false`): `press` is `click()`, `browser_hover` sends pointer and mouse move events, `browser_press_key` sends keydown, keypress and keyup. Page handlers run; the browser's own defaults (typing a character, Tab moving focus, Enter submitting a form, CSS `:hover`, browser shortcuts) do not. Sites that insist on trusted events may ignore them. Effects of press, hover and keys are never read back.
 - `browser_fill` replaces a value and reads it back twice (now, and 50 ms later, so a field that reverts it is reported). Text, textarea, contenteditable, checkbox and radio (`true`/`false`) and single `<select>` (by label or value). Never password fields, read-only or disabled fields.
-- Not handled yet: iframes, shadow DOM (only the focused element inside an open shadow root), drag and drop, file inputs, `<select multiple>`, JS dialogs.
+- Not handled yet: frames of another origin, sandboxed frames and frames inside frames (listed by `browser_frames`, never entered), typing and key presses into a frame, shadow DOM (only the focused element inside an open shadow root), drag and drop, file inputs, `<select multiple>`, JS dialogs.
 - Tested in Chrome for Testing and in a real Chromium page harness (the page agent: snapshot, append, fill, select, hover, keys); the service worker's tab commands are tested against a fake `chrome` object (`extension/test/background.mjs`). **Firefox family:** the whole chain (extension, native host, daemon, `deskhand mcp`) is tested in a real headless **Zen 1.27b** (see "Firefox and Zen" below). Not tested: Firefox itself (not installed where this was written), a signed-in everyday Chrome or Zen, and the permanent install (needs Mozilla signing).
 
 ## Tabs and pictures (what the extension asks for, and what it does not)

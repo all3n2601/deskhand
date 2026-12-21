@@ -42,9 +42,11 @@
   const clean = (s) => (s ?? "").replace(/\s+/g, " ").trim();
   const cut = (s) => (s.length > MAX_TEXT ? s.slice(0, MAX_TEXT - 1) + "…" : s);
 
+  // `getComputedStyle` of the window the element lives in: an element of a same-origin frame is styled there, not here
+  const styleOf = (el) => (el.ownerDocument?.defaultView ?? window).getComputedStyle(el);
   function isHidden(el) {
     if (el.hidden || el.getAttribute("aria-hidden") === "true") return true;
-    const cs = getComputedStyle(el);
+    const cs = styleOf(el);
     return cs.display === "none" || cs.visibility === "hidden";
   }
   // A field whose value is a secret: a password, or one the page says is a one-time code, a card detail or a password
@@ -65,7 +67,7 @@
     const root = el.getRootNode?.() ?? document;
     const parts = ["aria-label", "placeholder", "title", "name", "id", "autocomplete"].map((a) => el.getAttribute(a));
     for (const attr of ["aria-labelledby", "aria-describedby"]) {
-      for (const i of (el.getAttribute(attr) || "").split(/\s+/)) if (i) parts.push((root.getElementById?.(i) ?? document.getElementById(i))?.textContent);
+      for (const i of (el.getAttribute(attr) || "").split(/\s+/)) if (i) parts.push((root.getElementById?.(i) ?? el.ownerDocument.getElementById(i))?.textContent);
     }
     if (el.labels) for (const l of el.labels) parts.push(l.textContent);
     // camelCase and separators read as words: cardNumber, current_password, one-time
@@ -73,7 +75,7 @@
   };
   const masked = (el) => {
     try {
-      const cs = getComputedStyle(el);
+      const cs = styleOf(el);
       const v = cs.getPropertyValue("-webkit-text-security") || cs.webkitTextSecurity || "";
       return v !== "" && v !== "none";
     } catch { return false; }
@@ -95,7 +97,7 @@
     if (clean(label)) return cut(clean(label));
     const by = el.getAttribute("aria-labelledby");
     if (by) {
-      const t = by.split(/\s+/).map((id) => document.getElementById(id)?.textContent ?? "").join(" ");
+      const t = by.split(/\s+/).map((id) => el.ownerDocument.getElementById(id)?.textContent ?? "").join(" ");
       if (clean(t)) return cut(clean(t));
     }
     if (el.labels && el.labels.length) {
@@ -133,6 +135,52 @@
     return undefined;
   }
 
+  // ---- frames ---------------------------------------------------------------
+  // A frame the agent may read and act in: an <iframe> or <frame> of the page itself (one level only: a frame inside a frame is
+  // not entered), not sandboxed (a sandbox, even one that keeps the page's origin, is the page saying "keep out"), showing a
+  // document of the page's own origin and loaded. The browser hands out `contentDocument` for a document of the same origin and
+  // for nothing else (null for another origin or an opaque one), so what is read here is never another site's: the daemon has
+  // already judged this page's. Everything else is listed by `frames` with the reason and never entered.
+  let frameLevel = 0; // 0 while the page's own document is read, 1 inside a frame
+  let framesEntered = 0; // how many frames the last snapshot went into
+  let frameCut = false; // a frame was cut short, or a frame was not entered for want of room
+  const MAX_FRAMES = 100;
+  const MAX_FRAME_NODES = 500; // one frame may not use up the page's budget of nodes
+  function frameState(el) {
+    if (frameLevel > 0 || el.ownerDocument !== document) return { reason: "a frame inside a frame is not entered" };
+    if (el.hasAttribute("sandbox")) return { reason: "sandboxed frame" };
+    let doc = null;
+    try { doc = el.contentDocument; } catch (_) { doc = null; }
+    if (!doc) return { reason: "another origin or an opaque one: not entered" };
+    // `contentDocument` is also handed out for a sibling subdomain that and this page both relaxed with `document.domain`: that is
+    // a site the policy may not allow. Only a document of exactly this page's origin is entered.
+    try { if (doc.defaultView?.origin !== window.origin) return { reason: "another origin: not entered" }; } catch (_) { return { reason: "another origin: not entered" }; }
+    if (doc.readyState === "loading" || !(doc.body ?? doc.documentElement)) return { reason: "still loading" };
+    return { doc };
+  }
+  const isFrame = (el) => el.tagName === "IFRAME" || el.tagName === "FRAME";
+  function frameNode(el, depth, budget) {
+    const f = frameState(el);
+    if (!f.doc) return [];
+    if (framesEntered >= MAX_FRAMES) { frameCut = true; return []; } // the rest are listed by `frames`, not entered
+    framesEntered++;
+    budget.left--;
+    // named by the frame element, never by the document inside: a document's title changes as the page works (a click
+    // can retitle it), and a node whose name changes under a held id would not be found again
+    const title = nameOf(el);
+    // a frame has a share of the page's nodes of its own, so a large one cannot crowd out the rest of the page
+    const own = { left: Math.max(0, Math.min(budget.left >> 1, MAX_FRAME_NODES)) };
+    const start = own.left;
+    frameLevel++;
+    let kids;
+    try { kids = build(f.doc.body ?? f.doc.documentElement, depth + 1, own); } finally { frameLevel--; }
+    budget.left -= start - own.left;
+    if (own.left <= 0) frameCut = true;
+    return [{ role: "AXGroup", title: cut(title ? `frame ${title}` : "frame"), children: kids, el }];
+  }
+  // how many frames of the page are not entered (for the note "N frames not inspected")
+  const frameCount = () => [...document.querySelectorAll("iframe,frame")].filter((f) => ids.get(f) === undefined).length;
+
   // Build nodes; a node remembers its element in `el` until ids are assigned.
   let depthCut = false; // the last snapshot did not go below MAX_DEPTH somewhere
   function build(el, depth, budget) {
@@ -144,6 +192,7 @@
       budget.left--;
       return [{ role: "AXStaticText", title: "", value: cut(t), children: [] }];
     }
+    if (el.nodeType === Node.ELEMENT_NODE && isFrame(el)) return isHidden(el) ? [] : frameNode(el, depth, budget);
     if (el.nodeType !== Node.ELEMENT_NODE || SKIP.has(el.tagName) || isHidden(el)) return [];
     const role = roleOf(el);
     if (role && LEAF_ROLES.has(role)) {
@@ -176,16 +225,56 @@
     depthCut = false;
     for (let i = 0; i < 5; i++) {
       elements = new Map(); ids = new WeakMap();
+      framesEntered = 0; frameCut = false;
       const budget = { left: max };
       const kids = build(document.body ?? document.documentElement, 0, budget);
       const root = { role: "AXWebArea", title: document.title, value: location.href, children: kids };
       out = finalize(root, "");
-      treeCut = budget.left <= 0 || max < 2000;
+      treeCut = budget.left <= 0 || max < 2000 || frameCut;
       if (budget.left <= 0) out.children.push({ id: String(out.children.length), role: "AXStaticText", value: "[page truncated: too many elements]", children: [] });
       if (JSON.stringify(out).length < 900000) return out;
       max = Math.floor(max / 2);
     }
     return out;
+  }
+
+  // The page's own frames, one line each: the id the snapshot gave the frame (only a frame that was entered has one), what it is
+  // called, where it points (origin and path: never a query or a fragment, which carry tokens), whether it is entered and, if not,
+  // why. The words are the page's. Read-only: nothing is touched, and nothing is read from a frame that was not entered but the
+  // address the page gave it.
+  function frames() {
+    snapshot(); // so that the ids are the ones a read of the page gives right now
+    const out = [];
+    let more = false;
+    // the page's frames, and the frames inside the ones that were entered (listed, never entered)
+    const all = [...document.querySelectorAll("iframe,frame")];
+    for (const el of [...all]) {
+      const doc = frameState(el).doc;
+      if (doc && ids.get(el) !== undefined) all.push(...doc.querySelectorAll("iframe,frame"));
+    }
+    for (const el of all) {
+      if (out.length >= MAX_FRAMES) { more = true; break; }
+      const f = { title: cut(clean(el.getAttribute("title")) || clean(el.getAttribute("name"))) };
+      let st = isHidden(el) ? { reason: "hidden frame" } : frameState(el);
+      const id = ids.get(el);
+      if (st.doc && id === undefined) st = { reason: "not in the page's outline (hidden, or the page is too large)" };
+      if (st.doc) {
+        f.supported = true;
+        f.id = id;
+        f.title = cut(clean(st.doc.title)) || f.title;
+        f.origin = location.origin;
+        f.path = el.hasAttribute("srcdoc") ? "(srcdoc)" : st.doc.location.protocol === "about:" ? "about:blank" : st.doc.location.pathname;
+      } else {
+        f.supported = false;
+        f.reason = st.reason;
+        try {
+          const u = new URL(el.src, location.href);
+          if (u.protocol === "http:" || u.protocol === "https:") { f.origin = u.origin; f.path = u.pathname; }
+        } catch (_) { /* no address */ }
+      }
+      out.push(f);
+    }
+    return { frames: out, more, url: location.href, parentOrigin: location.origin, parentPath: location.pathname };
   }
 
   // ---- page text -------------------------------------------------------------
@@ -202,7 +291,7 @@
   const skipped = (el) => SKIP.has(tagOf(el)) || isHidden(el);
   const isField = (tag) => tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
   // a break before and after: by its tag, or by how the page lays it out (a link styled display:block is a line)
-  const isBlock = (el) => BLOCK.has(tagOf(el)) || !INLINE_DISPLAY.has(getComputedStyle(el).display);
+  const isBlock = (el) => BLOCK.has(tagOf(el)) || !INLINE_DISPLAY.has(styleOf(el).display);
 
   // The words inside one element as running text, with the same rules (not `textContent`, which would also carry
   // hidden elements and scripts). `keepBreaks` keeps a preformatted block's line breaks.
@@ -287,7 +376,15 @@
 
   const live = (id) => {
     const el = elements.get(id);
-    return el && el.isConnected ? el : null;
+    if (!el || !el.isConnected) return null;
+    // an element of a frame counts only while its document is the one the frame shows now, and the frame is still one that is
+    // entered: a frame that went elsewhere leaves its old elements "connected" to a document nobody shows
+    const doc = el.ownerDocument;
+    if (doc !== document) {
+      const host = doc.defaultView?.frameElement;
+      if (!host || host.ownerDocument !== document || host.contentDocument !== doc || host.hasAttribute("sandbox")) return null;
+    }
+    return el;
   };
 
   // The control a person would be pressing at a point of the viewport (CSS pixels from its top-left corner): what is painted
@@ -322,9 +419,9 @@
     if (!el) return { err: "not_found" };
     // a click on a file input opens the system's file picker, which this does not govern: browser_upload_file is the way in
     if (el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "file") return { err: "unsupported" };
-    const was = document.activeElement;
+    const was = leafOf(el.ownerDocument);
     el.click();
-    if (document.activeElement === was) focusField(el); // unless the page's own handler moved focus (a picker, a dialog)
+    if (leafOf(el.ownerDocument) === was) focusField(el); // unless the page's own handler moved focus (a picker, a dialog)
     return { ok: {} };
   }
 
@@ -333,11 +430,12 @@
   // end of what it holds); a click on something that cannot take focus takes it from the field it was in. A field that
   // already has focus is left as it is, caret and all.
   function focusField(el) {
-    if (!el.isConnected || activeLeaf() === el) return;
+    const doc = el.ownerDocument; // a field of a frame takes focus in its own document
+    if (!el.isConnected || leafOf(doc) === el) return;
     el.focus({ preventScroll: true });
-    if (activeLeaf() !== el) {
-      const was = activeLeaf();
-      if (was && was !== document.body && was !== document.documentElement) was.blur();
+    if (leafOf(doc) !== el) {
+      const was = leafOf(doc);
+      if (was && was !== doc.body && was !== doc.documentElement) was.blur();
       return;
     }
     const tag = el.tagName;
@@ -348,10 +446,10 @@
         const n = el.value.length;
         if (el.selectionStart !== null) el.setSelectionRange(n, n);
       } else {
-        const r = document.createRange();
+        const r = doc.createRange();
         r.selectNodeContents(el);
         r.collapse(false);
-        const sel = getSelection();
+        const sel = doc.defaultView.getSelection();
         sel.removeAllRanges();
         sel.addRange(r);
       }
@@ -492,7 +590,7 @@
     const el = live(id);
     if (!el) return { err: "not_found" };
     const r = el.getBoundingClientRect();
-    const at = { clientX: Math.round(r.left + r.width / 2), clientY: Math.round(r.top + r.height / 2), view: window, composed: true };
+    const at = { clientX: Math.round(r.left + r.width / 2), clientY: Math.round(r.top + r.height / 2), view: el.ownerDocument.defaultView, composed: true };
     // enter events do not bubble, as in a browser
     for (const type of ["pointerover", "pointerenter", "mouseover", "mouseenter", "pointermove", "mousemove"]) {
       const init = { ...at, bubbles: !type.endsWith("enter"), cancelable: true };
@@ -501,17 +599,21 @@
     return { ok: {} };
   }
 
-  const activeLeaf = () => {
-    let a = document.activeElement;
+  // the focused element of a document, through open shadow roots
+  const leafOf = (doc) => {
+    let a = doc.activeElement;
     while (a?.shadowRoot?.activeElement) a = a.shadowRoot.activeElement; // open shadow roots only
     return a;
   };
+  // The focused element of the page itself. Where a frame has focus this is the frame: typing and key presses are not sent into
+  // one (`browser_fill` writes a field of a frame; `kind: "frame"` in the key probe says why a key is refused there).
+  const activeLeaf = () => leafOf(document);
 
   function focus(id) {
     const el = live(id);
     if (!el) return { err: "not_found" };
     el.focus({ preventScroll: true });
-    return { ok: { verified: activeLeaf() === el } };
+    return { ok: { verified: leafOf(el.ownerDocument) === el } };
   }
 
   function scrollTo(id) {
@@ -728,7 +830,10 @@
       size += JSON.stringify(f).length;
       fields.push(f);
     }
-    return { title: document.title, url: location.href, fields, truncated, frames: document.querySelectorAll("iframe,frame").length };
+    // the frames that were entered, by the id of their node: the fields below one are that frame's
+    const entered = [];
+    for (const [id, el] of elements) if (isFrame(el) && entered.length < MAX_FRAMES) entered.push(id);
+    return { title: document.title, url: location.href, fields, truncated, frames: frameCount(), entered };
   }
 
   // ---- events -------------------------------------------------------------
@@ -789,6 +894,7 @@
     if (!el) return { err: "not_found" };
     if (typeof token !== "string" || !/^[0-9a-f-]{20,64}$/.test(token) || !Number.isInteger(count) || count < 1) return { err: "invalid_input" };
     if (el.tagName !== "INPUT" || (el.getAttribute("type") || "").toLowerCase() !== "file") return { err: "unsupported" };
+    if (el.ownerDocument !== document) return { err: "unsupported" }; // an input of a frame: the debugger would reach it, but frames are not where files go
     if (el.matches(":disabled") || el.hasAttribute("webkitdirectory") || el.hasAttribute("directory")) return { err: "unsupported" }; // a folder picker is another thing
     if (count > 1 && !el.multiple) return { err: "invalid_input" };
     endUpload();
@@ -816,6 +922,7 @@
       switch (cmd.cmd) {
         case "snapshot": return { ok: snapshot() };
         case "form": return { ok: form() };
+        case "frames": return { ok: frames() };
         case "text": return { ok: { ...pageText(), title: document.title, url: location.href, links: cmd.links === true ? pageLinks(150) : [] } };
         case "click": return click(String(cmd.el));
         case "at": return elementAt(Number(cmd.x), Number(cmd.y));

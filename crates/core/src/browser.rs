@@ -47,6 +47,10 @@ pub enum BrowserOp {
     /// whether it is required or invalid and why, the options of a select. Secrets' values are never in it.
     /// Read-only; the ids are the ones `read_tree` gives for the same elements.
     FormSnapshot,
+    /// The frames of the page of the current agent tab: which the page agent enters (a same-origin frame of the page itself,
+    /// not sandboxed, one level deep: its fields and controls are then in `read_tree` and `FormSnapshot`, under a node of
+    /// their own) and, for the others, where they point and why they are not entered. Read-only.
+    Frames,
     /// The control painted at a point of the current agent tab's page, in CSS pixels from the top-left corner of its
     /// viewport: its id (the one `read_tree` gave when the tab was last read), role and label. Only a control the last read
     /// named: a container, a frame or a point outside the page is refused. Nothing is touched.
@@ -75,7 +79,7 @@ impl BrowserOp {
     /// Whether this changes the browser (so it needs the lease, the action budget and honours a user stop)
     /// rather than only reading it.
     pub fn is_write(&self) -> bool {
-        !matches!(self, BrowserOp::Tabs | BrowserOp::Screenshot { .. } | BrowserOp::ReadText { .. } | BrowserOp::FormSnapshot | BrowserOp::ElementAt { .. } | BrowserOp::PageState)
+        !matches!(self, BrowserOp::Tabs | BrowserOp::Screenshot { .. } | BrowserOp::ReadText { .. } | BrowserOp::FormSnapshot | BrowserOp::Frames | BrowserOp::ElementAt { .. } | BrowserOp::PageState)
     }
 
     /// A line for the audit log: the kind, the tab, and for an address only where it points (scheme and
@@ -96,6 +100,7 @@ impl BrowserOp {
             // what was asked for is not logged: a query is the model's guess at what is on a private page
             BrowserOp::ReadText { offset, query, include_links, .. } => format!("browser_read (offset {offset}{}{})", if query.is_some() { ", filtered" } else { "" }, if *include_links { ", links" } else { "" }),
             BrowserOp::FormSnapshot => "browser_form_snapshot".into(),
+            BrowserOp::Frames => "browser_frames".into(),
             BrowserOp::ElementAt { x, y } => format!("browser_element_at ({x}, {y})"),
             BrowserOp::PageState => "browser_dialog".into(),
             // what a prompt is answered with is the model's text, not logged
@@ -126,6 +131,27 @@ pub fn origin_for_log(url: &str) -> String {
     let hostport = authority.rsplit('@').next().unwrap_or(""); // userinfo can hold a password
     let shown: String = hostport.chars().take(80).map(|c| if c.is_control() { '?' } else { c.to_ascii_lowercase() }).collect();
     format!("{}://{shown}", scheme.to_ascii_lowercase())
+}
+
+/// One frame of a page, as the page agent describes it and the daemon cleaned it (see `BrowserOp::Frames`). Everything in
+/// it is the page's: the title is its words, the address is where it points.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameInfo {
+    /// The frame's node as `read_tree` gives it (`<tab index>.<path in page>`), for a frame that is entered; `None` for one that
+    /// is not (nothing in it has an id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// What the frame calls itself: its document's title, else the `title` or `name` the page gave the element.
+    pub title: String,
+    /// `scheme://host[:port]` of the frame's address, empty if it has none the policy lets be shown.
+    pub origin: String,
+    /// The path, without query or fragment (`(srcdoc)` for a document the page wrote into the frame).
+    pub path: String,
+    /// Whether the agent enters it.
+    pub supported: bool,
+    /// Why not, for a frame that is not entered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// One option of a select field.
@@ -258,6 +284,7 @@ mod tests {
         assert!(!BrowserOp::Screenshot { max_side: None }.is_write());
         assert!(!BrowserOp::ReadText { offset: 0, max_chars: None, query: None, include_links: false }.is_write());
         assert!(!BrowserOp::FormSnapshot.is_write());
+        assert!(!BrowserOp::Frames.is_write());
         assert!(!BrowserOp::PageState.is_write(), "it reads, and attaches nothing");
         assert!(BrowserOp::PageErrors.is_write(), "it attaches the debugger");
         assert!(BrowserOp::HandleDialog { id: "d1".into(), accept: true, prompt_text: None }.is_write());
@@ -285,6 +312,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<BrowserOp>(r#"{"op":"navigate","url":"https://a.test/"}"#).unwrap(), BrowserOp::Navigate { url: "https://a.test/".into(), tab: None });
         assert_eq!(serde_json::to_string(&BrowserOp::Tabs).unwrap(), r#"{"op":"tabs"}"#);
         assert_eq!(serde_json::to_string(&BrowserOp::FormSnapshot).unwrap(), r#"{"op":"form_snapshot"}"#);
+        assert_eq!(serde_json::to_string(&BrowserOp::Frames).unwrap(), r#"{"op":"frames"}"#);
         let t = TabInfo { id: 3, title: None, url: None, active: false, owner: Some(TabOwner::Created), loading: false, current: false };
         assert_eq!(serde_json::to_string(&t).unwrap(), r#"{"id":3,"active":false,"owner":"created"}"#);
         assert_eq!(serde_json::from_str::<TabInfo>(r#"{"id":3,"active":false,"owner":"created"}"#).unwrap(), t);

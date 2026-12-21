@@ -71,6 +71,8 @@ struct Browser {
     text_reply: Mutex<Option<Value>>,
     /// What a `form` answers instead of the default two fields (fields of the answer; `url` and `title` default to the tab's).
     form_reply: Mutex<Option<Value>>,
+    /// What a `frames` answers instead of the default two frames (fields of the answer; `url` defaults to the tab's).
+    frames_reply: Mutex<Option<Value>>,
     /// What `page_state` answers (None: the browser has no debugger API, so "unsupported").
     state_reply: Mutex<Option<Value>>,
     /// What `key_probe` says the focused control is (fields of the answer).
@@ -184,6 +186,16 @@ impl Browser {
                     {"id": "0", "kind": "text", "name": "Full name", "value": "Ada", "required": true},
                     {"id": "1.2", "kind": "password", "name": "Password", "secret": true, "unsupported": "secret: ask the person to enter it"}]});
                 if let Some(over) = self.form_reply.lock().unwrap().clone() { for (k, x) in over.as_object().unwrap() { ok[k] = x.clone(); } }
+                json!({"id": id, "ok": ok})
+            }
+            "frames" => {
+                let tabs = self.tabs.lock().unwrap();
+                let Some(t) = tabs.iter().find(|t| t.id == tab) else { return err("not_found") };
+                if v["expect_url"].as_str().is_some_and(|u| u != t.url) { return err("not_found"); }
+                let mut ok = json!({"url": t.url, "parentOrigin": "https://a.test", "parentPath": "/home", "more": false, "frames": [
+                    {"id": "2", "supported": true, "title": "Payment", "origin": "https://a.test", "path": "(srcdoc)"},
+                    {"supported": false, "reason": "another origin or an opaque one: not entered", "title": "Ad", "origin": "https://ads.test", "path": "/x"}]});
+                if let Some(over) = self.frames_reply.lock().unwrap().clone() { for (k, x) in over.as_object().unwrap() { ok[k] = x.clone(); } }
                 json!({"id": id, "ok": ok})
             }
             "set" if self.set_err.lock().unwrap().is_some() => err(&self.set_err.lock().unwrap().clone().unwrap()),
@@ -1392,9 +1404,72 @@ fn enter_is_refused_where_what_it_would_do_cannot_be_named() {
     // the kind that was judged is the kind that must be pressed
     let sent = s.br.cmds("trusted_key");
     assert_eq!((sent.last().unwrap()["expect_kind"].as_str(), sent.last().unwrap()["expect_submit"].as_str()), (Some("field"), Some("")));
-    // Backspace never goes into a frame
+    // Backspace never goes into a frame, and nor does Tab: where it would go cannot be told
     *s.br.probe_reply.lock().unwrap() = Some(json!({"kind": "frame"}));
-    assert_eq!(act(&s.p, Action::Key("Backspace".into())).unwrap_err(), ErrorCode::Unsupported);
+    let before = s.br.cmds("trusted_key").len();
+    for key in ["Backspace", "Tab"] {
+        assert_eq!(act(&s.p, Action::Key(key.into())).unwrap_err(), ErrorCode::Unsupported, "{key}");
+    }
+    assert_eq!(s.br.cmds("trusted_key").len(), before, "nothing was sent");
+}
+
+// ---------------------------------------------------------------- the page's frames
+
+fn frames_of(p: &BrowserPlatform) -> Result<(String, Vec<deskhand_core::FrameInfo>, bool), ErrorCode> {
+    match cap(p, BrowserOp::Frames)? {
+        CapResult::Frames { page, frames, more } => Ok((page, frames, more)),
+        other => panic!("not frames: {other:?}"),
+    }
+}
+
+#[test]
+fn the_frames_come_back_as_positions_in_the_tab_list_and_the_address_is_checked_both_ways() {
+    let s = setup("frames", allow(&["a.test", "new.test"]));
+    let (page, frames, more) = frames_of(&s.p).unwrap();
+    assert_eq!(page, "https://a.test/home");
+    assert!(!more);
+    // tab 0 of the list is the working one: an entered frame's id is "<tab index>.<path in page>", as read_tree gives it
+    assert_eq!((frames[0].id.as_deref(), frames[0].supported, frames[0].path.as_str()), (Some("0.2"), true, "(srcdoc)"));
+    // a frame of a site the policy does not allow is listed by its reason alone: no host, no path, no title
+    assert_eq!((frames[1].origin.as_str(), frames[1].path.as_str(), frames[1].title.as_str()), ("", "", ""));
+    assert_eq!(frames[1].reason.as_deref(), Some("another origin or an opaque one: not entered; address hidden: site policy"));
+    assert_eq!(s.br.cmds("frames")[0]["expect_url"], "https://a.test/home", "the extension is told which address was judged");
+    // an allowed site is shown by origin and path, and still never with a query
+    *s.br.frames_reply.lock().unwrap() = Some(json!({"frames": [{"supported": false, "reason": "sandboxed frame", "title": "Ad", "origin": "https://new.test", "path": "/x?token=1"}]}));
+    let (_, frames, _) = frames_of(&s.p).unwrap();
+    assert_eq!((frames[0].origin.as_str(), frames[0].path.as_str()), ("", ""), "an address with a query is not one");
+    // the page moved to a forbidden site while it was read: nothing of it is returned
+    *s.br.frames_reply.lock().unwrap() = Some(json!({"url": "https://bank.test/account", "frames": [{"supported": false, "title": "Balance", "origin": "https://bank.test", "path": "/b"}]}));
+    assert_eq!(frames_of(&s.p).unwrap_err(), ErrorCode::PolicyBlocked);
+}
+
+#[test]
+fn a_long_path_on_an_allowed_page_is_no_reason_to_refuse_its_frames() {
+    let s = setup("frames-long", allow(&["a.test"]));
+    *s.br.frames_reply.lock().unwrap() = Some(json!({"parentPath": format!("/{}", "p".repeat(300))}));
+    let (page, frames, _) = frames_of(&s.p).unwrap();
+    assert_eq!(page, "https://a.test/", "a path too long to show leaves the origin");
+    assert_eq!(frames.len(), 2);
+}
+
+#[test]
+fn a_forbidden_page_is_never_asked_for_its_frames() {
+    let s = setup("frames-blocked", allow(&["elsewhere.test"]));
+    assert_eq!(frames_of(&s.p).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(s.br.cmds("frames").is_empty());
+}
+
+#[test]
+fn the_form_names_the_frames_it_entered() {
+    let s = setup("form-entered", allow(&["a.test"]));
+    *s.br.form_reply.lock().unwrap() = Some(json!({"frames": 1, "entered": ["3", "4.1", "../x", "a"], "fields": [{"id": "3.0", "kind": "text", "name": "Card holder"}]}));
+    match cap(&s.p, BrowserOp::FormSnapshot).unwrap() {
+        CapResult::Form { entered, fields, frames, .. } => {
+            assert_eq!(entered, ["0.3", "0.4.1"], "only well-formed ids, as positions in the tab list");
+            assert_eq!((fields[0].id.as_str(), frames), ("0.3.0", 1));
+        }
+        other => panic!("not a form: {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------- browser_upload_file
