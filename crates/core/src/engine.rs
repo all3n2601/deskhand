@@ -569,6 +569,87 @@ impl<P: Platform> Engine<P> {
         tabs.iter().any(|t| t.id == *tab && t.owner == Some(crate::TabOwner::Adopted))
     }
 
+    /// An `open_resource` judged: what is asked for must be a web address, a mail link or an existing file or folder (see `resource`),
+    /// the app it is opened in (named, or the one the system would use) must be one the policy allows, and a program is not run by opening it with the default app or
+    /// with an app that runs what it is given (a terminal, the Finder for a program). Answers the request with the resource spelled out (`~` and `file://` become the path).
+    fn resolve_open_resource(&mut self, req: &Capability) -> Result<Capability, ErrorCode> {
+        let Capability::OpenResource { resource, app, activate } = req else { return Err(ErrorCode::InvalidInput) };
+        let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
+        let target = match crate::resource::resolve(resource, &home, |p| std::fs::metadata(p).is_ok()) {
+            Ok(t) => t,
+            Err(crate::resource::Refusal::Invalid(why)) => { self.last_detail = Some(format!("open_resource: {why}")); return Err(ErrorCode::InvalidInput); }
+            Err(crate::resource::Refusal::NotFound(why)) => { self.last_detail = Some(format!("open_resource: {why}")); return Err(ErrorCode::NotFound); }
+        };
+        // what is checked is what is opened: a path is handed on as the place it really is (a link swapped afterwards leads nowhere new)
+        let argument = match &target {
+            crate::resource::ResourceTarget::File { path } => std::fs::canonicalize(path).ok().map(|c| c.to_string_lossy().into_owned()).filter(|c| c.starts_with('/')).unwrap_or_else(|| path.clone()),
+            other => other.argument().to_string(),
+        };
+        let is_program = |t: &crate::resource::ResourceTarget| match t {
+            crate::resource::ResourceTarget::File { path } => {
+                let canonical = std::fs::canonicalize(path).ok().map(|c| c.to_string_lossy().into_owned());
+                canonical.is_some_and(|c| crate::resource::runs_when_opened(&c, is_program_file(&c))) || crate::resource::runs_when_opened(path, is_program_file(path))
+            }
+            _ => false,
+        };
+        let is_file = matches!(target, crate::resource::ResourceTarget::File { .. });
+        // a link file goes where it points, and a page runs its scripts in any app but an editor: either way the site rules would be
+        // skipped. Judged on the path as given and on the place it really is (a link named .txt that leads to a page is the page), and by
+        // what the file starts with (a page called notes.txt is still a page). `who` is the app that will open it (None: not known)
+        let reaches_the_web = |who: Option<&str>| match &target {
+            crate::resource::ResourceTarget::File { path } => {
+                let not_a_text_app = !who.is_some_and(crate::resource::app_shows_pages_as_text);
+                let sniffed = not_a_text_app && std::fs::File::open(&argument).ok().is_some_and(|f| {
+                    use std::io::Read;
+                    let mut head = Vec::with_capacity(4096);
+                    let _ = f.take(4096).read_to_end(&mut head);
+                    crate::resource::looks_like_page(&head)
+                });
+                sniffed || [path.as_str(), argument.as_str()].iter().any(|p| crate::resource::is_link_file(p) || (crate::resource::is_page_file(p) && not_a_text_app))
+            }
+            _ => false,
+        };
+        let app = app.as_ref().map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
+        if let Some(a) = &app {
+            if a.len() > 200 || a.chars().any(|c| c.is_control()) || a.starts_with('-') { return Err(ErrorCode::InvalidInput); }
+            self.check(a)?;
+            self.check_actor(a)?;
+            // an app that runs what it is given (a terminal, the Finder for a program) makes this starting a program; any other app is
+            // the person's policy to judge: an editor shows a script, it does not run it
+            let reaches_the_web = reaches_the_web(Some(a));
+            if is_file && (reaches_the_web || crate::resource::app_runs_files(a) || (crate::resource::app_starts_programs(a) && is_program(&target))) {
+                self.metrics.policy_blocks += 1;
+                self.last_detail = Some("open_resource: that app would run the file or follow it to a site rather than show it: open it in an app that shows it, or ask the person".into());
+                return Err(ErrorCode::PolicyBlocked);
+            }
+        } else {
+            let opener = self.platform.default_opener(&argument);
+            if reaches_the_web(opener.as_deref()) {
+                self.metrics.policy_blocks += 1;
+                self.last_detail = Some("open_resource: the default app would follow it to a site or run it as a page: name an editor to open it in, or ask the person".into());
+                return Err(ErrorCode::PolicyBlocked);
+            }
+            match opener {
+                Some(opener) => { self.check(&opener)?; self.check_actor(&opener)?; }
+                None => {
+                    // the app the system would use is unknown: a policy that names apps (allowed, denied or asked about) cannot be kept by guessing
+                    if self.judges().iter().any(|(_, p)| p.restricts() || p.has_ask()) {
+                        self.metrics.policy_blocks += 1;
+                        self.last_detail = Some("open_resource: the policy names apps and the app the system would open this with is not known here: name the app to open it in".into());
+                        return Err(ErrorCode::PolicyBlocked);
+                    }
+                }
+            }
+            // the default app runs a program rather than showing it: that is starting an app, not opening a resource
+            if is_program(&target) {
+                self.metrics.policy_blocks += 1;
+                self.last_detail = Some("open_resource: that is a program, and the default app would run it: name an app to open it in, or ask the person".into());
+                return Err(ErrorCode::PolicyBlocked);
+            }
+        }
+        Ok(Capability::OpenResource { resource: argument, app, activate: *activate })
+    }
+
     /// Clipboard and screenshot requests, after the checks that belong to the engine: the clipboard mode,
     /// a size limit on what is written, and the app policy for a screenshot.
     pub fn capability(&mut self, req: &Capability) -> Result<CapResult, ErrorCode> {
@@ -582,6 +663,14 @@ impl<P: Platform> Engine<P> {
         // handing back a tab the agent only took over gives up what it had: a stop, a taint or an empty budget never holds
         // it. A tab the agent opened would be left open after it goes, which is a change like any other.
         let hands_back = self.gives_up_a_taken_over_tab(req);
+        // opening something changes what is open on the machine: a stop holds it, and what is opened is judged here, before anything
+        // goes to the system's opener (which of the two, `req` or the resolved one, goes on is the one the person approves)
+        let resolved_open;
+        let req = if let Capability::OpenResource { .. } = req {
+            self.refuse_if_stopped()?;
+            resolved_open = self.resolve_open_resource(req)?;
+            &resolved_open
+        } else { req };
         // asking how a request for credentials stands, and withdrawing it, cost no read and no action: they carry no page text and
         // change nothing, and a stop, a taint or an empty budget must never keep the person's window open (a stop still ends the wait)
         let credentials_ticket = matches!(req, Capability::Browser { op: crate::BrowserOp::CredentialsStatus { .. } | crate::BrowserOp::CredentialsCancel { .. }, .. });
@@ -592,7 +681,7 @@ impl<P: Platform> Engine<P> {
             Capability::ClipboardWrite { .. } if !self.clipboard.can_write() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
             Capability::ClipboardWrite { text } if text.len() > MAX_CLIPBOARD_WRITE => return Err(ErrorCode::InvalidInput),
             Capability::Screenshot { app, .. } | Capability::Zoom { app, .. } | Capability::Ocr { app } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } => self.check(app)?,
-            _ => {}
+            _ => {} // (the app an open_resource names was judged in `resolve_open_resource`)
         }
         // zoom: the numbers are judged here, once the policy has said the app may be looked at and before it costs a
         // read token or anything is photographed (whether the rectangle is inside the window is the platform's, which
@@ -608,13 +697,14 @@ impl<P: Platform> Engine<P> {
             Capability::ClipboardWrite { .. } => self.taint_gate_clipboard()?,
             // a tab change in the browser is an action in that app: the same cross-app rule as `act`
             Capability::Browser { app, op } if op.is_write() && !hands_back => self.taint_gate_named(app, "change a browser tab")?,
+            Capability::OpenResource { app, resource, .. } => { let who = app.clone().or_else(|| self.platform.default_opener(resource)).unwrap_or_else(|| "the default app".into()); self.taint_gate_named(&who, "open a resource")? }
             _ => None,
         };
         match req {
             Capability::Browser { op, .. } if op.is_write() && !hands_back => self.spend_action()?, // wave2/browser
             Capability::Browser { .. } if hands_back || credentials_ticket => {}
             Capability::Browser { .. } => self.check_read_budget()?, // wave2/browser
-            Capability::ClipboardWrite { .. } => self.spend_action()?,
+            Capability::ClipboardWrite { .. } | Capability::OpenResource { .. } => self.spend_action()?,
             Capability::ClipboardRead | Capability::Screenshot { .. } | Capability::Zoom { .. } | Capability::Ocr { .. } | Capability::MenuList { .. } | Capability::Windows { .. } => self.check_read_budget()?,
         }
         // ---- r4.2 approvals: a clipboard write or a tab opened, selected or navigated, if a rule says ask
@@ -637,7 +727,7 @@ impl<P: Platform> Engine<P> {
             Capability::ClipboardRead => self.metrics.clipboard_reads += 1,
             Capability::ClipboardWrite { .. } => self.metrics.clipboard_writes += 1,
             Capability::Screenshot { .. } | Capability::Zoom { .. } => self.metrics.screenshots += 1,
-            Capability::MenuList { .. } | Capability::Windows { .. } | Capability::Ocr { .. } => {}
+            Capability::MenuList { .. } | Capability::Windows { .. } | Capability::Ocr { .. } | Capability::OpenResource { .. } => {}
             Capability::Browser { op, .. } => { // wave2/browser
                 if matches!(op, crate::BrowserOp::Screenshot { .. }) { self.metrics.screenshots += 1; }
             }
@@ -665,7 +755,7 @@ impl<P: Platform> Engine<P> {
             // tab titles, addresses and page pictures are the page's text: reading them counts as reading the browser
             Capability::Browser { .. } if credentials_ticket => {} // no page text in it
             Capability::Screenshot { app, .. } | Capability::Zoom { app, .. } | Capability::Ocr { app } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } => self.after_read_of(app),
-            Capability::ClipboardWrite { .. } => {}
+            Capability::ClipboardWrite { .. } | Capability::OpenResource { .. } => {}
         }
         if let (Some(w), CapResult::Done { summary, .. }) = (&warning, &mut r) { *summary = format!("{summary} [{w}]"); }
         Ok(r)
@@ -1962,6 +2052,22 @@ impl<P: Platform> Engine<P> {
         for (who, p) in self.judges() {
             if p.asks_kind(kind) { return Some(format!("{who} asks about {kind}")); }
         }
+        if let Capability::OpenResource { resource, app, .. } = req {
+            // the app it is opened in (named, or the one the system would use), and the site an address is on
+            let opener = app.clone().or_else(|| self.platform.default_opener(resource));
+            if let Some(a) = opener { if let Some(w) = self.ask_policy_why(&a, "") { return Some(w); } }
+            let low = resource.trim().to_ascii_lowercase();
+            if low.starts_with("http://") || low.starts_with("https://") {
+                for (who, p) in self.judges() {
+                    match p.asks_site(resource.trim()) {
+                        SiteAsk::Entry(entry) => return Some(format!("{who} asks about the site {}", shown(entry))),
+                        SiteAsk::No => {}
+                        SiteAsk::Unreadable => return Some(format!("{who} asks about sites, and this address cannot be read as a plain http(s) address")),
+                    }
+                }
+            }
+            return None;
+        }
         let app = req.app()?;
         if matches!(req, Capability::Zoom { .. }) { return None; } // a picture is a read: only a rule that names `zoom` holds it
         if let Some(w) = self.ask_policy_why(app, "") { return Some(w); } // an app the policy asks about (the kind was judged above)
@@ -2421,6 +2527,17 @@ impl<P: Platform> Engine<P> {
         infos.dedup_by(|a, b| a.name == b.name);
         Ok(infos)
     }
+}
+
+/// A file (not a folder) that has an execute bit: a program, whatever it is called. Always false where there is no such bit.
+fn is_program_file(path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    { let _ = path; false }
 }
 
 #[cfg(test)]
@@ -4704,3 +4821,4 @@ mod fingerprint_tests {
     }
 }
 // --- app fingerprints: tests (end)
+

@@ -45,11 +45,12 @@ pub const NAMES: &[&str] = &[
     "browser_click", "browser_select_option", "browser_hover", "browser_screenshot", "browser_close_all_tabs", "browser_read",
     "browser_form_snapshot", "browser_fill", "browser_type", "browser_use_tab", "browser_release_tab", "browser_preserve_tab",
     "browser_press_key", "browser_handle_dialog", "browser_page_errors", "browser_upload_file", "browser_frames", "browser_request_credentials",
+    "open_resource",
 ];
 
 /// Every other tool the old server had. Calling one is a clear "not here", never "unknown tool".
 pub const UNSUPPORTED: &[&str] = &[
-    "list_displays", "open_resource", "get_media_state", "media_control", "file_picker_state", "file_picker_choose",
+    "list_displays", "get_media_state", "media_control", "file_picker_state", "file_picker_choose",
 ];
 
 const MAX_WAIT_SECS: f64 = 30.0;
@@ -70,6 +71,7 @@ pub struct CompatState {
 fn describe(name: &str) -> &'static str {
     match name {
         "list_apps" => "List the running apps you may use, by the exact name the other tools take (with, on macOS, bundle id, pid and window count). Read-only.",
+        "open_resource" => "Open an http(s) or mailto URL, or an existing local file or folder (absolute or ~ path, or file://), in an installed app you name or in the default app, in the background unless activate is true. A program is not run this way: the default app, a terminal and the Finder are refused for one. Sites and apps the user's policy blocks are refused. Follow with get_app_state or wait_for_state.",
         "open_app" => "Open (launch) an app by its name, without bringing it forward unless activate is true, and make it the app the action tools work on. wait_for_window_ms waits for a window to appear.",
         "get_app_state" => "Read an app's accessibility tree as an outline in which elements carry ids like e12 that click, type_text, set_value, scroll, hover, select_text, edit_text and read_text accept. Use it instead of screenshot whenever you intend to act. Ids are session names for positions: read again after the UI changes. When an app exposes nothing, its picture is read with OCR (needs Screen Recording). Read-only; it does not change focus. Makes this the app the action tools work on.",
         "click" => "Press an element by element_id from get_app_state (the accessibility press action; nothing is clicked with a pointer and focus is not taken), or click at x, y in the window of the app you last read (a real pointer click: the app must be in front). click_count 2 is a double click, which needs the pointer. Can trigger anything the person could.",
@@ -342,6 +344,12 @@ pub fn call<B: Backend>(b: &mut B, st: &mut CompatState, name: &str, a: &Value) 
 fn run<B: Backend>(b: &mut B, st: &mut CompatState, name: &str, a: &Value, depth: usize) -> ToolResult {
     match name {
         "list_apps" => native(b, "list_apps", json!({})),
+        "open_resource" => {
+            let Some(resource) = str_arg(a, "resource") else { return bad("give a resource: an http(s) or mailto URL, a file:// URL, or an absolute or ~ path") };
+            let mut args = json!({"resource": resource, "activate": a.get("activate").and_then(Value::as_bool).unwrap_or(false)});
+            if let Some(app) = str_arg(a, "app") { args["app"] = json!(app); }
+            native(b, "open_resource", args)
+        }
         "open_app" => {
             let Some(app) = str_arg(a, "app") else { return bad("give an app") };
             let r = native(b, "launch_app", json!({"app": app, "activate": a.get("activate").and_then(Value::as_bool).unwrap_or(false)}));

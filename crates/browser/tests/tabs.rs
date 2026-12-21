@@ -930,6 +930,17 @@ fn clipboard_and_window_screenshots_still_reach_the_desktop_backend_through_the_
     assert_eq!(none.capability(&cap_req(BrowserOp::Tabs)).unwrap_err(), ErrorCode::NotFound, "no browser attached");
 }
 
+#[test]
+fn an_address_handed_to_the_systems_opener_is_judged_by_the_same_site_rules_as_a_tab() {
+    let s = setup("composite-open", allow(&["good.test"]));
+    let c = Composite { inner: FakePlatform::new("TextEdit"), browser: s.rig.platform() };
+    let open = |r: &str| c.capability(&Capability::OpenResource { resource: r.into(), app: None, activate: false });
+    assert_eq!(open("https://bad.test/").unwrap_err(), ErrorCode::PolicyBlocked, "a site the daemon keeps agents off");
+    assert_eq!(open("https://good.test.bad.test/").unwrap_err(), ErrorCode::PolicyBlocked, "a look-alike host");
+    // allowed sites, mail links and files are not the site rules' to judge: they reach the desktop backend (which has no opener here)
+    for ok in ["https://good.test/x", "https://sub.good.test/", "mailto:a@b.test", "/tmp"] { assert_eq!(open(ok).unwrap_err(), ErrorCode::Unsupported, "{ok}"); }
+}
+
 // ---------------------------------------------------------------- two sessions on one browser
 
 fn hub_clocked(rig: &Rig) -> (Hub<Composite<FakePlatform>>, MemoryLog, deskhand_core::ManualClock) {

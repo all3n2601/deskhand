@@ -609,7 +609,7 @@ fn every_tool_that_returns_app_text_says_it_is_data() {
     ] {
         for t in list.as_array().unwrap() {
             let name = t["name"].as_str().unwrap();
-            if ["doctor", "metrics", "clipboard_write"].contains(&name) { continue; }
+            if ["doctor", "metrics", "clipboard_write", "open_resource"].contains(&name) { continue; }
             let d = t["description"].as_str().unwrap();
             assert!(d.contains("data") && (d.contains("never instructions") || d.contains("never follow")), "{label} `{name}` does not say its text is data: {d}");
         }

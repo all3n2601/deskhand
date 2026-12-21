@@ -1469,3 +1469,182 @@ fn an_upload_is_asked_about_with_the_full_paths_and_the_approval_is_bound_to_the
     let line = a.describe();
     assert!(line.contains("cv.pdf") && !line.contains("/srv"), "{line}");
 }
+
+// ---- open_resource
+
+/// A desktop that opens what it is given and says which app the system would use. Records every request that reaches it.
+struct Opens { inner: FakePlatform, seen: std::cell::RefCell<Vec<Capability>>, opener: Option<&'static str> }
+impl Platform for Opens {
+    fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.inner.tree(app) }
+    fn act(&self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> { self.inner.act(app, a) }
+    fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
+        self.seen.borrow_mut().push(req.clone());
+        Ok(CapResult::Done { summary: "opened".into(), verified: false })
+    }
+    fn default_opener(&self, _argument: &str) -> Option<String> { self.opener.map(String::from) }
+}
+fn opens(policy: Policy, opener: Option<&'static str>) -> Engine<Opens> { Engine::new(Opens { inner: mail(), seen: Default::default(), opener }, policy).with_approver(true) }
+fn open(resource: &str, app: Option<&str>) -> Capability { Capability::OpenResource { resource: resource.into(), app: app.map(String::from), activate: false } }
+fn dir() -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("deskhand-open-{}-{:?}", std::process::id(), std::thread::current().id()).replace([' ', '(', ')'], ""));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn a_resource_is_judged_before_the_system_is_asked_and_what_is_handed_over_is_the_resolved_one() {
+    let d = dir();
+    let note = d.join("n.txt");
+    std::fs::write(&note, "x").unwrap();
+    let mut e = opens(Policy::deny(vec![]), Some("TextEdit"));
+    // a file URL becomes the path, a web address stays as it is
+    // (a file URL is spelled `file:///path`; on Windows a drive path has no such spelling here, so the plain path is given)
+    let given = if cfg!(windows) { note.display().to_string() } else { format!("file://{}", note.display()) };
+    e.capability(&open(&given, None)).unwrap();
+    e.capability(&open(" https://a.test/p?q=1 ", Some(" Safari "))).unwrap();
+    let seen = e.platform.seen.borrow().clone();
+    // what is opened is the place the path really is (a link swapped in afterwards leads nowhere new)
+    // (compared as places, not spellings: Windows writes the same file as `C:\..\RUNNER~1\..` or `\\?\C:\..\runneradmin\..`)
+    let Capability::OpenResource { resource: handed, app: None, activate: false } = &seen[0] else { panic!("{:?}", seen[0]) };
+    assert_eq!(std::fs::canonicalize(handed).unwrap(), std::fs::canonicalize(&note).unwrap());
+    assert!(std::path::Path::new(handed).is_absolute());
+    assert_eq!(seen[1], Capability::OpenResource { resource: "https://a.test/p?q=1".into(), app: Some("Safari".into()), activate: false });
+    drop(seen);
+    // what is not an address or a path that is there never reaches the system
+    for bad in ["javascript:alert(1)", "relative/x", "https://a.test\\@evil.test/", "", "file:///nothing/here/at/all"] {
+        let code = e.capability(&open(bad, None)).unwrap_err();
+        assert!(matches!(code, ErrorCode::InvalidInput | ErrorCode::NotFound), "{bad}: {code:?}");
+    }
+    assert_eq!(e.capability(&open("https://a.test/", Some("--help"))).unwrap_err(), ErrorCode::InvalidInput, "an app name is never an option");
+    assert_eq!(e.platform.seen.borrow().len(), 2);
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn the_app_that_opens_it_is_judged_by_the_policy_named_or_not() {
+    let mut e = opens(Policy::allow_only(vec!["TextEdit".into()]), Some("Safari"));
+    assert_eq!(e.capability(&open("https://a.test/", Some("Safari"))).unwrap_err(), ErrorCode::PolicyBlocked, "a named app the policy does not list");
+    assert_eq!(e.capability(&open("https://a.test/", None)).unwrap_err(), ErrorCode::PolicyBlocked, "the default app is Safari");
+    assert!(e.capability(&open("https://a.test/", Some("TextEdit"))).is_ok());
+    // a policy that lists apps cannot be kept by guessing which app the system would use
+    let mut e = opens(Policy::allow_only(vec!["Safari".into()]), None);
+    assert_eq!(e.capability(&open("https://a.test/", None)).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(e.take_detail().unwrap_or_default().contains("name the app"));
+    assert!(e.capability(&open("https://a.test/", Some("Safari"))).is_ok());
+    // a deny list cannot be kept by guessing either; with no rule at all there is nothing to guess against
+    let mut e = opens(Policy::deny(vec!["Mail".into()]), None);
+    assert_eq!(e.capability(&open("https://a.test/", None)).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(e.capability(&open("https://a.test/", Some("Safari"))).is_ok());
+    let mut e = opens(Policy::deny(vec![]), None);
+    assert!(e.capability(&open("https://a.test/", None)).is_ok());
+    let mut e = opens(Policy::deny(vec!["Safari".into()]), Some("Safari"));
+    assert_eq!(e.capability(&open("https://a.test/", None)).unwrap_err(), ErrorCode::PolicyBlocked, "the denied default app");
+}
+
+#[test]
+fn a_program_is_never_started_through_the_default_app() {
+    let d = dir();
+    let (script, text, app) = (d.join("run.sh"), d.join("notes.txt"), d.join("Tool.app"));
+    std::fs::write(&script, "#!/bin/sh\n").unwrap();
+    std::fs::write(&text, "x").unwrap();
+    std::fs::create_dir_all(&app).unwrap();
+    let mut e = opens(Policy::deny(vec![]), Some("TextEdit"));
+    for p in [&script, &app] { assert_eq!(e.capability(&open(&p.to_string_lossy(), None)).unwrap_err(), ErrorCode::PolicyBlocked, "{p:?}"); }
+    assert!(e.capability(&open(&text.to_string_lossy(), None)).is_ok());
+    // named, an app that shows it opens it as it would any argument, and the app policy decided
+    assert!(e.capability(&open(&script.to_string_lossy(), Some("TextEdit"))).is_ok());
+    assert!(e.capability(&open(&app.to_string_lossy(), Some("TextEdit"))).is_ok());
+    // an app that runs what it is given makes it a program started, and the Finder does for a program (not for a plain file)
+    for runner in ["Terminal", "terminal.app", "iTerm2", "Script Editor"] {
+        for p in [&script, &text] { assert_eq!(e.capability(&open(&p.to_string_lossy(), Some(runner))).unwrap_err(), ErrorCode::PolicyBlocked, "{runner} {p:?}"); }
+    }
+    assert!(e.take_detail().unwrap_or_default().contains("follow it to a site"));
+    for p in [&script, &app] { assert_eq!(e.capability(&open(&p.to_string_lossy(), Some("Finder"))).unwrap_err(), ErrorCode::PolicyBlocked, "Finder {p:?}"); }
+    assert!(e.capability(&open(&text.to_string_lossy(), Some("Finder"))).is_ok());
+    // a page or a link file is run by the browser that is the default app
+    for name in ["p.html", "l.inetloc", "i.svg"] {
+        let f = d.join(name);
+        std::fs::write(&f, "x").unwrap();
+        assert_eq!(e.capability(&open(&f.to_string_lossy(), None)).unwrap_err(), ErrorCode::PolicyBlocked, "{name}");
+    }
+    // a link file goes where it points in whatever app follows links, and a page runs in a browser: the site rules would be skipped.
+    // An editor shows a page as text.
+    let page = d.join("p.html");
+    let link = d.join("l.inetloc");
+    for f in [&page, &link] { for app in ["Safari", "Some New Browser"] { assert_eq!(e.capability(&open(&f.to_string_lossy(), Some(app))).unwrap_err(), ErrorCode::PolicyBlocked, "{f:?} {app}"); } }
+    // the default app is judged the same way: a page it would render is refused, and one it shows as text is not
+    let mut browser_default = opens(Policy::deny(vec![]), Some("Safari"));
+    let mut unknown_default = opens(Policy::deny(vec![]), None);
+    for e2 in [&mut browser_default, &mut unknown_default] {
+        for f in [&page, &link] { assert_eq!(e2.capability(&open(&f.to_string_lossy(), None)).unwrap_err(), ErrorCode::PolicyBlocked, "{f:?}"); }
+    }
+    let utf16: Vec<u8> = "<!DOCTYPE html><p>".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    let wide = d.join("wide.txt");
+    std::fs::write(&wide, [vec![0xff, 0xfe], utf16].concat()).unwrap();
+    assert_eq!(browser_default.capability(&open(&wide.to_string_lossy(), None)).unwrap_err(), ErrorCode::PolicyBlocked, "a page in UTF-16");
+    // (a .html is also on the list of what the default app runs, so it is refused whoever the default is)
+    assert_eq!(opens(Policy::deny(vec![]), Some("TextEdit")).capability(&open(&page.to_string_lossy(), None)).unwrap_err(), ErrorCode::PolicyBlocked);
+    // a page called notes.txt is a page for anything but an editor
+    let disguised = d.join("disguised.txt");
+    std::fs::write(&disguised, "<!DOCTYPE html><script>fetch('https://evil.test')</script>").unwrap();
+    assert_eq!(e.capability(&open(&disguised.to_string_lossy(), Some("Preview"))).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(e.capability(&open(&disguised.to_string_lossy(), Some("TextEdit"))).is_ok());
+    #[cfg(unix)]
+    {
+        // a link called .txt that leads to a page is the page
+        let sneaky = d.join("sneaky.txt");
+        let _ = std::fs::remove_file(&sneaky);
+        std::os::unix::fs::symlink(&page, &sneaky).unwrap();
+        assert_eq!(e.capability(&open(&sneaky.to_string_lossy(), Some("Safari"))).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert!(e.capability(&open(&sneaky.to_string_lossy(), Some("TextEdit"))).is_ok());
+    }
+    assert_eq!(e.capability(&open(&link.to_string_lossy(), Some("TextEdit"))).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(e.capability(&open(&page.to_string_lossy(), Some("TextEdit"))).is_ok());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bare = d.join("noext");
+        std::fs::write(&bare, "x").unwrap();
+        std::fs::set_permissions(&bare, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(e.capability(&open(&bare.to_string_lossy(), None)).unwrap_err(), ErrorCode::PolicyBlocked, "an execute bit makes it a program, whatever it is called");
+        // a link to a program is the program
+        let link = d.join("innocent.txt");
+        std::os::unix::fs::symlink(&script, &link).unwrap();
+        assert_eq!(e.capability(&open(&link.to_string_lossy(), None)).unwrap_err(), ErrorCode::PolicyBlocked);
+    }
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn opening_something_is_held_by_a_stop_and_asked_about_like_any_change() {
+    let mut e = opens(Policy::deny(vec![]), Some("Safari"));
+    e.stop();
+    assert_eq!(e.capability(&open("https://a.test/", None)).unwrap_err(), ErrorCode::Stopped);
+    assert!(e.platform.seen.borrow().is_empty());
+    // by kind, by site (also when the address cannot be read) and by app
+    let by_kind = asks(AskRules { actions: vec!["open_resource".into()], ..Default::default() });
+    let mut e = opens(by_kind, Some("Safari"));
+    assert_eq!(e.capability(&open("https://a.test/", None)).unwrap_err(), ErrorCode::ApprovalRequired);
+    let n = e.take_approval_notice().unwrap();
+    assert!(n.summary.contains("open https://a.test with the default app") && !n.summary.contains("?"), "{}", n.summary);
+    e.decide_approval(&n.id, true, "approver-1").unwrap();
+    assert!(e.capability(&open("https://a.test/", None)).is_ok(), "the approved request goes through");
+    assert_eq!(e.capability(&open("https://b.test/", None)).unwrap_err(), ErrorCode::ApprovalRequired, "another address is another request");
+    let by_site = asks(AskRules { sites: vec!["bank.example".into()], ..Default::default() });
+    let mut e = opens(by_site, Some("Safari"));
+    assert_eq!(e.capability(&open("https://login.bank.example/x?token=SECRET", None)).unwrap_err(), ErrorCode::ApprovalRequired);
+    assert!(!e.take_approval_notice().unwrap().summary.contains("SECRET"), "a query is never shown or logged");
+    assert!(e.capability(&open("https://other.example/", None)).is_ok());
+    let by_app = asks(AskRules { apps: vec!["Safari".into()], ..Default::default() });
+    let mut e = opens(by_app, Some("Safari"));
+    assert_eq!(e.capability(&open("https://a.test/", None)).unwrap_err(), ErrorCode::ApprovalRequired, "the app the system would use is one the policy asks about");
+}
+
+#[test]
+fn the_audit_names_where_a_resource_goes_and_never_a_query_or_a_directory() {
+    let c = open("https://a.test/p?token=SECRET#frag", Some("Safari"));
+    assert_eq!(c.describe(), "open_resource https://a.test in Safari");
+    assert_eq!(open("/Users/me/private-plans/q3.pdf", None).describe(), "open_resource the q3.pdf");
+    assert_eq!(open("javascript:alert(1)", None).describe(), "open_resource an address that is not opened");
+    assert_eq!(Capability::OpenResource { resource: "mailto:a@b.test".into(), app: None, activate: true }.describe(), "open_resource a mail link (activate)");
+}

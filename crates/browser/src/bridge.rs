@@ -303,6 +303,9 @@ impl BrowserBridge {
     /// A bridge that lets agents see and act only on pages `sites` allows. `Default` allows none.
     pub fn new(sites: SitePolicy) -> Self { Self { shared: Arc::default(), sites, uploads: UploadPolicy::default() } }
 
+    /// The sites this bridge lets agents reach.
+    pub fn sites(&self) -> &SitePolicy { &self.sites }
+
     /// The folders files may be uploaded from (`browser_upload_file`). Without this, none.
     pub fn with_uploads(mut self, uploads: UploadPolicy) -> Self { self.uploads = uploads; self }
 

@@ -33,6 +33,7 @@ mod policy;
 mod risky;
 mod settle;
 pub mod sha256;
+pub mod resource;
 pub mod sites;
 mod stop;
 // ---- r4.5 secrets ----
@@ -277,6 +278,9 @@ pub trait Platform {
     /// A clipboard or screenshot request (see `Capability`). The engine has already checked the policy.
     /// Default: not supported.
     fn capability(&self, _req: &Capability) -> Result<CapResult, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// The app the system would open `argument` (an address or an absolute path, already judged) with, by the name the policy knows it
+    /// by; `None` when this platform cannot say.
+    fn default_opener(&self, _argument: &str) -> Option<String> { None }
     fn aliases(&self, _app: &str) -> Vec<String> { vec![] }
     /// Whether launching on this platform cannot be checked against a deny list, because a launcher can start
     /// another program than the one named (a Linux desktop entry runs whatever its command says). Then, under

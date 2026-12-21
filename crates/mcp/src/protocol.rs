@@ -374,7 +374,7 @@ mod tests {
         let r = call(&mut b, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
         let tools = r["result"]["tools"].as_array().unwrap();
         let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["list_apps", "read_tree", "press", "append_text", "set_value", "element_at", "screenshot", "ocr", "clipboard_read", "clipboard_write", "find", "read_text", "run_steps", "launch_app", "activate_app", "type_text", "type_secret", "press_key", "perform", "menu_list", "menu_action", "undo", "click_at", "hover", "drag", "scroll", "watch_events", "wait_for", "doctor", "metrics",
+        assert_eq!(names, ["list_apps", "read_tree", "press", "append_text", "set_value", "element_at", "screenshot", "ocr", "clipboard_read", "clipboard_write", "open_resource", "find", "read_text", "run_steps", "launch_app", "activate_app", "type_text", "type_secret", "press_key", "perform", "menu_list", "menu_action", "undo", "click_at", "hover", "drag", "scroll", "watch_events", "wait_for", "doctor", "metrics",
             // wave2/browser
             "browser_tabs", "browser_open_tab", "browser_select_tab", "browser_release_tab", "browser_close_tab", "browser_navigate", "browser_fill", "browser_select_option", "browser_hover", "browser_press_key", "browser_screenshot", "browser_read", "browser_element_at", "browser_dialog", "browser_handle_dialog", "browser_page_errors", "browser_upload_file", "browser_request_credentials", "browser_frames", "browser_form_snapshot",
             // wave3/windows

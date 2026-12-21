@@ -32,12 +32,17 @@ pub enum Capability {
     // ---- wave2/browser: tabs, navigation and the visible page of a browser (see `browser.rs`) ----
     Browser { app: String, op: crate::BrowserOp },
     // ---- end wave2/browser ----
+    /// Hand a web address, a mail link or an existing file or folder to the system's opener (see `resource`): in `app` (an installed
+    /// app by name, which the app policy judges) or in the default app, in the background unless `activate`. Changes what is open
+    /// on the machine, so it is an action: the stop, the taint gate, the budget and the `ask` rules (`open_resource`, and sites
+    /// for an address) apply. Opening a program with the default app is refused.
+    OpenResource { resource: String, app: Option<String>, activate: bool },
 }
 
 impl Capability {
     /// The app a request is about, for the policy; the clipboard belongs to no app.
     pub fn app(&self) -> Option<&str> {
-        match self { Capability::Screenshot { app, .. } | Capability::Zoom { app, .. } | Capability::Ocr { app } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } => Some(app), _ => None }
+        match self { Capability::Screenshot { app, .. } | Capability::Zoom { app, .. } | Capability::Ocr { app } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } => Some(app), Capability::OpenResource { app, .. } => app.as_deref(), _ => None }
     }
 
     /// A line for the audit log. Never the text itself.
@@ -50,6 +55,7 @@ impl Capability {
             Capability::Ocr { .. } => "ocr".into(),
             Capability::Browser { op, .. } => format!("browser {}", op.describe()),
             Capability::Windows { .. } => "list_windows".into(), // wave3/windows
+            Capability::OpenResource { resource, app, activate } => format!("open_resource {}{}{}", crate::resource::describe_raw(resource), app.as_deref().map_or(String::new(), |a| format!(" in {}", snippet(a, 60))), if *activate { " (activate)" } else { "" }),
             Capability::MenuList { path, .. } => format!("menu_list {}", if path.is_empty() { "(menu bar)".to_string() } else { crate::menu::join(&path.iter().map(|t| snippet(t, 60)).collect::<Vec<_>>()) }),
         }
     }

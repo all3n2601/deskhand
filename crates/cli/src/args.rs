@@ -306,10 +306,10 @@ OPTIONS:
                    cannot set it: pass it to `deskhand daemon`.
   --ask a,b        `mcp`/`daemon`: acting in these apps needs a person's approval (matched like --deny: case, `.app`, accents).
                    Deny beats ask beats allow. With nobody connected to approve, an ask is a refusal (`approval_denied`)
-  --ask-sites a,b  `mcp`/`daemon`: opening or navigating a browser tab to these sites (and subdomains) needs approval
+  --ask-sites a,b  `mcp`/`daemon`: opening, navigating to or open_resource of these sites (and subdomains) needs approval
   --ask-actions k  `mcp`/`daemon`: these kinds of action need approval in every app: press, append_text, set_value, perform,
                    type_text, type_secret, press_key, launch_app, activate_app, menu_action, undo, click_at, hover, drag,
-                   scroll, manage_window, clipboard_write, browser_open_tab, browser_select_tab, browser_navigate, browser_handle_dialog
+                   scroll, manage_window, clipboard_write, open_resource, browser_open_tab, browser_select_tab, browser_navigate, browser_handle_dialog
   --policy-file p  `mcp`/`daemon`: a JSON object with allow, deny and ask (apps, sites, actions, risky), merged with the flags
                    above. Anything it does not understand makes the command refuse to start (see docs/trust.md)
   --approver m     `daemon`: who decides an `ask`. socket (default): any connection with no session, e.g. `deskhand approvals approve`.
