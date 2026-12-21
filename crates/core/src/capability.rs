@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Capability {
     ClipboardRead,
+    /// The attached displays: each one's index, size and position in the points clicks use, and which is the main one (macOS). It is a
+    /// read of the machine, not of any app: no app's content is in it, and nothing is captured.
+    ListDisplays,
     ClipboardWrite { text: String },
     /// The main window of `app`, captured on its own (what is in front of it, or behind it, is not in the
     /// picture), scaled so its longer side is at most `max_side` pixels.
@@ -56,6 +59,7 @@ impl Capability {
     pub fn describe(&self) -> String {
         match self {
             Capability::ClipboardRead => "clipboard_read".into(),
+            Capability::ListDisplays => "list_displays".into(),
             Capability::ClipboardWrite { text } => format!("clipboard_write ({} chars)", text.chars().count()),
             Capability::Screenshot { max_side, .. } => format!("screenshot (max side {})", max_side.map_or("default".to_string(), |m| m.to_string())),
             Capability::Zoom { x, y, w, h, .. } => format!("zoom ({},{} {}x{})", pt(*x), pt(*y), pt(*w), pt(*h)),
