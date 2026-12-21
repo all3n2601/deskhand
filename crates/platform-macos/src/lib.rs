@@ -303,6 +303,19 @@ mod ax {
         unsafe { CGEventSourceKeyState(HID_SYSTEM_STATE, KVK_ESCAPE) }
     }
 
+    /// Set a numeric attribute (a scroll bar's position, for one).
+    pub fn set_f64(el: &CFType, name: &str, v: f64) -> bool {
+        use core_foundation::number::CFNumber;
+        let key = CFString::new(name);
+        let val = CFNumber::from(v);
+        unsafe { AXUIElementSetAttributeValue(el.as_CFTypeRef(), key.as_CFTypeRef(), val.as_CFTypeRef()) == 0 }
+    }
+
+    pub fn f64_attr(el: &CFType, name: &str) -> Option<f64> {
+        use core_foundation::number::CFNumber;
+        attr(el, name)?.downcast_into::<CFNumber>()?.to_f64()
+    }
+
     pub fn set_bool(el: &CFType, name: &str, v: bool) -> bool {
         use core_foundation::boolean::CFBoolean;
         let key = CFString::new(name);
@@ -1242,11 +1255,15 @@ mod cgwin {
 
     /// Every on-screen window with the pid that owns it, front to back; `None` when the window server gave no list
     /// (so a caller can tell "no windows" from "could not look").
-    pub fn all_windows() -> Option<Vec<(i32, Win)>> {
+    pub fn all_windows() -> Option<Vec<(i32, Win)>> { windows(true) }
+
+    /// The windows the window server lists, on screen or not (`on_screen_only` false adds those of a hidden app, on another
+    /// Space or minimized), with the pid that owns each.
+    fn windows(on_screen_only: bool) -> Option<Vec<(i32, Win)>> {
         const ON_SCREEN_ONLY: u32 = 1;
         const EXCLUDE_DESKTOP: u32 = 1 << 4;
         // SAFETY: the call returns an owned CFArray of CFDictionary, or null.
-        let raw = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0) };
+        let raw = unsafe { CGWindowListCopyWindowInfo(if on_screen_only { ON_SCREEN_ONLY } else { 0 } | EXCLUDE_DESKTOP, 0) };
         if raw.is_null() { return None; }
         let arr = unsafe { core_foundation::array::CFArray::<*const c_void>::wrap_under_create_rule(raw as _) };
         let mut out = vec![];
@@ -1273,6 +1290,12 @@ mod cgwin {
     pub fn windows_of(pid: i32) -> Vec<Win> {
         all_windows().unwrap_or_default().into_iter().filter(|(p, _)| *p == pid).map(|(_, w)| w).collect()
     }
+
+    /// Windows owned by `pid` whether or not they are on screen: an app started in the background, hidden, or whose windows sit on
+    /// another Space has none on screen, but the window server can still photograph them by id.
+    pub fn windows_of_any(pid: i32) -> Vec<Win> {
+        windows(false).unwrap_or_default().into_iter().filter(|(p, _)| *p == pid).map(|(_, w)| w).collect()
+    }
 }
 
 /// A photograph of one window: the PNG, its size in pixels, the window it shows, and (for a zoom) which part of
@@ -1295,7 +1318,11 @@ fn capture_window_part(app: &str, max_side: Option<u32>, rect: Option<&deskhand_
     use std::process::{Command, Stdio};
     if !ax::screen_recording() { return Err(ErrorCode::PermissionDenied); }
     let pid = running_pid(app).ok_or(ErrorCode::NotFound)?;
-    let wins = cgwin::windows_of(pid);
+    // the windows on screen; an app with none there (hidden, started in the background, on another Space) is photographed by the
+    // window server all the same, so its windows are looked for again without the on-screen condition
+    let mut hidden = false;
+    let mut wins = cgwin::windows_of(pid);
+    if pick_window(&wins).is_none() { wins = cgwin::windows_of_any(pid); hidden = true; }
     let win = pick_window(&wins).ok_or(ErrorCode::NotFound)?.clone();
     if let Some(r) = rect { r.check_in_window(win.w, win.h).map_err(|_| ErrorCode::InvalidInput)?; }
     let max_side = deskhand_core::zoom::max_side(max_side);
@@ -1308,7 +1335,7 @@ fn capture_window_part(app: &str, max_side: Option<u32>, rect: Option<&deskhand_
         // the pixels-per-point of the picture is its size over the window's, so the window must be the size it was when the
         // picture was taken: read again now, and refused if it moved or resized meanwhile (a picture of a window in motion
         // has no scale that can be trusted)
-        let after = cgwin::windows_of(pid).into_iter().find(|w| w.id == win.id).ok_or(ErrorCode::Conflict)?;
+        let after = (if hidden { cgwin::windows_of_any(pid) } else { cgwin::windows_of(pid) }).into_iter().find(|w| w.id == win.id).ok_or(ErrorCode::Conflict)?;
         if !geometry_unchanged(&win, &after) { return Err(ErrorCode::Conflict); }
         let (w, h) = png_size(&std::fs::read(&path).map_err(|_| ErrorCode::Unavailable)?).ok_or(ErrorCode::Unavailable)?;
         // a zoom: the cut is worked out on the picture's real size (a point is `w / win.w` pixels), widened to whole pixels
@@ -2596,6 +2623,62 @@ fn send_pointer(pid: i32, p: &Pointer, resolved: &[((f64, f64), Option<core_foun
     }
 }
 
+/// Points one line of a scroll moves the content: a mouse wheel's own step is of this order, and the answer says it.
+#[cfg(target_os = "macos")]
+const SCROLL_POINTS_PER_LINE: f64 = 40.0;
+/// When the size of what is scrolled cannot be read: the part of the whole one line moves.
+#[cfg(target_os = "macos")]
+const SCROLL_FRACTION_PER_LINE: f64 = 0.04;
+
+/// Scroll the nearest scroll area at or above `el` through its own scroll bars (their `AXValue`, 0 at the top or left, 1 at the end):
+/// no pointer and no event, so the app need not be in front. Read back from the bars. An area with no bar on the asked axis is
+/// `Unsupported` (web content and some custom views have none): the caller may then use the pointer, which needs the app in front.
+#[cfg(target_os = "macos")]
+fn scroll_by_bars(el: &core_foundation::base::CFType, id: &str, dy: i32, dx: i32) -> Result<Outcome, ErrorCode> {
+    let mut cur = el.clone();
+    let mut area = None;
+    for _ in 0..12 {
+        if ax::string_attr(&cur, "AXRole").as_deref() == Some("AXScrollArea") { area = Some(cur.clone()); break; }
+        match ax::attr(&cur, "AXParent") { Some(p) => cur = p, None => break }
+    }
+    let area = area.ok_or(ErrorCode::Unsupported)?;
+    let viewport = ax::facts(&area).frame;
+    let content = ax::attr(&area, "AXContents").and_then(|v| v.downcast_into::<core_foundation::array::CFArray>())
+        .and_then(|a| {
+            use core_foundation::base::TCFType;
+            if a.is_empty() { None } else { a.get(0).map(|p| unsafe { core_foundation::base::CFType::wrap_under_get_rule(*p) }) }
+        })
+        .and_then(|c| ax::facts(&c).frame);
+    let mut said = vec![];
+    let mut moved_any = false;
+    let mut asked = 0;
+    for (lines, bar_attr, vertical) in [(dy, "AXVerticalScrollBar", true), (dx, "AXHorizontalScrollBar", false)] {
+        if lines == 0 { continue; }
+        let bar = ax::attr(&area, bar_attr).ok_or(ErrorCode::Unsupported)?;
+        let was = ax::f64_attr(&bar, "AXValue").ok_or(ErrorCode::Unsupported)?;
+        asked += 1;
+        // how much of the whole one line is: the points of a line over the points that can scroll
+        let fraction = match (viewport, content) {
+            (Some(v), Some(c)) => {
+                let room = if vertical { c.h - v.h } else { c.w - v.w };
+                if room > 1.0 { SCROLL_POINTS_PER_LINE / room } else { 0.0 }
+            }
+            _ => SCROLL_FRACTION_PER_LINE,
+        };
+        let name = match (vertical, lines > 0) { (true, true) => "down", (true, false) => "up", (false, true) => "right", (false, false) => "left" };
+        if fraction == 0.0 { said.push(format!("nothing to scroll {name}: everything fits")); continue; }
+        let target = (was + f64::from(lines) * fraction).clamp(0.0, 1.0);
+        if (target - was).abs() < 1e-6 { said.push(format!("already at the {} end", if vertical { if lines > 0 { "bottom" } else { "top" } } else if lines > 0 { "right" } else { "left" })); continue; }
+        if !ax::set_f64(&bar, "AXValue", target) { return Err(ErrorCode::Unsupported); }
+        std::thread::sleep(std::time::Duration::from_millis(80)); // scrolling animates
+        let now = ax::f64_attr(&bar, "AXValue").unwrap_or(was);
+        if (now - was).abs() > 1e-4 { moved_any = true; said.push(format!("{name} {} line{}: {was:.2} -> {now:.2}", lines.abs(), if lines.abs() == 1 { "" } else { "s" })); }
+        else { said.push(format!("{name}: the bar stayed at {was:.2} (the app ignored the move)")); }
+    }
+    if asked == 0 { return Err(ErrorCode::Unsupported); }
+    Ok(Outcome::new(format!("scrolled the area of {id} through its scroll bars ({}); no pointer or event was used, so the app can stay in the background{}", said.join("; "), if moved_any { "; verified" } else { "" }), moved_any).with_delivery("ax"))
+}
+
 /// The AX-only verbs of `Action::Perform`. Each says plainly what it could and could not read back.
 #[cfg(target_os = "macos")]
 fn perform_verb(el: &core_foundation::base::CFType, id: &str, verb: &Verb) -> Result<Outcome, ErrorCode> {
@@ -2637,6 +2720,7 @@ fn perform_verb(el: &core_foundation::base::CFType, id: &str, verb: &Verb) -> Re
             }
             Ok(Outcome::new(format!("{word} {id}; the value did not change (at its limit?)"), false))
         }
+        Verb::Scroll { dy, dx } => scroll_by_bars(el, id, *dy, *dx),
         Verb::Select { start, len } => {
             if is_secure(&before.role, before.subrole.as_deref()) { return Err(ErrorCode::Unsupported); }
             let text = ax::string_attr(el, "AXValue").ok_or(ErrorCode::Unsupported)?;

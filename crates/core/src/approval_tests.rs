@@ -41,6 +41,19 @@ fn park(e: &mut Engine<FakePlatform>, action: &Action) -> String {
 // ---------------------------------------------------------------- the gate
 
 #[test]
+fn a_scroll_rule_holds_the_scroll_bar_verb_as_well_as_the_pointer_scroll() {
+    // mutation check: remove `also_kind_of` from the gate in `Engine::act` and the scroll-bar verb runs under a rule on `scroll`
+    for kind in ["scroll", "perform"] {
+        let (mut e, _) = engine(asks(AskRules { actions: vec![kind.into()], ..Default::default() }));
+        let bars = Action::Perform(ElementId("0.2".into()), Verb::Scroll { dy: 3, dx: 0 });
+        assert_eq!(e.act("App", &bars).unwrap_err(), ErrorCode::ApprovalRequired, "a rule on {kind} holds the scroll bars");
+    }
+    // and a rule on another kind does not
+    let (mut e, _) = engine(asks(AskRules { actions: vec!["press".into()], ..Default::default() }));
+    assert!(e.act("App", &Action::Perform(ElementId("0.2".into()), Verb::Scroll { dy: 3, dx: 0 })).is_ok());
+}
+
+#[test]
 fn an_ask_rule_parks_the_action_and_nothing_reaches_the_platform() {
     // mutation check: remove the ask gate in `Engine::act` and this fails (the text is typed)
     let (mut e, _) = engine(ask_app());
