@@ -208,6 +208,7 @@ fn plan_verb(app: &str, action: &Action, n: &Node, verb: &Verb) -> Plan {
             let p = Plan::would(app, action, format!("{} {}; the new value is read back", if *verb == Verb::Increment { "increment" } else { "decrement" }, label(n)));
             if STEPPED_ROLES.contains(&n.role.as_str()) { p } else { p.doubtful(format!("{} is not a slider or stepper; this would probably be refused as unsupported", token(&n.role))) }
         }
+        Verb::Scroll { dy, dx } => Plan::would(app, action, format!("scroll the area of {} by {dy} lines down and {dx} right through its scroll bars; read back from the bars", label(n))),
         Verb::Select { start, len } => {
             let total = chars(n);
             if n.role == "AXSecureTextField" {
@@ -363,6 +364,7 @@ mod tests {
             (perform("0.0", Verb::Decrement), Verdict::Doubtful, None, "not a slider or stepper"),
             (perform("0.0", Verb::Focus), Verdict::Would, None, "keyboard focus"),
             (perform("0.0", Verb::ScrollToVisible), Verdict::Would, None, "into view"),
+            (perform("0.0", Verb::Scroll { dy: 3, dx: 0 }), Verdict::Would, None, "scroll bars"),
             (perform("0.0", Verb::ShowMenu), Verdict::Would, None, "context menu"),
             (perform("0.1", Verb::Select { start: 1, len: 4 }), Verdict::Would, None, "select characters 1..5"),
             (perform("0.1", Verb::Select { start: 5, len: 0 }), Verdict::Would, None, "caret at character 5"),

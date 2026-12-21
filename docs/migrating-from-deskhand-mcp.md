@@ -22,7 +22,7 @@ deskhand mcp --compat [--daemon | --socket <path>] [--allow a,b] [--deny a,b] [-
 | `edit_text` | `set_value` (replace, clear) or `append_text` | No select-all fallback: an element that cannot take a value is refused. |
 | `select_text`, `read_text` | `perform select`, `read_text` | `select_text` selects `length` characters from `start` (default 0); a missing or 0 `length` puts the caret there, it does not select to the end. `read_text` defaults to 4000 characters (at most 20000). |
 | `press_key` | `press_key` | `modifiers` are joined (`cmd+shift+s`). `delete` is backspace and `forwarddelete` is the engine's `delete`. `fn` is not supported. `cmd` chords need the app in front. |
-| `scroll` | `scroll` (lines) | Needs an `element_id` or `x, y`, and the app in front. |
+| `scroll` | `scroll` (lines) | With an `element_id` the area's own scroll bars are moved through accessibility, which works with the app in the background (macOS; a line is about 40 points). An area with no scroll bar, and any `x, y`, use a pointer scroll and need the app in front. |
 | `activate_app` | `activate_app` | |
 | `screenshot` | `screenshot` | One app's window, PNG. `display` is refused: there is no display capture, so a blocked app can never appear in a picture. Needs Screen Recording. |
 | `zoom` | `zoom` | Corners are screen coordinates, turned into the photographed window's own (a small picture of it is taken first to learn its corner); the rectangle must lie inside it (refused, never clamped). |
@@ -72,7 +72,7 @@ The old server's `FileInput` showed up in `browser_snapshot` as `input[file]`; h
 
 ## Differences that are on purpose
 
-- **Nothing is delivered to a background app by private APIs.** The old server posted clicks, scrolls and `cmd` shortcuts to a background process; the engine refuses (`foreground_required`) unless the app is in front. Accessibility actions (`click` by id, `set_value`, menus) work in the background.
+- **Nothing is delivered to a background app by private APIs.** The old server posted clicks, scrolls and `cmd` shortcuts to a background process; the engine refuses (`foreground_required`) unless the app is in front. Accessibility actions (`click` by id, `set_value`, menus, and `scroll` by id through the scroll bars) work in the background.
 - **The engine's gates apply, and have codes the old server did not**: `user_active` (the person is typing), `stopped` (Escape twice), `risky_blocked`, `tainted`, `rate_limited`, `approval_required`. Each tool error explains what to do about it.
 - **Password fields are never typed into**, and there is no switch to allow it.
 - **The clipboard is off by default**, where the old server had it on.
