@@ -1,6 +1,6 @@
 //! The old browser tool names under `--compat`: they work on the one tab the engine has as current, number the
 //! snapshot as the old server did, and refuse what they cannot honour instead of acting on the wrong tab.
-use deskhand_core::{DialogInfo, PageErrorEntry, RiskyMode, Action, BrowserOp, CapResult, Capability, Engine, ElementId, ErrorCode, FormField, FormOption, Image, Node, Outcome, Platform, Policy, TabInfo, TabOwner};
+use deskhand_core::{DialogInfo, FrameInfo, PageErrorEntry, RiskyMode, Action, BrowserOp, CapResult, Capability, Engine, ElementId, ErrorCode, FormField, FormOption, Image, Node, Outcome, Platform, Policy, TabInfo, TabOwner};
 use deskhand_mcp::{handle, Compat, Local};
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -43,6 +43,10 @@ struct Seen {
     /// The page has a file input (node 0.12), and an upload is refused with this.
     file_input: bool,
     upload_fails: Option<ErrorCode>,
+    /// The page's frames (`BrowserOp::Frames`) and the nodes of those the page agent entered; `unentered` is what the form says it did not enter.
+    frames: Vec<FrameInfo>,
+    entered: Vec<String>,
+    unentered: u32,
 }
 
 impl Default for Seen {
@@ -69,6 +73,9 @@ impl Default for Seen {
             errors: vec![],
             file_input: false,
             upload_fails: None,
+            frames: vec![],
+            entered: vec![],
+            unentered: 0,
         }
     }
 }
@@ -108,9 +115,18 @@ impl Platform for Browser {
         ];
         if let Some(form) = &self.seen.borrow().form {
             // what the form's other fields are in the tree: the ones a fill acts on
-            for f in form.iter().filter(|f| !matches!(f.id.as_str(), "0.1" | "0.2")) {
+            for f in form.iter().filter(|f| !matches!(f.id.as_str(), "0.1" | "0.2") && f.id.split('.').count() == 2) {
                 let role = match f.kind.as_str() { "checkbox" => "AXCheckBox", "radio" => "AXRadioButton", "select" => "AXPopUpButton", _ => "AXTextField" };
                 kids.push(Node::new(&f.id, role).with_title(&f.name));
+            }
+        }
+        // a frame's fields, below the node of the frame (the third segment of an id)
+        if let Some(form) = &self.seen.borrow().form {
+            let inside: Vec<&FormField> = form.iter().filter(|f| f.id.split('.').count() == 3).collect();
+            if let Some(first) = inside.first() {
+                let parent = first.id.rsplit_once('.').unwrap().0.to_string();
+                let children = inside.iter().map(|f| Node::new(&f.id, "AXTextField").with_title(&f.name)).collect();
+                kids.push(Node::new(&parent, "AXGroup").with_title("frame Payment").with_children(children));
             }
         }
         if self.seen.borrow().file_input { kids.push(Node::new("0.12", "AXFileInput").with_title("Resume").with_value("")); }
@@ -234,7 +250,8 @@ impl Platform for Browser {
                 CapResult::Done { summary: format!("closed tab {t}"), verified: false }
             }
             BrowserOp::ReadText { .. } => CapResult::Text { text: "page text of \"Page\"\n# A heading\nprose".into() },
-            BrowserOp::FormSnapshot => CapResult::Form { title: "Sign up".into(), url: s.form_url.clone(), fields: s.form.clone().unwrap_or_default(), truncated: false, frames: 0 },
+            BrowserOp::FormSnapshot => CapResult::Form { title: "Sign up".into(), url: s.form_url.clone(), fields: s.form.clone().unwrap_or_default(), truncated: false, frames: s.unentered, entered: s.entered.clone() },
+            BrowserOp::Frames => CapResult::Frames { page: "https://a.test/".into(), frames: s.frames.clone(), more: false },
             BrowserOp::Screenshot { .. } => CapResult::Image(Image { width_px: 10, height_px: 10, origin_x: 0.0, origin_y: 0.0, width_pt: 10.0, height_pt: 10.0, scale: 1.0, title: "Page".into(), png_b64: "AA==".into() }),
             _ => return Err(ErrorCode::Unsupported),
         })
@@ -369,10 +386,8 @@ fn what_cannot_be_honoured_is_refused_not_dropped() {
         let (err, text) = tool(&mut b, n, args.clone());
         assert!(err && text.starts_with("error: "), "{n} {args}: {text}");
     }
-    for n in ["browser_frames", "browser_request_credentials"] {
-        let (err, text) = tool(&mut b, n, json!({}));
-        assert!(err && text.contains("unsupported"), "{n}: {text}");
-    }
+    let (err, text) = tool(&mut b, "browser_request_credentials", json!({}));
+    assert!(err && text.contains("unsupported"), "browser_request_credentials: {text}");
 }
 
 #[test]
@@ -618,7 +633,7 @@ fn a_plan_that_cannot_be_carried_out_is_refused_before_anything_changes() {
     let (err, t) = tool(&mut b, "browser_fill", json!({"tab_id": 7, "snapshot_id": "", "entries": [{"index": 0, "value": "x"}]}));
     assert!(err && t.contains("snapshot_id"), "{t}");
     let (err, t) = tool(&mut b, "browser_fill", json!({"tab_id": 7, "snapshot_id": id, "frame_id": "zf1", "entries": [{"index": 0, "value": "x"}]}));
-    assert!(err && t.contains("frames are not supported"), "{t}");
+    assert!(err && t.contains("not of a frame") && sets(&seen).is_empty(), "a frame_id on the page's own snapshot fills nothing: {t}");
 }
 
 #[test]
@@ -1204,4 +1219,112 @@ fn an_open_dialog_stops_an_upload_before_it_is_asked_for() {
     let (err, text) = tool(&mut b, "browser_upload_file", json!({"index": 1, "paths": ["/srv/up/cv.pdf"]}));
     assert!(err && text.contains("dialog is open") && text.contains("browser_handle_dialog"), "{text}");
     assert!(!seen.borrow().ops.iter().any(|o| matches!(o, BrowserOp::UploadFile { .. })));
+}
+
+// ---- frames ----
+
+/// A page with a form of its own and a frame (node 0.12) that holds two fields, and one other frame that is not entered.
+fn with_frame() -> (Compat<Local<Browser>>, Rc<RefCell<Seen>>) {
+    let (b, seen) = with_form();
+    {
+        let mut s = seen.borrow_mut();
+        let f = s.form.as_mut().unwrap();
+        f.push(FormField { id: "0.12.0".into(), kind: "text".into(), name: "Card holder".into(), value: Some("".into()), ..base() });
+        f.push(FormField { id: "0.12.1".into(), kind: "text".into(), name: "Zip".into(), value: Some("".into()), ..base() });
+        s.entered = vec!["0.12".into()];
+        s.unentered = 1;
+        let frame = |id: Option<&str>, title: &str, origin: &str, path: &str, reason: Option<&str>| FrameInfo { id: id.map(String::from), title: title.into(), origin: origin.into(), path: path.into(), supported: id.is_some(), reason: reason.map(String::from) };
+        s.frames = vec![frame(Some("0.12"), "Payment", "https://a.test", "/pay", None), frame(None, "Ad", "https://ads.test", "/x", Some("another origin or an opaque one: not entered"))];
+    }
+    (b, seen)
+}
+
+/// The name `browser_frames` gave the entered frame.
+fn frame_name(text: &str) -> String {
+    text.lines().find(|l| l.contains(" entered")).and_then(|l| l.split(' ').next()).unwrap().to_string()
+}
+
+#[test]
+fn browser_frames_lists_each_frame_and_names_the_ones_that_are_entered() {
+    let (mut b, seen) = with_frame();
+    let (err, t) = tool(&mut b, "browser_frames", json!({"tab_id": 7}));
+    assert!(!err, "{t}");
+    assert!(t.starts_with("frames: 2 in https://a.test/\n"), "{t}");
+    let name = frame_name(&t);
+    assert!(name.starts_with('e') && name[1..].chars().all(|c| c.is_ascii_digit()), "{name}");
+    assert!(t.contains(&format!("{name} https://a.test/pay \"Payment\" entered\n")), "{t}");
+    assert!(t.contains("- https://ads.test/x \"Ad\" not entered: another origin or an opaque one: not entered\n"), "{t}");
+    assert!(t.contains("pass an entered frame's id as frame_id"), "{t}");
+    assert_eq!(seen.borrow().ops.iter().filter(|o| **o == BrowserOp::Frames).count(), 1);
+    // a read, so it needs a tab the session works in, like every page tool
+    let (mut none, _) = server();
+    let (err, t) = tool(&mut none, "browser_frames", json!({"tab_id": 7}));
+    assert!(err && t.contains("no tab yet"), "{t}");
+}
+
+#[test]
+fn the_page_snapshot_leaves_a_frames_fields_out_and_the_frames_snapshot_has_only_them() {
+    let (mut b, _) = with_frame();
+    let (_, f) = tool(&mut b, "browser_frames", json!({}));
+    let name = frame_name(&f);
+    let (err, page) = tool(&mut b, "browser_form_snapshot", json!({"tab_id": 7}));
+    assert!(!err, "{page}");
+    assert!(page.contains("fields: 8; 2 frame(s) not inspected; use browser_frames\n"), "the page's own 8 fields, and both frames counted: {page}");
+    assert!(!page.contains("Card holder") && !page.contains("Zip"), "{page}");
+    let (err, fr) = tool(&mut b, "browser_form_snapshot", json!({"tab_id": 7, "frame_id": name}));
+    assert!(!err, "{fr}");
+    assert!(fr.contains(&format!("frame_id: \"{name}\"\nfields: 2\n")), "{fr}");
+    assert!(fr.contains("  [0] text \"Card holder\"") && fr.contains("  [1] text \"Zip\""), "{fr}");
+    assert!(!fr.contains("\"Name\"") && !fr.contains("frame(s) not inspected"), "{fr}");
+}
+
+#[test]
+fn a_frame_that_is_not_an_entered_one_of_this_page_is_refused() {
+    let (mut b, _) = with_frame();
+    for bad in ["e999", "0.12", "Payment", "../1"] {
+        let (err, t) = tool(&mut b, "browser_form_snapshot", json!({"tab_id": 7, "frame_id": bad}));
+        assert!(err && t.contains("is not an entered frame of this page now"), "{bad}: {t}");
+    }
+    for bad in [json!(7), json!(""), json!("x".repeat(65)), json!(["e1"])] {
+        let (err, t) = tool(&mut b, "browser_form_snapshot", json!({"tab_id": 7, "frame_id": bad}));
+        assert!(err && t.contains("frame_id must be"), "{bad}: {t}");
+    }
+}
+
+#[test]
+fn a_fill_of_a_frame_sets_its_fields_and_only_through_the_frames_own_snapshot() {
+    let (mut b, seen) = with_frame();
+    let (_, f) = tool(&mut b, "browser_frames", json!({}));
+    let name = frame_name(&f);
+    let (_, snap) = tool(&mut b, "browser_form_snapshot", json!({"tab_id": 7, "frame_id": name}));
+    let id = snapshot_id(&snap);
+    let entries = json!([{"index": 0, "value": "Ada"}, {"index": 1, "value": "02139"}]);
+    // a snapshot of a frame cannot fill the page, and the page's cannot fill the frame
+    let (err, t) = tool(&mut b, "browser_fill", json!({"tab_id": 7, "snapshot_id": id, "entries": entries}));
+    assert!(err && t.contains("is of the frame") && t.contains("pass that frame_id"), "{t}");
+    let (_, page) = tool(&mut b, "browser_form_snapshot", json!({"tab_id": 7}));
+    let (err, t) = tool(&mut b, "browser_fill", json!({"tab_id": 7, "snapshot_id": snapshot_id(&page), "frame_id": name, "entries": [{"index": 0, "value": "Ada"}]}));
+    assert!(err && t.contains("not of a frame"), "{t}");
+    assert!(sets(&seen).is_empty(), "nothing was written by either refusal: {:?}", sets(&seen));
+    // the frame's own, with its frame_id
+    let (err, t) = tool(&mut b, "browser_fill", json!({"tab_id": 7, "snapshot_id": id, "frame_id": name, "entries": entries}));
+    assert!(!err, "{t}");
+    assert!(t.starts_with("filled 2 field(s) in tab 7; values retained"), "{t}");
+    assert_eq!(sets(&seen), [("0.12.0".into(), "Ada".into()), ("0.12.1".into(), "02139".into())]);
+    // an index of the page's own list is not an index of the frame's
+    let (err, t) = tool(&mut b, "browser_fill", json!({"tab_id": 7, "snapshot_id": id, "frame_id": name, "entries": [{"index": 5, "value": "x"}]}));
+    assert!(err && t.contains("index 5 is not in this snapshot (it has 2 fields)"), "{t}");
+}
+
+#[test]
+fn a_frame_that_went_away_makes_its_snapshot_stale_and_fills_nothing() {
+    let (mut b, seen) = with_frame();
+    let (_, f) = tool(&mut b, "browser_frames", json!({}));
+    let name = frame_name(&f);
+    let (_, snap) = tool(&mut b, "browser_form_snapshot", json!({"frame_id": name}));
+    let id = snapshot_id(&snap);
+    seen.borrow_mut().entered.clear(); // the frame navigated, or was removed: it is not an entered one any more
+    let (err, t) = tool(&mut b, "browser_fill", json!({"snapshot_id": id, "frame_id": name, "entries": [{"index": 0, "value": "Ada"}]}));
+    assert!(err && t.contains("stale_snapshot") && t.contains("the frame is not there any more"), "{t}");
+    assert!(sets(&seen).is_empty());
 }

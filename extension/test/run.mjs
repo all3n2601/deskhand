@@ -94,7 +94,7 @@ check("image has its alt text", !!findNode(snap, "AXImage", "Logo"));
 check("plain text is included", nodes.some((x) => x.role === "AXStaticText" && x.value?.includes("plain text")));
 check("wrappers are hoisted (no generic div nodes)", !nodes.some((x) => /wrapper|inner/.test(x.title ?? "")));
 check("display:none, visibility:hidden and aria-hidden are invisible", !titles.some((t) => /Secret admin|Invisible|Aria hidden|Hidden link/.test(t)));
-check("iframes are not entered", !titles.includes("in a frame"));
+check("a same-origin iframe is entered, under a node of its own", !!findNode(snap, "AXButton", "in a frame") && nodes.some((x) => x.role === "AXGroup" && /^frame/.test(x.title ?? "") && all(x).some((c) => c.title === "in a frame")));
 const pw = findNode(snap, "AXTextField", "Password");
 check("password field is listed but its value is never read", !!pw && pw.value === undefined && !JSON.stringify(snap).includes("hunter2"));
 
@@ -363,7 +363,7 @@ await evaluate(`{ const top = document.createElement("div"); top.id = "deepf"; l
 const buried = (await run({ cmd: "form" })).ok;
 check("a field nested deeper than the walk goes is not listed, and the list says it may be incomplete", !buried.fields.some((f) => f.name === "buried") && buried.truncated === true);
 await evaluate(`document.getElementById("deepf").remove(); true`);
-check("the form counts the page's frames without entering them", formOf.frames === 1);
+check("the form counts only the frames it did not enter", formOf.frames === 0);
 
 // ---- typing at the caret ----
 await evaluate(`document.body.insertAdjacentHTML("beforeend", '<div id="typef">' +
@@ -621,6 +621,106 @@ await evaluate(`document.getElementById("kpbox").remove(); document.activeElemen
   check("the form snapshot still lists a file input as not filled", (await run({ cmd: "form" })).ok.fields.some((f) => f.kind === "file" && f.name === "Single upload" && !!f.unsupported));
   await evaluate(`document.getElementById("up").remove(); true`);
   rmSync(dir, { recursive: true, force: true });
+}
+
+// ---- frames ----
+{
+  const frameHtml = (inner) => inner.replace(/"/g, "&quot;");
+  const inner = `<form id=ff><input id=fi aria-label="Frame name" value="orig"><input id=fc type=checkbox aria-label="Frame agree"><select id=fs aria-label="Frame plan"><option>A</option><option>B</option></select><input id=fp type=password aria-label="Frame password" value="frame-hunter2"><button id=fb type=button onclick="parent.__fbclicks=(parent.__fbclicks||0)+1;window.__own=(window.__own||0)+1">Delete everything</button></form><iframe id=nest srcdoc="<button>deep button</button>"></iframe>`;
+  await evaluate(`document.body.insertAdjacentHTML('beforeend', '<div id="frbox"><iframe id="fr1" title="Payment details" srcdoc="${frameHtml(inner)}"></iframe><iframe id="fr2" title="Sandboxed" sandbox srcdoc="&lt;button&gt;sandboxed button&lt;/button&gt;"></iframe><iframe id="fr3" title="Same origin but sandboxed" sandbox="allow-same-origin" srcdoc="&lt;button&gt;allow-same-origin button&lt;/button&gt;"></iframe><iframe id="fr4" title="Elsewhere" src="http://127.0.0.1:1/pay?token=SECRET#frag"></iframe><iframe id="fr5" title="Opaque" src="data:text/html,&lt;button&gt;data button&lt;/button&gt;"></iframe><iframe id="fr6" title="Hidden" style="display:none" srcdoc="&lt;button&gt;hidden frame button&lt;/button&gt;"></iframe></div>'); true`);
+  await new Promise((r) => setTimeout(r, 600)); // let the frames load
+  const fsnap = (await run({ cmd: "snapshot" })).ok;
+  const ftitles = all(fsnap).map((x) => x.title).filter(Boolean);
+  const fnode = all(fsnap).find((x) => x.role === "AXGroup" && x.title === "frame Payment details");
+  check("a same-origin frame is a node under the page, named by the frame's own title", !!fnode);
+  {
+    // a click inside a frame can retitle the document there: the node, and so the id, must not change with it
+    await evaluate(`document.getElementById("fr1").contentDocument.title = "retitled by the page"; true`);
+    const again = all((await run({ cmd: "snapshot" })).ok).find((x) => x.role === "AXGroup" && x.title === "frame Payment details");
+    check("a frame's node is named by the frame, so a document that retitles itself does not move its id", !!again && again.id === fnode?.id);
+    await evaluate(`document.getElementById("fr1").contentDocument.title = ""; true`);
+  }
+  check("its fields and button are in the page's outline, under it", !!fnode && !!findNode(fnode, "AXTextField", "Frame name") && !!findNode(fnode, "AXCheckBox", "Frame agree") && !!findNode(fnode, "AXPopUpButton", "Frame plan") && !!findNode(fnode, "AXButton", "Delete everything"));
+  check("a password in a frame is listed and its value never read", !!fnode && findNode(fnode, "AXTextField", "Frame password")?.value === undefined && !JSON.stringify(fsnap).includes("frame-hunter2"));
+  check("a frame inside a frame is not entered", !ftitles.includes("deep button"));
+  check("a sandboxed frame is not entered, even one that keeps the page's origin", !ftitles.includes("sandboxed button") && !ftitles.includes("allow-same-origin button"));
+  check("a frame of another origin, or an opaque one, is not entered", !ftitles.includes("data button"));
+  check("a hidden frame is not entered", !ftitles.includes("hidden frame button"));
+
+  const fl = (await run({ cmd: "frames" })).ok;
+  const by = (t) => fl.frames.find((f) => f.title === t);
+  check("frames lists every frame of the page, and the one inside a frame, but never what is in them", fl.frames.length === 6 + 1 + 1 && !fl.frames.some((f) => f.title === "deep button"), JSON.stringify(fl.frames.map((f) => f.title)));
+  check("an entered frame says so, has the id its node has, its own title, the page's origin and its path", by("Payment details")?.supported === true && by("Payment details").id === fnode?.id && by("Payment details").path === "(srcdoc)" && by("Payment details").origin === (await evaluate("location.origin")), JSON.stringify(by("Payment details")));
+  check("a frame that is not entered says why and has no id", by("Sandboxed")?.supported === false && /sandbox/.test(by("Sandboxed").reason) && by("Sandboxed").id === undefined && /sandbox/.test(by("Same origin but sandboxed").reason) && /hidden/.test(by("Hidden").reason) && /origin/.test(by("Opaque").reason));
+  check("a frame of another site is listed by origin and path, never its query or fragment", by("Elsewhere")?.origin === "http://127.0.0.1:1" && by("Elsewhere").path === "/pay" && !JSON.stringify(fl).includes("SECRET") && !JSON.stringify(fl).includes("frag"), JSON.stringify(by("Elsewhere")));
+  check("an opaque frame has no address to list", by("Opaque")?.origin === undefined);
+  check("the form counts what it did not enter", (await run({ cmd: "form" })).ok.frames === 5);
+  check("a frames list for another address is refused", (await run({ cmd: "frames", expect_url: "https://other.test/" })).err === "not_found");
+
+  const ff = (await run({ cmd: "form" })).ok.fields;
+  const fld = (n) => ff.find((f) => f.name === n);
+  check("the form lists a frame's fields, ids below the frame's node", !!fld("Frame name") && fld("Frame name").id.startsWith(fnode.id + ".") && fld("Frame agree")?.kind === "checkbox" && fld("Frame plan")?.kind === "select", JSON.stringify(ff.map((f) => [f.id, f.name])));
+  check("a frame's password is a secret with no value", fld("Frame password")?.secret === true && fld("Frame password").value === undefined);
+  const inFrame = (js) => evaluate(`(() => { const d = document.getElementById("fr1").contentDocument; return ${js}; })()`);
+  const nameId = fld("Frame name").id;
+  const w = await run({ cmd: "set", el: nameId, value: "Ada" });
+  check("a field of a frame is replaced and read back", w.ok?.verified === true && w.ok.before === "orig" && w.ok.after === "Ada" && (await inFrame(`d.getElementById("fi").value`)) === "Ada", JSON.stringify(w));
+  const c = await run({ cmd: "set", el: fld("Frame agree").id, value: "true" });
+  check("a checkbox of a frame is ticked", c.ok?.verified === true && (await inFrame(`d.getElementById("fc").checked`)) === true, JSON.stringify(c));
+  const o = await run({ cmd: "set", el: fld("Frame plan").id, value: "B" });
+  check("a select of a frame takes an option", o.ok?.verified === true && (await inFrame(`d.getElementById("fs").value`)) === "B", JSON.stringify(o));
+  check("a password in a frame is never written", (await run({ cmd: "set", el: fld("Frame password").id, value: "x" })).err === "unsupported" && (await inFrame(`d.getElementById("fp").value`)) === "frame-hunter2");
+  const f1 = await run({ cmd: "focus", el: nameId });
+  check("focus goes to the field in its own document, and is read back there", f1.ok?.verified === true && (await inFrame(`d.activeElement.id`)) === "fi", JSON.stringify(f1));
+  const pressed = await run({ cmd: "click", el: findNode(fnode, "AXButton", "Delete everything").id });
+  check("a button of a frame is pressed, in the frame", pressed.ok !== undefined && (await inFrame(`d.defaultView.__own`)) === 1, JSON.stringify(pressed));
+    check("an id from before the frame changed is gone", await (async () => {
+    await evaluate(`document.getElementById("fr1").srcdoc = "<input aria-label='Other'>"; true`);
+    await new Promise((r) => setTimeout(r, 400));
+    return (await run({ cmd: "set", el: nameId, value: "Late" })).err === "not_found";
+  })());
+  await evaluate(`document.getElementById("frbox").remove(); true`);
+
+  // review fixes: files do not go into a frame, one frame cannot use up the page, at most 100 frames are entered, nested frames are listed
+  await evaluate(`document.body.insertAdjacentHTML('beforeend', '<div id="frbox2"><iframe id="fu" title="Uploads" srcdoc="&lt;input id=up type=file aria-label=&quot;Frame upload&quot;&gt;"></iframe><iframe id="fnm" name="Named frame" title="" sandbox srcdoc="x"></iframe></div>'); true`);
+  await new Promise((r) => setTimeout(r, 400));
+  const s2 = (await run({ cmd: "snapshot" })).ok;
+  const fileNode = findNode(s2, "AXFileInput", "Frame upload");
+  check("a file input of a frame is listed under the frame", !!fileNode);
+  check("but it is not marked for an upload: files do not go into a frame", fileNode && (await run({ cmd: "file_mark", el: fileNode.id, count: 1, token: "0123456789abcdef0123456789abcdef" })).err === "unsupported");
+  const l2 = (await run({ cmd: "frames" })).ok;
+  check("an unentered frame with an empty title is called by its name", l2.frames.some((f) => f.title === "Named frame" && f.supported === false), JSON.stringify(l2.frames.map((f) => f.title)));
+  check("the answer carries the page's address, for the daemon to judge", l2.url === (await evaluate("location.href")));
+  await evaluate(`document.getElementById("frbox2").remove(); true`);
+
+  await evaluate(`document.body.insertAdjacentHTML('beforeend', '<div id="frbox3"><iframe id="outer" title="Outer" srcdoc="&lt;button&gt;outer button&lt;/button&gt;&lt;iframe title=&quot;Inner&quot; srcdoc=&quot;&lt;button&gt;inner button&lt;/button&gt;&quot;&gt;&lt;/iframe&gt;"></iframe></div>'); true`);
+  await new Promise((r) => setTimeout(r, 500));
+  const l3 = (await run({ cmd: "frames" })).ok;
+  const innerFrame = l3.frames.find((f) => f.title === "Inner");
+  check("a frame inside an entered frame is listed, with the reason it is not entered", !!innerFrame && innerFrame.supported === false && /inside a frame/.test(innerFrame.reason) && innerFrame.id === undefined, JSON.stringify(l3.frames));
+  check("and its content is not in the page's outline", !all((await run({ cmd: "snapshot" })).ok).some((x) => x.title === "inner button"));
+  await evaluate(`document.getElementById("frbox3").remove(); true`);
+
+  // a big frame has a share of the page and no more
+  await evaluate(`document.body.insertAdjacentHTML('beforeend', '<div id="frbox4"><iframe id="big" title="Big" srcdoc="${"".padEnd(0)}"></iframe><button id="after">After the big frame</button></div>'); true`);
+  await evaluate(`document.getElementById("big").srcdoc = Array.from({length: 1500}, (_, i) => "<button>b" + i + "</button>").join(""); true`);
+  await new Promise((r) => setTimeout(r, 600));
+  const s4 = (await run({ cmd: "snapshot" })).ok;
+  const bigNode = all(s4).find((x) => x.role === "AXGroup" && x.title === "frame Big");
+  const inBig = bigNode ? all(bigNode).filter((x) => x.role === "AXButton").length : 0;
+  check("a large frame is cut at its own share of the page", !!bigNode && inBig > 0 && inBig <= 500, String(inBig));
+  check("so the controls after it are still there", !!findNode(s4, "AXButton", "After the big frame"));
+  check("and the form says the page has more than it lists", (await run({ cmd: "form" })).ok.truncated === true);
+  await evaluate(`document.getElementById("frbox4").remove(); true`);
+
+  await evaluate(`document.body.insertAdjacentHTML('beforeend', '<div id="frbox5">' + Array.from({length: 104}, (_, i) => '<iframe title="F' + i + '" srcdoc="&lt;input aria-label=&quot;field ' + i + '&quot;&gt;"></iframe>').join("") + '</div>'); true`);
+  await new Promise((r) => setTimeout(r, 1500));
+  const f5 = (await run({ cmd: "form" })).ok;
+  check("at most 100 frames are entered, and the form says it is cut", f5.entered.length === 100 && f5.truncated === true, String(f5.entered.length));
+  check("every field listed is below a frame that was entered", f5.fields.filter((f) => /^field /.test(f.name)).every((f) => f5.entered.some((id) => f.id.startsWith(id + "."))) && f5.fields.filter((f) => /^field /.test(f.name)).length === 99, "the page has a frame of its own, which takes the first of the hundred");
+  const l5 = (await run({ cmd: "frames" })).ok;
+  check("the list stops at 100 frames and says there are more", l5.frames.length === 100 && l5.more === true, `${l5.frames.length} ${l5.more}`);
+  await evaluate(`document.getElementById("frbox5").remove(); true`);
 }
 
 // ---- size guard ----

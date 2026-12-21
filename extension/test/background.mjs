@@ -301,6 +301,15 @@ async function ask(b, msg) {
   r = await ask(b, { cmd: "page_errors", tab: t });
   check("at most 50 are kept, the newest, and the rest are counted", r.ok.entries.length === 50 && r.ok.entries.at(-1).text === "e69" && r.ok.dropped > 0, JSON.stringify(r.ok).slice(0, 200));
 
+  // the frames command goes to the page agent like the other page reads (it was once left off the list of page commands)
+  {
+    const was = b.pageAnswer;
+    b.pageAnswer = async (cmd) => ({ ok: { asked: cmd.cmd } });
+    const f = await ask(b, { cmd: "frames", tab: t, expect_url: "https://d.test/" });
+    check("frames is a page command: it reaches the page agent", f.ok?.asked === "frames", JSON.stringify(f));
+    b.pageAnswer = was;
+  }
+
   // dialogs
   b.emit("Page.javascriptDialogOpening", { type: "confirm", message: "Delete everything?", url: "https://d.test/" });
   r = await ask(b, { cmd: "page_state", tab: t });
@@ -331,6 +340,9 @@ async function ask(b, msg) {
   check("if the control Enter would press is not the one the daemon judged, nothing is sent", (await ask(b, { cmd: "trusted_key", tab: t, key: "Enter", expect_submit: "Cancel", expect_kind: "field" })).err === "conflict" && sentKeys().length === n0);
   r = await ask(b, { cmd: "trusted_key", tab: t, key: "Tab" });
   check("Tab is a raw key down and up, and says where focus went", r.ok?.moved === true && r.ok?.target === "AXTextField Email" && sentKeys().at(-2)[1].type === "rawKeyDown" && sentKeys().at(-2)[1].text === undefined, JSON.stringify(r));
+  b.pageAnswer = async () => ({ ok: { target: "AXGroup frame Pay", secret: false, submit: "", focused: true, kind: "frame" } });
+  const nInFrame = sentKeys().length;
+  check("Tab with focus inside a frame is refused and sends nothing: where it would go cannot be told", (await ask(b, { cmd: "trusted_key", tab: t, key: "Tab" })).err === "unsupported" && sentKeys().length === nInFrame);
   b.pageAnswer = async () => ({ ok: { target: "AXTextField Password", secret: true, submit: "", focused: true, kind: "field" } });
   const n1 = sentKeys().length;
   check("Backspace in a password field is refused and sends nothing", (await ask(b, { cmd: "trusted_key", tab: t, key: "Backspace" })).err === "unsupported" && sentKeys().length === n1);

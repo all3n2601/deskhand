@@ -2046,5 +2046,43 @@
     "paths"
    ]
   }
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "title": "List browser frames",
+   "readOnlyHint": true,
+   "openWorldHint": true,
+   "idempotentHint": true
+  },
+  "title": "List browser frames",
+  "name": "browser_frames",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "tab_id": {
+     "type": "integer",
+     "description": "tab_id of one of the agent's tabs, from browser_open_tab or browser_list_tabs"
+    },
+    "session_id": {
+     "minLength": 1,
+     "type": "string",
+     "description": "Stable task or thread ID. Pass the same value on every browser call for this task. Different IDs isolate tabs and cleanup within one MCP process. Omit for the default process session.",
+     "maxLength": 128
+    },
+    "browser": {
+     "type": "string",
+     "description": "Which browser to read: \"chrome\" (default) or \"zen\". Zen needs the Zen extension, has no agent tab group and takes tab_id values from browser_list_tabs with browser \"zen\".",
+     "enum": [
+      "chrome",
+      "zen"
+     ]
+    }
+   },
+   "required": [
+    "tab_id"
+   ]
+  },
+  "description": "x"
  }
 ]

@@ -48,8 +48,10 @@ const BROWSER_ELEMENT_AT_BYTES: usize = 673;
 const BROWSER_DEBUGGER_TOOLS_BYTES: usize = 2_025;
 /// `browser_upload_file` (its description and three arguments): measured 1,158 bytes as written, bound raised by exactly that.
 const BROWSER_UPLOAD_TOOL_BYTES: usize = 1_158;
+/// `browser_frames` (its description and one argument): measured 698 bytes as written, bound raised by exactly that.
+const BROWSER_FRAMES_TOOL_BYTES: usize = 698;
 // `type_secret` (r4.5) fit under the previous bound; with `ocr` the bound is the window and ocr additions only.
-const TOOL_LIST_BYTES_MAX: usize = 33_600 + WINDOW_TOOLS_BYTES + OCR_TOOL_BYTES + ZOOM_QUIT_TOOLS_BYTES + BROWSER_READ_TOOL_BYTES + BROWSER_FORM_TOOL_BYTES + SELECT_OPTIONS_BYTES + TYPE_TEXT_BROWSER_BYTES + BROWSER_RELEASE_TAB_BYTES + BROWSER_ELEMENT_AT_BYTES + BROWSER_DEBUGGER_TOOLS_BYTES + BROWSER_UPLOAD_TOOL_BYTES;
+const TOOL_LIST_BYTES_MAX: usize = 33_600 + WINDOW_TOOLS_BYTES + OCR_TOOL_BYTES + ZOOM_QUIT_TOOLS_BYTES + BROWSER_READ_TOOL_BYTES + BROWSER_FORM_TOOL_BYTES + SELECT_OPTIONS_BYTES + TYPE_TEXT_BROWSER_BYTES + BROWSER_RELEASE_TAB_BYTES + BROWSER_ELEMENT_AT_BYTES + BROWSER_DEBUGGER_TOOLS_BYTES + BROWSER_UPLOAD_TOOL_BYTES + BROWSER_FRAMES_TOOL_BYTES;
 /// Measured: the read below is 1,710 bytes in 55 lines (R2.9: short `eN` names, no `AX`, one space of indent and
 /// closed menus folded into their menu bar item; it was 2,245 bytes in 57 lines). The Finder-shaped read in
 /// `finder_read.rs` is the guard that compares with Munim's.

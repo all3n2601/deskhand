@@ -3,7 +3,7 @@
 //! value is dropped here too (whatever the extension sent), and a position is built only from a well-formed path.
 //! Pure functions over the extension's answer; nothing here touches the browser.
 use crate::pagetext::clean;
-use deskhand_core::{parse_path, FormField, FormOption};
+use deskhand_core::{parse_path, FormField, FormOption, FrameInfo};
 use serde_json::Value;
 
 /// The most fields, options per select, and characters of each text that are passed on.
@@ -76,6 +76,58 @@ pub fn fields(answer: &Value, tab_index: usize) -> (Vec<FormField>, bool) {
     let list = answer.get("fields").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let cut = flag(answer, "truncated") || list.len() > MAX_FIELDS;
     (list.iter().take(MAX_FIELDS).filter_map(|v| field(v, tab_index)).collect(), cut)
+}
+
+/// The nodes of the frames the page agent entered (`entered`), as ids in the tab at `tab_index`; only well-formed paths.
+pub fn frame_ids(answer: &Value, tab_index: usize) -> Vec<String> {
+    answer.get("entered").and_then(Value::as_array).map(|a| a.iter().take(MAX_FRAMES).filter_map(|v| {
+        let p = v.as_str()?;
+        parse_path(p)?;
+        Some(format!("{tab_index}.{p}"))
+    }).collect()).unwrap_or_default()
+}
+
+/// The most frames passed on, and the longest title, origin, path and reason.
+pub const MAX_FRAMES: usize = 100;
+const MAX_TITLE: usize = 120;
+const MAX_ADDRESS: usize = 200;
+
+/// An address from an origin and a path, or nothing: the origin must be a plain http(s) one (`scheme://host[:port]`) and the
+/// path must start with a slash. What the page agent read from a page is only ever such a pair.
+pub fn address(origin: &str, path: &str) -> String {
+    let o = clean(origin);
+    let p = clean(path);
+    let plain = |s: &str| s.len() <= MAX_ADDRESS && !s.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\'));
+    let host_ok = o.strip_prefix("https://").or_else(|| o.strip_prefix("http://")).is_some_and(|h| !h.is_empty() && !h.contains('/') && !h.contains('@'));
+    if host_ok && p.starts_with('/') && plain(&o) && plain(&p) { format!("{o}{p}") } else { String::new() }
+}
+
+/// The frames of the extension's answer (`frames`) for the tab at `tab_index`, at most `MAX_FRAMES`, and whether the page has
+/// more. A frame is listed as entered only if it has a well-formed id; one that is not entered keeps its address only if
+/// `allowed` says the policy lets it be shown (otherwise the reason says so and there is no host and no path).
+pub fn frames(answer: &Value, tab_index: usize, allowed: impl Fn(&str) -> bool) -> (Vec<FrameInfo>, bool) {
+    let list = answer.get("frames").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let more = flag(answer, "more") || list.len() > MAX_FRAMES;
+    let out = list.iter().take(MAX_FRAMES).map(|v| {
+        let title = text(v, "title", MAX_TITLE).unwrap_or_default();
+        let id = v.get("id").and_then(Value::as_str).filter(|p| parse_path(p).is_some()).map(|p| format!("{tab_index}.{p}"));
+        let addr = address(&text(v, "origin", MAX_ADDRESS).unwrap_or_default(), &text(v, "path", MAX_ADDRESS).unwrap_or_default());
+        let entered = flag(v, "supported") && id.is_some();
+        if entered {
+            // a frame the agent enters is of the page's own origin, already judged: its path alone is shown
+            let path = text(v, "path", MAX_ADDRESS).filter(|p| p.starts_with('/') || p == "(srcdoc)" || p == "about:blank").unwrap_or_default();
+            let origin = text(v, "origin", MAX_ADDRESS).filter(|o| !address(o, "/").is_empty()).unwrap_or_default();
+            return FrameInfo { id, title, origin, path, supported: true, reason: None };
+        }
+        let reason = text(v, "reason", 100).filter(|r| !r.is_empty()).unwrap_or_else(|| "not entered".into());
+        if addr.is_empty() || !allowed(&addr) {
+            let reason = if addr.is_empty() { reason } else { format!("{reason}; address hidden: site policy") };
+            return FrameInfo { id: None, title: if addr.is_empty() { title } else { String::new() }, origin: String::new(), path: String::new(), supported: false, reason: Some(reason) };
+        }
+        let (origin, path) = (text(v, "origin", MAX_ADDRESS).unwrap_or_default(), text(v, "path", MAX_ADDRESS).unwrap_or_default());
+        FrameInfo { id: None, title, origin, path, supported: false, reason: Some(reason) }
+    }).collect();
+    (out, more)
 }
 
 #[cfg(test)]
@@ -160,6 +212,62 @@ mod tests {
         assert!(!f[3].secret && f[3].value.as_deref() == Some("ok"), "a word that only contains pin is not a PIN");
         assert!(f[4].secret && f[4].options.is_empty());
         assert!(f[5..].iter().all(|x| x.secret && x.value.is_none()), "codes and cards by any of their common names");
+    }
+
+    #[test]
+    fn an_address_is_an_http_origin_and_a_path_and_nothing_else() {
+        assert_eq!(address("https://a.test", "/pay"), "https://a.test/pay");
+        assert_eq!(address("http://127.0.0.1:8080", "/"), "http://127.0.0.1:8080/");
+        for (o, p) in [("null", "/x"), ("file://", "/x"), ("javascript:alert(1)", "/x"), ("https://a.test/x", "/p"), ("https://u:p@a.test", "/p"), ("https://a.test", "p"), ("https://a.test", "/p?token=1"), ("https://a.test", "/p#f"), ("https://a.test", "/p q"), ("https://", "/p"), ("https://a.test", "/\\evil")] {
+            assert_eq!(address(o, p), "", "{o} {p}");
+        }
+    }
+
+    #[test]
+    fn frames_that_are_entered_have_ids_and_the_rest_have_reasons() {
+        let (f, more) = frames(&json!({"frames": [
+            {"id": "2", "supported": true, "title": "Payment", "origin": "https://a.test", "path": "(srcdoc)"},
+            {"id": "5", "supported": true, "title": "Pay", "origin": "https://a.test", "path": "/pay"},
+            {"supported": false, "reason": "sandboxed frame", "title": "Ad", "origin": "https://ads.test", "path": "/x"},
+            {"supported": true, "title": "no id: not entered", "origin": "https://a.test", "path": "/y"},
+            {"id": "../1", "supported": true, "title": "bad id"},
+        ]}), 3, |_| true);
+        assert!(!more);
+        assert_eq!((f[0].id.as_deref(), f[0].supported, f[0].path.as_str(), f[0].origin.as_str()), (Some("3.2"), true, "(srcdoc)", "https://a.test"));
+        assert_eq!((f[1].id.as_deref(), f[1].path.as_str()), (Some("3.5"), "/pay"));
+        assert_eq!((f[2].id.clone(), f[2].supported, f[2].reason.as_deref(), f[2].origin.as_str()), (None, false, Some("sandboxed frame"), "https://ads.test"));
+        assert!(!f[3].supported && f[3].id.is_none() && !f[4].supported, "an entered frame without a well-formed id is not entered");
+    }
+
+    #[test]
+    fn a_frame_on_a_forbidden_site_is_listed_without_its_address_or_title() {
+        let (f, _) = frames(&json!({"frames": [{"supported": false, "reason": "another origin", "title": "Your bank balance", "origin": "https://bank.test", "path": "/acct/42"}]}), 0, |a| !a.contains("bank.test"));
+        assert_eq!((f[0].origin.as_str(), f[0].path.as_str(), f[0].title.as_str()), ("", "", ""));
+        assert_eq!(f[0].reason.as_deref(), Some("another origin; address hidden: site policy"));
+    }
+
+    #[test]
+    fn what_a_frame_says_about_itself_is_cleaned_and_cut() {
+        let long = "x".repeat(500);
+        let (f, _) = frames(&json!({"frames": [{"supported": false, "title": format!("Pa\u{200b}y\nnow {long}"), "reason": "r".repeat(300), "origin": "https://a.test", "path": "/p?token=1"}]}), 0, |_| true);
+        assert!(f[0].title.starts_with("Pay now x") && f[0].title.chars().count() == 120, "{:?}", f[0].title);
+        assert_eq!(f[0].reason.as_ref().unwrap().chars().count(), 100);
+        assert_eq!((f[0].origin.as_str(), f[0].path.as_str()), ("", ""), "an address with a query is not one");
+    }
+
+    #[test]
+    fn more_frames_than_the_limit_says_so() {
+        let many: Vec<Value> = (0..150).map(|i| json!({"id": i.to_string(), "supported": true})).collect();
+        let (f, more) = frames(&json!({"frames": many}), 0, |_| true);
+        assert_eq!(f.len(), MAX_FRAMES);
+        assert!(more);
+        assert!(frames(&json!({"frames": [], "more": true}), 0, |_| true).1);
+    }
+
+    #[test]
+    fn the_entered_frames_are_ids_in_the_tab() {
+        assert_eq!(frame_ids(&json!({"entered": ["2", "3.1", "a", "../1", 7]}), 4), ["4.2", "4.3.1"]);
+        assert!(frame_ids(&json!({}), 0).is_empty());
     }
 
     #[test]

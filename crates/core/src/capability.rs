@@ -97,8 +97,12 @@ pub enum CapResult {
     /// One tab, after opening, selecting or navigating it.
     Tab(crate::TabInfo),
     /// The fields of the current tab's page (see `BrowserOp::FormSnapshot`). `truncated`: the page has more than
-    /// were listed. `frames`: embedded frames, which are not entered.
-    Form { title: String, url: String, fields: Vec<crate::FormField>, truncated: bool, frames: u32 },
+    /// were listed. `frames`: embedded frames that are not entered. `entered`: the nodes (as `read_tree` gives them) of the
+    /// frames that are: the fields below one are that frame's.
+    Form { title: String, url: String, fields: Vec<crate::FormField>, truncated: bool, frames: u32, entered: Vec<String> },
+    /// The page's frames (see `BrowserOp::Frames`); `more`: the page has more than were listed. `page` is where the page itself is
+    /// (origin and path, never a query), as the extension reports it, judged by the policy.
+    Frames { page: String, frames: Vec<crate::FrameInfo>, more: bool },
     /// The control under a point of the current tab's page (see `BrowserOp::ElementAt`): its id as `read_tree` gives it.
     Element { id: String, role: String, title: Option<String> },
     /// The debugger switch and the open dialog (see `BrowserOp::PageState`).
