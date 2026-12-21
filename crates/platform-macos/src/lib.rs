@@ -1242,11 +1242,15 @@ mod cgwin {
 
     /// Every on-screen window with the pid that owns it, front to back; `None` when the window server gave no list
     /// (so a caller can tell "no windows" from "could not look").
-    pub fn all_windows() -> Option<Vec<(i32, Win)>> {
+    pub fn all_windows() -> Option<Vec<(i32, Win)>> { windows(true) }
+
+    /// The windows the window server lists, on screen or not (`on_screen_only` false adds those of a hidden app, on another
+    /// Space or minimized), with the pid that owns each.
+    fn windows(on_screen_only: bool) -> Option<Vec<(i32, Win)>> {
         const ON_SCREEN_ONLY: u32 = 1;
         const EXCLUDE_DESKTOP: u32 = 1 << 4;
         // SAFETY: the call returns an owned CFArray of CFDictionary, or null.
-        let raw = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0) };
+        let raw = unsafe { CGWindowListCopyWindowInfo(if on_screen_only { ON_SCREEN_ONLY } else { 0 } | EXCLUDE_DESKTOP, 0) };
         if raw.is_null() { return None; }
         let arr = unsafe { core_foundation::array::CFArray::<*const c_void>::wrap_under_create_rule(raw as _) };
         let mut out = vec![];
@@ -1273,6 +1277,12 @@ mod cgwin {
     pub fn windows_of(pid: i32) -> Vec<Win> {
         all_windows().unwrap_or_default().into_iter().filter(|(p, _)| *p == pid).map(|(_, w)| w).collect()
     }
+
+    /// Windows owned by `pid` whether or not they are on screen: an app started in the background, hidden, or whose windows sit on
+    /// another Space has none on screen, but the window server can still photograph them by id.
+    pub fn windows_of_any(pid: i32) -> Vec<Win> {
+        windows(false).unwrap_or_default().into_iter().filter(|(p, _)| *p == pid).map(|(_, w)| w).collect()
+    }
 }
 
 /// A photograph of one window: the PNG, its size in pixels, the window it shows, and (for a zoom) which part of
@@ -1295,7 +1305,11 @@ fn capture_window_part(app: &str, max_side: Option<u32>, rect: Option<&deskhand_
     use std::process::{Command, Stdio};
     if !ax::screen_recording() { return Err(ErrorCode::PermissionDenied); }
     let pid = running_pid(app).ok_or(ErrorCode::NotFound)?;
-    let wins = cgwin::windows_of(pid);
+    // the windows on screen; an app with none there (hidden, started in the background, on another Space) is photographed by the
+    // window server all the same, so its windows are looked for again without the on-screen condition
+    let mut hidden = false;
+    let mut wins = cgwin::windows_of(pid);
+    if pick_window(&wins).is_none() { wins = cgwin::windows_of_any(pid); hidden = true; }
     let win = pick_window(&wins).ok_or(ErrorCode::NotFound)?.clone();
     if let Some(r) = rect { r.check_in_window(win.w, win.h).map_err(|_| ErrorCode::InvalidInput)?; }
     let max_side = deskhand_core::zoom::max_side(max_side);
@@ -1308,7 +1322,7 @@ fn capture_window_part(app: &str, max_side: Option<u32>, rect: Option<&deskhand_
         // the pixels-per-point of the picture is its size over the window's, so the window must be the size it was when the
         // picture was taken: read again now, and refused if it moved or resized meanwhile (a picture of a window in motion
         // has no scale that can be trusted)
-        let after = cgwin::windows_of(pid).into_iter().find(|w| w.id == win.id).ok_or(ErrorCode::Conflict)?;
+        let after = (if hidden { cgwin::windows_of_any(pid) } else { cgwin::windows_of(pid) }).into_iter().find(|w| w.id == win.id).ok_or(ErrorCode::Conflict)?;
         if !geometry_unchanged(&win, &after) { return Err(ErrorCode::Conflict); }
         let (w, h) = png_size(&std::fs::read(&path).map_err(|_| ErrorCode::Unavailable)?).ok_or(ErrorCode::Unavailable)?;
         // a zoom: the cut is worked out on the picture's real size (a point is `w / win.w` pixels), widened to whole pixels

@@ -55,7 +55,8 @@ pub fn serve_with<P: Platform + Send + 'static>(
     listener.set_nonblocking(true)?;
     let open = Arc::new(AtomicUsize::new(0));
     // Poll quickly while connections are arriving (a script makes several in a row) and slowly when idle.
-    let mut last_accept = Instant::now() - BUSY_FOR;
+    // `Instant` counts from boot on some systems, so a plain subtraction would panic in the first moments after one
+    let mut last_accept = Instant::now().checked_sub(BUSY_FOR).unwrap_or_else(Instant::now);
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok(stream) => {
