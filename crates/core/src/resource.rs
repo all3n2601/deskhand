@@ -148,8 +148,12 @@ pub fn resolve(raw: &str, home: &str, exists: impl Fn(&str) -> bool) -> Result<R
 
 /// Whether every `name=value` after the `?` of a mail link names a text header (the part before the `?` is the address).
 fn mailto_headers_are_text(rest: &str) -> bool {
-    let rest = rest.split('#').next().unwrap_or("");
-    let Some((_, query)) = rest.split_once('?') else { return true };
+    // a fragment is no part of a mail link, and a client may read it as more of the link: not accepted
+    if rest.contains('#') { return false; }
+    let (address, query) = match rest.split_once('?') { Some((a, q)) => (a, q), None => (rest, "") };
+    // an escaped `?`, `&` or `=` in the address would be read as a header by a client that decodes before it splits
+    if percent_decode(address).is_none_or(|a| a.contains(['?', '&', '=', '#'])) { return false; }
+    if query.is_empty() { return true; }
     query.split('&').filter(|f| !f.is_empty()).all(|field| {
         let name = field.split('=').next().unwrap_or("");
         percent_decode(name).is_some_and(|n| !n.contains('%') && matches!(n.to_ascii_lowercase().as_str(), "to" | "cc" | "bcc" | "subject" | "body"))
@@ -193,13 +197,12 @@ pub fn is_link_file(path: &str) -> bool { extension_of(path).is_some_and(|e| LIN
 /// Whether `path` is a page that a browser would run.
 pub fn is_page_file(path: &str) -> bool { extension_of(path).is_some_and(|e| PAGE_FILES.contains(&e.as_str())) }
 
-const BROWSERS: &[&str] = &["safari", "google chrome", "chrome", "chromium", "firefox", "arc", "brave browser", "brave", "microsoft edge", "edge", "opera", "vivaldi", "orion", "zen", "zen browser", "duckduckgo", "tor browser", "waterfox", "librewolf", "floorp", "sigmaos", "min", "ladybird"];
+/// Apps that show a page as text (an editor), by the name a person writes. Any other app may render it and run its scripts, so a page is
+/// opened only in these; this is an allow-list because a list of browsers is never complete.
+const TEXT_APPS: &[&str] = &["textedit", "visual studio code", "code", "xcode", "sublime text", "bbedit", "nova", "textmate", "coteditor", "zed", "cursor", "atom", "notepad", "notepad++", "gedit", "kate", "vim", "macvim", "emacs"];
 
-/// Whether `app` is a web browser (by the name a person writes, a best effort: the person's app policy is the real control).
-pub fn app_is_browser(app: &str) -> bool {
-    let k = app_key(app);
-    BROWSERS.iter().any(|b| k == *b || k.starts_with(&format!("{b} ")))
-}
+/// Whether `app` is one that shows a page as text and runs nothing in it.
+pub fn app_shows_pages_as_text(app: &str) -> bool { TEXT_APPS.contains(&app_key(app).as_str()) }
 
 /// Whether opening `path` with the default app would run it: by its kind, or because it is a program file (any execute bit).
 pub fn runs_when_opened(path: &str, is_executable_file: bool) -> bool {
@@ -259,7 +262,7 @@ mod tests {
         assert_eq!(resolve("HTTPS://A.test/x", "/Users/me", there), Ok(web("https://A.test/x", "a.test")));
         assert_eq!(resolve("MAILTO:a@b.test", "/Users/me", there), Ok(ResourceTarget::Mail { url: "mailto:a@b.test".into() }));
         assert!(resolve("mailto:a@b.test?subject=Hi%20there&body=x%26y&cc=c@d.test", "/Users/me", there).is_ok());
-        for attach in ["mailto:a@b.test?attach=/etc/passwd", "mailto:a@b.test?subject=x&Attachment=file:///etc/hosts", "mailto:a@b.test?%61ttach=/etc/hosts", "mailto:a@b.test?att%2561ch=/x", "mailto:a@b.test?x-extra=1", "mailto:a@b.test?subject=ok&%41TTACHMENT=/x"] {
+        for attach in ["mailto:a@b.test?attach=/etc/passwd", "mailto:a@b.test?subject=x&Attachment=file:///etc/hosts", "mailto:a@b.test?%61ttach=/etc/hosts", "mailto:a@b.test?att%2561ch=/x", "mailto:a@b.test?x-extra=1", "mailto:a@b.test?subject=ok&%41TTACHMENT=/x", "mailto:a@b.test#&attach=/x", "mailto:a@b.test?subject=x#&attach=/x", "mailto:a@b.test%3Fattach=/x", "mailto:a@b.test%26attach%3D/x"] {
             assert!(matches!(resolve(attach, "/Users/me", there), Err(Refusal::Invalid(_))), "{attach}");
         }
         assert!(matches!(resolve("~/x", "", there), Err(Refusal::Invalid(_))));
@@ -290,8 +293,8 @@ mod tests {
         for l in ["/ok/a.webloc", "/ok/a.INETLOC", "/ok/x.url", "/ok/x.fileloc"] { assert!(is_link_file(l), "{l}"); }
         for p in ["/ok/a.html", "/ok/b.SVG", "/ok/c.webarchive"] { assert!(is_page_file(p) && !is_link_file(p), "{p}"); }
         assert!(!is_page_file("/ok/notes.txt") && !is_link_file("/ok/notes.txt"));
-        for b in ["Safari", "Google Chrome", "google chrome.app", "Firefox", "Microsoft Edge", "Zen", "Brave Browser", "Arc"] { assert!(app_is_browser(b), "{b}"); }
-        for b in ["TextEdit", "Preview", "Visual Studio Code", "Archive Utility", "Mail", "Minecraft"] { assert!(!app_is_browser(b), "{b}"); }
+        for t in ["TextEdit", "textedit.app", "Visual Studio Code", "BBEdit"] { assert!(app_shows_pages_as_text(t), "{t}"); }
+        for t in ["Safari", "Google Chrome", "Firefox", "Some New Browser", "Preview", "Mail", "Finder"] { assert!(!app_shows_pages_as_text(t), "{t}"); }
     }
 
     #[test]

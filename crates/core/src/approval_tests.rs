@@ -1566,7 +1566,16 @@ fn a_program_is_never_started_through_the_default_app() {
     // An editor shows a page as text.
     let page = d.join("p.html");
     let link = d.join("l.inetloc");
-    for f in [&page, &link] { assert_eq!(e.capability(&open(&f.to_string_lossy(), Some("Safari"))).unwrap_err(), ErrorCode::PolicyBlocked, "{f:?}"); }
+    for f in [&page, &link] { for app in ["Safari", "Some New Browser"] { assert_eq!(e.capability(&open(&f.to_string_lossy(), Some(app))).unwrap_err(), ErrorCode::PolicyBlocked, "{f:?} {app}"); } }
+    #[cfg(unix)]
+    {
+        // a link called .txt that leads to a page is the page
+        let sneaky = d.join("sneaky.txt");
+        let _ = std::fs::remove_file(&sneaky);
+        std::os::unix::fs::symlink(&page, &sneaky).unwrap();
+        assert_eq!(e.capability(&open(&sneaky.to_string_lossy(), Some("Safari"))).unwrap_err(), ErrorCode::PolicyBlocked);
+        assert!(e.capability(&open(&sneaky.to_string_lossy(), Some("TextEdit"))).is_ok());
+    }
     assert_eq!(e.capability(&open(&link.to_string_lossy(), Some("TextEdit"))).unwrap_err(), ErrorCode::PolicyBlocked);
     assert!(e.capability(&open(&page.to_string_lossy(), Some("TextEdit"))).is_ok());
     #[cfg(unix)]
