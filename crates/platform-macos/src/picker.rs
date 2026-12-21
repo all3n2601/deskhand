@@ -430,6 +430,8 @@ mod tests {
         assert_eq!(selection_error(2), Some(ErrorCode::Conflict));
     }
 
+    // (file addresses are what macOS panels report; a Windows verbatim path has no such spelling, and nothing else uses this there)
+    #[cfg(unix)]
     #[test]
     fn a_selected_row_is_the_file_only_when_its_whole_url_is_the_file() {
         let dir = std::env::temp_dir().join(format!("dh-picker-{}", std::process::id()));
@@ -446,7 +448,6 @@ mod tests {
         assert!(!file_url_matches(&format!("https://a.test{enc}"), &real));
         assert!(!file_url_matches("file:///%00", &real) && !file_url_matches("file:///%zz", &real));
         // a link that leads to the file is not the file: it could be pointed elsewhere before Open is pressed
-        #[cfg(unix)]
         {
             let link = dir.join("link.txt");
             std::os::unix::fs::symlink(&f, &link).unwrap();
