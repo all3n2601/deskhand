@@ -420,9 +420,10 @@ mod ax {
             for (i, slot) in got.iter_mut().enumerate() { *slot = attr(el, FACT_ATTRS[i]); }
         }
         let text = |v: &Option<CFType>| v.as_ref().and_then(|v| v.downcast::<CFString>()).map(|s| s.to_string());
-        let children = got[5].as_ref().and_then(|v| v.downcast::<CFArray>()).map(|a| {
+        let mut children: Vec<CFType> = got[5].as_ref().and_then(|v| v.downcast::<CFArray>()).map(|a| {
             (0..a.len()).filter_map(|i| a.get(i).map(|p| unsafe { CFType::wrap_under_get_rule(*p) })).collect()
         }).unwrap_or_default();
+        if text(&got[0]).as_deref() == Some("AXApplication") { with_cold_window(el, &mut children); }
         Facts {
             role: text(&got[0]).unwrap_or_default(),
             subrole: text(&got[1]),
@@ -488,12 +489,25 @@ mod ax {
     }
 
     pub fn children(el: &CFType) -> Vec<CFType> {
-        let Some(a) = attr(el, "AXChildren").and_then(|v| v.downcast_into::<CFArray>()) else {
-            return vec![];
+        let mut kids: Vec<CFType> = match attr(el, "AXChildren").and_then(|v| v.downcast_into::<CFArray>()) {
+            Some(a) => (0..a.len()).filter_map(|i| a.get(i).map(|p| unsafe { CFType::wrap_under_get_rule(*p) })).collect(),
+            None => vec![],
         };
-        (0..a.len())
-            .filter_map(|i| a.get(i).map(|p| unsafe { CFType::wrap_under_get_rule(*p) }))
-            .collect()
+        if string_attr(el, "AXRole").as_deref() == Some("AXApplication") { with_cold_window(el, &mut kids); }
+        kids
+    }
+
+    /// An app that was started in the background and has never been in front can answer with its menu bar and no windows, in both
+    /// `AXChildren` and `AXWindows`, while it still names its `AXMainWindow`. That window is the app's one usable window, so it is
+    /// listed (once, after the other children, so every other child keeps its place).
+    pub fn with_cold_window(app: &CFType, kids: &mut Vec<CFType>) {
+        let has_window = kids.iter().any(|k| string_attr(k, "AXRole").as_deref() == Some("AXWindow"));
+        if has_window { return; }
+        let listed = attr(app, "AXWindows").and_then(|v| v.downcast_into::<CFArray>()).is_some_and(|a| !a.is_empty());
+        if listed { return; }
+        if let Some(main) = attr(app, "AXMainWindow") {
+            if string_attr(&main, "AXRole").as_deref() == Some("AXWindow") && !kids.contains(&main) { kids.push(main); }
+        }
     }
 
     pub fn press(el: &CFType) -> bool { perform(el, "AXPress") }
