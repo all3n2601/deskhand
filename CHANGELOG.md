@@ -6,6 +6,9 @@ No version has been tagged yet: every crate is still `0.0.1` and the wire protoc
 
 ## [Unreleased]
 
+### Changed
+- The release binary is built with thin LTO, one codegen unit and stripped symbols (`[profile.release]`): `deskhand` goes from 9.7 MB to 7.3 MB (about 25% smaller download) with the same start-up (5 ms) and read times, which are spent in accessibility calls. A panic in it names addresses, not functions; `cargo build --profile release-debug` keeps line tables and symbols for that.
+
 ### Fixed
 - `browser_screenshot` photographs a tab the agent opened without selecting it first. The extension opens the agent's tabs in a window of their own, opened without focus (the person's windows and tabs are never touched), and shows the one to photograph there. A tab of the person's that was taken over is still photographed only while it is showing (the engine never switches their tabs; the old server used Chrome's debugger for this, which the extension does not ask for). The tab list gains `showing` on the wire (additive). Headless Chrome for Testing 146 was driven end to end; a visible unfocused window was not tried (headed Chrome would not start in the test setup).
 - `--compat` browser tools with `return_state` read the page the action led to, not the one it left: the tab list now says which tab is still loading (`[loading]`, `TabInfo.loading`; the extension reports the browser's tab status) and the read waits for it, up to 8 s. Before, a click that navigated returned a snapshot of the old page.
