@@ -80,7 +80,7 @@ fn describe(name: &str) -> &'static str {
         "file_picker_choose" => "Choose a local file in, or cancel, a native Open panel found with file_picker_state (macOS). The file must be one the person allows files to come from (--upload-dirs; with none, nothing can be chosen: policy_blocked), never a key or a credential. The panel must show exactly that file selected before Open is pressed; the result says the panel closed, not that the app or page took the file: check that yourself. It never presses a page's own submit control, and it does not bring anything to the front.",
         "open_app" => "Open (launch) an app by its name, without bringing it forward unless activate is true, and make it the app the action tools work on. wait_for_window_ms waits for a window to appear.",
         "get_app_state" => "Read an app's accessibility tree as an outline in which elements carry ids like e12 that click, type_text, set_value, scroll, hover, select_text, edit_text and read_text accept. Use it instead of screenshot whenever you intend to act. Ids are session names for positions: read again after the UI changes. When an app exposes nothing, its picture is read with OCR (needs Screen Recording). Read-only; it does not change focus. Makes this the app the action tools work on.",
-        "click" => "Press an element by element_id from get_app_state (the accessibility press action; nothing is clicked with a pointer and focus is not taken), or click at x, y in the window of the app you last read (a real pointer click: the app must be in front). click_count 2 is a double click, which needs the pointer. Can trigger anything the person could.",
+        "click" => "Press an element by element_id from get_app_state (the accessibility press action; nothing is clicked with a pointer, and an element with no press action, such as a text field, is given keyboard focus instead and the answer says so), or click at x, y in the window of the app you last read (a real pointer click: the app must be in front). click_count 2 is a double click, which needs the pointer. Can trigger anything the person could.",
         "type_text" => "Type text into the app you last read as keystrokes; with element_id the element is focused first. The app's text fields can refuse it (password fields always do). Reads back are not guaranteed: check with get_app_state, or use set_value or edit_text for a verified change.",
         "press_key" => "Press one key, optionally with modifiers held (key 's', modifiers ['cmd']; or key 'return'). Goes to the app you last read. cmd shortcuts need the app in front; other keys can go to a background app. Shortcuts can close windows or delete content: confirm the target first.",
         "scroll" => "Scroll up, down, left or right by lines over element_id (the nearest scrollable area moves) or at x, y. The app must be in front. It only scrolls; nothing is clicked.",
@@ -249,6 +249,17 @@ fn displays<B: Backend>(b: &mut B) -> ToolResult {
     }
 }
 
+/// An element click: the accessibility press. An element with no press action (a text field or area, the usual thing to click) is given
+/// keyboard focus instead, which is what such a click is for; the old server clicked its centre with the pointer. Nothing is clicked with a
+/// pointer here, so the answer says what happened, and any other refusal is the press's own.
+fn press_or_focus<B: Backend>(b: &mut B, app: &str, id: &str) -> ToolResult {
+    let pressed = native(b, "press", json!({"app": app, "id": id}));
+    if !(pressed.is_error && pressed.text.starts_with("error: unsupported:")) { return pressed; }
+    let focused = native(b, "perform", json!({"app": app, "id": id, "verb": "focus"}));
+    if focused.is_error { return pressed; }
+    ToolResult::ok(format!("{} (this element has no press action, so it was given keyboard focus, which is what clicking a field is for; nothing was clicked with a pointer: pass x and y, with the app in front, for a real click)", focused.text.trim_end()))
+}
+
 fn unsupported(name: &str) -> ToolResult {
     ToolResult::err(format!(
         "error: unsupported: `{name}` is not provided by the deskhand engine in this mode (it was never part of the old server). Use the engine's own tools for what it has (run \
@@ -412,7 +423,7 @@ fn run<B: Backend>(b: &mut B, st: &mut CompatState, name: &str, a: &Value, depth
             let count = a.get("click_count").and_then(Value::as_u64).unwrap_or(1);
             let r = match (str_arg(a, "element_id"), num_arg(a, "x"), num_arg(a, "y")) {
                 (Some(_), Some(_), _) | (Some(_), _, Some(_)) => return bad("pass element_id or x and y, not both"),
-                (Some(id), _, _) if count <= 1 => native(b, "press", json!({"app": app, "id": id})),
+                (Some(id), _, _) if count <= 1 => press_or_focus(b, &app, id),
                 (Some(id), _, _) => native(b, "click_at", json!({"app": app, "id": id, "count": count.min(3)})),
                 (None, Some(x), Some(y)) => native(b, "click_at", json!({"app": app, "x": x, "y": y, "count": count.clamp(1, 3)})),
                 _ => return bad("give an element_id from get_app_state, or x and y"),
@@ -612,8 +623,8 @@ fn run<B: Backend>(b: &mut B, st: &mut CompatState, name: &str, a: &Value, depth
         }
         "wait" => {
             let secs = num_arg(a, "seconds").unwrap_or(1.0);
-            if !secs.is_finite() || secs < 0.0 {
-                return bad("seconds is a number from 0 to 30");
+            if !secs.is_finite() || secs <= 0.0 {
+                return bad("seconds is a number greater than 0 and at most 30");
             }
             let secs = secs.min(MAX_WAIT_SECS);
             std::thread::sleep(std::time::Duration::from_millis((secs * 1000.0) as u64));
@@ -1323,6 +1334,9 @@ fn run_steps<B: Backend>(b: &mut B, st: &mut CompatState, a: &Value, depth: usiz
         if let Some(missing) = required.iter().filter_map(Value::as_str).find(|k| args.get(*k).is_none_or(Value::is_null)) {
             return bad(format!("step {} {tool}: `{missing}` is required; nothing was run", i + 1));
         }
+        if tool == "wait" && num_arg(&args, "seconds").is_some_and(|s| !s.is_finite() || s <= 0.0) {
+            return bad(format!("step {} wait: seconds is a number greater than 0 and at most 30; nothing was run", i + 1));
+        }
         waits += match tool {
             "wait" => num_arg(&args, "seconds").unwrap_or(1.0).clamp(0.0, MAX_WAIT_SECS),
             "wait_for_state" => args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(5000).clamp(100, 30_000) as f64 / 1000.0,
@@ -1473,6 +1487,19 @@ mod tests {
     }
 
     #[test]
+    fn wait_takes_a_number_above_zero_and_a_batch_with_a_bad_wait_runs_nothing() {
+        let mut b = server();
+        for bad_seconds in [json!(0), json!(-1), json!(0.0)] {
+            let (err, text) = tool(&mut b, "wait", json!({"seconds": bad_seconds}));
+            assert!(err && text.contains("greater than 0"), "{bad_seconds}: {text}");
+        }
+        let (err, text) = tool(&mut b, "wait", json!({"seconds": 0.01}));
+        assert!(!err, "{text}");
+        let (err, text) = tool(&mut b, "run_steps", json!({"steps": [{"tool": "wait", "args": {"seconds": 0.01}}, {"tool": "wait", "args": {"seconds": 0}}]}));
+        assert!(err && text.contains("step 2 wait") && text.contains("nothing was run"), "{text}");
+    }
+
+    #[test]
     fn an_action_before_any_app_is_named_is_refused_and_asks_for_one() {
         let mut b = server();
         let (err, text) = tool(&mut b, "click", json!({"element_id": "e1"}));
@@ -1506,13 +1533,13 @@ mod tests {
     fn run_steps_checks_every_step_first_and_stops_at_the_first_failure() {
         let mut b = server();
         tool(&mut b, "get_app_state", json!({"app": "TextEdit"}));
-        let (err, text) = tool(&mut b, "run_steps", json!({"steps": [{"tool": "wait", "args": {"seconds": 0}}, {"tool": "definitely_not_a_tool", "args": {}}]}));
+        let (err, text) = tool(&mut b, "run_steps", json!({"steps": [{"tool": "wait", "args": {"seconds": 0.01}}, {"tool": "definitely_not_a_tool", "args": {}}]}));
         assert!(err && text.contains("step 2") && text.contains("not a tool this mode runs"), "{text}");
         let (err, text) = tool(&mut b, "run_steps", json!({"steps": [{"tool": "run_steps", "args": {}}]}));
         assert!(err, "{text}");
-        let (err, text) = tool(&mut b, "run_steps", json!({"steps": [{"tool": "wait", "args": {"seconds": 0}}, {"tool": "click", "args": {"element_id": "e999"}}, {"tool": "wait", "args": {"seconds": 0}}]}));
+        let (err, text) = tool(&mut b, "run_steps", json!({"steps": [{"tool": "wait", "args": {"seconds": 0.01}}, {"tool": "click", "args": {"element_id": "e999"}}, {"tool": "wait", "args": {"seconds": 0.01}}]}));
         assert!(err && text.contains("step 1 wait: ok") && text.contains("step 2 click: FAILED") && text.contains("did not run"), "{text}");
-        let (err, text) = tool(&mut b, "run_steps", json!({"steps": [{"tool": "wait", "args": {"seconds": 0}}], "return_state": true}));
+        let (err, text) = tool(&mut b, "run_steps", json!({"steps": [{"tool": "wait", "args": {"seconds": 0.01}}], "return_state": true}));
         assert!(!err && text.contains("step 1 wait: ok") && text.contains("TextEdit"), "{text}");
     }
 
@@ -1558,7 +1585,7 @@ mod tests {
     fn a_batch_is_checked_for_missing_arguments_and_for_how_long_it_would_wait_before_it_runs() {
         let mut b = server();
         tool(&mut b, "get_app_state", json!({"app": "TextEdit"}));
-        let (err, text) = tool(&mut b, "run_steps", json!({"steps": [{"tool": "wait", "args": {"seconds": 0}}, {"tool": "set_value", "args": {"element_id": "e4"}}]}));
+        let (err, text) = tool(&mut b, "run_steps", json!({"steps": [{"tool": "wait", "args": {"seconds": 0.01}}, {"tool": "set_value", "args": {"element_id": "e4"}}]}));
         assert!(err && text.contains("step 2") && text.contains("`value` is required") && text.contains("nothing was run"), "{text}");
         let waits: Vec<Value> = (0..3).map(|_| json!({"tool": "wait", "args": {"seconds": 30}})).collect();
         let (err, text) = tool(&mut b, "run_steps", json!({"steps": waits}));
