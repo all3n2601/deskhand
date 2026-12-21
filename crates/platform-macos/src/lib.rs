@@ -15,6 +15,7 @@ pub struct MacPlatform;
 // ---- wave4/ocr: text read from a window picture with Vision ----
 #[cfg(target_os = "macos")]
 mod ocr;
+pub mod indicator;
 // ---- end wave4/ocr ----
 // native Open panels: `file_picker_state` and `file_picker_choose`
 mod picker;
@@ -1241,6 +1242,7 @@ mod cgwin {
             // SAFETY: each element of the array is a CFDictionary that the array keeps alive.
             let d = unsafe { CFDictionary::<CFString, CFType>::wrap_under_get_rule(*item as CFDictionaryRef) };
             let (Some(pid), Some(bounds)) = (num(&d, "kCGWindowOwnerPID"), d.find(CFString::new("kCGWindowBounds"))) else { continue };
+            if crate::indicator::is_helper_window(pid as i32) { continue; } // the activity pill takes no clicks: it is never what one lands on
             // SAFETY: kCGWindowBounds is a CFDictionary of numbers.
             let b = unsafe { CFDictionary::<CFString, CFType>::wrap_under_get_rule(bounds.as_CFTypeRef() as CFDictionaryRef) };
             out.push(super::StackWin {

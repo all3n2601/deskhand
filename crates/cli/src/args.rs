@@ -153,6 +153,8 @@ pub struct Cli {
     /// Bring the previous app back after an action pulls another to the front (see `restores`).
     pub restore_focus: bool,
     pub no_restore_focus: bool,
+    /// `mcp` / `daemon`: do not show the on-screen sign that an app is being used (macOS; see `shows_indicator`).
+    pub no_indicator: bool,
     /// `mcp --legacy-names`: speak deskhand-mcp's tool names for the tools the engine can honour.
     pub legacy_names: bool,
     /// `mcp --compat`: speak deskhand-mcp's tool names and shapes for everything the engine can do under them.
@@ -237,6 +239,14 @@ impl Cli {
     /// Whether a focus steal is undone. Long-lived servers default to yes; they are the ones that outlive an action.
     pub fn restores(&self) -> bool {
         self.restore_focus || (matches!(self.command, Command::Mcp | Command::Daemon) && !self.no_restore_focus)
+    }
+
+    /// Whether the on-screen sign that an app is being used is shown: macOS, a long-lived server (`mcp`, `daemon`) that drives real apps
+    /// (not `--fake`), unless `--no-indicator` or `DESKHAND_NO_INDICATOR` is set.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn shows_indicator(&self) -> bool {
+        cfg!(target_os = "macos") && matches!(self.command, Command::Mcp | Command::Daemon) && !self.fake && !self.no_indicator
+            && std::env::var_os("DESKHAND_NO_INDICATOR").is_none()
     }
 
     /// Whether the engine re-finds the element an id meant if the UI moved. Long-lived servers
@@ -397,6 +407,7 @@ OPTIONS:
                    (off by default: it adds N ms to every press, and no late steal has been seen yet)
   --full           `tree`: show closed menus, elements scrolled out of view and every line, not the compact view
   --fake           use the in-memory fake backend (tests and demos; no real apps are touched)
+  --no-indicator   mcp/daemon: no on-screen pill saying which app is being used (macOS; also DESKHAND_NO_INDICATOR=1)
   --fake           in-memory fake backend; touches no real apps (tests, demos)
 
 The daemon owns the policy: pass --allow/--deny to `deskhand daemon`, not to
@@ -457,6 +468,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut focus_settle_ms = 0u64;
     let mut restore_focus = false;
     let mut no_restore_focus = false;
+    let mut no_indicator = false;
     let mut clipboard = deskhand_core::ClipboardMode::Off;
     let mut legacy_names = false;
     let mut compat = false;
@@ -583,6 +595,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             // ---- end r4.5 secrets ----
             "--restore-focus" => restore_focus = true,
             "--no-restore-focus" => no_restore_focus = true,
+            "--no-indicator" => no_indicator = true,
             "--focus-settle-ms" => focus_settle_ms = it.next().ok_or("--focus-settle-ms needs a value")?.parse().map_err(|_| "--focus-settle-ms needs a number of milliseconds")?,
             "--legacy-names" => legacy_names = true,
             "--compat" => compat = true,
@@ -897,7 +910,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, schedule_dir, trigger_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, upload_dirs, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, legacy_names, compat, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, schedule_dir, trigger_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, upload_dirs, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, no_indicator, legacy_names, compat, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty() || !cli.ask.is_empty() || cli.policy_file.is_some() || cli.approval_ttl_ms.is_some()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny/--ask/--policy-file to `deskhand daemon`".into());
     }
@@ -1343,6 +1356,10 @@ mod tests {
         assert!(p("mcp").unwrap().restores());
         assert!(p("daemon").unwrap().restores());
         assert!(!p("mcp --no-restore-focus").unwrap().restores());
+        assert!(p("mcp --no-indicator").unwrap().no_indicator);
+        assert!(!p("mcp --fake").unwrap().shows_indicator(), "a fake backend drives no app");
+        assert!(!p("mcp --no-indicator").unwrap().shows_indicator());
+        assert!(!p("tree TextEdit").unwrap().shows_indicator(), "one-shot commands are over before it could be read");
         assert!(!p("tree X").unwrap().restores());
         assert!(p("press X 0 --restore-focus").unwrap().restores());
     }
