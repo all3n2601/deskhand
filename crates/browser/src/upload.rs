@@ -52,6 +52,19 @@ fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).and_then(|p| p.canonicalize().ok())
 }
 
+/// Every home folder a person might mean: the environment's, and the one the account database gives when it is not set.
+#[cfg(unix)]
+fn homes() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = home().into_iter().collect();
+    // `id -P` is not portable; `~` through the shell's own lookup is: ask for the passwd entry of the current user
+    if let Ok(out) = std::process::Command::new("sh").args(["-c", "cd ~ 2>/dev/null && pwd -P"]).env_remove("HOME").output() {
+        if let Some(p) = String::from_utf8_lossy(&out.stdout).lines().next().map(PathBuf::from).filter(|p| p.is_absolute()) { if !v.contains(&p) { v.push(p); } }
+    }
+    v
+}
+#[cfg(not(unix))]
+fn homes() -> Vec<PathBuf> { home().into_iter().collect() }
+
 /// A path as the browser should be given it: on Windows `canonicalize` adds the `\\?\` prefix, which a browser does not take.
 fn plain(p: PathBuf) -> PathBuf {
     #[cfg(windows)]
@@ -68,7 +81,7 @@ impl UploadPolicy {
     /// is everything (the root, the home folder itself, the folder that holds the homes) is an error, not a quiet
     /// narrowing.
     pub fn new(dirs: &[String]) -> Result<Self, String> {
-        let home = home();
+        let homes = homes();
         let mut out: Vec<PathBuf> = vec![];
         for d in dirs {
             let raw = Path::new(d);
@@ -76,10 +89,11 @@ impl UploadPolicy {
             let c = plain(raw.canonicalize().map_err(|e| format!("--upload-dirs: cannot use `{d}`: {e}"))?);
             if !c.is_dir() { return Err(format!("--upload-dirs: `{d}` is not a folder")); }
             let depth = c.components().filter(|x| matches!(x, Component::Normal(_))).count();
-            if depth == 0 || home.as_ref().is_some_and(|h| *h == c || h.starts_with(&c)) {
+            if depth == 0 || homes.iter().any(|h| *h == c || h.starts_with(&c)) {
                 return Err(format!("--upload-dirs: `{d}` is too broad (the root, a home folder or the folder above it): name a folder inside it, such as one only for files the agent may attach"));
             }
             if sensitive(&c) { return Err(format!("--upload-dirs: `{d}` holds keys or credentials: name another folder")); }
+            if system_folder(&c) { return Err(format!("--upload-dirs: `{d}` is a system folder or one every program shares: name a folder only for files the agent may attach")); }
             if !out.contains(&c) { out.push(c); }
         }
         Ok(Self { dirs: out })
@@ -124,17 +138,27 @@ impl UploadPolicy {
         if sensitive(&c) { return Err(Refusal::Sensitive); }
         let meta = std::fs::metadata(&c).map_err(|_| Refusal::NotUploadable)?;
         if !meta.is_file() || meta.len() > MAX_FILE_BYTES { return Err(Refusal::NotUploadable); }
+        // a second name for the same file (a hard link) leads to whatever it was made from: a file with one name only
+        #[cfg(unix)]
+        { use std::os::unix::fs::MetadataExt; if meta.nlink() > 1 { return Err(Refusal::NotUploadable); } }
         std::fs::File::open(&c).map_err(|_| Refusal::NotUploadable)?; // readable by this user
         Ok(c)
     }
 }
 
+/// System folders, and the shared scratch folders every program writes in: never a place to take files from whole.
+fn system_folder(p: &Path) -> bool {
+    const WHOLE: &[&str] = &["/etc", "/private/etc", "/usr", "/bin", "/sbin", "/System", "/Library", "/dev", "/proc", "/sys", "/root", "/boot", "/Applications"];
+    const EXACT: &[&str] = &["/var", "/private", "/private/var", "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/Users", "/home", "/opt", "/Volumes"];
+    WHOLE.iter().any(|w| p.starts_with(w)) || EXACT.iter().any(|e| p == Path::new(e))
+}
+
 /// Folders and files that hold keys, tokens, histories or a browser's own data, wherever they are. Compared without regard
 /// to case (a case-insensitive disk would let `.SSH` through otherwise).
 fn sensitive(p: &Path) -> bool {
-    const DIRS: &[&str] = &[".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".gcloud", ".config", ".password-store", ".git", "keychains", ".mozilla", ".pki"];
-    const FILES: &[&str] = &[".env", ".netrc", ".npmrc", ".pypirc", ".git-credentials", ".bash_history", ".zsh_history", ".psql_history", ".python_history", "credentials", "credentials.json", "token.json", "secrets.json", "login data", "cookies", "cookies.sqlite", "key4.db", "logins.json", "authorized_keys", "known_hosts"];
-    const EXTS: &[&str] = &["pem", "key", "p12", "pfx", "keychain", "keychain-db", "kdbx", "kdb", "ppk", "jks", "pkcs12", "crt", "cer", "asc", "gpg", "pgp", "ovpn"];
+    const DIRS: &[&str] = &[".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".gcloud", ".config", ".password-store", ".git", "keychains", ".mozilla", ".pki", ".terraform"];
+    const FILES: &[&str] = &[".env", ".netrc", ".npmrc", ".pypirc", ".git-credentials", ".bash_history", ".zsh_history", ".psql_history", ".python_history", "credentials", "credentials.json", "token.json", "secrets.json", "login data", "cookies", "cookies.sqlite", "key4.db", "logins.json", "authorized_keys", "known_hosts", ".pgpass", ".my.cnf", ".vault-token", ".s3cfg", ".boto", ".htpasswd", "htpasswd", "master.passwd", "web data", "history", "terraform.tfstate"];
+    const EXTS: &[&str] = &["pem", "key", "p12", "pfx", "keychain", "keychain-db", "kdbx", "kdb", "ppk", "jks", "pkcs12", "crt", "cer", "asc", "gpg", "pgp", "ovpn", "p8", "keystore", "tfstate", "tfvars"];
     let parts: Vec<String> = p.components().filter_map(|c| match c { Component::Normal(s) => Some(s.to_string_lossy().to_lowercase()), _ => None }).collect();
     let Some((name, dirs)) = parts.split_last() else { return false };
     if dirs.iter().any(|d| DIRS.contains(&d.as_str())) || DIRS.contains(&name.as_str()) { return true; }
@@ -255,6 +279,38 @@ mod tests {
         let a = scratch("file-not-dir");
         fs::write(a.join("f"), "x").unwrap();
         assert!(UploadPolicy::new(&[s(&a.join("f"))]).unwrap_err().contains("not a folder"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_with_a_second_name_is_refused() {
+        let (a, b) = (scratch("hard-in"), scratch("hard-out"));
+        fs::write(b.join("secret.txt"), "x").unwrap();
+        fs::hard_link(b.join("secret.txt"), a.join("innocent.txt")).unwrap();
+        fs::write(a.join("plain.txt"), "x").unwrap();
+        let p = UploadPolicy::new(&[s(&a)]).unwrap();
+        assert_eq!(p.check_all(&[s(&a.join("innocent.txt"))]), Err(Refusal::NotUploadable), "a hard link to a file from elsewhere");
+        assert!(p.check_all(&[s(&a.join("plain.txt"))]).is_ok());
+    }
+
+    #[test]
+    fn more_kinds_of_secrets_and_a_dir_in_any_case_are_refused() {
+        let a = scratch("sens2");
+        fs::create_dir_all(a.join(".SSH")).unwrap();
+        fs::write(a.join(".SSH").join("notes.txt"), "x").unwrap();
+        for f in ["AuthKey.p8", "app.keystore", "terraform.tfstate", "prod.tfvars", ".pgpass", ".vault-token", "Web Data"] { fs::write(a.join(f), "x").unwrap(); }
+        let p = UploadPolicy::new(&[s(&a)]).unwrap();
+        for f in [".SSH/notes.txt", "AuthKey.p8", "app.keystore", "terraform.tfstate", "prod.tfvars", ".pgpass", ".vault-token", "Web Data"] {
+            assert_eq!(p.check_all(&[s(&a.join(f))]), Err(Refusal::Sensitive), "{f}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_and_shared_folders_are_refused_as_upload_folders() {
+        for d in ["/etc", "/usr/bin", "/tmp", "/var", "/private/tmp", "/System"] {
+            if Path::new(d).exists() { assert!(UploadPolicy::new(&[d.to_string()]).is_err(), "{d}"); }
+        }
     }
 
     #[test]

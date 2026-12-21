@@ -337,7 +337,7 @@ fn trusted_key(conn: &Conn, tab: &Tab, name: &str) -> Result<Option<Outcome>, Er
         // the form's default button) and the field's own label. Where it cannot (inside a frame, in a text area or rich editor with
         // no form button, on a control with no name) it is refused, and the agent presses the button it means with a click, which
         // the engine judges like any press.
-        let unknown = kind == "frame" || (matches!(kind.as_str(), "button" | "multiline") && submit.is_empty());
+        let unknown = matches!(kind.as_str(), "frame" | "file") || (matches!(kind.as_str(), "button" | "multiline") && submit.is_empty());
         if unknown { return Err(ErrorCode::Unsupported); }
         if risky_label(&submit).is_some() || risky_label(&field).is_some() { return Err(ErrorCode::RiskyBlocked); }
     }
@@ -511,9 +511,13 @@ fn upload_file(conn: &Conn, session: &str, id: &str, paths: &[String]) -> Result
     let changes = r.get("change").and_then(Value::as_u64).unwrap_or(0);
     let cleared = r.get("cleared").and_then(Value::as_bool) == Some(true);
     // what the field holds is what was chosen (names and sizes), and the page did not empty it again
-    if got != want || cleared { return Err(ErrorCode::VerifyFailed); }
+    if got != want || cleared {
+        // what the field holds is not what was judged (the browser read another file, or the page swapped it): take it out again
+        let _ = conn.call(json!({"cmd": "upload", "clear": true, "tab": tab.tab, "el": el, "files": [], "expect_url": tab.url}));
+        return Err(ErrorCode::VerifyFailed);
+    }
     let names = want.iter().map(|(n, _)| quote(&pagetext::clean(n))).collect::<Vec<_>>().join(", ");
-    Ok(CapResult::Done { summary: format!("selected {} in {id}: {names}; the field holds them ({changes} change event{}); nothing was sent: the page's own upload or submit control does that", if want.len() == 1 { "1 file".to_string() } else { format!("{} files", want.len()) }, if changes == 1 { "" } else { "s" }), verified: true })
+    Ok(CapResult::Done { summary: format!("selected {} in {id}: {names}; the field holds them ({changes} change event{}); the page was told and may already be reading or sending them: its own upload or submit control may do that too", if want.len() == 1 { "1 file".to_string() } else { format!("{} files", want.len()) }, if changes == 1 { "" } else { "s" }), verified: true })
 }
 
 /// The tab the debugger tools work on: one the agent chose (never the person's own tab by default), at an address the policy allows.

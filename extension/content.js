@@ -320,6 +320,8 @@
   function click(id) {
     const el = live(id);
     if (!el) return { err: "not_found" };
+    // a click on a file input opens the system's file picker, which this does not govern: browser_upload_file is the way in
+    if (el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "file") return { err: "unsupported" };
     const was = document.activeElement;
     el.click();
     if (document.activeElement === was) focusField(el); // unless the page's own handler moved focus (a picker, a dialog)
@@ -570,6 +572,8 @@
     let submit = "";
     if (["IFRAME", "FRAME", "OBJECT", "EMBED"].includes(el.tagName)) {
       kind = "frame";
+    } else if (inputType === "file") {
+      kind = "file"; // Enter opens the system's file picker: not a key this sends
     } else if (el.tagName === "TEXTAREA" || isEditable(el)) {
       kind = "multiline";
       if (el.form) { const b = defaultButton(el.form); if (b) submit = nameOf(b) || clean(b.textContent); }
@@ -768,8 +772,9 @@
 
   // ---- file inputs (browser_upload_file) ------------------------------------------------------------
   // A page script cannot set a file input's files, so the extension's debugger does it (see background.js). This marks the
-  // input for it for a moment with an attribute only the debugger looks for, counts the events the page gets, and reads back
-  // what the input holds (names and sizes, never paths).
+  // input for it, counts the events the page gets, and reads back what the input holds (names and sizes, never paths). The
+  // debugger asks for the element by `fileTarget`, from this world: nothing is written into the page, where its script could
+  // see a mark and move it to another input.
   let upload = null; // { el, count of events, how to stop listening }
   function endUpload() {
     if (!upload) return null;
@@ -777,7 +782,6 @@
     upload = null;
     u.el.removeEventListener("change", u.on, true);
     u.el.removeEventListener("input", u.on, true);
-    u.el.removeAttribute("data-deskhand-upload");
     return u;
   }
   function fileMark(id, count, token) {
@@ -788,14 +792,15 @@
     if (el.matches(":disabled") || el.hasAttribute("webkitdirectory") || el.hasAttribute("directory")) return { err: "unsupported" }; // a folder picker is another thing
     if (count > 1 && !el.multiple) return { err: "invalid_input" };
     endUpload();
-    const u = { el, change: 0, input: 0, on: null };
+    const u = { el, token, change: 0, input: 0, on: null };
     u.on = (e) => { if (e.type === "change") u.change++; else u.input++; };
     el.addEventListener("change", u.on, true);
     el.addEventListener("input", u.on, true);
-    el.setAttribute("data-deskhand-upload", token);
     upload = u;
     return { ok: { multiple: el.multiple } };
   }
+  // the element a marked upload is for, to the debugger and only if it holds the token it was given
+  const fileTarget = (token) => (upload && upload.token === token && upload.el.isConnected ? upload.el : null);
   function fileDone() {
     const u = endUpload();
     if (!u) return { err: "not_found" };
@@ -804,6 +809,7 @@
   }
 
   globalThis.__deskhand = {
+    fileTarget,
     run(cmd) {
       // Act only on the page the daemon checked: if the address moved since, refuse.
       if (typeof cmd.expect_url === "string" && cmd.expect_url !== location.href) return { err: "not_found" };

@@ -64,7 +64,7 @@ pub enum BrowserOp {
     /// (the lease, the budget and a user stop apply), though it changes nothing in the page.
     PageErrors,
     /// Put local files in the file input `id` (a node of the current agent tab, as `read_tree` gives it) the way choosing them in
-    /// the browser's file picker would, without opening it. It selects: it never submits or sends. Which files may go is the
+    /// the browser's file picker would, without opening it. It does not press the page's own submit control, but the page's handlers run as the files are chosen and may read or send them at once. Which files may go is the
     /// daemon's policy (`--upload-dirs`: none by default), never the page's or the model's; needs the debugger switch.
     UploadFile { id: String, paths: Vec<String> },
 }

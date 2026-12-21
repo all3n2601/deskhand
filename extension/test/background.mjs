@@ -47,7 +47,7 @@ function makeBrowser() {
     }, 5);
   };
   const chrome = {
-    runtime: { connectNative: () => port, getManifest: () => ({ version: "0.1.0" }), lastError: null, onMessage: { addListener() {} } },
+    runtime: { id: "fakeextid", connectNative: () => port, getManifest: () => ({ version: "0.1.0" }), lastError: null, onMessage: { addListener() {} } },
     tabs: {
       query: async () => [...tabs.values()],
       get: async (id) => { if (!tabs.has(id)) throw new Error("No tab with id: " + id); return { ...tabs.get(id) }; },
@@ -74,8 +74,7 @@ function makeBrowser() {
         b.dbgLog.push([method, params, tabId]);
         if (method === "Input.dispatchKeyEvent" && b.keyOpensDialog && params.type !== "keyUp") { b.emit("Page.javascriptDialogOpening", { type: "confirm", message: "Really?" }, tabId); await new Promise((res) => (b.releaseKey = res)); } // not answered until the dialog is
         if (method === "Page.handleJavaScriptDialog") { b.emit("Page.javascriptDialogClosed", {}, tabId); b.releaseKey?.(); }
-        if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
-        if (method === "DOM.querySelector") return { nodeId: b.noInput ? 0 : 7 };
+        if (method === "Runtime.evaluate" && params.contextId !== undefined) { if (b.noInput || params.contextId !== 5) return { result: { type: "object", subtype: "null", value: null } }; return { result: { type: "object", objectId: "obj-7" } }; }
         if (method === "DOM.setFileInputFiles") {
           if (b.setFilesFails) throw new Error("Not a file input");
           if (b.uploadOpensDialog) { b.emit("Page.javascriptDialogOpening", { type: "alert", message: "got it" }, tabId); await new Promise((res) => (b.releaseKey = res)); }
@@ -347,13 +346,18 @@ async function ask(b, msg) {
   const seen = [];
   const files = ["/srv/up/cv.pdf", "/srv/up/pic.png"];
   b.pageAnswer = async (c) => { seen.push(c); return c.cmd === "file_mark" ? { ok: { multiple: true } } : c.cmd === "file_done" ? { ok: { files: [{ name: "cv.pdf", size: 9 }], change: 1, input: 1, cleared: false } } : { ok: {} }; };
-  const calls = () => b.dbgLog.filter((l) => l[0].startsWith("DOM."));
+  b.emit("Runtime.executionContextCreated", { context: { id: 9, origin: "https://page.test", name: "" } }, t); // the page's own world: never asked
+  b.emit("Runtime.executionContextCreated", { context: { id: 5, origin: "chrome-extension://fakeextid", name: "" } }, t);
+  const calls = () => b.dbgLog.filter((l) => l[0] === "Runtime.evaluate" || l[0].startsWith("DOM."));
   r = await ask(b, { cmd: "upload", tab: t, el: "3.1", files, expect_url: "https://d.test/" });
   const mark = seen.find((c) => c.cmd === "file_mark");
   check("files are set through the debugger on the input the page agent marked, then read back", r.ok?.files?.[0]?.name === "cv.pdf" && r.ok.change === 1
     && mark?.el === "3.1" && mark.count === 2 && /^[0-9a-f-]{36}$/.test(mark.token) && seen.at(-1).cmd === "file_done"
-    && calls().map((l) => l[0]).join() === "DOM.getDocument,DOM.querySelector,DOM.setFileInputFiles"
-    && calls()[1][1].selector === `[data-deskhand-upload="${mark.token}"]` && calls()[2][1].nodeId === 7 && JSON.stringify(calls()[2][1].files) === JSON.stringify(files), JSON.stringify(r) + JSON.stringify(calls()));
+    && calls().map((l) => l[0]).join() === "Runtime.evaluate,DOM.setFileInputFiles"
+    && calls()[0][1].contextId === 5 && calls()[0][1].expression.includes(mark.token) && calls()[1][1].objectId === "obj-7" && JSON.stringify(calls()[1][1].files) === JSON.stringify(files)
+    && !calls().some((l) => l[1]?.contextId === 9), JSON.stringify(r) + JSON.stringify(calls()));
+  r = await ask(b, { cmd: "upload", tab: t, el: "3.1", files: [], clear: true });
+  check("an upload can be undone: the same input is emptied", r.ok !== undefined && calls().at(-1)[0] === "DOM.setFileInputFiles" && calls().at(-1)[1].files.length === 0, JSON.stringify(r));
   const bad = [["no files", []], ["too many", Array.from({ length: 21 }, (_, i) => `/srv/up/f${i}`)], ["a number", [5]], ["an empty path", [""]], ["a huge path", ["/" + "a".repeat(5000)]]];
   seen.length = 0; b.dbgLog.length = 0;
   const refused = [];
@@ -366,7 +370,7 @@ async function ask(b, msg) {
   check("an input the page agent will not mark (disabled, a folder picker, not a file input) is refused and the debugger is not used", (await ask(b, { cmd: "upload", tab: t, el: "3.1", files })).err === "unsupported" && calls().length === 0 && !seen.some((c) => c.cmd === "file_done"));
   b.pageAnswer = async (c) => { seen.push(c); return c.cmd === "file_mark" ? { ok: { multiple: true } } : { ok: { files: [], change: 0, input: 0, cleared: true } }; };
   b.noInput = true; seen.length = 0;
-  check("if the debugger cannot find the marked input the mark is still taken off", (await ask(b, { cmd: "upload", tab: t, el: "3.1", files })).err === "not_found" && seen.at(-1).cmd === "file_done" && !calls().some((l) => l[0] === "DOM.setFileInputFiles"));
+  check("if the page agent's world has no such input the mark is still taken off", (await ask(b, { cmd: "upload", tab: t, el: "3.1", files })).err === "not_found" && seen.at(-1).cmd === "file_done" && !calls().some((l) => l[0] === "DOM.setFileInputFiles"));
   b.noInput = false; b.setFilesFails = true; seen.length = 0;
   check("if the browser refuses the files the mark is still taken off", (await ask(b, { cmd: "upload", tab: t, el: "3.1", files })).err === "unsupported" && seen.at(-1).cmd === "file_done");
   b.setFilesFails = false; b.uploadOpensDialog = true; seen.length = 0;

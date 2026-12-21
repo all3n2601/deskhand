@@ -1432,7 +1432,7 @@ fn a_file_in_an_allowed_folder_is_chosen_read_back_and_nothing_is_submitted() {
     match upload(&s, &[&ok.join("cv.pdf")]).unwrap() {
         CapResult::Done { summary, verified } => {
             assert!(verified);
-            assert!(summary.contains("\"cv.pdf\"") && summary.contains("1 change event") && summary.contains("nothing was sent"), "{summary}");
+            assert!(summary.contains("\"cv.pdf\"") && summary.contains("1 change event") && summary.contains("may already be reading or sending"), "{summary}");
             assert!(!summary.contains(&*ok.to_string_lossy()), "the summary names files, not where they are: {summary}");
         }
         o => panic!("{o:?}"),
@@ -1485,6 +1485,8 @@ fn a_field_that_does_not_end_up_holding_the_files_is_verify_failed() {
     let (s, ok, _) = uploading("upload-verify");
     *s.br.upload_reply.lock().unwrap() = Some(json!({"files": [], "cleared": true})); // the page emptied it again
     assert_eq!(upload(&s, &[&ok.join("cv.pdf")]).unwrap_err(), ErrorCode::VerifyFailed);
+    let cleared = s.br.cmds("upload");
+    assert_eq!((cleared.len(), cleared[1]["clear"].as_bool(), cleared[1]["files"].as_array().map(Vec::len)), (2, Some(true), Some(0)), "a field that holds the wrong thing is emptied again");
     *s.br.upload_reply.lock().unwrap() = Some(json!({"files": [{"name": "other.pdf", "size": 9}]})); // another file
     assert_eq!(upload(&s, &[&ok.join("cv.pdf")]).unwrap_err(), ErrorCode::VerifyFailed);
     *s.br.upload_reply.lock().unwrap() = Some(json!({"files": [{"name": "cv.pdf", "size": 1}]})); // the right name, not the right file

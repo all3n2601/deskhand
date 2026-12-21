@@ -230,6 +230,10 @@ function onDebugEvent(src, method, p) {
       for (const w of [...st.waiters]) w();
       break;
     case "Page.javascriptDialogClosed": st.dialog = null; break;
+    // the worlds the browser runs scripts in: ours (the page agent's) is the one whose origin is this extension
+    case "Runtime.executionContextCreated": if (p.context?.origin === ownOrigin()) st.worlds.set(p.context.id, true); break;
+    case "Runtime.executionContextDestroyed": st.worlds.delete(p.executionContextId); break;
+    case "Runtime.executionContextsCleared": st.worlds.clear(); break;
     case "Runtime.exceptionThrown": {
       const d = p.exceptionDetails ?? {};
       note(st, { kind: "exception", text: short((d.exception?.description || d.text || "").split("\n")[0]), url: noQuery(d.url) });
@@ -287,7 +291,7 @@ function attach(tabId) {
     try { await api.debugger.attach({ tabId }, "1.3"); } catch (_) { return null; }
     // the tab may have been let go, or the switch turned off, while the attach was under way: then it is not kept
     if (!owned(tabId) || !(await debuggerOn())) { Promise.resolve(api.debugger.detach({ tabId })).catch(() => {}); return null; }
-    const st = { dialog: null, dialogs: 0, errors: [], dropped: 0, urls: new Map(), waiters: new Set() };
+    const st = { dialog: null, dialogs: 0, errors: [], dropped: 0, urls: new Map(), waiters: new Set(), worlds: new Map() };
     dbg.set(tabId, st);
     const send = (m, params) => api.debugger.sendCommand({ tabId }, m, params).catch(() => {});
     await send("Page.enable");
@@ -350,7 +354,7 @@ async function trustedKey(msg) {
   if (probe.err) return probe;
   const seen = probe.ok;
   if (msg.key === "Backspace" && (seen.secret || !seen.focused || seen.kind === "frame")) return { err: seen.focused && !seen.secret && seen.kind !== "frame" ? "not_found" : "unsupported" }; // never into a password field, nor into a frame
-  if (msg.key === "Enter" && seen.kind === "frame") return { err: "unsupported" };
+  if (msg.key === "Enter" && (seen.kind === "frame" || seen.kind === "file")) return { err: "unsupported" };
   // the control Enter would press is the one the daemon judged: if the page changed it since, nothing is sent
   if (msg.key === "Enter" && (typeof msg.expect_submit !== "string" || seen.submit !== msg.expect_submit || seen.kind !== msg.expect_kind)) return { err: "conflict" };
   const send = (type, extra = {}) => api.debugger.sendCommand({ tabId: msg.tab }, "Input.dispatchKeyEvent", { type, key: k.key, code: k.code, windowsVirtualKeyCode: k.vk, nativeVirtualKeyCode: k.vk, ...extra });
@@ -373,26 +377,36 @@ async function trustedKey(msg) {
   return { ok: { target: seen.target, submit: seen.submit, dialog: !!dbg.get(msg.tab)?.dialog, ...(moved ?? {}) } };
 }
 
-// Put local files in a file input of an agent tab, the way the picker would: the page agent marks the input, the debugger finds
-// it (the browser's own query, not the page's script, which could answer for any element) and sets its files, and the page agent
-// reads back what it holds. Which files may go was judged by the daemon; the paths here are only what it sent.
+const ownOrigin = () => `chrome-extension://${api.runtime.id}`;
+
+// Put local files in a file input of an agent tab, the way the picker would: the page agent remembers the input it was told to
+// use (nothing is written into the page: a mark in the page could be seen, and moved to another input, by the page's script),
+// the debugger asks the page agent's own world for that element, sets its files, and the page agent reads back what it holds.
+// `clear` empties it again (the daemon asks when what it holds is not what was sent). Which files may go was judged by the
+// daemon; the paths here are only what it sent.
 async function uploadFiles(msg) {
-  const ok = Array.isArray(msg.files) && msg.files.length >= 1 && msg.files.length <= 20 && msg.files.every((f) => typeof f === "string" && f.length > 0 && f.length <= 4096);
+  const clearing = msg.clear === true;
+  const list = clearing ? [] : msg.files;
+  const ok = Array.isArray(list) && (clearing || (list.length >= 1 && list.length <= 20)) && list.every((f) => typeof f === "string" && f.length > 0 && f.length <= 4096);
   if (!ok || typeof msg.el !== "string") return { err: "invalid_input" };
   const d = await debugTab(msg);
   if (d.err) return d;
   if (d.st.dialog) return { err: "conflict" };
   const token = crypto.randomUUID();
-  const marked = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "file_mark", el: msg.el, count: msg.files.length, token, expect_url: msg.expect_url }));
+  const marked = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "file_mark", el: msg.el, count: Math.max(list.length, 1), token, expect_url: msg.expect_url }));
   if (marked.err) return marked;
   const send = (method, params) => api.debugger.sendCommand({ tabId: msg.tab }, method, params);
   let failed = null;
   const set = await unlessDialog(msg.tab, async () => {
     try {
-      const root = await send("DOM.getDocument", { depth: 0 });
-      const found = await send("DOM.querySelector", { nodeId: root.root.nodeId, selector: `[data-deskhand-upload="${token}"]` });
-      if (!found?.nodeId) return { err: "not_found" };
-      await send("DOM.setFileInputFiles", { files: msg.files, nodeId: found.nodeId });
+      let objectId = null;
+      for (const contextId of d.st.worlds.keys()) {
+        let r;
+        try { r = await send("Runtime.evaluate", { contextId, expression: `globalThis.__deskhand?.fileTarget(${JSON.stringify(token)}) ?? null`, returnByValue: false }); } catch (_) { continue; } // a world that is gone
+        if (r?.result?.objectId) { objectId = r.result.objectId; break; }
+      }
+      if (!objectId) return { err: "not_found" };
+      try { await send("DOM.setFileInputFiles", { files: list, objectId }); } finally { send("Runtime.releaseObject", { objectId }).catch(() => {}); }
       await wait(150); // let the page act on it
       return { ok: true };
     } catch (_) { return { err: "unsupported" }; }
