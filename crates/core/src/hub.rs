@@ -548,6 +548,12 @@ impl<P: Platform> Hub<P> {
             let intent = self.entry(sid, "capability.request", Some(&app), Some(req.describe()), "pending");
             self.audit.append(intent)?;
         }
+        // opening an address or a file changes what is open on the machine: its intent is written down before it runs (no record, no
+        // change), under no lease: it belongs to no app
+        if matches!(req, crate::Capability::OpenResource { .. }) {
+            let intent = self.entry(sid, "capability.request", req.app(), Some(req.describe()), "pending");
+            self.audit.append(intent)?;
+        }
         self.engine.set_approver_present(self.can_ask()); // r4.2 approvals
         self.scope(sid); // wave2/browser
         let r = self.engine.capability(req);

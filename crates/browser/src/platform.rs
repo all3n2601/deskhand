@@ -24,6 +24,9 @@ pub struct BrowserPlatform {
 impl BrowserPlatform {
     pub fn new(bridge: BrowserBridge) -> Self { Self { bridge, session: std::sync::Mutex::new(String::new()) } }
 
+    /// The sites the daemon lets agents reach (`--allow-sites`, `--deny-sites`).
+    pub fn sites(&self) -> &crate::SitePolicy { self.bridge.sites() }
+
     fn session(&self) -> String { self.session.lock().unwrap_or_else(|p| p.into_inner()).clone() }
 
     pub fn handles(&self, app: &str) -> bool { self.bridge.get(app).is_some() }
@@ -192,6 +195,9 @@ impl<P: Platform> Platform for Composite<P> {
     fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
         match req {
             Capability::Browser { .. } => self.browser.capability(req),
+            // a web address handed to the system's opener is judged by the same site rules as one the agent opens in a tab: a daemon
+            // that keeps agents off a site does not let `open_resource` take them there in another browser
+            Capability::OpenResource { resource, .. } if deskhand_core::sites::host_of(resource).is_some() && !self.browser.sites().allows_url(resource) => Err(ErrorCode::PolicyBlocked),
             _ => self.inner.capability(req),
         }
     }
@@ -199,6 +205,7 @@ impl<P: Platform> Platform for Composite<P> {
     // the person's Escape-twice stop is read from the desktop backend: without this a daemon that has the
     // bridge on could never be stopped, and now it can open, close and navigate tabs
     fn take_user_stop(&self) -> bool { self.inner.take_user_stop() }
+    fn default_opener(&self, argument: &str) -> Option<String> { self.inner.default_opener(argument) }
 
     fn set_session(&self, session: Option<&str>) { self.browser.set_session(session); self.inner.set_session(session); }
     fn lease_ended(&self, app: &str, session: &str) { self.browser.lease_ended(app, session); self.inner.lease_ended(app, session); }

@@ -2158,5 +2158,38 @@
    ]
   },
   "description": "x"
+ },
+ {
+  "name": "open_resource",
+  "title": "Open URL or file",
+  "description": "x",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "resource": {
+     "type": "string",
+     "description": "An http(s) or mailto URL, a file:// URL, or an absolute or ~ path to an existing file or folder"
+    },
+    "app": {
+     "type": "string",
+     "description": "Installed app to open it with (name); omit for the default handler"
+    },
+    "activate": {
+     "type": "boolean",
+     "default": false,
+     "description": "Also bring the app to the foreground (default false)."
+    }
+   },
+   "required": [
+    "resource"
+   ]
+  },
+  "annotations": {
+   "destructiveHint": false,
+   "openWorldHint": true,
+   "title": "Open URL or file",
+   "readOnlyHint": false,
+   "idempotentHint": false
+  }
  }
 ]

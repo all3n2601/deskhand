@@ -494,6 +494,37 @@
   },
   {
     "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Open an http(s) or mailto address, or an existing file or folder (absolute or ~ path, or file://), in an app you name or the default app, in the background unless `activate`. A program is not run this way: the default app, a terminal and the Finder are refused for one. Blocked sites and apps are refused; it can be asked about (`--ask-actions open_resource`). It only hands the address over: look with list_apps or get_app_state.",
+    "inputSchema": {
+      "properties": {
+        "activate": {
+          "description": "Also bring that app to the front (default false)",
+          "type": "boolean"
+        },
+        "app": {
+          "description": "App to open it in; omit for default",
+          "type": "string"
+        },
+        "resource": {
+          "description": "URL, file:// URL, or absolute or ~ path",
+          "type": "string"
+        }
+      },
+      "required": [
+        "resource"
+      ],
+      "type": "object"
+    },
+    "name": "open_resource",
+    "title": "Open a URL or file"
+  },
+  {
+    "annotations": {
       "idempotentHint": true,
       "openWorldHint": false,
       "readOnlyHint": true

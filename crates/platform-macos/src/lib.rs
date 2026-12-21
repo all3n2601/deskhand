@@ -1433,8 +1433,68 @@ fn clipboard_capability(req: &Capability) -> Result<CapResult, ErrorCode> {
             if back == *text { Ok(CapResult::Done { summary: format!("copied {} characters; read back and matches", text.chars().count()), verified: true }) }
             else { Err(ErrorCode::VerifyFailed) }
         }
-        Capability::Screenshot { .. } | Capability::Zoom { .. } | Capability::Ocr { .. } | Capability::MenuList { .. } | Capability::Browser { .. } | Capability::Windows { .. } => Err(ErrorCode::Unsupported), // Browser: wave2/browser; Windows: wave3/windows; Ocr: wave4/ocr (the engine's pixel provider answers it)
+        Capability::Screenshot { .. } | Capability::Zoom { .. } | Capability::Ocr { .. } | Capability::MenuList { .. } | Capability::Browser { .. } | Capability::Windows { .. } | Capability::OpenResource { .. } => Err(ErrorCode::Unsupported), // OpenResource: `open_resource`; Browser: wave2/browser; Windows: wave3/windows; Ocr: wave4/ocr (the engine's pixel provider answers it)
     }
+}
+
+/// Hand an address or a path (already judged by the engine) to `open`: in the app named, or in the default one, without bringing it
+/// forward unless `activate`. The argument starts with a scheme or a `/`, never a `-`, so `open` cannot read it as an option.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn open_resource(argument: &str, app: Option<&str>, activate: bool) -> Result<deskhand_core::CapResult, ErrorCode> {
+    use std::process::{Command, Stdio};
+    let ok_start = argument.starts_with('/') || argument.starts_with("http://") || argument.starts_with("https://") || argument.starts_with("mailto:");
+    if !ok_start || argument.chars().any(char::is_control) { return Err(ErrorCode::InvalidInput); }
+    let mut open = Command::new("/usr/bin/open");
+    if !activate { open.arg("-g"); }
+    if let Some(a) = app {
+        if !launchable_name(a) { return Err(ErrorCode::InvalidInput); }
+        open.args(["-a", a]);
+    }
+    open.arg(argument).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let ok = open.status().map_err(|_| ErrorCode::Unavailable)?.success();
+    if !ok { return Err(if app.is_some() { ErrorCode::NotFound } else { ErrorCode::Unavailable }); } // `open` says no app has that name, or nothing opens this
+    let what = deskhand_core::resource::describe_raw(argument);
+    Ok(deskhand_core::CapResult::Done { summary: format!("opened {what} {} {}", match app { Some(a) => format!("in {a}"), None => "with the default app".to_string() }, if activate { "and activated it" } else { "in the background" }), verified: false })
+}
+
+/// The app Launch Services would open `argument` with, by its name (`Safari`, `Google Chrome`).
+#[cfg(target_os = "macos")]
+fn default_opener_of(argument: &str) -> Option<String> {
+    use core_foundation::base::TCFType;
+    use core_foundation::string::CFString;
+    use core_foundation::url::CFURL;
+    use core_foundation_sys::base::CFTypeRef;
+    use core_foundation_sys::url::{CFURLCreateWithString, CFURLRef};
+    #[link(name = "CoreServices", kind = "framework")]
+    extern "C" {
+        fn LSCopyDefaultApplicationURLForURL(url: CFURLRef, role_mask: u32, error: *mut CFTypeRef) -> CFURLRef;
+    }
+    let url = if argument.starts_with('/') {
+        CFURL::from_path(argument, std::path::Path::new(argument).is_dir())?
+    } else {
+        let s = CFString::new(&encode_for_lookup(argument));
+        // SAFETY: a null allocator is the default one, `s` outlives the call, and the result is owned (create rule)
+        let raw = unsafe { CFURLCreateWithString(std::ptr::null(), s.as_concrete_TypeRef(), std::ptr::null()) };
+        if raw.is_null() { return None; }
+        unsafe { CFURL::wrap_under_create_rule(raw) }
+    };
+    // SAFETY: `url` is a valid CFURL for the call; kLSRolesAll is 0xFFFFFFFF; the error out-pointer is allowed to be null
+    let app = unsafe { LSCopyDefaultApplicationURLForURL(url.as_concrete_TypeRef(), 0xFFFF_FFFF, std::ptr::null_mut()) };
+    if app.is_null() { return None; }
+    let app = unsafe { CFURL::wrap_under_create_rule(app) };
+    app.to_path()?.file_stem().map(|n| n.to_string_lossy().into_owned())
+}
+
+/// `argument` as Core Foundation will read it as a URL: bytes it does not accept (non-ASCII, a space, a quote, `<`, `>`, a backslash, `^`,
+/// a backtick, `{`, `|`, `}`) written as `%XX`; a `%` already there stays. `open` is more lenient than Core Foundation, so an address it opens
+/// must not be one the lookup cannot read (the app that opens it would then be unknown).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn encode_for_lookup(argument: &str) -> String {
+    let mut out = String::with_capacity(argument.len());
+    for b in argument.bytes() {
+        if b.is_ascii_graphic() && !matches!(b, b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}') { out.push(b as char); } else { out.push_str(&format!("%{b:02X}")); }
+    }
+    out
 }
 
 /// An app name `open -a` may be given: something a person would call an app, never an option or a path.
@@ -2846,9 +2906,12 @@ impl Platform for MacPlatform {
             Capability::Zoom { app, x, y, w, h, max_side } => zoom_window(app, &deskhand_core::ZoomRect::new(*x, *y, *w, *h), *max_side).map(CapResult::Image),
             Capability::MenuList { app, path } => menu_list(app, path),
             Capability::Windows { app } => windows::list(app).map(|windows| CapResult::Windows { windows }), // wave3/windows
+            Capability::OpenResource { resource, app, activate } => open_resource(resource, app.as_deref(), *activate),
             _ => clipboard_capability(req),
         }
     }
+
+    fn default_opener(&self, argument: &str) -> Option<String> { default_opener_of(argument) }
 
     fn own_name(&self, app: &str) -> Option<String> {
         own_bundle_name(&exe_path(running_pid(app)?)?)
@@ -2881,6 +2944,24 @@ mod tests {
     use deskhand_core::idle_enough;
 
     fn units(s: &str) -> Vec<u16> { s.encode_utf16().collect() }
+
+    #[test]
+    fn open_resource_hands_over_only_an_address_or_an_absolute_path_and_a_plain_app_name() {
+        // nothing here reaches `open`: each is refused first
+        for bad in ["-a Calculator", "", "relative/x", "file:///x", "javascript:alert(1)", "/ok\nx", "https://a.test/\u{7}"] {
+            assert_eq!(open_resource(bad, None, false).unwrap_err(), ErrorCode::InvalidInput, "{bad:?}");
+        }
+        for app in ["-g", "/Applications/Safari.app", "", "Sa\nfari"] {
+            assert_eq!(open_resource("https://a.test/", Some(app), false).unwrap_err(), ErrorCode::InvalidInput, "{app:?}");
+        }
+    }
+
+    #[test]
+    fn an_address_is_written_so_the_lookup_can_read_what_open_would_open() {
+        assert_eq!(encode_for_lookup("https://a.test/日本?q=a b|c"), "https://a.test/%E6%97%A5%E6%9C%AC?q=a%20b%7Cc");
+        assert_eq!(encode_for_lookup("https://a.test/%41?x=1&y=2#f"), "https://a.test/%41?x=1&y=2#f", "an escape already there and the URL's own marks stay");
+        assert_eq!(encode_for_lookup("mailto:a@b.test?subject=hi there"), "mailto:a@b.test?subject=hi%20there");
+    }
 
     #[test]
     fn typed_text_is_split_at_the_keys_that_can_move_the_focus() {
