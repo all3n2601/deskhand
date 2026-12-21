@@ -17,7 +17,7 @@
 //! - `wait` sleeps (at most 30 s) inside the server.
 use crate::backend::Backend;
 use crate::tools::{self, ToolResult};
-use deskhand_core::{CapResult, Capability};
+use deskhand_core::{CapResult, Capability, ErrorCode};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
@@ -48,12 +48,11 @@ pub const NAMES: &[&str] = &[
     "browser_form_snapshot", "browser_fill", "browser_type", "browser_use_tab", "browser_release_tab", "browser_preserve_tab",
     "browser_press_key", "browser_handle_dialog", "browser_page_errors", "browser_upload_file", "browser_frames", "browser_request_credentials",
     "open_resource", "get_media_state", "media_control", "file_picker_state", "file_picker_choose",
+    "list_displays",
 ];
 
 /// Every other tool the old server had. Calling one is a clear "not here", never "unknown tool".
-pub const UNSUPPORTED: &[&str] = &[
-    "list_displays",
-];
+pub const UNSUPPORTED: &[&str] = &[];
 
 const MAX_WAIT_SECS: f64 = 30.0;
 const MAX_STEPS: usize = 20;
@@ -76,6 +75,7 @@ fn describe(name: &str) -> &'static str {
         "open_resource" => "Open an http(s) or mailto URL, or an existing local file or folder (absolute or ~ path, or file://), in an installed app you name or in the default app, in the background unless activate is true. A program is not run this way: the default app, a terminal and the Finder are refused for one. Sites and apps the user's policy blocks are refused. Follow with get_app_state or wait_for_state.",
         "get_media_state" => "Report what a media player in an app is doing, read from its accessibility controls: playing or paused, muted or not, the current time and duration, and the volume, when the player exposes them (web video in browsers, music and video apps). Fields the player does not expose are reported as unknown. Read-only.",
         "media_control" => "Play, pause, mute or unmute a media player in an app through its own controls, in the background, then re-read the player to confirm the change. Asking for the state it is already in does nothing and says so. Fails with not_found when the app shows no such control, and with verify_failed when the control was pressed but the state did not change.",
+        "list_displays" => "List every attached display with its index, size and position in the points clicks use, and which one is the main display (macOS), for reading screen coordinates on a multi-monitor setup. Read-only: nothing is captured, and screenshot(display) is still not provided (a screenshot is of one app's window).",
         "file_picker_state" => "Find the native Open panels that belong to an app (macOS) and give each a picker_id, good for 120 seconds, for file_picker_choose. Prefer browser_upload_file for a web page's file input. Only panels reached through the app's own accessibility tree are found. Read-only.",
         "file_picker_choose" => "Choose a local file in, or cancel, a native Open panel found with file_picker_state (macOS). The file must be one the person allows files to come from (--upload-dirs; with none, nothing can be chosen: policy_blocked), never a key or a credential. The panel must show exactly that file selected before Open is pressed; the result says the panel closed, not that the app or page took the file: check that yourself. It never presses a page's own submit control, and it does not bring anything to the front.",
         "open_app" => "Open (launch) an app by its name, without bringing it forward unless activate is true, and make it the app the action tools work on. wait_for_window_ms waits for a window to appear.",
@@ -238,9 +238,20 @@ pub fn list() -> Value {
     Value::Array(tools)
 }
 
+/// `list_displays`: the attached displays (a read of the machine: no app, nothing captured).
+fn displays<B: Backend>(b: &mut B) -> ToolResult {
+    match b.capability(&Capability::ListDisplays) {
+        Ok(CapResult::Text { text }) => ToolResult::ok(text),
+        Ok(_) => ToolResult::err("error: unsupported: unexpected answer".into()),
+        Err(ErrorCode::Unsupported) => ToolResult::err("error: unsupported: listing displays is only done on macOS so far".into()),
+        Err(ErrorCode::Unavailable) => ToolResult::err("error: unavailable: the system did not list the displays".into()),
+        Err(c) => ToolResult::err(tools::explain_with(c, None, None)),
+    }
+}
+
 fn unsupported(name: &str) -> ToolResult {
     ToolResult::err(format!(
-        "error: unsupported: `{name}` is not provided by the deskhand engine in this mode (display capture is not built yet). Use the engine's own tools for what it has (run \
+        "error: unsupported: `{name}` is not provided by the deskhand engine in this mode (it was never part of the old server). Use the engine's own tools for what it has (run \
          `deskhand mcp` without --compat), or deskhand-mcp for `{name}`."
     ))
 }
@@ -365,6 +376,7 @@ fn run<B: Backend>(b: &mut B, st: &mut CompatState, name: &str, a: &Value, depth
             let r = media::control(b, &app, a);
             adopt(st, &app, r)
         }
+        "list_displays" => displays(b),
         "file_picker_state" => picker::state(b, st, a),
         "file_picker_choose" => picker::choose(b, st, a),
         "open_app" => {
@@ -1420,7 +1432,7 @@ mod tests {
         let r = rpc(&mut b, "tools/list", json!({}));
         let names: Vec<&str> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, NAMES);
-        assert!(names.contains(&"browser_snapshot") && names.contains(&"browser_frames") && names.contains(&"browser_request_credentials") && !names.contains(&"list_displays"), "only the browser tools the engine can honour are advertised");
+        assert!(names.contains(&"browser_snapshot") && names.contains(&"browser_frames") && names.contains(&"browser_request_credentials") && names.contains(&"list_displays"), "only the browser tools the engine can honour are advertised");
         for n in ["read_tree", "press", "launch_app"] {
             assert!(!names.contains(&n), "{n} is an engine name, not an old one");
         }
@@ -1494,8 +1506,8 @@ mod tests {
     fn run_steps_checks_every_step_first_and_stops_at_the_first_failure() {
         let mut b = server();
         tool(&mut b, "get_app_state", json!({"app": "TextEdit"}));
-        let (err, text) = tool(&mut b, "run_steps", json!({"steps": [{"tool": "wait", "args": {"seconds": 0}}, {"tool": "list_displays", "args": {}}]}));
-        assert!(err && text.contains("step 2") && text.contains("not provided"), "{text}");
+        let (err, text) = tool(&mut b, "run_steps", json!({"steps": [{"tool": "wait", "args": {"seconds": 0}}, {"tool": "definitely_not_a_tool", "args": {}}]}));
+        assert!(err && text.contains("step 2") && text.contains("not a tool this mode runs"), "{text}");
         let (err, text) = tool(&mut b, "run_steps", json!({"steps": [{"tool": "run_steps", "args": {}}]}));
         assert!(err, "{text}");
         let (err, text) = tool(&mut b, "run_steps", json!({"steps": [{"tool": "wait", "args": {"seconds": 0}}, {"tool": "click", "args": {"element_id": "e999"}}, {"tool": "wait", "args": {"seconds": 0}}]}));

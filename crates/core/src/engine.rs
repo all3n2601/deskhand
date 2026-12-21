@@ -734,7 +734,7 @@ impl<P: Platform> Engine<P> {
             Capability::Browser { .. } if hands_back || credentials_ticket => {}
             Capability::Browser { .. } => self.check_read_budget()?, // wave2/browser
             Capability::ClipboardWrite { .. } | Capability::OpenResource { .. } | Capability::FilePickerChoose { .. } => self.spend_action()?,
-            Capability::FilePickerState { .. } | Capability::ClipboardRead | Capability::Screenshot { .. } | Capability::Zoom { .. } | Capability::Ocr { .. } | Capability::MenuList { .. } | Capability::Windows { .. } => self.check_read_budget()?,
+            Capability::FilePickerState { .. } | Capability::ListDisplays | Capability::ClipboardRead | Capability::Screenshot { .. } | Capability::Zoom { .. } | Capability::Ocr { .. } | Capability::MenuList { .. } | Capability::Windows { .. } => self.check_read_budget()?,
         }
         // ---- r4.2 approvals: a clipboard write or a tab opened, selected or navigated, if a rule says ask
         if let Some(why) = self.ask_capability_why(req) { self.ask_capability_gate(req, why, presented.clone())?; }
@@ -756,13 +756,13 @@ impl<P: Platform> Engine<P> {
             Capability::ClipboardRead => self.metrics.clipboard_reads += 1,
             Capability::ClipboardWrite { .. } => self.metrics.clipboard_writes += 1,
             Capability::Screenshot { .. } | Capability::Zoom { .. } => self.metrics.screenshots += 1,
-            Capability::MenuList { .. } | Capability::Windows { .. } | Capability::Ocr { .. } | Capability::OpenResource { .. } | Capability::FilePickerState { .. } | Capability::FilePickerChoose { .. } => {}
+            Capability::MenuList { .. } | Capability::Windows { .. } | Capability::Ocr { .. } | Capability::OpenResource { .. } | Capability::FilePickerState { .. } | Capability::FilePickerChoose { .. } | Capability::ListDisplays => {}
             Capability::Browser { op, .. } => { // wave2/browser
                 if matches!(op, crate::BrowserOp::Screenshot { .. }) { self.metrics.screenshots += 1; }
             }
         }
         match &r {
-            CapResult::Text { text } if matches!(req, Capability::ClipboardRead | Capability::Browser { .. } | Capability::FilePickerState { .. }) => self.charge_read(text.len()),
+            CapResult::Text { text } if matches!(req, Capability::ClipboardRead | Capability::Browser { .. } | Capability::FilePickerState { .. } | Capability::ListDisplays) => self.charge_read(text.len()),
             CapResult::Image(i) => self.charge_read(i.png_b64.len()),
             CapResult::Pixels { tree } => self.charge_read(tree.render().len()), // wave4/ocr
             CapResult::Menu { path, items } => self.charge_read(menu::render(path, items).len()),
@@ -784,7 +784,7 @@ impl<P: Platform> Engine<P> {
             // tab titles, addresses and page pictures are the page's text: reading them counts as reading the browser
             Capability::Browser { .. } if credentials_ticket => {} // no page text in it
             Capability::Screenshot { app, .. } | Capability::Zoom { app, .. } | Capability::Ocr { app } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } | Capability::FilePickerState { app, .. } => self.after_read_of(app),
-            Capability::ClipboardWrite { .. } | Capability::OpenResource { .. } | Capability::FilePickerChoose { .. } => {}
+            Capability::ClipboardWrite { .. } | Capability::OpenResource { .. } | Capability::FilePickerChoose { .. } | Capability::ListDisplays => {} // displays: no app content in it
         }
         if let (Some(w), CapResult::Done { summary, .. }) = (&warning, &mut r) { *summary = format!("{summary} [{w}]"); }
         Ok(r)

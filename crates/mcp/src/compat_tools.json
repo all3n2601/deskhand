@@ -2319,5 +2319,20 @@
    "openWorldHint": true,
    "title": "Choose native picker file"
   }
+ },
+ {
+  "name": "list_displays",
+  "title": "List displays",
+  "inputSchema": {
+   "type": "object",
+   "properties": {}
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "title": "List displays"
+  }
  }
 ]
