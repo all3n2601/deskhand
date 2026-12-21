@@ -123,7 +123,7 @@ impl UploadPolicy {
         let raw = Path::new(p);
         if !raw.is_absolute() || raw.components().any(|c| matches!(c, Component::ParentDir)) { return Err(Refusal::Malformed); }
         // a network share, a device or a verbatim path is never looked at: resolving one could reach out to a host
-        if matches!(raw.components().next(), Some(Component::Prefix(p)) if !matches!(p.kind(), std::path::Prefix::Disk(_))) { return Err(Refusal::Outside); }
+        if matches!(raw.components().next(), Some(Component::Prefix(p)) if !matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))) { return Err(Refusal::Outside); }
         // What the answer says about a path outside the allowed folders is always the same, whether it exists or not: the
         // agent must not be able to use this to find out what is on the disk. Only inside them is a missing file "missing".
         let c = match raw.canonicalize() {
@@ -269,7 +269,8 @@ mod tests {
 
     #[test]
     fn a_folder_that_is_too_broad_is_refused_at_start() {
-        assert!(UploadPolicy::new(&["/".to_string()]).unwrap_err().contains("too broad"));
+        let root = std::env::temp_dir().ancestors().last().unwrap().to_path_buf(); // `/`, or the drive's root
+        assert!(UploadPolicy::new(&[s(&root)]).unwrap_err().contains("too broad"), "{root:?}");
         if let Some(h) = home() {
             assert!(UploadPolicy::new(&[s(&h)]).unwrap_err().contains("too broad"), "the home folder");
             if let Some(up) = h.parent() { assert!(UploadPolicy::new(&[s(up)]).is_err(), "the folder above it"); }

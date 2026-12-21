@@ -1419,7 +1419,9 @@ fn uploading(name: &str) -> (Setup, PathBuf, PathBuf) {
     let s = Setup { rig, br, p, mine, theirs, _w: w };
     tab_of(open(&s.p, "https://good.test/form"));
     s.p.tree("Chrome").unwrap();
-    (s, ok.canonicalize().unwrap(), other.canonicalize().unwrap())
+    // Windows' canonical paths carry a `\\?\` prefix a browser is never given: the policy hands out the plain spelling
+    let plain = |p: &Path| PathBuf::from(p.canonicalize().unwrap().to_string_lossy().trim_start_matches(r"\\?\").to_string());
+    (s, plain(&ok), plain(&other))
 }
 
 fn upload(s: &Setup, paths: &[&Path]) -> Result<CapResult, ErrorCode> {
