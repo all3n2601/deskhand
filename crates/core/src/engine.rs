@@ -1077,7 +1077,7 @@ impl<P: Platform> Engine<P> {
         // `set_value` is asked about, since it writes a value.
         self.tab_guard(app)?;
         let mut asked_before = false;
-        let why = [approvals::kind_of(original), approvals::kind_of(action)].iter().find_map(|k| self.ask_policy_why(app, k)).or(risky_ask);
+        let why = [Some(approvals::kind_of(original)), Some(approvals::kind_of(action)), approvals::also_kind_of(original), approvals::also_kind_of(action)].into_iter().flatten().find_map(|k| self.ask_policy_why(app, k)).or(risky_ask);
         if let Some(why) = why {
             asked_before = true;
             self.ask_gate(app, AskedAction { dispatched: action, aimed: &aimed, healed_from: healed_from.as_deref(), undo: undoing.as_ref() }, why, presented)?;
@@ -1942,7 +1942,7 @@ impl<P: Platform> Engine<P> {
         if shows { self.note_app_text(app); }
         // ---- r4.2 approvals: say it would ask (and park nothing); an unspent approval for exactly this action says it would run
         if p.verdict != crate::PlanVerdict::Refused {
-            let why = self.ask_policy_why(app, approvals::kind_of(action)).or(risky_ask.map(|w| format!("the risky-action gate (--risky ask) would match: {w}")));
+            let why = [Some(approvals::kind_of(action)), approvals::also_kind_of(action)].into_iter().flatten().find_map(|k| self.ask_policy_why(app, k)).or(risky_ask.map(|w| format!("the risky-action gate (--risky ask) would match: {w}")));
             if let Some(why) = why { self.plan_ask(app, action, why, &mut p); }
         }
         self.sync_approval_metrics();

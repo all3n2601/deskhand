@@ -14,6 +14,7 @@ impl Platform for Desk {
         self.seen.borrow_mut().push(req.clone());
         if let Some(c) = self.fail { return Err(c); }
         match req {
+            Capability::FilePickerState { app, .. } if app == "Empty" => Ok(CapResult::Text { text: "native Open panels linked to the app: 0\nOnly panels reached through the app's own accessibility tree are listed.".into() }),
             Capability::FilePickerState { .. } => Ok(CapResult::Text { text: "native Open panels linked to the app: 1\npicker_id=abc window=0".into() }),
             _ => Ok(CapResult::Done { summary: "picker_completed: the Open panel closed after the file was chosen".into(), verified: false }),
         }
@@ -95,4 +96,13 @@ fn the_old_names_are_listed_with_their_schema() {
     assert_eq!(choose["inputSchema"]["required"], json!(["app", "picker_id"]));
     assert_eq!(choose["annotations"]["destructiveHint"], true);
     assert!(tools.iter().any(|t| t["name"] == "file_picker_state" && t["annotations"]["readOnlyHint"] == true));
+}
+
+#[test]
+fn no_panel_at_all_is_a_not_found_as_the_old_server_said_it_and_not_an_empty_list() {
+    let (mut b, _) = rig(None, None);
+    let (err, text) = call(&mut b, "file_picker_state", json!({"app": "Empty"}));
+    assert!(err && text.starts_with("error: not_found:") && text.contains("no accessible native Open panel"), "{text}");
+    let (err, text) = call(&mut b, "file_picker_state", json!({"app": "Chrome"}));
+    assert!(!err && text.contains("picker_id=abc"), "{text}");
 }

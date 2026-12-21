@@ -17,7 +17,7 @@
 //!
 //! Nobody to ask means no. If no approver is connected a new request is refused (`approval_denied`) instead of
 //! being parked where nobody will see it: `ask` fails closed.
-use crate::{quote, shown, token, Action, Capability, ElementId, ErrorCode, Node, Pointer, Spot};
+use crate::{quote, shown, token, Action, Capability, ElementId, ErrorCode, Node, Pointer, Spot, Verb};
 use serde::{Deserialize, Serialize};
 
 /// How long a request waits for a person, and how long an approval stays usable once it is granted.
@@ -317,6 +317,15 @@ pub fn kind_of(action: &Action) -> &'static str {
         Action::Pointer(Pointer::Drag { .. }) => "drag",
         Action::Pointer(Pointer::Scroll { .. }) => "scroll",
         Action::Window { .. } => "manage_window",
+    }
+}
+
+/// A second kind that also holds this action: moving a scroll area's bars (`perform scroll:..`) is a scroll, so a rule on `scroll`
+/// asks about it as it does about a pointer scroll, as a rule on `perform` does. (Undo is handled the same way, at the call site.)
+pub fn also_kind_of(action: &Action) -> Option<&'static str> {
+    match action {
+        Action::Perform(_, Verb::Scroll { .. }) => Some("scroll"),
+        _ => None,
     }
 }
 

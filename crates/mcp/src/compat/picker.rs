@@ -31,6 +31,9 @@ pub(super) fn state<B: Backend>(b: &mut B, st: &CompatState, a: &Value) -> ToolR
         Some(v) => match v.as_u64().filter(|w| *w < 10_000) { Some(w) => Some(w as u32), None => return bad("window must be a nonnegative integer") },
     };
     match b.capability(&Capability::FilePickerState { app: app.clone(), window }) {
+        // as the old server answered it: no panel is a not_found, not an empty list
+        Ok(CapResult::Text { text }) if text.lines().next().is_some_and(|l| l.ends_with(": 0")) => ToolResult::err(
+            "error: not_found: no accessible native Open panel is linked to the requested app or window. Only panels reached through the app's own accessibility tree are listed; a panel run by another process cannot be attributed and is not guessed".into()),
         Ok(CapResult::Text { text }) => ToolResult::ok(text),
         Ok(_) => ToolResult::err("error: unsupported: unexpected answer".into()),
         Err(c) => refusal(b, c, &app),

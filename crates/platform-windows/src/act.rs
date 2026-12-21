@@ -137,6 +137,7 @@ impl<B: Uia + 'static> UiaPlatform<B> {
                 }
                 Err(ErrorCode::VerifyFailed)
             }
+            Verb::Scroll { .. } => Err(ErrorCode::Unsupported),
             Verb::Increment | Verb::Decrement => {
                 let up = *verb == Verb::Increment;
                 let word = if up { "incremented" } else { "decremented" };

@@ -303,6 +303,19 @@ mod ax {
         unsafe { CGEventSourceKeyState(HID_SYSTEM_STATE, KVK_ESCAPE) }
     }
 
+    /// Set a numeric attribute (a scroll bar's position, for one).
+    pub fn set_f64(el: &CFType, name: &str, v: f64) -> bool {
+        use core_foundation::number::CFNumber;
+        let key = CFString::new(name);
+        let val = CFNumber::from(v);
+        unsafe { AXUIElementSetAttributeValue(el.as_CFTypeRef(), key.as_CFTypeRef(), val.as_CFTypeRef()) == 0 }
+    }
+
+    pub fn f64_attr(el: &CFType, name: &str) -> Option<f64> {
+        use core_foundation::number::CFNumber;
+        attr(el, name)?.downcast_into::<CFNumber>()?.to_f64()
+    }
+
     pub fn set_bool(el: &CFType, name: &str, v: bool) -> bool {
         use core_foundation::boolean::CFBoolean;
         let key = CFString::new(name);
@@ -2610,6 +2623,62 @@ fn send_pointer(pid: i32, p: &Pointer, resolved: &[((f64, f64), Option<core_foun
     }
 }
 
+/// Points one line of a scroll moves the content: a mouse wheel's own step is of this order, and the answer says it.
+#[cfg(target_os = "macos")]
+const SCROLL_POINTS_PER_LINE: f64 = 40.0;
+/// When the size of what is scrolled cannot be read: the part of the whole one line moves.
+#[cfg(target_os = "macos")]
+const SCROLL_FRACTION_PER_LINE: f64 = 0.04;
+
+/// Scroll the nearest scroll area at or above `el` through its own scroll bars (their `AXValue`, 0 at the top or left, 1 at the end):
+/// no pointer and no event, so the app need not be in front. Read back from the bars. An area with no bar on the asked axis is
+/// `Unsupported` (web content and some custom views have none): the caller may then use the pointer, which needs the app in front.
+#[cfg(target_os = "macos")]
+fn scroll_by_bars(el: &core_foundation::base::CFType, id: &str, dy: i32, dx: i32) -> Result<Outcome, ErrorCode> {
+    let mut cur = el.clone();
+    let mut area = None;
+    for _ in 0..12 {
+        if ax::string_attr(&cur, "AXRole").as_deref() == Some("AXScrollArea") { area = Some(cur.clone()); break; }
+        match ax::attr(&cur, "AXParent") { Some(p) => cur = p, None => break }
+    }
+    let area = area.ok_or(ErrorCode::Unsupported)?;
+    let viewport = ax::facts(&area).frame;
+    let content = ax::attr(&area, "AXContents").and_then(|v| v.downcast_into::<core_foundation::array::CFArray>())
+        .and_then(|a| {
+            use core_foundation::base::TCFType;
+            if a.is_empty() { None } else { a.get(0).map(|p| unsafe { core_foundation::base::CFType::wrap_under_get_rule(*p) }) }
+        })
+        .and_then(|c| ax::facts(&c).frame);
+    let mut said = vec![];
+    let mut moved_any = false;
+    let mut asked = 0;
+    for (lines, bar_attr, vertical) in [(dy, "AXVerticalScrollBar", true), (dx, "AXHorizontalScrollBar", false)] {
+        if lines == 0 { continue; }
+        let bar = ax::attr(&area, bar_attr).ok_or(ErrorCode::Unsupported)?;
+        let was = ax::f64_attr(&bar, "AXValue").ok_or(ErrorCode::Unsupported)?;
+        asked += 1;
+        // how much of the whole one line is: the points of a line over the points that can scroll
+        let fraction = match (viewport, content) {
+            (Some(v), Some(c)) => {
+                let room = if vertical { c.h - v.h } else { c.w - v.w };
+                if room > 1.0 { SCROLL_POINTS_PER_LINE / room } else { 0.0 }
+            }
+            _ => SCROLL_FRACTION_PER_LINE,
+        };
+        let name = match (vertical, lines > 0) { (true, true) => "down", (true, false) => "up", (false, true) => "right", (false, false) => "left" };
+        if fraction == 0.0 { said.push(format!("nothing to scroll {name}: everything fits")); continue; }
+        let target = (was + f64::from(lines) * fraction).clamp(0.0, 1.0);
+        if (target - was).abs() < 1e-6 { said.push(format!("already at the {} end", if vertical { if lines > 0 { "bottom" } else { "top" } } else if lines > 0 { "right" } else { "left" })); continue; }
+        if !ax::set_f64(&bar, "AXValue", target) { return Err(ErrorCode::Unsupported); }
+        std::thread::sleep(std::time::Duration::from_millis(80)); // scrolling animates
+        let now = ax::f64_attr(&bar, "AXValue").unwrap_or(was);
+        if (now - was).abs() > 1e-4 { moved_any = true; said.push(format!("{name} {} line{}: {was:.2} -> {now:.2}", lines.abs(), if lines.abs() == 1 { "" } else { "s" })); }
+        else { said.push(format!("{name}: the bar stayed at {was:.2} (the app ignored the move)")); }
+    }
+    if asked == 0 { return Err(ErrorCode::Unsupported); }
+    Ok(Outcome::new(format!("scrolled the area of {id} through its scroll bars ({}); no pointer or event was used, so the app can stay in the background{}", said.join("; "), if moved_any { "; verified" } else { "" }), moved_any).with_delivery("ax"))
+}
+
 /// The AX-only verbs of `Action::Perform`. Each says plainly what it could and could not read back.
 #[cfg(target_os = "macos")]
 fn perform_verb(el: &core_foundation::base::CFType, id: &str, verb: &Verb) -> Result<Outcome, ErrorCode> {
@@ -2651,6 +2720,7 @@ fn perform_verb(el: &core_foundation::base::CFType, id: &str, verb: &Verb) -> Re
             }
             Ok(Outcome::new(format!("{word} {id}; the value did not change (at its limit?)"), false))
         }
+        Verb::Scroll { dy, dx } => scroll_by_bars(el, id, *dy, *dx),
         Verb::Select { start, len } => {
             if is_secure(&before.role, before.subrole.as_deref()) { return Err(ErrorCode::Unsupported); }
             let text = ax::string_attr(el, "AXValue").ok_or(ErrorCode::Unsupported)?;
