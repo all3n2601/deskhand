@@ -2191,5 +2191,64 @@
    "readOnlyHint": false,
    "idempotentHint": false
   }
+ },
+ {
+  "name": "get_media_state",
+  "title": "Read media state",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "app": {
+     "type": "string",
+     "description": "App name, bundle id, or pid exactly as reported by list_apps"
+    }
+   },
+   "required": [
+    "app"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "title": "Read media state"
+  }
+ },
+ {
+  "name": "media_control",
+  "title": "Control media",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "app": {
+     "type": "string",
+     "description": "App name, bundle id, or pid exactly as reported by list_apps"
+    },
+    "action": {
+     "type": "string",
+     "enum": [
+      "play",
+      "pause",
+      "toggle_play",
+      "mute",
+      "unmute",
+      "toggle_mute"
+     ],
+     "description": "What to do with the player"
+    }
+   },
+   "required": [
+    "app",
+    "action"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "title": "Control media"
+  }
  }
 ]
