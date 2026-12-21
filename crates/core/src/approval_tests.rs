@@ -1504,7 +1504,10 @@ fn a_resource_is_judged_before_the_system_is_asked_and_what_is_handed_over_is_th
     e.capability(&open(" https://a.test/p?q=1 ", Some(" Safari "))).unwrap();
     let seen = e.platform.seen.borrow().clone();
     // what is opened is the place the path really is (a link swapped in afterwards leads nowhere new)
-    assert_eq!(seen[0], Capability::OpenResource { resource: std::fs::canonicalize(&note).unwrap().to_string_lossy().into_owned(), app: None, activate: false });
+    // (compared as places, not spellings: Windows writes the same file as `C:\..\RUNNER~1\..` or `\\?\C:\..\runneradmin\..`)
+    let Capability::OpenResource { resource: handed, app: None, activate: false } = &seen[0] else { panic!("{:?}", seen[0]) };
+    assert_eq!(std::fs::canonicalize(handed).unwrap(), std::fs::canonicalize(&note).unwrap());
+    assert!(std::path::Path::new(handed).is_absolute());
     assert_eq!(seen[1], Capability::OpenResource { resource: "https://a.test/p?q=1".into(), app: Some("Safari".into()), activate: false });
     drop(seen);
     // what is not an address or a path that is there never reaches the system
