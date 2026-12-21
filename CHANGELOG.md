@@ -6,6 +6,9 @@ No version has been tagged yet: every crate is still `0.0.1` and the wire protoc
 
 ## [Unreleased]
 
+### Changed
+- The release binary is built with thin LTO, one codegen unit and stripped symbols (`[profile.release]`): `deskhand` goes from 9.7 MB to 7.3 MB (about 25% smaller download) with the same start-up (5 ms) and read times, which are spent in accessibility calls. A panic in it names addresses, not functions; `cargo build --profile release-debug` keeps line tables and symbols for that.
+
 ### Fixed
 - `screenshot` and `zoom` of an app whose windows are not on screen (started in the background, hidden, minimized, or on another Space) answered `not_found` ("no matching app") although the app was running and readable. The window server photographs a window by id whether or not it is on screen, so the picture is now taken of the app's largest window when none is listed on screen. Checked live on a TextEdit started with `open -g`. The pointer gates still look only at windows on screen.
 - The RPC server's accept loop computed `Instant::now() - 500 ms` at start-up, which panics on a system whose monotonic clock is under half a second old (the first moments after boot). It now falls back to the current instant.
