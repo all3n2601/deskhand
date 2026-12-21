@@ -582,6 +582,10 @@ impl<P: Platform> Engine<P> {
         // handing back a tab the agent only took over gives up what it had: a stop, a taint or an empty budget never holds
         // it. A tab the agent opened would be left open after it goes, which is a change like any other.
         let hands_back = self.gives_up_a_taken_over_tab(req);
+        // asking how a request for credentials stands, and withdrawing it, cost no read and no action: they carry no page text and
+        // change nothing, and a stop, a taint or an empty budget must never keep the person's window open (a stop still ends the wait)
+        let credentials_ticket = matches!(req, Capability::Browser { op: crate::BrowserOp::CredentialsStatus { .. } | crate::BrowserOp::CredentialsCancel { .. }, .. });
+        if matches!(req, Capability::Browser { op: crate::BrowserOp::CredentialsStatus { .. }, .. }) { self.refuse_if_stopped()?; }
         if matches!(req, Capability::Browser { op, .. } if op.is_write()) { if !hands_back { self.refuse_if_stopped()?; } self.tab_cache.borrow_mut().clear(); }
         match req {
             Capability::ClipboardRead if !self.clipboard.can_read() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
@@ -608,7 +612,7 @@ impl<P: Platform> Engine<P> {
         };
         match req {
             Capability::Browser { op, .. } if op.is_write() && !hands_back => self.spend_action()?, // wave2/browser
-            Capability::Browser { .. } if hands_back => {}
+            Capability::Browser { .. } if hands_back || credentials_ticket => {}
             Capability::Browser { .. } => self.check_read_budget()?, // wave2/browser
             Capability::ClipboardWrite { .. } => self.spend_action()?,
             Capability::ClipboardRead | Capability::Screenshot { .. } | Capability::Zoom { .. } | Capability::Ocr { .. } | Capability::MenuList { .. } | Capability::Windows { .. } => self.check_read_budget()?,
@@ -659,6 +663,7 @@ impl<P: Platform> Engine<P> {
         match req {
             Capability::ClipboardRead => self.note_read(Source::Clipboard),
             // tab titles, addresses and page pictures are the page's text: reading them counts as reading the browser
+            Capability::Browser { .. } if credentials_ticket => {} // no page text in it
             Capability::Screenshot { app, .. } | Capability::Zoom { app, .. } | Capability::Ocr { app } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } => self.after_read_of(app),
             Capability::ClipboardWrite { .. } => {}
         }
@@ -2163,7 +2168,7 @@ impl<P: Platform> Engine<P> {
         // what a person is asked about names the page it lands on: a file approved for one page is not approved for another
         let tab = match req {
             Capability::Browser { app, op: crate::BrowserOp::SelectTab { tab, .. } } => Some(self.tab_description(app, *tab)),
-            Capability::Browser { app, op: crate::BrowserOp::UploadFile { .. } } => Some(self.current_tab_description(app)),
+            Capability::Browser { app, op: crate::BrowserOp::UploadFile { .. } | crate::BrowserOp::RequestCredentials { .. } } => Some(self.current_tab_description(app)),
             _ => None,
         };
         let hash_tab = tab.as_ref().map(|d| d.as_ref().map_or("\0unknown tab".to_string(), |(t, _)| t.clone()));

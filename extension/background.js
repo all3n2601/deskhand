@@ -25,6 +25,7 @@ function connect() {
   port.onDisconnect.addListener(() => {
     port = null;
     closeCreated(); // the agent is gone: the tabs it opened go with it, the person's tabs it took over are let go
+    for (const id of [...prompts.keys()]) finishPrompt(id, { cancelled: true }); // and nobody is waiting for what the person would type
     void api.runtime.lastError; // read it so the browser does not log an unchecked error
     schedule();
   });
@@ -485,6 +486,7 @@ async function tabCommand(msg) {
       return { ok: {} };
     }
     case "release": {
+      cancelPrompts(msg.tab);
       created.delete(msg.tab);
       adopted.delete(msg.tab);
       detach(msg.tab);
@@ -493,6 +495,7 @@ async function tabCommand(msg) {
     }
     case "revert": { // the daemon found the tab somewhere it may not be: close it, or blank it
       if (!owned(msg.tab)) return { err: "not_found" };
+      cancelPrompts(msg.tab);
       const held = dbg.get(msg.tab);
       if (held) { held.errors.length = 0; held.dropped = 0; held.dialog = null; } // nothing the page it was on said is kept
       if (msg.close === true) {
@@ -509,6 +512,161 @@ async function tabCommand(msg) {
     default: return null;
   }
 }
+
+// ---- credentials: the person types what the model must never see ---------------------------------------------------------------
+// A small window of the extension asks the person for the fields the agent named, under the origin the browser reports for the
+// tab (never a word of the page's or the model's). What they type goes from that window to this worker and straight into the
+// page's fields; the daemon is told which ids were filled and nothing else, and no value is logged or kept past the fill.
+//
+// The daemon must not wait for a person (it serves every session from one lock): `credentials` opens the window and answers at
+// once with a ticket. The person's answer, the deadline, a cancel, the tab moving or going away, or the daemon disconnecting each
+// end the request here, where the fill (if any) is done and its outcome kept (it holds no value) for `credentials_status` to hand
+// over once.
+const PROMPT_PAGE = "prompt.html";
+const CRED_DEFAULT_MS = 180000, CRED_MIN_MS = 10000, CRED_MAX_MS = 600000, CRED_KEEP_MS = 900000;
+const CRED_KINDS = ["username", "email", "password", "code", "text"];
+const prompts = new Map();  // prompt id -> { ticket, tab, expectUrl, spec, windowId, timer }: waiting for the person
+const inflight = new Map(); // ticket -> the prompt, until its outcome is stored (the fill may still be running)
+const outcomes = new Map(); // ticket -> { ok } | { err }: ended, not yet asked for
+const plain = (t, n) => String(t ?? "").replace(/[\p{Cf}\p{Cc}\u115f\u1160\u3164\u2800]/gu, " ").replace(/\s+/g, " ").trim().slice(0, n); // no bidi or zero-width characters in what is shown
+
+const closeWindow = (windowId) => { try { Promise.resolve(api.windows.remove(windowId)).catch(() => {}); } catch (_) { /* already gone */ } };
+
+// The prompt ends: the window goes, and the answer (or why there is none) is turned into an outcome.
+function finishPrompt(id, answer) {
+  const p = prompts.get(id);
+  if (!p) return;
+  prompts.delete(id);
+  clearTimeout(p.timer);
+  if (p.windowId !== null) closeWindow(p.windowId);
+  complete(p, answer).catch(() => ({ err: "unavailable" })).then((outcome) => {
+    inflight.delete(p.ticket);
+    outcomes.set(p.ticket, outcome);
+    setTimeout(() => outcomes.delete(p.ticket), CRED_KEEP_MS); // one nobody asked for is forgotten
+  });
+}
+
+async function complete(p, answer) {
+  const origin = p.spec.origin;
+  if (answer.approved !== true) return { ok: { origin, outcome: answer.timedOut ? "timed_out" : "cancelled" } };
+  // the daemon went away, or the page moved while the person typed: never fill another page with what was meant for this one
+  if (port === null) return { ok: { origin, outcome: "cancelled" } };
+  const now = await api.tabs.get(p.tab).catch(() => null);
+  if (!now || now.url !== p.expectUrl) return { err: "conflict" };
+  const entries = p.spec.fields.filter((f) => typeof answer.values[f.el] === "string").map((f) => ({ token: f.token, value: answer.values[f.el] }));
+  const r = await unlessDialog(p.tab, () => inPage(p.tab, { cmd: "cred_fill", entries, expect_url: p.expectUrl }));
+  if (r.err) return { err: r.err };
+  const byToken = new Map(p.spec.fields.map((f) => [f.token, f.el]));
+  const ids = (list) => (Array.isArray(list) ? list : []).map((t) => byToken.get(t)).filter(Boolean);
+  // a field the person was shown that was left out of the entries (a blank answer) is reported as empty by the page agent; one it
+  // never heard of is one it could not find
+  return { ok: { origin, outcome: "filled", filled: ids(r.ok.filled), empty: ids(r.ok.empty), rejected: ids(r.ok.rejected), gone: ids(r.ok.gone) } };
+}
+
+// every prompt of a tab ends as a cancel: the tab went, was let go, moved to another address, or the agent withdrew it
+function cancelPrompts(tab) {
+  for (const [id, p] of [...prompts]) if (p.tab === tab) finishPrompt(id, { cancelled: true });
+}
+
+api.windows?.onRemoved?.addListener((windowId) => {
+  for (const [id, p] of [...prompts]) if (p.windowId === windowId) finishPrompt(id, { cancelled: true }); // closing the window is saying no
+});
+api.tabs.onRemoved.addListener((tabId) => cancelPrompts(tabId));
+api.tabs.onUpdated.addListener((tabId, info) => {
+  if (typeof info?.url !== "string") return;
+  for (const [id, p] of [...prompts]) if (p.tab === tabId && info.url !== p.expectUrl) finishPrompt(id, { cancelled: true }); // what the person was shown is not what is there now
+});
+
+// Only the extension's own prompt page, for this very request, may read it or answer it. The page is in a window of the extension, so
+// its sender has a tab too: what tells it from a content script (whose sender.url is the web page it runs in) is its address, which
+// carries the request's unguessable id. No web page can reach this worker with a message at all (nothing is `externally_connectable`),
+// and none can load the prompt page (nothing is web accessible).
+function fromPrompt(sender, id, p) {
+  if (sender?.id !== api.runtime.id || sender.url !== `${api.runtime.getURL(PROMPT_PAGE)}#${id}`) return false;
+  return p.windowId === null || sender.tab?.windowId === undefined || sender.tab.windowId === p.windowId;
+}
+
+function onPromptMessage(m, sender, respond) {
+  const id = String(m.id);
+  const p = prompts.get(id);
+  if (!p || !fromPrompt(sender, id, p)) return false;
+  if (m.type === "deskhand-prompt-init") { respond(p.spec.shown); return false; }
+  if (m.type === "deskhand-prompt-answer") {
+    if (m.approved === true && m.values && typeof m.values === "object") {
+      const values = {};
+      for (const f of p.spec.fields) if (typeof m.values[f.el] === "string") values[f.el] = m.values[f.el];
+      finishPrompt(id, { approved: true, values });
+    } else {
+      finishPrompt(id, { cancelled: true });
+    }
+  }
+  return false;
+}
+
+const secureOrigin = (u) => u.protocol === "https:" || (u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname));
+
+// Open the window and say so: the answer comes later, through `credentials_status`.
+async function credentials(msg) {
+  const els = msg.els;
+  if (!Array.isArray(els) || els.length < 1 || els.length > 6 || new Set(els).size !== els.length || !els.every((e) => typeof e === "string" && /^\d+(\.\d+)*$/.test(e))) return { err: "invalid_input" };
+  const kinds = Array.isArray(msg.kinds) ? msg.kinds : [];
+  const tab = await api.tabs.get(msg.tab);
+  if (!tab.url || tab.url !== msg.expect_url || !isWeb(tab.url)) return { err: "not_found" };
+  const url = new URL(tab.url);
+  const described = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "cred_describe", els, expect_url: msg.expect_url }));
+  if (described.err) return described;
+  const fields = described.ok.fields.map((f, i) => {
+    // what the person is asked for follows the field: one the page treats as secret (a password, a one-time code or card detail by
+    // its autocomplete, a masked or "password"-labelled one) is always asked for as a masked input, whatever the agent called it
+    const kind = f.type === "password" || f.secret === true ? "password" : CRED_KINDS.includes(kinds[i]) ? kinds[i] : f.type === "email" ? "email" : "text";
+    return { el: f.el, token: f.token, kind, label: plain(f.label, 60) };
+  });
+  const origin = url.origin;
+  const shown = { origin, secure: secureOrigin(url), reason: plain(msg.reason, 300), fields: fields.map((f) => ({ el: f.el, kind: f.kind, label: f.label })) };
+  const wanted = Number.isFinite(msg.timeout_ms) ? msg.timeout_ms : CRED_DEFAULT_MS;
+  const ms = Math.min(Math.max(wanted, CRED_MIN_MS), CRED_MAX_MS);
+  const id = crypto.randomUUID(), ticket = crypto.randomUUID();
+  const p = { ticket, tab: msg.tab, expectUrl: msg.expect_url, spec: { origin, fields, shown }, windowId: null, timer: setTimeout(() => finishPrompt(id, { timedOut: true }), ms) };
+  prompts.set(id, p);
+  inflight.set(ticket, p);
+  try {
+    const win = await api.windows.create({ url: `${api.runtime.getURL(PROMPT_PAGE)}#${id}`, type: "popup", width: 440, height: Math.min(330 + 64 * fields.length, 720), focused: true });
+    if (prompts.has(id)) p.windowId = win?.id ?? null; else if (win?.id !== undefined) closeWindow(win.id);
+  } catch (_) {
+    prompts.delete(id); inflight.delete(ticket); clearTimeout(p.timer);
+    return { err: "unavailable" };
+  }
+  return { ok: { ticket, origin } };
+}
+
+// The outcome of a request: what the person did, or that they have not yet. Asking again gives the same answer (a reply that was lost on
+// the way is not an answer that is gone); the daemon ends it with `credentials_cancel`, or it is forgotten after a while.
+function credentialsStatus(msg) {
+  const ticket = String(msg.ticket);
+  if (outcomes.has(ticket)) return outcomes.get(ticket);
+  return inflight.has(ticket) ? { ok: { outcome: "pending" } } : { err: "not_found" };
+}
+
+// The agent withdraws a request (it was stopped, gave up waiting, or never heard the ticket): the window closes and nothing is filled. By
+// ticket, or by tab when the ticket never reached the daemon. It also ends a finished one, whose outcome is then forgotten.
+function credentialsCancel(msg) {
+  if (typeof msg.tab === "number") cancelPrompts(msg.tab);
+  if (typeof msg.ticket === "string") {
+    for (const [id, p] of [...prompts]) if (p.ticket === msg.ticket) finishPrompt(id, { cancelled: true });
+    outcomes.delete(msg.ticket);
+  }
+  return { ok: {} };
+}
+
+// A prompt window whose request this worker does not know (the worker was restarted: the requests lived in its memory) is of no use to
+// anyone and would sit there with a live button: close it.
+async function closeOrphanPrompts() {
+  try {
+    const wins = await api.windows?.getAll?.({ populate: true });
+    for (const w of wins ?? []) if ((w.tabs ?? []).some((t) => String(t.url ?? t.pendingUrl ?? "").startsWith(api.runtime.getURL(PROMPT_PAGE)))) closeWindow(w.id);
+  } catch (_) { /* nothing to close */ }
+}
+void closeOrphanPrompts();
 
 async function onCommand(msg) {
   if (msg.type === "ready") return;
@@ -530,6 +688,10 @@ async function onCommand(msg) {
       const r = await debugCommand(msg);
       return reply(id, r.err ? { err: r.err } : { ok: r.ok });
     }
+    if (["credentials", "credentials_status", "credentials_cancel"].includes(cmd)) {
+      const r = cmd === "credentials" ? await credentials(msg) : cmd === "credentials_status" ? credentialsStatus(msg) : credentialsCancel(msg);
+      return reply(id, r.err ? { err: r.err } : { ok: r.ok });
+    }
     if (["snapshot", "text", "form", "frames", "at", "click", "append", "set", "hover", "key", "key_probe", "type", "focus", "scroll"].includes(cmd)) {
       const r = await unlessDialog(msg.tab, () => inPage(msg.tab, msg));
       return reply(id, r.err ? { err: r.err } : { ok: r.ok });
@@ -541,7 +703,8 @@ async function onCommand(msg) {
 }
 
 // Page events -> daemon
-api.runtime.onMessage.addListener((m, sender) => {
+api.runtime.onMessage.addListener((m, sender, respond) => {
+  if (typeof m?.type === "string" && m.type.startsWith("deskhand-prompt-")) return onPromptMessage(m, sender, respond);
   if (m?.type === "deskhand-event" && sender.tab && watching) {
     port?.postMessage({ type: "event", tab: sender.tab.id, url: m.url, event: m.event });
   }

@@ -71,6 +71,44 @@ pub enum BrowserOp {
     /// the browser's file picker would, without opening it. It does not press the page's own submit control, but the page's handlers run as the files are chosen and may read or send them at once. Which files may go is the
     /// daemon's policy (`--upload-dirs`: none by default), never the page's or the model's; needs the debugger switch.
     UploadFile { id: String, paths: Vec<String> },
+    /// Ask the person to fill fields of the current agent tab themselves, in a small window of the browser extension that names the
+    /// tab's real origin: one input per field (1 to 6, nodes of that tab as `read_tree` gives them, a password included), and what they
+    /// type goes straight into the page's fields and is never returned, logged or kept: the answer says which fields were filled.
+    /// The model is never in the loop for a secret. This starts the request and answers at once with a ticket (outcome `Pending`):
+    /// the daemon never waits for a person. `CredentialsStatus` asks how it went; the person has `timeout_s` (10 to 600, default
+    /// 180) from now, and nothing is filled if they cancel, run out the time, or the page moves meanwhile. Nothing is submitted.
+    RequestCredentials {
+        fields: Vec<CredentialField>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] timeout_s: Option<u32>,
+    },
+    /// How the request `ticket` (from `RequestCredentials`, of this session) stands: still `Pending`, or how it ended (once: a
+    /// later ask is not found). Read-only and cheap: it carries no page text.
+    CredentialsStatus { ticket: String },
+    /// Withdraw the request `ticket`: the window closes and nothing is filled. Harmless if it is over.
+    CredentialsCancel { ticket: String },
+}
+
+/// One field the person is asked for (see `BrowserOp::RequestCredentials`): a node of the tab, and what it is for (`username`,
+/// `email`, `password`, `code` or `text`; inferred from the field's own type if left out).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialField {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub kind: Option<String>,
+}
+
+/// How a request for credentials ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialOutcome {
+    /// The person has not answered yet (the request is open).
+    Pending,
+    /// The person answered: what they typed was put in the fields (see the lists of `CapResult::Credentials` for each field).
+    Filled,
+    /// The person said no (or closed the window): nothing was filled.
+    Cancelled,
+    /// The time ran out with no answer: nothing was filled.
+    TimedOut,
 }
 
 fn is_zero(n: &u32) -> bool { *n == 0 }
@@ -79,7 +117,7 @@ impl BrowserOp {
     /// Whether this changes the browser (so it needs the lease, the action budget and honours a user stop)
     /// rather than only reading it.
     pub fn is_write(&self) -> bool {
-        !matches!(self, BrowserOp::Tabs | BrowserOp::Screenshot { .. } | BrowserOp::ReadText { .. } | BrowserOp::FormSnapshot | BrowserOp::Frames | BrowserOp::ElementAt { .. } | BrowserOp::PageState)
+        !matches!(self, BrowserOp::Tabs | BrowserOp::Screenshot { .. } | BrowserOp::ReadText { .. } | BrowserOp::FormSnapshot | BrowserOp::Frames | BrowserOp::ElementAt { .. } | BrowserOp::PageState | BrowserOp::CredentialsStatus { .. } | BrowserOp::CredentialsCancel { .. })
     }
 
     /// A line for the audit log: the kind, the tab, and for an address only where it points (scheme and
@@ -106,6 +144,10 @@ impl BrowserOp {
             // what a prompt is answered with is the model's text, not logged
             BrowserOp::HandleDialog { id, accept, .. } => format!("browser_handle_dialog {} {}", if *accept { "accept" } else { "dismiss" }, id.chars().take(12).map(|c| if c.is_ascii_alphanumeric() { c } else { '?' }).collect::<String>()),
             BrowserOp::PageErrors => "browser_page_errors".into(),
+            // the reason is the model's words to the person, not logged; neither are the fields' names
+            BrowserOp::CredentialsStatus { .. } => "browser_request_credentials (status)".into(),
+            BrowserOp::CredentialsCancel { .. } => "browser_request_credentials (cancel)".into(),
+            BrowserOp::RequestCredentials { fields, .. } => format!("browser_request_credentials ({} field{})", fields.len(), if fields.len() == 1 { "" } else { "s" }),
             // the names of the files, never where they are: a path is the person's directory layout (and often their name)
             BrowserOp::UploadFile { id, paths } => format!("browser_upload_file {} ({})", id.chars().take(24).map(|c| if c.is_ascii_digit() || c == '.' { c } else { '?' }).collect::<String>(), paths.iter().take(20).map(|p| file_name_for_log(p)).collect::<Vec<_>>().join(", ")),
             BrowserOp::Screenshot { max_side } => format!("browser_screenshot (max side {})", max_side.map_or("default".to_string(), |m| m.to_string())),

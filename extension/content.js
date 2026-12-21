@@ -52,7 +52,12 @@
   // A field whose value is a secret: a password, or one the page says is a one-time code, a card detail or a password
   // for a manager (`autocomplete`). Its value is never read and nothing is ever written to it.
   const SECRET_AUTOCOMPLETE = /(^|\s)(one-time-code|current-password|new-password|cc-[a-z-]+)(\s|$)/;
-  const isSecret = (el) => (el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "password")
+  // a field the person typed into through `browser_request_credentials`: while it holds anything, it is a secret like a password
+  // (never read, listed, sent in an event, or written over), whatever kind of field it is. Not only while it holds exactly what was
+  // typed: a page that trims, lowercases, groups or masks the value has not made it any less theirs.
+  const typed = new WeakSet();
+  const holdsTyped = (el) => typed.has(el) && el.value !== "";
+  const isSecret = (el) => holdsTyped(el) || (el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "password")
     || ((el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT") && SECRET_AUTOCOMPLETE.test((el.getAttribute("autocomplete") || "").toLowerCase()));
   // disabled by itself or by a disabled fieldset around it (`el.disabled` is false for a control inside one), or read-only
   const locked = (el) => el.readOnly === true || (typeof el.matches === "function" && el.matches(":disabled"));
@@ -914,6 +919,75 @@
     return { ok: { files, change: u.change, input: u.input, cleared: files.length === 0 } };
   }
 
+  // ---- credentials: fields the person fills in themselves ---------------------------------------------------------------------
+  // The extension shows the person a window of its own and brings back what they typed; it goes straight into the fields below.
+  // Nothing here reads a value, and what is written is never part of an answer. A field qualifies if it takes typed text (a
+  // password included: that is the point), is shown, can be written to, and is in the page itself (a frame is not where a person
+  // is asked to sign in: they could not tell which document they were typing into). The field the person is shown is pinned when
+  // they are asked (under a token only this script knows): what is filled later is that element, not whatever an id points to by
+  // then, and only while it is still the same kind of field with the same label. What was typed counts as a secret from then on.
+  const CRED_TYPES = [...TEXT_TYPES, "password"];
+  const pins = new Map(); // token -> { id, el, type, label }
+  function credField(el) {
+    if (!el || el.ownerDocument !== document) return null;
+    const type = (el.getAttribute("type") || "").toLowerCase();
+    const ok = el.tagName === "TEXTAREA" || (el.tagName === "INPUT" && CRED_TYPES.includes(type));
+    if (!ok || locked(el) || isHidden(el) || el.getClientRects().length === 0) return null;
+    return { type: el.tagName === "TEXTAREA" ? "textarea" : type || "text", label: clean(nameOf(el)).replace(/[\p{Cf}\p{Cc}]/gu, "").slice(0, 60) };
+  }
+  // what the person will be asked for, by id: the field's kind and its own label (the page's words, shown as such)
+  function credDescribe(els) {
+    if (!Array.isArray(els) || els.length === 0 || els.length > 6) return { err: "invalid_input" };
+    const found = [];
+    let ineligible = false;
+    for (const id of els) {
+      const el = typeof id === "string" ? live(id) : null;
+      if (!el) return { err: "not_found" };
+      const f = credField(el);
+      if (!f) ineligible = true; else found.push({ id, el, ...f });
+    }
+    if (ineligible) return { err: "unsupported" };
+    while (pins.size > 24) pins.delete(pins.keys().next().value); // a request nobody finished does not pile up
+    const fields = found.map((f) => {
+      const token = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join(""); // (randomUUID needs a secure context: not every page is one)
+      pins.set(token, { id: f.id, el: f.el, type: f.type, label: f.label });
+      return { el: f.id, token, type: f.type, label: f.label, secret: secretLike(f.el) };
+    });
+    return { ok: { fields } };
+  }
+  // write what the person typed, into the very fields they were shown. The answer says which tokens were filled, and why not for the
+  // others, never what was written.
+  async function credFill(entries) {
+    if (!Array.isArray(entries) || entries.length === 0 || entries.length > 6) return { err: "invalid_input" };
+    if (!entries.every((e) => e && typeof e.token === "string" && typeof e.value === "string" && e.value.length <= 1000)) return { err: "invalid_input" };
+    const out = { filled: [], gone: [], empty: [], rejected: [] };
+    // first find every field that is still what the person was shown, and only then write: a field that is gone is known before
+    // the first character goes in (a page's handlers run between writes and may change what is there)
+    const todo = [];
+    for (const e of entries) {
+      const pin = pins.get(e.token);
+      pins.delete(e.token); // a pin is good for one fill
+      const f = pin && pin.el.isConnected ? credField(pin.el) : null;
+      if (!pin || !f || f.type !== pin.type || f.label !== pin.label) out.gone.push(e.token);
+      else if (e.value === "") out.empty.push(e.token); // nothing typed: the field is left as it is
+      else todo.push([e.token, pin.el, e.value]);
+    }
+    const written = [];
+    for (const [token, el, value] of todo) {
+      if (!el.isConnected) { out.gone.push(token); continue; }
+      typed.add(el); // a secret from before the page hears of it: no event it sees can carry the value anywhere
+      el.focus({ preventScroll: true });
+      writeValue(el, value);
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertReplacementText", data: value }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      written.push([token, el, value]);
+    }
+    await sleep(SETTLE_MS);
+    // a page that clears or rewrites what was typed has not taken it: said, so the person is not told it went in
+    for (const [id, el, value] of written) (el.isConnected && el.value === value ? out.filled : out.rejected).push(id);
+    return { ok: out };
+  }
+
   globalThis.__deskhand = {
     fileTarget,
     run(cmd) {
@@ -936,6 +1010,8 @@
         case "key_probe": return keyProbe(cmd);
         case "file_mark": return fileMark(String(cmd.el), Number(cmd.count), cmd.token);
         case "file_done": return fileDone();
+        case "cred_describe": return credDescribe(cmd.els);
+        case "cred_fill": return credFill(cmd.entries);
         case "watch": return watch(cmd.on === true);
         default: return { err: "unsupported" };
       }

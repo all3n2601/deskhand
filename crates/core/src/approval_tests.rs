@@ -721,7 +721,7 @@ impl Platform for Owned {
         match req {
             Capability::Browser { op: BrowserOp::Tabs, .. } if self.lists => Ok(CapResult::Tabs { tabs: vec![tab(1, None), tab(2, Some(TabOwner::Adopted)), tab(3, Some(TabOwner::Created))] }),
             Capability::Browser { op: BrowserOp::Tabs, .. } => Err(ErrorCode::Unavailable),
-            Capability::Browser { op: BrowserOp::HandBack { .. } | BrowserOp::CloseTab { .. }, .. } => Ok(CapResult::Done { summary: "done".into(), verified: false }),
+            Capability::Browser { op: BrowserOp::HandBack { .. } | BrowserOp::CloseTab { .. } | BrowserOp::CredentialsStatus { .. } | BrowserOp::CredentialsCancel { .. }, .. } => Ok(CapResult::Done { summary: "done".into(), verified: false }),
             other => self.inner.capability(other),
         }
     }
@@ -741,6 +741,18 @@ fn handing_back_a_tab_that_was_only_taken_over_is_never_held_by_a_stop_but_every
     let mut e = Engine::new(Owned { inner: mail(), lists: false }, Policy::deny(vec![]));
     e.stop();
     assert_eq!(e.capability(&browser(BrowserOp::HandBack { tab: 2 })).unwrap_err(), ErrorCode::Stopped);
+}
+
+#[test]
+fn a_stop_ends_the_wait_for_a_person_but_never_keeps_their_window_open() {
+    let browser = |op: BrowserOp| Capability::Browser { app: "App".into(), op };
+    let mut e = Engine::new(Owned { inner: mail(), lists: true }, Policy::deny(vec![]));
+    let (status, cancel) = (browser(BrowserOp::CredentialsStatus { ticket: "t".into() }), browser(BrowserOp::CredentialsCancel { ticket: "t".into() }));
+    assert!(e.capability(&status).is_ok() && e.capability(&cancel).is_ok());
+    e.stop();
+    assert_eq!(e.capability(&status).unwrap_err(), ErrorCode::Stopped, "the wait ends");
+    assert!(e.capability(&cancel).is_ok(), "and the request is withdrawn all the same");
+    assert!(!BrowserOp::CredentialsStatus { ticket: "t".into() }.is_write() && !BrowserOp::CredentialsCancel { ticket: "t".into() }.is_write());
 }
 
 #[test]

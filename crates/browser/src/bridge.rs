@@ -57,6 +57,9 @@ struct Agent {
     created: HashSet<i64>,
     adopted: HashSet<i64>,
     current: Option<i64>,
+    /// Requests for credentials still open (see `BrowserOp::RequestCredentials`): the ticket the extension gave, and the ids the
+    /// agent knows the fields by, in the order they were asked for, and the origin the person was shown. Kept here so a session can only ask about its own.
+    tickets: HashMap<String, (Vec<String>, String)>,
 }
 
 /// One connected browser.
@@ -166,6 +169,21 @@ impl Conn {
 
     /// The tab `session` is working in, if one is chosen.
     pub fn current_tab(&self, session: &str) -> Option<i64> { lock(&self.agent).get(session).and_then(|m| m.current) }
+
+    /// Open a request for credentials for `session`; at most one at a time (a person is asked for one thing at once).
+    pub fn open_ticket(&self, session: &str, ticket: &str, ids: Vec<String>, origin: String) -> bool {
+        let mut a = lock(&self.agent);
+        let mine = a.entry(session.to_string()).or_default();
+        if !mine.tickets.is_empty() { return false; }
+        mine.tickets.insert(ticket.to_string(), (ids, origin));
+        true
+    }
+    /// The ids and the origin of an open request of `session`.
+    pub fn ticket(&self, session: &str, ticket: &str) -> Option<(Vec<String>, String)> { lock(&self.agent).get(session).and_then(|m| m.tickets.get(ticket).cloned()) }
+    /// The request is over (answered, withdrawn or failed).
+    pub fn close_ticket(&self, session: &str, ticket: &str) { if let Some(m) = lock(&self.agent).get_mut(session) { m.tickets.remove(ticket); } }
+    /// The open request of `session`, if any.
+    pub fn open_tickets(&self, session: &str) -> Vec<String> { lock(&self.agent).get(session).map(|m| m.tickets.keys().cloned().collect()).unwrap_or_default() }
 
     pub fn set_current(&self, session: &str, tab: i64) { lock(&self.agent).entry(session.to_string()).or_default().current = Some(tab); }
 

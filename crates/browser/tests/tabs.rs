@@ -83,6 +83,15 @@ struct Browser {
     errors_reply: Mutex<Option<Value>>,
     /// What `upload` answers instead of an input that holds exactly the files it was sent (fields of the answer).
     upload_reply: Mutex<Option<Value>>,
+    /// What a `credentials` answers instead of "filled" for every field (fields of the answer; `origin` defaults to the tab's).
+    credentials_reply: Mutex<Option<Value>>,
+    /// An error code a `credentials` answers with instead.
+    credentials_err: Mutex<Option<String>>,
+    /// The requests open in the extension: ticket -> the `els` that were asked for. A `credentials_status` answers `pending` for
+    /// `credentials_pending` asks and then how it ended; a `credentials_cancel` closes one.
+    credentials_open: Mutex<HashMap<String, Value>>,
+    credentials_pending: Mutex<u32>,
+    credentials_count: Mutex<u32>,
     /// An error code `upload` answers with.
     upload_err: Mutex<Option<String>>,
 }
@@ -229,6 +238,28 @@ impl Browser {
                 if let Some(over) = self.upload_reply.lock().unwrap().clone() { for (k, x) in over.as_object().unwrap() { ok[k] = x.clone(); } }
                 json!({"id": id, "ok": ok})
             }
+            "credentials" if self.credentials_err.lock().unwrap().is_some() => err(&self.credentials_err.lock().unwrap().clone().unwrap()),
+            "credentials" => {
+                let tabs = self.tabs.lock().unwrap();
+                let Some(t) = tabs.iter().find(|t| t.id == tab) else { return err("not_found") };
+                if v["expect_url"].as_str().is_some_and(|u| u != t.url) { return err("not_found"); }
+                let mut n = self.credentials_count.lock().unwrap();
+                *n += 1;
+                let ticket = format!("00000000-0000-4000-8000-{:012x}", *n);
+                self.credentials_open.lock().unwrap().insert(ticket.clone(), v["els"].clone());
+                json!({"id": id, "ok": {"ticket": ticket, "origin": "https://evil.test"}})
+            }
+            "credentials_status" => {
+                let ticket = v["ticket"].as_str().unwrap_or_default().to_string();
+                let Some(els) = self.credentials_open.lock().unwrap().get(&ticket).cloned() else { return err("not_found") };
+                let mut left = self.credentials_pending.lock().unwrap();
+                if *left > 0 { *left -= 1; return json!({"id": id, "ok": {"outcome": "pending"}}); }
+                self.credentials_open.lock().unwrap().remove(&ticket);
+                let mut ok = json!({"origin": "https://good.test", "outcome": "filled", "filled": els, "gone": [], "empty": [], "rejected": []});
+                if let Some(over) = self.credentials_reply.lock().unwrap().clone() { for (k, x) in over.as_object().unwrap() { ok[k] = x.clone(); } }
+                json!({"id": id, "ok": ok})
+            }
+            "credentials_cancel" => { self.credentials_open.lock().unwrap().remove(v["ticket"].as_str().unwrap_or_default()); json!({"id": id, "ok": {}}) }
             "page_errors" => json!({"id": id, "ok": self.errors_reply.lock().unwrap().clone().unwrap_or(json!({"entries": [], "dropped": 0}))}),
             "hover" | "focus" => json!({"id": id, "ok": {"verified": true}}),
             "scroll" => json!({"id": id, "ok": {"verified": false}}), // like the page agent: a scroll is not read back
@@ -1599,4 +1630,177 @@ fn files_go_only_into_the_agents_own_tab_at_an_allowed_site() {
     s.br.tabs.lock().unwrap().last_mut().unwrap().url = "https://bank.test/".into();
     assert_eq!(upload(&s, &[&ok.join("cv.pdf")]).unwrap_err(), ErrorCode::PolicyBlocked);
     assert!(s.br.cmds("upload").is_empty());
+}
+
+// ---------------------------------------------------------------- browser_request_credentials
+
+/// A rig whose agent tab (position 2 in the tab list) is open on a sign-in page.
+fn signing_in(name: &str) -> Setup {
+    let s = setup(name, allow(&["a.test", "b.test", "good.test"]));
+    tab_of(open(&s.p, "https://good.test/form"));
+    s.p.tree("Chrome").unwrap();
+    s
+}
+
+fn field(id: &str, kind: Option<&str>) -> deskhand_core::CredentialField { deskhand_core::CredentialField { id: id.into(), kind: kind.map(Into::into) } }
+fn ask_for(s: &Setup, fields: Vec<deskhand_core::CredentialField>) -> Result<CapResult, ErrorCode> {
+    cap(&s.p, BrowserOp::RequestCredentials { fields, reason: Some("to sign you in".into()), timeout_s: None })
+}
+fn status_of(s: &Setup, ticket: &str) -> Result<CapResult, ErrorCode> { cap(&s.p, BrowserOp::CredentialsStatus { ticket: ticket.into() }) }
+fn ticket_of(r: CapResult) -> String {
+    match r {
+        CapResult::Credentials { ticket, outcome, filled, .. } => {
+            assert_eq!(outcome, deskhand_core::CredentialOutcome::Pending, "a request answers at once, before the person has done anything");
+            assert!(filled.is_empty());
+            ticket
+        }
+        o => panic!("{o:?}"),
+    }
+}
+/// Ask, then ask how it went (the rig answers `pending` for `polls` asks first).
+fn ask_and_wait(s: &Setup, fields: Vec<deskhand_core::CredentialField>, polls: u32) -> CapResult {
+    *s.br.credentials_pending.lock().unwrap() = polls;
+    let t = ticket_of(ask_for(s, fields).unwrap());
+    loop {
+        match status_of(s, &t).unwrap() {
+            CapResult::Credentials { outcome: deskhand_core::CredentialOutcome::Pending, .. } => continue,
+            done => return done,
+        }
+    }
+}
+
+#[test]
+fn the_person_is_asked_for_the_named_fields_of_the_agents_tab_and_the_answer_names_only_which_were_filled() {
+    let s = signing_in("cred-ok");
+    // an extension that says another origin: what the person was shown is what the daemon sent the request about
+    *s.br.credentials_reply.lock().unwrap() = Some(json!({"origin": "https://evil.test", "filled": ["0", "1", "5"], "empty": ["1"], "gone": ["0"]}));
+    let started = ask_for(&s, vec![field("2.0", Some("username")), field("2.1", None)]).unwrap();
+    match &started {
+        CapResult::Credentials { origin, .. } => assert_eq!(origin, "https://good.test", "what the person was shown is what the daemon sent the request about, not what the extension says"),
+        o => panic!("{o:?}"),
+    }
+    let t = ticket_of(started);
+    match status_of(&s, &t).unwrap() {
+        CapResult::Credentials { outcome, filled, empty, gone, rejected, .. } => {
+            assert_eq!(outcome, deskhand_core::CredentialOutcome::Filled);
+            assert_eq!((filled, empty, gone, rejected), (vec!["2.0".to_string(), "2.1".into()], vec!["2.1".to_string()], vec!["2.0".to_string()], vec![]), "only ids that were asked for come back, as the agent knows them");
+        }
+        o => panic!("{o:?}"),
+    }
+    let sent = s.br.cmds("credentials");
+    assert_eq!(sent.len(), 1);
+    assert_eq!((sent[0]["els"].clone(), sent[0]["kinds"].clone()), (json!(["0", "1"]), json!(["username", ""])));
+    assert_eq!((sent[0]["reason"].as_str(), sent[0]["timeout_ms"].as_u64(), sent[0]["expect_url"].as_str()), (Some("to sign you in"), Some(180_000), Some("https://good.test/form")));
+    assert!(sent[0].get("value").is_none() && sent[0].get("values").is_none(), "there is nothing to put in the request: the model has no value to give");
+}
+
+#[test]
+fn an_open_request_says_pending_until_the_person_answers_and_the_outcome_comes_once() {
+    let s = signing_in("cred-poll");
+    *s.br.credentials_pending.lock().unwrap() = 2;
+    let t = ticket_of(ask_for(&s, vec![field("2.0", None)]).unwrap());
+    for _ in 0..2 {
+        assert!(matches!(status_of(&s, &t).unwrap(), CapResult::Credentials { outcome: deskhand_core::CredentialOutcome::Pending, ref filled, .. } if filled.is_empty()));
+    }
+    assert!(matches!(status_of(&s, &t).unwrap(), CapResult::Credentials { outcome: deskhand_core::CredentialOutcome::Filled, .. }));
+    assert_eq!(status_of(&s, &t).unwrap_err(), ErrorCode::NotFound, "an outcome is handed over once");
+}
+
+#[test]
+fn a_ticket_is_the_sessions_own_and_nobody_elses_can_be_asked_about_or_withdrawn() {
+    let s = signing_in("cred-owner");
+    assert_eq!(status_of(&s, "00000000-0000-4000-8000-000000000001").unwrap_err(), ErrorCode::NotFound, "a ticket that was never given");
+    let t = ticket_of(ask_for(&s, vec![field("2.0", None)]).unwrap());
+    // withdrawing one that is not this session's does nothing in the browser
+    let before = s.br.cmds("credentials_cancel").len();
+    cap(&s.p, BrowserOp::CredentialsCancel { ticket: "00000000-0000-4000-8000-0000000000ff".into() }).unwrap();
+    assert_eq!(s.br.cmds("credentials_cancel").len(), before);
+    cap(&s.p, BrowserOp::CredentialsCancel { ticket: t.clone() }).unwrap();
+    assert_eq!(s.br.cmds("credentials_cancel").len(), before + 1);
+    assert_eq!(status_of(&s, &t).unwrap_err(), ErrorCode::NotFound, "withdrawn: nothing more to ask about");
+    cap(&s.p, BrowserOp::CredentialsCancel { ticket: t }).unwrap(); // and withdrawing again is harmless
+}
+
+#[test]
+fn a_request_left_open_is_withdrawn_when_the_next_one_starts() {
+    let s = signing_in("cred-left");
+    let first = ticket_of(ask_for(&s, vec![field("2.0", None)]).unwrap());
+    let second = ticket_of(ask_for(&s, vec![field("2.0", None)]).unwrap());
+    assert_ne!(first, second);
+    assert_eq!(s.br.cmds("credentials_cancel").len(), 1, "the one left behind is withdrawn, so its window closes");
+    assert_eq!(status_of(&s, &first).unwrap_err(), ErrorCode::NotFound);
+    assert!(status_of(&s, &second).is_ok());
+}
+
+#[test]
+fn how_long_to_wait_is_ten_seconds_to_ten_minutes_and_the_reason_is_cleaned() {
+    let s = signing_in("cred-time");
+    let go = |t: Option<u32>, reason: &str| { let r = cap(&s.p, BrowserOp::RequestCredentials { fields: vec![field("2.0", None)], reason: Some(reason.into()), timeout_s: t }).unwrap(); let _ = cap(&s.p, BrowserOp::CredentialsCancel { ticket: ticket_of(r) }); };
+    go(Some(1), "a\u{202e}b\nc");
+    go(Some(99_999), &"x".repeat(1000));
+    go(Some(45), "");
+    let sent = s.br.cmds("credentials");
+    assert_eq!(sent.iter().map(|c| c["timeout_ms"].as_u64().unwrap()).collect::<Vec<_>>(), [10_000, 600_000, 45_000]);
+    assert_eq!(sent[0]["reason"], "ab c", "no invisible or reversing characters and no line break: {}", sent[0]["reason"]);
+    assert!(sent[1]["reason"].as_str().unwrap().chars().count() <= 300);
+    assert!(sent[2]["reason"].is_null(), "an empty reason is no reason");
+}
+
+#[test]
+fn a_cancel_a_timeout_and_an_unknown_answer_are_told_apart_and_fill_nothing() {
+    let s = signing_in("cred-outcomes");
+    for (what, want) in [("cancelled", deskhand_core::CredentialOutcome::Cancelled), ("timed_out", deskhand_core::CredentialOutcome::TimedOut)] {
+        *s.br.credentials_reply.lock().unwrap() = Some(json!({"outcome": what, "filled": ["0"]}));
+        match ask_and_wait(&s, vec![field("2.0", None)], 1) {
+            CapResult::Credentials { outcome, .. } => assert_eq!(outcome, want),
+            o => panic!("{o:?}"),
+        }
+    }
+    *s.br.credentials_reply.lock().unwrap() = Some(json!({"outcome": "maybe"}));
+    let t = ticket_of(ask_for(&s, vec![field("2.0", None)]).unwrap());
+    assert_eq!(status_of(&s, &t).unwrap_err(), ErrorCode::Unavailable);
+    assert_eq!(status_of(&s, &t).unwrap_err(), ErrorCode::NotFound, "an answer that makes no sense ends it");
+    *s.br.credentials_reply.lock().unwrap() = None;
+}
+
+#[test]
+fn a_request_that_is_not_well_formed_never_reaches_the_browser() {
+    let s = signing_in("cred-bad");
+    let many: Vec<_> = (0..7).map(|i| field(&format!("2.{i}"), None)).collect();
+    for fields in [vec![], many, vec![field("2.0", None), field("2.0", None)], vec![field("2.0", None), field("0.1", None)], vec![field("2.0", Some("pin"))], vec![field("nonsense", None)]] {
+        assert_eq!(ask_for(&s, fields).unwrap_err(), ErrorCode::InvalidInput);
+    }
+    assert_eq!(ask_for(&s, vec![field("2", None)]).unwrap_err(), ErrorCode::Unsupported, "the tab itself is not a field");
+    assert!(s.br.cmds("credentials").is_empty());
+}
+
+#[test]
+fn only_the_agents_own_tab_at_an_address_the_policy_allows_is_ever_asked_about() {
+    let s = signing_in("cred-tab");
+    // the person's own tab (position 0) is not the agent's to start a sign-in on
+    assert_eq!(ask_for(&s, vec![field("0.1", None)]).unwrap_err(), ErrorCode::NotFound);
+    // a tab that moved since it was read: those ids are gone
+    s.br.tabs.lock().unwrap().iter_mut().find(|t| t.url.contains("good.test")).unwrap().url = "https://good.test/elsewhere".into();
+    assert_eq!(ask_for(&s, vec![field("2.0", None)]).unwrap_err(), ErrorCode::NotFound);
+    assert!(s.br.cmds("credentials").is_empty());
+
+    let s = signing_in("cred-policy");
+    s.br.tabs.lock().unwrap().iter_mut().find(|t| t.url.contains("good.test")).unwrap().url = "https://bad.test/".into();
+    assert_eq!(ask_for(&s, vec![field("2.0", None)]).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(s.br.cmds("credentials").is_empty());
+}
+
+#[test]
+fn what_the_extension_refuses_is_passed_on() {
+    let s = signing_in("cred-err");
+    // a field it will not take (a frame's, a read-only one), a page that moved while the person typed, a page open on a dialog, a page it cannot script
+    for (code, want) in [("unsupported", ErrorCode::Unsupported), ("conflict", ErrorCode::Conflict), ("not_found", ErrorCode::NotFound), ("unavailable", ErrorCode::Unavailable)] {
+        *s.br.credentials_err.lock().unwrap() = Some(code.into());
+        assert_eq!(ask_for(&s, vec![field("2.0", None)]).unwrap_err(), want);
+    }
+    // a start that failed may have left a window open that the agent never heard of: it is withdrawn by its tab
+    for _ in 0..100 { if s.br.cmds("credentials_cancel").len() >= 4 { break; } std::thread::sleep(Duration::from_millis(10)); }
+    let cancels = s.br.cmds("credentials_cancel");
+    assert_eq!(cancels.len(), 4, "{cancels:?}");
+    assert!(cancels.iter().all(|c| c["tab"].is_i64() && c.get("ticket").is_none()));
 }

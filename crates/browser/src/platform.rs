@@ -3,7 +3,7 @@ use crate::domkey::dom_key;
 use crate::forms;
 use crate::pagetext;
 use deskhand_core::{
-    parse_chord, parse_path, quote, quote_title, risky_label, snippet, Action, BrowserOp, CapResult, Capability, Check, Chord, DialogInfo, ElementId, ErrorCode, EventSink, Image,
+    parse_chord, parse_path, quote, quote_title, risky_label, snippet, Action, BrowserOp, CapResult, Capability, Check, Chord, CredentialField, CredentialOutcome, DialogInfo, ElementId, ErrorCode, EventSink, Image,
     Key, Mods, Named, Node, Outcome, PageErrorEntry, Platform, Pointer, Spot, Subscription, TabInfo, TabOwner, Verb,
 };
 use serde_json::{json, Value};
@@ -489,6 +489,9 @@ fn browser_op(conn: &Conn, session: &str, op: &BrowserOp) -> Result<CapResult, E
         BrowserOp::HandleDialog { id, accept, prompt_text } => handle_dialog(conn, session, id, *accept, prompt_text.as_deref()),
         BrowserOp::PageErrors => page_errors(conn, session),
         BrowserOp::UploadFile { id, paths } => upload_file(conn, session, id, paths),
+        BrowserOp::RequestCredentials { fields, reason, timeout_s } => request_credentials(conn, session, fields, reason.as_deref(), *timeout_s),
+        BrowserOp::CredentialsStatus { ticket } => credentials_status(conn, session, ticket),
+        BrowserOp::CredentialsCancel { ticket } => credentials_cancel(conn, session, ticket),
     }
 }
 
@@ -520,6 +523,91 @@ fn upload_file(conn: &Conn, session: &str, id: &str, paths: &[String]) -> Result
     }
     let names = want.iter().map(|(n, _)| quote(&pagetext::clean(n))).collect::<Vec<_>>().join(", ");
     Ok(CapResult::Done { summary: format!("selected {} in {id}: {names}; the field holds them ({changes} change event{}); the page was told and may already be reading or sending them: its own upload or submit control may do that too", if want.len() == 1 { "1 file".to_string() } else { format!("{} files", want.len()) }, if changes == 1 { "" } else { "s" }), verified: true })
+}
+
+/// What a field of a credentials request is for, as the extension takes it (`""`: from the field's own type).
+const CREDENTIAL_KINDS: [&str; 5] = ["username", "email", "password", "code", "text"];
+
+/// Ask the person to fill fields of the agent's tab themselves. The extension opens a window of its own that names the tab's real
+/// origin (what the browser reports, never the page's or the model's words), the person types, and what they typed goes from that
+/// window straight into the page's fields: it never comes here, so it is in no result and no log, and there is no way to ask for it.
+/// Only the agent's own tab, at an address the policy allows; the extension refuses to fill if the tab moved while the person typed.
+/// Which ids were filled comes back, and for the others why not. Nothing is submitted.
+fn request_credentials(conn: &Conn, session: &str, fields: &[CredentialField], reason: Option<&str>, timeout_s: Option<u32>) -> Result<CapResult, ErrorCode> {
+    if fields.is_empty() || fields.len() > 6 { return Err(ErrorCode::InvalidInput); }
+    let mut tab_index = None;
+    let mut els: Vec<String> = Vec::new();
+    let mut kinds: Vec<String> = Vec::new();
+    for f in fields {
+        let (i, el) = split_id(&f.id)?;
+        if *tab_index.get_or_insert(i) != i || els.contains(&el) { return Err(ErrorCode::InvalidInput); } // one tab, each field once
+        let kind = f.kind.clone().unwrap_or_default();
+        if !kind.is_empty() && !CREDENTIAL_KINDS.contains(&kind.as_str()) { return Err(ErrorCode::InvalidInput); }
+        els.push(el);
+        kinds.push(kind);
+    }
+    let tab = tab_for(conn, session, tab_index.ok_or(ErrorCode::InvalidInput)?)?;
+    // the agent's own tab only: asking a person to sign in on the tab they are looking at is not for the agent to start
+    if conn.current_tab(session) != Some(tab.tab) { return Err(ErrorCode::NotFound); }
+    let seconds = timeout_s.unwrap_or(180).clamp(10, 600);
+    // what the model says to the person: its words, cleaned of what cannot be shown, and short
+    let reason = reason.map(|r| pagetext::clean(r).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect::<String>()).filter(|r| !r.is_empty());
+    // one at a time: a person is asked for one thing at once. The caller waits for its request, so one still open now was left behind
+    // (its caller is gone): it is withdrawn before another starts, and its window closes
+    for old in conn.open_tickets(session) {
+        let _ = conn.call(json!({"cmd": "credentials_cancel", "ticket": old}));
+        conn.close_ticket(session, &old);
+    }
+    // a request whose ticket never gets here (the browser was slow to answer, or answered nonsense) may still have its window open:
+    // it is withdrawn by its tab, so nobody is left typing into a prompt that the agent knows nothing about
+    let abandon = |e: ErrorCode| { conn.notify(json!({"cmd": "credentials_cancel", "tab": tab.tab})); e };
+    let r = conn.call(json!({"cmd": "credentials", "tab": tab.tab, "els": els, "kinds": kinds, "reason": reason, "timeout_ms": u64::from(seconds) * 1000, "expect_url": tab.url})).map_err(abandon)?;
+    let ticket = str_of(&r, "ticket");
+    if ticket.is_empty() || ticket.len() > 64 || !ticket.chars().all(|c| c.is_ascii_hexdigit() || c == '-') { return Err(abandon(ErrorCode::Unavailable)); }
+    let ids: Vec<String> = fields.iter().map(|f| f.id.clone()).collect();
+    // where the person was asked to sign in is where the daemon sent the request: not what the extension says
+    let origin = deskhand_core::origin_for_log(&tab.url);
+    if !conn.open_ticket(session, &ticket, ids, origin.clone()) { return Err(abandon(ErrorCode::Conflict)); }
+    Ok(CapResult::Credentials { ticket, origin, outcome: CredentialOutcome::Pending, filled: vec![], empty: vec![], gone: vec![], rejected: vec![] })
+}
+
+/// How an open request for credentials stands. Only this session's own tickets; the answer comes from the extension, which keeps
+/// the outcome until it is asked for once. A request that is over (whatever came back) is closed here too.
+fn credentials_status(conn: &Conn, session: &str, ticket: &str) -> Result<CapResult, ErrorCode> {
+    let (ids, origin) = conn.ticket(session, ticket).ok_or(ErrorCode::NotFound)?;
+    let r = match conn.call(json!({"cmd": "credentials_status", "ticket": ticket})) {
+        Ok(r) => r,
+        Err(e) => {
+            // the browser does not know it (it restarted, or the outcome was forgotten), or is gone: nothing more will come of it. A
+            // slow answer is not that: the ticket stays, and asking again is safe (the browser keeps the outcome until it is ended)
+            if e == ErrorCode::NotFound || e == ErrorCode::Unavailable && !conn.alive() { conn.close_ticket(session, ticket); }
+            return Err(e);
+        }
+    };
+    let outcome = match str_of(&r, "outcome").as_str() {
+        "pending" => return Ok(CapResult::Credentials { ticket: ticket.to_string(), origin, outcome: CredentialOutcome::Pending, filled: vec![], empty: vec![], gone: vec![], rejected: vec![] }),
+        "filled" => CredentialOutcome::Filled,
+        "cancelled" => CredentialOutcome::Cancelled,
+        "timed_out" => CredentialOutcome::TimedOut,
+        _ => { conn.close_ticket(session, ticket); return Err(ErrorCode::Unavailable); }
+    };
+    // the outcome is read: the browser is told it may forget it (a lost reply would have been asked for again)
+    conn.close_ticket(session, ticket);
+    conn.notify(json!({"cmd": "credentials_cancel", "ticket": ticket}));
+    // the ids that come back are the ones that were asked for, in the spelling the agent knows them by, and nothing else
+    let named = |key: &str| -> Vec<String> {
+        r.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).filter_map(|e| ids.iter().find(|id| split_id(id).is_ok_and(|(_, el)| el == e)).cloned()).collect()).unwrap_or_default()
+    };
+    Ok(CapResult::Credentials { ticket: ticket.to_string(), origin, outcome, filled: named("filled"), empty: named("empty"), gone: named("gone"), rejected: named("rejected") })
+}
+
+/// Withdraw an open request for credentials of this session. Harmless if it is over or unknown.
+fn credentials_cancel(conn: &Conn, session: &str, ticket: &str) -> Result<CapResult, ErrorCode> {
+    if conn.ticket(session, ticket).is_some() {
+        let _ = conn.call(json!({"cmd": "credentials_cancel", "ticket": ticket}));
+        conn.close_ticket(session, ticket);
+    }
+    Ok(CapResult::Done { summary: "withdrew the request for credentials".into(), verified: false })
 }
 
 /// The tab the debugger tools work on: one the agent chose (never the person's own tab by default), at an address the policy allows.

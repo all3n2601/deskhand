@@ -19,7 +19,7 @@ function makeBrowser() {
   const tabs = new Map();
   let nextId = 100;
   const updated = [];
-  const log = { removed: [], captured: [], windows: [] };
+  const log = { removed: [], captured: [], windows: [], windowsRemoved: [] };
   const fire = (id, info) => updated.slice().forEach((f) => f(id, info, tabs.get(id)));
   const sent = [];
   const listeners = { message: [], disconnect: [] };
@@ -47,7 +47,7 @@ function makeBrowser() {
     }, 5);
   };
   const chrome = {
-    runtime: { id: "fakeextid", connectNative: () => port, getManifest: () => ({ version: "0.1.0" }), lastError: null, onMessage: { addListener() {} } },
+    runtime: { id: "fakeextid", connectNative: () => port, getManifest: () => ({ version: "0.1.0" }), getURL: (p) => "chrome-extension://fakeextid/" + p, lastError: null, onMessage: { addListener: (f) => b.runtimeListeners.push(f) } },
     tabs: {
       query: async () => [...tabs.values()],
       get: async (id) => { if (!tabs.has(id)) throw new Error("No tab with id: " + id); return { ...tabs.get(id) }; },
@@ -62,7 +62,7 @@ function makeBrowser() {
       captureVisibleTab: async (windowId, opts) => { log.captured.push([windowId, opts.format]); return "data:image/png;base64," + b.png; },
       onUpdated: { addListener: (f) => updated.push(f), removeListener: (f) => { const i = updated.indexOf(f); if (i >= 0) updated.splice(i, 1); } },
       onActivated: { addListener() {} },
-      onRemoved: { addListener() {} },
+      onRemoved: { addListener: (f) => b.tabGone.push(f) },
     },
     storage: { local: { get: async (k) => (b.switchOn ? { [k]: true } : {}) }, onChanged: { addListener: (f) => b.storageListeners.push(f) } },
     get debugger() { return debuggerApi; },
@@ -87,15 +87,17 @@ function makeBrowser() {
   Object.assign(chrome, {
     windows: {
       create: async ({ url, focused }) => {
-        const id = ++b.lastWindow; log.windows.push({ id, focused });
+        const id = ++b.lastWindow; log.windows.push({ id, focused, url });
         const tid = b.add({ url: "", active: true, status: "loading", pendingUrl: url, windowId: id }); land(tid, url);
         return { id, tabs: [{ ...tabs.get(tid) }] };
       },
       get: async (id) => { if (![...tabs.values()].some((t) => t.windowId === id) && id !== 1) throw new Error("No window with id: " + id); return { id }; },
+      remove: async (id) => { log.windowsRemoved.push(id); },
+      onRemoved: { addListener: (f) => b.windowGone.push(f) },
     },
     scripting: { executeScript: async ({ func, args }) => { if (!func) return []; if (!b.pageAnswer) throw new Error("not scriptable in this fake"); const r = await b.pageAnswer(args[0]); return [{ result: r }]; } },
   });
-  b.switchOn = false; b.storageListeners = []; b.attached = new Set(); b.dbgLog = []; b.eventListeners = []; b.detachListeners = []; b.attachFails = false;
+  b.runtimeListeners = []; b.tabGone = []; b.tabUpdated = updated; b.windowGone = []; b.switchOn = false; b.storageListeners = []; b.attached = new Set(); b.dbgLog = []; b.eventListeners = []; b.detachListeners = []; b.attachFails = false;
   b.emit = (method, params, tabId) => b.eventListeners.forEach((f) => f({ tabId: tabId ?? b.eventTab }, method, params));
   b.png = Buffer.from("PNGBYTES").toString("base64");
   // timers run 50x faster so the 8 s load limit is a fraction of a second
@@ -481,6 +483,130 @@ async function ask(b, msg) {
   b.emit("Runtime.exceptionThrown", { exceptionDetails: { text: "forbidden page" } });
   await ask(b, { cmd: "revert", tab: t, close: false });
   check("a tab reverted by the daemon keeps nothing the page said", (await ask(b, { cmd: "page_errors", tab: t })).ok.entries.length === 0);
+}
+
+// ---- credentials: the person types, the daemon never sees ----
+{
+  const b = makeBrowser();
+  const url = "https://bank.test/login";
+  const tab = b.add({ url, title: "Sign in", active: false });
+  const SECRET = "hunter2-s3cret";
+  let described = 0, filledWith = null, fillReply = null;
+  b.pageAnswer = async (c) => {
+    if (c.cmd === "cred_describe") { described++; return c.els.includes("9") ? { err: "unsupported" } : { ok: { fields: c.els.map((el, i) => ({ el, token: "tok" + el, type: i === 1 ? "password" : "text", secret: i === 1 || el === "8", label: i === 1 ? "Sign-in password" : "Sign-in name\u202e\u3164" })) } }; }
+    if (c.cmd === "cred_fill") { filledWith = c.entries; return fillReply ?? { ok: { filled: c.entries.map((e) => e.token), gone: [], empty: [], rejected: [] } }; }
+    return { ok: {} };
+  };
+  const prompt = () => b.log.windows.filter((w) => w.url?.includes("prompt.html")).at(-1);
+  const send = (m, sender) => new Promise((res) => { let answered = false; const respond = (v) => { answered = true; res(v); }; for (const f of b.runtimeListeners) f(m, sender, respond); setTimeout(() => { if (!answered) res("no answer"); }, 20); });
+  const page = (w) => ({ id: "fakeextid", tab: { id: 999, windowId: w.id }, url: w.url }); // the prompt page is in a window, so it has a tab
+  const idOf = (w) => w.url.split("#")[1];
+  const status = (ticket) => ask(b, { cmd: "credentials_status", ticket });
+  // start a request: it answers at once with a ticket, and the window is open
+  const open = async (extra = {}) => {
+    const before = b.log.windows.length;
+    const started = await ask(b, { cmd: "credentials", tab, els: ["3", "5"], kinds: ["username"], reason: "to sign you in", timeout_ms: 60000, expect_url: url, ...extra });
+    for (let i = 0; i < 100 && b.log.windows.length === before && !started.err; i++) await sleep(5);
+    return { started, ticket: started.ok?.ticket, w: prompt() };
+  };
+  const settled = async (ticket) => { for (let i = 0; i < 100; i++) { const r = await status(ticket); if (r.err || r.ok.outcome !== "pending") return r; await sleep(5); } return { err: "never settled" }; };
+
+  let { started, ticket, w } = await open();
+  check("a request answers at once with a ticket and the origin, before the person has done anything", /^[0-9a-f-]{36}$/.test(ticket ?? "") && started.ok.origin === "https://bank.test" && JSON.stringify(started).indexOf(SECRET) < 0, JSON.stringify(started));
+  check("the person gets a window of their own, in front, for the extension's own page, under an id nobody could guess", w?.focused === true && /^chrome-extension:\/\/fakeextid\/prompt\.html#[0-9a-f-]{36}$/.test(w.url) && idOf(w) !== ticket, JSON.stringify(w));
+  check("until they answer, the status is pending, and says no more", JSON.stringify((await status(ticket)).ok) === JSON.stringify({ outcome: "pending" }));
+  const spec = await send({ type: "deskhand-prompt-init", id: idOf(w) }, page(w));
+  check("it shows the origin the browser reports for the tab, the reason, and each field's kind and label (no format characters)", spec?.origin === "https://bank.test" && spec.secure === true && spec.reason === "to sign you in" && JSON.stringify(spec.fields.map((f) => [f.el, f.kind, f.label])) === JSON.stringify([["3", "username", "Sign-in name"], ["5", "password", "Sign-in password"]]), JSON.stringify(spec));
+  check("the page agent's tokens are not shown to the prompt page", !JSON.stringify(spec).includes("tok3"));
+  check("a page's own script (a content script: its sender.url is the web page) cannot read the request or answer it", (await send({ type: "deskhand-prompt-init", id: idOf(w) }, { id: "fakeextid", tab: { id: tab }, url })) === "no answer" && (await send({ type: "deskhand-prompt-init", id: "1" }, { id: "other", url: w.url })) === "no answer");
+  check("nor can another extension page, or this window's page under another request's id", (await send({ type: "deskhand-prompt-init", id: idOf(w) }, { id: "fakeextid", tab: { id: 999 }, url: "chrome-extension://fakeextid/prompt.html#other" })) === "no answer");
+  check("nor the same page from another window", (await send({ type: "deskhand-prompt-init", id: idOf(w) }, { id: "fakeextid", tab: { id: 999, windowId: w.id + 1 }, url: w.url })) === "no answer");
+  await send({ type: "deskhand-prompt-answer", id: idOf(w), approved: true, values: { 3: "ada" } }, { id: "fakeextid", tab: { id: tab }, url });
+  await sleep(30);
+  check("and a forged answer did not settle it", (await status(ticket)).ok?.outcome === "pending" && filledWith === null);
+  await send({ type: "deskhand-prompt-answer", id: idOf(w), approved: true, values: { 3: "ada", 5: SECRET, 7: "not a field I asked for" } }, page(w));
+  let r = await settled(ticket);
+  check("what was typed goes to the page's fields and the daemon hears only which were filled", r.ok?.outcome === "filled" && r.ok.origin === "https://bank.test" && JSON.stringify(r.ok.filled) === JSON.stringify(["3", "5"]) && !JSON.stringify(r).includes(SECRET) && !JSON.stringify(r).includes("ada"), JSON.stringify(r));
+  check("each value went to the page agent under the token of the field it was shown for, and nothing was asked of a field the agent did not name", JSON.stringify(filledWith) === JSON.stringify([{ token: "tok3", value: "ada" }, { token: "tok5", value: SECRET }]), JSON.stringify(filledWith));
+  check("the window is closed once it is answered, and a value is in no message sent to the daemon", b.log.windowsRemoved.includes(w.id) && !JSON.stringify(b.sent).includes(SECRET));
+  check("asking again gives the same outcome (a lost reply is not a lost answer), until the request is ended", JSON.stringify((await status(ticket)).ok?.filled) === JSON.stringify(["3", "5"]) && (await status(ticket)).ok?.outcome === "filled");
+  await ask(b, { cmd: "credentials_cancel", ticket });
+  check("ending it forgets the outcome", (await status(ticket)).err === "not_found");
+  check("an answered request is gone: it cannot be answered or read again", (await send({ type: "deskhand-prompt-init", id: idOf(w) }, page(w))) === "no answer");
+  check("a ticket nobody was given is not found", (await status("no-such-ticket")).err === "not_found");
+
+  filledWith = null;
+  ({ ticket, w } = await open());
+  await send({ type: "deskhand-prompt-answer", id: idOf(w), approved: false }, page(w));
+  r = await settled(ticket);
+  check("cancel fills nothing", r.ok?.outcome === "cancelled" && filledWith === null, JSON.stringify(r));
+
+  ({ ticket, w } = await open());
+  for (const f of b.windowGone) f(w.id);
+  r = await settled(ticket);
+  check("closing the window is saying no", r.ok?.outcome === "cancelled" && filledWith === null, JSON.stringify(r));
+
+  ({ ticket, w } = await open());
+  check("the agent can withdraw a request: the window closes and nothing is filled", (await ask(b, { cmd: "credentials_cancel", ticket })).ok !== undefined && b.log.windowsRemoved.includes(w.id) && (await settled(ticket)).ok?.outcome === "cancelled" && filledWith === null);
+  check("withdrawing one that is over, or never was, is harmless", (await ask(b, { cmd: "credentials_cancel", ticket })).ok !== undefined && (await ask(b, { cmd: "credentials_cancel", ticket: "nope" })).ok !== undefined);
+
+  ({ ticket, w } = await open({ timeout_ms: 1 }));
+  r = await settled(ticket);
+  check("a person who does not answer in time fills nothing, and the wait is never under ten seconds", r.ok?.outcome === "timed_out" && filledWith === null && b.log.windowsRemoved.includes(w.id), JSON.stringify(r));
+
+  ({ ticket, w } = await open());
+  b.tabs.get(tab).url = "https://phish.test/login";
+  await send({ type: "deskhand-prompt-answer", id: idOf(w), approved: true, values: { 3: "ada", 5: SECRET } }, page(w));
+  r = await settled(ticket);
+  check("a page that moved while the person typed is never filled with what they typed", r.err === "conflict" && filledWith === null, JSON.stringify(r));
+  b.tabs.get(tab).url = url;
+
+  ({ ticket, w } = await open());
+  for (const f of b.tabUpdated) f(tab, { url: "https://phish.test/login" });
+  r = await settled(ticket);
+  check("a tab that moves to another address ends the request as a cancel, and the window goes", r.ok?.outcome === "cancelled" && b.log.windowsRemoved.includes(w.id) && filledWith === null, JSON.stringify(r));
+  ({ ticket, w } = await open());
+  for (const f of b.tabUpdated) f(tab, { status: "loading" }); for (const f of b.tabUpdated) f(tab, { url });
+  check("a tab that reports the same address (or no address) does not", (await status(ticket)).ok?.outcome === "pending");
+  for (const f of b.tabGone) f(tab);
+  check("a tab that is closed ends it", (await settled(ticket)).ok?.outcome === "cancelled" && b.log.windowsRemoved.includes(w.id));
+  ({ ticket, w } = await open());
+  await ask(b, { cmd: "release", tab });
+  check("a tab given back to the person ends it", (await settled(ticket)).ok?.outcome === "cancelled" && b.log.windowsRemoved.includes(w.id));
+
+  // what is asked for follows the field, not the agent's word for it
+  ({ ticket, w } = await open({ kinds: ["text", "text"] }));
+  const spec2 = await send({ type: "deskhand-prompt-init", id: idOf(w) }, page(w));
+  check("a password field is asked for as a password, whatever kind the agent gave it", spec2?.fields[1].kind === "password", JSON.stringify(spec2));
+  await ask(b, { cmd: "credentials_cancel", ticket });
+  ({ ticket, w } = await open({ els: ["3", "8"], kinds: ["text", "code"] }));
+  const spec3 = await send({ type: "deskhand-prompt-init", id: idOf(w) }, page(w));
+  check("a field the page treats as secret (a one-time code, a masked or password-labelled text field) is asked for masked too, whatever the agent called it", spec3?.fields[1].kind === "password" && spec3.fields[0].kind === "text", JSON.stringify(spec3));
+  await ask(b, { cmd: "credentials_cancel", ticket });
+  // a request whose ticket never reached the daemon is withdrawn by its tab
+  ({ ticket, w } = await open());
+  await ask(b, { cmd: "credentials_cancel", tab });
+  check("a request can be withdrawn by its tab, when its ticket was lost", (await settled(ticket)).ok?.outcome === "cancelled" && b.log.windowsRemoved.includes(w.id));
+
+  // the fill says what the page agent said, and a field it did not hear of is not called filled
+  fillReply = { ok: { filled: ["tok3"], gone: ["tok5"], empty: [], rejected: [] } };
+  ({ ticket, w } = await open());
+  await send({ type: "deskhand-prompt-answer", id: idOf(w), approved: true, values: { 3: "a", 5: "b" } }, page(w));
+  r = await settled(ticket);
+  check("fields that were filled and fields that were gone are told apart", JSON.stringify([r.ok?.filled, r.ok?.gone]) === JSON.stringify([["3"], ["5"]]), JSON.stringify(r));
+  fillReply = null;
+
+  const windows = b.log.windows.length;
+  check("a request for another page than the daemon judged opens nothing", (await ask(b, { cmd: "credentials", tab, els: ["3"], expect_url: "https://else.test/" })).err === "not_found" && b.log.windows.length === windows);
+  check("so does one with no field, too many, a repeated one or an id that is not a path", (await ask(b, { cmd: "credentials", tab, els: [], expect_url: url })).err === "invalid_input" && (await ask(b, { cmd: "credentials", tab, els: ["1", "2", "3", "4", "5", "6", "7"], expect_url: url })).err === "invalid_input" && (await ask(b, { cmd: "credentials", tab, els: ["3", "3"], expect_url: url })).err === "invalid_input" && (await ask(b, { cmd: "credentials", tab, els: ["3; x"], expect_url: url })).err === "invalid_input" && b.log.windows.length === windows);
+  check("a field the page agent will not take (not a text field, in a frame, read-only) is refused before the person is asked", (await ask(b, { cmd: "credentials", tab, els: ["9"], expect_url: url })).err === "unsupported" && b.log.windows.length === windows);
+  b.tabs.get(tab).url = "file:///etc/hosts";
+  check("only a web page is ever asked about", (await ask(b, { cmd: "credentials", tab, els: ["3"], expect_url: "file:///etc/hosts" })).err === "not_found");
+  b.tabs.get(tab).url = url;
+
+  ({ ticket, w } = await open());
+  for (const f of b.listeners.disconnect) f();
+  check("when the daemon goes away nobody is left waiting at a window for it", b.log.windowsRemoved.includes(w.id));
 }
 
 console.log(failed === 0 ? "\nall checks passed" : `\n${failed} check(s) failed`);

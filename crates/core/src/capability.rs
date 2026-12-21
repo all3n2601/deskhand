@@ -103,6 +103,10 @@ pub enum CapResult {
     /// The page's frames (see `BrowserOp::Frames`); `more`: the page has more than were listed. `page` is where the page itself is
     /// (origin and path, never a query), as the extension reports it, judged by the policy.
     Frames { page: String, frames: Vec<crate::FrameInfo>, more: bool },
+    /// How a request for credentials ended (see `BrowserOp::RequestCredentials`). `origin`: the site the person was shown. When
+    /// `filled`: `filled` are the ids that took what was typed, `empty` those the person left blank (left as they were), `gone` those that
+    /// were no longer what they were shown, `rejected` those the page wiped or rewrote at once. Never a value.
+    Credentials { ticket: String, origin: String, outcome: crate::CredentialOutcome, filled: Vec<String>, empty: Vec<String>, gone: Vec<String>, rejected: Vec<String> },
     /// The control under a point of the current tab's page (see `BrowserOp::ElementAt`): its id as `read_tree` gives it.
     Element { id: String, role: String, title: Option<String> },
     /// The debugger switch and the open dialog (see `BrowserOp::PageState`).
