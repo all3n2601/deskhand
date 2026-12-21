@@ -503,10 +503,10 @@ mod ax {
     pub fn with_cold_window(app: &CFType, kids: &mut Vec<CFType>) {
         let has_window = kids.iter().any(|k| string_attr(k, "AXRole").as_deref() == Some("AXWindow"));
         if has_window { return; }
-        let listed = attr(app, "AXWindows").and_then(|v| v.downcast_into::<CFArray>()).is_some_and(|a| a.len() > 0);
+        let listed = attr(app, "AXWindows").and_then(|v| v.downcast_into::<CFArray>()).is_some_and(|a| !a.is_empty());
         if listed { return; }
         if let Some(main) = attr(app, "AXMainWindow") {
-            if string_attr(&main, "AXRole").as_deref() == Some("AXWindow") && !kids.iter().any(|k| *k == main) { kids.push(main); }
+            if string_attr(&main, "AXRole").as_deref() == Some("AXWindow") && !kids.contains(&main) { kids.push(main); }
         }
     }
 
