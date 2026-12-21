@@ -49,7 +49,7 @@ impl Refusal {
 
 /// The home folder, as far as the environment says: a folder this broad is never one to allow whole.
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).and_then(|p| p.canonicalize().ok())
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).and_then(|p| p.canonicalize().ok()).map(plain)
 }
 
 /// Every home folder a person might mean: the environment's, and the one the account database gives when it is not set.
@@ -121,7 +121,8 @@ impl UploadPolicy {
     fn check(&self, p: &str) -> Result<PathBuf, Refusal> {
         if p.is_empty() || p.len() > 4096 || p.chars().any(char::is_control) { return Err(Refusal::Malformed); }
         let raw = Path::new(p);
-        if !raw.is_absolute() || raw.components().any(|c| matches!(c, Component::ParentDir)) { return Err(Refusal::Malformed); }
+        // `..` by its text as well as by its component: a verbatim Windows path takes it literally and a link could make it mean something
+        if !raw.is_absolute() || raw.components().any(|c| matches!(c, Component::ParentDir)) || p.split(['/', '\\']).any(|part| part == "..") { return Err(Refusal::Malformed); }
         // a network share, a device or a verbatim path is never looked at: resolving one could reach out to a host
         if matches!(raw.components().next(), Some(Component::Prefix(p)) if !matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))) { return Err(Refusal::Outside); }
         // What the answer says about a path outside the allowed folders is always the same, whether it exists or not: the
@@ -202,7 +203,8 @@ mod tests {
         assert_eq!(p.check_all(&[s(&a.join("no-dir").join("x.txt"))]), Err(Refusal::Missing));
         // outside them the answer is the same for a file that is there and one that is not: nothing to learn about the disk
         assert_eq!(p.check_all(&[s(&b.join("nothing-here.txt"))]), p.check_all(&[s(&b.join("other.txt"))]));
-        assert_eq!(p.check_all(&["/no/such/place/at/all.txt".to_string()]), Err(Refusal::Outside));
+        let nowhere = std::env::temp_dir().ancestors().last().unwrap().join("no-such-place-at-all").join("all.txt");
+        assert_eq!(p.check_all(&[s(&nowhere)]), Err(Refusal::Outside));
         // a sibling that only shares a name prefix is not inside
         let sibling = PathBuf::from(format!("{}-more", s(&a)));
         fs::create_dir_all(&sibling).unwrap();
