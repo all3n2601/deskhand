@@ -328,6 +328,7 @@ pub fn capability_kind(req: &Capability) -> Option<&'static str> {
         Capability::ClipboardWrite { .. } => Some("clipboard_write"),
         Capability::Zoom { .. } => Some("zoom"),
         Capability::OpenResource { .. } => Some("open_resource"),
+        Capability::FilePickerChoose { .. } => Some("file_picker_choose"),
         Capability::Browser { op: BrowserOp::OpenTab { .. }, .. } => Some("browser_open_tab"),
         Capability::Browser { op: BrowserOp::SelectTab { .. }, .. } => Some("browser_select_tab"),
         Capability::Browser { op: BrowserOp::Navigate { .. }, .. } => Some("browser_navigate"),
@@ -579,6 +580,8 @@ pub fn describe_capability_for_person(req: &Capability, tab: Option<&str>) -> St
         Capability::Browser { app, op: crate::BrowserOp::RequestCredentials { fields, .. } } => format!("open a window asking you to fill {} field{} of the page {} in {} yourself (sign-in name, password or code): what you type goes into the page and the agent never sees it", fields.len(), if fields.len() == 1 { "" } else { "s" }, tab.unwrap_or("the tab deskhand is working in (which page it is is not known here)"), app_words(app)),
         Capability::Browser { app, op } => format!("{} in {}", op.describe(), app_words(app)),
         Capability::OpenResource { resource, app, activate } => format!("open {} {}{}", crate::resource::describe_for_person(resource), match app { Some(a) => format!("in {}", shown(a)), None => "with the default app".to_string() }, if *activate { " and bring that app to the front" } else { ", in the background" }),
+        Capability::FilePickerChoose { app, path: Some(path), .. } => format!("choose the file {} in the open dialog of {}{}. The app is given its contents and may read it or send it on at once", quote(path), app_words(app), tab.map_or(String::new(), |t| format!(" (the dialog belongs to {t})"))),
+        Capability::FilePickerChoose { app, path: None, .. } => format!("cancel the open dialog of {}", app_words(app)),
         Capability::Zoom { app, x, y, w, h, .. } => format!("take a close-up picture of the region ({x}, {y}) {w}x{h} of {}'s window (what is on screen there, passwords it shows included)", app_words(app)),
         other => other.describe(),
     }

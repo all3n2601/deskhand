@@ -306,6 +306,9 @@ impl BrowserBridge {
     /// The sites this bridge lets agents reach.
     pub fn sites(&self) -> &SitePolicy { &self.sites }
 
+    /// The folders files may be uploaded from.
+    pub fn uploads(&self) -> &UploadPolicy { &self.uploads }
+
     /// The folders files may be uploaded from (`browser_upload_file`). Without this, none.
     pub fn with_uploads(mut self, uploads: UploadPolicy) -> Self { self.uploads = uploads; self }
 

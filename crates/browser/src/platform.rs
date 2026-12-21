@@ -4,7 +4,7 @@ use crate::forms;
 use crate::pagetext;
 use deskhand_core::{
     parse_chord, parse_path, quote, quote_title, risky_label, snippet, Action, BrowserOp, CapResult, Capability, Check, Chord, CredentialField, CredentialOutcome, DialogInfo, ElementId, ErrorCode, EventSink, Image,
-    Key, Mods, Named, Node, Outcome, PageErrorEntry, Platform, Pointer, Spot, Subscription, TabInfo, TabOwner, Verb,
+    Key, Mods, Named, Node, Outcome, PageErrorEntry, PickerPage, Platform, Pointer, Spot, Subscription, TabInfo, TabOwner, Verb,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -26,6 +26,9 @@ impl BrowserPlatform {
 
     /// The sites the daemon lets agents reach (`--allow-sites`, `--deny-sites`).
     pub fn sites(&self) -> &crate::SitePolicy { self.bridge.sites() }
+
+    /// The folders files may be handed to an app or a page from (`--upload-dirs`).
+    pub fn uploads(&self) -> &crate::upload::UploadPolicy { self.bridge.uploads() }
 
     fn session(&self) -> String { self.session.lock().unwrap_or_else(|p| p.into_inner()).clone() }
 
@@ -198,9 +201,29 @@ impl<P: Platform> Platform for Composite<P> {
             // a web address handed to the system's opener is judged by the same site rules as one the agent opens in a tab: a daemon
             // that keeps agents off a site does not let `open_resource` take them there in another browser
             Capability::OpenResource { resource, .. } if deskhand_core::sites::host_of(resource).is_some() && !self.browser.sites().allows_url(resource) => Err(ErrorCode::PolicyBlocked),
+            // a file chosen in an app's Open panel goes to whatever page that panel belongs to: the page is judged by the same site rules
+            Capability::FilePickerChoose { app, picker_id, path: Some(_), .. } => {
+                match self.inner.picker_page(app, picker_id) {
+                    PickerPage::Page(page) => if !self.browser.sites().allows_url(&page) { return Err(ErrorCode::PolicyBlocked); },
+                    // a panel whose page cannot be told (several pages or origins in the window, an address that could not be read) is
+                    // not given a file: the site rules could not judge where it goes
+                    PickerPage::Unknown => return Err(ErrorCode::PolicyBlocked),
+                    // a panel with no web content in it: a native app's. A browser by name is still held to the site rules.
+                    PickerPage::Native => if self.browser.handles(app) || looks_like_browser(app) { return Err(ErrorCode::PolicyBlocked); },
+                }
+                self.inner.capability(req)
+            }
             _ => self.inner.capability(req),
         }
     }
+
+    /// The files that may be handed to an app are the ones `--upload-dirs` allows, judged exactly as for `browser_upload_file`: none by
+    /// default, never a key or a credential, and the place a link really leads is what is chosen.
+    fn judge_file(&self, path: &str) -> Result<String, ErrorCode> {
+        let files = self.browser.uploads().check_all(&[path.to_string()]).map_err(|r| r.code())?;
+        files.into_iter().next().map(|p| p.to_string_lossy().into_owned()).ok_or(ErrorCode::PolicyBlocked)
+    }
+    fn picker_page(&self, app: &str, picker_id: &str) -> PickerPage { self.inner.picker_page(app, picker_id) }
 
     // the person's Escape-twice stop is read from the desktop backend: without this a daemon that has the
     // bridge on could never be stopped, and now it can open, close and navigate tabs
@@ -797,6 +820,12 @@ fn read_text(conn: &Conn, session: &str, offset: usize, max_chars: Option<usize>
         out.push_str(&format!("\nlinks ({}):\n{}\n", list.len(), list.join("\n")));
     }
     Ok(CapResult::Text { text: out })
+}
+
+/// Whether an app's name is a web browser's. A file chosen in a browser's panel goes to a page, so it needs the page to be known.
+fn looks_like_browser(app: &str) -> bool {
+    let a = app.to_ascii_lowercase();
+    ["chrome", "chromium", "firefox", "safari", "edge", "brave", "arc", "opera", "vivaldi", "zen", "orion", "duckduckgo"].iter().any(|b| a.contains(b))
 }
 
 #[cfg(test)]

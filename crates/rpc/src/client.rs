@@ -413,6 +413,8 @@ impl Api for Client {
         // one), and an agent has no other way to take it: take it on first use and once more if it expired
         let write_app = match req {
             deskhand_core::Capability::Browser { app, op, .. } if op.is_write() => Some(app.clone()),
+            // a file chosen in an app's Open panel changes that app: the same lease
+            deskhand_core::Capability::FilePickerChoose { app, .. } => Some(app.clone()),
             _ => None,
         };
         if let Some(app) = &write_app {

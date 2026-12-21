@@ -226,6 +226,18 @@ pub trait PixelProvider: Send {
     fn read_region(&self, app: &str) -> Result<ocr::PixelRead, ErrorCode> { self.read(app).map(ocr::PixelRead::plain) }
 }
 
+/// Where a file chosen in an app's Open panel would go, as far as the platform can tell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickerPage {
+    /// The panel holds no web content and belongs to no web page: a file goes to the app itself.
+    Native,
+    /// The panel belongs to this one web page (an http(s) address).
+    Page(String),
+    /// The platform could not tell (more than one web page or origin in the window, a page address it could not read, or no such panel):
+    /// a browser's panel in this state is given no file.
+    Unknown,
+}
+
 /// A per-OS backend. Implementations do the OS work and the read-back; the
 /// `Engine` adds policy, timing, focus-steal detection and metrics.
 pub trait Platform {
@@ -281,6 +293,12 @@ pub trait Platform {
     /// The app the system would open `argument` (an address or an absolute path, already judged) with, by the name the policy knows it
     /// by; `None` when this platform cannot say.
     fn default_opener(&self, _argument: &str) -> Option<String> { None }
+    /// Whether a local file may be handed to an app (chosen in an Open panel) and, if so, the place it really is (links followed);
+    /// the refusal otherwise. Nothing may, unless a platform says so: choosing a file gives an app its contents.
+    fn judge_file(&self, _path: &str) -> Result<String, ErrorCode> { Err(ErrorCode::PolicyBlocked) }
+    /// The address of the page an app's Open panel was opened from (an http(s) address; only its host is ever shown or judged), when the platform can tell, so the site rules can
+    /// judge where a chosen file would go.
+    fn picker_page(&self, _app: &str, _picker_id: &str) -> PickerPage { PickerPage::Unknown }
     fn aliases(&self, _app: &str) -> Vec<String> { vec![] }
     /// Whether launching on this platform cannot be checked against a deny list, because a launcher can start
     /// another program than the one named (a Linux desktop entry runs whatever its command says). Then, under

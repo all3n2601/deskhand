@@ -1648,3 +1648,77 @@ fn the_audit_names_where_a_resource_goes_and_never_a_query_or_a_directory() {
     assert_eq!(open("javascript:alert(1)", None).describe(), "open_resource an address that is not opened");
     assert_eq!(Capability::OpenResource { resource: "mailto:a@b.test".into(), app: None, activate: true }.describe(), "open_resource a mail link (activate)");
 }
+
+// ---- file_picker_state / file_picker_choose
+
+/// A desktop with an Open panel: records what reaches it, and judges files as a platform with upload folders would (`allowed` is the
+/// only folder; `None` is a platform with no file policy at all).
+struct Picks { inner: FakePlatform, seen: std::cell::RefCell<Vec<Capability>>, allowed: Option<&'static str> }
+impl Platform for Picks {
+    fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.inner.tree(app) }
+    fn act(&self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> { self.inner.act(app, a) }
+    fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
+        self.seen.borrow_mut().push(req.clone());
+        match req {
+            Capability::FilePickerState { .. } => Ok(CapResult::Text { text: "native Open panels linked to the app: 1\npicker_id=abc window=0".into() }),
+            _ => Ok(CapResult::Done { summary: "picker_completed".into(), verified: false }),
+        }
+    }
+    fn judge_file(&self, path: &str) -> Result<String, ErrorCode> {
+        match self.allowed { Some(dir) if path.starts_with(dir) => Ok(format!("{dir}/real/{}", path.rsplit('/').next().unwrap_or(""))), _ => Err(ErrorCode::PolicyBlocked) }
+    }
+}
+fn picks(policy: Policy, allowed: Option<&'static str>) -> Engine<Picks> { Engine::new(Picks { inner: mail(), seen: Default::default(), allowed }, policy).with_approver(true) }
+fn choose(path: Option<&str>) -> Capability { Capability::FilePickerChoose { app: "Mail".into(), picker_id: "abc-123".into(), path: path.map(String::from), timeout_ms: 5000 } }
+fn pstate() -> Capability { Capability::FilePickerState { app: "Mail".into(), window: None } }
+
+#[test]
+fn no_file_is_chosen_unless_the_platform_has_a_file_policy_and_it_says_yes_and_what_is_handed_on_is_the_real_path() {
+    // a platform that never said which files may go lets none go, and nothing reaches it
+    let mut e = picks(Policy::deny(vec![]), None);
+    assert_eq!(e.capability(&choose(Some("/srv/up/cv.pdf"))).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(e.take_detail().unwrap_or_default().contains("--upload-dirs"));
+    assert!(e.platform.seen.borrow().is_empty());
+    let mut e = picks(Policy::deny(vec![]), Some("/srv/up"));
+    assert_eq!(e.capability(&choose(Some("/etc/passwd"))).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(e.platform.seen.borrow().is_empty());
+    assert!(e.capability(&choose(Some("/srv/up/cv.pdf"))).is_ok());
+    assert_eq!(e.platform.seen.borrow()[0], Capability::FilePickerChoose { app: "Mail".into(), picker_id: "abc-123".into(), path: Some("/srv/up/real/cv.pdf".into()), timeout_ms: 5000 });
+    // a cancel hands no file over, so it needs no file policy; the time it may take is bounded whatever was asked
+    let mut e = picks(Policy::deny(vec![]), None);
+    let mut slow = choose(None);
+    if let Capability::FilePickerChoose { timeout_ms, .. } = &mut slow { *timeout_ms = 10_000_000; }
+    assert!(e.capability(&slow).is_ok());
+    assert!(matches!(e.platform.seen.borrow()[0], Capability::FilePickerChoose { path: None, timeout_ms: 15_000, .. }));
+}
+
+#[test]
+fn a_picker_id_is_a_plain_token_and_the_app_policy_and_a_stop_apply() {
+    let mut e = picks(Policy::deny(vec![]), Some("/srv/up"));
+    for bad in ["", "../x", "a b", "a\nb", &"x".repeat(65)] {
+        let req = Capability::FilePickerChoose { app: "Mail".into(), picker_id: bad.into(), path: None, timeout_ms: 5000 };
+        assert_eq!(e.capability(&req).unwrap_err(), ErrorCode::InvalidInput, "{bad:?}");
+    }
+    let mut denied = picks(Policy::deny(vec!["Mail".into()]), Some("/srv/up"));
+    assert_eq!(denied.capability(&pstate()).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert_eq!(denied.capability(&choose(Some("/srv/up/a.txt"))).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(denied.platform.seen.borrow().is_empty());
+    // a stop holds a choice back and lets the read through
+    e.stop();
+    assert_eq!(e.capability(&choose(Some("/srv/up/a.txt"))).unwrap_err(), ErrorCode::Stopped);
+    assert!(e.capability(&pstate()).is_ok());
+}
+
+#[test]
+fn a_choice_is_asked_about_by_kind_or_by_app_and_the_person_is_told_the_whole_path_and_the_audit_the_name_only() {
+    let mut e = picks(asks(AskRules { actions: vec!["file_picker_choose".into()], ..Default::default() }), Some("/srv/up"));
+    assert_eq!(e.capability(&choose(Some("/srv/up/secret-plans.pdf"))).unwrap_err(), ErrorCode::ApprovalRequired);
+    assert!(e.platform.seen.borrow().is_empty());
+    let n = e.take_approval_notice().unwrap();
+    assert!(n.summary.contains("/srv/up/real/secret-plans.pdf") && n.summary.contains("Mail"), "{}", n.summary);
+    assert!(e.capability(&pstate()).is_ok(), "looking is not asked about");
+    let audit = choose(Some("/srv/up/secret-plans.pdf")).describe();
+    assert_eq!(audit, "file_picker_choose secret-plans.pdf");
+    assert!(!audit.contains("/srv"));
+    assert_eq!(choose(None).describe(), "file_picker_choose (cancel)");
+}

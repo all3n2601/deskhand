@@ -24,6 +24,7 @@ use std::collections::BTreeMap;
 mod credentials;
 mod forms;
 mod media;
+mod picker;
 
 /// What the server says about itself in this mode.
 pub const INSTRUCTIONS: &str = "deskhand lets you read and operate native desktop apps through their accessibility tree. \
@@ -46,12 +47,12 @@ pub const NAMES: &[&str] = &[
     "browser_click", "browser_select_option", "browser_hover", "browser_screenshot", "browser_close_all_tabs", "browser_read",
     "browser_form_snapshot", "browser_fill", "browser_type", "browser_use_tab", "browser_release_tab", "browser_preserve_tab",
     "browser_press_key", "browser_handle_dialog", "browser_page_errors", "browser_upload_file", "browser_frames", "browser_request_credentials",
-    "open_resource", "get_media_state", "media_control",
+    "open_resource", "get_media_state", "media_control", "file_picker_state", "file_picker_choose",
 ];
 
 /// Every other tool the old server had. Calling one is a clear "not here", never "unknown tool".
 pub const UNSUPPORTED: &[&str] = &[
-    "list_displays", "file_picker_state", "file_picker_choose",
+    "list_displays",
 ];
 
 const MAX_WAIT_SECS: f64 = 30.0;
@@ -75,6 +76,8 @@ fn describe(name: &str) -> &'static str {
         "open_resource" => "Open an http(s) or mailto URL, or an existing local file or folder (absolute or ~ path, or file://), in an installed app you name or in the default app, in the background unless activate is true. A program is not run this way: the default app, a terminal and the Finder are refused for one. Sites and apps the user's policy blocks are refused. Follow with get_app_state or wait_for_state.",
         "get_media_state" => "Report what a media player in an app is doing, read from its accessibility controls: playing or paused, muted or not, the current time and duration, and the volume, when the player exposes them (web video in browsers, music and video apps). Fields the player does not expose are reported as unknown. Read-only.",
         "media_control" => "Play, pause, mute or unmute a media player in an app through its own controls, in the background, then re-read the player to confirm the change. Asking for the state it is already in does nothing and says so. Fails with not_found when the app shows no such control, and with verify_failed when the control was pressed but the state did not change.",
+        "file_picker_state" => "Find the native Open panels that belong to an app (macOS) and give each a picker_id, good for 120 seconds, for file_picker_choose. Prefer browser_upload_file for a web page's file input. Only panels reached through the app's own accessibility tree are found. Read-only.",
+        "file_picker_choose" => "Choose a local file in, or cancel, a native Open panel found with file_picker_state (macOS). The file must be one the person allows files to come from (--upload-dirs; with none, nothing can be chosen: policy_blocked), never a key or a credential. The panel must show exactly that file selected before Open is pressed; the result says the panel closed, not that the app or page took the file: check that yourself. It never presses a page's own submit control, and it does not bring anything to the front.",
         "open_app" => "Open (launch) an app by its name, without bringing it forward unless activate is true, and make it the app the action tools work on. wait_for_window_ms waits for a window to appear.",
         "get_app_state" => "Read an app's accessibility tree as an outline in which elements carry ids like e12 that click, type_text, set_value, scroll, hover, select_text, edit_text and read_text accept. Use it instead of screenshot whenever you intend to act. Ids are session names for positions: read again after the UI changes. When an app exposes nothing, its picture is read with OCR (needs Screen Recording). Read-only; it does not change focus. Makes this the app the action tools work on.",
         "click" => "Press an element by element_id from get_app_state (the accessibility press action; nothing is clicked with a pointer and focus is not taken), or click at x, y in the window of the app you last read (a real pointer click: the app must be in front). click_count 2 is a double click, which needs the pointer. Can trigger anything the person could.",
@@ -237,8 +240,7 @@ pub fn list() -> Value {
 
 fn unsupported(name: &str) -> ToolResult {
     ToolResult::err(format!(
-        "error: unsupported: `{name}` is not provided by the deskhand engine in this mode (display capture and the file-picker \
-         tools are not built yet). Use the engine's own tools for what it has (run \
+        "error: unsupported: `{name}` is not provided by the deskhand engine in this mode (display capture is not built yet). Use the engine's own tools for what it has (run \
          `deskhand mcp` without --compat), or deskhand-mcp for `{name}`."
     ))
 }
@@ -363,6 +365,8 @@ fn run<B: Backend>(b: &mut B, st: &mut CompatState, name: &str, a: &Value, depth
             let r = media::control(b, &app, a);
             adopt(st, &app, r)
         }
+        "file_picker_state" => picker::state(b, st, a),
+        "file_picker_choose" => picker::choose(b, st, a),
         "open_app" => {
             let Some(app) = str_arg(a, "app") else { return bad("give an app") };
             let r = native(b, "launch_app", json!({"app": app, "activate": a.get("activate").and_then(Value::as_bool).unwrap_or(false)}));
