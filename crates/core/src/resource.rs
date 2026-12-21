@@ -193,7 +193,9 @@ const PAGE_FILES: &[&str] = &["html", "htm", "xhtml", "xht", "shtml", "shtm", "s
 
 /// Whether the start of a file reads as a page (markup that a browser renders and runs scripts in) whatever the file is called.
 pub fn looks_like_page(head: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(&head[..head.len().min(2048)]).to_ascii_lowercase();
+    // UTF-16 and UTF-32 spell every character with NUL bytes between: without them it reads the same
+    let plain: Vec<u8> = head[..head.len().min(4096)].iter().copied().filter(|b| *b != 0).collect();
+    let text = String::from_utf8_lossy(&plain).to_ascii_lowercase();
     ["<!doctype html", "<html", "<svg", "<?xml", "<script", "<body", "<head", "<iframe", "<meta http-equiv"].iter().any(|m| text.contains(m))
 }
 
@@ -303,6 +305,7 @@ mod tests {
         for l in ["/ok/a.webloc", "/ok/a.INETLOC", "/ok/x.url", "/ok/x.fileloc"] { assert!(is_link_file(l), "{l}"); }
         for p in ["/ok/a.html", "/ok/b.SVG", "/ok/c.webarchive"] { assert!(is_page_file(p) && !is_link_file(p), "{p}"); }
         assert!(looks_like_page(b"  <!DOCTYPE HTML><p>x") && looks_like_page(b"<?xml version='1.0'?><svg/>") && looks_like_page(b"hello <script>x</script>"));
+        assert!(looks_like_page(b"\xff\xfe<\0h\0t\0m\0l\0>\0") && looks_like_page(b"<\0!\0D\0O\0C\0T\0Y\0P\0E\0 \0h\0t\0m\0l\0"));
         assert!(!looks_like_page(b"just some notes\nwith a < sign") && !looks_like_page(b"%PDF-1.7"));
         assert!(is_page_file("/ok/a.XML") && is_page_file("/ok/a.xslt"));
         assert!(!is_page_file("/ok/notes.txt") && !is_link_file("/ok/notes.txt"));

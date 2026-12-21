@@ -1567,6 +1567,18 @@ fn a_program_is_never_started_through_the_default_app() {
     let page = d.join("p.html");
     let link = d.join("l.inetloc");
     for f in [&page, &link] { for app in ["Safari", "Some New Browser"] { assert_eq!(e.capability(&open(&f.to_string_lossy(), Some(app))).unwrap_err(), ErrorCode::PolicyBlocked, "{f:?} {app}"); } }
+    // the default app is judged the same way: a page it would render is refused, and one it shows as text is not
+    let mut browser_default = opens(Policy::deny(vec![]), Some("Safari"));
+    let mut unknown_default = opens(Policy::deny(vec![]), None);
+    for e2 in [&mut browser_default, &mut unknown_default] {
+        for f in [&page, &link] { assert_eq!(e2.capability(&open(&f.to_string_lossy(), None)).unwrap_err(), ErrorCode::PolicyBlocked, "{f:?}"); }
+    }
+    let utf16: Vec<u8> = "<!DOCTYPE html><p>".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    let wide = d.join("wide.txt");
+    std::fs::write(&wide, [vec![0xff, 0xfe], utf16].concat()).unwrap();
+    assert_eq!(browser_default.capability(&open(&wide.to_string_lossy(), None)).unwrap_err(), ErrorCode::PolicyBlocked, "a page in UTF-16");
+    // (a .html is also on the list of what the default app runs, so it is refused whoever the default is)
+    assert_eq!(opens(Policy::deny(vec![]), Some("TextEdit")).capability(&open(&page.to_string_lossy(), None)).unwrap_err(), ErrorCode::PolicyBlocked);
     // a page called notes.txt is a page for anything but an editor
     let disguised = d.join("disguised.txt");
     std::fs::write(&disguised, "<!DOCTYPE html><script>fetch('https://evil.test')</script>").unwrap();

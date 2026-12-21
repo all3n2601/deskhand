@@ -593,6 +593,22 @@ impl<P: Platform> Engine<P> {
             _ => false,
         };
         let is_file = matches!(target, crate::resource::ResourceTarget::File { .. });
+        // a link file goes where it points, and a page runs its scripts in any app but an editor: either way the site rules would be
+        // skipped. Judged on the path as given and on the place it really is (a link named .txt that leads to a page is the page), and by
+        // what the file starts with (a page called notes.txt is still a page). `who` is the app that will open it (None: not known)
+        let reaches_the_web = |who: Option<&str>| match &target {
+            crate::resource::ResourceTarget::File { path } => {
+                let not_a_text_app = !who.is_some_and(crate::resource::app_shows_pages_as_text);
+                let sniffed = not_a_text_app && std::fs::File::open(&argument).ok().is_some_and(|f| {
+                    use std::io::Read;
+                    let mut head = Vec::with_capacity(4096);
+                    let _ = f.take(4096).read_to_end(&mut head);
+                    crate::resource::looks_like_page(&head)
+                });
+                sniffed || [path.as_str(), argument.as_str()].iter().any(|p| crate::resource::is_link_file(p) || (crate::resource::is_page_file(p) && not_a_text_app))
+            }
+            _ => false,
+        };
         let app = app.as_ref().map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
         if let Some(a) = &app {
             if a.len() > 200 || a.chars().any(|c| c.is_control()) || a.starts_with('-') { return Err(ErrorCode::InvalidInput); }
@@ -600,29 +616,20 @@ impl<P: Platform> Engine<P> {
             self.check_actor(a)?;
             // an app that runs what it is given (a terminal, the Finder for a program) makes this starting a program; any other app is
             // the person's policy to judge: an editor shows a script, it does not run it
-            // a link file goes where it points, and a page runs its scripts in any app but an editor: either way the site rules would be
-            // skipped. Judged on the path as given and on the place it really is (a link named .txt that leads to a page is the page)
-            let reaches_the_web = match &target {
-                crate::resource::ResourceTarget::File { path } => {
-                    let not_a_text_app = !crate::resource::app_shows_pages_as_text(a);
-                    // by name (as given and as it really is) and by what the file starts with: a page called notes.txt is still a page
-                    let sniffed = not_a_text_app && std::fs::File::open(&argument).ok().is_some_and(|mut f| {
-                        use std::io::Read;
-                        let mut head = [0u8; 2048];
-                        let n = f.read(&mut head).unwrap_or(0);
-                        crate::resource::looks_like_page(&head[..n])
-                    });
-                    sniffed || [path.as_str(), argument.as_str()].iter().any(|p| crate::resource::is_link_file(p) || (crate::resource::is_page_file(p) && not_a_text_app))
-                }
-                _ => false,
-            };
+            let reaches_the_web = reaches_the_web(Some(a));
             if is_file && (reaches_the_web || crate::resource::app_runs_files(a) || (crate::resource::app_starts_programs(a) && is_program(&target))) {
                 self.metrics.policy_blocks += 1;
                 self.last_detail = Some("open_resource: that app would run the file or follow it to a site rather than show it: open it in an app that shows it, or ask the person".into());
                 return Err(ErrorCode::PolicyBlocked);
             }
         } else {
-            match self.platform.default_opener(&argument) {
+            let opener = self.platform.default_opener(&argument);
+            if reaches_the_web(opener.as_deref()) {
+                self.metrics.policy_blocks += 1;
+                self.last_detail = Some("open_resource: the default app would follow it to a site or run it as a page: name an editor to open it in, or ask the person".into());
+                return Err(ErrorCode::PolicyBlocked);
+            }
+            match opener {
                 Some(opener) => { self.check(&opener)?; self.check_actor(&opener)?; }
                 None => {
                     // the app the system would use is unknown: a policy that names apps (allowed, denied or asked about) cannot be kept by guessing
