@@ -8,7 +8,7 @@
 //!
 //! The pill never takes focus (an accessory process, a non-activating panel), never receives a click (the mouse passes through it),
 //! shows only the app's name and never any text from the app, and is not counted as a window covering the app the pointer tools aim
-//! at (`is_helper_window`). The pure parts, the line format, the name cleaning and the show/hide timing, are tested without a screen.
+//! at (`is_pill`). The pure parts, the line format, the name cleaning and the show/hide timing, are tested without a screen.
 use deskhand_core::Activity;
 
 /// The argument that makes `deskhand` run as the helper (not listed in the usage text: it is not for people to call).
@@ -100,8 +100,17 @@ use std::sync::atomic::{AtomicI32, Ordering};
 /// pill out (it takes no clicks, so it cannot be what a click lands on).
 static HELPER_PID: AtomicI32 = AtomicI32::new(0);
 
+/// The pill's window level, and the most it can measure: a window is taken for the pill only if it is the helper's *and* has this level
+/// and is no bigger. A process id alone is not enough: if the helper died unnoticed and its id was given to another process, that
+/// process's windows must still count as being in front, so only a small window at the pill's own level is let through.
+const PILL_LEVEL: i32 = 101;
+const PILL_MAX_W: f64 = 640.0;
+const PILL_MAX_H: f64 = 40.0;
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn is_helper_window(pid: i32) -> bool { pid != 0 && HELPER_PID.load(Ordering::Relaxed) == pid }
+pub fn is_pill(pid: i32, layer: i32, w: f64, h: f64) -> bool {
+    pid != 0 && HELPER_PID.load(Ordering::Relaxed) == pid && layer == PILL_LEVEL && w <= PILL_MAX_W && h <= PILL_MAX_H
+}
 
 #[cfg(target_os = "macos")]
 pub use mac::{run_helper, Indicator};
@@ -133,6 +142,8 @@ mod mac {
         /// Tell the helper. Never blocks and never fails the call: a helper that cannot start, has died or is stuck just means no pill.
         pub fn report(&self, a: Activity<'_>) {
             let mut h = self.helper.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // a helper that has exited is forgotten at once, and its process id with it
+            if h.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_)) | Err(_))) { h.child = None; HELPER_PID.store(0, Ordering::Relaxed); }
             if h.child.is_none() {
                 if !matches!(a, Activity::Begin(_)) || h.starts_left == 0 { return; }
                 h.starts_left -= 1;
@@ -386,8 +397,14 @@ mod tests {
     }
 
     #[test]
-    fn only_the_started_helper_is_left_out_of_the_window_check() {
-        assert!(!is_helper_window(0));
-        assert!(!is_helper_window(12345));
+    fn only_a_small_window_at_the_pills_level_of_the_started_helper_is_left_out() {
+        assert!(!is_pill(0, PILL_LEVEL, 384.0, 28.0), "no helper started");
+        assert!(!is_pill(12345, PILL_LEVEL, 384.0, 28.0), "not the helper's id");
+        HELPER_PID.store(777, Ordering::Relaxed);
+        assert!(is_pill(777, PILL_LEVEL, 384.0, 28.0));
+        assert!(!is_pill(777, 0, 384.0, 28.0), "an ordinary window of a reused id still counts");
+        assert!(!is_pill(777, PILL_LEVEL, 1200.0, 800.0), "so does a big one at that level");
+        assert!(!is_pill(777, PILL_LEVEL, 384.0, 300.0));
+        HELPER_PID.store(0, Ordering::Relaxed);
     }
 }

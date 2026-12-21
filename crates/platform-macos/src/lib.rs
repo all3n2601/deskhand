@@ -1242,15 +1242,13 @@ mod cgwin {
             // SAFETY: each element of the array is a CFDictionary that the array keeps alive.
             let d = unsafe { CFDictionary::<CFString, CFType>::wrap_under_get_rule(*item as CFDictionaryRef) };
             let (Some(pid), Some(bounds)) = (num(&d, "kCGWindowOwnerPID"), d.find(CFString::new("kCGWindowBounds"))) else { continue };
-            if crate::indicator::is_helper_window(pid as i32) { continue; } // the activity pill takes no clicks: it is never what one lands on
             // SAFETY: kCGWindowBounds is a CFDictionary of numbers.
             let b = unsafe { CFDictionary::<CFString, CFType>::wrap_under_get_rule(bounds.as_CFTypeRef() as CFDictionaryRef) };
-            out.push(super::StackWin {
-                pid: pid as i32,
-                layer: num(&d, "kCGWindowLayer").unwrap_or(0.0) as i32,
-                alpha: num(&d, "kCGWindowAlpha").unwrap_or(1.0),
-                rect: super::Rect { x: num(&b, "X").unwrap_or(0.0), y: num(&b, "Y").unwrap_or(0.0), w: num(&b, "Width").unwrap_or(0.0), h: num(&b, "Height").unwrap_or(0.0) },
-            });
+            let layer = num(&d, "kCGWindowLayer").unwrap_or(0.0) as i32;
+            let rect = super::Rect { x: num(&b, "X").unwrap_or(0.0), y: num(&b, "Y").unwrap_or(0.0), w: num(&b, "Width").unwrap_or(0.0), h: num(&b, "Height").unwrap_or(0.0) };
+            // the activity pill takes no clicks, so it is never what one lands on (see `indicator::is_pill`)
+            if crate::indicator::is_pill(pid as i32, layer, rect.w, rect.h) { continue; }
+            out.push(super::StackWin { pid: pid as i32, layer, alpha: num(&d, "kCGWindowAlpha").unwrap_or(1.0), rect });
         }
         out
     }
