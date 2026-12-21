@@ -603,7 +603,17 @@ impl<P: Platform> Engine<P> {
             // a link file goes where it points, and a page runs its scripts in any app but an editor: either way the site rules would be
             // skipped. Judged on the path as given and on the place it really is (a link named .txt that leads to a page is the page)
             let reaches_the_web = match &target {
-                crate::resource::ResourceTarget::File { path } => [path.as_str(), argument.as_str()].iter().any(|p| crate::resource::is_link_file(p) || (crate::resource::is_page_file(p) && !crate::resource::app_shows_pages_as_text(a))),
+                crate::resource::ResourceTarget::File { path } => {
+                    let not_a_text_app = !crate::resource::app_shows_pages_as_text(a);
+                    // by name (as given and as it really is) and by what the file starts with: a page called notes.txt is still a page
+                    let sniffed = not_a_text_app && std::fs::File::open(&argument).ok().is_some_and(|mut f| {
+                        use std::io::Read;
+                        let mut head = [0u8; 2048];
+                        let n = f.read(&mut head).unwrap_or(0);
+                        crate::resource::looks_like_page(&head[..n])
+                    });
+                    sniffed || [path.as_str(), argument.as_str()].iter().any(|p| crate::resource::is_link_file(p) || (crate::resource::is_page_file(p) && not_a_text_app))
+                }
                 _ => false,
             };
             if is_file && (reaches_the_web || crate::resource::app_runs_files(a) || (crate::resource::app_starts_programs(a) && is_program(&target))) {

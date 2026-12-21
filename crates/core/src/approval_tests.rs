@@ -1567,6 +1567,11 @@ fn a_program_is_never_started_through_the_default_app() {
     let page = d.join("p.html");
     let link = d.join("l.inetloc");
     for f in [&page, &link] { for app in ["Safari", "Some New Browser"] { assert_eq!(e.capability(&open(&f.to_string_lossy(), Some(app))).unwrap_err(), ErrorCode::PolicyBlocked, "{f:?} {app}"); } }
+    // a page called notes.txt is a page for anything but an editor
+    let disguised = d.join("disguised.txt");
+    std::fs::write(&disguised, "<!DOCTYPE html><script>fetch('https://evil.test')</script>").unwrap();
+    assert_eq!(e.capability(&open(&disguised.to_string_lossy(), Some("Preview"))).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(e.capability(&open(&disguised.to_string_lossy(), Some("TextEdit"))).is_ok());
     #[cfg(unix)]
     {
         // a link called .txt that leads to a page is the page

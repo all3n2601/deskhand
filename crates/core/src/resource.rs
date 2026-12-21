@@ -146,18 +146,22 @@ pub fn resolve(raw: &str, home: &str, exists: impl Fn(&str) -> bool) -> Result<R
     file_target(&path, exists)
 }
 
-/// Whether every `name=value` after the `?` of a mail link names a text header (the part before the `?` is the address).
+/// Whether every `name=value` after the `?` of a mail link names a text header (the part before the `?` is the address). The names
+/// are judged as written and again after the whole query is decoded and split anew, as a client that decodes first would read it.
 fn mailto_headers_are_text(rest: &str) -> bool {
     // a fragment is no part of a mail link, and a client may read it as more of the link: not accepted
     if rest.contains('#') { return false; }
     let (address, query) = match rest.split_once('?') { Some((a, q)) => (a, q), None => (rest, "") };
-    // an escaped `?`, `&` or `=` in the address would be read as a header by a client that decodes before it splits
+    // an escaped `?`, `&` or `=` in the address would be read as a header by a client that decodes before it splitting
     if percent_decode(address).is_none_or(|a| a.contains(['?', '&', '=', '#'])) { return false; }
     if query.is_empty() { return true; }
-    query.split('&').filter(|f| !f.is_empty()).all(|field| {
+    let text_header = |name: &str| matches!(name.to_ascii_lowercase().as_str(), "to" | "cc" | "bcc" | "subject" | "body");
+    let as_written = query.split('&').filter(|f| !f.is_empty()).all(|field| {
         let name = field.split('=').next().unwrap_or("");
-        percent_decode(name).is_some_and(|n| !n.contains('%') && matches!(n.to_ascii_lowercase().as_str(), "to" | "cc" | "bcc" | "subject" | "body"))
-    })
+        percent_decode(name).is_some_and(|n| !n.contains('%') && text_header(&n))
+    });
+    let Some(decoded) = percent_decode(query) else { return false };
+    as_written && decoded.split('&').filter(|f| f.contains('=')).all(|field| text_header(field.split('=').next().unwrap_or("")))
 }
 
 fn file_target(path: &str, exists: impl Fn(&str) -> bool) -> Result<ResourceTarget, Refusal> {
@@ -185,7 +189,13 @@ const RUNS_WHEN_OPENED: &[&str] = &[
 /// A file that is only a pointer to an address (a link): opening it in any app that follows links goes to a site the site rules judge.
 const LINK_FILES: &[&str] = &["url", "webloc", "inetloc", "fileloc", "desktop", "lnk"];
 /// A page a browser renders, scripts and all.
-const PAGE_FILES: &[&str] = &["html", "htm", "xhtml", "xht", "shtml", "svg", "svgz", "webarchive", "mht", "mhtml"];
+const PAGE_FILES: &[&str] = &["html", "htm", "xhtml", "xht", "shtml", "shtm", "svg", "svgz", "webarchive", "mht", "mhtml", "xml", "xsl", "xslt"];
+
+/// Whether the start of a file reads as a page (markup that a browser renders and runs scripts in) whatever the file is called.
+pub fn looks_like_page(head: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(&head[..head.len().min(2048)]).to_ascii_lowercase();
+    ["<!doctype html", "<html", "<svg", "<?xml", "<script", "<body", "<head", "<iframe", "<meta http-equiv"].iter().any(|m| text.contains(m))
+}
 
 fn extension_of(path: &str) -> Option<String> {
     path.rsplit(['/', '\\']).next().unwrap_or("").rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase())
@@ -262,7 +272,7 @@ mod tests {
         assert_eq!(resolve("HTTPS://A.test/x", "/Users/me", there), Ok(web("https://A.test/x", "a.test")));
         assert_eq!(resolve("MAILTO:a@b.test", "/Users/me", there), Ok(ResourceTarget::Mail { url: "mailto:a@b.test".into() }));
         assert!(resolve("mailto:a@b.test?subject=Hi%20there&body=x%26y&cc=c@d.test", "/Users/me", there).is_ok());
-        for attach in ["mailto:a@b.test?attach=/etc/passwd", "mailto:a@b.test?subject=x&Attachment=file:///etc/hosts", "mailto:a@b.test?%61ttach=/etc/hosts", "mailto:a@b.test?att%2561ch=/x", "mailto:a@b.test?x-extra=1", "mailto:a@b.test?subject=ok&%41TTACHMENT=/x", "mailto:a@b.test#&attach=/x", "mailto:a@b.test?subject=x#&attach=/x", "mailto:a@b.test%3Fattach=/x", "mailto:a@b.test%26attach%3D/x"] {
+        for attach in ["mailto:a@b.test?attach=/etc/passwd", "mailto:a@b.test?subject=x&Attachment=file:///etc/hosts", "mailto:a@b.test?%61ttach=/etc/hosts", "mailto:a@b.test?att%2561ch=/x", "mailto:a@b.test?x-extra=1", "mailto:a@b.test?subject=ok&%41TTACHMENT=/x", "mailto:a@b.test#&attach=/x", "mailto:a@b.test?subject=x#&attach=/x", "mailto:a@b.test%3Fattach=/x", "mailto:a@b.test%26attach%3D/x", "mailto:a@b.test?subject=hi%26attach%3D/etc/hosts", "mailto:a@b.test?body=x%26ATTACHMENT%3Dfile:///etc/passwd"] {
             assert!(matches!(resolve(attach, "/Users/me", there), Err(Refusal::Invalid(_))), "{attach}");
         }
         assert!(matches!(resolve("~/x", "", there), Err(Refusal::Invalid(_))));
@@ -292,6 +302,9 @@ mod tests {
     fn links_pages_and_browsers_are_told_apart() {
         for l in ["/ok/a.webloc", "/ok/a.INETLOC", "/ok/x.url", "/ok/x.fileloc"] { assert!(is_link_file(l), "{l}"); }
         for p in ["/ok/a.html", "/ok/b.SVG", "/ok/c.webarchive"] { assert!(is_page_file(p) && !is_link_file(p), "{p}"); }
+        assert!(looks_like_page(b"  <!DOCTYPE HTML><p>x") && looks_like_page(b"<?xml version='1.0'?><svg/>") && looks_like_page(b"hello <script>x</script>"));
+        assert!(!looks_like_page(b"just some notes\nwith a < sign") && !looks_like_page(b"%PDF-1.7"));
+        assert!(is_page_file("/ok/a.XML") && is_page_file("/ok/a.xslt"));
         assert!(!is_page_file("/ok/notes.txt") && !is_link_file("/ok/notes.txt"));
         for t in ["TextEdit", "textedit.app", "Visual Studio Code", "BBEdit"] { assert!(app_shows_pages_as_text(t), "{t}"); }
         for t in ["Safari", "Google Chrome", "Firefox", "Some New Browser", "Preview", "Mail", "Finder"] { assert!(!app_shows_pages_as_text(t), "{t}"); }
