@@ -63,6 +63,10 @@ pub enum BrowserOp {
     /// debugger switch, and attaches the debugger to the tab if it is not yet, which the person sees: so it counts as a write
     /// (the lease, the budget and a user stop apply), though it changes nothing in the page.
     PageErrors,
+    /// Put local files in the file input `id` (a node of the current agent tab, as `read_tree` gives it) the way choosing them in
+    /// the browser's file picker would, without opening it. It selects: it never submits or sends. Which files may go is the
+    /// daemon's policy (`--upload-dirs`: none by default), never the page's or the model's; needs the debugger switch.
+    UploadFile { id: String, paths: Vec<String> },
 }
 
 fn is_zero(n: &u32) -> bool { *n == 0 }
@@ -97,9 +101,18 @@ impl BrowserOp {
             // what a prompt is answered with is the model's text, not logged
             BrowserOp::HandleDialog { id, accept, .. } => format!("browser_handle_dialog {} {}", if *accept { "accept" } else { "dismiss" }, id.chars().take(12).map(|c| if c.is_ascii_alphanumeric() { c } else { '?' }).collect::<String>()),
             BrowserOp::PageErrors => "browser_page_errors".into(),
+            // the names of the files, never where they are: a path is the person's directory layout (and often their name)
+            BrowserOp::UploadFile { id, paths } => format!("browser_upload_file {} ({})", id.chars().take(24).map(|c| if c.is_ascii_digit() || c == '.' { c } else { '?' }).collect::<String>(), paths.iter().take(20).map(|p| file_name_for_log(p)).collect::<Vec<_>>().join(", ")),
             BrowserOp::Screenshot { max_side } => format!("browser_screenshot (max side {})", max_side.map_or("default".to_string(), |m| m.to_string())),
         }
     }
+}
+
+/// The last part of a path, cut short and with control characters made visible: for a log.
+pub fn file_name_for_log(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or("");
+    let shown: String = name.chars().take(60).map(|c| if c.is_control() { '?' } else { c }).collect();
+    if name.chars().count() > 60 { format!("{shown}...") } else { shown }
 }
 
 /// `scheme://host[:port]` of an address, cut short and with control characters made visible, for a log.

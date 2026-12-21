@@ -140,7 +140,13 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
         } else {
             SitePolicy::new(cli.allow_sites.clone(), cli.deny_sites.clone())
         };
-        let bridge = BrowserBridge::new(sites);
+        let uploads = deskhand_browser::UploadPolicy::new(&cli.upload_dirs)?;
+        if uploads.is_off() {
+            eprintln!("browser uploads are off (no --upload-dirs): browser_upload_file refuses every file");
+        } else {
+            eprintln!("browser uploads may take files from: {}", uploads.dirs().iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", "));
+        }
+        let bridge = BrowserBridge::new(sites).with_uploads(uploads);
         let (b, s) = (bridge.clone(), Arc::clone(&stop));
         std::thread::spawn(move || { let _ = b.serve(blistener, s); });
         let composite = Composite { inner: platform, browser: BrowserPlatform::new(bridge) };

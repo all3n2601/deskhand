@@ -2,7 +2,7 @@
 //! keeps real state (a list of tabs, which of them it was given, where redirects lead) and records every
 //! command it receives. What each test is about: the daemon decides which sites are allowed, before it
 //! sends anything and again for where a tab actually landed; the extension only touches tabs it was given.
-use deskhand_browser::{BrowserBridge, BrowserPlatform, Composite, SitePolicy};
+use deskhand_browser::{BrowserBridge, BrowserPlatform, Composite, SitePolicy, UploadPolicy};
 use deskhand_core::{
     Action, BrowserOp, CapResult, Capability, Engine, ErrorCode, ElementId, FakePlatform, Hub, MemoryLog, Platform, Policy, Pointer, Spot, SystemClock, TabInfo, TabOwner, Verb,
 };
@@ -10,7 +10,7 @@ use deskhand_rpc::Stream;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,11 +22,12 @@ struct Rig {
 }
 
 impl Rig {
-    fn new(name: &str, sites: SitePolicy) -> Self {
+    fn new(name: &str, sites: SitePolicy) -> Self { Self::with_uploads(name, sites, UploadPolicy::default()) }
+    fn with_uploads(name: &str, sites: SitePolicy, uploads: UploadPolicy) -> Self {
         let path = std::env::temp_dir().join(format!("dh-tabs-{name}-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = deskhand_rpc::bind(&path).unwrap();
-        let bridge = BrowserBridge::new(sites);
+        let bridge = BrowserBridge::new(sites).with_uploads(uploads);
         let stop = Arc::new(AtomicBool::new(false));
         let (b, s) = (bridge.clone(), Arc::clone(&stop));
         std::thread::spawn(move || { let _ = b.serve(listener, s); });
@@ -78,6 +79,10 @@ struct Browser {
     stuck: Mutex<bool>,
     /// What `page_errors` answers.
     errors_reply: Mutex<Option<Value>>,
+    /// What `upload` answers instead of an input that holds exactly the files it was sent (fields of the answer).
+    upload_reply: Mutex<Option<Value>>,
+    /// An error code `upload` answers with.
+    upload_err: Mutex<Option<String>>,
 }
 
 impl Browser {
@@ -202,6 +207,16 @@ impl Browser {
             }
             "trusted_key" => json!({"id": id, "ok": {"target": "AXTextField Name", "submit": v["expect_submit"], "dialog": false, "moved": !*self.stuck.lock().unwrap()}}),
             "dialog" => json!({"id": id, "ok": {}}),
+            "upload" => {
+                if let Some(c) = self.upload_err.lock().unwrap().clone() { return err(&c); }
+                let held: Vec<Value> = v["files"].as_array().unwrap().iter().map(|f| {
+                    let p = std::path::Path::new(f.as_str().unwrap());
+                    json!({"name": p.file_name().unwrap().to_string_lossy(), "size": std::fs::metadata(p).unwrap().len()})
+                }).collect();
+                let mut ok = json!({"files": held, "change": 1, "input": 1, "cleared": false});
+                if let Some(over) = self.upload_reply.lock().unwrap().clone() { for (k, x) in over.as_object().unwrap() { ok[k] = x.clone(); } }
+                json!({"id": id, "ok": ok})
+            }
             "page_errors" => json!({"id": id, "ok": self.errors_reply.lock().unwrap().clone().unwrap_or(json!({"entries": [], "dropped": 0}))}),
             "hover" | "focus" => json!({"id": id, "ok": {"verified": true}}),
             "scroll" => json!({"id": id, "ok": {"verified": false}}), // like the page agent: a scroll is not read back
@@ -1380,4 +1395,129 @@ fn enter_is_refused_where_what_it_would_do_cannot_be_named() {
     // Backspace never goes into a frame
     *s.br.probe_reply.lock().unwrap() = Some(json!({"kind": "frame"}));
     assert_eq!(act(&s.p, Action::Key("Backspace".into())).unwrap_err(), ErrorCode::Unsupported);
+}
+
+// ---------------------------------------------------------------- browser_upload_file
+
+/// A rig whose agent tab is open on a page with a file field, and a folder with files in it that may be uploaded.
+fn uploading(name: &str) -> (Setup, PathBuf, PathBuf) {
+    let root = std::env::temp_dir().join(format!("dh-upload-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (ok, other) = (root.join("allowed"), root.join("other"));
+    std::fs::create_dir_all(&ok).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(ok.join("cv.pdf"), "pdf bytes").unwrap();
+    std::fs::write(ok.join("photo.png"), "png").unwrap();
+    std::fs::write(other.join("diary.txt"), "private").unwrap();
+    let uploads = UploadPolicy::new(&[ok.to_string_lossy().into_owned()]).unwrap();
+    let rig = Rig::with_uploads(name, allow(&["a.test", "b.test", "good.test"]), uploads);
+    let br = Arc::new(Browser::default());
+    let mine = br.add("Mine", "https://a.test/home", true);
+    let theirs = br.add("Theirs", "https://b.test/inbox", false);
+    let w = fake_extension(&rig, &br);
+    let p = rig.platform();
+    let s = Setup { rig, br, p, mine, theirs, _w: w };
+    tab_of(open(&s.p, "https://good.test/form"));
+    s.p.tree("Chrome").unwrap();
+    (s, ok.canonicalize().unwrap(), other.canonicalize().unwrap())
+}
+
+fn upload(s: &Setup, paths: &[&Path]) -> Result<CapResult, ErrorCode> {
+    cap(&s.p, BrowserOp::UploadFile { id: "2.0".into(), paths: paths.iter().map(|p| p.to_string_lossy().into_owned()).collect() })
+}
+
+#[test]
+fn a_file_in_an_allowed_folder_is_chosen_read_back_and_nothing_is_submitted() {
+    let (s, ok, _) = uploading("upload-ok");
+    match upload(&s, &[&ok.join("cv.pdf")]).unwrap() {
+        CapResult::Done { summary, verified } => {
+            assert!(verified);
+            assert!(summary.contains("\"cv.pdf\"") && summary.contains("1 change event") && summary.contains("nothing was sent"), "{summary}");
+            assert!(!summary.contains(&*ok.to_string_lossy()), "the summary names files, not where they are: {summary}");
+        }
+        o => panic!("{o:?}"),
+    }
+    let sent = s.br.cmds("upload");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["files"], json!([ok.join("cv.pdf").to_string_lossy()]), "the browser is given the path that was judged");
+    assert_eq!((sent[0]["el"].as_str(), sent[0]["expect_url"].as_str()), (Some("0"), Some("https://good.test/form")));
+    // several files in one call, in order
+    assert!(upload(&s, &[&ok.join("photo.png"), &ok.join("cv.pdf")]).is_ok());
+    assert_eq!(s.br.cmds("upload")[1]["files"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_file_outside_the_allowed_folders_never_reaches_the_browser() {
+    let (s, ok, other) = uploading("upload-out");
+    assert_eq!(upload(&s, &[&other.join("diary.txt")]).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert_eq!(upload(&s, &[&ok.join("cv.pdf"), &other.join("diary.txt")]).unwrap_err(), ErrorCode::PolicyBlocked, "all or nothing");
+    assert_eq!(upload(&s, &[&ok.join("..").join("other").join("diary.txt")]).unwrap_err(), ErrorCode::InvalidInput, "no ..");
+    assert_eq!(upload(&s, &[&ok.join("missing.pdf")]).unwrap_err(), ErrorCode::NotFound);
+    assert_eq!(upload(&s, &[]).unwrap_err(), ErrorCode::InvalidInput);
+    assert!(s.br.cmds("upload").is_empty(), "nothing was sent");
+}
+
+#[test]
+fn with_no_allowed_folder_nothing_can_be_uploaded() {
+    let (s, ok, _) = working_with_files("upload-off");
+    assert_eq!(upload(&s, &[&ok.join("cv.pdf")]).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(s.br.cmds("upload").is_empty());
+}
+
+fn working_with_files(name: &str) -> (Setup, PathBuf, PathBuf) {
+    let (s, ok, other) = uploading(name);
+    // the same page, but a daemon started without --upload-dirs
+    let rig = Rig::new(&format!("{name}-bare"), allow(&["a.test", "b.test", "good.test"]));
+    let br = Arc::new(Browser::default());
+    let mine = br.add("Mine", "https://a.test/home", true);
+    let theirs = br.add("Theirs", "https://b.test/inbox", false);
+    let w = fake_extension(&rig, &br);
+    let p = rig.platform();
+    let bare = Setup { rig, br, p, mine, theirs, _w: w };
+    tab_of(open(&bare.p, "https://good.test/form"));
+    bare.p.tree("Chrome").unwrap();
+    drop(s);
+    (bare, ok, other)
+}
+
+#[test]
+fn a_field_that_does_not_end_up_holding_the_files_is_verify_failed() {
+    let (s, ok, _) = uploading("upload-verify");
+    *s.br.upload_reply.lock().unwrap() = Some(json!({"files": [], "cleared": true})); // the page emptied it again
+    assert_eq!(upload(&s, &[&ok.join("cv.pdf")]).unwrap_err(), ErrorCode::VerifyFailed);
+    *s.br.upload_reply.lock().unwrap() = Some(json!({"files": [{"name": "other.pdf", "size": 9}]})); // another file
+    assert_eq!(upload(&s, &[&ok.join("cv.pdf")]).unwrap_err(), ErrorCode::VerifyFailed);
+    *s.br.upload_reply.lock().unwrap() = Some(json!({"files": [{"name": "cv.pdf", "size": 1}]})); // the right name, not the right file
+    assert_eq!(upload(&s, &[&ok.join("cv.pdf")]).unwrap_err(), ErrorCode::VerifyFailed);
+}
+
+#[test]
+fn a_page_that_opens_a_dialog_when_it_gets_the_files_is_reported_not_waited_for() {
+    let (s, ok, _) = uploading("upload-dialog");
+    *s.br.upload_reply.lock().unwrap() = Some(json!({"dialog": true}));
+    match upload(&s, &[&ok.join("cv.pdf")]).unwrap() {
+        CapResult::Done { summary, verified } => assert!(!verified && summary.contains("dialog"), "{summary}"),
+        o => panic!("{o:?}"),
+    }
+}
+
+#[test]
+fn what_the_extension_refuses_comes_back_as_its_code() {
+    let (s, ok, _) = uploading("upload-codes");
+    for code in ["permission_denied", "unsupported", "invalid_input", "conflict", "not_found"] {
+        *s.br.upload_err.lock().unwrap() = Some(code.into());
+        let e = upload(&s, &[&ok.join("cv.pdf")]).unwrap_err();
+        assert_eq!(e.as_str(), code, "{code}");
+    }
+}
+
+#[test]
+fn files_go_only_into_the_agents_own_tab_at_an_allowed_site() {
+    let (s, ok, _) = uploading("upload-tab");
+    // the person's own tab (index 0) is never a place to put a file, even with its ids read
+    assert_eq!(cap(&s.p, BrowserOp::UploadFile { id: "0.0".into(), paths: vec![ok.join("cv.pdf").to_string_lossy().into_owned()] }).unwrap_err(), ErrorCode::NotFound);
+    // a page that moved to a forbidden site since it was read
+    s.br.tabs.lock().unwrap().last_mut().unwrap().url = "https://bank.test/".into();
+    assert_eq!(upload(&s, &[&ok.join("cv.pdf")]).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(s.br.cmds("upload").is_empty());
 }

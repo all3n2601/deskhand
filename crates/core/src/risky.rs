@@ -168,7 +168,7 @@ pub fn risky_label(label: &str) -> Option<&'static str> {
 const HARMLESS_ROLES: &[&str] = &[
     "AXApplication", "AXWindow", "AXSheet", "AXDialog", "AXPopover", "AXMenu", "AXMenuBar", "AXMenuBarItem", "AXScrollArea",
     "AXToolbar", "AXTabGroup", "AXSplitGroup", "AXList", "AXTable", "AXOutline", "AXTextField", "AXTextArea", "AXSecureTextField",
-    "AXSearchField", "AXComboBox", "AXSlider", "AXScrollBar",
+    "AXSearchField", "AXComboBox", "AXSlider", "AXScrollBar", "AXFileInput",
     // the window of text read from pixels: structure. Each text in it (`AXPixelText`) is judged on its own.
     "AXPixelRegion",
 ];

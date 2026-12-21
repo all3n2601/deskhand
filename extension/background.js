@@ -373,8 +373,42 @@ async function trustedKey(msg) {
   return { ok: { target: seen.target, submit: seen.submit, dialog: !!dbg.get(msg.tab)?.dialog, ...(moved ?? {}) } };
 }
 
+// Put local files in a file input of an agent tab, the way the picker would: the page agent marks the input, the debugger finds
+// it (the browser's own query, not the page's script, which could answer for any element) and sets its files, and the page agent
+// reads back what it holds. Which files may go was judged by the daemon; the paths here are only what it sent.
+async function uploadFiles(msg) {
+  const ok = Array.isArray(msg.files) && msg.files.length >= 1 && msg.files.length <= 20 && msg.files.every((f) => typeof f === "string" && f.length > 0 && f.length <= 4096);
+  if (!ok || typeof msg.el !== "string") return { err: "invalid_input" };
+  const d = await debugTab(msg);
+  if (d.err) return d;
+  if (d.st.dialog) return { err: "conflict" };
+  const token = crypto.randomUUID();
+  const marked = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "file_mark", el: msg.el, count: msg.files.length, token, expect_url: msg.expect_url }));
+  if (marked.err) return marked;
+  const send = (method, params) => api.debugger.sendCommand({ tabId: msg.tab }, method, params);
+  let failed = null;
+  const set = await unlessDialog(msg.tab, async () => {
+    try {
+      const root = await send("DOM.getDocument", { depth: 0 });
+      const found = await send("DOM.querySelector", { nodeId: root.root.nodeId, selector: `[data-deskhand-upload="${token}"]` });
+      if (!found?.nodeId) return { err: "not_found" };
+      await send("DOM.setFileInputFiles", { files: msg.files, nodeId: found.nodeId });
+      await wait(150); // let the page act on it
+      return { ok: true };
+    } catch (_) { return { err: "unsupported" }; }
+  });
+  // a handler that opens a dialog stops the page: the files are in, and what the field holds cannot be read until it is answered
+  if (set.err === "conflict") return { ok: { dialog: true } };
+  const done = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "file_done" }));
+  if (done.err === "conflict") return { ok: { dialog: true } };
+  if (set.err) failed = set.err;
+  if (failed) return { err: failed };
+  return done.err ? { err: done.err } : { ok: done.ok };
+}
+
 async function debugCommand(msg) {
   switch (msg.cmd) {
+    case "upload": return uploadFiles(msg);
     case "trusted_key": return trustedKey(msg);
     case "page_state": {
       if (!owned(msg.tab)) return { err: "not_found" };
@@ -477,7 +511,7 @@ async function onCommand(msg) {
       const r = await tabCommand(msg);
       return reply(id, r.err ? { err: r.err } : { ok: r.ok });
     }
-    if (["trusted_key", "page_state", "dialog", "page_errors"].includes(cmd)) {
+    if (["trusted_key", "page_state", "dialog", "page_errors", "upload"].includes(cmd)) {
       const r = await debugCommand(msg);
       return reply(id, r.err ? { err: r.err } : { ok: r.ok });
     }

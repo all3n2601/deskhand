@@ -1424,3 +1424,19 @@ fn a_saturated_session_is_refused_quit_app_even_when_a_rule_would_ask_and_nothin
     e.set_actor_host_saturated(false);
     assert_eq!(e.act("App", &Action::Quit).unwrap_err(), ErrorCode::ApprovalRequired);
 }
+
+#[test]
+fn an_upload_is_asked_about_with_the_full_paths_and_the_approval_is_bound_to_those_files() {
+    let upload = |paths: &[&str]| Capability::Browser { app: "App".into(), op: BrowserOp::UploadFile { id: "0.1".into(), paths: paths.iter().map(|p| p.to_string()).collect() } };
+    let mut e = Engine::new(Owned { inner: mail(), lists: true }, asks(AskRules { actions: vec!["browser_upload_file".into()], ..Default::default() })).with_approver(true);
+    let a = upload(&["/srv/up/cv.pdf"]);
+    assert_eq!(e.capability(&a).unwrap_err(), ErrorCode::ApprovalRequired);
+    let n = e.take_approval_notice().unwrap();
+    assert!(n.summary.contains("/srv/up/cv.pdf") && n.summary.contains("nothing is sent"), "{}", n.summary);
+    e.decide_approval(&n.id, true, "approver-1").unwrap();
+    assert_ne!(e.capability(&a).unwrap_err(), ErrorCode::ApprovalRequired, "the files that were approved go through (to the platform, which refuses here)");
+    assert_eq!(e.capability(&upload(&["/srv/up/other.pdf"])).unwrap_err(), ErrorCode::ApprovalRequired, "another file is a new question");
+    // the audit line names files, not folders
+    let line = a.describe();
+    assert!(line.contains("cv.pdf") && !line.contains("/srv"), "{line}");
+}

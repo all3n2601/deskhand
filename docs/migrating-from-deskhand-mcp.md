@@ -1,6 +1,6 @@
 # Migrating from `deskhand-mcp`
 
-`deskhand mcp --compat` speaks `deskhand-mcp`'s tool names and argument shapes (the schemas were taken from its `tools/list`) and runs every call through the engine's own tools, so the policy, leases, taint guard, risky-action gate, budgets, approvals and audit log apply exactly as they do natively. It offers **40 of the 56** old tools (26 desktop, 14 browser). The rest are not advertised, and calling one says so (`error: unsupported: ...`) instead of failing vaguely.
+`deskhand mcp --compat` speaks `deskhand-mcp`'s tool names and argument shapes (the schemas were taken from its `tools/list`) and runs every call through the engine's own tools, so the policy, leases, taint guard, risky-action gate, budgets, approvals and audit log apply exactly as they do natively. It offers **48 of the 56** old tools (26 desktop, 22 browser). The rest are not advertised, and calling one says so (`error: unsupported: ...`) instead of failing vaguely.
 
 ```
 deskhand mcp --compat [--daemon | --socket <path>] [--allow a,b] [--deny a,b] [--clipboard read|write|both] ...
@@ -51,11 +51,23 @@ The action tools take no `app`, as before: they act on the app last named (`get_
 | Display and system | `list_displays`, `open_resource` | Display capture and opening URLs or files need a policy decision of their own. |
 | Media and file pickers | `get_media_state`, `media_control`, `file_picker_state`, `file_picker_choose` | Not built. |
 | Browser, needs new extension work | `browser_frames` | Not built yet; it needs a new command in the extension. |
-| Browser, needs a decision | `browser_upload_file`, `browser_request_credentials` | Not built yet: a file upload needs a policy for which files an agent may attach, and credentials need a separate input surface. |
+| Browser, needs a decision | `browser_request_credentials` | Not built yet: credentials need a separate input surface. |
 
 ## The extension's debugger switch
 
 `browser_press_key` (a real Enter, Tab, Escape or Backspace), `browser_handle_dialog` and `browser_page_errors` need Chrome's `debugger` permission. Chrome does not let that be optional, so the extension declares it and Chrome lists it at install; a switch on the extension's options page decides whether it is ever used, and it is **off until the person turns it on** (an agent cannot). Without the switch those three tools answer `permission_denied` and say so. With it, Chrome shows its "is debugging this browser" bar on the tabs deskhand works in; the debugger is attached only to tabs deskhand opened or was handed, and let go when they are released or the daemon goes away. Request headers, cookies and response bodies are never read. Firefox and Zen have no such API: the tools are unsupported there.
+
+## File uploads
+
+`browser_upload_file` chooses local files in a file field the way the browser's picker would, through the debugger (so it needs the same switch as the three tools above), and reads back the names and sizes the field holds. It never submits: the page's own button sends them. A page, or text in a page, can ask for any file, so the agent does not get to name just any file. **Nothing can be uploaded until the person starts the daemon with `--upload-dirs /path/a,/path/b`**; a file must then be:
+
+- inside one of those folders after links are followed (a link that leads out is refused), an absolute path with no `..`;
+- an ordinary readable file of at most 100 MB, at most 20 per call, none twice;
+- not a kind that holds keys, tokens or histories (`.ssh`, `.env`, `*.pem`, browser cookie files and the like), wherever it is.
+
+The root, a home folder and the folder above it are refused as `--upload-dirs` at start (name a folder only for files the agent may attach). A refused file says `policy_blocked` without saying which file or why; the audit log has the file names (never the folders) and the code. Put the kind in `--ask-actions browser_upload_file` to have each upload approved by a person, who sees the full paths. Only a tab deskhand opened or was handed is used, never the person's own, and a file input inside a frame or one that picks a whole folder is refused. Firefox and Zen have no debugger: `unsupported`.
+
+The old server's `FileInput` showed up in `browser_snapshot` as `input[file]`; here it is `FileInput`, with the names it holds. Hidden file inputs (`display: none`) are not listed, as hidden elements never are.
 
 ## Differences that are on purpose
 

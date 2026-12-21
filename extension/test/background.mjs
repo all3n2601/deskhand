@@ -74,6 +74,12 @@ function makeBrowser() {
         b.dbgLog.push([method, params, tabId]);
         if (method === "Input.dispatchKeyEvent" && b.keyOpensDialog && params.type !== "keyUp") { b.emit("Page.javascriptDialogOpening", { type: "confirm", message: "Really?" }, tabId); await new Promise((res) => (b.releaseKey = res)); } // not answered until the dialog is
         if (method === "Page.handleJavaScriptDialog") { b.emit("Page.javascriptDialogClosed", {}, tabId); b.releaseKey?.(); }
+        if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
+        if (method === "DOM.querySelector") return { nodeId: b.noInput ? 0 : 7 };
+        if (method === "DOM.setFileInputFiles") {
+          if (b.setFilesFails) throw new Error("Not a file input");
+          if (b.uploadOpensDialog) { b.emit("Page.javascriptDialogOpening", { type: "alert", message: "got it" }, tabId); await new Promise((res) => (b.releaseKey = res)); }
+        }
         return {};
       },
       onEvent: { addListener: (f) => b.eventListeners.push(f) },
@@ -96,7 +102,7 @@ function makeBrowser() {
   // timers run 50x faster so the 8 s load limit is a fraction of a second
   const fast = (f, ms, ...a) => setTimeout(f, Math.max(1, Math.floor((ms ?? 0) / 50)), ...a);
   const ctx = vm.createContext({
-    chrome, navigator: { userAgent: "Chrome" }, setTimeout: fast, clearTimeout, console, Uint8Array, Blob, atob, btoa, String, Math, Number, Set, Map, URL, Promise, Array, Object,
+    chrome, crypto: globalThis.crypto, navigator: { userAgent: "Chrome" }, setTimeout: fast, clearTimeout, console, Uint8Array, Blob, atob, btoa, String, Math, Number, Set, Map, URL, Promise, Array, Object,
     createImageBitmap: async () => ({ width: b.picture.w, height: b.picture.h }),
     OffscreenCanvas: class { constructor(w, h) { this.w = w; this.h = h; b.canvas = [w, h]; } getContext() { return { drawImage() {} }; } async convertToBlob() { return new Blob([Buffer.from("SMALLER")]); } },
   });
@@ -337,6 +343,41 @@ async function ask(b, msg) {
   b.pageAnswer = async () => ({ ok: { target: "AXTextField Email", secret: false, submit: "Save", focused: true, kind: "field" } });
   check("a key for a page that has moved is refused", (await ask(b, { cmd: "trusted_key", tab: t, key: "Escape", expect_url: "https://elsewhere.test/" })).err === "not_found");
 
+  // files in a file input
+  const seen = [];
+  const files = ["/srv/up/cv.pdf", "/srv/up/pic.png"];
+  b.pageAnswer = async (c) => { seen.push(c); return c.cmd === "file_mark" ? { ok: { multiple: true } } : c.cmd === "file_done" ? { ok: { files: [{ name: "cv.pdf", size: 9 }], change: 1, input: 1, cleared: false } } : { ok: {} }; };
+  const calls = () => b.dbgLog.filter((l) => l[0].startsWith("DOM."));
+  r = await ask(b, { cmd: "upload", tab: t, el: "3.1", files, expect_url: "https://d.test/" });
+  const mark = seen.find((c) => c.cmd === "file_mark");
+  check("files are set through the debugger on the input the page agent marked, then read back", r.ok?.files?.[0]?.name === "cv.pdf" && r.ok.change === 1
+    && mark?.el === "3.1" && mark.count === 2 && /^[0-9a-f-]{36}$/.test(mark.token) && seen.at(-1).cmd === "file_done"
+    && calls().map((l) => l[0]).join() === "DOM.getDocument,DOM.querySelector,DOM.setFileInputFiles"
+    && calls()[1][1].selector === `[data-deskhand-upload="${mark.token}"]` && calls()[2][1].nodeId === 7 && JSON.stringify(calls()[2][1].files) === JSON.stringify(files), JSON.stringify(r) + JSON.stringify(calls()));
+  const bad = [["no files", []], ["too many", Array.from({ length: 21 }, (_, i) => `/srv/up/f${i}`)], ["a number", [5]], ["an empty path", [""]], ["a huge path", ["/" + "a".repeat(5000)]]];
+  seen.length = 0; b.dbgLog.length = 0;
+  const refused = [];
+  for (const [what, f] of bad) refused.push(what + ":" + (await ask(b, { cmd: "upload", tab: t, el: "3.1", files: f })).err);
+  check("a list of files that is not 1 to 20 paths is refused before anything is touched", refused.every((x) => x.endsWith(":invalid_input")) && seen.length === 0 && calls().length === 0, refused.join());
+  check("no element is refused too", (await ask(b, { cmd: "upload", tab: t, files })).err === "invalid_input" && seen.length === 0);
+  check("a page that has moved is not touched", (await ask(b, { cmd: "upload", tab: t, el: "3.1", files, expect_url: "https://elsewhere.test/" })).err === "not_found" && seen.length === 0);
+  check("a tab that is not the agent's is not touched", (await ask(b, { cmd: "upload", tab: mine, el: "3.1", files })).err === "not_found" && seen.length === 0);
+  b.pageAnswer = async (c) => { seen.push(c); return c.cmd === "file_mark" ? { err: "unsupported" } : { ok: {} }; };
+  check("an input the page agent will not mark (disabled, a folder picker, not a file input) is refused and the debugger is not used", (await ask(b, { cmd: "upload", tab: t, el: "3.1", files })).err === "unsupported" && calls().length === 0 && !seen.some((c) => c.cmd === "file_done"));
+  b.pageAnswer = async (c) => { seen.push(c); return c.cmd === "file_mark" ? { ok: { multiple: true } } : { ok: { files: [], change: 0, input: 0, cleared: true } }; };
+  b.noInput = true; seen.length = 0;
+  check("if the debugger cannot find the marked input the mark is still taken off", (await ask(b, { cmd: "upload", tab: t, el: "3.1", files })).err === "not_found" && seen.at(-1).cmd === "file_done" && !calls().some((l) => l[0] === "DOM.setFileInputFiles"));
+  b.noInput = false; b.setFilesFails = true; seen.length = 0;
+  check("if the browser refuses the files the mark is still taken off", (await ask(b, { cmd: "upload", tab: t, el: "3.1", files })).err === "unsupported" && seen.at(-1).cmd === "file_done");
+  b.setFilesFails = false; b.uploadOpensDialog = true; seen.length = 0;
+  r = await ask(b, { cmd: "upload", tab: t, el: "3.1", files });
+  check("a page that opens a dialog when it gets the files is reported as having done so, not waited for", r.ok?.dialog === true && !seen.some((c) => c.cmd === "file_done"), JSON.stringify(r));
+  check("while a dialog is open no further file is set", (await ask(b, { cmd: "upload", tab: t, el: "3.1", files })).err === "conflict");
+  const dlg = b.dbgLog.filter((l) => l[0] === "Page.handleJavaScriptDialog").length;
+  await ask(b, { cmd: "dialog", tab: t, dialog: (await ask(b, { cmd: "page_state", tab: t })).ok.dialog.id, accept: true });
+  b.uploadOpensDialog = false;
+  check("answering it lets the next upload through", b.dbgLog.filter((l) => l[0] === "Page.handleJavaScriptDialog").length === dlg + 1 && (await ask(b, { cmd: "upload", tab: t, el: "3.1", files })).ok !== undefined);
+
   // let go
   b.dbgLog.length = 0;
   await ask(b, { cmd: "release", tab: t });
@@ -364,7 +405,7 @@ async function ask(b, msg) {
   const b = makeBrowser();
   const t = (await ask(b, { cmd: "open_tab", url: "https://late.test/" })).ok.tab;
   b.eventTab = t;
-  check("with the switch never turned on every debugger command is permission_denied", (await ask(b, { cmd: "page_errors", tab: t })).err === "permission_denied" && (await ask(b, { cmd: "page_state", tab: t })).ok.debugger === false);
+  check("with the switch never turned on every debugger command is permission_denied, files too", (await ask(b, { cmd: "page_errors", tab: t })).err === "permission_denied" && (await ask(b, { cmd: "upload", tab: t, el: "1", files: ["/srv/up/a.txt"] })).err === "permission_denied" && (await ask(b, { cmd: "page_state", tab: t })).ok.debugger === false);
   b.switchOn = true;
   check("a tab opened before the switch was turned on is attached when it is used, and events are heard", (await ask(b, { cmd: "page_errors", tab: t })).ok?.entries.length === 0 && b.attached.has(t));
   b.emit("Runtime.exceptionThrown", { exceptionDetails: { text: "late" } });

@@ -1973,5 +1973,78 @@
     "tab_id"
    ]
   }
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "title": "Upload file in browser",
+   "readOnlyHint": false,
+   "openWorldHint": true,
+   "idempotentHint": false
+  },
+  "title": "Upload file in browser",
+  "name": "browser_upload_file",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "changes_only": {
+     "type": "boolean",
+     "description": "Requires return_state=true. Return only what changed on the page since this caller last saw it (added, changed and removed elements) instead of the full list. The first look at a page, and one where most of it changed, is a full list and says why."
+    },
+    "tab_id": {
+     "type": "integer",
+     "description": "tab_id of one of the agent's tabs, from browser_open_tab or browser_list_tabs"
+    },
+    "wait_for_selector": {
+     "minLength": 1,
+     "type": "string",
+     "description": "Wait for any visible element matching this CSS selector in the page, including open shadow roots (web components); child frames are not searched, and a timeout says how many were visible. On actions requires return_state=true. Returns readiness met, timeout or error; only this condition was checked, not general app readiness. Prefer a selector specific to the expected new UI.",
+     "maxLength": 2000
+    },
+    "paths": {
+     "minItems": 1,
+     "items": {
+      "type": "string",
+      "description": "Absolute path to a readable regular file on this computer"
+     },
+     "description": "Local file(s) to attach. Use one path for single-file inputs; use several only when the snapshot shows a multiple file input.",
+     "maxItems": 20,
+     "type": "array"
+    },
+    "session_id": {
+     "minLength": 1,
+     "type": "string",
+     "description": "Stable task or thread ID. Pass the same value on every browser call for this task. Different IDs isolate tabs and cleanup within one MCP process. Omit for the default process session.",
+     "maxLength": 128
+    },
+    "browser": {
+     "type": "string",
+     "description": "Which browser to act in: \"chrome\" (default) or \"zen\". Zen needs the Zen extension and takes tab_id values from browser_list_tabs with browser \"zen\"; it cannot send real mouse input, so clicks there are page events by index.",
+     "enum": [
+      "chrome",
+      "zen"
+     ]
+    },
+    "return_state": {
+     "type": "boolean",
+     "description": "Append a current snapshot and readiness status after acting. Without wait_for_selector, only a short pause and bounded navigation wait are used; SPA readiness is not guaranteed. An element keeps its number until the result reports it gone; after navigating to a different page, take a new browser_snapshot. A timeout does not mean the action failed: re-observe with browser_snapshot before repeating it."
+    },
+    "wait_timeout_ms": {
+     "minimum": 0,
+     "type": "integer",
+     "description": "Bound for wait_for_selector in milliseconds (default 8000, maximum 10000; 0 checks once). Requires wait_for_selector. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action.",
+     "maximum": 10000
+    },
+    "index": {
+     "type": "integer",
+     "description": "File-input index from the latest browser_snapshot of this tab"
+    }
+   },
+   "required": [
+    "tab_id",
+    "index",
+    "paths"
+   ]
+  }
  }
 ]

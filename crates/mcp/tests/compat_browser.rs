@@ -40,6 +40,9 @@ struct Seen {
     /// The engine answers a key press as the synthetic one even though the switch is on.
     key_synthetic: bool,
     errors: Vec<PageErrorEntry>,
+    /// The page has a file input (node 0.12), and an upload is refused with this.
+    file_input: bool,
+    upload_fails: Option<ErrorCode>,
 }
 
 impl Default for Seen {
@@ -64,6 +67,8 @@ impl Default for Seen {
             key_fails: None,
             key_synthetic: false,
             errors: vec![],
+            file_input: false,
+            upload_fails: None,
         }
     }
 }
@@ -108,6 +113,7 @@ impl Platform for Browser {
                 kids.push(Node::new(&f.id, role).with_title(&f.name));
             }
         }
+        if self.seen.borrow().file_input { kids.push(Node::new("0.12", "AXFileInput").with_title("Resume").with_value("")); }
         Ok(Node::new("", "AXApplication").with_title(app).with_children(vec![Node::new("0", "AXWebArea").with_title("page").with_children(kids)]))
     }
     fn act(&self, _: &str, a: &Action) -> Result<Outcome, ErrorCode> {
@@ -199,6 +205,11 @@ impl Platform for Browser {
                 if s.dialog.as_ref().map(|d| d.id.as_str()) != Some(id.as_str()) { return Err(ErrorCode::NotFound); }
                 let d = s.dialog.take().unwrap();
                 CapResult::Done { summary: format!("{} the {} dialog {id}", if *accept { "accepted" } else { "dismissed" }, d.kind), verified: false }
+            }
+            BrowserOp::UploadFile { id, paths } => {
+                if !s.debugger { return Err(ErrorCode::PermissionDenied); }
+                if let Some(e) = s.upload_fails { return Err(e); }
+                CapResult::Done { summary: format!("selected {} file(s) in {id}", paths.len()), verified: true }
             }
             BrowserOp::PageErrors => { if !s.debugger { return Err(ErrorCode::PermissionDenied); } CapResult::PageErrors { entries: s.errors.clone(), dropped: 2 } }
             BrowserOp::HandBack { tab: 9 } => {
@@ -358,7 +369,7 @@ fn what_cannot_be_honoured_is_refused_not_dropped() {
         let (err, text) = tool(&mut b, n, args.clone());
         assert!(err && text.starts_with("error: "), "{n} {args}: {text}");
     }
-    for n in ["browser_upload_file", "browser_frames"] {
+    for n in ["browser_frames", "browser_request_credentials"] {
         let (err, text) = tool(&mut b, n, json!({}));
         assert!(err && text.contains("unsupported"), "{n}: {text}");
     }
@@ -1129,4 +1140,68 @@ fn the_debugger_tools_work_on_the_current_tab_only() {
         let (err, text) = tool(&mut b, name, args);
         assert!(err && text.contains("one tab at a time"), "{name}: {text}");
     }
+}
+
+#[test]
+fn upload_file_lists_the_input_and_passes_the_index_and_paths_to_the_engine() {
+    let (mut b, seen) = server();
+    open(&mut b);
+    seen.borrow_mut().file_input = true;
+    seen.borrow_mut().debugger = true;
+    let (err, snap) = tool(&mut b, "browser_snapshot", json!({}));
+    assert!(!err && snap.contains("FileInput \"Resume\""), "a file input is a control the snapshot lists: {snap}");
+    let line = snap.lines().find(|l| l.contains("FileInput")).unwrap();
+    let index: u64 = line.trim_start().strip_prefix('[').unwrap().split_once(']').unwrap().0.parse().unwrap();
+    let (err, text) = tool(&mut b, "browser_upload_file", json!({"tab_id": 7, "index": index, "paths": ["/srv/up/cv.pdf"]}));
+    assert!(!err && text.contains("selected 1 file(s)"), "{text}");
+    assert!(seen.borrow().ops.iter().any(|o| matches!(o, BrowserOp::UploadFile { id, paths } if id == "0.12" && paths == &["/srv/up/cv.pdf"])), "{:?}", seen.borrow().ops);
+    let n = seen.borrow().ops.iter().filter(|o| matches!(o, BrowserOp::UploadFile { .. })).count();
+    for bad in [json!({"index": index}), json!({"index": index, "paths": []}), json!({"index": index, "paths": [1]}), json!({"index": index, "paths": (0..21).map(|i| format!("/f{i}")).collect::<Vec<_>>()}), json!({"paths": ["/a"]})] {
+        let (err, text) = tool(&mut b, "browser_upload_file", bad.clone());
+        assert!(err && text.contains("invalid_input"), "{bad}: {text}");
+    }
+    assert_eq!(seen.borrow().ops.iter().filter(|o| matches!(o, BrowserOp::UploadFile { .. })).count(), n, "a malformed call asks nothing");
+    let (err, text) = tool(&mut b, "browser_upload_file", json!({"tab_id": 99, "index": index, "paths": ["/a"]}));
+    assert!(err && text.contains("one tab at a time"), "{text}");
+    let (err, text) = tool(&mut b, "browser_upload_file", json!({"index": index, "paths": ["/srv/up/cv.pdf"], "return_state": true}));
+    assert!(!err && text.contains("FileInput"), "return_state follows with the page: {text}");
+}
+
+#[test]
+fn upload_file_says_what_each_refusal_means_and_never_works_around_one() {
+    let (mut b, seen) = server();
+    open(&mut b);
+    seen.borrow_mut().file_input = true;
+    let (_, snap) = tool(&mut b, "browser_snapshot", json!({}));
+    let index: u64 = snap.lines().find(|l| l.contains("FileInput")).unwrap().trim_start().strip_prefix('[').unwrap().split_once(']').unwrap().0.parse().unwrap();
+    let args = json!({"index": index, "paths": ["/srv/up/cv.pdf"]});
+    let (err, text) = tool(&mut b, "browser_upload_file", args.clone());
+    assert!(err && text.contains("permission_denied") && text.contains("options"), "the switch is off: {text}");
+    seen.borrow_mut().debugger = true;
+    for (code, word) in [
+        (ErrorCode::PolicyBlocked, "--upload-dirs"),
+        (ErrorCode::InvalidInput, "absolute paths"),
+        (ErrorCode::NotFound, "browser_snapshot"),
+        (ErrorCode::Unsupported, "file input"),
+        (ErrorCode::VerifyFailed, "attachment_unverified"),
+        (ErrorCode::Conflict, "dialog"),
+    ] {
+        seen.borrow_mut().upload_fails = Some(code);
+        let (err, text) = tool(&mut b, "browser_upload_file", args.clone());
+        assert!(err && text.contains(word), "{code}: {text}");
+    }
+    seen.borrow_mut().upload_fails = Some(ErrorCode::PolicyBlocked);
+    let (_, text) = tool(&mut b, "browser_upload_file", args);
+    assert!(text.contains("Do not look for another way") && !text.contains("cv.pdf"), "{text}");
+}
+
+#[test]
+fn an_open_dialog_stops_an_upload_before_it_is_asked_for() {
+    let (mut b, seen) = server();
+    open(&mut b);
+    seen.borrow_mut().debugger = true;
+    seen.borrow_mut().dialog = Some(DialogInfo { id: "d1".into(), kind: "alert".into(), message: "hi".into() });
+    let (err, text) = tool(&mut b, "browser_upload_file", json!({"index": 1, "paths": ["/srv/up/cv.pdf"]}));
+    assert!(err && text.contains("dialog is open") && text.contains("browser_handle_dialog"), "{text}");
+    assert!(!seen.borrow().ops.iter().any(|o| matches!(o, BrowserOp::UploadFile { .. })));
 }

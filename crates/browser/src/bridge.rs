@@ -1,6 +1,7 @@
 //! The daemon's end of the bridge: a socket that browser hosts connect to, and a per-browser
 //! connection that turns "ask the extension" into a blocking call with a timeout.
 use crate::site::SitePolicy;
+use crate::upload::UploadPolicy;
 use deskhand_core::{ErrorCode, Event, EventKind, EventSink, Subscription, TabOwner};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -69,6 +70,7 @@ pub struct Conn {
     tabs: Mutex<Vec<Tab>>,
     alive: AtomicBool,
     sites: SitePolicy,
+    uploads: UploadPolicy,
     agent: Mutex<HashMap<String, Agent>>,
 }
 
@@ -114,6 +116,9 @@ impl Conn {
     }
 
     pub fn sites(&self) -> &SitePolicy { &self.sites }
+
+    /// Which local files may be put in a page's file field (none unless the person listed folders).
+    pub fn uploads(&self) -> &UploadPolicy { &self.uploads }
 
     /// Send a command without waiting for the answer (which is then ignored): for cleanup while a lock is
     /// held, where the browser being slow must not hold everything else up.
@@ -273,11 +278,15 @@ struct Shared {
 pub struct BrowserBridge {
     shared: Arc<Shared>,
     sites: SitePolicy,
+    uploads: UploadPolicy,
 }
 
 impl BrowserBridge {
     /// A bridge that lets agents see and act only on pages `sites` allows. `Default` allows none.
-    pub fn new(sites: SitePolicy) -> Self { Self { shared: Arc::default(), sites } }
+    pub fn new(sites: SitePolicy) -> Self { Self { shared: Arc::default(), sites, uploads: UploadPolicy::default() } }
+
+    /// The folders files may be uploaded from (`browser_upload_file`). Without this, none.
+    pub fn with_uploads(mut self, uploads: UploadPolicy) -> Self { self.uploads = uploads; self }
 
     /// A live connection for this browser name ("Chrome", "Firefox", ...).
     pub fn get(&self, name: &str) -> Option<Arc<Conn>> {
@@ -332,6 +341,7 @@ impl BrowserBridge {
             tabs: Mutex::new(vec![]),
             alive: AtomicBool::new(true),
             sites: self.sites.clone(),
+            uploads: self.uploads.clone(),
             agent: Mutex::new(HashMap::new()),
         });
         // a newer connection replaces an older one for the same browser

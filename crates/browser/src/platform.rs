@@ -3,7 +3,7 @@ use crate::domkey::dom_key;
 use crate::forms;
 use crate::pagetext;
 use deskhand_core::{
-    parse_chord, parse_path, quote_title, risky_label, snippet, Action, BrowserOp, CapResult, Capability, Check, Chord, DialogInfo, ElementId, ErrorCode, EventSink, Image,
+    parse_chord, parse_path, quote, quote_title, risky_label, snippet, Action, BrowserOp, CapResult, Capability, Check, Chord, DialogInfo, ElementId, ErrorCode, EventSink, Image,
     Key, Mods, Named, Node, Outcome, PageErrorEntry, Platform, Pointer, Spot, Subscription, TabInfo, TabOwner, Verb,
 };
 use serde_json::{json, Value};
@@ -486,7 +486,34 @@ fn browser_op(conn: &Conn, session: &str, op: &BrowserOp) -> Result<CapResult, E
         BrowserOp::PageState => page_state(conn, session),
         BrowserOp::HandleDialog { id, accept, prompt_text } => handle_dialog(conn, session, id, *accept, prompt_text.as_deref()),
         BrowserOp::PageErrors => page_errors(conn, session),
+        BrowserOp::UploadFile { id, paths } => upload_file(conn, session, id, paths),
     }
+}
+
+/// Put local files in a file field of the agent's tab, as choosing them in the picker would, through the debugger (the page
+/// agent cannot: a page's script may not set a file input's files). Which files may go is the daemon's policy alone
+/// (`UploadPolicy`), judged here on the real paths, before the browser is asked; the extension then checks the field (an
+/// enabled file input, not a folder picker, one file unless it takes several), marks it for the debugger, sets the files and
+/// reads back what the field holds. Nothing is submitted: the page's own button does that.
+fn upload_file(conn: &Conn, session: &str, id: &str, paths: &[String]) -> Result<CapResult, ErrorCode> {
+    let files = conn.uploads().check_all(paths).map_err(|r| r.code())?;
+    let (i, el) = split_id(id)?;
+    let tab = tab_for(conn, session, i)?;
+    // the agent's own tab only: the ids of a tab the person is looking at are never a place to put a file
+    if conn.current_tab(session) != Some(tab.tab) { return Err(ErrorCode::NotFound); }
+    let want: Vec<(String, u64)> = files.iter().map(|f| Ok((f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), std::fs::metadata(f).map_err(|_| ErrorCode::InvalidInput)?.len()))).collect::<Result<_, ErrorCode>>()?;
+    let listed: Vec<String> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+    let r = conn.call(json!({"cmd": "upload", "tab": tab.tab, "el": el, "files": listed, "expect_url": tab.url}))?;
+    if r.get("dialog").and_then(Value::as_bool) == Some(true) {
+        return Ok(CapResult::Done { summary: format!("the files were chosen in {id}, then the page opened a dialog: browser_dialog shows it, and the field was not read back"), verified: false });
+    }
+    let got: Vec<(String, u64)> = r.get("files").and_then(Value::as_array).map(|a| a.iter().map(|f| (str_of(f, "name"), f.get("size").and_then(Value::as_u64).unwrap_or(u64::MAX))).collect()).unwrap_or_default();
+    let changes = r.get("change").and_then(Value::as_u64).unwrap_or(0);
+    let cleared = r.get("cleared").and_then(Value::as_bool) == Some(true);
+    // what the field holds is what was chosen (names and sizes), and the page did not empty it again
+    if got != want || cleared { return Err(ErrorCode::VerifyFailed); }
+    let names = want.iter().map(|(n, _)| quote(&pagetext::clean(n))).collect::<Vec<_>>().join(", ");
+    Ok(CapResult::Done { summary: format!("selected {} in {id}: {names}; the field holds them ({changes} change event{}); nothing was sent: the page's own upload or submit control does that", if want.len() == 1 { "1 file".to_string() } else { format!("{} files", want.len()) }, if changes == 1 { "" } else { "s" }), verified: true })
 }
 
 /// The tab the debugger tools work on: one the agent chose (never the person's own tab by default), at an address the policy allows.
