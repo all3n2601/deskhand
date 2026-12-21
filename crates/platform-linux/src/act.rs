@@ -176,6 +176,7 @@ impl<B: A11y + 'static> AtspiPlatform<B> {
                 // AT-SPI has no state that says "its menu is open"
                 Ok(Outcome::new(format!("asked {id} to show its menu (`{}`); read the app to see it", names[i]), false).with_delivery("ax"))
             }
+            Verb::Scroll { .. } => Err(ErrorCode::Unsupported),
             Verb::Increment | Verb::Decrement => {
                 let up = *verb == Verb::Increment;
                 let word = if up { "incremented" } else { "decremented" };

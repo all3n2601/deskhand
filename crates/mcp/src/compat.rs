@@ -83,7 +83,7 @@ fn describe(name: &str) -> &'static str {
         "click" => "Press an element by element_id from get_app_state (the accessibility press action; nothing is clicked with a pointer and focus is not taken), or click at x, y in the window of the app you last read (a real pointer click: the app must be in front). click_count 2 is a double click, which needs the pointer. Can trigger anything the person could.",
         "type_text" => "Type text into the app you last read as keystrokes; with element_id the element is focused first. The app's text fields can refuse it (password fields always do). Reads back are not guaranteed: check with get_app_state, or use set_value or edit_text for a verified change.",
         "press_key" => "Press one key, optionally with modifiers held (key 's', modifiers ['cmd']; or key 'return'). Goes to the app you last read. cmd shortcuts need the app in front; other keys can go to a background app. Shortcuts can close windows or delete content: confirm the target first.",
-        "scroll" => "Scroll up, down, left or right by lines over element_id (the nearest scrollable area moves) or at x, y. The app must be in front. It only scrolls; nothing is clicked.",
+        "scroll" => "Scroll up, down, left or right by lines over element_id (the nearest scrollable area moves) or at x, y. With element_id the area's own scroll bars are moved first, which works while the app is in the background and says how far they moved (a line is about 40 points); an area with no scroll bar, and any x, y, need the app in front for a real pointer scroll. It only scrolls; nothing is clicked.",
         "activate_app" => "Bring an app to the front. This interrupts the person's current app: use it only when a key or pointer action needs it. Makes it the app the action tools work on.",
         "screenshot" => "A picture of the app's main window (the app need not be in front; needs Screen Recording). Defaults to the app you last read. PNG only; display capture is not offered. Use get_app_state first when you intend to act.",
         "right_click" => "Right-click an element_id (opens its context menu) or a point in the window of the app you last read. A real pointer click: the app must be in front.",
@@ -492,7 +492,13 @@ fn run<B: Backend>(b: &mut B, st: &mut CompatState, name: &str, a: &Value, depth
             };
             let mut args = json!({"app": app, "dx": dx, "dy": dy, "unit": "lines"});
             match (str_arg(a, "element_id"), num_arg(a, "x"), num_arg(a, "y")) {
-                (Some(id), _, _) => args["id"] = json!(id),
+                (Some(id), _, _) => {
+                    // first through the area's own scroll bars: no pointer and no event, so the app can stay in the background. Only an area
+                    // with no bar to move (`unsupported`) goes on to the pointer, which needs the app in front; any other refusal is final.
+                    let bars = native(b, "perform", json!({"app": app, "id": id, "verb": format!("scroll:{dy}:{dx}")}));
+                    if !(bars.is_error && bars.text.starts_with("error: unsupported:")) { return with_state(b, &app, a, bars); }
+                    args["id"] = json!(id);
+                }
                 (None, Some(x), Some(y)) => { args["x"] = json!(x); args["y"] = json!(y); }
                 _ => return bad("give an element_id (the nearest scrollable area moves), or x and y"),
             }

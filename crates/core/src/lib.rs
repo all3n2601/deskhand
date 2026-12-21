@@ -183,6 +183,10 @@ pub enum Verb {
     Decrement,
     /// Select `len` characters from character offset `start` (`len` 0 puts the caret there).
     Select { start: usize, len: usize },
+    /// Move the scroll area at or above the element by `dy` lines down (negative: up) and `dx` lines right (negative: left), through the
+    /// area's own scroll bars. It moves no pointer and posts no event, so the app can stay in the background; an area with no scroll bar to
+    /// move says `Unsupported`.
+    Scroll { dy: i32, dx: i32 },
 }
 
 impl Verb {
@@ -195,6 +199,7 @@ impl Verb {
             Verb::Increment => "increment".into(),
             Verb::Decrement => "decrement".into(),
             Verb::Select { start, len } => format!("select:{start}:{len}"),
+            Verb::Scroll { dy, dx } => format!("scroll:{dy}:{dx}"),
         }
     }
 
@@ -205,6 +210,12 @@ impl Verb {
             "show_menu" => Verb::ShowMenu,
             "increment" => Verb::Increment,
             "decrement" => Verb::Decrement,
+            _ if s.starts_with("scroll:") => {
+                let mut p = s.strip_prefix("scroll:")?.splitn(2, ':');
+                let (dy, dx): (i32, i32) = (p.next()?.parse().ok()?, p.next()?.parse().ok()?);
+                if dy.abs() > 100 || dx.abs() > 100 || (dy == 0 && dx == 0) { return None; }
+                Verb::Scroll { dy, dx }
+            }
             _ => {
                 let mut p = s.strip_prefix("select:")?.splitn(2, ':');
                 Verb::Select { start: p.next()?.parse().ok()?, len: p.next()?.parse().ok()? }
@@ -356,14 +367,14 @@ mod verb_tests {
 
     #[test]
     fn every_verb_round_trips_through_its_label() {
-        for v in [Verb::ScrollToVisible, Verb::Focus, Verb::ShowMenu, Verb::Increment, Verb::Decrement, Verb::Select { start: 3, len: 5 }, Verb::Select { start: 0, len: 0 }] {
+        for v in [Verb::ScrollToVisible, Verb::Focus, Verb::ShowMenu, Verb::Increment, Verb::Decrement, Verb::Select { start: 3, len: 5 }, Verb::Select { start: 0, len: 0 }, Verb::Scroll { dy: 5, dx: 0 }, Verb::Scroll { dy: -100, dx: 3 }, Verb::Scroll { dy: 0, dx: -1 }] {
             assert_eq!(Verb::parse(&v.label()), Some(v));
         }
     }
 
     #[test]
     fn nonsense_is_not_a_verb() {
-        for s in ["", "press", "select", "select:1", "select:a:b", "select:1:2:3", "select:-1:2", "Focus"] {
+        for s in ["", "press", "select", "select:1", "select:a:b", "select:1:2:3", "select:-1:2", "Focus", "scroll", "scroll:1", "scroll:a:b", "scroll:0:0", "scroll:101:0", "scroll:0:-101", "scroll:1:2:3"] {
             assert_eq!(Verb::parse(s), None, "{s:?}");
         }
     }
