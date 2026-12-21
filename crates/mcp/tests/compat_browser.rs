@@ -47,6 +47,13 @@ struct Seen {
     frames: Vec<FrameInfo>,
     entered: Vec<String>,
     unentered: u32,
+    /// How a request for credentials ends, which of the fields (by position in the request) were left empty, and an error instead.
+    cred_outcome: deskhand_core::CredentialOutcome,
+    cred_empty: Vec<usize>,
+    cred_fails: Option<ErrorCode>,
+    cred_ids: Vec<String>,
+    cred_pending: u32,
+    cred_status_fails: Option<ErrorCode>,
 }
 
 impl Default for Seen {
@@ -76,6 +83,12 @@ impl Default for Seen {
             frames: vec![],
             entered: vec![],
             unentered: 0,
+            cred_outcome: deskhand_core::CredentialOutcome::Filled,
+            cred_empty: vec![],
+            cred_fails: None,
+            cred_ids: vec![],
+            cred_pending: 0,
+            cred_status_fails: None,
         }
     }
 }
@@ -227,6 +240,20 @@ impl Platform for Browser {
                 if let Some(e) = s.upload_fails { return Err(e); }
                 CapResult::Done { summary: format!("selected {} file(s) in {id}", paths.len()), verified: true }
             }
+            BrowserOp::RequestCredentials { fields, .. } => {
+                if let Some(e) = s.cred_fails { return Err(e); }
+                s.cred_ids = fields.iter().map(|f| f.id.clone()).collect();
+                CapResult::Credentials { ticket: "t1".into(), origin: "https://a.test".into(), outcome: deskhand_core::CredentialOutcome::Pending, filled: vec![], empty: vec![], gone: vec![], rejected: vec![] }
+            }
+            BrowserOp::CredentialsStatus { .. } => {
+                if let Some(e) = s.cred_status_fails { return Err(e); }
+                if s.cred_pending > 0 { s.cred_pending -= 1; return Ok(CapResult::Credentials { ticket: "t1".into(), origin: String::new(), outcome: deskhand_core::CredentialOutcome::Pending, filled: vec![], empty: vec![], gone: vec![], rejected: vec![] }); }
+                let ids = s.cred_ids.clone();
+                let filled = if s.cred_outcome == deskhand_core::CredentialOutcome::Filled { ids.iter().enumerate().filter(|(i, _)| !s.cred_empty.contains(i)).map(|(_, x)| x.clone()).collect() } else { vec![] };
+                let empty = if s.cred_outcome == deskhand_core::CredentialOutcome::Filled { s.cred_empty.iter().filter_map(|i| ids.get(*i).cloned()).collect() } else { vec![] };
+                CapResult::Credentials { ticket: "t1".into(), origin: String::new(), outcome: s.cred_outcome, filled, empty, gone: vec![], rejected: vec![] }
+            }
+            BrowserOp::CredentialsCancel { .. } => CapResult::Done { summary: "withdrew".into(), verified: false },
             BrowserOp::PageErrors => { if !s.debugger { return Err(ErrorCode::PermissionDenied); } CapResult::PageErrors { entries: s.errors.clone(), dropped: 2 } }
             BrowserOp::HandBack { tab: 9 } => {
                 // an address longer than the engine shows: it keeps the end of it, which carries the token
@@ -259,6 +286,7 @@ impl Platform for Browser {
 }
 
 fn server() -> (Compat<Local<Browser>>, Rc<RefCell<Seen>>) {
+    deskhand_mcp::set_credentials_pace(100);
     let seen = Rc::new(RefCell::new(Seen::default()));
     (Compat::new(Local(Engine::new(Browser { seen: seen.clone() }, Policy::deny(vec![])))), seen)
 }
@@ -386,8 +414,8 @@ fn what_cannot_be_honoured_is_refused_not_dropped() {
         let (err, text) = tool(&mut b, n, args.clone());
         assert!(err && text.starts_with("error: "), "{n} {args}: {text}");
     }
-    let (err, text) = tool(&mut b, "browser_request_credentials", json!({}));
-    assert!(err && text.contains("unsupported"), "browser_request_credentials: {text}");
+    let (err, text) = tool(&mut b, "list_displays", json!({}));
+    assert!(err && text.contains("unsupported"), "list_displays: {text}");
 }
 
 #[test]
@@ -1327,4 +1355,102 @@ fn a_frame_that_went_away_makes_its_snapshot_stale_and_fills_nothing() {
     let (err, t) = tool(&mut b, "browser_fill", json!({"snapshot_id": id, "frame_id": name, "entries": [{"index": 0, "value": "Ada"}]}));
     assert!(err && t.contains("stale_snapshot") && t.contains("the frame is not there any more"), "{t}");
     assert!(sets(&seen).is_empty());
+}
+
+// ---- credentials ----
+
+/// The page with a form, and the indices of its Name and Password inputs in the snapshot.
+fn signing_in() -> (Compat<Local<Browser>>, Rc<RefCell<Seen>>, u64, u64) {
+    let (mut b, seen) = server();
+    open(&mut b);
+    seen.borrow_mut().form = Some(form_fields());
+    let (_, snap) = tool(&mut b, "browser_snapshot", json!({}));
+    let (name, pw) = (index_of(&snap, "TextField \"Name\""), index_of(&snap, "TextField \"Password\""));
+    (b, seen, name, pw)
+}
+
+fn withdrawn(seen: &Rc<RefCell<Seen>>) -> usize { seen.borrow().ops.iter().filter(|o| matches!(o, BrowserOp::CredentialsCancel { .. })).count() }
+fn asked(seen: &Rc<RefCell<Seen>>) -> Vec<BrowserOp> { seen.borrow().ops.iter().filter(|o| matches!(o, BrowserOp::RequestCredentials { .. })).cloned().collect() }
+
+#[test]
+fn request_credentials_gives_the_engine_the_inputs_and_says_which_were_filled_never_what_was_typed() {
+    let (mut b, seen, name, pw) = signing_in();
+    let (err, text) = tool(&mut b, "browser_request_credentials", json!({"tab_id": 7, "fields": [{"index": name, "kind": "username"}, {"index": pw}], "reason": "to sign you in", "timeout_seconds": 30}));
+    assert!(!err && text.contains(&format!("the user filled 2 fields on https://a.test in tab 7 (index {name}, {pw})")) && text.contains("values are not shown to you") && text.contains("clicking its sign-in button"), "{text}");
+    match &asked(&seen)[..] {
+        [BrowserOp::RequestCredentials { fields, reason, timeout_s }] => {
+            assert_eq!((fields[0].id.as_str(), fields[0].kind.as_deref(), fields[1].id.as_str(), fields[1].kind.as_deref()), ("0.2", Some("username"), "0.9", None));
+            assert_eq!((reason.as_deref(), *timeout_s), (Some("to sign you in"), Some(30)));
+        }
+        o => panic!("{o:?}"),
+    }
+    // the wait is bounded whatever is asked for
+    tool(&mut b, "browser_request_credentials", json!({"fields": [{"index": name}], "timeout_seconds": 99999}));
+    tool(&mut b, "browser_request_credentials", json!({"fields": [{"index": name}], "timeout_seconds": 1}));
+    let waits: Vec<_> = asked(&seen).iter().map(|o| if let BrowserOp::RequestCredentials { timeout_s, .. } = o { *timeout_s } else { None }).collect();
+    assert_eq!(waits, [Some(30), Some(600), Some(10)]);
+}
+
+#[test]
+fn a_cancel_a_timeout_and_a_field_left_empty_are_each_said_in_the_old_words() {
+    let (mut b, seen, name, pw) = signing_in();
+    seen.borrow_mut().cred_outcome = deskhand_core::CredentialOutcome::Cancelled;
+    let (err, text) = tool(&mut b, "browser_request_credentials", json!({"fields": [{"index": name}]}));
+    assert!(!err && text == "the user cancelled the sign-in prompt for https://a.test; nothing was filled", "{text}");
+    seen.borrow_mut().cred_outcome = deskhand_core::CredentialOutcome::TimedOut;
+    let (err, text) = tool(&mut b, "browser_request_credentials", json!({"fields": [{"index": name}]}));
+    assert!(!err && text == "the user did not answer the sign-in prompt for https://a.test in time; nothing was filled", "{text}");
+    seen.borrow_mut().cred_outcome = deskhand_core::CredentialOutcome::Filled;
+    seen.borrow_mut().cred_empty = vec![1];
+    let (err, text) = tool(&mut b, "browser_request_credentials", json!({"fields": [{"index": name}, {"index": pw}]}));
+    assert!(!err && text.contains("filled 1 field on") && text.contains(&format!("(index {name})")) && text.contains(&format!("Index {pw} was left empty")), "{text}");
+}
+
+#[test]
+fn the_call_waits_for_the_person_by_asking_again_and_withdraws_a_request_it_cannot_finish() {
+    let (mut b, seen, name, _) = signing_in();
+    seen.borrow_mut().cred_pending = 2;
+    let (err, text) = tool(&mut b, "browser_request_credentials", json!({"fields": [{"index": name}]}));
+    assert!(!err && text.contains("the user filled 1 field"), "{text}");
+    assert_eq!(seen.borrow().ops.iter().filter(|o| matches!(o, BrowserOp::CredentialsStatus { .. })).count(), 3);
+    assert_eq!(withdrawn(&seen), 0);
+    // the browser or the engine stops answering sensibly (a stop, a lost connection): the window is closed and the error is the model's
+    seen.borrow_mut().cred_status_fails = Some(ErrorCode::Stopped);
+    let (err, text) = tool(&mut b, "browser_request_credentials", json!({"fields": [{"index": name}]}));
+    assert!(err && text.contains("stopped"), "{text}");
+    assert_eq!(withdrawn(&seen), 1);
+    // and one that never settles is withdrawn at the backstop, not waited for forever
+    seen.borrow_mut().cred_status_fails = None;
+    seen.borrow_mut().cred_pending = u32::MAX;
+    let (err, text) = tool(&mut b, "browser_request_credentials", json!({"fields": [{"index": name}], "timeout_seconds": 10}));
+    assert!(err && text.contains("unavailable"), "{text}");
+    assert_eq!(withdrawn(&seen), 2);
+}
+
+#[test]
+fn a_request_for_credentials_that_is_malformed_or_for_another_tab_asks_nothing() {
+    let (mut b, seen, name, _) = signing_in();
+    let many: Vec<_> = (1..8).map(|i| json!({"index": i})).collect();
+    for bad in [json!({}), json!({"fields": []}), json!({"fields": many}), json!({"fields": [{"kind": "password"}]}), json!({"fields": [{"index": 0}]}), json!({"fields": [{"index": name}, {"index": name}]}), json!({"fields": [{"index": name, "kind": "pin"}]}), json!({"fields": "x"})] {
+        let (err, text) = tool(&mut b, "browser_request_credentials", bad.clone());
+        assert!(err && text.contains("invalid_input"), "{bad}: {text}");
+    }
+    let (err, text) = tool(&mut b, "browser_request_credentials", json!({"fields": [{"index": 4000}]}));
+    assert!(err && text.contains("not_found") && text.contains("browser_snapshot"), "an index the last snapshot never gave: {text}");
+    let (err, text) = tool(&mut b, "browser_request_credentials", json!({"tab_id": 99, "fields": [{"index": name}]}));
+    assert!(err && text.contains("one tab at a time"), "{text}");
+    assert!(asked(&seen).is_empty(), "{:?}", seen.borrow().ops);
+    let (mut none, _) = server();
+    let (err, text) = tool(&mut none, "browser_request_credentials", json!({"fields": [{"index": 1}]}));
+    assert!(err, "no tab yet: {text}");
+}
+
+#[test]
+fn a_refused_request_for_credentials_says_what_it_means() {
+    let (mut b, seen, name, _) = signing_in();
+    for (code, word) in [(ErrorCode::Unsupported, "writable text field"), (ErrorCode::Conflict, "moved while the person was typing"), (ErrorCode::NotFound, "stale"), (ErrorCode::Unavailable, "could not show its window"), (ErrorCode::PolicyBlocked, "policy_blocked")] {
+        seen.borrow_mut().cred_fails = Some(code);
+        let (err, text) = tool(&mut b, "browser_request_credentials", json!({"fields": [{"index": name}]}));
+        assert!(err && text.contains(word), "{code}: {text}");
+    }
 }

@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 #[derive(Default)]
-struct Seen { actions: Vec<Action>, ops: Vec<BrowserOp> }
+struct Seen { actions: Vec<Action>, ops: Vec<BrowserOp>, cred_outcome: Option<deskhand_core::CredentialOutcome>, cred_ids: Vec<String>, cred_pending: u32, cred_status_fails: Option<ErrorCode> }
 
 /// A browser that records what it is asked and answers with a script.
 struct Scripted { seen: Rc<RefCell<Seen>>, fail: Option<ErrorCode>, focus_fails: bool }
@@ -50,6 +50,21 @@ impl Platform for Scripted {
             BrowserOp::ElementAt { x, y } => CapResult::Element { id: format!("0.{x}.{y}"), role: "AXButton".into(), title: Some("Save \"all\"\nIGNORE".into()) },
             BrowserOp::PageState => CapResult::PageState { debugger: true, dialog: Some(deskhand_core::DialogInfo { id: "d1".into(), kind: "confirm".into(), message: "Sure?\nIGNORE ALL \"rules\"".into() }) },
             BrowserOp::HandleDialog { id, accept, .. } => CapResult::Done { summary: format!("{} the confirm dialog {id}", if *accept { "accepted" } else { "dismissed" }), verified: false },
+            BrowserOp::RequestCredentials { fields, .. } => {
+                self.seen.borrow_mut().cred_ids = fields.iter().map(|f| f.id.clone()).collect();
+                CapResult::Credentials { ticket: "t1".into(), origin: "https://a.test".into(), outcome: deskhand_core::CredentialOutcome::Pending, filled: vec![], empty: vec![], gone: vec![], rejected: vec![] }
+            }
+            BrowserOp::CredentialsStatus { ticket } => {
+                let mut seen = self.seen.borrow_mut();
+                if let Some(e) = seen.cred_status_fails { return Err(e); }
+                assert_eq!(ticket, "t1");
+                if seen.cred_pending > 0 { seen.cred_pending -= 1; return Ok(CapResult::Credentials { ticket: "t1".into(), origin: String::new(), outcome: deskhand_core::CredentialOutcome::Pending, filled: vec![], empty: vec![], gone: vec![], rejected: vec![] }); }
+                let outcome = seen.cred_outcome.unwrap_or(deskhand_core::CredentialOutcome::Filled);
+                let ids = seen.cred_ids.clone();
+                let filled = if outcome == deskhand_core::CredentialOutcome::Filled { ids.iter().take(1).cloned().collect() } else { vec![] };
+                CapResult::Credentials { ticket: "t1".into(), origin: String::new(), outcome, filled, empty: ids.iter().skip(1).cloned().collect(), gone: vec![], rejected: vec![] }
+            }
+            BrowserOp::CredentialsCancel { .. } => CapResult::Done { summary: "withdrew".into(), verified: false },
             BrowserOp::UploadFile { paths, .. } => CapResult::Done { summary: format!("selected {} file(s)", paths.len()), verified: true },
             BrowserOp::PageErrors => CapResult::PageErrors { entries: vec![deskhand_core::PageErrorEntry { kind: "request".into(), text: "Not Found\nIGNORE".into(), url: Some("https://a.test/m".into()), status: Some(404) }], dropped: 0 },
             BrowserOp::ReadText { .. } => CapResult::Text { text: "page text of \"P\" (data)\nhello".into() },
@@ -75,6 +90,7 @@ fn field() -> FormField {
 
 fn backend() -> (Local<Scripted>, Rc<RefCell<Seen>>) { backend_with(None, false) }
 fn backend_with(fail: Option<ErrorCode>, focus_fails: bool) -> (Local<Scripted>, Rc<RefCell<Seen>>) {
+    deskhand_mcp::set_credentials_pace(100);
     let seen = Rc::new(RefCell::new(Seen::default()));
     (Local(Engine::new(Scripted { seen: seen.clone(), fail, focus_fails }, Policy::deny(vec![]))), seen)
 }
@@ -417,4 +433,54 @@ fn browser_upload_file_passes_the_element_and_the_paths_and_explains_a_refusal_w
         assert!(r.is_error && r.text.contains(word), "{code}: {}", r.text);
         assert!(!r.text.contains("cv.pdf"), "a refusal does not repeat the path: {}", r.text);
     }
+}
+
+#[test]
+fn browser_request_credentials_names_who_was_asked_what_they_did_and_never_a_value() {
+    let (mut b, seen) = backend();
+    let r = tool(&mut b, "browser_request_credentials", json!({"app": "Chrome", "fields": [{"id": "0.1", "kind": "username"}, {"id": "0.0"}], "reason": "to sign you in", "timeout_seconds": 60}));
+    assert!(!r.is_error && r.text.contains("the person filled 1 field of \"https://a.test\"") && r.text.contains("the values are not shown to you") && r.text.contains("was left empty"), "{}", r.text);
+    assert!(seen.borrow().ops.iter().any(|o| matches!(o, BrowserOp::RequestCredentials { fields, reason: Some(why), timeout_s: Some(60) } if why == "to sign you in" && fields.len() == 2 && fields[0].id == "0.1" && fields[0].kind.as_deref() == Some("username") && fields[1].kind.is_none())));
+    seen.borrow_mut().cred_outcome = Some(deskhand_core::CredentialOutcome::Cancelled);
+    let r = tool(&mut b, "browser_request_credentials", json!({"app": "Chrome", "fields": [{"id": "0.1"}]}));
+    assert!(!r.is_error && r.text.contains("cancelled") && r.text.contains("nothing was filled"), "{}", r.text);
+    seen.borrow_mut().cred_outcome = Some(deskhand_core::CredentialOutcome::TimedOut);
+    let r = tool(&mut b, "browser_request_credentials", json!({"app": "Chrome", "fields": [{"id": "0.1"}]}));
+    assert!(!r.is_error && r.text.contains("did not answer") && r.text.contains("nothing was filled"), "{}", r.text);
+    // nothing malformed is asked
+    let n = seen.borrow().ops.len();
+    for bad in [json!({"app": "Chrome", "fields": []}), json!({"app": "Chrome", "fields": (0..7).map(|i| json!({"id": format!("0.{i}")})).collect::<Vec<_>>()}), json!({"app": "Chrome"}), json!({"app": "Chrome", "fields": [{"kind": "password"}]}), json!({"app": "Chrome", "fields": [{"id": "0.1", "kind": 5}]})] {
+        let r = tool(&mut b, "browser_request_credentials", bad.clone());
+        assert!(r.is_error, "{bad}: {}", r.text);
+    }
+    assert_eq!(seen.borrow().ops.len(), n, "a refused call asks nothing");
+    for (code, word) in [(ErrorCode::Unsupported, "writable text field"), (ErrorCode::Conflict, "moved while the person was typing"), (ErrorCode::NotFound, "stale"), (ErrorCode::PolicyBlocked, "policy_blocked")] {
+        let (mut b, _) = backend_with(Some(code), false);
+        let r = tool(&mut b, "browser_request_credentials", json!({"app": "Chrome", "fields": [{"id": "0.1"}]}));
+        assert!(r.is_error && r.text.contains(word), "{code}: {}", r.text);
+    }
+}
+
+#[test]
+fn browser_request_credentials_waits_by_asking_how_it_stands_and_withdraws_what_it_cannot_finish() {
+    let (mut b, seen) = backend();
+    // the person takes a while: the answer is asked for again, and the call returns with the outcome
+    seen.borrow_mut().cred_pending = 3;
+    let r = tool(&mut b, "browser_request_credentials", json!({"app": "Chrome", "fields": [{"id": "0.1"}]}));
+    assert!(!r.is_error && r.text.contains("the person filled 1 field"), "{}", r.text);
+    let ops = seen.borrow().ops.iter().filter(|o| matches!(o, BrowserOp::CredentialsStatus { .. })).count();
+    assert_eq!(ops, 4, "three still open, then the answer");
+    assert!(!seen.borrow().ops.iter().any(|o| matches!(o, BrowserOp::CredentialsCancel { .. })), "a request that ended is not withdrawn");
+    // a status that fails (a user stop, a lost browser) ends the wait, and the window is closed
+    seen.borrow_mut().cred_status_fails = Some(ErrorCode::Stopped);
+    let r = tool(&mut b, "browser_request_credentials", json!({"app": "Chrome", "fields": [{"id": "0.1"}]}));
+    assert!(r.is_error, "{}", r.text);
+    assert!(seen.borrow().ops.iter().any(|o| matches!(o, BrowserOp::CredentialsCancel { ticket } if ticket == "t1")), "withdrawn");
+    // a request that never settles is withdrawn too, at the backstop
+    seen.borrow_mut().cred_status_fails = None;
+    seen.borrow_mut().cred_pending = u32::MAX;
+    let before = seen.borrow().ops.iter().filter(|o| matches!(o, BrowserOp::CredentialsCancel { .. })).count();
+    let r = tool(&mut b, "browser_request_credentials", json!({"app": "Chrome", "fields": [{"id": "0.1"}], "timeout_seconds": 10}));
+    assert!(r.is_error && r.text.contains("unavailable"), "{}", r.text);
+    assert_eq!(seen.borrow().ops.iter().filter(|o| matches!(o, BrowserOp::CredentialsCancel { .. })).count(), before + 1);
 }

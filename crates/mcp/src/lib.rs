@@ -7,6 +7,11 @@
 mod app_tools;
 mod backend;
 mod browser_tools;
+
+/// For tests: divide every wait of `browser_request_credentials` (its polling pace and its backstop) by `divisor`, so that waiting for
+/// a person that is not there takes milliseconds. Not for use outside them.
+#[doc(hidden)]
+pub fn set_credentials_pace(divisor: u32) { browser_tools::CREDENTIALS_PACE_DIVISOR.store(divisor.max(1), std::sync::atomic::Ordering::Relaxed); }
 mod compat;
 mod conditions;
 mod legacy;

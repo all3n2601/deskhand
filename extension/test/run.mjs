@@ -723,6 +723,78 @@ await evaluate(`document.getElementById("kpbox").remove(); document.activeElemen
   await evaluate(`document.getElementById("frbox5").remove(); true`);
 }
 
+// ---- credentials: fields the person fills in themselves ----
+{
+  await evaluate(`document.body.insertAdjacentHTML('beforeend', '<div id="crbox"><label>Sign-in name <input id="cru" type="text"></label><label>Sign-in password <input id="crp" type="password"></label><input id="crcode" type="text" autocomplete="one-time-code" aria-label="Sign-in code"><input id="crro" type="text" readonly aria-label="Sign-in locked"><input id="crhid" type="text" style="display:none" aria-label="Hidden field"><input id="crcb" type="checkbox" aria-label="Remember me"><input id="crclear" type="text" aria-label="Cleared by the page"><textarea id="crta" aria-label="Notes box"></textarea><iframe id="crframe" title="Sign-in frame" srcdoc="&lt;input aria-label=&quot;Sign-in in a frame&quot;&gt;"></iframe></div>'); window.__cr = []; for (const n of ["cru", "crp"]) { const e = document.getElementById(n); e.addEventListener("input", () => window.__cr.push(n + ":input")); e.addEventListener("change", () => window.__cr.push(n + ":change")); } document.getElementById("crclear").addEventListener("input", (e) => { e.target.value = ""; }); true`);
+  await new Promise((r) => setTimeout(r, 500));
+  const cs = (await run({ cmd: "snapshot" })).ok;
+  const idOf = (role, name) => findNode(cs, role, name)?.id;
+  const [u, p, code, ro, cb, clr, ta] = [idOf("AXTextField", "Sign-in name"), idOf("AXTextField", "Sign-in password"), idOf("AXTextField", "Sign-in code"), idOf("AXTextField", "Sign-in locked"), idOf("AXCheckBox", "Remember me"), idOf("AXTextField", "Cleared by the page"), idOf("AXTextArea", "Notes box")];
+  const inner = idOf("AXTextField", "Sign-in in a frame");
+  check("the fields of the sign-in fixture have ids", [u, p, code, ro, cb, clr, ta, inner].every((x) => typeof x === "string"), JSON.stringify([u, p, code, ro, cb, clr, ta, inner]));
+
+  const d = await run({ cmd: "cred_describe", els: [u, p, code, ta] });
+  check("a text field, a password, a one-time code and a textarea are described by kind and label", JSON.stringify(d.ok?.fields?.map((f) => [f.type, f.label])) === JSON.stringify([["text", "Sign-in name"], ["password", "Sign-in password"], ["text", "Sign-in code"], ["textarea", "Notes box"]]), JSON.stringify(d));
+  check("a read-only field, a checkbox and a field of a frame are not fields to be asked for", (await run({ cmd: "cred_describe", els: [ro] })).err === "unsupported" && (await run({ cmd: "cred_describe", els: [cb] })).err === "unsupported" && (await run({ cmd: "cred_describe", els: [inner] })).err === "unsupported");
+  check("an id that is not there is not found, and none or too many are invalid", (await run({ cmd: "cred_describe", els: ["999.9"] })).err === "not_found" && (await run({ cmd: "cred_describe", els: [] })).err === "invalid_input" && (await run({ cmd: "cred_describe", els: [u, u, u, u, u, u, u] })).err === "invalid_input");
+  check("the page it was asked about must be the one the daemon looked at", (await run({ cmd: "cred_describe", els: [u], expect_url: "http://elsewhere.test/" })).err === "not_found");
+
+  // asked about, then filled: the page agent pins what it described under a token, and the fill speaks only in tokens
+  const ask = async (els) => (await run({ cmd: "cred_describe", els })).ok.fields;
+  const entry = (f, value) => ({ token: f.token, value });
+  const [fu, fp] = await ask([u, p]);
+  check("each field described gets its own token, which is not its id", fu.token !== fp.token && /^[0-9a-f]{32}$/.test(fu.token) && fu.token !== u);
+  const w = await run({ cmd: "cred_fill", entries: [entry(fu, "ada"), entry(fp, "hunter2-s3cret")] });
+  check("what the person typed goes into the fields, a password included", w.ok?.filled?.length === 2 && (await evaluate(`document.getElementById("cru").value`)) === "ada" && (await evaluate(`document.getElementById("crp").value`)) === "hunter2-s3cret", JSON.stringify(w));
+  check("the answer speaks in tokens, filled in the order given", w.ok.filled.join() === [fu.token, fp.token].join());
+  check("the page was told as it would be by typing: input, then change", (await evaluate(`window.__cr.join()`)) === "cru:input,cru:change,crp:input,crp:change");
+  check("no answer ever carries a value", !JSON.stringify(w).includes("hunter2") && !JSON.stringify(w).includes("ada"));
+
+  // what was typed is a secret from then on, a plain text field included: nothing the agent can read says it
+  const after = JSON.stringify((await run({ cmd: "snapshot" })).ok) + JSON.stringify((await run({ cmd: "form" })).ok);
+  check("a typed value is in no snapshot or form afterwards, a plain text field's included", !after.includes("ada\"") && !after.includes("hunter2"), after.match(/.{30}ada.{10}/)?.[0]);
+  check("and neither set nor append will touch a field that holds one", (await run({ cmd: "set", el: u, value: "x" })).err === "unsupported" && (await run({ cmd: "append", el: u, text: "x" })).err === "unsupported");
+
+  await evaluate(`document.getElementById("cru").value = "keep"; true`);
+  const [gu, gcode] = await ask([u, code]);
+  const e1 = await run({ cmd: "cred_fill", entries: [entry(gu, ""), entry(gcode, "123456")] });
+  check("a field left empty is left as it is, and says so", e1.ok?.empty?.join() === gu.token && e1.ok.filled.join() === gcode.token && (await evaluate(`document.getElementById("cru").value`)) === "keep", JSON.stringify(e1));
+  check("a token is good once: a second fill with it finds nothing", (await run({ cmd: "cred_fill", entries: [entry(gcode, "again")] })).ok?.gone?.join() === gcode.token);
+  check("a token nobody was given fills nothing", (await run({ cmd: "cred_fill", entries: [{ token: "f".repeat(32), value: "x" }] })).ok?.gone?.length === 1);
+
+  // the element the person was shown is the one filled: a look-alike that takes the id's place is not
+  const [lu] = await ask([u]);
+  await evaluate(`(() => { const o = document.getElementById("cru"); const n = o.cloneNode(); n.id = "cru2"; o.replaceWith(n); })(); true`);
+  const e2 = await run({ cmd: "cred_fill", entries: [entry(lu, "to-the-lookalike")] });
+  check("a field replaced by a look-alike while the person typed is not filled", e2.ok?.gone?.join() === lu.token && (await evaluate(`document.getElementById("cru2").value`)) !== "to-the-lookalike", JSON.stringify(e2));
+  const cs2 = (await run({ cmd: "snapshot" })).ok; // the page changed: the ids are the new snapshot's
+  const reid = (role, name) => findNode(cs2, role, name)?.id;
+  const [u2, p2, code2, clr2, ta2] = [reid("AXTextField", "Sign-in name"), reid("AXTextField", "Sign-in password"), reid("AXTextField", "Sign-in code"), reid("AXTextField", "Cleared by the page"), reid("AXTextArea", "Notes box")];
+  const [pl] = await ask([p2]);
+  await evaluate(`document.getElementById("crp").setAttribute("aria-label", "Another label"); true`);
+  const e2b = await run({ cmd: "cred_fill", entries: [entry(pl, "y")] });
+  check("a field that no longer carries the label the person was shown is not filled", e2b.ok?.gone?.join() === pl.token, JSON.stringify(e2b));
+  await evaluate(`document.getElementById("crp").setAttribute("aria-label", "Sign-in password"); true`);
+  const [cl] = await ask([clr2]);
+  const e3 = await run({ cmd: "cred_fill", entries: [entry(cl, "typed")] });
+  check("a page that wipes what was typed is told apart from one that kept it", e3.ok?.rejected?.join() === cl.token && e3.ok.filled.length === 0, JSON.stringify(e3));
+
+  // one bad entry fills nothing
+  const [bu, bcode] = await ask([u2, code2]);
+  const e5 = await run({ cmd: "cred_fill", entries: [entry(bcode, "654321"), { token: bu.token, value: 5 }] });
+  const codeNow = await evaluate(`document.getElementById("crcode").value`);
+  check("an invalid entry among the rest fills none of them", e5.err === "invalid_input" && codeNow === "123456", JSON.stringify([e5, codeNow]));
+  check("a value that is not text, or far too long, is invalid", (await run({ cmd: "cred_fill", entries: [{ token: bu.token, value: "x".repeat(1001) }] })).err === "invalid_input");
+  check("the page it fills must be the one the daemon looked at", (await run({ cmd: "cred_fill", entries: [entry(bu, "x")], expect_url: "http://elsewhere.test/" })).err === "not_found");
+
+  // a label with bidi or zero-width characters is shown without them
+  await evaluate(`document.getElementById("crta").setAttribute("aria-label", "No\u202etes\u200b box"); true`);
+  const [tl] = await ask([ta2]);
+  check("format and control characters are taken out of a label", tl.label === "Notes box", JSON.stringify(tl.label));
+  check("set and append still never write a secret", (await run({ cmd: "set", el: p, value: "x" })).err === "unsupported" && (await run({ cmd: "append", el: p, text: "x" })).err === "unsupported");
+  await evaluate(`document.getElementById("crbox").remove(); true`);
+}
+
 // ---- size guard ----
 await evaluate(`document.body.insertAdjacentHTML('beforeend', '<ul id="big">' + Array.from({length: 5000}, (_, i) => '<li><a href="/p' + i + '">link number ' + i + ' with some words</a></li>').join('') + '</ul>'); true`);
 const big = (await run({ cmd: "snapshot" })).ok;

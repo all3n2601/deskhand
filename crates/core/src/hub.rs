@@ -555,7 +555,9 @@ impl<P: Platform> Hub<P> {
         if browser_write && r.is_ok() {
             self.note_browser_tabs(sid, req, r.as_ref().ok());
         }
-        self.log(sid, "capability", req.app(), Some(req.describe()), code_of(&r));
+        // a request for credentials that is still open is polled: only how it started and how it ended are worth a line
+        let polled = matches!(req, crate::Capability::Browser { op: crate::BrowserOp::CredentialsStatus { .. }, .. }) && matches!(&r, Ok(crate::CapResult::Credentials { outcome: crate::CredentialOutcome::Pending, .. }));
+        if !polled { self.log(sid, "capability", req.app(), Some(req.describe()), code_of(&r)); }
         self.log_shadow(sid);
         r
     }
