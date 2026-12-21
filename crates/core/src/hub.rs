@@ -537,7 +537,8 @@ impl<P: Platform> Hub<P> {
         }
         // wave2/browser: a tab operation changes the browser, so like an action it needs the lease, and its
         // intent is written down before it runs (no record, no change)
-        let browser_write = matches!(req, crate::Capability::Browser { op, .. } if op.is_write());
+        // a file chosen in another app's Open panel changes that app, so it needs the lease and writes its intent first, as a tab change does
+        let browser_write = matches!(req, crate::Capability::Browser { op, .. } if op.is_write()) || matches!(req, crate::Capability::FilePickerChoose { .. });
         if browser_write {
             let app = req.app().unwrap_or_default().to_string();
             self.drop_if_expired(&app);

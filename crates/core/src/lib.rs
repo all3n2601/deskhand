@@ -281,6 +281,12 @@ pub trait Platform {
     /// The app the system would open `argument` (an address or an absolute path, already judged) with, by the name the policy knows it
     /// by; `None` when this platform cannot say.
     fn default_opener(&self, _argument: &str) -> Option<String> { None }
+    /// Whether a local file may be handed to an app (chosen in an Open panel) and, if so, the place it really is (links followed);
+    /// the refusal otherwise. Nothing may, unless a platform says so: choosing a file gives an app its contents.
+    fn judge_file(&self, _path: &str) -> Result<String, ErrorCode> { Err(ErrorCode::PolicyBlocked) }
+    /// The address of the page an app's Open panel was opened from (an http(s) address; only its host is ever shown or judged), when the platform can tell, so the site rules can
+    /// judge where a chosen file would go.
+    fn picker_page(&self, _app: &str, _picker_id: &str) -> Option<String> { None }
     fn aliases(&self, _app: &str) -> Vec<String> { vec![] }
     /// Whether launching on this platform cannot be checked against a deny list, because a launcher can start
     /// another program than the one named (a Linux desktop entry runs whatever its command says). Then, under

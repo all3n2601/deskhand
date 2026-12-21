@@ -16,6 +16,8 @@ pub struct MacPlatform;
 #[cfg(target_os = "macos")]
 mod ocr;
 // ---- end wave4/ocr ----
+// native Open panels: `file_picker_state` and `file_picker_choose`
+mod picker;
 // ---- wave3/windows: list, raise, move, resize, minimize, restore, close and full-screen a window ----
 #[cfg(target_os = "macos")]
 mod windows;
@@ -1433,7 +1435,7 @@ fn clipboard_capability(req: &Capability) -> Result<CapResult, ErrorCode> {
             if back == *text { Ok(CapResult::Done { summary: format!("copied {} characters; read back and matches", text.chars().count()), verified: true }) }
             else { Err(ErrorCode::VerifyFailed) }
         }
-        Capability::Screenshot { .. } | Capability::Zoom { .. } | Capability::Ocr { .. } | Capability::MenuList { .. } | Capability::Browser { .. } | Capability::Windows { .. } | Capability::OpenResource { .. } => Err(ErrorCode::Unsupported), // OpenResource: `open_resource`; Browser: wave2/browser; Windows: wave3/windows; Ocr: wave4/ocr (the engine's pixel provider answers it)
+        Capability::Screenshot { .. } | Capability::Zoom { .. } | Capability::Ocr { .. } | Capability::MenuList { .. } | Capability::Browser { .. } | Capability::Windows { .. } | Capability::OpenResource { .. } | Capability::FilePickerState { .. } | Capability::FilePickerChoose { .. } => Err(ErrorCode::Unsupported), // FilePicker*: handled in `capability`; OpenResource: `open_resource`; Browser: wave2/browser; Windows: wave3/windows; Ocr: wave4/ocr (the engine's pixel provider answers it)
     }
 }
 
@@ -2907,11 +2909,15 @@ impl Platform for MacPlatform {
             Capability::MenuList { app, path } => menu_list(app, path),
             Capability::Windows { app } => windows::list(app).map(|windows| CapResult::Windows { windows }), // wave3/windows
             Capability::OpenResource { resource, app, activate } => open_resource(resource, app.as_deref(), *activate),
+            Capability::FilePickerState { app, window } => picker::state(app, *window).map(|text| CapResult::Text { text }),
+            Capability::FilePickerChoose { app, picker_id, path, timeout_ms } => picker::choose(app, picker_id, path.as_deref(), std::time::Duration::from_millis(*timeout_ms))
+                .map(|summary| CapResult::Done { summary, verified: false }),
             _ => clipboard_capability(req),
         }
     }
 
     fn default_opener(&self, argument: &str) -> Option<String> { default_opener_of(argument) }
+    fn picker_page(&self, app: &str, picker_id: &str) -> Option<String> { picker::page_of(app, picker_id) }
 
     fn own_name(&self, app: &str) -> Option<String> {
         own_bundle_name(&exe_path(running_pid(app)?)?)

@@ -37,12 +37,19 @@ pub enum Capability {
     /// on the machine, so it is an action: the stop, the taint gate, the budget and the `ask` rules (`open_resource`, and sites
     /// for an address) apply. Opening a program with the default app is refused.
     OpenResource { resource: String, app: Option<String>, activate: bool },
+    /// List the native Open panels that belong to `app` (macOS; see `picker`): each with a short-lived id for `FilePickerChoose`.
+    /// A read of that app.
+    FilePickerState { app: String, window: Option<u32> },
+    /// Choose `path` in the Open panel `picker_id` of `app`, or cancel it when `path` is `None`. Hands a local file to an app, so it is
+    /// an action: the path must pass the platform's file policy (`Platform::judge_file`: none by default), and the stop, the app policy,
+    /// the taint gate, the budget and the `ask` rules apply. It never presses a page's own submit control.
+    FilePickerChoose { app: String, picker_id: String, path: Option<String>, timeout_ms: u64 },
 }
 
 impl Capability {
     /// The app a request is about, for the policy; the clipboard belongs to no app.
     pub fn app(&self) -> Option<&str> {
-        match self { Capability::Screenshot { app, .. } | Capability::Zoom { app, .. } | Capability::Ocr { app } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } => Some(app), Capability::OpenResource { app, .. } => app.as_deref(), _ => None }
+        match self { Capability::Screenshot { app, .. } | Capability::Zoom { app, .. } | Capability::Ocr { app } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } | Capability::FilePickerState { app, .. } | Capability::FilePickerChoose { app, .. } => Some(app), Capability::OpenResource { app, .. } => app.as_deref(), _ => None }
     }
 
     /// A line for the audit log. Never the text itself.
@@ -56,6 +63,8 @@ impl Capability {
             Capability::Browser { op, .. } => format!("browser {}", op.describe()),
             Capability::Windows { .. } => "list_windows".into(), // wave3/windows
             Capability::OpenResource { resource, app, activate } => format!("open_resource {}{}{}", crate::resource::describe_raw(resource), app.as_deref().map_or(String::new(), |a| format!(" in {}", snippet(a, 60))), if *activate { " (activate)" } else { "" }),
+            Capability::FilePickerState { window, .. } => format!("file_picker_state{}", window.map_or(String::new(), |w| format!(" (window {w})"))),
+            Capability::FilePickerChoose { path, .. } => format!("file_picker_choose {}", path.as_deref().map_or("(cancel)".to_string(), crate::browser::file_name_for_log)),
             Capability::MenuList { path, .. } => format!("menu_list {}", if path.is_empty() { "(menu bar)".to_string() } else { crate::menu::join(&path.iter().map(|t| snippet(t, 60)).collect::<Vec<_>>()) }),
         }
     }

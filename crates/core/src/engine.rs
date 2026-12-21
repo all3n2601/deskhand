@@ -650,6 +650,27 @@ impl<P: Platform> Engine<P> {
         Ok(Capability::OpenResource { resource: argument, app, activate: *activate })
     }
 
+    /// A `file_picker_choose` judged: the file must pass the platform's file policy (none, unless the platform says so), and what is handed
+    /// on is the place it really is. A cancel carries no file.
+    fn resolve_file_picker(&mut self, req: &Capability) -> Result<Capability, ErrorCode> {
+        let Capability::FilePickerChoose { app, picker_id, path, timeout_ms } = req else { return Err(ErrorCode::InvalidInput) };
+        if picker_id.is_empty() || picker_id.len() > 64 || picker_id.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '-')) { self.last_detail = Some("file_picker_choose: picker_id is the id file_picker_state gave".into()); return Err(ErrorCode::InvalidInput); }
+        self.check(app)?;
+        self.check_actor(app)?;
+        let path = match path {
+            None => None,
+            Some(p) => match self.platform.judge_file(p) {
+                Ok(real) => Some(real),
+                Err(c) => {
+                    if c == ErrorCode::PolicyBlocked { self.metrics.policy_blocks += 1; self.last_detail = Some("file_picker_choose: that file may not be handed to an app: the person allows the folders files may come from (--upload-dirs, which needs the daemon started with --browser-bridge), and never a key or a credential".into()); }
+                    else { self.last_detail = Some("file_picker_choose: that file is not usable (it is missing, a folder, a link to another kind of thing, or too large): the picker_id is not the problem".into()); }
+                    return Err(c);
+                }
+            },
+        };
+        Ok(Capability::FilePickerChoose { app: app.clone(), picker_id: picker_id.clone(), path, timeout_ms: (*timeout_ms).clamp(1_000, 15_000) })
+    }
+
     /// Clipboard and screenshot requests, after the checks that belong to the engine: the clipboard mode,
     /// a size limit on what is written, and the app policy for a screenshot.
     pub fn capability(&mut self, req: &Capability) -> Result<CapResult, ErrorCode> {
@@ -671,6 +692,13 @@ impl<P: Platform> Engine<P> {
             resolved_open = self.resolve_open_resource(req)?;
             &resolved_open
         } else { req };
+        // choosing a file in an app's Open panel hands that app a file: the file is judged here, before the platform is asked
+        let resolved_pick;
+        let req = if let Capability::FilePickerChoose { .. } = req {
+            self.refuse_if_stopped()?;
+            resolved_pick = self.resolve_file_picker(req)?;
+            &resolved_pick
+        } else { req };
         // asking how a request for credentials stands, and withdrawing it, cost no read and no action: they carry no page text and
         // change nothing, and a stop, a taint or an empty budget must never keep the person's window open (a stop still ends the wait)
         let credentials_ticket = matches!(req, Capability::Browser { op: crate::BrowserOp::CredentialsStatus { .. } | crate::BrowserOp::CredentialsCancel { .. }, .. });
@@ -680,7 +708,7 @@ impl<P: Platform> Engine<P> {
             Capability::ClipboardRead if !self.clipboard.can_read() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
             Capability::ClipboardWrite { .. } if !self.clipboard.can_write() => { self.metrics.policy_blocks += 1; return Err(ErrorCode::PolicyBlocked); }
             Capability::ClipboardWrite { text } if text.len() > MAX_CLIPBOARD_WRITE => return Err(ErrorCode::InvalidInput),
-            Capability::Screenshot { app, .. } | Capability::Zoom { app, .. } | Capability::Ocr { app } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } => self.check(app)?,
+            Capability::Screenshot { app, .. } | Capability::Zoom { app, .. } | Capability::Ocr { app } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } | Capability::FilePickerState { app, .. } | Capability::FilePickerChoose { app, .. } => self.check(app)?,
             _ => {} // (the app an open_resource names was judged in `resolve_open_resource`)
         }
         // zoom: the numbers are judged here, once the policy has said the app may be looked at and before it costs a
@@ -697,6 +725,7 @@ impl<P: Platform> Engine<P> {
             Capability::ClipboardWrite { .. } => self.taint_gate_clipboard()?,
             // a tab change in the browser is an action in that app: the same cross-app rule as `act`
             Capability::Browser { app, op } if op.is_write() && !hands_back => self.taint_gate_named(app, "change a browser tab")?,
+            Capability::FilePickerChoose { app, .. } => self.taint_gate_named(app, "choose a file in a dialog")?,
             Capability::OpenResource { app, resource, .. } => { let who = app.clone().or_else(|| self.platform.default_opener(resource)).unwrap_or_else(|| "the default app".into()); self.taint_gate_named(&who, "open a resource")? }
             _ => None,
         };
@@ -704,8 +733,8 @@ impl<P: Platform> Engine<P> {
             Capability::Browser { op, .. } if op.is_write() && !hands_back => self.spend_action()?, // wave2/browser
             Capability::Browser { .. } if hands_back || credentials_ticket => {}
             Capability::Browser { .. } => self.check_read_budget()?, // wave2/browser
-            Capability::ClipboardWrite { .. } | Capability::OpenResource { .. } => self.spend_action()?,
-            Capability::ClipboardRead | Capability::Screenshot { .. } | Capability::Zoom { .. } | Capability::Ocr { .. } | Capability::MenuList { .. } | Capability::Windows { .. } => self.check_read_budget()?,
+            Capability::ClipboardWrite { .. } | Capability::OpenResource { .. } | Capability::FilePickerChoose { .. } => self.spend_action()?,
+            Capability::FilePickerState { .. } | Capability::ClipboardRead | Capability::Screenshot { .. } | Capability::Zoom { .. } | Capability::Ocr { .. } | Capability::MenuList { .. } | Capability::Windows { .. } => self.check_read_budget()?,
         }
         // ---- r4.2 approvals: a clipboard write or a tab opened, selected or navigated, if a rule says ask
         if let Some(why) = self.ask_capability_why(req) { self.ask_capability_gate(req, why, presented.clone())?; }
@@ -727,13 +756,13 @@ impl<P: Platform> Engine<P> {
             Capability::ClipboardRead => self.metrics.clipboard_reads += 1,
             Capability::ClipboardWrite { .. } => self.metrics.clipboard_writes += 1,
             Capability::Screenshot { .. } | Capability::Zoom { .. } => self.metrics.screenshots += 1,
-            Capability::MenuList { .. } | Capability::Windows { .. } | Capability::Ocr { .. } | Capability::OpenResource { .. } => {}
+            Capability::MenuList { .. } | Capability::Windows { .. } | Capability::Ocr { .. } | Capability::OpenResource { .. } | Capability::FilePickerState { .. } | Capability::FilePickerChoose { .. } => {}
             Capability::Browser { op, .. } => { // wave2/browser
                 if matches!(op, crate::BrowserOp::Screenshot { .. }) { self.metrics.screenshots += 1; }
             }
         }
         match &r {
-            CapResult::Text { text } if matches!(req, Capability::ClipboardRead | Capability::Browser { .. }) => self.charge_read(text.len()),
+            CapResult::Text { text } if matches!(req, Capability::ClipboardRead | Capability::Browser { .. } | Capability::FilePickerState { .. }) => self.charge_read(text.len()),
             CapResult::Image(i) => self.charge_read(i.png_b64.len()),
             CapResult::Pixels { tree } => self.charge_read(tree.render().len()), // wave4/ocr
             CapResult::Menu { path, items } => self.charge_read(menu::render(path, items).len()),
@@ -754,8 +783,8 @@ impl<P: Platform> Engine<P> {
             Capability::ClipboardRead => self.note_read(Source::Clipboard),
             // tab titles, addresses and page pictures are the page's text: reading them counts as reading the browser
             Capability::Browser { .. } if credentials_ticket => {} // no page text in it
-            Capability::Screenshot { app, .. } | Capability::Zoom { app, .. } | Capability::Ocr { app } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } => self.after_read_of(app),
-            Capability::ClipboardWrite { .. } | Capability::OpenResource { .. } => {}
+            Capability::Screenshot { app, .. } | Capability::Zoom { app, .. } | Capability::Ocr { app } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } | Capability::FilePickerState { app, .. } => self.after_read_of(app),
+            Capability::ClipboardWrite { .. } | Capability::OpenResource { .. } | Capability::FilePickerChoose { .. } => {}
         }
         if let (Some(w), CapResult::Done { summary, .. }) = (&warning, &mut r) { *summary = format!("{summary} [{w}]"); }
         Ok(r)
@@ -2275,6 +2304,10 @@ impl<P: Platform> Engine<P> {
         let tab = match req {
             Capability::Browser { app, op: crate::BrowserOp::SelectTab { tab, .. } } => Some(self.tab_description(app, *tab)),
             Capability::Browser { app, op: crate::BrowserOp::UploadFile { .. } | crate::BrowserOp::RequestCredentials { .. } } => Some(self.current_tab_description(app)),
+            // a file chosen in a browser's panel goes to the page the panel belongs to: the approval names it and is good for that page only
+            Capability::FilePickerChoose { app, picker_id, path: Some(_), .. } => self.platform.picker_page(app, picker_id)
+                .and_then(|u| crate::sites::host_of(&u))
+                .map(|h| Some((format!("a page on {h}"), Some(h)))),
             _ => None,
         };
         let hash_tab = tab.as_ref().map(|d| d.as_ref().map_or("\0unknown tab".to_string(), |(t, _)| t.clone()));

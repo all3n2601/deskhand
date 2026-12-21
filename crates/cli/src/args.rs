@@ -309,7 +309,7 @@ OPTIONS:
   --ask-sites a,b  `mcp`/`daemon`: opening, navigating to or open_resource of these sites (and subdomains) needs approval
   --ask-actions k  `mcp`/`daemon`: these kinds of action need approval in every app: press, append_text, set_value, perform,
                    type_text, type_secret, press_key, launch_app, activate_app, menu_action, undo, click_at, hover, drag,
-                   scroll, manage_window, clipboard_write, open_resource, browser_open_tab, browser_select_tab, browser_navigate, browser_handle_dialog
+                   scroll, manage_window, clipboard_write, open_resource, file_picker_choose, browser_open_tab, browser_select_tab, browser_navigate, browser_handle_dialog
   --policy-file p  `mcp`/`daemon`: a JSON object with allow, deny and ask (apps, sites, actions, risky), merged with the flags
                    above. Anything it does not understand makes the command refuse to start (see docs/trust.md)
   --approver m     `daemon`: who decides an `ask`. socket (default): any connection with no session, e.g. `deskhand approvals approve`.
@@ -383,7 +383,7 @@ OPTIONS:
   --allow-sites a.com,b.org   daemon: sites the agent may use (and their subdomains)
   --allow-all-sites           daemon: every http(s) site (an explicit choice, never the default)
   --deny-sites x.com          daemon: never these sites (wins over the allow list)
-  --upload-dirs /a,/b         daemon: folders browser_upload_file may attach files from (none by default: no uploads;
+  --upload-dirs /a,/b         daemon: folders browser_upload_file and file_picker_choose may hand files from (none by default: no files;
                               never the home folder or the root; keys and credentials are refused anywhere)
   --bridge <path>  daemon: bridge socket (default $DESKHAND_BRIDGE or the temp dir)
   --traces <dir>   eval: save every run's trace here

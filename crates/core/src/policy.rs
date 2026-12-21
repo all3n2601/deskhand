@@ -18,10 +18,10 @@ struct Rules {
 
 /// The kinds of action an `ask` rule can name: the tool that makes them, so a person writes what they see in
 /// the tool list. A press is `press`, a pointer click `click_at`, a menu choice `menu_action`.
-pub const ASK_KINDS: [&str; 26] = [
+pub const ASK_KINDS: [&str; 27] = [
     "press", "append_text", "set_value", "perform", "type_text", "type_secret", "press_key", "launch_app", "activate_app",
     "menu_action", "undo", "click_at", "hover", "drag", "scroll", "manage_window", "quit_app", "zoom", "clipboard_write",
-    "browser_open_tab", "browser_select_tab", "browser_navigate", "browser_handle_dialog", "browser_upload_file", "browser_request_credentials", "open_resource",
+    "browser_open_tab", "browser_select_tab", "browser_navigate", "browser_handle_dialog", "browser_upload_file", "browser_request_credentials", "open_resource", "file_picker_choose",
 ];
 
 /// What an `ask` rule for sites says about a web address.
