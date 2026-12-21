@@ -600,9 +600,14 @@ impl<P: Platform> Engine<P> {
             self.check_actor(a)?;
             // an app that runs what it is given (a terminal, the Finder for a program) makes this starting a program; any other app is
             // the person's policy to judge: an editor shows a script, it does not run it
-            if is_file && (crate::resource::app_runs_files(a) || (crate::resource::app_starts_programs(a) && is_program(&target))) {
+            // a link file goes where it points, and a page runs its scripts in a browser: either way the site rules would be skipped
+            let reaches_the_web = match &target {
+                crate::resource::ResourceTarget::File { path } => crate::resource::is_link_file(path) || (crate::resource::is_page_file(path) && crate::resource::app_is_browser(a)),
+                _ => false,
+            };
+            if is_file && (reaches_the_web || crate::resource::app_runs_files(a) || (crate::resource::app_starts_programs(a) && is_program(&target))) {
                 self.metrics.policy_blocks += 1;
-                self.last_detail = Some("open_resource: that app would run the file rather than show it: open it in an app that shows it, or ask the person".into());
+                self.last_detail = Some("open_resource: that app would run the file or follow it to a site rather than show it: open it in an app that shows it, or ask the person".into());
                 return Err(ErrorCode::PolicyBlocked);
             }
         } else {

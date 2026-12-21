@@ -1553,7 +1553,7 @@ fn a_program_is_never_started_through_the_default_app() {
     for runner in ["Terminal", "terminal.app", "iTerm2", "Script Editor"] {
         for p in [&script, &text] { assert_eq!(e.capability(&open(&p.to_string_lossy(), Some(runner))).unwrap_err(), ErrorCode::PolicyBlocked, "{runner} {p:?}"); }
     }
-    assert!(e.take_detail().unwrap_or_default().contains("run the file"));
+    assert!(e.take_detail().unwrap_or_default().contains("follow it to a site"));
     for p in [&script, &app] { assert_eq!(e.capability(&open(&p.to_string_lossy(), Some("Finder"))).unwrap_err(), ErrorCode::PolicyBlocked, "Finder {p:?}"); }
     assert!(e.capability(&open(&text.to_string_lossy(), Some("Finder"))).is_ok());
     // a page or a link file is run by the browser that is the default app
@@ -1562,6 +1562,13 @@ fn a_program_is_never_started_through_the_default_app() {
         std::fs::write(&f, "x").unwrap();
         assert_eq!(e.capability(&open(&f.to_string_lossy(), None)).unwrap_err(), ErrorCode::PolicyBlocked, "{name}");
     }
+    // a link file goes where it points in whatever app follows links, and a page runs in a browser: the site rules would be skipped.
+    // An editor shows a page as text.
+    let page = d.join("p.html");
+    let link = d.join("l.inetloc");
+    for f in [&page, &link] { assert_eq!(e.capability(&open(&f.to_string_lossy(), Some("Safari"))).unwrap_err(), ErrorCode::PolicyBlocked, "{f:?}"); }
+    assert_eq!(e.capability(&open(&link.to_string_lossy(), Some("TextEdit"))).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(e.capability(&open(&page.to_string_lossy(), Some("TextEdit"))).is_ok());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

@@ -112,8 +112,9 @@ pub fn resolve(raw: &str, home: &str, exists: impl Fn(&str) -> bool) -> Result<R
         match scheme.as_str() {
             "mailto" => {
                 if value.len() <= "mailto:".len() { return invalid("mailto: needs an address"); }
-                // a mail app may attach a file a link names (`attach=`, `attachment=`): that is a file read, not a link
-                if value.to_ascii_lowercase().contains("attach") { return invalid("a mail link that attaches a file is not opened"); }
+                // a mail app may attach a file a link names (`attach=`, `attachment=`): that is a file read, not a link. Only the headers
+                // that are text are accepted, by their decoded names, so an escaped or odd spelling of `attach` is not one of them
+                if !mailto_headers_are_text(&value["mailto:".len()..]) { return invalid("a mail link may carry to, cc, bcc, subject and body only (not an attachment)"); }
                 return Ok(ResourceTarget::Mail { url: format!("mailto:{}", &value["mailto:".len()..]) });
             }
             "file" => {
@@ -145,6 +146,16 @@ pub fn resolve(raw: &str, home: &str, exists: impl Fn(&str) -> bool) -> Result<R
     file_target(&path, exists)
 }
 
+/// Whether every `name=value` after the `?` of a mail link names a text header (the part before the `?` is the address).
+fn mailto_headers_are_text(rest: &str) -> bool {
+    let rest = rest.split('#').next().unwrap_or("");
+    let Some((_, query)) = rest.split_once('?') else { return true };
+    query.split('&').filter(|f| !f.is_empty()).all(|field| {
+        let name = field.split('=').next().unwrap_or("");
+        percent_decode(name).is_some_and(|n| !n.contains('%') && matches!(n.to_ascii_lowercase().as_str(), "to" | "cc" | "bcc" | "subject" | "body"))
+    })
+}
+
 fn file_target(path: &str, exists: impl Fn(&str) -> bool) -> Result<ResourceTarget, Refusal> {
     let absolute = path.starts_with('/') || (path.len() >= 3 && path.as_bytes()[1] == b':' && matches!(path.as_bytes()[2], b'\\' | b'/') && path.as_bytes()[0].is_ascii_alphabetic());
     if !absolute { return invalid("pass an absolute or ~ path, not a relative one"); }
@@ -167,9 +178,32 @@ const RUNS_WHEN_OPENED: &[&str] = &[
     "html", "htm", "xhtml", "xht", "shtml", "svg", "svgz", "webarchive", "mht", "mhtml",
 ];
 
+/// A file that is only a pointer to an address (a link): opening it in any app that follows links goes to a site the site rules judge.
+const LINK_FILES: &[&str] = &["url", "webloc", "inetloc", "fileloc", "desktop", "lnk"];
+/// A page a browser renders, scripts and all.
+const PAGE_FILES: &[&str] = &["html", "htm", "xhtml", "xht", "shtml", "svg", "svgz", "webarchive", "mht", "mhtml"];
+
+fn extension_of(path: &str) -> Option<String> {
+    path.rsplit(['/', '\\']).next().unwrap_or("").rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase())
+}
+
+/// Whether `path` is a link file (any app that opens it goes where it points).
+pub fn is_link_file(path: &str) -> bool { extension_of(path).is_some_and(|e| LINK_FILES.contains(&e.as_str())) }
+
+/// Whether `path` is a page that a browser would run.
+pub fn is_page_file(path: &str) -> bool { extension_of(path).is_some_and(|e| PAGE_FILES.contains(&e.as_str())) }
+
+const BROWSERS: &[&str] = &["safari", "google chrome", "chrome", "chromium", "firefox", "arc", "brave browser", "brave", "microsoft edge", "edge", "opera", "vivaldi", "orion", "zen", "zen browser", "duckduckgo", "tor browser", "waterfox", "librewolf", "floorp", "sigmaos", "min", "ladybird"];
+
+/// Whether `app` is a web browser (by the name a person writes, a best effort: the person's app policy is the real control).
+pub fn app_is_browser(app: &str) -> bool {
+    let k = app_key(app);
+    BROWSERS.iter().any(|b| k == *b || k.starts_with(&format!("{b} ")))
+}
+
 /// Whether opening `path` with the default app would run it: by its kind, or because it is a program file (any execute bit).
 pub fn runs_when_opened(path: &str, is_executable_file: bool) -> bool {
-    let ext = path.rsplit(['/', '\\']).next().unwrap_or("").rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    let ext = extension_of(path);
     is_executable_file || ext.is_some_and(|e| RUNS_WHEN_OPENED.contains(&e.as_str()))
 }
 
@@ -224,7 +258,8 @@ mod tests {
     fn a_scheme_is_handed_on_in_lower_case_a_mail_link_attaches_nothing_and_an_unknown_home_is_no_home() {
         assert_eq!(resolve("HTTPS://A.test/x", "/Users/me", there), Ok(web("https://A.test/x", "a.test")));
         assert_eq!(resolve("MAILTO:a@b.test", "/Users/me", there), Ok(ResourceTarget::Mail { url: "mailto:a@b.test".into() }));
-        for attach in ["mailto:a@b.test?attach=/etc/passwd", "mailto:a@b.test?subject=x&Attachment=file:///etc/hosts"] {
+        assert!(resolve("mailto:a@b.test?subject=Hi%20there&body=x%26y&cc=c@d.test", "/Users/me", there).is_ok());
+        for attach in ["mailto:a@b.test?attach=/etc/passwd", "mailto:a@b.test?subject=x&Attachment=file:///etc/hosts", "mailto:a@b.test?%61ttach=/etc/hosts", "mailto:a@b.test?att%2561ch=/x", "mailto:a@b.test?x-extra=1", "mailto:a@b.test?subject=ok&%41TTACHMENT=/x"] {
             assert!(matches!(resolve(attach, "/Users/me", there), Err(Refusal::Invalid(_))), "{attach}");
         }
         assert!(matches!(resolve("~/x", "", there), Err(Refusal::Invalid(_))));
@@ -248,6 +283,15 @@ mod tests {
         for a in ["Terminal", "terminal.app", " iTerm2 ", "Script Editor", "Archive Utility"] { assert!(app_runs_files(a), "{a}"); }
         for a in ["TextEdit", "Safari", "Visual Studio Code", "Finder", "Preview"] { assert!(!app_runs_files(a), "{a}"); }
         assert!(app_starts_programs("Finder") && app_starts_programs("terminal") && !app_starts_programs("TextEdit"));
+    }
+
+    #[test]
+    fn links_pages_and_browsers_are_told_apart() {
+        for l in ["/ok/a.webloc", "/ok/a.INETLOC", "/ok/x.url", "/ok/x.fileloc"] { assert!(is_link_file(l), "{l}"); }
+        for p in ["/ok/a.html", "/ok/b.SVG", "/ok/c.webarchive"] { assert!(is_page_file(p) && !is_link_file(p), "{p}"); }
+        assert!(!is_page_file("/ok/notes.txt") && !is_link_file("/ok/notes.txt"));
+        for b in ["Safari", "Google Chrome", "google chrome.app", "Firefox", "Microsoft Edge", "Zen", "Brave Browser", "Arc"] { assert!(app_is_browser(b), "{b}"); }
+        for b in ["TextEdit", "Preview", "Visual Studio Code", "Archive Utility", "Mail", "Minecraft"] { assert!(!app_is_browser(b), "{b}"); }
     }
 
     #[test]
