@@ -557,7 +557,15 @@ impl<P: Platform> Hub<P> {
         }
         // a request for credentials that is still open is polled: only how it started and how it ended are worth a line
         let polled = matches!(req, crate::Capability::Browser { op: crate::BrowserOp::CredentialsStatus { .. }, .. }) && matches!(&r, Ok(crate::CapResult::Credentials { outcome: crate::CredentialOutcome::Pending, .. }));
-        if !polled { self.log(sid, "capability", req.app(), Some(req.describe()), code_of(&r)); }
+        // which site the person was asked on, and how it ended (never a value: the engine has none): the start and the end of a request
+        let detail = match (req, &r) {
+            (crate::Capability::Browser { op: crate::BrowserOp::RequestCredentials { .. } | crate::BrowserOp::CredentialsStatus { .. }, .. }, Ok(crate::CapResult::Credentials { origin, outcome, .. })) => {
+                let word = serde_json::to_value(outcome).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+                format!("{} {word} on {origin}", req.describe())
+            }
+            _ => req.describe(),
+        };
+        if !polled { self.log(sid, "capability", req.app(), Some(detail), code_of(&r)); }
         self.log_shadow(sid);
         r
     }

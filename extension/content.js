@@ -52,10 +52,11 @@
   // A field whose value is a secret: a password, or one the page says is a one-time code, a card detail or a password
   // for a manager (`autocomplete`). Its value is never read and nothing is ever written to it.
   const SECRET_AUTOCOMPLETE = /(^|\s)(one-time-code|current-password|new-password|cc-[a-z-]+)(\s|$)/;
-  // what the person typed into a field through `browser_request_credentials`: while a field still holds it, it is a secret like a
-  // password (never read, listed, sent in an event, or written over), whatever kind of field it is
-  const typed = new WeakMap();
-  const holdsTyped = (el) => { const t = typed.get(el); return t !== undefined && el.value === t; };
+  // a field the person typed into through `browser_request_credentials`: while it holds anything, it is a secret like a password
+  // (never read, listed, sent in an event, or written over), whatever kind of field it is. Not only while it holds exactly what was
+  // typed: a page that trims, lowercases, groups or masks the value has not made it any less theirs.
+  const typed = new WeakSet();
+  const holdsTyped = (el) => typed.has(el) && el.value !== "";
   const isSecret = (el) => holdsTyped(el) || (el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "password")
     || ((el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT") && SECRET_AUTOCOMPLETE.test((el.getAttribute("autocomplete") || "").toLowerCase()));
   // disabled by itself or by a disabled fieldset around it (`el.disabled` is false for a control inside one), or read-only
@@ -960,20 +961,26 @@
     if (!Array.isArray(entries) || entries.length === 0 || entries.length > 6) return { err: "invalid_input" };
     if (!entries.every((e) => e && typeof e.token === "string" && typeof e.value === "string" && e.value.length <= 1000)) return { err: "invalid_input" };
     const out = { filled: [], gone: [], empty: [], rejected: [] };
-    const written = [];
+    // first find every field that is still what the person was shown, and only then write: a field that is gone is known before
+    // the first character goes in (a page's handlers run between writes and may change what is there)
+    const todo = [];
     for (const e of entries) {
       const pin = pins.get(e.token);
       pins.delete(e.token); // a pin is good for one fill
       const f = pin && pin.el.isConnected ? credField(pin.el) : null;
-      if (!pin || !f || f.type !== pin.type || f.label !== pin.label) { out.gone.push(e.token); continue; }
-      if (e.value === "") { out.empty.push(e.token); continue; } // nothing typed: the field is left as it is
-      const el = pin.el;
-      typed.set(el, e.value); // a secret from before the page hears of it: no event it sees can carry the value anywhere
+      if (!pin || !f || f.type !== pin.type || f.label !== pin.label) out.gone.push(e.token);
+      else if (e.value === "") out.empty.push(e.token); // nothing typed: the field is left as it is
+      else todo.push([e.token, pin.el, e.value]);
+    }
+    const written = [];
+    for (const [token, el, value] of todo) {
+      if (!el.isConnected) { out.gone.push(token); continue; }
+      typed.add(el); // a secret from before the page hears of it: no event it sees can carry the value anywhere
       el.focus({ preventScroll: true });
-      writeValue(el, e.value);
-      el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertReplacementText", data: e.value }));
+      writeValue(el, value);
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertReplacementText", data: value }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
-      written.push([e.token, el, e.value]);
+      written.push([token, el, value]);
     }
     await sleep(SETTLE_MS);
     // a page that clears or rewrites what was typed has not taken it: said, so the person is not told it went in

@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 #[derive(Default)]
-struct Seen { actions: Vec<Action>, ops: Vec<BrowserOp>, cred_outcome: Option<deskhand_core::CredentialOutcome>, cred_ids: Vec<String>, cred_pending: u32, cred_status_fails: Option<ErrorCode> }
+struct Seen { actions: Vec<Action>, ops: Vec<BrowserOp>, cred_outcome: Option<deskhand_core::CredentialOutcome>, cred_ids: Vec<String>, cred_pending: u32, cred_status_fails: Option<ErrorCode>, cred_flaky: u32 }
 
 /// A browser that records what it is asked and answers with a script.
 struct Scripted { seen: Rc<RefCell<Seen>>, fail: Option<ErrorCode>, focus_fails: bool }
@@ -57,6 +57,7 @@ impl Platform for Scripted {
             BrowserOp::CredentialsStatus { ticket } => {
                 let mut seen = self.seen.borrow_mut();
                 if let Some(e) = seen.cred_status_fails { return Err(e); }
+                if seen.cred_flaky > 0 { seen.cred_flaky -= 1; return Err(ErrorCode::Unavailable); }
                 assert_eq!(ticket, "t1");
                 if seen.cred_pending > 0 { seen.cred_pending -= 1; return Ok(CapResult::Credentials { ticket: "t1".into(), origin: String::new(), outcome: deskhand_core::CredentialOutcome::Pending, filled: vec![], empty: vec![], gone: vec![], rejected: vec![] }); }
                 let outcome = seen.cred_outcome.unwrap_or(deskhand_core::CredentialOutcome::Filled);
@@ -483,4 +484,19 @@ fn browser_request_credentials_waits_by_asking_how_it_stands_and_withdraws_what_
     let r = tool(&mut b, "browser_request_credentials", json!({"app": "Chrome", "fields": [{"id": "0.1"}], "timeout_seconds": 10}));
     assert!(r.is_error && r.text.contains("unavailable"), "{}", r.text);
     assert_eq!(seen.borrow().ops.iter().filter(|o| matches!(o, BrowserOp::CredentialsCancel { .. })).count(), before + 1);
+}
+
+#[test]
+fn a_status_reply_that_was_slow_is_asked_for_again_but_a_browser_that_stays_silent_ends_the_wait() {
+    let (mut b, seen) = backend();
+    // two answers lost on the way: the browser keeps the outcome, so asking again is safe, and the person is not told "nothing was filled"
+    seen.borrow_mut().cred_flaky = 2;
+    let r = tool(&mut b, "browser_request_credentials", json!({"app": "Chrome", "fields": [{"id": "0.1"}]}));
+    assert!(!r.is_error && r.text.contains("the person filled 1 field"), "{}", r.text);
+    assert!(!seen.borrow().ops.iter().any(|o| matches!(o, BrowserOp::CredentialsCancel { .. })));
+    // three in a row: the browser is not answering, the request is withdrawn
+    seen.borrow_mut().cred_flaky = 9;
+    let r = tool(&mut b, "browser_request_credentials", json!({"app": "Chrome", "fields": [{"id": "0.1"}]}));
+    assert!(r.is_error && r.text.contains("unavailable"), "{}", r.text);
+    assert!(seen.borrow().ops.iter().any(|o| matches!(o, BrowserOp::CredentialsCancel { .. })));
 }

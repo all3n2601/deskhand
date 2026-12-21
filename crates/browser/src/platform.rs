@@ -558,48 +558,52 @@ fn request_credentials(conn: &Conn, session: &str, fields: &[CredentialField], r
         let _ = conn.call(json!({"cmd": "credentials_cancel", "ticket": old}));
         conn.close_ticket(session, &old);
     }
-    let r = conn.call(json!({"cmd": "credentials", "tab": tab.tab, "els": els, "kinds": kinds, "reason": reason, "timeout_ms": u64::from(seconds) * 1000, "expect_url": tab.url}))?;
+    // a request whose ticket never gets here (the browser was slow to answer, or answered nonsense) may still have its window open:
+    // it is withdrawn by its tab, so nobody is left typing into a prompt that the agent knows nothing about
+    let abandon = |e: ErrorCode| { conn.notify(json!({"cmd": "credentials_cancel", "tab": tab.tab})); e };
+    let r = conn.call(json!({"cmd": "credentials", "tab": tab.tab, "els": els, "kinds": kinds, "reason": reason, "timeout_ms": u64::from(seconds) * 1000, "expect_url": tab.url})).map_err(abandon)?;
     let ticket = str_of(&r, "ticket");
-    if ticket.is_empty() || ticket.len() > 64 || !ticket.chars().all(|c| c.is_ascii_hexdigit() || c == '-') { return Err(ErrorCode::Unavailable); }
+    if ticket.is_empty() || ticket.len() > 64 || !ticket.chars().all(|c| c.is_ascii_hexdigit() || c == '-') { return Err(abandon(ErrorCode::Unavailable)); }
     let ids: Vec<String> = fields.iter().map(|f| f.id.clone()).collect();
-    if !conn.open_ticket(session, &ticket, ids) {
-        let _ = conn.call(json!({"cmd": "credentials_cancel", "ticket": ticket}));
-        return Err(ErrorCode::Conflict);
-    }
     // where the person was asked to sign in is where the daemon sent the request: not what the extension says
-    Ok(CapResult::Credentials { ticket, origin: deskhand_core::origin_for_log(&tab.url), outcome: CredentialOutcome::Pending, filled: vec![], empty: vec![], gone: vec![], rejected: vec![] })
+    let origin = deskhand_core::origin_for_log(&tab.url);
+    if !conn.open_ticket(session, &ticket, ids, origin.clone()) { return Err(abandon(ErrorCode::Conflict)); }
+    Ok(CapResult::Credentials { ticket, origin, outcome: CredentialOutcome::Pending, filled: vec![], empty: vec![], gone: vec![], rejected: vec![] })
 }
 
 /// How an open request for credentials stands. Only this session's own tickets; the answer comes from the extension, which keeps
 /// the outcome until it is asked for once. A request that is over (whatever came back) is closed here too.
 fn credentials_status(conn: &Conn, session: &str, ticket: &str) -> Result<CapResult, ErrorCode> {
-    let ids = conn.ticket_ids(session, ticket).ok_or(ErrorCode::NotFound)?;
+    let (ids, origin) = conn.ticket(session, ticket).ok_or(ErrorCode::NotFound)?;
     let r = match conn.call(json!({"cmd": "credentials_status", "ticket": ticket})) {
         Ok(r) => r,
         Err(e) => {
-            // the browser does not know it (it restarted, or the outcome was forgotten): nothing more will come of it
+            // the browser does not know it (it restarted, or the outcome was forgotten), or is gone: nothing more will come of it. A
+            // slow answer is not that: the ticket stays, and asking again is safe (the browser keeps the outcome until it is ended)
             if e == ErrorCode::NotFound || e == ErrorCode::Unavailable && !conn.alive() { conn.close_ticket(session, ticket); }
             return Err(e);
         }
     };
     let outcome = match str_of(&r, "outcome").as_str() {
-        "pending" => return Ok(CapResult::Credentials { ticket: ticket.to_string(), origin: String::new(), outcome: CredentialOutcome::Pending, filled: vec![], empty: vec![], gone: vec![], rejected: vec![] }),
+        "pending" => return Ok(CapResult::Credentials { ticket: ticket.to_string(), origin, outcome: CredentialOutcome::Pending, filled: vec![], empty: vec![], gone: vec![], rejected: vec![] }),
         "filled" => CredentialOutcome::Filled,
         "cancelled" => CredentialOutcome::Cancelled,
         "timed_out" => CredentialOutcome::TimedOut,
         _ => { conn.close_ticket(session, ticket); return Err(ErrorCode::Unavailable); }
     };
+    // the outcome is read: the browser is told it may forget it (a lost reply would have been asked for again)
     conn.close_ticket(session, ticket);
+    conn.notify(json!({"cmd": "credentials_cancel", "ticket": ticket}));
     // the ids that come back are the ones that were asked for, in the spelling the agent knows them by, and nothing else
     let named = |key: &str| -> Vec<String> {
         r.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).filter_map(|e| ids.iter().find(|id| split_id(id).is_ok_and(|(_, el)| el == e)).cloned()).collect()).unwrap_or_default()
     };
-    Ok(CapResult::Credentials { ticket: ticket.to_string(), origin: String::new(), outcome, filled: named("filled"), empty: named("empty"), gone: named("gone"), rejected: named("rejected") })
+    Ok(CapResult::Credentials { ticket: ticket.to_string(), origin, outcome, filled: named("filled"), empty: named("empty"), gone: named("gone"), rejected: named("rejected") })
 }
 
 /// Withdraw an open request for credentials of this session. Harmless if it is over or unknown.
 fn credentials_cancel(conn: &Conn, session: &str, ticket: &str) -> Result<CapResult, ErrorCode> {
-    if conn.ticket_ids(session, ticket).is_some() {
+    if conn.ticket(session, ticket).is_some() {
         let _ = conn.call(json!({"cmd": "credentials_cancel", "ticket": ticket}));
         conn.close_ticket(session, ticket);
     }

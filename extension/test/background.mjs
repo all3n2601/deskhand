@@ -493,7 +493,7 @@ async function ask(b, msg) {
   const SECRET = "hunter2-s3cret";
   let described = 0, filledWith = null, fillReply = null;
   b.pageAnswer = async (c) => {
-    if (c.cmd === "cred_describe") { described++; return c.els.includes("9") ? { err: "unsupported" } : { ok: { fields: c.els.map((el, i) => ({ el, token: "tok" + el, type: i === 1 ? "password" : "text", label: i === 1 ? "Sign-in password" : "Sign-in name\u202e" })) } }; }
+    if (c.cmd === "cred_describe") { described++; return c.els.includes("9") ? { err: "unsupported" } : { ok: { fields: c.els.map((el, i) => ({ el, token: "tok" + el, type: i === 1 ? "password" : "text", secret: i === 1 || el === "8", label: i === 1 ? "Sign-in password" : "Sign-in name\u202e\u3164" })) } }; }
     if (c.cmd === "cred_fill") { filledWith = c.entries; return fillReply ?? { ok: { filled: c.entries.map((e) => e.token), gone: [], empty: [], rejected: [] } }; }
     return { ok: {} };
   };
@@ -529,7 +529,9 @@ async function ask(b, msg) {
   check("what was typed goes to the page's fields and the daemon hears only which were filled", r.ok?.outcome === "filled" && r.ok.origin === "https://bank.test" && JSON.stringify(r.ok.filled) === JSON.stringify(["3", "5"]) && !JSON.stringify(r).includes(SECRET) && !JSON.stringify(r).includes("ada"), JSON.stringify(r));
   check("each value went to the page agent under the token of the field it was shown for, and nothing was asked of a field the agent did not name", JSON.stringify(filledWith) === JSON.stringify([{ token: "tok3", value: "ada" }, { token: "tok5", value: SECRET }]), JSON.stringify(filledWith));
   check("the window is closed once it is answered, and a value is in no message sent to the daemon", b.log.windowsRemoved.includes(w.id) && !JSON.stringify(b.sent).includes(SECRET));
-  check("an outcome is handed over once", (await status(ticket)).err === "not_found");
+  check("asking again gives the same outcome (a lost reply is not a lost answer), until the request is ended", JSON.stringify((await status(ticket)).ok?.filled) === JSON.stringify(["3", "5"]) && (await status(ticket)).ok?.outcome === "filled");
+  await ask(b, { cmd: "credentials_cancel", ticket });
+  check("ending it forgets the outcome", (await status(ticket)).err === "not_found");
   check("an answered request is gone: it cannot be answered or read again", (await send({ type: "deskhand-prompt-init", id: idOf(w) }, page(w))) === "no answer");
   check("a ticket nobody was given is not found", (await status("no-such-ticket")).err === "not_found");
 
@@ -577,6 +579,14 @@ async function ask(b, msg) {
   const spec2 = await send({ type: "deskhand-prompt-init", id: idOf(w) }, page(w));
   check("a password field is asked for as a password, whatever kind the agent gave it", spec2?.fields[1].kind === "password", JSON.stringify(spec2));
   await ask(b, { cmd: "credentials_cancel", ticket });
+  ({ ticket, w } = await open({ els: ["3", "8"], kinds: ["text", "code"] }));
+  const spec3 = await send({ type: "deskhand-prompt-init", id: idOf(w) }, page(w));
+  check("a field the page treats as secret (a one-time code, a masked or password-labelled text field) is asked for masked too, whatever the agent called it", spec3?.fields[1].kind === "password" && spec3.fields[0].kind === "text", JSON.stringify(spec3));
+  await ask(b, { cmd: "credentials_cancel", ticket });
+  // a request whose ticket never reached the daemon is withdrawn by its tab
+  ({ ticket, w } = await open());
+  await ask(b, { cmd: "credentials_cancel", tab });
+  check("a request can be withdrawn by its tab, when its ticket was lost", (await settled(ticket)).ok?.outcome === "cancelled" && b.log.windowsRemoved.includes(w.id));
 
   // the fill says what the page agent said, and a field it did not hear of is not called filled
   fillReply = { ok: { filled: ["tok3"], gone: ["tok5"], empty: [], rejected: [] } };

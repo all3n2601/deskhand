@@ -25,12 +25,13 @@ async function fitWindow() {
   await api.windows.update(here.id, { height: here.height + missing });
 }
 
-Promise.resolve(api.runtime.sendMessage({ type: "deskhand-prompt-init", id })).then((spec) => {
-  if (!spec) {
-    $("title").textContent = "This request has expired.";
-    $("form").hidden = true;
-    return;
-  }
+const expired = () => {
+  $("title").textContent = "This request has expired.";
+  $("form").hidden = true;
+  setTimeout(() => window.close(), 3000);
+};
+Promise.resolve(api.runtime.sendMessage({ type: "deskhand-prompt-init", id })).catch(() => null).then((spec) => {
+  if (!spec) return expired();
   let host = spec.origin;
   try { host = new URL(spec.origin).host; } catch (_) { /* shown whole */ }
   $("host").textContent = host;

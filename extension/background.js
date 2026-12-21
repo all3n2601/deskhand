@@ -528,7 +528,7 @@ const CRED_KINDS = ["username", "email", "password", "code", "text"];
 const prompts = new Map();  // prompt id -> { ticket, tab, expectUrl, spec, windowId, timer }: waiting for the person
 const inflight = new Map(); // ticket -> the prompt, until its outcome is stored (the fill may still be running)
 const outcomes = new Map(); // ticket -> { ok } | { err }: ended, not yet asked for
-const plain = (t, n) => String(t ?? "").replace(/[\p{Cf}\p{Cc}]/gu, " ").replace(/\s+/g, " ").trim().slice(0, n); // no bidi or zero-width characters in what is shown
+const plain = (t, n) => String(t ?? "").replace(/[\p{Cf}\p{Cc}\u115f\u1160\u3164\u2800]/gu, " ").replace(/\s+/g, " ").trim().slice(0, n); // no bidi or zero-width characters in what is shown
 
 const closeWindow = (windowId) => { try { Promise.resolve(api.windows.remove(windowId)).catch(() => {}); } catch (_) { /* already gone */ } };
 
@@ -616,8 +616,9 @@ async function credentials(msg) {
   const described = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "cred_describe", els, expect_url: msg.expect_url }));
   if (described.err) return described;
   const fields = described.ok.fields.map((f, i) => {
-    // what the person is asked for follows the field: a password is always asked for as one, whatever the agent called it
-    const kind = f.type === "password" ? "password" : CRED_KINDS.includes(kinds[i]) ? kinds[i] : f.type === "email" ? "email" : "text";
+    // what the person is asked for follows the field: one the page treats as secret (a password, a one-time code or card detail by
+    // its autocomplete, a masked or "password"-labelled one) is always asked for as a masked input, whatever the agent called it
+    const kind = f.type === "password" || f.secret === true ? "password" : CRED_KINDS.includes(kinds[i]) ? kinds[i] : f.type === "email" ? "email" : "text";
     return { el: f.el, token: f.token, kind, label: plain(f.label, 60) };
   });
   const origin = url.origin;
@@ -638,19 +639,34 @@ async function credentials(msg) {
   return { ok: { ticket, origin } };
 }
 
-// The outcome of a request, once: what the person did, or that they have not yet.
+// The outcome of a request: what the person did, or that they have not yet. Asking again gives the same answer (a reply that was lost on
+// the way is not an answer that is gone); the daemon ends it with `credentials_cancel`, or it is forgotten after a while.
 function credentialsStatus(msg) {
   const ticket = String(msg.ticket);
-  if (outcomes.has(ticket)) { const o = outcomes.get(ticket); outcomes.delete(ticket); return o; }
+  if (outcomes.has(ticket)) return outcomes.get(ticket);
   return inflight.has(ticket) ? { ok: { outcome: "pending" } } : { err: "not_found" };
 }
 
-// The agent withdraws a request (it was stopped, or gave up waiting): the window closes and nothing is filled.
+// The agent withdraws a request (it was stopped, gave up waiting, or never heard the ticket): the window closes and nothing is filled. By
+// ticket, or by tab when the ticket never reached the daemon. It also ends a finished one, whose outcome is then forgotten.
 function credentialsCancel(msg) {
-  const ticket = String(msg.ticket);
-  for (const [id, p] of [...prompts]) if (p.ticket === ticket) finishPrompt(id, { cancelled: true });
+  if (typeof msg.tab === "number") cancelPrompts(msg.tab);
+  if (typeof msg.ticket === "string") {
+    for (const [id, p] of [...prompts]) if (p.ticket === msg.ticket) finishPrompt(id, { cancelled: true });
+    outcomes.delete(msg.ticket);
+  }
   return { ok: {} };
 }
+
+// A prompt window whose request this worker does not know (the worker was restarted: the requests lived in its memory) is of no use to
+// anyone and would sit there with a live button: close it.
+async function closeOrphanPrompts() {
+  try {
+    const wins = await api.windows?.getAll?.({ populate: true });
+    for (const w of wins ?? []) if ((w.tabs ?? []).some((t) => String(t.url ?? t.pendingUrl ?? "").startsWith(api.runtime.getURL(PROMPT_PAGE)))) closeWindow(w.id);
+  } catch (_) { /* nothing to close */ }
+}
+void closeOrphanPrompts();
 
 async function onCommand(msg) {
   if (msg.type === "ready") return;

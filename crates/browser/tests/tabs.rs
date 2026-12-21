@@ -1798,4 +1798,9 @@ fn what_the_extension_refuses_is_passed_on() {
         *s.br.credentials_err.lock().unwrap() = Some(code.into());
         assert_eq!(ask_for(&s, vec![field("2.0", None)]).unwrap_err(), want);
     }
+    // a start that failed may have left a window open that the agent never heard of: it is withdrawn by its tab
+    for _ in 0..100 { if s.br.cmds("credentials_cancel").len() >= 4 { break; } std::thread::sleep(Duration::from_millis(10)); }
+    let cancels = s.br.cmds("credentials_cancel");
+    assert_eq!(cancels.len(), 4, "{cancels:?}");
+    assert!(cancels.iter().all(|c| c["tab"].is_i64() && c.get("ticket").is_none()));
 }

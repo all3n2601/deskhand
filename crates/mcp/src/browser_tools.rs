@@ -202,8 +202,12 @@ pub(crate) fn credentials<B: Backend>(b: &mut B, app: &str, fields: Vec<Credenti
     // the extension ends the request at `seconds`; this is only for an extension that went quiet
     let backstop = Instant::now() + Duration::from_millis((seconds + 30) * 1000 / div);
     let mut pause = Duration::from_millis(250 / div);
+    let mut slow = 0; // answers in a row that did not come in time: the browser's reply may have been lost, asking again is safe
     loop {
-        let answer = request(b, app, BrowserOp::CredentialsStatus { ticket: ticket.clone() });
+        let answer = request_code(b, app, BrowserOp::CredentialsStatus { ticket: ticket.clone() });
+        if matches!(answer, Err(ErrorCode::Unavailable)) && slow < 2 { slow += 1; std::thread::sleep(pause); continue; }
+        slow = 0;
+        let answer = answer.map_err(|c| refusal(b, app, c));
         match answer {
             Ok(CapResult::Credentials { outcome: CredentialOutcome::Pending, .. }) => {}
             Ok(CapResult::Credentials { outcome, filled, empty, gone, rejected, .. }) => {
@@ -343,11 +347,13 @@ pub(crate) fn page_errors_text(entries: &[deskhand_core::PageErrorEntry], droppe
 }
 
 fn request(b: &mut impl Backend, app: &str, op: BrowserOp) -> Result<CapResult, ToolResult> {
-    b.capability(&Capability::Browser { app: app.to_string(), op }).map_err(|c| {
-        let d = b.error_detail();
-        let text = why(c, Some(app));
-        ToolResult::err(match d { Some(d) => format!("{text}. Detail: {d}"), None => text })
-    })
+    request_code(b, app, op).map_err(|c| refusal(b, app, c))
+}
+fn request_code(b: &mut impl Backend, app: &str, op: BrowserOp) -> Result<CapResult, ErrorCode> { b.capability(&Capability::Browser { app: app.to_string(), op }) }
+fn refusal(b: &mut impl Backend, app: &str, c: ErrorCode) -> ToolResult {
+    let d = b.error_detail();
+    let text = why(c, Some(app));
+    ToolResult::err(match d { Some(d) => format!("{text}. Detail: {d}"), None => text })
 }
 
 fn tab_answer(r: CapResult, what: &str) -> ToolResult {

@@ -755,6 +755,10 @@ await evaluate(`document.getElementById("kpbox").remove(); document.activeElemen
   check("a typed value is in no snapshot or form afterwards, a plain text field's included", !after.includes("ada\"") && !after.includes("hunter2"), after.match(/.{30}ada.{10}/)?.[0]);
   check("and neither set nor append will touch a field that holds one", (await run({ cmd: "set", el: u, value: "x" })).err === "unsupported" && (await run({ cmd: "append", el: u, text: "x" })).err === "unsupported");
 
+  // a page that rewrites what was typed (trims, lowercases, regroups) has not made it any less secret
+  await evaluate(`document.getElementById("cru").value = "ADA-Reformatted"; document.getElementById("crp").value = "h-u-n-t-e-r"; true`);
+  const reformatted = JSON.stringify((await run({ cmd: "snapshot" })).ok) + JSON.stringify((await run({ cmd: "form" })).ok);
+  check("a typed field stays secret when the page rewrites its value", !reformatted.includes("Reformatted") && !reformatted.includes("h-u-n-t-e-r"), reformatted.match(/.{20}Reformatted.{10}/)?.[0]);
   await evaluate(`document.getElementById("cru").value = "keep"; true`);
   const [gu, gcode] = await ask([u, code]);
   const e1 = await run({ cmd: "cred_fill", entries: [entry(gu, ""), entry(gcode, "123456")] });
