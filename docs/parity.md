@@ -66,6 +66,28 @@ Until these are built, `deskhand-mcp` stays the browser path (said in every doc)
 
 **Tally against Munim's 42:** 26 have, 12 partial, 3 missing, 1 not planned.
 
+## Tools Munim added after 0.18.0
+
+This page's tables are pinned to Munim 0.18.0 (42 tools). Munim 0.20.1 (19 December 2026) lists 60: nothing was removed and these 18 were added (read from its `tools/list` on 21 December 2026). They are not rows in the tables above, and the check in `crates/mcp/tests/parity.rs` still reads the 0.18.0 list. The wider comparison is [vs-munim.md](vs-munim.md).
+
+| Munim tool | deskhand status | Notes |
+|---|---|---|
+| `list_windows` | have | `list_windows` |
+| `quit_app` | have | `quit_app` |
+| `wait_for` | have | `wait_for` |
+| `invoke_menu` | have | `menu_action`, and `menu_list` to read a menu |
+| `perform_action` | have | `perform` |
+| `set_window` | have | `manage_window` |
+| `browser_scroll` | missing | no page-scroll tool (`scroll` is for desktop apps) |
+| `browser_drag` | missing | |
+| `browser_console` | partial | `browser_page_errors` lists uncaught exceptions, console errors and failed requests, not every console message |
+| `browser_network` | missing | no decision yet; Munim never shows headers, cookies or query strings |
+| `browser_evaluate` | missing | no decision yet; Munim keeps it off unless the person turns it on in `policy.json` |
+| `browser_download`, `browser_list_downloads` | missing | |
+| `run_script` | missing | `run_steps` and recipes cover fixed sequences, not loops |
+| `start_recording`, `stop_recording` | partial | `deskhand daemon --record <dir>` writes a trace, and `deskhand recipe from-trace` turns it into a recipe; no screenshot after each action |
+| `speak`, `listen` | missing | |
+
 ## What deskhand has that Munim's tool list does not
 | deskhand | What it is |
 |---|---|
