@@ -1,19 +1,116 @@
 <!doctype html>
+<html lang="en">
+<head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>deskhand browser bridge: options</title>
 <style>
-  body { font: 15px/1.5 system-ui, sans-serif; max-width: 38rem; margin: 3rem auto; padding: 0 1rem; color: #1b1b1f; }
-  h1 { font-size: 1.3rem; }
-  button { font: inherit; padding: .45rem 1rem; }
-  #state { font-weight: 600; }
-  p.small { color: #555; font-size: .9rem; }
+  :root {
+    --fg: #1b1b1f;
+    --muted: #52525b;
+    --bg: #ffffff;
+    --surface: #f5f5f7;
+    --line: #c7c7cc;
+    --accent: #0a58ca;
+    --accent-fg: #ffffff;
+    --warn: #b3261e;
+    --warn-bg: #fff5f4;
+    --warn-line: #d9827b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --fg: #f5f5f7;
+      --muted: #b0b0b8;
+      --bg: #1c1c1e;
+      --surface: #2c2c2e;
+      --line: #48484a;
+      --accent: #7ab0ff;
+      --accent-fg: #ffffff;
+      --warn: #ff8a80;
+      --warn-bg: #2f1b1a;
+      --warn-line: #9e4742;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 2.5rem 1.25rem;
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    color: var(--fg);
+    background: var(--bg);
+  }
+  main { max-width: 40rem; margin: 0 auto; }
+  h1 { font-size: 1.35rem; margin: 0 0 1rem; font-weight: 600; }
+  .status { margin: 0 0 1rem; }
+  #state { font-weight: 600; text-transform: lowercase; }
+  .control {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .75rem;
+    margin: 1rem 0;
+  }
+  .control-label { font-weight: 600; }
+  button {
+    font: inherit;
+    font-weight: 500;
+    min-height: 2.5rem;
+    padding: .5rem 1.1rem;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--fg);
+    cursor: pointer;
+  }
+  button[aria-checked="true"] {
+    background: #0a58ca;
+    border-color: #0a58ca;
+    color: var(--accent-fg);
+  }
+  button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  button:disabled {
+    opacity: .6;
+    cursor: not-allowed;
+  }
+  .warning {
+    margin: 1.25rem 0;
+    padding: .9rem 1rem;
+    border-radius: 10px;
+    border: 1px solid var(--warn-line);
+    background: var(--warn-bg);
+  }
+  .warning h2 {
+    font-size: 1rem;
+    margin: 0 0 .4rem;
+    color: var(--warn);
+  }
+  .warning p { margin: .4rem 0 0; }
+  .small { color: var(--muted); font-size: .9rem; margin: 1rem 0 0; }
+  .error { color: var(--warn); font-weight: 500; margin: .75rem 0 0; }
+  [hidden] { display: none !important; }
 </style>
-<h1>deskhand browser bridge</h1>
-<p>Advanced browser control is <span id="state">off</span>.</p>
-<p>When on, deskhand can press keys the browser treats as yours (an Enter that really submits a form, Tab that moves focus), answer a
-JavaScript dialog (<code>alert</code>, <code>confirm</code>, <code>prompt</code>), report a page's errors, and attach files you named to a form. It uses
-the browser's debugger, so Chrome shows a "deskhand is debugging this browser" bar on the tabs deskhand works in. It only ever attaches to tabs
-deskhand opened or you handed it, and lets go when it is done. Request headers, cookies and response bodies are never read.</p>
-<p><button id="toggle" type="button">Turn on</button></p>
-<p class="small">Off by default. Even on, it does nothing unless a deskhand daemon is running and allowed to use this browser. Chrome lists the debugger permission when you install the extension because it cannot be made optional; this switch is what decides whether it is ever used.</p>
-<script src="options.js"></script>
+</head>
+<body>
+  <main>
+    <h1>deskhand browser bridge</h1>
+    <p class="status" role="status" aria-live="polite">Advanced browser control is <span id="state">off</span>.</p>
+    <p>When on, deskhand can press keys the browser treats as yours (an Enter that submits a form, Tab that moves focus, Escape, Backspace), answer a JavaScript dialog (<code>alert</code>, <code>confirm</code>, <code>prompt</code>), report a page's errors, and attach files you permitted to a form.</p>
+    <div class="control">
+      <span id="toggle-label" class="control-label">Advanced browser control (Chrome debugger)</span>
+      <button id="toggle" type="button" role="switch" aria-checked="false" aria-labelledby="toggle toggle-label" aria-describedby="debugger-warning">Turn on</button>
+    </div>
+    <p id="error" class="error" role="alert" hidden></p>
+    <section id="debugger-warning" class="warning" aria-labelledby="warning-heading">
+      <h2 id="warning-heading">Warning: debugger access</h2>
+      <p><strong>Off by default.</strong> Keep this off unless you need these features and trust the local deskhand daemon and site policy.</p>
+      <p>When on, Chrome attaches the debugger only to tabs deskhand opened or you handed it, and displays a debugging banner ("started debugging this browser") on those tabs. Cancelling that banner or turning this switch off detaches all affected tabs. Chrome hands the extension request and response headers inside debugger events; the extension ignores them, never stores or forwards them, and never asks for cookies or response bodies.</p>
+    </section>
+    <p class="small">Even when enabled, this extension does nothing unless the deskhand native host is installed and a local deskhand daemon is running and permitted to use this browser. Chrome lists the <code>debugger</code> permission at install time because Chrome does not allow it to be optional; this switch controls whether it is ever used.</p>
+  </main>
+  <script src="options.js"></script>
+</body>
+</html>

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "deskhand browser bridge",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAufDg9g3pQSjFRPlW5qMTpg6Im0SUgOv+iBDTg5o1eu1Zd6sLPUzm7/SW//ITWpkBizCyZOvR2hG62jA7jBkaWqKsaVZU10S+oEK89uaqhgO+f0VcfTjP4T0qHzbo9/a9M7PztBEeonT1HRnWaD3+uL3nuWcQUCwg3UIs94qbi+QsNrTDVRNAzwS1ifi2ANGDJjSRQE5xUlLFNnFc6FHpz+7nE+YtcxcYJLgQWHuSa8UB7VdU5yzn5ul14gV1N0tzVWJT4of+QDZaPZ6mrANtMcwJUqs5NLWcRIZXe9F6xXkGF5X1nz01fmGEtjXVzhe2QJibpI4WsQgtI3MM2Xz7fQIDAQAB",
   "description": "Lets a local deskhand daemon read and operate web pages in this browser. Does nothing unless the deskhand native host is installed and a daemon is running.",
   "permissions": [
