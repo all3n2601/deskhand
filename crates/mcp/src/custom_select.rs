@@ -148,7 +148,7 @@ pub(crate) fn select<B: Backend>(b: &mut B, app: &str, id: &str, want: &str, fir
     };
     let option = match choose(&state.options, want) {
         Pick::Missing => return refuse(b, format!("error: invalid_input: no option of {tok} is labelled {} (nor starts with or contains it); nothing was chosen. The list shows: {}", quote(want), labels(&all, state.more))),
-        Pick::Ambiguous(hits) => return refuse(b, format!("error: invalid_input: {} fits {} options of {tok}, so nothing was chosen; give the whole label. They are: {}", quote(want), hits.len(), labels(&hits, 0))),
+        Pick::Ambiguous(hits) => return refuse(b, format!("error: invalid_input: {} fits {} options of {tok}, so nothing was chosen and the list was closed; give a label only one of them fits, or if they share one, press {tok}, read_tree (the open list's options are MenuItems) and press the one you mean. They are: {}", quote(want), hits.len(), labels(&hits, 0))),
         Pick::One(o) if o.disabled => return refuse(b, format!("error: unsupported: the option {} of {tok} is disabled; nothing was chosen", quote(&o.label))),
         Pick::One(o) if o.submits => return refuse(b, format!("error: unsupported: pressing the option {} would submit a form, so it was not pressed", quote(&o.label))),
         Pick::One(o) => o.clone(),
