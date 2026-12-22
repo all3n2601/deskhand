@@ -260,12 +260,17 @@ impl Node {
             5..=8 => 2,
             _ => 3,
         };
+        // A label is considered only up to 80 characters, and an edit distance is never less than the
+        // difference in length, so a longer query cannot be near anything: stop before any per-node work.
+        if qchars > 80 + max_dist { return vec![]; }
         let qwords = q.split_whitespace().count().max(1);
         let role_needle = role.map(str::to_lowercase).filter(|r| !r.is_empty());
         let mut best: std::collections::HashMap<String, (usize, String)> = std::collections::HashMap::new();
         fn consider(label: &str, q: &str, qwords: usize, max_dist: usize, best: &mut std::collections::HashMap<String, (usize, String)>) {
             let trimmed = label.trim();
-            if trimmed.is_empty() || trimmed.chars().count() > 80 { return; }
+            let len = trimmed.chars().count();
+            // every candidate (the label or a run of its words) is at most `len` long: too short to be near `q`
+            if trimmed.is_empty() || len > 80 || len + max_dist < q.chars().count() { return; }
             let lower = trimmed.to_lowercase();
             let mut d = edit_distance(q, &lower);
             if d > max_dist {
@@ -737,6 +742,20 @@ mod tests {
         assert_eq!(t.suggest("Svae Draft", Some("button"), 3), vec!["Save Draft"]);
         assert!(t.suggest("ab", None, 3).is_empty(), "too short to suggest");
         assert!(t.suggest("zzzzzzzzz", None, 3).is_empty());
+    }
+
+    #[test]
+    fn suggest_does_no_per_node_work_for_a_query_longer_than_any_label_it_could_be_near() {
+        // before the length bound, a 20 000-character miss over these 3000 nodes took minutes in a debug build
+        let kids: Vec<Node> = (0..3000).map(|i| Node::new("", "AXButton").with_title(format!("Button number {i} with a fairly long label text here"))).collect();
+        let mut t = Node::new("", "AXApplication").with_children(kids);
+        t.assign_ids();
+        let start = std::time::Instant::now();
+        assert!(t.suggest(&"x".repeat(1_000_000), None, 3).is_empty());
+        assert!(t.suggest(&"button number 7 with a fairly long label text here ".repeat(40), None, 3).is_empty());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "took {:?}", start.elapsed());
+        // the bound does not lose a near match of ordinary length
+        assert_eq!(t.suggest("Buton number 7 with a fairly long label text here", None, 1), vec!["Button number 7 with a fairly long label text here"]);
     }
 
     fn placed() -> Node {
