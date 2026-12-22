@@ -370,6 +370,7 @@ Start an app by name (e.g. "Visual Studio Code") in the background; a front take
 | --- | --- | --- | --- | --- |
 | `app` | string | yes | App name |  |
 | `activate` | boolean | no | Also bring it to the front (default false) |  |
+| `wait_for_window_ms` | integer (min 1) | no | Then wait up to this long (at most 30000) for a window; the answer says whether one appeared, and none is not an error |  |
 
 Annotations, in plain words:
 

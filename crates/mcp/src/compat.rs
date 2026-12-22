@@ -392,18 +392,12 @@ fn run<B: Backend>(b: &mut B, st: &mut CompatState, name: &str, a: &Value, depth
         "file_picker_choose" => picker::choose(b, st, a),
         "open_app" => {
             let Some(app) = str_arg(a, "app") else { return bad("give an app") };
-            let r = native(b, "launch_app", json!({"app": app, "activate": a.get("activate").and_then(Value::as_bool).unwrap_or(false)}));
-            if r.is_error {
-                return r;
-            }
-            st.app = Some(app.to_string());
-            match a.get("wait_for_window_ms").and_then(Value::as_u64).filter(|ms| *ms > 0) {
-                Some(ms) => {
-                    let w = native(b, "wait_for", json!({"app": app, "condition": "window_count", "comparison": "at_least", "count": 1, "timeout_seconds": (ms.min(30_000) as f64) / 1000.0}));
-                    ToolResult { text: format!("{}\n{}", r.text, if w.is_error { format!("no window appeared: {}", w.text) } else { "a window is open".to_string() }), is_error: false, images: vec![] }
-                }
-                None => r,
-            }
+            // native `launch_app` waits for the window itself (`wait_for_window_ms`, capped at 30 s) and says whether one appeared
+            let mut args = json!({"app": app, "activate": a.get("activate").and_then(Value::as_bool).unwrap_or(false)});
+            if let Some(ms) = a.get("wait_for_window_ms").and_then(Value::as_u64) { args["wait_for_window_ms"] = json!(ms); }
+            let r = native(b, "launch_app", args);
+            if !r.is_error { st.app = Some(app.to_string()); }
+            r
         }
         "get_app_state" => {
             let app = match app_of(st, a) { Ok(x) => x, Err(e) => return e };

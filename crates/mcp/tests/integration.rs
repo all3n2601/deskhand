@@ -252,3 +252,65 @@ fn an_expect_on_a_tool_that_cannot_check_it_is_refused_not_ignored() {
     }
 }
 
+
+// ---- launch_app waits for a window ----
+
+/// An app with no window yet; a window appears as the second read is served (the app opening it a moment after launch).
+fn windowless(opens: bool) -> Local<FakePlatform> {
+    let tree = Node::new("", "AXApplication").with_title("Mail");
+    let p = FakePlatform::with_tree("Mail", tree);
+    let p = if opens { p.drift_on_read(2, |t| { t.children.push(Node::new("", "AXWindow").with_title("Draft")); t.assign_ids(); }) } else { p };
+    Local(Engine::new(p, Policy::deny(vec![])))
+}
+
+#[test]
+fn launch_app_can_wait_for_a_window() {
+    let mut b = windowless(true);
+    let (t, e) = tool(&mut b, "launch_app", json!({"app": "Mail", "wait_for_window_ms": 1000}));
+    assert!(!e, "{t}");
+    assert!(t.contains("Mail is running") && t.contains("a window is open"), "{t}");
+    assert!(!t.contains("Draft"), "a window's title is the app's text and is not echoed: {t}");
+}
+
+#[test]
+fn a_window_that_never_appears_is_not_an_error_the_launch_succeeded() {
+    let mut b = windowless(false);
+    let (t, e) = tool(&mut b, "launch_app", json!({"app": "Mail", "wait_for_window_ms": 50}));
+    assert!(!e, "{t}");
+    assert!(t.contains("Mail is running") && t.contains("no window appeared"), "{t}");
+}
+
+#[test]
+fn launch_app_without_wait_for_window_ms_does_not_wait_and_says_nothing_of_windows() {
+    for args in [json!({"app": "Mail"}), json!({"app": "Mail", "wait_for_window_ms": 0})] {
+        let mut b = windowless(false);
+        let (t, e) = tool(&mut b, "launch_app", args.clone());
+        assert!(!e && t.contains("Mail is running") && !t.contains("window"), "{args}: {t}");
+    }
+}
+
+#[test]
+fn a_dry_run_of_launch_app_waits_for_nothing() {
+    let mut b = windowless(false);
+    let (t, e) = tool(&mut b, "launch_app", json!({"app": "Mail", "wait_for_window_ms": 60000, "dry_run": true}));
+    assert!(!e && t.contains("would") && !t.contains("window appeared"), "{t}");
+    assert_eq!(b.0.metrics.actions, 0);
+}
+
+#[test]
+fn a_launch_that_fails_is_still_an_error_with_no_wait() {
+    let mut b = windowless(false);
+    let (t, e) = tool(&mut b, "launch_app", json!({"app": "Nope", "wait_for_window_ms": 50}));
+    assert!(e, "{t}");
+    assert!(!t.contains("no window appeared"), "{t}");
+}
+
+#[test]
+fn a_wait_beyond_the_cap_is_accepted_and_returns_as_soon_as_a_window_is_open() {
+    // the cap itself (30 s) is pinned by `tools::window_wait_tests`; here an over-long ask is not refused and does not sleep
+    let mut b = windowless(true);
+    let t0 = std::time::Instant::now();
+    let (t, e) = tool(&mut b, "launch_app", json!({"app": "Mail", "wait_for_window_ms": 60000}));
+    assert!(!e && t.contains("a window is open"), "{t}");
+    assert!(t0.elapsed() < std::time::Duration::from_secs(5), "{:?}", t0.elapsed());
+}

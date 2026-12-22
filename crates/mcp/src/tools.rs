@@ -161,7 +161,8 @@ pub fn list() -> Value {
             "description": "Start an app by name (e.g. \"Visual Studio Code\") in the background; a front taken by itself while the person is not using the machine is handed back. The result gives the exact name for other tools (it can differ, e.g. `Code`). `activate` brings it to the front on purpose.",
             "inputSchema": {"type": "object", "properties": {
                 "app": {"type": "string", "description": "App name"},
-                "activate": {"type": "boolean", "description": "Also bring it to the front (default false)"}
+                "activate": {"type": "boolean", "description": "Also bring it to the front (default false)"},
+                "wait_for_window_ms": {"type": "integer", "minimum": 1, "description": "Then wait up to this long (at most 30000) for a window; the answer says whether one appeared, and none is not an error"}
             }, "required": ["app"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
         },
@@ -802,7 +803,7 @@ struct TreeArgs { app: String, max_depth: Option<usize>, max_lines: Option<usize
 #[derive(Deserialize)]
 struct PressArgs { app: String, id: String, return_state: Option<bool>, state_mode: Option<String>, expect: Option<Expect>, settle_ms: Option<u64>, dry_run: Option<bool> }
 #[derive(Deserialize)]
-struct LaunchArgs { app: String, activate: Option<bool>, dry_run: Option<bool> }
+struct LaunchArgs { app: String, activate: Option<bool>, wait_for_window_ms: Option<u64>, dry_run: Option<bool> }
 #[derive(Deserialize)]
 struct AppOnly { app: String, dry_run: Option<bool> }
 #[derive(Deserialize)]
@@ -850,6 +851,12 @@ fn whole(v: Option<f64>, name: &str) -> Result<Option<i32>, String> {
         Some(_) => Err(format!("`{name}` is not a usable number")),
     }
 }
+
+/// The longest `launch_app` waits for a window, in milliseconds (`wait_for` itself takes at most 30 s).
+const MAX_WINDOW_WAIT_MS: u64 = 30_000;
+
+/// The `wait_for` timeout, in seconds, for a `wait_for_window_ms` the model gave: capped at 30 s.
+fn window_wait_seconds(ms: u64) -> f64 { ms.min(MAX_WINDOW_WAIT_MS) as f64 / 1000.0 }
 
 /// The most lines a scroll-bar move (`perform` `scroll:dy:dx`) takes an axis.
 const MAX_BAR_LINES: i32 = 100;
@@ -1315,7 +1322,17 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
         }
         "launch_app" => {
             let a: LaunchArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
-            run_or_plan(b, &a.app, Action::Launch { activate: a.activate == Some(true) }, &After::none(), a.dry_run == Some(true))
+            let dry = a.dry_run == Some(true);
+            let launched = run_or_plan(b, &a.app, Action::Launch { activate: a.activate == Some(true) }, &After::none(), dry);
+            // a window that never appears is not an error: the launch succeeded, and the answer says there was no window to see
+            match a.wait_for_window_ms.filter(|ms| *ms > 0) {
+                Some(ms) if !launched.is_error && !dry => {
+                    let w = call(b, "wait_for", &json!({"app": a.app, "condition": "window_count", "comparison": "at_least", "count": 1, "timeout_seconds": window_wait_seconds(ms)}))?;
+                    let said = if w.is_error { format!("no window appeared: {}", w.text.trim_end()) } else { "a window is open".to_string() };
+                    ToolResult::ok(format!("{}\n{said}", launched.text.trim_end()))
+                }
+                _ => launched,
+            }
         }
         "activate_app" => {
             let a: AppOnly = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
@@ -1978,5 +1995,18 @@ mod short_name_tests {
         assert!(f.starts_with(&format!("{field} TextField \"Name\" = \"old\"  (in Window \"Main\")")), "{f}");
         let (r, e) = run(&mut b, "read_text", json!({"app": "Form", "id": field}));
         assert!(!e && r.starts_with(&format!("TextField {field} characters 0..3 of 3")), "{r}");
+    }
+}
+
+#[cfg(test)]
+mod window_wait_tests {
+    use super::*;
+
+    #[test]
+    fn the_window_wait_is_capped_at_thirty_seconds() {
+        assert_eq!(window_wait_seconds(50), 0.05);
+        assert_eq!(window_wait_seconds(30_000), 30.0);
+        assert_eq!(window_wait_seconds(60_000), 30.0);
+        assert_eq!(window_wait_seconds(u64::MAX), 30.0);
     }
 }
