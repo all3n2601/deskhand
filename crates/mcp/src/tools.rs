@@ -515,6 +515,7 @@ pub fn render_tree_in(tree: &Node, max_depth: Option<usize>, max_lines: usize, q
     };
     let all_lines: Vec<&str> = text.lines().collect();
     let mut kept = vec![false; all_lines.len()];
+    let mut matched = vec![false; all_lines.len()];
     if !all_lines.is_empty() { kept[0] = true; }
     // When filtering with a query, keep strict ancestors of every matching line so the reader sees
     // which tab, frame, window or group holds each hit (indent is leading spaces in both formats).
@@ -527,6 +528,7 @@ pub fn render_tree_in(tree: &Node, max_depth: Option<usize>, max_lines: usize, q
         // the first line is the app itself: always kept, so the reader knows what it is looking at
         if i > 0 && (q.is_none() || keep(l)) {
             kept[i] = true;
+            matched[i] = true;
             if q.is_some() {
                 for &(_, ai) in &ancestors { kept[ai] = true; }
             }
@@ -534,6 +536,8 @@ pub fn render_tree_in(tree: &Node, max_depth: Option<usize>, max_lines: usize, q
         ancestors.push((indent, i));
     }
     let mut unmatched = 0usize;
+    // lines kept only because a match is below them: counted, so the footer does not say they matched
+    let parents = (1..kept.len()).filter(|&i| kept[i] && !matched[i]).count();
     let mut lines: Vec<&str> = vec![];
     for (i, l) in all_lines.into_iter().enumerate() {
         if kept[i] { lines.push(l) } else { unmatched += 1 }
@@ -542,8 +546,11 @@ pub fn render_tree_in(tree: &Node, max_depth: Option<usize>, max_lines: usize, q
     lines.truncate(max_lines);
     let mut out = lines.join("\n");
     out.push('\n');
+    if parents > 0 {
+        out.push_str(&format!("({parents} lines shown only as parents of matches)\n"));
+    }
     if unmatched > 0 {
-        out.push_str(&format!("({unmatched} lines not shown: they do not contain the query)\n"));
+        out.push_str(&format!("({unmatched} lines not shown: neither a match nor a parent of one)\n"));
     }
     if omitted_depth > 0 {
         out.push_str(&format!("({omitted_depth} deeper elements hidden by max_depth)\n"));

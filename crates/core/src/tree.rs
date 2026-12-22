@@ -224,23 +224,32 @@ impl Node {
     /// (tree order within each tier). Each hit carries the label of its nearest labelled ancestor so it
     /// can be placed ("in Window \"Doc\""). Stops after `limit` hits; `.1` says how many more there were.
     pub fn search<'a>(&'a self, text: Option<&str>, role: Option<&str>, limit: usize) -> (Vec<(&'a Node, String)>, usize) {
-        let needle = text.map(str::to_lowercase).filter(|t| !t.is_empty());
+        // padding is not part of a label: trimmed here as `suggest` trims, so the two agree on what is an exact match
+        let needle = text.map(|t| t.trim().to_lowercase()).filter(|t| !t.is_empty());
         let role_needle = role.map(str::to_lowercase).filter(|r| !r.is_empty());
         let mut matches = vec![];
-        fn go<'a>(n: &'a Node, needle: &Option<String>, role: Option<&str>, ctx: &str, matches: &mut Vec<(u8, &'a Node, String)>) {
-            let tier = match needle.as_deref() {
+        // only the first `limit` matches of a tier can make the cut, so only they keep their context
+        let mut per_tier = [0usize; 3];
+        struct Q<'q> { needle: Option<&'q str>, role: Option<&'q str>, limit: usize }
+        fn go<'a>(n: &'a Node, q: &Q, ctx: &str, per_tier: &mut [usize; 3], matches: &mut Vec<(u8, &'a Node, String)>) {
+            let tier = match q.needle {
                 None => Some(0),
-                Some(t) => match_tier(&n.title, n.value.as_deref(), t),
+                Some(t) => match_tier(&n.title, searchable_value(n), t),
             };
-            let by_role = role.is_none_or(|r| role_matches(&n.role, r));
+            let by_role = q.role.is_none_or(|r| role_matches(&n.role, r));
             // with neither filter nothing is selected (a find with no question)
-            if (needle.is_some() || role.is_some()) && by_role {
-                if let Some(rank) = tier { matches.push((rank, n, ctx.to_string())); }
+            if (q.needle.is_some() || q.role.is_some()) && by_role {
+                if let Some(rank) = tier {
+                    let seen = &mut per_tier[usize::from(rank)];
+                    matches.push((rank, n, if *seen < q.limit { ctx.to_string() } else { String::new() }));
+                    *seen += 1;
+                }
             }
             let own = if n.title.is_empty() { ctx.to_string() } else { format!("in {} {}", token(&n.role), quote_title(&n.title)) };
-            for c in &n.children { go(c, needle, role, &own, matches); }
+            for c in &n.children { go(c, q, &own, per_tier, matches); }
         }
-        go(self, &needle, role_needle.as_deref(), "", &mut matches);
+        let q = Q { needle: needle.as_deref(), role: role_needle.as_deref(), limit };
+        go(self, &q, "", &mut per_tier, &mut matches);
         // stable sort preserves tree order within each tier
         matches.sort_by_key(|(rank, _, _)| *rank);
         let total = matches.len();
@@ -250,7 +259,8 @@ impl Node {
     }
 
     /// Near-match labels for a query that found nothing: distinct titles or short values of nodes
-    /// matching `role` (when given) within a small edit distance of `text` (any case), closest first.
+    /// matching `role` (when given) within a small edit distance of `text` (any case, trimmed like
+    /// `search`), closest first. An exact label is never offered: `search` would have found it.
     pub fn suggest(&self, text: &str, role: Option<&str>, limit: usize) -> Vec<String> {
         let q = text.trim().to_lowercase();
         let qchars = q.chars().count();
@@ -272,13 +282,13 @@ impl Node {
             // every candidate (the label or a run of its words) is at most `len` long: too short to be near `q`
             if trimmed.is_empty() || len > 80 || len + max_dist < q.chars().count() { return; }
             let lower = trimmed.to_lowercase();
-            let mut d = edit_distance(q, &lower);
+            let mut d = edit_distance(q, &lower, max_dist);
             if d > max_dist {
                 let words: Vec<&str> = lower.split_whitespace().collect();
                 if words.len() > qwords && words.len() <= 20 {
                     for w in words.windows(qwords) {
                         let cand = w.join(" ");
-                        let wd = edit_distance(q, &cand);
+                        let wd = edit_distance(q, &cand, max_dist);
                         if wd < d { d = wd; }
                     }
                 }
@@ -292,7 +302,7 @@ impl Node {
         fn go(n: &Node, q: &str, qwords: usize, max_dist: usize, role: Option<&str>, best: &mut std::collections::HashMap<String, (usize, String)>) {
             if role.is_none_or(|r| role_matches(&n.role, r)) {
                 consider(&n.title, q, qwords, max_dist, best);
-                if let Some(v) = &n.value { consider(v, q, qwords, max_dist, best); }
+                if let Some(v) = searchable_value(n) { consider(v, q, qwords, max_dist, best); }
             }
             for c in &n.children { go(c, q, qwords, max_dist, role, best); }
         }
@@ -438,7 +448,8 @@ impl Node {
         }
         if let Some(v) = &self.value {
             s.push_str(" = ");
-            s.push_str(&quote(&snippet(v, 80)));
+            // a secret field's value is never printed, wherever it came from; that it is empty may be said
+            if hides_value(self) && !v.is_empty() { s.push_str("(secret)"); } else { s.push_str(&quote(&snippet(v, 80))); }
         }
         if self.collapsed + extra_hidden > 0 {
             s.push_str(&format!(" (+{} hidden)", self.collapsed + extra_hidden));
@@ -579,16 +590,31 @@ impl Node {
     }
 }
 
-/// Match a role case-insensitively, accepting both `AXButton` and `Button`.
+/// Match a role case-insensitively, accepting both `AXButton` and `Button` on either side.
 fn role_matches(node_role: &str, lower_query: &str) -> bool {
     let nr = node_role.to_lowercase();
-    nr == lower_query || nr.strip_prefix("ax").is_some_and(|s| s == lower_query)
+    let bare = |s: &str| -> String { s.strip_prefix("ax").unwrap_or(s).to_string() };
+    bare(&nr) == bare(lower_query)
+}
+
+/// A field that takes typed text and is, or is labelled as, a password or passcode: its value is a secret.
+/// (A checkbox "Remember password" is not: only what holds typed text is judged by its label.)
+fn hides_value(n: &Node) -> bool {
+    let r = n.role.to_ascii_lowercase();
+    if r.contains("secure") || r.contains("password") { return true; }
+    let takes_text = r.contains("textfield") || r.contains("textarea") || r.contains("searchfield") || r.contains("combobox");
+    takes_text && { let t = n.title.to_ascii_lowercase(); t.contains("password") || t.contains("passcode") }
+}
+
+/// The value search and suggestions may look at: none for a secret field.
+fn searchable_value(n: &Node) -> Option<&str> {
+    if hides_value(n) { None } else { n.value.as_deref() }
 }
 
 /// 0 = exact match, 1 = prefix match, 2 = substring match (all case-insensitive).
 fn match_tier(title: &str, value: Option<&str>, lower_needle: &str) -> Option<u8> {
-    let tl = title.to_lowercase();
-    let vl = value.map(str::to_lowercase);
+    let tl = title.trim().to_lowercase();
+    let vl = value.map(|v| v.trim().to_lowercase());
     if tl == lower_needle || vl.as_deref() == Some(lower_needle) { return Some(0); }
     if tl.starts_with(lower_needle) || vl.as_deref().is_some_and(|v| v.starts_with(lower_needle)) { return Some(1); }
     if tl.contains(lower_needle) || vl.as_deref().is_some_and(|v| v.contains(lower_needle)) { return Some(2); }
@@ -596,8 +622,10 @@ fn match_tier(title: &str, value: Option<&str>, lower_needle: &str) -> Option<u8
 }
 
 /// Optimal string alignment (Damerau-Levenshtein) edit distance in Unicode scalar values,
-/// counting adjacent transpositions (e.g. "Svae" -> "Save") as a single edit.
-fn edit_distance(a: &str, b: &str) -> usize {
+/// counting adjacent transpositions (e.g. "Svae" -> "Save") as a single edit. Exact up to `max`;
+/// once a whole row of the table is past `max` the answer can only be past it too, and some
+/// number above `max` is returned at once.
+fn edit_distance(a: &str, b: &str, max: usize) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     let (m, n) = (a.len(), b.len());
@@ -614,6 +642,8 @@ fn edit_distance(a: &str, b: &str) -> usize {
             }
             cur[j] = d;
         }
+        // a value two rows back can still lower the next row (a transposition), so both must be past `max`
+        if cur.iter().min().is_some_and(|&m| m > max) && prev.iter().min().is_some_and(|&m| m > max) { return max.saturating_add(1); }
         std::mem::swap(&mut prev2, &mut prev);
         std::mem::swap(&mut prev, &mut cur);
     }
@@ -742,6 +772,79 @@ mod tests {
         assert_eq!(t.suggest("Svae Draft", Some("button"), 3), vec!["Save Draft"]);
         assert!(t.suggest("ab", None, 3).is_empty(), "too short to suggest");
         assert!(t.suggest("zzzzzzzzz", None, 3).is_empty());
+    }
+
+    #[test]
+    fn search_trims_the_query_like_suggest_so_a_padded_exact_label_is_found() {
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_title("Form").with_children(vec![
+            Node::new("", "AXButton").with_title("Save as"),
+            Node::new("", "AXButton").with_title("Save"),
+            Node::new("", "AXButton").with_title(" Cancel "),
+        ])]);
+        t.assign_ids();
+        let (h, _) = t.search(Some(" Save "), None, 5);
+        assert_eq!(h.iter().map(|(n, _)| n.id.as_str()).collect::<Vec<_>>(), ["0.1", "0.0"], "padding is ignored and the exact label ranks first");
+        let (h, _) = t.search(Some("\tsave\n"), Some("button"), 1);
+        assert_eq!(h[0].0.title, "Save");
+        // a label with padding of its own is still an exact match for the bare word
+        let (h, _) = t.search(Some("cancel"), None, 5);
+        assert_eq!(h.len(), 1);
+        assert_eq!(match_tier(&h[0].0.title, None, "cancel"), Some(0));
+        // a query of only spaces is no text filter: with no role it selects nothing, as an empty one does
+        assert!(t.search(Some("   "), None, 5).0.is_empty());
+        assert_eq!(t.search(Some("   "), Some("button"), 5).0.len(), 3);
+        // and suggest, which trims too, never offers what search already finds
+        assert!(t.suggest(" Save ", None, 3).iter().all(|s| s != "Save"));
+    }
+
+    #[test]
+    fn role_matching_strips_ax_from_both_the_query_and_the_node() {
+        assert!(role_matches("AXButton", "button") && role_matches("AXButton", "axbutton"));
+        assert!(role_matches("Button", "axbutton") && role_matches("button", "button"));
+        assert!(!role_matches("AXButton", "axbuttons") && !role_matches("AXCheckBox", "button"));
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "Button").with_title("Plain")]);
+        t.assign_ids();
+        assert_eq!(t.search(None, Some("axbutton"), 5).0.len(), 1, "a node role without AX matches a query with it");
+    }
+
+    #[test]
+    fn bounded_edit_distance_agrees_with_the_full_one_up_to_the_bound() {
+        let words = ["", "a", "save", "svae", "sav", "next step", "nxt step", "postal code", "postl cod", "completely different", "éàü", "eau"];
+        for a in words {
+            for b in words {
+                let full = edit_distance(a, b, usize::MAX);
+                assert_eq!(full, edit_distance(b, a, usize::MAX), "{a:?} {b:?}");
+                for max in 0..4 {
+                    let d = edit_distance(a, b, max);
+                    if full <= max { assert_eq!(d, full, "{a:?} {b:?} {max}"); } else { assert!(d > max, "{a:?} {b:?} {max}: {d}"); }
+                }
+            }
+        }
+        assert_eq!(edit_distance("svae", "save", usize::MAX), 1, "a transposition is one edit");
+    }
+
+    #[test]
+    fn a_secret_fields_value_is_never_matched_suggested_or_printed() {
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_title("Login").with_children(vec![
+            Node::new("", "AXSecureTextField").with_title("Pass").with_value("hunter2"),
+            Node::new("", "AXTextField").with_title("Account password").with_value("swordfish"),
+            Node::new("", "AXTextField").with_title("").with_value(""),
+            Node::new("", "AXCheckBox").with_title("Remember password").with_value("true"),
+            Node::new("", "AXTextField").with_title("User").with_value("ada"),
+        ])]);
+        t.assign_ids();
+        for q in ["hunter2", "swordfish", "hunt", "fish"] {
+            assert!(t.search(Some(q), None, 5).0.is_empty(), "{q}");
+        }
+        assert!(t.suggest("huntr2", None, 3).is_empty() && t.suggest("swordfsh", None, 3).is_empty());
+        let r = t.render();
+        assert!(!r.contains("hunter2") && !r.contains("swordfish"), "{r}");
+        assert!(r.contains("\"Pass\" = (secret)") && r.contains("\"Account password\" = (secret)"), "{r}");
+        // what is not a field that takes text keeps its value, and an ordinary field's value is still searched
+        assert!(r.contains("\"Remember password\" = \"true\"") && r.contains("\"User\" = \"ada\""), "{r}");
+        assert_eq!(t.search(Some("ada"), None, 5).0.len(), 1);
+        // the field itself is still found by its label
+        assert_eq!(t.search(Some("pass"), Some("securetextfield"), 5).0.len(), 1);
     }
 
     #[test]
