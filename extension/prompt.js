@@ -18,15 +18,20 @@ const KIND_LABEL = { password: "Password", email: "Email", code: "Verification c
 
 // grow the window to its content, so the buttons are never below the fold
 async function fitWindow() {
-  await new Promise((resolve) => requestAnimationFrame(resolve));
-  const missing = document.documentElement.scrollHeight - window.innerHeight;
-  if (missing <= 0) return;
-  const here = await api.windows.getCurrent();
-  await api.windows.update(here.id, { height: here.height + missing });
+  try {
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    const missing = document.documentElement.scrollHeight - window.innerHeight;
+    if (missing <= 0) return;
+    const here = await api.windows.getCurrent();
+    await api.windows.update(here.id, { height: here.height + missing });
+  } catch (_) { /* window resize may be unsupported or constrained */ }
 }
 
 const expired = () => {
-  $("title").textContent = "This request has expired.";
+  const title = $("title");
+  title.setAttribute("role", "status");
+  title.textContent = "This request has expired.";
+  $("origin-box").hidden = true;
   $("form").hidden = true;
   setTimeout(() => window.close(), 3000);
 };

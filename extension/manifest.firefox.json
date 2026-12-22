@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "deskhand browser bridge",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "description": "Lets a local deskhand daemon read and operate web pages in this browser. Does nothing unless the deskhand native host is installed and a daemon is running.",
   "permissions": ["nativeMessaging", "scripting", "tabs"],
   "host_permissions": ["<all_urls>"],
