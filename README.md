@@ -11,7 +11,7 @@ It reads apps through the accessibility tree, not screenshots, so the agent pres
 <p align="center"><img src="docs/assets/loop.svg" alt="A request goes from the agent through policy and approval to the engine and the app; the value is then read back and the agent is told whether it was verified." width="100%"></p>
 
 - **Verified, not hopeful.** A write sets the value through accessibility and reads it back. If the app ignored it, the answer says so. If the UI moved between your read and your action, the engine re-finds the element you meant (same role, title and ancestors) or refuses; it never acts on whatever now sits at the old id.
-- **You hold the controls.** (The gates below are checked in order; the model cannot switch any of them off.) Allow and deny lists for apps and sites, per-action approvals a person grants, a risky-label gate (Send, Delete, Buy...), per-minute budgets, a taint guard against prompt injection from the app's own text, and pressing Escape twice halts every action. The policy is set by whoever starts deskhand. See [docs/trust.md](docs/trust.md).
+- **You hold the controls.** (The gates below are checked in order; the model cannot switch any of them off.) Allow and deny lists for apps and sites, per-action approvals a person grants, a risky-label gate (Send, Delete, Buy...), per-minute budgets, a taint guard against prompt injection from the app's own text, and pressing Escape twice halts every action. The policy is set by whoever starts deskhand. On macOS a small pill on screen says which app the agent is using and that Escape twice stops it. See [docs/trust.md](docs/trust.md).
 - **A record you can check.** Every call is written to an append-only, hash-chained audit log (`deskhand audit --verify`). Typed text is logged by length only. Any run can be recorded, replayed and viewed as one HTML file.
 - **Stays out of your way.** Accessibility actions work on an app in the background and the engine counts, reports and hands back any focus an action steals ([docs/focus.md](docs/focus.md)). The one thing it refuses to do is move the pointer or press `cmd` shortcuts in an app that is not in front: see [Limits](#limits).
 - **Small and fast.** 4 ms to start, a 7 MB binary, and a tool list of about 47 KB for 55 tools (see the numbers below).
@@ -97,7 +97,7 @@ Live task check on TextEdit and Calculator, 24 tasks scored by an outside oracle
 | Per-app and per-site rules | allow / deny / ask, with a person's approval (prompt or Touch ID) | allow / ask / block |
 | Taint guard, risky-label gate, budgets, hash-chained audit log | yes | not described in its README |
 | Several agents on one desktop (daemon, leases) | yes | one process per client |
-| Agent pointer overlay, live screenshot, `speak`/`listen`, `run_script`, recording | no (an activity pill is in review) | yes |
+| Agent pointer overlay, live screenshot, `speak`/`listen`, `run_script`, recording | no (macOS has an activity pill that names the app in use, not a pointer) | yes |
 | Browser tools | 20 native (24 in `--compat`) | 28, including network, console, downloads, evaluate |
 | Platforms in daily use | macOS | macOS, Windows, Linux |
 | Release | build from source | signed, notarized, npm launcher |

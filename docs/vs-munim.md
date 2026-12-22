@@ -71,7 +71,7 @@ The read and write timings in [benchmark.md](benchmark.md) were taken against Mu
 | Recording | ◐ traces and recipes: record, replay and view a run | ✅ `start_recording`, `stop_recording` |
 | Speech | ❌ | ✅ `speak`, `listen` |
 | Undo of a value change | ✅ `undo` | not described |
-| Activity indicator for the person | ◐ a pill saying which app is in use, in review (PR #111) | ✅ pointer overlay |
+| Activity indicator for the person | ◐ macOS only: a pill saying which app is in use ([trust.md](trust.md)); no pointer, no captions | ✅ pointer overlay |
 
 ### Browser
 
