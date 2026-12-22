@@ -79,6 +79,11 @@
 // A page that hides keys from the page agent: its own capture listener on `window`, registered before any script the
 // extension injects, stops every key event while `window.blind` is set (a keyboard-shortcut library, or a hostile page).
 for (const t of ["keydown", "keypress", "beforeinput"]) window.addEventListener(t, (e) => { if (window.blind) e.stopImmediatePropagation(); }, true);
+// A page that blinds the guard only in part: it lets the key down through and stops only the key press and the edit
+// (beforeinput), while `window.blindEdit` is set; and one whose key down listener stalls past the guard's two seconds
+// while `window.stall` is set. Both registered before the page agent, as above.
+for (const t of ["keypress", "beforeinput"]) window.addEventListener(t, (e) => { if (window.blindEdit) e.stopImmediatePropagation(); }, true);
+window.addEventListener("keydown", () => { if (window.stall) { const end = Date.now() + window.stall; while (Date.now() < end) { /* a busy page */ } } }, true);
 window.log = [];
 const note = (s) => { window.log.push(s); document.getElementById("log").textContent = window.log.slice(-12).join("\n"); };
 
@@ -112,6 +117,15 @@ function mask(id, strict) {
 mask("start", false);
 mask("end", true);
 
+// what the key down handler of #other does to focus, while `window.onOtherKey` names it: "move" puts focus on the password
+// field; "bounce" puts it there and back a moment later; "flip" turns #other itself into a password field
+document.addEventListener("keydown", (e) => {
+  if (e.target.id !== "other") return;
+  const pw = document.getElementById("pw"), other = e.target;
+  if (window.onOtherKey === "move") pw.focus();
+  else if (window.onOtherKey === "bounce") { pw.focus(); setTimeout(() => other.focus(), 0); }
+  else if (window.onOtherKey === "flip") other.type = "password";
+});
 // a text field the page turns into a password field from its own keydown handler, while `window.flipOnKey` is set
 document.getElementById("flipkey").addEventListener("keydown", (e) => { if (window.flipOnKey) e.target.type = "password"; });
 // a date field that becomes a password field the moment it is written, and one a moment later

@@ -864,7 +864,7 @@ fn real_typing_into_a_slow_page_stops_and_says_so_without_more_pieces() {
     // the extension gave up on the first piece after its deadline: 14 of 32 went in, and nothing more is sent
     *s.br.real_reply.lock().unwrap() = Some(json!({"typed": 14, "stopped": "slow", "before": "", "after": "x".repeat(14), "want": "x".repeat(70)}));
     let o = act(&s.p, Action::TypeText("x".repeat(70))).unwrap();
-    assert!(!o.verified && o.summary.contains("14 of 70") && o.summary.contains("slow") && o.summary.contains("nothing more arrives later"), "{}", o.summary);
+    assert!(!o.verified && o.summary.contains("14 of 70") && o.summary.contains("slow") && o.summary.contains("may still arrive"), "{}", o.summary);
     assert_eq!(o.after.as_deref(), Some("xxxxxxxxxxxxxx"));
     assert_eq!(s.br.cmds("trusted_type").len(), 1, "no second piece after a slow one");
 }
@@ -1598,7 +1598,11 @@ fn a_delete_the_guard_held_back_says_it_was_not_delivered() {
     debugger_on(&s.br, None);
     *s.br.key_reply.lock().unwrap() = Some(json!({"held": true}));
     let o = act(&s.p, Action::Key("Delete".into())).unwrap();
-    assert!(!o.verified && o.summary.contains("Delete was not delivered") && o.summary.contains("held back"), "{}", o.summary);
+    assert!(!o.verified && o.summary.contains("Delete was not delivered") && o.summary.contains("held back") && o.summary.contains("focus moved"), "{}", o.summary);
+    // held back because the field became a secret: said so, not that focus moved
+    *s.br.key_reply.lock().unwrap() = Some(json!({"held": true, "why": "refused"}));
+    let o = act(&s.p, Action::Key("Backspace".into())).unwrap();
+    assert!(!o.verified && o.summary.contains("became a secret field") && !o.summary.contains("focus moved"), "{}", o.summary);
     // a key a page script kept from the guard: where it went cannot be told
     *s.br.key_reply.lock().unwrap() = Some(json!({"unguarded": true}));
     let o = act(&s.p, Action::Key("Backspace".into())).unwrap();
@@ -1626,6 +1630,14 @@ fn up_and_down_in_a_one_line_box_stay_synthetic_and_backspace_never_clears_a_dat
         for k in ["Backspace", "Delete"] { assert_eq!(act(&s.p, Action::Key(k.into())).unwrap_err(), ErrorCode::Unsupported, "{k} on {control}"); }
     }
     assert_eq!(s.br.cmds("trusted_key").len(), 6, "nothing more was sent");
+    // Up and Down on a date or a number (which the page agent also calls a one-line box) are refused, not sent synthetic
+    let synthetic = s.br.cmds("key").len();
+    for control in ["date", "number", "month", "spinbutton"] {
+        *s.br.probe_reply.lock().unwrap() = Some(json!({"single_line": true, "control": control, "editable": true}));
+        for k in ["Up", "Down"] { assert_eq!(act(&s.p, Action::Key(k.into())).unwrap_err(), ErrorCode::Unsupported, "{k} on {control}"); }
+    }
+    assert_eq!(s.br.cmds("key").len(), synthetic, "no synthetic key in their place");
+    assert_eq!(s.br.cmds("trusted_key").len(), 6, "nor a real one");
 }
 
 #[test]

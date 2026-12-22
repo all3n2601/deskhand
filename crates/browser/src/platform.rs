@@ -385,6 +385,9 @@ fn real_cut_short(total: usize, typed: usize, e: ErrorCode) -> Outcome {
     Outcome::new(format!("verify_failed: typed {typed} of {total} characters as real keys, then the browser answered {}: the rest was not typed and the field was not read back. Read the field before typing again", e.as_str()), false).with_delivery("real keys")
 }
 
+/// Said when a key the page agent could not follow went somewhere it cannot tell.
+const UNGUARDED: &str = "; a script of the page also kept the last key from deskhand's check, so where it went cannot be told (it may have gone to another field)";
+
 /// Whether what the field holds is what was typed, laid out by an input mask: the same letters and digits in the same order,
 /// with only layout characters (spaces, slashes, dashes, dots, brackets, colons) added or taken away, and only where the agent
 /// typed letters and digits alone. A sign, a decimal point or any other character the agent typed that is gone is a change,
@@ -407,23 +410,30 @@ fn real_outcome(total: usize, typed: usize, r: &Value, text: &str, why: &str) ->
     if r.get("dialog").and_then(Value::as_bool) == Some(true) {
         return Outcome::new(format!("typed {typed} of {total} characters as real keys, and the page opened a dialog: read it (browser_dialog) and answer it before anything else"), false).with_delivery(via);
     }
-    if r.get("secret").and_then(Value::as_bool) == Some(true) {
-        return Outcome::new(format!("verify_failed: typed {typed} of {total} characters as real keys; the field is now a secret field, so it is not read"), false).with_delivery(via);
-    }
     let stopped = r.get("stopped").and_then(Value::as_str);
-    let read = r.get("after").and_then(Value::as_str);
-    if r.get("gone").and_then(Value::as_bool) == Some(true) || read.is_none() {
-        return Outcome::new(format!("unverified: typed {typed} of {total} characters as real keys; the field is no longer in the page, so it could not be read back"), false).with_delivery(via);
+    let unguarded = if stopped == Some("unguarded") { UNGUARDED } else { "" };
+    if r.get("secret").and_then(Value::as_bool) == Some(true) {
+        return Outcome::new(format!("verify_failed: typed {typed} of {total} characters as real keys; the field is now a secret field, so it is not read{unguarded}"), false).with_delivery(via);
     }
+    let read = r.get("after").and_then(Value::as_str);
+    if r.get("unread").and_then(Value::as_bool) == Some(true) {
+        return Outcome::new(format!("unverified: typed {typed} of {total} characters as real keys; the page was too slow to take them, so typing stopped after about 5 seconds, and it did not answer the read-back in time{unguarded}. The last key may still arrive: read the field before typing again"), false).with_delivery(via);
+    }
+    if r.get("gone").and_then(Value::as_bool) == Some(true) || read.is_none() {
+        return Outcome::new(format!("unverified: typed {typed} of {total} characters as real keys; the field is no longer in the page, so it could not be read back{unguarded}"), false).with_delivery(via);
+    }
+    let held_back = r.get("held_back").and_then(Value::as_bool) == Some(true);
     let (before, after, want) = (str_of(r, "before"), str_of(r, "after"), str_of(r, "want"));
     let diff = |o: Outcome| o.with_delivery(via).with_diff(snippet(&before, 200), snippet(&after, 200));
     if let Some(reason) = stopped {
         let what = match reason {
-            "moved" => "focus left the field, so the rest was not typed (nothing goes to another field; a key that was on its way when focus moved was held back)",
+            "moved" if held_back => "focus left the field, so the rest was not typed (a key that was on its way when focus moved was held back, and nothing more was sent)",
+            "moved" => "focus left the field, so the rest was not typed",
+            "refused" if held_back => "the field became read-only or a secret field, so the rest was not typed (a key that was on its way then was held back)",
             "refused" => "the field became read-only or a secret field, so the rest was not typed",
             "gone" => "the page moved or the field went away, so the rest was not typed",
-            "slow" => "the page was slow to take each key, so typing stopped after about 5 seconds and the rest was not typed (nothing more arrives later). Type only what is missing, after reading the field",
-            "unguarded" => "a script of the page kept the last key from deskhand's check, so where it went cannot be told and the rest was not typed. Read the page before typing again",
+            "slow" => "the page was slow to take each key, so typing stopped after about 5 seconds and the rest was not typed (no new key was started after that, but the one already on its way may still arrive). Type only what is missing, after reading the field",
+            "unguarded" => "a script of the page kept the last key from deskhand's check, so where it went cannot be told (it may have gone to another field) and the rest was not typed. Read the page before typing again",
             _ => "the browser stopped answering, so the rest was not typed",
         };
         return diff(Outcome::new(format!("verify_failed: typed {typed} of {total} characters as real keys; {what}. `after` is what the field holds"), false));
@@ -556,6 +566,14 @@ fn judge_key(key: RealKey, p: &KeyProbe) -> Result<(), ErrorCode> {
 /// still hears the synthetic key; the browser's does not.
 fn synthetic_only(key: RealKey, p: &KeyProbe) -> bool { p.single_line && matches!(key.name, "ArrowUp" | "ArrowDown") }
 
+/// Whether a key goes as a real key (`true`), as a synthetic one (`false`), or not at all (the error). Judged first, so a key
+/// that is refused where focus is (Up or Down on a date, time or number input, which the page agent also calls a one-line
+/// box) is refused, not sent as a synthetic key in its place.
+fn sent_as_real(key: RealKey, p: &KeyProbe) -> Result<bool, ErrorCode> {
+    judge_key(key, p)?;
+    Ok(!synthetic_only(key, p))
+}
+
 /// Whether a key would change the value of the focused control (the page agent's `control`) rather than move a caret.
 /// On a date, time, month or week input Backspace and Delete clear the selected part of it: they change its value too.
 fn changes_value(control: &str, key: &str) -> bool {
@@ -588,8 +606,7 @@ fn trusted_key(conn: &Conn, tab: &Tab, key: RealKey) -> Result<Option<Outcome>, 
     if state.get("debugger").and_then(Value::as_bool) != Some(true) { return Ok(None); } // the switch is off: the synthetic key, as before
     if state.get("dialog").is_some_and(|d| d.is_object()) { return Err(ErrorCode::Conflict); } // a dialog is waiting: answer it first
     let probe = KeyProbe::of(&conn.call(json!({"cmd": "key_probe", "tab": tab.tab, "expect_url": tab.url}))?);
-    if synthetic_only(key, &probe) { return Ok(None); }
-    judge_key(key, &probe)?;
+    if !sent_as_real(key, &probe)? { return Ok(None); }
     let name = key.name;
     let mut cmd = json!({"cmd": "trusted_key", "tab": tab.tab, "key": name, "expect_url": tab.url});
     if key.shift { cmd["shift"] = json!(true); }
@@ -607,7 +624,12 @@ fn trusted_key(conn: &Conn, tab: &Tab, key: RealKey) -> Result<Option<Outcome>, 
         }
     }
     if r.get("held").and_then(Value::as_bool) == Some(true) {
-        said = format!("{} was not delivered: focus moved off {} before the key arrived, and it was held back. Read the page before pressing it again", key.label(), if focused.is_empty() { "the element".to_string() } else { quote_title(&target) });
+        let what = if focused.is_empty() { "the element".to_string() } else { quote_title(&target) };
+        said = if str_of(&r, "why") == "refused" {
+            format!("{} was not delivered: {what} became a secret field before the key arrived, and it was held back. Read the page before pressing it again", key.label())
+        } else {
+            format!("{} was not delivered: focus moved off {what} before the key arrived, and it was held back. Read the page before pressing it again", key.label())
+        };
         return Ok(Some(Outcome::new(said, false)));
     }
     if r.get("unguarded").and_then(Value::as_bool) == Some(true) {
@@ -1209,6 +1231,38 @@ mod tests {
         // a caret in a number field still moves, and keys that change nothing still go
         for k in ["Left", "Right", "Home", "End", "Backspace", "Tab", "Escape"] { assert_eq!(judge_key(key(k), &probe(json!({"control": "number"}))), Ok(()), "{k} on a number"); }
         for k in ["Tab", "Escape"] { assert_eq!(judge_key(key(k), &probe(json!({"control": "radio"}))), Ok(()), "{k} on a radio"); }
+    }
+
+    #[test]
+    fn up_and_down_on_a_one_line_date_or_number_are_refused_not_sent_as_synthetic_keys() {
+        for control in ["date", "time", "datetime-local", "month", "week", "number", "spinbutton"] {
+            let p = probe(json!({"single_line": true, "control": control}));
+            for k in ["Up", "Down", "shift+Up", "shift+Down"] { assert_eq!(sent_as_real(key(k), &p), Err(ErrorCode::Unsupported), "{k} on {control}"); }
+        }
+        let line = probe(json!({"single_line": true, "control": ""}));
+        for k in ["Up", "Down"] { assert_eq!(sent_as_real(key(k), &line), Ok(false), "{k} in a one-line text box: synthetic"); }
+        for k in ["Left", "Home", "Backspace"] { assert_eq!(sent_as_real(key(k), &line), Ok(true), "{k} in a one-line text box: real"); }
+        assert_eq!(sent_as_real(key("Down"), &probe(json!({"kind": "multiline"}))), Ok(true), "Down in a text area: real");
+    }
+
+    #[test]
+    fn real_typing_says_a_key_was_held_back_only_when_one_was() {
+        let o = real_outcome(8, 3, &json!({"typed": 3, "stopped": "moved", "before": "", "after": "011", "want": "01152024"}), "01152024", "x");
+        assert!(o.summary.contains("focus left the field") && !o.summary.contains("held back"), "{o:?}");
+        let o = real_outcome(8, 3, &json!({"typed": 3, "stopped": "moved", "held_back": true, "before": "", "after": "011", "want": "01152024"}), "01152024", "x");
+        assert!(o.summary.contains("focus left the field") && o.summary.contains("held back"), "{o:?}");
+        let o = real_outcome(8, 3, &json!({"typed": 3, "stopped": "refused", "held_back": true, "before": "", "after": "011", "want": "01152024"}), "01152024", "x");
+        assert!(o.summary.contains("secret field") && o.summary.contains("held back"), "{o:?}");
+        // a slow page: the one key already on its way may still arrive, and nothing is promised beyond that
+        let o = real_outcome(8, 5, &json!({"typed": 5, "stopped": "slow", "before": "", "after": "01152", "want": "01152024"}), "01152024", "x");
+        assert!(o.summary.contains("may still arrive") && !o.summary.contains("nothing more arrives"), "{o:?}");
+        let o = real_outcome(8, 5, &json!({"typed": 5, "stopped": "slow", "unread": true}), "01152024", "x");
+        assert!(!o.verified && o.summary.starts_with("unverified") && o.summary.contains("read-back") && o.after.is_none(), "{o:?}");
+        // a key the page agent could not follow is said even when the field cannot be read
+        for r in [json!({"typed": 1, "stopped": "unguarded", "gone": true}), json!({"typed": 1, "stopped": "unguarded", "secret": true})] {
+            let o = real_outcome(4, 1, &r, "0115", "x");
+            assert!(!o.verified && o.summary.contains("cannot be told"), "{o:?}");
+        }
     }
 
     #[test]
