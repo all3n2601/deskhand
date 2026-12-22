@@ -266,10 +266,11 @@ jobs:
           version="$(node -p 'require("./extension/manifest.chrome.json").version')"
           mkdir -p dist/extension
           for target in chrome firefox; do
-            dir="$(sh extension/build.sh "$target" "$PWD/dist/extension/$target")"
+            # build.sh prints the unpacked directory, then "<zip>  sha256:<hash>"; it writes a deterministic <dir>.zip itself.
+            dir="$(sh extension/build.sh "$target" "$PWD/dist/extension/$target" | head -n 1)"
             test -f "$dir/manifest.json"
             zip_path="$PWD/dist/extension/deskhand-extension-$target-$version.zip"
-            (cd "$dir" && zip -qrX "$zip_path" .)
+            mv "$dir.zip" "$zip_path"
             unzip -l "$zip_path"
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
