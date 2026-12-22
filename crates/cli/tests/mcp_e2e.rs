@@ -60,7 +60,7 @@ fn a_client_can_handshake_list_and_call_tools_over_stdio() {
     assert_eq!(r["result"]["protocolVersion"], "2025-11-25");
     m.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     let r = m.request("tools/list", json!({}));
-    assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 58); // 29 + 20 browser (wave2, browser_read, browser_form_snapshot, browser_release_tab, browser_element_at, browser_dialog, browser_handle_dialog, browser_page_errors, browser_upload_file, browser_frames and browser_request_credentials) + 2 window (wave3) + ocr (wave4) + type_secret (r4.5) + zoom, quit_app + list_displays, file_picker_state, file_picker_choose
+    assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 60); // 29 + 20 browser (wave2, browser_read, browser_form_snapshot, browser_release_tab, browser_element_at, browser_dialog, browser_handle_dialog, browser_page_errors, browser_upload_file, browser_frames and browser_request_credentials) + 2 window (wave3) + ocr (wave4) + type_secret (r4.5) + zoom, quit_app + list_displays, file_picker_state, file_picker_choose + get_media_state, media_control
 
     let (t, e) = m.tool("read_tree", json!({"app": "TextEdit"}));
     assert!(!e && t.contains(" TextArea") && !t.contains("AX"), "{t}");

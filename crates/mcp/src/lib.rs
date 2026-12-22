@@ -16,6 +16,7 @@ mod compat;
 mod conditions;
 mod desktop_tools;
 mod legacy;
+mod media_tools;
 mod protocol;
 mod schema;
 mod tools;

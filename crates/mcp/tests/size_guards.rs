@@ -58,7 +58,10 @@ const OPEN_RESOURCE_TOOL_BYTES: usize = 874;
 /// `list_displays`, `file_picker_state` and `file_picker_choose` (with their data notes): measured 2,234 bytes as written, bound raised by exactly that.
 /// They are the three tools that existed only under `--compat` (the machine's displays, and an app's native Open panels), now native.
 const DESKTOP_TOOLS_BYTES: usize = 2_234;
-const TOOL_LIST_BYTES_MAX: usize = 33_600 + WINDOW_TOOLS_BYTES + OCR_TOOL_BYTES + ZOOM_QUIT_TOOLS_BYTES + BROWSER_READ_TOOL_BYTES + BROWSER_FORM_TOOL_BYTES + SELECT_OPTIONS_BYTES + TYPE_TEXT_BROWSER_BYTES + BROWSER_RELEASE_TAB_BYTES + BROWSER_ELEMENT_AT_BYTES + BROWSER_DEBUGGER_TOOLS_BYTES + BROWSER_UPLOAD_TOOL_BYTES + BROWSER_FRAMES_TOOL_BYTES + BROWSER_CREDENTIALS_TOOL_BYTES + OPEN_RESOURCE_TOOL_BYTES + DESKTOP_TOOLS_BYTES;
+/// `get_media_state` and `media_control` (with their data notes): measured 1,340 bytes as written, bound raised by exactly that.
+/// They existed only under `--compat` (what a player in an app is doing, and its play/pause and mute buttons), now native.
+const MEDIA_TOOLS_BYTES: usize = 1_340;
+const TOOL_LIST_BYTES_MAX: usize = 33_600 + WINDOW_TOOLS_BYTES + OCR_TOOL_BYTES + ZOOM_QUIT_TOOLS_BYTES + BROWSER_READ_TOOL_BYTES + BROWSER_FORM_TOOL_BYTES + SELECT_OPTIONS_BYTES + TYPE_TEXT_BROWSER_BYTES + BROWSER_RELEASE_TAB_BYTES + BROWSER_ELEMENT_AT_BYTES + BROWSER_DEBUGGER_TOOLS_BYTES + BROWSER_UPLOAD_TOOL_BYTES + BROWSER_FRAMES_TOOL_BYTES + BROWSER_CREDENTIALS_TOOL_BYTES + OPEN_RESOURCE_TOOL_BYTES + DESKTOP_TOOLS_BYTES + MEDIA_TOOLS_BYTES;
 /// Measured: the read below is 1,710 bytes in 55 lines (R2.9: short `eN` names, no `AX`, one space of indent and
 /// closed menus folded into their menu bar item; it was 2,245 bytes in 57 lines). The Finder-shaped read in
 /// `finder_read.rs` is the guard that compares with Munim's.

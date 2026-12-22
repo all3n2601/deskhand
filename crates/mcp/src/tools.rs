@@ -379,6 +379,9 @@ pub fn list() -> Value {
     // ---- list_displays and the file picker tools (see desktop_tools.rs) ----
     tools.as_array_mut().unwrap().extend(crate::desktop_tools::list().as_array().unwrap().iter().cloned());
     // ---- end list_displays and the file picker tools ----
+    // ---- get_media_state and media_control (see media_tools.rs) ----
+    tools.as_array_mut().unwrap().extend(crate::media_tools::list().as_array().unwrap().iter().cloned());
+    // ---- end get_media_state and media_control ----
     tools
 }
 
@@ -1160,6 +1163,7 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
         n if crate::window_tools::NAMES.contains(&n) => return crate::window_tools::call(b, n, arguments), // wave3/windows
         n if crate::app_tools::NAMES.contains(&n) => return crate::app_tools::call(b, n, arguments), // zoom and quit_app
         n if crate::desktop_tools::NAMES.contains(&n) => return crate::desktop_tools::call(b, n, arguments), // list_displays, file pickers
+        n if crate::media_tools::NAMES.contains(&n) => return crate::media_tools::call(b, n, arguments), // get_media_state, media_control
         "run_steps" => run_steps(b, arguments),
         "wait_for" => conditions::wait_for(b, arguments),
         "element_at" => {

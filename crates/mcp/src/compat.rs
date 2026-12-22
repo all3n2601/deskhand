@@ -23,7 +23,6 @@ use std::collections::BTreeMap;
 
 mod credentials;
 mod forms;
-mod media;
 
 /// What the server says about itself in this mode.
 pub const INSTRUCTIONS: &str = "deskhand lets you read and operate native desktop apps through their accessibility tree. \
@@ -367,12 +366,14 @@ fn run<B: Backend>(b: &mut B, st: &mut CompatState, name: &str, a: &Value, depth
         }
         "get_media_state" => {
             let app = match app_of(st, a) { Ok(x) => x, Err(e) => return e };
-            let r = media::get_state(b, &app);
+            let r = native(b, "get_media_state", json!({"app": app}));
             adopt(st, &app, r)
         }
         "media_control" => {
             let app = match app_of(st, a) { Ok(x) => x, Err(e) => return e };
-            let r = media::control(b, &app, a);
+            let mut args = json!({"app": app});
+            if let Some(v) = a.get("action") { args["action"] = v.clone(); }
+            let r = native(b, "media_control", args);
             adopt(st, &app, r)
         }
         "list_displays" => native(b, "list_displays", json!({})),
