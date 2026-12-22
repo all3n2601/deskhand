@@ -15,29 +15,106 @@ const owned = (id) => created.has(id) || adopted.has(id);
 let retry = 1000;
 let watching = false;
 
+// ---- R6.6: keepalive, watchdog and reconnect --------------------------------------------------------------------
+// The port to the native host is the only link to the daemon. It goes down when the worker is stopped (the browser
+// closes it) and then nothing reconnects until the worker runs again; and a host or daemon that stops answering
+// leaves it open but useless. So: an alarm wakes the worker every 30 s (the shortest period the browser allows) and
+// reconnects if the port is gone; while connected the worker pings the daemon and, after MAX_UNANSWERED pings with
+// nothing heard back, tears the port down and connects again. Each message on the port also counts as activity, so
+// a worker in use is not suspended. The watchdog only runs when the daemon's `ready` says it answers pings (an older
+// daemon never would), and the alarm only where the browser has `alarms` (feature-detected: Firefox event pages
+// without the permission keep working as before).
+const PING_EVERY_MS = 5000;
+const MAX_UNANSWERED = 3; // about 15 s of silence
+const KEEPALIVE = "deskhand-keepalive";
+let reconnectTimer = null;
+let watchdogTimer = null;
+let daemonPings = false; // the daemon said it answers pings
+let unanswered = 0;
+
 function connect() {
+  if (reconnectTimer !== null) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  if (port) return;
+  let p;
   try {
-    port = api.runtime.connectNative(HOST);
+    p = api.runtime.connectNative(HOST);
   } catch (_) {
     return schedule();
   }
-  port.onMessage.addListener(onCommand);
-  port.onDisconnect.addListener(() => {
-    port = null;
-    closeCreated(); // the agent is gone: the tabs it opened go with it, the person's tabs it took over are let go
-    for (const id of [...prompts.keys()]) finishPrompt(id, { cancelled: true }); // and nobody is waiting for what the person would type
-    void api.runtime.lastError; // read it so the browser does not log an unchecked error
-    schedule();
+  port = p;
+  daemonPings = false;
+  unanswered = 0;
+  p.onMessage.addListener((msg) => {
+    if (port !== p) return; // a port that was torn down says nothing more
+    unanswered = 0; // anything from the daemon shows it is there
+    if (msg?.type === "ready") {
+      retry = 1000; // connected: the next outage starts the backoff from the beginning
+      daemonPings = msg.ping >= 1;
+      return;
+    }
+    if (msg?.type === "ping") return p.postMessage({ type: "pong" });
+    if (msg?.type === "pong") return;
+    return onCommand(msg, p);
   });
-  port.postMessage({ type: "hello", browser: BROWSER, extension_version: api.runtime.getManifest().version });
+  p.onDisconnect.addListener(() => {
+    void api.runtime.lastError; // read it so the browser does not log an unchecked error
+    dropped(p);
+  });
+  // `ping: 1`: this extension answers the daemon's pings (R6.6), so the daemon may judge it by them
+  p.postMessage({ type: "hello", browser: BROWSER, extension_version: api.runtime.getManifest().version, ping: 1 });
+  watchdog();
+}
+
+// The port `p` is gone (the host exited, the daemon closed, or the watchdog gave up on it): clean up after the agent
+// and try again later.
+function dropped(p) {
+  if (port !== p) return; // already handled
+  port = null;
+  closeCreated(); // the agent is gone: the tabs it opened go with it, the person's tabs it took over are let go
+  for (const id of [...prompts.keys()]) finishPrompt(id, { cancelled: true }); // and nobody is waiting for what the person would type
+  schedule();
 }
 
 function schedule() {
-  setTimeout(connect, retry);
+  if (reconnectTimer !== null) return; // one attempt pending at a time
+  reconnectTimer = setTimeout(() => { reconnectTimer = null; connect(); }, retry);
   retry = Math.min(retry * 2, 30000); // back off while the daemon is not running
 }
 
-const reply = (id, body) => port?.postMessage({ id, ...body });
+function watchdog() {
+  if (watchdogTimer !== null) return;
+  watchdogTimer = setTimeout(() => {
+    watchdogTimer = null;
+    const p = port;
+    if (!p) return; // connect() starts it again
+    if (daemonPings) {
+      if (unanswered >= MAX_UNANSWERED) {
+        // the host or the daemon stopped answering with the port still open: drop it (disconnect() does not fire our
+        // own onDisconnect) and connect again, which starts a new host
+        try { p.disconnect(); } catch (_) {}
+        dropped(p);
+        return;
+      }
+      unanswered++;
+      try { p.postMessage({ type: "ping" }); } catch (_) { dropped(p); return; }
+    }
+    watchdog();
+  }, PING_EVERY_MS);
+}
+
+// the alarm survives the worker being stopped and starts it again; its listener must be added at the top level
+if (api.alarms?.create && api.alarms?.onAlarm) {
+  api.alarms.onAlarm.addListener((a) => {
+    if (a?.name !== KEEPALIVE) return;
+    if (!port) connect();
+  });
+  // Chrome answers with a promise, Firefox with nothing; neither failure may go unhandled
+  try { Promise.resolve(api.alarms.create(KEEPALIVE, { periodInMinutes: 0.5 })).catch(() => {}); } catch (_) {}
+}
+
+// An answer goes back on the port the command came in on, and only while that port is the current one: after a
+// reconnect the daemon numbers its commands from 1 again, so a late answer must not be taken for a new command's.
+const replyOn = (from) => (id, body) => { if (from && port === from) { try { from.postMessage({ id, ...body }); } catch (_) {} } };
 
 async function listTabs() {
   const focused = await api.tabs.query({ active: true, lastFocusedWindow: true });
@@ -668,10 +745,11 @@ async function closeOrphanPrompts() {
 }
 void closeOrphanPrompts();
 
-async function onCommand(msg) {
+async function onCommand(msg, from = port) {
   if (msg.type === "ready") return;
   const { id, cmd } = msg;
   if (id === undefined) return;
+  const reply = replyOn(from);
   try {
     if (cmd === "tabs") return reply(id, { ok: await listTabs() });
     if (cmd === "watch") {

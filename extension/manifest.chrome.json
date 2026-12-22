@@ -9,7 +9,8 @@
     "scripting",
     "storage",
     "tabs",
-    "debugger"
+    "debugger",
+    "alarms"
   ],
   "options_ui": {
     "page": "options.html",
