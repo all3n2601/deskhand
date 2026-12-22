@@ -19,12 +19,12 @@ only possible gaps are the places where compat adds its own logic. Those are lis
 | tool | compat behaviour native lacks | verdict |
 |---|---|---|
 | activate_app | none (compat also made it the "last app") | present |
-| browser_close_tab | `tab_id` optional (defaults to the compat current tab); refuses a tab the session only took over | present (spelling: native `tab` is required). Refusing an adopted tab: **dropped**, see Needs a decision 1 |
+| browser_close_tab | `tab_id` optional (defaults to the compat current tab); refuses a tab the session only took over. In compat, a tab taken over with `browser_use_tab` or `browser_select_tab` could never be closed (`compat.rs` description at :110, guard at :1072-1086) | present (spelling: native `tab` is required). Refusing an adopted tab: **dropped**, see Needs a decision 1. Natively, `browser_select_tab` on any of the person's tabs takes it over, and `browser_close_tab` then closes it (`tabs.rs:572-577`). So an agent can now close a tab the person already had open, once it has selected that tab |
 | browser_fill | several fields in one call from a `snapshot_id`; the whole plan is checked before anything changes; stops if the page's fields change between fields; a radio picked by option name; a select by label | per-field filling is present (native `browser_fill` for text, checkbox and radio `true`; `browser_select_option` for selects). Batch, plan-first and stop-on-change: **dropped**, see Needs a decision 2 |
 | browser_form_snapshot | `snapshot_id`; `frame_id` to list one frame's fields only; `[n]` numbering | present (native lists the page's fields and those of entered frames together, with `eN` ids). `snapshot_id` goes with batch fill (Needs a decision 2) |
 | browser_frames | `frame_id` names for `browser_form_snapshot` | present (native: entered frames have a node in read_tree, and their fields are in `browser_form_snapshot`) |
 | browser_handle_dialog | `action` accept/dismiss, `dialog_id` | present (spelling: `accept` bool, `dialog`) |
-| browser_hover | `expect_label` precondition | hover present. `expect_label`: **dropped**, see Needs a decision 1 |
+| browser_hover | `expect_label` precondition | hover present. `expect_label`: **dropped**, see Needs a decision 1. Native `expect` is not a replacement: it is a post-condition, checked after the action (`tools.rs:1042-1046`) |
 | browser_navigate | refuses unless the compat current tab is still the session's own | present (native acts on the session's current tab and refuses a tab that is gone: `NotFound`) |
 | browser_open_tab | none | present |
 | browser_page_errors | friendlier `permission_denied` text | present |
@@ -84,19 +84,36 @@ I read each compat arm. Every mapping holds, with the notes below.
 
 ## Dropped (for the CHANGELOG)
 
-1. **Compat's own browser guards.** Native has its own guards, so these go:
-   - Every page call refused unless the session still held its "current tab". Native acts on the session's current tab. A tab
-     that has gone is `not_found`. With no tab chosen, reads and keys go to the person's active tab, as native always did, and
-     `type_text` refuses.
-   - `browser_close_tab` refused a tab the session only took over. Native closes a tab the session opened or took over.
-   - The `expect_label` precondition on `browser_click`, `browser_hover` and `browser_select_option`.
+1. **Compat's own browser guards. This is the biggest behavioural loosening of the one-list change.**
+   - **Own-tab-only page calls.** Compat's `current_tab` (`compat.rs:809-822`) refused every page call unless the session held
+     the tab and it was still its current one. Natively, with no tab chosen, much more than reads reaches the person's live
+     active tab, as long as no other session owns it:
+     - reads (`read_tree`);
+     - key presses (`press_key` and `browser_press_key`, through `working_tab`, `platform.rs:284`);
+     - every action addressed by an element id: `press`, `set_value` (and so `browser_fill`), `append_text`, `perform` (such as
+       `focus`) and `hover`. The reason is that `tab_for` (`platform.rs:55-70`) only refuses a tab owned by another session.
+       `tabs.rs:1083-1087` asserts that `SetValue` and Escape succeed on the person's unowned active tab.
+
+     Only `type_text`, navigation and closing still need the agent's own tab. These mitigations remain:
+     - the risky-label gate on `press` (Send, Delete, Buy, Pay ...);
+     - `tab_for` pins the URL: an id read from one page is refused once the tab has navigated;
+     - the site policy;
+     - ids go stale when the page changes.
+   - **Closing only tabs you opened.** `browser_close_tab` in compat refused a tab the session only took over: a tab adopted
+     with `browser_use_tab` or `browser_select_tab` could never be closed. Natively, `browser_select_tab` on any of the person's
+     tabs adopts it, and `browser_close_tab` then closes it (`tabs.rs:572-577`).
+   - **`expect_label`**, a precondition on `browser_click`, `browser_hover` and `browser_select_option`: nothing was done unless
+     the element's title or value matched. Native `expect` is a post-condition, checked after the action
+     (`tools.rs:1042-1046`). A press on an `eN` id has no label precondition. So a stale index within the same page URL (the
+     page re-rendered, the list re-ordered) is no longer guarded the way compat's check guarded it.
 
    See Needs a decision 1.
 2. **Batch form fill** (`browser_fill` with `snapshot_id` and `entries`): plan checked whole before any change, stop when the
    form's shape changes, radio by option name. Native fills one field per call, verified. See Needs a decision 2.
 3. **Steps that are not actions in `run_steps`**: reads, `wait`, `wait_for_state`, `browser_navigate`, `browser_select_option`.
    Native batches take actions only (`STEP_TOOLS`). Browser presses, typing, `set_value` and keys can go in a batch on the browser
-   app. A wait splits a batch in two around `wait_for`.
+   app. A wait splits a batch in two around `wait_for`. A batched browser flow that navigates or chooses select options now
+   takes several calls.
 4. **A plain timed `wait`** (sleep up to 30 s in the server). Use `wait_for` on the change itself.
 5. **`state_query` on `return_state`.** Use `state_mode: delta`, or read_tree with `query` afterwards.
 6. **`type_text` with `element_id`.** Use `perform` `focus`, then `type_text`.
@@ -117,12 +134,19 @@ I read each compat arm. Every mapping holds, with the notes below.
 
 ## Needs a decision
 
-1. **Compat's stricter browser guards** (Dropped 1). These are not capabilities. They are protections that were in compat and
-   that native designed differently. The spec drops them only implicitly. Options: drop them (as listed), or port some of them,
-   for example `expect_label` on native `press`, `browser_hover` and `browser_select_option`, or "close only tabs you opened".
-   Porting changes native schemas. That means a snapshot and docs regeneration, and a size-guard update.
+1. **Compat's stricter browser guards** (Dropped 1). This is the biggest behavioural loosening of this change. With no tab
+   chosen, native sends reads, keys and every id-addressed action (`press`, `set_value` / `browser_fill`, `append_text`,
+   `perform`, `hover`) to the person's live active tab. Natively an agent can also close a tab the person had open, once it has
+   selected that tab. And a press on an `eN` id has no label precondition: native `expect` is checked after the action. These
+   are protections, not capabilities, and the spec drops them only implicitly. Options:
+   - drop them, as listed;
+   - port some of them: require the session's own current tab for id-addressed actions and keys; close only tabs the session
+     opened; a pre-action `expect_label` on `press`, `browser_hover` and `browser_select_option`.
+
+   Porting changes native behaviour and maybe schemas. That means a snapshot and docs regeneration, and a size-guard update.
 2. **Batch form fill** (Dropped 2). Every field can still be filled, one call each. What goes is the check of the whole form
-   before the first change, and the stop when the form changes partway. The deskhand-mcp server instructions push this
-   workflow. Options: drop it; add `entries` to native `browser_fill`; or allow `browser_fill` and `browser_select_option` as
+   before the first change, and the stop when the form changes partway. The `snapshot_id` and `frame_id` arguments disappear.
+   Native `browser_fill` fills one verified field per call. It has no whole-form check first and does not stop when the form
+   changes. The deskhand-mcp server instructions push this workflow. Options: drop it; add `entries` to native `browser_fill`; or allow `browser_fill` and `browser_select_option` as
    `run_steps` steps. The last option gives "all checked first" but not the stop on a changed form.
 3. **Optional: `wait_for` as a `run_steps` step** (Dropped 3). This is a convenience, not a capability.
