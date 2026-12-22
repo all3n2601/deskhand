@@ -19,7 +19,9 @@ function targetFor(platform, arch) {
   return { key: t.key };
 }
 
-const VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$/;
+// X.Y.Z with an optional pre-release (1.2.3-rc.1); the same pattern as scripts/check-versions.mjs and
+// scripts/release-macos.sh.
+const VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
 /** The zip asset's name, as scripts/release-macos.sh writes it. The version is held to a plain pattern. */
 function assetName(version, key) {

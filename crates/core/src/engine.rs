@@ -405,7 +405,11 @@ impl<P: Platform> Engine<P> {
     /// the caller gave it and nothing else, and must not block.
     pub fn with_activity(mut self, hook: ActivityHook) -> Self { self.activity = Some(hook); self }
     fn activity_begin(&self, app: &str) { if let Some(h) = &self.activity { h(Activity::Begin(app)); } }
-    fn activity_end<T>(&self, app: &str, r: &Result<T, ErrorCode>) { if let Some(h) = &self.activity { h(Activity::End(app, r.as_ref().err().copied())); } }
+    fn activity_end<T>(&mut self, app: &str, r: &Result<T, ErrorCode>) {
+        // R6.6: an `unavailable` the backend can explain (a browser extension that is reconnecting) says why, unless something already did
+        if matches!(r, Err(ErrorCode::Unavailable)) && self.last_detail.is_none() { self.last_detail = self.platform.unavailable_detail(app); }
+        if let Some(h) = &self.activity { h(Activity::End(app, r.as_ref().err().copied())); }
+    }
     fn activity_pointer(&self, app: &str, action: &Action) {
         let (Some(h), Action::Pointer(p)) = (&self.activity, action) else { return };
         for (x, y, kind) in PointerKind::points_of(p) { h(Activity::Pointer { app, x, y, kind }); }

@@ -10,7 +10,7 @@ All crates in the workspace share one version and are released together (lockste
 
 The CLI is part of the contract: a command or flag that is removed or changes meaning is breaking; a new command or flag is a minor change.
 
-**Release steps** (see also [releasing.md](releasing.md)): one commit `chore(release): X.Y.Z` that sets the version in every crate and the `npm/` package, moves the `[Unreleased]` changelog entries under a new `## [X.Y.Z] - date` heading, then tag `vX.Y.Z`. The tag starts the signing workflow.
+**Release steps** (see also [releasing.md](releasing.md)): one commit `chore(release): X.Y.Z` that sets the version in every crate, both extension manifests and the `npm/` package (`node scripts/check-versions.mjs` checks they agree; CI and the release workflow run it), moves the `[Unreleased]` changelog entries under a new `## [X.Y.Z] - date` heading, then tag `vX.Y.Z`. The tag starts the signing workflow.
 
 **Plan for one version field (not done yet).** The 14 crate versions can become a single `[workspace.package] version` with `version.workspace = true` in each crate. It was left as is because `scripts/release-macos.sh` reads the version from `crates/cli/Cargo.toml` with a strict `sed` pattern (a deliberate input check in the signing job), so the move has to change that script and the workflow's checks in the same PR, with the signing path tested by someone holding the certificate. The first tagged release is expected to be `0.1.0`, set in the release commit above.
 

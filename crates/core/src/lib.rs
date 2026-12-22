@@ -364,6 +364,9 @@ pub trait Platform {
     // ---- end wave2/browser ----
     /// Permission and environment checks for `deskhand doctor`.
     fn diagnostics(&self) -> Vec<Check> { vec![] }
+    /// Why a call about `app` just failed `unavailable`, when the backend knows more than the code says (R6.6: a
+    /// browser extension that stopped answering and is reconnecting). Default: nothing more to say.
+    fn unavailable_detail(&self, _app: &str) -> Option<String> { None }
     // --- app fingerprints: begin
     /// Whether the app ships the Electron framework (so its accessibility tree needs the opt-in). Asked once
     /// per app per process, for the hint on its first read. Default: not known, so no.

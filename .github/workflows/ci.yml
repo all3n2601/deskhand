@@ -1,5 +1,33 @@
 name: ci
-on: [push, pull_request]
+# Pull requests are tested as the merge result; main is tested after every merge. A branch push without a
+# pull request is not run twice (it used to be, once as a push and once as the pull request); run it by hand
+# with workflow_dispatch if it needs a run before its pull request exists. A pushed v* tag is tested too, so a
+# tag on a commit that never went through main still gets tests and clippy (release.yml runs beside it; the
+# two workflows share no concurrency group and neither waits for the other).
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+# Read-only token for every job: nothing here writes to the repository, and checkouts do not keep it.
+permissions:
+  contents: read
+
+# A new push to a pull request cancels its older run; runs on main always finish.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Incremental artifacts are useless in a fresh checkout and make the cache bigger.
+  CARGO_INCREMENTAL: "0"
+
+# Every cargo command is --locked: Cargo.lock is reviewed (docs/releasing.md), so a build that would change
+# it fails instead of resolving new versions. The Rust cache (registry and target, keyed by Cargo.lock and the
+# compiler) is saved only from main; pull requests restore it and never write to it.
 jobs:
   test:
     strategy:
@@ -7,8 +35,48 @@ jobs:
         os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - run: cargo test --workspace
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # On Linux, Node 22 (global WebSocket) and the runner's Chrome let the extension page-agent test and the
+      # trace-viewer test run for real inside cargo test instead of skipping; elsewhere they skip and say so.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: runner.os == 'Linux'
+        with:
+          node-version: "22"
+      - name: Use the runner's Chrome for the browser tests (from here on a skip is a failure)
+        if: runner.os == 'Linux'
+        run: |
+          chrome="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)"
+          if [ -z "$chrome" ]; then echo "::error::no Chrome or Chromium on this runner"; exit 1; fi
+          "$chrome" --version
+          echo "DESKHAND_CHROMIUM=$chrome" >> "$GITHUB_ENV"
+          echo "DESKHAND_REQUIRE_CHROMIUM=1" >> "$GITHUB_ENV"
+      - run: cargo test --workspace --locked
+      # cargo test already compares docs/tools.md and the tool-list snapshots; this regenerates them and shows
+      # the diff (and any new snapshot file nobody committed) so the fix is in the log. It runs after a failed
+      # cargo test too (a stale snapshot is exactly what fails it), and fails the job itself when anything
+      # differs or the regeneration does not run.
+      - name: Generated tool reference and snapshots are committed
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          regen=0
+          UPDATE_SNAPSHOTS=1 cargo test --locked -p deskhand-mcp --test tool_docs --test parity || regen=$?
+          changed="$(git status --porcelain -- docs/tools.md crates/mcp/tests/snapshots)"
+          if [ -n "$changed" ]; then
+            echo "$changed"
+            git --no-pager diff -- docs/tools.md crates/mcp/tests/snapshots
+            echo "::error::docs/tools.md or crates/mcp/tests/snapshots is out of date: run UPDATE_SNAPSHOTS=1 cargo test -p deskhand-mcp and commit the result"
+            exit 1
+          fi
+          if [ "$regen" -ne 0 ]; then
+            echo "::error::regenerating docs/tools.md and the snapshots failed (exit $regen), so they could not be compared"
+            exit "$regen"
+          fi
+          echo "docs/tools.md and crates/mcp/tests/snapshots are current"
 
   # Warnings are errors, on each OS (each compiles different code).
   clippy:
@@ -17,19 +85,29 @@ jobs:
         os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   # The real AT-SPI backend, against a real GTK app on a virtual display.
   linux-atspi:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install the accessibility stack and a GTK3 test app runtime
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends at-spi2-core dbus-x11 xvfb x11-utils openbox python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 libatk-adaptor
-      - run: cargo build -p deskhand-cli
+      - run: cargo build -p deskhand-cli --locked
       - name: Drive the GTK fixture through the deskhand CLI
         run: dbus-run-session -- xvfb-run -a sh ci/linux-atspi-test.sh
 
@@ -37,8 +115,13 @@ jobs:
   windows-uia:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - run: cargo build -p deskhand-cli
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build -p deskhand-cli --locked
       - name: Drive the WinForms fixture through the deskhand CLI
         run: powershell -NoProfile -ExecutionPolicy Bypass -File ci/windows-uia-test.ps1
 
@@ -51,15 +134,21 @@ jobs:
         python-version: ["3.9", "3.13"]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python-version }}
       - name: Unit tests
         working-directory: sdk/python
         run: python -m unittest discover -s tests -t . -p "test_*.py" -v
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: matrix.python-version == '3.13'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build the daemon
         if: matrix.python-version == '3.13'
-        run: cargo build -p deskhand-cli
+        run: cargo build -p deskhand-cli --locked
       - name: Integration test against the fake backend
         if: matrix.python-version == '3.13'
         working-directory: sdk/python
@@ -74,6 +163,8 @@ jobs:
         node-version: ["18", "22"]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ matrix.node-version }}
@@ -86,10 +177,126 @@ jobs:
       - name: Unit tests
         working-directory: sdk/typescript
         run: node --test test/*.test.mjs
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: matrix.node-version == '22'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build the daemon
         if: matrix.node-version == '22'
-        run: cargo build -p deskhand-cli
+        run: cargo build -p deskhand-cli --locked
       - name: Integration test against the fake backend
         if: matrix.node-version == '22'
         working-directory: sdk/typescript
         run: node --test test/integration.mjs
+
+  # The extension's own tests, run directly with Node (no Rust build): the id check, the service worker
+  # against a fake browser, and the page agent in the runner's real headless Chrome. run.mjs exits 77 when it
+  # finds no Chromium; this job provides one, so here a skip is reported and fails the job.
+  extension:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Use the runner's Chrome for the browser tests (from here on a skip is a failure)
+        run: |
+          chrome="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)"
+          if [ -z "$chrome" ]; then echo "::error::no Chrome or Chromium on this runner"; exit 1; fi
+          "$chrome" --version
+          echo "DESKHAND_CHROMIUM=$chrome" >> "$GITHUB_ENV"
+          echo "DESKHAND_REQUIRE_CHROMIUM=1" >> "$GITHUB_ENV"
+      - name: Extension ids match crates/browser/src/install.rs
+        run: node extension/test/id.mjs
+      - name: Service worker against a fake browser
+        run: node extension/test/background.mjs
+      - name: Page agent in a real headless Chrome
+        run: |
+          set +e
+          node extension/test/run.mjs
+          code=$?
+          set -e
+          case "$code" in
+            0) echo "run.mjs: PASSED in $DESKHAND_CHROMIUM" ;;
+            77) echo "::error::run.mjs SKIPPED (exit 77), but this job provides Node 22 and Chrome: treated as a failure"; exit 1 ;;
+            *) echo "::error::run.mjs FAILED (exit $code)"; exit "$code" ;;
+          esac
+      - name: Not run here
+        run: |
+          echo "extension/test/firefox.mjs: NOT RUN in CI. It needs a Firefox-family browser, the macOS native-messaging host directory and a built daemon (see its header); run it by hand."
+          echo "extension/test/viewer.mjs: runs inside cargo test (crates/trace/tests/viewer_browser.rs) on the Linux leg of the test job, where a skip also fails."
+
+  # The npm launcher (npm/, unpublished) and the release scripts' tests: Node only, no network, no
+  # dependencies, on the oldest and newest Node the launcher supports.
+  node-scripts:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        node-version: ["18", "22"]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: npm launcher tests
+        working-directory: npm
+        run: npm test
+      - name: Release script tests (scripts/test)
+        run: node --test scripts/test/*.test.mjs
+
+  # Both extensions built with extension/build.sh and zipped (manifest.json at the root, the layout the
+  # browser stores take), after checking that every version in the tree is the workspace version.
+  package-extension:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Every version matches the workspace version (crates, extension manifests, npm)
+        run: node scripts/check-versions.mjs
+      - name: Build and zip the Chrome and Firefox extensions
+        run: |
+          version="$(node -p 'require("./extension/manifest.chrome.json").version')"
+          mkdir -p dist/extension
+          for target in chrome firefox; do
+            # build.sh prints the unpacked directory, then "<zip>  sha256:<hash>"; it writes a deterministic <dir>.zip itself.
+            dir="$(sh extension/build.sh "$target" "$PWD/dist/extension/$target" | head -n 1)"
+            test -f "$dir/manifest.json"
+            zip_path="$PWD/dist/extension/deskhand-extension-$target-$version.zip"
+            mv "$dir.zip" "$zip_path"
+            unzip -l "$zip_path"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: deskhand-extension
+          path: dist/extension/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  # Dependency audit with cargo-deny (deny.toml): RustSec advisories, licences, banned and duplicate crates,
+  # and sources. Non-blocking for now: the cargo-deny step may fail without failing the job, and a finding
+  # shows as a warning annotation on the run (and in the step's log), so the job stays green but the finding
+  # is visible. Make it blocking (drop the step's continue-on-error and the warning step) once it has stayed
+  # clean for a while.
+  audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - id: deny
+        continue-on-error: true
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+          arguments: --all-features
+      - name: Report cargo-deny findings
+        if: steps.deny.outcome == 'failure'
+        run: echo "::warning::cargo-deny reported findings (non-blocking); see the cargo-deny step's log"
