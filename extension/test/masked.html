@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>masked date fixture</title>
+<style>body { font: 14px system-ui, sans-serif; margin: 24px; } label { display: block; margin-top: 12px; } pre { background: #eee; padding: 8px; }</style>
+</head>
+<body>
+<h1>Start date</h1>
+<p>Fixture for real typing (R6.8): date fields driven by key presses, as job sites build them, and the browser's own date inputs.</p>
+<form id="f" onsubmit="return false">
+  <label for="start">Start date (MM/DD/YYYY)</label>
+  <input id="start" type="text" inputmode="numeric" placeholder="MM/DD/YYYY" autocomplete="off">
+  <input id="start_iso" name="start" type="hidden">
+  <label for="end">End date (MM/DD/YYYY)</label>
+  <input id="end" type="text" inputmode="numeric" placeholder="MM/DD/YYYY" autocomplete="off">
+  <input id="end_iso" name="end" type="hidden">
+  <label for="born">Date of birth</label>
+  <input id="born" name="born" type="date">
+  <label for="at">Interview time</label>
+  <input id="at" name="at" type="time">
+  <label for="when">Meeting</label>
+  <input id="when" name="when" type="datetime-local">
+  <label for="mon">Start month</label>
+  <input id="mon" name="mon" type="month">
+  <label for="wk">Week</label>
+  <input id="wk" name="wk" type="week">
+  <label for="exp">Card expiry</label>
+  <input id="exp" name="exp" type="month" autocomplete="cc-exp">
+  <label for="note">Note</label>
+  <input id="note" name="note" type="text" value="hello">
+  <label for="pin">PIN</label>
+  <input id="pin" name="pin" type="text" inputmode="numeric">
+  <button id="save" type="submit">Save</button>
+</form>
+<p id="sends">The form sends: start= end=</p>
+<pre id="log"></pre>
+<script>
+window.log = [];
+const note = (s) => { window.log.push(s); document.getElementById("log").textContent = window.log.slice(-12).join("\n"); };
+
+// A date mask like the ones job-application sites use: it builds its value from key presses only. Digits typed are kept
+// in the mask's own buffer and shown as MM/DD/YYYY; Backspace takes the last one off; every other key that would type is
+// swallowed. What the form sends is the hidden ISO field the mask writes, never what the text box shows.
+//  - "start" is the quiet kind: an edit that did not come from a key is left on screen, so it looks filled, but the mask
+//    holds nothing and puts its own value back when the field loses focus.
+//  - "end" is the strict kind: any edit that did not come from a key is put back at once.
+const sends = () => { document.getElementById("sends").textContent = `The form sends: start=${document.getElementById("start_iso").value} end=${document.getElementById("end_iso").value}`; };
+function mask(id, strict) {
+  const el = document.getElementById(id);
+  const iso = document.getElementById(id + "_iso");
+  let digits = "";
+  const show = () => {
+    const d = digits;
+    el.value = d.length > 4 ? `${d.slice(0, 2)}/${d.slice(2, 4)}/${d.slice(4)}` : d.length > 2 ? `${d.slice(0, 2)}/${d.slice(2)}` : d;
+    iso.value = d.length === 8 ? `${d.slice(4)}-${d.slice(0, 2)}-${d.slice(2, 4)}` : "";
+    sends();
+  };
+  el.addEventListener("keydown", (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (/^[0-9]$/.test(e.key)) { e.preventDefault(); if (digits.length < 8) digits += e.key; show(); note(`${id} key ${e.key} trusted=${e.isTrusted}`); }
+    else if (e.key === "Backspace") { e.preventDefault(); digits = digits.slice(0, -1); show(); }
+    else if (e.key.length === 1) e.preventDefault();
+  });
+  if (strict) el.addEventListener("input", () => { note(`${id} non-key edit put back`); show(); });
+  el.addEventListener("blur", show);
+  window[id + "Mask"] = () => digits;
+}
+mask("start", false);
+mask("end", true);
+
+for (const id of ["born", "at", "when", "mon", "wk"]) {
+  const el = document.getElementById(id);
+  for (const t of ["input", "change"]) el.addEventListener(t, (e) => note(`${id} ${t} ${el.value} trusted=${e.isTrusted}`));
+}
+</script>
+</body>
+</html>

@@ -291,25 +291,120 @@ fn working_tab(conn: &Conn, session: &str) -> Result<Tab, ErrorCode> {
 /// The page agent inserts it at the caret, tells the page it was an edit, and reads what the field holds afterwards. It
 /// refuses a password, a code, a card detail, a read-only field and a control that is not for text. Synthetic input: the
 /// page's handlers see an edit, but no key events, and a line break is only typed into a multi-line field.
+///
+/// With the extension's debugger switch on (and only in a tab the agent holds), a text field or text area is typed with real
+/// keys instead when the synthetic edit cannot fill it: when the field listens for keys itself (an input mask that builds a
+/// date or a phone number from key presses, which a synthetic edit can seem to fill while the mask holds nothing), and when
+/// the page cancelled or undid the synthetic edit, leaving the field as it was. Never after a synthetic edit that changed the
+/// field: the text would go in twice. The same fields are refused either way.
 fn type_text(conn: &Conn, session: &str, text: &str) -> Result<Outcome, ErrorCode> {
     if text.is_empty() || text.chars().count() > MAX_FILL_CHARS { return Err(ErrorCode::InvalidInput); }
     // never the person's own tab: with no tab the agent chose, whatever field the person has focused (a half-written
     // message) would take the text, and nothing here has judged that field. A key press has no such risk of leaving words.
     if conn.current_tab(session).is_none() { return Err(ErrorCode::NotFound); }
     let tab = working_tab(conn, session)?;
+    let real = real_typing(conn, &tab, text)?;
+    if real == Some(true) { return type_real(conn, &tab, text, "the field listens for keys itself"); }
     let r = conn.call(json!({"cmd": "type", "tab": tab.tab, "text": text, "expect_url": tab.url}))?;
+    let unchanged = str_of(&r, "before") == str_of(&r, "after");
     if r.get("cancelled").and_then(Value::as_bool) == Some(true) {
+        if r.get("changed").and_then(Value::as_bool) != Some(true) && real.is_some() {
+            return type_real(conn, &tab, text, "the page cancelled the synthetic edit");
+        }
         let msg = if r.get("changed").and_then(Value::as_bool) == Some(true) {
             "a page handler took over the edit and the field changed: read the field before typing again"
         } else {
-            "a page handler cancelled the edit: nothing was typed"
+            "a page handler cancelled the edit: nothing was typed. A field driven by key presses (an input mask) takes real keys: with the extension's debugger switch on, type_text types them"
         };
         return Ok(Outcome::new(msg.to_string(), false).with_diff(snippet(&str_of(&r, "before"), 200), snippet(&str_of(&r, "after"), 200)));
     }
     if r.get("verified").and_then(Value::as_bool) != Some(true) {
+        if unchanged && real.is_some() { return type_real(conn, &tab, text, "the page did not keep the synthetic edit"); }
         return Err(ErrorCode::VerifyFailed);
     }
     Ok(Outcome::new(format!("typed {} characters at the caret; verified", text.chars().count()), true).with_diff(snippet(&str_of(&r, "before"), 200), snippet(&str_of(&r, "after"), 200)))
+}
+
+/// Real typing goes to the extension in pieces this long (each piece is one answer, well inside the bridge's wait), and no
+/// longer than this in all: a field a mask drives holds a date or a number, not a page of text.
+const REAL_PIECE: usize = 32;
+const MAX_REAL_CHARS: usize = 2000;
+
+/// Whether this text could go into the focused field as real keys: `None` when it cannot (the switch is off, the browser has no
+/// debugger, a rich editor, a field the synthetic path refuses anyway, too long), `Some(key_driven)` when it can, with whether
+/// the field listens for keys itself. Nothing is typed. A dialog that is open stops it all.
+fn real_typing(conn: &Conn, tab: &Tab, text: &str) -> Result<Option<bool>, ErrorCode> {
+    if text.chars().count() > MAX_REAL_CHARS { return Ok(None); }
+    let state = match conn.call(json!({"cmd": "page_state", "tab": tab.tab})) {
+        Ok(s) => s,
+        Err(ErrorCode::Unsupported | ErrorCode::NotFound | ErrorCode::PermissionDenied) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if state.get("debugger").and_then(Value::as_bool) != Some(true) { return Ok(None); }
+    if state.get("dialog").is_some_and(|d| d.is_object()) { return Err(ErrorCode::Conflict); }
+    match conn.call(json!({"cmd": "type_probe", "tab": tab.tab, "text": text, "expect_url": tab.url})) {
+        Ok(p) if p.get("real").and_then(Value::as_bool) == Some(true) => Ok(Some(p.get("key_driven").and_then(Value::as_bool) == Some(true))),
+        Ok(_) => Ok(None),
+        // the synthetic path refuses the same field with its own answer, and a debugger that would not attach leaves it to that path
+        Err(ErrorCode::Unsupported | ErrorCode::NotFound | ErrorCode::PermissionDenied | ErrorCode::InvalidInput | ErrorCode::Unavailable) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Type the text as a person's keys, piece by piece, and say what the field holds afterwards. A line break is one character,
+/// as the page agent counts it (`\r\n` and `\r` are `\n`), so a piece never splits one.
+fn type_real(conn: &Conn, tab: &Tab, text: &str, why: &str) -> Result<Outcome, ErrorCode> {
+    let text = &text.replace("\r\n", "\n").replace('\r', "\n");
+    let chars: Vec<char> = text.chars().collect();
+    let mut typed = 0;
+    let mut last = Value::Null;
+    for (i, piece) in chars.chunks(REAL_PIECE).enumerate() {
+        let mut cmd = json!({"cmd": "trusted_type", "tab": tab.tab, "text": piece.iter().collect::<String>(), "expect_url": tab.url});
+        if i == 0 { cmd["first"] = json!(true); cmd["all"] = json!(text); }
+        let r = conn.call(cmd)?;
+        typed += r.get("typed").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let stop = r.get("stopped").is_some_and(|x| !x.is_null()) || r.get("dialog").and_then(Value::as_bool) == Some(true);
+        last = r;
+        if stop { break; }
+    }
+    Ok(real_outcome(chars.len(), typed, &last, why))
+}
+
+/// What real typing did, from the extension's last answer: verified only when the field holds what was typed (or the same
+/// letters and digits, which a mask lays out its own way: 01152024 as 01/15/2024). Anything else says `verify_failed` and
+/// shows what the field holds; a field that became a secret is never shown.
+fn real_outcome(total: usize, typed: usize, r: &Value, why: &str) -> Outcome {
+    let via = "real keys";
+    if r.get("dialog").and_then(Value::as_bool) == Some(true) {
+        return Outcome::new(format!("typed {typed} of {total} characters as real keys, and the page opened a dialog: read it (browser_dialog) and answer it before anything else"), false).with_delivery(via);
+    }
+    if r.get("secret").and_then(Value::as_bool) == Some(true) {
+        return Outcome::new(format!("verify_failed: typed {typed} of {total} characters as real keys; the field is now a secret field, so it is not read"), false).with_delivery(via);
+    }
+    let stopped = r.get("stopped").and_then(Value::as_str);
+    if r.get("gone").and_then(Value::as_bool) == Some(true) || r.get("after").and_then(Value::as_str).is_none() {
+        return Outcome::new(format!("verify_failed: typed {typed} of {total} characters as real keys; the field is no longer in the page, so it could not be read back"), false).with_delivery(via);
+    }
+    let (before, after, want) = (str_of(r, "before"), str_of(r, "after"), str_of(r, "want"));
+    let diff = |o: Outcome| o.with_delivery(via).with_diff(snippet(&before, 200), snippet(&after, 200));
+    if let Some(reason) = stopped {
+        let what = match reason {
+            "moved" => "focus left the field, so the rest was not typed (nothing goes to another field)",
+            "refused" => "the field became read-only or a secret field, so the rest was not typed",
+            "gone" => "the page moved or the field went away, so the rest was not typed",
+            _ => "the browser stopped answering, so the rest was not typed",
+        };
+        return diff(Outcome::new(format!("verify_failed: typed {typed} of {total} characters as real keys; {what}. `after` is what the field holds"), false));
+    }
+    let letters = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    if after == want {
+        return diff(Outcome::new(format!("typed {total} characters as real keys ({why}); verified"), true));
+    }
+    if after != before && letters(&after) == letters(&want) {
+        return diff(Outcome::new(format!("typed {total} characters as real keys ({why}); the page laid them out its own way; verified"), true));
+    }
+    let what = if after == before { "the field did not change" } else { "the field does not hold what was typed" };
+    diff(Outcome::new(format!("verify_failed: typed {total} characters as real keys ({why}), but {what}. `after` is what it holds: read the field before typing again"), false))
 }
 
 /// Send a key press to the page of the working tab. The page sees keydown, keypress (for a key that
@@ -319,8 +414,8 @@ fn type_text(conn: &Conn, session: &str, text: &str) -> Result<Outcome, ErrorCod
 fn press_key(conn: &Conn, session: &str, spec: &str) -> Result<Outcome, ErrorCode> {
     let chord = parse_chord(spec).ok_or(ErrorCode::InvalidInput)?;
     let tab = working_tab(conn, session)?;
-    if let Some(name) = trusted_name(&chord) {
-        if let Some(out) = trusted_key(conn, &tab, name)? { return Ok(out); }
+    if let Some(key) = trusted_name(&chord) {
+        if let Some(out) = trusted_key(conn, &tab, key)? { return Ok(out); }
     }
     let k = dom_key(&chord);
     let r = conn.call(json!({"cmd": "key", "tab": tab.tab, "key": k.to_json(), "text_key": chord.types_text(), "expect_url": tab.url}))?;
@@ -333,23 +428,99 @@ fn press_key(conn: &Conn, session: &str, spec: &str) -> Result<Outcome, ErrorCod
     ))
 }
 
-/// The keys the browser's debugger can press as a person's (no modifiers).
-fn trusted_name(chord: &Chord) -> Option<&'static str> {
-    if chord.mods != Mods::default() { return None; }
-    match chord.key {
-        Key::Named(Named::Return) => Some("Enter"),
-        Key::Named(Named::Tab) => Some("Tab"),
-        Key::Named(Named::Escape) => Some("Escape"),
-        Key::Named(Named::Backspace) => Some("Backspace"),
-        _ => None,
+/// A key the browser's debugger can press as a person's: its DOM name, and shift held for the keys where shift selects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RealKey {
+    name: &'static str,
+    shift: bool,
+}
+
+impl RealKey {
+    fn label(&self) -> String { if self.shift { format!("shift+{}", self.name) } else { self.name.to_string() } }
+    /// Keys that move the caret (or the page) and do nothing else.
+    fn moves(&self) -> bool { matches!(self.name, "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Home" | "End" | "PageUp" | "PageDown") }
+}
+
+/// The keys the browser's debugger can press as a person's. No modifier but shift, and shift only with the arrows, Home and
+/// End, where it extends the selection: a chord with cmd, ctrl or alt is a shortcut (the browser's or the page's) and
+/// shift+Tab, shift+Enter and the like change what Tab and Enter do, so those stay synthetic.
+fn trusted_name(chord: &Chord) -> Option<RealKey> {
+    let Mods { cmd, ctrl, alt, shift } = chord.mods;
+    if cmd || ctrl || alt { return None; }
+    let name = match chord.key {
+        Key::Named(Named::Return) => "Enter",
+        Key::Named(Named::Tab) => "Tab",
+        Key::Named(Named::Escape) => "Escape",
+        Key::Named(Named::Backspace) => "Backspace",
+        Key::Named(Named::Delete) => "Delete",
+        Key::Named(Named::Left) => "ArrowLeft",
+        Key::Named(Named::Right) => "ArrowRight",
+        Key::Named(Named::Up) => "ArrowUp",
+        Key::Named(Named::Down) => "ArrowDown",
+        Key::Named(Named::Home) => "Home",
+        Key::Named(Named::End) => "End",
+        Key::Named(Named::PageUp) => "PageUp",
+        Key::Named(Named::PageDown) => "PageDown",
+        _ => return None,
+    };
+    if shift && !matches!(name, "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Home" | "End") { return None; }
+    Some(RealKey { name, shift })
+}
+
+/// What the page agent says a real key would land on (`key_probe`).
+#[derive(Debug, Default)]
+struct KeyProbe {
+    submit: String,
+    kind: String,
+    field: String,
+    secret: bool,
+    focused: bool,
+    select: bool,
+}
+
+impl KeyProbe {
+    fn of(v: &Value) -> Self {
+        let b = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
+        Self { submit: str_of(v, "submit"), kind: str_of(v, "kind"), field: str_of(v, "field_name"), secret: b("secret"), focused: b("focused"), select: b("select") }
     }
+}
+
+/// Whether a real key may be pressed where focus is, decided before anything is sent. Backspace and Delete need a focused
+/// field that is not a secret. Nothing goes into a frame (where it would land cannot be told). Up and Down are not sent to a
+/// native select (they change its choice, and on a Mac open its menu: browser_select_option says which). What Enter would do
+/// is only judged where it can be named: the control it presses (a focused button, link or widget, or the form's default
+/// button) and the field's own label. Where it cannot (inside a frame, in a text area or rich editor with no form button, on a
+/// control with no name) it is refused, and the agent presses the button it means with a click, which the engine judges like
+/// any press.
+fn judge_key(key: RealKey, p: &KeyProbe) -> Result<(), ErrorCode> {
+    let frame = p.kind == "frame";
+    match key.name {
+        "Backspace" | "Delete" if p.secret || !p.focused || frame => Err(ErrorCode::Unsupported),
+        "Tab" if frame => Err(ErrorCode::Unsupported),
+        "Enter" => {
+            let unknown = matches!(p.kind.as_str(), "frame" | "file") || (matches!(p.kind.as_str(), "button" | "multiline") && p.submit.is_empty());
+            if unknown { return Err(ErrorCode::Unsupported); }
+            if risky_label(&p.submit).is_some() || risky_label(&p.field).is_some() { return Err(ErrorCode::RiskyBlocked); }
+            Ok(())
+        }
+        _ if key.moves() && frame => Err(ErrorCode::Unsupported),
+        "ArrowUp" | "ArrowDown" if p.select => Err(ErrorCode::Unsupported),
+        _ => Ok(()),
+    }
+}
+
+/// Where the caret is after a key, as words: `caret at 3`, `selected 0 to 5`.
+fn caret_words(r: &Value) -> Option<String> {
+    let c = r.get("caret")?.as_array()?;
+    let (s, e) = (c.first()?.as_u64()?, c.get(1)?.as_u64()?);
+    Some(if s == e { format!("caret at {s}") } else { format!("selected {s} to {e}") })
 }
 
 /// A real key press, when the person has turned the debugger on and the tab is one the agent holds: `Ok(None)` means "not
 /// possible here", and the caller sends the synthetic one. Before an Enter the control it would press (the focused button or
 /// link, or the form's default button) is read and judged like any button the agent presses: one labelled Send, Delete, Buy...
 /// is refused, and what was judged is bound to what is pressed (the extension sends nothing if the page changed it).
-fn trusted_key(conn: &Conn, tab: &Tab, name: &str) -> Result<Option<Outcome>, ErrorCode> {
+fn trusted_key(conn: &Conn, tab: &Tab, key: RealKey) -> Result<Option<Outcome>, ErrorCode> {
     let state = match conn.call(json!({"cmd": "page_state", "tab": tab.tab})) {
         Ok(s) => s,
         Err(ErrorCode::Unsupported | ErrorCode::NotFound | ErrorCode::PermissionDenied) => return Ok(None),
@@ -357,28 +528,17 @@ fn trusted_key(conn: &Conn, tab: &Tab, name: &str) -> Result<Option<Outcome>, Er
     };
     if state.get("debugger").and_then(Value::as_bool) != Some(true) { return Ok(None); } // the switch is off: the synthetic key, as before
     if state.get("dialog").is_some_and(|d| d.is_object()) { return Err(ErrorCode::Conflict); } // a dialog is waiting: answer it first
-    let probe = conn.call(json!({"cmd": "key_probe", "tab": tab.tab, "expect_url": tab.url}))?;
-    let (submit, kind, field) = (str_of(&probe, "submit"), str_of(&probe, "kind"), str_of(&probe, "field_name"));
-    let secret = probe.get("secret").and_then(Value::as_bool) == Some(true);
-    let focused = probe.get("focused").and_then(Value::as_bool) == Some(true);
-    if name == "Backspace" && (secret || !focused || kind == "frame") { return Err(ErrorCode::Unsupported); }
-    if name == "Tab" && kind == "frame" { return Err(ErrorCode::Unsupported); } // focus is inside a frame: where Tab would go cannot be told
-    if name == "Enter" {
-        // What Enter would do is only judged where it can be named: the control it presses (a focused button, link or widget, or
-        // the form's default button) and the field's own label. Where it cannot (inside a frame, in a text area or rich editor with
-        // no form button, on a control with no name) it is refused, and the agent presses the button it means with a click, which
-        // the engine judges like any press.
-        let unknown = matches!(kind.as_str(), "frame" | "file") || (matches!(kind.as_str(), "button" | "multiline") && submit.is_empty());
-        if unknown { return Err(ErrorCode::Unsupported); }
-        if risky_label(&submit).is_some() || risky_label(&field).is_some() { return Err(ErrorCode::RiskyBlocked); }
-    }
+    let probe = KeyProbe::of(&conn.call(json!({"cmd": "key_probe", "tab": tab.tab, "expect_url": tab.url}))?);
+    judge_key(key, &probe)?;
+    let name = key.name;
     let mut cmd = json!({"cmd": "trusted_key", "tab": tab.tab, "key": name, "expect_url": tab.url});
-    if name == "Enter" { cmd["expect_submit"] = json!(submit); cmd["expect_kind"] = json!(kind); }
+    if key.shift { cmd["shift"] = json!(true); }
+    if name == "Enter" { cmd["expect_submit"] = json!(probe.submit); cmd["expect_kind"] = json!(probe.kind); }
     let r = conn.call(cmd)?;
     let target = snippet(&pagetext::clean(&str_of(&r, "target")), 80);
     let focused = if target.is_empty() { String::new() } else { format!(" (focused: {})", quote_title(&target)) };
-    let mut said = format!("pressed {name} as a real key{focused}");
-    if name == "Enter" && !submit.is_empty() { said.push_str(&format!("; it presses {}", quote_title(&snippet(&pagetext::clean(&submit), 60)))); }
+    let mut said = format!("pressed {} as a real key{focused}", key.label());
+    if name == "Enter" && !probe.submit.is_empty() { said.push_str(&format!("; it presses {}", quote_title(&snippet(&pagetext::clean(&probe.submit), 60)))); }
     if name == "Tab" {
         match r.get("moved").and_then(Value::as_bool) {
             Some(true) => said.push_str(&format!("; focus is now on {}", quote_title(&snippet(&pagetext::clean(&str_of(&r, "target")), 80)))),
@@ -386,6 +546,7 @@ fn trusted_key(conn: &Conn, tab: &Tab, name: &str) -> Result<Option<Outcome>, Er
             None => {}
         }
     }
+    if let Some(c) = caret_words(&r) { said.push_str(&format!("; {c}")); }
     if r.get("dialog").and_then(Value::as_bool) == Some(true) { said.push_str("; the page opened a dialog: read it (browser_dialog) and answer it before anything else"); }
     Ok(Some(Outcome::new(said, false)))
 }
@@ -839,5 +1000,105 @@ mod tests {
         assert_eq!(split_id("1").unwrap_err(), ErrorCode::Unsupported);
         assert_eq!(split_id("").unwrap_err(), ErrorCode::Unsupported);
         assert_eq!(split_id("a.b").unwrap_err(), ErrorCode::InvalidInput);
+    }
+
+    fn real(spec: &str) -> Option<(&'static str, bool)> { trusted_name(&parse_chord(spec).unwrap()).map(|k| (k.name, k.shift)) }
+
+    #[test]
+    fn the_real_key_table_names_each_key_as_the_page_does() {
+        for (spec, name) in [("Return", "Enter"), ("Enter", "Enter"), ("Tab", "Tab"), ("Escape", "Escape"), ("Backspace", "Backspace"), ("Delete", "Delete"),
+            ("Left", "ArrowLeft"), ("Right", "ArrowRight"), ("Up", "ArrowUp"), ("Down", "ArrowDown"), ("ArrowDown", "ArrowDown"),
+            ("Home", "Home"), ("End", "End"), ("PageUp", "PageUp"), ("PageDown", "PageDown")] {
+            assert_eq!(real(spec), Some((name, false)), "{spec}");
+        }
+        // characters, Space and the F keys are never real keys here: text goes through type_text
+        for spec in ["a", "Space", "F5", "plus"] { assert_eq!(real(spec), None, "{spec}"); }
+    }
+
+    #[test]
+    fn shift_is_real_only_where_it_selects_and_no_other_modifier_ever_is() {
+        for (spec, name) in [("shift+Left", "ArrowLeft"), ("shift+Right", "ArrowRight"), ("shift+Up", "ArrowUp"), ("shift+Down", "ArrowDown"), ("shift+Home", "Home"), ("shift+End", "End")] {
+            assert_eq!(real(spec), Some((name, true)), "{spec}");
+        }
+        // shift changes what these do (shift+Tab goes back, shift+Enter is a line break in a chat box): they stay synthetic
+        for spec in ["shift+Tab", "shift+Enter", "shift+Backspace", "shift+Delete", "shift+PageUp", "shift+Escape"] { assert_eq!(real(spec), None, "{spec}"); }
+        for spec in ["cmd+Left", "ctrl+Home", "alt+Right", "cmd+shift+Left", "ctrl+Return", "alt+Backspace", "cmd+a"] { assert_eq!(real(spec), None, "{spec}"); }
+        assert_eq!(trusted_name(&parse_chord("shift+Left").unwrap()).unwrap().label(), "shift+ArrowLeft");
+    }
+
+    fn probe(v: Value) -> KeyProbe {
+        let mut base = json!({"target": "AXTextField Name", "secret": false, "submit": "Save", "focused": true, "kind": "field", "field_name": "Name", "select": false});
+        for (k, x) in v.as_object().unwrap() { base[k] = x.clone(); }
+        KeyProbe::of(&base)
+    }
+    fn key(spec: &str) -> RealKey { trusted_name(&parse_chord(spec).unwrap()).unwrap() }
+
+    #[test]
+    fn delete_like_backspace_needs_a_focused_field_that_is_not_a_secret() {
+        for k in ["Backspace", "Delete"] {
+            assert_eq!(judge_key(key(k), &probe(json!({}))), Ok(()), "{k}");
+            assert_eq!(judge_key(key(k), &probe(json!({"secret": true}))), Err(ErrorCode::Unsupported), "{k} in a password field");
+            assert_eq!(judge_key(key(k), &probe(json!({"focused": false, "kind": "none"}))), Err(ErrorCode::Unsupported), "{k} with nothing focused");
+            assert_eq!(judge_key(key(k), &probe(json!({"kind": "frame"}))), Err(ErrorCode::Unsupported), "{k} inside a frame");
+        }
+    }
+
+    #[test]
+    fn caret_keys_go_anywhere_but_into_a_frame_and_up_down_never_change_a_select() {
+        for k in ["Left", "Right", "Up", "Down", "Home", "End", "PageUp", "PageDown", "shift+Left", "shift+End"] {
+            assert_eq!(judge_key(key(k), &probe(json!({}))), Ok(()), "{k} in a field");
+            assert_eq!(judge_key(key(k), &probe(json!({"secret": true}))), Ok(()), "{k} moves the caret in a password field and reads nothing");
+            assert_eq!(judge_key(key(k), &probe(json!({"focused": false, "kind": "none"}))), Ok(()), "{k} with nothing focused scrolls the page");
+            assert_eq!(judge_key(key(k), &probe(json!({"kind": "frame"}))), Err(ErrorCode::Unsupported), "{k} inside a frame");
+        }
+        for k in ["Up", "Down", "shift+Down"] { assert_eq!(judge_key(key(k), &probe(json!({"select": true}))), Err(ErrorCode::Unsupported), "{k} on a select"); }
+        for k in ["Left", "Right", "Home", "End", "PageDown"] { assert_eq!(judge_key(key(k), &probe(json!({"select": true}))), Ok(()), "{k} on a select"); }
+    }
+
+    #[test]
+    fn enter_is_still_judged_by_what_it_presses() {
+        assert_eq!(judge_key(key("Enter"), &probe(json!({}))), Ok(()));
+        assert_eq!(judge_key(key("Enter"), &probe(json!({"submit": "Delete account"}))), Err(ErrorCode::RiskyBlocked));
+        assert_eq!(judge_key(key("Enter"), &probe(json!({"submit": "", "field_name": "Send a message"}))), Err(ErrorCode::RiskyBlocked));
+        assert_eq!(judge_key(key("Enter"), &probe(json!({"kind": "multiline", "submit": ""}))), Err(ErrorCode::Unsupported));
+        assert_eq!(judge_key(key("Enter"), &probe(json!({"kind": "file"}))), Err(ErrorCode::Unsupported));
+        assert_eq!(judge_key(key("Tab"), &probe(json!({"kind": "frame"}))), Err(ErrorCode::Unsupported));
+        assert_eq!(judge_key(key("Escape"), &probe(json!({"kind": "frame", "submit": "Delete"}))), Ok(()), "Escape presses nothing");
+    }
+
+    #[test]
+    fn the_caret_is_said_in_words() {
+        assert_eq!(caret_words(&json!({"caret": [3, 3]})).as_deref(), Some("caret at 3"));
+        assert_eq!(caret_words(&json!({"caret": [0, 5]})).as_deref(), Some("selected 0 to 5"));
+        assert_eq!(caret_words(&json!({"target": "x"})), None);
+    }
+
+    #[test]
+    fn real_typing_is_verified_only_when_the_field_holds_what_was_typed() {
+        let o = real_outcome(8, 8, &json!({"typed": 8, "before": "", "after": "01152024", "want": "01152024"}), "the field listens for keys itself");
+        assert!(o.verified && o.summary.contains("typed 8 characters as real keys") && o.delivery.as_deref() == Some("real keys"), "{o:?}");
+        // a mask lays the digits out its own way: the same letters and digits is what was typed
+        let o = real_outcome(8, 8, &json!({"typed": 8, "before": "", "after": "01/15/2024", "want": "01152024"}), "x");
+        assert!(o.verified && o.summary.contains("its own way") && o.after.as_deref() == Some("01/15/2024"), "{o:?}");
+        // nothing took: verify_failed, and what the field holds is shown
+        let o = real_outcome(8, 8, &json!({"typed": 8, "before": "MM/DD/YYYY", "after": "MM/DD/YYYY", "want": "MM/DD/YYYY01152024"}), "x");
+        assert!(!o.verified && o.summary.starts_with("verify_failed") && o.summary.contains("did not change") && o.after.as_deref() == Some("MM/DD/YYYY"), "{o:?}");
+        // something else took (a limit cut it short, the page rewrote it)
+        let o = real_outcome(10, 10, &json!({"typed": 10, "before": "", "after": "0115", "want": "0115202499"}), "x");
+        assert!(!o.verified && o.summary.starts_with("verify_failed") && o.summary.contains("does not hold what was typed"), "{o:?}");
+        let o = real_outcome(3, 3, &json!({"typed": 3, "before": "", "after": "abd", "want": "abc"}), "x");
+        assert!(!o.verified, "the same length is not the same text: {o:?}");
+    }
+
+    #[test]
+    fn real_typing_that_stopped_says_where_and_never_shows_a_secret() {
+        let o = real_outcome(8, 3, &json!({"typed": 3, "stopped": "moved", "before": "", "after": "011", "want": "01152024"}), "x");
+        assert!(!o.verified && o.summary.contains("3 of 8") && o.summary.contains("focus left the field"), "{o:?}");
+        let o = real_outcome(8, 3, &json!({"typed": 3, "stopped": "refused", "secret": true}), "x");
+        assert!(!o.verified && o.summary.contains("secret") && o.before.is_none() && o.after.is_none(), "{o:?}");
+        let o = real_outcome(8, 2, &json!({"typed": 2, "stopped": "dialog", "dialog": true}), "x");
+        assert!(!o.verified && o.summary.contains("dialog"), "{o:?}");
+        let o = real_outcome(8, 2, &json!({"typed": 2, "stopped": "gone", "gone": true}), "x");
+        assert!(!o.verified && o.summary.contains("no longer in the page"), "{o:?}");
     }
 }

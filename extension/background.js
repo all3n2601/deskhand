@@ -329,7 +329,60 @@ const KEYS = {
   Tab: { key: "Tab", code: "Tab", vk: 9 },
   Escape: { key: "Escape", code: "Escape", vk: 27 },
   Backspace: { key: "Backspace", code: "Backspace", vk: 8 },
+  Delete: { key: "Delete", code: "Delete", vk: 46 },
+  ArrowLeft: { key: "ArrowLeft", code: "ArrowLeft", vk: 37 },
+  ArrowUp: { key: "ArrowUp", code: "ArrowUp", vk: 38 },
+  ArrowRight: { key: "ArrowRight", code: "ArrowRight", vk: 39 },
+  ArrowDown: { key: "ArrowDown", code: "ArrowDown", vk: 40 },
+  Home: { key: "Home", code: "Home", vk: 36 },
+  End: { key: "End", code: "End", vk: 35 },
+  PageUp: { key: "PageUp", code: "PageUp", vk: 33 },
+  PageDown: { key: "PageDown", code: "PageDown", vk: 34 },
 };
+// The keys shift may go with: it extends the selection, and does nothing else a page could read as a shortcut.
+const SHIFTABLE = new Set(["ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown", "Home", "End"]);
+// The keys that move the caret or delete next to it: the answer says where the caret is afterwards.
+const CARET_KEYS = new Set([...SHIFTABLE, "PageUp", "PageDown", "Backspace", "Delete"]);
+const SHIFT = 8; // Input.dispatchKeyEvent's modifier bit
+
+// On macOS, Chrome does what a key does in a text field through an editing command that the system's key bindings name;
+// a key sent through the debugger carries none unless it is given, so it is given here (the names are the system's,
+// without the colon). Home and End in a text field move to the start and end of the line, as on Windows and Linux
+// (a Mac keyboard's Home scrolls instead): elsewhere they scroll the page, as there.
+const IS_MAC = /Mac/i.test(globalThis.navigator?.platform ?? "") || /Mac OS X|Macintosh/.test(globalThis.navigator?.userAgent ?? "");
+function macCommands(name, shift, editable) {
+  const pair = {
+    ArrowLeft: ["moveLeft", "moveLeftAndModifySelection"],
+    ArrowRight: ["moveRight", "moveRightAndModifySelection"],
+    ArrowUp: ["moveUp", "moveUpAndModifySelection"],
+    ArrowDown: ["moveDown", "moveDownAndModifySelection"],
+    Home: editable ? ["moveToBeginningOfLine", "moveToBeginningOfLineAndModifySelection"] : ["scrollToBeginningOfDocument", "moveToBeginningOfDocumentAndModifySelection"],
+    End: editable ? ["moveToEndOfLine", "moveToEndOfLineAndModifySelection"] : ["scrollToEndOfDocument", "moveToEndOfDocumentAndModifySelection"],
+    PageUp: ["scrollPageUp", "pageUpAndModifySelection"],
+    PageDown: ["scrollPageDown", "pageDownAndModifySelection"],
+    Backspace: ["deleteBackward", "deleteBackward"],
+    Delete: ["deleteForward", "deleteForward"],
+  }[name];
+  return IS_MAC && pair ? [pair[shift ? 1 : 0]] : [];
+}
+
+// A character as a US keyboard types it: the key, the physical key and the key code a page's handler reads (an input mask
+// reads `key` or `keyCode`), and whether shift is held. Anything else (accents, other scripts, emoji) has no one key, and is
+// put in as the browser puts in text from an input method: a trusted edit with no key events.
+const PUNCT = { " ": ["Space", 32], "-": ["Minus", 189], "=": ["Equal", 187], "[": ["BracketLeft", 219], "]": ["BracketRight", 221], "\\": ["Backslash", 220], ";": ["Semicolon", 186], "'": ["Quote", 222], ",": ["Comma", 188], ".": ["Period", 190], "/": ["Slash", 191], "`": ["Backquote", 192] };
+const SHIFTED = { "_": "-", "+": "=", "{": "[", "}": "]", "|": "\\", ":": ";", "\"": "'", "<": ",", ">": ".", "?": "/", "~": "`", "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8", "(": "9", ")": "0" };
+function charKey(ch) {
+  if (/^[a-z]$/.test(ch)) return { key: ch, code: `Key${ch.toUpperCase()}`, windowsVirtualKeyCode: ch.toUpperCase().charCodeAt(0), modifiers: 0 };
+  if (/^[A-Z]$/.test(ch)) return { key: ch, code: `Key${ch}`, windowsVirtualKeyCode: ch.charCodeAt(0), modifiers: SHIFT };
+  if (/^[0-9]$/.test(ch)) return { key: ch, code: `Digit${ch}`, windowsVirtualKeyCode: ch.charCodeAt(0), modifiers: 0 };
+  if (PUNCT[ch]) return { key: ch, code: PUNCT[ch][0], windowsVirtualKeyCode: PUNCT[ch][1], modifiers: 0 };
+  const base = SHIFTED[ch];
+  if (base !== undefined) {
+    const k = /^[0-9]$/.test(base) ? [`Digit${base}`, base.charCodeAt(0)] : PUNCT[base];
+    return { key: ch, code: k[0], windowsVirtualKeyCode: k[1], modifiers: SHIFT };
+  }
+  return null;
+}
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // The debugger tabs the daemon may use: its own, with the switch on. Anything else is refused before it is touched.
@@ -348,35 +401,151 @@ async function debugTab(msg) {
 async function trustedKey(msg) {
   const k = KEYS[msg.key];
   if (!k) return { err: "invalid_input" };
+  const shift = msg.shift === true;
+  if (shift && !SHIFTABLE.has(msg.key)) return { err: "invalid_input" }; // shift only selects: never shift+Tab, shift+Enter...
   const d = await debugTab(msg);
   if (d.err) return d;
   if (d.st.dialog) return { err: "conflict" };
   const probe = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "key_probe", mark: true, expect_url: msg.expect_url }));
   if (probe.err) return probe;
   const seen = probe.ok;
-  if (msg.key === "Backspace" && (seen.secret || !seen.focused || seen.kind === "frame")) return { err: seen.focused && !seen.secret && seen.kind !== "frame" ? "not_found" : "unsupported" }; // never into a password field, nor into a frame
+  const deletes = msg.key === "Backspace" || msg.key === "Delete";
+  if (deletes && (seen.secret || !seen.focused || seen.kind === "frame")) return { err: seen.focused && !seen.secret && seen.kind !== "frame" ? "not_found" : "unsupported" }; // never into a password field, nor into a frame
   if (msg.key === "Enter" && (seen.kind === "frame" || seen.kind === "file")) return { err: "unsupported" };
   if (msg.key === "Tab" && seen.kind === "frame") return { err: "unsupported" }; // focus inside a frame: where Tab would go cannot be told
+  if (CARET_KEYS.has(msg.key) && seen.kind === "frame") return { err: "unsupported" }; // what a key does inside a frame cannot be told
+  if ((msg.key === "ArrowUp" || msg.key === "ArrowDown") && seen.select) return { err: "unsupported" }; // it changes a select's choice (on a Mac it opens its menu): browser_select_option
   // the control Enter would press is the one the daemon judged: if the page changed it since, nothing is sent
   if (msg.key === "Enter" && (typeof msg.expect_submit !== "string" || seen.submit !== msg.expect_submit || seen.kind !== msg.expect_kind)) return { err: "conflict" };
-  const send = (type, extra = {}) => api.debugger.sendCommand({ tabId: msg.tab }, "Input.dispatchKeyEvent", { type, key: k.key, code: k.code, windowsVirtualKeyCode: k.vk, nativeVirtualKeyCode: k.vk, ...extra });
+  const modifiers = shift ? SHIFT : 0;
+  const commands = macCommands(msg.key, shift, seen.editable === true);
+  const send = (type, extra = {}) => api.debugger.sendCommand({ tabId: msg.tab }, "Input.dispatchKeyEvent", { type, key: k.key, code: k.code, windowsVirtualKeyCode: k.vk, nativeVirtualKeyCode: k.vk, modifiers, ...extra });
   // a key that opens a dialog (a form's onsubmit asking confirm()) is not acknowledged until the dialog is answered: the answer is that it is open
   const pressed = await unlessDialog(msg.tab, async () => {
     try {
-      await send(k.text ? "keyDown" : "rawKeyDown", k.text ? { text: k.text, unmodifiedText: k.text } : {});
+      await send(k.text ? "keyDown" : "rawKeyDown", { ...(k.text ? { text: k.text, unmodifiedText: k.text } : {}), ...(commands.length ? { commands } : {}) });
       await send("keyUp");
       return { ok: true };
     } catch (_) { return { err: "unavailable" }; }
   });
   if (pressed.err === "conflict") return { ok: { target: seen.target, submit: seen.submit, dialog: true } };
   if (pressed.err) return pressed;
-  await wait(200); // let the page act on it
+  await wait(CARET_KEYS.has(msg.key) ? 50 : 200); // let the page act on it
   let moved;
   if (msg.key === "Tab") {
     const after = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "key_probe", moved: true }));
     if (after.ok) moved = { moved: after.ok.moved, target: after.ok.target };
+  } else if (CARET_KEYS.has(msg.key)) {
+    // where the caret is now, in the field the key went to (nothing if focus left it, or it became a secret)
+    const after = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "key_probe", moved: true }));
+    if (after.ok && after.ok.moved === false) {
+      const now = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "key_probe" }));
+      if (now.ok?.caret) moved = { caret: now.ok.caret };
+    }
   }
   return { ok: { target: seen.target, submit: seen.submit, dialog: !!dbg.get(msg.tab)?.dialog, ...(moved ?? {}) } };
+}
+
+// The page agent is already in the page (a probe put it there): only run a command, without loading it again. Each key of
+// real typing asks it something, so this is the cheap way.
+async function pageRun(tabId, cmd) {
+  try {
+    const [res] = await api.scripting.executeScript({ target: { tabId }, func: (c) => globalThis.__deskhand?.run(c) ?? { err: "not_found" }, args: [cmd] });
+    return res?.result ?? { err: "unavailable" };
+  } catch (_) {
+    return { err: "unsupported" };
+  }
+}
+
+// Whether the field the page agent marked has its own key listeners (an input mask that builds its value from key presses):
+// then only real keys fill it, whatever a synthetic edit seems to leave in it. The page agent's own world hands over the
+// element by the token of its probe; the debugger lists only the listeners of the world an object belongs to, so the same
+// element is looked up again in the page's own world (where the page's listeners are) and its listeners read there. Nothing
+// runs in the page for this.
+async function listensForKeys(tabId, st, token) {
+  const send = (m, p) => api.debugger.sendCommand({ tabId }, m, p);
+  const release = (objectId) => { if (objectId) Promise.resolve(send("Runtime.releaseObject", { objectId })).catch(() => {}); };
+  for (const contextId of st.worlds.keys()) {
+    let r;
+    try { r = await send("Runtime.evaluate", { contextId, expression: `globalThis.__deskhand?.typeElement(${JSON.stringify(token)}) ?? null`, returnByValue: false }); } catch (_) { continue; } // a world that is gone
+    const ours = r?.result?.objectId;
+    if (!ours) continue;
+    let theirs = null;
+    try {
+      const node = await send("DOM.describeNode", { objectId: ours });
+      const backendNodeId = node?.node?.backendNodeId;
+      if (backendNodeId === undefined) return false;
+      theirs = (await send("DOM.resolveNode", { backendNodeId }))?.object?.objectId ?? null; // no context named: the page's own world
+      if (!theirs) return false;
+      const l = await send("DOMDebugger.getEventListeners", { objectId: theirs, depth: 0 });
+      return (l?.listeners ?? []).some((x) => x.type === "keydown" || x.type === "keypress" || x.type === "keyup");
+    } catch (_) { return false; } finally { release(ours); release(theirs); }
+  }
+  return false;
+}
+
+// Before `type`: may the text go in as real keys (a text field or text area, not a rich editor), and does the field listen
+// for keys itself (then it is typed with real keys straight away). Nothing is typed here.
+async function typeProbe(msg) {
+  if (typeof msg.text !== "string") return { err: "invalid_input" };
+  const d = await debugTab(msg);
+  if (d.err) return d;
+  if (d.st.dialog) return { err: "conflict" };
+  const token = crypto.randomUUID();
+  const p = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "real_probe", text: msg.text, token, expect_url: msg.expect_url }));
+  if (p.err) return p;
+  if (!p.ok.real) return { ok: { real: false, key_driven: false } };
+  return { ok: { real: true, key_driven: await listensForKeys(msg.tab, d.st, token) } };
+}
+
+// Type text as a person's keys, a piece at a time (the daemon sends a long text in pieces, the first with `first` and the whole
+// text, which the page agent judges and marks the field for). Before every key the page agent says focus is still on that field
+// and it is still not a secret: if not, typing stops there and the answer says why. A character a US keyboard has is a key down
+// with its text and a key up; any other character, and a line break (never an Enter key, which could send), goes in as text from
+// an input method would. Then the field is read back.
+const MAX_TYPE_PIECE = 64;
+async function trustedType(msg) {
+  const chars = typeof msg.text === "string" ? [...msg.text] : [];
+  if (chars.length === 0 || chars.length > MAX_TYPE_PIECE) return { err: "invalid_input" };
+  const d = await debugTab(msg);
+  if (d.err) return d;
+  if (d.st.dialog) return { err: "conflict" };
+  if (msg.first === true) {
+    if (typeof msg.all !== "string") return { err: "invalid_input" };
+    const p = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "real_probe", text: msg.all, token: null, expect_url: msg.expect_url }));
+    if (p.err) return p;
+    if (!p.ok.real) return { err: "unsupported" };
+  }
+  const send = (m, p) => api.debugger.sendCommand({ tabId: msg.tab }, m, p);
+  let typed = 0;
+  let stopped = null;
+  for (const raw of chars) {
+    const ch = raw === "\r" ? "\n" : raw;
+    const c = await unlessDialog(msg.tab, () => pageRun(msg.tab, { cmd: "real_check", expect_url: msg.expect_url }));
+    if (c.err === "conflict") { stopped = "dialog"; break; }
+    if (c.err) { stopped = "gone"; break; } // the page moved or the page agent is gone
+    if (!c.ok.same) { stopped = c.ok.why; break; }
+    const k = ch === "\n" ? null : charKey(ch);
+    const r = await unlessDialog(msg.tab, async () => {
+      try {
+        if (k) {
+          await send("Input.dispatchKeyEvent", { type: "keyDown", ...k, text: ch, unmodifiedText: ch });
+          await send("Input.dispatchKeyEvent", { type: "keyUp", ...k });
+        } else {
+          await send("Input.insertText", { text: ch });
+        }
+        return { ok: true };
+      } catch (_) { return { err: "unavailable" }; }
+    });
+    if (r.err === "conflict") { typed++; stopped = "dialog"; break; } // the key went, and the page opened a dialog
+    if (r.err) { stopped = "unavailable"; break; }
+    typed++;
+  }
+  if (stopped === "dialog" || dbg.get(msg.tab)?.dialog) return { ok: { typed, stopped: "dialog", dialog: true } };
+  await wait(50); // let the page act on the last key
+  const read = await unlessDialog(msg.tab, () => pageRun(msg.tab, { cmd: "real_read" }));
+  if (read.err === "conflict") return { ok: { typed, stopped: stopped ?? "dialog", dialog: true } };
+  return { ok: { typed, ...(stopped ? { stopped } : {}), ...(read.ok ?? {}) } };
 }
 
 const ownOrigin = () => `chrome-extension://${api.runtime.id}`;
@@ -426,6 +595,8 @@ async function debugCommand(msg) {
   switch (msg.cmd) {
     case "upload": return uploadFiles(msg);
     case "trusted_key": return trustedKey(msg);
+    case "type_probe": return typeProbe(msg);
+    case "trusted_type": return trustedType(msg);
     case "page_state": {
       if (!owned(msg.tab)) return { err: "not_found" };
       const on = await debuggerOn(); // reads only: nothing is attached for this
@@ -684,7 +855,7 @@ async function onCommand(msg) {
       const r = await tabCommand(msg);
       return reply(id, r.err ? { err: r.err } : { ok: r.ok });
     }
-    if (["trusted_key", "page_state", "dialog", "page_errors", "upload"].includes(cmd)) {
+    if (["trusted_key", "type_probe", "trusted_type", "page_state", "dialog", "page_errors", "upload"].includes(cmd)) {
       const r = await debugCommand(msg);
       return reply(id, r.err ? { err: r.err } : { ok: r.ok });
     }

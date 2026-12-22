@@ -347,7 +347,7 @@ check("checkboxes carry their checked state as it is now", fld("I agree")?.check
 check("a radio carries its option, its group and checked", fld("Red")?.option === "Red" && fld("Red")?.group === "color" && fld("Red")?.checked === false && fld("Blue")?.checked === true);
 check("a read-only or disabled field is not editable", fld("Locked field")?.editable === false && fld("Off field")?.editable === false && fld("Full name")?.editable === undefined);
 check("a file input is listed, not filled, without a value", fld("Resume")?.kind === "file" && !!fld("Resume")?.unsupported && fld("Resume")?.value === undefined);
-check("a type the fill does not write is marked", fld("Start date")?.kind === "date" && /date/.test(fld("Start date")?.unsupported ?? ""));
+check("a date input is listed with its ISO value, and is one the fill writes", fld("Start date")?.kind === "date" && fld("Start date")?.unsupported === undefined && fld("Start date")?.value === "2026-01-02");
 check("a custom widget is listed as one, to be clicked", fld("Custom combo")?.kind === "custom" && /custom widget/.test(fld("Custom combo")?.unsupported ?? ""));
 check("a contenteditable is a rich text field with its words", fld("Notes", "rich text")?.value !== undefined && fld("Notes", "rich text")?.kind === "rich text");
 check("textarea has its value", fld("Notes area")?.kind === "textarea");
@@ -797,6 +797,121 @@ await evaluate(`document.getElementById("kpbox").remove(); document.activeElemen
   check("format and control characters are taken out of a label", tl.label === "Notes box", JSON.stringify(tl.label));
   check("set and append still never write a secret", (await run({ cmd: "set", el: p, value: "x" })).err === "unsupported" && (await run({ cmd: "append", el: p, text: "x" })).err === "unsupported");
   await evaluate(`document.getElementById("crbox").remove(); true`);
+}
+
+// ---- dates and real typing, on the masked-date fixture ----
+{
+  const { result: { targetId: mt } } = await cdp("Target.createTarget", { url: pathToFileURL(join(here, "masked.html")).href });
+  const { result: { sessionId: ms } } = await cdp("Target.attachToTarget", { targetId: mt, flatten: true });
+  await cdp("Runtime.enable", {}, ms);
+  await new Promise((r) => setTimeout(r, 300));
+  // the page agent runs in a world of its own, as the extension's content script does: the page's globals (the masks) are
+  // read in the page's world, the agent's in its own
+  const { result: { frameTree } } = await cdp("Page.getFrameTree", {}, ms);
+  const { result: { executionContextId: agentWorld } } = await cdp("Page.createIsolatedWorld", { frameId: frameTree.frame.id, worldName: "deskhand-test" }, ms);
+  const evIn = async (contextId, expression, byValue = true) => {
+    const r = await cdp("Runtime.evaluate", { expression, returnByValue: byValue, awaitPromise: true, ...(contextId ? { contextId } : {}) }, ms);
+    if (r.result?.exceptionDetails) throw new Error(JSON.stringify(r.result.exceptionDetails.exception?.description ?? r.result.exceptionDetails));
+    return byValue ? r.result.result.value : r.result.result;
+  };
+  const ev = (expression, byValue = true) => evIn(undefined, expression, byValue);
+  await evIn(agentWorld, `(globalThis.chrome ??= {}).runtime = { sendMessage: () => {} }; true`);
+  await evIn(agentWorld, readFileSync(resolve(here, "../content.js"), "utf8"));
+  const mrun = (cmd) => evIn(agentWorld, `Promise.resolve(__deskhand.run(${JSON.stringify(cmd)})).then(JSON.stringify)`).then(JSON.parse);
+  const msnap = (await mrun({ cmd: "snapshot" })).ok;
+  const mid = (title) => findNode(msnap, "AXTextField", title).id;
+  const val = (id) => ev(`document.getElementById(${JSON.stringify(id)}).value`);
+  const focusOn = (id) => ev(`document.getElementById(${JSON.stringify(id)}).focus(); true`);
+
+  // the browser's own date inputs take an ISO value, as their picker sets it
+  await ev(`window.log.length = 0; true`);
+  let d = await mrun({ cmd: "set", el: mid("Date of birth"), value: "1990-04-07" });
+  check("a date input is set from an ISO date and read back", d.ok?.verified === true && d.ok.after === "1990-04-07" && d.ok.kind === "date" && (await val("born")) === "1990-04-07", JSON.stringify(d));
+  check("its page hears input then change, as from the picker", JSON.stringify(await ev(`window.log`)) === JSON.stringify(["born input 1990-04-07 trusted=false", "born change 1990-04-07 trusted=false"]), JSON.stringify(await ev(`window.log`)));
+  for (const [title, value, kind, held] of [["Interview time", "09:30", "time", "09:30"], ["Meeting", "2026-03-02 14:05", "datetime-local", "2026-03-02T14:05"], ["Start month", "2026-03", "month", "2026-03"], ["Week", "2026-W10", "week", "2026-W10"]]) {
+    d = await mrun({ cmd: "set", el: mid(title), value });
+    check(`a ${kind} input is set from ${value} and holds ${held}`, d.ok?.verified === true && d.ok.after === held && d.ok.kind === kind, JSON.stringify(d));
+  }
+  for (const [title, value] of [["Date of birth", "04/07/1990"], ["Date of birth", "1990-02-30"], ["Interview time", "9:30"], ["Week", "2026-10"], ["Date of birth", "tomorrow"]]) {
+    check(`${title} refuses ${value}: it is not a value the browser would hold, and the field is untouched`, (await mrun({ cmd: "set", el: mid(title), value })).err === "invalid_input");
+  }
+  check("and none of those changed it", (await val("born")) === "1990-04-07");
+  d = await mrun({ cmd: "set", el: mid("Date of birth"), value: "" });
+  check("an empty value clears a date", d.ok?.verified === true && (await val("born")) === "", JSON.stringify(d));
+  check("a card's expiry (a month input the page marks cc-exp) is a secret: never written", (await mrun({ cmd: "set", el: mid("Card expiry"), value: "2030-01" })).err === "unsupported");
+  const fields = (await mrun({ cmd: "form" })).ok.fields;
+  const fb = fields.find((f) => f.name === "Date of birth");
+  check("the form list offers the date inputs to fill now", fb?.kind === "date" && fb.unsupported === undefined && fields.find((f) => f.name === "Week")?.value === "2026-W10", JSON.stringify(fb));
+
+  // the masked fields: what the synthetic insert does to them (the failure this is about)
+  await focusOn("start");
+  let r = await mrun({ cmd: "type", text: "01152024" });
+  check("the quiet mask: a synthetic insert looks filled and is reported verified...", r.ok?.verified === true && r.ok.after === "01152024", JSON.stringify(r));
+  await ev(`document.getElementById("note").focus(); true`);
+  check("...but the mask holds nothing, and the field empties when it loses focus", (await ev(`window.startMask()`)) === "" && (await val("start")) === "" && (await val("start_iso")) === "");
+  await focusOn("end");
+  r = await mrun({ cmd: "type", text: "01152024" });
+  check("the strict mask: a synthetic insert is put back at once, and is not verified", r.ok?.verified === false && r.ok.after === "" && r.ok.before === "", JSON.stringify(r));
+
+  // real typing, the way the extension does it through the debugger: probe and mark, check before each key, read back
+  const ownWorldSees = [];
+  const realType = async (text) => {
+    const token = "tok-" + Math.random();
+    const p = await mrun({ cmd: "real_probe", text, token });
+    if (p.err || !p.ok.real) return { probe: p };
+    // as the extension does: the agent's world hands over the element; its listeners are read where the page's live
+    const obj = await evIn(agentWorld, `__deskhand.typeElement(${JSON.stringify(token)})`, false);
+    const own = await cdp("DOMDebugger.getEventListeners", { objectId: obj.objectId, depth: 0 }, ms);
+    const { result: { node } } = await cdp("DOM.describeNode", { objectId: obj.objectId }, ms);
+    const { result: { object } } = await cdp("DOM.resolveNode", { backendNodeId: node.backendNodeId }, ms);
+    const l = await cdp("DOMDebugger.getEventListeners", { objectId: object.objectId, depth: 0 }, ms);
+    const keyDriven = (l.result?.listeners ?? []).some((x) => ["keydown", "keypress", "keyup"].includes(x.type));
+    ownWorldSees.push((own.result?.listeners ?? []).length);
+    let typed = 0;
+    for (const ch of text) {
+      const c = await mrun({ cmd: "real_check" });
+      if (!c.ok?.same) return { probe: p, keyDriven, typed, stopped: c.ok?.why };
+      const k = /^[0-9]$/.test(ch) ? { key: ch, code: `Digit${ch}`, windowsVirtualKeyCode: ch.charCodeAt(0) } : { key: ch, code: "", windowsVirtualKeyCode: 0 };
+      await cdp("Input.dispatchKeyEvent", { type: "keyDown", ...k, text: ch, unmodifiedText: ch }, ms);
+      await cdp("Input.dispatchKeyEvent", { type: "keyUp", ...k }, ms);
+      typed++;
+    }
+    return { probe: p, keyDriven, typed, read: (await mrun({ cmd: "real_read" })).ok };
+  };
+  await ev(`document.getElementById("start").value = ""; document.getElementById("end").value = ""; true`);
+  for (const id of ["start", "end"]) {
+    await focusOn(id);
+    r = await realType("01152024");
+    check(`real keys fill the ${id === "start" ? "quiet" : "strict"} mask: the field lays them out, and the mask holds them`, r.keyDriven === true && r.typed === 8 && r.read?.after === "01/15/2024" && r.read.want === "01152024" && r.read.before === "" && (await ev(`window.${id}Mask()`)) === "01152024", JSON.stringify(r));
+    await ev(`document.getElementById("note").focus(); true`);
+    check(`and it stays filled after focus leaves: the form sends 2024-01-15`, (await val(id)) === "01/15/2024" && (await val(id + "_iso")) === "2024-01-15");
+  }
+  check("the agent's own world sees none of the page's listeners (why they are read in the page's world)", ownWorldSees.length === 2 && ownWorldSees.every((x) => x === 0), JSON.stringify(ownWorldSees));
+  await focusOn("note");
+  await ev(`document.getElementById("note").setSelectionRange(5, 5); true`);
+  r = await realType("x");
+  check("a plain text field has no key listener of its own: not key-driven, and real keys still type into it at the caret", r.keyDriven === false && r.read?.after === "hellox" && r.read.want === "hellox", JSON.stringify(r));
+  await focusOn("pin");
+  check("a field whose label says PIN is refused for real typing as for any typing", (await mrun({ cmd: "real_probe", text: "1234" })).err === "unsupported");
+  await focusOn("born");
+  check("a date input is not typed into: it is set with browser_fill", (await mrun({ cmd: "real_probe", text: "1990" })).err === "unsupported");
+  // focus that moves mid-way stops the typing
+  await ev(`document.getElementById("end").value = ""; true`);
+  await focusOn("note");
+  await mrun({ cmd: "real_probe", text: "ab" });
+  await ev(`document.getElementById("pin").focus(); true`);
+  check("when focus has moved since the probe, the check says so and nothing goes to the new field", JSON.stringify((await mrun({ cmd: "real_check" })).ok) === JSON.stringify({ same: false, why: "moved" }));
+  await ev(`document.getElementById("note").setAttribute("aria-label", "Your password"); document.getElementById("note").focus(); true`);
+  check("a field that turned into a secret since the probe is refused, and never read back", (await mrun({ cmd: "real_check" })).ok?.why === "refused" && (await mrun({ cmd: "real_read" })).ok?.secret === true);
+  await ev(`document.getElementById("note").remove(); true`);
+  check("a marked field that went away says so", (await mrun({ cmd: "real_check" })).ok?.why === "gone" && (await mrun({ cmd: "real_read" })).ok?.gone === true);
+  // the caret, for the keys that move it
+  await ev(`const n = document.getElementById("pin"); n.removeAttribute("inputmode"); document.querySelector('label[for=pin]').textContent = "Code name"; true`);
+  await focusOn("end");
+  await ev(`document.getElementById("end").value = "01/15/2024"; document.getElementById("end").setSelectionRange(1, 4); true`);
+  r = await mrun({ cmd: "key_probe" });
+  check("the key probe says focus is in a text field, not a select, and where the caret is", r.ok?.editable === true && r.ok.select === false && JSON.stringify(r.ok.caret) === "[1,4]", JSON.stringify(r));
+  await cdp("Target.closeTarget", { targetId: mt });
 }
 
 // ---- size guard ----

@@ -569,6 +569,36 @@
     return { ok: { before, after: label(), verified: el.selectedIndex === opt.index, kind: "select" } };
   }
 
+  // A date, time, month or week input takes its ISO value (what `.value` holds whatever the person's locale shows): 2024-01-15,
+  // 09:30, 2024-01-15T09:30, 2024-01, 2024-W03; "" clears it. A value the browser would not hold (2024-02-30, 9:30) is refused,
+  // not written. It is set the way the browser's own picker does (the value, then input and change), and read back. A text field
+  // with a date mask (MM/DD/YYYY) is not one of these: it takes typed keys (`type`, real keys with the debugger switch on).
+  const DATE_FORMS = {
+    date: /^\d{4}-\d{2}-\d{2}$/,
+    time: /^\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?$/,
+    "datetime-local": /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?$/,
+    month: /^\d{4}-\d{2}$/,
+    week: /^\d{4}-W\d{2}$/,
+  };
+  async function setDate(el, type, raw) {
+    const want = raw.trim();
+    if (want !== "" && !DATE_FORMS[type].test(want)) return { err: "invalid_input" };
+    // what the browser makes of it: the same value in its normal form (09:30:00 -> 09:30:00, a space -> T), or "" if it is no such day
+    const scratch = el.ownerDocument.createElement("input");
+    scratch.type = type;
+    scratch.value = want;
+    const norm = scratch.value;
+    if (want !== "" && norm === "") return { err: "invalid_input" };
+    const before = el.value;
+    writeValue(el, norm);
+    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    const now = el.value;
+    await sleep(SETTLE_MS);
+    const after = el.value;
+    return { ok: { before, after, verified: now === norm && after === norm, kind: type } };
+  }
+
   async function set(id, want) {
     const el = live(id);
     if (!el) return { err: "not_found" };
@@ -578,6 +608,7 @@
     const type = (el.getAttribute("type") || "").toLowerCase();
     if (tag === "SELECT") return selectOption(el, want);
     if (tag === "INPUT" && (type === "checkbox" || type === "radio")) return toggle(el, type, want);
+    if (tag === "INPUT" && DATE_FORMS[type]) return setDate(el, type, want);
     const field = tag === "TEXTAREA" || (tag === "INPUT" && TEXT_TYPES.includes(type));
     if (!field && !isEditable(el)) return { err: "unsupported" };
     const read = () => (field ? el.value : el.textContent ?? "");
@@ -691,7 +722,14 @@
       const b = defaultButton(el.form);
       if (b) submit = nameOf(b) || clean(b.textContent);
     }
-    return { ok: { target: describeFocus(el), secret, submit: cut(submit), focused: true, kind, field_name: secret ? "" : cut(nameOf(el) || clean(el.getAttribute("placeholder"))) } };
+    // for the keys that move the caret: whether focus is where text is edited, whether it is a native select (where Up and Down
+    // change the choice), and where the caret is now (never in a secret: its length is not told either)
+    const editable = textEntry(el);
+    const out = { target: describeFocus(el), secret, submit: cut(submit), focused: true, kind, field_name: secret ? "" : cut(nameOf(el) || clean(el.getAttribute("placeholder"))), editable, select: el.tagName === "SELECT" };
+    if (editable && !secret && !isEditable(el)) {
+      try { if (el.selectionStart !== null) out.caret = [el.selectionStart, el.selectionEnd]; } catch { /* a type with no caret */ }
+    }
+    return { ok: out };
   }
 
   // Text typed where the caret is, in the control that has focus: it goes in at the caret (replacing a selection), the
@@ -701,11 +739,14 @@
   // to submit the form. Synthetic: `isTrusted` is false.
   const squash = (t) => t.replace(/\s+/g, "");
 
-  async function typeText(raw) {
+  // The focused control text may be typed into, or why not. Shared by the synthetic insert and the real keys, so both refuse
+  // exactly the same fields.
+  const typeLocked = (el) => locked(el) || el.getAttribute("aria-readonly") === "true" || el.getAttribute("aria-disabled") === "true";
+  function typeTarget(raw) {
     const el = activeLeaf();
     if (!el || el === document.body || el === document.documentElement) return { err: "not_found" }; // nothing has focus
     if (secretLike(el)) return { err: "unsupported" };
-    if (locked(el) || el.getAttribute("aria-readonly") === "true" || el.getAttribute("aria-disabled") === "true") return { err: "unsupported" };
+    if (typeLocked(el)) return { err: "unsupported" };
     const tag = el.tagName;
     const type = (el.getAttribute("type") || "").toLowerCase();
     const field = tag === "TEXTAREA" || (tag === "INPUT" && TEXT_TYPES.includes(type));
@@ -713,6 +754,13 @@
     const text = raw.replace(/\r\n?/g, "\n");
     if (tag === "INPUT" && text.includes("\n")) return { err: "invalid_input" };
     if (!field && text.includes("\n") && el.getAttribute("aria-multiline") === "false") return { err: "invalid_input" };
+    return { el, field, text, tag };
+  }
+
+  async function typeText(raw) {
+    const t = typeTarget(raw);
+    if (t.err) return t;
+    const { el, field, text, tag } = t;
     if (field) {
       const before = el.value;
       let s = before.length, e = before.length;
@@ -762,6 +810,42 @@
     return { ok: { before, after, verified: squash(text) === "" ? after !== before : squash(after).length === want } };
   }
 
+  // ---- real typing (the debugger switch) -------------------------------------
+  // The extension types the text as a person's keys through the debugger; the page agent only says which field they may go to
+  // and reads it back. `real_probe` judges the focused control exactly as `type` does (a secret, a read-only field, a control
+  // that is not for text are refused) and marks it; before every key `real_check` says whether focus is still on that field
+  // and it is still not a secret, so a page that moves focus mid-way (to a password field) gets nothing more. `real_read`
+  // reads the marked field afterwards. A rich editor is not typed into this way (`real` false): its edits already go through
+  // the browser's own edit commands.
+  let typeMark = null; // { el, token, before, want }
+  function realProbe(cmd) {
+    typeMark = null;
+    const t = typeTarget(String(cmd.text ?? ""));
+    if (t.err) return t;
+    if (!t.field) return { ok: { real: false } };
+    const el = t.el;
+    const before = el.value;
+    let s = before.length, e = before.length;
+    try { if (el.selectionStart !== null) { s = el.selectionStart; e = el.selectionEnd; } } catch { /* no caret in this type */ }
+    typeMark = { el, token: typeof cmd.token === "string" ? cmd.token : null, before, want: before.slice(0, s) + t.text + before.slice(e) };
+    return { ok: { real: true } };
+  }
+  // the marked field, for the debugger to ask the page which listeners it has (only with the token of that probe)
+  const typeElement = (token) => (typeMark && typeof token === "string" && typeMark.token === token && typeMark.el.isConnected ? typeMark.el : null);
+  function realCheck() {
+    const m = typeMark;
+    if (!m || !m.el.isConnected) return { ok: { same: false, why: "gone" } };
+    if (activeLeaf() !== m.el) return { ok: { same: false, why: "moved" } };
+    if (secretLike(m.el) || typeLocked(m.el)) return { ok: { same: false, why: "refused" } };
+    return { ok: { same: true } };
+  }
+  function realRead() {
+    const m = typeMark;
+    if (!m || !m.el.isConnected) return { ok: { gone: true } };
+    if (secretLike(m.el)) return { ok: { secret: true } }; // it became a secret: never read
+    return { ok: { before: m.before, after: m.el.value, want: m.want } };
+  }
+
   // ---- forms ----------------------------------------------------------------
   // The page's fields as a list for a form fill: what each is called (its label, kept apart from its value), its
   // kind, whether it is required or invalid and what the browser says is wrong, the options of a select. Read-only.
@@ -799,7 +883,7 @@
         }
         return f;
       }
-      if (!TEXT_TYPES.includes(type)) f.unsupported = `input type ${type}: not filled`;
+      if (!TEXT_TYPES.includes(type) && !DATE_FORMS[type]) f.unsupported = `input type ${type}: not filled`;
       f.value = cutTo(el.value, 500);
       return f;
     }
@@ -990,6 +1074,7 @@
 
   globalThis.__deskhand = {
     fileTarget,
+    typeElement,
     run(cmd) {
       // Act only on the page the daemon checked: if the address moved since, refuse.
       if (typeof cmd.expect_url === "string" && cmd.expect_url !== location.href) return { err: "not_found" };
@@ -1008,6 +1093,9 @@
         case "type": return typeText(String(cmd.text ?? ""));
         case "key": return press(cmd.key ?? {}, cmd.text_key === true);
         case "key_probe": return keyProbe(cmd);
+        case "real_probe": return realProbe(cmd);
+        case "real_check": return realCheck();
+        case "real_read": return realRead();
         case "file_mark": return fileMark(String(cmd.el), Number(cmd.count), cmd.token);
         case "file_done": return fileDone();
         case "cred_describe": return credDescribe(cmd.els);
