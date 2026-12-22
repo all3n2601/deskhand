@@ -17,7 +17,7 @@ pub fn render(displays: &[Display]) -> String {
 }
 
 #[cfg(target_os = "macos")]
-pub use live::list;
+pub use live::{list, main_bounds};
 
 #[cfg(target_os = "macos")]
 mod live {
@@ -39,6 +39,14 @@ mod live {
         fn CGGetActiveDisplayList(max: u32, ids: *mut u32, count: *mut u32) -> i32;
         fn CGDisplayBounds(id: u32) -> CgRect;
         fn CGDisplayIsMain(id: u32) -> u32;
+        fn CGMainDisplayID() -> u32;
+    }
+
+    /// The main display's position and size in points, `(x, y, width, height)`, top-left origin.
+    pub fn main_bounds() -> (f64, f64, f64, f64) {
+        // SAFETY: both calls only read.
+        let r = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        (r.origin.x, r.origin.y, r.size.width, r.size.height)
     }
 
     pub fn list() -> Result<String, ErrorCode> {

@@ -4,6 +4,15 @@
 
 Seven things the person running deskhand can rely on, and what each one does not promise. All are off or inert until used, except the stop key.
 
+## The sign that an app is being used (macOS)
+
+While the engine works on an app (a read, an action, a picture, a menu or window call) and for about two and a half seconds after, a small pill at the bottom right of the main display says **deskhand is using TextEdit · press Esc twice to stop**. It is on by default for `deskhand mcp` and `deskhand daemon` on macOS; `--no-indicator` or `DESKHAND_NO_INDICATOR=1` turns it off, and `--fake` never shows it.
+
+- **It cannot take your focus or your clicks.** It is drawn by a helper process (`deskhand indicator-helper`, started by the engine at the first call about an app and closed when the engine exits or the pipe closes) as a non-activating panel of an accessory process: no Dock icon, never the active app, the mouse passes through it, it joins every Space and shows over full-screen apps. The pointer tools do not count it as a window in front of an app.
+- **It says only the app's name.** Never a word the app showed. The name is what the caller typed, so it is cleaned before it is drawn (no control, zero-width or bidirectional characters, at most 32 characters) and sits after a fixed phrase.
+- **A refused call shows nothing.** A call must still be running after 150 ms before the pill goes up, so an app the policy blocks, or one that is not running, never gets a sign that says it is in use.
+- **It is not a safeguard.** It is for you to see; nothing in the engine depends on it. If the helper cannot start or dies, the engine carries on without a pill (it is started at most three times).
+
 ## Stop: press Escape twice (R4.3)
 
 Two quick presses of Escape stop the session. From then on every action is refused with `stopped` (presses, typing, keys, launching, activating, performing, writing the clipboard), for every session on that engine, until someone resumes. Reads, screenshots and `doctor` still work, so the person can ask what happened; a `dry_run` is a read and says it would be refused as `stopped`. `metrics` counts `user_stops`, `stopped_refusals` and `resumes`; `doctor` shows a failing `user stop` check while stopped.

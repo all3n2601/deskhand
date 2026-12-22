@@ -2,6 +2,8 @@
 mod api;
 pub mod approvals;
 #[cfg(test)]
+mod activity_tests;
+#[cfg(test)]
 mod approval_tests;
 mod capability;
 mod audit;
@@ -75,7 +77,7 @@ pub use budget::{Budgets, Refusal, SessionBudget, TokenBucket};
 pub use delta::{diff, Gone, Moved, TreeDelta};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use condition::{Cmp, Condition, Spec, Verdict, View};
-pub use engine::Engine;
+pub use engine::{Activity, ActivityHook, Engine};
 pub use error::ErrorCode;
 pub use events::{Event, EventKind, EventQueue, EventSink, Item, Subscription};
 pub use fake::{FakeBus, FakeMenu, FakePlatform, FakeWindow};

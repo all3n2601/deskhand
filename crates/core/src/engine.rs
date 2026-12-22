@@ -17,8 +17,18 @@ use std::time::{Duration, Instant};
 
 /// Wraps a `Platform` with policy, timing, focus-steal detection and metrics.
 /// Every read and action goes through here, so the counters are honest.
+/// A call about an app, as the engine tells its activity hook: it starts, then it ends (with the code if it was refused or failed).
+/// The app is named as the caller gave it, so a hook that shows it must treat it as untrusted text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activity<'a> { Begin(&'a str), End(&'a str, Option<ErrorCode>) }
+
+/// What `Engine::with_activity` takes. It runs on the calling thread inside every call, so it must return at once.
+pub type ActivityHook = Box<dyn Fn(Activity<'_>) + Send>;
+
 pub struct Engine<P: Platform> {
     pub platform: P,
+    /// Told when a call about an app starts and ends, so a person can be shown that an app is being used (see `Activity`).
+    activity: Option<ActivityHook>,
     pub policy: Policy,
     pub metrics: Metrics,
     /// Short names for the elements this engine's own caller has read (R2.9); an RPC client keeps its own.
@@ -212,7 +222,7 @@ fn plan_shows_app_text(action: &Action, p: &Plan) -> bool {
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
         let pixels = platform.pixel_provider(); // wave4/ocr: the backend's own fallback for an empty tree, if it has one
-        Self { platform, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, keep_read: false, last_read: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default() }
+        Self { platform, activity: None, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, keep_read: false, last_read: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default() }
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -344,6 +354,12 @@ impl<P: Platform> Engine<P> {
 
     /// The clock budgets run on (default: the system's). Tests move it by hand.
     pub fn with_clock(mut self, clock: Box<dyn Clock>) -> Self { self.clock = clock; self }
+    /// Report each call that is about an app (a read, an action, a picture, a menu or window call) to `hook`: once as it starts and once
+    /// as it ends, with the refusal if there was one. Meant for an on-screen sign that an app is being used. The hook sees the app's name as
+    /// the caller gave it and nothing else, and must not block.
+    pub fn with_activity(mut self, hook: ActivityHook) -> Self { self.activity = Some(hook); self }
+    fn activity_begin(&self, app: &str) { if let Some(h) = &self.activity { h(Activity::Begin(app)); } }
+    fn activity_end<T>(&self, app: &str, r: &Result<T, ErrorCode>) { if let Some(h) = &self.activity { h(Activity::End(app, r.as_ref().err().copied())); } }
 
     /// Whether the session is stopped: the person pressed Escape twice (the platform's key sampler) or
     /// `stop` was called, and nobody has resumed since. Reads still work; every action is refused.
@@ -674,6 +690,14 @@ impl<P: Platform> Engine<P> {
     /// Clipboard and screenshot requests, after the checks that belong to the engine: the clipboard mode,
     /// a size limit on what is written, and the app policy for a screenshot.
     pub fn capability(&mut self, req: &Capability) -> Result<CapResult, ErrorCode> {
+        let app = req.app().map(str::to_string);
+        if let Some(a) = &app { self.activity_begin(a); }
+        let r = self.capability_inner(req);
+        if let Some(a) = &app { self.activity_end(a, &r); }
+        r
+    }
+
+    fn capability_inner(&mut self, req: &Capability) -> Result<CapResult, ErrorCode> {
         const MAX_CLIPBOARD_WRITE: usize = 1_000_000;
         self.last_detail = None;
         self.last_approval = None;
@@ -864,6 +888,13 @@ impl<P: Platform> Engine<P> {
 
     /// The tree with menus closed unless `menus`.
     pub fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
+        self.activity_begin(app);
+        let r = self.tree_view_inner(app, menus);
+        self.activity_end(app, &r);
+        r
+    }
+
+    fn tree_view_inner(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
         self.last_detail = None;
         self.last_read = None;
         self.check(app)?;
@@ -928,6 +959,13 @@ impl<P: Platform> Engine<P> {
     }
 
     pub fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
+        self.activity_begin(app);
+        let r = self.act_inner(app, action);
+        self.activity_end(app, &r);
+        r
+    }
+
+    fn act_inner(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         self.last_detail = None;
         self.last_approval = None;
         let presented = self.presented_approval.take(); // for this call only, whatever happens to it
