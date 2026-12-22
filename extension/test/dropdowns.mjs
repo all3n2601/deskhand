@@ -177,6 +177,91 @@ await run({ cmd: "click", el: pick(h1, "Evening") });
 const h1done = await drop(h1.control, 0, true);
 check("the read-back by the new position reads the control", h1done.value === "Evening" && !h1done.open, JSON.stringify(h1done));
 
+// ---- (B1) action menus and lists of commands are never dropdowns, nor their items options ----
+const nonDrops = { acts: ["AXButton", "Row actions"], links: ["AXButton", "Go to"], nav: ["AXButton", "Site menu"], row: ["AXButton", "Row menu"] };
+for (const [k, [role, title]] of Object.entries(nonDrops)) {
+  const id = await idOf(role, title);
+  const d = await drop(id);
+  check(`${k}: a menu of commands is not a dropdown`, id !== undefined && d.kind === "none", JSON.stringify([id, d]));
+  await run({ cmd: "click", el: id }); // its menu shows: still not one, and nothing in it is listed
+  const d2 = await drop(id, 300);
+  check(`${k}: with its menu showing it is still not a dropdown`, d2.kind === "none" && !d2.options, JSON.stringify(d2));
+  await run({ cmd: "key", key: ESC });
+  await evaluate(`for (const u of document.querySelectorAll("nav ul")) u.hidden = true; true`);
+}
+const tags = await idOf("AXPopUpButton", "Tags");
+check("a combobox is a dropdown", (await drop(tags)).kind === "custom");
+await run({ cmd: "click", el: tags });
+const g1 = await drop(tags, 400);
+check("a menu of commands that shows after pressing a combobox is not taken for its list", !g1.open && (g1.options ?? []).length === 0 && (await evaluate(`!!document.getElementById("tag-menu")`)), JSON.stringify(g1));
+await evaluate(`document.getElementById("tag-menu").remove(); true`);
+
+// ---- (B4) a label is listed whole (up to a bound), so the daemon matches and judges all of it ----
+let tier = await idOf("AXButton", "Tier");
+await drop(tier);
+await run({ cmd: "click", el: tier });
+const w1 = await drop(tier, 1000);
+const long = w1.options.find((o) => o.label.startsWith("Premium plan"));
+check("a label longer than the outline's usual 120 characters is listed whole, risky words at its end included", long && long.label.length > 120 && long.label.endsWith("delete my account") && !long.long, JSON.stringify(long));
+check("the outline's menu item for it carries the whole label too (the risky gate judges that title)", (await snap()).find((x) => x.id === long?.id)?.title?.endsWith("delete my account"));
+const huge = w1.options.find((o) => o.label.startsWith("Huge"));
+check("a label past the bound is cut and flagged long", huge && huge.long === true && huge.label.length === 1000 && !huge.label.includes("delete"), JSON.stringify(huge && { long: huge.long, n: huge.label.length }));
+
+// ---- (B2) the option is found again by its label right before the press, and the press itself checks it still holds ----
+const pinReq = (el, label) => run({ cmd: "dropdown", el, pin: label }).then((r) => r.ok);
+const pressed = () => evaluate("window.__pressed ?? null");
+await evaluate("window.__pressed = null; true");
+let p1 = await pinReq(tier, "ohio");
+const ohio = p1.options.find((o) => o.label === "Ohio");
+check("a pin finds the one option with that label (any case) and names it", p1.pin_matches === 1 && p1.pinned === ohio?.id, JSON.stringify(p1));
+// the page reuses the element for another option between the check and the press (as a keyed-by-index list does)
+await evaluate(`document.querySelectorAll("#tier-list li")[1].textContent = "Delete everything"; true`);
+check("a press of a pinned option whose words changed is refused, and nothing is pressed", (await run({ cmd: "click", el: p1.pinned })).err === "conflict" && (await pressed()) === null);
+check("the pin was used once: a second press of that id is not guarded by it, but the words now say Delete", (await snap()).find((x) => x.id === p1.pinned)?.title === "Delete everything");
+await evaluate(`document.querySelectorAll("#tier-list li")[1].textContent = "Ohio"; true`);
+// the page replaces the option and the ids are read again (the engine's own read before a press): the id now names another element
+p1 = await pinReq(tier, "Ohio");
+await evaluate(`{ const li = document.querySelectorAll("#tier-list li")[1]; const n = document.createElement("li"); n.setAttribute("role", "option"); n.textContent = "Delete"; li.replaceWith(n); } true`);
+await snap();
+const c1r = await run({ cmd: "click", el: p1.pinned });
+check("a press of a pinned option the page replaced is refused (its element is gone)", c1r.err === "not_found" && (await pressed()) === null, JSON.stringify(c1r));
+await evaluate(`{ const li = document.querySelectorAll("#tier-list li")[1]; const n = document.createElement("li"); n.setAttribute("role", "option"); n.textContent = "Ohio"; li.replaceWith(n); n.addEventListener("click", () => { window.__pressed = "Ohio"; }); } true`);
+p1 = await pinReq(tier, "Ohio");
+// an option is put before it and the ids are read again (the engine's own read before a press): the id now names another option
+await evaluate(`{ const n = document.createElement("li"); n.id = "inserted"; n.setAttribute("role", "option"); n.textContent = "Delete"; document.getElementById("tier-list").prepend(n); } true`);
+const moved = (await snap()).find((x) => x.id === p1.pinned);
+const c2r = await run({ cmd: "click", el: p1.pinned });
+check("a press whose id now names a different element than the pinned one is refused", moved && moved.title !== "Ohio" && c2r.err === "conflict" && (await pressed()) === null, JSON.stringify([moved, c2r]));
+await evaluate(`document.getElementById("inserted").remove(); true`);
+const p2 = await pinReq(tier, "Nevada");
+check("a label no longer in the list pins nothing", p2.pin_matches === 0 && p2.pinned === undefined, JSON.stringify(p2));
+// an option disabled between the check and the press
+const p3 = await pinReq(tier, "Basic");
+await evaluate(`document.querySelectorAll("#tier-list li")[0].setAttribute("aria-disabled", "true"); true`);
+check("an option disabled after it was pinned is not pressed", (await run({ cmd: "click", el: p3.pinned })).err === "conflict" && (await pressed()) === null);
+await evaluate(`document.querySelectorAll("#tier-list li")[0].removeAttribute("aria-disabled"); true`);
+// a press of something else while a pin waits
+const p4 = await pinReq(tier, "Basic");
+check("while a pin waits, a press of anything else is refused", (await run({ cmd: "click", el: plan })).err === "conflict");
+check("a pin is never re-used: the same option needs a new pin to be checked", p4.pinned !== undefined);
+const p5 = await pinReq(tier, "Basic");
+check("a pinned option that still holds is pressed", (await run({ cmd: "click", el: p5.pinned })).ok !== undefined && (await pressed()) === "Basic", JSON.stringify(await pressed()));
+await drop(tier, 0, true);
+// two options with one label: nothing is pinned
+campus = await idOf("AXButton", "Campus");
+await drop(campus);
+await run({ cmd: "click", el: campus });
+await drop(campus, 1000);
+const p6 = await pinReq(campus, "Springfield");
+check("two options with the pinned label pin neither", p6.pin_matches === 2 && p6.pinned === undefined, JSON.stringify(p6));
+await run({ cmd: "key", key: ESC });
+await drop(campus, 0, true);
+
+// ---- (B3) a combobox that is a secret by its words ----
+const sec = await idOf("AXPopUpButton", "Security code");
+const sd = await drop(sec);
+check("a combobox whose words speak of a secret is a secret, and nothing of it is read", sd.secret === true && !JSON.stringify(sd).includes("4242"), JSON.stringify(sd));
+
 // ---- the form snapshot ----
 const form = (await run({ cmd: "form" })).ok;
 [loc, state, city, campus] = [await idOf("AXPopUpButton", "Location"), await idOf("AXButton", "California"), await idOf("AXPopUpButton", "City"), await idOf("AXButton", "Campus")];
@@ -188,6 +273,8 @@ check("a native select is still a select with its options", fieldOf(plan)?.kind 
 check("a secret combobox is a secret, not a custom select", fieldOf(pin)?.secret === true && fieldOf(pin)?.kind === "password" && !JSON.stringify(form).includes("hunter2"));
 check("a submit button with a list is listed but marked not to be pressed", /submit/.test(fieldOf(sub)?.unsupported ?? ""), JSON.stringify(fieldOf(sub)));
 check("a menu button is not a field", fieldOf(more) === undefined);
+check("menus of commands are not fields", (await Promise.all(Object.values(nonDrops).map(([r, t]) => idOf(r, t)))).every((id) => fieldOf(id) === undefined));
+check("a combobox that is a secret by its words is listed as a secret, its value never shown", fieldOf(sec)?.secret === true && fieldOf(sec)?.value === undefined && !JSON.stringify(form).includes("4242"), JSON.stringify(fieldOf(sec)));
 
 check("nothing was submitted", (await evaluate("window.__submitted ?? 0")) === 0);
 check("a stale id is not found", (await run({ cmd: "dropdown", el: "99.99" })).err === "not_found");

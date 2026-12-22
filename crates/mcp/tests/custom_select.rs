@@ -21,6 +21,10 @@ struct Widget {
     submits: bool,
     secret: bool,
     trigger: &'static str,
+    /// what the page does to its list as the option is checked again right before the press (a re-render)
+    on_pin: Option<fn(&mut Widget)>,
+    /// the page agent refuses the press of the option as it is made (the pinned option changed in between)
+    press_conflicts: bool,
     options: Vec<(&'static str, bool)>,
     open: bool,
     filter: String,
@@ -29,7 +33,7 @@ struct Widget {
 
 impl Default for Widget {
     fn default() -> Self {
-        Self { opens_on_press: true, opens_on_down: true, typeahead: false, takes_choice: true, stays_open: false, submits: false, secret: false, trigger: "State",
+        Self { opens_on_press: true, opens_on_down: true, typeahead: false, takes_choice: true, stays_open: false, submits: false, secret: false, trigger: "State", on_pin: None, press_conflicts: false,
             options: vec![("Alabama", false), ("California", false), ("Colorado", false), ("New York", false), ("New York City", false), ("Hawaii", true)], open: false, filter: String::new(), value: "Select...".into() }
     }
 }
@@ -62,6 +66,7 @@ impl Platform for Page {
         match a {
             Action::Click(ElementId(id)) if id == "0.0" => { if w.opens_on_press { w.open = true; } }
             Action::Click(ElementId(id)) if id == "0.1" => panic!("the submit button was pressed"),
+            Action::Click(ElementId(_)) if w.press_conflicts => return Err(ErrorCode::Conflict),
             Action::Click(ElementId(id)) => {
                 let i: usize = id.strip_prefix("0.").and_then(|n| n.parse::<usize>().ok()).expect("an option") - 2;
                 let label = w.options[i].0;
@@ -80,12 +85,18 @@ impl Platform for Page {
     fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
         let Capability::Browser { op, .. } = req else { return Err(ErrorCode::Unsupported) };
         self.ops.borrow_mut().push(op.clone());
-        let BrowserOp::Dropdown { id, .. } = op else { return Err(ErrorCode::Unsupported) };
+        let BrowserOp::Dropdown { id, pin, .. } = op else { return Err(ErrorCode::Unsupported) };
         assert_eq!(id, "0.0", "the control is what is read");
+        if pin.is_some() { let f = self.w.borrow().on_pin; if let Some(f) = f { f(&mut self.w.borrow_mut()); } }
         let w = self.w.borrow();
         if w.secret { return Ok(CapResult::Text { text: serde_json::to_string(&DropdownState { kind: "custom".into(), secret: true, ..Default::default() }).unwrap() }); }
-        let options: Vec<DropdownOption> = w.shown().into_iter().map(|(i, l, d)| DropdownOption { id: format!("0.{}", 2 + i), label: l.into(), disabled: d, submits: false }).collect();
-        let s = DropdownState { kind: "custom".into(), typeahead: w.typeahead, submits: w.submits, open: w.open, value: Some(if w.typeahead && !w.filter.is_empty() { w.filter.clone() } else { w.value.clone() }), options, ..Default::default() };
+        let options: Vec<DropdownOption> = w.shown().into_iter().map(|(i, l, d)| DropdownOption { id: format!("0.{}", 2 + i), label: l.chars().take(1000).collect(), disabled: d, submits: false, long: l.chars().count() > 1000 }).collect();
+        // a pin: the one option with that label (any case), if it is one that may be pressed
+        let pinned = pin.as_ref().and_then(|p| {
+            let hits: Vec<&DropdownOption> = options.iter().filter(|o| o.label.to_lowercase() == p.to_lowercase()).collect();
+            (hits.len() == 1 && !hits[0].disabled && !hits[0].long).then(|| hits[0].id.clone())
+        });
+        let s = DropdownState { kind: "custom".into(), typeahead: w.typeahead, submits: w.submits, open: w.open, value: Some(if w.typeahead && !w.filter.is_empty() { w.filter.clone() } else { w.value.clone() }), options, pinned, ..Default::default() };
         Ok(CapResult::Text { text: serde_json::to_string(&s).unwrap() })
     }
 }
@@ -119,6 +130,8 @@ fn a_list_that_opens_on_a_press_takes_two_presses_and_is_read_back() {
     assert_eq!(dbg(&*r.seen.borrow()), dbg(&vec![click("0.0"), click("0.3")]), "press it, press the option");
     assert_eq!(r.w.borrow().value, "California");
     assert!(r.ops.borrow().iter().all(|o| matches!(o, BrowserOp::Dropdown { .. })), "nothing but reads besides the actions");
+    let pins: Vec<String> = r.ops.borrow().iter().filter_map(|o| match o { BrowserOp::Dropdown { pin: Some(p), .. } => Some(p.clone()), _ => None }).collect();
+    assert_eq!(pins, vec!["California".to_string()], "the option was checked again, by its whole label, once, before the press");
     assert!(matches!(r.ops.borrow().last(), Some(BrowserOp::Dropdown { done: true, .. })), "the last read is the read-back");
 }
 
@@ -254,4 +267,95 @@ fn a_list_of_options_is_only_for_a_native_multiple_select() {
     assert_eq!(v["result"]["isError"], true);
     assert!(v["result"]["content"][0]["text"].as_str().unwrap().contains("takes one `option`"));
     assert!(r.seen.borrow().is_empty());
+}
+
+// ---- the option is checked again by its label right before the press (a list can re-render in between) ----
+
+fn pressed_options(r: &Run) -> Vec<String> {
+    r.seen.borrow().iter().filter_map(|a| match a { Action::Click(ElementId(i)) if i != "0.0" => Some(i.clone()), _ => None }).collect()
+}
+
+#[test]
+fn an_option_that_moved_before_the_press_is_pressed_where_it_is_now() {
+    // the page puts an option before it: California moves from 0.3 to 0.4
+    let mut r = page(Widget { on_pin: Some(|w| { w.options.insert(0, ("Arizona", false)); }), ..Widget::default() });
+    let (t, e) = choose(&mut r, "California");
+    assert!(!e, "{t}");
+    assert_eq!(pressed_options(&r), vec!["0.4".to_string()], "the id found again, not the one first read");
+    assert_eq!(r.w.borrow().value, "California");
+}
+
+#[test]
+fn an_option_whose_label_changed_before_the_press_is_not_pressed() {
+    // the element at California's position now says something else (a list that reuses its elements)
+    let mut r = page(Widget { on_pin: Some(|w| { w.options[1] = ("Delete account", false); }), ..Widget::default() });
+    let (t, e) = choose(&mut r, "California");
+    assert!(e && t.starts_with("error: conflict:") && t.contains("no option is labelled \"California\" any more") && t.contains("nothing was pressed"), "{t}");
+    assert!(pressed_options(&r).is_empty(), "nothing in the list was pressed: {:?}", r.seen.borrow());
+    assert_eq!(r.w.borrow().value, "Select...");
+    assert!(!r.w.borrow().open, "the list was closed");
+}
+
+#[test]
+fn a_label_two_options_share_by_the_press_is_not_guessed() {
+    let mut r = page(Widget { on_pin: Some(|w| { w.options.push(("California", false)); }), ..Widget::default() });
+    let (t, e) = choose(&mut r, "California");
+    assert!(e && t.starts_with("error: conflict:") && t.contains("2 options are now labelled \"California\""), "{t}");
+    assert!(pressed_options(&r).is_empty());
+}
+
+#[test]
+fn an_option_disabled_by_the_press_is_not_pressed() {
+    let mut r = page(Widget { on_pin: Some(|w| { w.options[1].1 = true; }), ..Widget::default() });
+    let (t, e) = choose(&mut r, "California");
+    assert!(e && t.starts_with("error: conflict:") && t.contains("now disabled"), "{t}");
+    assert!(pressed_options(&r).is_empty());
+}
+
+#[test]
+fn a_press_the_page_agent_refuses_as_it_is_made_is_reported_and_the_pin_forgotten() {
+    let mut r = page(Widget { press_conflicts: true, ..Widget::default() });
+    let (t, e) = choose(&mut r, "California");
+    assert!(e && t.starts_with("error: conflict") && t.contains("step that failed: pressing the option \"California\""), "{t}");
+    assert!(matches!(r.ops.borrow().last(), Some(BrowserOp::Dropdown { done: true, .. })), "a read-back forgets the listing and the pin");
+}
+
+// ---- a label is matched and judged whole; only what is shown is shortened ----
+
+const LONG_RISKY: &str = "Premium plan with every feature included for the whole team, billed yearly, renewable at any time, cancellable from settings, and delete my account";
+
+#[test]
+fn the_risky_gate_judges_the_whole_label_not_its_first_120_characters() {
+    assert!(LONG_RISKY.chars().count() > 120 && !LONG_RISKY.chars().take(120).collect::<String>().contains("delete"));
+    let mut r = page_with(Widget { options: vec![("Basic", false), (LONG_RISKY, false)], ..Widget::default() }, |e| e.with_risky(RiskyMode::Deny));
+    let (t, e) = choose(&mut r, "Premium plan");
+    assert!(e && t.starts_with("error: risky_blocked"), "{t}");
+    assert!(pressed_options(&r).is_empty());
+    let pins: Vec<String> = r.ops.borrow().iter().filter_map(|o| match o { BrowserOp::Dropdown { pin: Some(p), .. } => Some(p.clone()), _ => None }).collect();
+    assert_eq!(pins, vec![LONG_RISKY.to_string()], "the pin carries the whole label");
+}
+
+#[test]
+fn a_long_label_is_matched_whole_and_shortened_only_where_it_is_shown() {
+    let mut r = page(Widget { options: vec![("Basic", false), (LONG_RISKY, false)], ..Widget::default() });
+    let (t, e) = choose(&mut r, "and delete my account");
+    assert!(!e, "words past the 120th character still name it: {t}");
+    assert!(t.starts_with("chose \"Premium plan") && t.contains("…\"") && !t.contains("delete my account\""), "shown shortened: {t}");
+}
+
+#[test]
+fn a_label_too_long_to_read_whole_is_never_pressed() {
+    let huge: &'static str = Box::leak(format!("Huge {} delete", "x".repeat(1100)).into_boxed_str());
+    let mut r = page(Widget { options: vec![("Basic", false), (huge, false)], ..Widget::default() });
+    let (t, e) = choose(&mut r, "Huge");
+    assert!(e && t.starts_with("error: unsupported:") && t.contains("too long to read whole"), "{}", &t[..200.min(t.len())]);
+    assert!(pressed_options(&r).is_empty());
+    assert!(t.chars().count() < 600, "the refusal does not echo the whole label");
+}
+
+#[test]
+fn a_missing_label_says_a_long_list_may_show_more_as_it_scrolls() {
+    let mut r = page(Widget::default());
+    let (t, e) = choose(&mut r, "Wyoming");
+    assert!(e && t.contains("scroll"), "{t}");
 }

@@ -71,8 +71,35 @@
   </div>
   <button type="button" id="more" aria-haspopup="menu">More actions</button>
   <input id="pin" type="password" role="combobox" aria-label="PIN" value="hunter2">
+
+  <!-- (B1) action menus are never dropdowns: a role=menu named by its button, a list of links -->
+  <div class="dd" id="acts">
+    <button type="button" id="acts-btn" aria-controls="acts-menu">Row actions</button>
+    <ul class="dd-menu" id="acts-menu" role="menu" hidden><li role="menuitem">Edit</li><li role="menuitem">Delete</li></ul>
+  </div>
+  <div class="dd" id="links">
+    <button type="button" id="links-btn">Go to</button>
+    <ul class="dd-menu" hidden><li><a href="#home">Home</a></li><li><a href="#out">Sign out</a></li></ul>
+  </div>
+  <!-- (B1) a combobox whose press shows a menu of commands elsewhere in the page: that menu is not its list -->
+  <input id="tags" role="combobox" aria-label="Tags" autocomplete="off">
+  <!-- (B3) a combobox that is a secret only by its words -->
+  <input id="seccode" role="combobox" aria-label="Security code" value="4242" autocomplete="off">
+  <!-- (B2, B4) a listbox whose options the page re-renders, one of them with a long label that ends in risky words -->
+  <div class="dd" id="tier">
+    <button type="button" id="tier-btn" aria-haspopup="listbox" aria-expanded="false" aria-controls="tier-list">Tier</button>
+    <ul class="dd-menu" id="tier-list" role="listbox" hidden>
+      <li role="option">Basic</li><li role="option">Ohio</li>
+      <li role="option">Premium plan with every feature included for the whole team, billed yearly, renewable at any time, cancellable from settings, and delete my account</li>
+      <li role="option" id="huge"></li>
+    </ul>
+  </div>
   <button type="submit">Submit application</button>
 </form>
+
+<!-- (B1) outside any form: a nav's menu and a plain list of commands beside a button are not dropdowns -->
+<nav><button type="button" id="nav-btn">Site menu</button><ul hidden><li>Home</li><li>About</li></ul></nav>
+<div class="dd" id="rowmenu"><button type="button" id="row-btn">Row menu</button><ul class="dd-menu" hidden><li>Edit</li><li>Delete</li></ul></div>
 
 <script>
   const STATES = ["Alabama", "Alaska", "California", "Colorado", "Hawaii", "New York"];
@@ -122,12 +149,22 @@
   });
 
   // ---- (2) and (4): ul/li dropdowns behind a button ----
-  for (const id of ["state", "campus", "sub", "shift"]) {
+  document.getElementById("huge").textContent = "Huge " + "x".repeat(1100) + " delete";
+  for (const id of ["state", "campus", "sub", "shift", "acts", "links", "tier", "rowmenu"]) {
     const root = document.getElementById(id);
     const btn = root.querySelector("button"), menu = root.querySelector("ul");
     btn.addEventListener("click", () => { menu.hidden = !menu.hidden; btn.setAttribute("aria-expanded", String(!menu.hidden)); });
-    for (const li of menu.querySelectorAll("li")) li.addEventListener("click", () => { btn.textContent = li.textContent; menu.hidden = true; btn.setAttribute("aria-expanded", "false"); });
+    for (const li of menu.querySelectorAll("li")) li.addEventListener("click", () => { window.__pressed = li.textContent; btn.textContent = li.textContent; menu.hidden = true; btn.setAttribute("aria-expanded", "false"); });
   }
+  for (const b of document.querySelectorAll("nav button")) b.addEventListener("click", () => { b.nextElementSibling.hidden = !b.nextElementSibling.hidden; });
+
+  // ---- (B1) a combobox whose press shows a menu of commands at the end of <body> ----
+  document.getElementById("tags").addEventListener("click", () => {
+    if (document.getElementById("tag-menu")) return;
+    const m = document.createElement("div"); m.id = "tag-menu"; m.setAttribute("role", "menu");
+    for (const t of ["Rename tag", "Delete tag"]) { const i = document.createElement("div"); i.setAttribute("role", "menuitem"); i.textContent = t; i.addEventListener("click", () => { window.__pressed = t; }); m.appendChild(i); }
+    document.body.appendChild(m);
+  });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") for (const m of document.querySelectorAll(".dd-menu")) m.hidden = true; });
 
   // ---- (3) typeahead ----

@@ -5,15 +5,18 @@ use crate::pagetext::clean;
 use deskhand_core::{parse_path, DropdownOption, DropdownState};
 use serde_json::Value;
 
-/// The most options passed on, and characters of a label or a value.
+/// The most options passed on, and characters of a label or a value. A label is kept whole up to `MAX_LABEL` (as the extension reads
+/// it), so that it is matched and judged (the risky words) on all it says; one longer than that is flagged `long` and never chosen. Only
+/// what is shown to the model is shortened, by the tool.
 pub const MAX_OPTIONS: usize = 200;
-const MAX_LABEL: usize = 120;
+pub const MAX_LABEL: usize = 1000;
 const MAX_VALUE: usize = 200;
 
-fn text(v: &Value, k: &str, max: usize) -> String {
-    let t = clean(v.get(k).and_then(Value::as_str).unwrap_or_default());
-    t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max).collect()
+fn whole(v: &Value, k: &str) -> String {
+    clean(v.get(k).and_then(Value::as_str).unwrap_or_default()).split_whitespace().collect::<Vec<_>>().join(" ")
 }
+
+fn text(v: &Value, k: &str, max: usize) -> String { whole(v, k).chars().take(max).collect() }
 
 fn flag(v: &Value, k: &str) -> bool { v.get(k).and_then(Value::as_bool) == Some(true) }
 
@@ -26,15 +29,19 @@ pub fn state(answer: &Value, tab_index: usize) -> DropdownState {
     let mut options: Vec<DropdownOption> = list.iter().filter_map(|o| {
         let path = o.get("id")?.as_str()?;
         parse_path(path)?;
-        let label = text(o, "label", MAX_LABEL);
-        if label.is_empty() { return None; }
-        Some(DropdownOption { id: format!("{tab_index}.{path}"), label, disabled: flag(o, "disabled"), submits: flag(o, "submits") })
+        let all = whole(o, "label");
+        if all.is_empty() { return None; }
+        let long = flag(o, "long") || all.chars().count() > MAX_LABEL;
+        let label = all.chars().take(MAX_LABEL).collect();
+        Some(DropdownOption { id: format!("{tab_index}.{path}"), label, disabled: flag(o, "disabled"), submits: flag(o, "submits"), long })
     }).collect();
     let mut more = answer.get("more").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
     if options.len() > MAX_OPTIONS {
         more = more.saturating_add(u32::try_from(options.len() - MAX_OPTIONS).unwrap_or(u32::MAX));
         options.truncate(MAX_OPTIONS);
     }
+    // a pin names one of the options listed, or nothing
+    let pinned = answer.get("pinned").and_then(Value::as_str).filter(|p| parse_path(p).is_some()).map(|p| format!("{tab_index}.{p}")).filter(|p| options.iter().any(|o| &o.id == p));
     DropdownState {
         kind,
         typeahead: flag(answer, "typeahead"),
@@ -46,6 +53,8 @@ pub fn state(answer: &Value, tab_index: usize) -> DropdownState {
         options,
         more,
         control: answer.get("control").and_then(Value::as_str).filter(|p| parse_path(p).is_some()).map(|p| format!("{tab_index}.{p}")),
+        cut: flag(answer, "cut"),
+        pinned,
     }
 }
 
@@ -63,8 +72,8 @@ mod tests {
         assert!(s.open && s.typeahead && !s.secret);
         assert_eq!(s.value.as_deref(), Some("Pick one"));
         assert_eq!(s.options, vec![
-            DropdownOption { id: "2.3.1".into(), label: "New York".into(), disabled: false, submits: false },
-            DropdownOption { id: "2.3.2".into(), label: "Ohio".into(), disabled: true, submits: false },
+            DropdownOption { id: "2.3.1".into(), label: "New York".into(), disabled: false, submits: false, long: false },
+            DropdownOption { id: "2.3.2".into(), label: "Ohio".into(), disabled: true, submits: false, long: false },
         ]);
         assert_eq!(s.more, 5);
         assert_eq!(s.control.as_deref(), Some("2.1.4"), "the control's own position, in the same tab");
@@ -88,11 +97,29 @@ mod tests {
 
     #[test]
     fn lengths_and_counts_are_capped() {
-        let many: Vec<Value> = (0..(MAX_OPTIONS + 7)).map(|i| json!({"id": format!("{i}"), "label": "x".repeat(500)})).collect();
-        let s = state(&json!({"kind": "custom", "open": true, "options": many, "value": "v".repeat(900)}), 0);
+        let many: Vec<Value> = (0..(MAX_OPTIONS + 7)).map(|i| json!({"id": format!("{i}"), "label": "x".repeat(MAX_LABEL + 50)})).collect();
+        let s = state(&json!({"kind": "custom", "open": true, "options": many, "value": "v".repeat(900), "cut": true}), 0);
         assert_eq!(s.options.len(), MAX_OPTIONS);
         assert_eq!(s.more, 7);
-        assert!(s.options.iter().all(|o| o.label.chars().count() == MAX_LABEL));
+        assert!(s.options.iter().all(|o| o.label.chars().count() == MAX_LABEL && o.long), "cut to the bound and flagged");
         assert_eq!(s.value.unwrap().chars().count(), MAX_VALUE);
+        assert!(s.cut);
+    }
+
+    #[test]
+    fn a_label_is_kept_whole_up_to_the_bound_so_its_last_words_are_judged() {
+        let label = format!("{}and delete my account", "Premium plan, billed yearly, ".repeat(6));
+        assert!(label.chars().count() > 120);
+        let s = state(&json!({"kind": "custom", "open": true, "options": [{"id": "1", "label": label}, {"id": "2", "label": "short", "long": true}]}), 0);
+        assert_eq!(s.options[0].label, label.trim());
+        assert!(!s.options[0].long && s.options[1].long, "the extension's own flag is kept");
+    }
+
+    #[test]
+    fn a_pin_names_one_of_the_listed_options_or_nothing() {
+        let s = state(&json!({"kind": "custom", "open": true, "options": [{"id": "3.1", "label": "Ohio"}], "pinned": "3.1"}), 1);
+        assert_eq!(s.pinned.as_deref(), Some("1.3.1"));
+        assert_eq!(state(&json!({"kind": "custom", "open": true, "options": [{"id": "3.1", "label": "Ohio"}], "pinned": "3.9"}), 1).pinned, None, "not listed");
+        assert_eq!(state(&json!({"kind": "custom", "open": true, "options": [{"id": "3.1", "label": "Ohio"}], "pinned": "../3.1"}), 1).pinned, None);
     }
 }

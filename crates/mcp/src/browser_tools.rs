@@ -493,7 +493,7 @@ pub(crate) fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Opti
             let not_a_select = || ToolResult::err(format!("error: invalid_input: {} is {}, not a select or a dropdown; use browser_fill for fields and checkboxes", token(&a.id), token(&role)));
             if !crate::custom_select::ROLES.contains(&role.as_str()) { return Some(not_a_select()); }
             // R6.7: a dropdown the page built (a combobox, a ul/li list behind a button) is chosen in by pressing, as a person would
-            match request_code(b, &a.app, BrowserOp::Dropdown { id: a.id.clone(), wait_ms: 0, done: false }) {
+            match request_code(b, &a.app, BrowserOp::Dropdown { id: a.id.clone(), wait_ms: 0, done: false, pin: None }) {
                 Ok(CapResult::Text { text }) => match serde_json::from_str::<deskhand_core::DropdownState>(&text) {
                     Ok(s) if s.kind == "custom" => {
                         if many { return Some(ToolResult::err(format!("error: invalid_input: {} is a dropdown the page built, which takes one `option`; a list is only for a multiple <select>", token(&a.id)))); }

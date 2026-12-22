@@ -425,6 +425,9 @@
     if (!el) return { err: "not_found" };
     // a click on a file input opens the system's file picker, which this does not govern: browser_upload_file is the way in
     if (el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "file") return { err: "unsupported" };
+    // browser_select_option pinned the option it means to press: checked again now, in the same task as the click (see `pinGuard`)
+    const stale = pinGuard(el);
+    if (stale) return stale;
     const was = leafOf(el.ownerDocument);
     el.click();
     if (leafOf(el.ownerDocument) === was) focusField(el); // unless the page's own handler moved focus (a picker, a dialog)
@@ -994,19 +997,66 @@
   // A combobox, a listbox, a button with a list of choices: not a <select>, so there is nothing to set. The daemon opens one with
   // the ordinary press (and, for a typeahead, types the label as ordinary typing), asks here which options the list shows, presses
   // the option it picked by its id, and asks here what the control shows afterwards. Nothing here presses, types or changes the page:
-  // it only reads, and marks the options it listed so that the outline gives each an id (`AXMenuItem`, titled with its label) that
-  // the press goes through every gate with. A list counts if the control names it (aria-controls, aria-owns), if it sits in the
-  // control's own wrapper, or, for a list the page puts elsewhere (a portal at the end of <body>), if it was not showing before.
+  // it only reads, and marks the options it listed so that the outline gives each an id (`AXMenuItem`, titled with its whole label)
+  // that the press goes through every gate with.
+  //
+  // Only a widget that holds a value counts, never one that runs commands: a combobox, a listbox, a button with aria-haspopup=listbox,
+  // react-select's markup, or a button in a form beside a plain list of words. A menu (role menu, aria-haspopup menu or true), a list
+  // inside a nav, a menubar, a toolbar or a tab list, and a list whose items are links, buttons or menu items are not dropdowns, and
+  // their items are never listed as options.
+  //
+  // A list counts if the control names it (aria-controls, aria-owns), if it sits in the control's own wrapper, or, for a list the page
+  // puts elsewhere (a portal at the end of <body>), if it was not showing before and it says it holds options (role listbox, role
+  // option, react-select's markup).
+  //
+  // Right before the press the daemon asks again by label (`pin`): the option is found anew in the list as it is then, and only if
+  // exactly one option has that label is it pinned. The press of a pinned option is checked once more as it is made (`click`): the
+  // element at the id must be the pinned one, still in the control's list, still saying the same words and not disabled; anything else
+  // is refused (`conflict`) and nothing is pressed.
   const MAX_DROP_OPTIONS = 200;
+  const MAX_DROP_LABEL = 1000; // a label is matched and judged whole up to this; a longer one is flagged `long` and never chosen
+  const MAX_DROP_SCAN = 1000; //  options looked at in one list
+  const MAX_DROP_LISTS = 300; //  lists looked at in the document
+  const DROP_SCAN_MS = 250; //    time one look through the document may take
   const DROP_WAIT_MAX = 3000;
+  const PIN_MS = 5000; //         how long a pin waits for its press
   let dropMarked = new WeakSet(); // the option elements the last listing named: the outline shows them as menu items
   let dropBase = new WeakSet(); //   lists that were showing before the dropdown was opened: never taken for its list
+  let dropPinned = null; //          { el, control, label, until }: the one option the next press may hit
+  let dropCut = false; //            the last look stopped before the end (too many lists or options, or too slow)
   const dropRole = (el) => clean(el.getAttribute("role")).split(" ")[0];
   const shownEl = (e) => e.isConnected && e.getClientRects().length > 0 && styleOf(e).visibility !== "hidden" && !e.closest("[hidden],[aria-hidden='true']");
   const dropSubmits = (el) => {
     const b = el.closest?.("button, input[type=submit], input[type=image]");
     return !!b && b.form != null && (b.tagName === "INPUT" || b.type === "submit");
   };
+  // where commands live, not values
+  const ACTION_ROLES = ["menu", "menubar", "navigation", "toolbar", "tablist"];
+  const ACTION_AREA = "nav, [role=navigation], [role=menu], [role=menubar], [role=toolbar], [role=tablist]";
+  const inActionArea = (e) => !!e.closest?.(ACTION_AREA);
+  const COMMAND_ROLES = ["menuitem", "menuitemcheckbox", "menuitemradio", "button", "link", "tab"];
+  const COMMAND_INSIDE = "a[href], button, input, select, textarea, [role=menuitem], [role=menuitemcheckbox], [role=menuitemradio], [role=button], [role=link], [role=tab]";
+  const commandLike = (o) => COMMAND_ROLES.includes(dropRole(o)) || o.matches?.("a[href], button, input, select, textarea") || !!o.querySelector?.(COMMAND_INSIDE);
+  // react-select's options: `<prefix>__option` classes, `react-select-N-option-M` ids
+  const reactOption = (o) => /(^|\s)[\w-]*__option(\s|$)/.test(o.getAttribute("class") || "") || /^react-select-\d+-option-\d+$/.test(o.id || "");
+  const formish = (el) => !!(el.form || el.closest?.("form, [role=form]"));
+  // The options a list holds, by its markup alone (shown or not), and whether its markup says it holds options (`strong`): role option,
+  // react-select's markup, a listbox's children. A plain ul/ol's items count too, but not `strong`. Nothing for a menu, a list in a
+  // nav or toolbar, or a list any of whose items is a command (a link, a button, a menu item).
+  function structOptions(c) {
+    const none = { opts: [], strong: false };
+    if (!c || c.nodeType !== Node.ELEMENT_NODE || ACTION_ROLES.includes(dropRole(c)) || inActionArea(c)) return none;
+    let opts = c.matches?.("[role=option]") ? [c] : [...c.querySelectorAll("[role=option]")];
+    let strong = opts.length > 0;
+    if (!opts.length) { opts = leafMost([...c.querySelectorAll("[class*='__option' i], [id*='-option-']")].filter(reactOption)); strong = opts.length > 0; }
+    if (!opts.length && dropRole(c) === "listbox") { opts = [...c.children]; strong = opts.length > 0; }
+    if (!opts.length && (c.tagName === "UL" || c.tagName === "OL") && ["", "list"].includes(dropRole(c))) opts = [...c.children].filter((li) => li.tagName === "LI");
+    if (opts.length > MAX_DROP_SCAN) { dropCut = true; opts = opts.slice(0, MAX_DROP_SCAN); }
+    if (opts.some(commandLike)) return none; // a menu by any other name
+    return { opts, strong };
+  }
+  const strongList = (t) => structOptions(t).strong;
+  const plainList = (t) => (t.tagName === "UL" || t.tagName === "OL") && structOptions(t).opts.length > 0;
   // the elements a control names as its list: its own aria-controls / aria-owns, or those of a combobox wrapped around it (ARIA 1.1)
   function dropNamed(el) {
     const out = [];
@@ -1022,26 +1072,33 @@
     }
     return out;
   }
-  // (a role=menu is not one: what a menu holds are commands, not a value the control keeps)
-  const isList = (t) => t.tagName === "UL" || t.tagName === "OL" || ["listbox", "tree", "grid"].includes(dropRole(t));
   // a list of choices right beside the control, hidden until it is opened (or showing while the control says it is expanded): a ul/li
-  // dropdown that names nothing. Once a control was taken for one it stays one while its list shows (`dropSeen`).
+  // dropdown that names nothing. A plain list counts only beside a control in a form; a list that says it holds options anywhere. Once
+  // a control was taken for one it stays one while its list shows (`dropSeen`).
   let dropSeen = new WeakSet();
   function dropNearby(el) {
     const open = el.getAttribute("aria-expanded") === "true" || dropSeen.has(el);
-    for (const t of [el.nextElementSibling, el.previousElementSibling]) if (t && t.matches("ul, ol, [role=listbox]") && (open || !shownEl(t))) return t;
+    for (const t of [el.nextElementSibling, el.previousElementSibling]) {
+      if (!t || !t.matches("ul, ol, [role=listbox]") || !(open || !shownEl(t))) continue;
+      if (strongList(t) || (formish(el) && plainList(t))) return t;
+    }
     return null;
   }
   // "select" for a native select, "custom" for a dropdown the page built, null for anything else. A menu of commands (aria-haspopup
-  // "menu" or "true" on a button) is not a dropdown: what it holds are actions, not a value the control keeps.
+  // "menu" or "true", or a control inside a nav, menubar, toolbar or tab list) is not a dropdown: what it holds are actions, not a
+  // value the control keeps.
   function dropKind(el) {
     if (el.tagName === "SELECT") return "select";
     const role = dropRole(el);
+    if (COMMAND_ROLES.includes(role) && role !== "button") return null;
+    if (inActionArea(el)) return null;
     if (role === "combobox" || role === "listbox") return "custom";
     const popup = (el.getAttribute("aria-haspopup") || "").toLowerCase();
     if (popup === "listbox") return "custom";
-    if (popup === "menu" || popup === "true") return null;
-    if (dropNamed(el).some(isList)) return "custom";
+    if (popup && popup !== "false") return null; // menu, true (a menu), dialog, tree, grid
+    const named = dropNamed(el);
+    if (named.some(strongList)) return "custom";
+    if (formish(el) && named.some(plainList)) return "custom";
     const buttonish = el.tagName === "BUTTON" || role === "button" || (el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "button");
     if (buttonish && dropNearby(el)) { dropSeen.add(el); return "custom"; }
     return null;
@@ -1049,42 +1106,62 @@
   const dropTypeahead = (el) => el.tagName === "INPUT" && TEXT_TYPES.includes((el.getAttribute("type") || "").toLowerCase()) && !locked(el)
     && (dropRole(el) === "combobox" || ["list", "both"].includes((el.getAttribute("aria-autocomplete") || "").toLowerCase()) || el.hasAttribute("list"));
   const dropLocked = (el) => locked(el) || el.getAttribute("aria-disabled") === "true" || el.getAttribute("aria-readonly") === "true";
+  // a dropdown whose words speak of a secret (a card's expiry, a security question) is one, whatever kind of element it is
+  const dropSecret = (el) => secretLike(el) || SECRET_WORDS.test(labelWords(el));
   // the leaf-most elements of a list, of those that match
   const leafMost = (els) => els.filter((e) => !els.some((o) => o !== e && e.contains(o)));
-  function optionsIn(c) {
-    let opts = [...c.querySelectorAll("[role=option]")];
-    if (!opts.length) opts = leafMost([...c.querySelectorAll("[class*='option' i]")].filter((e) => !/options/i.test(e.getAttribute("class") || "")));
-    if (!opts.length) opts = leafMost([...c.querySelectorAll("li")]);
-    if (!opts.length && dropRole(c) === "listbox") opts = [...c.children];
-    if (c.matches?.("[role=option]")) opts = [c];
-    return opts.filter((o) => shownEl(o) && dropLabel(o));
+  // An option's whole label, and whether it was longer than is read (`long`). Matching and the risky-word check use all of it; only
+  // what is shown to the model is shortened (by the daemon).
+  function dropFull(o) {
+    const t = clean(o.getAttribute("aria-label")) || clean(wordsOf(o, 0, { truncated: false }));
+    return t.length > MAX_DROP_LABEL ? { label: t.slice(0, MAX_DROP_LABEL), long: true } : { label: t, long: false };
   }
-  const dropLabel = (o) => cut(clean(o.getAttribute("aria-label")) || clean(wordsOf(o, 0, { truncated: false })));
+  const dropLabel = (o) => dropFull(o).label;
+  // the options a list shows now
+  const optionsIn = (c) => structOptions(c).opts.filter((o) => shownEl(o) && dropLabel(o));
   const dropDisabled = (o) => o.getAttribute("aria-disabled") === "true" || o.hasAttribute("disabled") || (typeof o.matches === "function" && o.matches(":disabled"))
-    || /(^|[\s_-])(is-)?disabled($|[\s_-])/i.test(o.getAttribute("class") || "");
-  // where the lists a page builds live, anywhere in the document
-  const LIST_SELECTOR = "[role=listbox], [role=menu], ul, ol, [class*='menu' i], [class*='listbox' i], [class*='dropdown' i], [class*='options' i]";
-  function dropListsShowing(doc) {
-    return [...doc.querySelectorAll(LIST_SELECTOR)].filter((c) => shownEl(c) && optionsIn(c).length > 0);
+    || /(^|[\s_-])(is-)?disabled($|[\s_-])/i.test(o.getAttribute("class") || "") || !!o.parentElement?.closest("[aria-disabled='true'], fieldset:disabled");
+  // where the lists a page builds live, anywhere in the document (a menu is not one: see `structOptions`)
+  const LIST_SELECTOR = "[role=listbox], ul, ol, [class*='menu' i], [class*='listbox' i], [class*='dropdown' i], [class*='options' i]";
+  // the lists showing now, at most MAX_DROP_LISTS and DROP_SCAN_MS of looking; `strong` keeps only those that say they hold options
+  function dropListsShowing(doc, strong) {
+    const until = performance.now() + DROP_SCAN_MS;
+    const all = doc.querySelectorAll(LIST_SELECTOR);
+    const out = [];
+    for (let i = 0; i < all.length; i++) {
+      if (i >= MAX_DROP_LISTS || performance.now() > until) { dropCut = true; break; }
+      const c = all[i];
+      if (!shownEl(c)) continue;
+      const s = structOptions(c);
+      if (!s.opts.length || (strong && !s.strong)) continue;
+      if (s.opts.some((o) => shownEl(o))) out.push(c);
+    }
+    return out;
   }
   // The open list of the dropdown `el`, as [container, options], or null.
   function dropList(el) {
-    const pick = (c) => { if (!c || !shownEl(c)) return null; const o = optionsIn(c); return o.length ? [c, o] : null; };
-    for (const t of dropNamed(el)) { const r = pick(t); if (r) return r; }
-    if (dropRole(el) === "listbox") { const r = pick(el); if (r) return r; }
+    const pick = (c, needStrong) => {
+      if (!c || !shownEl(c) || (needStrong && !strongList(c))) return null;
+      const o = optionsIn(c);
+      return o.length ? [c, o] : null;
+    };
+    const plainOk = formish(el); // a plain ul/li list is a dropdown's only beside a control in a form
+    for (const t of dropNamed(el)) { const r = pick(t, !plainOk); if (r) return r; }
+    if (dropRole(el) === "listbox") { const r = pick(el, false); if (r) return r; }
     // in the control's own wrapper (a div combobox with its list inside it counts too)
     for (let p = el, i = 0; p && i < 3; p = p.parentElement, i++) {
       for (const t of p.querySelectorAll(LIST_SELECTOR)) {
         if (t.contains(el) || dropBase.has(t)) continue;
-        const r = pick(t);
+        const r = pick(t, !plainOk);
         if (r) return r;
       }
     }
-    // a list the page put somewhere else that was not showing before: the last one in the document (portals are added at the end)
-    const fresh = dropListsShowing(el.ownerDocument).filter((c) => !dropBase.has(c));
+    // a list the page put somewhere else that was not showing before and says it holds options: the last one in the document
+    // (portals are added at the end)
+    const fresh = dropListsShowing(el.ownerDocument, true).filter((c) => !dropBase.has(c));
     // the innermost of nested candidates (a menu around a listbox): the one whose options are its own
     const inner = leafMost(fresh);
-    return inner.length ? pick(inner[inner.length - 1]) : null;
+    return inner.length ? pick(inner[inner.length - 1], true) : null;
   }
   // What the control shows as its value: a typeahead's text, else the words around its input (react-select shows the choice beside
   // it), else its own words. A list inside the control is not its value.
@@ -1111,12 +1188,38 @@
     }
     return words(el);
   }
-  async function dropdown(id, waitMs, done) {
+  // how two labels are compared: no characters a person cannot see, white space as one space, any case (as the daemon compares)
+  const INVISIBLE = /[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\ue000-\uf8ff\u{e0000}-\u{e0fff}\u{f0000}-\u{10ffff}]/gu;
+  const labelKey = (s) => clean(String(s ?? "").replace(INVISIBLE, "")).toLowerCase();
+  // Whether the pin still holds as the press is made: the same element, in the control's list as it is now, saying the same words,
+  // not a command and not disabled.
+  function pinHolds(p) {
+    if (!p.el.isConnected || !p.control.isConnected || Date.now() > p.until) return false;
+    if (commandLike(p.el) || dropDisabled(p.el)) return false;
+    const f = dropFull(p.el);
+    if (f.long || f.label !== p.label) return false;
+    const l = dropList(p.control);
+    return !!l && l[1].includes(p.el);
+  }
+  // The guard `click` runs before every press while a pin is set: the press must be of the pinned option and the pin must still hold.
+  // Returns an error to answer with, or null to go ahead. A pin is used once.
+  function pinGuard(el) {
+    const p = dropPinned;
+    if (!p) return null;
+    dropPinned = null;
+    if (el === p.el) return pinHolds(p) ? null : { err: "conflict" };
+    // the id now names something else: the page moved between the check and the press. An unrelated press long after a pin that was
+    // never used (the engine refused it) goes ahead.
+    if (Date.now() <= p.until || dropMarked.has(el)) return { err: "conflict" };
+    return null;
+  }
+  async function dropdown(id, waitMs, done, pin) {
     const el = live(id);
     if (!el) return { err: "not_found" };
+    dropPinned = null;
     const kind = dropKind(el);
     if (kind !== "custom") return { ok: { kind: kind ?? "none" } };
-    if (secretLike(el)) return { ok: { kind, secret: true } }; // nothing of a secret is read, not even what it shows
+    if (dropSecret(el)) return { ok: { kind, secret: true } }; // nothing of a secret is read, not even what it shows
     const out = { kind, typeahead: dropTypeahead(el), locked: dropLocked(el), submits: dropSubmits(el), open: false, value: "", options: [], more: 0 };
     if (done) {
       dropMarked = new WeakSet();
@@ -1127,11 +1230,12 @@
       out.value = dropValue(el, open?.[0]);
       return { ok: out };
     }
-    const first = !waitMs;
+    dropCut = false;
+    const first = !waitMs && pin === undefined;
     if (first) {
       dropMarked = new WeakSet();
       // what is showing now is not this dropdown's list, unless it says it is open
-      dropBase = new WeakSet(el.getAttribute("aria-expanded") === "true" ? [] : dropListsShowing(el.ownerDocument));
+      dropBase = new WeakSet(el.getAttribute("aria-expanded") === "true" ? [] : dropListsShowing(el.ownerDocument, false));
     }
     let found = dropList(el);
     const deadline = Date.now() + Math.min(Math.max(waitMs | 0, 0), DROP_WAIT_MAX);
@@ -1141,9 +1245,10 @@
       found = dropList(el);
     }
     out.value = dropValue(el, found?.[0]);
-    if (!found) return { ok: out };
+    if (dropCut) out.cut = true;
+    if (!found) { dropMarked = new WeakSet(); return { ok: out }; }
     const opts = found[1];
-    for (const o of opts) dropMarked.add(o);
+    dropMarked = new WeakSet(opts.slice(0, MAX_DROP_OPTIONS));
     snapshot(); // gives the marked options their ids, as the next read of the page will
     out.open = true;
     // where the control itself is now: a list put before it in the page moves it, and the daemon's next steps name it by position
@@ -1151,17 +1256,32 @@
     for (const o of opts.slice(0, MAX_DROP_OPTIONS)) {
       const oid = ids.get(o);
       if (oid === undefined) continue; // left out of the outline (too deep, or the page is too large)
-      const x = { id: oid, label: dropLabel(o) };
+      const f = dropFull(o);
+      const x = { id: oid, label: f.label };
+      if (f.long) x.long = true;
       if (dropDisabled(o)) x.disabled = true;
       if (dropSubmits(o)) x.submits = true;
       out.options.push(x);
     }
     out.more = Math.max(0, opts.length - out.options.length);
+    if (pin !== undefined) {
+      // the option to press, found again by its label in the list as it is now: exactly one, or none is pinned
+      const want = labelKey(pin);
+      const hits = opts.slice(0, MAX_DROP_OPTIONS).filter((o) => ids.get(o) !== undefined && labelKey(dropFull(o).label) === want);
+      out.pin_matches = hits.length;
+      const o = hits[0];
+      if (hits.length === 1 && !dropFull(o).long && !dropDisabled(o) && !dropSubmits(o)) {
+        dropPinned = { el: o, control: el, label: dropFull(o).label, until: Date.now() + PIN_MS };
+        out.pinned = ids.get(o);
+      }
+    }
     return { ok: out };
   }
-  // the form snapshot's line for a dropdown the page built: kind "custom select", what it shows, and how to choose
+  // the form snapshot's line for a dropdown the page built: kind "custom select", what it shows, and how to choose. A dropdown that is
+  // a secret by its markup or its words says only that.
   function dropField(el, f) {
     if (isSecret(el) || dropKind(el) !== "custom") return null;
+    if (dropSecret(el)) { f.kind = "password"; f.secret = true; f.unsupported = "secret: ask the person to enter it"; return f; }
     f.kind = "custom select";
     if (dropLocked(el)) f.editable = false;
     if (el.required || el.getAttribute("aria-required") === "true") f.required = true;
@@ -1196,7 +1316,7 @@
         case "cred_describe": return credDescribe(cmd.els);
         case "cred_fill": return credFill(cmd.entries);
         case "watch": return watch(cmd.on === true);
-        case "dropdown": return dropdown(String(cmd.el), Number(cmd.wait_ms) || 0, cmd.done === true);
+        case "dropdown": return dropdown(String(cmd.el), Number(cmd.wait_ms) || 0, cmd.done === true, typeof cmd.pin === "string" ? cmd.pin : undefined);
         default: return { err: "unsupported" };
       }
     },
