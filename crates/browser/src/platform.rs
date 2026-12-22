@@ -422,6 +422,8 @@ fn real_outcome(total: usize, typed: usize, r: &Value, text: &str, why: &str) ->
             "moved" => "focus left the field, so the rest was not typed (nothing goes to another field; a key that was on its way when focus moved was held back)",
             "refused" => "the field became read-only or a secret field, so the rest was not typed",
             "gone" => "the page moved or the field went away, so the rest was not typed",
+            "slow" => "the page was slow to take each key, so typing stopped after about 5 seconds and the rest was not typed (nothing more arrives later). Type only what is missing, after reading the field",
+            "unguarded" => "a script of the page kept the last key from deskhand's check, so where it went cannot be told and the rest was not typed. Read the page before typing again",
             _ => "the browser stopped answering, so the rest was not typed",
         };
         return diff(Outcome::new(format!("verify_failed: typed {typed} of {total} characters as real keys; {what}. `after` is what the field holds"), false));
@@ -510,12 +512,14 @@ struct KeyProbe {
     select: bool,
     /// A control whose value arrow keys change (`select`, `number`, `date`, `radio`, `slider`...), "" for anything else.
     control: String,
+    /// A one-line text box: Up and Down move no caret there, and a real one can pick a browser autofill suggestion.
+    single_line: bool,
 }
 
 impl KeyProbe {
     fn of(v: &Value) -> Self {
         let b = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
-        Self { submit: str_of(v, "submit"), kind: str_of(v, "kind"), field: str_of(v, "field_name"), secret: b("secret"), focused: b("focused"), select: b("select"), control: str_of(v, "control") }
+        Self { submit: str_of(v, "submit"), kind: str_of(v, "kind"), field: str_of(v, "field_name"), secret: b("secret"), focused: b("focused"), select: b("select"), control: str_of(v, "control"), single_line: b("single_line") }
     }
 }
 
@@ -547,9 +551,16 @@ fn judge_key(key: RealKey, p: &KeyProbe) -> Result<(), ErrorCode> {
     }
 }
 
+/// Keys that are sent only as synthetic events here: Up and Down in a one-line text box move no caret, and a real one can
+/// highlight a browser autofill or password-manager suggestion (which a later Enter would take). A page's own suggestion list
+/// still hears the synthetic key; the browser's does not.
+fn synthetic_only(key: RealKey, p: &KeyProbe) -> bool { p.single_line && matches!(key.name, "ArrowUp" | "ArrowDown") }
+
 /// Whether a key would change the value of the focused control (the page agent's `control`) rather than move a caret.
+/// On a date, time, month or week input Backspace and Delete clear the selected part of it: they change its value too.
 fn changes_value(control: &str, key: &str) -> bool {
     let moves = matches!(key, "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Home" | "End" | "PageUp" | "PageDown");
+    if matches!(key, "Backspace" | "Delete") { return matches!(control, "date" | "time" | "datetime-local" | "month" | "week"); }
     match control {
         "" => false,
         "number" => matches!(key, "ArrowUp" | "ArrowDown" | "PageUp" | "PageDown"),
@@ -577,6 +588,7 @@ fn trusted_key(conn: &Conn, tab: &Tab, key: RealKey) -> Result<Option<Outcome>, 
     if state.get("debugger").and_then(Value::as_bool) != Some(true) { return Ok(None); } // the switch is off: the synthetic key, as before
     if state.get("dialog").is_some_and(|d| d.is_object()) { return Err(ErrorCode::Conflict); } // a dialog is waiting: answer it first
     let probe = KeyProbe::of(&conn.call(json!({"cmd": "key_probe", "tab": tab.tab, "expect_url": tab.url}))?);
+    if synthetic_only(key, &probe) { return Ok(None); }
     judge_key(key, &probe)?;
     let name = key.name;
     let mut cmd = json!({"cmd": "trusted_key", "tab": tab.tab, "key": name, "expect_url": tab.url});
@@ -596,6 +608,10 @@ fn trusted_key(conn: &Conn, tab: &Tab, key: RealKey) -> Result<Option<Outcome>, 
     }
     if r.get("held").and_then(Value::as_bool) == Some(true) {
         said = format!("{} was not delivered: focus moved off {} before the key arrived, and it was held back. Read the page before pressing it again", key.label(), if focused.is_empty() { "the element".to_string() } else { quote_title(&target) });
+        return Ok(Some(Outcome::new(said, false)));
+    }
+    if r.get("unguarded").and_then(Value::as_bool) == Some(true) {
+        said = format!("pressed {} as a real key, but a script of the page kept it from deskhand's check, so where it went cannot be told. Read the page before pressing anything else", key.label());
         return Ok(Some(Outcome::new(said, false)));
     }
     if let Some(c) = caret_words(&r) { said.push_str(&format!("; {c}")); }
@@ -1108,6 +1124,20 @@ mod tests {
     }
 
     #[test]
+    fn up_and_down_in_a_one_line_box_are_synthetic_only_and_deleting_in_a_date_changes_it() {
+        let line = probe(json!({"single_line": true}));
+        for k in ["Up", "Down", "shift+Up", "shift+Down"] { assert!(synthetic_only(key(k), &line), "{k}"); }
+        for k in ["Left", "Right", "Home", "End", "shift+Left", "Backspace", "Enter"] { assert!(!synthetic_only(key(k), &line), "{k}"); }
+        for k in ["Up", "Down"] { assert!(!synthetic_only(key(k), &probe(json!({"kind": "multiline"}))), "{k} in a text area"); }
+        for c in ["date", "time", "datetime-local", "month", "week"] {
+            for k in ["Backspace", "Delete"] { assert_eq!(judge_key(key(k), &probe(json!({"control": c}))), Err(ErrorCode::Unsupported), "{k} on {c}"); }
+        }
+        for c in ["number", "", "select", "radio"] {
+            for k in ["Backspace", "Delete"] { assert_eq!(judge_key(key(k), &probe(json!({"control": c}))), Ok(()), "{k} on {c:?}"); }
+        }
+    }
+
+    #[test]
     fn enter_is_still_judged_by_what_it_presses() {
         assert_eq!(judge_key(key("Enter"), &probe(json!({}))), Ok(()));
         assert_eq!(judge_key(key("Enter"), &probe(json!({"submit": "Delete account"}))), Err(ErrorCode::RiskyBlocked));
@@ -1198,5 +1228,9 @@ mod tests {
         assert!(!o.verified && o.summary.contains("dialog"), "{o:?}");
         let o = real_outcome(8, 2, &json!({"typed": 2, "stopped": "gone", "gone": true}), "01152024", "x");
         assert!(!o.verified && o.summary.contains("no longer in the page"), "{o:?}");
+        let o = real_outcome(8, 5, &json!({"typed": 5, "stopped": "slow", "before": "", "after": "01152", "want": "01152024"}), "01152024", "x");
+        assert!(!o.verified && o.summary.contains("5 of 8") && o.summary.contains("slow") && o.after.as_deref() == Some("01152"), "{o:?}");
+        let o = real_outcome(8, 3, &json!({"typed": 3, "stopped": "unguarded", "before": "", "after": "01", "want": "01152024"}), "01152024", "x");
+        assert!(!o.verified && o.summary.contains("cannot be told"), "{o:?}");
     }
 }

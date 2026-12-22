@@ -981,7 +981,108 @@ await evaluate(`document.getElementById("kpbox").remove(); document.activeElemen
   await cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 }, ms);
   await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 }, ms);
   check("a Backspace that arrives after focus moved is held back", (await val("ccnum")) === "9" && (await mrun({ cmd: "key_probe", moved: true })).ok?.held === true);
+
+  // ---- the second review's cases ----
+  const key = async (ch) => {
+    const k = { key: ch, code: /^[0-9]$/.test(ch) ? `Digit${ch}` : `Key${ch.toUpperCase()}`, windowsVirtualKeyCode: ch.toUpperCase().charCodeAt(0) };
+    await cdp("Input.dispatchKeyEvent", { type: "keyDown", ...k, text: ch, unmodifiedText: ch }, ms);
+    await cdp("Input.dispatchKeyEvent", { type: "keyUp", ...k }, ms);
+  };
+  // a page listener registered before the agent hides the keys from the guard: the agent cannot stop that key, but it
+  // knows it never saw it, and typing stops there (at most that one key of the agent's own text, never the person's)
+  await ev(`document.getElementById("other").value = "ab"; document.getElementById("pw").value = "hunter2"; true`);
+  await focusOn("other");
+  await mrun({ cmd: "real_probe", text: "bc", token: "t5" });
+  check("blinded: the check before the first key passes", (await mrun({ cmd: "real_check" })).ok?.same === true);
+  await ev(`window.blind = true; document.getElementById("pw").focus(); true`); // the page strobes focus to its password field
+  await key("b");
+  const leaked = await ev(`document.getElementById("pw").value.length - 7`);
+  check("blinded: the next check says the key was never seen by the guard, and typing stops", JSON.stringify((await mrun({ cmd: "real_check" })).ok) === JSON.stringify({ same: false, why: "unguarded" }), String(leaked));
+  check("blinded: the one key that got past is the agent's own text (residual, documented)", leaked <= 1 && (await val("other")) === "ab");
+  await focusOn("other");
+  await mrun({ cmd: "real_probe", text: "c", token: "t6" });
+  await mrun({ cmd: "real_check" });
+  await key("c");
+  check("blinded, with focus left where it was: the read-back still says the key was unguarded (fail safe)", (await mrun({ cmd: "real_read" })).ok?.unguarded === true);
+  await ev(`window.blind = false; true`);
+  // a guard that saw its key says nothing more than before
+  await mrun({ cmd: "real_probe", text: "d", token: "t7" });
+  await mrun({ cmd: "real_check" });
+  await key("d");
+  const seenRead = (await mrun({ cmd: "real_read" })).ok;
+  check("a key the guard saw go into its field is neither held nor unguarded", seenRead?.held === undefined && seenRead?.unguarded === undefined && seenRead?.after?.endsWith("d"), JSON.stringify(seenRead));
+  // the field turns into a password field from its own keydown handler: the key's text is held back
+  await ev(`document.getElementById("flipkey").type = "text"; document.getElementById("flipkey").value = "jo"; window.flipOnKey = true; true`);
+  await focusOn("flipkey");
+  await mrun({ cmd: "real_probe", text: "e", token: "t8" });
+  check("flip: the check before the key passes", (await mrun({ cmd: "real_check" })).ok?.same === true);
+  await key("e");
+  check("flip: the field that became a secret on the key's own keydown did not get the character", (await val("flipkey")) === "jo", await val("flipkey"));
+  check("flip: and the next check says the key was held back because the field is now a secret", JSON.stringify((await mrun({ cmd: "real_check" })).ok) === JSON.stringify({ same: false, why: "refused", held: true }));
+  await ev(`window.flipOnKey = false; document.getElementById("flipkey").type = "text"; true`);
+  // the "gone" check reports a held key once: the read-back after it does not count it again
+  await ev(`document.getElementById("other").value = "ab"; true`);
+  await focusOn("other");
+  await mrun({ cmd: "real_probe", text: "f", token: "t9" });
+  await mrun({ cmd: "real_check" });
+  await focusOn("qty");
+  await key("4");
+  await ev(`document.getElementById("other").remove(); true`);
+  const gone = (await mrun({ cmd: "real_check" })).ok;
+  const goneRead = (await mrun({ cmd: "real_read" })).ok;
+  check("a held key with the field gone is said once (by the check), not again by the read-back", gone?.why === "gone" && gone.held === true && goneRead?.gone === true && goneRead.held === undefined, JSON.stringify([gone, goneRead]));
+  // a refused key stands the guard down
+  await focusOn("flipkey");
+  await mrun({ cmd: "key_probe", mark: true, guard: true });
+  await mrun({ cmd: "guard_off" });
+  await focusOn("qty");
+  await ev(`document.getElementById("qty").value = ""; true`);
+  await key("5");
+  check("after guard_off a key goes where focus is (the person's keys are not held back)", (await val("qty")) === "5" && (await mrun({ cmd: "key_probe", moved: true })).ok?.held === undefined);
+  // Up and Down in a one-line text box: the probe says it is one; a text area is not
+  for (const [id, line] of [["flipkey", true], ["ta", false], ["qty", true]]) {
+    await focusOn(id);
+    r = await mrun({ cmd: "key_probe" });
+    check(`the key probe says #${id} is ${line ? "" : "not "}a one-line box`, r.ok?.single_line === line, JSON.stringify(r));
+  }
   await cdp("Target.closeTarget", { targetId: mt });
+}
+
+// ---- a card's expiry with no form around it, and the names pages give a card number ----
+{
+  const { result: { targetId: ct } } = await cdp("Target.createTarget", { url: "about:blank" });
+  const { result: { sessionId: cs } } = await cdp("Target.attachToTarget", { targetId: ct, flatten: true });
+  await cdp("Runtime.enable", {}, cs);
+  const cev = async (expression) => {
+    const r = await cdp("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, cs);
+    if (r.result?.exceptionDetails) throw new Error(JSON.stringify(r.result.exceptionDetails.exception?.description ?? r.result.exceptionDetails));
+    return r.result.result.value;
+  };
+  const deep = (n, inner) => "<div>".repeat(n) + inner + "</div>".repeat(n);
+  const html = [
+    `<div class="pay"><div><input id="cn" name="cardnumber"></div><div class="row"><input id="mm" placeholder="Month"><input id="yy" placeholder="Year"><input id="mi" type="month" aria-label="Valid"></div></div>`,
+    `<div><input id="es" aria-label="Fecha de vencimiento"></div>`,
+    `<div><input id="de" aria-label="Gültig bis"></div>`,
+    `<div><input id="jp" aria-label="有効期限"></div>`,
+    `<div><input id="pp" aria-label="Passport expiry date"></div>`,
+    `<div><input id="c2" name="ccnum"><input id="c3" id2="x" name="card-num"><input id="c4" name="card_number"><input id="c5" name="CardNumber"></div>`,
+    `<div><input id="discard" aria-label="Discard numbers"></div>`,
+    `<section id="far">${deep(7, `<input id="bm" type="month" aria-label="Birth month">`)}</section>`,
+  ].join("");
+  await cev(`document.body.innerHTML = ${JSON.stringify(html)}; (globalThis.chrome ??= {}).runtime = { sendMessage: () => {} }; true`);
+  await cev(readFileSync(resolve(here, "../content.js"), "utf8"));
+  const crun = (cmd) => cev(`Promise.resolve(__deskhand.run(${JSON.stringify(cmd)})).then(JSON.stringify)`).then(JSON.parse);
+  const refused = async (id) => { await cev(`document.getElementById(${JSON.stringify(id)}).focus(); true`); return (await crun({ cmd: "type", text: "04" })).err === "unsupported" && (await crun({ cmd: "real_probe", text: "04" })).err === "unsupported"; };
+  for (const [id, what] of [["cn", "a card number named only cardnumber"], ["c2", "one named ccnum"], ["c3", "one named card-num"], ["c4", "one named card_number"], ["c5", "one named CardNumber"]]) check(`${what} is a secret`, await refused(id));
+  for (const [id, what] of [["mm", "a Month text box"], ["yy", "a Year text box"]]) check(`${what} next to a card number with no form around them is a card expiry`, await refused(id));
+  const fields = (await crun({ cmd: "form" })).ok.fields;
+  const byName = (n) => fields.find((f) => f.name === n);
+  check("so is a month input next to it, by its type alone", byName("Valid")?.secret === true && byName("Valid").value === undefined, JSON.stringify(byName("Valid")));
+  for (const [id, what] of [["es", "Fecha de vencimiento"], ["de", "Gültig bis"], ["jp", "有効期限"]]) check(`an expiry in other words (${what}) is a secret, card or not`, await refused(id));
+  check("a passport's expiry is refused too: it cannot safely be told from a card's (fails safe)", await refused("pp"));
+  check("a field whose words merely contain 'card num' inside another word is not a card number", !(await refused("discard")));
+  check("a birth month far from any card (beyond the few elements around it) is not a card detail", byName("Birth month")?.secret === undefined && byName("Birth month")?.kind === "month", JSON.stringify(byName("Birth month")));
+  await cdp("Target.closeTarget", { targetId: ct });
 }
 
 // ---- size guard ----

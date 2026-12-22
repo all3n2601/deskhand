@@ -8,6 +8,21 @@
 //  - every write is read back; `verified` says whether the page actually took it
 (() => {
   if (globalThis.__deskhand) return;
+  // The real-key guard listens first of all, on `window` in the capture phase (the earliest any script injected after the page
+  // can be); what it does is described with `armGuard` below.
+  for (const t of ["keydown", "keypress", "beforeinput"]) window.addEventListener(t, guardKeys, true);
+  function guardKeys(e) {
+    const g = keyGuard;
+    if (!g || !e.isTrusted) return;
+    if (Date.now() > g.until) { keyGuard = null; return; }
+    const target = (typeof e.composedPath === "function" ? e.composedPath()[0] : null) ?? e.target;
+    const secret = target === g.el && secretLike(g.el);
+    if (target === g.el && !secret) { if (e.type !== "keypress") g.saw = true; return; }
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    g.held = true;
+    g.why = secret ? "refused" : "moved";
+  }
 
   const api = globalThis.browser ?? globalThis.chrome;
   const MAX_TEXT = 120;
@@ -51,6 +66,8 @@
   }
   // A field whose value is a secret: a password, or one the page says is a one-time code, a card detail or a password
   // for a manager (`autocomplete`). Its value is never read and nothing is ever written to it.
+  // a card number by its words, or by the names pages give it with no label at all: cardnumber, card_number, card-num, ccnum
+  const CARD_NUMBER = String.raw`\bcard ?(number|num|no)\b|\bcc ?(number|num)\b`;
   const SECRET_AUTOCOMPLETE = /(^|\s)(one-time-code|current-password|new-password|cc-[a-z-]+)(\s|$)/;
   // a field the person typed into through `browser_request_credentials`: while it holds anything, it is a secret like a password
   // (never read, listed, sent in an event, or written over), whatever kind of field it is. Not only while it holds exactly what was
@@ -61,24 +78,37 @@
     || ((el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT") && SECRET_AUTOCOMPLETE.test((el.getAttribute("autocomplete") || "").toLowerCase()))
     || cardExpiry(el);
   // A card's expiry is a card detail like its number, whatever markup it comes in: a month or date input, a select, or a text
-  // box with a mask (MM/YY). It is one when its own words say so (expiry, expiration, valid thru, cc-exp, MM/YY), or when it sits
-  // in the same form as a card number or security code and its words or type are a month and a year (a month input, MM, YY,
-  // YYYY, month, year). A date of birth or a start date in an ordinary form is not; a lone "Start date" next to a card is not.
-  const EXPIRY_WORDS = /\bexp(iry|iration|ires)?\b|\bvalid (thru|through|until)\b|\bgood thru\b|\bcc ?exp|\bmm ?\/ ?yy\b/i;
-  const MONTH_YEAR_WORDS = /\b(mm|yy|yyyy|month|year|mo|yr)\b/i;
-  const CARD_WORDS = /card number|card no\b|credit card|debit card|cvv|cvc|\bcsc\b|security code/i;
+  // box with a mask (MM/YY). It is one when its own words say so (expiry, expiration, valid thru, cc-exp, MM/YY, and the common
+  // words for it in a few other languages), or when it sits near a card number or security code and its words or type are a
+  // month and a year (a month input, MM, YY, YYYY, month, year). "Near" is the same form; with no form, any of the few
+  // elements around it that also holds a card field. A date of birth or a start date in an ordinary form is not; a lone
+  // "Start date" next to a card is not. Any field whose words say expiry is refused, card or not: a passport's or a licence's
+  // expiry date cannot be told apart from a card's safely ("Visa" names both a card and a travel document), so it fails safe.
+  const EXPIRY_WORDS = /\bexp(iry|iration|ires)?\b|\bvalid (thru|through|until)\b|\bgood thru\b|\bcc ?exp|\bmm ?\/ ?yy\b|vencimiento|caducidad|ablauf|g(ü|ue)ltig bis|scadenza|validade|validit[ée]|有効期限|유효기간|有效期/i;
+  const MONTH_YEAR_WORDS = /\b(mm|yy|yyyy|aaaa|jjjj|month|year|mo|yr|mes|año|ano|monat|jahr|mois|année|annee|mese|anno|mês)\b|月|年|월|년/i;
+  const CARD_WORDS = new RegExp(String.raw`${CARD_NUMBER}|credit card|debit card|cvv|cvc|\bcsc\b|security code|tarjeta|karte|carte|carta|cartão|カード|카드`, "i");
   const CARD_AUTOCOMPLETE = /(^|\s)cc-(number|csc)(\s|$)/;
   const FIELD_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT"]);
   const inputType = (el) => (el.tagName === "INPUT" ? (el.getAttribute("type") || "text").toLowerCase() : "");
-  function nearCard(el) {
-    const box = el.form ?? el.closest?.("form, fieldset, [role=form], [role=group]");
-    if (!box) return false;
-    const fields = box.elements ?? box.querySelectorAll("input, select, textarea");
+  const isCardField = (f) => CARD_AUTOCOMPLETE.test((f.getAttribute("autocomplete") || "").toLowerCase()) || CARD_WORDS.test(labelWords(f));
+  // whether any field among these (other than el) is a card number or security code; a list this big is not a card form
+  function holdsCard(fields, el) {
     let n = 0;
     for (const f of fields) {
-      if (++n > 200) break; // a form this big is not a card form; it is not searched further
-      if (f === el || !FIELD_TAGS.has(f.tagName)) continue;
-      if (CARD_AUTOCOMPLETE.test((f.getAttribute("autocomplete") || "").toLowerCase()) || CARD_WORDS.test(labelWords(f))) return true;
+      if (++n > 200) return false;
+      if (f !== el && FIELD_TAGS.has(f.tagName) && isCardField(f)) return true;
+    }
+    return false;
+  }
+  const NEAR_DEPTH = 6;
+  function nearCard(el) {
+    if (el.form) return holdsCard(el.form.elements, el);
+    // no form: the fieldset or group around it, then each of the few elements around it, up to the page's body
+    const group = el.closest?.("fieldset, [role=form], [role=group]");
+    if (group && holdsCard(group.querySelectorAll("input, select, textarea"), el)) return true;
+    let p = el.parentElement;
+    for (let d = 0; p && d < NEAR_DEPTH && p !== el.ownerDocument.documentElement; d++, p = p.parentElement) {
+      if (holdsCard(p.querySelectorAll("input, select, textarea"), el)) return true;
     }
     return false;
   }
@@ -99,7 +129,7 @@
   // description speaks of a password, a code or a card. Judged on everything a person or a password manager would read, never
   // on a rich editor's own words. Used before anything is written; a miss here is still caught by `isSecret` for the
   // markup that says so, and by the daemon's own label check for what it lists.
-  const SECRET_WORDS = /password|passcode|passphrase|one ?time|verification code|security code|auth(entication)? code|sms code|recovery code|backup code|2fa|mfa|two ?factor|card number|card no\b|credit card|cvv|cvc|social security|ssn|secret|\b(pin|otp)\b/i;
+  const SECRET_WORDS = new RegExp(String.raw`password|passcode|passphrase|one ?time|verification code|security code|auth(entication)? code|sms code|recovery code|backup code|2fa|mfa|two ?factor|${CARD_NUMBER}|credit card|cvv|cvc|social security|ssn|secret|\b(pin|otp)\b`, "i");
   const labelWords = (el) => {
     const root = el.getRootNode?.() ?? document;
     const parts = ["aria-label", "placeholder", "title", "name", "id", "autocomplete"].map((a) => el.getAttribute(a));
@@ -766,24 +796,19 @@
 
   // The guard for real keys. A key sent through the debugger goes to whatever has focus when it arrives, and the page can move
   // focus between the page agent's check and the key (CDP has no "only if focus is still here"). While armed, a trusted key
-  // event (or a trusted text insertion) aimed at anything but the element that was judged is cancelled before the page's own
-  // handlers in the bubbling phase see it, and the guard remembers it held one back. Armed for one key at a time, for at most
-  // two seconds. It cannot stop a page's own capture listener registered before it from seeing the key, and it cannot undo
-  // what a page does with the key itself: that residual is in docs/manual-tests.md.
-  let keyGuard = null; // { el, until, held }
+  // event (or a trusted text insertion) aimed at anything but the element that was judged, or at that element once it has
+  // become a secret (a page that turns it into a password field from its own keydown handler), is cancelled before the page's
+  // own handlers in the bubbling phase see it, and the guard remembers it held one back. It also remembers whether the key
+  // reached it at all (`saw`): a page's own capture listener on `window`, registered before the page agent was injected, can
+  // stop the key's events before the guard sees them, and then where the key went cannot be told. The next check says so
+  // (`unguarded`) and typing stops there: at most that one key of the agent's own text is exposed, never anything of the
+  // person's. Armed for one key at a time, for at most two seconds. The listeners are put on `window` in the capture phase
+  // as the first thing this script does (see the top of the file).
+  let keyGuard = null; // { el, until, held, why, saw }
   const GUARD_MS = 2000;
-  function armGuard(el) { keyGuard = { el, until: Date.now() + GUARD_MS, held: keyGuard?.held === true && keyGuard.el === el }; }
-  const guardKeys = (e) => {
-    const g = keyGuard;
-    if (!g || !e.isTrusted) return;
-    if (Date.now() > g.until) { keyGuard = null; return; }
-    const target = (typeof e.composedPath === "function" ? e.composedPath()[0] : null) ?? e.target;
-    if (target === g.el) return;
-    e.preventDefault();
-    e.stopImmediatePropagation();
-    g.held = true;
-  };
-  for (const t of ["keydown", "keypress", "beforeinput"]) window.addEventListener(t, guardKeys, true);
+  function armGuard(el) { keyGuard = { el, until: Date.now() + GUARD_MS, held: false, why: "", saw: false }; }
+  // whether the guard was armed for a key that never reached it (a page listener stopped its events before it)
+  const unseen = (g) => g !== null && g.held !== true && g.saw !== true;
   const describeFocus = (el) => `${roleOf(el) ?? el.tagName.toLowerCase()} ${secretLike(el) ? "" : nameOf(el)}`.trim();
   const WIDGET_ROLES = ["button", "link", "menuitem", "menuitemcheckbox", "menuitemradio", "tab", "option", "switch", "checkbox", "radio", "treeitem", "gridcell", "row"];
   const defaultButton = (form) => {
@@ -792,14 +817,17 @@
     }
     return null;
   };
+  const NOT_TEXT_INPUTS = new Set(["checkbox", "radio", "button", "submit", "reset", "image", "file", "hidden", "range", "color"]);
   function keyProbe(cmd) {
     const el = activeLeaf();
     const none = !el || el === document.body || el === document.documentElement;
     if (cmd.moved === true) {
-      // the key has been sent: stand the guard down, and say whether it held the key back (focus moved before it arrived)
-      const held = keyGuard?.held === true;
+      // the key has been sent: stand the guard down, and say whether it held the key back (focus moved before it arrived), or
+      // never saw it (a page listener stopped it first: where it went cannot be told)
+      const g = keyGuard;
       keyGuard = null;
-      return { ok: { moved: !none && el !== marked, target: none ? "" : describeFocus(el), ...(held ? { held: true } : {}) } };
+      const held = g?.held === true;
+      return { ok: { moved: !none && el !== marked, target: none ? "" : describeFocus(el), ...(held ? { held: true } : {}), ...(unseen(g) ? { unguarded: true } : {}) } };
     }
     if (cmd.mark === true) marked = el;
     if (none) return { ok: { target: "", secret: false, submit: "", focused: false, kind: "none", field_name: "", control: "" } };
@@ -827,8 +855,11 @@
     }
     // for the keys that move the caret: whether focus is where text is edited, whether it is a native select (where Up and Down
     // change the choice), and where the caret is now (never in a secret: its length is not told either)
+    // and whether it is a one-line text box, where a real Up or Down can pick a browser autofill or password-manager suggestion
+    // and do nothing else
     const editable = textEntry(el);
-    const out = { target: describeFocus(el), secret, submit: cut(submit), focused: true, kind, field_name: secret ? "" : cut(nameOf(el) || clean(el.getAttribute("placeholder"))), editable, select: el.tagName === "SELECT", control: valueControl(el) };
+    const singleLine = el.tagName === "INPUT" && !NOT_TEXT_INPUTS.has(inputType);
+    const out = { target: describeFocus(el), secret, submit: cut(submit), focused: true, kind, field_name: secret ? "" : cut(nameOf(el) || clean(el.getAttribute("placeholder"))), editable, select: el.tagName === "SELECT", control: valueControl(el), single_line: singleLine };
     if (editable && !secret && !isEditable(el)) {
       try { if (el.selectionStart !== null) out.caret = [el.selectionStart, el.selectionEnd]; } catch { /* a type with no caret */ }
     }
@@ -957,11 +988,16 @@
   const typeElement = (token) => (typeMark && typeof token === "string" && typeMark.token === token && typeMark.el.isConnected ? typeMark.el : null);
   // Before each key: focus is still on the marked field, it is still not a secret, and the last key was not held back by the
   // guard. Then the guard is armed for this key.
+  // A key the guard never saw (a page listener stopped it first) stops typing too: where it went cannot be told. Whatever the
+  // guard says, it says once: it stands down here, and is armed again only for the next key.
   function realCheck() {
     const m = typeMark;
-    const held = keyGuard?.held === true;
+    const g = keyGuard;
+    keyGuard = null;
+    const held = g?.held === true;
     if (!m || !m.el.isConnected) return { ok: { same: false, why: "gone", ...(held ? { held } : {}) } };
-    if (held) { keyGuard = null; return { ok: { same: false, why: "moved", held: true } }; }
+    if (held) return { ok: { same: false, why: g.why || "moved", held: true } };
+    if (unseen(g)) return { ok: { same: false, why: "unguarded" } };
     if (activeLeaf() !== m.el) return { ok: { same: false, why: "moved" } };
     if (secretLike(m.el) || typeLocked(m.el)) return { ok: { same: false, why: "refused" } };
     armGuard(m.el);
@@ -970,9 +1006,9 @@
   // After the last key: the guard stands down, and the field is read, never a secret's.
   function realRead() {
     const m = typeMark;
-    const held = keyGuard?.held === true;
+    const g = keyGuard;
     keyGuard = null;
-    const h = held ? { held: true } : {};
+    const h = g?.held === true ? { held: true, why: g.why || "moved" } : unseen(g) ? { unguarded: true } : {};
     if (!m || !m.el.isConnected) return { ok: { gone: true, ...h } };
     if (secretLike(m.el) || opaqueFocus(m.el)) return { ok: { secret: true, ...h } }; // it became a secret: never read
     return { ok: { before: m.before, after: m.el.value, want: m.want, ...h } };
@@ -1225,6 +1261,7 @@
         case "type": return typeText(String(cmd.text ?? ""));
         case "key": return press(cmd.key ?? {}, cmd.text_key === true);
         case "key_probe": return keyProbe(cmd);
+        case "guard_off": keyGuard = null; return { ok: {} }; // a key was refused or could not be sent: the guard stands down
         case "real_probe": return realProbe(cmd);
         case "real_check": return realCheck();
         case "real_read": return realRead();

@@ -72,6 +72,8 @@ function makeBrowser(opts = {}) {
       detach: async ({ tabId }) => { b.attached.delete(tabId); b.dbgLog.push(["detach", tabId]); },
       sendCommand: async ({ tabId }, method, params) => {
         b.dbgLog.push([method, params, tabId]);
+        if (method === "Input.dispatchKeyEvent" && b.keyDelayMs) await new Promise((r) => b.realTimeout(r, b.keyDelayMs)); // a page whose keydown handler takes this long
+        if ((method === "Input.dispatchKeyEvent" || method === "Input.insertText") && b.keyFails) throw new Error("Cannot dispatch");
         if (method === "Input.dispatchKeyEvent" && b.keyOpensDialog && params.type !== "keyUp") { b.emit("Page.javascriptDialogOpening", { type: "confirm", message: "Really?" }, tabId); await new Promise((res) => (b.releaseKey = res)); } // not answered until the dialog is
         if (method === "Page.handleJavaScriptDialog") { b.emit("Page.javascriptDialogClosed", {}, tabId); b.releaseKey?.(); }
         if (method === "Runtime.evaluate" && params.contextId !== undefined) { if (b.noInput || params.contextId !== 5) return { result: { type: "object", subtype: "null", value: null } }; return { result: { type: "object", objectId: "obj-7" } }; }
@@ -101,6 +103,7 @@ function makeBrowser(opts = {}) {
     },
     scripting: { executeScript: async ({ func, args }) => { if (!func) return []; if (!b.pageAnswer) throw new Error("not scriptable in this fake"); const r = await b.pageAnswer(args[0]); return [{ result: r }]; } },
   });
+  b.realTimeout = setTimeout;
   b.runtimeListeners = []; b.tabGone = []; b.tabUpdated = updated; b.windowGone = []; b.switchOn = false; b.storageListeners = []; b.attached = new Set(); b.dbgLog = []; b.eventListeners = []; b.detachListeners = []; b.attachFails = false;
   b.emit = (method, params, tabId) => b.eventListeners.forEach((f) => f({ tabId: tabId ?? b.eventTab }, method, params));
   b.png = Buffer.from("PNGBYTES").toString("base64");
@@ -650,6 +653,111 @@ async function ask(b, msg) {
   check("a key whose handler opens a dialog stops typing and says so", r.ok?.dialog === true && r.ok.stopped === "dialog" && r.ok.typed === 1, JSON.stringify(r));
   check("and nothing more is typed while it is open", (await ask(b, { cmd: "trusted_type", tab: t, text: "1" })).err === "conflict");
   b.keyOpensDialog = false;
+}
+
+// ---- the second security review: refused keys stand the guard down, Up/Down in a one-line box, a date's Backspace ----
+{
+  const b = makeBrowser();
+  b.switchOn = true;
+  const t = (await ask(b, { cmd: "open_tab", url: "https://k.test/" })).ok.tab;
+  b.eventTab = t;
+  const asked = [];
+  let probe = { target: "AXTextField Name", secret: false, submit: "", focused: true, kind: "field", editable: true, select: false, control: "", single_line: true, caret: [1, 1] };
+  let after = { moved: false, target: "AXTextField Name" };
+  b.pageAnswer = async (c) => { asked.push(c); return c.cmd === "key_probe" && c.moved ? { ok: after } : c.cmd === "key_probe" ? { ok: probe } : { ok: {} }; };
+  const keys = () => b.dbgLog.filter((l) => l[0] === "Input.dispatchKeyEvent");
+  const offs = () => asked.filter((c) => c.cmd === "guard_off").length;
+  for (const key of ["ArrowUp", "ArrowDown"]) {
+    check(`a real ${key} in a one-line text box is refused and sends nothing (it could pick an autofill suggestion)`, (await ask(b, { cmd: "trusted_key", tab: t, key })).err === "unsupported" && keys().length === 0);
+    check(`and so is shift+${key} there`, (await ask(b, { cmd: "trusted_key", tab: t, key, shift: true })).err === "unsupported" && keys().length === 0);
+  }
+  for (const key of ["ArrowLeft", "ArrowRight", "Home", "End"]) check(`${key} still moves the caret in a one-line text box`, (await ask(b, { cmd: "trusted_key", tab: t, key })).ok !== undefined);
+  probe = { ...probe, single_line: false, kind: "multiline" };
+  const before = keys().length;
+  check("Down in a text area is a real key", (await ask(b, { cmd: "trusted_key", tab: t, key: "ArrowDown" })).ok !== undefined && keys().length === before + 2);
+  b.dbgLog.length = 0;
+  for (const control of ["date", "time", "datetime-local", "month", "week"]) {
+    probe = { ...probe, single_line: true, kind: "field", control };
+    for (const key of ["Backspace", "Delete"]) check(`${key} on a ${control} input is refused (it clears part of its value) and the guard it armed stands down`, (await ask(b, { cmd: "trusted_key", tab: t, key })).err === "unsupported" && keys().length === 0 && offs() > 0);
+  }
+  probe = { ...probe, control: "number" };
+  check("Backspace in a number field still deletes", (await ask(b, { cmd: "trusted_key", tab: t, key: "Backspace" })).ok !== undefined);
+  // every refusal after a guard was armed stands it down; a key that is never armed does not ask
+  asked.length = 0;
+  probe = { ...probe, control: "", secret: true };
+  check("a Delete refused in a password field stands its guard down", (await ask(b, { cmd: "trusted_key", tab: t, key: "Delete" })).err === "unsupported" && offs() === 1 && asked.find((c) => c.cmd === "key_probe")?.guard === true);
+  probe = { ...probe, secret: false, kind: "frame" };
+  check("so does one refused in a frame", (await ask(b, { cmd: "trusted_key", tab: t, key: "Backspace" })).err === "unsupported" && offs() === 2);
+  probe = { ...probe, kind: "field" };
+  b.keyFails = true;
+  check("and one the browser would not send", (await ask(b, { cmd: "trusted_key", tab: t, key: "Delete" })).err === "unavailable" && offs() === 3);
+  b.keyFails = false;
+  probe = { ...probe, kind: "frame" };
+  await ask(b, { cmd: "trusted_key", tab: t, key: "ArrowLeft" });
+  check("an arrow refused in a frame armed nothing, so it stands nothing down", offs() === 3);
+  // a key a page listener kept from the guard says so
+  probe = { ...probe, kind: "field" };
+  after = { moved: false, target: "AXTextField Name", unguarded: true };
+  const r = await ask(b, { cmd: "trusted_key", tab: t, key: "Backspace" });
+  check("a Backspace the guard never saw is unguarded, with no caret", r.ok?.unguarded === true && r.ok.caret === undefined, JSON.stringify(r));
+}
+
+// real typing: a slow page, a guard that never saw a key, a key held back because the field became a secret
+{
+  const b = makeBrowser();
+  b.switchOn = true;
+  const t = (await ask(b, { cmd: "open_tab", url: "https://k.test/" })).ok.tab;
+  b.eventTab = t;
+  b.emit("Runtime.executionContextCreated", { context: { id: 5, origin: "chrome-extension://fakeextid", name: "" } }, t);
+  let check_ = () => ({ same: true });
+  let read = () => ({ before: "", after: "x", want: "x" });
+  let token;
+  b.pageAnswer = async (c) => {
+    if (c.cmd === "real_probe") { if (c.token) token = c.token; return c.bind !== undefined && c.bind !== token ? { err: "conflict" } : { ok: { real: true, masked: false } }; }
+    if (c.cmd === "real_check") return { ok: check_() };
+    if (c.cmd === "real_read") return { ok: read() };
+    return { ok: {} };
+  };
+  const ins = () => b.dbgLog.filter((l) => l[0] === "Input.dispatchKeyEvent" && l[1].type === "keyDown").length;
+  const text = "1234567890".repeat(3) + "12";
+  // a page whose keydown handler is slow: the extension stops at its deadline (5 s; a 50th of that here) and says how far it got
+  await ask(b, { cmd: "type_probe", tab: t, text });
+  b.keyDelayMs = 12; // each key down and up: 24 ms a character here, 1.2 s at full speed
+  read = () => ({ before: "", after: text.slice(0, ins()), want: text });
+  const started = Date.now();
+  let r = await ask(b, { cmd: "trusted_type", tab: t, text, first: true, all: text });
+  const took = Date.now() - started;
+  const sentThen = ins();
+  await new Promise((res) => setTimeout(res, 300));
+  check("a slow page: typing stops at the deadline and says so, with how many went in", r.ok?.stopped === "slow" && r.ok.typed > 0 && r.ok.typed < text.length && r.ok.typed === sentThen && r.ok.after === text.slice(0, sentThen), JSON.stringify(r));
+  check("it answers soon after the deadline, not after every key", took < 400, String(took));
+  check("and nothing more is typed after the answer", ins() === sentThen, `${ins()} vs ${sentThen}`);
+  b.keyDelayMs = 0;
+  b.dbgLog.length = 0;
+  await ask(b, { cmd: "type_probe", tab: t, text: "abc" });
+  r = await ask(b, { cmd: "trusted_type", tab: t, text: "abc", first: true, all: "abc" });
+  check("a quick page is typed in full, with no stop", r.ok?.typed === 3 && r.ok.stopped === undefined, JSON.stringify(r));
+  // a key the guard never saw stops typing; it was sent, so it is counted
+  let n = 0;
+  check_ = () => (++n > 2 ? { same: false, why: "unguarded" } : { same: true });
+  await ask(b, { cmd: "type_probe", tab: t, text: "abcd" });
+  r = await ask(b, { cmd: "trusted_type", tab: t, text: "abcd", first: true, all: "abcd" });
+  check("a key the guard never saw stops typing as unguarded", r.ok?.typed === 2 && r.ok.stopped === "unguarded", JSON.stringify(r));
+  check_ = () => ({ same: true });
+  read = () => ({ before: "", after: "abc", want: "abcd", unguarded: true });
+  await ask(b, { cmd: "type_probe", tab: t, text: "abcd" });
+  r = await ask(b, { cmd: "trusted_type", tab: t, text: "abcd", first: true, all: "abcd" });
+  check("a last key the guard never saw is said by the read-back, and the page agent's flags are not passed on", r.ok?.typed === 4 && r.ok.stopped === "unguarded" && r.ok.unguarded === undefined && r.ok.after === "abc", JSON.stringify(r));
+  read = () => ({ before: "", after: "abc", want: "abcd", held: true, why: "refused" });
+  await ask(b, { cmd: "type_probe", tab: t, text: "abcd" });
+  r = await ask(b, { cmd: "trusted_type", tab: t, text: "abcd", first: true, all: "abcd" });
+  check("a last key held back because the field became a secret is not counted, and says refused", r.ok?.typed === 3 && r.ok.stopped === "refused" && r.ok.why === undefined && r.ok.held === undefined, JSON.stringify(r));
+  // a judgement made with the debugger does not outlive it
+  read = () => ({ before: "", after: "x", want: "x" });
+  await ask(b, { cmd: "type_probe", tab: t, text: "x" });
+  b.attached.delete(t);
+  b.detachListeners.forEach((f) => f({ tabId: t }, "target_closed"));
+  check("the debugger let go (the person closed its bar): the field type_probe judged is forgotten", (await ask(b, { cmd: "trusted_type", tab: t, text: "x", first: true, all: "x" })).err === "conflict");
 }
 
 // type_probe never hangs: reading a field's listeners waits on the page, which a dialog stops

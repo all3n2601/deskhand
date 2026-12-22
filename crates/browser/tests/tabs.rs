@@ -856,6 +856,31 @@ fn real_typing_the_field_did_not_take_is_verify_failed_with_what_it_holds() {
 }
 
 #[test]
+fn real_typing_into_a_slow_page_stops_and_says_so_without_more_pieces() {
+    let s = setup("type-real-slow", SitePolicy::allow_all());
+    tab_of(open(&s.p, "https://agent.test/"));
+    debugger_on(&s.br, None);
+    *s.br.type_probe_reply.lock().unwrap() = Some(json!({"key_driven": true}));
+    // the extension gave up on the first piece after its deadline: 14 of 32 went in, and nothing more is sent
+    *s.br.real_reply.lock().unwrap() = Some(json!({"typed": 14, "stopped": "slow", "before": "", "after": "x".repeat(14), "want": "x".repeat(70)}));
+    let o = act(&s.p, Action::TypeText("x".repeat(70))).unwrap();
+    assert!(!o.verified && o.summary.contains("14 of 70") && o.summary.contains("slow") && o.summary.contains("nothing more arrives later"), "{}", o.summary);
+    assert_eq!(o.after.as_deref(), Some("xxxxxxxxxxxxxx"));
+    assert_eq!(s.br.cmds("trusted_type").len(), 1, "no second piece after a slow one");
+}
+
+#[test]
+fn real_typing_a_page_kept_from_the_guard_stops_and_says_where_it_went_is_unknown() {
+    let s = setup("type-real-unguarded", SitePolicy::allow_all());
+    tab_of(open(&s.p, "https://agent.test/"));
+    debugger_on(&s.br, None);
+    *s.br.type_probe_reply.lock().unwrap() = Some(json!({"key_driven": true}));
+    *s.br.real_reply.lock().unwrap() = Some(json!({"typed": 1, "stopped": "unguarded", "before": "", "after": "", "want": "0115"}));
+    let o = act(&s.p, Action::TypeText("0115".into())).unwrap();
+    assert!(!o.verified && o.summary.contains("1 of 4") && o.summary.contains("cannot be told"), "{}", o.summary);
+}
+
+#[test]
 fn real_typing_goes_in_pieces_and_stops_at_the_first_that_stopped() {
     let s = setup("type-real-pieces", SitePolicy::allow_all());
     tab_of(open(&s.p, "https://agent.test/"));
@@ -1574,6 +1599,33 @@ fn a_delete_the_guard_held_back_says_it_was_not_delivered() {
     *s.br.key_reply.lock().unwrap() = Some(json!({"held": true}));
     let o = act(&s.p, Action::Key("Delete".into())).unwrap();
     assert!(!o.verified && o.summary.contains("Delete was not delivered") && o.summary.contains("held back"), "{}", o.summary);
+    // a key a page script kept from the guard: where it went cannot be told
+    *s.br.key_reply.lock().unwrap() = Some(json!({"unguarded": true}));
+    let o = act(&s.p, Action::Key("Backspace".into())).unwrap();
+    assert!(!o.verified && o.summary.contains("cannot be told"), "{}", o.summary);
+}
+
+#[test]
+fn up_and_down_in_a_one_line_box_stay_synthetic_and_backspace_never_clears_a_date_part() {
+    let (s, _) = working("key-single-line");
+    debugger_on(&s.br, None);
+    *s.br.probe_reply.lock().unwrap() = Some(json!({"single_line": true, "editable": true}));
+    for k in ["Up", "Down", "shift+Up"] {
+        let o = act(&s.p, Action::Key(k.into())).unwrap();
+        assert!(o.summary.contains("synthetic"), "{k}: {}", o.summary);
+    }
+    assert!(s.br.cmds("trusted_key").is_empty(), "no real Up or Down into a one-line box");
+    assert_eq!(s.br.cmds("key").len(), 3, "they went as synthetic keys");
+    for k in ["Left", "Right", "Home", "End", "shift+Left"] { act(&s.p, Action::Key(k.into())).unwrap(); }
+    assert_eq!(s.br.cmds("trusted_key").len(), 5, "caret keys still go as real keys in a one-line box");
+    *s.br.probe_reply.lock().unwrap() = Some(json!({"single_line": false, "kind": "multiline", "editable": true}));
+    act(&s.p, Action::Key("Down".into())).unwrap();
+    assert_eq!(s.br.cmds("trusted_key").len(), 6, "Down in a text area is a real key");
+    for control in ["date", "time", "datetime-local", "month", "week"] {
+        *s.br.probe_reply.lock().unwrap() = Some(json!({"control": control}));
+        for k in ["Backspace", "Delete"] { assert_eq!(act(&s.p, Action::Key(k.into())).unwrap_err(), ErrorCode::Unsupported, "{k} on {control}"); }
+    }
+    assert_eq!(s.br.cmds("trusted_key").len(), 6, "nothing more was sent");
 }
 
 #[test]

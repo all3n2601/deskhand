@@ -65,12 +65,20 @@
   <div id="sl" role="slider" tabindex="0" aria-label="Volume" aria-valuenow="5"></div>
   <label for="other">Other</label>
   <input id="other" name="other" type="text">
+  <label for="flipkey">Nickname</label>
+  <input id="flipkey" name="flipkey" type="text">
+  <label for="pw">Password</label>
+  <input id="pw" name="pw" type="password">
+  <textarea id="ta" aria-label="Comments"></textarea>
   <x-secret id="xs"></x-secret>
   <div id="closedhost"></div>
 </form>
 <p id="sends">The form sends: start= end=</p>
 <pre id="log"></pre>
 <script>
+// A page that hides keys from the page agent: its own capture listener on `window`, registered before any script the
+// extension injects, stops every key event while `window.blind` is set (a keyboard-shortcut library, or a hostile page).
+for (const t of ["keydown", "keypress", "beforeinput"]) window.addEventListener(t, (e) => { if (window.blind) e.stopImmediatePropagation(); }, true);
 window.log = [];
 const note = (s) => { window.log.push(s); document.getElementById("log").textContent = window.log.slice(-12).join("\n"); };
 
@@ -104,6 +112,8 @@ function mask(id, strict) {
 mask("start", false);
 mask("end", true);
 
+// a text field the page turns into a password field from its own keydown handler, while `window.flipOnKey` is set
+document.getElementById("flipkey").addEventListener("keydown", (e) => { if (window.flipOnKey) e.target.type = "password"; });
 // a date field that becomes a password field the moment it is written, and one a moment later
 document.getElementById("flip").addEventListener("input", (e) => { e.target.type = "password"; });
 document.getElementById("flip2").addEventListener("change", (e) => { setTimeout(() => { e.target.type = "password"; }, 5); });

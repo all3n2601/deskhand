@@ -200,6 +200,7 @@ function wireDebugger() {
     if (reason === "canceled_by_user") declined.add(src.tabId);
     const st = dbg.get(src.tabId);
     dbg.delete(src.tabId);
+    typeBinds.delete(src.tabId); // a judgement made with the debugger is not used without it
     for (const w of st?.waiters ?? []) w();
   });
   wired = true;
@@ -350,8 +351,12 @@ const SHIFT = 8; // Input.dispatchKeyEvent's modifier bit
 // arrow, Home, End, Page Up or Page Down picks another value. Those are refused there: browser_fill and browser_select_option
 // set such values and read them back.
 const VALUE_KEYS = new Set(["ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown", "Home", "End", "PageUp", "PageDown"]);
+// On a date, time, month or week input Backspace and Delete clear the part of it that is selected (the month, say): they
+// change its value too.
+const DATE_CONTROLS = new Set(["date", "time", "datetime-local", "month", "week"]);
 function changesValue(control, key) {
   if (typeof control !== "string" || control === "") return false;
+  if (key === "Backspace" || key === "Delete") return DATE_CONTROLS.has(control);
   if (control === "number") return ["ArrowUp", "ArrowDown", "PageUp", "PageDown"].includes(key);
   return VALUE_KEYS.has(key);
 }
@@ -422,16 +427,10 @@ async function trustedKey(msg) {
   const probe = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "key_probe", mark: true, guard: deletes, expect_url: msg.expect_url }));
   if (probe.err) return probe;
   const seen = probe.ok;
-  // focus inside a closed shadow root: what is there cannot be told, so only Tab (which leaves) and Escape go to it
-  if (seen.kind === "opaque" && msg.key !== "Tab" && msg.key !== "Escape") return { err: "unsupported" };
-  if (deletes && (seen.secret || !seen.focused || seen.kind === "frame")) return { err: seen.focused && !seen.secret && seen.kind !== "frame" ? "not_found" : "unsupported" }; // never into a password field, nor into a frame
-  if (msg.key === "Enter" && (seen.kind === "frame" || seen.kind === "file")) return { err: "unsupported" };
-  if (msg.key === "Tab" && seen.kind === "frame") return { err: "unsupported" }; // focus inside a frame: where Tab would go cannot be told
-  if (CARET_KEYS.has(msg.key) && seen.kind === "frame") return { err: "unsupported" }; // what a key does inside a frame cannot be told
-  if ((msg.key === "ArrowUp" || msg.key === "ArrowDown") && seen.select) return { err: "unsupported" }; // it changes a select's choice (on a Mac it opens its menu): browser_select_option
-  if (changesValue(seen.control, msg.key)) return { err: "unsupported" }; // it would change the control's value: browser_fill or browser_select_option
-  // the control Enter would press is the one the daemon judged: if the page changed it since, nothing is sent
-  if (msg.key === "Enter" && (typeof msg.expect_submit !== "string" || seen.submit !== msg.expect_submit || seen.kind !== msg.expect_kind)) return { err: "conflict" };
+  const refused = refuseKey(msg, seen, deletes);
+  // a key that is not sent leaves no guard armed behind it: the person's own keys in this tab go where they type
+  const standDown = () => (deletes ? unlessDialog(msg.tab, () => pageRun(msg.tab, { cmd: "guard_off" })) : null);
+  if (refused) { await standDown(); return refused; }
   const modifiers = shift ? SHIFT : 0;
   const commands = macCommands(msg.key, shift, seen.editable === true);
   const send = (type, extra = {}) => api.debugger.sendCommand({ tabId: msg.tab }, "Input.dispatchKeyEvent", { type, key: k.key, code: k.code, windowsVirtualKeyCode: k.vk, nativeVirtualKeyCode: k.vk, modifiers, ...extra });
@@ -444,7 +443,7 @@ async function trustedKey(msg) {
     } catch (_) { return { err: "unavailable" }; }
   });
   if (pressed.err === "conflict") return { ok: { target: seen.target, submit: seen.submit, dialog: true } };
-  if (pressed.err) return pressed;
+  if (pressed.err) { await standDown(); return pressed; }
   await wait(CARET_KEYS.has(msg.key) ? 50 : 200); // let the page act on it
   let moved;
   if (msg.key === "Tab") {
@@ -454,12 +453,31 @@ async function trustedKey(msg) {
     // where the caret is now, in the field the key went to (nothing if focus left it, or it became a secret)
     const after = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "key_probe", moved: true }));
     if (after.ok?.held === true) moved = { held: true }; // focus moved before the key arrived: the page agent held it back
+    else if (after.ok?.unguarded === true) moved = { unguarded: true }; // a page listener kept the key from the guard: where it went cannot be told
     else if (after.ok && after.ok.moved === false) {
       const now = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "key_probe" }));
       if (now.ok?.caret) moved = { caret: now.ok.caret };
     }
   }
   return { ok: { target: seen.target, submit: seen.submit, dialog: !!dbg.get(msg.tab)?.dialog, ...(moved ?? {}) } };
+}
+
+// Why a real key may not be pressed where focus is (the page agent's `key_probe`), or null when it may.
+function refuseKey(msg, seen, deletes) {
+  // focus inside a closed shadow root: what is there cannot be told, so only Tab (which leaves) and Escape go to it
+  if (seen.kind === "opaque" && msg.key !== "Tab" && msg.key !== "Escape") return { err: "unsupported" };
+  if (deletes && (seen.secret || !seen.focused || seen.kind === "frame")) return { err: seen.focused && !seen.secret && seen.kind !== "frame" ? "not_found" : "unsupported" }; // never into a password field, nor into a frame
+  if (msg.key === "Enter" && (seen.kind === "frame" || seen.kind === "file")) return { err: "unsupported" };
+  if (msg.key === "Tab" && seen.kind === "frame") return { err: "unsupported" }; // focus inside a frame: where Tab would go cannot be told
+  if (CARET_KEYS.has(msg.key) && seen.kind === "frame") return { err: "unsupported" }; // what a key does inside a frame cannot be told
+  if ((msg.key === "ArrowUp" || msg.key === "ArrowDown") && seen.select) return { err: "unsupported" }; // it changes a select's choice (on a Mac it opens its menu): browser_select_option
+  // in a one-line text box Up and Down move no caret: a real one can highlight a browser autofill or password-manager
+  // suggestion (which a later Enter would take). The daemon sends those as synthetic keys, which the browser ignores.
+  if ((msg.key === "ArrowUp" || msg.key === "ArrowDown") && seen.single_line === true) return { err: "unsupported" };
+  if (changesValue(seen.control, msg.key)) return { err: "unsupported" }; // it would change the control's value: browser_fill or browser_select_option
+  // the control Enter would press is the one the daemon judged: if the page changed it since, nothing is sent
+  if (msg.key === "Enter" && (typeof msg.expect_submit !== "string" || seen.submit !== msg.expect_submit || seen.kind !== msg.expect_kind)) return { err: "conflict" };
+  return null;
 }
 
 // The page agent is already in the page (a probe put it there): only run a command, without loading it again. Each key of
@@ -537,6 +555,10 @@ async function typeProbe(msg) {
 // with its text and a key up; any other character, and a line break (never an Enter key, which could send), goes in as text from
 // an input method would. Then the field is read back.
 const MAX_TYPE_PIECE = 64;
+// A page that takes long over each key (a slow keydown handler) is not typed into past this: the daemon waits 10 s for an
+// answer, and a key that goes in after it has given up would be typed again by a retry. Typing stops, and the answer says
+// how far it got (`stopped: "slow"`).
+const TYPE_DEADLINE_MS = 5000;
 async function trustedType(msg) {
   const chars = typeof msg.text === "string" ? [...msg.text] : [];
   if (chars.length === 0 || chars.length > MAX_TYPE_PIECE) return { err: "invalid_input" };
@@ -554,10 +576,13 @@ async function trustedType(msg) {
     if (!p.ok.real) return { err: "unsupported" };
   }
   const send = (m, p) => api.debugger.sendCommand({ tabId: msg.tab }, m, p);
+  let late = false;
+  const deadline = setTimeout(() => { late = true; }, TYPE_DEADLINE_MS);
   let typed = 0;
   let stopped = null;
   for (const raw of chars) {
     const ch = raw === "\r" ? "\n" : raw;
+    if (late) { stopped = "slow"; break; } // the key before this one is checked by the read-back
     const c = await unlessDialog(msg.tab, () => pageRun(msg.tab, { cmd: "real_check", expect_url: msg.expect_url }));
     if (c.err === "conflict") { stopped = "dialog"; break; }
     if (c.err) { stopped = "gone"; break; } // the page moved or the page agent is gone
@@ -579,12 +604,15 @@ async function trustedType(msg) {
     if (r.err) { stopped = "unavailable"; break; }
     typed++;
   }
+  clearTimeout(deadline);
   if (stopped === "dialog" || dbg.get(msg.tab)?.dialog) return { ok: { typed, stopped: "dialog", dialog: true } };
   await wait(50); // let the page act on the last key
   const read = await unlessDialog(msg.tab, () => pageRun(msg.tab, { cmd: "real_read" }));
   if (read.err === "conflict") return { ok: { typed, stopped: stopped ?? "dialog", dialog: true } };
-  if (read.ok?.held === true) { typed = Math.max(0, typed - 1); stopped ??= "moved"; } // the last key was held back
-  const { held: _held, ...fields } = read.ok ?? {};
+  // the read-back speaks only for the last key sent: one the guard held back did not go in; one it never saw went somewhere
+  if (read.ok?.held === true) { typed = Math.max(0, typed - 1); stopped ??= read.ok.why === "refused" ? "refused" : "moved"; }
+  if (read.ok?.unguarded === true) stopped ??= "unguarded";
+  const { held: _held, why: _why, unguarded: _unguarded, ...fields } = read.ok ?? {};
   return { ok: { typed, ...(stopped ? { stopped } : {}), ...fields } };
 }
 
