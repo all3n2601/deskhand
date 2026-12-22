@@ -243,3 +243,16 @@ fn without_the_act_grant_a_workflow_can_be_saved_but_not_run() {
     host.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_browser_step_is_refused_rather_than_left_out() {
+    let mut rec = Recorder::new(Engine::new(FakePlatform::new("List"), Policy::deny(vec![])));
+    rec.tree("List").unwrap();
+    let mut trace = rec.into_trace(Header::new("fake", None, 0));
+    let mut step = trace.steps[0].clone();
+    step.i = 1;
+    step.op = deskhand_trace::Op::Browser { app: "Chrome".into(), request: deskhand_core::BrowserOp::OpenTab { url: "https://a.test/".into() } };
+    trace.steps.push(step);
+    let e = from_trace("tabs", &trace, &BTreeMap::new()).unwrap_err();
+    assert!(e.contains("step 1") && e.contains("browser request"), "{e}");
+}

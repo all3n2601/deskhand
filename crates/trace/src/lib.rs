@@ -112,6 +112,11 @@ impl TryFrom<&TraceAction> for Action {
 pub enum Op {
     Tree { app: String },
     Act { app: String, action: TraceAction },
+    /// A browser request (`browser_*` tools that have no element to point at: tabs, navigation, the form list, a JS dialog, a
+    /// request for credentials). Written as `{"op":"browser","app":"Chrome","request":{"op":"navigate",...}}`. A picture of
+    /// the page (`screenshot`) is never recorded. A credentials request holds field ids and a ticket only: the person types
+    /// the secret into the browser, so it is in no step.
+    Browser { app: String, request: deskhand_core::BrowserOp },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,7 +143,7 @@ pub struct Trace {
 }
 
 /// Replace the text in a JSON value that came from or went into an app: `value`, `before`, `after`
-/// and `text` strings become `<redacted: N chars>`.
+/// and `text` strings become `<redacted: N chars>`, and a `url` keeps only its scheme and host.
 fn redact_json(v: &mut Value) {
     match v {
         Value::Object(o) => {
@@ -146,10 +151,26 @@ fn redact_json(v: &mut Value) {
                 if matches!(k.as_str(), "value" | "before" | "after" | "text") {
                     if let Value::String(s) = x { *x = Value::String(format!("<redacted: {} chars>", s.chars().count())); continue; }
                 }
+                // a browser result's address (a tab, a form): where it points, not the path or query
+                if k == "url" {
+                    if let Value::String(s) = x { *x = Value::String(format!("{} <redacted: path>", deskhand_core::origin_for_log(s))); continue; }
+                }
                 redact_json(x);
             }
         }
         Value::Array(a) => a.iter_mut().for_each(redact_json),
+        _ => {}
+    }
+}
+
+/// What a browser request carries that is the person's or the model's words: the text a `prompt` dialog is answered with,
+/// and the path and query of an address (kept: scheme and host).
+fn redact_browser(op: &mut deskhand_core::BrowserOp) {
+    use deskhand_core::BrowserOp;
+    match op {
+        BrowserOp::HandleDialog { prompt_text: Some(t), .. } => *t = format!("<redacted: {} chars>", t.chars().count()),
+        BrowserOp::OpenTab { url } | BrowserOp::Navigate { url, .. } => *url = format!("{} <redacted: path>", deskhand_core::origin_for_log(url)),
+        BrowserOp::ReadText { query: Some(q), .. } => *q = format!("<redacted: {} chars>", q.chars().count()),
         _ => {}
     }
 }
@@ -169,6 +190,7 @@ impl Trace {
             if let Op::Act { action: TraceAction::Key { key }, .. } = &mut s.op {
                 if key.chars().count() == 1 { *key = "<redacted: 1 char>".into(); }
             }
+            if let Op::Browser { request, .. } = &mut s.op { redact_browser(request); }
             if let Res::Ok(v) = &mut s.result { redact_json(v); }
             s
         }).collect();
@@ -309,9 +331,16 @@ impl<A: Api> Api for Recorder<A> {
     fn set_approval_id(&mut self, id: Option<String>) { self.inner.set_approval_id(id) }
     fn approval_notice(&mut self) -> Option<deskhand_core::ApprovalNotice> { self.inner.approval_notice() }
 
-    /// Clipboard text and screenshots are private and not part of trace format v1: passed through, never recorded.
+    /// Browser requests are recorded (`Op::Browser`), except a picture of the page. Clipboard text and screenshots are
+    /// private and not part of the trace: passed through, never recorded.
     fn capability(&mut self, r: &deskhand_core::Capability) -> Result<deskhand_core::CapResult, ErrorCode> {
-        self.inner.capability(r)
+        let res = self.inner.capability(r);
+        if let deskhand_core::Capability::Browser { app, op } = r {
+            if !matches!(op, deskhand_core::BrowserOp::Screenshot { .. }) {
+                self.push(Op::Browser { app: app.clone(), request: op.clone() }, to_res(&res));
+            }
+        }
+        res
     }
 }
 
@@ -343,6 +372,7 @@ pub fn replay<A: Api>(trace: &Trace, api: &mut A) -> Report {
                 Ok(a) => to_res(&api.act(app, &a)),
                 Err(()) => Res::Err("unsupported".into()),
             },
+            Op::Browser { app, request } => to_res(&api.capability(&deskhand_core::Capability::Browser { app: app.clone(), op: request.clone() })),
         };
         if got != s.result {
             mismatches.push(Mismatch { step: s.i, expected: s.result.clone(), got });
@@ -436,6 +466,60 @@ mod tests {
         let _ = r.act("TextEdit", &Action::AppendText(ElementId("9.9".into()), "x".into())); // an error is data too
         r.tree("TextEdit").unwrap();
         r.into_trace(Header::new("fake", Some("default"), 0))
+    }
+
+    /// A browser that opens tabs and takes pictures, counting what it was asked.
+    struct Tabs(std::cell::Cell<i64>);
+    impl deskhand_core::Platform for Tabs {
+        fn tree(&self, app: &str) -> Result<Node, ErrorCode> { Ok(Node::new("", "AXApplication").with_title(app)) }
+        fn act(&self, _: &str, _: &Action) -> Result<Outcome, ErrorCode> { Err(ErrorCode::Unsupported) }
+        fn capability(&self, req: &deskhand_core::Capability) -> Result<deskhand_core::CapResult, ErrorCode> {
+            use deskhand_core::{BrowserOp, CapResult, Capability, TabInfo};
+            let Capability::Browser { op, .. } = req else { return Err(ErrorCode::Unsupported) };
+            match op {
+                BrowserOp::OpenTab { url } => {
+                    self.0.set(self.0.get() + 1);
+                    Ok(CapResult::Tab(TabInfo { id: self.0.get(), title: Some("T".into()), url: Some(url.clone()), active: false, owner: None, loading: false, current: false }))
+                }
+                BrowserOp::HandleDialog { .. } => Ok(CapResult::Done { summary: "accepted".into(), verified: false }),
+                BrowserOp::Screenshot { .. } => Err(ErrorCode::ForegroundRequired),
+                _ => Err(ErrorCode::Unsupported),
+            }
+        }
+    }
+
+    fn browser_session() -> Trace {
+        use deskhand_core::{BrowserOp, Capability};
+        let mut r = Recorder::new(Engine::new(Tabs(std::cell::Cell::new(0)), Policy::deny(vec![])));
+        let b = |op| Capability::Browser { app: "Chrome".into(), op };
+        r.capability(&b(BrowserOp::OpenTab { url: "https://a.test/private/path?token=1".into() })).unwrap();
+        let _ = r.capability(&b(BrowserOp::Screenshot { max_side: None }));
+        r.capability(&b(BrowserOp::HandleDialog { id: "d1".into(), accept: true, prompt_text: Some("my answer".into()) })).unwrap();
+        let _ = r.capability(&Capability::ClipboardRead);
+        r.into_trace(Header::new("fake", None, 0))
+    }
+
+    #[test]
+    fn browser_requests_are_recorded_and_pictures_and_the_clipboard_are_not() {
+        let t = browser_session();
+        assert_eq!(t.steps.len(), 2, "{t:?}");
+        assert!(matches!(&t.steps[0].op, Op::Browser { app, request: deskhand_core::BrowserOp::OpenTab { .. } } if app == "Chrome"));
+        assert!(matches!(&t.steps[1].op, Op::Browser { request: deskhand_core::BrowserOp::HandleDialog { .. }, .. }));
+        let text = t.to_jsonl();
+        assert!(text.contains(r#""op":"browser","app":"Chrome","request":{"op":"open_tab""#), "{text}");
+        // the wire shape reads back
+        assert_eq!(Trace::from_jsonl(&text).unwrap(), t);
+        // and replays: the second browser opens tab 1 again, as the first did
+        assert!(replay(&t, &mut Engine::new(Tabs(std::cell::Cell::new(0)), Policy::deny(vec![]))).identical());
+        // a browser that is not in the recorded state is caught
+        assert!(!replay(&t, &mut Engine::new(Tabs(std::cell::Cell::new(5)), Policy::deny(vec![]))).identical());
+    }
+
+    #[test]
+    fn a_redacted_browser_step_keeps_the_host_and_drops_the_path_and_the_answer() {
+        let red = browser_session().redacted().to_jsonl();
+        assert!(!red.contains("private") && !red.contains("token") && !red.contains("my answer"), "{red}");
+        assert!(red.contains("https://a.test <redacted: path>") && red.contains("<redacted: 9 chars>"), "{red}");
     }
 
     #[test]
