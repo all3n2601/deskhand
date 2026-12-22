@@ -34,6 +34,30 @@ LEASE_RENEW_FRACTION = 0.25
 Action = Dict[str, Any]
 
 
+def _clean(path: str) -> str:
+    """``path`` spelled without what makes ``lstat`` follow a symlink at its last component: POSIX ``lstat("link/")``
+    and ``lstat("link/.")`` resolve the link. Trailing ``/`` and ``/.`` and repeated ``//`` are dropped (``link/``,
+    ``link/.`` and ``link//`` all become ``link``), a root stays ``/``, and ``..`` is kept (collapsing it lexically
+    is wrong across a symlink). Every path that is looked at with ``lstat`` goes through this first, and the same
+    spelling is then connected to, so the check and the use agree. Only on POSIX: Windows paths are left alone."""
+    if os.sep != "/" or not path:
+        return path
+    parts = [p for p in path.split("/") if p not in ("", ".")]
+    if path.startswith("/"):
+        return "/" + "/".join(parts)
+    return "/".join(parts) if parts else "."
+
+
+def _tmp_dir() -> str:
+    """The temp directory the daemon uses (Rust's ``std::env::temp_dir``): ``$TMPDIR`` as given when it is set and not
+    empty, even if it does not exist (the directory check then fails closed, never a quiet switch to another
+    directory), else ``/tmp``. ``tempfile.gettempdir()`` would pick another, writable one instead. Windows has no
+    ``$TMPDIR`` rule: its per-user temp directory."""
+    if os.name == "nt":
+        return tempfile.gettempdir()
+    return os.environ.get("TMPDIR") or "/tmp"
+
+
 def _dir_problem(path: str) -> Optional[str]:
     """Why ``path`` is not a private directory of ours (a real directory, not a symlink, owned by the current
     user, mode exactly ``0700``), or ``None`` when it is, or when it does not exist (connecting says so) or the
@@ -41,6 +65,7 @@ def _dir_problem(path: str) -> Optional[str]:
     getuid = getattr(os, "getuid", None)
     if getuid is None:
         return None
+    path = _clean(path)
     try:
         st = os.lstat(path)
     except FileNotFoundError:
@@ -59,6 +84,7 @@ def _dir_problem(path: str) -> Optional[str]:
 
 
 def _is_private_dir(path: str) -> bool:
+    path = _clean(path)
     return os.path.isdir(path) and _dir_problem(path) is None
 
 
@@ -68,14 +94,14 @@ def _runtime_dir(env: Mapping[str, str], platform: str, tmp: str, uid: Optional[
     per-user ``<tmp>/deskhand-<uid>`` that the daemon creates ``0700``. Never the bare shared temp directory."""
     xdg = env.get("XDG_RUNTIME_DIR")
     if xdg:
-        return xdg  # verified before connecting, not here
+        return _clean(xdg)  # verified before connecting, not here
     if platform == "darwin":
         t = env.get("TMPDIR")
         if t and _is_private_dir(t):
-            return t
+            return _clean(t)
     if uid is None:
         return tmp  # Windows: the temp directory is already per user
-    return os.path.join(tmp, f"deskhand-{uid}")
+    return os.path.join(_clean(tmp), f"deskhand-{uid}")
 
 
 def _getuid() -> Optional[int]:
@@ -89,7 +115,7 @@ def default_socket_path() -> str:
     env = os.environ.get("DESKHAND_SOCKET")
     if env:
         return env
-    return os.path.join(_runtime_dir(os.environ, sys.platform, tempfile.gettempdir(), _getuid()), "deskhand.sock")
+    return os.path.join(_runtime_dir(os.environ, sys.platform, _tmp_dir(), _getuid()), "deskhand.sock")
 
 
 def _major(version: Any) -> Optional[int]:
@@ -112,7 +138,8 @@ class _Slot:
 
 
 def _same_dir(a: str, b: str) -> bool:
-    if os.path.normpath(a) == os.path.normpath(b):
+    a, b = _clean(a), _clean(b)
+    if a == b:
         return True
     try:
         return os.path.samefile(a, b)  # follows links: `dir/sub/..` and `/tmp` vs `/private/tmp` agree
@@ -130,16 +157,23 @@ def _check_socket(path: str) -> None:
     uid = _getuid()
     if uid is None:
         return
+    path = _clean(path)
     parent = os.path.dirname(path) or "."
-    guarded = [os.path.join(tempfile.gettempdir(), f"deskhand-{uid}")]
+    guarded = [(os.path.join(_tmp_dir(), f"deskhand-{uid}"), False)]
     xdg = os.environ.get("XDG_RUNTIME_DIR")
     if xdg:
-        guarded.append(xdg)
-    for d in guarded:
+        guarded.append((xdg, True))
+    for d, is_xdg in guarded:
         if _same_dir(parent, d):
-            problem = _dir_problem(d)
+            # the directory the rule names, and then the one this path actually sits in (an explicit socket path
+            # spelled through a link to it is judged by the spelling it uses)
+            problem = _dir_problem(d) or (None if _clean(parent) == _clean(d) else _dir_problem(parent))
             if problem:
-                raise UnavailableError(f"refusing to connect to {path}: {problem}. Point DESKHAND_SOCKET (and XDG_RUNTIME_DIR) at a private directory")
+                fix = (
+                    "point XDG_RUNTIME_DIR at a private directory, or unset it, or set DESKHAND_SOCKET to a private path"
+                    if is_xdg else "chmod 700 it or remove it, or set DESKHAND_SOCKET to a private path"
+                )
+                raise UnavailableError(f"refusing to connect to {path}: {problem}{' (it is $XDG_RUNTIME_DIR)' if is_xdg else ''}. {fix}")
             break
     try:
         st = os.lstat(path)
@@ -155,6 +189,7 @@ def _check_socket(path: str) -> None:
 
 class _Connection:
     def __init__(self, path: str, connect_timeout: float) -> None:
+        path = _clean(path)  # looked at and connected to under one spelling
         self.path = path
         _check_socket(path)
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

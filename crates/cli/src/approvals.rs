@@ -77,7 +77,7 @@ pub fn require_approval(v: &ApprovalView, tty: bool, yes: bool, input: &mut dyn 
 }
 
 pub fn run(cli: &Cli, op: &ApprovalsOp, socket: &std::path::Path, out: &mut dyn Write) -> Result<(), String> {
-    let mut c = Client::connect_bare(socket).map_err(|e| format!("{e} (is `deskhand daemon` running at {}?)", socket.display()))?;
+    let mut c = Client::connect_bare(socket).map_err(|e| deskhand_rpc::unreachable_message(e, socket))?;
     let w = |e: std::io::Error| e.to_string();
     match op {
         ApprovalsOp::List => {

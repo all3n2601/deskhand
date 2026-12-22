@@ -45,6 +45,9 @@ impl Listener {
 
 impl Stream {
     pub fn connect(path: &Path) -> io::Result<Self> {
+        // checked and connected under the same spelling, so what was looked at is what is used
+        let path = lexical_clean(path);
+        let path = path.as_path();
         check_path(path)?;
         guard_parent(path, &guarded_dirs(), false)?;
         imp::check_connect_target(path)?;
@@ -116,6 +119,8 @@ impl Write for &Stream {
 /// directory is created `0700` or, if it exists, verified; a wrong owner or mode is an error. The same goes for
 /// `$XDG_RUNTIME_DIR` (verified, never created).
 pub fn bind(path: &Path) -> io::Result<Listener> {
+    let path = lexical_clean(path);
+    let path = path.as_path();
     check_path(path)?;
     guard_parent(path, &guarded_dirs(), true)?;
     imp::clear_stale(path)?;
@@ -131,19 +136,30 @@ pub fn default_runtime_dir() -> PathBuf {
     runtime_dir_from(std::env::var_os("XDG_RUNTIME_DIR"), std::env::var_os("TMPDIR"), cfg!(target_os = "macos"))
 }
 
+/// `p` spelled without the parts that make `lstat` follow a symlink at its last component: trailing `/`, `/.`, and
+/// repeated `//` are dropped (`link/`, `link/.` and `link//` all become `link`), a root stays `/`, and `..` is kept
+/// (it is never collapsed lexically, which would be wrong across a symlink). POSIX `lstat("link/")` and
+/// `lstat("link/.")` resolve the link, so a check on the raw spelling would see the directory it points at, not the link.
+/// Every path that is looked at with `lstat` goes through this first, and the same spelling is then bound or connected,
+/// so the check and the use agree. An empty path stays empty.
+fn lexical_clean(p: &Path) -> PathBuf {
+    let c: PathBuf = p.components().collect();
+    if c.as_os_str().is_empty() && !p.as_os_str().is_empty() { PathBuf::from(".") } else { c }
+}
+
 fn runtime_dir_from(xdg: Option<OsString>, tmpdir: Option<OsString>, macos: bool) -> PathBuf {
     if let Some(x) = xdg.filter(|x| !x.is_empty()) {
         // not judged here: bind and connect verify it and say what is wrong
-        return PathBuf::from(x);
+        return lexical_clean(Path::new(&x));
     }
     if macos {
-        if let Some(t) = tmpdir.filter(|t| !t.is_empty()).map(PathBuf::from) {
+        if let Some(t) = tmpdir.filter(|t| !t.is_empty()).map(|t| lexical_clean(Path::new(&t))) {
             if imp::is_private_dir(&t) {
                 return t;
             }
         }
     }
-    imp::fallback_dir().unwrap_or_else(std::env::temp_dir)
+    imp::fallback_dir().map(|d| lexical_clean(&d)).unwrap_or_else(|| lexical_clean(&std::env::temp_dir()))
 }
 
 /// The directories a socket may sit directly in that must be private, each with whether [`bind`] may create it:
@@ -153,8 +169,8 @@ fn guarded_dirs() -> Vec<(PathBuf, bool)> {
 }
 
 fn guarded_dirs_from(xdg: Option<OsString>, fallback: Option<PathBuf>) -> Vec<(PathBuf, bool)> {
-    let mut dirs: Vec<(PathBuf, bool)> = fallback.into_iter().map(|d| (d, true)).collect();
-    dirs.extend(xdg.filter(|x| !x.is_empty()).map(|x| (PathBuf::from(x), false)));
+    let mut dirs: Vec<(PathBuf, bool)> = fallback.into_iter().map(|d| (lexical_clean(&d), true)).collect();
+    dirs.extend(xdg.filter(|x| !x.is_empty()).map(|x| (lexical_clean(Path::new(&x)), false)));
     dirs
 }
 
@@ -165,19 +181,29 @@ fn guarded_dirs_from(xdg: Option<OsString>, fallback: Option<PathBuf>) -> Vec<(P
 /// cannot slip past the check.
 fn guard_parent(path: &Path, dirs: &[(PathBuf, bool)], create: bool) -> io::Result<()> {
     let Some(parent) = path.parent() else { return Ok(()) };
-    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    let parent = lexical_clean(parent);
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent.as_path() };
     for (dir, may_create) in dirs {
+        let dir = lexical_clean(dir);
+        let dir = dir.as_path();
         if !imp::same_dir(parent, dir) {
             continue;
         }
-        let checked = if create && *may_create { imp::ensure_private_dir(dir) } else { imp::verify_private_dir(dir) };
-        return checked.map_err(|e| {
+        let named = |e: io::Error| {
             if *may_create {
                 e
             } else {
                 io::Error::new(e.kind(), format!("{e} (it is $XDG_RUNTIME_DIR: point it at a private directory, or unset it)"))
             }
-        });
+        };
+        // the directory the guard is configured with, and then the one this path actually sits in: when they are
+        // spelled differently (an explicit socket path through a link, `dir/sub/..`), the spelling in use is judged too
+        let checked = if create && *may_create { imp::ensure_private_dir(dir) } else { imp::verify_private_dir(dir) };
+        checked.map_err(named)?;
+        if parent != dir {
+            imp::verify_private_dir(parent).map_err(named)?;
+        }
+        return Ok(());
     }
     Ok(())
 }
@@ -335,7 +361,7 @@ mod imp {
             // no search bit): set it outright, then confirm it is ours and closed to everyone else
             std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700))?;
             let md = std::fs::symlink_metadata(&stage)?;
-            if !md.is_dir() || md.uid() != euid() || md.mode() & 0o077 != 0 {
+            if !md.is_dir() || md.uid() != euid() || md.mode() & 0o7777 != 0o700 {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{} is not a private directory", stage.display())));
             }
             let listener = UnixListener::bind(&staged)?;
@@ -402,7 +428,14 @@ mod imp {
             if !md.is_dir() || md.uid() != me || md.mode() & 0o077 != 0 {
                 continue;
             }
-            let _ = std::fs::remove_file(dir.join("s"));
+            // only the staged socket, and only if it is a socket of ours; then the directory, only if that left it empty
+            // (never a recursive delete: whatever else is in there is not ours to remove)
+            let staged = dir.join("s");
+            if let Ok(smd) = std::fs::symlink_metadata(&staged) {
+                if smd.file_type().is_socket() && smd.uid() == me {
+                    let _ = std::fs::remove_file(&staged);
+                }
+            }
             let _ = std::fs::remove_dir(&dir);
         }
     }
@@ -416,12 +449,18 @@ mod imp {
     /// `bind()` with `umask(0o177)`, so the socket file is created `0600`. Any file another thread creates in this
     /// window is also made owner-only: the safe direction, but a directory would come out `0600` and unusable.
     pub(super) fn bind_umask(path: &Path) -> io::Result<Listener> {
+        /// Puts the umask back when dropped, so a panic inside `bind` cannot leave the process narrowed.
+        struct Restore(libc::mode_t);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: umask has no preconditions and cannot fail.
+                unsafe { libc::umask(self.0) };
+            }
+        }
         let _guard = UMASK.lock().unwrap_or_else(|p| p.into_inner());
         // SAFETY: umask has no preconditions and cannot fail.
-        let old = unsafe { libc::umask(0o177) };
-        let bound = UnixListener::bind(path);
-        unsafe { libc::umask(old) };
-        bound.map(Listener)
+        let _restore = Restore(unsafe { libc::umask(0o177) });
+        UnixListener::bind(path).map(Listener)
     }
 
     /// Bind, then check what was created (by `lstat`, so nothing is followed): a socket, ours, `0600`.
@@ -431,8 +470,8 @@ mod imp {
         let euid = euid();
         let bad = if !md.file_type().is_socket() || md.uid() != euid {
             Some("is no longer the socket this process created".to_string())
-        } else if md.mode() & 0o777 != 0o600 {
-            Some(format!("was created with mode {:o}, not 0600", md.mode() & 0o777))
+        } else if md.mode() & 0o7777 != 0o600 {
+            Some(format!("was created with mode {:o}, not 0600", md.mode() & 0o7777))
         } else {
             None
         };
@@ -542,7 +581,10 @@ mod imp {
     /// `<tmp>/deskhand-<uid>`: the directory a socket goes in when neither `$XDG_RUNTIME_DIR` nor a
     /// user-private `$TMPDIR` exists.
     pub fn fallback_dir() -> Option<PathBuf> {
-        Some(std::env::temp_dir().join(format!("deskhand-{}", euid())))
+        // an empty `$TMPDIR` is unset (`temp_dir` would hand back "", and the directory would be relative to the cwd)
+        let tmp = std::env::temp_dir();
+        let tmp = if tmp.as_os_str().is_empty() { PathBuf::from("/tmp") } else { tmp };
+        Some(tmp.join(format!("deskhand-{}", euid())))
     }
 
     /// A directory that may hold the socket: a real directory (not a symlink), owned by `euid`, mode `0700`.
@@ -572,6 +614,8 @@ mod imp {
 
     /// Whether `dir` is a directory this process could use as its socket directory as it is.
     pub fn is_private_dir(dir: &Path) -> bool {
+        let dir = super::lexical_clean(dir);
+        let dir = dir.as_path();
         std::fs::symlink_metadata(dir).is_ok_and(|md| check_private_dir(dir, &md, euid()).is_ok())
     }
 
@@ -588,6 +632,9 @@ mod imp {
     }
 
     pub fn verify_private_dir(dir: &Path) -> io::Result<()> {
+        // `lstat("link/")` and `lstat("link/.")` follow the link: look at the path without them
+        let dir = super::lexical_clean(dir);
+        let dir = dir.as_path();
         match std::fs::symlink_metadata(dir) {
             Ok(md) => check_private_dir(dir, &md, euid()),
             // nothing there yet: let the connect report that the daemon is not running
@@ -599,13 +646,21 @@ mod imp {
     /// Create `dir` with mode `0700`, or verify the one that is there. Looks with `lstat` and re-checks after
     /// creating, so a directory someone else made first is refused, never adopted.
     pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+        let dir = super::lexical_clean(dir);
+        let dir = dir.as_path();
         match std::fs::symlink_metadata(dir) {
             Ok(md) => check_private_dir(dir, &md, euid()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                // a umask can only narrow the 0700 asked for here; the check below fails closed if it narrowed it
                 let made = std::fs::DirBuilder::new().mode(0o700).create(dir);
                 match made {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        // a caller's umask (0177, say) can only narrow the 0700 asked for, to an unusable 0600: set it
+                        // outright, through a handle that refuses a link, so it is the directory just made and nothing else
+                        use std::os::unix::fs::OpenOptionsExt;
+                        if let Ok(f) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(dir) {
+                            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o700));
+                        }
+                    }
                     // lost a race with another creator: judge what is there, not who made it
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(e) => return Err(e),
@@ -1608,7 +1663,9 @@ mod unix_tests {
         // the usual macOS shape: /var/folders/xx/yyyy/T/ is a real directory, ours, 0700 (with the trailing slash `$TMPDIR` carries)
         let private = dir_with_mode(&base, "T", 0o700);
         let with_slash = PathBuf::from(format!("{}/", private.display()));
-        assert_eq!(runtime_dir_from(None, Some(with_slash.clone().into_os_string()), true), with_slash);
+        // the slash is only spelling: the directory comes back without it, and is accepted
+        assert!(imp::is_private_dir(&with_slash));
+        assert_eq!(runtime_dir_from(None, Some(with_slash.clone().into_os_string()), true), private);
         assert_eq!(runtime_dir_from(None, Some(private.clone().into_os_string()), true), private);
         // a shared directory (TMPDIR=/tmp, 01777), a world-readable one, a setgid one, and a link to a private one are none of them private
         let shared = dir_with_mode(&base, "shared", 0o1777);
@@ -1945,6 +2002,152 @@ mod unix_tests {
         symlink(&file, &link).unwrap();
         assert!(!is_owner_only(&link), "a symlink is not owner-only, whatever it points at");
         assert!(!is_owner_only(&dir.join("absent")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lexical_clean_drops_trailing_slash_dot_and_repeats_but_keeps_dotdot_and_root() {
+        for (raw, want) in [
+            ("link/", "link"), ("link/.", "link"), ("link//", "link"), ("link/./", "link"), ("link/./.", "link"), ("a//b/", "a/b"),
+            ("/", "/"), ("//", "/"), ("/.", "/"), ("/a/b/.", "/a/b"), ("./", "."), (".", "."), ("./link/", "./link"),
+            ("a/..", "a/.."), ("a/../", "a/.."), ("a/b/../..", "a/b/../.."),
+        ] {
+            assert_eq!(lexical_clean(Path::new(raw)), PathBuf::from(want), "{raw}");
+        }
+        assert_eq!(lexical_clean(Path::new("")), PathBuf::new());
+    }
+
+    #[test]
+    fn a_trailing_slash_dot_or_double_slash_cannot_hide_a_symlink() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
+        let base = scratch("slashlink");
+        let real = dir_with_mode(&base, "real", 0o700);
+        let link = base.join("link");
+        symlink(&real, &link).unwrap();
+        let shapes = [format!("{}/", link.display()), format!("{}/.", link.display()), format!("{}//", link.display()), format!("{}/./", link.display())];
+        for raw in &shapes {
+            let dir = PathBuf::from(raw);
+            // the raw `lstat` follows the link (this is the hole): the directory it points at looks perfectly private
+            assert!(std::fs::symlink_metadata(&dir).unwrap().is_dir(), "{raw}: lstat follows a trailing slash");
+            assert!(!imp::is_private_dir(&dir), "{raw}");
+            for r in [imp::verify_private_dir(&dir), imp::ensure_private_dir(&dir)] {
+                let e = r.expect_err(raw);
+                assert!(e.to_string().contains("symbolic link"), "{raw}: {e}");
+            }
+            // as $XDG_RUNTIME_DIR: the default directory is the cleaned spelling, and bind and connect both refuse it
+            let runtime = runtime_dir_from(Some(dir.clone().into_os_string()), None, false);
+            assert_eq!(runtime, link, "{raw}");
+            for create in [true, false] {
+                let dirs = guarded_dirs_from(Some(dir.clone().into_os_string()), None);
+                let e = guard_parent(&runtime.join("deskhand.sock"), &dirs, create).expect_err(raw);
+                assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{raw}: {e}");
+                assert!(e.to_string().contains("symbolic link") && e.to_string().contains("XDG_RUNTIME_DIR"), "{raw}: {e}");
+                // an explicit socket path spelled through the same link is judged by the spelling it uses
+                let e = guard_parent(&PathBuf::from(format!("{raw}/s.sock")), &dirs, create).expect_err(raw);
+                assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{raw}: {e}");
+            }
+            // as macOS $TMPDIR: a link is no user-private directory, so the per-user one is used instead
+            assert_eq!(runtime_dir_from(None, Some(dir.clone().into_os_string()), true), imp::fallback_dir().unwrap(), "{raw}");
+            assert!(std::fs::read_dir(&real).unwrap().next().is_none(), "{raw}: something was created in the link's target");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_normal_directory_with_a_trailing_slash_is_still_accepted() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
+        let base = scratch("slashok");
+        // the real macOS shape: $TMPDIR=/var/folders/xx/yyyy/T/ (a 0700 directory, ours, with the slash)
+        let t = dir_with_mode(&base, "T", 0o700);
+        for raw in [format!("{}/", t.display()), format!("{}/.", t.display()), format!("{}//", t.display())] {
+            let dir = PathBuf::from(&raw);
+            assert!(imp::is_private_dir(&dir), "{raw}");
+            imp::verify_private_dir(&dir).unwrap();
+            imp::ensure_private_dir(&dir).unwrap();
+            assert_eq!(runtime_dir_from(Some(dir.clone().into_os_string()), None, false), t, "{raw}");
+            assert_eq!(runtime_dir_from(None, Some(dir.clone().into_os_string()), true), t, "{raw}");
+            let dirs = guarded_dirs_from(Some(dir.clone().into_os_string()), None);
+            guard_parent(&t.join("deskhand.sock"), &dirs, true).unwrap();
+            guard_parent(&PathBuf::from(format!("{raw}/s.sock")), &dirs, false).unwrap();
+        }
+        // a socket path spelled with a trailing-slash directory binds and connects
+        let sock = PathBuf::from(format!("{}//deskhand.sock", t.display()));
+        let l = bind(&sock).unwrap();
+        let t2 = std::thread::spawn(move || l.accept().map(|_| ()));
+        Stream::connect(&sock).unwrap();
+        t2.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_created_directory_is_0700_even_under_a_umask_that_would_make_it_0600() {
+        let _wide = WIDE.write().unwrap_or_else(|p| p.into_inner());
+        let base = scratch("umask177");
+        let dir = base.join("deskhand-u");
+        let before = set_umask(0o177);
+        let r = imp::ensure_private_dir(&dir);
+        set_umask(before);
+        r.unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_umask_comes_back_after_the_fallback_bind() {
+        let _wide = WIDE.write().unwrap_or_else(|p| p.into_inner());
+        let base = scratch("umask-back");
+        let before = set_umask(0o022);
+        let l = imp::bind_umask(&base.join("u.sock"));
+        let after = set_umask(before);
+        l.unwrap();
+        assert_eq!(after, 0o022, "bind_umask left the process umask changed");
+        assert_eq!(mode(&base.join("u.sock")), 0o600);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_explicit_socket_path_through_a_link_to_the_guarded_directory_is_refused() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
+        let base = scratch("viaLink");
+        let real = dir_with_mode(&base, "real", 0o700);
+        let link = base.join("link");
+        symlink(&real, &link).unwrap();
+        // $XDG_RUNTIME_DIR is fine; DESKHAND_SOCKET goes in through a link to it: the real parent is a link, not a directory
+        let dirs = guarded_dirs_from(Some(real.clone().into_os_string()), None);
+        guard_parent(&real.join("s.sock"), &dirs, false).unwrap();
+        let e = guard_parent(&link.join("s.sock"), &dirs, false).unwrap_err();
+        assert!(e.to_string().contains("symbolic link"), "{e}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pruning_removes_only_a_socket_of_ours_and_only_an_empty_directory() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
+        let dir = scratch("prune2");
+        let dead = (90_000..99_990).rev().find(|p| unsafe { libc::kill(*p, 0) } == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)).unwrap();
+        // something else is in the directory beside `s`: the directory stays (and so does the other file)
+        let other_content = dir.join(format!(".dh-bind-{dead}-a"));
+        mkdir700(&other_content);
+        std::fs::write(other_content.join("precious"), "x").unwrap();
+        // `s` is a regular file, not a socket: not removed, so neither is the directory
+        let not_socket = dir.join(format!(".dh-bind-{dead}-b"));
+        mkdir700(&not_socket);
+        std::fs::write(not_socket.join("s"), "x").unwrap();
+        // `s` is a symlink to a file elsewhere: never followed or removed
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "x").unwrap();
+        let linked = dir.join(format!(".dh-bind-{dead}-c"));
+        mkdir700(&linked);
+        symlink(&victim, linked.join("s")).unwrap();
+        // a real staged socket, nothing else: both go
+        let clean = dir.join(format!(".dh-bind-{dead}-d"));
+        mkdir700(&clean);
+        drop(UnixListener::bind(clean.join("s")).unwrap());
+        imp::prune_stale_stages(&dir);
+        assert!(other_content.join("precious").exists() && other_content.exists());
+        assert!(not_socket.join("s").exists() && not_socket.exists());
+        assert!(victim.exists() && std::fs::symlink_metadata(linked.join("s")).is_ok() && linked.exists());
+        assert!(!clean.exists(), "a staged socket of a dead process and its directory are removed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

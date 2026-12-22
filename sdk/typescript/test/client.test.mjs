@@ -8,7 +8,7 @@ import {
   CallTimeoutError, UserActiveError, ConflictError, StoppedError, RiskyBlockedError, RateLimitedError, connect, withClient, defaultSocketPath, find, findAll, findById, walk, center,
   imagePng,
 } from "../dist/index.js";
-import { defaultRuntimeDir, checkSocket, dirProblem } from "../dist/client.js";
+import { defaultRuntimeDir, checkSocket, dirProblem, cleanPath, tempDir } from "../dist/client.js";
 import { MockDaemon, Rpc, appError, raw, HANG, sleep } from "./mockdaemon.mjs";
 import fs from "node:fs";
 import net from "node:net";
@@ -163,7 +163,8 @@ describe("default socket directory", { skip: !posix }, () => {
     const base = scratch(t);
     const want = path.join("/tmp", `deskhand-${uid}`);
     const T = mk(base, "T", 0o700);
-    assert.equal(defaultRuntimeDir({ TMPDIR: T + "/" }, "darwin", T, uid), T + "/");
+    // the slash is only spelling: the directory comes back without it, and is accepted
+    assert.equal(defaultRuntimeDir({ TMPDIR: T + "/" }, "darwin", T, uid), T);
     assert.equal(defaultRuntimeDir({ TMPDIR: T }, "darwin", T, uid), T);
     fs.symlinkSync(T, path.join(base, "link"));
     for (const bad of [mk(base, "shared", 0o1777), mk(base, "open", 0o755), mk(base, "setgid", 0o2700), path.join(base, "link"), path.join(base, "missing"), ""]) {
@@ -230,7 +231,7 @@ describe("default socket directory", { skip: !posix }, () => {
       const base = scratch(t);
       const fb = mk(base, `deskhand-${uid}`, 0o755);
       const sock = await listen(t, path.join(fb, "deskhand.sock"));
-      assert.throws(() => checkSocket(sock, uid, base, undefined), (e) => e instanceof UnavailableError && e.message.includes("not 0700"));
+      assert.throws(() => checkSocket(sock, uid, base, undefined), (e) => e instanceof UnavailableError && e.message.includes("not 0700") && e.message.includes("chmod 700") && !e.message.includes("XDG_RUNTIME_DIR"));
       fs.chmodSync(fb, 0o700);
       checkSocket(sock, uid, base, undefined);
       // an explicit socket somewhere else is the caller's choice
@@ -254,6 +255,86 @@ describe("default socket directory", { skip: !posix }, () => {
       assert.equal(dirProblem(real, uid), undefined);
       assert.equal(dirProblem(path.join(base, "missing"), uid), undefined);
     });
+  });
+});
+
+describe("a trailing slash cannot hide a symlink", { skip: !posix }, () => {
+  const uid = process.getuid();
+  const scratch = (t) => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), "dhsdk"));
+    fs.chmodSync(d, 0o700);
+    t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+    return d;
+  };
+  const mk = (base, name, mode) => { const d = path.join(base, name); fs.mkdirSync(d); fs.chmodSync(d, mode); return d; };
+  const tails = ["", "/", "/.", "//", "/./"];
+
+  test("cleanPath drops trailing slash, dot and repeats but keeps dotdot and the root", () => {
+    for (const [raw, want] of [
+      ["link/", "link"], ["link/.", "link"], ["link//", "link"], ["link/./", "link"], ["a//b/", "a/b"],
+      ["/", "/"], ["//", "/"], ["/.", "/"], ["/a/b/.", "/a/b"], ["./", "."], [".", "."], ["./link/", "link"],
+      ["a/..", "a/.."], ["a/../", "a/.."], ["", ""],
+    ]) assert.equal(cleanPath(raw), want, raw);
+  });
+
+  test("dirProblem sees the link through every spelling, and accepts a real private directory in every spelling", (t) => {
+    const base = scratch(t);
+    const real = mk(base, "real", 0o700);
+    const link = path.join(base, "link");
+    fs.symlinkSync(real, link);
+    for (const tail of tails) {
+      assert.match(dirProblem(link + tail, uid) ?? "", /symbolic link/, JSON.stringify(tail));
+    }
+    for (const tail of ["", "/", "/.", "//"]) assert.equal(dirProblem(real + tail, uid), undefined, JSON.stringify(tail));
+  });
+
+  test("XDG_RUNTIME_DIR through a trailing slash is refused on connect, and a real one is not", async (t) => {
+    const base = scratch(t);
+    const real = mk(base, "real", 0o700);
+    const link = path.join(base, "link");
+    fs.symlinkSync(real, link);
+    const srv = net.createServer(() => {});
+    await new Promise((resolve) => srv.listen(path.join(real, "deskhand.sock"), resolve));
+    t.after(() => srv.close());
+    for (const tail of tails) {
+      const sock = path.join(link, "deskhand.sock");
+      for (const p of [sock, link + tail + "/deskhand.sock"]) {
+        assert.throws(() => checkSocket(p, uid, "/nonexistent-tmp", link + tail), (e) => e instanceof UnavailableError && /symbolic link/.test(e.message) && /XDG_RUNTIME_DIR/.test(e.message), `${p} with ${tail}`);
+      }
+    }
+    for (const tail of ["/", "/.", "//"]) checkSocket(path.join(real, "deskhand.sock"), uid, "/nonexistent-tmp", real + tail);
+    // the default path under each spelling is the cleaned one
+    const saved = { ...process.env };
+    try {
+      delete process.env.DESKHAND_SOCKET;
+      for (const tail of tails) {
+        process.env.XDG_RUNTIME_DIR = link + tail;
+        assert.equal(defaultSocketPath(), path.join(link, "deskhand.sock"), JSON.stringify(tail));
+        await assert.rejects(Client.connect({ connectTimeoutMs: 500 }), (e) => e instanceof UnavailableError && /symbolic link/.test(e.message), JSON.stringify(tail));
+      }
+    } finally {
+      for (const k of ["DESKHAND_SOCKET", "XDG_RUNTIME_DIR"]) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+    }
+  });
+
+  test("macOS TMPDIR that is a link with a trailing slash is not private", (t) => {
+    const base = scratch(t);
+    const real = mk(base, "real", 0o700);
+    const link = path.join(base, "link");
+    fs.symlinkSync(real, link);
+    for (const tail of ["/", "/.", "//"]) {
+      assert.equal(defaultRuntimeDir({ TMPDIR: link + tail }, "darwin", base, uid), path.join(base, `deskhand-${uid}`), JSON.stringify(tail));
+    }
+  });
+
+  test("the temp dir is TMPDIR as given, even when it is missing, else /tmp", (t) => {
+    const missing = path.join(scratch(t), "nope");
+    assert.equal(tempDir({ TMPDIR: missing }), missing);
+    assert.equal(tempDir({ TMPDIR: missing + "/" }), missing + "/");
+    assert.equal(tempDir({}), "/tmp");
+    assert.equal(tempDir({ TMPDIR: "" }), "/tmp");
+    assert.equal(tempDir({ TMP: "/other", TEMP: "/else" }), "/tmp", "$TMP and $TEMP are not consulted (the daemon does not)");
+    assert.equal(defaultRuntimeDir({ TMPDIR: missing }, "linux", undefined, uid), path.join(missing, `deskhand-${uid}`));
   });
 });
 

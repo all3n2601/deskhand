@@ -1,7 +1,7 @@
 import { lstatSync, statSync, type Stats } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join, normalize } from "node:path";
+import { dirname, join, sep } from "node:path";
 import {
   CallTimeoutError, DeskhandError, InvalidInputError, NoLeaseError, NotFoundError, ProtocolError,
   ProtocolVersionError, UnavailableError, errorFromRpc,
@@ -20,12 +20,46 @@ export const DEFAULT_CALL_TIMEOUT_MS = 30_000;
 export const LEASE_RENEW_FRACTION = 0.25;
 
 /**
+ * `path` spelled without what makes `lstat` follow a symlink at its last component: POSIX `lstat("link/")` and
+ * `lstat("link/.")` resolve the link. Trailing `/` and `/.` and repeated `//` are dropped (`link/`, `link/.` and
+ * `link//` all become `link`), a root stays `/`, and `..` is kept (collapsing it lexically is wrong across a
+ * symlink; `path.join` and `path.normalize` do it, so they are not used for this). Every path that is looked at with
+ * `lstat` goes through this first, and the same spelling is then connected to, so the check and the use agree.
+ * Only on POSIX: Windows paths are left alone.
+ */
+export function cleanPath(path: string): string {
+  if (sep !== "/" || path === "") return path;
+  const parts = path.split("/").filter((p) => p !== "" && p !== ".");
+  if (path.startsWith("/")) return "/" + parts.join("/");
+  return parts.length > 0 ? parts.join("/") : ".";
+}
+
+/** `dir/name` with `dir` cleaned and nothing else collapsed. */
+function joinClean(dir: string, name: string): string {
+  if (sep !== "/") return join(dir, name);
+  const d = cleanPath(dir);
+  return d === "/" ? `/${name}` : `${d}/${name}`;
+}
+
+/**
+ * The temp directory the daemon uses (Rust's `std::env::temp_dir`): `$TMPDIR` as given when it is set and not empty,
+ * even if it does not exist (the directory check then fails closed, never a quiet switch to another directory), else
+ * `/tmp`. `os.tmpdir()` also reads `$TMP` and `$TEMP` and trims a trailing slash, which the daemon does not. Windows has no
+ * `$TMPDIR` rule: its per-user temp directory.
+ */
+export function tempDir(env: NodeJS.ProcessEnv = process.env): string {
+  if (sep !== "/") return tmpdir();
+  return env.TMPDIR || "/tmp";
+}
+
+/**
  * Why `path` is not a private directory of ours (a real directory, not a symlink, owned by the current user, mode
  * exactly `0700`); `undefined` when it is, when it does not exist (connecting says so), or where there are no uids
  * (Windows, where the per-user temp directory is the guard).
  */
 export function dirProblem(path: string, uid: number | undefined = currentUid()): string | undefined {
   if (uid === undefined) return undefined;
+  path = cleanPath(path);
   let st: Stats;
   try { st = lstatSync(path); } catch (e) {
     return (e as NodeJS.ErrnoException).code === "ENOENT" ? undefined : `${path}: ${(e as Error).message}`;
@@ -43,6 +77,7 @@ function currentUid(): number | undefined {
 }
 
 function isPrivateDir(path: string): boolean {
+  path = cleanPath(path);
   try { if (!statSync(path).isDirectory()) return false; } catch { return false; }
   return dirProblem(path) === undefined;
 }
@@ -53,23 +88,23 @@ function isPrivateDir(path: string): boolean {
  * `<tmpdir>/deskhand-<uid>` that the daemon creates `0700`. Never the bare shared temp directory.
  */
 export function defaultRuntimeDir(
-  env: NodeJS.ProcessEnv = process.env, platform: string = process.platform, tmp: string = tmpdir(), uid: number | undefined = currentUid(),
+  env: NodeJS.ProcessEnv = process.env, platform: string = process.platform, tmp: string = tempDir(env), uid: number | undefined = currentUid(),
 ): string {
-  if (env.XDG_RUNTIME_DIR) return env.XDG_RUNTIME_DIR; // verified before connecting, not here
-  if (platform === "darwin" && env.TMPDIR && isPrivateDir(env.TMPDIR)) return env.TMPDIR;
+  if (env.XDG_RUNTIME_DIR) return cleanPath(env.XDG_RUNTIME_DIR); // verified before connecting, not here
+  if (platform === "darwin" && env.TMPDIR && isPrivateDir(env.TMPDIR)) return cleanPath(env.TMPDIR);
   if (platform === "win32" || uid === undefined) return tmp; // Windows: the temp directory is already per user
-  return join(tmp, `deskhand-${uid}`);
+  return joinClean(tmp, `deskhand-${uid}`);
 }
 
 /** `$DESKHAND_SOCKET`, else `deskhand.sock` in {@link defaultRuntimeDir} (the daemon's rule). */
 export function defaultSocketPath(): string {
   const env = process.env.DESKHAND_SOCKET;
   if (env) return env;
-  return join(defaultRuntimeDir(), "deskhand.sock");
+  return joinClean(defaultRuntimeDir(), "deskhand.sock");
 }
 
 function sameDir(a: string, b: string): boolean {
-  if (normalize(a) === normalize(b)) return true;
+  if (cleanPath(a) === cleanPath(b)) return true;
   try {
     const x = statSync(a), y = statSync(b); // follows links: `dir/sub/..` and `/tmp` vs `/private/tmp` agree
     return x.isDirectory() && y.isDirectory() && x.dev === y.dev && x.ino === y.ino;
@@ -83,13 +118,23 @@ function sameDir(a: string, b: string): boolean {
  * directory and `$XDG_RUNTIME_DIR` must be private when the socket sits directly in them, and the socket itself
  * (`lstat`, so a symlink is seen as one) must be a socket owned by this user. Not checked without uids (Windows).
  */
-export function checkSocket(path: string, uid: number | undefined = currentUid(), tmp: string = tmpdir(), xdg: string | undefined = process.env.XDG_RUNTIME_DIR): void {
+export function checkSocket(path: string, uid: number | undefined = currentUid(), tmp: string = tempDir(), xdg: string | undefined = process.env.XDG_RUNTIME_DIR): void {
   if (uid === undefined) return;
-  const parent = dirname(path) || ".";
-  for (const d of [join(tmp, `deskhand-${uid}`), ...(xdg ? [xdg] : [])]) {
+  path = cleanPath(path);
+  const parent = cleanPath(dirname(path)) || ".";
+  const guarded: Array<[string, boolean]> = [[joinClean(tmp, `deskhand-${uid}`), false]];
+  if (xdg) guarded.push([xdg, true]);
+  for (const [d, isXdg] of guarded) {
     if (!sameDir(parent, d)) continue;
-    const problem = dirProblem(d, uid);
-    if (problem) throw new UnavailableError(`refusing to connect to ${path}: ${problem}. Point DESKHAND_SOCKET (and XDG_RUNTIME_DIR) at a private directory`);
+    // the directory the rule names, and then the one this path actually sits in (an explicit socket path spelled
+    // through a link to it is judged by the spelling it uses)
+    const problem = dirProblem(d, uid) ?? (cleanPath(parent) === cleanPath(d) ? undefined : dirProblem(parent, uid));
+    if (problem) {
+      const fix = isXdg
+        ? "point XDG_RUNTIME_DIR at a private directory, or unset it, or set DESKHAND_SOCKET to a private path"
+        : "chmod 700 it or remove it, or set DESKHAND_SOCKET to a private path";
+      throw new UnavailableError(`refusing to connect to ${path}: ${problem}${isXdg ? " (it is $XDG_RUNTIME_DIR)" : ""}. ${fix}`);
+    }
     break;
   }
   let st: Stats;
@@ -152,6 +197,7 @@ class Connection {
   }
 
   static connect(path: string, timeoutMs: number): Promise<Connection> {
+    path = cleanPath(path); // looked at and connected to under one spelling
     return new Promise((resolve, reject) => {
       try { checkSocket(path); } catch (e) { reject(e); return; }
       const socket = createConnection(path);
