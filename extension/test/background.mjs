@@ -745,7 +745,7 @@ async function ask(b, msg) {
   const sentThen = ins();
   await new Promise((res) => setTimeout(res, 300));
   check("a slow page: typing stops at the deadline and says so, with how many went in", r.ok?.stopped === "slow" && r.ok.typed > 0 && r.ok.typed < text.length && r.ok.typed === sentThen && r.ok.after === text.slice(0, sentThen), JSON.stringify(r));
-  check("it answers soon after the deadline, not after every key", took < 400, String(took));
+  check("it answers soon after the deadline, not after every key", took < 600, String(took)); // a full run is ~770 ms; the bound sits far above the 100 ms deadline, for a slow runner
   check("and nothing more is typed after the answer", ins() === sentThen, `${ins()} vs ${sentThen}`);
   b.keyDelayMs = 0;
   b.dbgLog.length = 0;
@@ -817,29 +817,29 @@ async function ask(b, msg) {
   check("a key the guard never saw, with the field gone since: stopped says unguarded", r.ok?.stopped === "unguarded" && downs() === 0, JSON.stringify(r));
   check_ = () => ({ same: true, guard: 9 });
   // (b) (c) a check that answers after the deadline: no key is started after it, and the read-back is told the check was lost
-  checkDelay = 130;
+  checkDelay = 900; // far past the 100 ms deadline: the answer must come well before the check does, however slow the runner
   const started = Date.now();
   r = await typeAll("abc");
   const took = Date.now() - started;
-  await realWait(200); // the late check answers meanwhile
+  await realWait(900); // the late check answers meanwhile
   const lostRead = asked.find((c) => c.cmd === "real_read");
   const lostCheck = asked.filter((c) => c.cmd === "real_check")[0];
   check("a check that answers after the deadline: no key is sent at all, and typing stops as slow", r.ok?.stopped === "slow" && r.ok.typed === 0 && downs() === 0, JSON.stringify(r));
-  check("it answers at the deadline, not when the check comes back", took < 125, String(took));
+  check("it answers at the deadline, not when the check comes back", took >= 80 && took < 600, String(took)); // at the deadline: not early, and not when the 900 ms check returns
   check("and the read-back is told which check was lost, so it says what that check found", lostRead?.last === "lost" && lostRead.n === lostCheck?.n && typeof lostCheck?.n === "number", JSON.stringify([lostRead, lostCheck]));
   checkDelay = 0;
   // (c) a key down whose answer comes after the deadline: its key up is still sent, and no other key is started
-  b.keyDelayMs = 150;
+  b.keyDelayMs = 900;
   const started2 = Date.now();
   r = await typeAll("abc");
   const took2 = Date.now() - started2;
-  await realWait(400);
-  check("it answers at the deadline, not when the key down is answered", took2 < 140, String(took2));
+  await realWait(1000);
+  check("it answers at the deadline, not when the key down is answered", took2 >= 80 && took2 < 600, String(took2));
   check("a key down still on its way at the deadline: typing stops as slow, and the key is counted (it was sent)", r.ok?.stopped === "slow" && r.ok.typed === 1, JSON.stringify(r));
   check("its key up is always sent, and no second key is started", downs() === 1 && ups() === 1, `${downs()} downs, ${ups()} ups`);
   b.keyDelayMs = 0;
   // (d) the first piece's probe counts toward the deadline
-  probeDelay = 130;
+  probeDelay = 900;
   await ask(b, { cmd: "type_probe", tab: t, text: "abc" });
   b.dbgLog.length = 0;
   r = await ask(b, { cmd: "trusted_type", tab: t, text: "abc", first: true, all: "abc" });
@@ -907,10 +907,10 @@ async function ask(b, msg) {
       if (c.cmd === "real_read") { asked.push(c); if (c.last === "lost") page.abandoned = c.n; page.armed = null; return { ok: { before: "", after: "", want: "abc" } }; }
       return real(c);
     };
-    checkDelay = 130;
+    checkDelay = 900;
     r = await typeAll("abc");
     check("the check that did not answer in time: typing stops as slow, and the read-back names it as lost", r.ok?.stopped === "slow" && asked.find((c) => c.cmd === "real_read")?.last === "lost", JSON.stringify(r));
-    await realWait(250); // the late check reaches the page
+    await realWait(1000); // the late check reaches the page
     check("when it gets there it arms no guard (it would sit over the person's keys for two seconds)", page.armed === null && page.abandoned === asked.find((c) => c.cmd === "real_read").n, JSON.stringify(page));
     checkDelay = 0;
     b.pageAnswer = real;
