@@ -142,15 +142,35 @@ pub struct Trace {
     pub steps: Vec<Step>,
 }
 
-/// Replace the text in a JSON value that came from or went into an app: `value`, `before`, `after`
-/// and `text` strings become `<redacted: N chars>`, a `url` keeps only its scheme and host, and a frame's `path` and a
-/// page's `page` (an address with its path) become `<redacted: path>`.
+/// Whether `s` is exactly what redaction writes in place of a text (`<redacted: N chars>`, `<redacted: 1 char>`,
+/// `<redacted: path>`), so a second pass leaves it alone instead of counting the placeholder's own length.
+fn is_placeholder(s: &str) -> bool {
+    if s == "<redacted: path>" || s == "<redacted: 1 char>" { return true; }
+    s.strip_prefix("<redacted: ").and_then(|r| r.strip_suffix(" chars>")).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `<redacted: N chars>` for a text, unless it already is a placeholder.
+fn blank(s: &str) -> String {
+    if is_placeholder(s) { s.to_string() } else { format!("<redacted: {} chars>", s.chars().count()) }
+}
+
+/// An address cut to its scheme and host plus `<redacted: path>`; one already cut is left as it is.
+fn blank_url(s: &str) -> String {
+    const CUT: &str = " <redacted: path>";
+    if let Some(head) = s.strip_suffix(CUT) { if deskhand_core::origin_for_log(head) == head { return s.to_string(); } }
+    format!("{}{CUT}", deskhand_core::origin_for_log(s))
+}
+
+/// Replace the text in a JSON value that came from or went into an app: `value`, `before`, `after`, `text`, a dialog's
+/// `message` (the page's own prompt, which can hold a one-time code or personal details) and a result's `summary` (an upload's
+/// names the chosen files) strings become `<redacted: N chars>`, a `url` keeps only its scheme and host, and a frame's `path`
+/// and a page's `page` (an address with its path) become `<redacted: path>`. Running it again changes nothing.
 fn redact_json(v: &mut Value) {
     match v {
         Value::Object(o) => {
             for (k, x) in o.iter_mut() {
-                if matches!(k.as_str(), "value" | "before" | "after" | "text") {
-                    if let Value::String(s) = x { *x = Value::String(format!("<redacted: {} chars>", s.chars().count())); continue; }
+                if matches!(k.as_str(), "value" | "before" | "after" | "text" | "message" | "summary") {
+                    if let Value::String(s) = x { *x = Value::String(blank(s)); continue; }
                 }
                 // a frames result: the path of a frame, and the page's own address with its path
                 if matches!(k.as_str(), "path" | "page") {
@@ -158,7 +178,7 @@ fn redact_json(v: &mut Value) {
                 }
                 // a browser result's address (a tab, a form): where it points, not the path or query
                 if k == "url" {
-                    if let Value::String(s) = x { *x = Value::String(format!("{} <redacted: path>", deskhand_core::origin_for_log(s))); continue; }
+                    if let Value::String(s) = x { *x = Value::String(blank_url(s)); continue; }
                 }
                 redact_json(x);
             }
@@ -173,13 +193,13 @@ fn redact_json(v: &mut Value) {
 fn redact_browser(op: &mut deskhand_core::BrowserOp) {
     use deskhand_core::BrowserOp;
     match op {
-        BrowserOp::HandleDialog { prompt_text: Some(t), .. } => *t = format!("<redacted: {} chars>", t.chars().count()),
-        BrowserOp::OpenTab { url } | BrowserOp::Navigate { url, .. } => *url = format!("{} <redacted: path>", deskhand_core::origin_for_log(url)),
-        BrowserOp::ReadText { query: Some(q), .. } => *q = format!("<redacted: {} chars>", q.chars().count()),
+        BrowserOp::HandleDialog { prompt_text: Some(t), .. } => *t = blank(t),
+        BrowserOp::OpenTab { url } | BrowserOp::Navigate { url, .. } => *url = blank_url(url),
+        BrowserOp::ReadText { query: Some(q), .. } => *q = blank(q),
         // local file paths name the person's files and folders; the count of files is all that stays
         BrowserOp::UploadFile { paths, .. } => paths.iter_mut().for_each(|p| *p = "<redacted: path>".into()),
         // the reason is the model's words to the person, and may name the account or the task
-        BrowserOp::RequestCredentials { reason: Some(r), .. } => *r = format!("<redacted: {} chars>", r.chars().count()),
+        BrowserOp::RequestCredentials { reason: Some(r), .. } => *r = blank(r),
         _ => {}
     }
 }
@@ -189,11 +209,12 @@ impl Trace {
     /// lengths stay). Titles and roles are kept, so the shape of the run is still readable. A recording of
     /// a real app holds whatever was on screen and whatever was typed: share this, not the original.
     /// A redacted trace is for reading, not for replay or for turning into a workflow.
+    /// Redacting a redacted trace changes nothing.
     pub fn redacted(&self) -> Trace {
         let steps = self.steps.iter().map(|s| {
             let mut s = s.clone();
             if let Op::Act { action: TraceAction::AppendText { text, .. } | TraceAction::SetValue { text, .. } | TraceAction::TypeText { text }, .. } = &mut s.op {
-                *text = format!("<redacted: {} chars>", text.chars().count());
+                *text = blank(text);
             }
             // one key at a time can spell anything, so a bare character is as private as typed text
             if let Op::Act { action: TraceAction::Key { key }, .. } = &mut s.op {
@@ -290,9 +311,10 @@ impl<A: Api> Recorder<A> {
 
     pub fn into_trace(self, header: Header) -> Trace { Trace { header, steps: self.steps } }
 
-    /// The step for an action and what it got. A refused or failed action never put its text anywhere (a password or card
-    /// field refuses it, for one), so the text is not kept: a trace must not hold what the model tried to type and was stopped
-    /// from typing. Same rule as the live recorder, with one exception: `verify_failed` means the action ran and the app took
+    /// The step for an action and what it got. A refused or failed action is recorded without its text: most failures put
+    /// nothing anywhere (a password or card field refuses it, for one), but a timeout or a stop by the person can come after
+    /// part of the text was typed, and the text is cleared all the same to err toward privacy. A trace must not hold what the
+    /// model tried to type and was stopped from typing. Same rule as the live recorder, with one exception: `verify_failed` means the action ran and the app took
     /// the text but did not read it back as asked, so the text is what made the result and a replay needs it.
     fn act_op(app: &str, action: &Action, result: Result<(), ErrorCode>) -> Op {
         let mut a = TraceAction::from(action);
@@ -573,6 +595,8 @@ mod tests {
                         frames: vec![FrameInfo { id: None, title: "T".into(), origin: "https://f.test".into(), path: "/frames/secretframe".into(), supported: false, reason: None }],
                         more: false,
                     }),
+                    BrowserOp::UploadFile { .. } => Ok(CapResult::Done { summary: "selected 1 file in 0.1: 'tax-return.pdf'; the field holds them".into(), verified: true }),
+                    BrowserOp::PageState => Ok(CapResult::PageState { debugger: true, dialog: Some(deskhand_core::DialogInfo { id: "d1".into(), kind: "prompt".into(), message: "Your code is 482913 for jdoe".into() }) }),
                     _ => Ok(CapResult::Done { summary: "ok".into(), verified: false }),
                 }
             }
@@ -582,15 +606,17 @@ mod tests {
         let _ = r.capability(&b(BrowserOp::UploadFile { id: "0.1".into(), paths: vec!["/Users/someone/Documents/tax-return.pdf".into()] }));
         let _ = r.capability(&b(BrowserOp::RequestCredentials { fields: vec![], reason: Some("log in to acme-payroll as jdoe".into()), timeout_s: None }));
         let _ = r.capability(&b(BrowserOp::Frames));
+        let _ = r.capability(&b(BrowserOp::PageState));
         let t = r.into_trace(Header::new("fake", None, 0));
         let original = t.to_jsonl();
-        for needle in ["tax-return", "/Users/someone", "acme-payroll", "jdoe", "secretpage", "secretframe"] {
+        for needle in ["tax-return", "/Users/someone", "acme-payroll", "jdoe", "secretpage", "secretframe", "482913"] {
             assert!(original.contains(needle), "the recording has {needle}: {original}");
         }
         let red = t.redacted().to_jsonl();
-        for needle in ["tax-return", "/Users/someone", "acme-payroll", "jdoe", "secretpage", "secretframe", "/account", "/frames"] {
+        for needle in ["tax-return", "/Users/someone", "acme-payroll", "jdoe", "secretpage", "secretframe", "/account", "/frames", "482913", "Your code"] {
             assert!(!red.contains(needle), "{needle} leaked: {red}");
         }
+        assert_eq!(t.redacted().redacted().to_jsonl(), red, "redacting twice changes nothing");
         assert!(red.contains("f.test"), "the frame's host is not a path: {red}");
     }
 
