@@ -663,7 +663,7 @@ async function ask(b, msg) {
   const t = (await ask(b, { cmd: "open_tab", url: "https://k.test/" })).ok.tab;
   b.eventTab = t;
   const asked = [];
-  let probe = { target: "AXTextField Name", secret: false, submit: "", focused: true, kind: "field", editable: true, select: false, control: "", single_line: true, caret: [1, 1] };
+  let probe = { target: "AXTextField Name", secret: false, submit: "", focused: true, kind: "field", editable: true, select: false, control: "", single_line: true, caret: [1, 1], guard: 7 };
   let after = { moved: false, target: "AXTextField Name" };
   b.pageAnswer = async (c) => { asked.push(c); return c.cmd === "key_probe" && c.moved ? { ok: after } : c.cmd === "key_probe" ? { ok: probe } : { ok: {} }; };
   const keys = () => b.dbgLog.filter((l) => l[0] === "Input.dispatchKeyEvent");
@@ -696,6 +696,20 @@ async function ask(b, msg) {
   probe = { ...probe, kind: "frame" };
   await ask(b, { cmd: "trusted_key", tab: t, key: "ArrowLeft" });
   check("an arrow refused in a frame armed nothing, so it stands nothing down", offs() === 3);
+  // a probe that armed no guard (nothing focused, a closed shadow root: the page agent answers early) has nothing to stand down,
+  // and a stand-down with no name would take down whichever guard is armed by then
+  for (const kind of ["none", "opaque"]) {
+    const { guard: _g, ...bare } = probe;
+    probe = { ...bare, kind, focused: kind !== "none", secret: kind === "opaque", editable: false };
+    const before = offs();
+    check(`a Delete refused where the page agent armed no guard (${kind}) stands nothing down`, (await ask(b, { cmd: "trusted_key", tab: t, key: "Delete" })).err !== undefined && offs() === before, JSON.stringify(asked.filter((c) => c.cmd === "guard_off")));
+  }
+  probe = { ...probe, guard: 7, kind: "field", focused: true, secret: false, editable: true };
+  asked.length = 0;
+  b.keyFails = true;
+  await ask(b, { cmd: "trusted_key", tab: t, key: "Delete" });
+  b.keyFails = false;
+  check("a Delete the page agent armed a guard for, and could not send, stands it down by its name", asked.filter((c) => c.cmd === "guard_off").length === 1 && asked.find((c) => c.cmd === "guard_off").guard === 7, JSON.stringify(asked.filter((c) => c.cmd === "guard_off")));
   // a key a page listener kept from the guard says so
   probe = { ...probe, kind: "field" };
   after = { moved: false, target: "AXTextField Name", unguarded: true };
@@ -837,10 +851,70 @@ async function ask(b, msg) {
   r = await typeAll("ab");
   await realWait(20);
   check("a key that opens a dialog: typing stops, and the guard is stood down (when the page runs again)", r.ok?.dialog === true && asked.some((c) => c.cmd === "guard_off"), JSON.stringify(asked.map((c) => c.cmd)));
+  check("and it is stood down by its name, never with none (that could take down a guard armed since)", asked.filter((c) => c.cmd === "guard_off").every((c) => c.guard === 9 && c.check === undefined), JSON.stringify(asked.filter((c) => c.cmd === "guard_off")));
   b.emit("Page.javascriptDialogClosed", {}, t);
   b.releaseKey?.();
   b.keyOpensDialog = false;
   await realWait(20);
+  // a dialog that opens while a check is being answered: the check may have armed a guard all the same (it ran, and the dialog
+  // is what it answered "conflict" for), and the one the key before it armed is still there: both are stood down, by name
+  {
+    const real = b.pageAnswer;
+    let n2;
+    b.pageAnswer = async (c) => {
+      if (c.cmd === "real_check" && asked.filter((x) => x.cmd === "real_check").length >= 1) { asked.push(c); n2 = c.n; b.emit("Page.javascriptDialogOpening", { type: "alert", message: "x" }, t); return new Promise(() => {}); }
+      return real(c);
+    };
+    r = await typeAll("ab");
+    await realWait(20);
+    const offs = asked.filter((c) => c.cmd === "guard_off");
+    check("a dialog that opens during a check stops typing and says so", r.ok?.dialog === true && r.ok.stopped === "dialog" && r.ok.typed === 1, JSON.stringify(r));
+    check("and stands down the guard the key before it armed, and any the check itself armed (by its number)", offs.length === 1 && offs[0].guard === 9 && offs[0].check === n2 && typeof n2 === "number", JSON.stringify(offs));
+    check("no read-back is sent behind the dialog", !asked.some((c) => c.cmd === "real_read"), JSON.stringify(asked.map((c) => c.cmd)));
+    b.emit("Page.javascriptDialogClosed", {}, t);
+    b.pageAnswer = real;
+    await realWait(20);
+  }
+  // a dialog that opens after the last key, before the read-back is sent: nothing is read, and the guard is stood down
+  {
+    const orig = b.ctx.setTimeout;
+    let opened = false;
+    b.ctx.setTimeout = (f, ms, ...a) => { if (ms === 50 && !opened) { opened = true; b.emit("Page.javascriptDialogOpening", { type: "alert", message: "x" }, t); } return orig(f, ms, ...a); };
+    r = await typeAll("a");
+    b.ctx.setTimeout = orig;
+    await realWait(20);
+    const offs = asked.filter((c) => c.cmd === "guard_off");
+    check("a dialog that opens before the read-back is sent: the answer says so, and no read-back is sent", opened && r.ok?.dialog === true && !asked.some((c) => c.cmd === "real_read"), JSON.stringify([r, asked.map((c) => c.cmd)]));
+    check("and the guard is stood down by its name", offs.length === 1 && offs[0].guard === 9, JSON.stringify(offs));
+    b.emit("Page.javascriptDialogClosed", {}, t);
+    await realWait(20);
+  }
+  // a read-back that was sent stands the guard down itself: nothing else is sent
+  r = await typeAll("ab");
+  check("a read-back that went out is the only stand-down", r.ok?.typed === 2 && asked.at(-1).cmd === "real_read" && !asked.some((c) => c.cmd === "guard_off"), JSON.stringify(asked.map((c) => c.cmd)));
+  // a check that answers after the read-back said it was lost (the messages reached the page out of order) arms nothing
+  {
+    const page = { abandoned: undefined, armed: null, seq: 100 };
+    const real = b.pageAnswer;
+    b.pageAnswer = async (c) => {
+      if (c.cmd === "real_check") {
+        asked.push(c);
+        if (checkDelay) await realWait(checkDelay); // the message reaches the page late
+        if (page.abandoned !== undefined && c.n <= page.abandoned) return { ok: { same: false, why: "slow" } };
+        page.armed = ++page.seq;
+        return { ok: { same: true, guard: page.armed } };
+      }
+      if (c.cmd === "real_read") { asked.push(c); if (c.last === "lost") page.abandoned = c.n; page.armed = null; return { ok: { before: "", after: "", want: "abc" } }; }
+      return real(c);
+    };
+    checkDelay = 130;
+    r = await typeAll("abc");
+    check("the check that did not answer in time: typing stops as slow, and the read-back names it as lost", r.ok?.stopped === "slow" && asked.find((c) => c.cmd === "real_read")?.last === "lost", JSON.stringify(r));
+    await realWait(250); // the late check reaches the page
+    check("when it gets there it arms no guard (it would sit over the person's keys for two seconds)", page.armed === null && page.abandoned === asked.find((c) => c.cmd === "real_read").n, JSON.stringify(page));
+    checkDelay = 0;
+    b.pageAnswer = real;
+  }
   // a tab that is closed forgets the field type_probe judged in it
   await ask(b, { cmd: "type_probe", tab: t, text: "x" });
   const bound = () => vm.runInContext(`typeBinds.has(${t})`, b.ctx);

@@ -16,7 +16,7 @@
     if (!g || g.expired || !e.isTrusted) return;
     // past its time it stands down (the person's keys go where they type) but is kept: whatever of the key it did not see
     // makes the next check say the key was unguarded
-    if (Date.now() > g.until) { g.expired = true; return; }
+    if (performance.now() > g.until) { g.expired = true; return; }
     const target = (typeof e.composedPath === "function" ? e.composedPath()[0] : null) ?? e.target;
     const secret = target === g.el && secretLike(g.el);
     if (target === g.el && !secret) {
@@ -843,11 +843,12 @@
   // full field, say) is reported so too (fails safe). A Backspace or Delete with nothing to delete where the caret was is
   // seen by its key down alone, while focus is still on its element. A guard that runs out of time (a page listener that
   // stalls the key past it) stops guarding and is judged on what it saw, so it is unguarded too.
-  let keyGuard = null; // { id, el, mode, until, held, why, down, press, input, edits, expired }
+  let keyGuard = null; // { id, check, el, mode, until, held, why, down, press, input, edits, expired }
   let guardSeq = 0;
   const GUARD_MS = 2000;
   // mode: "insert" (a key that types a character) or "delete" (Backspace, Delete)
-  function armGuard(el, mode) { keyGuard = { id: ++guardSeq, el, mode, until: Date.now() + GUARD_MS, held: false, why: "", down: null, press: null, input: false, edits: true, expired: false }; return keyGuard.id; }
+  // `check` is the number of the real check that armed it, when one did (a stand-down can name a guard by it)
+  function armGuard(el, mode, check) { keyGuard = { id: ++guardSeq, check, el, mode, until: performance.now() + GUARD_MS, held: false, why: "", down: null, press: null, input: false, edits: true, expired: false }; return keyGuard.id; }
   // whether the guard was armed for a key that it cannot say went to its element (see above)
   function unguardedKey(g) {
     if (!g || g.held === true || g.input === true) return false;
@@ -1051,7 +1052,10 @@
     if (v?.unguarded) return { ok: { same: false, why: "unguarded", unguarded: true } };
     if (activeLeaf() !== m.el) return { ok: { same: false, why: "moved" } };
     if (secretLike(m.el) || typeLocked(m.el)) return { ok: { same: false, why: "refused" } };
-    const guard = armGuard(m.el, "insert");
+    // a check the extension gave up on (its read-back said it was lost) is not answered: the answer would go nowhere, and the
+    // guard it armed would sit there for two seconds over the person's own keys
+    if (m.abandoned !== undefined && cmd.n <= m.abandoned) return { ok: { same: false, why: "slow" } };
+    const guard = armGuard(m.el, "insert", cmd.n);
     return { ok: { same: true, guard } };
   }
   // After the last key: the guard stands down, and the field is read, never a secret's. What it says of the guard depends on
@@ -1062,6 +1066,7 @@
     const m = typeMark;
     const g = keyGuard;
     keyGuard = null;
+    if (cmd.last === "lost" && m && typeof cmd.n === "number") m.abandoned = Math.max(m.abandoned ?? cmd.n, cmd.n); // a check that comes after this arms nothing
     const v = cmd.last === "check" ? null : cmd.last === "lost" && m && m.checked === cmd.n ? m.verdict : verdictOf(g);
     const h = v ?? {};
     if (!m || !m.el.isConnected) return { ok: { gone: true, ...h } };
@@ -1325,7 +1330,14 @@
       case "key_probe": return keyProbe(cmd);
       // a key was refused or could not be sent: the guard stands down (only the one named, when one is: a stand-down that
       // waited behind a dialog does not take down a guard armed since)
-      case "guard_off": if (cmd.guard === undefined || keyGuard?.id === cmd.guard) keyGuard = null; return { ok: {} };
+      case "guard_off": {
+        // naming a check (one whose answer never came) takes down the guard that check armed, if it has, and keeps it from arming
+        // one if it arrives late
+        if (typeof cmd.check === "number" && typeMark) typeMark.abandoned = Math.max(typeMark.abandoned ?? cmd.check, cmd.check);
+        const named = cmd.guard !== undefined || cmd.check !== undefined;
+        if (!named || (cmd.guard !== undefined && keyGuard?.id === cmd.guard) || (cmd.check !== undefined && keyGuard?.check === cmd.check)) keyGuard = null;
+        return { ok: {} };
+      }
       case "real_probe": return realProbe(cmd);
       case "real_check": return realCheck(cmd);
       case "real_read": return realRead(cmd);

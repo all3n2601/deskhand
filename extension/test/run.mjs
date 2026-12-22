@@ -1187,6 +1187,34 @@ await evaluate(`document.getElementById("kpbox").remove(); document.activeElemen
   await cdp("Input.insertText", { text: "é" }, ms);
   r = (await mrun({ cmd: "real_read" })).ok;
   check("a character put in with no key is seen by its edit: neither held nor unguarded", r?.unguarded === undefined && r?.held === undefined && r?.after === "abé", JSON.stringify(r));
+  // a check the extension gave up on (its read-back said it was lost) and that reaches the page after that read-back arms nothing
+  await reset();
+  await mrun({ cmd: "real_probe", text: "q", token: "u15" });
+  const lateN = ++seq;
+  await mrun({ cmd: "real_read", last: "lost", n: lateN });
+  r = (await mrun({ cmd: "real_check", n: lateN })).ok;
+  check("a check that arrives after the read-back that called it lost answers without arming a guard", r?.same === false && r.guard === undefined, JSON.stringify(r));
+  await focusOn("qty");
+  await ev(`document.getElementById("qty").value = ""; true`);
+  await key("8");
+  check("so the person's key goes where they type, and nothing is held back or unguarded", (await val("qty")) === "8" && (await mrun({ cmd: "key_probe", moved: true })).ok?.held === undefined);
+  r = (await mrun({ cmd: "real_check", n: lateN + 1 })).ok;
+  check("a later check is armed as usual", r?.same !== undefined && (r.same === false || typeof r.guard === "number"), JSON.stringify(r));
+  // a stand-down that names a check (one whose answer never came) takes down the guard that check armed, and keeps it from arming one later
+  await reset();
+  await mrun({ cmd: "real_probe", text: "q", token: "u16" });
+  const chk = ++seq;
+  const armedBy = (await mrun({ cmd: "real_check", n: chk })).ok;
+  await mrun({ cmd: "guard_off", check: chk });
+  await focusOn("qty");
+  await ev(`document.getElementById("qty").value = ""; true`);
+  await key("9");
+  check("a stand-down naming a check takes down the guard that check armed", armedBy?.same === true && (await val("qty")) === "9" && (await mrun({ cmd: "key_probe", moved: true })).ok?.held === undefined);
+  await reset();
+  await mrun({ cmd: "real_probe", text: "q", token: "u17" });
+  await mrun({ cmd: "guard_off", check: ++seq });
+  r = (await mrun({ cmd: "real_check", n: seq })).ok;
+  check("and it keeps that check from arming one if it arrives after", r?.same === false && r.guard === undefined, JSON.stringify(r));
   // a stand-down names its guard: one that waited (behind a dialog) does not take down a guard armed since
   await reset();
   const g1 = (await mrun({ cmd: "key_probe", mark: true, guard: true })).ok?.guard;
