@@ -31,13 +31,14 @@ Push a tag (`git tag v0.1.0 && git push origin v0.1.0`). `.github/workflows/rele
 
 What the workflow does is decided first by its **plan** job, from whether each secret is set (it never sees their values):
 
-| run | secrets | what happens |
-|---|---|---|
-| Actions > release > *Run workflow*, **dry run** ticked (the default) | any | builds the universal binary and packages `deskhand-<version>-macos-unsigned.zip` as a workflow artifact (`deskhand-macos-unsigned`, kept 7 days), then stops: no signing, no release. Safe to run from any branch at any time. |
-| a pushed `v*` tag | all six | builds, signs, notarizes and attaches the signed zip to a **draft** release |
-| a pushed `v*` tag | none | builds and attaches the **unsigned** zip to a **draft prerelease** titled `vX.Y.Z (UNSIGNED, not for distribution)`, so the tag never fails halfway. Do not publish it as the release. |
-| *Run workflow* with dry run **unticked** | any | builds and signs (a signing test; on a tag ref it also makes the signed draft). Without the secrets it stops at the sign job's check, as before, instead of making an unsigned build. |
-| any | some but not all six | the plan job fails and names the missing secrets |
+| run | secrets | plan | what happens |
+|---|---|---|---|
+| Actions > release > *Run workflow*, **dry run** ticked (the default) | any number, 0 to 6 | `dry-run` | builds the universal binary and packages `deskhand-<version>-macos-unsigned.zip` as a workflow artifact (`deskhand-macos-unsigned`, kept 7 days), then stops: no signing, no release. Safe to run from any branch at any time. |
+| a pushed `v*` tag | all six | `signed` | builds, signs, notarizes and attaches the signed zip to a **draft** release |
+| a pushed `v*` tag | none | `unsigned-draft` | builds and attaches the **unsigned** zip to a **draft prerelease** titled `vX.Y.Z (UNSIGNED, not for distribution)`, so the tag never fails halfway. Do not publish it as the release. |
+| *Run workflow* with dry run **unticked** | all six | `signed` | builds and signs (a signing test; on a tag ref it also makes the signed draft) |
+| *Run workflow* with dry run **unticked** | none | `signed` | builds, then the sign job stops at its secrets check and the run fails, as before, instead of making an unsigned build |
+| a pushed `v*` tag, or *Run workflow* with dry run **unticked** | 1 to 5 of the six | fails | the plan job fails and names the missing secrets; nothing is built or signed |
 
 Before compiling, the build job runs `node scripts/check-versions.mjs` (every crate, both extension manifests, `npm/package.json` and `npm/server.json` must state the same version) and, on a tag, holds the tag to `v<that version>`: a mislabelled release stops there.
 
@@ -47,7 +48,7 @@ The workflow keeps the jobs apart so that each holds only what it needs. **build
 1. **Dry run** (anyone, any time): Actions > release > *Run workflow* on the branch, dry run ticked. It must end green with a `deskhand-macos-unsigned` artifact; the run summary shows the plan, the zip's SHA-256 and the architectures (`x86_64 arm64`).
 2. **Release commit** on `main`, as in [versioning.md](versioning.md): `chore(release): X.Y.Z` sets the version in every crate, both extension manifests (`extension/manifest.*.json`), `npm/package.json` and `npm/server.json` (both fields), and moves the `[Unreleased]` changelog entries under `## [X.Y.Z] - date`. `node scripts/check-versions.mjs` must pass; CI runs it too (`package-extension` job).
 3. **Secrets** (the person, once): the six repository secrets above, from the Developer ID certificate and the App Store Connect key. Without them step 4 makes an unsigned draft prerelease instead.
-4. **Tag** (the person): `git tag vX.Y.Z && git push origin vX.Y.Z` on the release commit.
+4. **Tag** (the person): `git tag vX.Y.Z && git push origin vX.Y.Z` on the release commit. Tag only a commit that is on `main` and whose CI is green: the tag push runs CI again (tests and clippy) beside the release workflow, but the release workflow does not wait for it, so a tag on an untested commit can still build a release from it.
 5. **Read the draft** (the person): download the zip, check its `.sha256`, run `deskhand doctor`, and only then publish the draft by hand. The workflow never publishes anything that is not a draft.
 6. Optional, later: the npm launcher and the registry entry (below), which need the published signed release.
 

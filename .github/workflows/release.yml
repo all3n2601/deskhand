@@ -2,18 +2,21 @@
 # GitHub release. Needs the repository secrets listed in docs/releasing.md. What runs depends on the plan job:
 #
 #   dry-run         workflow_dispatch with dry_run (the default): build and package an UNSIGNED zip as a
-#                   workflow artifact, then stop. No signing, no release. Needs no secrets.
+#                   workflow artifact, then stop. No signing, no release. Needs no secrets, and is chosen
+#                   whatever secrets are set (even some but not all).
 #   signed          all six signing secrets are set: build, sign and notarize, and on a tag a draft release.
-#                   Also a workflow_dispatch with dry_run off, whatever the secrets: the sign job then stops at
-#                   its secrets check, as it always has, instead of quietly making an unsigned build.
+#                   Also a workflow_dispatch with dry_run off and NO secrets: the sign job then stops at its
+#                   secrets check, as it always has, instead of quietly making an unsigned build.
 #   unsigned-draft  a pushed tag and NO signing secrets at all: build, package the UNSIGNED zip and attach it
 #                   to a draft prerelease titled UNSIGNED, so a tag never fails halfway. It is never published
 #                   by the workflow; the person reads it and deletes or keeps it.
-#   (some but not all secrets set: the plan job fails and names the missing ones.)
+#   (some but not all secrets set, on a pushed tag or with dry_run off: the plan job fails and names the
+#   missing ones, before anything is built.)
 #
 # Separate jobs, so that each one holds only what it needs:
 #   plan              decides the above from whether the secrets are set (never their values); no checkout
-#   build             compiles (runs build scripts and dependency code) and has NO secrets
+#   build             compiles (runs build scripts and dependency code) and has NO secrets; waits for plan, so a
+#                     misconfigured run stops before anything is compiled
 #   sign              holds the certificate and the notarization key, runs NO build tooling, and deletes both
 #                     at the end
 #   publish           can write to the repository, and has NO signing secrets
@@ -48,6 +51,8 @@ jobs:
       mode: ${{ steps.plan.outputs.mode }}
     steps:
       # Each secret is turned into true or false by the expression; the values never reach this job.
+      # If the signing secrets ever move into a GitHub Environment on the sign job, this job must use the same
+      # environment, or it sees them as unset and plans the wrong mode.
       - id: plan
         env:
           EVENT: ${{ github.event_name }}
@@ -82,10 +87,13 @@ jobs:
           echo "Release plan: **$mode** (event $EVENT, ref $REF, $set of 6 signing secrets set)" >> "$GITHUB_STEP_SUMMARY"
           echo "plan: $mode"
 
+  # needs plan: a run the plan job refuses (some secrets set, some not) never spends a universal macOS build.
+  # The plan job is never skipped, so the jobs that need build see it succeed or fail as before.
   build:
+    needs: plan
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
       # Every version in the tree must agree, and a tag must be v<that version>: a mislabelled release
@@ -99,7 +107,7 @@ jobs:
           fi
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: scripts/release-macos.sh build
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: unsigned
           path: dist
@@ -110,10 +118,10 @@ jobs:
     if: needs.plan.outputs.mode == 'signed'
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: unsigned
           path: dist
@@ -139,6 +147,8 @@ jobs:
           echo "$CERT" | base64 --decode > "$RUNNER_TEMP/cert.p12"
           security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$CERT_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KC"
+          # The existing keychains are split into separate arguments on purpose.
+          # shellcheck disable=SC2046
           security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
           rm "$RUNNER_TEMP/cert.p12"
       - name: Store the notarization credentials
@@ -160,12 +170,13 @@ jobs:
         run: |
           security delete-keychain "$RUNNER_TEMP/deskhand.keychain-db" || true
           rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/cert.p12"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: deskhand-macos
           path: |
             dist/*.zip
             dist/*.sha256
+          if-no-files-found: error
 
   publish:
     needs: [plan, sign]
@@ -174,7 +185,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: deskhand-macos
           path: out
@@ -190,16 +201,16 @@ jobs:
     if: needs.plan.outputs.mode == 'dry-run' || needs.plan.outputs.mode == 'unsigned-draft'
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: unsigned
           path: dist
       - name: Package without signing (no build tools run here)
         run: scripts/release-macos.sh package
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: deskhand-macos-unsigned
           path: |
@@ -231,7 +242,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: deskhand-macos-unsigned
           path: out
