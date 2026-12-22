@@ -799,6 +799,31 @@ await evaluate(`document.getElementById("kpbox").remove(); document.activeElemen
   await evaluate(`document.getElementById("crbox").remove(); true`);
 }
 
+// ---- R6.12: accessible name search cases (child spans, hidden child text, shadow DOM, frames) ----
+{
+  await evaluate(`document.body.insertAdjacentHTML("beforeend", '<div id="r612">' +
+    '<button id="r612-span"><span>Next</span> <span>Step</span></button>' +
+    '<button id="r612-hid">Continue <span style="display:none">HiddenSpanDisp</span><span style="visibility:hidden">HiddenSpanVis</span><span hidden>HiddenSpanAttr</span><span aria-hidden="true">HiddenSpanAria</span></button>' +
+    '<button id="r612-icon" title="Close dialog"><span aria-hidden="true">x</span></button>' +
+    '<input id="r612-ph" type="text" placeholder="Postal code">' +
+    '<input id="r612-ti" type="text" title="Apartment suite">' +
+    '<div id="r612-open"></div><div id="r612-closed"></div>' +
+    '<iframe id="r612-sb" sandbox srcdoc="<button>Sandboxed Only</button>"></iframe>' +
+    '</div>');
+    document.getElementById("r612-open").attachShadow({ mode: "open" }).innerHTML = "<button>Open Shadow Only</button>";
+    document.getElementById("r612-closed").attachShadow({ mode: "closed" }).innerHTML = "<button>Closed Shadow Only</button>";
+    true`);
+  const rs = (await run({ cmd: "snapshot" })).ok;
+  const rnodes = all(rs);
+  const rtitles = rnodes.map((x) => x.title).filter(Boolean);
+  check("button whose text is in child spans keeps the combined name", !!findNode(rs, "AXButton", "Next Step"));
+  check("hidden child spans inside a button are excluded from its name", findNode(rs, "AXButton", "Continue") && !rtitles.some((t) => /HiddenSpan/.test(t)), JSON.stringify(rtitles.filter((t) => /Continue|HiddenSpan/.test(t))));
+  check("aria-hidden icon-only button falls through to its title", !!findNode(rs, "AXButton", "Close dialog"));
+  check("placeholder and title name inputs when no higher-precedence label is set", !!findNode(rs, "AXTextField", "Postal code") && !!findNode(rs, "AXTextField", "Apartment suite"));
+  check("open and closed shadow roots and sandboxed iframes are not entered in snapshot", !rtitles.some((t) => /Open Shadow Only|Closed Shadow Only|Sandboxed Only/.test(t)));
+  await evaluate(`document.getElementById("r612").remove(); true`);
+}
+
 // ---- size guard ----
 await evaluate(`document.body.insertAdjacentHTML('beforeend', '<ul id="big">' + Array.from({length: 5000}, (_, i) => '<li><a href="/p' + i + '">link number ' + i + ' with some words</a></li>').join('') + '</ul>'); true`);
 const big = (await run({ cmd: "snapshot" })).ok;

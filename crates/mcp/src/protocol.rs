@@ -487,9 +487,9 @@ mod tests {
         assert!(out.starts_with("version "), "the version leads: {out}");
         assert_eq!(out.lines().nth(1), Some("e1 Application"), "the app line stays: {out}");
         assert!(out.contains("1 lines not shown"), "{out}");
-        // a role written the old way still selects its lines
+        // a role written the old way still selects its lines, keeping their parent container
         let (by_role, _) = tool(&mut b, "read_tree", json!({"app": "TextEdit", "query": "AXButton"}));
-        assert!(by_role.contains("Button \"Cancel\"") && !by_role.contains("Window"), "{by_role}");
+        assert!(by_role.contains("Button \"Cancel\"") && by_role.contains("Window"), "{by_role}");
     }
 
     #[test]

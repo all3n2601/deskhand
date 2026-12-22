@@ -28,7 +28,7 @@ pub fn list() -> Value {
                 "app": app(),
                 "max_depth": {"type": "integer", "minimum": 0, "description": "Levels below the app root"},
                 "max_lines": {"type": "integer", "minimum": 1, "description": "Default 400"},
-                "query": {"type": "string", "description": "Only lines containing this text (any case)"},
+                "query": {"type": "string", "description": "Matching lines (any case) with their parents"},
                 "include_bounds": {"type": "boolean", "description": "Add ` @x,y wxh` (screen points) to each line"},
                 "since": {"type": "integer", "minimum": 0, "description": "A `version` from an earlier read (same include_menus): only what changed"},
                 "include_menus": {"type": "boolean", "description": "Also menus and off-screen elements (default: `(+N hidden)`)"}
@@ -119,7 +119,7 @@ pub fn list() -> Value {
         {
             "name": "find",
             "title": "Find elements",
-            "description": "Search an app for elements whose title or value contains `text` (any case) and/or whose role is `role`; returns ids and their window or group. Far cheaper than read_tree when you know the target. Searches what read_tree shows; `include_menus` searches everything.",
+            "description": "Search an app or browser tab for elements whose title or value contains `text` (any case) and/or whose role is `role`; exact matches rank first, returns ids with context (near matches if none). For a page's prose use `browser_read` `query`; for tree context use `read_tree` `query`. Searches what read_tree shows; `include_menus` searches everything.",
             "inputSchema": {"type": "object", "properties": {
                 "app": app(),
                 "text": {"type": "string"},
@@ -513,11 +513,30 @@ pub fn render_tree_in(tree: &Node, max_depth: Option<usize>, max_lines: usize, q
             || ax_role.as_ref().is_some_and(|r| lower.split(' ').filter(|w| !w.is_empty()).nth(1).is_some_and(|w| w.starts_with(r.as_str())))
             || also(l)
     };
+    let all_lines: Vec<&str> = text.lines().collect();
+    let mut kept = vec![false; all_lines.len()];
+    if !all_lines.is_empty() { kept[0] = true; }
+    // When filtering with a query, keep strict ancestors of every matching line so the reader sees
+    // which tab, frame, window or group holds each hit (indent is leading spaces in both formats).
+    let mut ancestors: Vec<(usize, usize)> = vec![];
+    for (i, l) in all_lines.iter().enumerate() {
+        let indent = l.bytes().take_while(|b| *b == b' ').count();
+        while ancestors.last().is_some_and(|(ind, _)| *ind >= indent) {
+            ancestors.pop();
+        }
+        // the first line is the app itself: always kept, so the reader knows what it is looking at
+        if i > 0 && (q.is_none() || keep(l)) {
+            kept[i] = true;
+            if q.is_some() {
+                for &(_, ai) in &ancestors { kept[ai] = true; }
+            }
+        }
+        ancestors.push((indent, i));
+    }
     let mut unmatched = 0usize;
     let mut lines: Vec<&str> = vec![];
-    for (i, l) in text.lines().enumerate() {
-        // the first line is the app itself: always kept, so the reader knows what it is looking at
-        if i > 0 && !keep(l) { unmatched += 1 } else { lines.push(l) }
+    for (i, l) in all_lines.into_iter().enumerate() {
+        if kept[i] { lines.push(l) } else { unmatched += 1 }
     }
     let over = lines.len().saturating_sub(max_lines);
     lines.truncate(max_lines);
@@ -1268,7 +1287,14 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
                 Ok(t) => {
                     let limit = a.limit.unwrap_or(20).clamp(1, 100);
                     let (hits, more) = t.search(a.text.as_deref(), a.role.as_deref(), limit);
-                    if hits.is_empty() { return Some(ToolResult::ok(format!("no match in {}", shown(&a.app)))); }
+                    if hits.is_empty() {
+                        let hints = a.text.as_deref().filter(|s| !s.is_empty()).map(|s| t.suggest(s, a.role.as_deref(), 3)).unwrap_or_default();
+                        if hints.is_empty() {
+                            return Some(ToolResult::ok(format!("no match in {}", shown(&a.app))));
+                        }
+                        let quoted: Vec<String> = hints.iter().map(|h| quote_title(h)).collect();
+                        return Some(ToolResult::ok(format!("no match in {}; did you mean: {}", shown(&a.app), quoted.join(", "))));
+                    }
                     let mut out: Vec<String> = hits.iter().map(|(n, ctx)| {
                         let mut s = line_for_model(b, &a.app, n, false);
                         // the place is worded like the read: `in Window "Docs"`, not `in AXWindow "Docs"`

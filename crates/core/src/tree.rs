@@ -219,25 +219,82 @@ impl Node {
         go(self, String::new());
     }
 
-    /// Nodes whose title or value contains `text` (any case) and, when given, whose role is `role`, in
-    /// tree order, each with the label of its nearest labelled ancestor so a hit can be placed ("in
-    /// Window \"Doc\""). Stops after `limit` hits; `.1` says how many more there were.
+    /// Nodes whose title or value contains `text` (any case) and, when given, whose role matches `role`
+    /// (any case, with or without an `AX` prefix), ranked exact match first, then prefix, then substring
+    /// (tree order within each tier). Each hit carries the label of its nearest labelled ancestor so it
+    /// can be placed ("in Window \"Doc\""). Stops after `limit` hits; `.1` says how many more there were.
     pub fn search<'a>(&'a self, text: Option<&str>, role: Option<&str>, limit: usize) -> (Vec<(&'a Node, String)>, usize) {
         let needle = text.map(str::to_lowercase).filter(|t| !t.is_empty());
-        let mut hits = vec![];
-        let mut extra = 0usize;
-        fn go<'a>(n: &'a Node, needle: &Option<String>, role: Option<&str>, ctx: &str, limit: usize, hits: &mut Vec<(&'a Node, String)>, extra: &mut usize) {
-            let by_text = needle.as_ref().is_none_or(|t| n.title.to_lowercase().contains(t) || n.value.as_ref().is_some_and(|v| v.to_lowercase().contains(t)));
-            let by_role = role.is_none_or(|r| n.role == r);
+        let role_needle = role.map(str::to_lowercase).filter(|r| !r.is_empty());
+        let mut matches = vec![];
+        fn go<'a>(n: &'a Node, needle: &Option<String>, role: Option<&str>, ctx: &str, matches: &mut Vec<(u8, &'a Node, String)>) {
+            let tier = match needle.as_deref() {
+                None => Some(0),
+                Some(t) => match_tier(&n.title, n.value.as_deref(), t),
+            };
+            let by_role = role.is_none_or(|r| role_matches(&n.role, r));
             // with neither filter nothing is selected (a find with no question)
-            if (needle.is_some() || role.is_some()) && by_text && by_role {
-                if hits.len() < limit { hits.push((n, ctx.to_string())); } else { *extra += 1; }
+            if (needle.is_some() || role.is_some()) && by_role {
+                if let Some(rank) = tier { matches.push((rank, n, ctx.to_string())); }
             }
             let own = if n.title.is_empty() { ctx.to_string() } else { format!("in {} {}", token(&n.role), quote_title(&n.title)) };
-            for c in &n.children { go(c, needle, role, &own, limit, hits, extra); }
+            for c in &n.children { go(c, needle, role, &own, matches); }
         }
-        go(self, &needle, role, "", limit, &mut hits, &mut extra);
+        go(self, &needle, role_needle.as_deref(), "", &mut matches);
+        // stable sort preserves tree order within each tier
+        matches.sort_by_key(|(rank, _, _)| *rank);
+        let total = matches.len();
+        let hits: Vec<(&'a Node, String)> = matches.into_iter().take(limit).map(|(_, n, ctx)| (n, ctx)).collect();
+        let extra = total.saturating_sub(hits.len());
         (hits, extra)
+    }
+
+    /// Near-match labels for a query that found nothing: distinct titles or short values of nodes
+    /// matching `role` (when given) within a small edit distance of `text` (any case), closest first.
+    pub fn suggest(&self, text: &str, role: Option<&str>, limit: usize) -> Vec<String> {
+        let q = text.trim().to_lowercase();
+        let qchars = q.chars().count();
+        let max_dist = match qchars {
+            0..=2 => return vec![],
+            3..=4 => 1,
+            5..=8 => 2,
+            _ => 3,
+        };
+        let qwords = q.split_whitespace().count().max(1);
+        let role_needle = role.map(str::to_lowercase).filter(|r| !r.is_empty());
+        let mut best: std::collections::HashMap<String, (usize, String)> = std::collections::HashMap::new();
+        fn consider(label: &str, q: &str, qwords: usize, max_dist: usize, best: &mut std::collections::HashMap<String, (usize, String)>) {
+            let trimmed = label.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 80 { return; }
+            let lower = trimmed.to_lowercase();
+            let mut d = edit_distance(q, &lower);
+            if d > max_dist {
+                let words: Vec<&str> = lower.split_whitespace().collect();
+                if words.len() > qwords && words.len() <= 20 {
+                    for w in words.windows(qwords) {
+                        let cand = w.join(" ");
+                        let wd = edit_distance(q, &cand);
+                        if wd < d { d = wd; }
+                    }
+                }
+            }
+            if d == 0 || d > max_dist { return; }
+            match best.get(&lower) {
+                Some((prev, _)) if *prev <= d => {}
+                _ => { best.insert(lower, (d, trimmed.to_string())); }
+            }
+        }
+        fn go(n: &Node, q: &str, qwords: usize, max_dist: usize, role: Option<&str>, best: &mut std::collections::HashMap<String, (usize, String)>) {
+            if role.is_none_or(|r| role_matches(&n.role, r)) {
+                consider(&n.title, q, qwords, max_dist, best);
+                if let Some(v) = &n.value { consider(v, q, qwords, max_dist, best); }
+            }
+            for c in &n.children { go(c, q, qwords, max_dist, role, best); }
+        }
+        go(self, &q, qwords, max_dist, role_needle.as_deref(), &mut best);
+        let mut out: Vec<(usize, String)> = best.into_values().collect();
+        out.sort_by(|(da, la), (db, lb)| da.cmp(db).then_with(|| la.chars().count().cmp(&lb.chars().count())).then_with(|| la.cmp(lb)));
+        out.into_iter().take(limit).map(|(_, l)| l).collect()
     }
 
     /// The smallest element that holds this screen point and has bounds, with the chain of ancestors
@@ -517,6 +574,47 @@ impl Node {
     }
 }
 
+/// Match a role case-insensitively, accepting both `AXButton` and `Button`.
+fn role_matches(node_role: &str, lower_query: &str) -> bool {
+    let nr = node_role.to_lowercase();
+    nr == lower_query || nr.strip_prefix("ax").is_some_and(|s| s == lower_query)
+}
+
+/// 0 = exact match, 1 = prefix match, 2 = substring match (all case-insensitive).
+fn match_tier(title: &str, value: Option<&str>, lower_needle: &str) -> Option<u8> {
+    let tl = title.to_lowercase();
+    let vl = value.map(str::to_lowercase);
+    if tl == lower_needle || vl.as_deref() == Some(lower_needle) { return Some(0); }
+    if tl.starts_with(lower_needle) || vl.as_deref().is_some_and(|v| v.starts_with(lower_needle)) { return Some(1); }
+    if tl.contains(lower_needle) || vl.as_deref().is_some_and(|v| v.contains(lower_needle)) { return Some(2); }
+    None
+}
+
+/// Optimal string alignment (Damerau-Levenshtein) edit distance in Unicode scalar values,
+/// counting adjacent transpositions (e.g. "Svae" -> "Save") as a single edit.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let (m, n) = (a.len(), b.len());
+    let mut prev2 = vec![0usize; n + 1];
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut cur = vec![0usize; n + 1];
+    for i in 1..=m {
+        cur[0] = i;
+        for j in 1..=n {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut d = (prev[j - 1] + cost).min(cur[j - 1] + 1).min(prev[j] + 1);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d = d.min(prev2[j - 2] + 1);
+            }
+            cur[j] = d;
+        }
+        std::mem::swap(&mut prev2, &mut prev);
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[n]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,6 +697,46 @@ mod tests {
         assert!(t.search(Some("zzz"), None, 5).0.is_empty());
         let mut v = Node::new("0", "AXTextArea"); v.value = Some("Hello World".into());
         assert_eq!(Node::new("", "AXApplication").with_children(vec![v]).search(Some("world"), None, 5).0.len(), 1, "values are searched too");
+    }
+
+    #[test]
+    fn search_ranks_exact_before_prefix_and_substring_and_matches_roles_case_insensitively() {
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_title("Form").with_children(vec![
+            Node::new("", "AXButton").with_title("Previous Step"),
+            Node::new("", "AXButton").with_title("Go to Next Step"),
+            Node::new("", "AXButton").with_title("Next Step Details"),
+            Node::new("", "AXButton").with_title("Next Step"),
+            Node::new("", "AXStaticText").with_value("Next Step"),
+        ])]);
+        t.assign_ids();
+        let (h, more) = t.search(Some("next step"), None, 2);
+        assert_eq!(more, 2);
+        assert_eq!(h.iter().map(|(n, _)| n.id.as_str()).collect::<Vec<_>>(), ["0.3", "0.4"], "exact matches come first in tree order");
+        let (h, _) = t.search(Some("next step"), Some("button"), 5);
+        assert_eq!(h.iter().map(|(n, _)| n.id.as_str()).collect::<Vec<_>>(), ["0.3", "0.2", "0.1"], "exact button before prefix before substring");
+        let (h, _) = t.search(Some("next step"), Some("AXBUTTON"), 5);
+        assert_eq!(h.len(), 3);
+        let (h, _) = t.search(Some("next step"), Some("axbutton"), 5);
+        assert_eq!(h.len(), 3);
+    }
+
+    #[test]
+    fn suggest_returns_close_labels_respects_role_and_deduplicates() {
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_title("Form").with_children(vec![
+            Node::new("", "AXButton").with_title("Next Step"),
+            Node::new("", "AXButton").with_title("Next Step"),
+            Node::new("", "AXButton").with_title("Save Draft"),
+            Node::new("", "AXTextField").with_title("Postal code"),
+            Node::new("", "AXTextField").with_title("Password"),
+        ])]);
+        t.assign_ids();
+        assert_eq!(t.suggest("Nxt Step", None, 3), vec!["Next Step"]);
+        assert_eq!(t.suggest("Nxt Step", Some("button"), 3), vec!["Next Step"]);
+        assert!(t.suggest("Nxt Step", Some("textfield"), 3).is_empty());
+        assert_eq!(t.suggest("Postl code", None, 3), vec!["Postal code"]);
+        assert_eq!(t.suggest("Svae Draft", Some("button"), 3), vec!["Save Draft"]);
+        assert!(t.suggest("ab", None, 3).is_empty(), "too short to suggest");
+        assert!(t.suggest("zzzzzzzzz", None, 3).is_empty());
     }
 
     fn placed() -> Node {

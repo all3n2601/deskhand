@@ -97,6 +97,14 @@
     return f ? f(el) : null;
   }
 
+  function visibleText(el) {
+    if (el.nodeType === Node.TEXT_NODE) return el.nodeValue || "";
+    if (el.nodeType !== Node.ELEMENT_NODE || SKIP.has(el.tagName.toUpperCase()) || isHidden(el)) return "";
+    let out = "";
+    for (const c of el.childNodes) out += visibleText(c);
+    return out;
+  }
+
   function nameOf(el) {
     const label = el.getAttribute("aria-label");
     if (clean(label)) return cut(clean(label));
@@ -115,7 +123,10 @@
       return cut(clean(el.value));
     }
     const isTextRole = ["BUTTON", "A", "H1", "H2", "H3", "H4", "H5", "H6", "LABEL"].includes(el.tagName) || el.hasAttribute("role");
-    if (isTextRole && clean(el.textContent)) return cut(clean(el.textContent));
+    if (isTextRole) {
+      const txt = clean(visibleText(el));
+      if (txt) return cut(txt);
+    }
     const title = el.getAttribute("title");
     if (clean(title)) return cut(clean(title));
     const ph = el.getAttribute("placeholder");
