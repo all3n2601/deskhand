@@ -1102,7 +1102,10 @@ fn batch_wait(plan: &[(String, Value)]) -> Result<(), String> {
         .map(window_wait_seconds)
         .sum();
     if waits > MAX_BATCH_WAIT_SECS {
-        return Err(format!("the steps wait up to {waits:.0} s in all for windows; a batch may wait at most {MAX_BATCH_WAIT_SECS:.0} s"));
+        // to the millisecond, so a total just over the cap does not read as the cap itself
+        let shown = format!("{waits:.3}");
+        let shown = shown.trim_end_matches('0').trim_end_matches('.');
+        return Err(format!("the steps wait up to {shown} s in all for windows; a batch may wait at most {MAX_BATCH_WAIT_SECS:.0} s"));
     }
     Ok(())
 }

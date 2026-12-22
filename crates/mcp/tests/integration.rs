@@ -325,6 +325,6 @@ fn a_batch_may_wait_for_windows_at_most_60_seconds_in_all_and_one_that_would_wai
     assert_eq!(b.0.metrics.actions, 0);
     // a wait over the per-launch cap counts as the cap (30 s), as launch_app itself waits
     let err = deskhand_mcp::check_steps(None, &[launch(90_000), launch(90_000), launch(1)]).unwrap_err();
-    assert!(err.contains("at most 60 s"), "{err}");
+    assert!(err.contains("up to 60.001 s") && err.contains("at most 60 s"), "{err}");
     assert!(deskhand_mcp::check_steps(None, &[launch(90_000), launch(30_000)]).is_ok(), "60 s in all is allowed");
 }
