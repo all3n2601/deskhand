@@ -53,6 +53,20 @@ jobs:
           echo "DESKHAND_CHROMIUM=$chrome" >> "$GITHUB_ENV"
           echo "DESKHAND_REQUIRE_CHROMIUM=1" >> "$GITHUB_ENV"
       - run: cargo test --workspace --locked
+      # cargo test already compares docs/tools.md and the tool-list snapshots; this regenerates them and shows
+      # the diff (and any new snapshot file nobody committed) so the fix is in the log.
+      - name: Generated tool reference and snapshots are committed
+        if: runner.os == 'Linux'
+        run: |
+          UPDATE_SNAPSHOTS=1 cargo test --locked -p deskhand-mcp --test tool_docs --test parity
+          changed="$(git status --porcelain -- docs/tools.md crates/mcp/tests/snapshots)"
+          if [ -n "$changed" ]; then
+            echo "$changed"
+            git --no-pager diff -- docs/tools.md crates/mcp/tests/snapshots
+            echo "::error::docs/tools.md or crates/mcp/tests/snapshots is out of date: run UPDATE_SNAPSHOTS=1 cargo test -p deskhand-mcp and commit the result"
+            exit 1
+          fi
+          echo "docs/tools.md and crates/mcp/tests/snapshots are current"
 
   # Warnings are errors, on each OS (each compiles different code).
   clippy:
