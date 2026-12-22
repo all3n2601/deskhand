@@ -140,7 +140,7 @@ Live task check on TextEdit and Calculator, 24 tasks scored by an outside oracle
 
 ## Credits
 
-deskhand is a separate project with its own design and its own code. The product space and several platform behaviours were learned by reading [munim-computer-use](https://github.com/munimtechnologies/munim-computer-use) by Munim Technologies (Apache-2.0), its fork `deskhand-mcp`, and, through them, ideas credited there to `arc-cua` (MIT). **No code from any of them is included.** If any is ever added, it keeps its licence and NOTICE, changed files are marked, and it is named in the file header and in [NOTICE](NOTICE). The rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
+deskhand is a separate project with its own design and its own code. It is compared with [munim-computer-use](https://github.com/munimtechnologies/munim-computer-use) by Munim Technologies (Apache-2.0), and `--compat` speaks the tool names of its fork `deskhand-mcp`. **No code from either is included.** If any is ever added, it keeps its licence and NOTICE, changed files are marked, and it is named in the file header and in [NOTICE](NOTICE). The rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
