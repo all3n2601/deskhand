@@ -19,8 +19,33 @@ use std::time::{Duration, Instant};
 /// Every read and action goes through here, so the counters are honest.
 /// A call about an app, as the engine tells its activity hook: it starts, then it ends (with the code if it was refused or failed).
 /// The app is named as the caller gave it, so a hook that shows it must treat it as untrusted text.
+///
+/// `Pointer` is a pointer action that went out to the app at a screen point (points, top-left origin, the space the pointer tools
+/// take), so the agent's pointer can be shown where it landed: only `click_at`, `hover`, `drag` (its start, then its end) and a
+/// scroll at a point, only once every gate passed and the backend delivered it, never for `press`, `set_value` or another
+/// accessibility action. It comes between the call's `Begin` and `End`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Activity<'a> { Begin(&'a str), End(&'a str, Option<ErrorCode>) }
+pub enum Activity<'a> { Begin(&'a str), End(&'a str, Option<ErrorCode>), Pointer { app: &'a str, x: i32, y: i32, kind: PointerKind } }
+
+/// What a pointer action did at its point (see `Activity::Pointer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerKind { Move, Click, DoubleClick, Drag, Scroll }
+
+impl PointerKind {
+    /// The points a pointer action went to, in order, with what it did there. A spot named by an element id (its centre, found by
+    /// the backend) has no point here and is left out: finding it would cost a read of the app just to draw a sign.
+    pub fn points_of(p: &crate::Pointer) -> Vec<(i32, i32, PointerKind)> {
+        use crate::{Pointer, Spot};
+        let kind = match p {
+            Pointer::Click { count, .. } if *count >= 2 => PointerKind::DoubleClick,
+            Pointer::Click { .. } => PointerKind::Click,
+            Pointer::Hover { .. } => PointerKind::Move,
+            Pointer::Drag { .. } => PointerKind::Drag,
+            Pointer::Scroll { .. } => PointerKind::Scroll,
+        };
+        p.spots().into_iter().filter_map(|s| match s { Spot::Point { x, y } => Some((*x, *y, kind)), _ => None }).collect()
+    }
+}
 
 /// What `Engine::with_activity` takes. It runs on the calling thread inside every call, so it must return at once.
 pub type ActivityHook = Box<dyn Fn(Activity<'_>) + Send>;
@@ -381,6 +406,10 @@ impl<P: Platform> Engine<P> {
     pub fn with_activity(mut self, hook: ActivityHook) -> Self { self.activity = Some(hook); self }
     fn activity_begin(&self, app: &str) { if let Some(h) = &self.activity { h(Activity::Begin(app)); } }
     fn activity_end<T>(&self, app: &str, r: &Result<T, ErrorCode>) { if let Some(h) = &self.activity { h(Activity::End(app, r.as_ref().err().copied())); } }
+    fn activity_pointer(&self, app: &str, action: &Action) {
+        let (Some(h), Action::Pointer(p)) = (&self.activity, action) else { return };
+        for (x, y, kind) in PointerKind::points_of(p) { h(Activity::Pointer { app, x, y, kind }); }
+    }
 
     /// Whether the session is stopped: the person pressed Escape twice (the platform's key sampler) or
     /// `stop` was called, and nobody has resumed since. Reads still work; every action is refused.
@@ -1182,6 +1211,9 @@ impl<P: Platform> Engine<P> {
             else { self.platform.act(app, action) };
         // ---- end r4.5 secrets ----
         let ms = t0.elapsed().as_millis() as u64;
+        // the agent's pointer is shown only for a pointer action the backend delivered: every gate passed (the backend's own
+        // check for a window over the point and for the front included), and a bring-forward, if there was one, worked
+        if result.is_ok() { self.activity_pointer(app, action); }
         // ---- foreground rule: an app brought forward is not watched like other actions (its coming forward is ours), so a
         // THIRD app taking the front during the action (a link that opened a browser) is judged here, by the rule the focus
         // watch uses: a change of front the person did not make is a steal, counted and charged to the budget like any other.

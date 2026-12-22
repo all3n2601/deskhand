@@ -79,7 +79,7 @@ pub use budget::{Budgets, Refusal, SessionBudget, TokenBucket};
 pub use delta::{diff, Gone, Moved, TreeDelta};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use condition::{Cmp, Condition, Spec, Verdict, View};
-pub use engine::{Activity, ActivityHook, BroughtForward, Engine};
+pub use engine::{Activity, ActivityHook, BroughtForward, Engine, PointerKind};
 pub use error::ErrorCode;
 pub use events::{Event, EventKind, EventQueue, EventSink, Item, Subscription};
 pub use fake::{FakeBus, FakeMenu, FakePlatform, FakeWindow};

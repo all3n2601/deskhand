@@ -1384,6 +1384,14 @@ mod tests {
     }
 
     #[test]
+    fn the_overlay_is_off_with_no_indicator() {
+        // the agent's pointer is drawn by the pill's helper from the same activity hook: no hook, no pointer either
+        assert!(!p("mcp --no-indicator").unwrap().shows_indicator());
+        assert!(!p("daemon --no-indicator").unwrap().shows_indicator());
+        assert_eq!(p("mcp").unwrap().shows_indicator(), cfg!(target_os = "macos") && std::env::var_os("DESKHAND_NO_INDICATOR").is_none());
+    }
+
+    #[test]
     fn focus_is_handed_back_by_default_only_for_the_long_lived_servers() {
         assert!(p("mcp").unwrap().restores());
         assert!(p("daemon").unwrap().restores());
