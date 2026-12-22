@@ -54,9 +54,10 @@ pub struct Field {
     pub autocomplete: &'static str,
 }
 
-/// `SECRET_WORDS` of `extension/content.js`, copied character for character (a test reads the file and compares): a label,
+/// `SECRET_WORDS` of `extension/content.js` with its `${CARD_NUMBER}` part written out, copied character for character (a test reads
+/// the file, writes that part out the same way and compares): a label,
 /// name, id, placeholder or description that speaks of a password, a code or a card makes a text field a secret.
-pub const SECRET_WORDS_SRC: &str = r"password|passcode|passphrase|one ?time|verification code|security code|auth(entication)? code|sms code|recovery code|backup code|2fa|mfa|two ?factor|card number|card no\b|credit card|cvv|cvc|social security|ssn|secret|\b(pin|otp)\b";
+pub const SECRET_WORDS_SRC: &str = r"password|passcode|passphrase|one ?time|verification code|security code|auth(entication)? code|sms code|recovery code|backup code|2fa|mfa|two ?factor|(?<![a-z])(my|your|credit|debit|bank)?card ?(numbers?|nums?|no)(?![a-z])|(?<![a-z])cc ?(numbers?|nums?)(?![a-z])|credit card|cvv|cvc|social security|ssn|secret|\b(pin|otp)\b";
 /// `SECRET_AUTOCOMPLETE` of `extension/content.js`, copied the same way. [`autocomplete_is_secret`] is its meaning.
 pub const SECRET_AUTOCOMPLETE_SRC: &str = r"(^|\s)(one-time-code|current-password|new-password|cc-[a-z-]+)(\s|$)";
 
@@ -81,7 +82,7 @@ fn label_words(label: &str) -> String {
 }
 
 /// `SECRET_WORDS.test(text)`: the pattern's own source is run (a small matcher for the part of regex syntax it uses:
-/// alternation, groups, `?` and `\b`), so the list cannot drift from content.js without the pin test noticing.
+/// alternation, groups, `?`, `\b` and a negative look-behind or look-ahead on a character class), so the list cannot drift from content.js without the pin test noticing.
 pub fn secret_words(text: &str) -> bool {
     let pat = words_pattern();
     let t: Vec<char> = text.to_lowercase().chars().collect();
@@ -93,7 +94,7 @@ fn words_pattern() -> Vec<Vec<Item>> {
     parse_alts(&mut it)
 }
 
-enum Node { Ch(char), Boundary, Group(Vec<Vec<Item>>) }
+enum Node { Ch(char), Boundary, Group(Vec<Vec<Item>>), NotNear { behind: bool, ranges: Vec<(char, char)> } }
 struct Item { node: Node, optional: bool }
 
 fn parse_alts(it: &mut std::iter::Peekable<std::str::Chars>) -> Vec<Vec<Item>> {
@@ -103,7 +104,26 @@ fn parse_alts(it: &mut std::iter::Peekable<std::str::Chars>) -> Vec<Vec<Item>> {
             ')' => break,
             '|' => { it.next(); alts.push(vec![]); }
             '?' => { it.next(); if let Some(last) = alts.last_mut().and_then(|a| a.last_mut()) { last.optional = true; } }
-            '(' => { it.next(); let g = parse_alts(it); it.next(); alts.last_mut().expect("alt").push(Item { node: Node::Group(g), optional: false }); }
+            '(' => {
+                it.next();
+                // `(?<![a-z])` and `(?![a-z])`: the character before or after is not in the class (or there is none)
+                let head: String = it.clone().take(4).collect();
+                if head.starts_with("?<![") || head.starts_with("?![") {
+                    let behind = head.starts_with("?<!");
+                    for _ in 0..(if behind { 4 } else { 3 }) { it.next(); }
+                    let mut ranges = Vec::new();
+                    while let Some(lo) = it.next() {
+                        if lo == ']' { break; }
+                        if it.peek() == Some(&'-') { it.next(); let hi = it.next().expect("range end"); ranges.push((lo, hi)); } else { ranges.push((lo, lo)); }
+                    }
+                    it.next(); // the closing `)`
+                    alts.last_mut().expect("alt").push(Item { node: Node::NotNear { behind, ranges }, optional: false });
+                } else {
+                    let g = parse_alts(it);
+                    it.next();
+                    alts.last_mut().expect("alt").push(Item { node: Node::Group(g), optional: false });
+                }
+            }
             '\\' => { it.next(); let n = it.next().unwrap_or('\\'); alts.last_mut().expect("alt").push(Item { node: if n == 'b' { Node::Boundary } else { Node::Ch(n) }, optional: false }); }
             _ => { it.next(); alts.last_mut().expect("alt").push(Item { node: Node::Ch(c), optional: false }); }
         }
@@ -123,6 +143,10 @@ fn match_seq(items: &[Item], t: &[char], pos: usize, k: &dyn Fn(usize) -> bool) 
             before != after && match_seq(rest, t, pos, k)
         }
         Node::Group(alts) => alts.iter().any(|a| match_seq(a, t, pos, &|q| match_seq(rest, t, q, k))),
+        Node::NotNear { behind, ranges } => {
+            let near = if *behind { pos.checked_sub(1).and_then(|p| t.get(p)) } else { t.get(pos) };
+            !near.is_some_and(|c| ranges.iter().any(|(lo, hi)| lo <= c && c <= hi)) && match_seq(rest, t, pos, k)
+        }
     };
     once || (first.optional && match_seq(rest, t, pos, k))
 }
@@ -712,9 +736,27 @@ mod tests {
         js[start..end].to_string()
     }
 
+    /// What `content.js` holds in `const NAME = String.raw`...`` (a template: its own `${...}` parts are not written out).
+    fn content_js_raw(name: &str) -> String {
+        let js = include_str!("../../../extension/content.js");
+        let head = format!("const {name} = ");
+        let at = js.find(&head).unwrap_or_else(|| panic!("content.js has no {name}")) + head.len();
+        let rest = &js[at..];
+        let open = rest.find("String.raw`").unwrap_or_else(|| panic!("{name} is not a String.raw template")) + "String.raw`".len();
+        let close = rest[open..].find('`').expect("template end") + open;
+        rest[open..close].to_string()
+    }
+
+    /// `SECRET_WORDS` of `content.js` with its `${CARD_NUMBER}` part written out.
+    fn content_js_secret_words() -> String {
+        let words = content_js_raw("SECRET_WORDS");
+        assert_eq!(words.matches("${").count(), words.matches("${CARD_NUMBER}").count(), "SECRET_WORDS has a part this test does not write out");
+        words.replace("${CARD_NUMBER}", &content_js_raw("CARD_NUMBER"))
+    }
+
     #[test]
     fn the_fixtures_idea_of_a_secret_is_the_page_agents_pinned_to_content_js() {
-        assert_eq!(SECRET_WORDS_SRC, content_js_regex("SECRET_WORDS", "i"), "SECRET_WORDS in content.js changed: mirror it in web.rs");
+        assert_eq!(SECRET_WORDS_SRC, content_js_secret_words(), "SECRET_WORDS in content.js changed: mirror it in web.rs");
         assert_eq!(SECRET_AUTOCOMPLETE_SRC, content_js_regex("SECRET_AUTOCOMPLETE", ""), "SECRET_AUTOCOMPLETE in content.js changed: mirror it in web.rs");
     }
 
