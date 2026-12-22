@@ -157,6 +157,22 @@ frm = (await run({ cmd: "form" })).ok;
 frs = (await run({ cmd: "frames" })).ok;
 check("prose mentioning captchas produces zero challenges in text, form, and frames", txt.challenges.length === 0 && frm.challenges.length === 0 && frs.frames.every((f) => !f.challenge), JSON.stringify({ text: txt.challenges, form: frm.challenges }));
 
+// 10b. Prose that merely names a challenge (a help page's "Are you a robot?" heading, a blog's "Security check:" heading) is not one
+for (const file of ["n1-help.html", "n3-blog-nonarticle.html"]) {
+  await openFixture(file);
+  txt = (await run({ cmd: "text" })).ok;
+  frm = (await run({ cmd: "form" })).ok;
+  check(`${file}: a heading or list item naming a check produces zero challenges`, txt.challenges.length === 0 && frm.challenges.length === 0, JSON.stringify({ text: txt.challenges, form: frm.challenges }));
+}
+
+// 10c. A generic prompt counts inside a dialog, and on a near-empty bot wall that has a control
+await openFixture("generic-dialog.html");
+frm = (await run({ cmd: "form" })).ok;
+check("generic prompt inside role=dialog detected with low confidence", frm.challenges.length === 1 && frm.challenges[0].kind === "generic" && frm.challenges[0].confidence === "low", JSON.stringify(frm.challenges));
+await openFixture("generic-press-hold.html");
+txt = (await run({ cmd: "text" })).ok;
+check("near-empty press-and-hold wall with a control detected with low confidence", txt.challenges.length === 1 && txt.challenges[0].kind === "generic" && txt.challenges[0].confidence === "low", JSON.stringify(txt.challenges));
+
 // 11. Script-only invisible reCAPTCHA/Turnstile near a submit form (without badge or widget element) + no-form script
 await evaluate(`document.body.innerHTML = '<form id="f"><input type="text" aria-label="Name"><button type="submit">Send</button></form>'; const s = document.createElement('script'); s.src = 'https://www.google.com/recaptcha/api.js?render=6LcScriptOnly'; document.head.appendChild(s); true`);
 frm = (await run({ cmd: "form" })).ok;

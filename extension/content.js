@@ -1119,6 +1119,48 @@
     return el.closest?.("form") ?? null;
   }
 
+  // A control a person answers a check with: a box to tick, a button to press or hold, a field to type the code into.
+  const CHALLENGE_CONTROL = "input:not([type=hidden]), button, select, textarea, [role='button'], [role='checkbox'], [role='slider']";
+  // The part of a page a check is asked in: a form, a dialog or an alert.
+  const CHALLENGE_CONTEXT = "form, [role='dialog'], [role='alertdialog'], [role='alert']";
+  // A page with no more words than a bot wall has (its prompt, a line of help, a reference number).
+  const NEAR_EMPTY_PAGE = 600;
+  const hasVisibleControl = (root) => [...root.querySelectorAll(CHALLENGE_CONTROL)].some((c) => !isHiddenDeep(c));
+
+  // The element a generic "verify you are human" check is anchored to, or null. Words alone are not a check: prose names
+  // checks too (a help page's "Are you a robot?" heading, a blog's "Security check:"). A prompt counts only where a check is
+  // asked: inside a form, a dialog or an alert; on or beside a control in the same container; or on a near-empty page that has
+  // a control. A heading counts only inside a form, a dialog or an alert. Read-only: nothing is clicked, focused or scrolled.
+  function genericChallenge(doc) {
+    let pageLen = null;
+    const nearEmpty = () => {
+      if (pageLen === null) pageLen = clean(doc.body.innerText || "").length;
+      return pageLen <= NEAR_EMPTY_PAGE && hasVisibleControl(doc.body);
+    };
+    const candidates = doc.body.querySelectorAll("h1, h2, h3, h4, h5, h6, label, button, [role='button'], [role='checkbox'], [role='dialog'], [role='alert'], p, div, span");
+    for (const el of candidates) {
+      if (isHiddenDeep(el) || el.closest(PROSE_ANCESTOR)) continue;
+      // Skip wrapper containers that have block children when checking generic div/p/span
+      if ((el.tagName === "DIV" || el.tagName === "SPAN" || el.tagName === "P") && el.querySelector("h1,h2,h3,h4,h5,h6,p,div,form,article,ul,ol,table")) continue;
+      const txt = clean(el.textContent);
+      if (!txt || txt.length > 140) continue;
+      let hit = GENERIC_CHALLENGE_PROMPT.test(txt);
+      if (!hit && el.tagName === "LABEL" && CAPTCHA_LABEL_PROMPT.test(txt)) {
+        const f = formFor(el);
+        if (f && f.querySelector("input:not([type=hidden]):not([type=submit])")) hit = true;
+      }
+      if (!hit) continue;
+      const f = formFor(el);
+      if (f || el.closest(CHALLENGE_CONTEXT)) return f ?? el;
+      if (/^H[1-6]$/.test(el.tagName)) continue; // a bare heading is a title, never a check
+      if (el.matches(CHALLENGE_CONTROL) || hasVisibleControl(el)) return el;
+      const box = el.parentElement;
+      if (box && box !== doc.body && box !== doc.documentElement && hasVisibleControl(box)) return el;
+      if (nearEmpty()) return el;
+    }
+    return null;
+  }
+
   function detectDocChallenges(doc, ownFrameIndex, ownFrameId, frameMap) {
     if (!doc) return [];
     const items = [];
@@ -1278,26 +1320,8 @@
 
     // 8. Generic low-confidence heuristic only when no specific provider matched in this document
     if (expanded.length === 0 && doc.body) {
-      const candidates = doc.body.querySelectorAll("h1, h2, h3, h4, h5, h6, label, button, [role='button'], [role='checkbox'], [role='dialog'], [role='alert'], p, div, span");
-      for (const el of candidates) {
-        if (expanded.length >= 3) break;
-        if (isHiddenDeep(el) || el.closest(PROSE_ANCESTOR)) continue;
-        // Skip wrapper containers that have block children when checking generic div/p/span
-        if ((el.tagName === "DIV" || el.tagName === "SPAN" || el.tagName === "P") && el.querySelector("h1,h2,h3,h4,h5,h6,p,div,form,article,ul,ol,table")) continue;
-        const txt = clean(el.textContent);
-        if (!txt || txt.length > 140) continue;
-        let hit = GENERIC_CHALLENGE_PROMPT.test(txt);
-        if (!hit && el.tagName === "LABEL" && CAPTCHA_LABEL_PROMPT.test(txt)) {
-          const f = formFor(el);
-          if (f && f.querySelector("input:not([type=hidden]):not([type=submit])")) hit = true;
-        }
-        if (!hit) continue;
-        const f = formFor(el);
-        if (/^H[1-6]$/.test(el.tagName) && !f && !el.closest("[role='dialog'], [role='alert']") && doc.querySelectorAll("p").length >= 3 && clean(doc.body.innerText || "").length > 1000) continue;
-        const anchor = f ?? el;
-        expanded.push({ kind: "generic", visibility: "visible", confidence: "low", id: nodeIdFor(anchor) ?? ownFrameId ?? null, frame: ownFrameIndex ?? null, at_submit: false, _el: anchor });
-        break;
-      }
+      const anchor = genericChallenge(doc);
+      if (anchor) expanded.push({ kind: "generic", visibility: "visible", confidence: "low", id: nodeIdFor(anchor) ?? ownFrameId ?? null, frame: ownFrameIndex ?? null, at_submit: false, _el: anchor });
     }
 
     // Deduplicate identical (kind, visibility, id, frame, at_submit), keeping highest confidence
