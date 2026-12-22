@@ -25,10 +25,13 @@ let watching = false;
 // daemon never would), and the alarm only where the browser has `alarms` (feature-detected: Firefox event pages
 // without the permission keep working as before).
 const PING_EVERY_MS = 5000;
-const MAX_UNANSWERED = 3; // about 15 s of silence
+const MAX_UNANSWERED = 3; // 15 to 20 s of silence: the check runs every 5 s, and the third unanswered ping is judged at the next one
+const STABLE_MS = 20000; // a connection must stay up this long before the next outage starts its backoff from 1 s again
 const KEEPALIVE = "deskhand-keepalive";
+const PERIOD_MIN = 0.5; // 30 s: the shortest period Chrome 120 and later allow
 let reconnectTimer = null;
 let watchdogTimer = null;
+let stableTimer = null;
 let daemonPings = false; // the daemon said it answers pings
 let unanswered = 0;
 
@@ -48,11 +51,14 @@ function connect() {
     if (port !== p) return; // a port that was torn down says nothing more
     unanswered = 0; // anything from the daemon shows it is there
     if (msg?.type === "ready") {
-      retry = 1000; // connected: the next outage starts the backoff from the beginning
-      daemonPings = msg.ping >= 1;
+      // Not reset at once: two profiles of one browser replace each other's connection at the daemon, and each would then
+      // reconnect after 1 s and take it back, for ever. The backoff starts over only after the connection has stayed up.
+      if (stableTimer !== null) clearTimeout(stableTimer);
+      stableTimer = setTimeout(() => { stableTimer = null; if (port === p) retry = 1000; }, STABLE_MS);
+      daemonPings = typeof msg.ping === "number" && msg.ping >= 1;
       return;
     }
-    if (msg?.type === "ping") return p.postMessage({ type: "pong" });
+    if (msg?.type === "ping") { try { p.postMessage({ type: "pong" }); } catch (_) { dropped(p); } return; }
     if (msg?.type === "pong") return;
     return onCommand(msg, p);
   });
@@ -61,7 +67,11 @@ function connect() {
     dropped(p);
   });
   // `ping: 1`: this extension answers the daemon's pings (R6.6), so the daemon may judge it by them
-  p.postMessage({ type: "hello", browser: BROWSER, extension_version: api.runtime.getManifest().version, ping: 1 });
+  try {
+    p.postMessage({ type: "hello", browser: BROWSER, extension_version: api.runtime.getManifest().version, ping: 1 });
+  } catch (_) {
+    return dropped(p); // the port closed already
+  }
   watchdog();
 }
 
@@ -70,6 +80,8 @@ function connect() {
 function dropped(p) {
   if (port !== p) return; // already handled
   port = null;
+  if (watchdogTimer !== null) { clearTimeout(watchdogTimer); watchdogTimer = null; } // the next port gets a full period
+  if (stableTimer !== null) { clearTimeout(stableTimer); stableTimer = null; } // it did not stay up long enough to count
   closeCreated(); // the agent is gone: the tabs it opened go with it, the person's tabs it took over are let go
   for (const id of [...prompts.keys()]) finishPrompt(id, { cancelled: true }); // and nobody is waiting for what the person would type
   schedule();
@@ -108,8 +120,13 @@ if (api.alarms?.create && api.alarms?.onAlarm) {
     if (a?.name !== KEEPALIVE) return;
     if (!port) connect();
   });
-  // Chrome answers with a promise, Firefox with nothing; neither failure may go unhandled
-  try { Promise.resolve(api.alarms.create(KEEPALIVE, { periodInMinutes: 0.5 })).catch(() => {}); } catch (_) {}
+  // Look first: creating it again on every start of the worker would restart its period each time. Neither failure may go
+  // unhandled (Chrome answers with a promise, Firefox with nothing).
+  try {
+    Promise.resolve(api.alarms.get?.(KEEPALIVE))
+      .then((a) => (a?.periodInMinutes === PERIOD_MIN ? undefined : api.alarms.create(KEEPALIVE, { periodInMinutes: PERIOD_MIN })))
+      .catch(() => {});
+  } catch (_) {}
 }
 
 // An answer goes back on the port the command came in on, and only while that port is the current one: after a
@@ -602,7 +619,7 @@ async function tabCommand(msg) {
 const PROMPT_PAGE = "prompt.html";
 const CRED_DEFAULT_MS = 180000, CRED_MIN_MS = 10000, CRED_MAX_MS = 600000, CRED_KEEP_MS = 900000;
 const CRED_KINDS = ["username", "email", "password", "code", "text"];
-const prompts = new Map();  // prompt id -> { ticket, tab, expectUrl, spec, windowId, timer }: waiting for the person
+const prompts = new Map();  // prompt id -> { ticket, tab, expectUrl, spec, windowId, timer, from }: waiting for the person
 const inflight = new Map(); // ticket -> the prompt, until its outcome is stored (the fill may still be running)
 const outcomes = new Map(); // ticket -> { ok } | { err }: ended, not yet asked for
 const plain = (t, n) => String(t ?? "").replace(/[\p{Cf}\p{Cc}\u115f\u1160\u3164\u2800]/gu, " ").replace(/\s+/g, " ").trim().slice(0, n); // no bidi or zero-width characters in what is shown
@@ -626,9 +643,12 @@ function finishPrompt(id, answer) {
 async function complete(p, answer) {
   const origin = p.spec.origin;
   if (answer.approved !== true) return { ok: { origin, outcome: answer.timedOut ? "timed_out" : "cancelled" } };
-  // the daemon went away, or the page moved while the person typed: never fill another page with what was meant for this one
-  if (port === null) return { ok: { origin, outcome: "cancelled" } };
+  // the daemon went away (or went away and came back: a new session, which has not been given this tab), or the page moved while the
+  // person typed: never fill another page with what was meant for this one
+  const sameSession = () => port !== null && port === p.from;
+  if (!sameSession()) return { ok: { origin, outcome: "cancelled" } };
   const now = await api.tabs.get(p.tab).catch(() => null);
+  if (!sameSession()) return { ok: { origin, outcome: "cancelled" } }; // it went away and came back while the tab was looked up
   if (!now || now.url !== p.expectUrl) return { err: "conflict" };
   const entries = p.spec.fields.filter((f) => typeof answer.values[f.el] === "string").map((f) => ({ token: f.token, value: answer.values[f.el] }));
   const r = await unlessDialog(p.tab, () => inPage(p.tab, { cmd: "cred_fill", entries, expect_url: p.expectUrl }));
@@ -683,7 +703,7 @@ function onPromptMessage(m, sender, respond) {
 const secureOrigin = (u) => u.protocol === "https:" || (u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname));
 
 // Open the window and say so: the answer comes later, through `credentials_status`.
-async function credentials(msg) {
+async function credentials(msg, from = port) {
   const els = msg.els;
   if (!Array.isArray(els) || els.length < 1 || els.length > 6 || new Set(els).size !== els.length || !els.every((e) => typeof e === "string" && /^\d+(\.\d+)*$/.test(e))) return { err: "invalid_input" };
   const kinds = Array.isArray(msg.kinds) ? msg.kinds : [];
@@ -703,7 +723,7 @@ async function credentials(msg) {
   const wanted = Number.isFinite(msg.timeout_ms) ? msg.timeout_ms : CRED_DEFAULT_MS;
   const ms = Math.min(Math.max(wanted, CRED_MIN_MS), CRED_MAX_MS);
   const id = crypto.randomUUID(), ticket = crypto.randomUUID();
-  const p = { ticket, tab: msg.tab, expectUrl: msg.expect_url, spec: { origin, fields, shown }, windowId: null, timer: setTimeout(() => finishPrompt(id, { timedOut: true }), ms) };
+  const p = { ticket, from, tab: msg.tab, expectUrl: msg.expect_url, spec: { origin, fields, shown }, windowId: null, timer: setTimeout(() => finishPrompt(id, { timedOut: true }), ms) };
   prompts.set(id, p);
   inflight.set(ticket, p);
   try {
@@ -767,7 +787,7 @@ async function onCommand(msg, from = port) {
       return reply(id, r.err ? { err: r.err } : { ok: r.ok });
     }
     if (["credentials", "credentials_status", "credentials_cancel"].includes(cmd)) {
-      const r = cmd === "credentials" ? await credentials(msg) : cmd === "credentials_status" ? credentialsStatus(msg) : credentialsCancel(msg);
+      const r = cmd === "credentials" ? await credentials(msg, from) : cmd === "credentials_status" ? credentialsStatus(msg) : credentialsCancel(msg);
       return reply(id, r.err ? { err: r.err } : { ok: r.ok });
     }
     if (["snapshot", "text", "form", "frames", "at", "click", "append", "set", "hover", "key", "key_probe", "type", "focus", "scroll"].includes(cmd)) {

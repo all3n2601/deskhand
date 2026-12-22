@@ -32,10 +32,18 @@ impl BrowserPlatform {
 
     fn session(&self) -> String { self.session.lock().unwrap_or_else(|p| p.into_inner()).clone() }
 
-    pub fn handles(&self, app: &str) -> bool { self.bridge.get(app).is_some() }
+    /// Whether `app` is a browser this bridge serves: one attached now, or one whose connection ended a moment ago and whose
+    /// extension is most likely reconnecting. The second must stay with the bridge (and answer `unavailable`): handed to the
+    /// desktop backend it would show, and let the agent act on, the person's own browser window.
+    pub fn handles(&self, app: &str) -> bool { self.bridge.get(app).is_some() || self.bridge.recently_detached(app) }
 
     fn conn(&self, app: &str) -> Result<Arc<Conn>, ErrorCode> {
-        self.bridge.get(app).ok_or(ErrorCode::NotFound)
+        if let Some(c) = self.bridge.get(app) { return Ok(c); }
+        if self.bridge.recently_detached(app) {
+            crate::bridge::note_gap(app);
+            return Err(ErrorCode::Unavailable);
+        }
+        Err(ErrorCode::NotFound)
     }
 }
 
@@ -150,25 +158,26 @@ impl Platform for BrowserPlatform {
 
     fn diagnostics(&self) -> Vec<Check> {
         let status = self.bridge.status();
-        let attached: Vec<&str> = status.iter().filter(|s| s.attached).map(|s| s.name.as_str()).collect();
-        let lines: Vec<String> = status.iter().map(|s| s.line()).collect();
-        let detail = if attached.is_empty() {
-            let mut d = String::from("no browser attached (optional: install the extension to drive web pages)");
-            if !lines.is_empty() { d.push_str("; "); d.push_str(&lines.join("; ")); }
-            d
+        let attached: Vec<String> = status.iter().filter(|s| s.attached).map(|s| format!("{} ({})", s.name, s.note())).collect();
+        let detached: Vec<String> = status.iter().filter(|s| !s.attached).map(|s| s.line()).collect();
+        let mut detail = if attached.is_empty() {
+            String::from("no browser attached (optional: install the extension to drive web pages)")
         } else {
-            format!("attached: {} ({})", attached.join(", "), lines.join("; "))
+            format!("attached: {}", attached.join("; "))
         };
+        for d in &detached { detail.push_str("; "); detail.push_str(d); }
         // optional: not having a browser attached is not a failure. One that is attached and stopped answering is.
-        let silent = status.iter().any(|s| s.attached && matches!(s.health, crate::Health::Silent { .. }));
-        let mut c = Check::new("browser bridge", !silent, detail);
-        if silent {
-            c.fix = Some("the extension reconnects by itself within about 30 s; if it does not, reload it on the browser's extensions page, or restart the browser".into());
+        let silent: Vec<&str> = status.iter().filter(|s| s.attached && matches!(s.health, crate::Health::Silent { .. })).map(|s| s.name.as_str()).collect();
+        let mut c = Check::new("browser bridge", silent.is_empty(), detail);
+        if !silent.is_empty() {
+            // only Chrome's extension has the keepalive alarm that bounds how long a stopped worker stays down
+            let within = if silent.iter().any(|n| matches!(*n, "Chrome" | "Chromium")) { " within about 30 s" } else { "" };
+            c.fix = Some(format!("the extension reconnects by itself{within}; if it does not, reload it on the browser's extensions page, or restart the browser"));
         }
         vec![c]
     }
 
-    fn unavailable_detail(&self, app: &str) -> Option<String> { self.bridge.get(app)?.unavailable_detail() }
+    fn unavailable_detail(&self, app: &str) -> Option<String> { crate::bridge::take_unavailable_detail(app) }
 }
 
 /// Routes browser apps to the bridge when a browser is attached, everything else to `inner`.
@@ -245,7 +254,10 @@ impl<P: Platform> Platform for Composite<P> {
     fn set_session(&self, session: Option<&str>) { self.browser.set_session(session); self.inner.set_session(session); }
     fn lease_ended(&self, app: &str, session: &str) { self.browser.lease_ended(app, session); self.inner.lease_ended(app, session); }
     fn unavailable_detail(&self, app: &str) -> Option<String> {
-        if self.browser.handles(app) { self.browser.unavailable_detail(app) } else { self.inner.unavailable_detail(app) }
+        // Only a call that went to the browser leaves a note for it (the bridge writes it as the call fails); one that went to
+        // `inner` leaves none, so asking is harmless, and asking always forgets the note so it cannot outlive its call.
+        let browser = self.browser.unavailable_detail(app);
+        self.inner.unavailable_detail(app).or(browser)
     }
 
     fn frontmost(&self) -> Option<String> { self.inner.frontmost() }

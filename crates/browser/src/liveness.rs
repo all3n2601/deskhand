@@ -96,6 +96,9 @@ impl Liveness {
 
     pub fn silent(&self, now_ms: u64) -> bool { matches!(self.health(now_ms), Health::Silent { .. }) }
 
+    /// When anything was last heard from the extension.
+    pub fn last_heard_ms(&self) -> u64 { self.last_heard_ms }
+
     /// How long ago anything was heard from the extension.
     pub fn heard_ago_ms(&self, now_ms: u64) -> u64 { now_ms.saturating_sub(self.last_heard_ms) }
 }

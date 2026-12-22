@@ -11,12 +11,52 @@ use deskhand_rpc::{Listener, Stream};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Sender};
+use std::cell::RefCell;
+use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// How long a command waits for the extension before we call the browser unavailable.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long after a browser's connection went away its name is still served by the bridge (answering `unavailable`,
+/// "reconnecting") instead of falling through to the desktop backend's view of the person's own browser window. The
+/// extension's reconnect backoff tops out at 30 s; this is twice that.
+pub const RECONNECT_GRACE_MS: u64 = 60_000;
+
+/// How many lines may wait to be written to one browser. Commands are small and the extension is pinged every 2 s, so a
+/// queue this long means the host is not reading at all: the connection is closed (the extension reconnects).
+const OUTBOX: usize = 64;
+
+thread_local! {
+    /// Why the last call made on this thread to a browser failed `unavailable`, if the bridge can say more than the code
+    /// does: the browser's name and the explanation (`None`: it failed, with nothing to claim about whether anything was
+    /// sent). A call runs on one thread from the engine to the bridge and back, so the engine can ask right after.
+    static LAST_UNAVAILABLE: RefCell<Option<(String, Option<String>)>> = const { RefCell::new(None) };
+}
+
+fn note_unavailable(app: &str, detail: Option<String>) { LAST_UNAVAILABLE.with(|l| *l.borrow_mut() = Some((app.to_string(), detail))); }
+/// A call for `app` was refused because its connection ended a moment ago and the extension is reconnecting.
+pub(crate) fn note_gap(app: &str) {
+    note_unavailable(app, Some(format!("the deskhand extension in {app} disconnected a moment ago; it reconnects by itself{}, so try again shortly. Nothing was sent. `doctor` shows when it was last heard from",
+        if matches!(app, "Chrome" | "Chromium") { ", usually within 30 s" } else { "" })));
+}
+fn forget_unavailable() { LAST_UNAVAILABLE.with(|l| *l.borrow_mut() = None); }
+
+/// What the bridge can say about the browser call that just failed `unavailable` on this thread (and forgets it).
+/// `None` when the last call on this thread did not go to the browser `app`, or the bridge has nothing to add.
+pub(crate) fn take_unavailable_detail(app: &str) -> Option<String> {
+    LAST_UNAVAILABLE.with(|l| l.borrow_mut().take()).filter(|(a, _)| a == app).and_then(|(_, d)| d)
+}
+
+/// Where a failed call stopped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Refused before anything was put on the wire.
+    BeforeSend,
+    /// The command was handed to the host: it may still run.
+    AfterSend,
+}
 
 /// `$DESKHAND_BRIDGE`, else `deskhand-bridge.sock` beside the daemon socket's default directory.
 pub fn bridge_path() -> PathBuf {
@@ -66,7 +106,11 @@ struct Agent {
 /// One connected browser.
 pub struct Conn {
     pub name: String,
-    writer: Mutex<Stream>,
+    /// Lines for the host go through a queue to a thread that does the (possibly blocking) write, so a host that has
+    /// stopped reading never holds a caller, the reader or any lock.
+    out: SyncSender<String>,
+    /// A handle on the socket, outside every lock, to close it with while a write is blocked.
+    shutdown: Stream,
     pending: Mutex<HashMap<u64, Sender<Pending>>>,
     next: AtomicU64,
     sinks: Mutex<Vec<(u64, EventSink)>>,
@@ -100,14 +144,33 @@ impl Conn {
     /// How many pings the extension has answered on this connection.
     pub fn pongs(&self) -> u64 { lock(&self.live).pongs() }
 
-    /// What to tell an agent whose call failed `unavailable` because the extension stopped answering, if that is why.
-    pub fn unavailable_detail(&self) -> Option<String> {
-        match self.health() {
-            Health::Silent { for_ms } => Some(format!(
-                "the deskhand extension in {} has not answered for {}; it reconnects by itself, usually within 30 s, so try again shortly. Nothing was sent. `doctor` shows when it was last heard from",
-                self.name, ago(for_ms)
-            )),
-            _ => None,
+    /// When (on the bridge's clock) anything was last heard from the extension.
+    fn last_heard_ms(&self) -> u64 { lock(&self.live).last_heard_ms() }
+
+    /// What to tell an agent whose call failed `unavailable` at `phase`, if the extension stopped answering is why. A
+    /// connection that closed, a write that failed or a timeout with the extension answering say nothing: what became of
+    /// the command is not known, and nothing is claimed.
+    fn detail_for(&self, phase: Phase) -> Option<String> {
+        let Health::Silent { for_ms } = self.health() else { return None };
+        if !self.alive() { return None; }
+        let when = if matches!(self.name.as_str(), "Chrome" | "Chromium") { "usually within 30 s, " } else { "" };
+        let sent = match phase {
+            Phase::BeforeSend => "Nothing was sent.",
+            Phase::AfterSend => "It was already sent and may still complete: check the page state before retrying anything that changes it.",
+        };
+        Some(format!(
+            "the deskhand extension in {} has not answered for {}; it reconnects by itself, {when}so try again shortly. {sent} `doctor` shows when it was last heard from",
+            self.name, ago(for_ms)
+        ))
+    }
+
+    /// Queue a line for the host. False if it could not be (the connection is gone; or the host is not reading and the
+    /// queue is full, which closes the connection). Never blocks.
+    fn send_line(&self, line: String) -> bool {
+        match self.out.try_send(line) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => { self.close(); false }
+            Err(TrySendError::Disconnected(_)) => false,
         }
     }
 
@@ -120,31 +183,42 @@ impl Conn {
         if silent { lock(&self.pending).clear(); }
         if due {
             lock(&self.live).pinged(now);
-            if lock(&self.writer).write_all(format!("{}\n", json!({"type": "ping"})).as_bytes()).is_err() { return false; }
+            if !self.send_line(format!("{}\n", json!({"type": "ping"}))) { return false; }
         }
         true
     }
 
     /// Send a command and wait for its answer. `cmd` is an object; the request id is added here.
-    pub fn call(&self, mut cmd: Value) -> Result<Value, ErrorCode> {
-        if !self.alive() { return Err(ErrorCode::Unavailable); }
+    pub fn call(&self, cmd: Value) -> Result<Value, ErrorCode> {
+        forget_unavailable();
+        self.exchange(cmd).map_err(|(code, phase)| {
+            if code == ErrorCode::Unavailable { note_unavailable(&self.name, self.detail_for(phase)); }
+            code
+        })
+    }
+
+    /// `call` for cleanup whose failure nobody hears of: it leaves no note for the engine to pick up.
+    fn call_quiet(&self, cmd: Value) { let _ = self.exchange(cmd); }
+
+    fn exchange(&self, mut cmd: Value) -> Result<Value, (ErrorCode, Phase)> {
+        let early = |code| (code, Phase::BeforeSend);
+        if !self.alive() { return Err(early(ErrorCode::Unavailable)); }
         // R6.6: an extension that stopped answering pings is not sent anything: the call would only wait out the timeout
-        if lock(&self.live).silent(self.now()) { return Err(ErrorCode::Unavailable); }
+        if lock(&self.live).silent(self.now()) { return Err(early(ErrorCode::Unavailable)); }
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         cmd["id"] = json!(id);
         let (tx, rx) = channel();
         lock(&self.pending).insert(id, tx);
-        let line = format!("{cmd}\n");
-        if lock(&self.writer).write_all(line.as_bytes()).is_err() {
+        if !self.send_line(format!("{cmd}\n")) {
             lock(&self.pending).remove(&id);
-            return Err(ErrorCode::Unavailable);
+            return Err(early(ErrorCode::Unavailable));
         }
         let r = rx.recv_timeout(CALL_TIMEOUT);
         lock(&self.pending).remove(&id);
         match r {
             Ok(Ok(v)) => Ok(v),
-            Ok(Err(code)) => Err(ErrorCode::from_code(&code).unwrap_or(ErrorCode::Unsupported)),
-            Err(_) => Err(ErrorCode::Unavailable),
+            Ok(Err(code)) => Err((ErrorCode::from_code(&code).unwrap_or(ErrorCode::Unsupported), Phase::AfterSend)),
+            Err(_) => Err((ErrorCode::Unavailable, Phase::AfterSend)),
         }
     }
 
@@ -173,7 +247,7 @@ impl Conn {
     pub fn notify(&self, mut cmd: Value) {
         if !self.alive() { return; }
         cmd["id"] = json!(self.next.fetch_add(1, Ordering::SeqCst));
-        let _ = lock(&self.writer).write_all(format!("{cmd}\n").as_bytes());
+        self.send_line(format!("{cmd}\n"));
     }
 
     // ---- wave2/browser: which tabs are each session's ----
@@ -274,7 +348,7 @@ impl Conn {
                 s.is_empty()
             };
             if last && conn.alive() {
-                let _ = conn.call(json!({"cmd": "watch", "on": false}));
+                conn.call_quiet(json!({"cmd": "watch", "on": false}));
             }
         }))
     }
@@ -286,7 +360,8 @@ impl Conn {
             Some("ping") => {
                 // the extension's own watchdog asks whether the daemon is there
                 lock(&self.live).heard(now);
-                let _ = lock(&self.writer).write_all(format!("{}\n", json!({"type": "pong"})).as_bytes());
+                // never blocks: a host that is not reading must not stop this thread reading what the host sends
+                let _ = self.out.try_send(format!("{}\n", json!({"type": "pong"})));
                 return;
             }
             _ => lock(&self.live).heard(now),
@@ -338,15 +413,36 @@ impl Conn {
         self.alive.store(false, Ordering::SeqCst);
         // wake every waiter: dropping the senders makes recv_timeout fail immediately
         lock(&self.pending).clear();
-        let _ = lock(&self.writer).shutdown(std::net::Shutdown::Both);
+        let _ = self.shutdown.shutdown(std::net::Shutdown::Both); // not under any lock: a write may be blocked
     }
+}
+
+/// The thread that writes to one host: it alone waits on a host that is not reading, and ends when the connection is
+/// closed (the write then fails) or dropped.
+fn spawn_writer(mut w: Stream) -> SyncSender<String> {
+    let (tx, rx) = sync_channel::<String>(OUTBOX);
+    std::thread::spawn(move || {
+        for line in rx {
+            if w.write_all(line.as_bytes()).is_err() { break; }
+        }
+    });
+    tx
 }
 
 #[derive(Default)]
 struct Shared {
     browsers: Mutex<HashMap<String, Arc<Conn>>>,
-    /// Browsers that were attached and are not now: when (monotonic ms) each was last heard from. For `doctor`.
-    gone: Mutex<HashMap<String, u64>>,
+    /// Browsers that were attached and are not now. For `doctor`, and for serving the name while it reconnects.
+    gone: Mutex<HashMap<String, Gone>>,
+}
+
+/// A browser whose connection went away (monotonic ms).
+#[derive(Clone, Copy)]
+struct Gone {
+    /// When it was last heard from.
+    heard: u64,
+    /// When the connection was seen to end.
+    detached: u64,
 }
 
 /// All browsers currently attached to this daemon. Cheap to clone.
@@ -375,15 +471,20 @@ pub struct BrowserStatus {
 }
 
 impl BrowserStatus {
-    /// One line for `doctor`.
-    pub fn line(&self) -> String {
+    /// What `doctor` says about a browser that is attached, after its name: when it was last heard from and whether it answers.
+    pub fn note(&self) -> String {
         let heard = format!("last heard from {} ago", ago(self.heard_ago_ms));
-        match (self.attached, self.health) {
-            (false, _) => format!("{} detached, {heard}; its extension reconnects by itself while this daemon runs", self.name),
-            (true, Health::Answering) => format!("{} attached, {heard}, answers pings", self.name),
-            (true, Health::Unprobed) => format!("{} attached, {heard}; its extension predates pings (update it to get the health check)", self.name),
-            (true, Health::Silent { .. }) => format!("{} attached but not answering pings, {heard}: the extension is reconnecting; calls fail at once until it is back", self.name),
+        match self.health {
+            Health::Answering => format!("{heard}, answers pings"),
+            Health::Unprobed => format!("{heard}; its extension predates pings (update it to get the health check)"),
+            Health::Silent { .. } => format!("not answering pings, {heard}: the extension is reconnecting; calls fail at once until it is back"),
         }
+    }
+
+    /// One line for `doctor` about a browser that went away.
+    pub fn line(&self) -> String {
+        if self.attached { return format!("{} {}", self.name, self.note()); }
+        format!("{} detached, last heard from {} ago; its extension reconnects by itself while this daemon runs", self.name, ago(self.heard_ago_ms))
     }
 }
 
@@ -405,8 +506,8 @@ impl BrowserBridge {
         let mut v: Vec<BrowserStatus> = lock(&self.shared.browsers).values().filter(|c| c.alive())
             .map(|c| BrowserStatus { name: c.name.clone(), attached: true, heard_ago_ms: c.heard_ago_ms(), health: c.health() }).collect();
         let attached: HashSet<String> = v.iter().map(|s| s.name.clone()).collect();
-        for (name, at) in lock(&self.shared.gone).iter().filter(|(n, _)| !attached.contains(*n)) {
-            v.push(BrowserStatus { name: name.clone(), attached: false, heard_ago_ms: now.saturating_sub(*at), health: Health::Unprobed });
+        for (name, g) in lock(&self.shared.gone).iter().filter(|(n, _)| !attached.contains(*n)) {
+            v.push(BrowserStatus { name: name.clone(), attached: false, heard_ago_ms: now.saturating_sub(g.heard), health: Health::Unprobed });
         }
         v.sort_by(|a, b| (!a.attached, &a.name).cmp(&(!b.attached, &b.name)));
         v
@@ -424,6 +525,15 @@ impl BrowserBridge {
     /// A live connection for this browser name ("Chrome", "Firefox", ...).
     pub fn get(&self, name: &str) -> Option<Arc<Conn>> {
         lock(&self.shared.browsers).get(name).filter(|c| c.alive()).cloned()
+    }
+
+    /// Whether a connection for `name` ended within `RECONNECT_GRACE_MS` and none has replaced it yet: its extension is
+    /// most likely reconnecting. Calls for it answer `unavailable` meanwhile; they must not fall through to the desktop
+    /// backend's view of the person's own window.
+    pub fn recently_detached(&self, name: &str) -> bool {
+        let now = self.clock.monotonic_ms();
+        lock(&self.shared.gone).get(name).is_some_and(|g| now.saturating_sub(g.detached) < RECONNECT_GRACE_MS)
+            && lock(&self.shared.browsers).get(name).is_none_or(|c| !c.alive())
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -452,7 +562,7 @@ impl BrowserBridge {
     /// anything else, so it cannot shadow a desktop app that is not a browser.
     fn connection(&self, stream: Stream) {
         let _ = stream.set_nonblocking(false);
-        let Ok(writer) = stream.try_clone() else { return };
+        let (Ok(writer), Ok(shutdown)) = (stream.try_clone(), stream.try_clone()) else { return };
         let mut reader = BufReader::new(stream);
         let mut first = String::new();
         if reader.read_line(&mut first).unwrap_or(0) == 0 { return; }
@@ -468,7 +578,8 @@ impl BrowserBridge {
         let pings = hello.get("ping").and_then(Value::as_u64).is_some_and(|v| v >= 1);
         let conn = Arc::new(Conn {
             name: name.to_string(),
-            writer: Mutex::new(writer),
+            out: spawn_writer(writer),
+            shutdown,
             pending: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
             sinks: Mutex::new(vec![]),
@@ -482,12 +593,12 @@ impl BrowserBridge {
             clock: Arc::clone(&self.clock),
         });
         // a newer connection replaces an older one for the same browser
-        if let Some(old) = lock(&self.shared.browsers).insert(name.to_string(), Arc::clone(&conn)) {
-            old.close();
-        }
+        // (the lock is let go before the old connection is closed: closing must never wait with every browser's lookup held)
+        let old = lock(&self.shared.browsers).insert(name.to_string(), Arc::clone(&conn));
+        if let Some(old) = old { old.close(); }
         lock(&self.shared.gone).remove(name);
         // `ping: 1` tells the extension the daemon answers its pings, so its watchdog may act on silence
-        let _ = writeln!(lock(&conn.writer), "{}", json!({"type": "ready", "ping": 1}));
+        conn.send_line(format!("{}\n", json!({"type": "ready", "ping": 1})));
         if pings {
             let c = Arc::clone(&conn);
             let tick = Duration::from_millis((self.timing.ping_every_ms / 4).clamp(5, 250));
@@ -504,8 +615,7 @@ impl BrowserBridge {
         let mut map = lock(&self.shared.browsers);
         if map.get(name).is_some_and(|c| Arc::ptr_eq(c, &conn)) {
             map.remove(name);
-            let heard = self.clock.monotonic_ms().saturating_sub(conn.heard_ago_ms());
-            lock(&self.shared.gone).insert(name.to_string(), heard);
+            lock(&self.shared.gone).insert(name.to_string(), Gone { heard: conn.last_heard_ms(), detached: self.clock.monotonic_ms() });
         }
     }
 }

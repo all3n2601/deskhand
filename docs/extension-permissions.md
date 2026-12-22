@@ -13,6 +13,7 @@ Tool names below (`read_tree`, `browser_read`, `browser_page_errors`, and so on)
 | `tabs` | yes | yes | `listTabs()`, `openForAgent()`, `closeCreated()`, `settle()`, `landed()`, `screenshot()`, `tabCommand()`, `debugTab()`, `complete()`, `credentials()`, and tab event listeners in `extension/background.js` |
 | `storage` | yes | no | `debuggerOn()`, `storage.onChanged` listener, and `setAccessLevel()` in `extension/background.js`; `show()` and toggle click handler in `extension/options.js` |
 | `debugger` | yes | no | `wireDebugger()`, `attach()`, `detach()`, `trustedKey()`, `uploadFiles()`, `debugCommand()`, `onDebugEvent()`, and startup orphan-detach in `extension/background.js` |
+| `alarms` | yes | no | `api.alarms.create` and `api.alarms.onAlarm` (keepalive alarm) at the top level of `extension/background.js` |
 | `<all_urls>` (`host_permissions`) | yes | yes | `api.scripting.executeScript` in `inPage()` and `api.tabs.captureVisibleTab` in `screenshot()` in `extension/background.js` |
 
 Every permission declared in both manifests is referenced and used by the extension code above. No declared permission is dead or unused.
@@ -88,7 +89,19 @@ Other browser APIs used without an additional manifest permission:
 - **What happens without it:** Trusted key presses (`browser_press_key` falls back to synthetic `KeyboardEvent`s), `browser_handle_dialog`, `browser_page_errors`, and `browser_upload_file` cannot function in Chrome (they return `permission_denied` when the options switch is off, or `unsupported` on Firefox).
 - **What never leaves the machine:** Chrome delivers request and response headers (which can carry `Cookie` and `Set-Cookie`) and, for some requests, posted form data inside the `Network` debugger events; `onDebugEvent()` ignores those fields and never stores or forwards them, and the extension never requests response bodies or cookies (no `Network.getResponseBody`, `Network.getCookies`, or similar command). `noQuery()` and `scrub()` strip query strings, URL fragments, and embedded credentials from recorded URLs and error text, keeping at most 50 recent error entries in memory per tab (cleared on navigation to a new document, `about:blank`, `revert`, release, or disconnect).
 
-### 6. `<all_urls>` (`host_permissions`, Chrome & Firefox)
+### 6. `alarms` (Chrome only)
+
+- **Why:** A Manifest V3 service worker is stopped by Chrome when it is idle, which closes the native-messaging port to the daemon; nothing would reconnect until some other event happened to wake the worker. A repeating alarm wakes the stopped worker so it can reconnect. Chrome shows no install warning for `alarms`.
+- **Code that uses it:**
+  - `extension/background.js`:
+    - Top-level `api.alarms.create("deskhand-keepalive", { periodInMinutes: 0.5 })` (about every 30 s, the shortest period Chrome allows from version 120, hence `minimum_chrome_version` 120) registers the alarm, if it does not exist yet.
+    - Top-level `api.alarms.onAlarm.addListener(...)` calls `connect()` when the port is gone. The listener is added at the top level so Chrome can deliver the alarm to a worker that was just started.
+  - The code feature-detects `api.alarms`, so a browser without it keeps working without the keepalive.
+- **Why Firefox does not declare it:** Firefox's background is an event page that is not stopped in the same way, and its manifest does not ask for `alarms`.
+- **What happens without it:** Chrome can leave the extension disconnected after its worker is stopped until a tab event or the user wakes it again; deskhand tools then report the browser as unavailable.
+- **What never leaves the machine:** The alarm carries a fixed name and no data. It reads no page, tab, or URL, and nothing is stored or sent anywhere.
+
+### 7. `<all_urls>` (`host_permissions`, Chrome & Firefox)
 
 - **Code that uses it:**
   - `extension/background.js`:

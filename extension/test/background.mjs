@@ -64,7 +64,7 @@ function makeBrowser(opts = {}) {
     runtime: { id: "fakeextid", connectNative: () => makePort(), getManifest: () => ({ version: "0.1.0" }), getURL: (p) => "chrome-extension://fakeextid/" + p, lastError: null, onMessage: { addListener: (f) => b.runtimeListeners.push(f) } },
     tabs: {
       query: async () => [...tabs.values()],
-      get: async (id) => { if (!tabs.has(id)) throw new Error("No tab with id: " + id); return { ...tabs.get(id) }; },
+      get: async (id) => { if (b.getDelay) await new Promise((r) => realSetTimeout(r, b.getDelay)); if (!tabs.has(id)) throw new Error("No tab with id: " + id); return { ...tabs.get(id) }; },
       create: async ({ url, active, windowId }) => { const id = b.add({ url: "", active: !!active, status: "loading", pendingUrl: url, windowId: windowId ?? 1 }); if (active) for (const t of tabs.values()) if (t.windowId === (windowId ?? 1)) t.active = t.id === id; land(id, url); return { ...tabs.get(id) }; },
       update: async (id, props) => {
         if (!tabs.has(id)) throw new Error("No tab with id: " + id);
@@ -116,7 +116,9 @@ function makeBrowser(opts = {}) {
   b.png = Buffer.from("PNGBYTES").toString("base64");
   // timers run 50x faster so the 8 s load limit is a fraction of a second
   const fast = (f, ms, ...a) => { b.delays.push(ms); return setTimeout(f, Math.max(1, Math.floor((ms ?? 0) / 50)), ...a); };
-  if (opts.alarms) chrome.alarms = { create: (name, info) => b.alarms.set(name, info), onAlarm: { addListener: (f) => b.alarmListeners.push(f) } };
+  b.alarmCreates = 0;
+  if (opts.alarms) chrome.alarms = { create: async (name, info) => { b.alarmCreates++; b.alarms.set(name, info); }, get: async (name) => b.alarms.get(name), onAlarm: { addListener: (f) => b.alarmListeners.push(f) } };
+  if (opts.alarms && opts.alarmsBefore) b.alarms.set("deskhand-keepalive", opts.alarmsBefore);
   b.hostMissing = !!opts.hostMissing;
   b.fireAlarm = (name) => b.alarmListeners.forEach((f) => f({ name }));
   b.port = () => ports[ports.length - 1];
@@ -131,6 +133,7 @@ function makeBrowser(opts = {}) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const until = async (ok, ms = 3000) => { for (let t = 0; t < ms && !ok(); t += 5) await sleep(5); return ok(); };
 let n = 0;
 async function ask(b, msg) {
   const id = ++n;
@@ -622,6 +625,28 @@ async function ask(b, msg) {
   check("only a web page is ever asked about", (await ask(b, { cmd: "credentials", tab, els: ["3"], expect_url: "file:///etc/hosts" })).err === "not_found");
   b.tabs.get(tab).url = url;
 
+  // the person answers; while the tab is looked up the daemon goes away and a new session connects. The tab was let go with the
+  // old one (it is the person's again), so the new session has no claim on it: nothing is typed into it.
+  filledWith = null;
+  const first = b.port();
+  first.deliver({ type: "ready" });
+  ({ ticket, w } = await open());
+  b.getDelay = 60;
+  const answered = send({ type: "deskhand-prompt-answer", id: idOf(w), approved: true, values: { 3: "ada", 5: SECRET } }, page(w));
+  await sleep(10);
+  first.drop();
+  check("the old port is gone and a new one opens", await until(() => b.ports.length === 2));
+  await answered;
+  await sleep(150);
+  b.getDelay = 0;
+  check("an answer that arrives across a disconnect and reconnect is never filled into the tab", filledWith === null, JSON.stringify(filledWith));
+  check("and the value is in no message sent to the daemon, on either port", !JSON.stringify(b.sent).includes(SECRET));
+  // the same answer with no reconnect is filled, as ever (the check is not what stops everything)
+  b.port().deliver({ type: "ready" });
+  ({ ticket, w } = await open());
+  await send({ type: "deskhand-prompt-answer", id: idOf(w), approved: true, values: { 3: "ada", 5: SECRET } }, page(w));
+  check("the same answer on the connection the request came in on is filled", (await settled(ticket)).ok?.outcome === "filled" && filledWith?.length === 2);
+
   ({ ticket, w } = await open());
   for (const f of b.listeners.disconnect) f();
   check("when the daemon goes away nobody is left waiting at a window for it", b.log.windowsRemoved.includes(w.id));
@@ -629,7 +654,6 @@ async function ask(b, msg) {
 
 // ---- R6.6: keepalive, watchdog, reconnect and backoff ----
 // The fake runs timers 50x faster: a 5 s ping is 100 ms here, a 1 s backoff 20 ms.
-const until = async (ok, ms = 3000) => { for (let t = 0; t < ms && !ok(); t += 5) await sleep(5); return ok(); };
 const hellos = (b) => b.sent.filter((m) => m.type === "hello");
 {
   // no alarms API (Firefox's event page without the permission): it connects as before and says it answers pings
@@ -641,8 +665,11 @@ const hellos = (b) => b.sent.filter((m) => m.type === "hello");
 {
   // with alarms: one keepalive alarm at the shortest period the browser allows
   const b = makeBrowser({ alarms: true });
+  await sleep(10); // the alarm is looked for, then created
   check("a keepalive alarm is set at the shortest legal period (30 s)", b.alarms.get("deskhand-keepalive")?.periodInMinutes === 0.5 && b.alarmListeners.length === 1, JSON.stringify([...b.alarms]));
   b.fireAlarm("deskhand-keepalive");
+  await sleep(10);
+  check("the alarm is looked for first and created once", b.alarmCreates === 1, String(b.alarmCreates));
   check("an alarm while connected opens nothing new", b.ports.length === 1);
   b.fireAlarm("someone-elses-alarm");
   check("another alarm is not ours", b.ports.length === 1);
@@ -654,6 +681,40 @@ const hellos = (b) => b.sent.filter((m) => m.type === "hello");
   check("the alarm reconnects without waiting for the backoff", b.ports.length === 2 && hellos(b).length === 2);
   await sleep(60);
   check("and the pending backoff attempt does not open a second port", b.ports.length === 2);
+}
+{
+  // the alarm is already there (the worker restarted): it is not created again, which would restart its period
+  const b = makeBrowser({ alarms: true, alarmsBefore: { name: "deskhand-keepalive", periodInMinutes: 0.5 } });
+  await sleep(20);
+  check("an existing keepalive alarm is left as it is", b.alarmCreates === 0 && b.alarmListeners.length === 1, String(b.alarmCreates));
+  const c = makeBrowser({ alarms: true, alarmsBefore: { name: "deskhand-keepalive", periodInMinutes: 5 } });
+  await sleep(20);
+  check("one with another period is replaced", c.alarmCreates === 1 && c.alarms.get("deskhand-keepalive").periodInMinutes === 0.5);
+}
+{
+  // a port that closed under us does not make the worker throw
+  const b = makeBrowser();
+  const p = b.port();
+  p.disconnected = true; // the browser closed it; its onDisconnect has not run yet
+  let threw = false;
+  try { p.deliver({ type: "ping" }); } catch (_) { threw = true; }
+  check("a ping on a port that has closed is not an uncaught error, and the port is let go", !threw && await until(() => b.ports.length === 2));
+}
+{
+  // a hello that cannot be sent (the port closed at once) is let go and tried again, not thrown
+  const b = makeBrowser({ hostMissing: true });
+  check("a host that is gone as soon as it is opened only makes the worker try again", await until(() => b.ports.length >= 2 && b.delays.includes(1000)));
+  b.hostMissing = false;
+}
+{
+  // `ping` must be a number to count: a daemon does not say it with a string or a boolean
+  for (const bad of ["1", true, [1], 0, -1, null]) {
+    const b = makeBrowser();
+    const p = b.port();
+    p.deliver({ type: "ready", ping: bad });
+    await sleep(250);
+    check(`ready with ping ${JSON.stringify(bad)} does not start the watchdog`, !p.sent.some((m) => m.type === "ping") && !p.disconnected && b.ports.length === 1);
+  }
 }
 {
   // a daemon that says it answers pings, then goes quiet with the port still open
@@ -717,11 +778,21 @@ const hellos = (b) => b.sent.filter((m) => m.type === "hello");
   const reconnects = () => b.delays.filter((d) => d >= 1000 && d <= 30000 && d !== 5000 && d !== 1500);
   check("reconnect attempts back off 1 s, 2 s, 4 s, 8 s ...", JSON.stringify(reconnects().slice(0, 4)) === "[1000,2000,4000,8000]", JSON.stringify(reconnects()));
   await until(() => b.ports.length >= 6 && !b.port().disconnected, 5000);
-  b.port().deliver({ type: "ready", ping: 1 });
-  const before = reconnects().length;
+  // a connection that is taken from us at once (another profile of this browser connecting, which replaces ours at the daemon)
+  // does not reset the backoff, or two profiles would take it back from each other every second
+  b.port().deliver({ type: "ready" });
+  let before = reconnects().length;
   b.port().drop();
   await sleep(5);
-  check("a connection that worked resets the backoff: the next attempt is after 1 s again", reconnects()[before] === 1000, JSON.stringify(reconnects()));
+  const next = reconnects()[before];
+  check("a connection that did not stay up does not reset the backoff", next > 1000, JSON.stringify(reconnects()));
+  await until(() => b.ports.length >= 7 && !b.port().disconnected, 5000);
+  b.port().deliver({ type: "ready" });
+  await sleep(450); // 20 s at 50x speed is 400 ms
+  before = reconnects().length;
+  b.port().drop();
+  await sleep(5);
+  check("one that stayed up for 20 s does: the next attempt is after 1 s again", reconnects()[before] === 1000, JSON.stringify(reconnects()));
   // the cap
   const c = makeBrowser({ hostMissing: true });
   await until(() => c.delays.includes(30000), 8000);

@@ -1,7 +1,7 @@
 //! R6.6: the daemon pings an extension that says it answers pings, fails calls at once when it stops answering,
 //! and says so in `doctor`. Over a real bridge socket, against a scripted stand-in for the extension.
-use deskhand_browser::{BrowserBridge, BrowserPlatform, Health, SitePolicy, Timing};
-use deskhand_core::{BrowserOp, CapResult, Capability, Engine, ErrorCode, ManualClock, Platform, Policy, TabOwner};
+use deskhand_browser::{bridge::RECONNECT_GRACE_MS, BrowserBridge, BrowserPlatform, Composite, Health, SitePolicy, Timing};
+use deskhand_core::{Action, BrowserOp, CapResult, Capability, Engine, ErrorCode, ManualClock, Node, Platform, Policy, TabOwner};
 use deskhand_rpc::Stream;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -49,6 +49,8 @@ struct Ext {
     pings: AtomicUsize,
     /// Commands (not pings) it was sent while frozen.
     sent_while_frozen: AtomicUsize,
+    /// Pings it was sent while frozen (it did not answer them).
+    pings_while_frozen: AtomicUsize,
     ready_ping: AtomicBool,
 }
 
@@ -68,7 +70,7 @@ fn extension(rig: &Rig, pings: bool) -> (Stream, Arc<Ext>) {
             let v: Value = serde_json::from_str(&line).unwrap();
             if v["type"] == "ready" { e.ready_ping.store(v["ping"] == 1, Ordering::SeqCst); continue; }
             if e.frozen.load(Ordering::SeqCst) {
-                if v["type"] != "ping" { e.sent_while_frozen.fetch_add(1, Ordering::SeqCst); }
+                if v["type"] != "ping" { e.sent_while_frozen.fetch_add(1, Ordering::SeqCst); } else { e.pings_while_frozen.fetch_add(1, Ordering::SeqCst); }
                 continue;
             }
             let out = if v["type"] == "ping" {
@@ -255,7 +257,7 @@ fn with_the_default_limits_silence_is_judged_by_the_clock_not_by_waiting() {
     ext.frozen.store(true, Ordering::SeqCst);
     clock.advance(2_000); // at 3 s the next ping goes out and is not answered
     let sent = ext.sent_while_frozen.load(Ordering::SeqCst);
-    std::thread::sleep(Duration::from_millis(600)); // a few probe ticks
+    wait_for("the unanswered ping to go out", Duration::from_secs(3), || ext.pings_while_frozen.load(Ordering::SeqCst) >= 1);
     clock.advance(5_999);
     assert_eq!(conn.health(), Health::Answering, "not yet: the ping has waited 5.999 s");
     clock.advance(1);
@@ -265,10 +267,212 @@ fn with_the_default_limits_silence_is_judged_by_the_clock_not_by_waiting() {
     assert_eq!(conn.call(json!({"cmd": "tabs"})).unwrap_err(), ErrorCode::Unavailable);
     assert!(t0.elapsed() < Duration::from_millis(50));
     assert_eq!(ext.sent_while_frozen.load(Ordering::SeqCst), sent);
-    assert!(conn.unavailable_detail().unwrap().contains("has not answered for 8.0 s"));
+    let p = rig.platform();
+    assert_eq!(p.tree("Chrome").unwrap_err(), ErrorCode::Unavailable);
+    let why = p.unavailable_detail("Chrome").unwrap();
+    assert!(why.contains("has not answered for 8.0 s") && why.contains("Nothing was sent"), "{why}");
     // it answers again: the next ping (2 s after the last) gets a pong, and that is enough
     ext.frozen.store(false, Ordering::SeqCst);
     clock.advance(2_000);
     wait_for("answering again", Duration::from_secs(3), || conn.health() == Health::Answering);
-    assert_eq!(conn.unavailable_detail(), None);
+    assert!(p.tree("Chrome").is_ok());
+    assert_eq!(p.unavailable_detail("Chrome"), None);
+}
+
+// ---- what an `unavailable` says about whether anything was sent ----
+
+#[test]
+fn a_call_woken_after_it_was_sent_does_not_say_nothing_was_sent() {
+    let rig = Rig::new("woken");
+    let (_w, ext) = extension(&rig, true);
+    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    wait_for("answering", Duration::from_secs(3), || ext.pings.load(Ordering::SeqCst) >= 1);
+    let p = rig.platform();
+    ext.frozen.store(true, Ordering::SeqCst);
+
+    // the extension has not been judged silent yet, so this call is sent; it is woken when silence is established
+    assert_eq!(p.tree("Chrome").unwrap_err(), ErrorCode::Unavailable);
+    assert!(ext.sent_while_frozen.load(Ordering::SeqCst) >= 1, "the call went out");
+    let why = p.unavailable_detail("Chrome").unwrap();
+    assert!(why.contains("already sent") && why.contains("may still complete") && !why.contains("Nothing was sent"), "{why}");
+
+    // the next one is refused before anything is sent, and says so
+    assert_eq!(p.tree("Chrome").unwrap_err(), ErrorCode::Unavailable);
+    let why = p.unavailable_detail("Chrome").unwrap();
+    assert!(why.contains("Nothing was sent") && !why.contains("already sent"), "{why}");
+    // the note is taken once
+    assert_eq!(p.unavailable_detail("Chrome"), None);
+}
+
+#[test]
+fn a_connection_that_closes_under_a_call_claims_nothing_either_way() {
+    let rig = Rig::new("closes");
+    let (w, ext) = extension(&rig, true);
+    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    wait_for("answering", Duration::from_secs(3), || ext.pings.load(Ordering::SeqCst) >= 1);
+    ext.frozen.store(true, Ordering::SeqCst);
+    let p = rig.platform();
+    let call = std::thread::spawn(move || { let r = p.tree("Chrome"); (r.unwrap_err(), p.unavailable_detail("Chrome")) });
+    wait_for("the call to be sent", Duration::from_secs(3), || ext.sent_while_frozen.load(Ordering::SeqCst) >= 1);
+    w.shutdown(std::net::Shutdown::Both).unwrap(); // the host goes away with the call in flight
+    let (code, why) = call.join().unwrap();
+    assert_eq!(code, ErrorCode::Unavailable);
+    assert_eq!(why, None, "what became of the command is not known: neither claim is made");
+}
+
+/// A stand-in for the browser's other side of the daemon: stands for a host that does what a stalled one does.
+fn silent_host(rig: &Rig) -> Stream {
+    let s = Stream::connect(&rig.path).unwrap();
+    writeln!(&s, "{}", json!({"type": "hello", "browser": "chrome"})).unwrap();
+    s
+}
+
+/// Run `f` on a thread and give it `limit`: a bridge that deadlocks fails the test instead of hanging it.
+fn within<T: Send + 'static>(what: &str, limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let _ = tx.send(f()); });
+    rx.recv_timeout(limit).unwrap_or_else(|_| panic!("{what}: not within {limit:?}"))
+}
+
+/// A command too big for the socket's buffer: written to a host that is not reading, it blocks the write.
+fn big() -> Value { json!({"cmd": "type", "text": "x".repeat(8 << 20)}) }
+
+#[test]
+fn a_host_that_stops_reading_does_not_stop_the_daemon_reading_it() {
+    let rig = Rig::new("stall-read");
+    let host = silent_host(&rig); // never reads: not the daemon's `ready`, not a command
+    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    let conn = rig.bridge.get("Chrome").unwrap();
+    let c = Arc::clone(&conn);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let _ = tx.send(c.call(big())); });
+    std::thread::sleep(Duration::from_millis(200)); // the write is now stuck behind the host's full buffer
+
+    // the host asks whether the daemon is there, then answers the command (the call has id 1): the daemon must still be
+    // reading, and the pong it owes must not make it wait on the write that is stuck
+    writeln!(&host, "{}", json!({"type": "ping"})).unwrap();
+    writeln!(&host, "{}", json!({"id": 1, "ok": "done"})).unwrap();
+    let r = rx.recv_timeout(Duration::from_secs(3)).expect("the answer was not read");
+    assert_eq!(r.unwrap(), json!("done"));
+}
+
+#[test]
+fn a_host_that_stops_reading_does_not_hold_up_the_bridge_or_its_replacement() {
+    let rig = Rig::new("stall-replace");
+    let _host = silent_host(&rig);
+    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    let old = rig.bridge.get("Chrome").unwrap();
+    let c = Arc::clone(&old);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let _ = tx.send(c.call(big())); });
+    std::thread::sleep(Duration::from_millis(200)); // the write is stuck
+
+    // the bridge answers lookups while a write is stuck ...
+    let b = rig.bridge.clone();
+    within("looking a browser up", Duration::from_secs(3), move || { let _ = (b.get("Chrome"), b.names(), b.status()); });
+    // ... and the extension's next connection replaces the stalled one at once
+    let t0 = Instant::now();
+    let (_w2, e2) = extension(&rig, true);
+    let b = rig.bridge.clone();
+    within("replacing the stalled connection", Duration::from_secs(5), move || {
+        let t0 = Instant::now();
+        while b.get("Chrome").is_none_or(|c| Arc::ptr_eq(&c, &old)) {
+            assert!(t0.elapsed() < Duration::from_secs(4));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!old.alive());
+    });
+    // the call that was stuck behind it is let go, and the new connection works
+    assert_eq!(rx.recv_timeout(Duration::from_secs(3)).expect("the stuck call was not woken").unwrap_err(), ErrorCode::Unavailable);
+    wait_for("the new connection answering", Duration::from_secs(3), || e2.pings.load(Ordering::SeqCst) >= 1);
+    assert!(rig.platform().tree("Chrome").is_ok());
+    eprintln!("replaced a stalled connection in {:?}", t0.elapsed());
+}
+
+// ---- the gap between a browser's connections ----
+
+/// The desktop backend: counts what reaches it. `tree` answers with the person's own window; a capability fails
+/// `unavailable` (so a caller can tell whose failure it saw).
+struct Desktop(Arc<AtomicUsize>);
+
+impl Platform for Desktop {
+    fn tree(&self, _app: &str) -> Result<Node, ErrorCode> { self.0.fetch_add(1, Ordering::SeqCst); Ok(Node::new("", "AXApplication")) }
+    fn act(&self, _app: &str, _a: &Action) -> Result<deskhand_core::Outcome, ErrorCode> { self.0.fetch_add(1, Ordering::SeqCst); Err(ErrorCode::Unsupported) }
+    fn capability(&self, _req: &Capability) -> Result<CapResult, ErrorCode> { self.0.fetch_add(1, Ordering::SeqCst); Err(ErrorCode::Unavailable) }
+}
+
+fn composite(rig: &Rig) -> (Composite<Desktop>, Arc<AtomicUsize>) {
+    let reached = Arc::new(AtomicUsize::new(0));
+    (Composite { inner: Desktop(Arc::clone(&reached)), browser: rig.platform() }, reached)
+}
+
+#[test]
+fn while_a_browser_reconnects_its_name_stays_with_the_bridge() {
+    let clock = ManualClock::new(1_000);
+    let rig = Rig::with("gap", BrowserBridge::new(SitePolicy::allow_all()).with_clock(Arc::new(clock.clone())));
+    let (w, _ext) = extension(&rig, true);
+    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    let (c, desktop) = composite(&rig);
+    assert!(c.tree("Chrome").is_ok());
+    assert_eq!(desktop.load(Ordering::SeqCst), 0, "served by the extension");
+
+    // the connection goes away (the worker was stopped, the host exited): the extension has not come back yet
+    w.shutdown(std::net::Shutdown::Both).unwrap();
+    wait_for("detached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_none());
+    assert!(c.browser.handles("Chrome"));
+    assert_eq!(c.tree("Chrome").unwrap_err(), ErrorCode::Unavailable);
+    assert_eq!(c.act("Chrome", &Action::Key("Return".into())).unwrap_err(), ErrorCode::Unavailable);
+    assert!(!c.pixels_allowed("Chrome"), "no picture of the person's window either");
+    assert_eq!(desktop.load(Ordering::SeqCst), 0, "the person's own browser window was not read or acted on");
+    // the agent is told why
+    let mut e = Engine::new(composite(&rig).0, Policy::deny(vec![]));
+    assert_eq!(e.tree("Chrome").unwrap_err(), ErrorCode::Unavailable);
+    let why = e.take_detail().unwrap();
+    assert!(why.contains("reconnects by itself") && why.contains("Nothing was sent"), "{why}");
+    // a browser that never attached is still the desktop backend's
+    assert!(c.tree("Firefox").is_ok());
+    assert_eq!(desktop.load(Ordering::SeqCst), 1);
+
+    // it reconnects: served by the extension again
+    let (_w2, _e2) = extension(&rig, true);
+    wait_for("attached again", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    assert!(c.tree("Chrome").is_ok());
+    assert_eq!(desktop.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_browser_that_does_not_come_back_is_the_desktop_backends_again_after_the_grace() {
+    let clock = ManualClock::new(1_000);
+    let rig = Rig::with("grace", BrowserBridge::new(SitePolicy::allow_all()).with_clock(Arc::new(clock.clone())));
+    let (w, _ext) = extension(&rig, true);
+    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    w.shutdown(std::net::Shutdown::Both).unwrap();
+    wait_for("detached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_none());
+    let (c, desktop) = composite(&rig);
+    clock.advance(RECONNECT_GRACE_MS - 1);
+    assert_eq!(c.tree("Chrome").unwrap_err(), ErrorCode::Unavailable);
+    clock.advance(1);
+    assert!(c.tree("Chrome").is_ok(), "the person quit the browser: its window is the desktop's, as before");
+    assert_eq!(desktop.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn an_unavailable_from_the_desktop_backend_never_gets_the_browsers_detail() {
+    let rig = Rig::new("not-browser");
+    let (_w, ext) = extension(&rig, true);
+    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    wait_for("answering", Duration::from_secs(3), || ext.pings.load(Ordering::SeqCst) >= 1);
+    ext.frozen.store(true, Ordering::SeqCst);
+    let conn = rig.bridge.get("Chrome").unwrap();
+    wait_for("silent", Duration::from_secs(3), || matches!(conn.health(), Health::Silent { .. }));
+
+    let (c, desktop) = composite(&rig);
+    let mut e = Engine::new(c, Policy::deny(vec![]));
+    // routed to the extension: explained
+    assert_eq!(e.capability(&Capability::Browser { app: "Chrome".into(), op: BrowserOp::Tabs }).unwrap_err(), ErrorCode::Unavailable);
+    assert!(e.take_detail().unwrap().contains("Nothing was sent"));
+    // routed to the desktop backend (not a browser operation) for the same app, and failing `unavailable` there: not the extension's doing
+    assert_eq!(e.capability(&Capability::Windows { app: "Chrome".into() }).unwrap_err(), ErrorCode::Unavailable);
+    assert_eq!(desktop.load(Ordering::SeqCst), 1, "it went to the desktop backend");
+    assert_eq!(e.take_detail(), None);
 }
