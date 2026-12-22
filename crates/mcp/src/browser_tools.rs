@@ -277,7 +277,7 @@ fn why(code: ErrorCode, app: Option<&str>) -> String {
         ErrorCode::Conflict => "another session showed one of its tabs in the shared agent window while this one was photographed, so the picture cannot be vouched for: try again; or a dialog is open (browser_dialog, then browser_handle_dialog), or the page changed the button Enter would press, or Tab did not move focus",
         ErrorCode::PermissionDenied => "the extension's debugger switch is off. The person turns it on in the extension's options page (off by default); you cannot",
         ErrorCode::RiskyBlocked => "the control Enter would press, or the question the dialog asks, is labelled Send, Delete, Buy, Pay ... Nothing was done. Press the control with press (it is asked about like any press), or ask the person",
-        ErrorCode::Unavailable => "the browser did not answer: is the deskhand extension installed and the browser open? (`doctor` says if one is attached)",
+        ErrorCode::Unavailable => "the browser did not answer: is the deskhand extension installed and the browser open? An extension that was attached and stopped answering reconnects by itself: try again in a few seconds (`doctor` says if one is attached and when it was last heard from)",
         _ => return explain(code, app),
     };
     format!("error: {code}: {hint}")

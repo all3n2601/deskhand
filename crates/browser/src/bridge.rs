@@ -1,8 +1,9 @@
 //! The daemon's end of the bridge: a socket that browser hosts connect to, and a per-browser
 //! connection that turns "ask the extension" into a blocking call with a timeout.
+use crate::liveness::{ago, Health, Liveness, Timing};
 use crate::site::SitePolicy;
 use crate::upload::UploadPolicy;
-use deskhand_core::{ErrorCode, Event, EventKind, EventSink, Subscription, TabOwner};
+use deskhand_core::{Clock, ErrorCode, Event, EventKind, EventSink, Subscription, SystemClock, TabOwner};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -75,16 +76,60 @@ pub struct Conn {
     sites: SitePolicy,
     uploads: UploadPolicy,
     agent: Mutex<HashMap<String, Agent>>,
+    /// R6.6: whether the extension still answers pings, and when it was last heard from.
+    live: Mutex<Liveness>,
+    clock: SharedClock,
 }
+
+/// The clock liveness is judged by: the system's monotonic clock, or a hand-moved one in tests.
+pub type SharedClock = Arc<dyn Clock + Send + Sync>;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|p| p.into_inner()) }
 
 impl Conn {
     pub fn alive(&self) -> bool { self.alive.load(Ordering::SeqCst) }
 
+    fn now(&self) -> u64 { self.clock.monotonic_ms() }
+
+    /// R6.6: whether the extension answers pings right now (`Unprobed` for one that predates them).
+    pub fn health(&self) -> Health { lock(&self.live).health(self.now()) }
+
+    /// How long ago anything was heard from the extension, in milliseconds.
+    pub fn heard_ago_ms(&self) -> u64 { lock(&self.live).heard_ago_ms(self.now()) }
+
+    /// How many pings the extension has answered on this connection.
+    pub fn pongs(&self) -> u64 { lock(&self.live).pongs() }
+
+    /// What to tell an agent whose call failed `unavailable` because the extension stopped answering, if that is why.
+    pub fn unavailable_detail(&self) -> Option<String> {
+        match self.health() {
+            Health::Silent { for_ms } => Some(format!(
+                "the deskhand extension in {} has not answered for {}; it reconnects by itself, usually within 30 s, so try again shortly. Nothing was sent. `doctor` shows when it was last heard from",
+                self.name, ago(for_ms)
+            )),
+            _ => None,
+        }
+    }
+
+    /// One probe step: send a ping if one is due, and wake every waiting call once the extension has gone silent
+    /// (so they say `unavailable` now rather than at the end of `CALL_TIMEOUT`). Returns false once the connection is closed.
+    pub fn probe(&self) -> bool {
+        if !self.alive() { return false; }
+        let now = self.now();
+        let (due, silent) = { let l = lock(&self.live); (l.ping_due(now), l.silent(now)) };
+        if silent { lock(&self.pending).clear(); }
+        if due {
+            lock(&self.live).pinged(now);
+            if lock(&self.writer).write_all(format!("{}\n", json!({"type": "ping"})).as_bytes()).is_err() { return false; }
+        }
+        true
+    }
+
     /// Send a command and wait for its answer. `cmd` is an object; the request id is added here.
     pub fn call(&self, mut cmd: Value) -> Result<Value, ErrorCode> {
         if !self.alive() { return Err(ErrorCode::Unavailable); }
+        // R6.6: an extension that stopped answering pings is not sent anything: the call would only wait out the timeout
+        if lock(&self.live).silent(self.now()) { return Err(ErrorCode::Unavailable); }
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         cmd["id"] = json!(id);
         let (tx, rx) = channel();
@@ -235,6 +280,17 @@ impl Conn {
     }
 
     fn handle(&self, msg: Value) {
+        let now = self.now();
+        match msg.get("type").and_then(Value::as_str) {
+            Some("pong") => return lock(&self.live).pong(now),
+            Some("ping") => {
+                // the extension's own watchdog asks whether the daemon is there
+                lock(&self.live).heard(now);
+                let _ = lock(&self.writer).write_all(format!("{}\n", json!({"type": "pong"})).as_bytes());
+                return;
+            }
+            _ => lock(&self.live).heard(now),
+        }
         if let Some(id) = msg.get("id").and_then(Value::as_u64) {
             if let Some(tx) = lock(&self.pending).remove(&id) {
                 let r = match msg.get("err").and_then(Value::as_str) {
@@ -289,19 +345,72 @@ impl Conn {
 #[derive(Default)]
 struct Shared {
     browsers: Mutex<HashMap<String, Arc<Conn>>>,
+    /// Browsers that were attached and are not now: when (monotonic ms) each was last heard from. For `doctor`.
+    gone: Mutex<HashMap<String, u64>>,
 }
 
 /// All browsers currently attached to this daemon. Cheap to clone.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct BrowserBridge {
     shared: Arc<Shared>,
     sites: SitePolicy,
     uploads: UploadPolicy,
+    timing: Timing,
+    clock: SharedClock,
+}
+
+impl Default for BrowserBridge {
+    fn default() -> Self { Self::new(SitePolicy::default()) }
+}
+
+/// What `doctor` says about one browser (R6.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserStatus {
+    pub name: String,
+    /// Attached now; else it was, and went away.
+    pub attached: bool,
+    pub heard_ago_ms: u64,
+    /// `Unprobed` for a browser that is not attached.
+    pub health: Health,
+}
+
+impl BrowserStatus {
+    /// One line for `doctor`.
+    pub fn line(&self) -> String {
+        let heard = format!("last heard from {} ago", ago(self.heard_ago_ms));
+        match (self.attached, self.health) {
+            (false, _) => format!("{} detached, {heard}; its extension reconnects by itself while this daemon runs", self.name),
+            (true, Health::Answering) => format!("{} attached, {heard}, answers pings", self.name),
+            (true, Health::Unprobed) => format!("{} attached, {heard}; its extension predates pings (update it to get the health check)", self.name),
+            (true, Health::Silent { .. }) => format!("{} attached but not answering pings, {heard}: the extension is reconnecting; calls fail at once until it is back", self.name),
+        }
+    }
 }
 
 impl BrowserBridge {
     /// A bridge that lets agents see and act only on pages `sites` allows. `Default` allows none.
-    pub fn new(sites: SitePolicy) -> Self { Self { shared: Arc::default(), sites, uploads: UploadPolicy::default() } }
+    pub fn new(sites: SitePolicy) -> Self {
+        Self { shared: Arc::default(), sites, uploads: UploadPolicy::default(), timing: Timing::default(), clock: Arc::new(SystemClock) }
+    }
+
+    /// How often extensions are pinged and when one that does not answer is called silent (R6.6). Tests shorten it.
+    pub fn with_timing(mut self, timing: Timing) -> Self { self.timing = timing; self }
+
+    /// The clock liveness is judged by (tests move one by hand).
+    pub fn with_clock(mut self, clock: SharedClock) -> Self { self.clock = clock; self }
+
+    /// Every browser attached now, then every one that was and went away, by name.
+    pub fn status(&self) -> Vec<BrowserStatus> {
+        let now = self.clock.monotonic_ms();
+        let mut v: Vec<BrowserStatus> = lock(&self.shared.browsers).values().filter(|c| c.alive())
+            .map(|c| BrowserStatus { name: c.name.clone(), attached: true, heard_ago_ms: c.heard_ago_ms(), health: c.health() }).collect();
+        let attached: HashSet<String> = v.iter().map(|s| s.name.clone()).collect();
+        for (name, at) in lock(&self.shared.gone).iter().filter(|(n, _)| !attached.contains(*n)) {
+            v.push(BrowserStatus { name: name.clone(), attached: false, heard_ago_ms: now.saturating_sub(*at), health: Health::Unprobed });
+        }
+        v.sort_by(|a, b| (!a.attached, &a.name).cmp(&(!b.attached, &b.name)));
+        v
+    }
 
     /// The sites this bridge lets agents reach.
     pub fn sites(&self) -> &SitePolicy { &self.sites }
@@ -355,6 +464,8 @@ impl BrowserBridge {
             Some("firefox") => "Firefox",
             _ => return,
         };
+        // R6.6: an extension that answers pings says so; one that does not is never pinged or judged by them
+        let pings = hello.get("ping").and_then(Value::as_u64).is_some_and(|v| v >= 1);
         let conn = Arc::new(Conn {
             name: name.to_string(),
             writer: Mutex::new(writer),
@@ -367,12 +478,21 @@ impl BrowserBridge {
             sites: self.sites.clone(),
             uploads: self.uploads.clone(),
             agent: Mutex::new(HashMap::new()),
+            live: Mutex::new(Liveness::new(self.clock.monotonic_ms(), pings, self.timing)),
+            clock: Arc::clone(&self.clock),
         });
         // a newer connection replaces an older one for the same browser
         if let Some(old) = lock(&self.shared.browsers).insert(name.to_string(), Arc::clone(&conn)) {
             old.close();
         }
-        let _ = writeln!(lock(&conn.writer), "{}", json!({"type": "ready"}));
+        lock(&self.shared.gone).remove(name);
+        // `ping: 1` tells the extension the daemon answers its pings, so its watchdog may act on silence
+        let _ = writeln!(lock(&conn.writer), "{}", json!({"type": "ready", "ping": 1}));
+        if pings {
+            let c = Arc::clone(&conn);
+            let tick = Duration::from_millis((self.timing.ping_every_ms / 4).clamp(5, 250));
+            std::thread::spawn(move || while c.probe() { std::thread::sleep(tick) });
+        }
 
         for line in reader.lines() {
             let Ok(line) = line else { break };
@@ -384,6 +504,8 @@ impl BrowserBridge {
         let mut map = lock(&self.shared.browsers);
         if map.get(name).is_some_and(|c| Arc::ptr_eq(c, &conn)) {
             map.remove(name);
+            let heard = self.clock.monotonic_ms().saturating_sub(conn.heard_ago_ms());
+            lock(&self.shared.gone).insert(name.to_string(), heard);
         }
     }
 }

@@ -149,14 +149,26 @@ impl Platform for BrowserPlatform {
     }
 
     fn diagnostics(&self) -> Vec<Check> {
-        let names = self.bridge.names();
-        vec![Check::new(
-            "browser bridge",
-            true, // optional: not having a browser attached is not a failure
-            if names.is_empty() { "no browser attached (optional: install the extension to drive web pages)".into() }
-            else { format!("attached: {}", names.join(", ")) },
-        )]
+        let status = self.bridge.status();
+        let attached: Vec<&str> = status.iter().filter(|s| s.attached).map(|s| s.name.as_str()).collect();
+        let lines: Vec<String> = status.iter().map(|s| s.line()).collect();
+        let detail = if attached.is_empty() {
+            let mut d = String::from("no browser attached (optional: install the extension to drive web pages)");
+            if !lines.is_empty() { d.push_str("; "); d.push_str(&lines.join("; ")); }
+            d
+        } else {
+            format!("attached: {} ({})", attached.join(", "), lines.join("; "))
+        };
+        // optional: not having a browser attached is not a failure. One that is attached and stopped answering is.
+        let silent = status.iter().any(|s| s.attached && matches!(s.health, crate::Health::Silent { .. }));
+        let mut c = Check::new("browser bridge", !silent, detail);
+        if silent {
+            c.fix = Some("the extension reconnects by itself within about 30 s; if it does not, reload it on the browser's extensions page, or restart the browser".into());
+        }
+        vec![c]
     }
+
+    fn unavailable_detail(&self, app: &str) -> Option<String> { self.bridge.get(app)?.unavailable_detail() }
 }
 
 /// Routes browser apps to the bridge when a browser is attached, everything else to `inner`.
@@ -232,6 +244,9 @@ impl<P: Platform> Platform for Composite<P> {
 
     fn set_session(&self, session: Option<&str>) { self.browser.set_session(session); self.inner.set_session(session); }
     fn lease_ended(&self, app: &str, session: &str) { self.browser.lease_ended(app, session); self.inner.lease_ended(app, session); }
+    fn unavailable_detail(&self, app: &str) -> Option<String> {
+        if self.browser.handles(app) { self.browser.unavailable_detail(app) } else { self.inner.unavailable_detail(app) }
+    }
 
     fn frontmost(&self) -> Option<String> { self.inner.frontmost() }
 
