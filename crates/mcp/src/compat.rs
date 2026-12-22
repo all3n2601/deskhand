@@ -503,13 +503,8 @@ fn run<B: Backend>(b: &mut B, st: &mut CompatState, name: &str, a: &Value, depth
             };
             let mut args = json!({"app": app, "dx": dx, "dy": dy, "unit": "lines"});
             match (str_arg(a, "element_id"), num_arg(a, "x"), num_arg(a, "y")) {
-                (Some(id), _, _) => {
-                    // first through the area's own scroll bars: no pointer and no event, so the app can stay in the background. Only an area
-                    // with no bar to move (`unsupported`) goes on to the pointer, which needs the app in front; any other refusal is final.
-                    let bars = native(b, "perform", json!({"app": app, "id": id, "verb": format!("scroll:{dy}:{dx}")}));
-                    if !(bars.is_error && bars.text.starts_with("error: unsupported:")) { return with_state(b, &app, a, bars); }
-                    args["id"] = json!(id);
-                }
+                // native `scroll` of an element by lines tries the area's own scroll bars first, then the pointer
+                (Some(id), _, _) => { args["id"] = json!(id); }
                 (None, Some(x), Some(y)) => { args["x"] = json!(x); args["y"] = json!(y); }
                 _ => return bad("give an element_id (the nearest scrollable area moves), or x and y"),
             }

@@ -1,6 +1,6 @@
 use crate::backend::Backend;
 use crate::conditions::{self, Expect};
-use deskhand_core::{is_ref, long_role, menu, one_line, quote, quote_title, shown, token, Action, Base, CapResult, Capability, Check, Condition, ElementId, ErrorCode, Event, EventKind, Fmt, Fraction, MenuError, Node, Outcome, Pointer, PointerArgs, RefError, SettleReport, TreeRead, Verb};
+use deskhand_core::{is_ref, long_role, menu, one_line, quote, quote_title, shown, token, Action, Base, CapResult, Capability, Check, Condition, ElementId, ErrorCode, Event, EventKind, Fmt, Fraction, MenuError, Node, Outcome, Pointer, PointerArgs, RefError, ScrollUnit, SettleReport, TreeRead, Verb};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -304,7 +304,7 @@ pub fn list() -> Value {
         {
             "name": "scroll",
             "title": "Scroll",
-            "description": "Scroll the mouse wheel at a screen point (`x`, `y`) or an element (`id`, optionally `rx`, `ry`): `dy` positive down, `dx` positive right; `unit` `lines` (default, max 200) or `pixels` (max 5000). To bring a known element into view use `perform` `scroll_to_visible`. Same delivery and refusals as `click_at`.",
+            "description": "Scroll at a screen point (`x`, `y`) or an element (`id`, optionally `rx`, `ry`): `dy` positive down, `dx` positive right; `unit` `lines` (default, max 200) or `pixels` (max 5000). With an `id` and `lines` the area's own scroll bars are moved first, which needs no pointer and works while the app is in the background (at most 100 lines an axis there); the answer says which route ran. An area with no scroll bar, `pixels`, and any `x`, `y` use the mouse wheel: same delivery and refusals as `click_at` (the app must be in front). To bring a known element into view use `perform` `scroll_to_visible`.",
             "inputSchema": {"type": "object", "properties": {
                 "app": app(),
                 "x": {"type": "number"},
@@ -851,6 +851,9 @@ fn whole(v: Option<f64>, name: &str) -> Result<Option<i32>, String> {
     }
 }
 
+/// The most lines a scroll-bar move (`perform` `scroll:dy:dx`) takes an axis.
+const MAX_BAR_LINES: i32 = 100;
+
 /// The pointer action a tool call asks for, checked by the core's own parser.
 fn pointer_for(tool: &str, a: &PointerToolArgs) -> Result<Pointer, String> {
     let kind = match tool {
@@ -1372,7 +1375,30 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
             let p = match pointer_for(name, &a) { Ok(p) => p, Err(m) => return Some(ToolResult::err(format!("error: invalid_input: {m}"))) };
             let mut after = match After::new(a.return_state, None, None, &None, None) { Ok(x) => x, Err(e) => return Some(e) };
             after.why = explain_pointer;
-            run_or_plan(b, &a.app, Action::Pointer(p), &after, a.dry_run == Some(true))
+            let dry = a.dry_run == Some(true);
+            // `scroll` of an element by lines goes first through the area's own scroll bars: no pointer and no event, so the app can stay in
+            // the background. Only an area with no bar to move (`unsupported`) goes on to the pointer, which needs the app in front; any
+            // other refusal (stopped, policy_blocked, risky_blocked, not_found, ...) is final. Pixels, a point and an anchored spot are the pointer's.
+            let bars = match &p {
+                Pointer::Scroll { dx, dy, unit: ScrollUnit::Lines, .. } if name == "scroll" && a.rx.is_none() && a.ry.is_none() && a.margin.is_none() => a.id.as_ref().map(|id| (id, *dx, *dy)),
+                _ => None,
+            };
+            if let Some((id, dx, dy)) = bars {
+                // a scroll bar verb takes at most 100 lines an axis (a pointer scroll, 200): the same amount, nearest the one asked for
+                let (cdx, cdy) = (dx.clamp(-MAX_BAR_LINES, MAX_BAR_LINES), dy.clamp(-MAX_BAR_LINES, MAX_BAR_LINES));
+                let mut perform_args = json!({"app": a.app, "id": id, "verb": format!("scroll:{cdy}:{cdx}")});
+                if let Some(r) = a.return_state { perform_args["return_state"] = json!(r); }
+                if dry { perform_args["dry_run"] = json!(true); }
+                let moved = call(b, "perform", &perform_args)?;
+                if !(moved.is_error && moved.text.starts_with("error: unsupported:")) {
+                    if moved.is_error || dry { return Some(moved); }
+                    let clamped = if (cdx, cdy) == (dx, dy) { String::new() } else { format!(" (clamped to {MAX_BAR_LINES} lines an axis, the most a scroll bar takes)") };
+                    return Some(ToolResult::ok(format!("moved the scroll bars of that area{clamped}, with no pointer: {}", moved.text.trim_end())));
+                }
+                let pointed = run_or_plan(b, &a.app, Action::Pointer(p), &after, dry);
+                return Some(if pointed.is_error { pointed } else { ToolResult::ok(format!("that area has no scroll bar to move, so the pointer scrolled it: {}", pointed.text.trim_end())) });
+            }
+            run_or_plan(b, &a.app, Action::Pointer(p), &after, dry)
         }
         "watch_events" => {
             let a: WatchArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
