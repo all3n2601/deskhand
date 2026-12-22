@@ -1,0 +1,36 @@
+# cargo-deny configuration: `cargo deny check` (run by the `audit` job in .github/workflows/ci.yml).
+# The job is non-blocking for now: it reports, and the findings are read in the PR, until the tree is known
+# to stay clean. See https://embarkstudios.github.io/cargo-deny/ for the format.
+
+[graph]
+all-features = true
+
+[advisories]
+# Every RustSec advisory (vulnerable, unmaintained, unsound, yanked) is reported.
+yanked = "deny"
+
+[licenses]
+# The licences found in Cargo.lock today, all compatible with Apache-2.0. A new one fails the check until it
+# is reviewed and added here (CONTRIBUTING.md, "Sourcing and licensing").
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "MIT",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]
+confidence-threshold = 0.9
+
+[bans]
+# Several versions of one crate cost build time, not correctness: reported, not failed.
+multiple-versions = "warn"
+# The only wildcard ("*"-like) dependencies are the path dependencies between the workspace crates, which
+# cargo-deny counts because the crates are not marked `publish = false`. No registry dependency uses one
+# today; mark the crates `publish = false` and set this to "deny" to enforce it.
+wildcards = "allow"
+
+[sources]
+# Only crates.io; no git dependencies and no other registries.
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -102,6 +102,15 @@ test('refuses odd version strings (they end up in a URL)', () => {
   assert.equal(assetUrl('0.12.2', 'deskhand-0.12.2-macos.zip'), 'https://github.com/all3n2601/deskhand/releases/download/v0.12.2/deskhand-0.12.2-macos.zip');
 });
 
+test('versions are X.Y.Z with an optional pre-release, nothing else', () => {
+  for (const v of ['0.0.1', '1.2.3', '0.1.0-rc.1', '0.1.0-rc-1', '2.0.0-alpha.2.beta-3']) {
+    assert.equal(assetName(v, 'macos'), `deskhand-${v}-macos.zip`, v);
+  }
+  for (const v of ['1.2', '1.2.3.4', '1.2.3-', '1.2.3-rc..1', '1.2.3-rc.', '1.2.3+build.5', 'v1.2.3', '1.2.3-rc_1', '1.2.3-rc/..', '']) {
+    assert.throws(() => assetName(v, 'macos'), /odd version/, JSON.stringify(v));
+  }
+});
+
 test('the real downloader refuses plain http before it connects', async () => {
   await assert.rejects(httpsGet('http://example.com/x'), /non-HTTPS/);
 });
