@@ -1,6 +1,6 @@
 //! R6.6: the daemon pings an extension that says it answers pings, fails calls at once when it stops answering,
 //! and says so in `doctor`. Over a real bridge socket, against a scripted stand-in for the extension.
-use deskhand_browser::{bridge::RECONNECT_GRACE_MS, BrowserBridge, BrowserPlatform, Composite, Health, SitePolicy, Timing};
+use deskhand_browser::{bridge::{RECONNECT_GRACE_MS, STALE_DETACHED_MS}, BrowserBridge, BrowserPlatform, Composite, Health, SitePolicy, Timing};
 use deskhand_core::{Action, BrowserOp, CapResult, Capability, Engine, ErrorCode, ManualClock, Node, Platform, Policy, TabOwner};
 use deskhand_rpc::Stream;
 use serde_json::{json, Value};
@@ -475,4 +475,120 @@ fn an_unavailable_from_the_desktop_backend_never_gets_the_browsers_detail() {
     assert_eq!(e.capability(&Capability::Windows { app: "Chrome".into() }).unwrap_err(), ErrorCode::Unavailable);
     assert_eq!(desktop.load(Ordering::SeqCst), 1, "it went to the desktop backend");
     assert_eq!(e.take_detail(), None);
+}
+
+// ---- app-level actions in the gap, and notes that outlive their call ----
+
+/// A desktop backend whose app list is set, and whose app-level actions succeed: what reached it is counted.
+struct Desk { reached: Arc<AtomicUsize>, running: Vec<String> }
+
+impl Platform for Desk {
+    fn apps(&self) -> Result<Vec<String>, ErrorCode> { Ok(self.running.clone()) }
+    fn tree(&self, _app: &str) -> Result<Node, ErrorCode> { self.reached.fetch_add(1, Ordering::SeqCst); Err(ErrorCode::NotFound) }
+    fn act(&self, _app: &str, _a: &Action) -> Result<deskhand_core::Outcome, ErrorCode> { self.reached.fetch_add(1, Ordering::SeqCst); Ok(deskhand_core::Outcome::new("done by the desktop", false)) }
+}
+
+/// Chrome attached, then its connection ended: the gap. The clock is the test's.
+fn in_the_gap(name: &str, running: &[&str]) -> (Rig, ManualClock, Composite<Desk>, Arc<AtomicUsize>) {
+    let clock = ManualClock::new(1_000);
+    let rig = Rig::with(name, BrowserBridge::new(SitePolicy::allow_all()).with_clock(Arc::new(clock.clone())));
+    let (w, _ext) = extension(&rig, true);
+    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    w.shutdown(std::net::Shutdown::Both).unwrap();
+    wait_for("detached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_none());
+    let reached = Arc::new(AtomicUsize::new(0));
+    let c = Composite { inner: Desk { reached: Arc::clone(&reached), running: running.iter().map(|s| s.to_string()).collect() }, browser: rig.platform() };
+    (rig, clock, c, reached)
+}
+
+#[test]
+fn in_the_gap_opening_activating_and_quitting_the_browser_are_the_desktop_backends() {
+    let (_rig, _clock, c, desktop) = in_the_gap("gap-app", &["Chrome"]);
+    assert!(c.browser.reconnecting("Chrome"));
+    // as an app, the browser is launched, brought forward and quit by the desktop backend, as before the bridge existed
+    assert!(c.act("Chrome", &Action::Launch { activate: false }).is_ok());
+    assert!(c.act("Chrome", &Action::Activate).is_ok());
+    assert!(c.quit("Chrome", &[]).is_ok());
+    assert!(c.act("Chrome", &Action::Quit).is_ok());
+    assert_eq!(desktop.load(Ordering::SeqCst), 4);
+    // its pages and tabs stay refused, with the reason, and the person's own window is not touched
+    assert_eq!(c.tree("Chrome").unwrap_err(), ErrorCode::Unavailable);
+    assert_eq!(c.act("Chrome", &Action::Key("Return".into())).unwrap_err(), ErrorCode::Unavailable);
+    assert_eq!(c.act("Chrome", &Action::TypeText("x".into())).unwrap_err(), ErrorCode::Unavailable);
+    assert_eq!(c.capability(&Capability::Browser { app: "Chrome".into(), op: BrowserOp::Tabs }).unwrap_err(), ErrorCode::Unavailable);
+    assert_eq!(desktop.load(Ordering::SeqCst), 4, "no page or tab operation reached the desktop backend");
+    // through the engine too: "open Chrome" is not refused
+    let mut e = Engine::new(c, Policy::deny(vec![]));
+    assert!(e.act("Chrome", &Action::Launch { activate: false }).is_ok());
+}
+
+#[test]
+fn app_level_actions_still_go_to_the_extension_side_while_it_is_attached() {
+    let rig = Rig::new("attached-app");
+    let (_w, _ext) = extension(&rig, true);
+    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    let (c, desktop) = composite(&rig);
+    // unchanged: the bridge keeps the browser's name while it is attached (and has no app to launch or quit)
+    assert_eq!(c.act("Chrome", &Action::Launch { activate: false }).unwrap_err(), ErrorCode::Unsupported);
+    assert_eq!(desktop.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn the_grace_ends_early_when_the_browser_is_no_longer_running() {
+    // quit by the person: no extension will come back, so its name is the desktop's at once, not after 60 s
+    let (_rig, clock, c, desktop) = in_the_gap("gap-quit", &[]);
+    clock.advance(1_000);
+    assert_eq!(c.tree("Chrome").unwrap_err(), ErrorCode::NotFound, "the desktop backend says it is gone");
+    assert_eq!(desktop.load(Ordering::SeqCst), 1);
+    assert!(c.pixels_allowed("Chrome"));
+    // still running (another browser is listed): the grace holds
+    let (_rig2, _clock2, c2, desktop2) = in_the_gap("gap-running", &["Safari", "Chrome"]);
+    assert_eq!(c2.tree("Chrome").unwrap_err(), ErrorCode::Unavailable);
+    assert_eq!(desktop2.load(Ordering::SeqCst), 0);
+}
+
+/// A host that opens a tab on a site the policy forbids, then goes quiet: the revert that follows is never answered and, once
+/// the daemon calls the host silent, fails `unavailable` with an explanation. That is a cleanup call whose own failure nobody
+/// hears of: it must not leave its explanation for the next `unavailable` on this thread.
+#[test]
+fn a_cleanup_that_fails_unavailable_leaves_no_note_behind() {
+    let rig = Rig::with("stale-note", BrowserBridge::new(SitePolicy::new(Some(vec!["good.test".into()]), vec![])).with_timing(FAST));
+    let s = Stream::connect(&rig.path).unwrap();
+    let mut w = s.try_clone().unwrap();
+    writeln!(w, "{}", json!({"type": "hello", "browser": "chrome", "ping": 1})).unwrap();
+    let quiet = Arc::new(AtomicBool::new(false));
+    let went_quiet = Arc::clone(&quiet);
+    let mut reply = s.try_clone().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(s).lines() {
+            let Ok(line) = line else { break };
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["type"] == "ready" || went_quiet.load(Ordering::SeqCst) { continue; }
+            let out = match (v["type"].as_str(), v["cmd"].as_str()) {
+                (Some("ping"), _) => json!({"type": "pong"}),
+                (_, Some("open_tab")) => { went_quiet.store(true, Ordering::SeqCst); json!({"id": v["id"], "ok": {"tab": 40, "url": "https://bank.test/login", "title": "bank", "loading": false}}) }
+                _ => json!({"id": v["id"], "err": "not_found"}),
+            };
+            let _ = writeln!(reply, "{out}");
+        }
+    });
+    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    let (c, _desktop) = composite(&rig);
+    // the page it landed on is forbidden: the tab is reverted, and the revert's own failure is not the call's result
+    let r = c.capability(&Capability::Browser { app: "Chrome".into(), op: BrowserOp::OpenTab { url: "https://good.test/go".into() } });
+    assert_eq!(r.unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(quiet.load(Ordering::SeqCst), "the cleanup ran");
+    // a later `unavailable` for the same app on this thread is not explained by the browser's cleanup
+    assert_eq!(c.unavailable_detail("Chrome"), None);
+}
+
+#[test]
+fn doctor_stops_saying_a_long_gone_extension_is_reconnecting() {
+    let (_rig, clock, c, _desktop) = in_the_gap("stale-doctor", &["Chrome"]);
+    clock.advance(60_000);
+    let soon = doctor(&c.browser).detail;
+    assert!(soon.contains("Chrome detached, last heard from") && soon.contains("reconnects by itself"), "{soon}");
+    clock.advance(STALE_DETACHED_MS);
+    let late = doctor(&c.browser).detail;
+    assert!(late.contains("Chrome not connected since") && !late.contains("reconnects by itself") && !late.contains("detached"), "{late}");
 }

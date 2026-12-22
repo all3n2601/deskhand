@@ -94,7 +94,7 @@ Other browser APIs used without an additional manifest permission:
 - **Why:** A Manifest V3 service worker is stopped by Chrome when it is idle, which closes the native-messaging port to the daemon; nothing would reconnect until some other event happened to wake the worker. A repeating alarm wakes the stopped worker so it can reconnect. Chrome shows no install warning for `alarms`.
 - **Code that uses it:**
   - `extension/background.js`:
-    - Top-level `api.alarms.create("deskhand-keepalive", { periodInMinutes: 0.5 })` (about every 30 s, the shortest period Chrome allows from version 120, hence `minimum_chrome_version` 120) registers the alarm, if it does not exist yet.
+    - Top-level `api.alarms.create("deskhand-keepalive", { periodInMinutes: 0.5 })` (about every 30 s, the shortest period Chrome allows from version 120, hence `minimum_chrome_version` 120) registers the alarm, if it does not exist yet. After 10 failed connection attempts in a row without the daemon ever answering, the alarm is recreated at 5 minutes (10 after 20 such attempts, 15 after 30), and goes back to 30 s as soon as a connection succeeds; the alarm's own period is the only thing remembered across worker restarts.
     - Top-level `api.alarms.onAlarm.addListener(...)` calls `connect()` when the port is gone. The listener is added at the top level so Chrome can deliver the alarm to a worker that was just started.
   - The code feature-detects `api.alarms`, so a browser without it keeps working without the keepalive.
 - **Why Firefox does not declare it:** Firefox's background is an event page that is not stopped in the same way, and its manifest does not ask for `alarms`.

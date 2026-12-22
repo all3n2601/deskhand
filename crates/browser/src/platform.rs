@@ -37,6 +37,12 @@ impl BrowserPlatform {
     /// desktop backend it would show, and let the agent act on, the person's own browser window.
     pub fn handles(&self, app: &str) -> bool { self.bridge.get(app).is_some() || self.bridge.recently_detached(app) }
 
+    /// Attached now (an extension is connected for it).
+    pub fn attached(&self, app: &str) -> bool { self.bridge.get(app).is_some() }
+
+    /// Its connection ended a moment ago and no other has replaced it: its extension is most likely reconnecting.
+    pub fn reconnecting(&self, app: &str) -> bool { self.bridge.recently_detached(app) }
+
     fn conn(&self, app: &str) -> Result<Arc<Conn>, ErrorCode> {
         if let Some(c) = self.bridge.get(app) { return Ok(c); }
         if self.bridge.recently_detached(app) {
@@ -188,30 +194,43 @@ pub struct Composite<P: Platform> {
     pub browser: BrowserPlatform,
 }
 
+impl<P: Platform> Composite<P> {
+    /// Whether `app` is a browser the bridge answers for: one attached now, or one reconnecting after its connection ended a
+    /// moment ago. The grace ends early when the browser is no longer running (the person quit it, so no extension will come
+    /// back): its name is then the desktop backend's, which answers honestly that it is gone.
+    fn handles(&self, app: &str) -> bool {
+        self.browser.attached(app) || (self.browser.reconnecting(app) && self.inner.apps().map_or(true, |a| a.iter().any(|n| n == app)))
+    }
+}
+
 impl<P: Platform> Platform for Composite<P> {
     fn apps(&self) -> Result<Vec<String>, ErrorCode> { self.inner.apps() }
     fn app_infos(&self) -> Result<Vec<deskhand_core::AppInfo>, ErrorCode> { self.inner.app_infos() } // zoom and quit_app
     fn quit_refusal(&self, app: &str, host_pids: &[u32]) -> Option<String> { self.inner.quit_refusal(app, host_pids) }
     fn quit(&self, app: &str, host_pids: &[u32]) -> Result<Outcome, ErrorCode> {
-        if self.browser.handles(app) { self.browser.act(app, &Action::Quit) } else { self.inner.quit(app, host_pids) }
+        // the extension is not there to quit anything for: while it reconnects, quitting the browser is the desktop backend's
+        if self.handles(app) && !self.browser.reconnecting(app) { self.browser.act(app, &Action::Quit) } else { self.inner.quit(app, host_pids) }
     }
 
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
-        if self.browser.handles(app) { self.browser.tree(app) } else { self.inner.tree(app) }
+        if self.handles(app) { self.browser.tree(app) } else { self.inner.tree(app) }
     }
 
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
-        if self.browser.handles(app) { self.browser.act(app, action) } else { self.inner.act(app, action) }
+        // Opening, bringing forward or quitting the browser as an app is not a page operation: in the gap between its
+        // connections it is the desktop backend's, as it was before bridges existed. Page and tab operations stay refused.
+        let app_level = matches!(action, Action::Launch { .. } | Action::Activate | Action::Quit);
+        if self.handles(app) && !(app_level && self.browser.reconnecting(app)) { self.browser.act(app, action) } else { self.inner.act(app, action) }
     }
 
     // ---- r4.5 secrets: the desktop backend types; a bridged browser has no caret path, same as type_text
     fn type_secret(&self, app: &str, secret: &deskhand_core::Secret) -> Result<Outcome, ErrorCode> {
-        if self.browser.handles(app) { self.browser.type_secret(app, secret) } else { self.inner.type_secret(app, secret) }
+        if self.handles(app) { self.browser.type_secret(app, secret) } else { self.inner.type_secret(app, secret) }
     }
     // ---- end r4.5 secrets ----
 
     fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
-        if self.browser.handles(app) { self.browser.subscribe(app, sink) } else { self.inner.subscribe(app, sink) }
+        if self.handles(app) { self.browser.subscribe(app, sink) } else { self.inner.subscribe(app, sink) }
     }
 
     // wave2/browser: tab requests go to the extension; clipboard, window screenshots and menus stay with the
@@ -230,7 +249,7 @@ impl<P: Platform> Platform for Composite<P> {
                     // not given a file: the site rules could not judge where it goes
                     PickerPage::Unknown => return Err(ErrorCode::PolicyBlocked),
                     // a panel with no web content in it: a native app's. A browser by name is still held to the site rules.
-                    PickerPage::Native => if self.browser.handles(app) || looks_like_browser(app) { return Err(ErrorCode::PolicyBlocked); },
+                    PickerPage::Native => if self.handles(app) || looks_like_browser(app) { return Err(ErrorCode::PolicyBlocked); },
                 }
                 self.inner.capability(req)
             }
@@ -265,7 +284,7 @@ impl<P: Platform> Platform for Composite<P> {
     // wave4/ocr: the desktop backend's pixel fallback, but never for a page the extension serves (the site policy
     // judges those, through the browser tools; a picture of the window would go around it)
     fn pixel_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> { self.inner.pixel_provider() }
-    fn pixels_allowed(&self, app: &str) -> bool { !self.browser.handles(app) }
+    fn pixels_allowed(&self, app: &str) -> bool { !self.handles(app) }
 
     fn diagnostics(&self) -> Vec<Check> {
         let mut d = self.inner.diagnostics();
@@ -459,7 +478,7 @@ impl Landed {
 /// closed if the agent opened the tab, and otherwise sent to a blank page.
 fn judge(conn: &Conn, session: &str, landed: &Landed, owner: TabOwner, close_if_blocked: bool) -> Result<CapResult, ErrorCode> {
     if !conn.sites().allows_url(&landed.url) {
-        let _ = conn.call(json!({"cmd": "revert", "tab": landed.tab, "close": close_if_blocked}));
+        conn.call_quiet(json!({"cmd": "revert", "tab": landed.tab, "close": close_if_blocked}));
         if close_if_blocked { conn.forget(session, landed.tab); }
         return Err(ErrorCode::PolicyBlocked);
     }
@@ -575,7 +594,7 @@ fn upload_file(conn: &Conn, session: &str, id: &str, paths: &[String]) -> Result
     // what the field holds is what was chosen (names and sizes), and the page did not empty it again
     if got != want || cleared {
         // what the field holds is not what was judged (the browser read another file, or the page swapped it): take it out again
-        let _ = conn.call(json!({"cmd": "upload", "clear": true, "tab": tab.tab, "el": el, "files": [], "expect_url": tab.url}));
+        conn.call_quiet(json!({"cmd": "upload", "clear": true, "tab": tab.tab, "el": el, "files": [], "expect_url": tab.url}));
         return Err(ErrorCode::VerifyFailed);
     }
     let names = want.iter().map(|(n, _)| quote(&pagetext::clean(n))).collect::<Vec<_>>().join(", ");
@@ -612,7 +631,7 @@ fn request_credentials(conn: &Conn, session: &str, fields: &[CredentialField], r
     // one at a time: a person is asked for one thing at once. The caller waits for its request, so one still open now was left behind
     // (its caller is gone): it is withdrawn before another starts, and its window closes
     for old in conn.open_tickets(session) {
-        let _ = conn.call(json!({"cmd": "credentials_cancel", "ticket": old}));
+        conn.call_quiet(json!({"cmd": "credentials_cancel", "ticket": old}));
         conn.close_ticket(session, &old);
     }
     // a request whose ticket never gets here (the browser was slow to answer, or answered nonsense) may still have its window open:
@@ -661,7 +680,7 @@ fn credentials_status(conn: &Conn, session: &str, ticket: &str) -> Result<CapRes
 /// Withdraw an open request for credentials of this session. Harmless if it is over or unknown.
 fn credentials_cancel(conn: &Conn, session: &str, ticket: &str) -> Result<CapResult, ErrorCode> {
     if conn.ticket(session, ticket).is_some() {
-        let _ = conn.call(json!({"cmd": "credentials_cancel", "ticket": ticket}));
+        conn.call_quiet(json!({"cmd": "credentials_cancel", "ticket": ticket}));
         conn.close_ticket(session, ticket);
     }
     Ok(CapResult::Done { summary: "withdrew the request for credentials".into(), verified: false })

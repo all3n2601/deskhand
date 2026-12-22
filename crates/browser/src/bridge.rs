@@ -23,6 +23,8 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// "reconnecting") instead of falling through to the desktop backend's view of the person's own browser window. The
 /// extension's reconnect backoff tops out at 30 s; this is twice that.
 pub const RECONNECT_GRACE_MS: u64 = 60_000;
+/// After this long without a connection `doctor` stops saying the extension is reconnecting by itself.
+pub const STALE_DETACHED_MS: u64 = 10 * 60_000;
 
 /// How many lines may wait to be written to one browser. Commands are small and the extension is pinged every 2 s, so a
 /// queue this long means the host is not reading at all: the connection is closed (the extension reconnects).
@@ -198,7 +200,7 @@ impl Conn {
     }
 
     /// `call` for cleanup whose failure nobody hears of: it leaves no note for the engine to pick up.
-    fn call_quiet(&self, cmd: Value) { let _ = self.exchange(cmd); }
+    pub(crate) fn call_quiet(&self, cmd: Value) { let _ = self.exchange(cmd); }
 
     fn exchange(&self, mut cmd: Value) -> Result<Value, (ErrorCode, Phase)> {
         let early = |code| (code, Phase::BeforeSend);
@@ -484,6 +486,9 @@ impl BrowserStatus {
     /// One line for `doctor` about a browser that went away.
     pub fn line(&self) -> String {
         if self.attached { return format!("{} {}", self.name, self.note()); }
+        // Right after the connection ended its extension is most likely reconnecting; long after, that is no longer worth
+        // claiming (the browser may be closed, or the extension removed), so say only what is known.
+        if self.heard_ago_ms >= STALE_DETACHED_MS { return format!("{} not connected since {} ago", self.name, ago(self.heard_ago_ms)); }
         format!("{} detached, last heard from {} ago; its extension reconnects by itself while this daemon runs", self.name, ago(self.heard_ago_ms))
     }
 }

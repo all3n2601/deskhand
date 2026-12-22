@@ -687,9 +687,35 @@ const hellos = (b) => b.sent.filter((m) => m.type === "hello");
   const b = makeBrowser({ alarms: true, alarmsBefore: { name: "deskhand-keepalive", periodInMinutes: 0.5 } });
   await sleep(20);
   check("an existing keepalive alarm is left as it is", b.alarmCreates === 0 && b.alarmListeners.length === 1, String(b.alarmCreates));
-  const c = makeBrowser({ alarms: true, alarmsBefore: { name: "deskhand-keepalive", periodInMinutes: 5 } });
+  const c = makeBrowser({ alarms: true, alarmsBefore: { name: "deskhand-keepalive", periodInMinutes: 2 } });
   await sleep(20);
-  check("one with another period is replaced", c.alarmCreates === 1 && c.alarms.get("deskhand-keepalive").periodInMinutes === 0.5);
+  check("one with a period of nobody's choosing is replaced", c.alarmCreates === 1 && c.alarms.get("deskhand-keepalive").periodInMinutes === 0.5);
+}
+{
+  // a person who never runs the daemon: the alarm slows down after 10 failed attempts in a row, and is back at 30 s once a connection succeeds
+  const b = makeBrowser({ alarms: true, hostMissing: true });
+  check("with no daemon the alarm slows to 5 minutes after 10 failed attempts", await until(() => b.alarms.get("deskhand-keepalive")?.periodInMinutes === 5, 15000), JSON.stringify([...b.alarms]));
+  check("and not before: the first ten attempts ran at the plain period", b.ports.length >= 10, String(b.ports.length));
+  b.hostMissing = false;
+  b.fireAlarm("deskhand-keepalive"); // the slow alarm wakes it; the daemon is there now
+  await until(() => !!b.port() && !b.port().disconnected);
+  b.port().deliver({ type: "ready", ping: 1 });
+  check("the first answer from the daemon puts the alarm back to 30 s", await until(() => b.alarms.get("deskhand-keepalive")?.periodInMinutes === 0.5), JSON.stringify([...b.alarms]));
+  // and a connection that dropped after the daemon answered is not a failure of the kind that slows the alarm
+  const creates = b.alarmCreates;
+  for (let i = 0; i < 12; i++) { b.port().deliver({ type: "ready", ping: 1 }); b.port().drop(); b.fireAlarm("deskhand-keepalive"); await sleep(5); }
+  check("a daemon that answers and goes away is never slowed down", b.alarms.get("deskhand-keepalive").periodInMinutes === 0.5 && b.alarmCreates === creates, String(b.alarmCreates - creates));
+}
+{
+  // a worker restarted by the slow alarm resumes the back-off from the alarm's own period, and does not reset it
+  const b = makeBrowser({ alarms: true, alarmsBefore: { name: "deskhand-keepalive", periodInMinutes: 10 }, hostMissing: true });
+  await sleep(40);
+  check("a restarted worker keeps the back-off it finds (10 min stays, it is not created again at 30 s)", b.alarms.get("deskhand-keepalive").periodInMinutes === 10 && b.alarmCreates === 0, JSON.stringify([...b.alarms]) + b.alarmCreates);
+  b.hostMissing = false;
+  b.fireAlarm("deskhand-keepalive");
+  await until(() => !!b.port() && !b.port().disconnected);
+  b.port().deliver({ type: "ready", ping: 1 });
+  check("and goes back to 30 s once the daemon answers", await until(() => b.alarms.get("deskhand-keepalive")?.periodInMinutes === 0.5));
 }
 {
   // a port that closed under us does not make the worker throw

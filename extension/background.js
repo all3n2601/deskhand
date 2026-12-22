@@ -18,7 +18,8 @@ let watching = false;
 // ---- R6.6: keepalive, watchdog and reconnect --------------------------------------------------------------------
 // The port to the native host is the only link to the daemon. It goes down when the worker is stopped (the browser
 // closes it) and then nothing reconnects until the worker runs again; and a host or daemon that stops answering
-// leaves it open but useless. So: an alarm wakes the worker every 30 s (the shortest period the browser allows) and
+// leaves it open but useless. So: an alarm wakes the worker every 30 s (the shortest period the browser allows; slower
+// for a person whose daemon never answers, see BACKOFF) and
 // reconnects if the port is gone; while connected the worker pings the daemon and, after MAX_UNANSWERED pings with
 // nothing heard back, tears the port down and connects again. Each message on the port also counts as activity, so
 // a worker in use is not suspended. The watchdog only runs when the daemon's `ready` says it answers pings (an older
@@ -29,11 +30,27 @@ const MAX_UNANSWERED = 3; // 15 to 20 s of silence: the check runs every 5 s, an
 const STABLE_MS = 20000; // a connection must stay up this long before the next outage starts its backoff from 1 s again
 const KEEPALIVE = "deskhand-keepalive";
 const PERIOD_MIN = 0.5; // 30 s: the shortest period Chrome 120 and later allow
+// A person who never runs the daemon should not have the browser start a native host every 30 s for ever: after this many
+// failed attempts in a row without the daemon ever answering, the alarm slows down (5, then 10, then 15 minutes), and it goes
+// back to 30 s as soon as a connection succeeds. The alarm's own period is what remembers this across worker restarts.
+const BACKOFF = [[0, PERIOD_MIN], [10, 5], [20, 10], [30, 15]]; // [failed attempts so far, alarm period in minutes]
+const periodFor = (n) => BACKOFF.reduce((m, [from, min]) => (n >= from ? min : m), PERIOD_MIN);
+const failuresFor = (min) => BACKOFF.find(([, m]) => m === min)?.[0];
+let failures = 0;
+let period = PERIOD_MIN;
+function setPeriod(min) {
+  if (min === period || !(api.alarms?.create && api.alarms?.onAlarm)) return;
+  period = min;
+  try { Promise.resolve(api.alarms.create(KEEPALIVE, { periodInMinutes: min })).catch(() => {}); } catch (_) {}
+}
+function failed() { failures++; setPeriod(periodFor(failures)); } // one attempt that never heard from the daemon
+function answered() { failures = 0; setPeriod(PERIOD_MIN); }
 let reconnectTimer = null;
 let watchdogTimer = null;
 let stableTimer = null;
 let daemonPings = false; // the daemon said it answers pings
 let unanswered = 0;
+let heard = false; // the daemon sent anything on the current port
 
 function connect() {
   if (reconnectTimer !== null) { clearTimeout(reconnectTimer); reconnectTimer = null; }
@@ -42,14 +59,17 @@ function connect() {
   try {
     p = api.runtime.connectNative(HOST);
   } catch (_) {
+    failed();
     return schedule();
   }
   port = p;
+  heard = false;
   daemonPings = false;
   unanswered = 0;
   p.onMessage.addListener((msg) => {
     if (port !== p) return; // a port that was torn down says nothing more
     unanswered = 0; // anything from the daemon shows it is there
+    if (!heard) { heard = true; answered(); }
     if (msg?.type === "ready") {
       // Not reset at once: two profiles of one browser replace each other's connection at the daemon, and each would then
       // reconnect after 1 s and take it back, for ever. The backoff starts over only after the connection has stayed up.
@@ -80,6 +100,7 @@ function connect() {
 function dropped(p) {
   if (port !== p) return; // already handled
   port = null;
+  if (!heard) failed(); // it never heard the daemon: the host started and found none, or could not start
   if (watchdogTimer !== null) { clearTimeout(watchdogTimer); watchdogTimer = null; } // the next port gets a full period
   if (stableTimer !== null) { clearTimeout(stableTimer); stableTimer = null; } // it did not stay up long enough to count
   closeCreated(); // the agent is gone: the tabs it opened go with it, the person's tabs it took over are let go
@@ -124,7 +145,18 @@ if (api.alarms?.create && api.alarms?.onAlarm) {
   // unhandled (Chrome answers with a promise, Firefox with nothing).
   try {
     Promise.resolve(api.alarms.get?.(KEEPALIVE))
-      .then((a) => (a?.periodInMinutes === PERIOD_MIN ? undefined : api.alarms.create(KEEPALIVE, { periodInMinutes: PERIOD_MIN })))
+      .then((a) => {
+        const known = failuresFor(a?.periodInMinutes);
+        if (known === undefined || heard) {
+          // none yet, an odd one, or the daemon has answered since this worker started: the plain period
+          period = PERIOD_MIN;
+          return a?.periodInMinutes === PERIOD_MIN ? undefined : api.alarms.create(KEEPALIVE, { periodInMinutes: PERIOD_MIN });
+        }
+        // a worker that was stopped and started again picks the back-off up where the alarm left it
+        period = a.periodInMinutes;
+        failures = Math.max(failures, known);
+        setPeriod(periodFor(failures));
+      })
       .catch(() => {});
   } catch (_) {}
 }
