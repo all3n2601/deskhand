@@ -166,6 +166,9 @@ pub fn recipe_from_trace(trace: &Trace, o: &FromTrace) -> Result<Converted, Stri
                 }
             }
             (Op::Tree { .. }, Res::Err(_)) => {}
+            (Op::Browser { .. }, Res::Err(_)) => {}
+            // a tab opened or a page navigated cannot be left out: the steps after it would aim at another page
+            (Op::Browser { request, .. }, Res::Ok(_)) => return Err(format!("step {} is a browser request ({}); recipes do not hold browser steps", st.i, request.describe())),
             (Op::Act { app, action }, Res::Err(code)) => {
                 notes.push(format!("step {} ({}) left out: it failed in the recording ({code})", st.i, kind(action)));
                 let _ = app;
@@ -424,6 +427,16 @@ mod tests {
             trace(r).redacted()
         };
         assert!(recipe_from_trace(&red, &opts(&[])).err().unwrap().contains("redacted"));
+    }
+
+    #[test]
+    fn a_browser_step_is_refused_rather_than_left_out() {
+        let mut r2 = rec();
+        r2.act("TextEdit", &Action::TypeText("x".into())).unwrap();
+        let mut t = trace(r2);
+        t.steps[0].op = Op::Browser { app: "Chrome".into(), request: deskhand_core::BrowserOp::Navigate { url: "https://a.test/".into(), tab: None } };
+        let e = recipe_from_trace(&t, &opts(&[])).err().unwrap();
+        assert!(e.contains("browser request") && e.contains("navigate https://a.test"), "{e}");
     }
 
     #[test]

@@ -34,10 +34,12 @@ fn sel_of(i: &Intent) -> &Sel {
 pub struct ScriptedAgent {
     /// Resolved ids per task id, learned from the normal-variant tree.
     pub known: std::collections::HashMap<String, Vec<String>>,
+    /// What each step of a browser task aimed at when it was recorded (see `learn_web`), per task id.
+    pub known_web: std::collections::HashMap<String, Vec<Option<String>>>,
 }
 
 impl ScriptedAgent {
-    pub fn new() -> Self { Self { known: Default::default() } }
+    pub fn new() -> Self { Self { known: Default::default(), known_web: Default::default() } }
 }
 
 impl Default for ScriptedAgent {

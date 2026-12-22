@@ -1,0 +1,6 @@
+{"format":"deskhand-trace","version":1,"backend":"fake-browser","scenario":"web-person-tab","started_ms":0}
+{"i":0,"t_ms":0,"op":"browser","app":"Chrome","request":{"op":"open_tab","url":"https://shop.test/home"},"result":{"ok":{"active":false,"id":100,"owner":"created","title":"Shop","type":"tab","url":"https://shop.test/home"}}}
+{"i":1,"t_ms":0,"op":"browser","app":"Chrome","request":{"op":"tabs"},"result":{"ok":{"tabs":[{"active":true,"id":7,"title":"Inbox","url":"https://mail.test/inbox"},{"active":false,"current":true,"id":100,"owner":"created","title":"Shop","url":"https://shop.test/home"}],"type":"tabs"}}}
+{"i":2,"t_ms":0,"op":"browser","app":"Chrome","request":{"op":"close_tab","tab":100},"result":{"ok":{"summary":"closed tab 100","type":"done","verified":false}}}
+{"i":3,"t_ms":0,"op":"browser","app":"Chrome","request":{"op":"tabs"},"result":{"ok":{"tabs":[{"active":true,"id":7,"title":"Inbox","url":"https://mail.test/inbox"}],"type":"tabs"}}}
+{"i":4,"t_ms":0,"op":"browser","app":"Chrome","request":{"op":"close_tab","tab":7},"result":{"err":"not_found"}}
