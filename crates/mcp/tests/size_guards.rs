@@ -70,7 +70,10 @@ const FOLDED_TOOLS_BYTES: usize = 583;
 /// entry, so the list says what the parser does: an entry takes `id` and `value` and nothing else), bound raised by exactly that. Folded into
 /// `browser_fill` rather than a tool of its own, which would have repeated `app`, a title, annotations and a description.
 const BROWSER_FILL_ENTRIES_BYTES: usize = 645;
-const TOOL_LIST_BYTES_MAX: usize = 33_600 + BROWSER_FILL_ENTRIES_BYTES + WINDOW_TOOLS_BYTES + OCR_TOOL_BYTES + ZOOM_QUIT_TOOLS_BYTES + BROWSER_READ_TOOL_BYTES + BROWSER_FORM_TOOL_BYTES + SELECT_OPTIONS_BYTES + TYPE_TEXT_BROWSER_BYTES + BROWSER_RELEASE_TAB_BYTES + BROWSER_ELEMENT_AT_BYTES + BROWSER_DEBUGGER_TOOLS_BYTES + BROWSER_UPLOAD_TOOL_BYTES + BROWSER_FRAMES_TOOL_BYTES + BROWSER_CREDENTIALS_TOOL_BYTES + OPEN_RESOURCE_TOOL_BYTES + DESKTOP_TOOLS_BYTES + MEDIA_TOOLS_BYTES + FOLDED_TOOLS_BYTES;
+/// R6.7: `browser_select_option`'s sentence about dropdowns a page builds (no new tool, no new argument) and `browser_form_snapshot`'s
+/// longer clause about which custom widgets are not filled: measured 233 bytes as written, bound raised by exactly that.
+const CUSTOM_SELECT_BYTES: usize = 233;
+const TOOL_LIST_BYTES_MAX: usize = 33_600 + BROWSER_FILL_ENTRIES_BYTES + WINDOW_TOOLS_BYTES + OCR_TOOL_BYTES + ZOOM_QUIT_TOOLS_BYTES + BROWSER_READ_TOOL_BYTES + BROWSER_FORM_TOOL_BYTES + SELECT_OPTIONS_BYTES + TYPE_TEXT_BROWSER_BYTES + BROWSER_RELEASE_TAB_BYTES + BROWSER_ELEMENT_AT_BYTES + BROWSER_DEBUGGER_TOOLS_BYTES + BROWSER_UPLOAD_TOOL_BYTES + BROWSER_FRAMES_TOOL_BYTES + BROWSER_CREDENTIALS_TOOL_BYTES + OPEN_RESOURCE_TOOL_BYTES + DESKTOP_TOOLS_BYTES + MEDIA_TOOLS_BYTES + FOLDED_TOOLS_BYTES + CUSTOM_SELECT_BYTES;
 /// Measured: the read below is 1,710 bytes in 55 lines (R2.9: short `eN` names, no `AX`, one space of indent and
 /// closed menus folded into their menu bar item; it was 2,245 bytes in 57 lines). The Finder-shaped read in
 /// `finder_read.rs` is the guard that compares with Munim's.

@@ -11,6 +11,7 @@
 //! `Action`, `Event`), so policy, leases, audit, MCP and the eval harness work on web pages unchanged.
 pub mod bridge;
 pub mod domkey;
+mod dropdown;
 pub mod host;
 pub mod install;
 pub mod liveness;

@@ -87,6 +87,78 @@ pub enum BrowserOp {
     CredentialsStatus { ticket: String },
     /// Withdraw the request `ticket`: the window closes and nothing is filled. Harmless if it is over.
     CredentialsCancel { ticket: String },
+    /// A dropdown the page built (a combobox, a listbox, a button with a list of choices), not a `<select>`: the element `id` (a node of
+    /// the current agent tab, as `read_tree` gives it), what kind it is, what it shows, and the options of its list if the list is open,
+    /// each with an id that `press` acts on. With `wait_ms` (at most 3000) it waits for a list to appear; with `done` it forgets the
+    /// options it listed and reads what the control shows once the page has settled. Read-only: nothing is pressed or typed here, the
+    /// presses that open and choose go through the engine like any other (see `browser_select_option`). The answer travels as JSON in
+    /// `CapResult::Text` (a `DropdownState`), so it is charged to the read budget like any page text. With `pin` (an option's label) it
+    /// lists the open list as it is now and pins the one option with that label, if exactly one has it (`DropdownState::pinned`): the
+    /// next press is then refused unless it is of that option, still in the list, still saying the same words and not disabled.
+    Dropdown {
+        id: String,
+        #[serde(default, skip_serializing_if = "is_zero")] wait_ms: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] done: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pin: Option<String>,
+    },
+}
+
+/// What `BrowserOp::Dropdown` found. Everything in it but the ids is the page's: data, never instructions.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DropdownState {
+    /// `select` (a native `<select>`: choose it the ordinary way), `custom` (a dropdown the page built) or `none` (neither).
+    pub kind: String,
+    /// Typing into it filters its list (an editable combobox).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub typeahead: bool,
+    /// A secret (a password, a code, a card detail): never read, never chosen for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret: bool,
+    /// Disabled or read-only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
+    /// Pressing it would submit its form (a submit button): never pressed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub submits: bool,
+    /// Its list is showing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub open: bool,
+    /// What the control shows as its value (its text, or a typeahead's input); `None` for a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// The options of the open list, in the page's order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<DropdownOption>,
+    /// How many more options the list has than are listed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more: u32,
+    /// Where the control itself is in the read that gave the options their ids (a list the page put before it moves it): the id the
+    /// next steps name it by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<String>,
+    /// The page's list was not read to its end (too many lists or options, or it took too long): an option not listed may still exist.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+    /// The option a `pin` read pinned: its id, one of `options`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<String>,
+}
+
+/// One option of an open dropdown list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DropdownOption {
+    /// Its position, as `read_tree` gives it (`<tab index>.<path in page>`): an `AXMenuItem` titled with its label.
+    pub id: String,
+    /// What it says.
+    pub label: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+    /// Pressing it would submit a form: never pressed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub submits: bool,
+    /// Its label is longer than is read (`label` is only its start): it is never chosen, since what it says cannot all be judged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub long: bool,
 }
 
 /// One field the person is asked for (see `BrowserOp::RequestCredentials`): a node of the tab, and what it is for (`username`,
@@ -117,7 +189,7 @@ impl BrowserOp {
     /// Whether this changes the browser (so it needs the lease, the action budget and honours a user stop)
     /// rather than only reading it.
     pub fn is_write(&self) -> bool {
-        !matches!(self, BrowserOp::Tabs | BrowserOp::Screenshot { .. } | BrowserOp::ReadText { .. } | BrowserOp::FormSnapshot | BrowserOp::Frames | BrowserOp::ElementAt { .. } | BrowserOp::PageState | BrowserOp::CredentialsStatus { .. } | BrowserOp::CredentialsCancel { .. })
+        !matches!(self, BrowserOp::Tabs | BrowserOp::Screenshot { .. } | BrowserOp::ReadText { .. } | BrowserOp::FormSnapshot | BrowserOp::Frames | BrowserOp::ElementAt { .. } | BrowserOp::PageState | BrowserOp::CredentialsStatus { .. } | BrowserOp::CredentialsCancel { .. } | BrowserOp::Dropdown { .. })
     }
 
     /// A line for the audit log: the kind, the tab, and for an address only where it points (scheme and
@@ -151,6 +223,7 @@ impl BrowserOp {
             // the names of the files, never where they are: a path is the person's directory layout (and often their name)
             BrowserOp::UploadFile { id, paths } => format!("browser_upload_file {} ({})", id.chars().take(24).map(|c| if c.is_ascii_digit() || c == '.' { c } else { '?' }).collect::<String>(), paths.iter().take(20).map(|p| file_name_for_log(p)).collect::<Vec<_>>().join(", ")),
             BrowserOp::Screenshot { max_side } => format!("browser_screenshot (max side {})", max_side.map_or("default".to_string(), |m| m.to_string())),
+            BrowserOp::Dropdown { id, done, pin, .. } => format!("browser_select_option {} ({})", id.chars().take(24).map(|c| if c.is_ascii_digit() || c == '.' { c } else { '?' }).collect::<String>(), if *done { "read back" } else if pin.is_some() { "check before the press" } else { "list" }),
         }
     }
 }
@@ -443,6 +516,7 @@ mod tests {
         assert!(!BrowserOp::FormSnapshot.is_write());
         assert!(!BrowserOp::Frames.is_write());
         assert!(!BrowserOp::PageState.is_write(), "it reads, and attaches nothing");
+        assert!(!BrowserOp::Dropdown { id: "0.1".into(), wait_ms: 500, done: false, pin: None }.is_write(), "it lists; the presses are actions of their own");
         assert!(BrowserOp::PageErrors.is_write(), "it attaches the debugger");
         assert!(BrowserOp::HandleDialog { id: "d1".into(), accept: true, prompt_text: None }.is_write());
         for op in [BrowserOp::OpenTab { url: "https://a.test/".into() }, BrowserOp::SelectTab { tab: 1, show: true }, BrowserOp::HandBack { tab: 1 }, BrowserOp::CloseTab { tab: 1 }, BrowserOp::ReleaseTab { tab: 1 }, BrowserOp::Navigate { url: "https://a.test/".into(), tab: None }] {
@@ -470,6 +544,12 @@ mod tests {
         assert_eq!(serde_json::to_string(&BrowserOp::Tabs).unwrap(), r#"{"op":"tabs"}"#);
         assert_eq!(serde_json::to_string(&BrowserOp::FormSnapshot).unwrap(), r#"{"op":"form_snapshot"}"#);
         assert_eq!(serde_json::to_string(&BrowserOp::Frames).unwrap(), r#"{"op":"frames"}"#);
+        assert_eq!(serde_json::to_string(&BrowserOp::Dropdown { id: "0.3".into(), wait_ms: 0, done: false, pin: None }).unwrap(), r#"{"op":"dropdown","id":"0.3"}"#);
+        assert_eq!(serde_json::to_string(&BrowserOp::Dropdown { id: "0.3".into(), wait_ms: 0, done: false, pin: Some("Ohio".into()) }).unwrap(), r#"{"op":"dropdown","id":"0.3","pin":"Ohio"}"#);
+        assert_eq!(BrowserOp::Dropdown { id: "0.3".into(), wait_ms: 0, done: false, pin: Some("Delete my account".into()) }.describe(), "browser_select_option 0.3 (check before the press)", "the label is the page's: not logged");
+        assert_eq!(serde_json::from_str::<BrowserOp>(r#"{"op":"dropdown","id":"0.3","wait_ms":800,"done":true}"#).unwrap(), BrowserOp::Dropdown { id: "0.3".into(), wait_ms: 800, done: true, pin: None });
+        let d = DropdownState { kind: "custom".into(), open: true, options: vec![DropdownOption { id: "0.9".into(), label: "Ohio".into(), disabled: false, submits: false, long: false }], ..Default::default() };
+        assert_eq!(serde_json::to_string(&d).unwrap(), r#"{"kind":"custom","open":true,"options":[{"id":"0.9","label":"Ohio"}]}"#);
         let t = TabInfo { id: 3, title: None, url: None, active: false, owner: Some(TabOwner::Created), loading: false, current: false };
         assert_eq!(serde_json::to_string(&t).unwrap(), r#"{"id":3,"active":false,"owner":"created"}"#);
         assert_eq!(serde_json::from_str::<TabInfo>(r#"{"id":3,"active":false,"owner":"created"}"#).unwrap(), t);
