@@ -6,7 +6,7 @@
 //! `read_tree` and `press`. Only a fixed set of fields leaves this file (a playing/paused/muted word, a time written as
 //! digits, a short plain volume, the element names the engine made up): no label, and nothing else the page or app wrote, is passed on.
 use crate::backend::Backend;
-use crate::tools::{self, args, fail, ToolResult};
+use crate::tools::{self, args, bad, fail, ToolResult};
 use deskhand_core::{one_line, shown, Node, TreeRead};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -45,8 +45,6 @@ struct StateArgs { app: String }
 /// `media_control`'s arguments. The action is read by hand so that a missing or wrong one is said in words.
 #[derive(Deserialize)]
 struct ControlArgs { app: String, action: Option<String> }
-
-fn bad(msg: &str) -> ToolResult { ToolResult::err(format!("error: invalid_input: {msg}")) }
 
 /// Longest volume value echoed back.
 const VOLUME_CHARS: usize = 16;
@@ -268,7 +266,10 @@ fn control<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
         return ToolResult::ok(format!("already {}\n{}", if wanted { words.0 } else { words.1 }, before.describe(b, app)));
     }
     let id = b.refs().name(app, &path);
-    let pressed = tools::call(b, "press", &json!({"app": app, "id": id})).unwrap_or_else(|| ToolResult::err("error: unsupported: the engine has no tool `press`".into()));
+    let mut press_args = json!({"app": app, "id": id});
+    // `tools::call` clears the approval id once it returns, so a retry of this call names it again for the inner press
+    if let Some(approval) = arguments.get("approval_id") { press_args["approval_id"] = approval.clone(); }
+    let pressed = tools::call(b, "press", &press_args).unwrap_or_else(|| ToolResult::err("error: unsupported: the engine has no tool `press`".into()));
     if pressed.is_error { return pressed; }
     let notes = press_notes(&pressed.text);
     let mut after = None;

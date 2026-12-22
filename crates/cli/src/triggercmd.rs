@@ -210,7 +210,7 @@ impl Triggers {
         // no quiet reconnect: a daemon that went away and came back has forgotten every subscription, and ids would
         // be handed out afresh; a closed connection must be seen as closed
         let client = Client::connect_named(&crate::socket_path(cli), "scheduler-triggers")
-            .map_err(|code| format!("{code} (is `deskhand daemon` running at {}?)", crate::socket_path(cli).display()))?
+            .map_err(|code| deskhand_rpc::unreachable_message(code, &crate::socket_path(cli)))?
             .without_reconnect();
         let mut me = Triggers::none();
         me.client = Some(client);

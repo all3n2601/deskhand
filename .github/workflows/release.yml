@@ -1,11 +1,27 @@
 # Builds, signs and notarizes the macOS binaries when a version tag is pushed, and attaches them to a draft
-# GitHub release. Needs the repository secrets listed in docs/releasing.md; without them the signing job
-# stops with a message instead of publishing an unsigned build.
+# GitHub release. Needs the repository secrets listed in docs/releasing.md. What runs depends on the plan job:
 #
-# Three jobs, so that each one holds only what it needs:
-#   build    compiles (runs build scripts and dependency code) and has NO secrets
-#   sign     holds the certificate and the notarization key, runs NO build tooling, and deletes both at the end
-#   publish  can write to the repository, and has NO signing secrets
+#   dry-run         workflow_dispatch with dry_run (the default): build and package an UNSIGNED zip as a
+#                   workflow artifact, then stop. No signing, no release. Needs no secrets, and is chosen
+#                   whatever secrets are set (even some but not all).
+#   signed          all six signing secrets are set: build, sign and notarize, and on a tag a draft release.
+#                   Also a workflow_dispatch with dry_run off and NO secrets: the sign job then stops at its
+#                   secrets check, as it always has, instead of quietly making an unsigned build.
+#   unsigned-draft  a pushed tag and NO signing secrets at all: build, package the UNSIGNED zip and attach it
+#                   to a draft prerelease titled UNSIGNED, so a tag never fails halfway. It is never published
+#                   by the workflow; the person reads it and deletes or keeps it.
+#   (some but not all secrets set, on a pushed tag or with dry_run off: the plan job fails and names the
+#   missing ones, before anything is built.)
+#
+# Separate jobs, so that each one holds only what it needs:
+#   plan              decides the above from whether the secrets are set (never their values); no checkout
+#   build             compiles (runs build scripts and dependency code) and has NO secrets; waits for plan, so a
+#                     misconfigured run stops before anything is compiled
+#   sign              holds the certificate and the notarization key, runs NO build tooling, and deletes both
+#                     at the end
+#   publish           can write to the repository, and has NO signing secrets
+#   package-unsigned  zips the build's binaries without signing them; no secrets, no build tooling
+#   publish-unsigned  can write to the repository (a draft prerelease only), and has NO signing secrets
 # Actions are pinned to full commit SHAs (the tag is in the comment); the Rust toolchain is installed with
 # rustup, which the runner already has, instead of a third-party action.
 name: release
@@ -13,33 +29,99 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and package an unsigned zip, then stop: no signing, no release"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
+# One release run at a time per ref; a running release is never cancelled halfway.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+    steps:
+      # Each secret is turned into true or false by the expression; the values never reach this job.
+      # If the signing secrets ever move into a GitHub Environment on the sign job, this job must use the same
+      # environment, or it sees them as unset and plans the wrong mode.
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          HAS_MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 != '' }}
+          HAS_MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD != '' }}
+          HAS_MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY != '' }}
+          HAS_APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 != '' }}
+          HAS_APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID != '' }}
+          HAS_APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID != '' }}
+        run: |
+          set=0; missing=""
+          for name in MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD MACOS_SIGN_IDENTITY APPLE_API_KEY_P8_BASE64 APPLE_API_KEY_ID APPLE_API_ISSUER_ID; do
+            var="HAS_$name"
+            if [ "${!var}" = true ]; then set=$((set + 1)); else missing="$missing $name"; fi
+          done
+          if [ "$EVENT" = workflow_dispatch ] && [ "$DRY_RUN" = true ]; then
+            mode=dry-run
+          elif [ "$set" -ne 0 ] && [ "$set" -ne 6 ]; then
+            echo "::error::Some signing secrets are set and some are not. Missing:$missing (see docs/releasing.md)."
+            exit 1
+          elif [ "$set" -eq 6 ]; then
+            mode=signed
+          elif [ "$EVENT" = push ] && [[ "$REF" == refs/tags/v* ]]; then
+            mode=unsigned-draft
+            echo "::warning::No signing secrets: this tag gets an UNSIGNED draft prerelease, not a signed release (see docs/releasing.md)."
+          else
+            mode=signed
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "Release plan: **$mode** (event $EVENT, ref $REF, $set of 6 signing secrets set)" >> "$GITHUB_STEP_SUMMARY"
+          echo "plan: $mode"
+
+  # needs plan: a run the plan job refuses (some secrets set, some not) never spends a universal macOS build.
+  # The plan job is never skipped, so the jobs that need build see it succeed or fail as before.
   build:
+    needs: plan
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      # Every version in the tree must agree, and a tag must be v<that version>: a mislabelled release
+      # stops here, before anything is compiled.
+      - name: Check the versions (and the tag)
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            node scripts/check-versions.mjs --tag "$GITHUB_REF_NAME"
+          else
+            node scripts/check-versions.mjs
+          fi
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: scripts/release-macos.sh build
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: unsigned
           path: dist
           retention-days: 1
 
   sign:
-    needs: build
+    needs: [plan, build]
+    if: needs.plan.outputs.mode == 'signed'
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: unsigned
           path: dist
@@ -65,6 +147,8 @@ jobs:
           echo "$CERT" | base64 --decode > "$RUNNER_TEMP/cert.p12"
           security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$CERT_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KC"
+          # The existing keychains are split into separate arguments on purpose.
+          # shellcheck disable=SC2046
           security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
           rm "$RUNNER_TEMP/cert.p12"
       - name: Store the notarization credentials
@@ -86,21 +170,22 @@ jobs:
         run: |
           security delete-keychain "$RUNNER_TEMP/deskhand.keychain-db" || true
           rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/cert.p12"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: deskhand-macos
           path: |
             dist/*.zip
             dist/*.sha256
+          if-no-files-found: error
 
   publish:
-    needs: sign
-    if: startsWith(github.ref, 'refs/tags/')
+    needs: [plan, sign]
+    if: needs.plan.outputs.mode == 'signed' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: deskhand-macos
           path: out
@@ -108,3 +193,63 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --generate-notes out/*
+
+  # The same binaries the sign job would get, zipped unsigned after the same checks (scripts/release-macos.sh
+  # package). For a dry run this zip is the result; for a tag without secrets it goes to publish-unsigned.
+  package-unsigned:
+    needs: [plan, build]
+    if: needs.plan.outputs.mode == 'dry-run' || needs.plan.outputs.mode == 'unsigned-draft'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned
+          path: dist
+      - name: Package without signing (no build tools run here)
+        run: scripts/release-macos.sh package
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: deskhand-macos-unsigned
+          path: |
+            dist/*-unsigned.zip
+            dist/*-unsigned.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+      - name: Summary
+        env:
+          MODE: ${{ needs.plan.outputs.mode }}
+        run: |
+          {
+            echo "### Unsigned macOS build ($MODE)"
+            echo
+            echo "Built and packaged; **not signed and not notarized**. macOS warns before running it. Signing and publishing were skipped."
+            echo
+            echo '```'
+            cat dist/*-unsigned.zip.sha256
+            for b in deskhand deskhand-browser-host; do echo "$b: $(lipo -archs "dist/stage/$b")"; done
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # A pushed tag without signing secrets: a draft prerelease with the unsigned zip, labelled as such in its
+  # title and notes. Never published by the workflow.
+  publish-unsigned:
+    needs: [plan, package-unsigned]
+    if: needs.plan.outputs.mode == 'unsigned-draft' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: deskhand-macos-unsigned
+          path: out
+      - name: Create an UNSIGNED draft prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="UNSIGNED BUILD, NOT FOR DISTRIBUTION. The signing secrets were not set when this tag was built, so the macOS binaries are neither signed with a Developer ID nor notarized: macOS warns before running them, and permissions granted to them do not survive an update. Do not publish this draft as the release. To replace it with a signed one, add the secrets (docs/releasing.md), delete this draft, and run the release workflow on the tag with dry_run off."
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --prerelease \
+            --title "$GITHUB_REF_NAME (UNSIGNED, not for distribution)" --notes "$notes" out/*

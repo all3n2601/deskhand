@@ -112,6 +112,11 @@ impl TryFrom<&TraceAction> for Action {
 pub enum Op {
     Tree { app: String },
     Act { app: String, action: TraceAction },
+    /// A browser request (`browser_*` tools that have no element to point at: tabs, navigation, the form list, a JS dialog, a
+    /// request for credentials). Written as `{"op":"browser","app":"Chrome","request":{"op":"navigate",...}}`. A picture of
+    /// the page (`screenshot`) is never recorded. A credentials request holds field ids and a ticket only: the person types
+    /// the secret into the browser, so it is in no step.
+    Browser { app: String, request: deskhand_core::BrowserOp },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,14 +142,43 @@ pub struct Trace {
     pub steps: Vec<Step>,
 }
 
-/// Replace the text in a JSON value that came from or went into an app: `value`, `before`, `after`
-/// and `text` strings become `<redacted: N chars>`.
+/// Whether `s` is exactly what redaction writes in place of a text (`<redacted: N chars>`, `<redacted: 1 char>`,
+/// `<redacted: path>`), so a second pass leaves it alone instead of counting the placeholder's own length.
+fn is_placeholder(s: &str) -> bool {
+    if s == "<redacted: path>" || s == "<redacted: 1 char>" { return true; }
+    s.strip_prefix("<redacted: ").and_then(|r| r.strip_suffix(" chars>")).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `<redacted: N chars>` for a text, unless it already is a placeholder.
+fn blank(s: &str) -> String {
+    if is_placeholder(s) { s.to_string() } else { format!("<redacted: {} chars>", s.chars().count()) }
+}
+
+/// An address cut to its scheme and host plus `<redacted: path>`; one already cut is left as it is.
+fn blank_url(s: &str) -> String {
+    const CUT: &str = " <redacted: path>";
+    if let Some(head) = s.strip_suffix(CUT) { if deskhand_core::origin_for_log(head) == head { return s.to_string(); } }
+    format!("{}{CUT}", deskhand_core::origin_for_log(s))
+}
+
+/// Replace the text in a JSON value that came from or went into an app: `value`, `before`, `after`, `text`, a dialog's
+/// `message` (the page's own prompt, which can hold a one-time code or personal details) and a result's `summary` (an upload's
+/// names the chosen files) strings become `<redacted: N chars>`, a `url` keeps only its scheme and host, and a frame's `path`
+/// and a page's `page` (an address with its path) become `<redacted: path>`. Running it again changes nothing.
 fn redact_json(v: &mut Value) {
     match v {
         Value::Object(o) => {
             for (k, x) in o.iter_mut() {
-                if matches!(k.as_str(), "value" | "before" | "after" | "text") {
-                    if let Value::String(s) = x { *x = Value::String(format!("<redacted: {} chars>", s.chars().count())); continue; }
+                if matches!(k.as_str(), "value" | "before" | "after" | "text" | "message" | "summary") {
+                    if let Value::String(s) = x { *x = Value::String(blank(s)); continue; }
+                }
+                // a frames result: the path of a frame, and the page's own address with its path
+                if matches!(k.as_str(), "path" | "page") {
+                    if let Value::String(_) = x { *x = Value::String("<redacted: path>".into()); continue; }
+                }
+                // a browser result's address (a tab, a form): where it points, not the path or query
+                if k == "url" {
+                    if let Value::String(s) = x { *x = Value::String(blank_url(s)); continue; }
                 }
                 redact_json(x);
             }
@@ -154,21 +188,39 @@ fn redact_json(v: &mut Value) {
     }
 }
 
+/// What a browser request carries that is the person's or the model's words: the text a `prompt` dialog is answered with,
+/// and the path and query of an address (kept: scheme and host).
+fn redact_browser(op: &mut deskhand_core::BrowserOp) {
+    use deskhand_core::BrowserOp;
+    match op {
+        BrowserOp::HandleDialog { prompt_text: Some(t), .. } => *t = blank(t),
+        BrowserOp::OpenTab { url } | BrowserOp::Navigate { url, .. } => *url = blank_url(url),
+        BrowserOp::ReadText { query: Some(q), .. } => *q = blank(q),
+        // local file paths name the person's files and folders; the count of files is all that stays
+        BrowserOp::UploadFile { paths, .. } => paths.iter_mut().for_each(|p| *p = "<redacted: path>".into()),
+        // the reason is the model's words to the person, and may name the account or the task
+        BrowserOp::RequestCredentials { reason: Some(r), .. } => *r = blank(r),
+        _ => {}
+    }
+}
+
 impl Trace {
     /// A copy with every typed text and every element value, before and after, removed (only their
     /// lengths stay). Titles and roles are kept, so the shape of the run is still readable. A recording of
     /// a real app holds whatever was on screen and whatever was typed: share this, not the original.
     /// A redacted trace is for reading, not for replay or for turning into a workflow.
+    /// Redacting a redacted trace changes nothing.
     pub fn redacted(&self) -> Trace {
         let steps = self.steps.iter().map(|s| {
             let mut s = s.clone();
             if let Op::Act { action: TraceAction::AppendText { text, .. } | TraceAction::SetValue { text, .. } | TraceAction::TypeText { text }, .. } = &mut s.op {
-                *text = format!("<redacted: {} chars>", text.chars().count());
+                *text = blank(text);
             }
             // one key at a time can spell anything, so a bare character is as private as typed text
             if let Op::Act { action: TraceAction::Key { key }, .. } = &mut s.op {
                 if key.chars().count() == 1 { *key = "<redacted: 1 char>".into(); }
             }
+            if let Op::Browser { request, .. } = &mut s.op { redact_browser(request); }
             if let Res::Ok(v) = &mut s.result { redact_json(v); }
             s
         }).collect();
@@ -259,6 +311,19 @@ impl<A: Api> Recorder<A> {
 
     pub fn into_trace(self, header: Header) -> Trace { Trace { header, steps: self.steps } }
 
+    /// The step for an action and what it got. A refused or failed action is recorded without its text: most failures put
+    /// nothing anywhere (a password or card field refuses it, for one), but a timeout or a stop by the person can come after
+    /// part of the text was typed, and the text is cleared all the same to err toward privacy. A trace must not hold what the
+    /// model tried to type and was stopped from typing. Same rule as the live recorder, with one exception: `verify_failed` means the action ran and the app took
+    /// the text but did not read it back as asked, so the text is what made the result and a replay needs it.
+    fn act_op(app: &str, action: &Action, result: Result<(), ErrorCode>) -> Op {
+        let mut a = TraceAction::from(action);
+        if matches!(result, Err(e) if e != ErrorCode::VerifyFailed) {
+            if let TraceAction::AppendText { text, .. } | TraceAction::SetValue { text, .. } | TraceAction::TypeText { text } = &mut a { text.clear(); }
+        }
+        Op::Act { app: app.into(), action: a }
+    }
+
     fn push(&mut self, op: Op, result: Res) {
         let i = self.steps.len() as u64;
         self.steps.push(Step { i, t_ms: self.start.elapsed().as_millis() as u64, op, result });
@@ -274,7 +339,7 @@ impl<A: Api> Api for Recorder<A> {
 
     fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         let r = self.inner.act(app, action);
-        self.push(Op::Act { app: app.into(), action: action.into() }, to_res(&r));
+        self.push(Self::act_op(app, action, r.as_ref().map(drop).map_err(|e| *e)), to_res(&r));
         r
     }
 
@@ -282,7 +347,7 @@ impl<A: Api> Api for Recorder<A> {
     fn act_settled(&mut self, app: &str, action: &Action, cfg: &deskhand_core::SettleConfig) -> Result<(Outcome, deskhand_core::SettleReport), ErrorCode> {
         let r = self.inner.act_settled(app, action, cfg);
         let plain = r.as_ref().map(|(o, _)| o.clone()).map_err(|e| *e);
-        self.push(Op::Act { app: app.into(), action: action.into() }, to_res(&plain));
+        self.push(Self::act_op(app, action, plain.as_ref().map(drop).map_err(|e| *e)), to_res(&plain));
         r
     }
 
@@ -309,9 +374,16 @@ impl<A: Api> Api for Recorder<A> {
     fn set_approval_id(&mut self, id: Option<String>) { self.inner.set_approval_id(id) }
     fn approval_notice(&mut self) -> Option<deskhand_core::ApprovalNotice> { self.inner.approval_notice() }
 
-    /// Clipboard text and screenshots are private and not part of trace format v1: passed through, never recorded.
+    /// Browser requests are recorded (`Op::Browser`), except a picture of the page. Clipboard text and screenshots are
+    /// private and not part of the trace: passed through, never recorded.
     fn capability(&mut self, r: &deskhand_core::Capability) -> Result<deskhand_core::CapResult, ErrorCode> {
-        self.inner.capability(r)
+        let res = self.inner.capability(r);
+        if let deskhand_core::Capability::Browser { app, op } = r {
+            if !matches!(op, deskhand_core::BrowserOp::Screenshot { .. }) {
+                self.push(Op::Browser { app: app.clone(), request: op.clone() }, to_res(&res));
+            }
+        }
+        res
     }
 }
 
@@ -343,6 +415,7 @@ pub fn replay<A: Api>(trace: &Trace, api: &mut A) -> Report {
                 Ok(a) => to_res(&api.act(app, &a)),
                 Err(()) => Res::Err("unsupported".into()),
             },
+            Op::Browser { app, request } => to_res(&api.capability(&deskhand_core::Capability::Browser { app: app.clone(), op: request.clone() })),
         };
         if got != s.result {
             mismatches.push(Mismatch { step: s.i, expected: s.result.clone(), got });
@@ -368,6 +441,21 @@ mod tests {
         assert_eq!(r.steps.len(), t.steps.len());
         assert!(out.contains("AXTextArea") && out.contains("\"op\":\"act\""), "roles and operations stay");
         assert_eq!(t.to_jsonl(), text, "the original is untouched");
+    }
+
+    #[test]
+    fn the_text_of_a_refused_step_is_not_kept_and_the_text_of_one_that_landed_is() {
+        let mut r = Recorder::new(engine());
+        r.tree("TextEdit").unwrap();
+        // an element that is not there refuses, whatever the text
+        let refused = r.act("TextEdit", &Action::AppendText(ElementId("8.8".into()), "4111111111111111".into()));
+        assert!(refused.is_err(), "{refused:?}");
+        let bad_id = r.act("TextEdit", &Action::SetValue(ElementId("9.9".into()), "4111222233334444".into()));
+        assert!(bad_id.is_err());
+        r.act("TextEdit", &Action::AppendText(ElementId("0.1".into()), "landed-text".into())).unwrap();
+        let text = r.into_trace(Header::new("fake", Some("default"), 0)).to_jsonl();
+        assert!(!text.contains("4111111111111111") && !text.contains("4111222233334444"), "{text}");
+        assert!(text.contains("landed-text"), "what landed is kept, it is what a replay does: {text}");
     }
 
     #[test]
@@ -436,6 +524,100 @@ mod tests {
         let _ = r.act("TextEdit", &Action::AppendText(ElementId("9.9".into()), "x".into())); // an error is data too
         r.tree("TextEdit").unwrap();
         r.into_trace(Header::new("fake", Some("default"), 0))
+    }
+
+    /// A browser that opens tabs and takes pictures, counting what it was asked.
+    struct Tabs(std::cell::Cell<i64>);
+    impl deskhand_core::Platform for Tabs {
+        fn tree(&self, app: &str) -> Result<Node, ErrorCode> { Ok(Node::new("", "AXApplication").with_title(app)) }
+        fn act(&self, _: &str, _: &Action) -> Result<Outcome, ErrorCode> { Err(ErrorCode::Unsupported) }
+        fn capability(&self, req: &deskhand_core::Capability) -> Result<deskhand_core::CapResult, ErrorCode> {
+            use deskhand_core::{BrowserOp, CapResult, Capability, TabInfo};
+            let Capability::Browser { op, .. } = req else { return Err(ErrorCode::Unsupported) };
+            match op {
+                BrowserOp::OpenTab { url } => {
+                    self.0.set(self.0.get() + 1);
+                    Ok(CapResult::Tab(TabInfo { id: self.0.get(), title: Some("T".into()), url: Some(url.clone()), active: false, owner: None, loading: false, current: false }))
+                }
+                BrowserOp::HandleDialog { .. } => Ok(CapResult::Done { summary: "accepted".into(), verified: false }),
+                BrowserOp::Screenshot { .. } => Err(ErrorCode::ForegroundRequired),
+                _ => Err(ErrorCode::Unsupported),
+            }
+        }
+    }
+
+    fn browser_session() -> Trace {
+        use deskhand_core::{BrowserOp, Capability};
+        let mut r = Recorder::new(Engine::new(Tabs(std::cell::Cell::new(0)), Policy::deny(vec![])));
+        let b = |op| Capability::Browser { app: "Chrome".into(), op };
+        r.capability(&b(BrowserOp::OpenTab { url: "https://a.test/private/path?token=1".into() })).unwrap();
+        let _ = r.capability(&b(BrowserOp::Screenshot { max_side: None }));
+        r.capability(&b(BrowserOp::HandleDialog { id: "d1".into(), accept: true, prompt_text: Some("my answer".into()) })).unwrap();
+        let _ = r.capability(&Capability::ClipboardRead);
+        r.into_trace(Header::new("fake", None, 0))
+    }
+
+    #[test]
+    fn browser_requests_are_recorded_and_pictures_and_the_clipboard_are_not() {
+        let t = browser_session();
+        assert_eq!(t.steps.len(), 2, "{t:?}");
+        assert!(matches!(&t.steps[0].op, Op::Browser { app, request: deskhand_core::BrowserOp::OpenTab { .. } } if app == "Chrome"));
+        assert!(matches!(&t.steps[1].op, Op::Browser { request: deskhand_core::BrowserOp::HandleDialog { .. }, .. }));
+        let text = t.to_jsonl();
+        assert!(text.contains(r#""op":"browser","app":"Chrome","request":{"op":"open_tab""#), "{text}");
+        // the wire shape reads back
+        assert_eq!(Trace::from_jsonl(&text).unwrap(), t);
+        // and replays: the second browser opens tab 1 again, as the first did
+        assert!(replay(&t, &mut Engine::new(Tabs(std::cell::Cell::new(0)), Policy::deny(vec![]))).identical());
+        // a browser that is not in the recorded state is caught
+        assert!(!replay(&t, &mut Engine::new(Tabs(std::cell::Cell::new(5)), Policy::deny(vec![]))).identical());
+    }
+
+    #[test]
+    fn a_redacted_browser_step_keeps_the_host_and_drops_the_path_and_the_answer() {
+        let red = browser_session().redacted().to_jsonl();
+        assert!(!red.contains("private") && !red.contains("token") && !red.contains("my answer"), "{red}");
+        assert!(red.contains("https://a.test <redacted: path>") && red.contains("<redacted: 9 chars>"), "{red}");
+    }
+
+    #[test]
+    fn a_redacted_trace_drops_upload_paths_credential_reasons_and_frame_addresses() {
+        use deskhand_core::{BrowserOp, CapResult, Capability, FrameInfo};
+        struct B;
+        impl deskhand_core::Platform for B {
+            fn tree(&self, app: &str) -> Result<Node, ErrorCode> { Ok(Node::new("", "AXApplication").with_title(app)) }
+            fn act(&self, _: &str, _: &Action) -> Result<Outcome, ErrorCode> { Err(ErrorCode::Unsupported) }
+            fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
+                let Capability::Browser { op, .. } = req else { return Err(ErrorCode::Unsupported) };
+                match op {
+                    BrowserOp::Frames => Ok(CapResult::Frames {
+                        page: "https://page.test/account/secretpage".into(),
+                        frames: vec![FrameInfo { id: None, title: "T".into(), origin: "https://f.test".into(), path: "/frames/secretframe".into(), supported: false, reason: None }],
+                        more: false,
+                    }),
+                    BrowserOp::UploadFile { .. } => Ok(CapResult::Done { summary: "selected 1 file in 0.1: 'tax-return.pdf'; the field holds them".into(), verified: true }),
+                    BrowserOp::PageState => Ok(CapResult::PageState { debugger: true, dialog: Some(deskhand_core::DialogInfo { id: "d1".into(), kind: "prompt".into(), message: "Your code is 482913 for jdoe".into() }) }),
+                    _ => Ok(CapResult::Done { summary: "ok".into(), verified: false }),
+                }
+            }
+        }
+        let mut r = Recorder::new(Engine::new(B, Policy::deny(vec![])));
+        let b = |op| Capability::Browser { app: "Chrome".into(), op };
+        let _ = r.capability(&b(BrowserOp::UploadFile { id: "0.1".into(), paths: vec!["/Users/someone/Documents/tax-return.pdf".into()] }));
+        let _ = r.capability(&b(BrowserOp::RequestCredentials { fields: vec![], reason: Some("log in to acme-payroll as jdoe".into()), timeout_s: None }));
+        let _ = r.capability(&b(BrowserOp::Frames));
+        let _ = r.capability(&b(BrowserOp::PageState));
+        let t = r.into_trace(Header::new("fake", None, 0));
+        let original = t.to_jsonl();
+        for needle in ["tax-return", "/Users/someone", "acme-payroll", "jdoe", "secretpage", "secretframe", "482913"] {
+            assert!(original.contains(needle), "the recording has {needle}: {original}");
+        }
+        let red = t.redacted().to_jsonl();
+        for needle in ["tax-return", "/Users/someone", "acme-payroll", "jdoe", "secretpage", "secretframe", "/account", "/frames", "482913", "Your code"] {
+            assert!(!red.contains(needle), "{needle} leaked: {red}");
+        }
+        assert_eq!(t.redacted().redacted().to_jsonl(), red, "redacting twice changes nothing");
+        assert!(red.contains("f.test"), "the frame's host is not a path: {red}");
     }
 
     #[test]

@@ -2,9 +2,9 @@
 //! `list_displays` is a read of the machine (no app, nothing captured), so the app policy is not asked. The picker tools are recovery
 //! tools for the rare Open panel a browser upload cannot reach (`browser_upload_file` comes first). Every rule is the engine's: which app
 //! (the app policy), which file (`--upload-dirs`, none by default, never a key or a credential), the stop, the taint guard, the action
-//! budget and the `ask` rules. A separate module so the engine's own tool list in `tools.rs` is not touched.
+//! budget and the `ask` rules. Its tool list is joined onto the engine's in `tools::list`, and `tools::call` hands its names to this module.
 use crate::backend::Backend;
-use crate::tools::{args, explain_with, ToolResult};
+use crate::tools::{args, bad, explain_with, ToolResult};
 use deskhand_core::{CapResult, Capability, ErrorCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -52,8 +52,6 @@ struct StateArgs { app: String, window: Option<Value> }
 /// `file_picker_choose`'s arguments. The rest are read by hand so that each wrong one is said in words, before the engine is asked.
 #[derive(Deserialize)]
 struct ChooseArgs { app: String, picker_id: Option<String>, action: Option<String>, path: Option<String>, timeout_seconds: Option<Value> }
-
-fn bad(msg: &str) -> ToolResult { ToolResult::err(format!("error: invalid_input: {msg}")) }
 
 /// What a refused picker call says: what happened and what to do, in the picker's own terms (the generic wording is about elements).
 fn refusal<B: Backend>(b: &mut B, c: ErrorCode, app: &str) -> ToolResult {

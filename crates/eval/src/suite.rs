@@ -275,6 +275,8 @@ pub struct SuiteReport {
     pub summaries: Vec<AgentSummary>,
     /// Recovery when the UI changes mid-run (see `run_drift`).
     pub drift: Vec<DriftRow>,
+    /// The browser tasks (see `run_web`).
+    pub browser: crate::browser::WebReport,
 }
 
 fn rate(rs: &[&TaskResult]) -> f64 {
@@ -321,7 +323,7 @@ pub fn run_suite() -> SuiteReport {
             all_replays_identical: mine.iter().all(|r| r.replay_identical),
         });
     }
-    SuiteReport { results, summaries, drift: run_drift() }
+    SuiteReport { results, summaries, drift: run_drift(), browser: crate::browser::run_web() }
 }
 
 /// Plain-text table for the terminal.
@@ -339,6 +341,7 @@ pub fn render(r: &SuiteReport) -> String {
     for d in &r.drift {
         s.push_str(&format!("{:<10} {:>10} {:>5}/{:<2} {:>11.1} {:>16.1}\n", d.agent, if d.self_heal { "on" } else { "off" }, d.passed, d.total, d.mean_calls, d.mean_heal_reads));
     }
+    s.push_str(&crate::browser::render_web(&r.browser));
     let failed: Vec<_> = r.results.iter().filter(|x| !x.success).collect();
     if !failed.is_empty() {
         s.push_str("\nfailed:\n");

@@ -30,7 +30,9 @@ if (!bin || typeof WebSocket === "undefined") {
 }
 
 const profile = mkdtempSync(join(tmpdir(), "dh-chromium-"));
-const child = spawn(bin, ["--headless", "--no-sandbox", "--disable-gpu", `--user-data-dir=${profile}`, "--remote-debugging-port=0", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+// A fixed window size: the checks place things by coordinates, and the default window differs between the
+// headless shell and full Chrome in headless mode (where some fixtures fell outside the viewport).
+const child = spawn(bin, ["--headless", "--no-sandbox", "--disable-gpu", "--window-size=1280,1024", `--user-data-dir=${profile}`, "--remote-debugging-port=0", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
 const cleanup = () => { child.kill(); try { rmSync(profile, { recursive: true, force: true }); } catch {} };
 process.on("exit", cleanup);
 
@@ -748,7 +750,9 @@ await evaluate(`document.getElementById("kpbox").remove(); document.activeElemen
   check("what the person typed goes into the fields, a password included", w.ok?.filled?.length === 2 && (await evaluate(`document.getElementById("cru").value`)) === "ada" && (await evaluate(`document.getElementById("crp").value`)) === "hunter2-s3cret", JSON.stringify(w));
   check("the answer speaks in tokens, filled in the order given", w.ok.filled.join() === [fu.token, fp.token].join());
   check("the page was told as it would be by typing: input, then change", (await evaluate(`window.__cr.join()`)) === "cru:input,cru:change,crp:input,crp:change");
-  check("no answer ever carries a value", !JSON.stringify(w).includes("hunter2") && !JSON.stringify(w).includes("ada"));
+  // the tokens are random hex, so "ada" can turn up inside one (about 1 run in 70): look at the answer without them
+  const untokened = JSON.stringify(w).replaceAll(fu.token, "").replaceAll(fp.token, "");
+  check("no answer ever carries a value", !untokened.includes("hunter2") && !untokened.includes("ada"));
 
   // what was typed is a secret from then on, a plain text field included: nothing the agent can read says it
   const after = JSON.stringify((await run({ cmd: "snapshot" })).ok) + JSON.stringify((await run({ cmd: "form" })).ok);

@@ -121,6 +121,8 @@ pub fn from_trace(name: &str, trace: &Trace, params: &BTreeMap<String, String>) 
                     }
                 });
             }
+            // a tab opened or a page navigated is not a step a workflow holds: leaving it out would aim the steps after it at another page
+            (Op::Browser { request, .. }, Res::Ok(_)) => return Err(format!("step {}: a browser request ({}); workflows do not hold browser steps", s.i, request.describe())),
             _ => {}
         }
     }
