@@ -310,6 +310,7 @@ function detach(tabId) {
   const st = dbg.get(tabId);
   if (!st) return;
   dbg.delete(tabId);
+  typeBinds.delete(tabId);
   for (const w of st.waiters) w();
   Promise.resolve(api.debugger.detach({ tabId })).catch(() => {});
 }
@@ -344,6 +345,16 @@ const SHIFTABLE = new Set(["ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown", "H
 // The keys that move the caret or delete next to it: the answer says where the caret is afterwards.
 const CARET_KEYS = new Set([...SHIFTABLE, "PageUp", "PageDown", "Backspace", "Delete"]);
 const SHIFT = 8; // Input.dispatchKeyEvent's modifier bit
+// The keys that change the value of a control rather than move a caret in it (the page agent's `control`): Up and Down step
+// a number; on a select, a radio, a range, a date or time input, a color input or a slider, spin button or radio widget, any
+// arrow, Home, End, Page Up or Page Down picks another value. Those are refused there: browser_fill and browser_select_option
+// set such values and read them back.
+const VALUE_KEYS = new Set(["ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown", "Home", "End", "PageUp", "PageDown"]);
+function changesValue(control, key) {
+  if (typeof control !== "string" || control === "") return false;
+  if (control === "number") return ["ArrowUp", "ArrowDown", "PageUp", "PageDown"].includes(key);
+  return VALUE_KEYS.has(key);
+}
 
 // On macOS, Chrome does what a key does in a text field through an editing command that the system's key bindings name;
 // a key sent through the debugger carries none unless it is given, so it is given here (the names are the system's,
@@ -406,15 +417,19 @@ async function trustedKey(msg) {
   const d = await debugTab(msg);
   if (d.err) return d;
   if (d.st.dialog) return { err: "conflict" };
-  const probe = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "key_probe", mark: true, expect_url: msg.expect_url }));
+  const deletes = msg.key === "Backspace" || msg.key === "Delete";
+  // a key that deletes is guarded: if focus moves before it arrives, the page agent holds it back
+  const probe = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "key_probe", mark: true, guard: deletes, expect_url: msg.expect_url }));
   if (probe.err) return probe;
   const seen = probe.ok;
-  const deletes = msg.key === "Backspace" || msg.key === "Delete";
+  // focus inside a closed shadow root: what is there cannot be told, so only Tab (which leaves) and Escape go to it
+  if (seen.kind === "opaque" && msg.key !== "Tab" && msg.key !== "Escape") return { err: "unsupported" };
   if (deletes && (seen.secret || !seen.focused || seen.kind === "frame")) return { err: seen.focused && !seen.secret && seen.kind !== "frame" ? "not_found" : "unsupported" }; // never into a password field, nor into a frame
   if (msg.key === "Enter" && (seen.kind === "frame" || seen.kind === "file")) return { err: "unsupported" };
   if (msg.key === "Tab" && seen.kind === "frame") return { err: "unsupported" }; // focus inside a frame: where Tab would go cannot be told
   if (CARET_KEYS.has(msg.key) && seen.kind === "frame") return { err: "unsupported" }; // what a key does inside a frame cannot be told
   if ((msg.key === "ArrowUp" || msg.key === "ArrowDown") && seen.select) return { err: "unsupported" }; // it changes a select's choice (on a Mac it opens its menu): browser_select_option
+  if (changesValue(seen.control, msg.key)) return { err: "unsupported" }; // it would change the control's value: browser_fill or browser_select_option
   // the control Enter would press is the one the daemon judged: if the page changed it since, nothing is sent
   if (msg.key === "Enter" && (typeof msg.expect_submit !== "string" || seen.submit !== msg.expect_submit || seen.kind !== msg.expect_kind)) return { err: "conflict" };
   const modifiers = shift ? SHIFT : 0;
@@ -438,7 +453,8 @@ async function trustedKey(msg) {
   } else if (CARET_KEYS.has(msg.key)) {
     // where the caret is now, in the field the key went to (nothing if focus left it, or it became a secret)
     const after = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "key_probe", moved: true }));
-    if (after.ok && after.ok.moved === false) {
+    if (after.ok?.held === true) moved = { held: true }; // focus moved before the key arrived: the page agent held it back
+    else if (after.ok && after.ok.moved === false) {
       const now = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "key_probe" }));
       if (now.ok?.caret) moved = { caret: now.ok.caret };
     }
@@ -484,18 +500,35 @@ async function listensForKeys(tabId, st, token) {
   return false;
 }
 
-// Before `type`: may the text go in as real keys (a text field or text area, not a rich editor), and does the field listen
-// for keys itself (then it is typed with real keys straight away). Nothing is typed here.
+// Before `type`: may the text go in as real keys (a text field or text area, not a rich editor), and is the field driven by
+// key presses (then it is typed with real keys straight away). Key-driven means both: it looks like an input mask (it asks
+// for digits, or shows a pattern like MM/DD/YYYY) and it has key listeners of its own. A field that only listens for keys (a
+// search box with suggestions) gets the synthetic insert first. Nothing is typed here. The field judged is remembered with the
+// text: `trusted_type` types only that text, into only that element. Reading the listeners can wait on a page that opened a
+// dialog, so it is given up when one opens (`conflict`) or after a while (`unavailable`: the synthetic insert then).
+const typeBinds = new Map(); // tab -> { token, text }
+const LISTENERS_WAIT_MS = 2000;
 async function typeProbe(msg) {
   if (typeof msg.text !== "string") return { err: "invalid_input" };
   const d = await debugTab(msg);
   if (d.err) return d;
   if (d.st.dialog) return { err: "conflict" };
+  typeBinds.delete(msg.tab);
   const token = crypto.randomUUID();
   const p = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "real_probe", text: msg.text, token, expect_url: msg.expect_url }));
   if (p.err) return p;
   if (!p.ok.real) return { ok: { real: false, key_driven: false } };
-  return { ok: { real: true, key_driven: await listensForKeys(msg.tab, d.st, token) } };
+  let keyDriven = false;
+  if (p.ok.masked === true) {
+    const l = await unlessDialog(msg.tab, () => Promise.race([
+      listensForKeys(msg.tab, d.st, token).then((v) => ({ ok: v })),
+      wait(LISTENERS_WAIT_MS).then(() => ({ err: "unavailable" })),
+    ]));
+    if (l.err) return l;
+    keyDriven = l.ok === true;
+  }
+  typeBinds.set(msg.tab, { token, text: msg.text });
+  return { ok: { real: true, key_driven: keyDriven } };
 }
 
 // Type text as a person's keys, a piece at a time (the daemon sends a long text in pieces, the first with `first` and the whole
@@ -512,7 +545,11 @@ async function trustedType(msg) {
   if (d.st.dialog) return { err: "conflict" };
   if (msg.first === true) {
     if (typeof msg.all !== "string") return { err: "invalid_input" };
-    const p = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "real_probe", text: msg.all, token: null, expect_url: msg.expect_url }));
+    // only the field type_probe judged, for only the text it judged: if focus moved, or the page replaced the field, nothing
+    const bind = typeBinds.get(msg.tab);
+    typeBinds.delete(msg.tab);
+    if (!bind || bind.text !== msg.all) return { err: "conflict" };
+    const p = await unlessDialog(msg.tab, () => inPage(msg.tab, { cmd: "real_probe", text: msg.all, bind: bind.token, expect_url: msg.expect_url }));
     if (p.err) return p;
     if (!p.ok.real) return { err: "unsupported" };
   }
@@ -524,6 +561,7 @@ async function trustedType(msg) {
     const c = await unlessDialog(msg.tab, () => pageRun(msg.tab, { cmd: "real_check", expect_url: msg.expect_url }));
     if (c.err === "conflict") { stopped = "dialog"; break; }
     if (c.err) { stopped = "gone"; break; } // the page moved or the page agent is gone
+    if (c.ok.held === true) typed = Math.max(0, typed - 1); // the last key was held back by the guard: it did not go in
     if (!c.ok.same) { stopped = c.ok.why; break; }
     const k = ch === "\n" ? null : charKey(ch);
     const r = await unlessDialog(msg.tab, async () => {
@@ -545,7 +583,9 @@ async function trustedType(msg) {
   await wait(50); // let the page act on the last key
   const read = await unlessDialog(msg.tab, () => pageRun(msg.tab, { cmd: "real_read" }));
   if (read.err === "conflict") return { ok: { typed, stopped: stopped ?? "dialog", dialog: true } };
-  return { ok: { typed, ...(stopped ? { stopped } : {}), ...(read.ok ?? {}) } };
+  if (read.ok?.held === true) { typed = Math.max(0, typed - 1); stopped ??= "moved"; } // the last key was held back
+  const { held: _held, ...fields } = read.ok ?? {};
+  return { ok: { typed, ...(stopped ? { stopped } : {}), ...fields } };
 }
 
 const ownOrigin = () => `chrome-extension://${api.runtime.id}`;

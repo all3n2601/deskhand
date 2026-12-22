@@ -264,7 +264,8 @@ fn set_value(conn: &Conn, session: &str, id: &str, text: &str) -> Result<Outcome
     let (i, el) = split_id(id)?;
     let tab = tab_for(conn, session, i)?;
     let r = conn.call(json!({"cmd": "set", "tab": tab.tab, "el": el, "value": text, "expect_url": tab.url}))?;
-    if r.get("verified").and_then(Value::as_bool) != Some(true) {
+    // the page made the field a secret while it was written (a password flip): nothing it holds is shown, whatever came back
+    if r.get("secret").and_then(Value::as_bool) == Some(true) || r.get("verified").and_then(Value::as_bool) != Some(true) {
         return Err(ErrorCode::VerifyFailed);
     }
     let kind = str_of(&r, "kind");
@@ -332,9 +333,11 @@ const MAX_REAL_CHARS: usize = 2000;
 
 /// Whether this text could go into the focused field as real keys: `None` when it cannot (the switch is off, the browser has no
 /// debugger, a rich editor, a field the synthetic path refuses anyway, too long), `Some(key_driven)` when it can, with whether
-/// the field listens for keys itself. Nothing is typed. A dialog that is open stops it all.
+/// the field is driven by key presses (it looks like an input mask and listens for keys itself). Nothing is typed. A dialog that
+/// is open stops it all. The extension remembers the field and the text judged here: real typing goes only to that field.
 fn real_typing(conn: &Conn, tab: &Tab, text: &str) -> Result<Option<bool>, ErrorCode> {
     if text.chars().count() > MAX_REAL_CHARS { return Ok(None); }
+    let text = &one_line_breaks(text);
     let state = match conn.call(json!({"cmd": "page_state", "tab": tab.tab})) {
         Ok(s) => s,
         Err(ErrorCode::Unsupported | ErrorCode::NotFound | ErrorCode::PermissionDenied) => return Ok(None),
@@ -351,29 +354,55 @@ fn real_typing(conn: &Conn, tab: &Tab, text: &str) -> Result<Option<bool>, Error
     }
 }
 
-/// Type the text as a person's keys, piece by piece, and say what the field holds afterwards. A line break is one character,
-/// as the page agent counts it (`\r\n` and `\r` are `\n`), so a piece never splits one.
+/// A line break is one character, as the page agent counts it: `\r\n` and `\r` are `\n`.
+fn one_line_breaks(text: &str) -> String { text.replace("\r\n", "\n").replace('\r', "\n") }
+
+/// Type the text as a person's keys, piece by piece, and say what the field holds afterwards. A piece never splits a line
+/// break. A piece that fails after others went in does not lose them: the answer says how many characters were typed.
 fn type_real(conn: &Conn, tab: &Tab, text: &str, why: &str) -> Result<Outcome, ErrorCode> {
-    let text = &text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = &one_line_breaks(text);
     let chars: Vec<char> = text.chars().collect();
     let mut typed = 0;
     let mut last = Value::Null;
     for (i, piece) in chars.chunks(REAL_PIECE).enumerate() {
         let mut cmd = json!({"cmd": "trusted_type", "tab": tab.tab, "text": piece.iter().collect::<String>(), "expect_url": tab.url});
         if i == 0 { cmd["first"] = json!(true); cmd["all"] = json!(text); }
-        let r = conn.call(cmd)?;
+        let r = match conn.call(cmd) {
+            Ok(r) => r,
+            Err(e) if typed > 0 => return Ok(real_cut_short(chars.len(), typed, e)),
+            Err(e) => return Err(e),
+        };
         typed += r.get("typed").and_then(Value::as_u64).unwrap_or(0) as usize;
         let stop = r.get("stopped").is_some_and(|x| !x.is_null()) || r.get("dialog").and_then(Value::as_bool) == Some(true);
         last = r;
         if stop { break; }
     }
-    Ok(real_outcome(chars.len(), typed, &last, why))
+    Ok(real_outcome(chars.len(), typed, &last, text, why))
 }
 
-/// What real typing did, from the extension's last answer: verified only when the field holds what was typed (or the same
-/// letters and digits, which a mask lays out its own way: 01152024 as 01/15/2024). Anything else says `verify_failed` and
-/// shows what the field holds; a field that became a secret is never shown.
-fn real_outcome(total: usize, typed: usize, r: &Value, why: &str) -> Outcome {
+/// Real typing that went part of the way and then failed: how far it got, and that the field was not read back.
+fn real_cut_short(total: usize, typed: usize, e: ErrorCode) -> Outcome {
+    Outcome::new(format!("verify_failed: typed {typed} of {total} characters as real keys, then the browser answered {}: the rest was not typed and the field was not read back. Read the field before typing again", e.as_str()), false).with_delivery("real keys")
+}
+
+/// Whether what the field holds is what was typed, laid out by an input mask: the same letters and digits in the same order,
+/// with only layout characters (spaces, slashes, dashes, dots, brackets, colons) added or taken away, and only where the agent
+/// typed letters and digits alone. A sign, a decimal point or any other character the agent typed that is gone is a change,
+/// not a layout: typing -5 into a field that holds 5 is not verified.
+fn laid_out_as_typed(typed_text: &str, after: &str, want: &str) -> bool {
+    let layout = |c: char| c.is_whitespace() || "/-.()[]:".contains(c);
+    let letters = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    if typed_text.chars().any(|c| !c.is_alphanumeric()) { return false; }
+    if letters(after) != letters(want) || letters(after).is_empty() { return false; }
+    after.chars().all(|c| c.is_alphanumeric() || layout(c)) && want.chars().all(|c| c.is_alphanumeric() || layout(c))
+}
+
+/// What real typing did, from the extension's last answer: verified only when the field, read back, holds what was typed (or
+/// the same letters and digits that a mask lays out its own way: 01152024 as 01/15/2024). When the field holds neither, it is
+/// `verify_failed` and shows what the field holds; when it cannot be read back (it went away, or became a secret, which is never
+/// shown), it says so and is not verified. Real keys are trusted input: the page sees a person's keys, and they give it user
+/// activation; the answer always says they were used.
+fn real_outcome(total: usize, typed: usize, r: &Value, text: &str, why: &str) -> Outcome {
     let via = "real keys";
     if r.get("dialog").and_then(Value::as_bool) == Some(true) {
         return Outcome::new(format!("typed {typed} of {total} characters as real keys, and the page opened a dialog: read it (browser_dialog) and answer it before anything else"), false).with_delivery(via);
@@ -382,26 +411,29 @@ fn real_outcome(total: usize, typed: usize, r: &Value, why: &str) -> Outcome {
         return Outcome::new(format!("verify_failed: typed {typed} of {total} characters as real keys; the field is now a secret field, so it is not read"), false).with_delivery(via);
     }
     let stopped = r.get("stopped").and_then(Value::as_str);
-    if r.get("gone").and_then(Value::as_bool) == Some(true) || r.get("after").and_then(Value::as_str).is_none() {
-        return Outcome::new(format!("verify_failed: typed {typed} of {total} characters as real keys; the field is no longer in the page, so it could not be read back"), false).with_delivery(via);
+    let read = r.get("after").and_then(Value::as_str);
+    if r.get("gone").and_then(Value::as_bool) == Some(true) || read.is_none() {
+        return Outcome::new(format!("unverified: typed {typed} of {total} characters as real keys; the field is no longer in the page, so it could not be read back"), false).with_delivery(via);
     }
     let (before, after, want) = (str_of(r, "before"), str_of(r, "after"), str_of(r, "want"));
     let diff = |o: Outcome| o.with_delivery(via).with_diff(snippet(&before, 200), snippet(&after, 200));
     if let Some(reason) = stopped {
         let what = match reason {
-            "moved" => "focus left the field, so the rest was not typed (nothing goes to another field)",
+            "moved" => "focus left the field, so the rest was not typed (nothing goes to another field; a key that was on its way when focus moved was held back)",
             "refused" => "the field became read-only or a secret field, so the rest was not typed",
             "gone" => "the page moved or the field went away, so the rest was not typed",
             _ => "the browser stopped answering, so the rest was not typed",
         };
         return diff(Outcome::new(format!("verify_failed: typed {typed} of {total} characters as real keys; {what}. `after` is what the field holds"), false));
     }
-    let letters = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
-    if after == want {
-        return diff(Outcome::new(format!("typed {total} characters as real keys ({why}); verified"), true));
+    if typed < total {
+        return diff(Outcome::new(format!("verify_failed: typed {typed} of {total} characters as real keys. `after` is what the field holds: read the field before typing again"), false));
     }
-    if after != before && letters(&after) == letters(&want) {
-        return diff(Outcome::new(format!("typed {total} characters as real keys ({why}); the page laid them out its own way; verified"), true));
+    if !want.is_empty() && after == want {
+        return diff(Outcome::new(format!("typed {total} characters as real keys ({why}; trusted input); verified"), true));
+    }
+    if after != before && laid_out_as_typed(text, &after, &want) {
+        return diff(Outcome::new(format!("typed {total} characters as real keys ({why}; trusted input); the page laid them out its own way; verified"), true));
     }
     let what = if after == before { "the field did not change" } else { "the field does not hold what was typed" };
     diff(Outcome::new(format!("verify_failed: typed {total} characters as real keys ({why}), but {what}. `after` is what it holds: read the field before typing again"), false))
@@ -476,12 +508,14 @@ struct KeyProbe {
     secret: bool,
     focused: bool,
     select: bool,
+    /// A control whose value arrow keys change (`select`, `number`, `date`, `radio`, `slider`...), "" for anything else.
+    control: String,
 }
 
 impl KeyProbe {
     fn of(v: &Value) -> Self {
         let b = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
-        Self { submit: str_of(v, "submit"), kind: str_of(v, "kind"), field: str_of(v, "field_name"), secret: b("secret"), focused: b("focused"), select: b("select") }
+        Self { submit: str_of(v, "submit"), kind: str_of(v, "kind"), field: str_of(v, "field_name"), secret: b("secret"), focused: b("focused"), select: b("select"), control: str_of(v, "control") }
     }
 }
 
@@ -491,9 +525,13 @@ impl KeyProbe {
 /// is only judged where it can be named: the control it presses (a focused button, link or widget, or the form's default
 /// button) and the field's own label. Where it cannot (inside a frame, in a text area or rich editor with no form button, on a
 /// control with no name) it is refused, and the agent presses the button it means with a click, which the engine judges like
-/// any press.
+/// any press. Keys that would change a control's value rather than move a caret (an arrow on a select, a radio, a date or a
+/// slider; Up and Down on a number) are refused: browser_fill and browser_select_option set values and read them back. Focus
+/// inside a closed shadow root (`opaque`) cannot be told from a password field: only Tab and Escape go there.
 fn judge_key(key: RealKey, p: &KeyProbe) -> Result<(), ErrorCode> {
     let frame = p.kind == "frame";
+    if p.kind == "opaque" && !matches!(key.name, "Tab" | "Escape") { return Err(ErrorCode::Unsupported); }
+    if changes_value(&p.control, key.name) { return Err(ErrorCode::Unsupported); }
     match key.name {
         "Backspace" | "Delete" if p.secret || !p.focused || frame => Err(ErrorCode::Unsupported),
         "Tab" if frame => Err(ErrorCode::Unsupported),
@@ -506,6 +544,16 @@ fn judge_key(key: RealKey, p: &KeyProbe) -> Result<(), ErrorCode> {
         _ if key.moves() && frame => Err(ErrorCode::Unsupported),
         "ArrowUp" | "ArrowDown" if p.select => Err(ErrorCode::Unsupported),
         _ => Ok(()),
+    }
+}
+
+/// Whether a key would change the value of the focused control (the page agent's `control`) rather than move a caret.
+fn changes_value(control: &str, key: &str) -> bool {
+    let moves = matches!(key, "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Home" | "End" | "PageUp" | "PageDown");
+    match control {
+        "" => false,
+        "number" => matches!(key, "ArrowUp" | "ArrowDown" | "PageUp" | "PageDown"),
+        _ => moves,
     }
 }
 
@@ -545,6 +593,10 @@ fn trusted_key(conn: &Conn, tab: &Tab, key: RealKey) -> Result<Option<Outcome>, 
             Some(false) => return Err(ErrorCode::Conflict), // focus did not move: it is where it was
             None => {}
         }
+    }
+    if r.get("held").and_then(Value::as_bool) == Some(true) {
+        said = format!("{} was not delivered: focus moved off {} before the key arrived, and it was held back. Read the page before pressing it again", key.label(), if focused.is_empty() { "the element".to_string() } else { quote_title(&target) });
+        return Ok(Some(Outcome::new(said, false)));
     }
     if let Some(c) = caret_words(&r) { said.push_str(&format!("; {c}")); }
     if r.get("dialog").and_then(Value::as_bool) == Some(true) { said.push_str("; the page opened a dialog: read it (browser_dialog) and answer it before anything else"); }
@@ -1075,30 +1127,76 @@ mod tests {
 
     #[test]
     fn real_typing_is_verified_only_when_the_field_holds_what_was_typed() {
-        let o = real_outcome(8, 8, &json!({"typed": 8, "before": "", "after": "01152024", "want": "01152024"}), "the field listens for keys itself");
+        let o = real_outcome(8, 8, &json!({"typed": 8, "before": "", "after": "01152024", "want": "01152024"}), "01152024", "the field listens for keys itself");
         assert!(o.verified && o.summary.contains("typed 8 characters as real keys") && o.delivery.as_deref() == Some("real keys"), "{o:?}");
         // a mask lays the digits out its own way: the same letters and digits is what was typed
-        let o = real_outcome(8, 8, &json!({"typed": 8, "before": "", "after": "01/15/2024", "want": "01152024"}), "x");
+        let o = real_outcome(8, 8, &json!({"typed": 8, "before": "", "after": "01/15/2024", "want": "01152024"}), "01152024", "x");
         assert!(o.verified && o.summary.contains("its own way") && o.after.as_deref() == Some("01/15/2024"), "{o:?}");
         // nothing took: verify_failed, and what the field holds is shown
-        let o = real_outcome(8, 8, &json!({"typed": 8, "before": "MM/DD/YYYY", "after": "MM/DD/YYYY", "want": "MM/DD/YYYY01152024"}), "x");
+        let o = real_outcome(8, 8, &json!({"typed": 8, "before": "MM/DD/YYYY", "after": "MM/DD/YYYY", "want": "MM/DD/YYYY01152024"}), "01152024", "x");
         assert!(!o.verified && o.summary.starts_with("verify_failed") && o.summary.contains("did not change") && o.after.as_deref() == Some("MM/DD/YYYY"), "{o:?}");
         // something else took (a limit cut it short, the page rewrote it)
-        let o = real_outcome(10, 10, &json!({"typed": 10, "before": "", "after": "0115", "want": "0115202499"}), "x");
+        let o = real_outcome(10, 10, &json!({"typed": 10, "before": "", "after": "0115", "want": "0115202499"}), "0115202499", "x");
         assert!(!o.verified && o.summary.starts_with("verify_failed") && o.summary.contains("does not hold what was typed"), "{o:?}");
-        let o = real_outcome(3, 3, &json!({"typed": 3, "before": "", "after": "abd", "want": "abc"}), "x");
+        let o = real_outcome(3, 3, &json!({"typed": 3, "before": "", "after": "abd", "want": "abc"}), "abc", "x");
         assert!(!o.verified, "the same length is not the same text: {o:?}");
     }
 
     #[test]
+    fn a_layout_is_only_a_mask_adding_separators_to_letters_and_digits_the_agent_typed() {
+        // a sign, a decimal point or brackets the agent typed that are gone are a change, not a layout
+        let o = real_outcome(2, 2, &json!({"typed": 2, "before": "", "after": "5", "want": "-5"}), "-5", "x");
+        assert!(!o.verified && o.summary.starts_with("verify_failed"), "{o:?}");
+        let o = real_outcome(3, 3, &json!({"typed": 3, "before": "", "after": "15", "want": "1.5"}), "1.5", "x");
+        assert!(!o.verified, "{o:?}");
+        let o = real_outcome(14, 14, &json!({"typed": 14, "before": "", "after": "555-123-4567", "want": "(555) 123-4567"}), "(555) 123-4567", "x");
+        assert!(!o.verified, "{o:?}");
+        // a mask that adds something that is not layout (a currency sign, a letter) is not the text typed either
+        let o = real_outcome(3, 3, &json!({"typed": 3, "before": "", "after": "$100", "want": "100"}), "100", "x");
+        assert!(!o.verified, "{o:?}");
+        // digits typed, laid out with slashes, dashes and spaces: verified
+        let o = real_outcome(10, 10, &json!({"typed": 10, "before": "", "after": "(555) 123-4567", "want": "5551234567"}), "5551234567", "x");
+        assert!(o.verified && o.summary.contains("its own way") && o.summary.contains("trusted input"), "{o:?}");
+        // fewer characters typed than asked, with nothing that says why: never verified, even if the field looks right
+        let o = real_outcome(8, 7, &json!({"typed": 7, "before": "", "after": "01152024", "want": "01152024"}), "01152024", "x");
+        assert!(!o.verified && o.summary.contains("7 of 8"), "{o:?}");
+        // nothing read back: unverified, not a guess
+        let o = real_outcome(8, 8, &json!({"typed": 8}), "01152024", "x");
+        assert!(!o.verified && o.summary.starts_with("unverified") && o.after.is_none(), "{o:?}");
+    }
+
+    #[test]
+    fn real_typing_cut_short_by_an_error_still_says_how_much_went_in() {
+        let o = real_cut_short(70, 32, ErrorCode::Unavailable);
+        assert!(!o.verified && o.summary.contains("typed 32 of 70") && o.summary.contains("unavailable") && o.delivery.as_deref() == Some("real keys") && o.after.is_none(), "{o:?}");
+    }
+
+    #[test]
+    fn keys_that_would_change_a_controls_value_are_refused() {
+        for (control, k) in [("select", "Left"), ("select", "End"), ("radio", "Right"), ("radio", "Down"), ("date", "Up"), ("month", "Left"), ("range", "Home"), ("slider", "PageUp"), ("spinbutton", "Down"), ("number", "Up"), ("number", "Down"), ("number", "PageDown"), ("color", "Right")] {
+            assert_eq!(judge_key(key(k), &probe(json!({"control": control}))), Err(ErrorCode::Unsupported), "{k} on {control}");
+        }
+        // a caret in a number field still moves, and keys that change nothing still go
+        for k in ["Left", "Right", "Home", "End", "Backspace", "Tab", "Escape"] { assert_eq!(judge_key(key(k), &probe(json!({"control": "number"}))), Ok(()), "{k} on a number"); }
+        for k in ["Tab", "Escape"] { assert_eq!(judge_key(key(k), &probe(json!({"control": "radio"}))), Ok(()), "{k} on a radio"); }
+    }
+
+    #[test]
+    fn focus_inside_a_closed_shadow_root_only_takes_tab_and_escape() {
+        let opaque = || probe(json!({"kind": "opaque", "secret": true, "field_name": "", "submit": ""}));
+        for k in ["Backspace", "Delete", "Enter", "Left", "shift+Right", "Home", "PageDown"] { assert_eq!(judge_key(key(k), &opaque()), Err(ErrorCode::Unsupported), "{k}"); }
+        for k in ["Tab", "Escape"] { assert_eq!(judge_key(key(k), &opaque()), Ok(()), "{k}"); }
+    }
+
+    #[test]
     fn real_typing_that_stopped_says_where_and_never_shows_a_secret() {
-        let o = real_outcome(8, 3, &json!({"typed": 3, "stopped": "moved", "before": "", "after": "011", "want": "01152024"}), "x");
+        let o = real_outcome(8, 3, &json!({"typed": 3, "stopped": "moved", "before": "", "after": "011", "want": "01152024"}), "01152024", "x");
         assert!(!o.verified && o.summary.contains("3 of 8") && o.summary.contains("focus left the field"), "{o:?}");
-        let o = real_outcome(8, 3, &json!({"typed": 3, "stopped": "refused", "secret": true}), "x");
+        let o = real_outcome(8, 3, &json!({"typed": 3, "stopped": "refused", "secret": true}), "01152024", "x");
         assert!(!o.verified && o.summary.contains("secret") && o.before.is_none() && o.after.is_none(), "{o:?}");
-        let o = real_outcome(8, 2, &json!({"typed": 2, "stopped": "dialog", "dialog": true}), "x");
+        let o = real_outcome(8, 2, &json!({"typed": 2, "stopped": "dialog", "dialog": true}), "01152024", "x");
         assert!(!o.verified && o.summary.contains("dialog"), "{o:?}");
-        let o = real_outcome(8, 2, &json!({"typed": 2, "stopped": "gone", "gone": true}), "x");
+        let o = real_outcome(8, 2, &json!({"typed": 2, "stopped": "gone", "gone": true}), "01152024", "x");
         assert!(!o.verified && o.summary.contains("no longer in the page"), "{o:?}");
     }
 }

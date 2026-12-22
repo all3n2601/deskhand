@@ -58,7 +58,39 @@
   const typed = new WeakSet();
   const holdsTyped = (el) => typed.has(el) && el.value !== "";
   const isSecret = (el) => holdsTyped(el) || (el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "password")
-    || ((el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT") && SECRET_AUTOCOMPLETE.test((el.getAttribute("autocomplete") || "").toLowerCase()));
+    || ((el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT") && SECRET_AUTOCOMPLETE.test((el.getAttribute("autocomplete") || "").toLowerCase()))
+    || cardExpiry(el);
+  // A card's expiry is a card detail like its number, whatever markup it comes in: a month or date input, a select, or a text
+  // box with a mask (MM/YY). It is one when its own words say so (expiry, expiration, valid thru, cc-exp, MM/YY), or when it sits
+  // in the same form as a card number or security code and its words or type are a month and a year (a month input, MM, YY,
+  // YYYY, month, year). A date of birth or a start date in an ordinary form is not; a lone "Start date" next to a card is not.
+  const EXPIRY_WORDS = /\bexp(iry|iration|ires)?\b|\bvalid (thru|through|until)\b|\bgood thru\b|\bcc ?exp|\bmm ?\/ ?yy\b/i;
+  const MONTH_YEAR_WORDS = /\b(mm|yy|yyyy|month|year|mo|yr)\b/i;
+  const CARD_WORDS = /card number|card no\b|credit card|debit card|cvv|cvc|\bcsc\b|security code/i;
+  const CARD_AUTOCOMPLETE = /(^|\s)cc-(number|csc)(\s|$)/;
+  const FIELD_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT"]);
+  const inputType = (el) => (el.tagName === "INPUT" ? (el.getAttribute("type") || "text").toLowerCase() : "");
+  function nearCard(el) {
+    const box = el.form ?? el.closest?.("form, fieldset, [role=form], [role=group]");
+    if (!box) return false;
+    const fields = box.elements ?? box.querySelectorAll("input, select, textarea");
+    let n = 0;
+    for (const f of fields) {
+      if (++n > 200) break; // a form this big is not a card form; it is not searched further
+      if (f === el || !FIELD_TAGS.has(f.tagName)) continue;
+      if (CARD_AUTOCOMPLETE.test((f.getAttribute("autocomplete") || "").toLowerCase()) || CARD_WORDS.test(labelWords(f))) return true;
+    }
+    return false;
+  }
+  function cardExpiry(el) {
+    if (!FIELD_TAGS.has(el.tagName)) return false;
+    const type = inputType(el);
+    if (["checkbox", "radio", "button", "submit", "reset", "image", "file", "hidden"].includes(type)) return false;
+    const words = labelWords(el);
+    if (EXPIRY_WORDS.test(words)) return true;
+    if (type !== "month" && !MONTH_YEAR_WORDS.test(words)) return false;
+    return nearCard(el);
+  }
   // disabled by itself or by a disabled fieldset around it (`el.disabled` is false for a control inside one), or read-only
   const locked = (el) => el.readOnly === true || (typeof el.matches === "function" && el.matches(":disabled"));
   const isEditable = (el) => el.isContentEditable && el.getAttribute("contenteditable") !== null;
@@ -573,28 +605,38 @@
   // 09:30, 2024-01-15T09:30, 2024-01, 2024-W03; "" clears it. A value the browser would not hold (2024-02-30, 9:30) is refused,
   // not written. It is set the way the browser's own picker does (the value, then input and change), and read back. A text field
   // with a date mask (MM/DD/YYYY) is not one of these: it takes typed keys (`type`, real keys with the debugger switch on).
-  const DATE_FORMS = {
-    date: /^\d{4}-\d{2}-\d{2}$/,
-    time: /^\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?$/,
-    "datetime-local": /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?$/,
-    month: /^\d{4}-\d{2}$/,
-    week: /^\d{4}-W\d{2}$/,
-  };
+  // A Map, not an object: a type attribute of "constructor" or "__proto__" is not a date form.
+  const DATE_FORMS = new Map([
+    ["date", /^\d{4}-\d{2}-\d{2}$/],
+    ["time", /^\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?$/],
+    ["datetime-local", /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?$/],
+    ["month", /^\d{4}-\d{2}$/],
+    ["week", /^\d{4}-W\d{2}$/],
+  ]);
+  const dateForm = (type) => DATE_FORMS.get(type) ?? null;
+  // What a write tells the daemon when the field became a secret while it was written (the page turned it into a password
+  // field from its input handler, or a moment later): no value, before or after.
+  const turnedSecret = (kind) => ({ ok: { verified: false, secret: true, kind } });
   async function setDate(el, type, raw) {
     const want = raw.trim();
-    if (want !== "" && !DATE_FORMS[type].test(want)) return { err: "invalid_input" };
+    if (want !== "" && !dateForm(type).test(want)) return { err: "invalid_input" };
     // what the browser makes of it: the same value in its normal form (09:30:00 -> 09:30:00, a space -> T), or "" if it is no such day
     const scratch = el.ownerDocument.createElement("input");
     scratch.type = type;
     scratch.value = want;
     const norm = scratch.value;
     if (want !== "" && norm === "") return { err: "invalid_input" };
+    if (secretLike(el)) return { err: "unsupported" }; // judged again right before the write
     const before = el.value;
     writeValue(el, norm);
     el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    if (secretLike(el)) return turnedSecret(type);
     el.dispatchEvent(new Event("change", { bubbles: true }));
+    if (secretLike(el)) return turnedSecret(type);
     const now = el.value;
     await sleep(SETTLE_MS);
+    // the page may have made it a password field (or a card detail) since: then nothing it holds is told
+    if (secretLike(el) || inputType(el) !== type) return turnedSecret(type);
     const after = el.value;
     return { ok: { before, after, verified: now === norm && after === norm, kind: type } };
   }
@@ -608,16 +650,18 @@
     const type = (el.getAttribute("type") || "").toLowerCase();
     if (tag === "SELECT") return selectOption(el, want);
     if (tag === "INPUT" && (type === "checkbox" || type === "radio")) return toggle(el, type, want);
-    if (tag === "INPUT" && DATE_FORMS[type]) return setDate(el, type, want);
+    if (tag === "INPUT" && dateForm(type)) return setDate(el, type, want);
     const field = tag === "TEXTAREA" || (tag === "INPUT" && TEXT_TYPES.includes(type));
     if (!field && !isEditable(el)) return { err: "unsupported" };
     const read = () => (field ? el.value : el.textContent ?? "");
     const before = read();
     if (field) writeValue(el, want); else el.textContent = want;
     el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertReplacementText", data: want }));
+    if (secretLike(el)) return turnedSecret(field ? "text" : "rich text");
     el.dispatchEvent(new Event("change", { bubbles: true }));
     const now = read();
     await sleep(SETTLE_MS);
+    if (secretLike(el)) return turnedSecret(field ? "text" : "rich text"); // it became a secret since: never read
     const after = read();
     return { ok: { before, after, verified: now === want && after === want, kind: field ? (tag === "TEXTAREA" ? "textarea" : "text") : "rich text" } };
   }
@@ -644,6 +688,24 @@
   // The focused element of the page itself. Where a frame has focus this is the frame: typing and key presses are not sent into
   // one (`browser_fill` writes a field of a frame; `kind: "frame"` in the key probe says why a key is refused there).
   const activeLeaf = () => leafOf(document);
+  // Whether focus is somewhere the page agent cannot see into: inside a closed shadow root (a component that hides its own
+  // password field, say). The browser's API for extensions says so where it exists; elsewhere, an element that cannot take
+  // focus itself (not a control, no tabindex, not editable) that is still the active element must be hosting it inside.
+  // Such focus is judged unknown, and so a secret: no typing, no deleting, no Enter, no caret keys are sent to it.
+  const NATIVE_FOCUS = new Set(["INPUT", "SELECT", "TEXTAREA", "BUTTON", "A", "AREA", "IFRAME", "FRAME", "OBJECT", "EMBED", "SUMMARY", "AUDIO", "VIDEO", "DETAILS"]);
+  function closedRootOf(el) {
+    try {
+      const r = api?.dom?.openOrClosedShadowRoot ? api.dom.openOrClosedShadowRoot(el) : typeof el.openOrClosedShadowRoot === "function" ? el.openOrClosedShadowRoot() : undefined;
+      return r === undefined ? undefined : r && r !== el.shadowRoot ? r : null; // undefined: this browser cannot tell
+    } catch { return undefined; }
+  }
+  function opaqueFocus(el) {
+    if (!el || el === document.body || el === document.documentElement || el.shadowRoot) return false; // an open root is followed by leafOf
+    const closed = closedRootOf(el);
+    if (closed) return closed.activeElement !== null; // focus is inside it (the host itself focused is judged as itself)
+    if (closed === null) return false; // the browser says there is no closed root here
+    return !NATIVE_FOCUS.has(el.tagName) && !el.hasAttribute("tabindex") && !isEditable(el);
+  }
 
   function focus(id) {
     const el = live(id);
@@ -689,6 +751,39 @@
   // label (never a secret's). The form's default button is the first submit button among `form.elements` (which includes buttons
   // tied to the form from outside with `form=`).
   let marked = null;
+  // A control whose value the arrow keys (and Home, End, Page Up and Down) change, rather than move a caret in: a select, a
+  // number, range, date or time input, a radio button (an arrow checks the next one), a color input, and a widget the page
+  // marks as a slider, spin button or radio. Its kind, or "" for anything else.
+  const VALUE_TYPES = new Set(["number", "range", "date", "time", "datetime-local", "month", "week", "radio", "color"]);
+  const VALUE_ROLES = new Set(["slider", "spinbutton", "radio", "radiogroup"]);
+  function valueControl(el) {
+    if (el.tagName === "SELECT") return "select";
+    const t = inputType(el);
+    if (VALUE_TYPES.has(t)) return t;
+    const role = (el.getAttribute("role") || "").split(" ")[0];
+    return VALUE_ROLES.has(role) ? role : "";
+  }
+
+  // The guard for real keys. A key sent through the debugger goes to whatever has focus when it arrives, and the page can move
+  // focus between the page agent's check and the key (CDP has no "only if focus is still here"). While armed, a trusted key
+  // event (or a trusted text insertion) aimed at anything but the element that was judged is cancelled before the page's own
+  // handlers in the bubbling phase see it, and the guard remembers it held one back. Armed for one key at a time, for at most
+  // two seconds. It cannot stop a page's own capture listener registered before it from seeing the key, and it cannot undo
+  // what a page does with the key itself: that residual is in docs/manual-tests.md.
+  let keyGuard = null; // { el, until, held }
+  const GUARD_MS = 2000;
+  function armGuard(el) { keyGuard = { el, until: Date.now() + GUARD_MS, held: keyGuard?.held === true && keyGuard.el === el }; }
+  const guardKeys = (e) => {
+    const g = keyGuard;
+    if (!g || !e.isTrusted) return;
+    if (Date.now() > g.until) { keyGuard = null; return; }
+    const target = (typeof e.composedPath === "function" ? e.composedPath()[0] : null) ?? e.target;
+    if (target === g.el) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    g.held = true;
+  };
+  for (const t of ["keydown", "keypress", "beforeinput"]) window.addEventListener(t, guardKeys, true);
   const describeFocus = (el) => `${roleOf(el) ?? el.tagName.toLowerCase()} ${secretLike(el) ? "" : nameOf(el)}`.trim();
   const WIDGET_ROLES = ["button", "link", "menuitem", "menuitemcheckbox", "menuitemradio", "tab", "option", "switch", "checkbox", "radio", "treeitem", "gridcell", "row"];
   const defaultButton = (form) => {
@@ -700,9 +795,17 @@
   function keyProbe(cmd) {
     const el = activeLeaf();
     const none = !el || el === document.body || el === document.documentElement;
-    if (cmd.moved === true) return { ok: { moved: !none && el !== marked, target: none ? "" : describeFocus(el) } };
+    if (cmd.moved === true) {
+      // the key has been sent: stand the guard down, and say whether it held the key back (focus moved before it arrived)
+      const held = keyGuard?.held === true;
+      keyGuard = null;
+      return { ok: { moved: !none && el !== marked, target: none ? "" : describeFocus(el), ...(held ? { held: true } : {}) } };
+    }
     if (cmd.mark === true) marked = el;
-    if (none) return { ok: { target: "", secret: false, submit: "", focused: false, kind: "none", field_name: "" } };
+    if (none) return { ok: { target: "", secret: false, submit: "", focused: false, kind: "none", field_name: "", control: "" } };
+    if (opaqueFocus(el)) return { ok: { target: roleOf(el) ?? el.tagName.toLowerCase(), secret: true, submit: "", focused: true, kind: "opaque", field_name: "", editable: false, select: false, control: "" } };
+    // a key that deletes goes only to the element judged now: anything else that has focus when it arrives does not get it
+    if (cmd.guard === true) armGuard(el);
     const secret = secretLike(el);
     const role = (el.getAttribute("role") || "").split(" ")[0];
     const inputType = el.tagName === "INPUT" ? (el.getAttribute("type") || "text").toLowerCase() : "";
@@ -725,7 +828,7 @@
     // for the keys that move the caret: whether focus is where text is edited, whether it is a native select (where Up and Down
     // change the choice), and where the caret is now (never in a secret: its length is not told either)
     const editable = textEntry(el);
-    const out = { target: describeFocus(el), secret, submit: cut(submit), focused: true, kind, field_name: secret ? "" : cut(nameOf(el) || clean(el.getAttribute("placeholder"))), editable, select: el.tagName === "SELECT" };
+    const out = { target: describeFocus(el), secret, submit: cut(submit), focused: true, kind, field_name: secret ? "" : cut(nameOf(el) || clean(el.getAttribute("placeholder"))), editable, select: el.tagName === "SELECT", control: valueControl(el) };
     if (editable && !secret && !isEditable(el)) {
       try { if (el.selectionStart !== null) out.caret = [el.selectionStart, el.selectionEnd]; } catch { /* a type with no caret */ }
     }
@@ -745,6 +848,7 @@
   function typeTarget(raw) {
     const el = activeLeaf();
     if (!el || el === document.body || el === document.documentElement) return { err: "not_found" }; // nothing has focus
+    if (opaqueFocus(el)) return { err: "unsupported" }; // focus is inside a closed shadow root: what it is cannot be told
     if (secretLike(el)) return { err: "unsupported" };
     if (typeLocked(el)) return { err: "unsupported" };
     const tag = el.tagName;
@@ -818,32 +922,60 @@
   // reads the marked field afterwards. A rich editor is not typed into this way (`real` false): its edits already go through
   // the browser's own edit commands.
   let typeMark = null; // { el, token, before, want }
-  function realProbe(cmd) {
-    typeMark = null;
-    const t = typeTarget(String(cmd.text ?? ""));
-    if (t.err) return t;
-    if (!t.field) return { ok: { real: false } };
+  // A field that looks like it is driven by an input mask: it asks for digits (inputmode numeric, decimal or tel, or a tel
+  // field), or shows a pattern (a placeholder like MM/DD/YYYY, __/__, ###-####, or a `pattern` attribute, or a mask library's
+  // data attribute). Only such a field is typed with real keys before a synthetic insert has been tried: a field that merely
+  // listens for keys (most search boxes do) gets the synthetic insert first.
+  const MASK_PLACEHOLDER = /[_#]|\b(mm|dd|yy|yyyy|hh)\b|\d[\s/.\-]\d/i;
+  const maskLike = (el) => ["numeric", "decimal", "tel"].includes((el.getAttribute("inputmode") || "").toLowerCase()) || inputType(el) === "tel"
+    || MASK_PLACEHOLDER.test(el.getAttribute("placeholder") || "") || el.hasAttribute("pattern")
+    || [...el.attributes].some((a) => /^data-(input)?mask/i.test(a.name));
+  function markField(t, token) {
     const el = t.el;
     const before = el.value;
     let s = before.length, e = before.length;
     try { if (el.selectionStart !== null) { s = el.selectionStart; e = el.selectionEnd; } } catch { /* no caret in this type */ }
-    typeMark = { el, token: typeof cmd.token === "string" ? cmd.token : null, before, want: before.slice(0, s) + t.text + before.slice(e) };
-    return { ok: { real: true } };
+    typeMark = { el, token, before, want: before.slice(0, s) + t.text + before.slice(e), text: t.text };
+  }
+  // `bind`: the token of the probe that judged the field (type_probe). Typing goes only to that same element, still focused:
+  // if focus is elsewhere now, or the page replaced the field, nothing is typed (`conflict`). The field is judged again, and
+  // what it holds now is what the read-back is compared with.
+  function realProbe(cmd) {
+    const bind = typeof cmd.bind === "string" ? cmd.bind : null;
+    const prev = typeMark;
+    typeMark = null;
+    keyGuard = null;
+    if (bind !== null && (!prev || prev.token !== bind || !prev.el.isConnected || activeLeaf() !== prev.el)) return { err: "conflict" };
+    const t = typeTarget(String(cmd.text ?? ""));
+    if (t.err) return t;
+    if (bind !== null && t.el !== prev.el) return { err: "conflict" };
+    if (!t.field) return { ok: { real: false } };
+    markField(t, bind ?? (typeof cmd.token === "string" ? cmd.token : null));
+    return { ok: { real: true, masked: maskLike(t.el) } };
   }
   // the marked field, for the debugger to ask the page which listeners it has (only with the token of that probe)
   const typeElement = (token) => (typeMark && typeof token === "string" && typeMark.token === token && typeMark.el.isConnected ? typeMark.el : null);
+  // Before each key: focus is still on the marked field, it is still not a secret, and the last key was not held back by the
+  // guard. Then the guard is armed for this key.
   function realCheck() {
     const m = typeMark;
-    if (!m || !m.el.isConnected) return { ok: { same: false, why: "gone" } };
+    const held = keyGuard?.held === true;
+    if (!m || !m.el.isConnected) return { ok: { same: false, why: "gone", ...(held ? { held } : {}) } };
+    if (held) { keyGuard = null; return { ok: { same: false, why: "moved", held: true } }; }
     if (activeLeaf() !== m.el) return { ok: { same: false, why: "moved" } };
     if (secretLike(m.el) || typeLocked(m.el)) return { ok: { same: false, why: "refused" } };
+    armGuard(m.el);
     return { ok: { same: true } };
   }
+  // After the last key: the guard stands down, and the field is read, never a secret's.
   function realRead() {
     const m = typeMark;
-    if (!m || !m.el.isConnected) return { ok: { gone: true } };
-    if (secretLike(m.el)) return { ok: { secret: true } }; // it became a secret: never read
-    return { ok: { before: m.before, after: m.el.value, want: m.want } };
+    const held = keyGuard?.held === true;
+    keyGuard = null;
+    const h = held ? { held: true } : {};
+    if (!m || !m.el.isConnected) return { ok: { gone: true, ...h } };
+    if (secretLike(m.el) || opaqueFocus(m.el)) return { ok: { secret: true, ...h } }; // it became a secret: never read
+    return { ok: { before: m.before, after: m.el.value, want: m.want, ...h } };
   }
 
   // ---- forms ----------------------------------------------------------------
@@ -883,7 +1015,7 @@
         }
         return f;
       }
-      if (!TEXT_TYPES.includes(type) && !DATE_FORMS[type]) f.unsupported = `input type ${type}: not filled`;
+      if (!TEXT_TYPES.includes(type) && !dateForm(type)) f.unsupported = `input type ${type}: not filled`;
       f.value = cutTo(el.value, 500);
       return f;
     }

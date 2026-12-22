@@ -33,6 +33,41 @@
   <input id="pin" name="pin" type="text" inputmode="numeric">
   <button id="save" type="submit">Save</button>
 </form>
+<!-- security review fixtures: card expiry in its many forms, a date field the page turns into a password, odd type
+     attributes, value controls the arrows change, and a password field hidden in closed shadow roots -->
+<form id="pay" onsubmit="return false">
+  <label for="ccnum">Card number</label>
+  <input id="ccnum" name="ccnum" type="text" autocomplete="cc-number" inputmode="numeric">
+  <label for="ccexp">Expiry</label>
+  <input id="ccexp" name="ccexp" type="text" inputmode="numeric" placeholder="MM / YY">
+  <label for="ccmm">Month</label>
+  <input id="ccmm" name="ccmm" type="text" inputmode="numeric" placeholder="MM" value="04">
+  <input id="ccmon2" name="ccmon2" type="month" aria-label="Billing month" value="2030-01">
+  <label for="paystart">Start date</label>
+  <input id="paystart" name="paystart" type="date" value="2026-01-02">
+  <label for="payzip">ZIP</label>
+  <input id="payzip" name="payzip" type="text" inputmode="numeric">
+</form>
+<form id="odd" onsubmit="return false">
+  <label for="mmyy">Good thru</label>
+  <input id="mmyy" name="mmyy" type="text" placeholder="MM/YY">
+  <label for="flip">Flip date</label>
+  <input id="flip" name="flip" type="date">
+  <label for="flip2">Later flip date</label>
+  <input id="flip2" name="flip2" type="date">
+  <label for="ctor">Odd type</label>
+  <input id="ctor" name="ctor" type="constructor">
+  <label for="proto">Odder type</label>
+  <input id="proto" name="proto" type="__proto__">
+  <label for="qty">Quantity</label>
+  <input id="qty" name="qty" type="number" value="3">
+  <input id="r1" type="radio" name="pick" value="a" aria-label="Pick A" checked><input id="r2" type="radio" name="pick" value="b" aria-label="Pick B">
+  <div id="sl" role="slider" tabindex="0" aria-label="Volume" aria-valuenow="5"></div>
+  <label for="other">Other</label>
+  <input id="other" name="other" type="text">
+  <x-secret id="xs"></x-secret>
+  <div id="closedhost"></div>
+</form>
 <p id="sends">The form sends: start= end=</p>
 <pre id="log"></pre>
 <script>
@@ -69,6 +104,14 @@ function mask(id, strict) {
 mask("start", false);
 mask("end", true);
 
+// a date field that becomes a password field the moment it is written, and one a moment later
+document.getElementById("flip").addEventListener("input", (e) => { e.target.type = "password"; });
+document.getElementById("flip2").addEventListener("change", (e) => { setTimeout(() => { e.target.type = "password"; }, 5); });
+// a component that hides its password field in a closed shadow root; and a plain element that does the same
+customElements.define("x-secret", class extends HTMLElement {
+  constructor() { super(); const r = this.attachShadow({ mode: "closed" }); r.innerHTML = '<input type="password" id="inner">'; window.xsInner = r.querySelector("input"); }
+});
+{ const r = document.getElementById("closedhost").attachShadow({ mode: "closed" }); r.innerHTML = '<input type="text" aria-label="Secret thing">'; window.closedInner = r.querySelector("input"); }
 for (const id of ["born", "at", "when", "mon", "wk"]) {
   const el = document.getElementById(id);
   for (const t of ["input", "change"]) el.addEventListener(t, (e) => note(`${id} ${t} ${el.value} trusted=${e.isTrusted}`));

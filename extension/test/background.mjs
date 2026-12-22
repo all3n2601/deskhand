@@ -77,6 +77,7 @@ function makeBrowser(opts = {}) {
         if (method === "Runtime.evaluate" && params.contextId !== undefined) { if (b.noInput || params.contextId !== 5) return { result: { type: "object", subtype: "null", value: null } }; return { result: { type: "object", objectId: "obj-7" } }; }
         if (method === "DOM.describeNode") return params.objectId === "obj-7" ? { node: { backendNodeId: 42 } } : {};
         if (method === "DOM.resolveNode") return params.backendNodeId === 42 && params.executionContextId === undefined ? { object: { objectId: "page-obj-42" } } : {};
+        if (method === "DOMDebugger.getEventListeners" && b.listenersHang) { if (b.listenersOpenDialog) b.emit("Page.javascriptDialogOpening", { type: "alert", message: "x" }, tabId); await new Promise(() => {}); }
         if (method === "DOMDebugger.getEventListeners") return { listeners: params.objectId === "page-obj-42" ? (b.fieldListeners ?? []).map((type) => ({ type })) : [] }; // only the page's own world sees its listeners
         if (method === "DOM.setFileInputFiles") {
           if (b.setFilesFails) throw new Error("Not a file input");
@@ -528,6 +529,35 @@ async function ask(b, msg) {
     for (const key of ["ArrowRight", "End", "PageDown", "Delete"]) check(`${os}: ${key} with focus in a frame is refused and sends nothing`, (await ask(b, { cmd: "trusted_key", tab: t, key })).err === "unsupported" && keys().length === 0);
     probe = { ...probe, kind: "field", select: true, editable: false };
     check(`${os}: Up and Down on a select are refused and send nothing (they would change it)`, (await ask(b, { cmd: "trusted_key", tab: t, key: "ArrowDown" })).err === "unsupported" && (await ask(b, { cmd: "trusted_key", tab: t, key: "ArrowUp" })).err === "unsupported" && keys().length === 0);
+    for (const [control, key] of [["select", "ArrowLeft"], ["radio", "ArrowRight"], ["radio", "ArrowDown"], ["number", "ArrowUp"], ["date", "ArrowDown"], ["month", "PageUp"], ["range", "Home"], ["slider", "End"], ["spinbutton", "ArrowUp"]]) {
+      probe = { ...probe, select: control === "select", control, editable: false };
+      check(`${os}: ${key} on a ${control} is refused and sends nothing (it would change its value)`, (await ask(b, { cmd: "trusted_key", tab: t, key })).err === "unsupported" && keys().length === 0);
+    }
+    probe = { ...probe, select: false, control: "number", editable: true };
+    check(`${os}: Left in a number field moves its caret`, (await ask(b, { cmd: "trusted_key", tab: t, key: "ArrowLeft" })).ok !== undefined && keys().length === 2);
+    b.dbgLog.length = 0;
+    probe = { target: "x-pw", secret: true, submit: "", focused: true, kind: "opaque", field_name: "", editable: false, select: false, control: "" };
+    for (const key of ["Delete", "Backspace", "ArrowLeft", "End"]) check(`${os}: ${key} with focus inside a closed shadow root is refused and sends nothing`, (await ask(b, { cmd: "trusted_key", tab: t, key })).err === "unsupported" && keys().length === 0);
+    check(`${os}: so is Enter there`, (await ask(b, { cmd: "trusted_key", tab: t, key: "Enter", expect_submit: "", expect_kind: "opaque" })).err === "unsupported" && keys().length === 0);
+    check(`${os}: Escape still goes`, (await ask(b, { cmd: "trusted_key", tab: t, key: "Escape" })).ok !== undefined && keys().length === 2);
+  }
+
+  // a key that deletes is guarded, and one the guard held back says so
+  {
+    const b = makeBrowser();
+    b.switchOn = true;
+    const t = (await ask(b, { cmd: "open_tab", url: "https://k.test/" })).ok.tab;
+    b.eventTab = t;
+    const asked = [];
+    let held = false;
+    b.pageAnswer = async (c) => { asked.push(c); return c.cmd === "key_probe" && c.moved ? { ok: { moved: false, target: "AXTextField Name", ...(held ? { held: true } : {}) } } : { ok: { target: "AXTextField Name", secret: false, submit: "", focused: true, kind: "field", editable: true, select: false, control: "", caret: [1, 1] } }; };
+    await ask(b, { cmd: "trusted_key", tab: t, key: "Delete" });
+    await ask(b, { cmd: "trusted_key", tab: t, key: "ArrowLeft" });
+    const probes = asked.filter((c) => c.cmd === "key_probe" && c.mark);
+    check("a Delete arms the page agent's guard on the field it judged; an arrow does not", probes[0]?.guard === true && probes[1]?.guard === false, JSON.stringify(probes));
+    held = true;
+    const r = await ask(b, { cmd: "trusted_key", tab: t, key: "Backspace" });
+    check("a key the guard held back (focus moved before it arrived) says so, and no caret is reported", r.ok?.held === true && r.ok.caret === undefined, JSON.stringify(r));
   }
 
   // real typing
@@ -538,17 +568,20 @@ async function ask(b, msg) {
   b.emit("Runtime.executionContextCreated", { context: { id: 5, origin: "chrome-extension://fakeextid", name: "" } }, t);
   const seen = [];
   let field = "";
+  let bindOk; // the token the page agent still holds (the field type_probe marked is still focused)
   let same = () => ({ same: true });
   b.pageAnswer = async (c) => {
     seen.push(c);
-    if (c.cmd === "real_probe") return c.text === "RICH" ? { ok: { real: false } } : c.text === "SECRET" ? { err: "unsupported" } : { ok: { real: true } };
+    if (c.cmd === "real_probe") return c.bind !== undefined && c.bind !== bindOk ? { err: "conflict" } : c.text === "RICH" ? { ok: { real: false } } : c.text === "SECRET" ? { err: "unsupported" } : { ok: { real: true, masked: c.text !== "PLAIN" } };
     if (c.cmd === "real_check") return { ok: same() };
     if (c.cmd === "real_read") return { ok: { before: "", after: field, want: "0115" } };
     return { ok: {} };
   };
   const ins = () => b.dbgLog.filter((l) => l[0] === "Input.dispatchKeyEvent" || l[0] === "Input.insertText").map((l) => [l[0].slice(6), l[1]]);
   b.fieldListeners = ["keydown", "input"];
-  let r = await ask(b, { cmd: "type_probe", tab: t, text: "0115", expect_url: "https://k.test/" });
+  // type_probe, then the page agent keeps the field it marked (unless a test says focus moved)
+  const probeFor = async (text) => { const r = await ask(b, { cmd: "type_probe", tab: t, text }); bindOk = seen.filter((c) => c.cmd === "real_probe").at(-1)?.token; return r; };
+  let r = await probeFor("0115");
   const probed = seen.find((c) => c.cmd === "real_probe");
   check("type_probe marks the focused field with a token and says the field listens for keys", r.ok?.real === true && r.ok.key_driven === true && /^[0-9a-f-]{36}$/.test(probed?.token) && probed.text === "0115"
     && b.dbgLog.some((l) => l[0] === "Runtime.evaluate" && l[1].contextId === 5 && l[1].expression.includes(probed.token)) && b.dbgLog.some((l) => l[0] === "DOMDebugger.getEventListeners" && l[1].objectId === "page-obj-42"), JSON.stringify(r));
@@ -557,35 +590,83 @@ async function ask(b, msg) {
   check("a field with no key listener of its own is not key-driven", (await ask(b, { cmd: "type_probe", tab: t, text: "0115" })).ok?.key_driven === false);
   check("a rich editor is not typed with real keys", JSON.stringify((await ask(b, { cmd: "type_probe", tab: t, text: "RICH" })).ok) === JSON.stringify({ real: false, key_driven: false }));
   check("a field the page agent refuses (a secret) is refused", (await ask(b, { cmd: "type_probe", tab: t, text: "SECRET" })).err === "unsupported");
+  b.dbgLog.length = 0;
+  const listenersRead = () => b.dbgLog.filter((l) => l[0] === "DOMDebugger.getEventListeners").length;
+  b.fieldListeners = ["keydown"];
+  check("a field that listens for keys but does not look like a mask is not key-driven, and its listeners are not even read (it gets the synthetic insert first)", (await probeFor("PLAIN")).ok?.key_driven === false && listenersRead() === 0);
+  await probeFor("0115");
   b.dbgLog.length = 0; seen.length = 0;
   r = await ask(b, { cmd: "trusted_type", tab: t, text: "0115", first: true, all: "0115", expect_url: "https://k.test/" });
   let sent = ins();
   check("each character is a key down with its text and a key up, as a US keyboard types it", r.ok?.typed === 4 && sent.length === 8 && sent[0][1].type === "keyDown" && sent[0][1].key === "0" && sent[0][1].code === "Digit0" && sent[0][1].windowsVirtualKeyCode === 48 && sent[0][1].text === "0" && sent[1][1].type === "keyUp" && sent[1][1].text === undefined, JSON.stringify(sent));
-  check("the field is judged and marked once, and focus is checked before every key", seen[0].cmd === "real_probe" && seen[0].text === "0115" && seen.filter((c) => c.cmd === "real_check").length === 4 && seen.at(-1).cmd === "real_read", JSON.stringify(seen.map((c) => c.cmd)));
+  check("the field is judged once more, bound to the element type_probe marked, and focus is checked before every key", seen[0].cmd === "real_probe" && seen[0].text === "0115" && seen[0].bind === bindOk && typeof bindOk === "string" && seen[0].token === undefined && seen.filter((c) => c.cmd === "real_check").length === 4 && seen.at(-1).cmd === "real_read", JSON.stringify(seen.map((c) => c.cmd)));
   field = "01/15";
   r = await ask(b, { cmd: "trusted_type", tab: t, text: "x", expect_url: "https://k.test/" });
   check("a later piece does not judge the field again, and the read-back comes with the answer", !seen.slice(-3).some((c) => c.cmd === "real_probe") && r.ok?.after === "01/15" && r.ok.want === "0115", JSON.stringify(r));
+  await probeFor("A_é\n");
   b.dbgLog.length = 0;
   await ask(b, { cmd: "trusted_type", tab: t, text: "A_é\n", first: true, all: "A_é\n" });
   sent = ins();
   check("an upper-case letter and a shifted symbol hold shift; another character and a line break go in as text, never an Enter key",
     sent[0][1].key === "A" && sent[0][1].code === "KeyA" && sent[0][1].modifiers === 8 && sent[2][1].key === "_" && sent[2][1].code === "Minus" && sent[2][1].modifiers === 8
     && sent[4][0] === "insertText" && sent[4][1].text === "é" && sent[5][0] === "insertText" && sent[5][1].text === "\n" && !sent.some((x) => x[1].key === "Enter"), JSON.stringify(sent));
+  await probeFor("0115");
   b.dbgLog.length = 0;
   let n = 0;
   same = () => (++n > 2 ? { same: false, why: "moved" } : { same: true });
   r = await ask(b, { cmd: "trusted_type", tab: t, text: "0115", first: true, all: "0115" });
   check("when focus leaves the field typing stops there: the rest goes nowhere", r.ok?.typed === 2 && r.ok.stopped === "moved" && ins().length === 4, JSON.stringify(r));
-  same = () => ({ same: true });
+  // the guard held the third key back (focus moved between the check and the key): it is not counted as typed
+  await probeFor("0115");
   b.dbgLog.length = 0;
-  check("a field the page agent will not take is refused before any key", (await ask(b, { cmd: "trusted_type", tab: t, text: "x", first: true, all: "SECRET" })).err === "unsupported" && ins().length === 0);
+  n = 0;
+  same = () => (++n > 3 ? { same: false, why: "moved", held: true } : { same: true });
+  r = await ask(b, { cmd: "trusted_type", tab: t, text: "0115", first: true, all: "0115" });
+  check("a key the page agent's guard held back is not counted: typed says what went in", r.ok?.typed === 2 && r.ok.stopped === "moved" && ins().length === 6, JSON.stringify(r));
+  same = () => ({ same: true });
+  // and the last key held back is said by the read-back
+  const readHeld = b.pageAnswer;
+  b.pageAnswer = async (c) => (c.cmd === "real_read" ? { ok: { before: "", after: "011", want: "0115", held: true } } : readHeld(c));
+  await probeFor("0115");
+  r = await ask(b, { cmd: "trusted_type", tab: t, text: "0115", first: true, all: "0115" });
+  check("a last key held back is not counted, and typing says it stopped because focus moved", r.ok?.typed === 3 && r.ok.stopped === "moved" && r.ok.held === undefined && r.ok.after === "011", JSON.stringify(r));
+  b.pageAnswer = readHeld;
+  // the field typed into is the one type_probe judged, for the text it judged
+  b.dbgLog.length = 0;
+  check("real typing with no type_probe before it is refused before any key", (await ask(b, { cmd: "trusted_type", tab: t, text: "x", first: true, all: "x" })).err === "conflict" && ins().length === 0);
+  await probeFor("0115");
+  check("real typing of a text other than the one judged is refused before any key", (await ask(b, { cmd: "trusted_type", tab: t, text: "9", first: true, all: "9999" })).err === "conflict" && ins().length === 0);
+  check("and the judgement is used up: a second try is refused too", (await ask(b, { cmd: "trusted_type", tab: t, text: "0", first: true, all: "0115" })).err === "conflict" && ins().length === 0);
+  await probeFor("0115");
+  bindOk = "another field";
+  check("when focus moved off the judged field since the probe, nothing is typed", (await ask(b, { cmd: "trusted_type", tab: t, text: "0115", first: true, all: "0115" })).err === "conflict" && ins().length === 0);
+  b.dbgLog.length = 0;
+  check("a field the page agent will not take is refused before any key", (await probeFor("SECRET")).err === "unsupported" && (await ask(b, { cmd: "trusted_type", tab: t, text: "x", first: true, all: "SECRET" })).err === "conflict" && ins().length === 0);
   check("a piece that is empty, too long, or a first piece without the whole text is refused", (await ask(b, { cmd: "trusted_type", tab: t, text: "" })).err === "invalid_input" && (await ask(b, { cmd: "trusted_type", tab: t, text: "x".repeat(65) })).err === "invalid_input" && (await ask(b, { cmd: "trusted_type", tab: t, text: "x", first: true })).err === "invalid_input" && ins().length === 0);
   check("the person's own tab is never typed into", (await ask(b, { cmd: "trusted_type", tab: b.add({ url: "https://mine.test/" }), text: "x", first: true, all: "x" })).err === "not_found" && ins().length === 0);
+  await probeFor("01");
   b.keyOpensDialog = true;
   r = await ask(b, { cmd: "trusted_type", tab: t, text: "01", first: true, all: "01" });
   check("a key whose handler opens a dialog stops typing and says so", r.ok?.dialog === true && r.ok.stopped === "dialog" && r.ok.typed === 1, JSON.stringify(r));
   check("and nothing more is typed while it is open", (await ask(b, { cmd: "trusted_type", tab: t, text: "1" })).err === "conflict");
   b.keyOpensDialog = false;
+}
+
+// type_probe never hangs: reading a field's listeners waits on the page, which a dialog stops
+{
+  const b = makeBrowser();
+  b.switchOn = true;
+  const t = (await ask(b, { cmd: "open_tab", url: "https://k.test/" })).ok.tab;
+  b.eventTab = t;
+  b.emit("Runtime.executionContextCreated", { context: { id: 5, origin: "chrome-extension://fakeextid", name: "" } }, t);
+  b.pageAnswer = async (c) => (c.cmd === "real_probe" ? { ok: { real: true, masked: true } } : { ok: {} });
+  b.listenersHang = true;
+  b.listenersOpenDialog = true;
+  check("a dialog that opens while the listeners are read answers conflict", (await ask(b, { cmd: "type_probe", tab: t, text: "0115" })).err === "conflict");
+  check("and real typing is not allowed on that probe", (await ask(b, { cmd: "trusted_type", tab: t, text: "0115", first: true, all: "0115" })).err === "conflict");
+  b.emit("Page.javascriptDialogClosed", {}, t);
+  b.listenersOpenDialog = false;
+  check("listeners that never answer are given up on: unavailable (the synthetic insert then), not a hang", (await ask(b, { cmd: "type_probe", tab: t, text: "0115" })).err === "unavailable");
 }
 
 {

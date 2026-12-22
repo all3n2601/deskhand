@@ -911,6 +911,76 @@ await evaluate(`document.getElementById("kpbox").remove(); document.activeElemen
   await ev(`document.getElementById("end").value = "01/15/2024"; document.getElementById("end").setSelectionRange(1, 4); true`);
   r = await mrun({ cmd: "key_probe" });
   check("the key probe says focus is in a text field, not a select, and where the caret is", r.ok?.editable === true && r.ok.select === false && JSON.stringify(r.ok.caret) === "[1,4]", JSON.stringify(r));
+
+  // ---- the security review's cases ----
+  const snap2 = (await mrun({ cmd: "snapshot" })).ok;
+  const nodeOf = (title) => { const stack = [snap2]; while (stack.length) { const n = stack.pop(); if (n.title === title) return n; stack.push(...(n.children ?? [])); } return null; };
+  // a card's expiry, in each form it comes in, is a secret: never typed into, written or read
+  for (const [id, what] of [["ccexp", "an expiry text box (MM / YY) by its label"], ["ccmm", "a month box (MM) next to a card number"], ["mmyy", "a box whose words are MM/YY and good thru"]]) {
+    await focusOn(id);
+    check(`${what} is refused for real typing and for typing`, (await mrun({ cmd: "real_probe", text: "0430" })).err === "unsupported" && (await mrun({ cmd: "type", text: "0430" })).err === "unsupported");
+  }
+  check("a month input next to a card number is a secret even unlabelled as one: never written", (await mrun({ cmd: "set", el: nodeOf("Billing month")?.id, value: "2031-02" })).err === "unsupported" && (await val("ccmon2")) === "2030-01");
+  check("and its value, and a masked month's, are never read", nodeOf("Billing month")?.value === undefined && nodeOf("Month")?.value === undefined, JSON.stringify([nodeOf("Billing month"), nodeOf("Month")]));
+  const payFields = (await mrun({ cmd: "form" })).ok.fields;
+  const pf = (name) => payFields.find((f) => f.name === name);
+  check("the form list marks the expiry fields secret and shows no value", ["Expiry", "Month", "Billing month", "Good thru"].every((n) => pf(n)?.secret === true && pf(n).value === undefined), JSON.stringify(["Expiry", "Month", "Billing month", "Good thru"].map(pf)));
+  check("a start date and a ZIP next to a card are not card details", pf("Start date")?.secret === undefined && pf("Start date")?.value === "2026-01-02" && pf("ZIP")?.secret === undefined, JSON.stringify([pf("Start date"), pf("ZIP")]));
+  // a date field the page turns into a password field while it is written: the answer holds nothing of its value
+  d = await mrun({ cmd: "set", el: nodeOf("Flip date")?.id, value: "2024-05-06" });
+  check("a date field that became a password field from its input handler is not verified and tells no value", d.ok?.verified === false && d.ok.secret === true && d.ok.before === undefined && d.ok.after === undefined, JSON.stringify(d));
+  d = await mrun({ cmd: "set", el: nodeOf("Later flip date")?.id, value: "2024-05-06" });
+  check("and one that became one a moment later neither", d.ok?.verified === false && d.ok.secret === true && d.ok.after === undefined, JSON.stringify(d));
+  // a type attribute that names an Object property is not a date form
+  for (const t of ["Odd type", "Odder type"]) {
+    let e;
+    try { e = await mrun({ cmd: "set", el: nodeOf(t)?.id, value: "x" }); } catch (x) { e = { threw: String(x) }; }
+    check(`${t} (type=${t === "Odd type" ? "constructor" : "__proto__"}) is not taken for a date input: refused as any unknown type is, without throwing`, e.err === "unsupported" && e.threw === undefined, JSON.stringify(e));
+  }
+  // the key probe names a control whose value the arrows change
+  for (const [id, control] of [["qty", "number"], ["r1", "radio"], ["sl", "slider"], ["born", "date"], ["other", ""]]) {
+    await focusOn(id);
+    r = await mrun({ cmd: "key_probe" });
+    check(`the key probe says focus on #${id} is ${control ? `a ${control}` : "no value control"}`, r.ok?.control === control, JSON.stringify(r));
+  }
+  // focus inside a closed shadow root cannot be told from a password field
+  for (const [host, inner] of [["x-secret", "xsInner"], ["a plain element", "closedInner"]]) {
+    await ev(`window.${inner}.focus(); true`);
+    r = await mrun({ cmd: "key_probe" });
+    check(`focus in a closed shadow root of ${host} is opaque and a secret, its name untold`, r.ok?.kind === "opaque" && r.ok.secret === true && r.ok.field_name === "", JSON.stringify(r));
+    check(`and nothing is typed there, synthetic or real`, (await mrun({ cmd: "type", text: "x" })).err === "unsupported" && (await mrun({ cmd: "real_probe", text: "x" })).err === "unsupported");
+  }
+  // only a field that looks like a mask is typed with real keys before a synthetic insert is tried
+  await focusOn("start");
+  check("a date mask (numeric, MM/DD/YYYY) looks like a mask", (await mrun({ cmd: "real_probe", text: "1", token: "t1" })).ok?.masked === true);
+  await focusOn("other");
+  check("a plain text field does not", (await mrun({ cmd: "real_probe", text: "1", token: "t2" })).ok?.masked === false);
+  // real typing is bound to the field the probe judged
+  check("a bound probe on the same field, still focused, goes", (await mrun({ cmd: "real_probe", text: "1", bind: "t2" })).ok?.real === true);
+  check("one with a token the page agent does not hold is a conflict", (await mrun({ cmd: "real_probe", text: "1", bind: "nope" })).err === "conflict");
+  await mrun({ cmd: "real_probe", text: "1", token: "t3" });
+  await focusOn("qty");
+  check("one where focus has moved since is a conflict", (await mrun({ cmd: "real_probe", text: "1", bind: "t3" })).err === "conflict");
+  // the guard: focus moves between the check and the key; the key is held back and the next check says so
+  await ev(`document.getElementById("other").value = "ab"; document.getElementById("ccnum").value = ""; true`);
+  await focusOn("other");
+  await mrun({ cmd: "real_probe", text: "7", token: "t4" });
+  check("the check before the key passes", (await mrun({ cmd: "real_check" })).ok?.same === true);
+  await focusOn("ccnum"); // the page moves focus to the card number before the key arrives
+  await cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "7", code: "Digit7", windowsVirtualKeyCode: 55, text: "7", unmodifiedText: "7" }, ms);
+  await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "7", code: "Digit7", windowsVirtualKeyCode: 55 }, ms);
+  await cdp("Input.insertText", { text: "8" }, ms);
+  check("the key that arrived after focus moved went nowhere: not into the card number, not into the field", (await val("ccnum")) === "" && (await val("other")) === "ab", JSON.stringify([await val("ccnum"), await val("other")]));
+  check("and the next check says it was held back", JSON.stringify((await mrun({ cmd: "real_check" })).ok) === JSON.stringify({ same: false, why: "moved", held: true }));
+  check("the guard is down after that: a person's key goes where they type", await (async () => { await cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "9", code: "Digit9", windowsVirtualKeyCode: 57, text: "9", unmodifiedText: "9" }, ms); await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "9", code: "Digit9", windowsVirtualKeyCode: 57 }, ms); return (await val("ccnum")) === "9"; })());
+  // a Delete is guarded the same way
+  await ev(`document.getElementById("other").value = "ab"; true`);
+  await focusOn("other");
+  await mrun({ cmd: "key_probe", mark: true, guard: true });
+  await focusOn("ccnum");
+  await cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 }, ms);
+  await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 }, ms);
+  check("a Backspace that arrives after focus moved is held back", (await val("ccnum")) === "9" && (await mrun({ cmd: "key_probe", moved: true })).ok?.held === true);
   await cdp("Target.closeTarget", { targetId: mt });
 }
 
