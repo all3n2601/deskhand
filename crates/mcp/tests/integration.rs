@@ -314,3 +314,17 @@ fn a_wait_beyond_the_cap_is_accepted_and_returns_as_soon_as_a_window_is_open() {
     assert!(!e && t.contains("a window is open"), "{t}");
     assert!(t0.elapsed() < std::time::Duration::from_secs(5), "{:?}", t0.elapsed());
 }
+
+#[test]
+fn a_batch_may_wait_for_windows_at_most_60_seconds_in_all_and_one_that_would_wait_longer_runs_nothing() {
+    // 20 launches of 30 s each would hold the session for ten minutes: the batch is refused before anything runs
+    let launch = |ms: u64| json!({"tool": "launch_app", "app": "Mail", "wait_for_window_ms": ms});
+    let mut b = windowless(false);
+    let (t, e) = tool(&mut b, "run_steps", json!({"steps": [launch(30_000), launch(30_000), launch(30_000)]}));
+    assert!(e && t.contains("at most 60 s") && t.contains("Nothing was run"), "{t}");
+    assert_eq!(b.0.metrics.actions, 0);
+    // a wait over the per-launch cap counts as the cap (30 s), as launch_app itself waits
+    let err = deskhand_mcp::check_steps(None, &[launch(90_000), launch(90_000), launch(1)]).unwrap_err();
+    assert!(err.contains("at most 60 s"), "{err}");
+    assert!(deskhand_mcp::check_steps(None, &[launch(90_000), launch(30_000)]).is_ok(), "60 s in all is allowed");
+}

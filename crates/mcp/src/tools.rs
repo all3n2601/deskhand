@@ -1082,8 +1082,27 @@ pub fn check_steps(default_app: Option<&str>, steps: &[Value]) -> Result<(), Str
     if steps.is_empty() || steps.len() > MAX_STEPS {
         return Err(format!("give between 1 and {MAX_STEPS} steps (got {})", steps.len()));
     }
+    let mut plan = vec![];
     for (i, s) in steps.iter().enumerate() {
-        step_arguments(s, default_app).map_err(|m| format!("step {} {m}", i + 1))?;
+        plan.push(step_arguments(s, default_app).map_err(|m| format!("step {} {m}", i + 1))?);
+    }
+    batch_wait(&plan)
+}
+
+/// How long the steps of one batch may wait in all (`launch_app`'s `wait_for_window_ms`): twenty 30 s waits would hold the
+/// session, and the person's machine, for ten minutes.
+const MAX_BATCH_WAIT_SECS: f64 = 60.0;
+
+/// Refuse a batch whose steps would wait longer than `MAX_BATCH_WAIT_SECS` in all, counting each wait as the step itself
+/// would (capped at 30 s).
+fn batch_wait(plan: &[(String, Value)]) -> Result<(), String> {
+    let waits: f64 = plan.iter()
+        .filter(|(t, _)| t == "launch_app")
+        .filter_map(|(_, a)| a.get("wait_for_window_ms").and_then(Value::as_u64))
+        .map(window_wait_seconds)
+        .sum();
+    if waits > MAX_BATCH_WAIT_SECS {
+        return Err(format!("the steps wait up to {waits:.0} s in all for windows; a batch may wait at most {MAX_BATCH_WAIT_SECS:.0} s"));
     }
     Ok(())
 }
@@ -1102,6 +1121,7 @@ fn run_steps<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
             Err(m) => return ToolResult::err(format!("error: invalid_input: step {} {m}. Nothing was run.", i + 1)),
         }
     }
+    if let Err(m) = batch_wait(&plan) { return ToolResult::err(format!("error: invalid_input: {m}. Nothing was run.")); }
     if a.dry_run == Some(true) { return plan_steps(b, &plan); }
     let mut lines = vec![];
     // a batch that ends by quitting the app has nothing left to read: say so instead of trying (zoom and quit_app)
