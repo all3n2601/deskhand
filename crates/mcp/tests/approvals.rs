@@ -214,3 +214,58 @@ fn browser_press_key_with_an_id_is_refused_whole_when_a_rule_asks_about_either_o
     let _ = e;
     assert_eq!(b.0.metrics.actions, 2);
 }
+
+fn player() -> Node {
+    let mut t = Node::new("", "AXApplication").with_title("Player").with_children(vec![
+        Node::new("", "AXButton").with_title("Play"),
+        Node::new("", "AXButton").with_title("Mute"),
+        Node::new("", "AXSlider").with_title("Volume").with_value("70"),
+        Node::new("", "AXStaticText").with_title("1:05 / 3:30"),
+    ]);
+    t.assign_ids();
+    t
+}
+
+fn pending(b: &mut Local<FakePlatform>) -> usize { b.0.approvals_list(None, true).len() }
+
+#[test]
+fn media_control_keeps_the_approval_id_for_its_inner_press() {
+    let mut b = Local(Engine::new(FakePlatform::with_tree("Player", player()), Policy::deny(vec![]).with_ask(AskRules { actions: vec!["press".into()], ..Default::default() })).with_approver(true));
+    let (t, e) = tool(&mut b, "media_control", json!({"app": "Player", "action": "play"}));
+    assert!(e && t.starts_with("error: approval_required:"), "{t}");
+    let id = id_in(&t);
+    assert_eq!(pending(&mut b), 1);
+    approve(&mut b, &id);
+    // the SAME call again, naming the approval: the press inside it is the approved one, so nothing new is asked
+    let (t, _) = tool(&mut b, "media_control", json!({"app": "Player", "action": "play", "approval_id": id}));
+    assert!(!t.contains("approval_required"), "{t}");
+    assert_eq!(pending(&mut b), 1, "no new approval was parked: {t}");
+    // the id really reaches the inner press: one asked about another control cannot be used for this one
+    let (t, _) = tool(&mut b, "media_control", json!({"app": "Player", "action": "mute"}));
+    let other = id_in(&t);
+    approve(&mut b, &other);
+    let (t, e) = tool(&mut b, "media_control", json!({"app": "Player", "action": "play", "approval_id": other}));
+    assert!(e && t.starts_with("error: approval_denied:") && t.contains("different action"), "{t}");
+}
+
+#[test]
+fn scroll_by_id_keeps_the_approval_id_for_the_scroll_bar_route() {
+    let mut b = asking(AskRules { actions: vec!["scroll".into()], ..Default::default() });
+    let call = json!({"app": "Mail", "id": "0.2", "dy": 3, "unit": "lines"});
+    let (t, e) = tool(&mut b, "scroll", call.clone());
+    assert!(e && t.starts_with("error: approval_required:"), "{t}");
+    let id = id_in(&t);
+    assert_eq!(pending(&mut b), 1);
+    approve(&mut b, &id);
+    let mut retry = call;
+    retry["approval_id"] = json!(id);
+    let (t, e) = tool(&mut b, "scroll", retry);
+    assert!(!e && t.contains("scroll bars"), "{t}");
+    assert_eq!(pending(&mut b), 1, "no new approval was parked: {t}");
+    // the id really reaches the nested perform: one asked about another scroll cannot be used for this one
+    let (t, _) = tool(&mut b, "scroll", json!({"app": "Mail", "id": "0.2", "dy": 5, "unit": "lines"}));
+    let other = id_in(&t);
+    approve(&mut b, &other);
+    let (t, e) = tool(&mut b, "scroll", json!({"app": "Mail", "id": "0.2", "dy": 3, "unit": "lines", "approval_id": other}));
+    assert!(e && t.starts_with("error: approval_denied:") && t.contains("different action"), "{t}");
+}

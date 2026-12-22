@@ -40,6 +40,13 @@ fn is_app(identity: &str, app: &str) -> bool {
     identity.split_once(" [").map_or(identity, |(n, _)| n) == app
 }
 
+/// Whether the person used the keyboard or mouse during the `since` that has passed since something started, given how
+/// long they have been idle now (`None`: cannot tell, which is not taken for use). Input this soon after the start
+/// (`IDLE_SLACK`) is not told apart from the start itself.
+pub fn used_input_since(idle: Option<Duration>, since: Duration) -> bool {
+    idle.is_some_and(|i| i + IDLE_SLACK < since)
+}
+
 /// What the backend should do now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FocusCommand {
@@ -116,7 +123,7 @@ impl FocusWatch {
         }
         // The user used the input after the action started: the front is theirs from here on.
         let since_start = now.saturating_duration_since(a.started);
-        if idle.is_some_and(|i| i + IDLE_SLACK < since_start) {
+        if used_input_since(idle, since_start) {
             let seq = a.seq;
             self.active = None;
             self.events.push(FocusEvent::UserTookOver { seq });
@@ -183,6 +190,15 @@ mod tests {
     use super::*;
 
     const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    #[test]
+    fn input_counts_as_the_persons_only_when_it_came_after_the_start_and_the_idle_time_is_known() {
+        // the hand-back after `--foreground allow` asks this too: one rule for both
+        assert!(used_input_since(Some(MS(10)), MS(1000)), "they typed 10 ms ago, well after the start");
+        assert!(!used_input_since(Some(MS(2000)), MS(1000)), "idle since before the start");
+        assert!(!used_input_since(Some(MS(900)), MS(1000)), "within the slack of the start");
+        assert!(!used_input_since(None, MS(1000)), "cannot tell: not taken for use");
+    }
 
     /// A watch for an action on "Zen" with "Notes" in front, `t0` being the start.
     fn watch(restore: bool) -> (FocusWatch, Instant) {

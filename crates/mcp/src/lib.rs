@@ -12,9 +12,9 @@ mod browser_tools;
 /// a person that is not there takes milliseconds. Not for use outside them.
 #[doc(hidden)]
 pub fn set_credentials_pace(divisor: u32) { browser_tools::CREDENTIALS_PACE_DIVISOR.store(divisor.max(1), std::sync::atomic::Ordering::Relaxed); }
-mod compat;
 mod conditions;
-mod legacy;
+mod desktop_tools;
+mod media_tools;
 mod protocol;
 mod schema;
 mod tools;
@@ -22,6 +22,6 @@ mod tools;
 mod window_tools;
 // ---- end wave3/windows ----
 
-pub use backend::{Backend, Compat, Legacy, Local};
+pub use backend::{Backend, Local};
 pub use tools::{check_steps, MAX_STEPS, STEP_TOOLS};
 pub use protocol::{handle, serve_stdio, SUPPORTED_VERSIONS};

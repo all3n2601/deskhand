@@ -1,5 +1,3 @@
-use crate::compat::{self, CompatState};
-use crate::legacy::{self, LegacyState};
 use crate::tools::{self, ToolResult};
 use deskhand_core::{
     Action, Api, Base, CapResult, Capability, Check, Engine, ErrorCode, Event, EventKind, EventSink, Metrics, Node, Outcome, Platform, RefTable, SettleConfig, SettleReport, TreeRead,
@@ -22,98 +20,12 @@ pub trait Backend: Api {
     /// What the server tells the model about how to use its tools.
     fn instructions(&self) -> &'static str { crate::protocol::INSTRUCTIONS }
 
-    /// The tools this server advertises. The engine's own set unless wrapped in `Legacy`.
+    /// The tools this server advertises.
     fn tool_list(&self) -> Value { tools::with_data_note(tools::list()) }
 
     /// Run a tool. `None` means no such tool.
     fn tool_call(&mut self, name: &str, arguments: &Value) -> Option<ToolResult> where Self: Sized {
         tools::call(self, name, arguments)
-    }
-}
-
-/// Speaks `deskhand-mcp`'s tool names and argument shapes for the few tools the engine can honour
-/// exactly (see `legacy.rs`); everything else it says is unsupported. Wraps any backend.
-pub struct Legacy<B: Backend> {
-    inner: B,
-    state: LegacyState,
-}
-
-impl<B: Backend> Legacy<B> {
-    pub fn new(inner: B) -> Self { Self { inner, state: LegacyState::default() } }
-}
-
-impl<B: Backend> Api for Legacy<B> {
-    fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { self.inner.tree(app) }
-    fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> { self.inner.tree_view(app, menus) }
-    fn tree_read(&mut self, app: &str, menus: bool, since: Option<Base>) -> Result<TreeRead, ErrorCode> { self.inner.tree_read(app, menus, since) }
-    fn act(&mut self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> { self.inner.act(app, a) }
-    fn plan(&mut self, app: &str, a: &Action) -> Result<deskhand_core::Plan, ErrorCode> { self.inner.plan(app, a) }
-    fn act_settled(&mut self, app: &str, a: &Action, cfg: &SettleConfig) -> Result<(Outcome, SettleReport), ErrorCode> { self.inner.act_settled(app, a, cfg) }
-    fn settle(&mut self, app: &str, cfg: &SettleConfig) -> Result<SettleReport, ErrorCode> { self.inner.settle(app, cfg) }
-    fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { self.inner.diagnostics() }
-    fn metrics(&mut self) -> Result<Metrics, ErrorCode> { self.inner.metrics() }
-    fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { self.inner.apps() }
-    fn app_infos(&mut self) -> Result<Vec<deskhand_core::AppInfo>, ErrorCode> { self.inner.app_infos() }
-    fn capability(&mut self, r: &Capability) -> Result<CapResult, ErrorCode> { self.inner.capability(r) }
-    fn resume(&mut self) -> Result<(), ErrorCode> { self.inner.resume() }
-    fn error_detail(&mut self) -> Option<String> { self.inner.error_detail() }
-    fn set_approval_id(&mut self, id: Option<String>) { self.inner.set_approval_id(id) }
-    fn approval_notice(&mut self) -> Option<deskhand_core::ApprovalNotice> { self.inner.approval_notice() }
-}
-
-impl<B: Backend> Backend for Legacy<B> {
-    fn refs(&mut self) -> &mut RefTable { self.inner.refs() }
-    fn watch(&mut self, app: &str, kinds: Option<Vec<EventKind>>, max: usize, window: Duration)
-        -> Result<Vec<Event>, ErrorCode> {
-        self.inner.watch(app, kinds, max, window)
-    }
-    fn instructions(&self) -> &'static str { legacy::INSTRUCTIONS }
-    fn tool_list(&self) -> Value { tools::with_data_note(legacy::list()) }
-    fn tool_call(&mut self, name: &str, arguments: &Value) -> Option<ToolResult> {
-        legacy::call(&mut self.inner, &mut self.state, name, arguments)
-    }
-}
-
-/// Speaks `deskhand-mcp`'s tool names and argument shapes for everything the engine can do under them (see
-/// `compat.rs`): each call is translated into the engine's own tools. Wraps any backend.
-pub struct Compat<B: Backend> {
-    inner: B,
-    state: CompatState,
-}
-
-impl<B: Backend> Compat<B> {
-    pub fn new(inner: B) -> Self { Self { inner, state: CompatState::default() } }
-}
-
-impl<B: Backend> Api for Compat<B> {
-    fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { self.inner.tree(app) }
-    fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> { self.inner.tree_view(app, menus) }
-    fn tree_read(&mut self, app: &str, menus: bool, since: Option<Base>) -> Result<TreeRead, ErrorCode> { self.inner.tree_read(app, menus, since) }
-    fn act(&mut self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> { self.inner.act(app, a) }
-    fn plan(&mut self, app: &str, a: &Action) -> Result<deskhand_core::Plan, ErrorCode> { self.inner.plan(app, a) }
-    fn act_settled(&mut self, app: &str, a: &Action, cfg: &SettleConfig) -> Result<(Outcome, SettleReport), ErrorCode> { self.inner.act_settled(app, a, cfg) }
-    fn settle(&mut self, app: &str, cfg: &SettleConfig) -> Result<SettleReport, ErrorCode> { self.inner.settle(app, cfg) }
-    fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { self.inner.diagnostics() }
-    fn metrics(&mut self) -> Result<Metrics, ErrorCode> { self.inner.metrics() }
-    fn apps(&mut self) -> Result<Vec<String>, ErrorCode> { self.inner.apps() }
-    fn app_infos(&mut self) -> Result<Vec<deskhand_core::AppInfo>, ErrorCode> { self.inner.app_infos() }
-    fn capability(&mut self, r: &Capability) -> Result<CapResult, ErrorCode> { self.inner.capability(r) }
-    fn resume(&mut self) -> Result<(), ErrorCode> { self.inner.resume() }
-    fn error_detail(&mut self) -> Option<String> { self.inner.error_detail() }
-    fn set_approval_id(&mut self, id: Option<String>) { self.inner.set_approval_id(id) }
-    fn approval_notice(&mut self) -> Option<deskhand_core::ApprovalNotice> { self.inner.approval_notice() }
-}
-
-impl<B: Backend> Backend for Compat<B> {
-    fn refs(&mut self) -> &mut RefTable { self.inner.refs() }
-    fn watch(&mut self, app: &str, kinds: Option<Vec<EventKind>>, max: usize, window: Duration)
-        -> Result<Vec<Event>, ErrorCode> {
-        self.inner.watch(app, kinds, max, window)
-    }
-    fn instructions(&self) -> &'static str { compat::INSTRUCTIONS }
-    fn tool_list(&self) -> Value { tools::with_data_note(compat::list()) }
-    fn tool_call(&mut self, name: &str, arguments: &Value) -> Option<ToolResult> {
-        compat::call(&mut self.inner, &mut self.state, name, arguments)
     }
 }
 

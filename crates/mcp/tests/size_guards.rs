@@ -33,7 +33,7 @@ const ZOOM_QUIT_TOOLS_BYTES: usize = 1_577;
 /// no more. It replaces nothing: `read_tree` of a browser tab lists every text node, which is not the same job.
 const BROWSER_READ_TOOL_BYTES: usize = 1_189;
 /// `browser_form_snapshot` (its description and one argument): measured 653 bytes as written, bound raised by exactly that
-/// and no more. The old-name `browser_fill` and `browser_form_snapshot` are in `--compat` only and cost nothing here.
+/// and no more.
 const BROWSER_FORM_TOOL_BYTES: usize = 653;
 /// `browser_select_option`'s `options` list for a multiple select: measured 126 bytes as written (net of a shorter sentence in `browser_form_snapshot`), bound raised by exactly that.
 const SELECT_OPTIONS_BYTES: usize = 126;
@@ -55,7 +55,17 @@ const BROWSER_FRAMES_TOOL_BYTES: usize = 698;
 const BROWSER_CREDENTIALS_TOOL_BYTES: usize = 1_480;
 /// `open_resource` (its description and three arguments): measured 874 bytes as written, bound raised by exactly that.
 const OPEN_RESOURCE_TOOL_BYTES: usize = 874;
-const TOOL_LIST_BYTES_MAX: usize = 33_600 + WINDOW_TOOLS_BYTES + OCR_TOOL_BYTES + ZOOM_QUIT_TOOLS_BYTES + BROWSER_READ_TOOL_BYTES + BROWSER_FORM_TOOL_BYTES + SELECT_OPTIONS_BYTES + TYPE_TEXT_BROWSER_BYTES + BROWSER_RELEASE_TAB_BYTES + BROWSER_ELEMENT_AT_BYTES + BROWSER_DEBUGGER_TOOLS_BYTES + BROWSER_UPLOAD_TOOL_BYTES + BROWSER_FRAMES_TOOL_BYTES + BROWSER_CREDENTIALS_TOOL_BYTES + OPEN_RESOURCE_TOOL_BYTES;
+/// `list_displays`, `file_picker_state` and `file_picker_choose` (with their data notes): measured 2,234 bytes as written, bound raised by exactly that.
+/// They are the machine's displays and an app's native Open panels, once served only under deskhand-mcp's names.
+const DESKTOP_TOOLS_BYTES: usize = 2_234;
+/// `get_media_state` and `media_control` (with their data notes): measured 1,340 bytes as written, bound raised by exactly that.
+/// What a player in an app is doing, and its play/pause and mute buttons, once served only under deskhand-mcp's names.
+const MEDIA_TOOLS_BYTES: usize = 1_340;
+/// What `press` (gives focus to an element with no press action), `scroll` (scroll bars first) and `launch_app` (`wait_for_window_ms`) gained
+/// when deskhand-mcp's `click`, `scroll` and `open_app` were folded into them: measured 583 bytes (104, 292 and 187; 46,633 before,
+/// 47,216 after), bound raised by exactly that. The whole list is 50,793 bytes for 60 tools.
+const FOLDED_TOOLS_BYTES: usize = 583;
+const TOOL_LIST_BYTES_MAX: usize = 33_600 + WINDOW_TOOLS_BYTES + OCR_TOOL_BYTES + ZOOM_QUIT_TOOLS_BYTES + BROWSER_READ_TOOL_BYTES + BROWSER_FORM_TOOL_BYTES + SELECT_OPTIONS_BYTES + TYPE_TEXT_BROWSER_BYTES + BROWSER_RELEASE_TAB_BYTES + BROWSER_ELEMENT_AT_BYTES + BROWSER_DEBUGGER_TOOLS_BYTES + BROWSER_UPLOAD_TOOL_BYTES + BROWSER_FRAMES_TOOL_BYTES + BROWSER_CREDENTIALS_TOOL_BYTES + OPEN_RESOURCE_TOOL_BYTES + DESKTOP_TOOLS_BYTES + MEDIA_TOOLS_BYTES + FOLDED_TOOLS_BYTES;
 /// Measured: the read below is 1,710 bytes in 55 lines (R2.9: short `eN` names, no `AX`, one space of indent and
 /// closed menus folded into their menu bar item; it was 2,245 bytes in 57 lines). The Finder-shaped read in
 /// `finder_read.rs` is the guard that compares with Munim's.

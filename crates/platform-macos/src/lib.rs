@@ -2950,6 +2950,10 @@ impl Platform for MacPlatform {
 
     fn frontmost(&self) -> Option<String> { frontmost_app() }
 
+    // --- the foreground rule: the same idle time the focus watch reads, and the same hand-back it does
+    fn user_idle_secs(&self) -> Option<f64> { ax::user_idle_secs() }
+    fn hand_front_back(&self, identity: &str) -> bool { bring_to_front(identity) }
+
     // --- app fingerprints: the shipped table was measured on this platform
     fn shipped_app_hints(&self) -> bool { true }
 

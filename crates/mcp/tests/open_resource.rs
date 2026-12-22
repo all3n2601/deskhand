@@ -1,7 +1,7 @@
-//! `open_resource`, native and under its old name: what reaches the engine, what the model is told about a refusal, and that nothing
+//! `open_resource`: what reaches the engine, what the model is told about a refusal, and that nothing
 //! about the engine's checks (the stop, the app policy, programs) is a thing the tool can talk its way around.
 use deskhand_core::{Action, CapResult, Capability, Engine, ErrorCode, Node, Outcome, Platform, Policy};
-use deskhand_mcp::{handle, Compat, Local};
+use deskhand_mcp::{handle, Local};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -62,24 +62,4 @@ fn a_platform_that_cannot_open_things_says_so() {
     let (mut b, _) = rig(Policy::deny(vec![]), None, Some(ErrorCode::Unsupported));
     let (err, text) = call(&mut b, "open_resource", json!({"resource": "https://a.test/"}));
     assert!(err && text.contains("unsupported") && text.contains("macOS"), "{text}");
-}
-
-#[test]
-fn the_old_name_takes_the_old_arguments() {
-    let seen = Rc::new(RefCell::new(vec![]));
-    let mut b = Compat::new(Local(Engine::new(Desk { seen: seen.clone(), opener: Some("Mail"), fail: None }, Policy::deny(vec![]))));
-    let (err, text) = call(&mut b, "open_resource", json!({"resource": "mailto:a@b.test", "app": "Mail", "activate": false}));
-    assert!(!err && text.contains("opened"), "{text}");
-    assert_eq!(seen.borrow()[0], Capability::OpenResource { resource: "mailto:a@b.test".into(), app: Some("Mail".into()), activate: false });
-    let (err, text) = call(&mut b, "open_resource", json!({}));
-    assert!(err && text.contains("give a resource"), "{text}");
-    let (err, text) = call(&mut b, "open_resource", json!({"resource": "ftp://a.test/"}));
-    assert!(err && text.contains("invalid_input"), "{text}");
-    // the name is not offered under the engine's own mode, and the old list has it
-    let r: Value = serde_json::from_str(&handle(&mut b, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).to_string()).unwrap()).unwrap();
-    let names: Vec<&str> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert!(names.contains(&"open_resource"));
-    let t = r["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "open_resource").unwrap();
-    assert_eq!(t["inputSchema"]["required"], json!(["resource"]));
-    assert!(t["description"].as_str().unwrap().len() > 60, "{t}");
 }

@@ -16,7 +16,7 @@ use args::{Cli, Command};
 use deskhand_core::{FakePlatform, Hub, Platform, SystemClock};
 use deskhand_browser::install::{self as binstall, Browser};
 use deskhand_browser::{bridge_path, BrowserBridge, BrowserPlatform, Composite, SitePolicy};
-use deskhand_mcp::{serve_stdio, Compat, Legacy, Local};
+use deskhand_mcp::{serve_stdio, Local};
 use deskhand_plugins::{discover, Grants, Permission, PluginHost};
 use deskhand_rpc::{serve_with, Extension, Listener};
 #[cfg(target_os = "macos")]
@@ -106,7 +106,7 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
     let cli = if cli.approver_prompt {
         dialog = Some(if cli.fake { test_dialog()? } else { native_dialog(cli.approver_auth)? });
         if !cli.policy_has_ask() {
-            eprintln!("note: --approver prompt, but nothing asks for approval (no --ask, --ask-sites, --ask-actions, --risky ask or policy file `ask`): the dialog will never appear");
+            eprintln!("note: --approver prompt, but nothing asks for approval (no --ask, --ask-sites, --ask-actions, --risky ask, --foreground ask or policy file `ask`): the dialog will never appear");
         }
         // the click dialog is `osascript`'s, the system sheet is drawn by the authentication processes: no session may read or press either
         let hidden: &[&str] = if cli.approver_auth { &prompt::AUTH_APPS } else { &prompt::PROMPT_APPS };
@@ -368,31 +368,15 @@ fn main() -> ExitCode {
         let stdout = std::io::stdout().lock();
         let r = if cli.remote() {
             match Client::connect_named(&socket_path(&cli), "mcp") {
-                Ok(c) if cli.legacy_names => serve_stdio(&mut Legacy::new(c), stdin, stdout).map_err(|e| e.to_string()),
-                Ok(c) if cli.compat => serve_stdio(&mut Compat::new(c), stdin, stdout).map_err(|e| e.to_string()),
                 Ok(mut c) => serve_stdio(&mut c, stdin, stdout).map_err(|e| e.to_string()),
                 Err(code) => Err(deskhand_rpc::unreachable_message(code, &socket_path(&cli))),
             }
         } else if cli.fake {
-            let local = Local(exec::engine_for(FakePlatform::new("TextEdit"), &cli));
-            if cli.legacy_names {
-                serve_stdio(&mut Legacy::new(local), stdin, stdout).map_err(|e| e.to_string())
-            } else if cli.compat {
-                serve_stdio(&mut Compat::new(local), stdin, stdout).map_err(|e| e.to_string())
-            } else {
-                let mut local = local;
-                serve_stdio(&mut local, stdin, stdout).map_err(|e| e.to_string())
-            }
+            let mut local = Local(exec::engine_for(FakePlatform::new("TextEdit"), &cli));
+            serve_stdio(&mut local, stdin, stdout).map_err(|e| e.to_string())
         } else {
-            let local = Local(exec::engine_for(desktop(), &cli));
-            if cli.legacy_names {
-                serve_stdio(&mut Legacy::new(local), stdin, stdout).map_err(|e| e.to_string())
-            } else if cli.compat {
-                serve_stdio(&mut Compat::new(local), stdin, stdout).map_err(|e| e.to_string())
-            } else {
-                let mut local = local;
-                serve_stdio(&mut local, stdin, stdout).map_err(|e| e.to_string())
-            }
+            let mut local = Local(exec::engine_for(desktop(), &cli));
+            serve_stdio(&mut local, stdin, stdout).map_err(|e| e.to_string())
         };
         return match r {
             Ok(()) => ExitCode::SUCCESS,

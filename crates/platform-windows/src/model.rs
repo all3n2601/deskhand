@@ -443,6 +443,8 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
         self.uia.foreground().filter(|n| !n.is_empty())
     }
 
+    fn user_idle_secs(&self) -> Option<f64> { self.uia.idle_secs() }
+
     /// `SendInput` goes to the foreground window, so every key chord needs its app in front (whereas on
     /// macOS only `cmd` shortcuts do). A chord that is refused anyway (the Windows key, window switchers,
     /// something that is not a chord) is `NotNeeded`: the dry run's own verdict says why.

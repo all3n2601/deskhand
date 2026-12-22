@@ -24,6 +24,52 @@ pub const ASK_KINDS: [&str; 27] = [
     "browser_open_tab", "browser_select_tab", "browser_navigate", "browser_handle_dialog", "browser_upload_file", "browser_request_credentials", "open_resource", "file_picker_choose",
 ];
 
+/// What happens to a pointer action (`click_at`, `hover`, `drag`, a point or pixel `scroll`) or a `cmd` chord aimed at an
+/// app that is not in front, which would otherwise be refused with `foreground_required`. Global, not per app: the allow
+/// and deny lists still apply first. Never overrides the person using the keyboard or mouse, the stop key, a budget, the
+/// risky gate, or a window covering the point once the app is in front.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ForegroundRule {
+    /// Today's behaviour: refused (`foreground_required`); only `activate_app` brings the app forward.
+    #[default]
+    Block,
+    /// As `Allow`, once a person approves bringing that app forward for that one action (`approval_required` first).
+    Ask,
+    /// Bring the app forward for that one action, act, then hand the front back to the app that was in front.
+    Allow,
+}
+
+impl ForegroundRule {
+    /// `block`, `ask` or `allow`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s { "block" => Some(Self::Block), "ask" => Some(Self::Ask), "allow" => Some(Self::Allow), _ => None }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Block => "block", Self::Ask => "ask", Self::Allow => "allow" }
+    }
+
+    /// The stricter of two rules (block, then ask, then allow): what a flag and a policy file that both set it come to.
+    pub fn stricter(self, other: Self) -> Self {
+        let rank = |r: Self| match r { Self::Block => 0, Self::Ask => 1, Self::Allow => 2 };
+        if rank(other) < rank(self) { other } else { self }
+    }
+}
+
+impl ForegroundRule {
+    /// Whether an error's detail is the engine's account of a bring-forward (`--foreground allow` or `ask`) that did not get the
+    /// action sent: every such detail names the rule as `(--foreground allow)` or `(--foreground ask)`. A tool's hint for
+    /// `foreground_required` then says that, instead of the `block` hint (call activate_app).
+    pub fn is_bring_forward_detail(detail: &str) -> bool {
+        detail.contains("(--foreground allow)") || detail.contains("(--foreground ask)")
+    }
+}
+
+impl std::fmt::Display for ForegroundRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.as_str()) }
+}
+
 /// What an `ask` rule for sites says about a web address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SiteAsk<'a> {
@@ -77,7 +123,8 @@ impl AskRules {
 ///
 /// ```json
 /// { "allow": ["TextEdit", "Mail"], "deny": ["Terminal"],
-///   "ask": { "apps": ["Mail"], "sites": ["bank.example"], "actions": ["type_text"], "risky": true } }
+///   "ask": { "apps": ["Mail"], "sites": ["bank.example"], "actions": ["type_text"], "risky": true },
+///   "foreground": "ask" }
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PolicyFile {
@@ -86,6 +133,8 @@ pub struct PolicyFile {
     pub ask: AskRules,
     /// `ask.risky`: a press on a control labelled Send, Delete, Buy ... is asked about, as `--risky ask` does.
     pub risky_ask: bool,
+    /// `foreground`: `block`, `ask` or `allow` (see `ForegroundRule`); absent = not set by the file.
+    pub foreground: Option<ForegroundRule>,
 }
 
 #[derive(serde::Deserialize)]
@@ -95,6 +144,7 @@ struct FileShape {
     #[serde(default)] allow: Option<Vec<String>>,
     #[serde(default)] deny: Vec<String>,
     #[serde(default)] ask: Option<FileAsk>,
+    #[serde(default)] foreground: Option<ForegroundRule>,
 }
 
 #[derive(serde::Deserialize)]
@@ -121,7 +171,7 @@ impl PolicyFile {
         clean("deny", &f.deny)?;
         let ask = f.ask.unwrap_or(FileAsk { apps: vec![], sites: vec![], actions: vec![], risky: false });
         let rules = AskRules { apps: ask.apps, sites: ask.sites, actions: ask.actions }.validated().map_err(|e| format!("ask: {e}"))?;
-        Ok(Self { allow: f.allow, deny: f.deny, ask: rules, risky_ask: ask.risky })
+        Ok(Self { allow: f.allow, deny: f.deny, ask: rules, risky_ask: ask.risky, foreground: f.foreground })
     }
 }
 
@@ -385,6 +435,24 @@ mod tests {
         let p = Policy::deny(vec![]).with_ask(ok);
         assert_eq!(p.asks_site("https://xn--bcher-kva.example/x"), SiteAsk::Entry("xn--bcher-kva.example"));
         assert_eq!(p.asks_site("https://login.bank.example/"), SiteAsk::Entry("bank.example"));
+    }
+
+    #[test]
+    fn the_policy_file_sets_the_foreground_rule_and_refuses_a_value_it_does_not_know() {
+        assert_eq!(PolicyFile::parse(r#"{"foreground":"allow"}"#).unwrap().foreground, Some(ForegroundRule::Allow));
+        assert_eq!(PolicyFile::parse(r#"{"foreground":"ask","deny":["Mail"]}"#).unwrap().foreground, Some(ForegroundRule::Ask));
+        assert_eq!(PolicyFile::parse(r#"{"foreground":"block"}"#).unwrap().foreground, Some(ForegroundRule::Block));
+        assert_eq!(PolicyFile::parse("{}").unwrap().foreground, None, "not set by the file");
+        for bad in [r#"{"foreground":"yes"}"#, r#"{"foreground":"Allow"}"#, r#"{"foreground":true}"#, r#"{"foreground":["allow"]}"#, r#"{"foreground":"allow","foreground":"block"}"#] {
+            assert!(PolicyFile::parse(bad).is_err(), "{bad:?} must not load");
+        }
+        assert_eq!(ForegroundRule::default(), ForegroundRule::Block);
+        assert_eq!(ForegroundRule::Allow.stricter(ForegroundRule::Ask), ForegroundRule::Ask);
+        assert_eq!(ForegroundRule::Block.stricter(ForegroundRule::Allow), ForegroundRule::Block);
+        for r in [ForegroundRule::Block, ForegroundRule::Ask, ForegroundRule::Allow] { assert_eq!(ForegroundRule::parse(r.as_str()), Some(r)); }
+        assert_eq!(ForegroundRule::parse("on"), None);
+        assert!(ForegroundRule::is_bring_forward_detail("TextEdit could not be brought forward (--foreground allow): verify_failed"));
+        assert!(!ForegroundRule::is_bring_forward_detail("pointer actions require TextEdit in front"));
     }
 
     #[test]

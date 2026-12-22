@@ -155,16 +155,15 @@ pub struct Cli {
     pub no_restore_focus: bool,
     /// `mcp` / `daemon`: do not show the on-screen sign that an app is being used (macOS; see `shows_indicator`).
     pub no_indicator: bool,
-    /// `mcp --legacy-names`: speak deskhand-mcp's tool names for the tools the engine can honour.
-    pub legacy_names: bool,
-    /// `mcp --compat`: speak deskhand-mcp's tool names and shapes for everything the engine can do under them.
-    pub compat: bool,
     /// `mcp` / `daemon`: whether callers may use the clipboard (default off).
     pub clipboard: deskhand_core::ClipboardMode,
     /// `mcp` / `daemon`: refuse presses on Send, Delete, Buy ... (default: allow, i.e. no gate).
     pub risky: deskhand_core::RiskyMode,
     /// `mcp` / `daemon`: per-session limits (default: none).
     pub budgets: deskhand_core::Budgets,
+    /// `mcp` / `daemon`: what a pointer action or a `cmd` chord on an app that is not in front does (default block:
+    /// `foreground_required`). Set by `--foreground` and the policy file's `foreground` (the stricter, when both say).
+    pub foreground: deskhand_core::ForegroundRule,
     /// `tree`: show everything (closed menus and elements scrolled out of view are left out by default; ids are the same either way).
     pub full: bool,
     // ---- taint guard and shadow policy (wave 2) ----
@@ -258,8 +257,10 @@ impl Cli {
 
     pub fn remote(&self) -> bool { self.socket.is_some() || self.daemon }
 
-    /// Whether anything here can park an action for approval: an `ask` rule, or `--risky ask`.
-    pub fn policy_has_ask(&self) -> bool { !self.ask.is_empty() || self.risky == deskhand_core::RiskyMode::Ask }
+    /// Whether anything here can park an action for approval: an `ask` rule, `--risky ask` or `--foreground ask`.
+    pub fn policy_has_ask(&self) -> bool {
+        !self.ask.is_empty() || self.risky == deskhand_core::RiskyMode::Ask || self.foreground == deskhand_core::ForegroundRule::Ask
+    }
 }
 
 pub const USAGE: &str = "\
@@ -273,12 +274,13 @@ USAGE:
   deskhand plugin call <plugin> <tool> [json-args] --daemon
   deskhand browser install --browser chrome|chromium|firefox|zen [--extension-id ID] [--dir D] [--host-dir D]
   deskhand browser uninstall --browser chrome|chromium|firefox|zen [--dir D]
-  deskhand mcp [--daemon | --socket <path>] [--allow a,b] [--deny a,b] [--legacy-names | --compat] [--clipboard read|write|both]
+  deskhand mcp [--daemon | --socket <path>] [--allow a,b] [--deny a,b] [--clipboard read|write|both]
                [--risky deny] [--max-actions-per-minute N] [--max-read-bytes-per-minute N] [--max-focus-steals N]
                [--taint-guard off|warn|enforce [--taint-trust a,b] [--taint-untrusted a,b]]
                [--shadow-risky deny] [--shadow-taint enforce] [--shadow-allow a,b] [--shadow-deny a,b]
                [--secrets-file path] [--secret-bind name=App1,App2]
                [--policy-file path] [--ask a,b] [--ask-sites a.com,b.org] [--ask-actions type_text,press_key] [--approval-ttl SECONDS]
+               [--foreground block|ask|allow]
   deskhand shadow-report [--audit <path>]
   deskhand recipe list | show <name> | validate <file> [--recipe-dir <dir>]...
   deskhand recipe from-trace <trace.jsonl> --name <name> [--app A] [--param name=text]... [--keep-ids] [--out file]
@@ -320,7 +322,13 @@ OPTIONS:
   --ask-actions k  `mcp`/`daemon`: these kinds of action need approval in every app: press, append_text, set_value, perform,
                    type_text, type_secret, press_key, launch_app, activate_app, menu_action, undo, click_at, hover, drag,
                    scroll, manage_window, clipboard_write, open_resource, file_picker_choose, browser_open_tab, browser_select_tab, browser_navigate, browser_handle_dialog
-  --policy-file p  `mcp`/`daemon`: a JSON object with allow, deny and ask (apps, sites, actions, risky), merged with the flags
+  --foreground m   `mcp`/`daemon`: a pointer action (click_at, hover, drag, a point or pixel scroll) or a cmd chord on an app
+                   that is not in front. block (default): refused (`foreground_required`). allow: bring the app forward for
+                   that one action, act, then hand the front back to the app that was in front. ask: the same once a person
+                   approves (`approval_required` first; one approval, one use). Never while the person is using the keyboard
+                   or mouse; the allow and deny lists, the stop key, budgets and --risky still apply. A client of a daemon
+                   cannot set it: pass it to `deskhand daemon`.
+  --policy-file p  `mcp`/`daemon`: a JSON object with allow, deny, ask (apps, sites, actions, risky) and foreground, merged with the flags
                    above. Anything it does not understand makes the command refuse to start (see docs/trust.md)
   --approver m     `daemon`: who decides an `ask`. socket (default): any connection with no session, e.g. `deskhand approvals approve`.
                    prompt: the daemon shows a dialog on screen (macOS) and a decision sent over the socket is refused
@@ -472,10 +480,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut no_restore_focus = false;
     let mut no_indicator = false;
     let mut clipboard = deskhand_core::ClipboardMode::Off;
-    let mut legacy_names = false;
-    let mut compat = false;
     let mut risky = deskhand_core::RiskyMode::Allow;
     let mut risky_given = false;
+    let mut foreground: Option<deskhand_core::ForegroundRule> = None;
     let mut budgets = deskhand_core::Budgets::default();
     let mut full = false;
     // ---- taint guard and shadow policy (wave 2) ----
@@ -538,6 +545,10 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 risky_given = true;
                 risky = deskhand_core::RiskyMode::parse(it.next().ok_or("--risky needs allow, ask or deny")?).ok_or("--risky takes allow, ask or deny")?;
             }
+            "--foreground" => {
+                if foreground.is_some() { return Err("--foreground is given twice".into()); }
+                foreground = Some(deskhand_core::ForegroundRule::parse(it.next().ok_or("--foreground needs block, ask or allow")?).ok_or("--foreground takes block, ask or allow")?);
+            }
             // ---- r4.2 approvals ----
             "--ask" => ask.apps.extend(list(it.next().ok_or("--ask needs a value")?)),
             "--ask-sites" => ask.sites.extend(list(it.next().ok_or("--ask-sites needs a value")?)),
@@ -599,8 +610,6 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--no-restore-focus" => no_restore_focus = true,
             "--no-indicator" => no_indicator = true,
             "--focus-settle-ms" => focus_settle_ms = it.next().ok_or("--focus-settle-ms needs a value")?.parse().map_err(|_| "--focus-settle-ms needs a number of milliseconds")?,
-            "--legacy-names" => legacy_names = true,
-            "--compat" => compat = true,
             "--full" => full = true,
             "--plugins" => plugins = Some(it.next().ok_or("--plugins needs a value")?.clone()),
             "--grant" => {
@@ -863,6 +872,13 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if approver_prompt && command != Command::Daemon {
         return Err("--approver prompt and --approver auth only apply to `daemon`".into());
     }
+    if foreground.is_some() && !matches!(command, Command::Mcp | Command::Daemon) {
+        return Err("--foreground only applies to `mcp` and `daemon`".into());
+    }
+    // a client of a daemon acts under the daemon's rule: a flag here would be ignored, and the person would believe it was on
+    if foreground.is_some() && (daemon || socket.is_some()) && command != Command::Daemon {
+        return Err("--foreground is set by the daemon: pass it to `deskhand daemon`, not to a client of it".into());
+    }
     if (!ask.is_empty() || approval_ttl_ms.is_some() || policy_file.is_some()) && !matches!(command, Command::Mcp | Command::Daemon) {
         return Err("--ask, --ask-sites, --ask-actions, --approval-ttl and --policy-file only apply to `mcp` and `daemon`".into());
     }
@@ -879,20 +895,13 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         deny.extend(f.deny);
         ask = ask.merged(f.ask);
         if f.risky_ask && risky == deskhand_core::RiskyMode::Allow { risky = deskhand_core::RiskyMode::Ask; }
+        // both given: the stricter of the two (block, then ask, then allow)
+        foreground = match (foreground, f.foreground) { (Some(a), Some(b)) => Some(a.stricter(b)), (a, b) => a.or(b) };
     }
     ask = ask.validated().map_err(|e| format!("--ask-actions / ask: {e}"))?;
     // ---- end r4.2 approvals ----
     if command == Command::Resume && !(daemon || socket.is_some() || fake) {
         return Err("`resume` lifts a stop held by a running daemon: pass --daemon or --socket <path>".into());
-    }
-    if compat && command != Command::Mcp {
-        return Err("--compat only applies to `mcp`".into());
-    }
-    if compat && legacy_names {
-        return Err("--compat and --legacy-names are two ways to speak deskhand-mcp's names: use one (--compat offers more)".into());
-    }
-    if legacy_names && command != Command::Mcp {
-        return Err("--legacy-names only applies to `mcp`".into());
     }
     if (plugins.is_some() || !grants.is_empty()) && !matches!(command, Command::Daemon | Command::Plugin { .. }) {
         return Err("--plugins/--grant only apply to `daemon` and `plugin`".into());
@@ -912,7 +921,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, schedule_dir, trigger_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, upload_dirs, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, no_indicator, legacy_names, compat, clipboard, risky, budgets, full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, schedule_dir, trigger_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, upload_dirs, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, no_indicator, clipboard, risky, budgets, foreground: foreground.unwrap_or_default(), full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty() || !cli.ask.is_empty() || cli.policy_file.is_some() || cli.approval_ttl_ms.is_some()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny/--ask/--policy-file to `deskhand daemon`".into());
     }
@@ -1029,6 +1038,38 @@ mod tests {
         // not for client commands: they would be ignored, which hides a mistake
         assert!(p("doctor --risky deny").is_err());
         assert!(p("tree TextEdit --max-focus-steals 1").is_err());
+    }
+
+    #[test]
+    fn foreground_takes_block_ask_or_allow_on_mcp_and_daemon_and_defaults_to_block() {
+        use deskhand_core::ForegroundRule as F;
+        assert_eq!(p("mcp").unwrap().foreground, F::Block, "the default is today's behaviour");
+        assert_eq!(p("daemon").unwrap().foreground, F::Block);
+        for (v, want) in [("block", F::Block), ("ask", F::Ask), ("allow", F::Allow)] {
+            assert_eq!(p(&format!("mcp --foreground {v}")).unwrap().foreground, want);
+            assert_eq!(p(&format!("daemon --foreground {v}")).unwrap().foreground, want);
+        }
+        for bad in ["mcp --foreground", "mcp --foreground yes", "mcp --foreground Allow", "mcp --foreground on", "mcp --foreground allow --foreground block"] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
+        assert!(p("tree TextEdit --foreground allow").is_err(), "only mcp and daemon act under it");
+        assert!(p("mcp --daemon --foreground allow").unwrap_err().contains("daemon"), "a client cannot set the daemon's rule");
+        assert!(p("mcp --socket /tmp/x.sock --foreground ask").is_err());
+        assert!(p("mcp --foreground ask").unwrap().policy_has_ask(), "an ask can park an action");
+        assert!(!p("mcp --foreground allow").unwrap().policy_has_ask());
+    }
+
+    #[test]
+    fn the_policy_file_sets_the_foreground_rule_and_the_stricter_of_file_and_flag_wins() {
+        use deskhand_core::ForegroundRule as F;
+        let allow = policy_file("fg-allow", r#"{"foreground":"allow"}"#);
+        assert_eq!(p(&format!("mcp --policy-file {allow}")).unwrap().foreground, F::Allow);
+        assert_eq!(p(&format!("daemon --policy-file {allow} --foreground ask")).unwrap().foreground, F::Ask);
+        assert_eq!(p(&format!("daemon --policy-file {allow} --foreground block")).unwrap().foreground, F::Block);
+        let ask = policy_file("fg-ask", r#"{"foreground":"ask","deny":["Mail"]}"#);
+        assert_eq!(p(&format!("daemon --policy-file {ask} --foreground allow")).unwrap().foreground, F::Ask);
+        let bad = policy_file("fg-bad", r#"{"foreground":"sometimes"}"#);
+        assert!(p(&format!("daemon --policy-file {bad}")).is_err(), "an unknown value stops the command");
     }
 
     #[test]
@@ -1328,20 +1369,11 @@ mod tests {
     }
 
     #[test]
-    fn compat_flag_is_for_mcp_only_and_excludes_legacy_names() {
-        assert!(p("mcp --compat").unwrap().compat);
-        assert!(!p("mcp").unwrap().compat);
-        assert!(p("tree X --compat").is_err());
-        assert!(p("mcp --compat --legacy-names").is_err());
-        assert!(p("mcp --daemon --compat").unwrap().compat);
-    }
-
-    #[test]
-    fn legacy_names_flag_is_for_mcp_only() {
-        assert!(p("mcp --legacy-names").unwrap().legacy_names);
-        assert!(!p("mcp").unwrap().legacy_names);
-        assert!(p("tree X --legacy-names").is_err());
-        assert!(p("mcp --daemon --legacy-names").unwrap().legacy_names);
+    fn mcp_compat_and_legacy_names_flags_no_longer_exist() {
+        assert!(p("mcp --compat").is_err());
+        assert!(p("mcp --legacy-names").is_err());
+        assert!(p("mcp --daemon --compat").is_err());
+        assert!(p("mcp").is_ok());
     }
 
     #[test]
@@ -1351,6 +1383,14 @@ mod tests {
         assert!(!p("mcp --no-self-heal").unwrap().heals());
         assert!(!p("tree X").unwrap().heals(), "a one-shot read has no earlier read to heal against");
         assert!(p("tree X --self-heal").unwrap().heals());
+    }
+
+    #[test]
+    fn the_overlay_is_off_with_no_indicator() {
+        // the agent's pointer is drawn by the pill's helper from the same activity hook: no hook, no pointer either
+        assert!(!p("mcp --no-indicator").unwrap().shows_indicator());
+        assert!(!p("daemon --no-indicator").unwrap().shows_indicator());
+        assert_eq!(p("mcp").unwrap().shows_indicator(), cfg!(target_os = "macos") && std::env::var_os("DESKHAND_NO_INDICATOR").is_none());
     }
 
     #[test]

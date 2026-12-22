@@ -6,6 +6,34 @@ No version has been tagged yet: every crate is still `0.0.1` and the wire protoc
 
 ## [Unreleased]
 
+### One tool list (22 December 2026)
+`deskhand mcp` now offers **one** `tools/list`: 60 native tools (50,799 B; start to `initialize` 5.4 ms; measured on one MacBook, release build, 7 starts). The two migration modes are gone; the entries further down that say "under `--compat`" describe what was built along the way and are kept as history. Mapping from the old names: [docs/migrating-from-deskhand-mcp.md](docs/migrating-from-deskhand-mcp.md).
+
+#### Removed
+- `deskhand mcp --compat` (56 tools under the Swift `deskhand-mcp`'s names and shapes) and `deskhand mcp --legacy-names` (4 tools). The flags no longer exist and are a usage error; a client registered with either must be changed to plain `deskhand mcp`. Gone with them: `Compat`, `Legacy`, `compat.rs`, `compat/`, `compat_tools.json`, `legacy.rs`, and the compat "last app" and "current tab" state.
+
+#### Added
+- Five tools that used to exist only under `--compat`, now native: `list_displays` (macOS), `file_picker_state` and `file_picker_choose` (macOS; `file_picker_choose` is held by `--ask-actions`, limited to `--upload-dirs`, and never chooses keys or credentials), `get_media_state` and `media_control`. 55 tools became 60.
+- Three folds into native tools: `press` on an element with no press action (a text field or area) gives it keyboard focus and says so; `scroll` by element id tries the area's own scroll bars first (works with the app in the background) and uses the pointer only when the area has none; `launch_app` takes `wait_for_window_ms` (at most 30 s) and reports whether a window appeared. A `run_steps` batch may wait for windows at most 60 s in all and is refused before anything runs if it would wait longer.
+- `--foreground block|ask|allow` on `mcp` and `daemon`, and a `foreground` key in the policy file (default `block`, today's behaviour). Under `allow`, or `ask` once a person approves, a pointer action (`click_at`, `hover`, `drag`, point or pixel `scroll`) or `cmd` chord on an app that is not in front brings that app forward for that one action, acts, and hands the front back. It never overrides `user_active`, the stop key, budgets, the risky-label gate, the app allow and deny lists, or a window covering the point; an `ask` rule on `activate_app` also holds the bring-forward and merges with `--foreground ask` into one approval. Your real pointer is never moved. See [docs/focus.md](docs/focus.md#foreground-actions-and-the-pointer). Not yet run against real apps.
+- An agent pointer overlay on macOS, drawn by the same helper as the activity pill: a click-through pointer, never takes focus, shown only for pointer actions that passed every gate. `--no-indicator` turns it off. Not yet run against real apps.
+
+#### Dropped
+Behaviour the compat tools had that the native tools do not. The audit is [docs/superpowers/specs/2026-12-21-one-tool-list-gaps.md](docs/superpowers/specs/2026-12-21-one-tool-list-gaps.md).
+
+- **Compat's browser guards are gone. This is the biggest behavioural loosening of this change.**
+  - **With no tab chosen, native browser tools act on the person's live active tab.** Compat refused every page call unless the session held the tab and it was still its current one. Natively, as long as no other session owns the tab, reads (`read_tree`), key presses (`press_key`, `browser_press_key`) and every action addressed by an element id (`press`, `set_value` and so `browser_fill`, `append_text`, `perform`, `hover`) reach the person's own active tab. Only `type_text`, navigation and closing still need the agent's own tab.
+  - **An agent can close a tab the person already had open.** Compat refused to close a tab the session had only taken over. Natively `browser_select_tab` adopts any of the person's tabs and `browser_close_tab` then closes it.
+  - **The `expect_label` precondition no longer exists.** Compat did nothing on `browser_click`, `browser_hover` or `browser_select_option` unless the element's title or value matched. Native `expect` is a post-condition, checked after the action, and a press on an `eN` id has no label precondition, so a stale index within the same page address (the page re-rendered, a list re-ordered) is no longer guarded the way compat guarded it.
+  - Still in place: the risky-label gate on `press`, the site policy, the URL pin on element ids (an id read from one page is refused once the tab navigated), and ids going stale when the page changes.
+- Batch form fill (`browser_fill` with `snapshot_id` and `entries`: the plan checked whole before any change, stop when the form changes, radio by option name). Native `browser_fill` fills one verified field per call.
+- Steps that are not actions in `run_steps`: reads, waits, `browser_navigate`, `browser_select_option`. Native batches take actions only; split a batch around `wait_for`.
+- A plain timed `wait` (sleep up to 30 s in the server); use `wait_for` on the change itself.
+- `state_query` on `return_state` (use `state_mode: delta`, or `read_tree` with `query`); `type_text` with `element_id` (use `perform` `focus`, then `type_text`); `clipboard_read` `max_chars` (native returns at most 20,000 characters and gives the total).
+- `browser_press_key` "real key or nothing": native sends a synthetic key when the debugger switch is off and says which kind it sent.
+- The address redaction in `browser_preserve_tab`'s answer (query, fragment and credentials cut); native `browser_release_tab` shows the address as `browser_tabs` does.
+- Key spelling, not a capability: compat `delete` was Backspace; native `delete` is forward delete and `backspace` is Backspace.
+
 ### Documentation
 - Five animated SVGs in `docs/assets/` (banner, look-act-verify loop, the gates, a start-up and tool-list chart, the architecture), used in the README. They use CSS animation only, so `prefers-reduced-motion` turns the motion off, and each sits on its own dark card so it reads on GitHub's light and dark themes.
 - The README is rewritten for the engine as it is now: what it does, the 55 native tools and the 56-tool `--compat` mode, platform status, measured numbers, and its limits (pointer tools need the app in front). New [docs/vs-munim.md](docs/vs-munim.md) compares deskhand with Munim Computer Use 0.20.1 area by area, saying where Munim is ahead. `docs/parity.md` lists the 18 tools Munim added after 0.18.0, `docs/benchmark.md` says its Munim figures are for 0.18.0 and adds the start-up and tool-list figures for 0.20.1, and the quick start no longer says `--compat` covers 40 tools.

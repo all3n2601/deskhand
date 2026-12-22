@@ -1,14 +1,14 @@
-//! `get_media_state` and `media_control` under their old names: what a player in an app says it is doing, read from its controls, and
+//! `get_media_state` and `media_control`: what a player in an app says it is doing, read from its controls, and
 //! pressing its play/pause or mute button through the engine's own press (so the app policy and the stop apply, and nothing the app wrote
 //! beyond a few fixed fields comes back).
 use deskhand_core::{Action, Engine, ErrorCode, Node, Outcome, Platform, Policy};
-use deskhand_mcp::{handle, Compat, Local};
+use deskhand_mcp::{handle, Local};
 use serde_json::{json, Value};
 use std::cell::Cell;
 use std::rc::Rc;
 
 #[derive(Clone, Default)]
-struct State { playing: Rc<Cell<bool>>, muted: Rc<Cell<bool>>, presses: Rc<Cell<usize>> }
+struct State { playing: Rc<Cell<bool>>, muted: Rc<Cell<bool>>, presses: Rc<Cell<usize>>, stop: Rc<Cell<bool>> }
 
 struct Player { s: State, stuck: bool, bare: bool, label: &'static str, after_press: After }
 #[derive(Clone, Copy, PartialEq)]
@@ -28,6 +28,7 @@ impl Platform for Player {
         kids.push(Node::new("4", "AXButton").with_title("Save"));
         Ok(Node::new("", "AXApplication").with_title(app).with_children(kids))
     }
+    fn take_user_stop(&self) -> bool { self.s.stop.replace(false) }
     fn act(&self, _: &str, a: &Action) -> Result<Outcome, ErrorCode> {
         let Action::Click(id) = a else { return Err(ErrorCode::Unsupported) };
         self.s.presses.set(self.s.presses.get() + 1);
@@ -42,11 +43,11 @@ impl Platform for Player {
     }
 }
 
-fn rig(policy: Policy, playing: bool, stuck: bool, bare: bool, label: &'static str) -> (Compat<Local<Player>>, State) { rig_after(policy, playing, stuck, bare, label, After::Normal) }
-fn rig_after(policy: Policy, playing: bool, stuck: bool, bare: bool, label: &'static str, after_press: After) -> (Compat<Local<Player>>, State) {
+fn rig(policy: Policy, playing: bool, stuck: bool, bare: bool, label: &'static str) -> (Local<Player>, State) { rig_after(policy, playing, stuck, bare, label, After::Normal) }
+fn rig_after(policy: Policy, playing: bool, stuck: bool, bare: bool, label: &'static str, after_press: After) -> (Local<Player>, State) {
     let s = State::default();
     s.playing.set(playing);
-    (Compat::new(Local(Engine::new(Player { s: s.clone(), stuck, bare, label, after_press }, policy))), s)
+    (Local(Engine::new(Player { s: s.clone(), stuck, bare, label, after_press }, policy)), s)
 }
 fn call(b: &mut impl deskhand_mcp::Backend, name: &str, args: Value) -> (bool, String) {
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}});
@@ -149,13 +150,28 @@ fn a_press_whose_result_cannot_be_read_back_says_so_instead_of_claiming_nothing_
 }
 
 #[test]
-fn the_old_names_are_listed_with_their_schema() {
+fn a_stop_refuses_media_control_before_any_press() {
+    let (mut b, s) = rig(Policy::deny(vec![]), true, false, false, "Pause");
+    s.stop.set(true);
+    let (err, text) = call(&mut b, "media_control", json!({"app": "Player", "action": "pause"}));
+    assert!(err && text.contains("stopped"), "{text}");
+    assert_eq!((s.presses.get(), s.playing.get()), (0, true), "nothing was pressed");
+    // reading is not an action: the person's stop does not hide the state
+    let (err, text) = call(&mut b, "get_media_state", json!({"app": "Player"}));
+    assert!(!err && text.contains("playback=playing"), "{text}");
+}
+
+#[test]
+fn the_tools_are_listed_with_their_schema_and_media_control_is_not_read_only() {
     let (mut b, _) = rig(Policy::deny(vec![]), true, false, false, "Pause");
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
     let r: Value = serde_json::from_str(&handle(&mut b, &req.to_string()).unwrap()).unwrap();
     let tools = r["result"]["tools"].as_array().unwrap();
     let control = tools.iter().find(|t| t["name"] == "media_control").expect("media_control is listed");
     assert_eq!(control["inputSchema"]["required"], json!(["app", "action"]));
-    assert!(control["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap().len() == 6);
-    assert!(tools.iter().any(|t| t["name"] == "get_media_state" && t["annotations"]["readOnlyHint"] == true));
+    assert_eq!(control["inputSchema"]["properties"]["action"]["enum"], json!(["play", "pause", "toggle_play", "mute", "unmute", "toggle_mute"]));
+    assert_eq!(control["annotations"]["readOnlyHint"], false, "it presses a control");
+    let state = tools.iter().find(|t| t["name"] == "get_media_state").expect("get_media_state is listed");
+    assert_eq!(state["inputSchema"]["required"], json!(["app"]));
+    assert_eq!(state["annotations"]["readOnlyHint"], true);
 }

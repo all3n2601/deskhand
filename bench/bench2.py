@@ -168,10 +168,9 @@ def main():
     random.seed(a.seed)
     servers = [
         Server("munim 0.18.0", [a.munim]), Server("deskhand-mcp", [a.mcp], {"COMPUTER_USE_BACKGROUND_ONLY": "1"}),
-        Server("engine --legacy-names", [a.ours, "mcp", "--legacy-names", "--allow", "Finder,TextEdit"]),
         Server("engine native", [a.ours, "mcp", "--allow", "Finder,TextEdit"]),
     ]
-    servers[0].mode = servers[1].mode = servers[2].mode = "state"; servers[3].mode = "native"
+    servers[0].mode = servers[1].mode = "state"; servers[2].mode = "native"
     load0 = os.getloadavg()
     result = {"servers": {s.name: {"tools": s.tools, "schema_bytes": s.schema_bytes, "startup_ms": round(s.startup_ms)} for s in servers}}
     try:

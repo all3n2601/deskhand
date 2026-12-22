@@ -5,7 +5,7 @@
 use deskhand_core::{
     AppInfo, Budgets, Engine, FakePlatform, FakeQuit, ManualClock, Policy, RiskyMode,
 };
-use deskhand_mcp::{handle, Backend, Legacy, Local};
+use deskhand_mcp::{handle, Backend, Local};
 use serde_json::{json, Value};
 
 fn call<B: Backend>(b: &mut B, name: &str, args: Value) -> Value {
@@ -537,22 +537,6 @@ fn list_apps_gives_the_exact_name_first_and_adds_what_is_known_after_it() {
     );
     // a backend that knows only names gives them as before
     assert_eq!(tool(&mut backend(), "list_apps", json!({})).0, "TextEdit");
-}
-
-#[test]
-fn the_legacy_mode_still_lists_bare_names_only() {
-    let info = AppInfo::named("TextEdit")
-        .with_bundle_id("com.apple.TextEdit")
-        .with_pid(412)
-        .with_windows(2);
-    let mut b = Legacy::new(Local(Engine::new(
-        FakePlatform::new("TextEdit").with_info(info),
-        Policy::deny(vec![]),
-    )));
-    assert_eq!(
-        tool(&mut b, "list_apps", json!({})),
-        ("TextEdit".to_string(), false)
-    );
 }
 
 #[test]

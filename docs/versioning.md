@@ -53,8 +53,6 @@ The tools `deskhand mcp` offers, their arguments and their annotations are a pub
 | removing or renaming a tool or argument; making an optional argument required; narrowing what an argument accepts; changing what a result means; making a read-only tool change things | major (breaking) |
 | a tool that becomes **safer** (refuses more, asks for more) | minor, but say so in the changelog: it can break a workflow that relied on the old behaviour |
 
-`deskhand mcp --legacy-names` is a compatibility surface for people moving from `deskhand-mcp`. Its names and shapes are frozen: it only ever shrinks or stays the same.
-
-`deskhand mcp --compat` speaks the same old names for more tools and is meant to grow: a tool it offers keeps its old name and argument shapes (an argument is only ever added, never changed or removed), and a tool it does not yet offer may start being offered. The text a tool returns is the engine's and may change like any native tool's.
+There is one tool list. The migration modes for the old Swift `deskhand-mcp` (`--compat` and `--legacy-names`) were removed in the one-list change, while the project was unreleased, so no deprecation period applied; [migrating-from-deskhand-mcp.md](migrating-from-deskhand-mcp.md) maps the old names to native tools.
 
 Size matters too: `crates/mcp/tests/size_guards.rs` fails when the tool list or a read grows past a bound, because every session pays for that text.

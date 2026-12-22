@@ -380,7 +380,11 @@ mod tests {
             // wave3/windows
             "list_windows", "manage_window",
             // zoom and quit_app
-            "zoom", "quit_app"]);
+            "zoom", "quit_app",
+            // list_displays and the file picker tools
+            "list_displays", "file_picker_state", "file_picker_choose",
+            // get_media_state and media_control
+            "get_media_state", "media_control"]);
         for t in tools {
             assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
             assert!(t["description"].as_str().unwrap().len() > 20);

@@ -1,22 +1,26 @@
 # Benchmark: deskhand-mcp vs this engine (macOS, one machine)
 
+> The `--compat` and `--legacy-names` modes measured in the older sections were removed in the one-list change; those columns are history.
+
 Reproduce: `cargo build --release -p deskhand-cli`, then
 `python3 bench/bench.py --theirs <path to deskhand-mcp's release binary> --ours ./target/release/deskhand`.
 Raw numbers from the latest run: [`bench/results.json`](../bench/results.json).
 
-## Newer: 21 December 2026, against Munim 0.20.1
-Everything below was measured against Munim **0.18.0**, the release current when the harness was written. Munim is now at 0.20.1 (60 tools). The only figures re-measured against it are the ones that touch no app, on one Apple silicon MacBook (the signed macOS binary, checksum verified; 7 starts per server, `tools/list` as compact JSON):
+## Newer: 21 and 22 December 2026, against Munim 0.20.1
+Everything below the first table was measured against Munim **0.18.0**, the release current when the harness was written. Munim is now at 0.20.1 (60 tools). The only figures re-measured against it are the ones that touch no app, on one Apple silicon MacBook (the signed macOS binary, checksum verified; 7 starts per server, `tools/list` as compact JSON). deskhand's column was re-taken on 22 December 2026 on the one-tool-list branch (release build, plain `deskhand mcp`, 60 tools); Munim's is the 21 December measurement.
 
-| | deskhand native | deskhand `--compat` | Munim 0.20.1 |
-|---|---|---|---|
-| Tools | 55 | 56 | 60 |
-| `tools/list` size | 46,639 B | 70,854 B | 106,668 B |
-| Start to `initialize` (median) | 4.2 ms | 3.9 ms | 136 ms |
+| | deskhand | Munim 0.20.1 |
+|---|---|---|
+| Tools | 60 | 60 |
+| `tools/list` size | 50,799 B | 106,668 B |
+| Start to `initialize` (median) | 5.4 ms (min 4.9) | 136 ms |
 
-Read and write timings were **not** re-run against 0.20.1, and Munim's own README reports faster reads for 0.20.0 than we measured for 0.18.0, so the read and write rows below are history, not a current comparison. The same day, 24 tasks on TextEdit and Calculator scored by an outside oracle gave the new engine 17 passes and the old Swift server 15, with no focus change for either (not run against Munim). Full account: [vs-munim.md](vs-munim.md).
+On 21 December, before the one-tool-list change, deskhand native was 55 tools, 46,639 B and 4.2 ms, and `--compat` was 56 tools, 70,854 B and 3.9 ms. `--compat` and `--legacy-names` have since been removed (see [migrating-from-deskhand-mcp.md](migrating-from-deskhand-mcp.md)); every `--compat` and `--legacy-names` column or row further down is kept as history of what was measured then, not as a current mode. The five tools that used to exist only under `--compat` are now in the one list, which is why it grew by 4,160 B (5 tools added, plus the folded arguments).
+
+Read and write timings were **not** re-run against 0.20.1, and Munim's own README reports faster reads for 0.20.0 than we measured for 0.18.0, so the read and write rows below are history, not a current comparison. The 21 December live task check (24 tasks on TextEdit and Calculator scored by an outside oracle: the new engine 17 passes, the old Swift server 15, no focus change for either; not run against Munim) was taken on the previous build. Full account: [vs-munim.md](vs-munim.md).
 
 ## Method
-- Each server runs as its own stdio process (deskhand-mcp's binary directly, not through its broker; `COMPUTER_USE_BACKGROUND_ONLY=1`). Ours runs three ways: `mcp --legacy-names` (the same four tools and arguments as deskhand-mcp), `mcp` (native tools) and `mcp --self-heal` (which is now the default for `mcp`, so the last two rows measure the same thing).
+- Each server runs as its own stdio process (deskhand-mcp's binary directly, not through its broker; `COMPUTER_USE_BACKGROUND_ONLY=1`). Ours ran three ways at the time: `mcp --legacy-names` (the same four tools and arguments as deskhand-mcp; the mode has since been removed), `mcp` (native tools) and `mcp --self-heal` (which is now the default for `mcp`, so the last two rows measure the same thing). `bench/bench.py` and `bench/bench2.py` now measure plain `mcp`.
 - Read test: `Finder`, read-only, 1 warm-up then 10 timed reads, median.
 - Write test: a scratch TextEdit document the script creates and closes without saving; type `bench-text` into its text area, 5 times. The result is checked by AppleScript (`text of document 1`), which is independent of both servers. The frontmost app is compared before and after.
 - Stale-id test: read TextEdit, then open a second document (a new window in front), then act with the id from the old read. One scenario, run once per server.

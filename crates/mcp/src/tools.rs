@@ -1,6 +1,6 @@
 use crate::backend::Backend;
 use crate::conditions::{self, Expect};
-use deskhand_core::{is_ref, long_role, menu, one_line, quote, quote_title, shown, token, Action, Base, CapResult, Capability, Check, Condition, ElementId, ErrorCode, Event, EventKind, Fmt, Fraction, MenuError, Node, Outcome, Pointer, PointerArgs, RefError, SettleReport, TreeRead, Verb};
+use deskhand_core::{is_ref, long_role, menu, one_line, quote, quote_title, shown, token, Action, Base, CapResult, Capability, Check, Condition, ElementId, ErrorCode, Event, EventKind, Fmt, Fraction, MenuError, Node, Outcome, Pointer, PointerArgs, RefError, ScrollUnit, SettleReport, TreeRead, Verb};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -38,7 +38,7 @@ pub fn list() -> Value {
         {
             "name": "press",
             "title": "Press a control",
-            "description": "Press (click) the element with this id. The effect is not read back: check with read_tree or return_state.",
+            "description": "Press (click) the element with this id. An element with no press action (a text field) is given keyboard focus instead, and the answer says so. The effect is not read back: check with read_tree or return_state.",
             "inputSchema": {"type": "object", "properties": {"app": app(), "id": id(),
                 "return_state": return_state(), "state_mode": state_mode(), "expect": expect(), "settle_ms": settle_ms(), "dry_run": dry_run()}, "required": ["app", "id"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": true, "openWorldHint": false}
@@ -161,7 +161,8 @@ pub fn list() -> Value {
             "description": "Start an app by name (e.g. \"Visual Studio Code\") in the background; a front taken by itself while the person is not using the machine is handed back. The result gives the exact name for other tools (it can differ, e.g. `Code`). `activate` brings it to the front on purpose.",
             "inputSchema": {"type": "object", "properties": {
                 "app": {"type": "string", "description": "App name"},
-                "activate": {"type": "boolean", "description": "Also bring it to the front (default false)"}
+                "activate": {"type": "boolean", "description": "Also bring it to the front (default false)"},
+                "wait_for_window_ms": {"type": "integer", "minimum": 1, "description": "Then wait up to this long (at most 30000) for a window; the answer says whether one appeared, and none is not an error"}
             }, "required": ["app"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
         },
@@ -304,7 +305,7 @@ pub fn list() -> Value {
         {
             "name": "scroll",
             "title": "Scroll",
-            "description": "Scroll the mouse wheel at a screen point (`x`, `y`) or an element (`id`, optionally `rx`, `ry`): `dy` positive down, `dx` positive right; `unit` `lines` (default, max 200) or `pixels` (max 5000). To bring a known element into view use `perform` `scroll_to_visible`. Same delivery and refusals as `click_at`.",
+            "description": "Scroll at a screen point (`x`, `y`) or an element (`id`, optionally `rx`, `ry`): `dy` positive down, `dx` positive right; `unit` `lines` (default, max 200) or `pixels` (max 5000). With an `id` and `lines` the area's own scroll bars are moved first, which needs no pointer and works while the app is in the background (at most 100 lines an axis there); the answer says which route ran. An area with no scroll bar, `pixels`, and any `x`, `y` use the mouse wheel: same delivery and refusals as `click_at` (the app must be in front). To bring a known element into view use `perform` `scroll_to_visible`.",
             "inputSchema": {"type": "object", "properties": {
                 "app": app(),
                 "x": {"type": "number"},
@@ -375,6 +376,12 @@ pub fn list() -> Value {
     // ---- zoom and quit_app (see app_tools.rs) ----
     tools.as_array_mut().unwrap().extend(crate::app_tools::list().as_array().unwrap().iter().cloned());
     // ---- end zoom and quit_app ----
+    // ---- list_displays and the file picker tools (see desktop_tools.rs) ----
+    tools.as_array_mut().unwrap().extend(crate::desktop_tools::list().as_array().unwrap().iter().cloned());
+    // ---- end list_displays and the file picker tools ----
+    // ---- get_media_state and media_control (see media_tools.rs) ----
+    tools.as_array_mut().unwrap().extend(crate::media_tools::list().as_array().unwrap().iter().cloned());
+    // ---- end get_media_state and media_control ----
     tools
 }
 
@@ -469,6 +476,9 @@ pub(crate) fn fail<B: Backend>(b: &mut B, code: ErrorCode, app: Option<&str>) ->
     let detail = b.error_detail();
     ToolResult::err(explain_with(code, app, detail))
 }
+
+/// An `invalid_input` answer: what was wrong with the call, in words.
+pub(crate) fn bad(msg: &str) -> ToolResult { ToolResult::err(format!("error: invalid_input: {msg}")) }
 
 pub(crate) fn args<T: for<'de> Deserialize<'de>>(v: &Value) -> Result<T, ToolResult> {
     serde_json::from_value(v.clone()).map_err(|e| ToolResult::err(format!("error: invalid_input: {e}")))
@@ -735,7 +745,15 @@ fn run_action<B: Backend>(b: &mut B, app: &str, action: Action, after: &After) -
             }
             if failed { ToolResult::err(text) } else { ToolResult::ok(text) }
         }
-        Err(c) => { let d = b.error_detail(); let why = (after.why)(c, Some(app)); ToolResult::err(match d { Some(d) => format!("{why}. Detail: {d}"), None => why }) }
+        Err(c) => {
+            let d = b.error_detail();
+            // under `--foreground allow` or `ask` this code means deskhand already tried to bring the app forward: the `block` hint
+            // (call activate_app and retry) would send the model round the same loop
+            let why = if c == ErrorCode::ForegroundRequired && d.as_deref().is_some_and(deskhand_core::ForegroundRule::is_bring_forward_detail) {
+                format!("error: {c}: {BROUGHT_FORWARD_HINT}")
+            } else { (after.why)(c, Some(app)) };
+            ToolResult::err(match d { Some(d) => format!("{why}. Detail: {d}"), None => why })
+        }
     }
 }
 
@@ -751,6 +769,9 @@ fn run_or_plan<B: Backend>(b: &mut B, app: &str, action: Action, after: &After, 
     if dry { return dry_run(b, app, &action, after.state != State::Off || after.settle_ms.is_some() || !after.expect.is_empty()); }
     run_action(b, app, action, after)
 }
+
+/// `foreground_required` after deskhand itself tried to bring the app forward (`--foreground allow` or `ask`).
+const BROUGHT_FORWARD_HINT: &str = "nothing was sent: deskhand was allowed to bring the app forward for this action and tried, but the app did not come forward, or once it did another app's window was over that point. Calling activate_app and retrying will not get past that: the detail says what happened; ask the person";
 
 /// Pointer actions fail in ways a model can only fix when told which: the app is behind, the point is
 /// outside its windows, or the person is at the mouse.
@@ -802,7 +823,7 @@ struct TreeArgs { app: String, max_depth: Option<usize>, max_lines: Option<usize
 #[derive(Deserialize)]
 struct PressArgs { app: String, id: String, return_state: Option<bool>, state_mode: Option<String>, expect: Option<Expect>, settle_ms: Option<u64>, dry_run: Option<bool> }
 #[derive(Deserialize)]
-struct LaunchArgs { app: String, activate: Option<bool>, dry_run: Option<bool> }
+struct LaunchArgs { app: String, activate: Option<bool>, wait_for_window_ms: Option<u64>, dry_run: Option<bool> }
 #[derive(Deserialize)]
 struct AppOnly { app: String, dry_run: Option<bool> }
 #[derive(Deserialize)]
@@ -850,6 +871,15 @@ fn whole(v: Option<f64>, name: &str) -> Result<Option<i32>, String> {
         Some(_) => Err(format!("`{name}` is not a usable number")),
     }
 }
+
+/// The longest `launch_app` waits for a window, in milliseconds (`wait_for` itself takes at most 30 s).
+const MAX_WINDOW_WAIT_MS: u64 = 30_000;
+
+/// The `wait_for` timeout, in seconds, for a `wait_for_window_ms` the model gave: capped at 30 s.
+fn window_wait_seconds(ms: u64) -> f64 { ms.min(MAX_WINDOW_WAIT_MS) as f64 / 1000.0 }
+
+/// The most lines a scroll-bar move (`perform` `scroll:dy:dx`) takes an axis.
+const MAX_BAR_LINES: i32 = 100;
 
 /// The pointer action a tool call asks for, checked by the core's own parser.
 fn pointer_for(tool: &str, a: &PointerToolArgs) -> Result<Pointer, String> {
@@ -1066,8 +1096,30 @@ pub fn check_steps(default_app: Option<&str>, steps: &[Value]) -> Result<(), Str
     if steps.is_empty() || steps.len() > MAX_STEPS {
         return Err(format!("give between 1 and {MAX_STEPS} steps (got {})", steps.len()));
     }
+    let mut plan = vec![];
     for (i, s) in steps.iter().enumerate() {
-        step_arguments(s, default_app).map_err(|m| format!("step {} {m}", i + 1))?;
+        plan.push(step_arguments(s, default_app).map_err(|m| format!("step {} {m}", i + 1))?);
+    }
+    batch_wait(&plan)
+}
+
+/// How long the steps of one batch may wait in all (`launch_app`'s `wait_for_window_ms`): twenty 30 s waits would hold the
+/// session, and the person's machine, for ten minutes.
+const MAX_BATCH_WAIT_SECS: f64 = 60.0;
+
+/// Refuse a batch whose steps would wait longer than `MAX_BATCH_WAIT_SECS` in all, counting each wait as the step itself
+/// would (capped at 30 s).
+fn batch_wait(plan: &[(String, Value)]) -> Result<(), String> {
+    let waits: f64 = plan.iter()
+        .filter(|(t, _)| t == "launch_app")
+        .filter_map(|(_, a)| a.get("wait_for_window_ms").and_then(Value::as_u64))
+        .map(window_wait_seconds)
+        .sum();
+    if waits > MAX_BATCH_WAIT_SECS {
+        // to the millisecond, so a total just over the cap does not read as the cap itself
+        let shown = format!("{waits:.3}");
+        let shown = shown.trim_end_matches('0').trim_end_matches('.');
+        return Err(format!("the steps wait up to {shown} s in all for windows; a batch may wait at most {MAX_BATCH_WAIT_SECS:.0} s"));
     }
     Ok(())
 }
@@ -1086,6 +1138,7 @@ fn run_steps<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
             Err(m) => return ToolResult::err(format!("error: invalid_input: step {} {m}. Nothing was run.", i + 1)),
         }
     }
+    if let Err(m) = batch_wait(&plan) { return ToolResult::err(format!("error: invalid_input: {m}. Nothing was run.")); }
     if a.dry_run == Some(true) { return plan_steps(b, &plan); }
     let mut lines = vec![];
     // a batch that ends by quitting the app has nothing left to read: say so instead of trying (zoom and quit_app)
@@ -1146,6 +1199,8 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
         n if crate::browser_tools::NAMES.contains(&n) => return crate::browser_tools::call(b, n, arguments), // wave2/browser
         n if crate::window_tools::NAMES.contains(&n) => return crate::window_tools::call(b, n, arguments), // wave3/windows
         n if crate::app_tools::NAMES.contains(&n) => return crate::app_tools::call(b, n, arguments), // zoom and quit_app
+        n if crate::desktop_tools::NAMES.contains(&n) => return crate::desktop_tools::call(b, n, arguments), // list_displays, file pickers
+        n if crate::media_tools::NAMES.contains(&n) => return crate::media_tools::call(b, n, arguments), // get_media_state, media_control
         "run_steps" => run_steps(b, arguments),
         "wait_for" => conditions::wait_for(b, arguments),
         "element_at" => {
@@ -1291,7 +1346,17 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
         "press" => {
             let a: PressArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
             let after = match After::new(a.return_state, a.state_mode.as_deref(), a.settle_ms, &a.expect, conditions::target_spec(Some(&a.id), None, None)) { Ok(x) => x, Err(e) => return Some(e) };
-            run_or_plan(b, &a.app, Action::Click(ElementId(a.id)), &after, a.dry_run == Some(true))
+            let dry = a.dry_run == Some(true);
+            let pressed = run_or_plan(b, &a.app, Action::Click(ElementId(a.id)), &after, dry);
+            // An element with no press action (a text field or area, the usual thing to press) is given keyboard focus instead, which is what
+            // pressing a field is for. Only `unsupported` falls back: any other refusal (risky_blocked, policy_blocked, stopped, ...) is final.
+            if dry || !(pressed.is_error && pressed.text.starts_with("error: unsupported:")) { return Some(pressed); }
+            let mut again = arguments.clone();
+            again["verb"] = json!("focus");
+            match call(b, "perform", &again) {
+                Some(focused) if !focused.is_error => ToolResult::ok(format!("{} (this element has no press action, so it was given keyboard focus, which is what clicking a field is for; nothing was clicked with a pointer: click_at, with the app in front, does a real click)", focused.text.trim_end())),
+                _ => pressed,
+            }
         }
         "append_text" | "set_value" => {
             let a: AppendArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
@@ -1302,7 +1367,17 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
         }
         "launch_app" => {
             let a: LaunchArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
-            run_or_plan(b, &a.app, Action::Launch { activate: a.activate == Some(true) }, &After::none(), a.dry_run == Some(true))
+            let dry = a.dry_run == Some(true);
+            let launched = run_or_plan(b, &a.app, Action::Launch { activate: a.activate == Some(true) }, &After::none(), dry);
+            // a window that never appears is not an error: the launch succeeded, and the answer says there was no window to see
+            match a.wait_for_window_ms.filter(|ms| *ms > 0) {
+                Some(ms) if !launched.is_error && !dry => {
+                    let w = call(b, "wait_for", &json!({"app": a.app, "condition": "window_count", "comparison": "at_least", "count": 1, "timeout_seconds": window_wait_seconds(ms)}))?;
+                    let said = if w.is_error { format!("no window appeared: {}", w.text.trim_end()) } else { "a window is open".to_string() };
+                    ToolResult::ok(format!("{}\n{said}", launched.text.trim_end()))
+                }
+                _ => launched,
+            }
         }
         "activate_app" => {
             let a: AppOnly = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
@@ -1362,7 +1437,32 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
             let p = match pointer_for(name, &a) { Ok(p) => p, Err(m) => return Some(ToolResult::err(format!("error: invalid_input: {m}"))) };
             let mut after = match After::new(a.return_state, None, None, &None, None) { Ok(x) => x, Err(e) => return Some(e) };
             after.why = explain_pointer;
-            run_or_plan(b, &a.app, Action::Pointer(p), &after, a.dry_run == Some(true))
+            let dry = a.dry_run == Some(true);
+            // `scroll` of an element by lines goes first through the area's own scroll bars: no pointer and no event, so the app can stay in
+            // the background. Only an area with no bar to move (`unsupported`) goes on to the pointer, which needs the app in front; any
+            // other refusal (stopped, policy_blocked, risky_blocked, not_found, ...) is final. Pixels, a point and an anchored spot are the pointer's.
+            let bars = match &p {
+                Pointer::Scroll { dx, dy, unit: ScrollUnit::Lines, .. } if name == "scroll" && a.rx.is_none() && a.ry.is_none() && a.margin.is_none() => a.id.as_ref().map(|id| (id, *dx, *dy)),
+                _ => None,
+            };
+            if let Some((id, dx, dy)) = bars {
+                // a scroll bar verb takes at most 100 lines an axis (a pointer scroll, 200): the same amount, nearest the one asked for
+                let (cdx, cdy) = (dx.clamp(-MAX_BAR_LINES, MAX_BAR_LINES), dy.clamp(-MAX_BAR_LINES, MAX_BAR_LINES));
+                let mut perform_args = json!({"app": a.app, "id": id, "verb": format!("scroll:{cdy}:{cdx}")});
+                if let Some(r) = a.return_state { perform_args["return_state"] = json!(r); }
+                if dry { perform_args["dry_run"] = json!(true); }
+                // `call` clears the approval id once it returns, so a retry of this scroll names it again for the nested perform
+                if let Some(approval) = arguments.get("approval_id") { perform_args["approval_id"] = approval.clone(); }
+                let moved = call(b, "perform", &perform_args)?;
+                if !(moved.is_error && moved.text.starts_with("error: unsupported:")) {
+                    if moved.is_error || dry { return Some(moved); }
+                    let clamped = if (cdx, cdy) == (dx, dy) { String::new() } else { format!(" (clamped to {MAX_BAR_LINES} lines an axis, the most a scroll bar takes)") };
+                    return Some(ToolResult::ok(format!("moved the scroll bars of that area{clamped}, with no pointer: {}", moved.text.trim_end())));
+                }
+                let pointed = run_or_plan(b, &a.app, Action::Pointer(p), &after, dry);
+                return Some(if pointed.is_error { pointed } else { ToolResult::ok(format!("that area has no scroll bar to move, so the pointer scrolled it: {}", pointed.text.trim_end())) });
+            }
+            run_or_plan(b, &a.app, Action::Pointer(p), &after, dry)
         }
         "watch_events" => {
             let a: WatchArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
@@ -1942,5 +2042,18 @@ mod short_name_tests {
         assert!(f.starts_with(&format!("{field} TextField \"Name\" = \"old\"  (in Window \"Main\")")), "{f}");
         let (r, e) = run(&mut b, "read_text", json!({"app": "Form", "id": field}));
         assert!(!e && r.starts_with(&format!("TextField {field} characters 0..3 of 3")), "{r}");
+    }
+}
+
+#[cfg(test)]
+mod window_wait_tests {
+    use super::*;
+
+    #[test]
+    fn the_window_wait_is_capped_at_thirty_seconds() {
+        assert_eq!(window_wait_seconds(50), 0.05);
+        assert_eq!(window_wait_seconds(30_000), 30.0);
+        assert_eq!(window_wait_seconds(60_000), 30.0);
+        assert_eq!(window_wait_seconds(u64::MAX), 30.0);
     }
 }

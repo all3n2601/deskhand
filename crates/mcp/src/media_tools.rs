@@ -1,16 +1,50 @@
-//! `get_media_state` and `media_control` under their old names: what a player in an app is doing, read from the
-//! accessibility controls it shows (a browser's video, a music or video app), and pressing its play/pause or mute button.
+//! `get_media_state` and `media_control`: what a player in an app is doing, read from the accessibility controls it shows (a browser's
+//! video, a music or video app), and pressing its play/pause or mute button.
 //!
 //! Nothing here reaches past the engine's own tools: the player is read with the engine's tree read and a control is
-//! pressed with its accessibility press, so the app policy, the read budget, the taint guard and the stop switch apply as for
-//! `get_app_state` and `click`. Only a fixed set of fields leaves this file (a playing/paused/muted word, a time written as
+//! pressed with the native `press`, so the app policy, the read budget, the taint guard and the stop switch apply as for
+//! `read_tree` and `press`. Only a fixed set of fields leaves this file (a playing/paused/muted word, a time written as
 //! digits, a short plain volume, the element names the engine made up): no label, and nothing else the page or app wrote, is passed on.
-use super::{bad, str_arg};
 use crate::backend::Backend;
-use crate::tools::{fail, ToolResult};
+use crate::tools::{self, args, bad, fail, ToolResult};
 use deskhand_core::{one_line, shown, Node, TreeRead};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
+
+/// The names of the tools here, for the dispatcher.
+pub(crate) const NAMES: [&str; 2] = ["get_media_state", "media_control"];
+
+pub(crate) fn list() -> Value {
+    let app = json!({"type": "string"});
+    json!([
+        {
+            "name": "get_media_state",
+            "title": "Read media state",
+            "description": "Report what a media player in an app is doing, read from its accessibility controls: playing or paused, muted or not, the current time and duration, and the volume, when the player exposes them (web video in browsers, music and video apps). Fields the player does not expose are reported as unknown. Read-only.",
+            "inputSchema": {"type": "object", "properties": {"app": app}, "required": ["app"]},
+            "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "media_control",
+            "title": "Control media",
+            "description": "Play, pause, mute or unmute a media player in an app through its own controls, in the background, then re-read the player to confirm the change. Asking for the state it is already in does nothing and says so. Fails with not_found when the app shows no such control, and with verify_failed when the control was pressed but the state did not change.",
+            "inputSchema": {"type": "object", "properties": {
+                "app": app,
+                "action": {"type": "string", "enum": ["play", "pause", "toggle_play", "mute", "unmute", "toggle_mute"]}
+            }, "required": ["app", "action"]},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}
+        }
+    ])
+}
+
+/// `get_media_state`'s arguments.
+#[derive(Deserialize)]
+struct StateArgs { app: String }
+
+/// `media_control`'s arguments. The action is read by hand so that a missing or wrong one is said in words.
+#[derive(Deserialize)]
+struct ControlArgs { app: String, action: Option<String> }
 
 /// Longest volume value echoed back.
 const VOLUME_CHARS: usize = 16;
@@ -19,7 +53,7 @@ const REREADS: usize = 3;
 const REREAD_AFTER: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct MediaState {
+struct MediaState {
     playing: Option<bool>,
     muted: Option<bool>,
     time: Option<String>,
@@ -92,7 +126,7 @@ fn walk<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
     for c in &n.children { walk(c, out); }
 }
 
-pub(super) fn parse(tree: &Node) -> MediaState {
+fn parse(tree: &Node) -> MediaState {
     let mut all = Vec::new();
     walk(tree, &mut all);
     let mut state = MediaState::default();
@@ -153,7 +187,7 @@ impl MediaState {
         )
     }
 
-    /// The state line and the controls found, by the names `click` takes.
+    /// The state line and the controls found, by the names `press` takes.
     fn describe<B: Backend>(&self, b: &mut B, app: &str) -> String {
         let mut controls = Vec::new();
         if let Some(p) = &self.play_control { controls.push(format!("play/pause {}", b.refs().name(app, p))); }
@@ -172,7 +206,9 @@ fn read<B: Backend>(b: &mut B, app: &str) -> Result<MediaState, ToolResult> {
     }
 }
 
-pub(super) fn get_state<B: Backend>(b: &mut B, app: &str) -> ToolResult {
+fn get_state<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
+    let a: StateArgs = match args(arguments) { Ok(a) => a, Err(e) => return e };
+    let app = a.app.as_str();
     match read(b, app) {
         Ok(s) => ToolResult::ok(s.describe(b, app)),
         Err(e) => e,
@@ -210,25 +246,30 @@ fn press_notes(text: &str) -> String {
         .collect()
 }
 
-pub(super) fn control<B: Backend>(b: &mut B, app: &str, a: &Value) -> ToolResult {
-    let Some(raw) = str_arg(a, "action") else { return bad("give an action: play, pause, toggle_play, mute, unmute or toggle_mute") };
+fn control<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
+    let a: ControlArgs = match args(arguments) { Ok(a) => a, Err(e) => return e };
+    let app = a.app.as_str();
+    let Some(raw) = a.action.as_deref().filter(|s| !s.is_empty()) else { return bad("give an action: play, pause, toggle_play, mute, unmute or toggle_mute") };
     let Some(action) = Action::parse(raw) else { return bad("action must be play, pause, toggle_play, mute, unmute or toggle_mute") };
     let before = match read(b, app) { Ok(s) => s, Err(e) => return e };
     let playback = action.playback();
     let (current, ctl) = if playback { (before.playing, before.play_control.clone()) } else { (before.muted, before.mute_control.clone()) };
     let kind = if playback { "play/pause" } else { "mute" };
     let Some(path) = ctl else {
-        return ToolResult::err(format!("error: not_found: no {kind} control in {}: the player may hide its controls until the pointer is over it, or a dialog may be covering it; look with get_app_state", shown(app)));
+        return ToolResult::err(format!("error: not_found: no {kind} control in {}: the player may hide its controls until the pointer is over it, or a dialog may be covering it; look with read_tree", shown(app)));
     };
     let words = if playback { ("playing", "paused") } else { ("muted", "unmuted") };
     let Some(wanted) = action.wanted(current) else {
-        return ToolResult::err(format!("error: invalid_input: could not tell whether {} is {}: press the control with click instead", shown(app), words.0));
+        return ToolResult::err(format!("error: invalid_input: could not tell whether {} is {}: press the control with press instead", shown(app), words.0));
     };
     if current == Some(wanted) {
         return ToolResult::ok(format!("already {}\n{}", if wanted { words.0 } else { words.1 }, before.describe(b, app)));
     }
     let id = b.refs().name(app, &path);
-    let pressed = super::native(b, "press", json!({"app": app, "id": id}));
+    let mut press_args = json!({"app": app, "id": id});
+    // `tools::call` clears the approval id once it returns, so a retry of this call names it again for the inner press
+    if let Some(approval) = arguments.get("approval_id") { press_args["approval_id"] = approval.clone(); }
+    let pressed = tools::call(b, "press", &press_args).unwrap_or_else(|| ToolResult::err("error: unsupported: the engine has no tool `press`".into()));
     if pressed.is_error { return pressed; }
     let notes = press_notes(&pressed.text);
     let mut after = None;
@@ -257,6 +298,14 @@ pub(super) fn control<B: Backend>(b: &mut B, app: &str, a: &Value) -> ToolResult
     }
     let described = after.describe(b, app);
     ToolResult::ok(format!("{}: pressed {id} ({kind}); now {described}{notes}", if wanted { words.0 } else { words.1 }))
+}
+
+pub(crate) fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<ToolResult> {
+    Some(match name {
+        "get_media_state" => get_state(b, arguments),
+        "media_control" => control(b, arguments),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
