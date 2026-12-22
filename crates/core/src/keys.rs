@@ -44,7 +44,7 @@ impl Chord {
 
 /// Parse `+`-joined modifiers and one key. Modifiers: cmd/command/meta/super, ctrl/control, alt/option/opt,
 /// shift. Keys: a single character, or Return/Enter, Tab, Space, Escape/Esc, Backspace, Delete (forward),
-/// Left/Right/Up/Down, Home, End, PageUp, PageDown, F1-F12. Case does not matter for names. `+` itself
+/// Left/Right/Up/Down (or ArrowLeft... as a page names them), Home, End, PageUp, PageDown, F1-F12. Case does not matter for names. `+` itself
 /// is written `plus`. Empty, repeated or unknown parts are refused.
 pub fn parse_chord(spec: &str) -> Option<Chord> {
     let parts: Vec<&str> = spec.split('+').collect();
@@ -69,10 +69,10 @@ pub fn parse_chord(spec: &str) -> Option<Chord> {
         "escape" | "esc" => Key::Named(Named::Escape),
         "backspace" => Key::Named(Named::Backspace),
         "delete" | "del" => Key::Named(Named::Delete),
-        "left" => Key::Named(Named::Left),
-        "right" => Key::Named(Named::Right),
-        "up" => Key::Named(Named::Up),
-        "down" => Key::Named(Named::Down),
+        "left" | "arrowleft" => Key::Named(Named::Left),
+        "right" | "arrowright" => Key::Named(Named::Right),
+        "up" | "arrowup" => Key::Named(Named::Up),
+        "down" | "arrowdown" => Key::Named(Named::Down),
         "home" => Key::Named(Named::Home),
         "end" => Key::Named(Named::End),
         "pageup" => Key::Named(Named::PageUp),
@@ -106,6 +106,8 @@ mod tests {
         assert_eq!(parse_chord("control+option+Left"), Some(Chord { mods: m(false, true, true, false), key: Key::Named(Named::Left) }));
         assert_eq!(parse_chord("enter").unwrap().key, Key::Named(Named::Return));
         assert_eq!(parse_chord("F12").unwrap().key, Key::Named(Named::F(12)));
+        assert_eq!(parse_chord("ArrowLeft").unwrap().key, Key::Named(Named::Left), "the DOM's names for the arrows too");
+        assert_eq!(parse_chord("shift+arrowdown"), Some(Chord { mods: m(false, false, false, true), key: Key::Named(Named::Down) }));
         assert_eq!(parse_chord("cmd+plus").unwrap().key, Key::Char('+'));
         assert_eq!(parse_chord("A").unwrap().key, Key::Char('a'), "letters are lower case; shift is a modifier");
         assert_eq!(parse_chord("é").unwrap().key, Key::Char('é'));

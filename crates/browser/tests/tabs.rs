@@ -79,6 +79,18 @@ struct Browser {
     probe_reply: Mutex<Option<Value>>,
     /// Whether a Tab moved focus.
     stuck: Mutex<bool>,
+    /// What a real key says about the caret afterwards (fields of the `trusted_key` answer).
+    key_reply: Mutex<Option<Value>>,
+    /// What `type_probe` answers (fields of the answer; default: a text field that does not listen for keys).
+    type_probe_reply: Mutex<Option<Value>>,
+    /// What each `trusted_type` answers instead of "every key went in and the field holds them" (fields of the answer).
+    real_reply: Mutex<Option<Value>>,
+    /// Real typing so far: the whole text of the first piece, and what the fake field holds.
+    real_typed: Mutex<(String, String)>,
+    /// An error code `type_probe` answers with (a dialog opened while it read the listeners, or it gave up waiting).
+    type_probe_err: Mutex<Option<String>>,
+    /// The `trusted_type` piece (counted from 1) that answers with this error code instead.
+    real_fail_at: Mutex<Option<(usize, String)>>,
     /// What `page_errors` answers.
     errors_reply: Mutex<Option<Value>>,
     /// What `upload` answers instead of an input that holds exactly the files it was sent (fields of the answer).
@@ -226,7 +238,29 @@ impl Browser {
                 if let Some(over) = self.probe_reply.lock().unwrap().clone() { for (k, x) in over.as_object().unwrap() { ok[k] = x.clone(); } }
                 json!({"id": id, "ok": ok})
             }
-            "trusted_key" => json!({"id": id, "ok": {"target": "AXTextField Name", "submit": v["expect_submit"], "dialog": false, "moved": !*self.stuck.lock().unwrap()}}),
+            "trusted_key" => {
+                let mut ok = json!({"target": "AXTextField Name", "submit": v["expect_submit"], "dialog": false, "moved": !*self.stuck.lock().unwrap()});
+                if let Some(over) = self.key_reply.lock().unwrap().clone() { for (k, x) in over.as_object().unwrap() { ok[k] = x.clone(); } }
+                json!({"id": id, "ok": ok})
+            }
+            "type_probe" if self.type_probe_err.lock().unwrap().is_some() => err(&self.type_probe_err.lock().unwrap().clone().unwrap()),
+            "type_probe" => {
+                let mut ok = json!({"real": true, "key_driven": false});
+                if let Some(over) = self.type_probe_reply.lock().unwrap().clone() { for (k, x) in over.as_object().unwrap() { ok[k] = x.clone(); } }
+                json!({"id": id, "ok": ok})
+            }
+            "trusted_type" if self.real_fail_at.lock().unwrap().as_ref().is_some_and(|(n, _)| *n == self.cmds("trusted_type").len()) => {
+                err(&self.real_fail_at.lock().unwrap().clone().unwrap().1)
+            }
+            "trusted_type" => {
+                let mut held = self.real_typed.lock().unwrap();
+                if v["first"] == true { *held = (v["all"].as_str().unwrap_or_default().to_string(), String::new()); }
+                let piece = v["text"].as_str().unwrap_or_default();
+                held.1.push_str(piece);
+                let mut ok = json!({"typed": piece.chars().count(), "before": "", "after": held.1, "want": held.0});
+                if let Some(over) = self.real_reply.lock().unwrap().clone() { for (k, x) in over.as_object().unwrap() { ok[k] = x.clone(); } }
+                json!({"id": id, "ok": ok})
+            }
             "dialog" => json!({"id": id, "ok": {}}),
             "upload" => {
                 if let Some(c) = self.upload_err.lock().unwrap().clone() { return err(&c); }
@@ -639,6 +673,16 @@ fn a_fill_the_page_did_not_keep_is_verify_failed() {
 }
 
 #[test]
+fn a_fill_that_made_the_field_a_secret_never_shows_what_it_holds() {
+    let s = setup("fill-secret-flip", SitePolicy::allow_all());
+    s.p.tree("Chrome").unwrap();
+    // the page turned the date field into a password field while it was written: even a "verified" answer with values is
+    // not shown, and is not a success
+    *s.br.set_reply.lock().unwrap() = Some(json!({"before": "2024-01-01", "after": "hunter2", "verified": true, "secret": true, "kind": "date"}));
+    assert_eq!(act(&s.p, Action::SetValue(id("0.0"), "2024-01-15".into())).unwrap_err(), ErrorCode::VerifyFailed);
+}
+
+#[test]
 fn fill_is_refused_on_a_page_that_moved_to_a_forbidden_site_and_on_a_stale_page() {
     let s = setup("fill-moved", allow(&["a.test"]));
     s.p.tree("Chrome").unwrap();
@@ -733,6 +777,199 @@ fn typing_the_page_did_not_take_is_an_error_and_a_cancelled_edit_is_said_so() {
         *s.br.set_err.lock().unwrap() = Some(code.into());
         assert_eq!(act(&s.p, Action::TypeText("a".into())).unwrap_err(), want, "{code}");
     }
+}
+
+#[test]
+fn without_the_debugger_typing_is_the_synthetic_insert_and_nothing_else() {
+    let s = setup("type-no-debugger", SitePolicy::allow_all());
+    tab_of(open(&s.p, "https://agent.test/"));
+    // the switch is off, or the browser has no debugger at all: the field that did not take it is verify_failed, as before
+    for st in [Some(json!({"debugger": false})), None] {
+        *s.br.state_reply.lock().unwrap() = st;
+        *s.br.set_reply.lock().unwrap() = Some(json!({"before": "", "after": "", "verified": false}));
+        assert_eq!(act(&s.p, Action::TypeText("01152024".into())).unwrap_err(), ErrorCode::VerifyFailed);
+        *s.br.set_reply.lock().unwrap() = Some(json!({"before": "", "after": "", "verified": false, "cancelled": true}));
+        let o = act(&s.p, Action::TypeText("01152024".into())).unwrap();
+        assert!(!o.verified && o.summary.contains("nothing was typed") && o.summary.contains("debugger switch"), "{}", o.summary);
+    }
+    assert!(s.br.cmds("type_probe").is_empty() && s.br.cmds("trusted_type").is_empty());
+}
+
+#[test]
+fn a_field_that_listens_for_keys_is_typed_with_real_keys_and_never_synthetically() {
+    let s = setup("type-key-driven", SitePolicy::allow_all());
+    let t = tab_of(open(&s.p, "https://agent.test/"));
+    debugger_on(&s.br, None);
+    *s.br.type_probe_reply.lock().unwrap() = Some(json!({"key_driven": true}));
+    let o = act(&s.p, Action::TypeText("01152024".into())).unwrap();
+    assert!(o.verified && o.summary.contains("typed 8 characters as real keys") && o.summary.contains("listens for keys"), "{}", o.summary);
+    assert_eq!(o.delivery.as_deref(), Some("real keys"));
+    assert!(s.br.cmds("type").is_empty(), "a mask that ignores a synthetic edit can look filled: it never gets one");
+    let probe = &s.br.cmds("type_probe")[0];
+    assert_eq!((probe["tab"].as_i64(), probe["text"].as_str(), probe["expect_url"].as_str()), (Some(t.id), Some("01152024"), Some("https://agent.test/")));
+    let sent = s.br.cmds("trusted_type");
+    assert_eq!(sent.len(), 1);
+    assert_eq!((sent[0]["first"].as_bool(), sent[0]["all"].as_str(), sent[0]["text"].as_str(), sent[0]["expect_url"].as_str()), (Some(true), Some("01152024"), Some("01152024"), Some("https://agent.test/")));
+    // a mask lays the digits out itself
+    *s.br.real_reply.lock().unwrap() = Some(json!({"before": "", "after": "01/15/2024", "want": "01152024"}));
+    let o = act(&s.p, Action::TypeText("01152024".into())).unwrap();
+    assert!(o.verified && o.after.as_deref() == Some("01/15/2024"), "{o:?}");
+}
+
+#[test]
+fn a_synthetic_edit_the_page_undid_or_cancelled_is_typed_again_with_real_keys() {
+    let s = setup("type-fallback", SitePolicy::allow_all());
+    tab_of(open(&s.p, "https://agent.test/"));
+    debugger_on(&s.br, None);
+    *s.br.set_reply.lock().unwrap() = Some(json!({"before": "", "after": "", "verified": false}));
+    let o = act(&s.p, Action::TypeText("0115".into())).unwrap();
+    assert!(o.verified && o.summary.contains("did not keep the synthetic edit"), "{}", o.summary);
+    assert_eq!((s.br.cmds("type").len(), s.br.cmds("trusted_type").len()), (1, 1));
+    *s.br.set_reply.lock().unwrap() = Some(json!({"before": "", "after": "", "verified": false, "cancelled": true}));
+    let o = act(&s.p, Action::TypeText("0115".into())).unwrap();
+    assert!(o.verified && o.summary.contains("cancelled the synthetic edit"), "{}", o.summary);
+    assert_eq!(s.br.cmds("trusted_type").len(), 2);
+    // never after a synthetic edit that changed the field: the text would go in twice
+    *s.br.set_reply.lock().unwrap() = Some(json!({"before": "", "after": "01", "verified": false}));
+    assert_eq!(act(&s.p, Action::TypeText("0115".into())).unwrap_err(), ErrorCode::VerifyFailed);
+    *s.br.set_reply.lock().unwrap() = Some(json!({"before": "", "after": "x", "verified": false, "cancelled": true, "changed": true}));
+    assert!(act(&s.p, Action::TypeText("0115".into())).unwrap().summary.contains("took over the edit"));
+    // and a synthetic edit that took is the answer
+    *s.br.set_reply.lock().unwrap() = None;
+    assert!(act(&s.p, Action::TypeText("0115".into())).unwrap().verified);
+    assert_eq!(s.br.cmds("trusted_type").len(), 2);
+}
+
+#[test]
+fn real_typing_the_field_did_not_take_is_verify_failed_with_what_it_holds() {
+    let s = setup("type-real-failed", SitePolicy::allow_all());
+    tab_of(open(&s.p, "https://agent.test/"));
+    debugger_on(&s.br, None);
+    *s.br.type_probe_reply.lock().unwrap() = Some(json!({"key_driven": true}));
+    *s.br.real_reply.lock().unwrap() = Some(json!({"before": "__/__/____", "after": "__/__/____", "want": "__/__/____0115"}));
+    let o = act(&s.p, Action::TypeText("0115".into())).unwrap();
+    assert!(!o.verified && o.summary.starts_with("verify_failed") && o.after.as_deref() == Some("__/__/____"), "{o:?}");
+    // focus moved mid-way: the rest was not typed, and it says how far it got
+    *s.br.real_reply.lock().unwrap() = Some(json!({"typed": 2, "stopped": "moved", "before": "", "after": "01", "want": "0115"}));
+    let o = act(&s.p, Action::TypeText("0115".into())).unwrap();
+    assert!(!o.verified && o.summary.contains("2 of 4") && o.summary.contains("focus left"), "{}", o.summary);
+}
+
+#[test]
+fn real_typing_into_a_slow_page_stops_and_says_so_without_more_pieces() {
+    let s = setup("type-real-slow", SitePolicy::allow_all());
+    tab_of(open(&s.p, "https://agent.test/"));
+    debugger_on(&s.br, None);
+    *s.br.type_probe_reply.lock().unwrap() = Some(json!({"key_driven": true}));
+    // the extension gave up on the first piece after its deadline: 14 of 32 went in, and nothing more is sent
+    *s.br.real_reply.lock().unwrap() = Some(json!({"typed": 14, "stopped": "slow", "before": "", "after": "x".repeat(14), "want": "x".repeat(70)}));
+    let o = act(&s.p, Action::TypeText("x".repeat(70))).unwrap();
+    assert!(!o.verified && o.summary.contains("14 of 70") && o.summary.contains("slow") && o.summary.contains("may still arrive"), "{}", o.summary);
+    assert_eq!(o.after.as_deref(), Some("xxxxxxxxxxxxxx"));
+    assert_eq!(s.br.cmds("trusted_type").len(), 1, "no second piece after a slow one");
+}
+
+#[test]
+fn real_typing_a_page_kept_from_the_guard_stops_and_says_where_it_went_is_unknown() {
+    let s = setup("type-real-unguarded", SitePolicy::allow_all());
+    tab_of(open(&s.p, "https://agent.test/"));
+    debugger_on(&s.br, None);
+    *s.br.type_probe_reply.lock().unwrap() = Some(json!({"key_driven": true}));
+    *s.br.real_reply.lock().unwrap() = Some(json!({"typed": 1, "stopped": "unguarded", "before": "", "after": "", "want": "0115"}));
+    let o = act(&s.p, Action::TypeText("0115".into())).unwrap();
+    assert!(!o.verified && o.summary.contains("1 of 4") && o.summary.contains("cannot be told"), "{}", o.summary);
+}
+
+#[test]
+fn real_typing_goes_in_pieces_and_stops_at_the_first_that_stopped() {
+    let s = setup("type-real-pieces", SitePolicy::allow_all());
+    tab_of(open(&s.p, "https://agent.test/"));
+    debugger_on(&s.br, None);
+    *s.br.type_probe_reply.lock().unwrap() = Some(json!({"key_driven": true}));
+    let text = "x".repeat(70);
+    let o = act(&s.p, Action::TypeText(text.clone())).unwrap();
+    assert!(o.verified && o.summary.contains("typed 70 characters"), "{}", o.summary);
+    let sent = s.br.cmds("trusted_type");
+    assert_eq!(sent.iter().map(|c| c["text"].as_str().unwrap().len()).collect::<Vec<_>>(), [32, 32, 6]);
+    assert!(sent[0]["first"] == true && sent[0]["all"] == text.as_str() && sent[1].get("first").is_none() && sent[1].get("all").is_none(), "only the first piece judges and marks the field");
+    *s.br.real_reply.lock().unwrap() = Some(json!({"stopped": "moved"}));
+    act(&s.p, Action::TypeText(text)).unwrap();
+    assert_eq!(s.br.cmds("trusted_type").len(), 4, "one more piece, then it stopped");
+    // a CRLF is one line break, as the page agent counts it
+    *s.br.real_reply.lock().unwrap() = None;
+    act(&s.p, Action::TypeText("a\r\nb\rc".into())).unwrap();
+    let last = s.br.cmds("trusted_type").pop().unwrap();
+    assert_eq!((last["text"].as_str(), last["all"].as_str()), (Some("a\nb\nc"), Some("a\nb\nc")));
+}
+
+#[test]
+fn real_typing_that_fails_part_way_says_how_many_characters_went_in() {
+    let s = setup("type-real-cut", SitePolicy::allow_all());
+    tab_of(open(&s.p, "https://agent.test/"));
+    debugger_on(&s.br, None);
+    *s.br.type_probe_reply.lock().unwrap() = Some(json!({"key_driven": true}));
+    // the second piece fails (the tab went away, the debugger detached): the first 32 characters did go in
+    *s.br.real_fail_at.lock().unwrap() = Some((2, "unavailable".into()));
+    let o = act(&s.p, Action::TypeText("x".repeat(70))).unwrap();
+    assert!(!o.verified && o.summary.contains("typed 32 of 70") && o.summary.contains("unavailable") && o.after.is_none(), "{}", o.summary);
+    // the first piece failing is the error itself: nothing went in
+    *s.br.real_fail_at.lock().unwrap() = Some((s.br.cmds("trusted_type").len() + 1, "conflict".into()));
+    assert_eq!(act(&s.p, Action::TypeText("x".repeat(70))).unwrap_err(), ErrorCode::Conflict);
+}
+
+#[test]
+fn a_type_probe_that_a_dialog_interrupted_is_a_conflict_and_one_that_gave_up_is_the_synthetic_insert() {
+    let s = setup("type-probe-errors", SitePolicy::allow_all());
+    tab_of(open(&s.p, "https://agent.test/"));
+    debugger_on(&s.br, None);
+    *s.br.type_probe_err.lock().unwrap() = Some("conflict".into());
+    assert_eq!(act(&s.p, Action::TypeText("0115".into())).unwrap_err(), ErrorCode::Conflict);
+    assert!(s.br.cmds("type").is_empty() && s.br.cmds("trusted_type").is_empty(), "nothing typed behind a dialog");
+    *s.br.type_probe_err.lock().unwrap() = Some("unavailable".into());
+    assert!(act(&s.p, Action::TypeText("0115".into())).unwrap().verified);
+    assert_eq!((s.br.cmds("type").len(), s.br.cmds("trusted_type").len()), (1, 0));
+}
+
+#[test]
+fn real_typing_says_it_was_trusted_input() {
+    let s = setup("type-real-trusted", SitePolicy::allow_all());
+    tab_of(open(&s.p, "https://agent.test/"));
+    debugger_on(&s.br, None);
+    *s.br.type_probe_reply.lock().unwrap() = Some(json!({"key_driven": true}));
+    let o = act(&s.p, Action::TypeText("0115".into())).unwrap();
+    assert!(o.verified && o.summary.contains("trusted input") && o.delivery.as_deref() == Some("real keys"), "{}", o.summary);
+}
+
+#[test]
+fn real_typing_text_with_crlf_is_probed_as_it_is_typed() {
+    let s = setup("type-real-crlf", SitePolicy::allow_all());
+    tab_of(open(&s.p, "https://agent.test/"));
+    debugger_on(&s.br, None);
+    *s.br.type_probe_reply.lock().unwrap() = Some(json!({"key_driven": true}));
+    act(&s.p, Action::TypeText("a\r\nb".into())).unwrap();
+    // the extension types only the text it judged: the probe and the first piece carry the same text
+    assert_eq!((s.br.cmds("type_probe")[0]["text"].as_str(), s.br.cmds("trusted_type")[0]["all"].as_str()), (Some("a\nb"), Some("a\nb")));
+}
+
+#[test]
+fn real_typing_is_not_tried_where_it_cannot_be_and_a_dialog_stops_it() {
+    let s = setup("type-real-not", SitePolicy::allow_all());
+    tab_of(open(&s.p, "https://agent.test/"));
+    debugger_on(&s.br, None);
+    // a rich editor: the synthetic path, whatever it answers
+    *s.br.type_probe_reply.lock().unwrap() = Some(json!({"real": false}));
+    *s.br.set_reply.lock().unwrap() = Some(json!({"before": "", "after": "", "verified": false}));
+    assert_eq!(act(&s.p, Action::TypeText("hi".into())).unwrap_err(), ErrorCode::VerifyFailed);
+    assert!(s.br.cmds("trusted_type").is_empty());
+    // too long for real keys: never probed
+    let n = s.br.cmds("type_probe").len();
+    let _ = act(&s.p, Action::TypeText("y".repeat(2001)));
+    assert_eq!(s.br.cmds("type_probe").len(), n);
+    // a dialog is open: nothing at all
+    debugger_on(&s.br, Some(json!({"id": "d1", "kind": "alert", "message": "Hi"})));
+    let typed = s.br.cmds("type").len();
+    assert_eq!(act(&s.p, Action::TypeText("hi".into())).unwrap_err(), ErrorCode::Conflict);
+    assert_eq!(s.br.cmds("type").len(), typed);
 }
 
 #[test]
@@ -1314,10 +1551,112 @@ fn with_the_debugger_enter_is_a_real_key_bound_to_the_button_it_presses() {
 fn a_chord_or_another_key_is_never_sent_as_a_real_one() {
     let (s, _) = working("key-chords");
     debugger_on(&s.br, None);
-    for k in ["cmd+Return", "ctrl+a", "shift+Tab", "a", "F5", "Left", "Delete"] {
+    for k in ["cmd+Return", "ctrl+a", "shift+Tab", "shift+Enter", "shift+Delete", "cmd+Left", "alt+shift+Right", "a", "F5", "Space"] {
         assert!(act(&s.p, Action::Key(k.into())).unwrap().summary.contains("synthetic"), "{k}");
     }
     assert!(s.br.cmds("trusted_key").is_empty() && s.br.cmds("page_state").is_empty() && s.br.cmds("key_probe").is_empty());
+}
+
+#[test]
+fn with_the_debugger_the_caret_keys_and_delete_are_real_and_say_where_the_caret_is() {
+    let (s, t) = working("key-caret");
+    debugger_on(&s.br, None);
+    for (spec, name) in [("Left", "ArrowLeft"), ("ArrowRight", "ArrowRight"), ("Up", "ArrowUp"), ("Down", "ArrowDown"), ("Home", "Home"), ("End", "End"), ("PageUp", "PageUp"), ("PageDown", "PageDown"), ("Delete", "Delete")] {
+        *s.br.key_reply.lock().unwrap() = Some(json!({"caret": [2, 2]}));
+        let o = act(&s.p, Action::Key(spec.into())).unwrap();
+        assert!(o.summary.contains(&format!("pressed {name} as a real key")) && o.summary.contains("caret at 2"), "{spec}: {}", o.summary);
+        let sent = s.br.cmds("trusted_key");
+        let last = sent.last().unwrap();
+        assert_eq!((last["key"].as_str(), last["tab"].as_i64(), last.get("shift")), (Some(name), Some(t), None), "{spec}");
+    }
+    assert!(s.br.cmds("key").is_empty(), "no synthetic key as well");
+    // shift selects: it goes with the key, and the answer says what is selected
+    *s.br.key_reply.lock().unwrap() = Some(json!({"caret": [0, 5]}));
+    let o = act(&s.p, Action::Key("shift+Home".into())).unwrap();
+    assert!(o.summary.contains("pressed shift+Home as a real key") && o.summary.contains("selected 0 to 5"), "{}", o.summary);
+    assert_eq!((s.br.cmds("trusted_key").last().unwrap()["key"].as_str(), s.br.cmds("trusted_key").last().unwrap()["shift"].as_bool()), (Some("Home"), Some(true)));
+}
+
+#[test]
+fn arrows_that_would_change_a_controls_value_and_keys_into_a_closed_shadow_root_are_refused() {
+    let (s, _) = working("key-value-controls");
+    debugger_on(&s.br, None);
+    for (control, k) in [("radio", "Right"), ("number", "Up"), ("date", "Down"), ("select", "Left"), ("range", "End"), ("slider", "PageUp")] {
+        *s.br.probe_reply.lock().unwrap() = Some(json!({"control": control}));
+        assert_eq!(act(&s.p, Action::Key(k.into())).unwrap_err(), ErrorCode::Unsupported, "{k} on {control}");
+    }
+    *s.br.probe_reply.lock().unwrap() = Some(json!({"kind": "opaque", "secret": true, "field_name": "", "submit": ""}));
+    for k in ["Delete", "Backspace", "Enter", "Left"] { assert_eq!(act(&s.p, Action::Key(k.into())).unwrap_err(), ErrorCode::Unsupported, "{k} into a closed shadow root"); }
+    assert!(s.br.cmds("trusted_key").is_empty(), "nothing was sent");
+    // a caret in a number field still moves
+    *s.br.probe_reply.lock().unwrap() = Some(json!({"control": "number"}));
+    act(&s.p, Action::Key("Left".into())).unwrap();
+    assert_eq!(s.br.cmds("trusted_key").len(), 1);
+}
+
+#[test]
+fn a_delete_the_guard_held_back_says_it_was_not_delivered() {
+    let (s, _) = working("key-held");
+    debugger_on(&s.br, None);
+    *s.br.key_reply.lock().unwrap() = Some(json!({"held": true}));
+    let o = act(&s.p, Action::Key("Delete".into())).unwrap();
+    assert!(!o.verified && o.summary.contains("Delete was not delivered") && o.summary.contains("held back") && o.summary.contains("focus moved"), "{}", o.summary);
+    // held back because the field became a secret: said so, not that focus moved
+    *s.br.key_reply.lock().unwrap() = Some(json!({"held": true, "why": "refused"}));
+    let o = act(&s.p, Action::Key("Backspace".into())).unwrap();
+    assert!(!o.verified && o.summary.contains("became a secret field") && !o.summary.contains("focus moved"), "{}", o.summary);
+    // a key a page script kept from the guard: where it went cannot be told
+    *s.br.key_reply.lock().unwrap() = Some(json!({"unguarded": true}));
+    let o = act(&s.p, Action::Key("Backspace".into())).unwrap();
+    assert!(!o.verified && o.summary.contains("cannot be told"), "{}", o.summary);
+}
+
+#[test]
+fn up_and_down_in_a_one_line_box_stay_synthetic_and_backspace_never_clears_a_date_part() {
+    let (s, _) = working("key-single-line");
+    debugger_on(&s.br, None);
+    *s.br.probe_reply.lock().unwrap() = Some(json!({"single_line": true, "editable": true}));
+    for k in ["Up", "Down", "shift+Up"] {
+        let o = act(&s.p, Action::Key(k.into())).unwrap();
+        assert!(o.summary.contains("synthetic"), "{k}: {}", o.summary);
+    }
+    assert!(s.br.cmds("trusted_key").is_empty(), "no real Up or Down into a one-line box");
+    assert_eq!(s.br.cmds("key").len(), 3, "they went as synthetic keys");
+    for k in ["Left", "Right", "Home", "End", "shift+Left"] { act(&s.p, Action::Key(k.into())).unwrap(); }
+    assert_eq!(s.br.cmds("trusted_key").len(), 5, "caret keys still go as real keys in a one-line box");
+    *s.br.probe_reply.lock().unwrap() = Some(json!({"single_line": false, "kind": "multiline", "editable": true}));
+    act(&s.p, Action::Key("Down".into())).unwrap();
+    assert_eq!(s.br.cmds("trusted_key").len(), 6, "Down in a text area is a real key");
+    for control in ["date", "time", "datetime-local", "month", "week"] {
+        *s.br.probe_reply.lock().unwrap() = Some(json!({"control": control}));
+        for k in ["Backspace", "Delete"] { assert_eq!(act(&s.p, Action::Key(k.into())).unwrap_err(), ErrorCode::Unsupported, "{k} on {control}"); }
+    }
+    assert_eq!(s.br.cmds("trusted_key").len(), 6, "nothing more was sent");
+    // Up and Down on a date or a number (which the page agent also calls a one-line box) are refused, not sent synthetic
+    let synthetic = s.br.cmds("key").len();
+    for control in ["date", "number", "month", "spinbutton"] {
+        *s.br.probe_reply.lock().unwrap() = Some(json!({"single_line": true, "control": control, "editable": true}));
+        for k in ["Up", "Down"] { assert_eq!(act(&s.p, Action::Key(k.into())).unwrap_err(), ErrorCode::Unsupported, "{k} on {control}"); }
+    }
+    assert_eq!(s.br.cmds("key").len(), synthetic, "no synthetic key in their place");
+    assert_eq!(s.br.cmds("trusted_key").len(), 6, "nor a real one");
+}
+
+#[test]
+fn caret_keys_are_refused_inside_a_frame_and_up_down_on_a_select() {
+    let (s, _) = working("key-caret-refused");
+    debugger_on(&s.br, None);
+    *s.br.probe_reply.lock().unwrap() = Some(json!({"kind": "frame"}));
+    for k in ["Left", "shift+Right", "Home", "PageDown", "Delete"] { assert_eq!(act(&s.p, Action::Key(k.into())).unwrap_err(), ErrorCode::Unsupported, "{k}"); }
+    *s.br.probe_reply.lock().unwrap() = Some(json!({"select": true}));
+    for k in ["Up", "Down", "shift+Down"] { assert_eq!(act(&s.p, Action::Key(k.into())).unwrap_err(), ErrorCode::Unsupported, "{k}"); }
+    *s.br.probe_reply.lock().unwrap() = Some(json!({"secret": true}));
+    assert_eq!(act(&s.p, Action::Key("Delete".into())).unwrap_err(), ErrorCode::Unsupported, "Delete in a password field");
+    assert!(s.br.cmds("trusted_key").is_empty(), "nothing was sent");
+    // Left in a select moves nothing it should not; with the probe back to a field, it goes
+    *s.br.probe_reply.lock().unwrap() = Some(json!({"select": true}));
+    act(&s.p, Action::Key("Left".into())).unwrap();
+    assert_eq!(s.br.cmds("trusted_key").len(), 1);
 }
 
 #[test]

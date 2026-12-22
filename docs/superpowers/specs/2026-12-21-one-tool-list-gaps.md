@@ -28,7 +28,7 @@ only possible gaps are the places where compat adds its own logic. Those are lis
 | browser_navigate | refuses unless the compat current tab is still the session's own | present (native acts on the session's current tab and refuses a tab that is gone: `NotFound`) |
 | browser_open_tab | none | present |
 | browser_page_errors | friendlier `permission_denied` text | present |
-| browser_press_key | only Enter, Tab, Escape and Backspace, and only as a real (debugger) key: refuses a synthetic one; checks for an open dialog first | present. Native is a superset: synthetic keys and chords, real keys for those four when the debugger switch is on, and the result says which. Compat's "real key or nothing" refusal is **dropped**: the native result states it |
+| browser_press_key | only Enter, Tab, Escape and Backspace, and only as a real (debugger) key: refuses a synthetic one; checks for an open dialog first | present. Native is a superset: synthetic keys and chords, real keys for those four when the debugger switch is on (since R6.8 also Delete, the arrows, Home, End, PageUp, PageDown and shift+arrow/Home/End), and the result says which. Compat's "real key or nothing" refusal is **dropped**: the native result states it |
 | browser_read | refuses unless there is a compat current tab | present |
 | browser_release_tab | only for a tab taken over (a tab you opened was refused there and went to `browser_preserve_tab`) | present (native releases either kind) |
 | browser_request_credentials | fields by `[n]` index | present (spelling: `id`) |
