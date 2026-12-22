@@ -38,3 +38,13 @@ fn the_service_worker_only_touches_tabs_it_was_given_and_cleans_up() {
     let Some(o) = node("extension/test/background.mjs") else { eprintln!("SKIPPED: node is not installed"); return };
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
 }
+
+#[test]
+fn the_extension_packages_reproducibly_and_match_workspace_version() {
+    let Some(o) = node("extension/test/package.mjs") else { eprintln!("SKIPPED: node is not installed"); return };
+    match o.status.code() {
+        Some(0) => {}
+        Some(77) => eprintln!("SKIPPED: {}", String::from_utf8_lossy(&o.stdout).trim()),
+        _ => panic!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
+    }
+}
