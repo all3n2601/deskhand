@@ -75,6 +75,11 @@
       for (const i of (el.getAttribute(attr) || "").split(/\s+/)) if (i) parts.push((root.getElementById?.(i) ?? el.ownerDocument.getElementById(i))?.textContent);
     }
     if (el.labels) for (const l of el.labels) parts.push(l.textContent);
+    else {
+      // a div or button has no `labels`: a <label for=id> and a <label> around it name it all the same
+      if (el.id) for (const l of root.querySelectorAll?.("label[for]") ?? []) if (l.getAttribute("for") === el.id) parts.push(l.textContent);
+      parts.push(el.closest?.("label")?.textContent);
+    }
     // camelCase and separators read as words: cardNumber, current_password, one-time
     return parts.filter(Boolean).join(" ").replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_.\-]+/g, " ");
   };
@@ -124,7 +129,7 @@
   }
 
   function valueOf(el, role) {
-    if (isSecret(el)) return undefined; // secrets never leave the page
+    if (secretLike(el)) return undefined; // secrets never leave the page, by markup or by the words around them
     if (el.tagName === "INPUT") {
       const t = (el.getAttribute("type") || "text").toLowerCase();
       if (t === "checkbox" || t === "radio") return String(el.checked);
@@ -1038,6 +1043,13 @@
   const COMMAND_INSIDE = "a[href], button, input, select, textarea, [role=menuitem], [role=menuitemcheckbox], [role=menuitemradio], [role=button], [role=link], [role=tab]";
   const commandLike = (o) => COMMAND_ROLES.includes(dropRole(o)) || o.matches?.("a[href], button, input, select, textarea") || !!o.querySelector?.(COMMAND_INSIDE);
   // react-select's options: `<prefix>__option` classes, `react-select-N-option-M` ids
+  // A plain list (no role, no react-select markup) is judged by its words too: items that begin with a verb that changes or leaves
+  // something are commands, and a control named "More", "Actions", "Options", "Menu", "⋮" or nothing at all is a menu button. A list
+  // that says it holds options (role option, a listbox, react-select) is not held to either.
+  const COMMAND_WORDS = /^(edit|delete|remove|archive|rename|duplicate|clone|revoke|disable|deactivate|reset|share|export|download|print|sign out|log out)(?![\p{L}\p{N}])/iu;
+  const commandWords = (o) => COMMAND_WORDS.test(clean((o.getAttribute("aria-label") || o.textContent || "").slice(0, 200)));
+  const MENU_NAME = /(^|[^\p{L}\p{N}])(more|actions?|options|menu)($|[^\p{L}\p{N}])|[\u22ee\u2026\u22ef\u2630\u2261]/iu;
+  const menuNamed = (el) => { const n = nameOf(el); return !/[\p{L}\p{N}]/u.test(n) || MENU_NAME.test(n); };
   const reactOption = (o) => /(^|\s)[\w-]*__option(\s|$)/.test(o.getAttribute("class") || "") || /^react-select-\d+-option-\d+$/.test(o.id || "");
   const formish = (el) => !!(el.form || el.closest?.("form, [role=form]"));
   // The options a list holds, by its markup alone (shown or not), and whether its markup says it holds options (`strong`): role option,
@@ -1050,13 +1062,20 @@
     let strong = opts.length > 0;
     if (!opts.length) { opts = leafMost([...c.querySelectorAll("[class*='__option' i], [id*='-option-']")].filter(reactOption)); strong = opts.length > 0; }
     if (!opts.length && dropRole(c) === "listbox") { opts = [...c.children]; strong = opts.length > 0; }
-    if (!opts.length && (c.tagName === "UL" || c.tagName === "OL") && ["", "list"].includes(dropRole(c))) opts = [...c.children].filter((li) => li.tagName === "LI");
+    let plain = false;
+    if (!opts.length && (c.tagName === "UL" || c.tagName === "OL") && ["", "list"].includes(dropRole(c))) { opts = [...c.children].filter((li) => li.tagName === "LI"); plain = opts.length > 0; }
     if (opts.length > MAX_DROP_SCAN) { dropCut = true; opts = opts.slice(0, MAX_DROP_SCAN); }
     if (opts.some(commandLike)) return none; // a menu by any other name
+    if (plain && opts.some(commandWords)) return none; // a plain list of Edit / Delete / Revoke access is a row's menu, not a value to choose
     return { opts, strong };
   }
   const strongList = (t) => structOptions(t).strong;
-  const plainList = (t) => (t.tagName === "UL" || t.tagName === "OL") && structOptions(t).opts.length > 0;
+  // (beside a control that is named like a menu button, only a list that says it holds options counts)
+  const plainList = (t, el) => {
+    if (t.tagName !== "UL" && t.tagName !== "OL") return false;
+    const s = structOptions(t);
+    return s.opts.length > 0 && (s.strong || !menuNamed(el));
+  };
   // the elements a control names as its list: its own aria-controls / aria-owns, or those of a combobox wrapped around it (ARIA 1.1)
   function dropNamed(el) {
     const out = [];
@@ -1080,7 +1099,7 @@
     const open = el.getAttribute("aria-expanded") === "true" || dropSeen.has(el);
     for (const t of [el.nextElementSibling, el.previousElementSibling]) {
       if (!t || !t.matches("ul, ol, [role=listbox]") || !(open || !shownEl(t))) continue;
-      if (strongList(t) || (formish(el) && plainList(t))) return t;
+      if (strongList(t) || (formish(el) && plainList(t, el))) return t;
     }
     return null;
   }
@@ -1098,7 +1117,7 @@
     if (popup && popup !== "false") return null; // menu, true (a menu), dialog, tree, grid
     const named = dropNamed(el);
     if (named.some(strongList)) return "custom";
-    if (formish(el) && named.some(plainList)) return "custom";
+    if (formish(el) && named.some((t) => plainList(t, el))) return "custom";
     const buttonish = el.tagName === "BUTTON" || role === "button" || (el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "button");
     if (buttonish && dropNearby(el)) { dropSeen.add(el); return "custom"; }
     return null;
@@ -1107,9 +1126,20 @@
     && (dropRole(el) === "combobox" || ["list", "both"].includes((el.getAttribute("aria-autocomplete") || "").toLowerCase()) || el.hasAttribute("list"));
   const dropLocked = (el) => locked(el) || el.getAttribute("aria-disabled") === "true" || el.getAttribute("aria-readonly") === "true";
   // a dropdown whose words speak of a secret (a card's expiry, a security question) is one, whatever kind of element it is
-  const dropSecret = (el) => secretLike(el) || SECRET_WORDS.test(labelWords(el));
+  // (and one whose own text is a card number or speaks of a secret, or whose `autocomplete` says so, whatever the element is)
+  const CARD_DIGITS = /(\d[ -]?){13,19}/;
+  const dropSecret = (el) => {
+    if (secretLike(el) || SECRET_WORDS.test(labelWords(el)) || SECRET_AUTOCOMPLETE.test((el.getAttribute("autocomplete") || "").toLowerCase())) return true;
+    const own = clean(el.tagName === "INPUT" ? el.value : (el.textContent || "").slice(0, 500));
+    return CARD_DIGITS.test(own) || SECRET_WORDS.test(own);
+  };
   // the leaf-most elements of a list, of those that match
-  const leafMost = (els) => els.filter((e) => !els.some((o) => o !== e && e.contains(o)));
+  // (linear: each element's ancestors are walked once, however many of the elements there are)
+  const leafMost = (els) => {
+    const set = new Set(els), seen = new Set(), inner = new Set();
+    for (const o of els) for (let p = o.parentElement; p && !seen.has(p); p = p.parentElement) { seen.add(p); if (set.has(p)) inner.add(p); }
+    return els.filter((e) => !inner.has(e));
+  };
   // An option's whole label, and whether it was longer than is read (`long`). Matching and the risky-word check use all of it; only
   // what is shown to the model is shortened (by the daemon).
   function dropFull(o) {
@@ -1145,7 +1175,7 @@
       const o = optionsIn(c);
       return o.length ? [c, o] : null;
     };
-    const plainOk = formish(el); // a plain ul/li list is a dropdown's only beside a control in a form
+    const plainOk = formish(el) && !menuNamed(el); // a plain ul/li list is a dropdown's only beside a control in a form
     for (const t of dropNamed(el)) { const r = pick(t, !plainOk); if (r) return r; }
     if (dropRole(el) === "listbox") { const r = pick(el, false); if (r) return r; }
     // in the control's own wrapper (a div combobox with its list inside it counts too)
@@ -1281,7 +1311,11 @@
   // a secret by its markup or its words says only that.
   function dropField(el, f) {
     if (isSecret(el) || dropKind(el) !== "custom") return null;
-    if (dropSecret(el)) { f.kind = "password"; f.secret = true; f.unsupported = "secret: ask the person to enter it"; return f; }
+    if (dropSecret(el)) {
+      f.kind = "password"; f.secret = true; f.unsupported = "secret: ask the person to enter it";
+      f.name = f.name.replace(/\d[\d ./-]{5,}\d/g, "…"); // a control named by what it shows must not give the number away
+      return f;
+    }
     f.kind = "custom select";
     if (dropLocked(el)) f.editable = false;
     if (el.required || el.getAttribute("aria-required") === "true") f.required = true;

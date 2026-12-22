@@ -276,6 +276,66 @@ check("a menu button is not a field", fieldOf(more) === undefined);
 check("menus of commands are not fields", (await Promise.all(Object.values(nonDrops).map(([r, t]) => idOf(r, t)))).every((id) => fieldOf(id) === undefined));
 check("a combobox that is a secret by its words is listed as a secret, its value never shown", fieldOf(sec)?.secret === true && fieldOf(sec)?.value === undefined && !JSON.stringify(form).includes("4242"), JSON.stringify(fieldOf(sec)));
 
+// ---- review fixes: a row's Edit/Delete list is not a dropdown, secrets that are not inputs, a big list is not slow ----
+const put = (html) => evaluate(`{ document.getElementById("extra")?.remove(); const d = document.createElement("div"); d.id = "extra"; d.innerHTML = ${JSON.stringify(html)}; document.body.append(d); } true`);
+const fieldIn = async (title) => { const id = await idOf("AXButton", title); const f = (await run({ cmd: "form" })).ok; return { id, field: f.fields.find((x) => x.id === id), form: f }; };
+
+// a plain Edit/Delete list beside a button in a form
+await put(`<form onsubmit="return false"><button type="button">Row</button><ul hidden><li>Edit</li><li>Revoke access</li></ul></form>`);
+let x = await fieldIn("Row");
+check("a plain Edit / Revoke access list beside a button in a form is not a dropdown", x.id !== undefined && (await drop(x.id)).kind === "none" && x.field === undefined, JSON.stringify([await drop(x.id), x.field]));
+await put(`<form onsubmit="return false"><button type="button">Row</button><ul hidden><li>Sign out</li><li>Download report</li></ul></form>`);
+x = await fieldIn("Row");
+check("... nor are Sign out / Download", (await drop(x.id)).kind === "none" && x.field === undefined);
+await put(`<form onsubmit="return false"><button type="button">More</button><ul hidden><li>Alpha</li><li>Beta</li></ul></form>`);
+x = await fieldIn("More");
+check("a plain list beside a control named More is not a dropdown, whatever its items say", (await drop(x.id)).kind === "none" && x.field === undefined);
+await put(`<form onsubmit="return false"><button type="button">⋮</button><ul hidden><li>Alpha</li><li>Beta</li></ul></form>`);
+x = await fieldIn("⋮");
+check("... nor beside an icon", (await drop(x.id)).kind === "none" && x.field === undefined);
+await put(`<form onsubmit="return false"><button type="button">Choose a size</button><ul hidden><li>Small</li><li>Medium</li><li>Large</li></ul></form>`);
+x = await fieldIn("Choose a size");
+check("a plain list of choices beside a named button in a form is still a dropdown (no data-value, no aria-selected needed)",
+  (await drop(x.id)).kind === "custom" && x.field?.kind === "custom select", JSON.stringify([await drop(x.id), x.field]));
+await evaluate(`document.querySelector("#extra ul").hidden = false; true`);
+check("... and its options are read once it is open", labels(await drop(x.id, 500)) === "Small|Medium|Large", JSON.stringify(await drop(x.id)));
+await put(`<form onsubmit="return false"><button type="button">Row</button><ul hidden><li role="option">Edit</li><li role="option">Revoke access</li></ul></form>`);
+x = await fieldIn("Row");
+check("a list that says it holds options (role option) is not judged by its words", (await drop(x.id)).kind === "custom", JSON.stringify(await drop(x.id)));
+
+// secrets that are not inputs
+const NUMS = ["4111 1111 1111 1111", "5500 0000 0000 0004", "4012 8888 8888 1881"];
+const secretCase = async (name, html, digits) => {
+  await put(html);
+  const id = (await snap()).find((n) => (n.title ?? "").includes(digits.slice(0, 4)) || /Card number|Payment/.test(n.title ?? ""))?.id;
+  const d = id && (await drop(id));
+  const f = id && (await run({ cmd: "form" })).ok.fields.find((y) => y.id === id);
+  const leak = (v) => JSON.stringify(v ?? null).replace(/\s/g, "").includes(digits.replace(/\s/g, ""));
+  check(`${name}: the dropdown read says it is a secret and reads nothing`, d?.secret === true && !leak(d) && d?.value === undefined, JSON.stringify([id, d]));
+  check(`${name}: the form snapshot lists it as a secret without its value or its number`, f?.secret === true && f?.value === undefined && !leak(f), JSON.stringify(f));
+};
+await secretCase("a div combobox labelled by <label for>", `<form onsubmit="return false"><label for="cn1">Card number</label><div role="combobox" id="cn1" tabindex="0" aria-expanded="false">${NUMS[0]}</div></form>`, NUMS[0]);
+await secretCase("a div combobox with autocomplete cc-number", `<form onsubmit="return false"><div role="combobox" id="cn2" tabindex="0" aria-label="Payment" autocomplete="cc-number" aria-expanded="false">${NUMS[1]}</div></form>`, NUMS[1]);
+await secretCase("a listbox button showing a card number", `<form onsubmit="return false"><button type="button" aria-haspopup="listbox" aria-expanded="false">Visa ${NUMS[2]}</button></form>`, NUMS[2]);
+await put(`<form onsubmit="return false"><label>Card number <div role="combobox" id="cn4" tabindex="0" aria-expanded="false">Visa</div></label></form>`);
+check("a div combobox inside a <label> about a card number is a secret", (await run({ cmd: "form" })).ok.fields.some((f) => f.secret && f.kind === "password" && /Visa|Card number/.test(f.name)));
+// the outline value of a text input labelled as a card number
+await put(`<form onsubmit="return false"><label for="cn3">Card number</label><input id="cn3" role="combobox" value="4242 4242 4242 4242" autocomplete="off"></form>`);
+check("the outline does not show the value of a combobox input labelled Card number", !JSON.stringify(await snap()).includes("4242 4242"));
+check("... nor does the form snapshot", !JSON.stringify((await run({ cmd: "form" })).ok).includes("4242 4242"));
+
+// a very long list of options must not make a snapshot slow (it was quadratic)
+for (const n of [2000, 8000]) {
+  await put(`<form onsubmit="return false"><button type="button" aria-haspopup="listbox" aria-expanded="true">Big list</button><div class="rs__menu" id="big"></div></form>`);
+  await evaluate(`{ const m = document.getElementById("big"); const f = document.createDocumentFragment(); for (let i = 0; i < ${n}; i++) { const o = document.createElement("div"); o.className = "rs__option"; o.textContent = "Option " + i; f.append(o); } m.append(f); } true`);
+  await evaluate(`document.querySelector("#extra button").setAttribute("aria-controls", "big"); true`);
+  const ms = await evaluate(`(() => { const t = performance.now(); __deskhand.run({ cmd: "form" }); return performance.now() - t; })()`);
+  const big = await idOf("AXButton", "Big list");
+  const ms2 = await evaluate(`(() => { const t = performance.now(); __deskhand.run({ cmd: "dropdown", el: ${JSON.stringify(big)}, wait_ms: 0, done: false }); return performance.now() - t; })()`);
+  check(`a form snapshot and a dropdown read with ${n} react-select options take well under a second (${Math.round(ms)} ms, ${Math.round(ms2)} ms)`, ms < 1000 && ms2 < 1000);
+}
+await evaluate(`document.getElementById("extra")?.remove(); true`);
+
 check("nothing was submitted", (await evaluate("window.__submitted ?? 0")) === 0);
 check("a stale id is not found", (await run({ cmd: "dropdown", el: "99.99" })).err === "not_found");
 
