@@ -555,16 +555,13 @@ pub(crate) fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Opti
     })
 }
 
-/// The page's fields with the names (`e12`) this session gives their positions: what `browser_form_snapshot` shows and
-/// what the old-name tools fill from.
+/// The page's fields with the names (`e12`) this session gives their positions: what `browser_form_snapshot` shows.
 pub(crate) struct FormView {
     pub title: String,
     pub url: String,
     pub fields: Vec<(String, FormField)>,
     pub truncated: bool,
     pub frames: u32,
-    /// The frames that were entered, as (name, id): the fields whose id starts with a frame's id and a dot are that frame's.
-    pub entered: Vec<(String, String)>,
 }
 
 /// The page's frames with the names (`e12`) this session gives the ones that are entered.
@@ -632,11 +629,10 @@ pub(crate) fn form_view<B: Backend>(b: &mut B, app: &str, refresh: bool) -> Resu
 
 fn form_fields<B: Backend>(b: &mut B, app: &str) -> Result<FormView, ToolResult> {
     match request(b, app, BrowserOp::FormSnapshot)? {
-        CapResult::Form { title, url, fields, truncated, frames, entered } => {
+        CapResult::Form { title, url, fields, truncated, frames, .. } => {
             let refs = b.refs();
             let fields = fields.into_iter().map(|f| (refs.name(app, &f.id), f)).collect();
-            let entered = entered.iter().map(|id| (refs.name(app, id), id.clone())).collect();
-            Ok(FormView { title, url, fields, truncated, frames, entered })
+            Ok(FormView { title, url, fields, truncated, frames })
         }
         _ => Err(ToolResult::err("error: unsupported: unexpected answer".into())),
     }

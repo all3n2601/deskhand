@@ -16,7 +16,7 @@ use args::{Cli, Command};
 use deskhand_core::{FakePlatform, Hub, Platform, SystemClock};
 use deskhand_browser::install::{self as binstall, Browser};
 use deskhand_browser::{bridge_path, BrowserBridge, BrowserPlatform, Composite, SitePolicy};
-use deskhand_mcp::{serve_stdio, Compat, Legacy, Local};
+use deskhand_mcp::{serve_stdio, Local};
 use deskhand_plugins::{discover, Grants, Permission, PluginHost};
 use deskhand_rpc::{serve_with, Extension, Listener};
 #[cfg(target_os = "macos")]
@@ -368,31 +368,15 @@ fn main() -> ExitCode {
         let stdout = std::io::stdout().lock();
         let r = if cli.remote() {
             match Client::connect_named(&socket_path(&cli), "mcp") {
-                Ok(c) if cli.legacy_names => serve_stdio(&mut Legacy::new(c), stdin, stdout).map_err(|e| e.to_string()),
-                Ok(c) if cli.compat => serve_stdio(&mut Compat::new(c), stdin, stdout).map_err(|e| e.to_string()),
                 Ok(mut c) => serve_stdio(&mut c, stdin, stdout).map_err(|e| e.to_string()),
                 Err(code) => Err(format!("{code} (is `deskhand daemon` running at {}?)", socket_path(&cli).display())),
             }
         } else if cli.fake {
-            let local = Local(exec::engine_for(FakePlatform::new("TextEdit"), &cli));
-            if cli.legacy_names {
-                serve_stdio(&mut Legacy::new(local), stdin, stdout).map_err(|e| e.to_string())
-            } else if cli.compat {
-                serve_stdio(&mut Compat::new(local), stdin, stdout).map_err(|e| e.to_string())
-            } else {
-                let mut local = local;
-                serve_stdio(&mut local, stdin, stdout).map_err(|e| e.to_string())
-            }
+            let mut local = Local(exec::engine_for(FakePlatform::new("TextEdit"), &cli));
+            serve_stdio(&mut local, stdin, stdout).map_err(|e| e.to_string())
         } else {
-            let local = Local(exec::engine_for(desktop(), &cli));
-            if cli.legacy_names {
-                serve_stdio(&mut Legacy::new(local), stdin, stdout).map_err(|e| e.to_string())
-            } else if cli.compat {
-                serve_stdio(&mut Compat::new(local), stdin, stdout).map_err(|e| e.to_string())
-            } else {
-                let mut local = local;
-                serve_stdio(&mut local, stdin, stdout).map_err(|e| e.to_string())
-            }
+            let mut local = Local(exec::engine_for(desktop(), &cli));
+            serve_stdio(&mut local, stdin, stdout).map_err(|e| e.to_string())
         };
         return match r {
             Ok(()) => ExitCode::SUCCESS,
