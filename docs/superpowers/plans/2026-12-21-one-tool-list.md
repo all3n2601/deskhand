@@ -20,6 +20,7 @@
 - Fold 3 (`launch_app`): optional `wait_for_window_ms`, capped at 30 000.
 - `file_picker_choose`: files only from `--upload-dirs` (default none, so `policy_blocked`), never keys or credentials, held by `--ask-actions`. Same rules as today.
 - Each commit builds and passes `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`. The flags are removed outright (no "removed" error); an unknown flag is already a parse error.
+- Foreground and pointer stance is unchanged by this work and must be stated once, in one place (Task 8): pointer tools (`click_at`, `hover`, `drag`, point or pixel `scroll`) and `cmd` chords never bring an app forward and answer `foreground_required` unless the app is already in front and nothing covers the point; `activate_app` is the only tool that brings an app forward, and it is an action like any other (policy, `--ask-actions`, budgets, stop). The real pointer is never moved (events are addressed to the app's process); there is no on-screen agent pointer (the macOS activity pill names the app in use, it is not a pointer).
 - Never foreground an app in a live check (see the user's feedback note); tests here use the fake platform only.
 - Commit messages end with `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>`.
 
@@ -32,6 +33,7 @@ Failure modes the spec implies that no single task's behaviour tests would other
 3. `file_picker_choose` with no `--upload-dirs`, and `media_control` after the stop key, refuse without touching the platform (Tasks 4, 5).
 4. `run_steps` must reject every removed name and must not accept the five new tools (Task 7).
 5. `deskhand mcp --compat` and `--legacy-names` fail to parse, and `--daemon` serves the five new tools (Task 7).
+6. With the one list, every pointer tool and `cmd` chord still refuses an app that is not in front, and `activate_app` is the only way to bring one forward, held by `--ask-actions` (Task 8).
 
 ## File structure
 
@@ -122,7 +124,19 @@ Failure modes the spec implies that no single task's behaviour tests would other
 - [ ] **Step 5: Run** `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --release -p deskhand-cli`, then `./target/release/deskhand mcp --compat` exits non-zero. Expect all green and the tool count 60.
 - [ ] **Step 6: Commit** `refactor: one tool list; remove --compat and --legacy-names`. (If clippy or tests need a fix that is not part of this task, make it a separate commit before this one.)
 
-### Task 8: Docs, numbers and notes
+### Task 8: Say and pin the foreground and pointer stance
+
+**Files:** Test `crates/mcp/tests/pointer.rs` (extend); Modify `docs/focus.md` (new section "Foreground actions and the pointer"), `crates/mcp/src/protocol.rs` (`INSTRUCTIONS`, only if its `foreground_required` sentence lacks a point below), `README.md` Limits.
+
+**Interfaces:** Consumes: `Platform::foreground` (`Foreground::{InFront, NotInFront, NotNeeded}`), `ErrorCode::ForegroundRequired`. Produces: no new code names.
+
+- [ ] **Step 1: Tests** (first check what `pointer.rs` already pins; add only the missing ones), all on `Local(Engine::new(FakePlatform, policy))` with the front set to another app: `pointer_tools_refuse_an_app_that_is_not_in_front` loops over `click_at` (by `x, y` and by `id`), `hover`, `drag`, `scroll` with `unit: "pixels"` and with `x, y`, and `press_key` with `cmd+s`, asserting each answers `foreground_required` and that no action reached the platform; `an_app_in_front_is_acted_on` (same calls with the app in front succeed); `activate_app_is_the_only_tool_that_brings_an_app_forward_and_ask_actions_holds_it` (policy `--ask-actions activate_app` → `approval_required`, and no other tool in the list changes the platform's front).
+- [ ] **Step 2: Run** `cargo test -p deskhand-mcp --test pointer` → any newly added test that finds a gap FAILS; fix the gap only if the refusal is missing (never loosen a refusal).
+- [ ] **Step 3: Write the section** in `docs/focus.md`: (a) foreground actions are not allowed implicitly: pointer tools and `cmd` chords refuse unless the app is in front (`foreground_required`), and the engine never takes the front itself; (b) `activate_app` is the explicit, held way, and it interrupts the person; (c) the real pointer is not moved, because events go to the app's process (public `CGEventPostToPid` on macOS; Windows and Linux refuse a target that is not in front); (d) there is no on-screen agent pointer; the macOS activity pill names the app in use (`docs/trust.md`); (e) a `foreground: allow | ask | block` rule and an agent pointer overlay are undecided follow-ups (`docs/vs-munim.md`, options 1 to 3), not part of this change. Link it from the README Limits section and `docs/trust.md`.
+- [ ] **Step 4: Run** `cargo test --workspace` → PASS.
+- [ ] **Step 5: Commit** `docs: say where foreground actions and the pointer stand, and pin it with tests`.
+
+### Task 9: Docs, numbers and notes
 
 **Files:** `README.md`, `docs/tools.md` (generated), `docs/parity.md`, `docs/benchmark.md`, `docs/vs-munim.md`, `docs/quickstart.md`, `docs/trust.md`, `docs/versioning.md`, `docs/manual-tests.md`, `docs/migrating-from-deskhand-mcp.md`, `docs/assets/architecture.svg`, `docs/assets/compare.svg`, `CHANGELOG.md`, `NOTICE`, `CONTRIBUTING.md`, `PLAN.md`, `docs/roadmap.md`, `docs/audit-2026-12.md`; Test: `crates/mcp/tests/tool_docs.rs`, `crates/mcp/tests/parity.rs`.
 
@@ -135,6 +149,6 @@ Failure modes the spec implies that no single task's behaviour tests would other
 
 ## Self-review
 
-- **Spec coverage:** goals 1-6 are Tasks 7 and 8; folds and five tools are Tasks 1-5; the shared-name rule is Task 6; tests, parity, size guards and snapshots are Task 7; bench scripts and the old results are Task 7; registration was already changed by the user's request (no task).
+- **Spec coverage:** goals 1-6 are Tasks 7 and 9; folds and five tools are Tasks 1-5; the shared-name rule is Task 6; tests, parity, size guards and snapshots are Task 7; bench scripts and the old results are Task 7; registration was already changed by the user's request (no task).
 - **Names are consistent:** `desktop_tools`, `media_tools`, `NAMES`, `list`, `call` are defined in Task 4 and reused in Task 5.
 - **Proportion:** the plan states interfaces, test names and the values the spec fixes; bodies are left to the implementer except the wording to reuse from `compat.rs`.
