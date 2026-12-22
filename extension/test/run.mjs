@@ -862,6 +862,25 @@ await evaluate(`document.getElementById("kpbox").remove(); document.activeElemen
   await evaluate(`document.getElementById("lbl").remove(); true`);
 }
 
+// ---- labels are looked up once per command, not once per control: the names must be what `el.labels` would give ----
+{
+  await evaluate(`document.body.insertAdjacentHTML("beforeend", '<div id="lmemo">' +
+    '<label for="lm-two">First</label><input id="lm-two" type="text"><label for="lm-two">Second</label>' +
+    '<label>Wrapped name <input id="lm-wrap" type="text"></label>' +
+    '<label for="lm-nowhere">Points nowhere</label><input id="lm-none" type="text">' +
+    '<label for="lm-sec">Security</label><label for="lm-sec">code</label><input id="lm-sec" type="text" value="123">' +
+    '</div>'); true`);
+  const ms = (await run({ cmd: "snapshot" })).ok;
+  const mt = (n) => JSON.stringify(all(ms).filter((x) => x.role === "AXTextField" && new RegExp(n).test(x.title ?? "")).map((x) => x.title));
+  check("two labels on one control name it together, in page order", !!findNode(ms, "AXTextField", "First Second"), mt("First|Second"));
+  check("a label around a control names it", !!findNode(ms, "AXTextField", "Wrapped name"), mt("Wrapped"));
+  check("a label that points at no control names nothing", !all(ms).some((x) => /Points nowhere/.test(x.title ?? "")), mt("nowhere"));
+  const mf = (await run({ cmd: "form" })).ok.fields;
+  const sec = mf.find((x) => /Security code/.test(x.name ?? ""));
+  check("the words of two labels together make a secret (Security + code): its value is never listed", !!sec && sec.secret === true && sec.value === undefined, JSON.stringify(sec));
+  await evaluate(`document.getElementById("lmemo").remove(); true`);
+}
+
 // ---- dates and real typing, on the masked-date fixture ----
 {
   const { result: { targetId: mt } } = await cdp("Target.createTarget", { url: pathToFileURL(join(here, "masked.html")).href });

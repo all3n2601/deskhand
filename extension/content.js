@@ -160,13 +160,35 @@
   // on a rich editor's own words. Used before anything is written; a miss here is still caught by `isSecret` for the
   // markup that says so, and by the daemon's own label check for what it lists.
   const SECRET_WORDS = new RegExp(String.raw`password|passcode|passphrase|one ?time|verification code|security code|auth(entication)? code|sms code|recovery code|backup code|2fa|mfa|two ?factor|${CARD_NUMBER}|credit card|cvv|cvc|social security|ssn|secret|\b(pin|otp)\b`, "i");
+  // The labels of every control of a document or shadow root, found once per command (`labelMemo`, kept for as long as
+  // `cardMemo` is): the first read of `el.labels` makes the browser walk the whole document for the labels aimed at that
+  // control, so reading it for each field of a big page was a pass over the page per field. A label names the control it
+  // points at (`label.control`), which is the same set `el.labels` holds, in the same order. Outside a command there is no
+  // memo and `labelsOf` reads `el.labels` as before.
+  let labelMemo = null; // Map: document or shadow root -> Map: control -> its label elements
+  function labelsOf(el) {
+    const root = el.getRootNode?.() ?? el.ownerDocument;
+    if (!labelMemo || typeof root.querySelectorAll !== "function") return [...el.labels];
+    let byControl = labelMemo.get(root);
+    if (!byControl) {
+      byControl = new Map();
+      for (const l of root.querySelectorAll("label")) {
+        const c = l.control;
+        if (!c) continue;
+        const known = byControl.get(c);
+        if (known) known.push(l); else byControl.set(c, [l]);
+      }
+      labelMemo.set(root, byControl);
+    }
+    return byControl.get(el) ?? [];
+  }
   const labelWords = (el) => {
     const root = el.getRootNode?.() ?? document;
     const parts = ["aria-label", "placeholder", "title", "name", "id", "autocomplete"].map((a) => el.getAttribute(a));
     for (const attr of ["aria-labelledby", "aria-describedby"]) {
       for (const i of (el.getAttribute(attr) || "").split(/\s+/)) if (i) parts.push((root.getElementById?.(i) ?? el.ownerDocument.getElementById(i))?.textContent);
     }
-    if (el.labels) for (const l of el.labels) parts.push(l.textContent);
+    if (el.labels) for (const l of labelsOf(el)) parts.push(l.textContent);
     else {
       // a div or button has no `labels`: a <label for=id> and a <label> around it name it all the same
       if (el.id) for (const l of root.querySelectorAll?.("label[for]") ?? []) if (l.getAttribute("for") === el.id) parts.push(l.textContent);
@@ -214,8 +236,9 @@
       const t = by.split(/\s+/).map((id) => { const r = el.ownerDocument.getElementById(id); return r ? refText(r) : ""; }).join(" ");
       if (clean(t)) return cut(clean(t));
     }
-    if (el.labels && el.labels.length) {
-      const t = [...el.labels].map(refText).join(" ");
+    const labels = el.labels ? labelsOf(el) : [];
+    if (labels.length) {
+      const t = labels.map(refText).join(" ");
       if (clean(t)) return cut(clean(t));
     }
     const alt = el.getAttribute("alt");
@@ -2108,7 +2131,8 @@
       // the card fields found while judging one field are kept for the rest of this command's synchronous work only: a
       // command that waits (a write that lets the page settle) judges again afresh after it
       cardMemo = new Map();
-      try { return runCommand(cmd); } finally { cardMemo = null; }
+      labelMemo = new Map();
+      try { return runCommand(cmd); } finally { cardMemo = null; labelMemo = null; }
     },
   };
   function runCommand(cmd) {
