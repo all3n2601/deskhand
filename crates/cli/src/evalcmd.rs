@@ -17,13 +17,18 @@ pub fn run_eval(cli: &Cli) -> Result<(), String> {
                 t.write_private(&Path::new(dir).join(name)).map_err(|e| format!("cannot write trace: {e}"))?;
             }
         }
+        for r in &report.browser.results {
+            if let Some(t) = &r.trace {
+                t.write_private(&Path::new(dir).join(format!("{}.{}.jsonl", r.agent, r.task))).map_err(|e| format!("cannot write trace: {e}"))?;
+            }
+        }
     }
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
     } else {
         print!("{}", render(&report));
     }
-    if report.summaries.iter().any(|s| !s.all_replays_identical) {
+    if report.summaries.iter().any(|s| !s.all_replays_identical) || report.browser.summaries.iter().any(|s| !s.all_replays_identical) {
         return Err("some runs did not replay identically".into());
     }
     Ok(())
@@ -116,6 +121,27 @@ fn replay_inner(cli: &Cli) -> Result<u8, String> {
     if trace.steps.len() > MAX_STEPS {
         return Err(format!("{file} has {} steps; a replay takes at most {MAX_STEPS}", trace.steps.len()));
     }
+    // a browser run of `deskhand eval` replays against the eval's own fake browser, which `replay` has no way to build
+    if trace.header.backend == "fake-browser" {
+        // it never touches a real browser, and asked to, it says no rather than quietly running somewhere else
+        if cli.live || cli.remote() {
+            return Err("this is a browser run of `deskhand eval`: it replays only on the eval's in-memory fake browser (drop --live and --daemon)".into());
+        }
+        if deskhand_trace::trace_looks_redacted(&trace) {
+            return Err("this trace is redacted (typed text, values and addresses were removed), so it cannot be replayed: replay the original".into());
+        }
+        let id = trace.header.scenario.clone().unwrap_or_default();
+        let r = deskhand_eval::replay_web(&trace)?;
+        let identical = r.identical();
+        if cli.json {
+            println!("{}", serde_json::json!({"format": REPORT_FORMAT, "version": REPORT_VERSION, "verdict": if identical { "ok" } else { "diverged" }, "exit_code": if identical { 0 } else { 1 }, "steps": r.steps, "mismatches": r.mismatches.iter().map(|m| m.step).collect::<Vec<_>>()}));
+        } else if identical {
+            println!("{}: browser eval run {}: {} steps replayed on the eval's fake browser, every result identical", deskhand_core::one_line(file), deskhand_core::one_line(&id), r.steps);
+        } else {
+            println!("{}: browser eval run {}: {} of {} steps differ (first: step {})", deskhand_core::one_line(file), deskhand_core::one_line(&id), r.mismatches.len(), r.steps, r.mismatches[0].step);
+        }
+        return Ok(if identical { 0 } else { 1 });
+    }
     // the gates the secrets need, checked now like `daemon` and `mcp` do, not at the first `type_secret`
     if !cli.remote() {
         if let Some(p) = &cli.secrets_file { deskhand_core::check_secrets_file(std::path::Path::new(p))?; }
@@ -191,6 +217,27 @@ mod tests {
     fn cli(line: &str) -> Cli { parse(&line.split_whitespace().map(String::from).collect::<Vec<_>>()).unwrap() }
 
     #[test]
+    fn a_browser_eval_trace_replays_on_the_fake_browser_and_nowhere_else() {
+        let task = deskhand_eval::web_tasks().into_iter().find(|t| t.id == "web-form-fill").unwrap();
+        let trace = deskhand_eval::run_web_task(&task, &mut deskhand_eval::RoleAgent).trace.unwrap();
+        let path = std::env::temp_dir().join(format!("dh-web-replay-{}.jsonl", std::process::id()));
+        trace.write_private(&path).unwrap();
+        let p = path.to_str().unwrap();
+        assert_eq!(run_replay(&cli(&format!("replay {p}"))), 0);
+        assert_eq!(run_replay(&cli(&format!("replay {p} --json"))), 0);
+        // asked to go to a real browser, it refuses rather than run somewhere else
+        assert_eq!(run_replay(&cli(&format!("replay {p} --live --allow Chrome"))), 3);
+        // a redacted copy is for reading, not for replay
+        std::fs::write(&path, trace.redacted().to_jsonl()).unwrap();
+        assert_eq!(run_replay(&cli(&format!("replay {p}"))), 3);
+        // a recording that is not what the fake browser does now diverges
+        let edited = trace.to_jsonl().replace("\"title\":\"Newsletter\"", "\"title\":\"Updates\"");
+        std::fs::write(&path, edited).unwrap();
+        assert_eq!(run_replay(&cli(&format!("replay {p}"))), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn a_trace_cannot_choose_the_real_desktop_for_itself() {
         // header says macos, no flags: refused before anything is constructed
         let e = choose_backend(&cli("replay t.jsonl"), "macos").unwrap_err();
@@ -246,7 +293,7 @@ mod tests {
         assert_eq!(r.verdict, Verdict::Refused, "{r:?}");
         assert_eq!(calls.get(), 0, "the platform was never touched for an app the policy denies");
         // and for an app it names, the dry run reads but acts on nothing
-        let trace = Trace { steps: trace.steps.iter().cloned().map(|mut s| { match &mut s.op { Op::Tree { app } | Op::Act { app, .. } => *app = "Notes".into() } s }).collect(), ..trace };
+        let trace = Trace { steps: trace.steps.iter().cloned().map(|mut s| { match &mut s.op { Op::Tree { app } | Op::Act { app, .. } | Op::Browser { app, .. } => *app = "Notes".into() } s }).collect(), ..trace };
         let r = replay_on(Counting { calls: calls.clone(), acts: acts.clone() }, &trace, &c, &opts);
         assert_eq!(r.verdict, Verdict::Ok, "{r:?}");
         assert!(calls.get() > 0 && acts.get() == 0, "it reads the allowed app and acts on nothing: {} calls, {} acts", calls.get(), acts.get());

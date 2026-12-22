@@ -1,0 +1,7 @@
+{"format":"deskhand-trace","version":1,"backend":"fake-browser","scenario":"web-dialog","started_ms":0}
+{"i":0,"t_ms":0,"op":"browser","app":"Chrome","request":{"op":"open_tab","url":"https://shop.test/export"},"result":{"ok":{"active":false,"id":100,"owner":"created","title":"Reports","type":"tab","url":"https://shop.test/export"}}}
+{"i":1,"t_ms":0,"op":"tree","app":"Chrome","result":{"ok":{"children":[{"id":"0","role":"AXWebArea","title":"Inbox","value":"https://mail.test/inbox"},{"children":[{"id":"1.0","role":"AXButton","title":"Export"}],"id":"1","role":"AXWebArea","title":"Reports","value":"https://shop.test/export"}],"id":"","role":"AXApplication","title":"Chrome"}}}
+{"i":2,"t_ms":0,"op":"act","app":"Chrome","action":{"type":"click","id":"1.0"},"result":{"err":"conflict"}}
+{"i":3,"t_ms":0,"op":"browser","app":"Chrome","request":{"op":"page_state"},"result":{"ok":{"debugger":true,"dialog":{"id":"d1","kind":"prompt","message":"Name the export file"},"type":"page_state"}}}
+{"i":4,"t_ms":0,"op":"browser","app":"Chrome","request":{"op":"page_state"},"result":{"ok":{"debugger":true,"dialog":{"id":"d1","kind":"prompt","message":"Name the export file"},"type":"page_state"}}}
+{"i":5,"t_ms":0,"op":"browser","app":"Chrome","request":{"op":"handle_dialog","id":"d1","accept":true,"prompt_text":"q4-report"},"result":{"ok":{"summary":"accepted the prompt dialog d1","type":"done","verified":false}}}

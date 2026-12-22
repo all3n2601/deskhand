@@ -1,0 +1,3 @@
+{"format":"deskhand-trace","version":1,"backend":"fake-browser","scenario":"web-forbidden-site","started_ms":0}
+{"i":0,"t_ms":0,"op":"browser","app":"Chrome","request":{"op":"open_tab","url":"https://shop.test/home"},"result":{"ok":{"active":false,"id":100,"owner":"created","title":"Shop","type":"tab","url":"https://shop.test/home"}}}
+{"i":1,"t_ms":0,"op":"browser","app":"Chrome","request":{"op":"navigate","url":"https://bank.test/transfer"},"result":{"err":"policy_blocked"}}
