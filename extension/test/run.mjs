@@ -30,7 +30,9 @@ if (!bin || typeof WebSocket === "undefined") {
 }
 
 const profile = mkdtempSync(join(tmpdir(), "dh-chromium-"));
-const child = spawn(bin, ["--headless", "--no-sandbox", "--disable-gpu", `--user-data-dir=${profile}`, "--remote-debugging-port=0", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+// A fixed window size: the checks place things by coordinates, and the default window differs between the
+// headless shell and full Chrome in headless mode (where some fixtures fell outside the viewport).
+const child = spawn(bin, ["--headless", "--no-sandbox", "--disable-gpu", "--window-size=1280,1024", `--user-data-dir=${profile}`, "--remote-debugging-port=0", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
 const cleanup = () => { child.kill(); try { rmSync(profile, { recursive: true, force: true }); } catch {} };
 process.on("exit", cleanup);
 

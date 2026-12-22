@@ -1,6 +1,12 @@
-//! Headless smoke test for generated viewer HTML (skipped without Node + Chromium).
+//! Headless smoke test for generated viewer HTML (skipped without Node + Chromium, unless
+//! `DESKHAND_REQUIRE_CHROMIUM` is set: CI sets it where it installs both, and then a skip fails).
 use std::path::PathBuf;
 use std::process::Command;
+
+fn skipped(why: &str) {
+    assert!(std::env::var_os("DESKHAND_REQUIRE_CHROMIUM").is_none(), "skipped, but DESKHAND_REQUIRE_CHROMIUM is set: {why}");
+    eprintln!("SKIPPED: {why}");
+}
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -20,14 +26,13 @@ fn generated_viewer_loads_in_headless_chromium() {
     std::fs::write(&path, &html).unwrap();
     let script = root().join("extension/test/viewer.mjs");
     let Some(o) = Command::new("node").arg(&script).arg(&path).output().ok() else {
-        eprintln!("SKIPPED: node is not installed");
         let _ = std::fs::remove_file(&path);
-        return;
+        return skipped("node is not installed");
     };
     let _ = std::fs::remove_file(&path);
     match o.status.code() {
         Some(0) => {}
-        Some(77) => eprintln!("SKIPPED: {}", String::from_utf8_lossy(&o.stdout).trim()),
+        Some(77) => skipped(String::from_utf8_lossy(&o.stdout).trim()),
         _ => panic!("{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
     }
 }
