@@ -1141,6 +1141,8 @@ fn an_extension_that_does_not_say_which_tab_is_showing_is_read_by_active() {
 fn read(p: &BrowserPlatform, offset: u32, max: Option<u32>, query: Option<&str>, links: bool) -> Result<String, ErrorCode> {
     match cap(p, BrowserOp::ReadText { offset, max_chars: max, query: query.map(String::from), include_links: links })? {
         CapResult::Text { text } => Ok(text),
+        // as the MCP layer shows it, with the nodes as the platform numbers them (the MCP layer names them `eN`)
+        CapResult::PageText { head, challenges, body } => Ok(format!("{head}{}{body}", deskhand_core::format_challenges_block(&challenges, |id| id.to_string()))),
         other => panic!("not text: {other:?}"),
     }
 }
@@ -1472,7 +1474,7 @@ fn the_frames_come_back_as_positions_in_the_tab_list_and_the_address_is_checked_
     assert!(!more);
     // tab 0 of the list is the working one: an entered frame's id is "<tab index>.<path in page>", as read_tree gives it
     assert_eq!((frames[0].id.as_deref(), frames[0].supported, frames[0].path.as_str()), (Some("0.2"), true, "(srcdoc)"));
-    // a frame of a site the policy does not allow is listed by its reason alone: no host, no path, no title
+    // a frame of a site the policy does not allow is listed without its address: no host, no path, no title
     assert_eq!((frames[1].origin.as_str(), frames[1].path.as_str(), frames[1].title.as_str()), ("", "", ""));
     assert_eq!(frames[1].reason.as_deref(), Some("another origin or an opaque one: not entered; address hidden: site policy"));
     assert_eq!(s.br.cmds("frames")[0]["expect_url"], "https://a.test/home", "the extension is told which address was judged");
@@ -1852,4 +1854,77 @@ fn a_file_may_only_go_to_an_open_panel_from_the_upload_folders_and_a_page_the_si
     let none = setup("picker-none", allow(&["good.test"]));
     let c = Composite { inner: Panel { inner: FakePlatform::new("TextEdit"), page: None }, browser: none.rig.platform() };
     assert_eq!(c.judge_file(&ok.join("cv.pdf").to_string_lossy()).unwrap_err(), ErrorCode::PolicyBlocked);
+}
+
+// ---------------------------------------------------------------- CAPTCHA / bot-wall detection (R6.11)
+
+#[test]
+fn form_snapshot_and_read_surface_detected_challenges_with_tab_positions_and_guidance() {
+    use deskhand_core::{ChallengeConfidence, ChallengeKind, ChallengeVisibility};
+    let s = setup("captcha", allow(&["a.test"]));
+    *s.br.form_reply.lock().unwrap() = Some(json!({
+        "fields": [{"id": "0", "kind": "text", "name": "Full name", "value": ""}],
+        "challenges": [{"kind": "recaptcha_v3", "visibility": "loaded", "confidence": "high", "id": "1", "at_submit": true}],
+    }));
+    match cap(&s.p, BrowserOp::FormSnapshot).unwrap() {
+        CapResult::Form { challenges, .. } => {
+            assert_eq!(challenges.len(), 1);
+            assert_eq!((challenges[0].kind, challenges[0].visibility, challenges[0].confidence, challenges[0].id.as_deref(), challenges[0].at_submit),
+                (ChallengeKind::RecaptchaV3, ChallengeVisibility::Loaded, ChallengeConfidence::High, Some("0.1"), true));
+        }
+        other => panic!("not a form: {other:?}"),
+    }
+
+    *s.br.text_reply.lock().unwrap() = Some(json!({
+        "text": "# Apply\nFull name",
+        "challenges": [{"kind": "turnstile", "visibility": "loaded", "confidence": "high", "id": "2", "at_submit": true}],
+    }));
+    let read_out = read(&s.p, 0, None, None, false).unwrap();
+    assert!(read_out.contains("challenges: 1 detected"), "{read_out}");
+    assert!(read_out.contains("ask the person to complete it themselves"), "{read_out}");
+    assert!(read_out.contains("Cloudflare Turnstile"), "{read_out}");
+    assert!(read_out.contains("form likely to raise a challenge at submit"), "{read_out}");
+    assert!(read_out.contains("node 0.2"), "{read_out}");
+
+    // forbidden redirect drops challenges along with page content
+    *s.br.text_reply.lock().unwrap() = Some(json!({
+        "url": "https://evil.test/login",
+        "text": "Verify",
+        "challenges": [{"kind": "generic", "visibility": "visible", "confidence": "low"}],
+    }));
+    assert_eq!(read(&s.p, 0, None, None, false).unwrap_err(), ErrorCode::PolicyBlocked);
+}
+
+#[test]
+fn a_read_numbers_a_challenge_by_the_tab_list_as_it_is_now_not_a_stale_one() {
+    let s = setup("captcha-stale", allow(&["a.test"]));
+    // the page is read (the tab list is cached with mine first), then the person opens a tab in front of it: the cache is stale
+    s.p.tree("Chrome").unwrap();
+    s.br.tabs.lock().unwrap().insert(0, FakeTab { id: 7, title: "New".into(), url: "https://b.test/new".into(), active: false });
+    *s.br.text_reply.lock().unwrap() = Some(json!({
+        "text": "# Apply",
+        "challenges": [{"kind": "turnstile", "visibility": "visible", "confidence": "high", "id": "2"}],
+    }));
+    let out = read(&s.p, 0, None, None, false).unwrap();
+    assert!(out.contains("node 1.2"), "mine is now second in the list: {out}");
+    assert!(!out.contains("node 0.2"), "never the new tab's position: {out}");
+}
+
+#[test]
+fn frames_surface_challenge_frames_without_exposing_forbidden_frame_origins() {
+    let s = setup("captcha-frames", allow(&["a.test"]));
+    *s.br.frames_reply.lock().unwrap() = Some(json!({
+        "frames": [{
+            "supported": false,
+            "reason": "another origin or an opaque one: not entered",
+            "title": "reCAPTCHA",
+            "origin": "https://www.google.com",
+            "path": "/recaptcha/api2/anchor",
+            "challenge": {"kind": "recaptcha_v2", "visibility": "visible", "confidence": "high", "frame": 1}
+        }]
+    }));
+    let (_, list, _) = frames_of(&s.p).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!((list[0].origin.as_str(), list[0].path.as_str(), list[0].title.as_str()), ("", "", ""));
+    assert_eq!(list[0].challenge.as_ref().unwrap().kind, deskhand_core::ChallengeKind::RecaptchaV2);
 }

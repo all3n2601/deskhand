@@ -780,14 +780,16 @@ fn form_snapshot(conn: &Conn, session: &str) -> Result<CapResult, ErrorCode> {
     if !conn.sites().allows_url(&url) { return Err(ErrorCode::PolicyBlocked); }
     let (fields, cut) = forms::fields(&r, index);
     let frames = r.get("frames").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
-    Ok(CapResult::Form { title: pagetext::clean(&str_of(&r, "title")), url: snippet(&pagetext::clean(&url), 300), fields, truncated: cut, frames, entered: forms::frame_ids(&r, index) })
+    let challenges = forms::challenges(&r, Some(index));
+    Ok(CapResult::Form { title: pagetext::clean(&str_of(&r, "title")), url: snippet(&pagetext::clean(&url), 300), fields, truncated: cut, frames, entered: forms::frame_ids(&r, index), challenges })
 }
 
 /// The frames of the working tab's page. Like `form_snapshot`: the address is judged before, the extension re-checks it
 /// as it reads, and the ids are positions in the tab list as it is now. The page agent enters only frames of the page's own
 /// origin, so what is listed for those is the page's own; for the others it reports only the address the page gave the frame,
-/// and that address is judged by the policy like any other (a frame to a site the policy forbids is listed by its reason
-/// alone: no host, no path).
+/// and that address is judged by the policy like any other (a frame to a site the policy forbids is listed with no host, no path
+/// and no title: by its reason and, if it holds a CAPTCHA or bot-wall, the kind of challenge, one of a fixed list and never the
+/// page's words).
 fn frames(conn: &Conn, session: &str) -> Result<CapResult, ErrorCode> {
     let t = working_tab(conn, session)?;
     let tabs = conn.tabs()?;
@@ -854,6 +856,16 @@ fn read_text(conn: &Conn, session: &str, offset: usize, max_chars: Option<usize>
     if r.get("truncated").and_then(Value::as_bool) == Some(true) {
         out.push_str("the page is longer than the extension reads (a very long page, or text nested very deep): what follows is not all of it\n");
     }
+    let challenges = if r.get("challenges").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+        // node ids are positions in the tab list as it is now, as `form_snapshot` numbers them: a cached list may be stale and
+        // name another tab's node. A tab no longer in the list keeps its challenges, without ids.
+        let tabs = conn.tabs()?;
+        conn.prune(&tabs);
+        let index = tabs.iter().position(|x| x.tab == t.tab);
+        forms::challenges(&r, index)
+    } else { Vec::new() };
+    // the challenges go between the header and the page's words, named by the MCP layer as the session names nodes (`e12`)
+    let head = std::mem::take(&mut out);
     out.push('\n');
     out.push_str(&page.text);
     if !page.text.ends_with('\n') { out.push('\n'); }
@@ -865,7 +877,8 @@ fn read_text(conn: &Conn, session: &str, offset: usize, max_chars: Option<usize>
         }).take(pagetext::MAX_LINKS).collect()).unwrap_or_default();
         out.push_str(&format!("\nlinks ({}):\n{}\n", list.len(), list.join("\n")));
     }
-    Ok(CapResult::Text { text: out })
+    if challenges.is_empty() { return Ok(CapResult::Text { text: head + &out }); }
+    Ok(CapResult::PageText { head, challenges, body: out })
 }
 
 /// Whether an app's name is a web browser's. A file chosen in a browser's panel goes to a page, so it needs the page to be known.

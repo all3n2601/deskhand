@@ -1,0 +1,15 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
+<title>Turnstile fixture</title>
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script>
+</head><body>
+  <h1>Account</h1>
+  <form id="ts">
+    <label for="acct">Account</label><input id="acct" type="text">
+    <div class="cf-turnstile" data-sitekey="0x4AAAAAAADnPIDROrmt1Wwj">
+      <iframe title="Widget containing a Cloudflare security challenge" src="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rch/xyz" width="300" height="65"></iframe>
+    </div>
+    <button type="submit">Continue</button>
+  </form>
+</body></html>

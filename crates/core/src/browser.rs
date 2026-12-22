@@ -194,6 +194,116 @@ pub struct FrameInfo {
     /// Why not, for a frame that is not entered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Detected CAPTCHA or bot-wall associated with this frame, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge: Option<ChallengeInfo>,
+}
+
+/// Which kind of CAPTCHA or bot-wall was detected on a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChallengeKind {
+    RecaptchaV2,
+    RecaptchaV3,
+    Recaptcha,
+    Hcaptcha,
+    Turnstile,
+    CloudflareInterstitial,
+    Arkose,
+    Generic,
+}
+
+impl ChallengeKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ChallengeKind::RecaptchaV2 => "reCAPTCHA v2",
+            ChallengeKind::RecaptchaV3 => "reCAPTCHA v3",
+            ChallengeKind::Recaptcha => "reCAPTCHA",
+            ChallengeKind::Hcaptcha => "hCaptcha",
+            ChallengeKind::Turnstile => "Cloudflare Turnstile",
+            ChallengeKind::CloudflareInterstitial => "Cloudflare interstitial",
+            ChallengeKind::Arkose => "Arkose/FunCaptcha",
+            ChallengeKind::Generic => "generic bot check",
+        }
+    }
+}
+
+/// Whether the challenge is visible on the page now or only loaded (invisible/score-based).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChallengeVisibility {
+    Visible,
+    Loaded,
+}
+
+impl ChallengeVisibility {
+    pub fn label(self) -> &'static str {
+        match self {
+            ChallengeVisibility::Visible => "visible",
+            ChallengeVisibility::Loaded => "loaded (invisible/score-based)",
+        }
+    }
+}
+
+/// How strong the DOM/frame evidence for the challenge is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChallengeConfidence {
+    High,
+    Medium,
+    Low,
+}
+
+impl ChallengeConfidence {
+    pub fn label(self) -> &'static str {
+        match self {
+            ChallengeConfidence::High => "high",
+            ChallengeConfidence::Medium => "medium",
+            ChallengeConfidence::Low => "low",
+        }
+    }
+}
+
+/// Plain guidance shown whenever a challenge is reported: never solve or interact with it.
+pub const CHALLENGE_GUIDANCE: &str = "do not try to solve, click or interact with it; ask the person to complete it themselves";
+
+/// A CAPTCHA or bot-wall marker detected on the page. Read-only: deskhand never solves, clicks or bypasses challenges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChallengeInfo {
+    pub kind: ChallengeKind,
+    pub visibility: ChallengeVisibility,
+    pub confidence: ChallengeConfidence,
+    /// Node id (`<tab index>.<path in page>`, as `read_tree` gives it) if on or inside a snapshot node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// 1-based frame index in `browser_frames` when the marker is an iframe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<u32>,
+    /// True when a loaded invisible/score-based challenge sits on or near a form with a submit button,
+    /// so submitting the form is likely to raise a challenge.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_submit: bool,
+}
+
+impl ChallengeInfo {
+    /// Human-readable one-line summary of this challenge.
+    pub fn describe(&self, resolve_id: impl Fn(&str) -> String) -> String {
+        let mut meta = vec![self.visibility.label().to_string(), format!("confidence: {}", self.confidence.label())];
+        if let Some(id) = &self.id { meta.push(format!("node {}", resolve_id(id))); }
+        if let Some(frame) = self.frame { meta.push(format!("frame {frame}")); }
+        let warn = if self.at_submit { " [warning: form likely to raise a challenge at submit]" } else { "" };
+        format!("{} ({}){warn}", self.kind.label(), meta.join(", "))
+    }
+}
+
+/// Render a `challenges:` header line and one bullet line per challenge; empty when none are present.
+pub fn format_challenges_block(challenges: &[ChallengeInfo], resolve_id: impl Fn(&str) -> String) -> String {
+    if challenges.is_empty() { return String::new(); }
+    let mut out = format!("challenges: {} detected — {CHALLENGE_GUIDANCE}\n", challenges.len());
+    for c in challenges {
+        out.push_str(&format!("- {}\n", c.describe(&resolve_id)));
+    }
+    out
 }
 
 /// One option of a select field.
@@ -358,5 +468,16 @@ mod tests {
         let t = TabInfo { id: 3, title: None, url: None, active: false, owner: Some(TabOwner::Created), loading: false, current: false };
         assert_eq!(serde_json::to_string(&t).unwrap(), r#"{"id":3,"active":false,"owner":"created"}"#);
         assert_eq!(serde_json::from_str::<TabInfo>(r#"{"id":3,"active":false,"owner":"created"}"#).unwrap(), t);
+        // FrameInfo without `challenge` (old wire format) still parses, and omits it when None
+        let old_frame = r#"{"title":"Pay","origin":"https://a.test","path":"/pay","supported":true,"id":"0.2"}"#;
+        let parsed: FrameInfo = serde_json::from_str(old_frame).unwrap();
+        assert!(parsed.challenge.is_none());
+        assert!(!serde_json::to_string(&parsed).unwrap().contains("challenge"));
+        // ChallengeInfo omits optional defaults on the wire and parses old payloads without them
+        let c: ChallengeInfo = serde_json::from_str(r#"{"kind":"recaptcha_v3","visibility":"loaded","confidence":"high"}"#).unwrap();
+        assert_eq!(c, ChallengeInfo { kind: ChallengeKind::RecaptchaV3, visibility: ChallengeVisibility::Loaded, confidence: ChallengeConfidence::High, id: None, frame: None, at_submit: false });
+        assert_eq!(serde_json::to_string(&c).unwrap(), r#"{"kind":"recaptcha_v3","visibility":"loaded","confidence":"high"}"#);
+        let c_full = ChallengeInfo { kind: ChallengeKind::Turnstile, visibility: ChallengeVisibility::Loaded, confidence: ChallengeConfidence::High, id: Some("0.3".into()), frame: Some(1), at_submit: true };
+        assert_eq!(serde_json::from_str::<ChallengeInfo>(&serde_json::to_string(&c_full).unwrap()).unwrap(), c_full);
     }
 }

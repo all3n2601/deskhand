@@ -843,6 +843,7 @@ impl<P: Platform> Engine<P> {
             CapResult::Text { text } if matches!(req, Capability::ClipboardRead | Capability::Browser { .. } | Capability::FilePickerState { .. } | Capability::ListDisplays) => self.charge_read(text.len()),
             CapResult::Image(i) => self.charge_read(i.png_b64.len()),
             CapResult::Pixels { tree } => self.charge_read(tree.render().len()), // wave4/ocr
+            CapResult::PageText { head, challenges, body } => self.charge_read(head.len() + crate::format_challenges_block(challenges, |id| id.to_string()).len() + body.len()),
             CapResult::Menu { path, items } => self.charge_read(menu::render(path, items).len()),
             CapResult::Windows { windows } => { // wave3/windows: what this session was shown is what its ids mean
                 if let Capability::Windows { app } = req {
