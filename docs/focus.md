@@ -45,6 +45,26 @@ It also hands the front back, using the app-activated event and a 1.5 s attribut
 - **A late steal from an app that is not the target** is reported but not undone, by design.
 - Only the app that was in front is restored, not its window order within the app.
 
+## Foreground actions and the pointer
+
+Accessibility actions never need the app in front. Pointer actions (`click_at`, `hover`, `drag`, and `scroll` at a point or in pixels) and `cmd` chords do: the events go to the app's process, and macOS only lets an app in front act on them sensibly. What the engine does when the target is not in front is one global rule.
+
+| Rule | Behaviour |
+|---|---|
+| `block` (**default**) | The call answers `foreground_required`. Nothing is activated. This is the behaviour before the rule existed. |
+| `ask` | The same as `allow` once a person approves. The first call answers `approval_required`, naming the app, the action and the app now in front. An approval is good for one use, like any other. An `ask` rule on `activate_app` also holds the bring-forward and merges with `--foreground ask` into one approval. |
+| `allow` | The engine brings that app forward for that one action (through the same path as `activate_app`, so the same policy), acts, then hands the front back to the app that was in front, by the hand-back above. The result says what it did. |
+
+Set it with `--foreground block|ask|allow` on `deskhand mcp` and `deskhand daemon`, or with a top-level `"foreground"` key in the policy file. It is global, not per app, and it applies only to a call that would otherwise answer `foreground_required`.
+
+**What `allow` never overrides.** `user_active` (if you are using the keyboard or mouse, nothing is activated and nothing is sent), the stop key, the per-minute budgets, the risky-label gate, the app allow and deny lists (they are checked first, so a denied app is never brought forward), and a window covering the point after the app is forward (still refused, and the front is handed back). `dry_run` and the plan say "would bring X forward (--foreground allow)" and do nothing.
+
+**Your real pointer is never moved.** Pointer events are addressed to the app's own process (`CGEventPostToPid`), not posted to the system, so the cursor you see does not jump and a mouse you are holding is not hijacked. What does change, briefly, is which app is in front: that is why `allow` exists as an opt-in and why it hands the front back. What it cannot do is click an app that stays behind other windows: that needs private macOS interfaces ([vs-munim.md](vs-munim.md)).
+
+**The pointer overlay (macOS).** For a pointer action that passed every gate, a small pointer glides to the target (start, then end, for a drag), rings on a click and fades about a second after the last event. It is drawn by the same helper process as the activity pill, is click-through, never takes focus, and does not count as a window covering the target. It is not shown for `press`, `set_value` and the other accessibility actions, never for a call a gate refused, and draws no text from any app. `--no-indicator` and `DESKHAND_NO_INDICATOR=1` turn it off along with the pill. It is for you to see, not a safeguard ([trust.md](trust.md)).
+
+**Not yet checked live.** The bring-forward, the hand-back after it, and the overlay have been tested against the fake platform and the wire, not run against real apps ([manual-tests.md](manual-tests.md) has the checklist).
+
 ## App hints: what the engine has learned about an app
 The first `read_tree` of an app in a session carries one short line on its root, `-- hint: Electron app; background typing verified; cmd shortcuts need it in front` (at most 120 characters, nothing when nothing is known, so an ordinary app costs no bytes). It is shown again only if something new was learned since that session last saw it, and never in a delta.
 

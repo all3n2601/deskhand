@@ -43,7 +43,7 @@ We do not win by having more tools. We win when, on the same task, our agent **f
 
 | Axis | Munim (per analysis) | deskhand today | Gap |
 |---|---|---|---|
-| Agent tools | 42, of which 21 browser | 8 native, 4 in compatibility mode | **large** |
+| Agent tools | 42, of which 21 browser | 8 native, 4 in compatibility mode (`--legacy-names`; removed in the one-list change, now 60 tools in one list) | **large** |
 | Input (keys, scroll, pointer, drag) | yes | none | **large** |
 | Screenshot, zoom, OCR | yes | none (OCR hook only) | **large** |
 | Launch / activate / windows / clipboard | yes | none | **large** |

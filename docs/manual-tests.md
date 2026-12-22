@@ -28,7 +28,7 @@ Result: **passed** on the dev Mac (macOS 27.2.1, Apple silicon), run 2026-12-16 
 ### Finder tree read (read-only)
 - Machine: Apple silicon Mac, macOS (Darwin 27.2.0), terminal granted Accessibility and Screen Recording.
 - `deskhand doctor`: all three checks ok.
-- Closed-menu collapsing (macOS, Finder with no windows open, one run, 2026-12): `deskhand tree Finder --full` 362 lines / 16,549 bytes; the default (menus collapsed) 35 lines / 1,214 bytes; `mcp --legacy-names` `get_app_state` 35 lines / 897 bytes. The same read through `deskhand-mcp` was about 14 lines / 700 bytes. One app, one sample: it shows the size drop, not a benchmark.
+- Closed-menu collapsing (macOS, Finder with no windows open, one run, 2026-12): `deskhand tree Finder --full` 362 lines / 16,549 bytes; the default (menus collapsed) 35 lines / 1,214 bytes; `mcp --legacy-names` (since removed) `get_app_state` 35 lines / 897 bytes. The same read through `deskhand-mcp` was about 14 lines / 700 bytes. One app, one sample: it shows the size drop, not a benchmark.
 - `deskhand tree Finder --metrics`: 361 nodes, text 16,635 bytes vs json 21,831 bytes, read in ~100 ms. Policy deny and unknown-app errors behaved as expected (`policy_blocked`, `not_found`, exit 1).
 - Not tested: any write action, `press`, focus-steal detection against a real app.
 
@@ -91,7 +91,7 @@ Result: **passed** on the dev Mac (macOS 27.2.1, Apple silicon), run 2026-12-16 
 - Found along the way: the focus check failed once when the window opened before the window manager was ready (test setup race, fixed). The leak check was proven to bite: with the wake-up on cancel removed, the daemon went from 6 to 18 threads and CI failed.
 - Caveats: one Ubuntu image, one GTK3 app, X11 under Xvfb. Wayland compositors and other toolkits are untested. Whether an app emits events depends on it registering with AT-SPI.
 
-### Compatibility mode for `deskhand-mcp` (`mcp --legacy-names`)
+### Compatibility mode for `deskhand-mcp` (`mcp --legacy-names`; history: removed in the one-list change)
 - Real run on macOS (read-only): the built binary served `list_apps` (Claude, Discord, Finder, Mail, Messages, Notes, ... only foreground apps) and `get_app_state` for Finder (menu bar and sidebar outline; the cap said how many elements it cut). With `--allow Finder` the list was just `Finder`.
 - Automated: 8 unit tests of the shim (advertised list, ids, click, type_text, stale ids refused, `return_state`, all refusals, policy, caps), 2 CLI end-to-end tests (stdio, and through the daemon with the audit log). Putting the stale-id check back to position-only makes the stale-id test fail.
 - Not run: any actual `deskhand-mcp` client agent; Linux or Windows desktops (the `apps` listing is covered by in-memory tests only there).
@@ -133,3 +133,12 @@ Verified: `list_windows`, `manage_window` move / resize / minimize / restore (fo
 Found and fixed: `screenshot` and `ocr` picked the backmost of equal-sized windows; the first Vision call can take 26 s (now time-boxed at 10 s, the work carries on in the background).
 Not yet run live: clicks, drags and scroll (need the app in front), `fullscreen`, `close` on a window with unsaved text, the Return-in-the-event-tier typing path (accessibility insert succeeds in TextEdit), `type_secret`, `--risky deny` against a real Send button.
 Needs a regular (not full-screen) desktop: a full-screen front app puts background windows on another Space, where accessibility cannot see them.
+
+## Foreground rule and pointer overlay (macOS): NOT RUN YET, checklist for the person who runs it
+Written by the worker that built them, who was told never to take the front. Both are covered by the fake platform and the wire tests only; nothing below has been run against a real app. Use a throwaway TextEdit and a second app (Finder) in front, with the stop key within reach.
+- **`--foreground block` (default):** with Finder in front, `click_at` on a TextEdit point answers `foreground_required`; nothing is activated.
+- **`--foreground allow`:** the same call brings TextEdit forward, clicks, and hands the front back to Finder; the answer says it brought the app forward and handed it back; `metrics` counts one hand-back. Check that your real pointer did not move (the events go to the app's process) and that the front really is Finder afterwards. Repeat for `hover`, `drag`, point `scroll` and a `cmd+a` chord.
+- **`--foreground ask`:** the first call answers `approval_required` naming the app, the action and the app now in front; after `deskhand approvals` approves it, the call runs once. With an `ask` rule on `activate_app` as well, one approval covers both.
+- **Never overridden:** start typing during the call (`user_active`, nothing activated); press Escape twice (stopped); a `--risky deny` label under the point (refused); an app on `--deny` (refused before anything is activated); a window covering the point after activation (refused, front handed back).
+- **`dry_run`** says "would bring X forward (--foreground allow)" and activates nothing.
+- **Overlay:** on `click_at`, `hover`, `drag` and point `scroll` a small pointer glides to the target, rings on a click and fades about a second after the last event. Not drawn for `press` or `set_value`, nor for a call a gate refused. It must not take focus, steal a click, or count as a window covering the target (click through it); `--no-indicator` and `DESKHAND_NO_INDICATOR=1` turn it off.
