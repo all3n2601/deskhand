@@ -1,5 +1,7 @@
 # Trust and control: stop, risky actions, budgets, approvals
 
+<p align="center"><img src="assets/gates.svg" alt="The checks every action passes, in order: allow and deny lists, stop key, risky-label gate, taint guard, budgets, approval." width="100%"></p>
+
 Seven things the person running deskhand can rely on, and what each one does not promise. All are off or inert until used, except the stop key.
 
 ## Stop: press Escape twice (R4.3)

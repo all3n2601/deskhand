@@ -1,4 +1,4 @@
-# deskhand
+<p align="center"><img src="docs/assets/hero.svg" alt="deskhand: computer use for AI agents. Verified writes, rules you set, a record you can check." width="100%"></p>
 
 A computer-use engine for AI agents. It lets an agent read and operate desktop apps (and, through a small extension, web pages in Chrome) the way a person would, with the rules set by **you** and a record of everything it did.
 
@@ -8,12 +8,16 @@ It reads apps through the accessibility tree, not screenshots, so the agent pres
 
 ## Why use it
 
+<p align="center"><img src="docs/assets/loop.svg" alt="A request goes from the agent through policy and approval to the engine and the app; the value is then read back and the agent is told whether it was verified." width="100%"></p>
+
 - **Verified, not hopeful.** A write sets the value through accessibility and reads it back. If the app ignored it, the answer says so. If the UI moved between your read and your action, the engine re-finds the element you meant (same role, title and ancestors) or refuses; it never acts on whatever now sits at the old id.
-- **You hold the controls.** Allow and deny lists for apps and sites, per-action approvals a person grants, a risky-label gate (Send, Delete, Buy...), per-minute budgets, a taint guard against prompt injection from the app's own text, and pressing Escape twice halts every action. The policy is set by whoever starts deskhand. See [docs/trust.md](docs/trust.md).
+- **You hold the controls.** (The gates below are checked in order; the model cannot switch any of them off.) Allow and deny lists for apps and sites, per-action approvals a person grants, a risky-label gate (Send, Delete, Buy...), per-minute budgets, a taint guard against prompt injection from the app's own text, and pressing Escape twice halts every action. The policy is set by whoever starts deskhand. See [docs/trust.md](docs/trust.md).
 - **A record you can check.** Every call is written to an append-only, hash-chained audit log (`deskhand audit --verify`). Typed text is logged by length only. Any run can be recorded, replayed and viewed as one HTML file.
 - **Stays out of your way.** Accessibility actions work on an app in the background and the engine counts, reports and hands back any focus an action steals ([docs/focus.md](docs/focus.md)). The one thing it refuses to do is move the pointer or press `cmd` shortcuts in an app that is not in front: see [Limits](#limits).
 - **Small and fast.** 4 ms to start, a 7 MB binary, and a tool list of about 47 KB for 55 tools (see the numbers below).
 - **Drop-in for the old server.** `deskhand mcp --compat` offers all 56 tools of the earlier Swift `deskhand-mcp`, with the same names and arguments, run through this engine's gates.
+
+<p align="center"><img src="docs/assets/gates.svg" alt="Six checks an action passes: allow and deny lists, the stop key, the risky-label gate, the taint guard, budgets and a person's approval. A request on a Delete button is stopped with risky_blocked." width="100%"></p>
 
 ## Install and try it (macOS)
 
@@ -71,6 +75,8 @@ Around the tools: a **daemon** with sessions, leases and the audit log; **approv
 
 One machine (Apple silicon, macOS 27), 21 December 2026, measured against Munim Computer Use 0.20.1 (the signed release, checksum verified). Method, raw files and what was not measured are in [docs/benchmark.md](docs/benchmark.md).
 
+<p align="center"><img src="docs/assets/compare.svg" alt="Bar charts, deskhand against Munim 0.20.1. Start to initialize: 4.2 ms against 136 ms. Tool list size: 46.6 KB against 106.7 KB. Tools advertised: 55 against 60." width="100%"></p>
+
 | | deskhand (native) | deskhand `--compat` | Munim 0.20.1 |
 | --- | --- | --- | --- |
 | Tools | 55 | 56 | 60 |
@@ -103,6 +109,8 @@ Live task check on TextEdit and Calculator, 24 tasks scored by an outside oracle
 - **Not measured:** task success with a model in the loop, a real tokenizer, apps other than Finder, TextEdit and Calculator, Windows and Linux timings, and the browser tools against a real signed-in browser.
 
 ## Layout
+
+<p align="center"><img src="docs/assets/architecture.svg" alt="MCP clients, SDKs and the CLI reach the mcp server or the daemon; both run the same engine, which calls the macOS, Linux, Windows or browser backend." width="100%"></p>
 
 | Crate | Role |
 | --- | --- |

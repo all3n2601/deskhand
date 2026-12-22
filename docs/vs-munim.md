@@ -4,6 +4,8 @@ Written 21 December 2026 against **Munim Computer Use 0.20.1** (released 19 Dece
 
 Sources: Munim's own README and release for what it claims; our own measurements for everything marked *measured*. Where a claim about Munim is "not described", that means its README does not mention it, not that it is absent.
 
+<p align="center"><img src="assets/compare.svg" alt="deskhand against Munim 0.20.1: start-up 4.2 ms against 136 ms, tool list 46.6 KB against 106.7 KB, 55 tools against 60." width="100%"></p>
+
 ## The short version
 
 **Munim is the more complete and more mature product today.** It has signed, notarized releases and an npm launcher; it is used on macOS, Windows and Linux; it can click, hover, scroll and type into an app that is behind another window; it draws an agent pointer; it has 60 tools, including network, console, downloads, JavaScript evaluation, a scripting tool, recording, speech and a live screen capture.
