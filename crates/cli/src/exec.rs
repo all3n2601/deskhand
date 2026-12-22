@@ -4,6 +4,17 @@ use std::io::Write;
 
 /// The engine every in-process command and the daemon use, with the flags applied.
 pub fn engine_for<P: deskhand_core::Platform>(platform: P, cli: &Cli) -> Engine<P> {
+    let engine = engine_without_sign(platform, cli);
+    #[cfg(target_os = "macos")]
+    if cli.shows_indicator() {
+        // the pill: a helper process draws it, and is started at the first call about an app
+        let sign = deskhand_platform_macos::indicator::Indicator::new();
+        return engine.with_activity(Box::new(move |a| sign.report(a)));
+    }
+    engine
+}
+
+fn engine_without_sign<P: deskhand_core::Platform>(platform: P, cli: &Cli) -> Engine<P> {
     Engine::new(platform, policy_for(cli)).with_self_heal(cli.heals())
         .with_focus_settle(std::time::Duration::from_millis(cli.focus_settle_ms))
         .with_focus_restore(cli.restores())
