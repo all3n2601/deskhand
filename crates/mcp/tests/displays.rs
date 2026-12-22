@@ -1,7 +1,7 @@
-//! `list_displays` under its old name: it reaches the engine as a read of the machine (no app), whatever the app policy, and each way the
+//! `list_displays`: it reaches the engine as a read of the machine (no app), whatever the app policy, and each way the
 //! platform can fail is said in its own words.
 use deskhand_core::{Action, CapResult, Capability, Engine, ErrorCode, Node, Outcome, Platform, Policy};
-use deskhand_mcp::{handle, Compat, Local};
+use deskhand_mcp::{handle, Local};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -17,9 +17,9 @@ impl Platform for Desk {
     }
 }
 
-fn rig(fail: Option<ErrorCode>, policy: Policy) -> (Compat<Local<Desk>>, Rc<RefCell<Vec<Capability>>>) {
+fn rig(fail: Option<ErrorCode>, policy: Policy) -> (Local<Desk>, Rc<RefCell<Vec<Capability>>>) {
     let seen = Rc::new(RefCell::new(vec![]));
-    (Compat::new(Local(Engine::new(Desk { seen: seen.clone(), fail }, policy))), seen)
+    (Local(Engine::new(Desk { seen: seen.clone(), fail }, policy)), seen)
 }
 fn call(b: &mut impl deskhand_mcp::Backend, name: &str, args: Value) -> (bool, String) {
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}});
@@ -46,12 +46,13 @@ fn each_way_the_platform_can_fail_is_said_plainly() {
 }
 
 #[test]
-fn it_is_listed_with_the_old_schema_and_is_read_only() {
+fn it_is_listed_read_only_with_this_schema() {
     let (mut b, _) = rig(None, Policy::deny(vec![]));
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
     let r: Value = serde_json::from_str(&handle(&mut b, &req.to_string()).unwrap()).unwrap();
     let t = r["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "list_displays").expect("listed");
     assert_eq!(t["inputSchema"]["properties"], json!({}));
     assert_eq!(t["annotations"]["readOnlyHint"], true);
-    assert!(t["description"].as_str().unwrap().contains("not provided"), "it says screenshot(display) is still not offered");
+    assert_eq!(t["annotations"]["openWorldHint"], false);
+    assert!(t["description"].as_str().unwrap().contains("screenshot"), "it says a screenshot is of one app's window, not a display");
 }

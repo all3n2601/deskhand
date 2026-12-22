@@ -17,14 +17,13 @@
 //! - `wait` sleeps (at most 30 s) inside the server.
 use crate::backend::Backend;
 use crate::tools::{self, ToolResult};
-use deskhand_core::{CapResult, Capability, ErrorCode};
+use deskhand_core::{CapResult, Capability};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
 mod credentials;
 mod forms;
 mod media;
-mod picker;
 
 /// What the server says about itself in this mode.
 pub const INSTRUCTIONS: &str = "deskhand lets you read and operate native desktop apps through their accessibility tree. \
@@ -238,17 +237,6 @@ pub fn list() -> Value {
     Value::Array(tools)
 }
 
-/// `list_displays`: the attached displays (a read of the machine: no app, nothing captured).
-fn displays<B: Backend>(b: &mut B) -> ToolResult {
-    match b.capability(&Capability::ListDisplays) {
-        Ok(CapResult::Text { text }) => ToolResult::ok(text),
-        Ok(_) => ToolResult::err("error: unsupported: unexpected answer".into()),
-        Err(ErrorCode::Unsupported) => ToolResult::err("error: unsupported: listing displays is only done on macOS so far".into()),
-        Err(ErrorCode::Unavailable) => ToolResult::err("error: unavailable: the system did not list the displays".into()),
-        Err(c) => ToolResult::err(tools::explain_with(c, None, None)),
-    }
-}
-
 /// An element click: the accessibility press. An element with no press action (a text field or area, the usual thing to click) is given
 /// keyboard focus instead, which is what such a click is for; the old server clicked its centre with the pointer. Nothing is clicked with a
 /// pointer here, so the answer says what happened, and any other refusal is the press's own.
@@ -387,9 +375,15 @@ fn run<B: Backend>(b: &mut B, st: &mut CompatState, name: &str, a: &Value, depth
             let r = media::control(b, &app, a);
             adopt(st, &app, r)
         }
-        "list_displays" => displays(b),
-        "file_picker_state" => picker::state(b, st, a),
-        "file_picker_choose" => picker::choose(b, st, a),
+        "list_displays" => native(b, "list_displays", json!({})),
+        "file_picker_state" | "file_picker_choose" => {
+            let app = match app_of(st, a) { Ok(x) => x, Err(e) => return e };
+            let mut args = json!({"app": app});
+            for k in ["window", "picker_id", "action", "path", "timeout_seconds"] {
+                if let Some(v) = a.get(k) { args[k] = v.clone(); }
+            }
+            native(b, name, args)
+        }
         "open_app" => {
             let Some(app) = str_arg(a, "app") else { return bad("give an app") };
             // native `launch_app` waits for the window itself (`wait_for_window_ms`, capped at 30 s) and says whether one appeared

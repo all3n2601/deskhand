@@ -376,6 +376,9 @@ pub fn list() -> Value {
     // ---- zoom and quit_app (see app_tools.rs) ----
     tools.as_array_mut().unwrap().extend(crate::app_tools::list().as_array().unwrap().iter().cloned());
     // ---- end zoom and quit_app ----
+    // ---- list_displays and the file picker tools (see desktop_tools.rs) ----
+    tools.as_array_mut().unwrap().extend(crate::desktop_tools::list().as_array().unwrap().iter().cloned());
+    // ---- end list_displays and the file picker tools ----
     tools
 }
 
@@ -1156,6 +1159,7 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
         n if crate::browser_tools::NAMES.contains(&n) => return crate::browser_tools::call(b, n, arguments), // wave2/browser
         n if crate::window_tools::NAMES.contains(&n) => return crate::window_tools::call(b, n, arguments), // wave3/windows
         n if crate::app_tools::NAMES.contains(&n) => return crate::app_tools::call(b, n, arguments), // zoom and quit_app
+        n if crate::desktop_tools::NAMES.contains(&n) => return crate::desktop_tools::call(b, n, arguments), // list_displays, file pickers
         "run_steps" => run_steps(b, arguments),
         "wait_for" => conditions::wait_for(b, arguments),
         "element_at" => {

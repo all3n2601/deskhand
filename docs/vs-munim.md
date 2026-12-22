@@ -49,7 +49,7 @@ The read and write timings in [benchmark.md](benchmark.md) were taken against Mu
 | OCR when the tree is empty | ✅ Apple Vision (macOS) | ✅ Apple Vision, Windows OCR |
 | Screenshot of a window | ✅ one app's window, never a whole display | ✅ window or display |
 | Display capture, live capture | ❌ (a blocked app can never appear in a picture) | ✅ live capture, about 1 ms a frame on macOS |
-| `zoom`, `list_windows`, `list_displays` | ✅ (`list_displays` only under `--compat`) | ✅ |
+| `zoom`, `list_windows`, `list_displays` | ✅ | ✅ |
 | Wait for a condition | ✅ `wait_for`, `settle`, `expect` | ✅ `wait_for` |
 
 ### Acting

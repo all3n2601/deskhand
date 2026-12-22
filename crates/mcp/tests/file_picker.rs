@@ -1,7 +1,7 @@
-//! `file_picker_state` and `file_picker_choose` under their old names: what reaches the engine, what the model is told about each way a
+//! `file_picker_state` and `file_picker_choose`: what reaches the engine, what the model is told about each way a
 //! panel can refuse, and that no file can go unless the platform's file policy says so.
 use deskhand_core::{Action, CapResult, Capability, Engine, ErrorCode, Node, Outcome, Platform, Policy};
-use deskhand_mcp::{handle, Compat, Local};
+use deskhand_mcp::{handle, Local};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -22,9 +22,9 @@ impl Platform for Desk {
     fn judge_file(&self, path: &str) -> Result<String, ErrorCode> { match self.allowed { Some(d) if path.starts_with(d) => Ok(path.to_string()), _ => Err(ErrorCode::PolicyBlocked) } }
 }
 
-fn rig(fail: Option<ErrorCode>, allowed: Option<&'static str>) -> (Compat<Local<Desk>>, Rc<RefCell<Vec<Capability>>>) {
+fn rig(fail: Option<ErrorCode>, allowed: Option<&'static str>) -> (Local<Desk>, Rc<RefCell<Vec<Capability>>>) {
     let seen = Rc::new(RefCell::new(vec![]));
-    (Compat::new(Local(Engine::new(Desk { seen: seen.clone(), fail, allowed }, Policy::deny(vec![])))), seen)
+    (Local(Engine::new(Desk { seen: seen.clone(), fail, allowed }, Policy::deny(vec![]))), seen)
 }
 fn call(b: &mut impl deskhand_mcp::Backend, name: &str, args: Value) -> (bool, String) {
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}});
@@ -87,7 +87,7 @@ fn each_way_a_panel_can_refuse_says_what_to_do_in_the_pickers_own_terms() {
 }
 
 #[test]
-fn the_old_names_are_listed_with_their_schema() {
+fn it_is_listed_read_only_with_this_schema() {
     let (mut b, _) = rig(None, None);
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
     let r: Value = serde_json::from_str(&handle(&mut b, &req.to_string()).unwrap()).unwrap();
@@ -95,14 +95,45 @@ fn the_old_names_are_listed_with_their_schema() {
     let choose = tools.iter().find(|t| t["name"] == "file_picker_choose").expect("listed");
     assert_eq!(choose["inputSchema"]["required"], json!(["app", "picker_id"]));
     assert_eq!(choose["annotations"]["destructiveHint"], true);
-    assert!(tools.iter().any(|t| t["name"] == "file_picker_state" && t["annotations"]["readOnlyHint"] == true));
+    assert_eq!(choose["annotations"]["readOnlyHint"], false);
+    let state = tools.iter().find(|t| t["name"] == "file_picker_state").expect("listed");
+    assert_eq!(state["inputSchema"]["required"], json!(["app"]));
+    assert_eq!(state["annotations"]["readOnlyHint"], true);
 }
 
 #[test]
-fn no_panel_at_all_is_a_not_found_as_the_old_server_said_it_and_not_an_empty_list() {
+fn no_panel_at_all_is_a_not_found_and_not_an_empty_list() {
     let (mut b, _) = rig(None, None);
     let (err, text) = call(&mut b, "file_picker_state", json!({"app": "Empty"}));
     assert!(err && text.starts_with("error: not_found:") && text.contains("no accessible native Open panel"), "{text}");
     let (err, text) = call(&mut b, "file_picker_state", json!({"app": "Chrome"}));
     assert!(!err && text.contains("picker_id=abc"), "{text}");
+}
+
+#[test]
+fn choosing_a_file_with_no_upload_dirs_is_policy_blocked() {
+    // the default: the platform allows no folder, so no file can be handed over, and the engine is never asked to choose
+    let (mut b, seen) = rig(None, None);
+    let (err, text) = call(&mut b, "file_picker_choose", json!({"app": "Chrome", "picker_id": "abc", "path": "/Users/me/cv.pdf"}));
+    assert!(err && text.starts_with("error: policy_blocked:") && text.contains("--upload-dirs"), "{text}");
+    assert!(seen.borrow().is_empty(), "nothing reached the platform: {:?}", seen.borrow());
+    // naming no app is a bad call, not a guess at the last one
+    let (err, text) = call(&mut b, "file_picker_state", json!({}));
+    assert!(err && text.contains("invalid_input") && text.contains("app"), "{text}");
+}
+
+#[test]
+fn compat_mode_hands_the_same_calls_to_these_tools() {
+    // `--compat` (until it goes) names the app by memory and then runs the very same code: the same engine requests and refusals
+    let seen = Rc::new(RefCell::new(vec![]));
+    let mut b = deskhand_mcp::Compat::new(Local(Engine::new(Desk { seen: seen.clone(), fail: None, allowed: Some("/srv/up") }, Policy::deny(vec![]))));
+    let (err, text) = call(&mut b, "file_picker_state", json!({"app": "Chrome", "window": 2}));
+    assert!(!err && text.contains("picker_id=abc"), "{text}");
+    let (err, text) = call(&mut b, "file_picker_choose", json!({"app": "Chrome", "picker_id": "abc", "path": "/srv/up/cv.pdf"}));
+    assert!(!err && text.starts_with("picker_completed"), "{text}");
+    let (err, text) = call(&mut b, "file_picker_choose", json!({"app": "Chrome", "picker_id": "abc", "path": "/etc/passwd"}));
+    assert!(err && text.contains("policy_blocked"), "{text}");
+    assert_eq!(seen.borrow()[0], Capability::FilePickerState { app: "Chrome".into(), window: Some(2) });
+    assert_eq!(seen.borrow()[1], Capability::FilePickerChoose { app: "Chrome".into(), picker_id: "abc".into(), path: Some("/srv/up/cv.pdf".into()), timeout_ms: 5000 });
+    assert_eq!(seen.borrow().len(), 2, "the refused file never reached the platform's panel");
 }
