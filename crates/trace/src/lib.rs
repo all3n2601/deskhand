@@ -143,13 +143,18 @@ pub struct Trace {
 }
 
 /// Replace the text in a JSON value that came from or went into an app: `value`, `before`, `after`
-/// and `text` strings become `<redacted: N chars>`, and a `url` keeps only its scheme and host.
+/// and `text` strings become `<redacted: N chars>`, a `url` keeps only its scheme and host, and a frame's `path` and a
+/// page's `page` (an address with its path) become `<redacted: path>`.
 fn redact_json(v: &mut Value) {
     match v {
         Value::Object(o) => {
             for (k, x) in o.iter_mut() {
                 if matches!(k.as_str(), "value" | "before" | "after" | "text") {
                     if let Value::String(s) = x { *x = Value::String(format!("<redacted: {} chars>", s.chars().count())); continue; }
+                }
+                // a frames result: the path of a frame, and the page's own address with its path
+                if matches!(k.as_str(), "path" | "page") {
+                    if let Value::String(_) = x { *x = Value::String("<redacted: path>".into()); continue; }
                 }
                 // a browser result's address (a tab, a form): where it points, not the path or query
                 if k == "url" {
@@ -171,6 +176,10 @@ fn redact_browser(op: &mut deskhand_core::BrowserOp) {
         BrowserOp::HandleDialog { prompt_text: Some(t), .. } => *t = format!("<redacted: {} chars>", t.chars().count()),
         BrowserOp::OpenTab { url } | BrowserOp::Navigate { url, .. } => *url = format!("{} <redacted: path>", deskhand_core::origin_for_log(url)),
         BrowserOp::ReadText { query: Some(q), .. } => *q = format!("<redacted: {} chars>", q.chars().count()),
+        // local file paths name the person's files and folders; the count of files is all that stays
+        BrowserOp::UploadFile { paths, .. } => paths.iter_mut().for_each(|p| *p = "<redacted: path>".into()),
+        // the reason is the model's words to the person, and may name the account or the task
+        BrowserOp::RequestCredentials { reason: Some(r), .. } => *r = format!("<redacted: {} chars>", r.chars().count()),
         _ => {}
     }
 }
@@ -281,6 +290,18 @@ impl<A: Api> Recorder<A> {
 
     pub fn into_trace(self, header: Header) -> Trace { Trace { header, steps: self.steps } }
 
+    /// The step for an action and what it got. A refused or failed action never put its text anywhere (a password or card
+    /// field refuses it, for one), so the text is not kept: a trace must not hold what the model tried to type and was stopped
+    /// from typing. Same rule as the live recorder, with one exception: `verify_failed` means the action ran and the app took
+    /// the text but did not read it back as asked, so the text is what made the result and a replay needs it.
+    fn act_op(app: &str, action: &Action, result: Result<(), ErrorCode>) -> Op {
+        let mut a = TraceAction::from(action);
+        if matches!(result, Err(e) if e != ErrorCode::VerifyFailed) {
+            if let TraceAction::AppendText { text, .. } | TraceAction::SetValue { text, .. } | TraceAction::TypeText { text } = &mut a { text.clear(); }
+        }
+        Op::Act { app: app.into(), action: a }
+    }
+
     fn push(&mut self, op: Op, result: Res) {
         let i = self.steps.len() as u64;
         self.steps.push(Step { i, t_ms: self.start.elapsed().as_millis() as u64, op, result });
@@ -296,7 +317,7 @@ impl<A: Api> Api for Recorder<A> {
 
     fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         let r = self.inner.act(app, action);
-        self.push(Op::Act { app: app.into(), action: action.into() }, to_res(&r));
+        self.push(Self::act_op(app, action, r.as_ref().map(drop).map_err(|e| *e)), to_res(&r));
         r
     }
 
@@ -304,7 +325,7 @@ impl<A: Api> Api for Recorder<A> {
     fn act_settled(&mut self, app: &str, action: &Action, cfg: &deskhand_core::SettleConfig) -> Result<(Outcome, deskhand_core::SettleReport), ErrorCode> {
         let r = self.inner.act_settled(app, action, cfg);
         let plain = r.as_ref().map(|(o, _)| o.clone()).map_err(|e| *e);
-        self.push(Op::Act { app: app.into(), action: action.into() }, to_res(&plain));
+        self.push(Self::act_op(app, action, plain.as_ref().map(drop).map_err(|e| *e)), to_res(&plain));
         r
     }
 
@@ -398,6 +419,21 @@ mod tests {
         assert_eq!(r.steps.len(), t.steps.len());
         assert!(out.contains("AXTextArea") && out.contains("\"op\":\"act\""), "roles and operations stay");
         assert_eq!(t.to_jsonl(), text, "the original is untouched");
+    }
+
+    #[test]
+    fn the_text_of_a_refused_step_is_not_kept_and_the_text_of_one_that_landed_is() {
+        let mut r = Recorder::new(engine());
+        r.tree("TextEdit").unwrap();
+        // an element that is not there refuses, whatever the text
+        let refused = r.act("TextEdit", &Action::AppendText(ElementId("8.8".into()), "4111111111111111".into()));
+        assert!(refused.is_err(), "{refused:?}");
+        let bad_id = r.act("TextEdit", &Action::SetValue(ElementId("9.9".into()), "4111222233334444".into()));
+        assert!(bad_id.is_err());
+        r.act("TextEdit", &Action::AppendText(ElementId("0.1".into()), "landed-text".into())).unwrap();
+        let text = r.into_trace(Header::new("fake", Some("default"), 0)).to_jsonl();
+        assert!(!text.contains("4111111111111111") && !text.contains("4111222233334444"), "{text}");
+        assert!(text.contains("landed-text"), "what landed is kept, it is what a replay does: {text}");
     }
 
     #[test]
@@ -520,6 +556,42 @@ mod tests {
         let red = browser_session().redacted().to_jsonl();
         assert!(!red.contains("private") && !red.contains("token") && !red.contains("my answer"), "{red}");
         assert!(red.contains("https://a.test <redacted: path>") && red.contains("<redacted: 9 chars>"), "{red}");
+    }
+
+    #[test]
+    fn a_redacted_trace_drops_upload_paths_credential_reasons_and_frame_addresses() {
+        use deskhand_core::{BrowserOp, CapResult, Capability, FrameInfo};
+        struct B;
+        impl deskhand_core::Platform for B {
+            fn tree(&self, app: &str) -> Result<Node, ErrorCode> { Ok(Node::new("", "AXApplication").with_title(app)) }
+            fn act(&self, _: &str, _: &Action) -> Result<Outcome, ErrorCode> { Err(ErrorCode::Unsupported) }
+            fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
+                let Capability::Browser { op, .. } = req else { return Err(ErrorCode::Unsupported) };
+                match op {
+                    BrowserOp::Frames => Ok(CapResult::Frames {
+                        page: "https://page.test/account/secretpage".into(),
+                        frames: vec![FrameInfo { id: None, title: "T".into(), origin: "https://f.test".into(), path: "/frames/secretframe".into(), supported: false, reason: None }],
+                        more: false,
+                    }),
+                    _ => Ok(CapResult::Done { summary: "ok".into(), verified: false }),
+                }
+            }
+        }
+        let mut r = Recorder::new(Engine::new(B, Policy::deny(vec![])));
+        let b = |op| Capability::Browser { app: "Chrome".into(), op };
+        let _ = r.capability(&b(BrowserOp::UploadFile { id: "0.1".into(), paths: vec!["/Users/someone/Documents/tax-return.pdf".into()] }));
+        let _ = r.capability(&b(BrowserOp::RequestCredentials { fields: vec![], reason: Some("log in to acme-payroll as jdoe".into()), timeout_s: None }));
+        let _ = r.capability(&b(BrowserOp::Frames));
+        let t = r.into_trace(Header::new("fake", None, 0));
+        let original = t.to_jsonl();
+        for needle in ["tax-return", "/Users/someone", "acme-payroll", "jdoe", "secretpage", "secretframe"] {
+            assert!(original.contains(needle), "the recording has {needle}: {original}");
+        }
+        let red = t.redacted().to_jsonl();
+        for needle in ["tax-return", "/Users/someone", "acme-payroll", "jdoe", "secretpage", "secretframe", "/account", "/frames"] {
+            assert!(!red.contains(needle), "{needle} leaked: {red}");
+        }
+        assert!(red.contains("f.test"), "the frame's host is not a path: {red}");
     }
 
     #[test]
