@@ -38,7 +38,7 @@ pub fn list() -> Value {
         {
             "name": "press",
             "title": "Press a control",
-            "description": "Press (click) the element with this id. The effect is not read back: check with read_tree or return_state.",
+            "description": "Press (click) the element with this id. An element with no press action (a text field) is given keyboard focus instead, and the answer says so. The effect is not read back: check with read_tree or return_state.",
             "inputSchema": {"type": "object", "properties": {"app": app(), "id": id(),
                 "return_state": return_state(), "state_mode": state_mode(), "expect": expect(), "settle_ms": settle_ms(), "dry_run": dry_run()}, "required": ["app", "id"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": true, "openWorldHint": false}
@@ -1291,7 +1291,17 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
         "press" => {
             let a: PressArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
             let after = match After::new(a.return_state, a.state_mode.as_deref(), a.settle_ms, &a.expect, conditions::target_spec(Some(&a.id), None, None)) { Ok(x) => x, Err(e) => return Some(e) };
-            run_or_plan(b, &a.app, Action::Click(ElementId(a.id)), &after, a.dry_run == Some(true))
+            let dry = a.dry_run == Some(true);
+            let pressed = run_or_plan(b, &a.app, Action::Click(ElementId(a.id)), &after, dry);
+            // An element with no press action (a text field or area, the usual thing to press) is given keyboard focus instead, which is what
+            // pressing a field is for. Only `unsupported` falls back: any other refusal (risky_blocked, policy_blocked, stopped, ...) is final.
+            if dry || !(pressed.is_error && pressed.text.starts_with("error: unsupported:")) { return Some(pressed); }
+            let mut again = arguments.clone();
+            again["verb"] = json!("focus");
+            match call(b, "perform", &again) {
+                Some(focused) if !focused.is_error => ToolResult::ok(format!("{} (this element has no press action, so it was given keyboard focus, which is what clicking a field is for; nothing was clicked with a pointer: click_at, with the app in front, does a real click)", focused.text.trim_end())),
+                _ => pressed,
+            }
         }
         "append_text" | "set_value" => {
             let a: AppendArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
