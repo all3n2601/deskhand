@@ -9,7 +9,11 @@ use std::rc::Rc;
 
 /// How the page answers a fill of one field.
 #[derive(Clone, Copy, PartialEq)]
-enum Page { Keeps, Reverts, Refuses, Gone, Dialog, Moves }
+enum Page { Keeps, Reverts, Refuses, Gone, Dialog, Moves, TimesOut,
+    /// Kept, and then the page drops its fourth field (Phone): every field after it moves up one position.
+    Shifts,
+    /// The page turns the field into a password box before the value lands, and the fill refuses it as a secret.
+    BecomesSecret }
 
 #[derive(Default)]
 struct State {
@@ -24,7 +28,14 @@ struct State {
     stop_after: Option<usize>,
     /// The page does not answer a read (a dialog is open).
     mute: bool,
+    /// Filling the first field clears the second, as a page's script does (a country that resets the postcode).
+    clears: HashMap<String, String>,
+    /// How many times the form was read.
+    reads: usize,
 }
+
+/// The fields with their positions numbered again in order, as a page's are after one is added or removed.
+fn renumber(fields: &mut [FormField]) { for (i, f) in fields.iter_mut().enumerate() { f.id = format!("0.{i}"); } }
 
 struct Browser(Rc<RefCell<State>>);
 
@@ -53,18 +64,34 @@ impl Platform for Browser {
             Page::Dialog => { s.mute = true; return Err(ErrorCode::Conflict); }
             Page::Moves => { s.url = "https://a.test/next".into(); return Err(ErrorCode::NotFound); }
             Page::Reverts => return Err(ErrorCode::VerifyFailed),
-            Page::Keeps => {}
+            Page::TimesOut => return Err(ErrorCode::Timeout),
+            Page::BecomesSecret => {
+                let f = s.fields.iter_mut().find(|f| f.id == id.0).unwrap();
+                (f.kind, f.secret, f.value, f.unsupported) = ("password".into(), true, None, Some("secret: ask the person to enter it".into()));
+                return Err(ErrorCode::Unsupported);
+            }
+            Page::Keeps | Page::Shifts => {}
+        }
+        if let Some(other) = s.clears.get(&id.0).cloned() {
+            if let Some(o) = s.fields.iter_mut().find(|f| f.id == other) { o.value = Some(String::new()); }
         }
         let f = s.fields.iter_mut().find(|f| f.id == id.0).expect("a fill of a field the page has");
         match f.kind.as_str() {
             "checkbox" => f.checked = Some(value == "true"),
             "radio" => {
-                let g = f.group.clone();
+                let (g, form) = (f.group.clone(), f.form.clone());
                 let me = f.id.clone();
-                for x in s.fields.iter_mut().filter(|x| x.kind == "radio" && x.group == g) { x.checked = Some(x.id == me); }
+                for x in s.fields.iter_mut().filter(|x| x.kind == "radio" && x.group == g && x.form == form) { x.checked = Some(x.id == me); }
+            }
+            // a select chooses its options, as a page does: by label or value; the list's value is the chosen labels
+            "select" => {
+                let want: Vec<String> = if f.multiple { serde_json::from_str(value).unwrap() } else { vec![value.clone()] };
+                for o in f.options.iter_mut() { o.selected = want.iter().any(|w| *w == o.label || *w == o.value); }
+                f.value = Some(f.options.iter().filter(|o| o.selected).map(|o| o.label.clone()).collect::<Vec<_>>().join(", "));
             }
             _ => f.value = Some(value.clone()),
         }
+        if page == Page::Shifts { s.fields.remove(3); renumber(&mut s.fields); }
         Ok(Outcome::new(format!("set {} ; verified", id.0), true))
     }
     fn take_user_stop(&self) -> bool {
@@ -73,7 +100,8 @@ impl Platform for Browser {
     }
     fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
         let Capability::Browser { op, .. } = req else { return Err(ErrorCode::Unsupported) };
-        let s = self.0.borrow();
+        let mut s = self.0.borrow_mut();
+        if matches!(op, BrowserOp::FormSnapshot) { s.reads += 1; }
         match op {
             BrowserOp::FormSnapshot if s.mute => Err(ErrorCode::Unavailable),
             BrowserOp::FormSnapshot => Ok(CapResult::Form { title: "Apply".into(), url: s.url.clone(), fields: s.fields.clone(), truncated: false, frames: 0, entered: vec![] }),
@@ -83,7 +111,7 @@ impl Platform for Browser {
 }
 
 fn blank() -> FormField {
-    FormField { id: String::new(), kind: String::new(), name: String::new(), value: None, checked: None, option: None, group: None, options: vec![], options_cut: None, multiple: false, required: false, invalid: false, validation: None, editable: true, secret: false, unsupported: None }
+    FormField { id: String::new(), kind: String::new(), name: String::new(), value: None, checked: None, option: None, group: None, form: None, options: vec![], options_cut: None, multiple: false, required: false, invalid: false, validation: None, editable: true, secret: false, unsupported: None }
 }
 fn text(id: &str, name: &str) -> FormField { FormField { id: id.into(), kind: "text".into(), name: name.into(), value: Some(String::new()), ..blank() } }
 fn opt(l: &str) -> FormOption { FormOption { value: l.to_lowercase(), label: l.into(), selected: false, disabled: false } }
@@ -320,4 +348,169 @@ fn a_single_fill_still_works_and_says_what_it_needs() {
     assert_eq!(s.borrow().sent.len(), 1);
     let (t, e) = call(&mut b, "browser_fill", json!({"app": "Chrome", "id": "0.0"}));
     assert!(e && t.contains("`entries`"), "{t}");
+}
+
+// ---- review fixes: every fill judged for approval, self-heal kept in step with the plan, no secret echoed, what is
+// reported kept is checked, one read after the run, radio groups per form, one voice when the run stops, the schema's shapes ----
+
+fn approve_single_fill(b: &mut Local<Browser>, id: &str, text: &str) {
+    let (t, e) = call(b, "browser_fill", json!({"app": "Chrome", "id": id, "text": text}));
+    assert!(e && t.contains("approval_required"), "{t}");
+    let at = t.find("ap-").unwrap_or_else(|| panic!("no approval id in {t}"));
+    let approval: String = t[at..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    b.0.decide_approval(&approval, true, "approver-1").unwrap();
+}
+
+#[test]
+fn an_approved_first_fill_does_not_let_the_rest_of_an_asking_batch_run() {
+    let s = Rc::new(RefCell::new(State { fields: form(), url: "https://a.test/apply".into(), ..State::default() }));
+    let mut b = Local(Engine::new(Browser(s.clone()), Policy::deny(vec![]).with_ask(AskRules { actions: vec!["set_value".into()], ..AskRules::default() })).with_approver(true));
+    // the person approved exactly the first fill of the batch; the second is not approved
+    approve_single_fill(&mut b, "0.0", "Ada");
+    let (t, e) = fill(&mut b, json!([{"id": "0.0", "value": "Ada"}, {"id": "0.1", "value": "Lovelace"}]));
+    assert!(e && t.contains("approve") && t.contains("one at a time") && t.contains("nothing was changed"), "{t}");
+    assert!(!t.contains("e1,") && t.contains("e2"), "the fill that asks is named, the approved one is not: {t}");
+    assert!(s.borrow().sent.is_empty(), "the approved fill ran before the batch was refused: {:?}", s.borrow().sent);
+    // and the approval is still there for the single fill it was given for
+    let (t, e) = call(&mut b, "browser_fill", json!({"app": "Chrome", "id": "0.0", "text": "Ada"}));
+    assert!(!e, "{t}");
+}
+
+#[test]
+fn an_id_that_self_heal_would_aim_at_another_element_than_the_field_judged_is_not_written() {
+    let (mut b, s) = backend_with(|e| e.with_self_heal(true));
+    let (list, e) = call(&mut b, "browser_form_snapshot", json!({"app": "Chrome"}));
+    assert!(!e, "{list}");
+    let name = |label: &str| list.lines().find(|l| l.contains(label)).unwrap().split(' ').next().unwrap().to_string();
+    let (first, letter) = (name("\"First name\""), name("\"Cover letter\""));
+    // the page drops Phone after the agent read it: Cover letter is now where Country was, and Country is a select that
+    // would take "Dear team" as an option label
+    { let mut st = s.borrow_mut(); st.fields.remove(3); renumber(&mut st.fields); }
+    let (t, e) = fill(&mut b, json!([{"id": first, "value": "Ada"}, {"id": letter.clone(), "value": "Dear team"}]));
+    assert!(e && t.starts_with("1 of 2 committed"), "{t}");
+    let line = t.lines().find(|l| l.starts_with(&letter)).unwrap_or_else(|| panic!("{t}"));
+    assert!(line.contains("not attempted") && line.contains("now names another element"), "{t}");
+    assert_eq!(s.borrow().sent, [("0.0".to_string(), "Ada".to_string())], "only the field whose id still names what was judged was written");
+}
+
+#[test]
+fn a_field_self_heal_follows_during_the_run_is_checked_where_it_went() {
+    let (mut b, s) = backend_with(|e| e.with_self_heal(true));
+    let (list, _) = call(&mut b, "browser_form_snapshot", json!({"app": "Chrome"}));
+    let name = |label: &str| list.lines().find(|l| l.contains(label)).unwrap().split(' ').next().unwrap().to_string();
+    // filling First name makes the page drop Phone: Cover letter moves up one while the batch runs
+    s.borrow_mut().on_fill.insert("0.0".into(), Page::Shifts);
+    let (t, e) = fill(&mut b, json!([{"id": name("\"First name\""), "value": "Ada"}, {"id": name("\"Cover letter\""), "value": "Dear team"}]));
+    assert!(!e, "{t}");
+    assert_eq!(t, "2 of 2 committed (each read back; nothing submitted)");
+    let st = s.borrow();
+    assert_eq!(st.fields.iter().find(|f| f.name == "Cover letter").unwrap().value.as_deref(), Some("Dear team"), "the value went to the field judged");
+    assert_eq!(st.fields.iter().find(|f| f.name == "Country").unwrap().value.as_deref(), Some("Choose"), "and not to what is at its old position");
+}
+
+#[test]
+fn a_value_for_a_field_that_became_a_secret_during_the_run_is_never_echoed() {
+    let (mut b, s) = backend();
+    s.borrow_mut().on_fill.insert("0.12".into(), Page::BecomesSecret);
+    let (t, e) = fill(&mut b, json!([{"id": "0.0", "value": "Ada"}, {"id": "0.12", "value": "hunter2-do-not-echo"}]));
+    assert!(e && t.starts_with("1 of 2 committed"), "{t}");
+    assert!(!t.contains("hunter2"), "a value meant for what is now a secret came back: {t}");
+    assert!(t.contains("wanted (not shown) found (not shown)"), "{t}");
+    // and with the run stopped right after, in the read that return_state appends
+    let (mut b, s) = backend();
+    s.borrow_mut().on_fill.insert("0.12".into(), Page::BecomesSecret);
+    s.borrow_mut().on_fill.insert("0.1".into(), Page::Gone);
+    let (t, _) = call(&mut b, "browser_fill", json!({"app": "Chrome", "entries": [{"id": "0.12", "value": "hunter2-do-not-echo"}, {"id": "0.1", "value": "L"}], "return_state": true}));
+    assert!(!t.contains("hunter2"), "{t}");
+}
+
+#[test]
+fn a_field_a_later_fill_cleared_is_reported_as_not_kept() {
+    let (mut b, s) = backend();
+    // choosing a country clears the city, as such pages do
+    s.borrow_mut().clears.insert("0.5".into(), "0.12".into());
+    let (t, e) = fill(&mut b, json!([{"id": "0.12", "value": "Paris"}, {"id": "0.5", "value": "France"}, {"id": "0.0", "value": "Ada"}]));
+    assert!(e, "{t}");
+    let lines: Vec<&str> = t.lines().collect();
+    assert_eq!(lines[0], "2 of 3 committed (nothing submitted); not committed:", "{t}");
+    assert!(lines[1].contains("\"City\"") && lines[1].contains("wanted \"Paris\"") && lines[1].contains("found \"\"") && lines[1].contains("changed it since"), "{t}");
+    assert_eq!(lines.len(), 2, "{t}");
+
+    // a run that stops lists as kept only what is still there
+    let (mut b, s) = backend();
+    s.borrow_mut().clears.insert("0.1".into(), "0.0".into());
+    s.borrow_mut().on_fill.insert("0.2".into(), Page::Gone);
+    let (t, _) = fill(&mut b, json!([{"id": "0.0", "value": "Ada"}, {"id": "0.1", "value": "L"}, {"id": "0.2", "value": "a@b.test"}, {"id": "0.12", "value": "Paris"}]));
+    let kept = t.lines().find(|l| l.starts_with("kept")).unwrap_or_else(|| panic!("{t}"));
+    assert!(kept.ends_with(": e2"), "only Last name is still there: {t}");
+    assert!(t.starts_with("1 of 4 committed"), "{t}");
+
+    // a page that moved away: nothing is claimed kept
+    let (mut b, s) = backend();
+    s.borrow_mut().on_fill.insert("0.1".into(), Page::Moves);
+    let (t, _) = fill(&mut b, json!([{"id": "0.0", "value": "Ada"}, {"id": "0.1", "value": "L"}, {"id": "0.12", "value": "Paris"}]));
+    assert!(!t.lines().any(|l| l.starts_with("kept")) && t.contains("filled before the stop, not checked since (the page moved): e1"), "{t}");
+}
+
+#[test]
+fn the_form_is_read_once_before_and_once_after_whatever_happens() {
+    for (on_fill, return_state) in [(None, false), (None, true), (Some(Page::Reverts), true), (Some(Page::Gone), false), (Some(Page::Gone), true), (Some(Page::Dialog), true), (Some(Page::Moves), true)] {
+        let (mut b, s) = backend();
+        if let Some(p) = on_fill { s.borrow_mut().on_fill.insert("0.1".into(), p); }
+        let (t, _) = call(&mut b, "browser_fill", json!({"app": "Chrome", "entries": [{"id": "0.0", "value": "Ada"}, {"id": "0.1", "value": "L"}, {"id": "0.12", "value": "Paris"}], "return_state": return_state}));
+        assert_eq!(s.borrow().reads, 2, "{:?} return_state {return_state}: {t}", on_fill.map(|_| ()));
+    }
+}
+
+#[test]
+fn radio_groups_of_the_same_name_in_two_forms_are_two_groups() {
+    let (mut b, s) = backend();
+    let radio = |id: &str, option: &str, form: &str| FormField { id: id.into(), kind: "radio".into(), name: option.into(), option: Some(option.into()), group: Some("plan".into()), form: Some(form.into()), checked: Some(false), ..blank() };
+    s.borrow_mut().fields = vec![radio("0.0", "Free", "f1"), radio("0.1", "Pro", "f1"), radio("0.2", "Free", "f2"), radio("0.3", "Pro", "f2")];
+    let (t, e) = fill(&mut b, json!([{"id": "0.0", "value": "Pro"}, {"id": "0.2", "value": "Free"}]));
+    assert!(!e, "{t}");
+    assert_eq!(t, "2 of 2 committed (each read back; nothing submitted)");
+    let checked: Vec<Option<bool>> = s.borrow().fields.iter().map(|f| f.checked).collect();
+    assert_eq!(checked, [Some(false), Some(true), Some(true), Some(false)]);
+    // within one form a group is still chosen in once
+    let (t, e) = fill(&mut b, json!([{"id": "0.0", "value": true}, {"id": "0.1", "value": true}]));
+    assert!(e && t.contains("radio group another entry already chooses in"), "{t}");
+}
+
+#[test]
+fn a_stop_after_which_the_field_may_be_written_says_to_look_first_and_nothing_else() {
+    let (mut b, s) = backend();
+    s.borrow_mut().on_fill.insert("0.1".into(), Page::TimesOut);
+    let (t, e) = fill(&mut b, json!([{"id": "0.0", "value": "Ada"}, {"id": "0.1", "value": "L"}, {"id": "0.12", "value": "Paris"}]));
+    assert!(e, "{t}");
+    let stopped = t.lines().find(|l| l.starts_with("stopped at")).unwrap_or_else(|| panic!("{t}"));
+    assert!(stopped.contains("e2 may or may not have been written") && stopped.contains("check it with browser_form_snapshot before filling it again"), "{t}");
+    let lower = t.to_lowercase();
+    assert!(!lower.contains("try again") && !lower.contains("retry") && !lower.contains("repeat"), "one instruction, not two: {t}");
+}
+
+#[test]
+fn entries_take_the_shapes_the_tool_list_gives_and_no_others() {
+    let list: Value = serde_json::from_str(&handle(&mut backend().0, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string()).unwrap()).unwrap();
+    let tool = list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "browser_fill").unwrap().clone();
+    let item = &tool["inputSchema"]["properties"]["entries"]["items"];
+    assert_eq!(item["required"], json!(["id", "value"]));
+    assert_eq!(item["additionalProperties"], json!(false), "an entry with another key (such as `text`) is refused, so the list says so");
+    assert_eq!(item["properties"]["value"]["type"], json!(["string", "boolean", "array"]));
+    for (entries, why) in [
+        (json!([{"id": "0.0", "text": "Ada"}]), "text"),
+        (json!([{"id": "0.0", "value": 5}]), "not text, true/false or a list of texts"),
+        (json!([{"id": "0.0", "value": null}]), "not text, true/false or a list of texts"),
+        (json!([{"id": "0.6", "value": ["English", 3]}]), "not text, true/false or a list of texts"),
+    ] {
+        let (mut b, s) = backend();
+        let (t, e) = fill(&mut b, entries.clone());
+        assert!(e && t.contains("invalid_input") && t.contains(why) && t.contains("othing was changed"), "{entries}: {t}");
+        assert!(s.borrow().sent.is_empty());
+    }
+    // return_state is offered with entries only
+    let (mut b, s) = backend();
+    let (t, e) = call(&mut b, "browser_fill", json!({"app": "Chrome", "id": "0.0", "text": "Ada", "return_state": true}));
+    assert!(e && t.contains("`return_state` goes with `entries`"), "{t}");
+    assert!(s.borrow().sent.is_empty());
 }

@@ -69,9 +69,11 @@ setTimeout(() => { console.log("timed out after 4 minutes"); finish(1); }, 240_0
 
 // ---- the fixture ----
 const page = readFileSync(join(here, "batch-fill.html"), "utf8");
-server = http.createServer((req, res) => { res.setHeader("content-type", "text/html; charset=utf-8"); res.end(page); });
+const extra = readFileSync(join(here, "batch-fill-extra.html"), "utf8");
+server = http.createServer((req, res) => { res.setHeader("content-type", "text/html; charset=utf-8"); res.end(req.url.startsWith("/extra") ? extra : page); });
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const URL_FORM = `http://127.0.0.1:${server.address().port}/apply`;
+const URL_EXTRA = `http://127.0.0.1:${server.address().port}/extra`;
 
 // ---- extension, native host manifest (into the throwaway profile only), daemon ----
 const built = spawnSync("sh", [join(root, "extension/build.sh"), "chrome", extDir], { encoding: "utf8" });
@@ -102,9 +104,9 @@ await new Promise((r, j) => { cdpSocket.onopen = r; cdpSocket.onerror = j; });
 let cid = 0; const cdpWait = new Map();
 cdpSocket.onmessage = (m) => { const d = JSON.parse(m.data); if (d.id && cdpWait.has(d.id)) { cdpWait.get(d.id)(d); cdpWait.delete(d.id); } };
 const cdp = (method, params = {}, sessionId) => new Promise((r) => { const id = ++cid; cdpWait.set(id, r); cdpSocket.send(JSON.stringify({ id, method, params, sessionId })); });
-async function inPage(expression) {
+async function inPage(expression, url = URL_FORM) {
   const { result } = await cdp("Target.getTargets");
-  const t = result.targetInfos.find((x) => x.type === "page" && x.url.startsWith(URL_FORM));
+  const t = result.targetInfos.find((x) => x.type === "page" && x.url.startsWith(url));
   if (!t) throw new Error("the form page is not open");
   const { result: { sessionId } } = await cdp("Target.attachToTarget", { targetId: t.targetId, flatten: true });
   const r = await cdp("Runtime.evaluate", { expression, returnByValue: true }, sessionId);
@@ -195,6 +197,24 @@ for (const [label, key, kind] of PLAN) {
 const singleMeter = meter; meter = null;
 check("one call per field: the same two are refused", singleFailed === 2, String(singleFailed));
 expectPage(await pageState(), "single");
+
+// ---- the review's cases, on a second page (the measured form above is unchanged) ----
+const toExtra = await tool("browser_navigate", { url: URL_EXTRA });
+if (toExtra.error) { console.log("cannot open the second page:", toExtra.text); await finish(1); }
+for (let i = 0; i < 30; i++) { try { if (await inPage("document.readyState", URL_EXTRA) === "complete") break; } catch {} await delay(200); }
+const xlist = (await tool("browser_form_snapshot")).text;
+const access = xlist.split("\n").find((l) => l.includes('"Access"')) ?? "";
+check("a field only its masking says is a secret is listed as one, with no value", access.includes("[secret: value not shown]"), xlist);
+const xbatch = await tool("browser_fill", { entries: [
+  { id: idOf(xlist, "Nickname"), value: "Ada" }, { id: idOf(xlist, "Access"), value: "hunter2-live" }, { id: idOf(xlist, "Postcode"), value: "75001" },
+  { id: idOf(xlist, "Country"), value: "France" }, { id: idOf(xlist, "Free"), value: "Pro" }, { id: idOf(xlist, "Basic"), value: "Premium" },
+] });
+const xl = xbatch.text.split("\n");
+console.log("second page answer:\n  " + xl.join("\n  "));
+check("radio groups of the same name in two forms are filled as two groups; the secret is set aside; the postcode the country cleared is not kept", xl[0].startsWith("4 of 6 committed") && xl.length === 3 && xl.some((l) => l.includes('"Access"') && l.includes("not attempted: a secret")) && xl.some((l) => l.includes('"Postcode"') && l.includes("changed it since")), xbatch.text);
+check("a value meant for a secret is never echoed", !xbatch.text.includes("hunter2"), xbatch.text);
+const xs = JSON.parse(await inPage(`JSON.stringify({ nick: nick.value, access: access.value, pc: pc.value, ctry: ctry.value, aPro: document.getElementById("a-pro").checked, bPremium: document.getElementById("b-premium").checked, submitted: window.submitted })`, URL_EXTRA));
+check("the second page holds what the answer says", xs.nick === "Ada" && xs.access === "" && xs.pc === "" && xs.ctry === "France" && xs.aPro && xs.bPremium && !xs.submitted, JSON.stringify(xs));
 
 const row = (name, m) => `| ${name} | ${m.calls} | ${m.sent} | ${m.got} | ${m.sent + m.got} | ${m.ms} |`;
 console.log(`\n${version}, 16 fields (2 the page resets)\n| run | tool calls | bytes sent | bytes answered | total bytes | ms |\n| --- | --- | --- | --- | --- | --- |\n${row("browser_fill entries", batchMeter)}\n${row("a call per field", singleMeter)}`);

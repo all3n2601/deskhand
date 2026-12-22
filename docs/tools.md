@@ -855,7 +855,7 @@ Replace the value of a text field, text area, rich-text box or checkbox (`true` 
 | `return_state` | boolean | no | With entries: append the fields after |  |
 | `text` | string | no | The new value (at most 100000 characters) |  |
 
-Each element of `entries` is an object with `id` (string, required), `value` (string, boolean or array of string, required).
+Each element of `entries` is an object with `id` (string, required), `value` (string, boolean or array of string, required) and no other key.
 
 Annotations, in plain words:
 

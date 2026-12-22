@@ -345,6 +345,20 @@ check("a select lists its options and the chosen one", fld("Size")?.kind === "se
 check("a multiple select is listed with what is chosen and can be filled", fld("Multi")?.multiple === true && fld("Multi")?.unsupported === undefined && fld("Multi")?.value === (await evaluate("[...document.getElementById('multi').selectedOptions].map((o) => o.text).join(', ')")) && fld("Multi")?.options.filter((o) => o.selected).map((o) => o.label).join() === (await evaluate("[...document.getElementById('multi').selectedOptions].map((o) => o.text).join()")) && fld("Multi")?.options.find((o) => o.label === "w")?.disabled === true && fld("Multi")?.options.find((o) => o.label === "g")?.disabled === true, JSON.stringify(fld("Multi")));
 check("checkboxes carry their checked state as it is now", fld("I agree")?.checked === (await evaluate("document.getElementById('agree').checked")) && fld("Newsletter", "checkbox")?.checked === (await evaluate("document.getElementById('news').checked")));
 check("a radio carries its option, its group and checked", fld("Red")?.option === "Red" && fld("Red")?.group === "color" && fld("Red")?.checked === false && fld("Blue")?.checked === true);
+// what the fill refuses as a secret is listed as one and its value never read: a field masked with CSS and labelled plainly,
+// and one whose label says PIN (the fill's own judge, `secretLike`, not only the markup); a snapshot never reads it either
+await evaluate(`document.body.insertAdjacentHTML("beforeend", '<div id="likes"><input id="masked" aria-label="Access" value="MASKEDVALUE" style="-webkit-text-security: disc"><label for="pinny">Your PIN</label><input id="pinny" value="PINVALUE"><form id="ra"><input type="radio" name="tier" aria-label="Tier A1"><input type="radio" name="tier" aria-label="Tier A2"></form><form id="rb"><input type="radio" name="tier" aria-label="Tier B1"></form><input type="radio" name="tier" aria-label="Tier loose"></div>'); true`);
+{
+  const likes = (await run({ cmd: "form" })).ok;
+  const lf = (name) => likes.fields.find((f) => f.name === name);
+  check("a masked or PIN-labelled text field is listed as a secret, with no value", lf("Access")?.secret === true && lf("Access")?.value === undefined && lf("Your PIN")?.secret === true && lf("Your PIN")?.value === undefined && !JSON.stringify(likes).includes("MASKEDVALUE") && !JSON.stringify(likes).includes("PINVALUE"), JSON.stringify([lf("Access"), lf("Your PIN")]));
+  const sn = JSON.stringify((await run({ cmd: "snapshot" })).ok);
+  check("and a snapshot never reads its value", !sn.includes("MASKEDVALUE") && !sn.includes("PINVALUE"));
+  const [a1, a2, b1, loose] = ["Tier A1", "Tier A2", "Tier B1", "Tier loose"].map(lf);
+  check("a radio says which form its group is in: one key per form, another outside any form", !!a1?.form && a1.form === a2?.form && a1.form !== b1?.form && !!b1?.form && !!loose?.form && loose.form !== a1.form && loose.form !== b1.form && a1.group === "tier" && b1.group === "tier", JSON.stringify([a1, a2, b1, loose]));
+  check("the radios of one group share a key", fld("Red")?.form !== undefined && fld("Red")?.form === fld("Blue")?.form);
+}
+await evaluate(`document.getElementById("likes").remove(); true`);
 check("a read-only or disabled field is not editable", fld("Locked field")?.editable === false && fld("Off field")?.editable === false && fld("Full name")?.editable === undefined);
 check("a file input is listed, not filled, without a value", fld("Resume")?.kind === "file" && !!fld("Resume")?.unsupported && fld("Resume")?.value === undefined);
 check("a type the fill does not write is marked", fld("Start date")?.kind === "date" && /date/.test(fld("Start date")?.unsupported ?? ""));

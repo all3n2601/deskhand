@@ -1820,6 +1820,7 @@
         "entries": {
           "description": "Instead of id and text",
           "items": {
+            "additionalProperties": false,
             "properties": {
               "id": {
                 "type": "string"

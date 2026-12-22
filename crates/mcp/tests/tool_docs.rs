@@ -109,7 +109,11 @@ fn arguments(schema: &Value, out: &mut String) {
                 let e = enum_text(v);
                 format!("`{k}` ({}{}{})", type_text(v), if req { ", required" } else { "" }, if e.is_empty() { String::new() } else { format!(", one of {e}") })
             }).collect();
-            let extra = if item["additionalProperties"].as_bool() == Some(true) { "; other keys are that tool's own arguments" } else { "" };
+            let extra = match item["additionalProperties"].as_bool() {
+                Some(true) => "; other keys are that tool's own arguments",
+                Some(false) => " and no other key",
+                None => "",
+            };
             out.push_str(&format!("Each element of `{n}` is an object with {}{extra}.\n\n", parts.join(", ")));
         }
     }

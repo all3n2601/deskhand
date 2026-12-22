@@ -1,0 +1,24 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Account (deskhand batch-fill fixture, second page)</title></head>
+<body>
+  <!-- what the review of R6.9 asked for: a field only its masking says is a secret, a radio group of the same name in two
+       forms, and a select whose change clears a field filled before it -->
+  <form id="a" onsubmit="window.submitted = true; return false;">
+    <label for="nick">Nickname</label><input id="nick" type="text">
+    <label for="access">Access</label><input id="access" type="text" style="-webkit-text-security: disc">
+    <label for="pc">Postcode</label><input id="pc" type="text">
+    <label for="ctry">Country</label><select id="ctry"><option>Choose</option><option>France</option></select>
+    <fieldset><legend>Plan</legend>
+      <label><input type="radio" name="plan" id="a-free"> Free</label><label><input type="radio" name="plan" id="a-pro"> Pro</label>
+    </fieldset>
+  </form>
+  <form id="b" onsubmit="window.submitted = true; return false;">
+    <fieldset><legend>Team plan</legend>
+      <label><input type="radio" name="plan" id="b-basic"> Basic</label><label><input type="radio" name="plan" id="b-premium"> Premium</label>
+    </fieldset>
+  </form>
+  <script>
+    window.submitted = false;
+    document.getElementById("ctry").addEventListener("change", () => { document.getElementById("pc").value = ""; });
+  </script>
+</body></html>

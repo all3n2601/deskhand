@@ -57,6 +57,7 @@ fn field(v: &Value, tab_index: usize) -> Option<FormField> {
         checked,
         option: text(v, "option", 80),
         group: text(v, "group", 80),
+        form: text(v, "form", 20).filter(|t| !t.is_empty()),
         options,
         options_cut: v.get("options_cut").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()),
         multiple: flag(v, "multiple"),
@@ -161,6 +162,16 @@ mod tests {
         assert_eq!(f[0].name, "Name line");
         assert_eq!(f[0].value.as_ref().unwrap().chars().count(), 500);
         assert_eq!(f[0].validation.as_deref(), Some("bad!"));
+    }
+
+    #[test]
+    fn a_radio_keeps_the_form_its_group_is_in() {
+        let (f, _) = fields(&json!({"fields": [
+            {"id": "0", "kind": "radio", "name": "Pro", "option": "Pro", "group": "plan", "form": "f2"},
+            {"id": "1", "kind": "radio", "name": "Free", "option": "Free", "group": "plan", "form": ""},
+            {"id": "2", "kind": "radio", "name": "Odd", "option": "Odd", "group": "plan", "form": 7},
+        ]}), 0);
+        assert_eq!(f.iter().map(|x| x.form.as_deref()).collect::<Vec<_>>(), [Some("f2"), None, None]);
     }
 
     #[test]
