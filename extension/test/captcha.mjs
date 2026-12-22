@@ -173,6 +173,18 @@ await openFixture("generic-press-hold.html");
 txt = (await run({ cmd: "text" })).ok;
 check("near-empty press-and-hold wall with a control detected with low confidence", txt.challenges.length === 1 && txt.challenges[0].kind === "generic" && txt.challenges[0].confidence === "low", JSON.stringify(txt.challenges));
 
+// 10d. A widget in an OPEN shadow root is found (read-only); a closed root stays unsupported and is never reached into
+await openFixture("shadow-recaptcha.html");
+frm = (await run({ cmd: "form" })).ok;
+check("recaptcha in an open shadow root detected, closed root not reached", frm.challenges.length === 1 && frm.challenges[0].kind === "recaptcha_v2" && frm.challenges[0].visibility === "visible" && frm.challenges[0].confidence === "high", JSON.stringify(frm.challenges));
+const leftovers = await evaluate(`[document, ...[...document.querySelectorAll("*")].map((e) => e.shadowRoot).filter(Boolean)].some((r) => [...r.querySelectorAll("*")].some((e) => Object.keys(e).some((k) => k.startsWith("__dh"))))`);
+check("detection leaves no expando on the page's elements", leftovers === false, String(leftovers));
+
+// 10e. reCAPTCHA's own script served from gstatic.com is a loaded reCAPTCHA
+await evaluate(`document.body.innerHTML = '<p>Landing page</p>'; const g = document.createElement('script'); g.src = 'https://www.gstatic.com/recaptcha/releases/abc/recaptcha__en.js'; document.head.appendChild(g); true`);
+frm = (await run({ cmd: "form" })).ok;
+check("gstatic.com/recaptcha script reported as a loaded reCAPTCHA", frm.challenges.length === 1 && frm.challenges[0].kind === "recaptcha" && frm.challenges[0].visibility === "loaded", JSON.stringify(frm.challenges));
+
 // 11. Script-only invisible reCAPTCHA/Turnstile near a submit form (without badge or widget element) + no-form script
 await evaluate(`document.body.innerHTML = '<form id="f"><input type="text" aria-label="Name"><button type="submit">Send</button></form>'; const s = document.createElement('script'); s.src = 'https://www.google.com/recaptcha/api.js?render=6LcScriptOnly'; document.head.appendChild(s); true`);
 frm = (await run({ cmd: "form" })).ok;

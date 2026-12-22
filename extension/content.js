@@ -1007,8 +1007,22 @@
     return all;
   }
 
+  // the element a node is inside: its parent, or for the top of an open shadow root the element that hosts it
+  const parentOf = (p) => p.parentElement ?? p.parentNode?.host ?? null;
+
+  // The document and the OPEN shadow roots in it, nested ones too. A closed root cannot be read from a page script and is not:
+  // a challenge inside one is not detected (unsupported). Only read: nothing is attached, opened or changed.
+  function openRoots(doc) {
+    const roots = [doc];
+    for (let i = 0; i < roots.length; i++) {
+      const w = doc.createTreeWalker(roots[i], NodeFilter.SHOW_ELEMENT);
+      for (let n = w.nextNode(); n; n = w.nextNode()) if (n.shadowRoot) roots.push(n.shadowRoot);
+    }
+    return roots;
+  }
+
   function isHiddenDeep(el) {
-    for (let p = el; p && p.nodeType === Node.ELEMENT_NODE; p = p.parentElement) {
+    for (let p = el; p && p.nodeType === Node.ELEMENT_NODE; p = parentOf(p)) {
       if (isHidden(p)) return true;
     }
     return false;
@@ -1033,7 +1047,7 @@
   const familyOf = (kind) => kind.startsWith("recaptcha") ? "recaptcha" : kind;
 
   function nodeIdFor(el) {
-    for (let p = el; p && p !== p.ownerDocument?.body && p !== p.ownerDocument?.documentElement; p = p.parentElement) {
+    for (let p = el; p && p !== p.ownerDocument?.body && p !== p.ownerDocument?.documentElement; p = parentOf(p)) {
       const id = ids.get(p);
       if (id !== undefined) return id;
     }
@@ -1077,7 +1091,7 @@
     if (!u) return null;
     const host = u.hostname.toLowerCase();
     const path = u.pathname.toLowerCase();
-    if ((hostIs(host, "google.com") || hostIs(host, "recaptcha.net")) && path.includes("/recaptcha")) {
+    if ((hostIs(host, "google.com") || hostIs(host, "recaptcha.net") || hostIs(host, "gstatic.com")) && path.includes("/recaptcha")) {
       const render = (u.searchParams.get("render") || "").trim();
       const kind = (render && render.toLowerCase() !== "explicit") ? "recaptcha_v3" : "recaptcha";
       return { kind, visibility: "loaded", confidence: "high" };
@@ -1188,63 +1202,63 @@
       if (el) seenEls.add(el);
       items.push({ ...entry, _el: el ?? null });
     };
+    // markers are looked for in the document and in its open shadow roots
+    const roots = openRoots(doc);
+    const all = (sel) => (roots.length === 1 ? doc.querySelectorAll(sel) : roots.flatMap((r) => [...r.querySelectorAll(sel)]));
+    // the frame index a provider's wrapper takes from the frame inside it: kept here, never written on the page's elements
+    const wrapperFrame = new WeakMap();
 
     // 1. Cloudflare interstitial DOM markers
-    const cfNodes = doc.querySelectorAll("form#challenge-form, form[action*='__cf_chl_'], #challenge-stage, #challenge-running, #cf-challenge-running, .cf-browser-verification, #cf-please-wait");
+    const cfNodes = all("form#challenge-form, form[action*='__cf_chl_'], #challenge-stage, #challenge-running, #cf-challenge-running, .cf-browser-verification, #cf-please-wait");
     if (cfNodes.length > 0) {
       const el = cfNodes[0];
       add({ kind: "cloudflare_interstitial", visibility: "visible", confidence: "high", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: ownFrameIndex ?? null, at_submit: false }, el);
     }
 
     // 2. Provider frames inside this document
-    for (const ifr of doc.querySelectorAll("iframe,frame")) {
+    for (const ifr of all("iframe,frame")) {
       const ch = classifyFrameUrl(ifr, doc);
       if (!ch) continue;
       const fIdx = frameMap?.get(ifr) ?? ownFrameIndex ?? null;
       // if inside a known provider wrapper, let the wrapper merge the frame index rather than duplicating
       const wrapper = ifr.closest?.(".g-recaptcha, .grecaptcha-badge, .h-captcha, .cf-turnstile, #FunCaptcha, .funcaptcha, #arkose-enforcement");
       if (wrapper) {
-        if (!wrapper.__dhFrame) wrapper.__dhFrame = fIdx;
+        if (wrapperFrame.get(wrapper) == null) wrapperFrame.set(wrapper, fIdx);
         continue;
       }
       add({ ...ch, id: nodeIdFor(ifr) ?? ownFrameId ?? null, frame: fIdx, at_submit: false }, ifr);
     }
 
     // 3. Explicit provider widgets
-    for (const el of doc.querySelectorAll(".g-recaptcha")) {
+    for (const el of all(".g-recaptcha")) {
       const inv = (el.getAttribute("data-size") || "").toLowerCase() === "invisible";
       const vis = (!inv && !isHiddenDeep(el)) ? "visible" : "loaded";
-      const fIdx = el.__dhFrame ?? ownFrameIndex ?? null;
-      delete el.__dhFrame;
+      const fIdx = wrapperFrame.get(el) ?? ownFrameIndex ?? null;
       add({ kind: "recaptcha_v2", visibility: vis, confidence: "high", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: fIdx, at_submit: false }, el);
     }
-    for (const el of doc.querySelectorAll(".grecaptcha-badge")) {
-      const fIdx = el.__dhFrame ?? ownFrameIndex ?? null;
-      delete el.__dhFrame;
+    for (const el of all(".grecaptcha-badge")) {
+      const fIdx = wrapperFrame.get(el) ?? ownFrameIndex ?? null;
       add({ kind: "recaptcha_v3", visibility: "loaded", confidence: "high", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: fIdx, at_submit: false }, el);
     }
-    for (const el of doc.querySelectorAll(".h-captcha, [data-hcaptcha-widget-id]")) {
+    for (const el of all(".h-captcha, [data-hcaptcha-widget-id]")) {
       if (seenEls.has(el)) continue;
       const inv = (el.getAttribute("data-size") || "").toLowerCase() === "invisible";
       const vis = (!inv && !isHiddenDeep(el)) ? "visible" : "loaded";
-      const fIdx = el.__dhFrame ?? ownFrameIndex ?? null;
-      delete el.__dhFrame;
+      const fIdx = wrapperFrame.get(el) ?? ownFrameIndex ?? null;
       add({ kind: "hcaptcha", visibility: vis, confidence: "high", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: fIdx, at_submit: false }, el);
     }
-    for (const el of doc.querySelectorAll(".cf-turnstile")) {
+    for (const el of all(".cf-turnstile")) {
       const inv = (el.getAttribute("data-size") || "").toLowerCase() === "invisible" || (el.getAttribute("data-appearance") || "").toLowerCase() === "interaction-only";
       const vis = (!inv && !isHiddenDeep(el)) ? "visible" : "loaded";
-      const fIdx = el.__dhFrame ?? ownFrameIndex ?? null;
-      delete el.__dhFrame;
+      const fIdx = wrapperFrame.get(el) ?? ownFrameIndex ?? null;
       add({ kind: "turnstile", visibility: vis, confidence: "high", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: fIdx, at_submit: false }, el);
     }
-    for (const el of doc.querySelectorAll("#FunCaptcha, .funcaptcha, #arkose-enforcement, #enforcement-frame")) {
+    for (const el of all("#FunCaptcha, .funcaptcha, #arkose-enforcement, #enforcement-frame")) {
       const vis = !isHiddenDeep(el) ? "visible" : "loaded";
-      const fIdx = el.__dhFrame ?? ownFrameIndex ?? null;
-      delete el.__dhFrame;
+      const fIdx = wrapperFrame.get(el) ?? ownFrameIndex ?? null;
       add({ kind: "arkose", visibility: vis, confidence: "high", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: fIdx, at_submit: false }, el);
     }
-    for (const el of doc.querySelectorAll("[data-pkey]")) {
+    for (const el of all("[data-pkey]")) {
       if (seenEls.has(el) || el.closest("#FunCaptcha, .funcaptcha, #arkose-enforcement")) continue;
       const vis = !isHiddenDeep(el) ? "visible" : "loaded";
       add({ kind: "arkose", visibility: vis, confidence: "medium", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: ownFrameIndex ?? null, at_submit: false }, el);
@@ -1252,13 +1266,13 @@
 
     // 4. Scripts (also used to infer bare [data-sitekey] provider)
     const scripts = [];
-    for (const sc of doc.querySelectorAll("script[src]")) {
+    for (const sc of all("script[src]")) {
       const s = classifyScript(sc, doc);
       if (s) scripts.push({ ...s, _el: sc });
     }
     const scriptProviders = [...new Set(scripts.map((s) => familyOf(s.kind)))];
 
-    for (const el of doc.querySelectorAll("[data-sitekey]")) {
+    for (const el of all("[data-sitekey]")) {
       if (seenEls.has(el) || el.matches(".g-recaptcha, .h-captcha, .cf-turnstile")) continue;
       const inv = (el.getAttribute("data-size") || "").toLowerCase() === "invisible";
       const vis = (!inv && !isHiddenDeep(el)) ? "visible" : "loaded";
@@ -1274,7 +1288,7 @@
       ["input[name='fc-token']", "arkose"],
     ];
     for (const [sel, kind] of respRules) {
-      for (const el of doc.querySelectorAll(sel)) {
+      for (const el of all(sel)) {
         const f = formFor(el);
         const covered = items.some((x) => familyOf(x.kind) === familyOf(kind) && (!f || formFor(x._el) === f));
         if (!covered) add({ kind, visibility: "loaded", confidence: "medium", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: ownFrameIndex ?? null, at_submit: false }, el);
