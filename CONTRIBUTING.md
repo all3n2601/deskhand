@@ -1,9 +1,9 @@
 # Contributing
 
 ## Sourcing and licensing
-We read other projects to learn; we write our own code.
+We write our own code.
 
-- **Ideas, techniques and platform knowledge** from Munim Computer Use, `deskhand-mcp`, `arc-cua` or anything else may be used freely, and are credited in [NOTICE](NOTICE). Say where in the PR description.
+- **Ideas, techniques and platform knowledge** from other projects may be used freely, and are credited in [NOTICE](NOTICE). Say where in the PR description.
 - **Code** may be copied or adapted only from a project whose licence allows it (Apache-2.0, MIT, BSD), and only if all of this happens in the same PR, before merge:
   1. its licence text or NOTICE is added to [NOTICE](NOTICE), with the project, the version or commit, and the licence;
   2. every changed or borrowed file carries this header (below the copyright line), and the changes are listed in NOTICE:

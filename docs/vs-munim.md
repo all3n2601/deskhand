@@ -1,6 +1,6 @@
 # deskhand compared with Munim Computer Use
 
-Written 21 December 2026 against **Munim Computer Use 0.20.1** (released 19 December 2026) and deskhand at version 0.0.1 on `main`. deskhand began as a study of Munim, and the Swift `deskhand-mcp` is a fork of it ([NOTICE](../NOTICE)); no code is shared. This page is for someone choosing between them, so it says where deskhand is behind first.
+Written 21 December 2026 against **Munim Computer Use 0.20.1** (released 19 December 2026) and deskhand at version 0.0.1 on `main`. The Swift `deskhand-mcp` that deskhand replaces is a fork of Munim ([NOTICE](../NOTICE)); no code is shared. This page is for someone choosing between them, so it says where deskhand is behind first.
 
 Sources: Munim's own README and release for what it claims; our own measurements for everything marked *measured*. Where a claim about Munim is "not described", that means its README does not mention it, not that it is absent.
 
