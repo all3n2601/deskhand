@@ -495,7 +495,8 @@ fn in_the_gap(name: &str, running: &[&str]) -> (Rig, ManualClock, Composite<Desk
     let (w, _ext) = extension(&rig, true);
     wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
     w.shutdown(std::net::Shutdown::Both).unwrap();
-    wait_for("detached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_none());
+    // the bridge records the gap a moment after the connection stops answering: wait for that, not just for it to be gone
+    wait_for("detached", Duration::from_secs(3), || rig.bridge.recently_detached("Chrome"));
     let reached = Arc::new(AtomicUsize::new(0));
     let c = Composite { inner: Desk { reached: Arc::clone(&reached), running: running.iter().map(|s| s.to_string()).collect() }, browser: rig.platform() };
     (rig, clock, c, reached)
