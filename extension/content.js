@@ -993,6 +993,10 @@
   const GENERIC_CHALLENGE_PROMPT = /^(please\s+)?(verify(\s+that)?\s+you\s+are(\s+a)?\s+human|prove\s+you\s+are(\s+a)?\s+human|i['’]?m\s+not\s+a\s+robot|i\s+am\s+not\s+a\s+robot|human\s+verification|are\s+you(\s+a)?\s+(robot|human)\??|security\s+check\s*[:!\-]|complete(\s+the)?\s+(security\s+check|captcha)|enter(\s+the)?\s+captcha(\s+code)?|press\s+(&|and)\s+hold\b|slide\s+to\s+verify|captcha(\s+(code|text|answer))?\s*[:*]?)$/i;
   const CAPTCHA_LABEL_PROMPT = /^((enter|type|solve)\s+(the\s+)?captcha(\s+(code|text|answer))?|captcha(\s+(code|text|answer))?)$/i;
   const PROSE_ANCESTOR = "article, blockquote, pre, code";
+  // A word every prompt above has one of (a loose net: "press" also catches "express"). Only the elements around a run of the
+  // page's text that has one are looked at; a page without any is not walked at all.
+  const GENERIC_WORD = /human|robot|captcha|security|press|slide/i;
+  const GENERIC_CANDIDATE = "h1, h2, h3, h4, h5, h6, label, button, [role='button'], [role='checkbox'], [role='dialog'], [role='alert'], p, div, span";
 
   function allFrames() {
     const all = [...document.querySelectorAll("iframe,frame")];
@@ -1137,12 +1141,25 @@
       if (pageLen === null) pageLen = clean(doc.body.innerText || "").length;
       return pageLen <= NEAR_EMPTY_PAGE && hasVisibleControl(doc.body);
     };
-    const candidates = doc.body.querySelectorAll("h1, h2, h3, h4, h5, h6, label, button, [role='button'], [role='checkbox'], [role='dialog'], [role='alert'], p, div, span");
+    // one pass over the page's words first: most pages name no check at all, and then no element is looked at
+    if (!GENERIC_WORD.test(doc.body.textContent || "")) return null;
+    // the few elements a prompt could be: the nearest ancestors of a run of text with one of the words (a prompt is short, so
+    // its element is close to its text), in the order of the page
+    const near = new Set();
+    const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+    for (let t = walker.nextNode(); t; t = walker.nextNode()) {
+      if (!GENERIC_WORD.test(t.nodeValue)) continue;
+      for (let p = t.parentElement, i = 0; p && p !== doc.body && i < 6 && !near.has(p); p = p.parentElement, i++) near.add(p);
+    }
+    const candidates = [...near].filter((el) => el.matches(GENERIC_CANDIDATE))
+      .sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
     for (const el of candidates) {
-      if (isHiddenDeep(el) || el.closest(PROSE_ANCESTOR)) continue;
+      // the cheap tests first (the words, then the pattern); styles and ancestors only for an element whose words are a prompt
       // Skip wrapper containers that have block children when checking generic div/p/span
       if ((el.tagName === "DIV" || el.tagName === "SPAN" || el.tagName === "P") && el.querySelector("h1,h2,h3,h4,h5,h6,p,div,form,article,ul,ol,table")) continue;
-      const txt = clean(el.textContent);
+      const raw = el.textContent;
+      if (!raw || raw.length > 1000) continue;
+      const txt = clean(raw);
       if (!txt || txt.length > 140) continue;
       let hit = GENERIC_CHALLENGE_PROMPT.test(txt);
       if (!hit && el.tagName === "LABEL" && CAPTCHA_LABEL_PROMPT.test(txt)) {
@@ -1150,6 +1167,7 @@
         if (f && f.querySelector("input:not([type=hidden]):not([type=submit])")) hit = true;
       }
       if (!hit) continue;
+      if (isHiddenDeep(el) || el.closest(PROSE_ANCESTOR)) continue;
       const f = formFor(el);
       if (f || el.closest(CHALLENGE_CONTEXT)) return f ?? el;
       if (/^H[1-6]$/.test(el.tagName)) continue; // a bare heading is a title, never a check
@@ -1266,9 +1284,11 @@
     // 6. Cloudflare interstitial heuristic (title + concise challenge text, no prose article)
     if (!items.some((x) => x.kind === "cloudflare_interstitial")) {
       const title = clean(doc.title).toLowerCase();
-      const bodyText = clean(doc.body?.innerText || "");
       const hasInterstitialTitle = title === "just a moment..." || title === "attention required! | cloudflare";
-      const hasCfWords = /(checking your browser|checking if the site connection is secure|enable javascript and cookies to continue|ray id)/i.test(bodyText);
+      const CF_WORDS = /(checking your browser|checking if the site connection is secure|enable javascript and cookies to continue|ray id)/i;
+      // `innerText` lays the page out: read it only for a page whose raw words could be an interstitial's
+      const bodyText = (hasInterstitialTitle || /checking your browser/i.test(doc.body?.textContent || "")) && CF_WORDS.test(doc.body?.textContent || "") ? clean(doc.body?.innerText || "") : "";
+      const hasCfWords = CF_WORDS.test(bodyText);
       if ((hasInterstitialTitle || /^checking your browser/i.test(bodyText)) && bodyText.length > 0 && bodyText.length <= 1200 && !doc.querySelector("article") && hasCfWords) {
         const anchor = doc.querySelector("form, main, h1, h2") ?? doc.body;
         add({ kind: "cloudflare_interstitial", visibility: "visible", confidence: "medium", id: nodeIdFor(anchor) ?? ownFrameId ?? null, frame: ownFrameIndex ?? null, at_submit: false }, anchor);
@@ -1360,13 +1380,14 @@
     return out.slice(0, MAX_CHALLENGES);
   }
 
+  const hasEnterableFrame = () => [...document.querySelectorAll("iframe,frame")].some((el) => !isHidden(el) && frameState(el).doc);
+
   function textWithChallenges(cmd) {
-    // Resolve snapshot node ids if snapshot() hasn't populated them yet, without disturbing existing snapshot state
-    const hadElements = elements.size > 0;
-    let challenges;
-    if (hadElements) {
-      challenges = detectChallenges();
-    } else {
+    // Node ids are the last snapshot's. Without one, the page is first looked at as it is: only when that finds a challenge
+    // (which needs its node's id) or the page has a same-origin frame (entered only by a snapshot) is a snapshot taken, and the
+    // earlier state put back, so a read of a page with neither costs no outline.
+    let challenges = detectChallenges();
+    if (elements.size === 0 && (challenges.length > 0 || hasEnterableFrame())) {
       const saved = { elements, ids, treeCut, depthCut, framesEntered, frameCut };
       try {
         snapshot();
