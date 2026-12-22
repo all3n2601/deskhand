@@ -238,3 +238,34 @@ jobs:
         run: npm test
       - name: Release script tests (scripts/test)
         run: node --test scripts/test/*.test.mjs
+
+  # Both extensions built with extension/build.sh and zipped (manifest.json at the root, the layout the
+  # browser stores take), after checking that every version in the tree is the workspace version.
+  package-extension:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Every version matches the workspace version (crates, extension manifests, npm)
+        run: node scripts/check-versions.mjs
+      - name: Build and zip the Chrome and Firefox extensions
+        run: |
+          version="$(node -p 'require("./extension/manifest.chrome.json").version')"
+          mkdir -p dist/extension
+          for target in chrome firefox; do
+            dir="$(sh extension/build.sh "$target" "$PWD/dist/extension/$target")"
+            test -f "$dir/manifest.json"
+            zip_path="$PWD/dist/extension/deskhand-extension-$target-$version.zip"
+            (cd "$dir" && zip -qrX "$zip_path" .)
+            unzip -l "$zip_path"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: deskhand-extension
+          path: dist/extension/*.zip
+          if-no-files-found: error
+          retention-days: 14
