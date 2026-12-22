@@ -1182,11 +1182,25 @@ impl<P: Platform> Engine<P> {
             else { self.platform.act(app, action) };
         // ---- end r4.5 secrets ----
         let ms = t0.elapsed().as_millis() as u64;
+        // ---- foreground rule: an app brought forward is not watched like other actions (its coming forward is ours), so a
+        // THIRD app taking the front during the action (a link that opened a browser) is judged here, by the rule the focus
+        // watch uses: a change of front the person did not make is a steal, counted and charged to the budget like any other.
+        // Only the action's own app is ever handed back, so the third app is left in front, as the watch leaves it.
+        let stolen_while_brought = match &bring {
+            Some(prev) if matches!(brought, Some(Ok(()))) => {
+                let now = self.platform.frontmost();
+                let idle = self.platform.user_idle_secs().map(Duration::from_secs_f64);
+                now.is_some_and(|f| !self.names_app(&f, app) && !self.names_app(&f, prev.split_once(" [").map_or(prev, |(n, _)| n)))
+                    && !crate::focus::used_input_since(idle, t0.elapsed())
+            }
+            _ => false,
+        };
         // the front goes back to the app that had it, whether the action worked or not
         let handed = bring.as_ref().map(|prev| self.hand_front_back(app, action, prev, t0));
         if let (Some(prev), Some(brought), Some(handed)) = (&bring, brought, &handed) {
             let prev_name = prev.split_once(" [").map_or(prev.as_str(), |(n, _)| n);
             let (did, code) = match brought { Ok(()) => ("brought forward", "ok".to_string()), Err(e) => ("could not be brought forward", e.as_str().to_string()) };
+            if self.brought_forward.len() >= MAX_BROUGHT_FORWARD { self.brought_forward.remove(0); } // nothing drains it in-process
             self.brought_forward.push(crate::BroughtForward { app: app.to_string(), detail: format!("{did} (--foreground {}) for {}; {prev_name} had been in front; {handed}", self.foreground_rule, crate::hub::describe(action)), result: code });
         }
         self.tab_cache.borrow_mut().retain(|(a, _), _| *a != self.actor); // an action may have moved a tab: nothing listed before it holds
@@ -1199,7 +1213,7 @@ impl<P: Platform> Engine<P> {
 
         self.metrics.actions += 1;
         self.metrics.action_ms += ms;
-        let stolen = !wants_front && matches!((&before, &after), (Some(b), Some(a)) if a != b);
+        let stolen = (!wants_front && matches!((&before, &after), (Some(b), Some(a)) if a != b)) || stolen_while_brought;
         if stolen {
             self.metrics.focus_steals += 1;
             self.counted_steals.push(seq);
@@ -2035,8 +2049,13 @@ impl<P: Platform> Engine<P> {
         if shows { self.note_app_text(app); }
         // ---- r4.2 approvals: say it would ask (and park nothing); an unspent approval for exactly this action says it would run
         if p.verdict != crate::PlanVerdict::Refused {
-            let why = [Some(approvals::kind_of(action)), approvals::also_kind_of(action)].into_iter().flatten().find_map(|k| self.ask_policy_why(app, k)).or(risky_ask.map(|w| format!("the risky-action gate (--risky ask) would match: {w}")));
+            // bringing the app forward (`--foreground`) is an activation, which a rule on `activate_app` holds, as `act` does
+            let brings = self.foreground_rule != ForegroundRule::Block && self.platform.foreground(app, action) == crate::Foreground::NotInFront;
+            let why = [Some(approvals::kind_of(action)), approvals::also_kind_of(action), brings.then_some("activate_app")].into_iter().flatten().find_map(|k| self.ask_policy_why(app, k)).or(risky_ask.map(|w| format!("the risky-action gate (--risky ask) would match: {w}")));
             if let Some(why) = why { self.plan_ask(app, action, why, &mut p); }
+            // `--foreground ask` marked the plan in `plan::plan`, which cannot know whether anyone can approve
+            const NOBODY: &str = "nobody is connected to approve it right now, so it would be refused (approval_denied)";
+            if p.verdict == crate::PlanVerdict::WouldAsk && !self.approver_present && !p.notes.iter().any(|n| n == NOBODY) { p.notes.push(NOBODY.into()); }
         }
         self.sync_approval_metrics();
         // ---- end r4.2 approvals ----
@@ -2553,8 +2572,16 @@ impl<P: Platform> Engine<P> {
 // ---- foreground rule ----
 /// How long an app that was asked to come forward is waited for before the action is refused.
 const BRING_WAIT: Duration = Duration::from_millis(500);
+/// The most bring-forward records kept for the audit log: an in-process server has no hub to take them, so the oldest go.
+const MAX_BROUGHT_FORWARD: usize = 64;
 
 impl<P: Platform> Engine<P> {
+    /// Whether a frontmost identity (`Zen [pid 9]` or `Zen`) is `app`, by any name it goes by.
+    fn names_app(&self, identity: &str, app: &str) -> bool {
+        let name = identity.split_once(" [").map_or(identity, |(n, _)| n);
+        name.eq_ignore_ascii_case(app) || self.platform.aliases(app).iter().any(|a| name.eq_ignore_ascii_case(a))
+    }
+
     /// Whether `action` brings its app forward first: the rule is not `block`, the backend says the action needs the app in
     /// front and it is not (an unknown answer is left to the backend, as before the rule existed), and there is an app in
     /// front to hand the front back to. `Some` is that app. A person using the keyboard or mouse is `user_active`: nothing
@@ -2601,7 +2628,10 @@ impl<P: Platform> Engine<P> {
     /// theirs then; the same rule as the focus watch). Says what was done, for the result.
     fn hand_front_back(&mut self, app: &str, action: &Action, prev: &str, since: Instant) -> String {
         if self.platform.foreground(app, action) != crate::Foreground::InFront {
-            return format!("{} is not in front now, so the front was left as it is", shown(app));
+            return match self.platform.frontmost() {
+                Some(f) if !self.names_app(&f, prev.split_once(" [").map_or(prev, |(n, _)| n)) => format!("{} came to the front during the action, so the front was left as it is", self.visible_name(&f)),
+                _ => format!("{} is not in front now, so the front was left as it is", shown(app)),
+            };
         }
         let idle = self.platform.user_idle_secs().map(Duration::from_secs_f64);
         if crate::focus::used_input_since(idle, since.elapsed()) {

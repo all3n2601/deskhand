@@ -742,7 +742,15 @@ fn run_action<B: Backend>(b: &mut B, app: &str, action: Action, after: &After) -
             }
             if failed { ToolResult::err(text) } else { ToolResult::ok(text) }
         }
-        Err(c) => { let d = b.error_detail(); let why = (after.why)(c, Some(app)); ToolResult::err(match d { Some(d) => format!("{why}. Detail: {d}"), None => why }) }
+        Err(c) => {
+            let d = b.error_detail();
+            // under `--foreground allow` or `ask` this code means deskhand already tried to bring the app forward: the `block` hint
+            // (call activate_app and retry) would send the model round the same loop
+            let why = if c == ErrorCode::ForegroundRequired && d.as_deref().is_some_and(deskhand_core::ForegroundRule::is_bring_forward_detail) {
+                format!("error: {c}: {BROUGHT_FORWARD_HINT}")
+            } else { (after.why)(c, Some(app)) };
+            ToolResult::err(match d { Some(d) => format!("{why}. Detail: {d}"), None => why })
+        }
     }
 }
 
@@ -758,6 +766,9 @@ fn run_or_plan<B: Backend>(b: &mut B, app: &str, action: Action, after: &After, 
     if dry { return dry_run(b, app, &action, after.state != State::Off || after.settle_ms.is_some() || !after.expect.is_empty()); }
     run_action(b, app, action, after)
 }
+
+/// `foreground_required` after deskhand itself tried to bring the app forward (`--foreground allow` or `ask`).
+const BROUGHT_FORWARD_HINT: &str = "nothing was sent: deskhand was allowed to bring the app forward for this action and tried, but the app did not come forward, or once it did another app's window was over that point. Calling activate_app and retrying will not get past that: the detail says what happened; ask the person";
 
 /// Pointer actions fail in ways a model can only fix when told which: the app is behind, the point is
 /// outside its windows, or the person is at the mouse.
