@@ -1,11 +1,11 @@
 //! Keeps `docs/parity.md` honest and our tool text from drifting unnoticed.
 //!
 //! - every Munim tool (the recorded list) and every native deskhand tool must appear in the parity page;
-//! - our native and compatibility-mode tool lists are compared with a stored snapshot. A change to a tool's
+//! - our tool list is compared with a stored snapshot. A change to a tool's
 //!   name, description or schema is a change to what a model reads: update the snapshot on purpose with
 //!   `UPDATE_SNAPSHOTS=1 cargo test -p deskhand-mcp --test parity`.
 use deskhand_core::{Engine, FakePlatform, Policy};
-use deskhand_mcp::{Backend, Legacy, Local};
+use deskhand_mcp::{Backend, Local};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -47,15 +47,10 @@ fn check_snapshot(file: &str, list: &Value) {
 fn the_native_tool_list_matches_its_snapshot() { check_snapshot("tools.native.json", &local().tool_list()); }
 
 #[test]
-fn the_compatibility_mode_tool_list_matches_its_snapshot() { check_snapshot("tools.legacy.json", &Legacy::new(local()).tool_list()); }
-
-#[test]
 fn every_tool_says_whether_it_changes_anything() {
     // the read-only hint is what a client (and a user stop) uses to decide what is safe to allow
-    for list in [local().tool_list(), Legacy::new(local()).tool_list()] {
-        for t in list.as_array().unwrap() {
-            assert!(t["annotations"]["readOnlyHint"].is_boolean(), "{} has no readOnlyHint", t["name"]);
-            assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
-        }
+    for t in local().tool_list().as_array().unwrap() {
+        assert!(t["annotations"]["readOnlyHint"].is_boolean(), "{} has no readOnlyHint", t["name"]);
+        assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
     }
 }

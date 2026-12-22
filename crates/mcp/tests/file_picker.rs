@@ -121,19 +121,3 @@ fn choosing_a_file_with_no_upload_dirs_is_policy_blocked() {
     let (err, text) = call(&mut b, "file_picker_state", json!({}));
     assert!(err && text.contains("invalid_input") && text.contains("app"), "{text}");
 }
-
-#[test]
-fn compat_mode_hands_the_same_calls_to_these_tools() {
-    // `--compat` (until it goes) names the app by memory and then runs the very same code: the same engine requests and refusals
-    let seen = Rc::new(RefCell::new(vec![]));
-    let mut b = deskhand_mcp::Compat::new(Local(Engine::new(Desk { seen: seen.clone(), fail: None, allowed: Some("/srv/up") }, Policy::deny(vec![]))));
-    let (err, text) = call(&mut b, "file_picker_state", json!({"app": "Chrome", "window": 2}));
-    assert!(!err && text.contains("picker_id=abc"), "{text}");
-    let (err, text) = call(&mut b, "file_picker_choose", json!({"app": "Chrome", "picker_id": "abc", "path": "/srv/up/cv.pdf"}));
-    assert!(!err && text.starts_with("picker_completed"), "{text}");
-    let (err, text) = call(&mut b, "file_picker_choose", json!({"app": "Chrome", "picker_id": "abc", "path": "/etc/passwd"}));
-    assert!(err && text.contains("policy_blocked"), "{text}");
-    assert_eq!(seen.borrow()[0], Capability::FilePickerState { app: "Chrome".into(), window: Some(2) });
-    assert_eq!(seen.borrow()[1], Capability::FilePickerChoose { app: "Chrome".into(), picker_id: "abc".into(), path: Some("/srv/up/cv.pdf".into()), timeout_ms: 5000 });
-    assert_eq!(seen.borrow().len(), 2, "the refused file never reached the platform's panel");
-}

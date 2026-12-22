@@ -1,14 +1,14 @@
 //! R2.9: the size of a native read of a Finder-shaped window, against Munim Computer Use 0.18.0's 4,624 bytes.
 //!
 //! The benchmark (docs/benchmark.md, 2026-12-18) read a real Finder window with one window open: Munim 4,624 bytes
-//! in 91 lines, our `--legacy-names` read 4,247 in 96, our native read 5,290 in 97 (14% more than Munim). We cannot
+//! in 91 lines, our deskhand-mcp-named read (since removed) 4,247 in 96, our native read 5,290 in 97 (14% more than Munim). We cannot
 //! read a real Finder here, so this file builds a window of the same shape (same line count, same kinds of lines,
 //! titles and cell texts of about the same length) and measures that. The fixture was fitted so the format before
-//! R2.9 printed 5,253 bytes in 95 lines natively and 4,286 in 94 in the legacy form, within 1% of both real numbers,
+//! R2.9 printed 5,253 bytes in 95 lines natively and 4,286 in 94 in the old-name form, within 1% of both real numbers,
 //! so the ratio between formats on it is a fair estimate of the ratio on the real window. The real number is still
 //! to be taken by `bench/bench2.py` on a Mac; the guard below is on the fixture, and says so.
 use deskhand_core::{Engine, FakePlatform, Node, Policy};
-use deskhand_mcp::{handle, Legacy, Local};
+use deskhand_mcp::{handle, Local};
 use serde_json::{json, Value};
 
 fn n(role: &str) -> Node {
@@ -197,21 +197,6 @@ fn the_native_read_does_not_creep_back_up() {
     assert!(
         text.len() * 100 <= BEFORE_R2_9 * 82,
         "{} bytes is not at least 18% under the {BEFORE_R2_9} the old format printed",
-        text.len()
-    );
-}
-
-#[test]
-fn the_compatibility_read_does_not_grow() {
-    let mut b = Legacy::new(backend());
-    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_app_state", "arguments": {"app": "Finder"}}});
-    let reply: Value =
-        serde_json::from_str(&handle(&mut b, &req.to_string()).expect("a reply")).unwrap();
-    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
-    // measured when written: 4,286 bytes (the same before and after R2.9), 3% of room
-    assert!(
-        text.len() <= 4_286 * 103 / 100 && text.len() < MUNIM_BYTES,
-        "{} bytes\n{text}",
         text.len()
     );
 }

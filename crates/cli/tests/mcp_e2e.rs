@@ -98,11 +98,11 @@ fn policy_flags_apply_to_the_in_process_server() {
     m.finish();
 }
 
-fn start_daemon(name: &str) -> (Child, PathBuf, PathBuf) {
+fn start_daemon(name: &str, extra: &[&str]) -> (Child, PathBuf, PathBuf) {
     let sock = std::env::temp_dir().join(format!("dh-mcp-{name}-{}.sock", std::process::id()));
     let audit = std::env::temp_dir().join(format!("dh-mcp-{name}-{}.jsonl", std::process::id()));
     let _ = (std::fs::remove_file(&sock), std::fs::remove_file(&audit));
-    let mut child = bin().args(["daemon", "--fake", "--socket"]).arg(&sock).arg("--audit").arg(&audit).stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = bin().args(["daemon", "--fake", "--socket"]).arg(&sock).arg("--audit").arg(&audit).args(extra).stderr(Stdio::piped()).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stderr.take().unwrap()).read_line(&mut line).unwrap();
     assert!(line.contains("listening"), "{line}");
@@ -111,7 +111,7 @@ fn start_daemon(name: &str) -> (Child, PathBuf, PathBuf) {
 
 #[test]
 fn through_the_daemon_mcp_holds_a_lease_and_other_agents_are_kept_out() {
-    let (mut daemon, sock, audit) = start_daemon("lease");
+    let (mut daemon, sock, audit) = start_daemon("lease", &[]);
     let s = sock.to_str().unwrap();
     let mut m = Mcp::start(&["--socket", s]);
 
@@ -149,34 +149,42 @@ fn through_the_daemon_mcp_holds_a_lease_and_other_agents_are_kept_out() {
 }
 
 #[test]
-fn legacy_names_mode_serves_the_four_honest_tools_over_stdio() {
-    let mut m = Mcp::start(&["--fake", "--legacy-names"]);
-    let r = m.request("tools/list", json!({}));
-    let names: Vec<&str> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["list_apps", "get_app_state", "click", "type_text"]);
-    assert_eq!(m.tool("list_apps", json!({})), ("TextEdit".to_string(), false));
-    let (state, err) = m.tool("get_app_state", json!({"app": "TextEdit"}));
-    assert!(!err && state.contains("[e2] AXTextArea"), "{state}");
-    let (out, err) = m.tool("type_text", json!({"text": "hi", "element_id": "e2"}));
-    assert!(!err && out.contains("verified"), "{out}");
-    let (out, err) = m.tool("set_value", json!({"element_id": "e2", "value": "x"}));
-    assert!(err && out.contains("deskhand-mcp"), "{out}");
+fn the_daemons_policy_applies_to_mcp_calls_through_it() {
+    let (mut daemon, sock, audit) = start_daemon("deny", &["--deny", "TextEdit"]);
+    let mut m = Mcp::start(&["--socket", sock.to_str().unwrap()]);
+    for (name, args) in [("read_tree", json!({"app": "TextEdit"})), ("screenshot", json!({"app": "TextEdit"})), ("set_value", json!({"app": "TextEdit", "id": "0.1", "text": "x"}))] {
+        let (t, e) = m.tool(name, args);
+        assert!(e && t.contains("policy_blocked"), "{name}: {t}");
+    }
     m.finish();
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    let _ = (std::fs::remove_file(&sock), std::fs::remove_file(&audit));
 }
 
 #[test]
-fn legacy_names_work_through_the_daemon_with_its_policy_and_audit_log() {
-    let (mut daemon, sock, audit) = start_daemon("legacy");
-    let mut m = Mcp::start(&["--daemon", "--socket", sock.to_str().unwrap(), "--legacy-names"]);
-    assert_eq!(m.tool("list_apps", json!({})), ("TextEdit".to_string(), false));
-    let (state, _) = m.tool("get_app_state", json!({"app": "TextEdit"}));
-    assert!(state.contains("[e1] AXButton"), "{state}");
-    let (out, err) = m.tool("type_text", json!({"text": "via daemon", "element_id": "e2"}));
-    assert!(!err && out.contains("verified"), "{out}");
+fn the_five_new_tools_are_served_through_the_daemon() {
+    let (mut daemon, sock, audit) = start_daemon("five", &[]);
+    let mut m = Mcp::start(&["--socket", sock.to_str().unwrap()]);
+    let r = m.request("tools/list", json!({}));
+    let names: Vec<&str> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names.len(), 60);
+    for n in ["list_displays", "file_picker_state", "file_picker_choose", "get_media_state", "media_control"] {
+        assert!(names.contains(&n), "{n} is not served: {names:?}");
+    }
+    // what the fake platform answers: no displays or Open panels off macOS, and a file nobody allowed is refused by policy
+    let (t, e) = m.tool("list_displays", json!({}));
+    assert!(e && t.starts_with("error: unsupported"), "{t}");
+    let (t, e) = m.tool("file_picker_state", json!({"app": "TextEdit"}));
+    assert!(e && t.starts_with("error: unsupported"), "{t}");
+    let (t, e) = m.tool("file_picker_choose", json!({"app": "TextEdit", "picker_id": "abc", "path": "/tmp/cv.pdf"}));
+    assert!(e && t.starts_with("error: policy_blocked") && t.contains("--upload-dirs"), "{t}");
+    let (t, e) = m.tool("get_media_state", json!({"app": "TextEdit"}));
+    assert!(!e && t.starts_with("media in TextEdit: playback=unknown"), "{t}");
+    let (t, e) = m.tool("media_control", json!({"app": "TextEdit", "action": "play"}));
+    assert!(e && t.starts_with("error: not_found") && t.contains("play/pause"), "{t}");
     m.finish();
-    let log = std::fs::read_to_string(&audit).unwrap();
-    assert!(log.contains("\"event\":\"apps\""), "listing apps is audited: {log}");
-    assert!(!log.contains("via daemon"), "the typed text is never logged");
     let _ = daemon.kill();
     let _ = daemon.wait();
+    let _ = (std::fs::remove_file(&sock), std::fs::remove_file(&audit));
 }
