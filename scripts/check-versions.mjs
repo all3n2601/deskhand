@@ -7,7 +7,7 @@
 // `[workspace.package] version` in the root Cargo.toml when a crate inherits it with `version.workspace =
 // true`, otherwise the crate's own `version`. Every workspace member must resolve to the same value, and so
 // must the two browser extension manifests and the npm launcher (package.json, server.json and each of its
-// packages). With --tag, the tag must be `v` followed by that version (what the release workflow checks
+// packages, of which there must be at least one). With --tag, the tag must be `v` followed by that version (what the release workflow checks
 // before it builds anything).
 //
 // Exit 0 when everything agrees, 1 on any mismatch or unreadable file, 2 on bad arguments.
@@ -16,7 +16,9 @@ import { readFileSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const VERSION = /^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$/;
+// X.Y.Z with an optional pre-release (1.2.3-rc.1, 1.2.3-rc-1); no build metadata, nothing else. The same
+// pattern as scripts/release-macos.sh and npm/lib/targets.js.
+const VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
 // The lines of one [section] of a TOML file (enough TOML for Cargo manifests: no inline tables spanning lines).
 function section(text, name) {
@@ -46,12 +48,14 @@ function members(rootToml) {
   return [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]);
 }
 
-/** Every version statement in the tree at `root`, as [{ where, version }], plus the workspace version. */
+/** Every version statement in the tree at `root`, as [{ where, version }], plus the workspace version and any
+ * structural problem found on the way (a registry entry with no packages). */
 export function collect(root) {
   const read = (p) => readFileSync(join(root, p), "utf8");
   const rootToml = read("Cargo.toml");
   const wsVersion = stringKey(section(rootToml, "workspace.package"), "version");
   const found = [];
+  const problems = [];
   for (const m of members(rootToml)) {
     const pkg = section(read(join(m, "Cargo.toml")), "package");
     const own = stringKey(pkg, "version");
@@ -66,16 +70,17 @@ export function collect(root) {
   found.push({ where: "npm/package.json", version: pkg.version ?? null });
   const server = JSON.parse(read("npm/server.json"));
   found.push({ where: "npm/server.json", version: server.version ?? null });
-  (server.packages ?? []).forEach((p, i) => found.push({ where: `npm/server.json packages[${i}]`, version: p.version ?? null }));
-  return { workspace: wsVersion, found };
+  const packages = Array.isArray(server.packages) ? server.packages : [];
+  if (packages.length === 0) problems.push("npm/server.json: no packages (expected at least the npm package, with its version)");
+  packages.forEach((p, i) => found.push({ where: `npm/server.json packages[${i}]`, version: p?.version ?? null }));
+  return { workspace: wsVersion, found, problems };
 }
 
 /** The problems with `collect(root)`, and the version everything should say. */
 export function check(root, tag = null) {
-  const { workspace, found } = collect(root);
+  const { workspace, found, problems } = collect(root);
   const crates = found.filter((f) => f.where.endsWith("Cargo.toml"));
-  const expected = workspace ?? crates[0]?.version ?? null;
-  const problems = [];
+  const expected = workspace ?? crates.find((c) => c.version !== null)?.version ?? null;
   if (expected === null) problems.push("no workspace version: neither [workspace.package] version nor a crate version was found");
   else if (!VERSION.test(expected)) problems.push(`the workspace version '${expected}' is not a plain version number`);
   for (const f of found) {

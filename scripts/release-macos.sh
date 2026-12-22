@@ -52,7 +52,10 @@ check_stage() {
   # source (read, not executed) and is held to a strict pattern; only the two expected binaries may be in
   # the staging folder, as plain Mach-O files; leftovers from an earlier run are removed.
   VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cli/Cargo.toml | head -1)"
-  [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]] || die "version '$VERSION' is not a plain version number"
+  # X.Y.Z with an optional pre-release (-rc.1); the same pattern as scripts/check-versions.mjs and npm/lib/targets.js.
+  local version_re='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+  [[ "$VERSION" =~ $version_re ]] || die "version '$VERSION' is not a plain version number"
+  [ ! -L "$OUT" ] || die "$OUT must not be a symlink"
   [ -d "$OUT" ] || die "nothing to $what: run the build step first"
   extra="$(find "$OUT" -mindepth 1 ! -name deskhand ! -name deskhand-browser-host | head -3)"
   [ -z "$extra" ] || die "unexpected files in $OUT: $extra"
