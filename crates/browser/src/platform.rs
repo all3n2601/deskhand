@@ -32,10 +32,24 @@ impl BrowserPlatform {
 
     fn session(&self) -> String { self.session.lock().unwrap_or_else(|p| p.into_inner()).clone() }
 
-    pub fn handles(&self, app: &str) -> bool { self.bridge.get(app).is_some() }
+    /// Whether `app` is a browser this bridge serves: one attached now, or one whose connection ended a moment ago and whose
+    /// extension is most likely reconnecting. The second must stay with the bridge (and answer `unavailable`): handed to the
+    /// desktop backend it would show, and let the agent act on, the person's own browser window.
+    pub fn handles(&self, app: &str) -> bool { self.bridge.get(app).is_some() || self.bridge.recently_detached(app) }
+
+    /// Attached now (an extension is connected for it).
+    pub fn attached(&self, app: &str) -> bool { self.bridge.get(app).is_some() }
+
+    /// Its connection ended a moment ago and no other has replaced it: its extension is most likely reconnecting.
+    pub fn reconnecting(&self, app: &str) -> bool { self.bridge.recently_detached(app) }
 
     fn conn(&self, app: &str) -> Result<Arc<Conn>, ErrorCode> {
-        self.bridge.get(app).ok_or(ErrorCode::NotFound)
+        if let Some(c) = self.bridge.get(app) { return Ok(c); }
+        if self.bridge.recently_detached(app) {
+            crate::bridge::note_gap(app);
+            return Err(ErrorCode::Unavailable);
+        }
+        Err(ErrorCode::NotFound)
     }
 }
 
@@ -149,14 +163,27 @@ impl Platform for BrowserPlatform {
     }
 
     fn diagnostics(&self) -> Vec<Check> {
-        let names = self.bridge.names();
-        vec![Check::new(
-            "browser bridge",
-            true, // optional: not having a browser attached is not a failure
-            if names.is_empty() { "no browser attached (optional: install the extension to drive web pages)".into() }
-            else { format!("attached: {}", names.join(", ")) },
-        )]
+        let status = self.bridge.status();
+        let attached: Vec<String> = status.iter().filter(|s| s.attached).map(|s| format!("{} ({})", s.name, s.note())).collect();
+        let detached: Vec<String> = status.iter().filter(|s| !s.attached).map(|s| s.line()).collect();
+        let mut detail = if attached.is_empty() {
+            String::from("no browser attached (optional: install the extension to drive web pages)")
+        } else {
+            format!("attached: {}", attached.join("; "))
+        };
+        for d in &detached { detail.push_str("; "); detail.push_str(d); }
+        // optional: not having a browser attached is not a failure. One that is attached and stopped answering is.
+        let silent: Vec<&str> = status.iter().filter(|s| s.attached && matches!(s.health, crate::Health::Silent { .. })).map(|s| s.name.as_str()).collect();
+        let mut c = Check::new("browser bridge", silent.is_empty(), detail);
+        if !silent.is_empty() {
+            // only Chrome's extension has the keepalive alarm that bounds how long a stopped worker stays down
+            let within = if silent.iter().any(|n| matches!(*n, "Chrome" | "Chromium")) { " within about 30 s" } else { "" };
+            c.fix = Some(format!("the extension reconnects by itself{within}; if it does not, reload it on the browser's extensions page, or restart the browser"));
+        }
+        vec![c]
     }
+
+    fn unavailable_detail(&self, app: &str) -> Option<String> { crate::bridge::take_unavailable_detail(app) }
 }
 
 /// Routes browser apps to the bridge when a browser is attached, everything else to `inner`.
@@ -167,30 +194,43 @@ pub struct Composite<P: Platform> {
     pub browser: BrowserPlatform,
 }
 
+impl<P: Platform> Composite<P> {
+    /// Whether `app` is a browser the bridge answers for: one attached now, or one reconnecting after its connection ended a
+    /// moment ago. The grace ends early when the browser is no longer running (the person quit it, so no extension will come
+    /// back): its name is then the desktop backend's, which answers honestly that it is gone.
+    fn handles(&self, app: &str) -> bool {
+        self.browser.attached(app) || (self.browser.reconnecting(app) && self.inner.apps().map_or(true, |a| a.iter().any(|n| n == app)))
+    }
+}
+
 impl<P: Platform> Platform for Composite<P> {
     fn apps(&self) -> Result<Vec<String>, ErrorCode> { self.inner.apps() }
     fn app_infos(&self) -> Result<Vec<deskhand_core::AppInfo>, ErrorCode> { self.inner.app_infos() } // zoom and quit_app
     fn quit_refusal(&self, app: &str, host_pids: &[u32]) -> Option<String> { self.inner.quit_refusal(app, host_pids) }
     fn quit(&self, app: &str, host_pids: &[u32]) -> Result<Outcome, ErrorCode> {
-        if self.browser.handles(app) { self.browser.act(app, &Action::Quit) } else { self.inner.quit(app, host_pids) }
+        // the extension is not there to quit anything for: while it reconnects, quitting the browser is the desktop backend's
+        if self.handles(app) && !self.browser.reconnecting(app) { self.browser.act(app, &Action::Quit) } else { self.inner.quit(app, host_pids) }
     }
 
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
-        if self.browser.handles(app) { self.browser.tree(app) } else { self.inner.tree(app) }
+        if self.handles(app) { self.browser.tree(app) } else { self.inner.tree(app) }
     }
 
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
-        if self.browser.handles(app) { self.browser.act(app, action) } else { self.inner.act(app, action) }
+        // Opening, bringing forward or quitting the browser as an app is not a page operation: in the gap between its
+        // connections it is the desktop backend's, as it was before bridges existed. Page and tab operations stay refused.
+        let app_level = matches!(action, Action::Launch { .. } | Action::Activate | Action::Quit);
+        if self.handles(app) && !(app_level && self.browser.reconnecting(app)) { self.browser.act(app, action) } else { self.inner.act(app, action) }
     }
 
     // ---- r4.5 secrets: the desktop backend types; a bridged browser has no caret path, same as type_text
     fn type_secret(&self, app: &str, secret: &deskhand_core::Secret) -> Result<Outcome, ErrorCode> {
-        if self.browser.handles(app) { self.browser.type_secret(app, secret) } else { self.inner.type_secret(app, secret) }
+        if self.handles(app) { self.browser.type_secret(app, secret) } else { self.inner.type_secret(app, secret) }
     }
     // ---- end r4.5 secrets ----
 
     fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
-        if self.browser.handles(app) { self.browser.subscribe(app, sink) } else { self.inner.subscribe(app, sink) }
+        if self.handles(app) { self.browser.subscribe(app, sink) } else { self.inner.subscribe(app, sink) }
     }
 
     // wave2/browser: tab requests go to the extension; clipboard, window screenshots and menus stay with the
@@ -209,7 +249,7 @@ impl<P: Platform> Platform for Composite<P> {
                     // not given a file: the site rules could not judge where it goes
                     PickerPage::Unknown => return Err(ErrorCode::PolicyBlocked),
                     // a panel with no web content in it: a native app's. A browser by name is still held to the site rules.
-                    PickerPage::Native => if self.browser.handles(app) || looks_like_browser(app) { return Err(ErrorCode::PolicyBlocked); },
+                    PickerPage::Native => if self.handles(app) || looks_like_browser(app) { return Err(ErrorCode::PolicyBlocked); },
                 }
                 self.inner.capability(req)
             }
@@ -232,13 +272,19 @@ impl<P: Platform> Platform for Composite<P> {
 
     fn set_session(&self, session: Option<&str>) { self.browser.set_session(session); self.inner.set_session(session); }
     fn lease_ended(&self, app: &str, session: &str) { self.browser.lease_ended(app, session); self.inner.lease_ended(app, session); }
+    fn unavailable_detail(&self, app: &str) -> Option<String> {
+        // Only a call that went to the browser leaves a note for it (the bridge writes it as the call fails); one that went to
+        // `inner` leaves none, so asking is harmless, and asking always forgets the note so it cannot outlive its call.
+        let browser = self.browser.unavailable_detail(app);
+        self.inner.unavailable_detail(app).or(browser)
+    }
 
     fn frontmost(&self) -> Option<String> { self.inner.frontmost() }
 
     // wave4/ocr: the desktop backend's pixel fallback, but never for a page the extension serves (the site policy
     // judges those, through the browser tools; a picture of the window would go around it)
     fn pixel_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> { self.inner.pixel_provider() }
-    fn pixels_allowed(&self, app: &str) -> bool { !self.browser.handles(app) }
+    fn pixels_allowed(&self, app: &str) -> bool { !self.handles(app) }
 
     fn diagnostics(&self) -> Vec<Check> {
         let mut d = self.inner.diagnostics();
@@ -432,7 +478,7 @@ impl Landed {
 /// closed if the agent opened the tab, and otherwise sent to a blank page.
 fn judge(conn: &Conn, session: &str, landed: &Landed, owner: TabOwner, close_if_blocked: bool) -> Result<CapResult, ErrorCode> {
     if !conn.sites().allows_url(&landed.url) {
-        let _ = conn.call(json!({"cmd": "revert", "tab": landed.tab, "close": close_if_blocked}));
+        conn.call_quiet(json!({"cmd": "revert", "tab": landed.tab, "close": close_if_blocked}));
         if close_if_blocked { conn.forget(session, landed.tab); }
         return Err(ErrorCode::PolicyBlocked);
     }
@@ -563,7 +609,7 @@ fn upload_file(conn: &Conn, session: &str, id: &str, paths: &[String]) -> Result
     // what the field holds is what was chosen (names and sizes), and the page did not empty it again
     if got != want || cleared {
         // what the field holds is not what was judged (the browser read another file, or the page swapped it): take it out again
-        let _ = conn.call(json!({"cmd": "upload", "clear": true, "tab": tab.tab, "el": el, "files": [], "expect_url": tab.url}));
+        conn.call_quiet(json!({"cmd": "upload", "clear": true, "tab": tab.tab, "el": el, "files": [], "expect_url": tab.url}));
         return Err(ErrorCode::VerifyFailed);
     }
     let names = want.iter().map(|(n, _)| quote(&pagetext::clean(n))).collect::<Vec<_>>().join(", ");
@@ -600,7 +646,7 @@ fn request_credentials(conn: &Conn, session: &str, fields: &[CredentialField], r
     // one at a time: a person is asked for one thing at once. The caller waits for its request, so one still open now was left behind
     // (its caller is gone): it is withdrawn before another starts, and its window closes
     for old in conn.open_tickets(session) {
-        let _ = conn.call(json!({"cmd": "credentials_cancel", "ticket": old}));
+        conn.call_quiet(json!({"cmd": "credentials_cancel", "ticket": old}));
         conn.close_ticket(session, &old);
     }
     // a request whose ticket never gets here (the browser was slow to answer, or answered nonsense) may still have its window open:
@@ -649,7 +695,7 @@ fn credentials_status(conn: &Conn, session: &str, ticket: &str) -> Result<CapRes
 /// Withdraw an open request for credentials of this session. Harmless if it is over or unknown.
 fn credentials_cancel(conn: &Conn, session: &str, ticket: &str) -> Result<CapResult, ErrorCode> {
     if conn.ticket(session, ticket).is_some() {
-        let _ = conn.call(json!({"cmd": "credentials_cancel", "ticket": ticket}));
+        conn.call_quiet(json!({"cmd": "credentials_cancel", "ticket": ticket}));
         conn.close_ticket(session, ticket);
     }
     Ok(CapResult::Done { summary: "withdrew the request for credentials".into(), verified: false })
@@ -749,14 +795,16 @@ fn form_snapshot(conn: &Conn, session: &str) -> Result<CapResult, ErrorCode> {
     if !conn.sites().allows_url(&url) { return Err(ErrorCode::PolicyBlocked); }
     let (fields, cut) = forms::fields(&r, index);
     let frames = r.get("frames").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
-    Ok(CapResult::Form { title: pagetext::clean(&str_of(&r, "title")), url: snippet(&pagetext::clean(&url), 300), fields, truncated: cut, frames, entered: forms::frame_ids(&r, index) })
+    let challenges = forms::challenges(&r, Some(index));
+    Ok(CapResult::Form { title: pagetext::clean(&str_of(&r, "title")), url: snippet(&pagetext::clean(&url), 300), fields, truncated: cut, frames, entered: forms::frame_ids(&r, index), challenges })
 }
 
 /// The frames of the working tab's page. Like `form_snapshot`: the address is judged before, the extension re-checks it
 /// as it reads, and the ids are positions in the tab list as it is now. The page agent enters only frames of the page's own
 /// origin, so what is listed for those is the page's own; for the others it reports only the address the page gave the frame,
-/// and that address is judged by the policy like any other (a frame to a site the policy forbids is listed by its reason
-/// alone: no host, no path).
+/// and that address is judged by the policy like any other (a frame to a site the policy forbids is listed with no host, no path
+/// and no title: by its reason and, if it holds a CAPTCHA or bot-wall, the kind of challenge, one of a fixed list and never the
+/// page's words).
 fn frames(conn: &Conn, session: &str) -> Result<CapResult, ErrorCode> {
     let t = working_tab(conn, session)?;
     let tabs = conn.tabs()?;
@@ -823,6 +871,16 @@ fn read_text(conn: &Conn, session: &str, offset: usize, max_chars: Option<usize>
     if r.get("truncated").and_then(Value::as_bool) == Some(true) {
         out.push_str("the page is longer than the extension reads (a very long page, or text nested very deep): what follows is not all of it\n");
     }
+    let challenges = if r.get("challenges").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+        // node ids are positions in the tab list as it is now, as `form_snapshot` numbers them: a cached list may be stale and
+        // name another tab's node. A tab no longer in the list keeps its challenges, without ids.
+        let tabs = conn.tabs()?;
+        conn.prune(&tabs);
+        let index = tabs.iter().position(|x| x.tab == t.tab);
+        forms::challenges(&r, index)
+    } else { Vec::new() };
+    // the challenges go between the header and the page's words, named by the MCP layer as the session names nodes (`e12`)
+    let head = std::mem::take(&mut out);
     out.push('\n');
     out.push_str(&page.text);
     if !page.text.ends_with('\n') { out.push('\n'); }
@@ -834,7 +892,8 @@ fn read_text(conn: &Conn, session: &str, offset: usize, max_chars: Option<usize>
         }).take(pagetext::MAX_LINKS).collect()).unwrap_or_default();
         out.push_str(&format!("\nlinks ({}):\n{}\n", list.len(), list.join("\n")));
     }
-    Ok(CapResult::Text { text: out })
+    if challenges.is_empty() { return Ok(CapResult::Text { text: head + &out }); }
+    Ok(CapResult::PageText { head, challenges, body: out })
 }
 
 /// Whether an app's name is a web browser's. A file chosen in a browser's panel goes to a page, so it needs the page to be known.

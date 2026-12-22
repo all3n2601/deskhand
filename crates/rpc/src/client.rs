@@ -12,6 +12,25 @@ use std::time::Duration;
 /// How long a call waits for its response before giving up.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+thread_local! {
+    /// Why the last `Client::connect*` on this thread could not reach the socket (the io error's kind and message).
+    /// `ErrorCode` has no room for it, and without it a refused symlinked `$XDG_RUNTIME_DIR` reads as "no daemon".
+    static CONNECT_FAILURE: std::cell::RefCell<Option<(std::io::ErrorKind, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What to tell a person when a `Client::connect*` call on this thread failed with `code` for the socket at `socket`.
+/// A bad socket directory (`$XDG_RUNTIME_DIR` a symlink or not `0700`) says so, as the connect check named it; a plain
+/// "nobody is listening" keeps the hint to start the daemon.
+pub fn unreachable_message(code: ErrorCode, socket: &Path) -> String {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    let hint = format!("is `deskhand daemon` running at {}?", socket.display());
+    match CONNECT_FAILURE.with(|c| c.borrow().clone()) {
+        Some((ConnectionRefused | NotFound, why)) => format!("{code}: {why} ({hint})"),
+        Some((_, why)) => format!("{code}: {why}"),
+        None => format!("{code} ({hint})"),
+    }
+}
+
 /// An event received from a subscription.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientEvent {
@@ -102,7 +121,11 @@ impl Client {
     }
 
     fn open_inner(path: &Path, name: &str, allow: Option<&[String]>, deny: &[String], session: bool) -> Result<Self, ErrorCode> {
-        let stream = Stream::connect(path).map_err(|_| ErrorCode::Unavailable)?;
+        CONNECT_FAILURE.with(|c| *c.borrow_mut() = None);
+        let stream = Stream::connect(path).map_err(|e| {
+            CONNECT_FAILURE.with(|c| *c.borrow_mut() = Some((e.kind(), e.to_string())));
+            ErrorCode::Unavailable
+        })?;
         let writer = stream.try_clone().map_err(|_| ErrorCode::Unavailable)?;
         let (resp_tx, responses) = channel();
         let (ev_tx, events) = channel();

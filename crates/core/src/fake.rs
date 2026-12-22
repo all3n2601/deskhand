@@ -91,6 +91,8 @@ pub struct FakePlatform {
     frontmost: RefCell<Option<String>>,
     /// Simulate an action that pulls the app to the front.
     pub steal_focus: bool,
+    /// With `steal_focus`, the app that comes to the front (default: the fake's own app), e.g. a browser a link opened.
+    pub steal_focus_to: Option<String>,
     /// Refuse, like the macOS backend, a pointer action or a `cmd` chord while the app is not in front
     /// (`foreground_required`, nothing sent). Off by default: most tests do not care who is in front.
     pub enforce_front: bool,
@@ -204,6 +206,7 @@ impl FakePlatform {
             tree: RefCell::new(tree),
             frontmost: RefCell::new(Some("Terminal".to_string())),
             steal_focus: false,
+            steal_focus_to: None,
             enforce_front: false,
             covered: false,
             sent: RefCell::new(vec![]),
@@ -572,8 +575,8 @@ impl FakePlatform {
         if app != self.app || (self.quit_done.get() && !matches!(action, Action::Launch { .. })) { return Err(ErrorCode::NotFound); }
         if self.enforce_front && self.foreground(app, action) == Foreground::NotInFront { return Err(ErrorCode::ForegroundRequired); }
         if self.covered && matches!(action, Action::Pointer(_)) { return Err(ErrorCode::ForegroundRequired); }
-        if self.steal_focus {
-            *self.frontmost.borrow_mut() = Some(self.app.clone());
+        if self.steal_focus && !matches!(action, Action::Activate) {
+            *self.frontmost.borrow_mut() = Some(self.steal_focus_to.clone().unwrap_or_else(|| self.app.clone()));
         }
         if self.late_steal_focus && matches!(action, Action::Click(_)) {
             self.late_phase.set(1);

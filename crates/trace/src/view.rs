@@ -478,6 +478,8 @@ fn step_labels(s: &Step) -> (String, String, String) {
     match &s.op {
         Op::Tree { app } => ("tree".into(), app.clone(), String::new()),
         Op::Act { app, action } => ("act".into(), app.clone(), action_summary(action)),
+        // the audit log's wording: kind, tab and, for an address, only scheme and host
+        Op::Browser { app, request } => ("browser".into(), app.clone(), request.describe()),
     }
 }
 

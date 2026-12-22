@@ -15,6 +15,7 @@ pub fn set_credentials_pace(divisor: u32) { browser_tools::CREDENTIALS_PACE_DIVI
 mod conditions;
 mod custom_select;
 mod desktop_tools;
+mod form_fill;
 mod media_tools;
 mod protocol;
 mod schema;

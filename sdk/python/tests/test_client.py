@@ -1,8 +1,13 @@
 """Unit tests against an in-process mock daemon. No real daemon, no real apps."""
 import os
 import json
+import shutil
+import socket
+import stat
+import tempfile
 import time
 import unittest
+from unittest import mock
 
 import deskhand
 from deskhand import (
@@ -138,6 +143,227 @@ class Handshake(Base):
                 del os.environ["DESKHAND_SOCKET"]
             else:
                 os.environ["DESKHAND_SOCKET"] = old
+
+
+def _private_scratch(test):
+    d = tempfile.mkdtemp(prefix="dhsdk")
+    os.chmod(d, 0o700)
+    test.addCleanup(shutil.rmtree, d, True)
+    return d
+
+
+def _dir(parent, name, mode):
+    d = os.path.join(parent, name)
+    os.mkdir(d)
+    os.chmod(d, mode)
+    return d
+
+
+@unittest.skipIf(os.name == "nt", "the per-user directory rule is for platforms with uids")
+class DefaultSocketDirectory(unittest.TestCase):
+    """The same resolution as the daemon: XDG_RUNTIME_DIR, else (macOS) a private TMPDIR, else <tmp>/deskhand-<uid>."""
+
+    def setUp(self):
+        from deskhand import client
+        self.rd = client._runtime_dir
+        self.base = _private_scratch(self)
+        self.uid = os.getuid()
+
+    def test_xdg_runtime_dir_wins_and_is_used_as_given(self):
+        self.assertEqual(self.rd({"XDG_RUNTIME_DIR": "/run/user/7"}, "linux", "/tmp", self.uid), "/run/user/7")
+        self.assertEqual(self.rd({"XDG_RUNTIME_DIR": "/run/user/7", "TMPDIR": self.base}, "darwin", "/tmp", self.uid), "/run/user/7")
+
+    def test_without_xdg_linux_gets_a_per_user_directory_never_the_bare_temp_dir(self):
+        want = os.path.join("/tmp", f"deskhand-{self.uid}")
+        self.assertEqual(self.rd({}, "linux", "/tmp", self.uid), want)
+        self.assertEqual(self.rd({"XDG_RUNTIME_DIR": ""}, "linux", "/tmp", self.uid), want)
+        # TMPDIR does not change the choice off macOS, even when it is private
+        self.assertEqual(self.rd({"TMPDIR": self.base}, "linux", "/tmp", self.uid), want)
+
+    def test_macos_keeps_a_user_private_tmpdir(self):
+        # the usual shape: a real directory of ours, 0700, with the trailing slash $TMPDIR carries
+        t = _dir(self.base, "T", 0o700)
+        # the slash is only spelling: the directory comes back without it, and is accepted
+        self.assertEqual(self.rd({"TMPDIR": t + "/"}, "darwin", t, self.uid), t)
+        self.assertEqual(self.rd({"TMPDIR": t}, "darwin", t, self.uid), t)
+
+    def test_macos_redirects_a_shared_or_unusable_tmpdir_to_the_per_user_directory(self):
+        private = _dir(self.base, "T", 0o700)
+        link = os.path.join(self.base, "link")
+        os.symlink(private, link)
+        for bad in (_dir(self.base, "shared", 0o1777), _dir(self.base, "open", 0o755), _dir(self.base, "setgid", 0o2700),
+                    link, os.path.join(self.base, "missing"), ""):
+            if bad and os.path.isdir(bad) and not os.path.islink(bad) and stat.S_IMODE(os.lstat(bad).st_mode) == 0o700:
+                continue  # a chmod the platform did not honour left a private directory: nothing to redirect
+            got = self.rd({"TMPDIR": bad}, "darwin", "/tmp", self.uid)
+            self.assertEqual(got, os.path.join("/tmp", f"deskhand-{self.uid}"), bad)
+        self.assertEqual(self.rd({}, "darwin", "/tmp", self.uid), os.path.join("/tmp", f"deskhand-{self.uid}"))
+
+    def test_windows_uses_the_temp_dir(self):
+        self.assertEqual(self.rd({}, "win32", "C:\\Temp", None), "C:\\Temp")
+
+    def test_default_socket_path_is_that_directory_plus_the_name(self):
+        env = {"XDG_RUNTIME_DIR": "/run/user/9"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(deskhand.default_socket_path(), "/run/user/9/deskhand.sock")
+        with mock.patch.dict(os.environ, {"DESKHAND_SOCKET": "/x/y.sock", **env}, clear=True):
+            self.assertEqual(deskhand.default_socket_path(), "/x/y.sock")
+
+
+@unittest.skipIf(os.name == "nt", "owner and symlink checks are for platforms with uids")
+class ConnectChecks(unittest.TestCase):
+    """The client looks at what it is about to connect to (lstat) and at the default directory it sits in."""
+
+    def setUp(self):
+        self.base = _private_scratch(self)
+        self.listeners = []
+        self.addCleanup(lambda: [l.close() for l in self.listeners])
+
+    def listen(self, path):
+        l = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        l.bind(path)
+        l.listen(8)
+        self.listeners.append(l)
+        return path
+
+    def refused(self, path, *needles):
+        with self.assertRaises(UnavailableError) as cm:
+            Client(path).open()
+        for n in needles:
+            self.assertIn(n, str(cm.exception))
+
+    def test_a_symlink_to_a_live_socket_is_refused(self):
+        real = self.listen(os.path.join(self.base, "real.sock"))
+        link = os.path.join(self.base, "link.sock")
+        os.symlink(real, link)
+        self.refused(link, "symbolic link")
+
+    def test_a_dangling_symlink_a_regular_file_and_a_directory_are_refused(self):
+        dangling = os.path.join(self.base, "dangling.sock")
+        os.symlink(os.path.join(self.base, "nowhere"), dangling)
+        self.refused(dangling, "symbolic link")
+        f = os.path.join(self.base, "file.sock")
+        with open(f, "w") as fh:
+            fh.write("x")
+        self.refused(f, "not a socket")
+        self.refused(self.base, "not a socket")
+
+    def test_a_socket_owned_by_someone_else_is_refused(self):
+        real = self.listen(os.path.join(self.base, "real.sock"))
+        from deskhand import client
+        with mock.patch.object(client, "_getuid", return_value=os.getuid() + 1):
+            self.refused(real, "owned by another user")
+
+    def test_a_missing_socket_is_just_unavailable(self):
+        self.refused(os.path.join(self.base, "absent.sock"), "cannot connect")
+
+    def test_the_per_user_fallback_directory_must_be_private(self):
+        uid = os.getuid()
+        fb = _dir(self.base, f"deskhand-{uid}", 0o755)
+        sock = self.listen(os.path.join(fb, "deskhand.sock"))
+        from deskhand import client
+        with mock.patch.object(client, "_tmp_dir", return_value=self.base):
+            self.refused(sock, "mode 755", "not 0700", "chmod 700")
+            # the per-user directory is not $XDG_RUNTIME_DIR: the message must not say it is
+            with self.assertRaises(UnavailableError) as cm:
+                Client(sock).open()
+            self.assertNotIn("XDG_RUNTIME_DIR", str(cm.exception))
+            os.chmod(fb, 0o700)
+            # (the mock-less listener never answers hello; getting past the checks is the point)
+            with self.assertRaises(Exception) as cm:
+                Client(sock, connect_timeout=0.2, call_timeout=0.2).open()
+            self.assertNotIn("refusing", str(cm.exception))
+
+    def test_a_bad_xdg_runtime_dir_fails_closed_and_aliases_do_not_bypass_it(self):
+        bad = _dir(self.base, "xdg", 0o1777)
+        sock = self.listen(os.path.join(bad, "deskhand.sock"))
+        os.mkdir(os.path.join(bad, "sub"))
+        alias = os.path.join(self.base, "alias")
+        os.symlink(bad, alias)
+        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": bad}):
+            self.refused(sock, "mode 1777")
+            # `dir/sub/..` and a symlink to the directory are the same directory
+            self.refused(os.path.join(bad, "sub", "..", "deskhand.sock"), "XDG_RUNTIME_DIR")
+            self.refused(os.path.join(alias, "deskhand.sock"), "mode 1777")
+        # a symlink at XDG_RUNTIME_DIR itself is refused even when it leads to a private directory
+        real = _dir(self.base, "xdgreal", 0o700)
+        link = os.path.join(self.base, "xdglink")
+        os.symlink(real, link)
+        sock2 = self.listen(os.path.join(real, "deskhand.sock"))
+        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": link}):
+            self.refused(os.path.join(link, "deskhand.sock"), "symbolic link")
+
+
+@unittest.skipIf(os.name == "nt", "symlink and uid rules are for platforms with uids")
+class TrailingSlashCannotHideASymlink(unittest.TestCase):
+    """POSIX ``lstat("link/")`` and ``lstat("link/.")`` follow the link, so a check on the raw spelling sees the
+    private directory it points at. The path is cleaned before it is looked at, and connected to as cleaned."""
+
+    def setUp(self):
+        from deskhand import client
+        self.client = client
+        self.base = _private_scratch(self)
+        self.real = _dir(self.base, "real", 0o700)
+        self.link = os.path.join(self.base, "link")
+        os.symlink(self.real, self.link)
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(os.path.join(self.real, "deskhand.sock"))
+        self.listener.listen(8)
+        self.addCleanup(self.listener.close)
+
+    def test_clean_drops_trailing_slash_dot_and_repeats_but_keeps_dotdot_and_root(self):
+        c = self.client._clean
+        for raw, want in [
+            ("link/", "link"), ("link/.", "link"), ("link//", "link"), ("link/./", "link"), ("a//b/", "a/b"),
+            ("/", "/"), ("//", "/"), ("/.", "/"), ("/a/b/.", "/a/b"), ("./", "."), (".", "."), ("./link/", "link"),
+            ("a/..", "a/.."), ("a/../", "a/.."), ("", ""),
+        ]:
+            self.assertEqual(c(raw), want, raw)
+
+    def test_dir_problem_sees_the_link_through_every_spelling(self):
+        for tail in ("", "/", "/.", "//", "/./"):
+            self.assertIn("symbolic link", self.client._dir_problem(self.link + tail) or "", repr(tail))
+            self.assertFalse(self.client._is_private_dir(self.link + tail), repr(tail))
+        # and a real private directory is fine in every spelling (the usual macOS $TMPDIR ends in a slash)
+        for tail in ("", "/", "/.", "//"):
+            self.assertIsNone(self.client._dir_problem(self.real + tail), repr(tail))
+            self.assertTrue(self.client._is_private_dir(self.real + tail), repr(tail))
+
+    def test_xdg_runtime_dir_through_a_trailing_slash_is_refused_on_connect(self):
+        for tail in ("", "/", "/.", "//", "/./"):
+            with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": self.link + tail}, clear=True):
+                sock = deskhand.default_socket_path()
+                self.assertEqual(sock, os.path.join(self.link, "deskhand.sock"), repr(tail))
+                for path in (sock, os.path.join(self.link + tail, "deskhand.sock")):
+                    with self.assertRaises(UnavailableError) as cm:
+                        Client(path).open()
+                    self.assertIn("symbolic link", str(cm.exception), repr(tail))
+                    self.assertIn("XDG_RUNTIME_DIR", str(cm.exception), repr(tail))
+
+    def test_a_real_xdg_runtime_dir_with_a_trailing_slash_gets_past_the_checks(self):
+        for tail in ("/", "/.", "//"):
+            with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": self.real + tail}, clear=True):
+                sock = deskhand.default_socket_path()
+                self.assertEqual(sock, os.path.join(self.real, "deskhand.sock"))
+                # (the bare listener never answers hello: getting past the checks is the point)
+                with self.assertRaises(Exception) as cm:
+                    Client(sock, connect_timeout=0.2, call_timeout=0.2).open()
+                self.assertNotIn("refusing", str(cm.exception), repr(tail))
+
+    def test_macos_tmpdir_with_a_trailing_slash_on_a_link_is_not_private(self):
+        for tail in ("/", "/.", "//"):
+            got = self.client._runtime_dir({"TMPDIR": self.link + tail}, "darwin", self.base, os.getuid())
+            self.assertEqual(got, os.path.join(self.base, f"deskhand-{os.getuid()}"), repr(tail))
+
+    def test_the_temp_dir_is_tmpdir_as_given_even_when_it_is_missing(self):
+        missing = os.path.join(self.base, "nope")
+        with mock.patch.dict(os.environ, {"TMPDIR": missing}, clear=True):
+            self.assertEqual(self.client._tmp_dir(), missing)
+            self.assertEqual(deskhand.default_socket_path(), os.path.join(missing, f"deskhand-{os.getuid()}", "deskhand.sock"))
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(self.client._tmp_dir(), "/tmp")
+        with mock.patch.dict(os.environ, {"TMPDIR": ""}, clear=True):
+            self.assertEqual(self.client._tmp_dir(), "/tmp")
 
 
 def raiser(e):
