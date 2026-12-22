@@ -128,6 +128,10 @@ pub enum CapResult {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         challenges: Vec<crate::ChallengeInfo>,
     },
+    /// The words on a page on which a CAPTCHA or bot-wall was detected (see `BrowserOp::ReadText`): `head` is the header,
+    /// `body` the page's words, and the challenges are shown between them with their nodes named as the session names them.
+    /// A page with no challenge comes back as `Text`.
+    PageText { head: String, challenges: Vec<crate::ChallengeInfo>, body: String },
     /// The page's frames (see `BrowserOp::Frames`); `more`: the page has more than were listed. `page` is where the page itself is
     /// (origin and path, never a query), as the extension reports it, judged by the policy.
     Frames { page: String, frames: Vec<crate::FrameInfo>, more: bool },

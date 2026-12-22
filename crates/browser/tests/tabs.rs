@@ -1141,6 +1141,8 @@ fn an_extension_that_does_not_say_which_tab_is_showing_is_read_by_active() {
 fn read(p: &BrowserPlatform, offset: u32, max: Option<u32>, query: Option<&str>, links: bool) -> Result<String, ErrorCode> {
     match cap(p, BrowserOp::ReadText { offset, max_chars: max, query: query.map(String::from), include_links: links })? {
         CapResult::Text { text } => Ok(text),
+        // as the MCP layer shows it, with the nodes as the platform numbers them (the MCP layer names them `eN`)
+        CapResult::PageText { head, challenges, body } => Ok(format!("{head}{}{body}", deskhand_core::format_challenges_block(&challenges, |id| id.to_string()))),
         other => panic!("not text: {other:?}"),
     }
 }

@@ -810,15 +810,16 @@ fn read_text(conn: &Conn, session: &str, offset: usize, max_chars: Option<usize>
     if r.get("truncated").and_then(Value::as_bool) == Some(true) {
         out.push_str("the page is longer than the extension reads (a very long page, or text nested very deep): what follows is not all of it\n");
     }
-    if r.get("challenges").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+    let challenges = if r.get("challenges").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
         // node ids are positions in the tab list as it is now, as `form_snapshot` numbers them: a cached list may be stale and
         // name another tab's node. A tab no longer in the list keeps its challenges, without ids.
         let tabs = conn.tabs()?;
         conn.prune(&tabs);
         let index = tabs.iter().position(|x| x.tab == t.tab);
-        let challenges = forms::challenges(&r, index);
-        out.push_str(&deskhand_core::format_challenges_block(&challenges, |id| id.to_string()));
-    }
+        forms::challenges(&r, index)
+    } else { Vec::new() };
+    // the challenges go between the header and the page's words, named by the MCP layer as the session names nodes (`e12`)
+    let head = std::mem::take(&mut out);
     out.push('\n');
     out.push_str(&page.text);
     if !page.text.ends_with('\n') { out.push('\n'); }
@@ -830,7 +831,8 @@ fn read_text(conn: &Conn, session: &str, offset: usize, max_chars: Option<usize>
         }).take(pagetext::MAX_LINKS).collect()).unwrap_or_default();
         out.push_str(&format!("\nlinks ({}):\n{}\n", list.len(), list.join("\n")));
     }
-    Ok(CapResult::Text { text: out })
+    if challenges.is_empty() { return Ok(CapResult::Text { text: head + &out }); }
+    Ok(CapResult::PageText { head, challenges, body: out })
 }
 
 /// Whether an app's name is a web browser's. A file chosen in a browser's panel goes to a page, so it needs the page to be known.

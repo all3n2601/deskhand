@@ -533,6 +533,12 @@ pub(crate) fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Opti
             let op = BrowserOp::ReadText { offset: a.offset.unwrap_or(0), max_chars: a.max_chars, query: a.query, include_links: a.include_links.unwrap_or(false) };
             match request(b, &a.app, op) {
                 Ok(CapResult::Text { text }) => ToolResult::ok(text),
+                Ok(CapResult::PageText { head, challenges, body }) => {
+                    // a challenge's node is named as browser_form_snapshot names it
+                    let refs = b.refs();
+                    let named: Vec<ChallengeInfo> = challenges.into_iter().map(|mut c| { c.id = c.id.as_deref().map(|id| refs.name(&a.app, id)); c }).collect();
+                    ToolResult::ok(format!("{head}{}{body}", deskhand_core::format_challenges_block(&named, |id| id.to_string())))
+                }
                 Ok(_) => ToolResult::err("error: unsupported: unexpected answer".into()),
                 Err(e) => e,
             }
@@ -579,7 +585,12 @@ pub(crate) fn frame_list<B: Backend>(b: &mut B, app: &str, refresh: bool) -> Res
     let l = match request(b, app, BrowserOp::Frames)? {
         CapResult::Frames { page, frames, more } => {
             let refs = b.refs();
-            FrameList { page, frames: frames.into_iter().map(|f| (f.id.as_deref().map(|id| refs.name(app, id)), f)).collect(), more }
+            let frames = frames.into_iter().map(|mut f| {
+                // a challenge's own node (inside an entered frame, it is not the frame's) is named as the session names nodes
+                if let Some(c) = f.challenge.as_mut() { c.id = c.id.as_deref().map(|id| refs.name(app, id)); }
+                (f.id.as_deref().map(|id| refs.name(app, id)), f)
+            }).collect();
+            FrameList { page, frames, more }
         }
         _ => return Err(ToolResult::err("error: unsupported: unexpected answer".into())),
     };
@@ -599,7 +610,8 @@ impl FrameList {
             (false, false, false) => format!("{} {}", f.origin, f.path),
         };
         let title = if f.title.is_empty() { String::new() } else { format!(" {}", quote_title(&f.title)) };
-        let ch = f.challenge.as_ref().map(|c| format!(" [challenge: {}]", c.describe(|id| name.clone().unwrap_or_else(|| id.to_string())))).unwrap_or_default();
+        // the line is the frame: its challenge keeps its own node and drops the frame index (the list is not numbered)
+        let ch = f.challenge.as_ref().map(|c| format!(" [challenge: {}]", ChallengeInfo { frame: None, ..c.clone() }.describe(|id| id.to_string()))).unwrap_or_default();
         match (name, &f.reason) {
             (Some(n), _) if f.supported => format!("{n} {at}{title} entered{ch}"),
             (_, why) => format!("- {at}{title} not entered: {}{ch}", why.as_deref().unwrap_or("not entered")),
