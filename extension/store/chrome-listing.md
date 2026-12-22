@@ -44,7 +44,7 @@ Bridge page accessibility snapshots, user-authorized page actions, and local cre
 
 - **Category:** Productivity (or Developer Tools)
 - **Data collection:** None. Does not collect, store remotely, or transmit user data to developer or third-party servers.
-- **Permissions justification summary:** See [`docs/extension-permissions.md`](../../docs/extension-permissions.md) (`nativeMessaging`, `scripting`, `tabs`, `storage`, `debugger` gated by off-by-default `options.html` switch, and `<all_urls>` constrained at runtime by local `SitePolicy`).
+- **Permissions justification summary:** See [`docs/extension-permissions.md`](../../docs/extension-permissions.md) (`nativeMessaging`, `scripting`, `tabs`, `storage`, `alarms` (keepalive that wakes the stopped service worker to reconnect native messaging; no install warning, stores no data), `debugger` gated by off-by-default `options.html` switch, and `<all_urls>` constrained at runtime by local `SitePolicy`).
 
 ## Screenshots Checklist
 

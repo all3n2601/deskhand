@@ -66,6 +66,20 @@ It needs `dev.deskhand.engine.json` in `~/Library/Application Support/Mozilla/Na
 
 Found by it: over a daemon, the tab operations that change the browser (open, navigate, select, close) need the app lease, and the client took it only for ordinary actions, so an agent's first `browser_open_tab` answered `no_lease` with no tool to recover (fixed: the client takes the lease on first use, as it does for an action).
 
+## Staying connected (health check and reconnect)
+
+The extension's only link to the daemon is its native-messaging port. A Manifest V3 service worker can be stopped by the browser, which closes the port, and a host or daemon can stop answering with the port still open. Three things keep the link up without anyone reloading the extension:
+
+- **Keepalive alarm** (Chrome: the `alarms` permission, which shows no install warning): an alarm every 30 s, the shortest period Chrome allows (from Chrome 120, which `minimum_chrome_version` requires); after 10 failed connection attempts in a row with no daemon ever answering it slows to every 5 minutes (then 10, then 15) and is back to 30 s once a connection succeeds, so someone who never runs the daemon is not woken twice a minute. Alarms outlive the worker and start it again, and its handler reconnects if the port is gone. Without it a stopped worker stayed disconnected until some tab event happened to wake it. Firefox's manifest does not ask for `alarms`; the code checks for the API and does without it there.
+- **Watchdog:** while connected the worker pings the daemon every 5 s. After three pings with nothing heard back (15 to 20 s) it drops the port, which ends the host, and connects again. Anything from the daemon counts as an answer.
+- **Backoff:** reconnect attempts wait 1 s, 2 s, 4 s ... up to 30 s while there is no daemon. They start from 1 s again only once a connection has stayed up for 20 s: two profiles of one browser replace each other's connection, and a reset on every connect would have them take it back from each other every second.
+
+The daemon pings the other way every 2 s. An extension that has not answered for 6 s is *silent*: calls to it fail at once with `unavailable` and a detail saying it is reconnecting (rather than each waiting the 10 s call timeout), calls already waiting are woken, and `deskhand doctor` says when the browser was last heard from and whether it answers pings. A late answer heals it. A reconnect is a new connection: as before, the daemon keeps no tab state from the old one, the extension has closed the tabs it opened, and the tools refuse the old tab rather than act on the person's.
+
+On the wire this is additive: the extension's `hello` and the daemon's `ready` each carry `"ping": 1`, and either side answers `{"type":"ping"}` with `{"type":"pong"}`. An extension that does not say so is never pinged or judged; an older daemon does not say so, and the watchdog then only reconnects when the port closes.
+
+`node extension/test/reconnect.mjs` checks this in a headless Chrome for Testing with a throwaway profile (exit 77 without one): it suspends the native host (a link that goes quiet) and stops the service worker over DevTools, and checks the calls in between and the first call after. `node extension/test/background.mjs` covers the watchdog, the alarm and the backoff against a fake browser; `crates/browser/tests/liveness.rs` the daemon's side.
+
 ## Tests
 
 `node extension/test/run.mjs` runs the page agent in a real Chromium over the DevTools protocol (needs Node 22+ and a Chromium; Playwright's cached one is found automatically, or set `DESKHAND_CHROMIUM`). `cargo test` runs it too and prints SKIPPED if it cannot.
