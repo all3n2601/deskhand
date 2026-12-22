@@ -20,7 +20,7 @@ After this change there is **one** `tools/list`. It uses the native names and sh
 ## Non-goals
 
 - Adopting Munim's or the old server's names as aliases "for convenience". That is the thing being removed.
-- New capabilities beyond what `--compat` already had. No background pointer input, no display capture, no private macOS interfaces.
+- New capabilities beyond what `--compat` already had, except the two the user added on 21 December 2026 (the foreground rule and the agent pointer overlay, below). No background pointer input, no display capture, no private macOS interfaces.
 - Changing the behaviour of native tools beyond the three folds below.
 - Re-running the Munim benchmark. Only the numbers this change moves (tool count and tool-list size) are re-measured.
 
@@ -129,3 +129,25 @@ Suggested commits, each green on its own: (1) add the three folds and the five t
 ## Correction after reading the code (21 December 2026)
 
 The first draft added seven tools. `browser_preserve_tab` and `browser_close_all_tabs` turned out to add no capability (see the table), so five are added and the list is **60**, not 62.
+
+## Added by the user: a foreground rule and an agent pointer overlay
+
+Today a pointer action or `cmd` chord on an app that is not in front answers `foreground_required`, and `activate_app` is the only way forward. The user asked for two additions. The user chose the first behaviour in each pair below; everything else is the author's call.
+
+### Foreground rule: `block | ask | allow`
+
+- Default **`block`**: exactly today's behaviour.
+- **`allow`** (the user's choice): for a pointer action (`click_at`, `hover`, `drag`, point or pixel `scroll`) or a `cmd` chord on an app that is not in front, the engine brings that app forward for that one action (the path `activate_app` takes, so the same policy), acts, then hands the front back to the app that was in front (the existing focus hand-back). The result says what it did.
+- **`ask`** (author's call): the same as `allow` once a person approves; the first call answers `approval_required`, naming the app, the action and the app now in front. One approval is good for one use, like any other.
+- Applies only to calls that would otherwise answer `foreground_required`. Accessibility actions never need it.
+- Set by `--foreground block|ask|allow` on `mcp` and `daemon`, and by a top-level `foreground` key in the policy file. Global, not per app (author's call: the allow and deny lists for apps still apply first).
+- Never overrides: `user_active` (if the person is using the keyboard or mouse, nothing is activated), the stop key, budgets, the risky-label gate, or a window covering the point after activation (still refused).
+- `dry_run` and the plan say "would bring X forward (--foreground allow)" and do nothing.
+- Works on every platform through the engine's own activate action; the hand-back is as complete as `docs/focus.md` says for each platform.
+
+### Agent pointer overlay (macOS)
+
+- Drawn by the existing indicator helper process: click-through, never takes focus, never counted as a window covering the target.
+- **Pointer actions only** (the user's choice): a small pointer glides to the target of `click_at`, `hover`, `drag` (start, then end) and point scroll, flashes a ring on a click, then fades about a second after the last event. Not shown for `press`, `set_value` and the other accessibility actions, and never for a call a gate refused.
+- Off with `--no-indicator` and `DESKHAND_NO_INDICATOR`, as the pill is. Draws no text from any app.
+- Not verified live against real apps unless the person asks, per their no-foreground-testing rule; the overlay itself never takes focus.
