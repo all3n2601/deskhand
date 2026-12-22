@@ -824,6 +824,26 @@ await evaluate(`document.getElementById("kpbox").remove(); document.activeElemen
   await evaluate(`document.getElementById("r612").remove(); true`);
 }
 
+// ---- accessible names from <label> and aria-labelledby carry visible words only ----
+{
+  await evaluate(`document.body.insertAdjacentHTML("beforeend", '<div id="lbl">' +
+    '<label for="lbl-card">Card holder <span style="display:none">LabelHiddenLeak</span><span aria-hidden="true">LabelAriaLeak</span></label><input id="lbl-card" type="text">' +
+    '<span id="lbl-by1">Billing</span><span id="lbl-by2">street <span aria-hidden="true">ByAriaLeak</span><span hidden>ByHiddenLeak</span></span><input id="lbl-by" type="text" aria-labelledby="lbl-by1 lbl-by2">' +
+    '<span id="lbl-hid" hidden>Hidden label names its field</span><input id="lbl-h" type="text" aria-labelledby="lbl-hid">' +
+    '<label for="lbl-pw">Account pass <span style="display:none">PwLabelLeak</span></label><input id="lbl-pw" type="password" placeholder="Your password" title="Enter password" value="PWVALUELEAK">' +
+    '</div>'); true`);
+  const ls = (await run({ cmd: "snapshot" })).ok;
+  const lj = JSON.stringify(ls);
+  check("a <label>'s hidden child text is not part of the field's name", !!findNode(ls, "AXTextField", "Card holder") && !/LabelHiddenLeak|LabelAriaLeak/.test(lj), JSON.stringify(all(ls).filter((x) => /Card/.test(x.title ?? "")).map((x) => x.title)));
+  check("an aria-labelledby target's hidden child text is not part of the field's name", !!findNode(ls, "AXTextField", "Billing street") && !/ByAriaLeak|ByHiddenLeak/.test(lj), JSON.stringify(all(ls).filter((x) => /Billing/.test(x.title ?? "")).map((x) => x.title)));
+  check("a hidden label element still names its field", !!findNode(ls, "AXTextField", "Hidden label names its field"));
+  const pwf = findNode(ls, "AXTextField", "Account pass");
+  check("a password field's label, placeholder and title never expose its value", !!pwf && pwf.value === undefined && !lj.includes("PWVALUELEAK") && !lj.includes("PwLabelLeak"), JSON.stringify(pwf));
+  const lt = (await run({ cmd: "text" })).ok.text;
+  check("page text carries neither the hidden label words nor the password", !/LabelHiddenLeak|LabelAriaLeak|ByAriaLeak|ByHiddenLeak|PwLabelLeak|PWVALUELEAK/.test(lt), lt.slice(-300));
+  await evaluate(`document.getElementById("lbl").remove(); true`);
+}
+
 // ---- size guard ----
 await evaluate(`document.body.insertAdjacentHTML('beforeend', '<ul id="big">' + Array.from({length: 5000}, (_, i) => '<li><a href="/p' + i + '">link number ' + i + ' with some words</a></li>').join('') + '</ul>'); true`);
 const big = (await run({ cmd: "snapshot" })).ok;
