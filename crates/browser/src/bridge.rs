@@ -62,8 +62,9 @@ enum Phase {
 
 /// `$DESKHAND_BRIDGE`, else `deskhand-bridge.sock` in the daemon socket's default directory
 /// (`deskhand_rpc::default_runtime_dir`: never the bare shared temp dir; see there). The daemon and the native
-/// host both call this, so they agree. A host from before this change looks in the shared temp dir when
-/// `$XDG_RUNTIME_DIR` is unset and will not find a new daemon's socket until it is updated; the extension reconnects.
+/// host both call this, so they agree. A host copied by `deskhand browser install` before this change looks in the
+/// shared temp dir when `$XDG_RUNTIME_DIR` is unset and will not find a new daemon's socket until
+/// `deskhand browser install` is run again; the extension reconnects once it is (see docs/trust.md).
 pub fn bridge_path() -> PathBuf {
     if let Some(p) = std::env::var_os("DESKHAND_BRIDGE") {
         return PathBuf::from(p);

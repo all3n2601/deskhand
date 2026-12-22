@@ -1,7 +1,9 @@
 //! Local socket for the daemon and the browser bridge.
 //!
-//! Unix keeps a `0600` filesystem socket, created that way: `bind` runs under `umask(0o177)`, so the socket
-//! never exists with wider permissions. Windows uses the same path as an `AF_UNIX` socket and replaces the
+//! Unix keeps a `0600` filesystem socket, created that way: the socket is bound inside a private `0700` staging
+//! directory next to the final path, made `0600` there, and hard-linked into place (the link fails if anything is
+//! already at the path, so a live listener is never replaced). Only a path too long to stage, or a filesystem
+//! without hard links, falls back to `bind` under `umask(0o177)`. Windows uses the same path as an `AF_UNIX` socket and replaces the
 //! inherited ACL with one that names only the current user. Windows has no way to hand `bind()` a security
 //! descriptor (the socket file is made by the AFD driver with the parent directory's inherited ACL), so the
 //! ACL goes on right after `bind()`; the per-user `%TEMP%` default directory is what keeps that window closed.
@@ -44,7 +46,8 @@ impl Listener {
 impl Stream {
     pub fn connect(path: &Path) -> io::Result<Self> {
         check_path(path)?;
-        check_connect_parent(path)?;
+        guard_parent(path, &guarded_dirs(), false)?;
+        imp::check_connect_target(path)?;
         imp::Stream::connect(path).map(|inner| Self { inner })
     }
 
@@ -107,57 +110,74 @@ impl Write for &Stream {
 
 /// Bind `path` for a daemon. Refuses to replace a live listener or a path that is
 /// not a socket; removes a stale socket left by a crash, but only one that is a real
-/// socket (never a symlink) owned by the current user. The result is private to the
-/// current user (mode `0600` from the moment it exists, or a user-only ACL on Windows).
+/// socket (never a symlink) owned by the current user (Unix; Windows checks neither the owner nor symlinks). The
+/// result is private to the current user (mode `0600` from the moment it exists, or a user-only ACL on Windows).
 /// When `path` sits in the per-user fallback directory (see [`default_runtime_dir`]) that
-/// directory is created `0700` or, if it exists, verified; a wrong owner or mode is an error.
+/// directory is created `0700` or, if it exists, verified; a wrong owner or mode is an error. The same goes for
+/// `$XDG_RUNTIME_DIR` (verified, never created).
 pub fn bind(path: &Path) -> io::Result<Listener> {
     check_path(path)?;
-    prepare_parent(path)?;
+    guard_parent(path, &guarded_dirs(), true)?;
     imp::clear_stale(path)?;
     imp::bind_private(path).map(|inner| Listener { inner })
 }
 
 /// Where a socket goes when the caller gave no path: `$XDG_RUNTIME_DIR` (systemd makes it `0700`
-/// and user-owned); else, on macOS, `$TMPDIR` (the OS makes it user-private); else a per-user directory
-/// `<tmp>/deskhand-<uid>` that [`bind`] creates `0700` and that [`Stream::connect`] verifies. Never the bare
+/// and user-owned; [`bind`] and [`Stream::connect`] verify it and fail closed if it is not); else, on macOS, `$TMPDIR`
+/// when it is user-private (a real directory, ours, `0700`: the OS default is, but `TMPDIR=/tmp` is not); else a per-user
+/// directory `<tmp>/deskhand-<uid>` that [`bind`] creates `0700` and that [`Stream::connect`] verifies. Never the bare
 /// shared temp dir, where another user could pre-bind the predictable name.
 pub fn default_runtime_dir() -> PathBuf {
-    runtime_dir_from(std::env::var_os("XDG_RUNTIME_DIR"), std::env::var_os("TMPDIR"))
+    runtime_dir_from(std::env::var_os("XDG_RUNTIME_DIR"), std::env::var_os("TMPDIR"), cfg!(target_os = "macos"))
 }
 
-fn runtime_dir_from(xdg: Option<OsString>, tmpdir: Option<OsString>) -> PathBuf {
+fn runtime_dir_from(xdg: Option<OsString>, tmpdir: Option<OsString>, macos: bool) -> PathBuf {
     if let Some(x) = xdg.filter(|x| !x.is_empty()) {
+        // not judged here: bind and connect verify it and say what is wrong
         return PathBuf::from(x);
     }
-    if cfg!(target_os = "macos") && tmpdir.is_some_and(|t| !t.is_empty()) {
-        return std::env::temp_dir();
+    if macos {
+        if let Some(t) = tmpdir.filter(|t| !t.is_empty()).map(PathBuf::from) {
+            if imp::is_private_dir(&t) {
+                return t;
+            }
+        }
     }
     imp::fallback_dir().unwrap_or_else(std::env::temp_dir)
 }
 
-/// Create the per-user fallback directory (`0700`) or verify it, when `path` lives directly in it.
-fn prepare_parent(path: &Path) -> io::Result<()> {
-    if let (Some(fallback), Some(parent)) = (imp::fallback_dir(), path.parent()) {
-        if parent == fallback {
-            imp::ensure_private_dir(&fallback)?;
-        }
-    }
-    Ok(())
+/// The directories a socket may sit directly in that must be private, each with whether [`bind`] may create it:
+/// the per-user fallback (created `0700`) and `$XDG_RUNTIME_DIR` (verified only).
+fn guarded_dirs() -> Vec<(PathBuf, bool)> {
+    guarded_dirs_from(std::env::var_os("XDG_RUNTIME_DIR"), imp::fallback_dir())
 }
 
-/// Before connecting, verify the per-user fallback directory the socket lives in (owner, mode, not a
-/// symlink): an attacker may have created `<tmp>/deskhand-<uid>` first. Fails closed; a missing directory is
-/// left to `connect` to report.
-fn check_connect_parent(path: &Path) -> io::Result<()> {
-    verify_parent_in(path, imp::fallback_dir())
+fn guarded_dirs_from(xdg: Option<OsString>, fallback: Option<PathBuf>) -> Vec<(PathBuf, bool)> {
+    let mut dirs: Vec<(PathBuf, bool)> = fallback.into_iter().map(|d| (d, true)).collect();
+    dirs.extend(xdg.filter(|x| !x.is_empty()).map(|x| (PathBuf::from(x), false)));
+    dirs
 }
 
-fn verify_parent_in(path: &Path, fallback: Option<PathBuf>) -> io::Result<()> {
-    if let (Some(fallback), Some(parent)) = (fallback, path.parent()) {
-        if parent == fallback {
-            return imp::verify_private_dir(&fallback);
+/// When `path` lives directly in one of `dirs`, verify that directory (owner, mode, not a symlink), creating it
+/// first if `create` is set and it may be created. Fails closed. A missing directory is left to bind/connect to
+/// report. Which directory `path` lives in is decided by identity (device and inode), not by spelling, so
+/// `dir/sub/..`, a symlink alias such as macOS `/tmp` -> `/private/tmp`, or a symlink planted at `dir` itself
+/// cannot slip past the check.
+fn guard_parent(path: &Path, dirs: &[(PathBuf, bool)], create: bool) -> io::Result<()> {
+    let Some(parent) = path.parent() else { return Ok(()) };
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    for (dir, may_create) in dirs {
+        if !imp::same_dir(parent, dir) {
+            continue;
         }
+        let checked = if create && *may_create { imp::ensure_private_dir(dir) } else { imp::verify_private_dir(dir) };
+        return checked.map_err(|e| {
+            if *may_create {
+                e
+            } else {
+                io::Error::new(e.kind(), format!("{e} (it is $XDG_RUNTIME_DIR: point it at a private directory, or unset it)"))
+            }
+        });
     }
     Ok(())
 }
@@ -271,38 +291,120 @@ mod imp {
 
     /// Bind so that the socket is `0600` from the instant it exists, never reachable by anyone else.
     ///
-    /// Normally: make a private staging directory (`0700`) next to `path`, bind inside it (nobody else can
-    /// reach into it, whatever mode the socket is born with), `chmod 0600` the socket there, then `rename` it onto
-    /// `path` and remove the staging directory. A bound socket keeps working across a rename, and nothing in the
-    /// process-wide `umask` is touched, so threads creating files and directories at the same moment are unaffected.
+    /// Normally: make a private staging directory (`0700`, random name) next to `path`, bind inside it (nobody else
+    /// can reach into it, whatever mode the socket is born with), `chmod 0600` the socket there, then `link(2)` it to
+    /// `path` and remove the staged name and the directory. A hard link, not a `rename`: `link` fails with `EEXIST`
+    /// when anything is at `path` (a live listener, a symlink, a socket another daemon just bound), exactly as `bind`
+    /// does, where `rename` would silently replace it. A bound socket keeps working under its new name, and nothing in
+    /// the process-wide `umask` is touched, so threads creating files and directories at the same moment are unaffected.
     ///
-    /// When the staging path would not fit in `sun_path` (long paths), fall back to `bind` under
-    /// `umask(0o177)`, which gives the same guarantee but narrows the umask of every thread for that instant.
+    /// When the staging path would not fit in `sun_path` (long paths), or the filesystem cannot hard-link, fall back
+    /// to `bind` under `umask(0o177)`, which gives the same guarantee but narrows the umask of every thread for
+    /// that instant.
     pub fn bind_raw(path: &Path) -> io::Result<Listener> {
+        bind_staged(path, |from, to| std::fs::hard_link(from, to))
+    }
+
+    /// `link` is `hard_link` outside tests.
+    pub(super) fn bind_staged(path: &Path, link: impl Fn(&Path, &Path) -> io::Result<()>) -> io::Result<Listener> {
         let (Some(parent), Some(_)) = (path.parent(), path.file_name()) else { return bind_umask(path) };
         let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let stage = parent.join(format!(".dh-bind-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-        let staged = stage.join("s");
-        if staged.as_os_str().len() >= sun_path_len() {
-            return bind_umask(path);
+        prune_stale_stages(parent);
+        let mut made = None;
+        for _ in 0..8 {
+            let stage = parent.join(stage_name());
+            let staged = stage.join("s");
+            if staged.as_os_str().len() >= sun_path_len() {
+                return bind_umask(path);
+            }
+            match std::fs::DirBuilder::new().mode(0o700).create(&stage) {
+                Ok(()) => {
+                    made = Some((stage, staged));
+                    break;
+                }
+                // somebody (or a leftover) has that name: take another, never adopt it
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
         }
-        std::fs::DirBuilder::new().mode(0o700).create(&stage)?;
-        let result = (|| {
-            // mkdir's mode is only ever narrowed by a umask: confirm it is ours and closed to everyone else
+        let Some((stage, staged)) = made else {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("could not create a staging directory in {}", parent.display())));
+        };
+        let result = (|| -> io::Result<Option<Listener>> {
+            // mkdir's mode is only ever narrowed by a umask (another thread's umask-narrowed bind can leave it 0600, with
+            // no search bit): set it outright, then confirm it is ours and closed to everyone else
+            std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700))?;
             let md = std::fs::symlink_metadata(&stage)?;
             if !md.is_dir() || md.uid() != euid() || md.mode() & 0o077 != 0 {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{} is not a private directory", stage.display())));
             }
             let listener = UnixListener::bind(&staged)?;
             std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
-            std::fs::rename(&staged, path)?;
-            Ok(Listener(listener))
+            match link(&staged, path) {
+                Ok(()) => Ok(Some(Listener(listener))),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("{} already exists (another daemon may have just bound it); not replacing it", path.display()),
+                )),
+                Err(e) if link_unsupported(&e) => Ok(None),
+                Err(e) => Err(e),
+            }
         })();
-        // the staged name is gone after a successful rename; on failure remove what we made, only inside our own directory
+        // the staged name is still there after a link (it is a second name for the same socket); remove what we
+        // made, only inside our own directory
         let _ = std::fs::remove_file(&staged);
         let _ = std::fs::remove_dir(&stage);
-        result
+        match result {
+            Ok(Some(listener)) => Ok(listener),
+            Ok(None) => bind_umask(path),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The filesystem cannot make a hard link (some network and FUSE filesystems): not "the name is taken".
+    pub(super) fn link_unsupported(e: &io::Error) -> bool {
+        matches!(e.raw_os_error(), Some(c) if c == libc::EOPNOTSUPP || c == libc::ENOTSUP || c == libc::EPERM || c == libc::ENOSYS)
+    }
+
+    /// `.dh-bind-<pid>-<64 random bits>`: not guessable, so nobody can pre-create the name.
+    fn stage_name() -> String {
+        use std::hash::BuildHasher;
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        // `RandomState` is keyed from the operating system's random source
+        let r = std::collections::hash_map::RandomState::new().hash_one(N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        format!(".dh-bind-{}-{r:016x}", std::process::id())
+    }
+
+    #[cfg(test)]
+    pub(super) fn stage_name_for_test() -> String {
+        stage_name()
+    }
+
+    fn pid_alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        unsafe { libc::kill(pid, 0) == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) }
+    }
+
+    /// Best effort: remove `.dh-bind-<pid>-*` staging directories of ours that a crashed daemon left behind (the
+    /// process is gone, the directory is ours and private, and it holds at most the staged socket).
+    pub(super) fn prune_stale_stages(parent: &Path) {
+        let Ok(entries) = std::fs::read_dir(parent) else { return };
+        let me = euid();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(".dh-bind-")) else { continue };
+            let Some(pid) = rest.split_once('-').and_then(|(pid, _)| pid.parse::<i32>().ok()).filter(|p| *p > 0) else { continue };
+            if pid_alive(pid) {
+                continue;
+            }
+            let dir = entry.path();
+            let Ok(md) = std::fs::symlink_metadata(&dir) else { continue };
+            if !md.is_dir() || md.uid() != me || md.mode() & 0o077 != 0 {
+                continue;
+            }
+            let _ = std::fs::remove_file(dir.join("s"));
+            let _ = std::fs::remove_dir(&dir);
+        }
     }
 
     /// Room in `sockaddr_un::sun_path`, with its trailing NUL.
@@ -366,6 +468,36 @@ mod imp {
         Ok(())
     }
 
+    /// Whether `path` is something to connect to: a socket owned by this user, not a symlink. `md` is from
+    /// `symlink_metadata`. The same rule the Python and TypeScript SDKs apply: anyone who can write the directory
+    /// could have put their own socket (or a link to one) there to impersonate the daemon.
+    pub(super) fn check_connectable_socket(path: &Path, md: &std::fs::Metadata, euid: u32) -> io::Result<()> {
+        use io::ErrorKind::{InvalidInput, PermissionDenied};
+        let ft = md.file_type();
+        if ft.is_symlink() {
+            return Err(io::Error::new(PermissionDenied, format!("refusing to connect to {}: it is a symbolic link", path.display())));
+        }
+        if !ft.is_socket() {
+            return Err(io::Error::new(InvalidInput, format!("refusing to connect to {}: it is not a socket", path.display())));
+        }
+        if md.uid() != euid {
+            return Err(io::Error::new(
+                PermissionDenied,
+                format!("refusing to connect to {}: it is owned by uid {}, not by this user (uid {euid}). Set DESKHAND_SOCKET to your own daemon's socket", path.display(), md.uid()),
+            ));
+        }
+        Ok(())
+    }
+
+    /// `lstat` the socket path before connecting (nothing is followed). A missing path is left to `connect` to report.
+    pub fn check_connect_target(path: &Path) -> io::Result<()> {
+        match std::fs::symlink_metadata(path) {
+            Ok(md) => check_connectable_socket(path, &md, euid()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Remove a stale socket left by a crash. Looks with `lstat`; removes only a socket of this user's that
     /// nobody is listening on; and re-checks that it is the same file immediately before the `unlink`.
     pub fn clear_stale(path: &Path) -> io::Result<()> {
@@ -375,11 +507,20 @@ mod imp {
             Err(e) => return Err(e),
         };
         check_removable_socket(path, &first, euid())?;
-        if Stream::connect(path).is_ok() {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrInUse,
-                format!("a daemon is already listening on {}", path.display()),
-            ));
+        match Stream::connect(path) {
+            Ok(_) => {
+                return Err(io::Error::new(io::ErrorKind::AddrInUse, format!("a daemon is already listening on {}", path.display())));
+            }
+            // nobody is listening: this is what a crashed daemon leaves
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            // anything else (no permission to connect, a full backlog, ...) does not show that the socket is dead: leave it be
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("cannot tell whether a daemon is listening on {} ({e}); leaving it alone", path.display()),
+                ));
+            }
         }
         let now = match std::fs::symlink_metadata(path) {
             Ok(md) => md,
@@ -392,7 +533,10 @@ mod imp {
                 format!("{} changed while it was being checked; refusing to remove it", path.display()),
             ));
         }
-        std::fs::remove_file(path)
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// `<tmp>/deskhand-<uid>`: the directory a socket goes in when neither `$XDG_RUNTIME_DIR` nor a
@@ -416,13 +560,31 @@ mod imp {
                 format!("{} is owned by uid {}, not by this user (uid {euid}); refusing to use it for the deskhand socket. Set DESKHAND_SOCKET / DESKHAND_BRIDGE to a private path", dir.display(), md.uid()),
             ));
         }
-        if md.mode() & 0o777 != 0o700 {
+        // every mode bit, setuid/setgid/sticky included: a setgid 02700 directory is not the 0700 asked for
+        if md.mode() & 0o7777 != 0o700 {
             return Err(io::Error::new(
                 PermissionDenied,
-                format!("{} has mode {:o}, not 0700; refusing to use it for the deskhand socket (chmod 700 it, or set DESKHAND_SOCKET / DESKHAND_BRIDGE)", dir.display(), md.mode() & 0o777),
+                format!("{} has mode {:o}, not 0700; refusing to use it for the deskhand socket (chmod 700 it, or set DESKHAND_SOCKET / DESKHAND_BRIDGE)", dir.display(), md.mode() & 0o7777),
             ));
         }
         Ok(())
+    }
+
+    /// Whether `dir` is a directory this process could use as its socket directory as it is.
+    pub fn is_private_dir(dir: &Path) -> bool {
+        std::fs::symlink_metadata(dir).is_ok_and(|md| check_private_dir(dir, &md, euid()).is_ok())
+    }
+
+    /// Whether `a` and `b` are the same directory: the same spelling, or the same device and inode (following
+    /// links, so `x/sub/..` and `/tmp` vs `/private/tmp` agree).
+    pub fn same_dir(a: &Path, b: &Path) -> bool {
+        if a == b {
+            return true;
+        }
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(x), Ok(y)) => x.is_dir() && y.is_dir() && x.dev() == y.dev() && x.ino() == y.ino(),
+            _ => false,
+        }
     }
 
     pub fn verify_private_dir(dir: &Path) -> io::Result<()> {
@@ -460,8 +622,9 @@ mod imp {
     }
 
     pub fn is_owner_only(path: &Path) -> bool {
-        std::fs::metadata(path)
-            .map(|m| m.permissions().mode() & 0o777 == 0o600)
+        // `lstat`: a symlink is never "ours and private", whatever it points at
+        std::fs::symlink_metadata(path)
+            .map(|m| !m.file_type().is_symlink() && m.uid() == euid() && m.mode() & 0o7777 == 0o600)
             .unwrap_or(false)
     }
 }
@@ -873,6 +1036,19 @@ mod imp {
         Ok(())
     }
 
+    pub fn is_private_dir(_dir: &Path) -> bool {
+        false
+    }
+
+    pub fn same_dir(a: &Path, b: &Path) -> bool {
+        a == b
+    }
+
+    /// Windows keeps the ACL as the guard; there is no owner or symlink check on the path here.
+    pub fn check_connect_target(_path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
     pub fn verify_private_dir(_dir: &Path) -> io::Result<()> {
         Ok(())
     }
@@ -1144,12 +1320,13 @@ mod tests {
 #[cfg(all(test, unix))]
 mod unix_tests {
     use super::*;
-    use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{symlink, DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::UnixListener;
 
-    /// Tests that set the process umask themselves run one at a time (binds in other tests are already serialized
-    /// by `imp::UMASK`, and put back whatever umask they found).
-    static WIDE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// `umask` is process-wide: a test that narrows or widens it (it, or the fallback bind it exercises, runs
+    /// under `umask(0o177)`, which turns a `mkdir 0700` in any other thread into an unusable `0600`) holds this
+    /// for writing; every other test holds it for reading, so none of them runs inside such a window.
+    static WIDE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
     fn set_umask(mask: libc::mode_t) -> libc::mode_t {
         let _g = imp::UMASK.lock().unwrap_or_else(|p| p.into_inner());
@@ -1163,9 +1340,11 @@ mod unix_tests {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    /// A fresh private scratch directory (0700) for one test.
+    /// A fresh private scratch directory (0700) for one test. Keep `name` short: on macOS `$TMPDIR` is already ~50
+    /// bytes, and a socket's staging path (`<dir>/.dh-bind-<pid>-<16 hex>/s`) must fit in the 104 of `sun_path`, or
+    /// the bind quietly takes the umask fallback (which is only safe in a test that holds `WIDE` for writing).
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("dh-tr-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("dh-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         mkdir700(&dir);
         dir
@@ -1183,7 +1362,7 @@ mod unix_tests {
 
     #[test]
     fn the_socket_is_created_0600_even_under_a_permissive_umask() {
-        let _wide = WIDE.lock().unwrap_or_else(|p| p.into_inner());
+        let _wide = WIDE.write().unwrap_or_else(|p| p.into_inner());
         let dir = scratch("umask");
         let path = dir.join("s.sock");
         let before = set_umask(0);
@@ -1201,7 +1380,7 @@ mod unix_tests {
 
     #[test]
     fn the_umask_fallback_is_also_0600_and_puts_the_umask_back() {
-        let _wide = WIDE.lock().unwrap_or_else(|p| p.into_inner());
+        let _wide = WIDE.write().unwrap_or_else(|p| p.into_inner());
         let dir = scratch("umask-fb");
         let path = dir.join("s.sock");
         let before = set_umask(0);
@@ -1214,12 +1393,12 @@ mod unix_tests {
 
     #[test]
     fn a_path_too_long_to_stage_still_binds_0600() {
-        let _wide = WIDE.lock().unwrap_or_else(|p| p.into_inner());
+        let _wide = WIDE.write().unwrap_or_else(|p| p.into_inner());
         let base = scratch("long");
         let cap = unsafe { std::mem::zeroed::<libc::sockaddr_un>() }.sun_path.len();
-        // the socket path fits in sun_path, the staging path (`.dh-bind-<pid>-<n>/s` beside it) does not
+        // the socket path fits in sun_path (at its limit), the staging path (`.dh-bind-<pid>-<random>/s` beside it) does not
         let sock_name = "s.sock";
-        let room = cap - 1 - base.as_os_str().len() - 1 /* '/' */ - 1 /* '/' */ - sock_name.len() - 4;
+        let room = cap - 1 - (base.as_os_str().len() + 1 /* '/' */ + 1 /* '/' */ + sock_name.len());
         let dir = base.join("d".repeat(room));
         mkdir700(&dir);
         let path = dir.join(sock_name);
@@ -1234,6 +1413,7 @@ mod unix_tests {
 
     #[test]
     fn bind_makes_a_private_socket_and_a_second_bind_is_refused_while_it_listens() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
         let dir = scratch("bind");
         let path = dir.join("s.sock");
         let l = bind(&path).unwrap();
@@ -1249,6 +1429,7 @@ mod unix_tests {
 
     #[test]
     fn a_symlink_at_the_socket_path_is_neither_followed_nor_removed() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
         let dir = scratch("symlink");
         let path = dir.join("s.sock");
 
@@ -1282,6 +1463,7 @@ mod unix_tests {
 
     #[test]
     fn a_path_that_is_not_a_socket_is_refused_and_kept() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
         let dir = scratch("notsock");
         let path = dir.join("s.sock");
         std::fs::write(&path, "data").unwrap();
@@ -1293,6 +1475,7 @@ mod unix_tests {
 
     #[test]
     fn a_stale_socket_of_ours_is_cleaned_up() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
         let dir = scratch("stale");
         let path = dir.join("s.sock");
         stale_socket(&path);
@@ -1304,6 +1487,7 @@ mod unix_tests {
 
     #[test]
     fn a_socket_owned_by_another_user_is_never_removed() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
         let dir = scratch("foreign");
         let path = dir.join("s.sock");
         stale_socket(&path);
@@ -1324,6 +1508,7 @@ mod unix_tests {
 
     #[test]
     fn the_fallback_directory_is_created_0700_and_reused() {
+        let _wide = WIDE.write().unwrap_or_else(|p| p.into_inner());
         let base = scratch("fb-create");
         let dir = base.join("deskhand-test");
         imp::ensure_private_dir(&dir).unwrap();
@@ -1333,7 +1518,6 @@ mod unix_tests {
         imp::verify_private_dir(&dir).unwrap();
         // even under a permissive umask
         let dir2 = base.join("deskhand-test2");
-        let _wide = WIDE.lock().unwrap_or_else(|p| p.into_inner());
         let before = set_umask(0);
         let r = imp::ensure_private_dir(&dir2);
         set_umask(before);
@@ -1344,23 +1528,29 @@ mod unix_tests {
 
     #[test]
     fn a_fallback_directory_with_the_wrong_mode_fails_closed() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
         let base = scratch("fb-mode");
-        for bad in [0o755, 0o750, 0o707, 0o777] {
+        for bad in [0o755, 0o750, 0o707, 0o777, 0o2700, 0o1700] {
             let dir = base.join(format!("d{bad:o}"));
             std::fs::create_dir(&dir).unwrap();
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(bad)).unwrap();
+            let bad = std::fs::symlink_metadata(&dir).unwrap().mode() & 0o7777;
+            if bad == 0o700 {
+                continue; // the platform dropped a setgid/sticky bit it would not let us set: nothing to refuse
+            }
             for r in [imp::ensure_private_dir(&dir), imp::verify_private_dir(&dir)] {
                 let e = r.unwrap_err();
                 assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{bad:o}: {e}");
                 assert!(e.to_string().contains("not 0700"), "{e}");
             }
-            assert_eq!(mode(&dir), bad, "a wrong directory is refused, not silently chmod-ed");
+            assert_eq!(std::fs::symlink_metadata(&dir).unwrap().mode() & 0o7777, bad, "a wrong directory is refused, not silently chmod-ed");
         }
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn a_fallback_directory_that_is_a_symlink_or_a_file_or_foreign_fails_closed() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
         let base = scratch("fb-kind");
         let real = base.join("real");
         mkdir700(&real);
@@ -1384,6 +1574,7 @@ mod unix_tests {
 
     #[test]
     fn verify_leaves_a_missing_directory_to_connect() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
         let base = scratch("fb-missing");
         imp::verify_private_dir(&base.join("absent")).unwrap();
         let _ = std::fs::remove_dir_all(&base);
@@ -1391,25 +1582,122 @@ mod unix_tests {
 
     #[test]
     fn the_runtime_dir_is_xdg_when_set_and_never_the_bare_temp_dir_otherwise() {
-        assert_eq!(runtime_dir_from(Some("/run/user/7".into()), None), PathBuf::from("/run/user/7"));
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(runtime_dir_from(Some("/run/user/7".into()), None, false), PathBuf::from("/run/user/7"));
         // an empty value is unset, not "the current directory"
-        let unset = runtime_dir_from(None, None);
-        assert_eq!(runtime_dir_from(Some("".into()), None), unset);
+        let unset = runtime_dir_from(None, None, false);
+        assert_eq!(runtime_dir_from(Some("".into()), None, false), unset);
         assert_ne!(unset, std::env::temp_dir(), "the shared temp dir must not be the default");
         assert_eq!(unset, std::env::temp_dir().join(format!("deskhand-{}", imp::euid())));
         assert_eq!(imp::fallback_dir(), Some(unset));
     }
 
-    #[cfg(target_os = "macos")]
+    /// A directory with exactly `mode` (set after mkdir, so no umask narrows it).
+    fn dir_with_mode(base: &Path, name: &str, mode: u32) -> PathBuf {
+        let dir = base.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        dir
+    }
+
     #[test]
-    fn macos_keeps_its_user_private_tmpdir() {
-        assert_eq!(runtime_dir_from(None, Some("/var/folders/xx/T/".into())), std::env::temp_dir());
+    fn macos_keeps_a_user_private_tmpdir_and_redirects_a_shared_one() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
+        let base = scratch("tmpdir");
+        let fallback = imp::fallback_dir().unwrap();
+        // the usual macOS shape: /var/folders/xx/yyyy/T/ is a real directory, ours, 0700 (with the trailing slash `$TMPDIR` carries)
+        let private = dir_with_mode(&base, "T", 0o700);
+        let with_slash = PathBuf::from(format!("{}/", private.display()));
+        assert_eq!(runtime_dir_from(None, Some(with_slash.clone().into_os_string()), true), with_slash);
+        assert_eq!(runtime_dir_from(None, Some(private.clone().into_os_string()), true), private);
+        // a shared directory (TMPDIR=/tmp, 01777), a world-readable one, a setgid one, and a link to a private one are none of them private
+        let shared = dir_with_mode(&base, "shared", 0o1777);
+        let open = dir_with_mode(&base, "open", 0o755);
+        let setgid = dir_with_mode(&base, "setgid", 0o2700);
+        let link = base.join("link");
+        symlink(&private, &link).unwrap();
+        for bad in [shared, open, setgid, link, base.join("missing")] {
+            // (a chmod that the platform did not honour, e.g. setgid for a foreign group, would leave a private dir: skip it)
+            if bad.is_dir() && mode(&bad) == 0o700 && !std::fs::symlink_metadata(&bad).unwrap().file_type().is_symlink() {
+                continue;
+            }
+            assert_eq!(runtime_dir_from(None, Some(bad.clone().into_os_string()), true), fallback, "{} must be redirected", bad.display());
+        }
+        // an unset or empty TMPDIR, and any TMPDIR off macOS, use the per-user directory too
+        assert_eq!(runtime_dir_from(None, None, true), fallback);
+        assert_eq!(runtime_dir_from(None, Some("".into()), true), fallback);
+        assert_eq!(runtime_dir_from(None, Some(private.into_os_string()), false), fallback);
+        // XDG_RUNTIME_DIR still wins, and is judged later (bind/connect), not here
+        assert_eq!(runtime_dir_from(Some(base.join("shared").into_os_string()), None, true), base.join("shared"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_bad_xdg_runtime_dir_fails_closed_on_bind_and_connect_checks() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
+        let base = scratch("xdg");
+        let good = dir_with_mode(&base, "good", 0o700);
+        let shared = dir_with_mode(&base, "shared", 0o1777);
+        let real = dir_with_mode(&base, "real", 0o700);
+        let link = base.join("link");
+        symlink(&real, &link).unwrap();
+        for create in [true, false] {
+            let ok = guarded_dirs_from(Some(good.clone().into_os_string()), None);
+            guard_parent(&good.join("deskhand.sock"), &ok, create).unwrap();
+            for bad in [&shared, &link] {
+                let dirs = guarded_dirs_from(Some(bad.clone().into_os_string()), None);
+                let e = guard_parent(&bad.join("deskhand.sock"), &dirs, create).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+                assert!(e.to_string().contains("XDG_RUNTIME_DIR"), "the error names the cause: {e}");
+            }
+        }
+        // a missing XDG directory is never created here (bind reports it), and an empty value means unset
+        let missing = base.join("missing");
+        let dirs = guarded_dirs_from(Some(missing.clone().into_os_string()), None);
+        guard_parent(&missing.join("s.sock"), &dirs, true).unwrap();
+        assert!(!missing.exists());
+        assert!(guarded_dirs_from(Some("".into()), None).is_empty());
+        // a socket anywhere else is the caller's choice
+        let dirs = guarded_dirs_from(Some(shared.clone().into_os_string()), None);
+        guard_parent(&good.join("s.sock"), &dirs, true).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_guard_cannot_be_bypassed_by_dotdot_or_symlink_aliases() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
+        let base = scratch("alias");
+        // a fallback directory that is wrong (0755), and aliases that all lead to it
+        let fb = dir_with_mode(&base, "deskhand-1", 0o755);
+        mkdir700(&fb.join("sub"));
+        let alias = base.join("alias");
+        symlink(&fb, &alias).unwrap();
+        let dirs = vec![(fb.clone(), true)];
+        for sneaky in [fb.join("sub").join("..").join("s.sock"), alias.join("s.sock"), base.join("deskhand-1/./s.sock")] {
+            for create in [true, false] {
+                let e = guard_parent(&sneaky, &dirs, create).expect_err(&format!("{} slipped through", sneaky.display()));
+                assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+            }
+        }
+        // a symlink at the fallback path itself is refused even when it points at a perfectly private directory
+        let real = dir_with_mode(&base, "real", 0o700);
+        let fb_link = base.join("deskhand-2");
+        symlink(&real, &fb_link).unwrap();
+        let dirs = vec![(fb_link.clone(), true)];
+        for p in [fb_link.join("s.sock"), real.join("s.sock")] {
+            let e = guard_parent(&p, &dirs, true).unwrap_err();
+            assert!(e.to_string().contains("symbolic link"), "{e}");
+        }
+        // an unrelated directory passes
+        guard_parent(&real.join("s.sock"), &[(fb.clone(), true)], true).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn bind_in_a_private_directory_works_end_to_end() {
-        let base = scratch("fb-e2e");
-        let dir = base.join("deskhand-x");
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
+        let base = scratch("e2e");
+        let dir = base.join("dx");
         imp::ensure_private_dir(&dir).unwrap();
         let sock = dir.join("deskhand.sock");
         let l = bind(&sock).unwrap();
@@ -1423,6 +1711,7 @@ mod unix_tests {
 
     #[test]
     fn connect_refuses_a_socket_in_a_fallback_directory_someone_else_set_up() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
         let base = scratch("fb-connect");
         let dir = base.join("deskhand-y");
         std::fs::create_dir(&dir).unwrap();
@@ -1430,14 +1719,232 @@ mod unix_tests {
         let sock = dir.join("deskhand.sock");
         let _l = UnixListener::bind(&sock).unwrap();
         // the directory is the fallback one and is wrong: fail closed, before connecting
-        let e = verify_parent_in(&sock, Some(dir.clone())).unwrap_err();
+        let fallback = vec![(dir.clone(), true)];
+        let e = guard_parent(&sock, &fallback, false).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
         // a socket anywhere else (an explicit DESKHAND_SOCKET) is the caller's choice and is not second-guessed
-        verify_parent_in(&sock, Some(base.join("deskhand-other"))).unwrap();
-        verify_parent_in(&sock, None).unwrap();
+        guard_parent(&sock, &[(base.join("deskhand-other"), true)], false).unwrap();
+        guard_parent(&sock, &[], false).unwrap();
         // once the directory is right, the same check passes
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        verify_parent_in(&sock, Some(dir.clone())).unwrap();
+        guard_parent(&sock, &fallback, false).unwrap();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn connect_refuses_a_symlink_a_non_socket_and_a_foreign_socket_but_not_ours() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
+        let dir = scratch("connect-target");
+        let real = dir.join("real.sock");
+        let live = UnixListener::bind(&real).unwrap();
+        // a real socket of ours connects (the listener's backlog takes it)
+        Stream::connect(&real).unwrap();
+        // a symlink to a live socket of ours: refused, though the target is perfectly good
+        let link = dir.join("link.sock");
+        symlink(&real, &link).unwrap();
+        let e = Stream::connect(&link).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        assert!(e.to_string().contains("symbolic link"), "{e}");
+        // a dangling link, a regular file and a directory
+        let dangling = dir.join("dangling.sock");
+        symlink(dir.join("nowhere"), &dangling).unwrap();
+        assert!(Stream::connect(&dangling).unwrap_err().to_string().contains("symbolic link"));
+        let file = dir.join("file.sock");
+        std::fs::write(&file, "x").unwrap();
+        let e = Stream::connect(&file).unwrap_err();
+        assert!(e.to_string().contains("not a socket"), "{e}");
+        let e = Stream::connect(&dir).unwrap_err();
+        assert!(e.to_string().contains("not a socket"), "{e}");
+        // owned by another user: the same socket, seen from a different euid
+        let md = std::fs::symlink_metadata(&real).unwrap();
+        imp::check_connectable_socket(&real, &md, imp::euid()).unwrap();
+        let e = imp::check_connectable_socket(&real, &md, imp::euid().wrapping_add(1)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        assert!(e.to_string().contains("owned by uid"), "{e}");
+        // a missing path is left to connect to report
+        let e = Stream::connect(&dir.join("absent.sock")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+        drop(live);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_bind_over_a_live_listener_fails_addr_in_use_and_leaves_the_first_working() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
+        let dir = scratch("race-live");
+        let path = dir.join("s.sock");
+        let first = bind(&path).unwrap();
+        // `bind_raw` is what two daemons starting together both reach after `clear_stale` saw nothing there
+        let e = imp::bind_raw(&path).map(|_| ()).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{e}");
+        let e = bind(&path).map(|_| ()).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{e}");
+        // the first listener is still the one behind the path, and still accepts
+        Stream::connect(&path).unwrap();
+        let (accepted, _) = (first.accept().map(|_| ()), ());
+        accepted.unwrap();
+        // no staging leftovers from the failed attempts
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("s.sock")], "{left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_dangling_symlink_at_the_path_survives_a_bind_that_got_past_the_check() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
+        let dir = scratch("race-link");
+        let path = dir.join("s.sock");
+        let nowhere = dir.join("nowhere");
+        symlink(&nowhere, &path).unwrap();
+        // straight to the bind step: a rename would have replaced the link
+        let e = imp::bind_raw(&path).map(|_| ()).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{e}");
+        assert_eq!(std::fs::read_link(&path).unwrap(), nowhere, "the link is untouched");
+        assert!(!nowhere.exists());
+        // and a regular file there is kept as well
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "keep").unwrap();
+        assert_eq!(imp::bind_raw(&path).map(|_| ()).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep");
+        // the public entry point refuses all of it as well
+        assert!(bind(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_linked_socket_is_one_name_0600_and_the_staged_name_is_gone() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
+        let dir = scratch("nlink");
+        let path = dir.join("s.sock");
+        let l = bind(&path).unwrap();
+        let md = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!(md.nlink(), 1, "the staged name is unlinked");
+        assert_eq!(md.mode() & 0o7777, 0o600);
+        drop(l);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_filesystem_without_hard_links_falls_back_to_the_umask_bind_never_a_rename() {
+        let _wide = WIDE.write().unwrap_or_else(|p| p.into_inner());
+        let dir = scratch("nolink");
+        let path = dir.join("s.sock");
+        for code in [libc::EOPNOTSUPP, libc::ENOTSUP, libc::EPERM] {
+            let l = imp::bind_staged(&path, |_, _| Err(io::Error::from_raw_os_error(code))).unwrap();
+            assert_eq!(mode(&path), 0o600);
+            let t = std::thread::spawn(move || l.accept().map(|_| ()));
+            Stream::connect(&path).unwrap();
+            t.join().unwrap().unwrap();
+            std::fs::remove_file(&path).unwrap();
+        }
+        // the fallback does not clobber either: bind itself refuses an existing name
+        let first = bind(&path).unwrap();
+        let e = imp::bind_staged(&path, |_, _| Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))).map(|_| ()).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{e}");
+        drop(first);
+        // an error that is not "cannot link" is reported, not papered over
+        let e = imp::bind_staged(&dir.join("other.sock"), |_, _| Err(io::Error::from_raw_os_error(libc::EIO))).map(|_| ()).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EIO));
+        assert!(imp::link_unsupported(&io::Error::from_raw_os_error(libc::EOPNOTSUPP)));
+        assert!(!imp::link_unsupported(&io::Error::from_raw_os_error(libc::EEXIST)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_live_socket_nobody_may_connect_to_is_not_taken_for_stale() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
+        let dir = scratch("mode0");
+        let path = dir.join("s.sock");
+        let live = UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let e = bind(&path).map(|_| ()).unwrap_err();
+        // (as root, connect ignores the mode and finds the listener: AddrInUse; otherwise the connect is refused)
+        assert!(matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::AddrInUse), "{e}");
+        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_socket(), "the socket must not be unlinked");
+        assert_eq!(mode(&path), 0, "nor replaced");
+        drop(live);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_stale_only_treats_connection_refused_as_stale_and_ignores_a_vanished_socket() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
+        let dir = scratch("stale-kinds");
+        let path = dir.join("s.sock");
+        // nothing there: fine
+        imp::clear_stale(&path).unwrap();
+        // refused (nobody listens): removed
+        stale_socket(&path);
+        imp::clear_stale(&path).unwrap();
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staging_names_carry_64_random_bits_and_a_squatted_name_is_never_adopted() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
+        let a = imp::stage_name_for_test();
+        let b = imp::stage_name_for_test();
+        assert_ne!(a, b);
+        let hex = a.rsplit('-').next().unwrap();
+        assert_eq!(hex.len(), 16, "{a}");
+        assert!(hex.chars().all(|c| c.is_ascii_hexdigit()), "{a}");
+        let dir = scratch("stage-names");
+        let path = dir.join("s.sock");
+        // our own live pid in a stage name that is a regular file, as a squatter would plant: never adopted, never removed
+        let squat = dir.join(format!(".dh-bind-{}-0000000000000000", std::process::id()));
+        std::fs::write(&squat, "squat").unwrap();
+        let l = bind(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&squat).unwrap(), "squat");
+        drop(l);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leftover_staging_directories_of_dead_processes_are_pruned_and_live_ones_kept() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
+        let dir = scratch("prune");
+        // a pid nothing has (no child is spawned for this: a fork in a test thread leaks every listening socket
+        // other tests have open at that instant into the child, and a leaked listener keeps accepting connects)
+        let dead = (90_000..99_990).rev().find(|p| unsafe { libc::kill(*p, 0) } == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)).unwrap();
+        let gone = dir.join(format!(".dh-bind-{dead}-1"));
+        mkdir700(&gone);
+        let stale = UnixListener::bind(gone.join("s")).unwrap();
+        drop(stale);
+        let gone_new = dir.join(format!(".dh-bind-{dead}-00ff00ff00ff00ff"));
+        mkdir700(&gone_new);
+        // our own pid is alive: kept; a foreign-looking name and a regular file are none of our business
+        let mine = dir.join(format!(".dh-bind-{}-7", std::process::id()));
+        mkdir700(&mine);
+        let other = dir.join("keep-me");
+        mkdir700(&other);
+        let notdir = dir.join(format!(".dh-bind-{dead}-file"));
+        std::fs::write(&notdir, "x").unwrap();
+        let wide = dir.join(format!(".dh-bind-{dead}-wide"));
+        std::fs::create_dir(&wide).unwrap();
+        std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let l = bind(&dir.join("s.sock")).unwrap();
+        assert!(!gone.exists() && !gone_new.exists(), "dead process's staging dirs are removed");
+        assert!(mine.exists() && other.exists() && notdir.exists() && wide.exists());
+        drop(l);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_owner_only_looks_at_the_path_itself_not_through_a_link() {
+        let _shared = WIDE.read().unwrap_or_else(|p| p.into_inner());
+        let dir = scratch("owner-only");
+        let file = dir.join("f");
+        std::fs::write(&file, "x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(is_owner_only(&file));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(!is_owner_only(&file));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("l");
+        symlink(&file, &link).unwrap();
+        assert!(!is_owner_only(&link), "a symlink is not owner-only, whatever it points at");
+        assert!(!is_owner_only(&dir.join("absent")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,7 +1,7 @@
-import { statSync } from "node:fs";
+import { lstatSync, statSync, type Stats } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, normalize } from "node:path";
 import {
   CallTimeoutError, DeskhandError, InvalidInputError, NoLeaseError, NotFoundError, ProtocolError,
   ProtocolVersionError, UnavailableError, errorFromRpc,
@@ -19,11 +19,84 @@ export const DEFAULT_CALL_TIMEOUT_MS = 30_000;
 /** Renew a lease when less than this fraction of it is left. */
 export const LEASE_RENEW_FRACTION = 0.25;
 
-/** `$DESKHAND_SOCKET`, else `$XDG_RUNTIME_DIR/deskhand.sock`, else `<tmpdir>/deskhand.sock` (the daemon's rule). */
+/**
+ * Why `path` is not a private directory of ours (a real directory, not a symlink, owned by the current user, mode
+ * exactly `0700`); `undefined` when it is, when it does not exist (connecting says so), or where there are no uids
+ * (Windows, where the per-user temp directory is the guard).
+ */
+export function dirProblem(path: string, uid: number | undefined = currentUid()): string | undefined {
+  if (uid === undefined) return undefined;
+  let st: Stats;
+  try { st = lstatSync(path); } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "ENOENT" ? undefined : `${path}: ${(e as Error).message}`;
+  }
+  if (st.isSymbolicLink()) return `${path} is a symbolic link`;
+  if (!st.isDirectory()) return `${path} is not a directory`;
+  if (st.uid !== uid) return `${path} is owned by another user (uid ${st.uid}), not you`;
+  const mode = st.mode & 0o7777;
+  if (mode !== 0o700) return `${path} has mode ${mode.toString(8)}, not 0700`;
+  return undefined;
+}
+
+function currentUid(): number | undefined {
+  return typeof process.getuid === "function" ? process.getuid() : undefined;
+}
+
+function isPrivateDir(path: string): boolean {
+  try { if (!statSync(path).isDirectory()) return false; } catch { return false; }
+  return dirProblem(path) === undefined;
+}
+
+/**
+ * The directory a socket goes in when no path is given (the daemon's rule): `$XDG_RUNTIME_DIR`; else, on macOS,
+ * `$TMPDIR` when it is user-private (the OS default is; `TMPDIR=/tmp` is not); else, off Windows, a per-user
+ * `<tmpdir>/deskhand-<uid>` that the daemon creates `0700`. Never the bare shared temp directory.
+ */
+export function defaultRuntimeDir(
+  env: NodeJS.ProcessEnv = process.env, platform: string = process.platform, tmp: string = tmpdir(), uid: number | undefined = currentUid(),
+): string {
+  if (env.XDG_RUNTIME_DIR) return env.XDG_RUNTIME_DIR; // verified before connecting, not here
+  if (platform === "darwin" && env.TMPDIR && isPrivateDir(env.TMPDIR)) return env.TMPDIR;
+  if (platform === "win32" || uid === undefined) return tmp; // Windows: the temp directory is already per user
+  return join(tmp, `deskhand-${uid}`);
+}
+
+/** `$DESKHAND_SOCKET`, else `deskhand.sock` in {@link defaultRuntimeDir} (the daemon's rule). */
 export function defaultSocketPath(): string {
   const env = process.env.DESKHAND_SOCKET;
   if (env) return env;
-  return join(process.env.XDG_RUNTIME_DIR || tmpdir(), "deskhand.sock");
+  return join(defaultRuntimeDir(), "deskhand.sock");
+}
+
+function sameDir(a: string, b: string): boolean {
+  if (normalize(a) === normalize(b)) return true;
+  try {
+    const x = statSync(a), y = statSync(b); // follows links: `dir/sub/..` and `/tmp` vs `/private/tmp` agree
+    return x.isDirectory() && y.isDirectory() && x.dev === y.dev && x.ino === y.ino;
+  } catch { return false; }
+}
+
+/**
+ * Throws an {@link UnavailableError} for a socket that is not the current user's own. Where the default path lands
+ * in a directory anyone could write (a shared temp directory), another user could have put a socket of their own
+ * (or a link to one) there to impersonate the daemon and read what is sent to it. So: the per-user fallback
+ * directory and `$XDG_RUNTIME_DIR` must be private when the socket sits directly in them, and the socket itself
+ * (`lstat`, so a symlink is seen as one) must be a socket owned by this user. Not checked without uids (Windows).
+ */
+export function checkSocket(path: string, uid: number | undefined = currentUid(), tmp: string = tmpdir(), xdg: string | undefined = process.env.XDG_RUNTIME_DIR): void {
+  if (uid === undefined) return;
+  const parent = dirname(path) || ".";
+  for (const d of [join(tmp, `deskhand-${uid}`), ...(xdg ? [xdg] : [])]) {
+    if (!sameDir(parent, d)) continue;
+    const problem = dirProblem(d, uid);
+    if (problem) throw new UnavailableError(`refusing to connect to ${path}: ${problem}. Point DESKHAND_SOCKET (and XDG_RUNTIME_DIR) at a private directory`);
+    break;
+  }
+  let st: Stats;
+  try { st = lstatSync(path); } catch { return; } // missing or unreadable: connecting will say so
+  if (st.isSymbolicLink()) throw new UnavailableError(`refusing to connect to ${path}: it is a symbolic link. Set DESKHAND_SOCKET to your own daemon's socket`);
+  if (!st.isSocket()) throw new UnavailableError(`refusing to connect to ${path}: it is not a socket`);
+  if (st.uid !== uid) throw new UnavailableError(`refusing to connect to ${path}: it is owned by another user (uid ${st.uid}), not you. Set DESKHAND_SOCKET to your own daemon's socket`);
 }
 
 export type Action = Record<string, unknown>;
@@ -80,16 +153,7 @@ class Connection {
 
   static connect(path: string, timeoutMs: number): Promise<Connection> {
     return new Promise((resolve, reject) => {
-      // The default path can fall back to a shared temp directory, where another user could have put a
-      // socket to impersonate the daemon: refuse one that is not ours.
-      try {
-        const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
-        const owner = statSync(path).uid;
-        if (uid !== undefined && owner !== uid) {
-          reject(new UnavailableError(`refusing to connect to ${path}: it is owned by another user (uid ${owner}), not you. Set DESKHAND_SOCKET to your own daemon's socket`));
-          return;
-        }
-      } catch { /* missing or unreadable: connecting will say so */ }
+      try { checkSocket(path); } catch (e) { reject(e); return; }
       const socket = createConnection(path);
       const fail = (e: Error): void => {
         socket.destroy();

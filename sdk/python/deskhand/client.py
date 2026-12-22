@@ -10,10 +10,12 @@ import json
 import os
 import queue
 import socket
+import stat
+import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Deque, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Deque, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from .errors import (
     CallTimeoutError, DeskhandError, InvalidInputError, NotFoundError, NoLeaseError, ProtocolError,
@@ -32,13 +34,62 @@ LEASE_RENEW_FRACTION = 0.25
 Action = Dict[str, Any]
 
 
+def _dir_problem(path: str) -> Optional[str]:
+    """Why ``path`` is not a private directory of ours (a real directory, not a symlink, owned by the current
+    user, mode exactly ``0700``), or ``None`` when it is, or when it does not exist (connecting says so) or the
+    platform has no uid (Windows, where the per-user temp directory is the guard)."""
+    getuid = getattr(os, "getuid", None)
+    if getuid is None:
+        return None
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return f"{path}: {e}"
+    if stat.S_ISLNK(st.st_mode):
+        return f"{path} is a symbolic link"
+    if not stat.S_ISDIR(st.st_mode):
+        return f"{path} is not a directory"
+    if st.st_uid != getuid():
+        return f"{path} is owned by another user (uid {st.st_uid}), not you"
+    if stat.S_IMODE(st.st_mode) != 0o700:
+        return f"{path} has mode {stat.S_IMODE(st.st_mode):o}, not 0700"
+    return None
+
+
+def _is_private_dir(path: str) -> bool:
+    return os.path.isdir(path) and _dir_problem(path) is None
+
+
+def _runtime_dir(env: Mapping[str, str], platform: str, tmp: str, uid: Optional[int]) -> str:
+    """The directory a socket goes in when no path is given (the daemon's rule): ``$XDG_RUNTIME_DIR``; else, on
+    macOS, ``$TMPDIR`` when it is user-private (the OS default is; ``TMPDIR=/tmp`` is not); else, off Windows, a
+    per-user ``<tmp>/deskhand-<uid>`` that the daemon creates ``0700``. Never the bare shared temp directory."""
+    xdg = env.get("XDG_RUNTIME_DIR")
+    if xdg:
+        return xdg  # verified before connecting, not here
+    if platform == "darwin":
+        t = env.get("TMPDIR")
+        if t and _is_private_dir(t):
+            return t
+    if uid is None:
+        return tmp  # Windows: the temp directory is already per user
+    return os.path.join(tmp, f"deskhand-{uid}")
+
+
+def _getuid() -> Optional[int]:
+    getuid = getattr(os, "getuid", None)
+    return getuid() if getuid is not None else None
+
+
 def default_socket_path() -> str:
-    """``$DESKHAND_SOCKET``, else ``$XDG_RUNTIME_DIR/deskhand.sock``, else ``<tmpdir>/deskhand.sock``
-    (the same rule the daemon uses)."""
+    """``$DESKHAND_SOCKET``, else ``deskhand.sock`` in the daemon's default directory: ``$XDG_RUNTIME_DIR``, else
+    (macOS) a user-private ``$TMPDIR``, else ``<tmpdir>/deskhand-<uid>`` (never the bare shared temp directory)."""
     env = os.environ.get("DESKHAND_SOCKET")
     if env:
         return env
-    return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir(), "deskhand.sock")
+    return os.path.join(_runtime_dir(os.environ, sys.platform, tempfile.gettempdir(), _getuid()), "deskhand.sock")
 
 
 def _major(version: Any) -> Optional[int]:
@@ -60,25 +111,52 @@ class _Slot:
         self.response: Optional[Dict[str, Any]] = None
 
 
-def _check_socket_owner(path: str) -> None:
-    """Refuse a socket that another user owns. The default path can fall back to a shared temp directory
-    (when XDG_RUNTIME_DIR is unset), where anyone could have put a socket of their own to impersonate the
-    daemon and read what is sent to it. Not checked where the platform has no uid (Windows)."""
-    getuid = getattr(os, "getuid", None)
-    if getuid is None:
-        return
+def _same_dir(a: str, b: str) -> bool:
+    if os.path.normpath(a) == os.path.normpath(b):
+        return True
     try:
-        owner = os.stat(path).st_uid
+        return os.path.samefile(a, b)  # follows links: `dir/sub/..` and `/tmp` vs `/private/tmp` agree
+    except OSError:
+        return False
+
+
+def _check_socket(path: str) -> None:
+    """Refuse a socket that is not the current user's own. Where the default path lands in a directory anyone
+    could write (a shared temp directory), another user could have put a socket of their own (or a link to one)
+    there to impersonate the daemon and read what is sent to it. So: the per-user fallback directory and
+    ``$XDG_RUNTIME_DIR`` must be private when the socket sits directly in them, and the socket itself (``lstat``,
+    so a symlink is seen as one) must be a socket owned by this user. Not checked where the platform has no uid
+    (Windows)."""
+    uid = _getuid()
+    if uid is None:
+        return
+    parent = os.path.dirname(path) or "."
+    guarded = [os.path.join(tempfile.gettempdir(), f"deskhand-{uid}")]
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        guarded.append(xdg)
+    for d in guarded:
+        if _same_dir(parent, d):
+            problem = _dir_problem(d)
+            if problem:
+                raise UnavailableError(f"refusing to connect to {path}: {problem}. Point DESKHAND_SOCKET (and XDG_RUNTIME_DIR) at a private directory")
+            break
+    try:
+        st = os.lstat(path)
     except OSError:
         return  # missing or unreadable: connect() will say so
-    if owner != getuid():
-        raise UnavailableError(f"refusing to connect to {path}: it is owned by another user (uid {owner}), not you. Set DESKHAND_SOCKET to your own daemon's socket")
+    if stat.S_ISLNK(st.st_mode):
+        raise UnavailableError(f"refusing to connect to {path}: it is a symbolic link. Set DESKHAND_SOCKET to your own daemon's socket")
+    if not stat.S_ISSOCK(st.st_mode):
+        raise UnavailableError(f"refusing to connect to {path}: it is not a socket")
+    if st.st_uid != uid:
+        raise UnavailableError(f"refusing to connect to {path}: it is owned by another user (uid {st.st_uid}), not you. Set DESKHAND_SOCKET to your own daemon's socket")
 
 
 class _Connection:
     def __init__(self, path: str, connect_timeout: float) -> None:
         self.path = path
-        _check_socket_owner(path)
+        _check_socket(path)
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             self.sock.settimeout(connect_timeout)

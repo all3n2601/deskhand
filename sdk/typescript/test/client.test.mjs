@@ -8,7 +8,12 @@ import {
   CallTimeoutError, UserActiveError, ConflictError, StoppedError, RiskyBlockedError, RateLimitedError, connect, withClient, defaultSocketPath, find, findAll, findById, walk, center,
   imagePng,
 } from "../dist/index.js";
+import { defaultRuntimeDir, checkSocket, dirProblem } from "../dist/client.js";
 import { MockDaemon, Rpc, appError, raw, HANG, sleep } from "./mockdaemon.mjs";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
 
 async function setup(t, { version } = {}) {
   const d = await new MockDaemon(version).start();
@@ -127,6 +132,128 @@ describe("handshake", () => {
     process.env.DESKHAND_SOCKET = "/x/y.sock";
     try { assert.equal(defaultSocketPath(), "/x/y.sock"); }
     finally { if (old === undefined) delete process.env.DESKHAND_SOCKET; else process.env.DESKHAND_SOCKET = old; }
+  });
+});
+
+const posix = process.platform !== "win32" && typeof process.getuid === "function";
+
+describe("default socket directory", { skip: !posix }, () => {
+  const uid = process.getuid();
+  const scratch = (t) => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), "dhsdk"));
+    fs.chmodSync(d, 0o700);
+    t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+    return d;
+  };
+  const mk = (base, name, mode) => { const d = path.join(base, name); fs.mkdirSync(d); fs.chmodSync(d, mode); return d; };
+
+  test("XDG_RUNTIME_DIR wins and is used as given", () => {
+    assert.equal(defaultRuntimeDir({ XDG_RUNTIME_DIR: "/run/user/7" }, "linux", "/tmp", uid), "/run/user/7");
+    assert.equal(defaultRuntimeDir({ XDG_RUNTIME_DIR: "/run/user/7", TMPDIR: "/x" }, "darwin", "/tmp", uid), "/run/user/7");
+  });
+
+  test("without XDG a per-user directory is used, never the bare temp dir", (t) => {
+    const want = path.join("/tmp", `deskhand-${uid}`);
+    assert.equal(defaultRuntimeDir({}, "linux", "/tmp", uid), want);
+    assert.equal(defaultRuntimeDir({ XDG_RUNTIME_DIR: "" }, "linux", "/tmp", uid), want);
+    assert.equal(defaultRuntimeDir({ TMPDIR: scratch(t) }, "linux", "/tmp", uid), want, "TMPDIR does not change the choice off macOS");
+  });
+
+  test("macOS keeps a user-private TMPDIR and redirects a shared one", (t) => {
+    const base = scratch(t);
+    const want = path.join("/tmp", `deskhand-${uid}`);
+    const T = mk(base, "T", 0o700);
+    assert.equal(defaultRuntimeDir({ TMPDIR: T + "/" }, "darwin", T, uid), T + "/");
+    assert.equal(defaultRuntimeDir({ TMPDIR: T }, "darwin", T, uid), T);
+    fs.symlinkSync(T, path.join(base, "link"));
+    for (const bad of [mk(base, "shared", 0o1777), mk(base, "open", 0o755), mk(base, "setgid", 0o2700), path.join(base, "link"), path.join(base, "missing"), ""]) {
+      if (bad && fs.existsSync(bad) && !fs.lstatSync(bad).isSymbolicLink() && (fs.lstatSync(bad).mode & 0o7777) === 0o700) continue; // chmod not honoured
+      assert.equal(defaultRuntimeDir({ TMPDIR: bad }, "darwin", "/tmp", uid), want, bad);
+    }
+    assert.equal(defaultRuntimeDir({}, "darwin", "/tmp", uid), want);
+  });
+
+  test("Windows uses the temp dir", () => {
+    assert.equal(defaultRuntimeDir({}, "win32", "C:\\Temp", undefined), "C:\\Temp");
+  });
+
+  test("defaultSocketPath is that directory plus the name", () => {
+    const saved = { ...process.env };
+    try {
+      delete process.env.DESKHAND_SOCKET;
+      process.env.XDG_RUNTIME_DIR = "/run/user/9";
+      assert.equal(defaultSocketPath(), "/run/user/9/deskhand.sock");
+      process.env.DESKHAND_SOCKET = "/x/y.sock";
+      assert.equal(defaultSocketPath(), "/x/y.sock");
+    } finally {
+      for (const k of ["DESKHAND_SOCKET", "XDG_RUNTIME_DIR"]) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+    }
+  });
+
+  describe("connect checks", () => {
+    const listen = (t, p) => new Promise((resolve) => {
+      const srv = net.createServer(() => {});
+      srv.listen(p, () => { t.after(() => srv.close()); resolve(p); });
+    });
+    const refused = async (p, ...needles) => {
+      await assert.rejects(Client.connect({ socketPath: p, connectTimeoutMs: 500 }), (e) => {
+        assert.ok(e instanceof UnavailableError, String(e));
+        for (const n of needles) assert.ok(e.message.includes(n), `${n} in ${e.message}`);
+        return true;
+      });
+    };
+
+    test("a symlink to a live socket is refused", async (t) => {
+      const base = scratch(t);
+      const real = await listen(t, path.join(base, "real.sock"));
+      fs.symlinkSync(real, path.join(base, "link.sock"));
+      await refused(path.join(base, "link.sock"), "symbolic link");
+    });
+
+    test("a dangling symlink, a regular file and a directory are refused", async (t) => {
+      const base = scratch(t);
+      fs.symlinkSync(path.join(base, "nowhere"), path.join(base, "dangling.sock"));
+      await refused(path.join(base, "dangling.sock"), "symbolic link");
+      fs.writeFileSync(path.join(base, "file.sock"), "x");
+      await refused(path.join(base, "file.sock"), "not a socket");
+      await refused(base, "not a socket");
+    });
+
+    test("a socket owned by someone else is refused", async (t) => {
+      const base = scratch(t);
+      const real = await listen(t, path.join(base, "real.sock"));
+      assert.throws(() => checkSocket(real, uid + 1), (e) => e instanceof UnavailableError && e.message.includes("owned by another user"));
+      checkSocket(real, uid);
+    });
+
+    test("the per-user fallback directory must be private", async (t) => {
+      const base = scratch(t);
+      const fb = mk(base, `deskhand-${uid}`, 0o755);
+      const sock = await listen(t, path.join(fb, "deskhand.sock"));
+      assert.throws(() => checkSocket(sock, uid, base, undefined), (e) => e instanceof UnavailableError && e.message.includes("not 0700"));
+      fs.chmodSync(fb, 0o700);
+      checkSocket(sock, uid, base, undefined);
+      // an explicit socket somewhere else is the caller's choice
+      checkSocket(sock, uid, path.join(base, "elsewhere"), undefined);
+    });
+
+    test("a bad XDG_RUNTIME_DIR fails closed and aliases do not bypass it", async (t) => {
+      const base = scratch(t);
+      const bad = mk(base, "xdg", 0o1777);
+      const sock = await listen(t, path.join(bad, "deskhand.sock"));
+      fs.mkdirSync(path.join(bad, "sub"));
+      fs.symlinkSync(bad, path.join(base, "alias"));
+      const fails = (p, xdg, needle) => assert.throws(() => checkSocket(p, uid, "/nonexistent-tmp", xdg), (e) => e instanceof UnavailableError && e.message.includes(needle), p);
+      fails(sock, bad, "1777");
+      fails(path.join(bad, "sub", "..", "deskhand.sock"), bad, "1777");
+      fails(path.join(base, "alias", "deskhand.sock"), bad, "1777");
+      // a symlink at XDG_RUNTIME_DIR itself, though it leads to a private directory
+      const real = mk(base, "xdgreal", 0o700);
+      fs.symlinkSync(real, path.join(base, "xdglink"));
+      fails(path.join(base, "xdglink", "deskhand.sock"), path.join(base, "xdglink"), "symbolic link");
+      assert.equal(dirProblem(real, uid), undefined);
+      assert.equal(dirProblem(path.join(base, "missing"), uid), undefined);
+    });
   });
 });
 
