@@ -1,0 +1,39 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Job application (deskhand batch-fill fixture)</title></head>
+<body>
+  <h1>Apply</h1>
+  <!-- sixteen fields of every kind browser_fill writes; two of them reject what is written (page script resets them) -->
+  <form id="apply" onsubmit="window.submitted = true; return false;">
+    <label for="first">First name</label><input id="first" type="text">
+    <label for="last">Last name</label><input id="last" type="text">
+    <label for="email">Email</label><input id="email" type="email">
+    <label for="phone">Phone</label><input id="phone" type="tel">
+    <label for="street">Street</label><input id="street" type="text">
+    <label for="city">City</label><input id="city" type="text">
+    <label for="postcode">Postcode</label><input id="postcode" type="text">
+    <label for="country">Country</label>
+    <select id="country"><option>Choose</option><option>France</option><option>Japan</option><option>United Kingdom</option></select>
+    <label for="langs">Languages</label>
+    <select id="langs" multiple><option>English</option><option>French</option><option>Japanese</option><option>Rust</option></select>
+    <label for="letter">Cover letter</label><textarea id="letter"></textarea>
+    <div id="bio" contenteditable="true" aria-label="Short bio"></div>
+    <label><input id="news" type="checkbox"> Send me news</label>
+    <label><input id="terms" type="checkbox"> I accept the terms</label>
+    <fieldset><legend>Hours</legend>
+      <label><input type="radio" name="hours" id="full" value="full"> Full time</label>
+      <label><input type="radio" name="hours" id="part" value="part"> Part time</label>
+    </fieldset>
+    <!-- rejects: a controlled field that only takes codes it knows, and a select locked to its first option -->
+    <label for="promo">Promo code</label><input id="promo" type="text">
+    <label for="ship">Shipping</label>
+    <select id="ship"><option>Standard</option><option>Express</option></select>
+    <button type="submit">Send application</button>
+  </form>
+  <script>
+    window.submitted = false;
+    const promo = document.getElementById("promo");
+    promo.addEventListener("input", () => { if (promo.value !== "WELCOME10") setTimeout(() => { promo.value = ""; }, 0); });
+    const ship = document.getElementById("ship");
+    ship.addEventListener("change", () => { setTimeout(() => { ship.selectedIndex = 0; }, 0); });
+  </script>
+</body></html>

@@ -1,0 +1,21 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
+<title>Understanding CAPTCHAs and "Verify you are human" gates</title>
+</head><body>
+  <article>
+    <h1>How "Verify you are human" and reCAPTCHA Work</h1>
+    <p>Many websites use google.com/recaptcha, hCaptcha, Cloudflare Turnstile, or Arkose FunCaptcha to verify you are human. Sometimes a page shows a "Checking your browser" interstitial or an "I am not a robot" checkbox.</p>
+    <p>When a job site loads an invisible reCAPTCHA v3 script, it may appear only at submit time.</p>
+    <pre><code>&lt;div class="g-recaptcha" data-sitekey="example"&gt;&lt;/div&gt;
+&lt;script src="https://www.google.com/recaptcha/api.js?render=example"&gt;&lt;/script&gt;</code></pre>
+  </article>
+  <section aria-label="Comments">
+    <h2>Leave feedback</h2>
+    <p>This page discusses CAPTCHAs in prose and has no actual challenge.</p>
+    <form id="feedback">
+      <label for="msg">Comment</label><input id="msg" type="text">
+      <button type="submit">Send feedback</button>
+    </form>
+  </section>
+</body></html>

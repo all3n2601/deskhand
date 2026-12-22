@@ -1,0 +1,15 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
+<title>Apply</title>
+</head><body>
+  <form id="apply"><label for="n">Name</label><input id="n"><button type="submit">Send</button></form>
+  <x-captcha><template shadowrootmode="open">
+    <div class="g-recaptcha" data-sitekey="k">
+      <iframe title="reCAPTCHA" src="https://www.google.com/recaptcha/api2/anchor?k=x" width="300" height="80"></iframe>
+    </div>
+  </template></x-captcha>
+  <x-closed><template shadowrootmode="closed">
+    <div class="h-captcha" data-sitekey="k"></div>
+  </template></x-closed>
+</body></html>

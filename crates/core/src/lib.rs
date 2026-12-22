@@ -74,12 +74,12 @@ pub use fake::FakeQuit;
 pub use zoom::ZoomRect;
 pub use clip::{clip_for_children, off_screen};
 pub use audit::{AuditRecord, AuditSink, MemoryLog, NewEntry};
-pub use browser::{file_name_for_log, origin_for_log, BrowserOp, CredentialField, CredentialOutcome, DialogInfo, FormField, FrameInfo, FormOption, PageErrorEntry, TabInfo, TabOwner};
+pub use browser::{file_name_for_log, format_challenges_block, origin_for_log, BrowserOp, ChallengeConfidence, ChallengeInfo, ChallengeKind, ChallengeVisibility, CredentialField, CredentialOutcome, DialogInfo, DropdownOption, DropdownState, FormField, FrameInfo, FormOption, PageErrorEntry, TabInfo, TabOwner, CHALLENGE_GUIDANCE};
 pub use budget::{Budgets, Refusal, SessionBudget, TokenBucket};
 pub use delta::{diff, Gone, Moved, TreeDelta};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use condition::{Cmp, Condition, Spec, Verdict, View};
-pub use engine::{Activity, ActivityHook, BroughtForward, Engine};
+pub use engine::{Activity, ActivityHook, BroughtForward, Engine, PointerKind};
 pub use error::ErrorCode;
 pub use events::{Event, EventKind, EventQueue, EventSink, Item, Subscription};
 pub use fake::{FakeBus, FakeMenu, FakePlatform, FakeWindow};
@@ -364,6 +364,9 @@ pub trait Platform {
     // ---- end wave2/browser ----
     /// Permission and environment checks for `deskhand doctor`.
     fn diagnostics(&self) -> Vec<Check> { vec![] }
+    /// Why a call about `app` just failed `unavailable`, when the backend knows more than the code says (R6.6: a
+    /// browser extension that stopped answering and is reconnecting). Default: nothing more to say.
+    fn unavailable_detail(&self, _app: &str) -> Option<String> { None }
     // --- app fingerprints: begin
     /// Whether the app ships the Electron framework (so its accessibility tree needs the opt-in). Asked once
     /// per app per process, for the hint on its first read. Default: not known, so no.

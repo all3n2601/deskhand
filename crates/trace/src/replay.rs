@@ -674,6 +674,7 @@ pub fn replay_trace<A: Api>(trace: &Trace, api: &mut A, opts: &ReplayOptions) ->
         let (op, app, action) = match &step.op {
             Op::Tree { app } => ("tree", app.as_str(), "read".to_string()),
             Op::Act { app, action } => ("act", app.as_str(), kind_of(action)),
+            Op::Browser { app, request } => ("browser", app.as_str(), request.describe().split_whitespace().next().unwrap_or("browser").to_string()),
         };
         let mut sr = blank(step.i, op, app, &action);
         let mut hard_stop = false;
@@ -684,6 +685,15 @@ pub fn replay_trace<A: Api>(trace: &Trace, api: &mut A, opts: &ReplayOptions) ->
             break;
         }
         match (&step.result, &step.op) {
+            // tabs, navigation, dialogs and credentials are not repeated here: what they would do in a real browser (open,
+            // navigate, answer for the person) is not something a recording should decide. `deskhand eval` replays its own
+            // browser runs against its fake browser.
+            (_, Op::Browser { .. }) => {
+                sr.status = StepStatus::Error;
+                sr.code = Some("unsupported".into());
+                sr.reason = Some("a browser request (tabs, navigation, a dialog, credentials): `deskhand replay` does not repeat those; nothing was sent".into());
+                sr.divergence = Some(Divergence { kind: "unreplayable".into(), detail: "browser requests are not replayed".into() });
+            }
             (Res::Err(code), _) => {
                 if no_effect_when_recorded(code) {
                     sr.status = StepStatus::Skipped;
@@ -1060,6 +1070,23 @@ mod tests {
             header: Header::new("fake", None, 0),
             steps,
         }
+    }
+
+    #[test]
+    fn a_browser_step_is_not_repeated_and_ends_the_run() {
+        let open = crate::Step { i: 1, t_ms: 0, op: Op::Browser { app: "Chrome".into(), request: deskhand_core::BrowserOp::OpenTab { url: "https://a.test/".into() } }, result: Res::Ok(serde_json::json!({})) };
+        let read = crate::Step { i: 0, t_ms: 0, op: Op::Tree { app: APP.into() }, result: Res::Ok(serde_json::to_value(FakePlatform::new(APP).tree(APP).unwrap()).unwrap()) };
+        let mut after = read.clone();
+        after.i = 2;
+        let t = Trace { header: Header::new("fake", None, 0), steps: vec![read, open, after] };
+        let mut e = Engine::new(FakePlatform::new(APP), Policy::deny(vec![]));
+        let r = replay_trace(&t, &mut e, &quick());
+        assert_eq!(r.verdict, Verdict::Error, "{r:?}");
+        let s = &r.steps[1];
+        assert_eq!((s.op.as_str(), s.action.as_str(), s.status), ("browser", "open_tab", StepStatus::Error));
+        assert_eq!(s.divergence.as_ref().unwrap().kind, "unreplayable");
+        assert_eq!(r.stopped_at, Some(1), "nothing after it ran");
+        assert_eq!(r.steps.len(), 2);
     }
 
     fn quick() -> ReplayOptions {

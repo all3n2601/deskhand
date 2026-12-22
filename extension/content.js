@@ -167,6 +167,11 @@
       for (const i of (el.getAttribute(attr) || "").split(/\s+/)) if (i) parts.push((root.getElementById?.(i) ?? el.ownerDocument.getElementById(i))?.textContent);
     }
     if (el.labels) for (const l of el.labels) parts.push(l.textContent);
+    else {
+      // a div or button has no `labels`: a <label for=id> and a <label> around it name it all the same
+      if (el.id) for (const l of root.querySelectorAll?.("label[for]") ?? []) if (l.getAttribute("for") === el.id) parts.push(l.textContent);
+      parts.push(el.closest?.("label")?.textContent);
+    }
     // camelCase and separators read as words: cardNumber, current_password, one-time
     return parts.filter(Boolean).join(" ").replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_.\-]+/g, " ");
   };
@@ -189,16 +194,28 @@
     return f ? f(el) : null;
   }
 
+  function visibleText(el) {
+    if (el.nodeType === Node.TEXT_NODE) return el.nodeValue || "";
+    if (el.nodeType !== Node.ELEMENT_NODE || SKIP.has(el.tagName.toUpperCase()) || isHidden(el)) return "";
+    let out = "";
+    for (const c of el.childNodes) out += visibleText(c);
+    return out;
+  }
+
+  // A hidden label element still names its field (accessible-name spec), but hidden words
+  // inside a shown label must not leak into the name.
+  const refText = (r) => isHidden(r) ? r.textContent : visibleText(r);
+
   function nameOf(el) {
     const label = el.getAttribute("aria-label");
     if (clean(label)) return cut(clean(label));
     const by = el.getAttribute("aria-labelledby");
     if (by) {
-      const t = by.split(/\s+/).map((id) => el.ownerDocument.getElementById(id)?.textContent ?? "").join(" ");
+      const t = by.split(/\s+/).map((id) => { const r = el.ownerDocument.getElementById(id); return r ? refText(r) : ""; }).join(" ");
       if (clean(t)) return cut(clean(t));
     }
     if (el.labels && el.labels.length) {
-      const t = [...el.labels].map((l) => l.textContent).join(" ");
+      const t = [...el.labels].map(refText).join(" ");
       if (clean(t)) return cut(clean(t));
     }
     const alt = el.getAttribute("alt");
@@ -207,7 +224,10 @@
       return cut(clean(el.value));
     }
     const isTextRole = ["BUTTON", "A", "H1", "H2", "H3", "H4", "H5", "H6", "LABEL"].includes(el.tagName) || el.hasAttribute("role");
-    if (isTextRole && clean(el.textContent)) return cut(clean(el.textContent));
+    if (isTextRole) {
+      const txt = clean(visibleText(el));
+      if (txt) return cut(txt);
+    }
     const title = el.getAttribute("title");
     if (clean(title)) return cut(clean(title));
     const ph = el.getAttribute("placeholder");
@@ -216,7 +236,9 @@
   }
 
   function valueOf(el, role) {
-    if (isSecret(el)) return undefined; // secrets never leave the page
+    // secrets never leave the page: what markup says is one, and what its label or masking says is one (the same judge the
+    // fill and the form list use, so a field the fill refuses as a secret never has its value read here either)
+    if (secretLike(el)) return undefined;
     if (el.tagName === "INPUT") {
       const t = (el.getAttribute("type") || "text").toLowerCase();
       if (t === "checkbox" || t === "radio") return String(el.checked);
@@ -291,6 +313,7 @@
     }
     if (el.nodeType === Node.ELEMENT_NODE && isFrame(el)) return isHidden(el) ? [] : frameNode(el, depth, budget);
     if (el.nodeType !== Node.ELEMENT_NODE || SKIP.has(el.tagName) || isHidden(el)) return [];
+    if (dropMarked.has(el)) { budget.left--; return [{ role: "AXMenuItem", title: dropLabel(el), children: [], el }]; } // an option of a dropdown browser_select_option opened
     const role = roleOf(el);
     if (role && LEAF_ROLES.has(role)) {
       budget.left--;
@@ -343,12 +366,7 @@
     snapshot(); // so that the ids are the ones a read of the page gives right now
     const out = [];
     let more = false;
-    // the page's frames, and the frames inside the ones that were entered (listed, never entered)
-    const all = [...document.querySelectorAll("iframe,frame")];
-    for (const el of [...all]) {
-      const doc = frameState(el).doc;
-      if (doc && ids.get(el) !== undefined) all.push(...doc.querySelectorAll("iframe,frame"));
-    }
+    const all = allFrames();
     for (const el of all) {
       if (out.length >= MAX_FRAMES) { more = true; break; }
       const f = { title: cut(clean(el.getAttribute("title")) || clean(el.getAttribute("name"))) };
@@ -361,6 +379,8 @@
         f.title = cut(clean(st.doc.title)) || f.title;
         f.origin = location.origin;
         f.path = el.hasAttribute("srcdoc") ? "(srcdoc)" : st.doc.location.protocol === "about:" ? "about:blank" : st.doc.location.pathname;
+        const ch = detectDocChallenges(st.doc, out.length + 1, id);
+        if (ch.length > 0) f.challenge = ch[0];
       } else {
         f.supported = false;
         f.reason = st.reason;
@@ -368,6 +388,8 @@
           const u = new URL(el.src, location.href);
           if (u.protocol === "http:" || u.protocol === "https:") { f.origin = u.origin; f.path = u.pathname; }
         } catch (_) { /* no address */ }
+        const ch = classifyFrameUrl(el, document);
+        if (ch) f.challenge = { ...ch, frame: out.length + 1 };
       }
       out.push(f);
     }
@@ -516,6 +538,9 @@
     if (!el) return { err: "not_found" };
     // a click on a file input opens the system's file picker, which this does not govern: browser_upload_file is the way in
     if (el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "file") return { err: "unsupported" };
+    // browser_select_option pinned the option it means to press: checked again now, in the same task as the click (see `pinGuard`)
+    const stale = pinGuard(el);
+    if (stale) return stale;
     const was = leafOf(el.ownerDocument);
     el.click();
     if (leafOf(el.ownerDocument) === was) focusField(el); // unless the page's own handler moved focus (a picker, a dialog)
@@ -1085,14 +1110,25 @@
   const FORM_BUDGET = 600000; // characters of JSON: a message to the browser is limited to 1 MiB
   const cutTo = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
 
-  function fieldInfo(el, id, role) {
+  // The scope a radio's group lives in, as a short key the same for every radio of it in one listing: its form, or with none
+  // the document or shadow root it is in. A group is a name within one of those, so two forms may each have a group "plan".
+  const scopeOf = (el, scopes) => {
+    const s = el.form ?? el.getRootNode?.() ?? el.ownerDocument;
+    if (!scopes.has(s)) scopes.set(s, `f${scopes.size + 1}`);
+    return scopes.get(s);
+  };
+
+  function fieldInfo(el, id, role, scopes = new Map()) {
     const tag = el.tagName;
     const f = { id, name: nameOf(el), kind: "custom" };
     const native = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
     if (locked(el)) f.editable = false;
+    if (dropField(el, f)) return f; // a dropdown the page built: browser_select_option chooses in it by label
     if (!native && !isEditable(el)) { f.unsupported = "custom widget: use browser_click"; return f; }
-    // a secret is judged before anything else is read from it: not its value, and not what the page says is wrong with it
-    if (isSecret(el)) { f.kind = "password"; f.secret = true; f.unsupported = "secret: ask the person to enter it"; return f; }
+    // a secret is judged before anything else is read from it: not its value, and not what the page says is wrong with it.
+    // Judged as the fill judges it (`secretLike`: the markup, and the label or masking), so a field the fill would refuse as a
+    // secret is listed as one and never read
+    if (secretLike(el)) { f.kind = "password"; f.secret = true; f.unsupported = "secret: ask the person to enter it"; return f; }
     if (el.required || el.getAttribute("aria-required") === "true") f.required = true;
     if ((el.validity && !el.validity.valid) || el.getAttribute("aria-invalid") === "true") {
       f.invalid = true;
@@ -1107,7 +1143,7 @@
         f.checked = el.checked;
         if (type === "radio") {
           f.option = cutTo(clean(f.name || el.value), 80);
-          if (el.name) f.group = cutTo(clean(el.name), 80);
+          if (el.name) { f.group = cutTo(clean(el.name), 80); f.form = scopeOf(el, scopes); }
         }
         return f;
       }
@@ -1139,18 +1175,20 @@
     const fields = [];
     let size = 0;
     let truncated = treeCut || depthCut;
+    const scopes = new Map();
     for (const [id, el] of elements) {
       const role = roleOf(el);
-      if (!FIELD_ROLES.has(role)) continue;
+      if (!FIELD_ROLES.has(role) && !((role === "AXButton" || role === "AXList") && dropKind(el) === "custom")) continue;
       if (fields.length >= MAX_FIELDS || size > FORM_BUDGET) { truncated = true; break; }
-      const f = fieldInfo(el, id, role);
+      const f = fieldInfo(el, id, role, scopes);
       size += JSON.stringify(f).length;
       fields.push(f);
     }
     // the frames that were entered, by the id of their node: the fields below one are that frame's
     const entered = [];
     for (const [id, el] of elements) if (isFrame(el) && entered.length < MAX_FRAMES) entered.push(id);
-    return { title: document.title, url: location.href, fields, truncated, frames: frameCount(), entered };
+    const challenges = detectChallenges();
+    return { title: document.title, url: location.href, fields, truncated, frames: frameCount(), entered, challenges };
   }
 
   // ---- events -------------------------------------------------------------
@@ -1300,6 +1338,769 @@
     return { ok: out };
   }
 
+  // ---- CAPTCHA / bot-wall detection (R6.11, read-only: never solve or interact) ----
+  const MAX_CHALLENGES = 20;
+  const GENERIC_CHALLENGE_PROMPT = /^(please\s+)?(verify(\s+that)?\s+you\s+are(\s+a)?\s+human|prove\s+you\s+are(\s+a)?\s+human|i['’]?m\s+not\s+a\s+robot|i\s+am\s+not\s+a\s+robot|human\s+verification|are\s+you(\s+a)?\s+(robot|human)\??|security\s+check\s*[:!\-]|complete(\s+the)?\s+(security\s+check|captcha)|enter(\s+the)?\s+captcha(\s+code)?|press\s+(&|and)\s+hold\b|slide\s+to\s+verify|captcha(\s+(code|text|answer))?\s*[:*]?)$/i;
+  const CAPTCHA_LABEL_PROMPT = /^((enter|type|solve)\s+(the\s+)?captcha(\s+(code|text|answer))?|captcha(\s+(code|text|answer))?)$/i;
+  const PROSE_ANCESTOR = "article, blockquote, pre, code";
+  // A word every prompt above has one of (a loose net: "press" also catches "express"). Only the elements around a run of the
+  // page's text that has one are looked at; a page without any is not walked at all.
+  const GENERIC_WORD = /human|robot|captcha|security|press|slide/i;
+  const GENERIC_CANDIDATE = "h1, h2, h3, h4, h5, h6, label, button, [role='button'], [role='checkbox'], [role='dialog'], [role='alert'], p, div, span";
+
+  function allFrames() {
+    const all = [...document.querySelectorAll("iframe,frame")];
+    for (const el of [...all]) {
+      const doc = frameState(el).doc;
+      if (doc && ids.get(el) !== undefined) all.push(...doc.querySelectorAll("iframe,frame"));
+    }
+    return all;
+  }
+
+  // the element a node is inside: its parent, or for the top of an open shadow root the element that hosts it
+  const parentOf = (p) => p.parentElement ?? p.parentNode?.host ?? null;
+
+  // The document and the OPEN shadow roots in it, nested ones too. A closed root cannot be read from a page script and is not:
+  // a challenge inside one is not detected (unsupported). Only read: nothing is attached, opened or changed.
+  function openRoots(doc) {
+    const roots = [doc];
+    for (let i = 0; i < roots.length; i++) {
+      const w = doc.createTreeWalker(roots[i], NodeFilter.SHOW_ELEMENT);
+      for (let n = w.nextNode(); n; n = w.nextNode()) if (n.shadowRoot) roots.push(n.shadowRoot);
+    }
+    return roots;
+  }
+
+  function isHiddenDeep(el) {
+    for (let p = el; p && p.nodeType === Node.ELEMENT_NODE; p = parentOf(p)) {
+      if (isHidden(p)) return true;
+    }
+    return false;
+  }
+
+  function hasBox(el) {
+    try {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    } catch { return false; }
+  }
+
+  function parseHttpUrl(raw, doc) {
+    if (!raw || typeof raw !== "string") return null;
+    try {
+      const u = new URL(raw, (doc?.location?.href) || location.href);
+      return (u.protocol === "http:" || u.protocol === "https:") ? u : null;
+    } catch { return null; }
+  }
+
+  const hostIs = (host, domain) => host === domain || host.endsWith("." + domain);
+  const familyOf = (kind) => kind.startsWith("recaptcha") ? "recaptcha" : kind;
+
+  function nodeIdFor(el) {
+    for (let p = el; p && p !== p.ownerDocument?.body && p !== p.ownerDocument?.documentElement; p = parentOf(p)) {
+      const id = ids.get(p);
+      if (id !== undefined) return id;
+    }
+    const host = el?.ownerDocument && el.ownerDocument !== document ? el.ownerDocument.defaultView?.frameElement : null;
+    return host ? (ids.get(host) ?? null) : null;
+  }
+
+  function classifyFrameUrl(el, doc) {
+    const u = parseHttpUrl(el.getAttribute("src") || el.src, doc);
+    if (!u) return null;
+    const host = u.hostname.toLowerCase();
+    const path = u.pathname.toLowerCase();
+    if ((hostIs(host, "google.com") || hostIs(host, "recaptcha.net") || hostIs(host, "gstatic.com")) && path.includes("/recaptcha")) {
+      const size = (u.searchParams.get("size") || "").toLowerCase();
+      const inBadge = !!el.closest?.(".grecaptcha-badge");
+      if (size === "invisible" || inBadge || !!el.closest?.("[data-size='invisible']")) {
+        return { kind: inBadge ? "recaptcha_v3" : "recaptcha_v2", visibility: "loaded", confidence: "high" };
+      }
+      const vis = !isHiddenDeep(el) && hasBox(el) ? "visible" : "loaded";
+      return { kind: "recaptcha_v2", visibility: vis, confidence: "high" };
+    }
+    if (hostIs(host, "hcaptcha.com")) {
+      const size = (u.searchParams.get("size") || "").toLowerCase();
+      const vis = size !== "invisible" && !isHiddenDeep(el) && hasBox(el) ? "visible" : "loaded";
+      return { kind: "hcaptcha", visibility: vis, confidence: "high" };
+    }
+    if (host === "challenges.cloudflare.com" || host.endsWith(".challenges.cloudflare.com")) {
+      const isInterstitial = !!(doc?.querySelector?.("#challenge-form, #challenge-stage, .cf-browser-verification, form[action*='__cf_chl_']"));
+      const vis = !path.includes("invisible") && !isHiddenDeep(el) && hasBox(el) ? "visible" : "loaded";
+      return { kind: isInterstitial ? "cloudflare_interstitial" : "turnstile", visibility: vis, confidence: "high" };
+    }
+    if (hostIs(host, "arkoselabs.com") || hostIs(host, "funcaptcha.com")) {
+      const vis = !isHiddenDeep(el) && hasBox(el) ? "visible" : "loaded";
+      return { kind: "arkose", visibility: vis, confidence: "high" };
+    }
+    return null;
+  }
+
+  function classifyScript(el, doc) {
+    const u = parseHttpUrl(el.getAttribute("src") || el.src, doc);
+    if (!u) return null;
+    const host = u.hostname.toLowerCase();
+    const path = u.pathname.toLowerCase();
+    if ((hostIs(host, "google.com") || hostIs(host, "recaptcha.net") || hostIs(host, "gstatic.com")) && path.includes("/recaptcha")) {
+      const render = (u.searchParams.get("render") || "").trim();
+      const kind = (render && render.toLowerCase() !== "explicit") ? "recaptcha_v3" : "recaptcha";
+      return { kind, visibility: "loaded", confidence: "high" };
+    }
+    if (hostIs(host, "hcaptcha.com") && (path.includes("api.js") || path.includes("/1/"))) {
+      return { kind: "hcaptcha", visibility: "loaded", confidence: "high" };
+    }
+    if (host === "challenges.cloudflare.com" && path.includes("turnstile")) {
+      return { kind: "turnstile", visibility: "loaded", confidence: "high" };
+    }
+    if (hostIs(host, "arkoselabs.com") || hostIs(host, "funcaptcha.com")) {
+      return { kind: "arkose", visibility: "loaded", confidence: "high" };
+    }
+    return null;
+  }
+
+  function hasSubmitControl(form) {
+    for (const c of form.elements) {
+      if (isHiddenDeep(c) || c.matches?.(":disabled")) continue;
+      if (c.tagName === "BUTTON" && (c.getAttribute("type") || "submit").toLowerCase() === "submit") return true;
+      if (c.tagName === "INPUT" && ["submit", "image"].includes((c.getAttribute("type") || "").toLowerCase())) return true;
+    }
+    return false;
+  }
+
+  function submitFormsOf(doc) {
+    const all = [...doc.querySelectorAll("form")].filter((f) => !isHiddenDeep(f) && hasSubmitControl(f));
+    const nonSearch = all.filter((f) => {
+      if ((f.getAttribute("role") || "").toLowerCase() === "search") return false;
+      return [...f.elements].some((c) => {
+        if (isHiddenDeep(c)) return false;
+        const t = (c.getAttribute("type") || "text").toLowerCase();
+        return c.tagName === "TEXTAREA" || c.tagName === "SELECT" || (c.tagName === "INPUT" && !["hidden", "submit", "button", "reset", "image", "search"].includes(t));
+      });
+    });
+    return nonSearch.length > 0 ? nonSearch : all;
+  }
+
+  function formFor(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return null;
+    if (el.tagName === "FORM") return el;
+    if (el.form) return el.form;
+    return el.closest?.("form") ?? null;
+  }
+
+  // A control a person answers a check with: a box to tick, a button to press or hold, a field to type the code into.
+  const CHALLENGE_CONTROL = "input:not([type=hidden]), button, select, textarea, [role='button'], [role='checkbox'], [role='slider']";
+  // The part of a page a check is asked in: a form, a dialog or an alert.
+  const CHALLENGE_CONTEXT = "form, [role='dialog'], [role='alertdialog'], [role='alert']";
+  // A page with no more words than a bot wall has (its prompt, a line of help, a reference number).
+  const NEAR_EMPTY_PAGE = 600;
+  const hasVisibleControl = (root) => [...root.querySelectorAll(CHALLENGE_CONTROL)].some((c) => !isHiddenDeep(c));
+
+  // The element a generic "verify you are human" check is anchored to, or null. Words alone are not a check: prose names
+  // checks too (a help page's "Are you a robot?" heading, a blog's "Security check:"). A prompt counts only where a check is
+  // asked: inside a form, a dialog or an alert; on or beside a control in the same container; or on a near-empty page that has
+  // a control. A heading counts only inside a form, a dialog or an alert. Read-only: nothing is clicked, focused or scrolled.
+  function genericChallenge(doc) {
+    let pageLen = null;
+    const nearEmpty = () => {
+      if (pageLen === null) pageLen = clean(doc.body.innerText || "").length;
+      return pageLen <= NEAR_EMPTY_PAGE && hasVisibleControl(doc.body);
+    };
+    // one pass over the page's words first: most pages name no check at all, and then no element is looked at
+    if (!GENERIC_WORD.test(doc.body.textContent || "")) return null;
+    // the few elements a prompt could be: the nearest ancestors of a run of text with one of the words (a prompt is short, so
+    // its element is close to its text), in the order of the page
+    const near = new Set();
+    const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+    for (let t = walker.nextNode(); t; t = walker.nextNode()) {
+      if (!GENERIC_WORD.test(t.nodeValue)) continue;
+      for (let p = t.parentElement, i = 0; p && p !== doc.body && i < 6 && !near.has(p); p = p.parentElement, i++) near.add(p);
+    }
+    const candidates = [...near].filter((el) => el.matches(GENERIC_CANDIDATE))
+      .sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
+    for (const el of candidates) {
+      // the cheap tests first (the words, then the pattern); styles and ancestors only for an element whose words are a prompt
+      // Skip wrapper containers that have block children when checking generic div/p/span
+      if ((el.tagName === "DIV" || el.tagName === "SPAN" || el.tagName === "P") && el.querySelector("h1,h2,h3,h4,h5,h6,p,div,form,article,ul,ol,table")) continue;
+      const raw = el.textContent;
+      if (!raw || raw.length > 1000) continue;
+      const txt = clean(raw);
+      if (!txt || txt.length > 140) continue;
+      let hit = GENERIC_CHALLENGE_PROMPT.test(txt);
+      if (!hit && el.tagName === "LABEL" && CAPTCHA_LABEL_PROMPT.test(txt)) {
+        const f = formFor(el);
+        if (f && f.querySelector("input:not([type=hidden]):not([type=submit])")) hit = true;
+      }
+      if (!hit) continue;
+      if (isHiddenDeep(el) || el.closest(PROSE_ANCESTOR)) continue;
+      const f = formFor(el);
+      if (f || el.closest(CHALLENGE_CONTEXT)) return f ?? el;
+      if (/^H[1-6]$/.test(el.tagName)) continue; // a bare heading is a title, never a check
+      if (el.matches(CHALLENGE_CONTROL) || hasVisibleControl(el)) return el;
+      const box = el.parentElement;
+      if (box && box !== doc.body && box !== doc.documentElement && hasVisibleControl(box)) return el;
+      if (nearEmpty()) return el;
+    }
+    return null;
+  }
+
+  function detectDocChallenges(doc, ownFrameIndex, ownFrameId, frameMap) {
+    if (!doc) return [];
+    const items = [];
+    const seenEls = new Set();
+    const confRank = { high: 3, medium: 2, low: 1 };
+    const add = (entry, el) => {
+      if (el) seenEls.add(el);
+      items.push({ ...entry, _el: el ?? null });
+    };
+    // markers are looked for in the document and in its open shadow roots
+    const roots = openRoots(doc);
+    const all = (sel) => (roots.length === 1 ? doc.querySelectorAll(sel) : roots.flatMap((r) => [...r.querySelectorAll(sel)]));
+    // the frame index a provider's wrapper takes from the frame inside it: kept here, never written on the page's elements
+    const wrapperFrame = new WeakMap();
+
+    // 1. Cloudflare interstitial DOM markers
+    const cfNodes = all("form#challenge-form, form[action*='__cf_chl_'], #challenge-stage, #challenge-running, #cf-challenge-running, .cf-browser-verification, #cf-please-wait");
+    if (cfNodes.length > 0) {
+      const el = cfNodes[0];
+      add({ kind: "cloudflare_interstitial", visibility: "visible", confidence: "high", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: ownFrameIndex ?? null, at_submit: false }, el);
+    }
+
+    // 2. Provider frames inside this document
+    for (const ifr of all("iframe,frame")) {
+      const ch = classifyFrameUrl(ifr, doc);
+      if (!ch) continue;
+      const fIdx = frameMap?.get(ifr) ?? ownFrameIndex ?? null;
+      // if inside a known provider wrapper, let the wrapper merge the frame index rather than duplicating
+      const wrapper = ifr.closest?.(".g-recaptcha, .grecaptcha-badge, .h-captcha, .cf-turnstile, #FunCaptcha, .funcaptcha, #arkose-enforcement");
+      if (wrapper) {
+        if (wrapperFrame.get(wrapper) == null) wrapperFrame.set(wrapper, fIdx);
+        continue;
+      }
+      add({ ...ch, id: nodeIdFor(ifr) ?? ownFrameId ?? null, frame: fIdx, at_submit: false }, ifr);
+    }
+
+    // 3. Explicit provider widgets
+    for (const el of all(".g-recaptcha")) {
+      const inv = (el.getAttribute("data-size") || "").toLowerCase() === "invisible";
+      const vis = (!inv && !isHiddenDeep(el)) ? "visible" : "loaded";
+      const fIdx = wrapperFrame.get(el) ?? ownFrameIndex ?? null;
+      add({ kind: "recaptcha_v2", visibility: vis, confidence: "high", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: fIdx, at_submit: false }, el);
+    }
+    for (const el of all(".grecaptcha-badge")) {
+      const fIdx = wrapperFrame.get(el) ?? ownFrameIndex ?? null;
+      add({ kind: "recaptcha_v3", visibility: "loaded", confidence: "high", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: fIdx, at_submit: false }, el);
+    }
+    for (const el of all(".h-captcha, [data-hcaptcha-widget-id]")) {
+      if (seenEls.has(el)) continue;
+      const inv = (el.getAttribute("data-size") || "").toLowerCase() === "invisible";
+      const vis = (!inv && !isHiddenDeep(el)) ? "visible" : "loaded";
+      const fIdx = wrapperFrame.get(el) ?? ownFrameIndex ?? null;
+      add({ kind: "hcaptcha", visibility: vis, confidence: "high", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: fIdx, at_submit: false }, el);
+    }
+    for (const el of all(".cf-turnstile")) {
+      const inv = (el.getAttribute("data-size") || "").toLowerCase() === "invisible" || (el.getAttribute("data-appearance") || "").toLowerCase() === "interaction-only";
+      const vis = (!inv && !isHiddenDeep(el)) ? "visible" : "loaded";
+      const fIdx = wrapperFrame.get(el) ?? ownFrameIndex ?? null;
+      add({ kind: "turnstile", visibility: vis, confidence: "high", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: fIdx, at_submit: false }, el);
+    }
+    for (const el of all("#FunCaptcha, .funcaptcha, #arkose-enforcement, #enforcement-frame")) {
+      const vis = !isHiddenDeep(el) ? "visible" : "loaded";
+      const fIdx = wrapperFrame.get(el) ?? ownFrameIndex ?? null;
+      add({ kind: "arkose", visibility: vis, confidence: "high", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: fIdx, at_submit: false }, el);
+    }
+    for (const el of all("[data-pkey]")) {
+      if (seenEls.has(el) || el.closest("#FunCaptcha, .funcaptcha, #arkose-enforcement")) continue;
+      const vis = !isHiddenDeep(el) ? "visible" : "loaded";
+      add({ kind: "arkose", visibility: vis, confidence: "medium", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: ownFrameIndex ?? null, at_submit: false }, el);
+    }
+
+    // 4. Scripts (also used to infer bare [data-sitekey] provider)
+    const scripts = [];
+    for (const sc of all("script[src]")) {
+      const s = classifyScript(sc, doc);
+      if (s) scripts.push({ ...s, _el: sc });
+    }
+    const scriptProviders = [...new Set(scripts.map((s) => familyOf(s.kind)))];
+
+    for (const el of all("[data-sitekey]")) {
+      if (seenEls.has(el) || el.matches(".g-recaptcha, .h-captcha, .cf-turnstile")) continue;
+      const inv = (el.getAttribute("data-size") || "").toLowerCase() === "invisible";
+      const vis = (!inv && !isHiddenDeep(el)) ? "visible" : "loaded";
+      const kind = scriptProviders.length === 1 ? (scripts.find((s) => familyOf(s.kind) === scriptProviders[0])?.kind ?? "recaptcha") : "recaptcha";
+      add({ kind, visibility: vis, confidence: "medium", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: ownFrameIndex ?? null, at_submit: false }, el);
+    }
+
+    // 5. Hidden token response inputs (only when that provider isn't already recorded for the same form/doc)
+    const respRules = [
+      ["textarea[name='g-recaptcha-response'], input[name='g-recaptcha-response'], #g-recaptcha-response", "recaptcha"],
+      ["textarea[name='h-captcha-response'], input[name='h-captcha-response']", "hcaptcha"],
+      ["input[name='cf-turnstile-response']", "turnstile"],
+      ["input[name='fc-token']", "arkose"],
+    ];
+    for (const [sel, kind] of respRules) {
+      for (const el of all(sel)) {
+        const f = formFor(el);
+        const covered = items.some((x) => familyOf(x.kind) === familyOf(kind) && (!f || formFor(x._el) === f));
+        if (!covered) add({ kind, visibility: "loaded", confidence: "medium", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: ownFrameIndex ?? null, at_submit: false }, el);
+      }
+    }
+
+    // 6. Cloudflare interstitial heuristic (title + concise challenge text, no prose article)
+    if (!items.some((x) => x.kind === "cloudflare_interstitial")) {
+      const title = clean(doc.title).toLowerCase();
+      const hasInterstitialTitle = title === "just a moment..." || title === "attention required! | cloudflare";
+      const CF_WORDS = /(checking your browser|checking if the site connection is secure|enable javascript and cookies to continue|ray id)/i;
+      // `innerText` lays the page out: read it only for a page whose raw words could be an interstitial's
+      const bodyText = (hasInterstitialTitle || /checking your browser/i.test(doc.body?.textContent || "")) && CF_WORDS.test(doc.body?.textContent || "") ? clean(doc.body?.innerText || "") : "";
+      const hasCfWords = CF_WORDS.test(bodyText);
+      if ((hasInterstitialTitle || /^checking your browser/i.test(bodyText)) && bodyText.length > 0 && bodyText.length <= 1200 && !doc.querySelector("article") && hasCfWords) {
+        const anchor = doc.querySelector("form, main, h1, h2") ?? doc.body;
+        add({ kind: "cloudflare_interstitial", visibility: "visible", confidence: "medium", id: nodeIdFor(anchor) ?? ownFrameId ?? null, frame: ownFrameIndex ?? null, at_submit: false }, anchor);
+      }
+    }
+
+    // 7. Merge script entries when no widget/iframe already exists for that provider, and detect forms likely to raise at submit
+    const submitForms = submitFormsOf(doc);
+    for (const sc of scripts) {
+      const fam = familyOf(sc.kind);
+      const existing = items.filter((x) => familyOf(x.kind) === fam);
+      if (existing.length > 0) {
+        // upgrade bare `recaptcha` (e.g. from badge/hidden field) to `recaptcha_v3` when script has render=<key>
+        if (sc.kind === "recaptcha_v3") {
+          for (const x of existing) if (x.kind === "recaptcha" || (x.kind === "recaptcha_v2" && x.visibility === "loaded")) x.kind = "recaptcha_v3";
+        }
+        continue;
+      }
+      add({ kind: sc.kind, visibility: "loaded", confidence: sc.confidence, id: ownFrameId ?? null, frame: ownFrameIndex ?? null, at_submit: false }, sc._el);
+    }
+
+    // Tag loaded challenges inside or near a form with a submit button as `at_submit: true`
+    const expanded = [];
+    for (const item of items) {
+      if (item.visibility !== "loaded") { expanded.push(item); continue; }
+      const f = formFor(item._el);
+      if (f && submitForms.includes(f)) {
+        item.at_submit = true;
+        item.id = nodeIdFor(f) ?? item.id;
+        expanded.push(item);
+        continue;
+      }
+      // Page-level loaded script/badge/invisible iframe: associate with nearby submit form(s) not already visibly covered
+      if (!f && submitForms.length > 0) {
+        const fam = familyOf(item.kind);
+        const targetForms = submitForms.filter((sf) => !items.some((x) => x.visibility === "visible" && familyOf(x.kind) === fam && formFor(x._el) === sf));
+        if (targetForms.length > 0) {
+          // If the marker sits in the same parent container as one specific form, target that form only
+          const sibling = item._el?.parentElement ? targetForms.find((sf) => sf.parentElement === item._el.parentElement) : null;
+          const chosen = sibling ? [sibling] : targetForms.slice(0, 5);
+          for (const sf of chosen) {
+            expanded.push({ ...item, id: nodeIdFor(sf) ?? item.id, at_submit: true });
+          }
+          continue;
+        }
+      }
+      expanded.push(item);
+    }
+
+    // 8. Generic low-confidence heuristic only when no specific provider matched in this document
+    if (expanded.length === 0 && doc.body) {
+      const anchor = genericChallenge(doc);
+      if (anchor) expanded.push({ kind: "generic", visibility: "visible", confidence: "low", id: nodeIdFor(anchor) ?? ownFrameId ?? null, frame: ownFrameIndex ?? null, at_submit: false, _el: anchor });
+    }
+
+    // Deduplicate identical (kind, visibility, id, frame, at_submit), keeping highest confidence
+    const dedup = new Map();
+    for (const c of expanded) {
+      const key = `${c.kind}|${c.visibility}|${c.id ?? ""}|${c.frame ?? ""}|${c.at_submit}`;
+      const prev = dedup.get(key);
+      if (!prev || confRank[c.confidence] > confRank[prev.confidence]) dedup.set(key, c);
+    }
+    return [...dedup.values()].map(({ _el, ...rest }) => {
+      const cleanOut = { kind: rest.kind, visibility: rest.visibility, confidence: rest.confidence };
+      if (rest.id !== null && rest.id !== undefined) cleanOut.id = rest.id;
+      if (rest.frame !== null && rest.frame !== undefined) cleanOut.frame = rest.frame;
+      if (rest.at_submit) cleanOut.at_submit = true;
+      return cleanOut;
+    });
+  }
+
+  function detectChallenges() {
+    const all = allFrames();
+    const frameMap = new Map();
+    all.forEach((el, i) => { if (i < MAX_FRAMES) frameMap.set(el, i + 1); });
+    const out = detectDocChallenges(document, null, null, frameMap);
+    // Also inspect entered same-origin frames (one level deep, never cross-origin or sandboxed)
+    for (let i = 0; i < all.length && i < MAX_FRAMES; i++) {
+      const el = all[i];
+      const st = isHidden(el) ? null : frameState(el);
+      const fid = ids.get(el);
+      if (st?.doc && fid !== undefined) {
+        for (const c of detectDocChallenges(st.doc, i + 1, fid, frameMap)) {
+          if (out.length >= MAX_CHALLENGES) break;
+          out.push(c);
+        }
+      }
+    }
+    return out.slice(0, MAX_CHALLENGES);
+  }
+
+  const hasEnterableFrame = () => [...document.querySelectorAll("iframe,frame")].some((el) => !isHidden(el) && frameState(el).doc);
+
+  function textWithChallenges(cmd) {
+    // Node ids are the last snapshot's. Without one, the page is first looked at as it is: only when that finds a challenge
+    // (which needs its node's id) or the page has a same-origin frame (entered only by a snapshot) is a snapshot taken, and the
+    // earlier state put back, so a read of a page with neither costs no outline.
+    let challenges = detectChallenges();
+    if (elements.size === 0 && (challenges.length > 0 || hasEnterableFrame())) {
+      const saved = { elements, ids, treeCut, depthCut, framesEntered, frameCut };
+      try {
+        snapshot();
+        challenges = detectChallenges();
+      } finally {
+        elements = saved.elements;
+        ids = saved.ids;
+        treeCut = saved.treeCut;
+        depthCut = saved.depthCut;
+        framesEntered = saved.framesEntered;
+        frameCut = saved.frameCut;
+      }
+    }
+    return {
+      ...pageText(),
+      title: document.title,
+      url: location.href,
+      links: cmd.links === true ? pageLinks(150) : [],
+      challenges,
+    };
+  }
+
+  // ---- custom dropdowns (browser_select_option on a widget the page built) ------------------------------------------
+  // A combobox, a listbox, a button with a list of choices: not a <select>, so there is nothing to set. The daemon opens one with
+  // the ordinary press (and, for a typeahead, types the label as ordinary typing), asks here which options the list shows, presses
+  // the option it picked by its id, and asks here what the control shows afterwards. Nothing here presses, types or changes the page:
+  // it only reads, and marks the options it listed so that the outline gives each an id (`AXMenuItem`, titled with its whole label)
+  // that the press goes through every gate with.
+  //
+  // Only a widget that holds a value counts, never one that runs commands: a combobox, a listbox, a button with aria-haspopup=listbox,
+  // react-select's markup, or a button in a form beside a plain list of words. A menu (role menu, aria-haspopup menu or true), a list
+  // inside a nav, a menubar, a toolbar or a tab list, and a list whose items are links, buttons or menu items are not dropdowns, and
+  // their items are never listed as options.
+  //
+  // A list counts if the control names it (aria-controls, aria-owns), if it sits in the control's own wrapper, or, for a list the page
+  // puts elsewhere (a portal at the end of <body>), if it was not showing before and it says it holds options (role listbox, role
+  // option, react-select's markup).
+  //
+  // Right before the press the daemon asks again by label (`pin`): the option is found anew in the list as it is then, and only if
+  // exactly one option has that label is it pinned. The press of a pinned option is checked once more as it is made (`click`): the
+  // element at the id must be the pinned one, still in the control's list, still saying the same words and not disabled; anything else
+  // is refused (`conflict`) and nothing is pressed.
+  const MAX_DROP_OPTIONS = 200;
+  const MAX_DROP_LABEL = 1000; // a label is matched and judged whole up to this; a longer one is flagged `long` and never chosen
+  const MAX_DROP_SCAN = 1000; //  options looked at in one list
+  const MAX_DROP_LISTS = 300; //  lists looked at in the document
+  const DROP_SCAN_MS = 250; //    time one look through the document may take
+  const DROP_WAIT_MAX = 3000;
+  const PIN_MS = 5000; //         how long a pin waits for its press
+  let dropMarked = new WeakSet(); // the option elements the last listing named: the outline shows them as menu items
+  let dropBase = new WeakSet(); //   lists that were showing before the dropdown was opened: never taken for its list
+  let dropPinned = null; //          { el, control, label, until }: the one option the next press may hit
+  let dropCut = false; //            the last look stopped before the end (too many lists or options, or too slow)
+  const dropRole = (el) => clean(el.getAttribute("role")).split(" ")[0];
+  const shownEl = (e) => e.isConnected && e.getClientRects().length > 0 && styleOf(e).visibility !== "hidden" && !e.closest("[hidden],[aria-hidden='true']");
+  const dropSubmits = (el) => {
+    const b = el.closest?.("button, input[type=submit], input[type=image]");
+    return !!b && b.form != null && (b.tagName === "INPUT" || b.type === "submit");
+  };
+  // where commands live, not values
+  const ACTION_ROLES = ["menu", "menubar", "navigation", "toolbar", "tablist"];
+  const ACTION_AREA = "nav, [role=navigation], [role=menu], [role=menubar], [role=toolbar], [role=tablist]";
+  const inActionArea = (e) => !!e.closest?.(ACTION_AREA);
+  const COMMAND_ROLES = ["menuitem", "menuitemcheckbox", "menuitemradio", "button", "link", "tab"];
+  const COMMAND_INSIDE = "a[href], button, input, select, textarea, [role=menuitem], [role=menuitemcheckbox], [role=menuitemradio], [role=button], [role=link], [role=tab]";
+  const commandLike = (o) => COMMAND_ROLES.includes(dropRole(o)) || o.matches?.("a[href], button, input, select, textarea") || !!o.querySelector?.(COMMAND_INSIDE);
+  // react-select's options: `<prefix>__option` classes, `react-select-N-option-M` ids
+  // A plain list (no role, no react-select markup) is judged by its words too: items that begin with a verb that changes or leaves
+  // something are commands, and a control named "More", "Actions", "Options", "Menu", "⋮" or nothing at all is a menu button. A list
+  // that says it holds options (role option, a listbox, react-select) is not held to either.
+  const COMMAND_WORDS = /^(edit|delete|remove|archive|rename|duplicate|clone|revoke|disable|deactivate|reset|share|export|download|print|sign out|log out)(?![\p{L}\p{N}])/iu;
+  const commandWords = (o) => COMMAND_WORDS.test(clean((o.getAttribute("aria-label") || o.textContent || "").slice(0, 200)));
+  const MENU_NAME = /(^|[^\p{L}\p{N}])(more|actions?|options|menu)($|[^\p{L}\p{N}])|[\u22ee\u2026\u22ef\u2630\u2261]/iu;
+  const menuNamed = (el) => { const n = nameOf(el); return !/[\p{L}\p{N}]/u.test(n) || MENU_NAME.test(n); };
+  const reactOption = (o) => /(^|\s)[\w-]*__option(\s|$)/.test(o.getAttribute("class") || "") || /^react-select-\d+-option-\d+$/.test(o.id || "");
+  const formish = (el) => !!(el.form || el.closest?.("form, [role=form]"));
+  // The options a list holds, by its markup alone (shown or not), and whether its markup says it holds options (`strong`): role option,
+  // react-select's markup, a listbox's children. A plain ul/ol's items count too, but not `strong`. Nothing for a menu, a list in a
+  // nav or toolbar, or a list any of whose items is a command (a link, a button, a menu item).
+  function structOptions(c) {
+    const none = { opts: [], strong: false };
+    if (!c || c.nodeType !== Node.ELEMENT_NODE || ACTION_ROLES.includes(dropRole(c)) || inActionArea(c)) return none;
+    let opts = c.matches?.("[role=option]") ? [c] : [...c.querySelectorAll("[role=option]")];
+    let strong = opts.length > 0;
+    if (!opts.length) { opts = leafMost([...c.querySelectorAll("[class*='__option' i], [id*='-option-']")].filter(reactOption)); strong = opts.length > 0; }
+    if (!opts.length && dropRole(c) === "listbox") { opts = [...c.children]; strong = opts.length > 0; }
+    let plain = false;
+    if (!opts.length && (c.tagName === "UL" || c.tagName === "OL") && ["", "list"].includes(dropRole(c))) { opts = [...c.children].filter((li) => li.tagName === "LI"); plain = opts.length > 0; }
+    if (opts.length > MAX_DROP_SCAN) { dropCut = true; opts = opts.slice(0, MAX_DROP_SCAN); }
+    if (opts.some(commandLike)) return none; // a menu by any other name
+    if (plain && opts.some(commandWords)) return none; // a plain list of Edit / Delete / Revoke access is a row's menu, not a value to choose
+    return { opts, strong };
+  }
+  const strongList = (t) => structOptions(t).strong;
+  // (beside a control that is named like a menu button, only a list that says it holds options counts)
+  const plainList = (t, el) => {
+    if (t.tagName !== "UL" && t.tagName !== "OL") return false;
+    const s = structOptions(t);
+    return s.opts.length > 0 && (s.strong || !menuNamed(el));
+  };
+  // the elements a control names as its list: its own aria-controls / aria-owns, or those of a combobox wrapped around it (ARIA 1.1)
+  function dropNamed(el) {
+    const out = [];
+    const root = el.getRootNode?.() ?? el.ownerDocument;
+    for (let n = el, i = 0; n && i < 3; n = n.parentElement, i++) {
+      if (n !== el && dropRole(n) !== "combobox") continue;
+      for (const attr of ["aria-controls", "aria-owns"]) {
+        for (const id of (n.getAttribute(attr) || "").split(/\s+/)) {
+          const t = id && (root.getElementById?.(id) ?? el.ownerDocument.getElementById(id));
+          if (t && !t.contains(el)) out.push(t);
+        }
+      }
+    }
+    return out;
+  }
+  // a list of choices right beside the control, hidden until it is opened (or showing while the control says it is expanded): a ul/li
+  // dropdown that names nothing. A plain list counts only beside a control in a form; a list that says it holds options anywhere. Once
+  // a control was taken for one it stays one while its list shows (`dropSeen`).
+  let dropSeen = new WeakSet();
+  function dropNearby(el) {
+    const open = el.getAttribute("aria-expanded") === "true" || dropSeen.has(el);
+    for (const t of [el.nextElementSibling, el.previousElementSibling]) {
+      if (!t || !t.matches("ul, ol, [role=listbox]") || !(open || !shownEl(t))) continue;
+      if (strongList(t) || (formish(el) && plainList(t, el))) return t;
+    }
+    return null;
+  }
+  // "select" for a native select, "custom" for a dropdown the page built, null for anything else. A menu of commands (aria-haspopup
+  // "menu" or "true", or a control inside a nav, menubar, toolbar or tab list) is not a dropdown: what it holds are actions, not a
+  // value the control keeps.
+  function dropKind(el) {
+    if (el.tagName === "SELECT") return "select";
+    const role = dropRole(el);
+    if (COMMAND_ROLES.includes(role) && role !== "button") return null;
+    if (inActionArea(el)) return null;
+    if (role === "combobox" || role === "listbox") return "custom";
+    const popup = (el.getAttribute("aria-haspopup") || "").toLowerCase();
+    if (popup === "listbox") return "custom";
+    if (popup && popup !== "false") return null; // menu, true (a menu), dialog, tree, grid
+    const named = dropNamed(el);
+    if (named.some(strongList)) return "custom";
+    if (formish(el) && named.some((t) => plainList(t, el))) return "custom";
+    const buttonish = el.tagName === "BUTTON" || role === "button" || (el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "button");
+    if (buttonish && dropNearby(el)) { dropSeen.add(el); return "custom"; }
+    return null;
+  }
+  const dropTypeahead = (el) => el.tagName === "INPUT" && TEXT_TYPES.includes((el.getAttribute("type") || "").toLowerCase()) && !locked(el)
+    && (dropRole(el) === "combobox" || ["list", "both"].includes((el.getAttribute("aria-autocomplete") || "").toLowerCase()) || el.hasAttribute("list"));
+  const dropLocked = (el) => locked(el) || el.getAttribute("aria-disabled") === "true" || el.getAttribute("aria-readonly") === "true";
+  // a dropdown whose words speak of a secret (a card's expiry, a security question) is one, whatever kind of element it is
+  // (and one whose own text is a card number or speaks of a secret, or whose `autocomplete` says so, whatever the element is)
+  const CARD_DIGITS = /(\d[ -]?){13,19}/;
+  const dropSecret = (el) => {
+    if (secretLike(el) || SECRET_WORDS.test(labelWords(el)) || SECRET_AUTOCOMPLETE.test((el.getAttribute("autocomplete") || "").toLowerCase())) return true;
+    const own = clean(el.tagName === "INPUT" ? el.value : (el.textContent || "").slice(0, 500));
+    return CARD_DIGITS.test(own) || SECRET_WORDS.test(own);
+  };
+  // the leaf-most elements of a list, of those that match
+  // (linear: each element's ancestors are walked once, however many of the elements there are)
+  const leafMost = (els) => {
+    const set = new Set(els), seen = new Set(), inner = new Set();
+    for (const o of els) for (let p = o.parentElement; p && !seen.has(p); p = p.parentElement) { seen.add(p); if (set.has(p)) inner.add(p); }
+    return els.filter((e) => !inner.has(e));
+  };
+  // An option's whole label, and whether it was longer than is read (`long`). Matching and the risky-word check use all of it; only
+  // what is shown to the model is shortened (by the daemon).
+  function dropFull(o) {
+    const t = clean(o.getAttribute("aria-label")) || clean(wordsOf(o, 0, { truncated: false }));
+    return t.length > MAX_DROP_LABEL ? { label: t.slice(0, MAX_DROP_LABEL), long: true } : { label: t, long: false };
+  }
+  const dropLabel = (o) => dropFull(o).label;
+  // the options a list shows now
+  const optionsIn = (c) => structOptions(c).opts.filter((o) => shownEl(o) && dropLabel(o));
+  const dropDisabled = (o) => o.getAttribute("aria-disabled") === "true" || o.hasAttribute("disabled") || (typeof o.matches === "function" && o.matches(":disabled"))
+    || /(^|[\s_-])(is-)?disabled($|[\s_-])/i.test(o.getAttribute("class") || "") || !!o.parentElement?.closest("[aria-disabled='true'], fieldset:disabled");
+  // where the lists a page builds live, anywhere in the document (a menu is not one: see `structOptions`)
+  const LIST_SELECTOR = "[role=listbox], ul, ol, [class*='menu' i], [class*='listbox' i], [class*='dropdown' i], [class*='options' i]";
+  // the lists showing now, at most MAX_DROP_LISTS and DROP_SCAN_MS of looking; `strong` keeps only those that say they hold options
+  function dropListsShowing(doc, strong) {
+    const until = performance.now() + DROP_SCAN_MS;
+    const all = doc.querySelectorAll(LIST_SELECTOR);
+    const out = [];
+    for (let i = 0; i < all.length; i++) {
+      if (i >= MAX_DROP_LISTS || performance.now() > until) { dropCut = true; break; }
+      const c = all[i];
+      if (!shownEl(c)) continue;
+      const s = structOptions(c);
+      if (!s.opts.length || (strong && !s.strong)) continue;
+      if (s.opts.some((o) => shownEl(o))) out.push(c);
+    }
+    return out;
+  }
+  // The open list of the dropdown `el`, as [container, options], or null.
+  function dropList(el) {
+    const pick = (c, needStrong) => {
+      if (!c || !shownEl(c) || (needStrong && !strongList(c))) return null;
+      const o = optionsIn(c);
+      return o.length ? [c, o] : null;
+    };
+    const plainOk = formish(el) && !menuNamed(el); // a plain ul/li list is a dropdown's only beside a control in a form
+    for (const t of dropNamed(el)) { const r = pick(t, !plainOk); if (r) return r; }
+    if (dropRole(el) === "listbox") { const r = pick(el, false); if (r) return r; }
+    // in the control's own wrapper (a div combobox with its list inside it counts too)
+    for (let p = el, i = 0; p && i < 3; p = p.parentElement, i++) {
+      for (const t of p.querySelectorAll(LIST_SELECTOR)) {
+        if (t.contains(el) || dropBase.has(t)) continue;
+        const r = pick(t, !plainOk);
+        if (r) return r;
+      }
+    }
+    // a list the page put somewhere else that was not showing before and says it holds options: the last one in the document
+    // (portals are added at the end)
+    const fresh = dropListsShowing(el.ownerDocument, true).filter((c) => !dropBase.has(c));
+    // the innermost of nested candidates (a menu around a listbox): the one whose options are its own
+    const inner = leafMost(fresh);
+    return inner.length ? pick(inner[inner.length - 1], true) : null;
+  }
+  // What the control shows as its value: a typeahead's text, else the words around its input (react-select shows the choice beside
+  // it), else its own words. A list inside the control is not its value.
+  function dropValue(el, list) {
+    const words = (root) => {
+      const walk = (n) => {
+        if (n.nodeType === Node.TEXT_NODE) return n.nodeValue;
+        if (n.nodeType !== Node.ELEMENT_NODE || skipped(n) || isField(tagOf(n)) || (list && n === list)) return "";
+        let s = "";
+        for (const c of n.childNodes) s += " " + walk(c);
+        return s;
+      };
+      return cut(clean(walk(root)));
+    };
+    if (el.tagName === "INPUT") {
+      if (clean(el.value)) return cut(clean(el.value));
+      for (let p = el.parentElement, i = 0; p && i < 3; p = p.parentElement, i++) {
+        const others = [...p.querySelectorAll("input:not([type=hidden]), select, textarea, button, label")].filter((x) => x !== el);
+        if (others.length) break;
+        const t = words(p);
+        if (t) return t;
+      }
+      return "";
+    }
+    return words(el);
+  }
+  // how two labels are compared: no characters a person cannot see, white space as one space, any case (as the daemon compares)
+  const INVISIBLE = /[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\ue000-\uf8ff\u{e0000}-\u{e0fff}\u{f0000}-\u{10ffff}]/gu;
+  const labelKey = (s) => clean(String(s ?? "").replace(INVISIBLE, "")).toLowerCase();
+  // Whether the pin still holds as the press is made: the same element, in the control's list as it is now, saying the same words,
+  // not a command and not disabled.
+  function pinHolds(p) {
+    if (!p.el.isConnected || !p.control.isConnected || Date.now() > p.until) return false;
+    if (commandLike(p.el) || dropDisabled(p.el)) return false;
+    const f = dropFull(p.el);
+    if (f.long || f.label !== p.label) return false;
+    const l = dropList(p.control);
+    return !!l && l[1].includes(p.el);
+  }
+  // The guard `click` runs before every press while a pin is set: the press must be of the pinned option and the pin must still hold.
+  // Returns an error to answer with, or null to go ahead. A pin is used once.
+  function pinGuard(el) {
+    const p = dropPinned;
+    if (!p) return null;
+    dropPinned = null;
+    if (el === p.el) return pinHolds(p) ? null : { err: "conflict" };
+    // the id now names something else: the page moved between the check and the press. An unrelated press long after a pin that was
+    // never used (the engine refused it) goes ahead.
+    if (Date.now() <= p.until || dropMarked.has(el)) return { err: "conflict" };
+    return null;
+  }
+  async function dropdown(id, waitMs, done, pin) {
+    const el = live(id);
+    if (!el) return { err: "not_found" };
+    dropPinned = null;
+    const kind = dropKind(el);
+    if (kind !== "custom") return { ok: { kind: kind ?? "none" } };
+    if (dropSecret(el)) return { ok: { kind, secret: true } }; // nothing of a secret is read, not even what it shows
+    const out = { kind, typeahead: dropTypeahead(el), locked: dropLocked(el), submits: dropSubmits(el), open: false, value: "", options: [], more: 0 };
+    if (done) {
+      dropMarked = new WeakSet();
+      await sleep(SETTLE_MS);
+      if (!live(id)) return { err: "not_found" };
+      const open = dropList(el);
+      out.open = !!open;
+      out.value = dropValue(el, open?.[0]);
+      return { ok: out };
+    }
+    dropCut = false;
+    const first = !waitMs && pin === undefined;
+    if (first) {
+      dropMarked = new WeakSet();
+      // what is showing now is not this dropdown's list, unless it says it is open
+      dropBase = new WeakSet(el.getAttribute("aria-expanded") === "true" ? [] : dropListsShowing(el.ownerDocument, false));
+    }
+    let found = dropList(el);
+    const deadline = Date.now() + Math.min(Math.max(waitMs | 0, 0), DROP_WAIT_MAX);
+    while (!found && Date.now() < deadline) {
+      await sleep(SETTLE_MS);
+      if (!live(id)) return { err: "not_found" };
+      found = dropList(el);
+    }
+    out.value = dropValue(el, found?.[0]);
+    if (dropCut) out.cut = true;
+    if (!found) { dropMarked = new WeakSet(); return { ok: out }; }
+    const opts = found[1];
+    dropMarked = new WeakSet(opts.slice(0, MAX_DROP_OPTIONS));
+    snapshot(); // gives the marked options their ids, as the next read of the page will
+    out.open = true;
+    // where the control itself is now: a list put before it in the page moves it, and the daemon's next steps name it by position
+    if (ids.get(el) !== undefined) out.control = ids.get(el);
+    for (const o of opts.slice(0, MAX_DROP_OPTIONS)) {
+      const oid = ids.get(o);
+      if (oid === undefined) continue; // left out of the outline (too deep, or the page is too large)
+      const f = dropFull(o);
+      const x = { id: oid, label: f.label };
+      if (f.long) x.long = true;
+      if (dropDisabled(o)) x.disabled = true;
+      if (dropSubmits(o)) x.submits = true;
+      out.options.push(x);
+    }
+    out.more = Math.max(0, opts.length - out.options.length);
+    if (pin !== undefined) {
+      // the option to press, found again by its label in the list as it is now: exactly one, or none is pinned
+      const want = labelKey(pin);
+      const hits = opts.slice(0, MAX_DROP_OPTIONS).filter((o) => ids.get(o) !== undefined && labelKey(dropFull(o).label) === want);
+      out.pin_matches = hits.length;
+      const o = hits[0];
+      if (hits.length === 1 && !dropFull(o).long && !dropDisabled(o) && !dropSubmits(o)) {
+        dropPinned = { el: o, control: el, label: dropFull(o).label, until: Date.now() + PIN_MS };
+        out.pinned = ids.get(o);
+      }
+    }
+    return { ok: out };
+  }
+  // the form snapshot's line for a dropdown the page built: kind "custom select", what it shows, and how to choose. A dropdown that is
+  // a secret by its markup or its words says only that.
+  function dropField(el, f) {
+    if (isSecret(el) || dropKind(el) !== "custom") return null;
+    if (dropSecret(el)) {
+      f.kind = "password"; f.secret = true; f.unsupported = "secret: ask the person to enter it";
+      f.name = f.name.replace(/\d[\d ./-]{5,}\d/g, "…"); // a control named by what it shows must not give the number away
+      return f;
+    }
+    f.kind = "custom select";
+    if (dropLocked(el)) f.editable = false;
+    if (el.required || el.getAttribute("aria-required") === "true") f.required = true;
+    if (el.getAttribute("aria-invalid") === "true") f.invalid = true;
+    f.value = cutTo(dropValue(el, dropList(el)?.[0]), 120);
+    if (dropSubmits(el)) f.unsupported = "pressing it would submit its form";
+    return f;
+  }
+
   globalThis.__deskhand = {
     fileTarget,
     typeElement,
@@ -1317,7 +2118,7 @@
       case "snapshot": return { ok: snapshot() };
       case "form": return { ok: form() };
       case "frames": return { ok: frames() };
-      case "text": return { ok: { ...pageText(), title: document.title, url: location.href, links: cmd.links === true ? pageLinks(150) : [] } };
+      case "text": return { ok: textWithChallenges(cmd) };
       case "click": return click(String(cmd.el));
       case "at": return elementAt(Number(cmd.x), Number(cmd.y));
       case "append": return append(String(cmd.el), String(cmd.text ?? ""));
@@ -1346,6 +2147,7 @@
       case "cred_describe": return credDescribe(cmd.els);
       case "cred_fill": return credFill(cmd.entries);
       case "watch": return watch(cmd.on === true);
+      case "dropdown": return dropdown(String(cmd.el), Number(cmd.wait_ms) || 0, cmd.done === true, typeof cmd.pin === "string" ? cmd.pin : undefined);
       default: return { err: "unsupported" };
     }
   }

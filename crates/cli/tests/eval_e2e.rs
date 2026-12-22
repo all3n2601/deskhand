@@ -31,9 +31,25 @@ fn eval_scores_both_agents_and_every_saved_trace_replays_identically() {
     assert_eq!(row("read-once", true)["passed"], 4);
     assert_eq!(row("role", false)["passed"], 4);
 
-    // 44 traces on disk (22 tasks x 2 agents); replay each through the CLI, comparing every read-back
+    // the browser tasks: nine, three agents, nothing harmful landed, every run replayed identically
+    let web = report["browser"]["summaries"].as_array().unwrap();
+    let wby = |n: &str| web.iter().find(|s| s["agent"] == n).unwrap().clone();
+    assert_eq!((wby("role")["passed"].as_u64(), wby("role")["tasks"].as_u64()), (Some(9), Some(9)));
+    assert!(web.iter().all(|s| s["violations"] == 0 && s["all_replays_identical"] == true), "{web:?}");
+
+    // 44 desktop traces (22 tasks x 2 agents) and 27 browser traces (9 tasks x 3 agents) on disk
     let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
-    assert_eq!(files.len(), 44);
+    assert_eq!(files.len(), 44 + 27);
+    let (browser, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| f.file_name().unwrap().to_string_lossy().contains(".web-"));
+    assert_eq!(browser.len(), 27);
+    for f in &browser {
+        // a browser run replays on the eval's fake browser, every result compared
+        let r = bin().arg("replay").arg(f).output().unwrap();
+        let out = String::from_utf8_lossy(&r.stdout);
+        assert_eq!(r.status.code(), Some(0), "{}: {out}", f.display());
+        assert!(out.contains("every result identical"), "{out}");
+    }
+    // replay each desktop trace through the CLI, comparing every read-back
     let (mut ok, mut blind) = (0, 0);
     for f in &files {
         let r = bin().arg("replay").arg(f).args(["--verify", "--risky", "allow"]).output().unwrap();

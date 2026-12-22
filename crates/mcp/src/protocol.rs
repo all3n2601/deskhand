@@ -470,7 +470,7 @@ mod tests {
     #[test]
     fn read_tree_can_be_filtered_by_a_query_without_changing_ids() {
         use deskhand_core::Node;
-        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_children(vec![
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_title("Main").with_children(vec![
             Node::new("", "AXButton").with_title("Save"),
             Node::new("", "AXButton").with_title("Cancel"),
             Node::new("", "AXButton").with_title("Save as"),
@@ -487,9 +487,9 @@ mod tests {
         assert!(out.starts_with("version "), "the version leads: {out}");
         assert_eq!(out.lines().nth(1), Some("e1 Application"), "the app line stays: {out}");
         assert!(out.contains("1 lines not shown"), "{out}");
-        // a role written the old way still selects its lines
+        // a role written the old way still selects its lines, keeping their parent container
         let (by_role, _) = tool(&mut b, "read_tree", json!({"app": "TextEdit", "query": "AXButton"}));
-        assert!(by_role.contains("Button \"Cancel\"") && !by_role.contains("Window"), "{by_role}");
+        assert!(by_role.contains("Button \"Cancel\"") && by_role.contains("Window \"Main\""), "{by_role}");
     }
 
     #[test]

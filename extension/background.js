@@ -15,29 +15,155 @@ const owned = (id) => created.has(id) || adopted.has(id);
 let retry = 1000;
 let watching = false;
 
+// ---- R6.6: keepalive, watchdog and reconnect --------------------------------------------------------------------
+// The port to the native host is the only link to the daemon. It goes down when the worker is stopped (the browser
+// closes it) and then nothing reconnects until the worker runs again; and a host or daemon that stops answering
+// leaves it open but useless. So: an alarm wakes the worker every 30 s (the shortest period the browser allows; slower
+// for a person whose daemon never answers, see BACKOFF) and
+// reconnects if the port is gone; while connected the worker pings the daemon and, after MAX_UNANSWERED pings with
+// nothing heard back, tears the port down and connects again. Each message on the port also counts as activity, so
+// a worker in use is not suspended. The watchdog only runs when the daemon's `ready` says it answers pings (an older
+// daemon never would), and the alarm only where the browser has `alarms` (feature-detected: Firefox event pages
+// without the permission keep working as before).
+const PING_EVERY_MS = 5000;
+const MAX_UNANSWERED = 3; // 15 to 20 s of silence: the check runs every 5 s, and the third unanswered ping is judged at the next one
+const STABLE_MS = 20000; // a connection must stay up this long before the next outage starts its backoff from 1 s again
+const KEEPALIVE = "deskhand-keepalive";
+const PERIOD_MIN = 0.5; // 30 s: the shortest period Chrome 120 and later allow
+// A person who never runs the daemon should not have the browser start a native host every 30 s for ever: after this many
+// failed attempts in a row without the daemon ever answering, the alarm slows down (5, then 10, then 15 minutes), and it goes
+// back to 30 s as soon as a connection succeeds. The alarm's own period is what remembers this across worker restarts.
+const BACKOFF = [[0, PERIOD_MIN], [10, 5], [20, 10], [30, 15]]; // [failed attempts so far, alarm period in minutes]
+const periodFor = (n) => BACKOFF.reduce((m, [from, min]) => (n >= from ? min : m), PERIOD_MIN);
+const failuresFor = (min) => BACKOFF.find(([, m]) => m === min)?.[0];
+let failures = 0;
+let period = PERIOD_MIN;
+function setPeriod(min) {
+  if (min === period || !(api.alarms?.create && api.alarms?.onAlarm)) return;
+  period = min;
+  try { Promise.resolve(api.alarms.create(KEEPALIVE, { periodInMinutes: min })).catch(() => {}); } catch (_) {}
+}
+function failed() { failures++; setPeriod(periodFor(failures)); } // one attempt that never heard from the daemon
+function answered() { failures = 0; setPeriod(PERIOD_MIN); }
+let reconnectTimer = null;
+let watchdogTimer = null;
+let stableTimer = null;
+let daemonPings = false; // the daemon said it answers pings
+let unanswered = 0;
+let heard = false; // the daemon sent anything on the current port
+
 function connect() {
+  if (reconnectTimer !== null) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  if (port) return;
+  let p;
   try {
-    port = api.runtime.connectNative(HOST);
+    p = api.runtime.connectNative(HOST);
   } catch (_) {
+    failed();
     return schedule();
   }
-  port.onMessage.addListener(onCommand);
-  port.onDisconnect.addListener(() => {
-    port = null;
-    closeCreated(); // the agent is gone: the tabs it opened go with it, the person's tabs it took over are let go
-    for (const id of [...prompts.keys()]) finishPrompt(id, { cancelled: true }); // and nobody is waiting for what the person would type
-    void api.runtime.lastError; // read it so the browser does not log an unchecked error
-    schedule();
+  port = p;
+  heard = false;
+  daemonPings = false;
+  unanswered = 0;
+  p.onMessage.addListener((msg) => {
+    if (port !== p) return; // a port that was torn down says nothing more
+    unanswered = 0; // anything from the daemon shows it is there
+    if (!heard) { heard = true; answered(); }
+    if (msg?.type === "ready") {
+      // Not reset at once: two profiles of one browser replace each other's connection at the daemon, and each would then
+      // reconnect after 1 s and take it back, for ever. The backoff starts over only after the connection has stayed up.
+      if (stableTimer !== null) clearTimeout(stableTimer);
+      stableTimer = setTimeout(() => { stableTimer = null; if (port === p) retry = 1000; }, STABLE_MS);
+      daemonPings = typeof msg.ping === "number" && msg.ping >= 1;
+      return;
+    }
+    if (msg?.type === "ping") { try { p.postMessage({ type: "pong" }); } catch (_) { dropped(p); } return; }
+    if (msg?.type === "pong") return;
+    return onCommand(msg, p);
   });
-  port.postMessage({ type: "hello", browser: BROWSER, extension_version: api.runtime.getManifest().version });
+  p.onDisconnect.addListener(() => {
+    void api.runtime.lastError; // read it so the browser does not log an unchecked error
+    dropped(p);
+  });
+  // `ping: 1`: this extension answers the daemon's pings (R6.6), so the daemon may judge it by them
+  try {
+    p.postMessage({ type: "hello", browser: BROWSER, extension_version: api.runtime.getManifest().version, ping: 1 });
+  } catch (_) {
+    return dropped(p); // the port closed already
+  }
+  watchdog();
+}
+
+// The port `p` is gone (the host exited, the daemon closed, or the watchdog gave up on it): clean up after the agent
+// and try again later.
+function dropped(p) {
+  if (port !== p) return; // already handled
+  port = null;
+  if (!heard) failed(); // it never heard the daemon: the host started and found none, or could not start
+  if (watchdogTimer !== null) { clearTimeout(watchdogTimer); watchdogTimer = null; } // the next port gets a full period
+  if (stableTimer !== null) { clearTimeout(stableTimer); stableTimer = null; } // it did not stay up long enough to count
+  closeCreated(); // the agent is gone: the tabs it opened go with it, the person's tabs it took over are let go
+  for (const id of [...prompts.keys()]) finishPrompt(id, { cancelled: true }); // and nobody is waiting for what the person would type
+  schedule();
 }
 
 function schedule() {
-  setTimeout(connect, retry);
+  if (reconnectTimer !== null) return; // one attempt pending at a time
+  reconnectTimer = setTimeout(() => { reconnectTimer = null; connect(); }, retry);
   retry = Math.min(retry * 2, 30000); // back off while the daemon is not running
 }
 
-const reply = (id, body) => port?.postMessage({ id, ...body });
+function watchdog() {
+  if (watchdogTimer !== null) return;
+  watchdogTimer = setTimeout(() => {
+    watchdogTimer = null;
+    const p = port;
+    if (!p) return; // connect() starts it again
+    if (daemonPings) {
+      if (unanswered >= MAX_UNANSWERED) {
+        // the host or the daemon stopped answering with the port still open: drop it (disconnect() does not fire our
+        // own onDisconnect) and connect again, which starts a new host
+        try { p.disconnect(); } catch (_) {}
+        dropped(p);
+        return;
+      }
+      unanswered++;
+      try { p.postMessage({ type: "ping" }); } catch (_) { dropped(p); return; }
+    }
+    watchdog();
+  }, PING_EVERY_MS);
+}
+
+// the alarm survives the worker being stopped and starts it again; its listener must be added at the top level
+if (api.alarms?.create && api.alarms?.onAlarm) {
+  api.alarms.onAlarm.addListener((a) => {
+    if (a?.name !== KEEPALIVE) return;
+    if (!port) connect();
+  });
+  // Look first: creating it again on every start of the worker would restart its period each time. Neither failure may go
+  // unhandled (Chrome answers with a promise, Firefox with nothing).
+  try {
+    Promise.resolve(api.alarms.get?.(KEEPALIVE))
+      .then((a) => {
+        const known = failuresFor(a?.periodInMinutes);
+        if (known === undefined || heard) {
+          // none yet, an odd one, or the daemon has answered since this worker started: the plain period
+          period = PERIOD_MIN;
+          return a?.periodInMinutes === PERIOD_MIN ? undefined : api.alarms.create(KEEPALIVE, { periodInMinutes: PERIOD_MIN });
+        }
+        // a worker that was stopped and started again picks the back-off up where the alarm left it
+        period = a.periodInMinutes;
+        failures = Math.max(failures, known);
+        setPeriod(periodFor(failures));
+      })
+      .catch(() => {});
+  } catch (_) {}
+}
+
+// An answer goes back on the port the command came in on, and only while that port is the current one: after a
+// reconnect the daemon numbers its commands from 1 again, so a late answer must not be taken for a new command's.
+const replyOn = (from) => (id, body) => { if (from && port === from) { try { from.postMessage({ id, ...body }); } catch (_) {} } };
 
 async function listTabs() {
   const focused = await api.tabs.query({ active: true, lastFocusedWindow: true });
@@ -183,8 +309,11 @@ async function screenshot(msg) {
 // Chrome does not allow `debugger` as an optional permission, so the extension holds it, and uses it only while the person has
 // turned the switch on in the extension's options page (`debugger` in extension storage, off until then). With it the extension can do what a page script cannot: press a key the browser treats as a person's (Enter that submits a form, Tab
 // that moves focus), answer a JavaScript dialog, and keep what went wrong in the page. It is attached only to tabs the daemon
-// opened or took over, detached when they are let go, and it never reads a request's headers, cookies or body: only the
-// address and the status. Firefox has no such API: everything here answers "unsupported" there.
+// opened or took over, and detached when they are let go. While it is attached Chrome does hand this code the `Network` events
+// with request and response headers (which can carry cookies) and some posted form data, but `onDebugEvent` ignores those fields
+// and never stores or forwards them: it keeps only the address (no query, fragment or credentials), the status of an error, and the
+// short error text. The extension never asks for a response body or the cookies (docs/extension-privacy.md, docs/extension-permissions.md).
+// Firefox has no such API: everything here answers "unsupported" there.
 const MAX_PAGE_ERRORS = 50;
 const declined = new Set(); // tabs the person cancelled the "debugging this browser" bar on: not attached again until they are let go or the switch is toggled
 const dbg = new Map();      // tab id -> { dialog, dialogs, errors, dropped, urls, waiters }
@@ -840,7 +969,7 @@ async function tabCommand(msg) {
 const PROMPT_PAGE = "prompt.html";
 const CRED_DEFAULT_MS = 180000, CRED_MIN_MS = 10000, CRED_MAX_MS = 600000, CRED_KEEP_MS = 900000;
 const CRED_KINDS = ["username", "email", "password", "code", "text"];
-const prompts = new Map();  // prompt id -> { ticket, tab, expectUrl, spec, windowId, timer }: waiting for the person
+const prompts = new Map();  // prompt id -> { ticket, tab, expectUrl, spec, windowId, timer, from }: waiting for the person
 const inflight = new Map(); // ticket -> the prompt, until its outcome is stored (the fill may still be running)
 const outcomes = new Map(); // ticket -> { ok } | { err }: ended, not yet asked for
 const plain = (t, n) => String(t ?? "").replace(/[\p{Cf}\p{Cc}\u115f\u1160\u3164\u2800]/gu, " ").replace(/\s+/g, " ").trim().slice(0, n); // no bidi or zero-width characters in what is shown
@@ -864,9 +993,12 @@ function finishPrompt(id, answer) {
 async function complete(p, answer) {
   const origin = p.spec.origin;
   if (answer.approved !== true) return { ok: { origin, outcome: answer.timedOut ? "timed_out" : "cancelled" } };
-  // the daemon went away, or the page moved while the person typed: never fill another page with what was meant for this one
-  if (port === null) return { ok: { origin, outcome: "cancelled" } };
+  // the daemon went away (or went away and came back: a new session, which has not been given this tab), or the page moved while the
+  // person typed: never fill another page with what was meant for this one
+  const sameSession = () => port !== null && port === p.from;
+  if (!sameSession()) return { ok: { origin, outcome: "cancelled" } };
   const now = await api.tabs.get(p.tab).catch(() => null);
+  if (!sameSession()) return { ok: { origin, outcome: "cancelled" } }; // it went away and came back while the tab was looked up
   if (!now || now.url !== p.expectUrl) return { err: "conflict" };
   const entries = p.spec.fields.filter((f) => typeof answer.values[f.el] === "string").map((f) => ({ token: f.token, value: answer.values[f.el] }));
   const r = await unlessDialog(p.tab, () => inPage(p.tab, { cmd: "cred_fill", entries, expect_url: p.expectUrl }));
@@ -921,7 +1053,7 @@ function onPromptMessage(m, sender, respond) {
 const secureOrigin = (u) => u.protocol === "https:" || (u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname));
 
 // Open the window and say so: the answer comes later, through `credentials_status`.
-async function credentials(msg) {
+async function credentials(msg, from = port) {
   const els = msg.els;
   if (!Array.isArray(els) || els.length < 1 || els.length > 6 || new Set(els).size !== els.length || !els.every((e) => typeof e === "string" && /^\d+(\.\d+)*$/.test(e))) return { err: "invalid_input" };
   const kinds = Array.isArray(msg.kinds) ? msg.kinds : [];
@@ -941,7 +1073,7 @@ async function credentials(msg) {
   const wanted = Number.isFinite(msg.timeout_ms) ? msg.timeout_ms : CRED_DEFAULT_MS;
   const ms = Math.min(Math.max(wanted, CRED_MIN_MS), CRED_MAX_MS);
   const id = crypto.randomUUID(), ticket = crypto.randomUUID();
-  const p = { ticket, tab: msg.tab, expectUrl: msg.expect_url, spec: { origin, fields, shown }, windowId: null, timer: setTimeout(() => finishPrompt(id, { timedOut: true }), ms) };
+  const p = { ticket, from, tab: msg.tab, expectUrl: msg.expect_url, spec: { origin, fields, shown }, windowId: null, timer: setTimeout(() => finishPrompt(id, { timedOut: true }), ms) };
   prompts.set(id, p);
   inflight.set(ticket, p);
   try {
@@ -983,10 +1115,11 @@ async function closeOrphanPrompts() {
 }
 void closeOrphanPrompts();
 
-async function onCommand(msg) {
+async function onCommand(msg, from = port) {
   if (msg.type === "ready") return;
   const { id, cmd } = msg;
   if (id === undefined) return;
+  const reply = replyOn(from);
   try {
     if (cmd === "tabs") return reply(id, { ok: await listTabs() });
     if (cmd === "watch") {
@@ -1004,7 +1137,11 @@ async function onCommand(msg) {
       return reply(id, r.err ? { err: r.err } : { ok: r.ok });
     }
     if (["credentials", "credentials_status", "credentials_cancel"].includes(cmd)) {
-      const r = cmd === "credentials" ? await credentials(msg) : cmd === "credentials_status" ? credentialsStatus(msg) : credentialsCancel(msg);
+      const r = cmd === "credentials" ? await credentials(msg, from) : cmd === "credentials_status" ? credentialsStatus(msg) : credentialsCancel(msg);
+      return reply(id, r.err ? { err: r.err } : { ok: r.ok });
+    }
+    if (cmd === "dropdown") { // browser_select_option on a dropdown the page built: reads only (see content.js)
+      const r = await unlessDialog(msg.tab, () => inPage(msg.tab, msg));
       return reply(id, r.err ? { err: r.err } : { ok: r.ok });
     }
     if (["snapshot", "text", "form", "frames", "at", "click", "append", "set", "hover", "key", "key_probe", "type", "focus", "scroll"].includes(cmd)) {

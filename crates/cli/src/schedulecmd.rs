@@ -218,7 +218,7 @@ pub(crate) fn attempt_recipe(
     };
     let mut c = match Client::connect_named(&crate::socket_path(cli), who) {
         Ok(c) => c,
-        Err(code) => return bad("unavailable", format!("{code}: is `deskhand daemon` running at {}?", crate::socket_path(cli).display())),
+        Err(code) => return bad("unavailable", deskhand_rpc::unreachable_message(code, &crate::socket_path(cli))),
     };
     match run_recipe(&mut c, &recipe, params, dry_run) {
         Ok(r) => (classify(&r.text, r.is_error), r.text),

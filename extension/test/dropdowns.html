@@ -1,0 +1,185 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>deskhand dropdowns fixture</title>
+<style>
+  body { font: 14px sans-serif; }
+  .rs { position: relative; width: 260px; margin: 8px 0; }
+  .rs__control { border: 1px solid #888; display: flex; padding: 4px; }
+  .rs__value-container { flex: 1; position: relative; }
+  .rs__placeholder { color: #777; }
+  .rs__input-container input { border: 0; outline: 0; width: 100%; }
+  .rs__menu { position: absolute; border: 1px solid #888; background: #fff; width: 260px; }
+  .rs__option { padding: 4px; cursor: pointer; }
+  .rs__option--is-disabled { color: #bbb; }
+  .dd { margin: 8px 0; }
+  .dd-menu, .ta-list { border: 1px solid #888; margin: 0; padding: 0; list-style: none; width: 260px; }
+  .dd-menu li, .ta-list li { padding: 4px; cursor: pointer; }
+</style>
+</head>
+<body>
+<h1>Apply</h1>
+<form id="apply" onsubmit="event.preventDefault(); window.__submitted = (window.__submitted || 0) + 1;">
+  <p>Before you start:</p>
+  <ul class="instructions"><li>Have your resume ready</li><li>It takes ten minutes</li></ul>
+
+  <!-- (1) a react-select-like combobox: opens on mousedown or typing, its menu is a portal at the end of <body>; (5) a disabled option -->
+  <label id="loc-label">Location</label>
+  <div class="rs" id="loc">
+    <div class="rs__control">
+      <div class="rs__value-container">
+        <div class="rs__placeholder">Select...</div>
+        <div class="rs__input-container"><input id="loc-input" role="combobox" aria-autocomplete="list" aria-haspopup="true" aria-expanded="false" aria-labelledby="loc-label" autocomplete="off"></div>
+      </div>
+      <div class="rs__indicators"><svg width="10" height="10"><path d="M0 0 L5 5 L10 0"></path></svg></div>
+    </div>
+  </div>
+
+  <!-- (2) a ul/li dropdown behind a button that names nothing -->
+  <div class="dd" id="state">
+    <button type="button" id="state-btn">Choose a state</button>
+    <ul class="dd-menu" hidden>
+      <li>Alabama</li><li>California</li><li>Colorado</li><li>New York</li><li>New York City</li>
+    </ul>
+  </div>
+
+  <!-- (3) a typeahead: typing filters its list, choosing writes the label into the box -->
+  <label for="city">City</label>
+  <input id="city" role="combobox" aria-autocomplete="list" aria-controls="city-list" aria-expanded="false" autocomplete="off">
+  <ul id="city-list" class="ta-list" role="listbox" hidden></ul>
+
+  <!-- (4) two options with the same label -->
+  <div class="dd" id="campus">
+    <button type="button" id="campus-btn" aria-haspopup="listbox" aria-expanded="false" aria-controls="campus-list">Campus</button>
+    <ul class="dd-menu" id="campus-list" role="listbox" hidden>
+      <li role="option">Springfield</li><li role="option">Springfield</li><li role="option">Shelbyville</li>
+    </ul>
+  </div>
+
+  <!-- a list that opens above its button (put before it in the page, so the button's position moves while it shows) -->
+  <div class="dd" id="shift">
+    <ul class="dd-menu" hidden><li>Morning</li><li>Evening</li></ul>
+    <button type="button" id="shift-btn">Shift</button>
+  </div>
+
+  <!-- not dropdowns, or not to be pressed -->
+  <select id="plan" aria-label="Plan"><option>Free</option><option>Pro</option></select>
+  <div class="dd" id="sub">
+    <button id="sub-btn">Pick and send</button>
+    <ul class="dd-menu" hidden><li>One</li></ul>
+  </div>
+  <button type="button" id="more" aria-haspopup="menu">More actions</button>
+  <input id="pin" type="password" role="combobox" aria-label="PIN" value="hunter2">
+
+  <!-- (B1) action menus are never dropdowns: a role=menu named by its button, a list of links -->
+  <div class="dd" id="acts">
+    <button type="button" id="acts-btn" aria-controls="acts-menu">Row actions</button>
+    <ul class="dd-menu" id="acts-menu" role="menu" hidden><li role="menuitem">Edit</li><li role="menuitem">Delete</li></ul>
+  </div>
+  <div class="dd" id="links">
+    <button type="button" id="links-btn">Go to</button>
+    <ul class="dd-menu" hidden><li><a href="#home">Home</a></li><li><a href="#out">Sign out</a></li></ul>
+  </div>
+  <!-- (B1) a combobox whose press shows a menu of commands elsewhere in the page: that menu is not its list -->
+  <input id="tags" role="combobox" aria-label="Tags" autocomplete="off">
+  <!-- (B3) a combobox that is a secret only by its words -->
+  <input id="seccode" role="combobox" aria-label="Security code" value="4242" autocomplete="off">
+  <!-- (B2, B4) a listbox whose options the page re-renders, one of them with a long label that ends in risky words -->
+  <div class="dd" id="tier">
+    <button type="button" id="tier-btn" aria-haspopup="listbox" aria-expanded="false" aria-controls="tier-list">Tier</button>
+    <ul class="dd-menu" id="tier-list" role="listbox" hidden>
+      <li role="option">Basic</li><li role="option">Ohio</li>
+      <li role="option">Premium plan with every feature included for the whole team, billed yearly, renewable at any time, cancellable from settings, and delete my account</li>
+      <li role="option" id="huge"></li>
+    </ul>
+  </div>
+  <button type="submit">Submit application</button>
+</form>
+
+<!-- (B1) outside any form: a nav's menu and a plain list of commands beside a button are not dropdowns -->
+<nav><button type="button" id="nav-btn">Site menu</button><ul hidden><li>Home</li><li>About</li></ul></nav>
+<div class="dd" id="rowmenu"><button type="button" id="row-btn">Row menu</button><ul class="dd-menu" hidden><li>Edit</li><li>Delete</li></ul></div>
+
+<script>
+  const STATES = ["Alabama", "Alaska", "California", "Colorado", "Hawaii", "New York"];
+  const DISABLED = new Set(["Hawaii"]);
+
+  // ---- (1) react-select-like ----
+  const loc = { root: document.getElementById("loc"), input: document.getElementById("loc-input"), menu: null, value: "" };
+  const control = loc.root.querySelector(".rs__control");
+  function renderValue() {
+    const vc = loc.root.querySelector(".rs__value-container");
+    const old = vc.querySelector(".rs__placeholder, .rs__single-value");
+    const el = document.createElement("div");
+    el.className = loc.value ? "rs__single-value" : "rs__placeholder";
+    el.textContent = loc.value || "Select...";
+    old.replaceWith(el);
+  }
+  function openMenu() {
+    closeMenu();
+    const q = loc.input.value.toLowerCase();
+    const menu = document.createElement("div");
+    menu.className = "rs__menu";
+    const r = control.getBoundingClientRect();
+    menu.style.left = r.left + "px"; menu.style.top = (r.bottom + window.scrollY) + "px";
+    const list = document.createElement("div");
+    list.className = "rs__menu-list"; list.setAttribute("role", "listbox"); list.id = "loc-listbox";
+    for (const s of STATES.filter((s) => s.toLowerCase().includes(q))) {
+      const o = document.createElement("div");
+      o.className = "rs__option" + (DISABLED.has(s) ? " rs__option--is-disabled" : "");
+      o.setAttribute("role", "option");
+      if (DISABLED.has(s)) o.setAttribute("aria-disabled", "true");
+      o.textContent = s;
+      o.addEventListener("click", () => { if (DISABLED.has(s)) return; loc.value = s; loc.input.value = ""; renderValue(); closeMenu(); });
+      list.appendChild(o);
+    }
+    if (!list.children.length) { const n = document.createElement("div"); n.className = "rs__menu-notice"; n.textContent = "No options"; list.appendChild(n); }
+    menu.appendChild(list);
+    document.body.appendChild(menu); // a portal: at the end of <body>, far from the control
+    loc.menu = menu;
+    loc.input.setAttribute("aria-expanded", "true");
+  }
+  function closeMenu() { loc.menu?.remove(); loc.menu = null; loc.input.setAttribute("aria-expanded", "false"); }
+  control.addEventListener("mousedown", (e) => { e.preventDefault(); loc.input.focus(); loc.menu ? closeMenu() : openMenu(); });
+  loc.input.addEventListener("input", () => openMenu());
+  loc.input.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown" && !loc.menu) { e.preventDefault(); openMenu(); }
+    if (e.key === "Escape") { loc.input.value = ""; closeMenu(); } // as react-select: closing the menu clears what was typed
+  });
+
+  // ---- (2) and (4): ul/li dropdowns behind a button ----
+  document.getElementById("huge").textContent = "Huge " + "x".repeat(1100) + " delete";
+  for (const id of ["state", "campus", "sub", "shift", "acts", "links", "tier", "rowmenu"]) {
+    const root = document.getElementById(id);
+    const btn = root.querySelector("button"), menu = root.querySelector("ul");
+    btn.addEventListener("click", () => { menu.hidden = !menu.hidden; btn.setAttribute("aria-expanded", String(!menu.hidden)); });
+    for (const li of menu.querySelectorAll("li")) li.addEventListener("click", () => { window.__pressed = li.textContent; btn.textContent = li.textContent; menu.hidden = true; btn.setAttribute("aria-expanded", "false"); });
+  }
+  for (const b of document.querySelectorAll("nav button")) b.addEventListener("click", () => { b.nextElementSibling.hidden = !b.nextElementSibling.hidden; });
+
+  // ---- (B1) a combobox whose press shows a menu of commands at the end of <body> ----
+  document.getElementById("tags").addEventListener("click", () => {
+    if (document.getElementById("tag-menu")) return;
+    const m = document.createElement("div"); m.id = "tag-menu"; m.setAttribute("role", "menu");
+    for (const t of ["Rename tag", "Delete tag"]) { const i = document.createElement("div"); i.setAttribute("role", "menuitem"); i.textContent = t; i.addEventListener("click", () => { window.__pressed = t; }); m.appendChild(i); }
+    document.body.appendChild(m);
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") for (const m of document.querySelectorAll(".dd-menu")) m.hidden = true; });
+
+  // ---- (3) typeahead ----
+  const CITIES = ["Boston", "Boulder", "Buffalo", "Chicago", "Denver"];
+  const city = document.getElementById("city"), cityList = document.getElementById("city-list");
+  city.addEventListener("input", () => {
+    const q = city.value.toLowerCase();
+    cityList.replaceChildren(...CITIES.filter((c) => c.toLowerCase().startsWith(q)).map((c) => {
+      const li = document.createElement("li"); li.setAttribute("role", "option"); li.textContent = c;
+      li.addEventListener("click", () => { city.value = c; cityList.hidden = true; city.setAttribute("aria-expanded", "false"); });
+      return li;
+    }));
+    cityList.hidden = !q || !cityList.children.length;
+    city.setAttribute("aria-expanded", String(!cityList.hidden));
+  });
+</script>
+</body>
+</html>

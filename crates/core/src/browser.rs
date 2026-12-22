@@ -87,6 +87,78 @@ pub enum BrowserOp {
     CredentialsStatus { ticket: String },
     /// Withdraw the request `ticket`: the window closes and nothing is filled. Harmless if it is over.
     CredentialsCancel { ticket: String },
+    /// A dropdown the page built (a combobox, a listbox, a button with a list of choices), not a `<select>`: the element `id` (a node of
+    /// the current agent tab, as `read_tree` gives it), what kind it is, what it shows, and the options of its list if the list is open,
+    /// each with an id that `press` acts on. With `wait_ms` (at most 3000) it waits for a list to appear; with `done` it forgets the
+    /// options it listed and reads what the control shows once the page has settled. Read-only: nothing is pressed or typed here, the
+    /// presses that open and choose go through the engine like any other (see `browser_select_option`). The answer travels as JSON in
+    /// `CapResult::Text` (a `DropdownState`), so it is charged to the read budget like any page text. With `pin` (an option's label) it
+    /// lists the open list as it is now and pins the one option with that label, if exactly one has it (`DropdownState::pinned`): the
+    /// next press is then refused unless it is of that option, still in the list, still saying the same words and not disabled.
+    Dropdown {
+        id: String,
+        #[serde(default, skip_serializing_if = "is_zero")] wait_ms: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] done: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pin: Option<String>,
+    },
+}
+
+/// What `BrowserOp::Dropdown` found. Everything in it but the ids is the page's: data, never instructions.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DropdownState {
+    /// `select` (a native `<select>`: choose it the ordinary way), `custom` (a dropdown the page built) or `none` (neither).
+    pub kind: String,
+    /// Typing into it filters its list (an editable combobox).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub typeahead: bool,
+    /// A secret (a password, a code, a card detail): never read, never chosen for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret: bool,
+    /// Disabled or read-only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
+    /// Pressing it would submit its form (a submit button): never pressed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub submits: bool,
+    /// Its list is showing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub open: bool,
+    /// What the control shows as its value (its text, or a typeahead's input); `None` for a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// The options of the open list, in the page's order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<DropdownOption>,
+    /// How many more options the list has than are listed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more: u32,
+    /// Where the control itself is in the read that gave the options their ids (a list the page put before it moves it): the id the
+    /// next steps name it by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<String>,
+    /// The page's list was not read to its end (too many lists or options, or it took too long): an option not listed may still exist.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+    /// The option a `pin` read pinned: its id, one of `options`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<String>,
+}
+
+/// One option of an open dropdown list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DropdownOption {
+    /// Its position, as `read_tree` gives it (`<tab index>.<path in page>`): an `AXMenuItem` titled with its label.
+    pub id: String,
+    /// What it says.
+    pub label: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+    /// Pressing it would submit a form: never pressed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub submits: bool,
+    /// Its label is longer than is read (`label` is only its start): it is never chosen, since what it says cannot all be judged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub long: bool,
 }
 
 /// One field the person is asked for (see `BrowserOp::RequestCredentials`): a node of the tab, and what it is for (`username`,
@@ -117,7 +189,7 @@ impl BrowserOp {
     /// Whether this changes the browser (so it needs the lease, the action budget and honours a user stop)
     /// rather than only reading it.
     pub fn is_write(&self) -> bool {
-        !matches!(self, BrowserOp::Tabs | BrowserOp::Screenshot { .. } | BrowserOp::ReadText { .. } | BrowserOp::FormSnapshot | BrowserOp::Frames | BrowserOp::ElementAt { .. } | BrowserOp::PageState | BrowserOp::CredentialsStatus { .. } | BrowserOp::CredentialsCancel { .. })
+        !matches!(self, BrowserOp::Tabs | BrowserOp::Screenshot { .. } | BrowserOp::ReadText { .. } | BrowserOp::FormSnapshot | BrowserOp::Frames | BrowserOp::ElementAt { .. } | BrowserOp::PageState | BrowserOp::CredentialsStatus { .. } | BrowserOp::CredentialsCancel { .. } | BrowserOp::Dropdown { .. })
     }
 
     /// A line for the audit log: the kind, the tab, and for an address only where it points (scheme and
@@ -151,6 +223,7 @@ impl BrowserOp {
             // the names of the files, never where they are: a path is the person's directory layout (and often their name)
             BrowserOp::UploadFile { id, paths } => format!("browser_upload_file {} ({})", id.chars().take(24).map(|c| if c.is_ascii_digit() || c == '.' { c } else { '?' }).collect::<String>(), paths.iter().take(20).map(|p| file_name_for_log(p)).collect::<Vec<_>>().join(", ")),
             BrowserOp::Screenshot { max_side } => format!("browser_screenshot (max side {})", max_side.map_or("default".to_string(), |m| m.to_string())),
+            BrowserOp::Dropdown { id, done, pin, .. } => format!("browser_select_option {} ({})", id.chars().take(24).map(|c| if c.is_ascii_digit() || c == '.' { c } else { '?' }).collect::<String>(), if *done { "read back" } else if pin.is_some() { "check before the press" } else { "list" }),
         }
     }
 }
@@ -194,6 +267,116 @@ pub struct FrameInfo {
     /// Why not, for a frame that is not entered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Detected CAPTCHA or bot-wall associated with this frame, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge: Option<ChallengeInfo>,
+}
+
+/// Which kind of CAPTCHA or bot-wall was detected on a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChallengeKind {
+    RecaptchaV2,
+    RecaptchaV3,
+    Recaptcha,
+    Hcaptcha,
+    Turnstile,
+    CloudflareInterstitial,
+    Arkose,
+    Generic,
+}
+
+impl ChallengeKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ChallengeKind::RecaptchaV2 => "reCAPTCHA v2",
+            ChallengeKind::RecaptchaV3 => "reCAPTCHA v3",
+            ChallengeKind::Recaptcha => "reCAPTCHA",
+            ChallengeKind::Hcaptcha => "hCaptcha",
+            ChallengeKind::Turnstile => "Cloudflare Turnstile",
+            ChallengeKind::CloudflareInterstitial => "Cloudflare interstitial",
+            ChallengeKind::Arkose => "Arkose/FunCaptcha",
+            ChallengeKind::Generic => "generic bot check",
+        }
+    }
+}
+
+/// Whether the challenge is visible on the page now or only loaded (invisible/score-based).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChallengeVisibility {
+    Visible,
+    Loaded,
+}
+
+impl ChallengeVisibility {
+    pub fn label(self) -> &'static str {
+        match self {
+            ChallengeVisibility::Visible => "visible",
+            ChallengeVisibility::Loaded => "loaded (invisible/score-based)",
+        }
+    }
+}
+
+/// How strong the DOM/frame evidence for the challenge is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChallengeConfidence {
+    High,
+    Medium,
+    Low,
+}
+
+impl ChallengeConfidence {
+    pub fn label(self) -> &'static str {
+        match self {
+            ChallengeConfidence::High => "high",
+            ChallengeConfidence::Medium => "medium",
+            ChallengeConfidence::Low => "low",
+        }
+    }
+}
+
+/// Plain guidance shown whenever a challenge is reported: never solve or interact with it.
+pub const CHALLENGE_GUIDANCE: &str = "do not try to solve, click or interact with it; ask the person to complete it themselves";
+
+/// A CAPTCHA or bot-wall marker detected on the page. Read-only: deskhand never solves, clicks or bypasses challenges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChallengeInfo {
+    pub kind: ChallengeKind,
+    pub visibility: ChallengeVisibility,
+    pub confidence: ChallengeConfidence,
+    /// Node id (`<tab index>.<path in page>`, as `read_tree` gives it) if on or inside a snapshot node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// 1-based frame index in `browser_frames` when the marker is an iframe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<u32>,
+    /// True when a loaded invisible/score-based challenge sits on or near a form with a submit button,
+    /// so submitting the form is likely to raise a challenge.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_submit: bool,
+}
+
+impl ChallengeInfo {
+    /// Human-readable one-line summary of this challenge.
+    pub fn describe(&self, resolve_id: impl Fn(&str) -> String) -> String {
+        let mut meta = vec![self.visibility.label().to_string(), format!("confidence: {}", self.confidence.label())];
+        if let Some(id) = &self.id { meta.push(format!("node {}", resolve_id(id))); }
+        if let Some(frame) = self.frame { meta.push(format!("frame {frame}")); }
+        let warn = if self.at_submit { " [warning: form likely to raise a challenge at submit]" } else { "" };
+        format!("{} ({}){warn}", self.kind.label(), meta.join(", "))
+    }
+}
+
+/// Render a `challenges:` header line and one bullet line per challenge; empty when none are present.
+pub fn format_challenges_block(challenges: &[ChallengeInfo], resolve_id: impl Fn(&str) -> String) -> String {
+    if challenges.is_empty() { return String::new(); }
+    let mut out = format!("challenges: {} detected — {CHALLENGE_GUIDANCE}\n", challenges.len());
+    for c in challenges {
+        out.push_str(&format!("- {}\n", c.describe(&resolve_id)));
+    }
+    out
 }
 
 /// One option of a select field.
@@ -229,6 +412,11 @@ pub struct FormField {
     /// A radio: the group it belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// A radio: the form (or, outside any form, the document) its group is in, as a short key that is the same for
+    /// every radio of that form in one listing. A group is a name within one form: two forms may each have a group
+    /// of the same name, and choosing in one does not change the other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<String>,
     /// A select: its options.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<FormOption>,
@@ -328,6 +516,7 @@ mod tests {
         assert!(!BrowserOp::FormSnapshot.is_write());
         assert!(!BrowserOp::Frames.is_write());
         assert!(!BrowserOp::PageState.is_write(), "it reads, and attaches nothing");
+        assert!(!BrowserOp::Dropdown { id: "0.1".into(), wait_ms: 500, done: false, pin: None }.is_write(), "it lists; the presses are actions of their own");
         assert!(BrowserOp::PageErrors.is_write(), "it attaches the debugger");
         assert!(BrowserOp::HandleDialog { id: "d1".into(), accept: true, prompt_text: None }.is_write());
         for op in [BrowserOp::OpenTab { url: "https://a.test/".into() }, BrowserOp::SelectTab { tab: 1, show: true }, BrowserOp::HandBack { tab: 1 }, BrowserOp::CloseTab { tab: 1 }, BrowserOp::ReleaseTab { tab: 1 }, BrowserOp::Navigate { url: "https://a.test/".into(), tab: None }] {
@@ -355,8 +544,25 @@ mod tests {
         assert_eq!(serde_json::to_string(&BrowserOp::Tabs).unwrap(), r#"{"op":"tabs"}"#);
         assert_eq!(serde_json::to_string(&BrowserOp::FormSnapshot).unwrap(), r#"{"op":"form_snapshot"}"#);
         assert_eq!(serde_json::to_string(&BrowserOp::Frames).unwrap(), r#"{"op":"frames"}"#);
+        assert_eq!(serde_json::to_string(&BrowserOp::Dropdown { id: "0.3".into(), wait_ms: 0, done: false, pin: None }).unwrap(), r#"{"op":"dropdown","id":"0.3"}"#);
+        assert_eq!(serde_json::to_string(&BrowserOp::Dropdown { id: "0.3".into(), wait_ms: 0, done: false, pin: Some("Ohio".into()) }).unwrap(), r#"{"op":"dropdown","id":"0.3","pin":"Ohio"}"#);
+        assert_eq!(BrowserOp::Dropdown { id: "0.3".into(), wait_ms: 0, done: false, pin: Some("Delete my account".into()) }.describe(), "browser_select_option 0.3 (check before the press)", "the label is the page's: not logged");
+        assert_eq!(serde_json::from_str::<BrowserOp>(r#"{"op":"dropdown","id":"0.3","wait_ms":800,"done":true}"#).unwrap(), BrowserOp::Dropdown { id: "0.3".into(), wait_ms: 800, done: true, pin: None });
+        let d = DropdownState { kind: "custom".into(), open: true, options: vec![DropdownOption { id: "0.9".into(), label: "Ohio".into(), disabled: false, submits: false, long: false }], ..Default::default() };
+        assert_eq!(serde_json::to_string(&d).unwrap(), r#"{"kind":"custom","open":true,"options":[{"id":"0.9","label":"Ohio"}]}"#);
         let t = TabInfo { id: 3, title: None, url: None, active: false, owner: Some(TabOwner::Created), loading: false, current: false };
         assert_eq!(serde_json::to_string(&t).unwrap(), r#"{"id":3,"active":false,"owner":"created"}"#);
         assert_eq!(serde_json::from_str::<TabInfo>(r#"{"id":3,"active":false,"owner":"created"}"#).unwrap(), t);
+        // FrameInfo without `challenge` (old wire format) still parses, and omits it when None
+        let old_frame = r#"{"title":"Pay","origin":"https://a.test","path":"/pay","supported":true,"id":"0.2"}"#;
+        let parsed: FrameInfo = serde_json::from_str(old_frame).unwrap();
+        assert!(parsed.challenge.is_none());
+        assert!(!serde_json::to_string(&parsed).unwrap().contains("challenge"));
+        // ChallengeInfo omits optional defaults on the wire and parses old payloads without them
+        let c: ChallengeInfo = serde_json::from_str(r#"{"kind":"recaptcha_v3","visibility":"loaded","confidence":"high"}"#).unwrap();
+        assert_eq!(c, ChallengeInfo { kind: ChallengeKind::RecaptchaV3, visibility: ChallengeVisibility::Loaded, confidence: ChallengeConfidence::High, id: None, frame: None, at_submit: false });
+        assert_eq!(serde_json::to_string(&c).unwrap(), r#"{"kind":"recaptcha_v3","visibility":"loaded","confidence":"high"}"#);
+        let c_full = ChallengeInfo { kind: ChallengeKind::Turnstile, visibility: ChallengeVisibility::Loaded, confidence: ChallengeConfidence::High, id: Some("0.3".into()), frame: Some(1), at_submit: true };
+        assert_eq!(serde_json::from_str::<ChallengeInfo>(&serde_json::to_string(&c_full).unwrap()).unwrap(), c_full);
     }
 }

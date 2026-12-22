@@ -173,10 +173,7 @@ fn run_named(cli: &Cli, name: &str) -> Result<bool, String> {
     let result = if cli.remote() {
         let mut c =
             Client::connect_named(&crate::socket_path(cli), "cli-recipe").map_err(|code| {
-                format!(
-                    "{code} (is `deskhand daemon` running at {}?)",
-                    crate::socket_path(cli).display()
-                )
+                deskhand_rpc::unreachable_message(code, &crate::socket_path(cli))
             })?;
         run_on(&mut c, &found.recipe, &params, cli.dry_run)
     } else if cli.fake {

@@ -28,7 +28,7 @@ pub fn list() -> Value {
                 "app": app(),
                 "max_depth": {"type": "integer", "minimum": 0, "description": "Levels below the app root"},
                 "max_lines": {"type": "integer", "minimum": 1, "description": "Default 400"},
-                "query": {"type": "string", "description": "Only lines containing this text (any case)"},
+                "query": {"type": "string", "description": "Matching lines (any case) with their parents"},
                 "include_bounds": {"type": "boolean", "description": "Add ` @x,y wxh` (screen points) to each line"},
                 "since": {"type": "integer", "minimum": 0, "description": "A `version` from an earlier read (same include_menus): only what changed"},
                 "include_menus": {"type": "boolean", "description": "Also menus and off-screen elements (default: `(+N hidden)`)"}
@@ -119,7 +119,7 @@ pub fn list() -> Value {
         {
             "name": "find",
             "title": "Find elements",
-            "description": "Search an app for elements whose title or value contains `text` (any case) and/or whose role is `role`; returns ids and their window or group. Far cheaper than read_tree when you know the target. Searches what read_tree shows; `include_menus` searches everything.",
+            "description": "Search an app or browser tab for elements whose title or value contains `text` (any case) and/or whose role is `role`; exact matches rank first, returns ids with context (near matches if none). For a page's prose use `browser_read` `query`; for tree context use `read_tree` `query`. Searches what read_tree shows; `include_menus` searches everything.",
             "inputSchema": {"type": "object", "properties": {
                 "app": app(),
                 "text": {"type": "string"},
@@ -477,6 +477,9 @@ pub(crate) fn fail<B: Backend>(b: &mut B, code: ErrorCode, app: Option<&str>) ->
     ToolResult::err(explain_with(code, app, detail))
 }
 
+/// An `invalid_input` answer: what was wrong with the call, in words.
+pub(crate) fn bad(msg: &str) -> ToolResult { ToolResult::err(format!("error: invalid_input: {msg}")) }
+
 pub(crate) fn args<T: for<'de> Deserialize<'de>>(v: &Value) -> Result<T, ToolResult> {
     serde_json::from_value(v.clone()).map_err(|e| ToolResult::err(format!("error: invalid_input: {e}")))
 }
@@ -513,18 +516,44 @@ pub fn render_tree_in(tree: &Node, max_depth: Option<usize>, max_lines: usize, q
             || ax_role.as_ref().is_some_and(|r| lower.split(' ').filter(|w| !w.is_empty()).nth(1).is_some_and(|w| w.starts_with(r.as_str())))
             || also(l)
     };
-    let mut unmatched = 0usize;
-    let mut lines: Vec<&str> = vec![];
-    for (i, l) in text.lines().enumerate() {
+    let all_lines: Vec<&str> = text.lines().collect();
+    let mut kept = vec![false; all_lines.len()];
+    let mut matched = vec![false; all_lines.len()];
+    if !all_lines.is_empty() { kept[0] = true; }
+    // When filtering with a query, keep strict ancestors of every matching line so the reader sees
+    // which tab, frame, window or group holds each hit (indent is leading spaces in both formats).
+    let mut ancestors: Vec<(usize, usize)> = vec![];
+    for (i, l) in all_lines.iter().enumerate() {
+        let indent = l.bytes().take_while(|b| *b == b' ').count();
+        while ancestors.last().is_some_and(|(ind, _)| *ind >= indent) {
+            ancestors.pop();
+        }
         // the first line is the app itself: always kept, so the reader knows what it is looking at
-        if i > 0 && !keep(l) { unmatched += 1 } else { lines.push(l) }
+        if i > 0 && (q.is_none() || keep(l)) {
+            kept[i] = true;
+            matched[i] = true;
+            if q.is_some() {
+                for &(_, ai) in &ancestors { kept[ai] = true; }
+            }
+        }
+        ancestors.push((indent, i));
+    }
+    let mut unmatched = 0usize;
+    // lines kept only because a match is below them: counted, so the footer does not say they matched
+    let parents = (1..kept.len()).filter(|&i| kept[i] && !matched[i]).count();
+    let mut lines: Vec<&str> = vec![];
+    for (i, l) in all_lines.into_iter().enumerate() {
+        if kept[i] { lines.push(l) } else { unmatched += 1 }
     }
     let over = lines.len().saturating_sub(max_lines);
     lines.truncate(max_lines);
     let mut out = lines.join("\n");
     out.push('\n');
+    if parents > 0 {
+        out.push_str(&format!("({parents} lines shown only as parents of matches)\n"));
+    }
     if unmatched > 0 {
-        out.push_str(&format!("({unmatched} lines not shown: they do not contain the query)\n"));
+        out.push_str(&format!("({unmatched} lines not shown: neither a match nor a parent of one)\n"));
     }
     if omitted_depth > 0 {
         out.push_str(&format!("({omitted_depth} deeper elements hidden by max_depth)\n"));
@@ -742,7 +771,15 @@ fn run_action<B: Backend>(b: &mut B, app: &str, action: Action, after: &After) -
             }
             if failed { ToolResult::err(text) } else { ToolResult::ok(text) }
         }
-        Err(c) => { let d = b.error_detail(); let why = (after.why)(c, Some(app)); ToolResult::err(match d { Some(d) => format!("{why}. Detail: {d}"), None => why }) }
+        Err(c) => {
+            let d = b.error_detail();
+            // under `--foreground allow` or `ask` this code means deskhand already tried to bring the app forward: the `block` hint
+            // (call activate_app and retry) would send the model round the same loop
+            let why = if c == ErrorCode::ForegroundRequired && d.as_deref().is_some_and(deskhand_core::ForegroundRule::is_bring_forward_detail) {
+                format!("error: {c}: {BROUGHT_FORWARD_HINT}")
+            } else { (after.why)(c, Some(app)) };
+            ToolResult::err(match d { Some(d) => format!("{why}. Detail: {d}"), None => why })
+        }
     }
 }
 
@@ -758,6 +795,9 @@ fn run_or_plan<B: Backend>(b: &mut B, app: &str, action: Action, after: &After, 
     if dry { return dry_run(b, app, &action, after.state != State::Off || after.settle_ms.is_some() || !after.expect.is_empty()); }
     run_action(b, app, action, after)
 }
+
+/// `foreground_required` after deskhand itself tried to bring the app forward (`--foreground allow` or `ask`).
+const BROUGHT_FORWARD_HINT: &str = "nothing was sent: deskhand was allowed to bring the app forward for this action and tried, but the app did not come forward, or once it did another app's window was over that point. Calling activate_app and retrying will not get past that: the detail says what happened; ask the person";
 
 /// Pointer actions fail in ways a model can only fix when told which: the app is behind, the point is
 /// outside its windows, or the person is at the mouse.
@@ -1268,7 +1308,14 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
                 Ok(t) => {
                     let limit = a.limit.unwrap_or(20).clamp(1, 100);
                     let (hits, more) = t.search(a.text.as_deref(), a.role.as_deref(), limit);
-                    if hits.is_empty() { return Some(ToolResult::ok(format!("no match in {}", shown(&a.app)))); }
+                    if hits.is_empty() {
+                        let hints = a.text.as_deref().filter(|s| !s.is_empty()).map(|s| t.suggest(s, a.role.as_deref(), 3)).unwrap_or_default();
+                        if hints.is_empty() {
+                            return Some(ToolResult::ok(format!("no match in {}", shown(&a.app))));
+                        }
+                        let quoted: Vec<String> = hints.iter().map(|h| quote_title(h)).collect();
+                        return Some(ToolResult::ok(format!("no match in {}; did you mean: {}", shown(&a.app), quoted.join(", "))));
+                    }
                     let mut out: Vec<String> = hits.iter().map(|(n, ctx)| {
                         let mut s = line_for_model(b, &a.app, n, false);
                         // the place is worded like the read: `in Window "Docs"`, not `in AXWindow "Docs"`
@@ -1437,6 +1484,8 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
                 let mut perform_args = json!({"app": a.app, "id": id, "verb": format!("scroll:{cdy}:{cdx}")});
                 if let Some(r) = a.return_state { perform_args["return_state"] = json!(r); }
                 if dry { perform_args["dry_run"] = json!(true); }
+                // `call` clears the approval id once it returns, so a retry of this scroll names it again for the nested perform
+                if let Some(approval) = arguments.get("approval_id") { perform_args["approval_id"] = approval.clone(); }
                 let moved = call(b, "perform", &perform_args)?;
                 if !(moved.is_error && moved.text.starts_with("error: unsupported:")) {
                     if moved.is_error || dry { return Some(moved); }

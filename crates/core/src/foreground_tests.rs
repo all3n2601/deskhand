@@ -217,3 +217,66 @@ fn the_hub_writes_the_bring_forward_as_its_own_audit_line() {
     let act = r.iter().position(|x| x.event == "act").expect("the act's own line");
     assert!(r.iter().position(|x| x.event == "foreground.bring").unwrap() < act, "before the act's own line");
 }
+
+#[test]
+fn a_third_app_taking_the_front_during_a_brought_forward_action_is_a_steal_counted_against_the_budget() {
+    // a link in TextEdit opens Safari: under `allow` it counts as it does under `block` after activate_app
+    let budget = Budgets { max_focus_steals: Some(1), ..Budgets::default() };
+    let safari = |rule: ForegroundRule| {
+        let mut p = fake();
+        p.steal_focus = true;
+        p.steal_focus_to = Some("Safari".into());
+        Engine::new(p, Policy::deny(vec![])).with_foreground(rule).with_budgets(budget).with_clock(Box::new(ManualClock::new(1_000_000)))
+    };
+    let mut e = safari(ForegroundRule::Allow);
+    let o = e.act(APP, &click_at(10, 20)).unwrap();
+    assert!(o.focus_stolen, "{}", o.summary);
+    assert_eq!(e.metrics.focus_steals, 1);
+    assert_eq!(front(&e).as_deref(), Some("Safari"), "only the action's own app is ever handed back; Safari is left, as the focus watch leaves it");
+    assert_eq!(sent(&e), vec!["activate TextEdit".to_string(), crate::hub::describe(&click_at(10, 20))], "no hand-back");
+    assert!(o.summary.contains("Safari came to the front during the action, so the front was left as it is"), "{}", o.summary);
+    assert_eq!(e.act(APP, &click_at(10, 20)).unwrap_err(), ErrorCode::RateLimited, "the steal budget is spent");
+    // the same through the only route under block: activate_app, then the click
+    let mut b = safari(ForegroundRule::Block);
+    b.act(APP, &Action::Activate).unwrap();
+    assert!(b.act(APP, &click_at(10, 20)).unwrap().focus_stolen);
+    assert_eq!(b.metrics.focus_steals, 1);
+    assert_eq!(b.act(APP, &click_at(10, 20)).unwrap_err(), ErrorCode::RateLimited);
+}
+
+#[test]
+fn the_app_brought_forward_staying_in_front_is_not_a_steal() {
+    let mut p = fake();
+    p.steal_focus = true; // the app pulls itself forward: it was already, on purpose
+    let mut e = Engine::new(p, Policy::deny(vec![])).with_foreground(ForegroundRule::Allow).with_budgets(Budgets { max_focus_steals: Some(1), ..Budgets::default() });
+    for _ in 0..3 { assert!(!e.act(APP, &click_at(10, 20)).unwrap().focus_stolen); }
+    assert_eq!(e.metrics.focus_steals, 0);
+    assert_eq!(front(&e).as_deref(), Some("Terminal"));
+}
+
+#[test]
+fn bring_forward_records_are_capped_when_nothing_takes_them() {
+    let mut e = engine(ForegroundRule::Allow);
+    for _ in 0..70 { e.act(APP, &click_at(10, 20)).unwrap(); }
+    assert_eq!(e.take_brought_forward().len(), 64, "an in-process server has no hub to drain them");
+    assert!(e.take_brought_forward().is_empty());
+}
+
+#[test]
+fn a_dry_run_under_allow_asks_when_a_rule_asks_about_activate_app_and_says_when_nobody_can_approve() {
+    let asks = Policy::deny(vec![]).with_ask(AskRules { actions: vec!["activate_app".into()], ..Default::default() });
+    let mut e = Engine::new(fake(), asks.clone()).with_foreground(ForegroundRule::Allow).with_approver(true);
+    let p = e.plan(APP, &click_at(10, 20)).unwrap();
+    assert_eq!((p.verdict, p.code.as_deref()), (PlanVerdict::WouldAsk, Some("approval_required")), "{p:?}");
+    assert_eq!(e.act(APP, &click_at(10, 20)).unwrap_err(), ErrorCode::ApprovalRequired, "the real call agrees");
+    // in front already: nothing to bring forward, nothing to ask
+    let mut e = Engine::new(fake(), asks).with_foreground(ForegroundRule::Allow).with_approver(true);
+    e.platform.set_frontmost(APP);
+    assert_eq!(e.plan(APP, &click_at(10, 20)).unwrap().verdict, PlanVerdict::Would);
+    // `--foreground ask` with nobody connected says it would be refused, once
+    let nobody = "nobody is connected to approve it right now, so it would be refused (approval_denied)";
+    let p = engine(ForegroundRule::Ask).plan(APP, &click_at(10, 20)).unwrap();
+    assert_eq!(p.notes.iter().filter(|n| *n == nobody).count(), 1, "{:?}", p.notes);
+    let p = engine(ForegroundRule::Ask).with_approver(true).plan(APP, &click_at(10, 20)).unwrap();
+    assert!(!p.notes.iter().any(|n| n == nobody), "{:?}", p.notes);
+}

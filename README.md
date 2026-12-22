@@ -11,11 +11,10 @@ It reads apps through the accessibility tree, not screenshots, so the agent pres
 <p align="center"><img src="docs/assets/loop.svg" alt="A request goes from the agent through policy and approval to the engine and the app; the value is then read back and the agent is told whether it was verified." width="100%"></p>
 
 - **Verified, not hopeful.** A write sets the value through accessibility and reads it back. If the app ignored it, the answer says so. If the UI moved between your read and your action, the engine re-finds the element you meant (same role, title and ancestors) or refuses; it never acts on whatever now sits at the old id.
-- **You hold the controls.** (The gates below are checked in order; the model cannot switch any of them off.) Allow and deny lists for apps and sites, per-action approvals a person grants, a risky-label gate (Send, Delete, Buy...), per-minute budgets, a taint guard against prompt injection from the app's own text, and pressing Escape twice halts every action. The policy is set by whoever starts deskhand. On macOS a small pill on screen says which app the agent is using and that Escape twice stops it. See [docs/trust.md](docs/trust.md).
+- **You hold the controls.** (The gates below are checked in order; the model cannot switch any of them off.) Allow and deny lists for apps and sites, per-action approvals a person grants, a risky-label gate (Send, Delete, Buy...), per-minute budgets, a taint guard against prompt injection from the app's own text, and pressing Escape twice halts every action. The policy is set by whoever starts deskhand. On macOS a small pill on screen says which app the agent is using and that Escape twice stops it, and a pointer overlay shows where a pointer action lands. See [docs/trust.md](docs/trust.md).
 - **A record you can check.** Every call is written to an append-only, hash-chained audit log (`deskhand audit --verify`). Typed text is logged by length only. Any run can be recorded, replayed and viewed as one HTML file.
-- **Stays out of your way.** Accessibility actions work on an app in the background and the engine counts, reports and hands back any focus an action steals ([docs/focus.md](docs/focus.md)). The one thing it refuses to do is move the pointer or press `cmd` shortcuts in an app that is not in front: see [Limits](#limits).
-- **Small and fast.** 4 ms to start, a 7 MB binary, and a tool list of about 47 KB for 55 tools (see the numbers below).
-- **Drop-in for the old server.** `deskhand mcp --compat` offers all 56 tools of the earlier Swift `deskhand-mcp`, with the same names and arguments, run through this engine's gates.
+- **Stays out of your way.** Accessibility actions work on an app in the background and the engine counts, reports and hands back any focus an action steals ([docs/focus.md](docs/focus.md)). Pointer actions and `cmd` shortcuts need the app in front: by default they are refused, and `--foreground allow` brings the app forward for that one action and hands the front back (see [Limits](#limits)).
+- **Small and fast.** 5 ms to start, a 7 MB binary, and one tool list of about 51 KB for 60 tools (see the numbers below).
 
 <p align="center"><img src="docs/assets/gates.svg" alt="Six checks an action passes: allow and deny lists, the stop key, the risky-label gate, the taint guard, budgets and a person's approval. A request on a Delete button is stopped with risky_blocked." width="100%"></p>
 
@@ -37,7 +36,7 @@ Use it from an MCP client:
 ```sh
 claude mcp add deskhand -- /path/to/deskhand mcp --allow TextEdit,Notes   # policy from flags
 claude mcp add deskhand -- /path/to/deskhand mcp --daemon                 # through a daemon: leases and audit log
-claude mcp add deskhand -- /path/to/deskhand mcp --compat --allow Notes   # the old deskhand-mcp tool names
+claude mcp add deskhand -- /path/to/deskhand mcp --foreground ask         # let an agent bring an app forward for a click, with your approval
 ```
 
 Read the state, then act on ids from that read, then check:
@@ -48,15 +47,16 @@ list_apps → read_tree TextEdit → set_value e12 "hello" → read_tree (or pas
 
 ## What it can do
 
-55 native tools. The full list, every argument and every annotation is in [docs/tools.md](docs/tools.md) (generated from `tools/list`).
+60 tools, one list. The full list, every argument and every annotation is in [docs/tools.md](docs/tools.md) (generated from `tools/list`).
 
 | Area | Tools |
 | --- | --- |
 | Read | `list_apps`, `read_tree` (`query`, `since` deltas, closed menus collapsed, off-screen rows skipped, OCR for apps with no tree), `find`, `read_text`, `element_at`, `ocr`, `list_windows`, `menu_list`, `watch_events`, `wait_for` |
-| Act by element | `press`, `set_value`, `append_text`, `type_text`, `type_secret`, `press_key`, `perform` (select, scroll, show menu...), `menu_action`, `undo`, `run_steps` |
-| Apps and windows | `launch_app`, `activate_app`, `quit_app`, `manage_window`, `open_resource` |
-| Pointer (app in front) | `click_at`, `hover`, `drag`, `scroll` |
-| Pictures | `screenshot`, `zoom`, `ocr` |
+| Act by element | `press` (focuses a text field that has no press action), `set_value`, `append_text`, `type_text`, `type_secret`, `press_key`, `perform` (select, scroll, show menu...), `scroll` by id tries the area's own scroll bars first, `menu_action`, `undo`, `run_steps` |
+| Apps and windows | `launch_app` (can wait for a window), `activate_app`, `quit_app`, `manage_window`, `open_resource` |
+| Pointer (app in front, or brought forward with `--foreground`) | `click_at`, `hover`, `drag`, `scroll` |
+| Pictures and displays | `screenshot`, `zoom`, `ocr`, `list_displays` (macOS) |
+| Pickers and media | `file_picker_state`, `file_picker_choose` (macOS), `get_media_state`, `media_control` |
 | Clipboard (off unless you turn it on) | `clipboard_read`, `clipboard_write` |
 | Browser (Chrome extension) | tabs (open, select, close, navigate), `read_tree` and `browser_read` on pages, `browser_fill` and `browser_form_snapshot`, `browser_select_option`, `browser_hover`, `browser_press_key`, `browser_screenshot`, `browser_upload_file`, `browser_handle_dialog`, `browser_page_errors`, `browser_request_credentials` (the person types the password; the model never sees it) |
 | Engine | `doctor`, `metrics` |
@@ -73,38 +73,40 @@ Around the tools: a **daemon** with sessions, leases and the audit log; **approv
 
 ## Numbers
 
-One machine (Apple silicon, macOS 27), 21 December 2026, measured against Munim Computer Use 0.20.1 (the signed release, checksum verified). Method, raw files and what was not measured are in [docs/benchmark.md](docs/benchmark.md).
+One machine (Apple silicon, macOS 27). Munim Computer Use 0.20.1 (the signed release, checksum verified) was measured on 21 December 2026; deskhand's figures were re-taken on 22 December 2026 for the one-tool-list build. Method, raw files and what was not measured are in [docs/benchmark.md](docs/benchmark.md).
 
-<p align="center"><img src="docs/assets/compare.svg" alt="Bar charts, deskhand against Munim 0.20.1. Start to initialize: 4.2 ms against 136 ms. Tool list size: 46.6 KB against 106.7 KB. Tools advertised: 55 against 60." width="100%"></p>
-
-| | deskhand (native) | deskhand `--compat` | Munim 0.20.1 |
-| --- | --- | --- | --- |
-| Tools | 55 | 56 | 60 |
-| `tools/list` size | 46,639 B | 70,854 B | 106,668 B |
-| Start to `initialize`, median of 7 | 4.2 ms | 3.9 ms | 136 ms |
-
-Live task check on TextEdit and Calculator, 24 tasks scored by an outside oracle (AppleScript, `pbpaste`, pixels), strict background mode, no focus change for either engine: the new engine passed 17, the old Swift server 15. The pointer tools were not part of it. Earlier read and write benchmarks against Munim 0.18.0 are in the benchmark page; they have **not** been re-run against 0.20.1.
-
-## How it compares with Munim Computer Use
-
-[Munim Computer Use](https://github.com/munimtechnologies/munim-computer-use) is the more mature project, with signed releases, three platforms in daily use, and background pointer input. deskhand's edge is trust, verification and size. The honest, row-by-row account is in **[docs/vs-munim.md](docs/vs-munim.md)**. In short:
+<p align="center"><img src="docs/assets/compare.svg" alt="Bar charts, deskhand against Munim 0.20.1. Start to initialize: 5.4 ms against 136 ms. Tool list size: 50.8 KB against 106.7 KB. Tools advertised: 60 against 60." width="100%"></p>
 
 | | deskhand | Munim 0.20.1 |
 | --- | --- | --- |
-| Clicks and hovers in an app that is **not** in front | refused (`foreground_required`); no private APIs | yes (SkyLight on macOS) |
+| Tools | 60 | 60 |
+| `tools/list` size | 50,799 B | 106,668 B |
+| Start to `initialize`, median of 7 | 5.4 ms | 136 ms |
+
+Live task check (21 December, on the build before the one-list change) on TextEdit and Calculator, 24 tasks scored by an outside oracle (AppleScript, `pbpaste`, pixels), strict background mode, no focus change for either engine: the new engine passed 17, the old Swift server 15. The pointer tools were not part of it. Earlier read and write benchmarks against Munim 0.18.0 are in the benchmark page; they have **not** been re-run against 0.20.1.
+
+## How it compares with Munim Computer Use
+
+[Munim Computer Use](https://github.com/munimtechnologies/munim-computer-use) is the more mature project, with signed releases, three platforms in daily use, and background pointer input without bringing the app forward. deskhand's edge is trust, verification and size. The honest, row-by-row account is in **[docs/vs-munim.md](docs/vs-munim.md)**. In short:
+
+| | deskhand | Munim 0.20.1 |
+| --- | --- | --- |
+| Clicks and hovers in an app that is **not** in front | refused (`foreground_required`) by default; with `--foreground allow` (or `ask`) the app is brought forward for that one action and the front handed back; no private APIs, so never silently in the background | yes, without bringing it forward (SkyLight on macOS) |
 | Write read back and checked | every write | not described in its README; in our 0.18.0 runs 5 to 6 of 12 background writes landed |
 | Stale element id | re-found by role, title and ancestors, or refused | refused |
 | Per-app and per-site rules | allow / deny / ask, with a person's approval (prompt or Touch ID) | allow / ask / block |
 | Taint guard, risky-label gate, budgets, hash-chained audit log | yes | not described in its README |
 | Several agents on one desktop (daemon, leases) | yes | one process per client |
-| Agent pointer overlay, live screenshot, `speak`/`listen`, `run_script`, recording | no (macOS has an activity pill that names the app in use, not a pointer) | yes |
-| Browser tools | 20 native (24 in `--compat`) | 28, including network, console, downloads, evaluate |
+| Agent pointer overlay | macOS: a click-through pointer for pointer actions that passed every gate (`--no-indicator` turns it off) | yes |
+| Live screenshot, `speak`/`listen`, `run_script`, recording | no | yes |
+| Browser tools | 20 | 28, including network, console, downloads, evaluate |
 | Platforms in daily use | macOS | macOS, Windows, Linux |
 | Release | build from source | signed, notarized, npm launcher |
 
 ## Limits
 
-- **Pointer tools need the app in front.** `click_at`, `hover`, `drag` and pointer `scroll` return `foreground_required` unless the app is frontmost and nothing covers the point. This is deliberate (decision D1 in [docs/roadmap.md](docs/roadmap.md): no private macOS APIs), and it means they do not work on a background app the way the earlier Swift server's did. Everything addressed by element id works in the background, including `scroll` through an area's own scroll bars. `cmd` shortcuts need the app in front too; `menu_action` is the background route.
+- **Pointer tools need the app in front.** `click_at`, `hover`, `drag` and pointer `scroll` return `foreground_required` unless the app is frontmost and nothing covers the point. This is deliberate (decision D1 in [docs/roadmap.md](docs/roadmap.md): no private macOS APIs). `--foreground allow` (or `ask`, with a person's approval) lets the engine bring the app forward for that one action and hand the front back; it never moves your real pointer and never overrides the stop key, `user_active`, budgets, the risky gate or the app lists. What it still cannot do is deliver a click to an app that stays in the background. See [Foreground actions and the pointer](docs/focus.md#foreground-actions-and-the-pointer). Everything addressed by element id works in the background, including `scroll` through an area's own scroll bars. `cmd` shortcuts need the app in front too (or `--foreground`); `menu_action` is the background route.
+- **Not yet checked live:** the foreground bring-forward and hand-back and the pointer overlay are tested against the fake platform, not run against real apps ([docs/manual-tests.md](docs/manual-tests.md)).
 - **Not yet released.** Version 0.0.1; the signing and notarization pipeline ([docs/releasing.md](docs/releasing.md)) is written and not yet used.
 - **Not measured:** task success with a model in the loop, a real tokenizer, apps other than Finder, TextEdit and Calculator, Windows and Linux timings, and the browser tools against a real signed-in browser.
 
@@ -117,7 +119,7 @@ Live task check on TextEdit and Calculator, 24 tasks scored by an outside oracle
 | `crates/core` | types, the `Platform` trait, `Policy`, `Engine` (policy, approvals, timing, focus-steal detection, metrics), an in-memory `FakePlatform` for tests |
 | `crates/platform-macos`, `platform-linux`, `platform-windows` | Accessibility (AX), AT-SPI and UI Automation backends |
 | `crates/rpc` | JSON-RPC over a private local socket: server and client |
-| `crates/mcp` | the MCP server: native tools, and `--compat` for the old tool names |
+| `crates/mcp` | the MCP server: the one tool list |
 | `crates/browser`, `extension/` | the browser bridge and the Chrome/Firefox extension |
 | `crates/trace`, `crates/eval` | trace format, recorder and replayer; the deterministic task suite |
 | `crates/plugins`, `plugin-sdk`, `plugin-workflows`, `plugin-watchers` | plugin host, SDK and the two built-in plugins |
@@ -134,13 +136,13 @@ Live task check on TextEdit and Calculator, 24 tasks scored by an outside oracle
 | [Trust and safety](docs/trust.md) | policy, approvals, taint guard, the stop key, what is and is not a boundary |
 | [Compared with Munim](docs/vs-munim.md) | the full comparison |
 | [Benchmarks](docs/benchmark.md) · [Parity](docs/parity.md) | numbers and a tool-by-tool table against Munim |
-| [Migrating from deskhand-mcp](docs/migrating-from-deskhand-mcp.md) | the `--compat` mode |
+| [Migrating from deskhand-mcp](docs/migrating-from-deskhand-mcp.md) | old tool name to native tool |
 | [Focus](docs/focus.md) · [Replay](docs/replay.md) · [Recipes](docs/recipes.md) · [Plugins](docs/plugins.md) · [Eval](docs/eval.md) | the rest of the engine |
 | [Roadmap](docs/roadmap.md) · [PLAN](PLAN.md) · [CHANGELOG](CHANGELOG.md) · [Versioning](docs/versioning.md) | where it is going and what changed |
 
 ## Credits
 
-deskhand is a separate project with its own design and its own code. It is compared with [munim-computer-use](https://github.com/munimtechnologies/munim-computer-use) by Munim Technologies (Apache-2.0), and `--compat` speaks the tool names of its fork `deskhand-mcp`. **No code from either is included.** If any is ever added, it keeps its licence and NOTICE, changed files are marked, and it is named in the file header and in [NOTICE](NOTICE). The rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
+deskhand is a separate project with its own design and its own code. It is compared with [munim-computer-use](https://github.com/munimtechnologies/munim-computer-use) by Munim Technologies (Apache-2.0), and of its fork `deskhand-mcp`, which deskhand replaces. **No code from either is included.** If any is ever added, it keeps its licence and NOTICE, changed files are marked, and it is named in the file header and in [NOTICE](NOTICE). The rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

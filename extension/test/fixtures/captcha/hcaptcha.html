@@ -1,0 +1,15 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
+<title>hCaptcha fixture</title>
+<script src="https://js.hcaptcha.com/1/api.js"></script>
+</head><body>
+  <h1>Register</h1>
+  <form id="reg">
+    <label for="name">Name</label><input id="name" type="text">
+    <div class="h-captcha" data-sitekey="10000000-ffff-ffff-ffff-000000000001">
+      <iframe title="Widget containing checkbox for hCaptcha security challenge" src="https://newassets.hcaptcha.com/captcha/v1/abc/static/hcaptcha.html" width="303" height="78"></iframe>
+    </div>
+    <button type="submit">Register</button>
+  </form>
+</body></html>

@@ -11,15 +11,18 @@
 //! `Action`, `Event`), so policy, leases, audit, MCP and the eval harness work on web pages unchanged.
 pub mod bridge;
 pub mod domkey;
+mod dropdown;
 pub mod host;
 pub mod install;
+pub mod liveness;
 mod forms;
 mod pagetext;
 mod platform;
 pub mod site;
 pub mod upload;
 
-pub use bridge::{bridge_path, BrowserBridge};
+pub use bridge::{bridge_path, BrowserBridge, BrowserStatus};
+pub use liveness::{Health, Timing};
 pub use platform::{BrowserPlatform, Composite};
 pub use site::SitePolicy;
 pub use upload::UploadPolicy;
