@@ -27,7 +27,14 @@ fn type_text(p: &Value) -> String {
     let base = match p["type"].as_str() {
         Some("array") => format!("array of {}", p["items"]["type"].as_str().unwrap_or("any")),
         Some(t) => t.to_string(),
-        None => "any".to_string(),
+        // a union, such as browser_fill's `value`: `string, boolean or array of string`
+        None => match p["type"].as_array() {
+            Some(ts) => {
+                let ts: Vec<String> = ts.iter().filter_map(Value::as_str).map(|t| if t == "array" { format!("array of {}", p["items"]["type"].as_str().unwrap_or("any")) } else { t.to_string() }).collect();
+                match ts.split_last() { Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")), _ => ts.join("") }
+            }
+            None => "any".to_string(),
+        },
     };
     let mut limits: Vec<String> = vec![];
     if !p["minimum"].is_null() { limits.push(format!("min {}", num(&p["minimum"]))); }

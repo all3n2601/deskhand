@@ -14,6 +14,7 @@ mod browser_tools;
 pub fn set_credentials_pace(divisor: u32) { browser_tools::CREDENTIALS_PACE_DIVISOR.store(divisor.max(1), std::sync::atomic::Ordering::Relaxed); }
 mod conditions;
 mod desktop_tools;
+mod form_fill;
 mod media_tools;
 mod protocol;
 mod schema;

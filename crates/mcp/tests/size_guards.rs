@@ -65,7 +65,11 @@ const MEDIA_TOOLS_BYTES: usize = 1_340;
 /// when deskhand-mcp's `click`, `scroll` and `open_app` were folded into them: measured 583 bytes (104, 292 and 187; 46,633 before,
 /// 47,216 after), bound raised by exactly that. The whole list is 50,793 bytes for 60 tools.
 const FOLDED_TOOLS_BYTES: usize = 583;
-const TOOL_LIST_BYTES_MAX: usize = 33_600 + WINDOW_TOOLS_BYTES + OCR_TOOL_BYTES + ZOOM_QUIT_TOOLS_BYTES + BROWSER_READ_TOOL_BYTES + BROWSER_FORM_TOOL_BYTES + SELECT_OPTIONS_BYTES + TYPE_TEXT_BROWSER_BYTES + BROWSER_RELEASE_TAB_BYTES + BROWSER_ELEMENT_AT_BYTES + BROWSER_DEBUGGER_TOOLS_BYTES + BROWSER_UPLOAD_TOOL_BYTES + BROWSER_FRAMES_TOOL_BYTES + BROWSER_CREDENTIALS_TOOL_BYTES + OPEN_RESOURCE_TOOL_BYTES + DESKTOP_TOOLS_BYTES + MEDIA_TOOLS_BYTES + FOLDED_TOOLS_BYTES;
+/// `browser_fill`'s `entries` (R6.9: up to 40 fields in one call, only the failures in the answer), its `return_state` (with entries only) and the
+/// sentence that says so: measured 616 bytes (50,793 before, 51,409 after), bound raised by exactly that. Folded into
+/// `browser_fill` rather than a tool of its own, which would have repeated `app`, a title, annotations and a description.
+const BROWSER_FILL_ENTRIES_BYTES: usize = 616;
+const TOOL_LIST_BYTES_MAX: usize = 33_600 + BROWSER_FILL_ENTRIES_BYTES + WINDOW_TOOLS_BYTES + OCR_TOOL_BYTES + ZOOM_QUIT_TOOLS_BYTES + BROWSER_READ_TOOL_BYTES + BROWSER_FORM_TOOL_BYTES + SELECT_OPTIONS_BYTES + TYPE_TEXT_BROWSER_BYTES + BROWSER_RELEASE_TAB_BYTES + BROWSER_ELEMENT_AT_BYTES + BROWSER_DEBUGGER_TOOLS_BYTES + BROWSER_UPLOAD_TOOL_BYTES + BROWSER_FRAMES_TOOL_BYTES + BROWSER_CREDENTIALS_TOOL_BYTES + OPEN_RESOURCE_TOOL_BYTES + DESKTOP_TOOLS_BYTES + MEDIA_TOOLS_BYTES + FOLDED_TOOLS_BYTES;
 /// Measured: the read below is 1,710 bytes in 55 lines (R2.9: short `eN` names, no `AX`, one space of indent and
 /// closed menus folded into their menu bar item; it was 2,245 bytes in 57 lines). The Finder-shaped read in
 /// `finder_read.rs` is the guard that compares with Munim's.
