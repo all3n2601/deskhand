@@ -7,7 +7,7 @@ use crate::views::Views;
 use crate::guards::Guards;
 use crate::shadow::action_verb;
 use crate::{ocr, Bounds, quote, shown, AppNames, Cross, ReadEffect, ShadowConfig, ShadowHit, Source, TaintConfig, TaintMode};
-use crate::{risky_node, RiskyHit, Action, AnchorError, Fingerprints, Lesson, Pointer, Spot, Api, Base, Budgets, CapResult, Capability, Check, Clock, ClipboardMode, ElementId, ErrorCode, Event, EventSink, FocusEvent, Metrics, Node, Outcome, PixelProvider, Plan, Platform, Policy, Recv, Refusal as BudgetRefusal, RiskyMode, SessionBudget, SettleConfig, SettleReport, Settler, Subscription, SystemClock, TreeRead, UndoRecord, EVENT_BUFFER};
+use crate::{ForegroundRule, risky_node, RiskyHit, Action, AnchorError, Fingerprints, Lesson, Pointer, Spot, Api, Base, Budgets, CapResult, Capability, Check, Clock, ClipboardMode, ElementId, ErrorCode, Event, EventSink, FocusEvent, Metrics, Node, Outcome, PixelProvider, Plan, Platform, Policy, Recv, Refusal as BudgetRefusal, RiskyMode, SessionBudget, SettleConfig, SettleReport, Settler, Subscription, SystemClock, TreeRead, UndoRecord, EVENT_BUFFER};
 // ---- r4.5 secrets ----
 use crate::secrets::{binding_allows, seal_outcome, valid_secret_name, Secrets};
 // ---- end r4.5 secrets ----
@@ -113,6 +113,20 @@ pub struct Engine<P: Platform> {
     /// The approval clock: the wall and monotonic readings of the last look, and what the clock said then.
     approval_clock: std::cell::Cell<Option<(u64, u64, u64)>>,
     // ---- end r4.2 approvals ----
+    /// What a pointer action or a `cmd` chord on an app that is not in front does (see `ForegroundRule`).
+    foreground_rule: ForegroundRule,
+    /// Each time an app was brought forward for one action, for the audit log (taken by the hub).
+    brought_forward: Vec<BroughtForward>,
+}
+
+/// An app brought forward for one action by `--foreground allow` or `ask`: one audit line of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BroughtForward {
+    pub app: String,
+    /// What it was brought forward for and what happened to the front afterwards.
+    pub detail: String,
+    /// `ok`, or the code the bring-forward failed with.
+    pub result: String,
 }
 
 /// A browser's tabs as last listed, by session and app, with when (or why not).
@@ -222,7 +236,7 @@ fn plan_shows_app_text(action: &Action, p: &Plan) -> bool {
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
         let pixels = platform.pixel_provider(); // wave4/ocr: the backend's own fallback for an empty tree, if it has one
-        Self { platform, activity: None, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, keep_read: false, last_read: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default() }
+        Self { platform, activity: None, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, keep_read: false, last_read: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default(), foreground_rule: ForegroundRule::Block, brought_forward: vec![] }
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -340,6 +354,13 @@ impl<P: Platform> Engine<P> {
     /// Refuse a press or perform on an element whose label means Send, Delete, Buy ... (default: allow).
     /// A heuristic on the label, not a security boundary: see `risky`.
     pub fn with_risky(mut self, mode: RiskyMode) -> Self { self.risky = mode; self }
+
+    /// What a pointer action or a `cmd` chord on an app that is not in front does (default `Block`: refused with
+    /// `foreground_required`, exactly as before the rule existed). See `ForegroundRule`.
+    pub fn with_foreground(mut self, rule: ForegroundRule) -> Self { self.foreground_rule = rule; self }
+
+    /// The apps brought forward for one action since the last call, for the audit log.
+    pub fn take_brought_forward(&mut self) -> Vec<BroughtForward> { std::mem::take(&mut self.brought_forward) }
 
     /// Limits per session (default: none). Each session (actor) has its own buckets.
     pub fn with_budgets(mut self, budgets: Budgets) -> Self { self.budgets = budgets; self }
@@ -1114,11 +1135,21 @@ impl<P: Platform> Engine<P> {
         // applied above), not the one the agent typed, so what the person approves is what runs. Undo asks if either `undo` or
         // `set_value` is asked about, since it writes a value.
         self.tab_guard(app)?;
+        // ---- foreground rule: an app that is not in front is brought forward for this one action (`--foreground allow`, or
+        // `ask` once a person approves), only once every gate above has passed and never while the person is using the input
+        let bring = self.bring_forward_from(app, action)?;
         let mut asked_before = false;
-        let why = [Some(approvals::kind_of(original)), Some(approvals::kind_of(action)), approvals::also_kind_of(original), approvals::also_kind_of(action)].into_iter().flatten().find_map(|k| self.ask_policy_why(app, k)).or(risky_ask);
+        // bringing an app forward is an activation: a rule that asks about `activate_app` holds it too
+        let bring_kind = bring.as_ref().map(|_| "activate_app");
+        let why = [Some(approvals::kind_of(original)), Some(approvals::kind_of(action)), approvals::also_kind_of(original), approvals::also_kind_of(action), bring_kind].into_iter().flatten().find_map(|k| self.ask_policy_why(app, k)).or(risky_ask);
+        let bring_why = match (&bring, self.foreground_rule) {
+            (Some(prev), ForegroundRule::Ask) => Some(format!("--foreground ask: {} is not in front ({} is)", shown(app), self.visible_name(prev))),
+            _ => None,
+        };
+        let why = match (why, bring_why) { (Some(w), Some(b)) => Some(format!("{w}; {b}")), (w, b) => w.or(b) };
         if let Some(why) = why {
             asked_before = true;
-            self.ask_gate(app, AskedAction { dispatched: action, aimed: &aimed, healed_from: healed_from.as_deref(), undo: undoing.as_ref() }, why, presented)?;
+            self.ask_gate(app, AskedAction { dispatched: action, aimed: &aimed, healed_from: healed_from.as_deref(), undo: undoing.as_ref(), front: bring.as_deref() }, why, presented)?;
         }
         // ---- end r4.2 approvals ----
         self.shadow_act(app, &meant, action, escalated); // preview of stricter rules; changes nothing
@@ -1136,22 +1167,35 @@ impl<P: Platform> Engine<P> {
             let names = self.names_of(app);
             name.eq_ignore_ascii_case(app) || names.aliases.iter().any(|a| name.eq_ignore_ascii_case(a))
         });
-        let wants_front = action.wants_front() || quitting_front;
+        // an app brought forward for this action is in front on purpose, so that is not watched for steals either
+        let wants_front = action.wants_front() || quitting_front || bring.is_some();
         if !wants_front { self.platform.focus_begin(app, seq, before.as_deref()); }
+        // a watch with no "before" judges nothing: it only closes the last action's window, which would otherwise take the
+        // app coming forward now for a steal by that action (and hand the front back in the middle of this one)
+        else if bring.is_some() { self.platform.focus_begin(app, seq, None); }
         let t0 = Instant::now();
+        let brought = bring.as_ref().map(|_| self.bring_forward(app, action));
         // ---- r4.5 secrets: type_secret loads the value here and never puts it on `action`
-        let result = if let Action::TypeSecret { name } = action { self.dispatch_secret(app, name) }
+        let result = if let Some(Err(e)) = brought { Err(e) }
+            else if let Action::TypeSecret { name } = action { self.dispatch_secret(app, name) }
             else if let Action::Quit = action { self.platform.quit(app, &self.actor_host) } // zoom and quit_app: the platform repeats its check with the session's chain
             else { self.platform.act(app, action) };
         // ---- end r4.5 secrets ----
         let ms = t0.elapsed().as_millis() as u64;
+        // the front goes back to the app that had it, whether the action worked or not
+        let handed = bring.as_ref().map(|prev| self.hand_front_back(app, action, prev, t0));
+        if let (Some(prev), Some(brought), Some(handed)) = (&bring, brought, &handed) {
+            let prev_name = prev.split_once(" [").map_or(prev.as_str(), |(n, _)| n);
+            let (did, code) = match brought { Ok(()) => ("brought forward", "ok".to_string()), Err(e) => ("could not be brought forward", e.as_str().to_string()) };
+            self.brought_forward.push(crate::BroughtForward { app: app.to_string(), detail: format!("{did} (--foreground {}) for {}; {prev_name} had been in front; {handed}", self.foreground_rule, crate::hub::describe(action)), result: code });
+        }
         self.tab_cache.borrow_mut().retain(|(a, _), _| *a != self.actor); // an action may have moved a tab: nothing listed before it holds
         let mut after = self.platform.frontmost();
         if !self.focus_settle.is_zero() && matches!(action, Action::Click(_)) && after == before {
             std::thread::sleep(self.focus_settle);
             after = self.platform.frontmost();
         }
-        if !wants_front { self.platform.focus_end(); }
+        if !wants_front || bring.is_some() { self.platform.focus_end(); }
 
         self.metrics.actions += 1;
         self.metrics.action_ms += ms;
@@ -1169,7 +1213,7 @@ impl<P: Platform> Engine<P> {
             _ => result,
         };
         // --- app fingerprints: what the result says about the app (kinds and flags only, never content)
-        let was_front = before.as_deref().map(|b| b.split_once(" [").map_or(b, |(n, _)| n).eq_ignore_ascii_case(app));
+        let was_front = match brought { Some(b) => Some(b.is_ok()), None => before.as_deref().map(|b| b.split_once(" [").map_or(b, |(n, _)| n).eq_ignore_ascii_case(app)) };
         if let Some(l) = crate::app_lesson(action, was_front, result.as_ref().map(|o| o.verified).map_err(|e| *e)) { self.fingerprints.learn(app, l); }
         // --- app fingerprints: end
         match result {
@@ -1193,6 +1237,7 @@ impl<P: Platform> Engine<P> {
                     o.summary = format!("{} (healed from {old})", o.summary);
                     o.healed_from = Some(old);
                 }
+                if let Some(h) = &handed { o.summary = format!("{} [foreground: brought {} forward for this action (--foreground {}); {h}]", o.summary, shown(app), self.foreground_rule); }
                 if !anchored.is_empty() { o.summary = format!("{} [anchor {}]", o.summary, anchored.join("; ")); }
                 if !pixel_lines.is_empty() { o.summary = format!("{} [ocr {}]", o.summary, pixel_lines.join("; ")); } // wave4/ocr
                 if !o.verified {
@@ -1206,6 +1251,16 @@ impl<P: Platform> Engine<P> {
             Err(e) => {
                 if e == ErrorCode::VerifyFailed {
                     self.metrics.verify_failures += 1;
+                }
+                // ---- foreground rule: what happened to the front, after whatever the failure itself says
+                if let (Some(h), Some(b)) = (&handed, brought) {
+                    let what = match (b, e) {
+                        (Err(_), _) => None, // the bring-forward said why
+                        (Ok(()), ErrorCode::ForegroundRequired) => Some(format!("{} was brought forward for this action (--foreground {}) and it was still refused: another app's window is over that point, or the app lost the front before the action went out (bringing it forward again will not move that window; ask the person)", shown(app), self.foreground_rule)),
+                        (Ok(()), _) => Some(format!("{} was brought forward for this action (--foreground {}) and the action failed ({e})", shown(app), self.foreground_rule)),
+                    };
+                    let parts: Vec<String> = [self.last_detail.take(), what, Some(h.clone())].into_iter().flatten().collect();
+                    self.last_detail = Some(parts.join("; "));
                 }
                 // ---- wave3/windows: say how the window ended up, in numbers only (no title is quoted)
                 if let Action::Window { id, title, op } = action {
@@ -1419,7 +1474,7 @@ impl<P: Platform> Engine<P> {
                 *forecast = Some(why);
             }
         }
-        let facts = Facts { self_heal: self.self_heal, heal: Heal::Unchecked, foreground: self.platform.foreground(app, &aimed) };
+        let facts = Facts { self_heal: self.self_heal, heal: Heal::Unchecked, foreground: self.platform.foreground(app, &aimed), rule: self.foreground_rule };
         let mut planned = plan::plan(app, &Node::new("", "AXApplication"), &aimed, &facts);
         planned.action = crate::hub::describe(action);
         planned.notes.push(format!("the point ({lines}) comes from reading the window's pixels now: the text is found again by what it says and where it was"));
@@ -1747,7 +1802,7 @@ impl<P: Platform> Engine<P> {
                 return Ok(Plan::refused(app, action, ErrorCode::RiskyBlocked, format!("{why}; the risky-action gate (--risky deny) would refuse it")));
             }
         }
-        let facts = Facts { self_heal: self.self_heal, heal, foreground: self.platform.foreground(app, action) };
+        let facts = Facts { self_heal: self.self_heal, heal, foreground: self.platform.foreground(app, action), rule: self.foreground_rule };
         let mut planned = plan::plan(app, &tree, action, &facts);
         if let Some(n) = anchor_note { planned.notes.push(n.into()); }
         Ok(planned)
@@ -2006,7 +2061,9 @@ struct Bound {
 
 /// The action the ask gate judges: what will be dispatched, what it is aimed at once self-heal has moved the ids (before
 /// anchors become points), the id the agent used if self-heal moved it, and the undo record it puts back, if it is one.
-struct AskedAction<'a> { dispatched: &'a Action, aimed: &'a Action, healed_from: Option<&'a str>, undo: Option<&'a UndoRecord> }
+/// `front` is the app in front now when the action brings its own app forward first (`--foreground`): the person is told, and
+/// the approval is good for that only.
+struct AskedAction<'a> { dispatched: &'a Action, aimed: &'a Action, healed_from: Option<&'a str>, undo: Option<&'a UndoRecord>, front: Option<&'a str> }
 
 /// What an action's target looked like: for the hash (`hash_target`), for the person (`labels`, one per element named, and
 /// `secret`), and for the check made again when the approval is used (`elements`).
@@ -2228,7 +2285,7 @@ impl<P: Platform> Engine<P> {
     }
 
     fn ask_gate(&mut self, app: &str, g: AskedAction, why: String, presented: Option<String>) -> Result<(), ErrorCode> {
-        let AskedAction { dispatched, aimed, healed_from, undo } = g;
+        let AskedAction { dispatched, aimed, healed_from, undo, front } = g;
         let mut t = self.ask_target(app, aimed, dispatched, undo)?;
         if let Some(id) = &t.missing {
             self.metrics.approval_refusals += 1;
@@ -2240,9 +2297,16 @@ impl<P: Platform> Engine<P> {
             let now = self.approvals_now();
             if presented.is_none() && !self.approvals.has_approved(now, &self.actor, &old) { self.rebind_to_live(&mut t, undo); }
         }
+        // bringing the app forward is part of what is approved: an approval of the action alone does not cover it
+        if let Some(f) = front { t.hash_target = Some(format!("{}\x1dforeground\x1f{f}", t.hash_target.as_deref().unwrap_or(""))); }
         let hash = approvals::action_hash(&self.actor, app, dispatched, t.hash_target.as_deref());
         let ctx = approvals::Ctx { labels: &t.labels, secret: t.secret, healed_from, undoing: undo.is_some() };
-        let draft = Draft { summary: approvals::describe_for_person(app, aimed, &ctx), audit: crate::hub::describe(dispatched), why };
+        let mut draft = Draft { summary: approvals::describe_for_person(app, aimed, &ctx), audit: crate::hub::describe(dispatched), why };
+        if let Some(f) = front {
+            let f = self.visible_name(f);
+            draft.summary = format!("{}; {} is not in front ({f} is), so it would be brought forward for this one action and the front handed back to {f} afterwards", draft.summary, approvals::app_words(app));
+            draft.audit = format!("{} (bringing the app forward)", draft.audit);
+        }
         let quotes = t.labels.iter().any(Option::is_some);
         let id = self.resolve_ask(app, hash, presented, draft, quotes)?;
         self.verify_bound(app, &id, &t)
@@ -2485,6 +2549,69 @@ impl<P: Platform> Engine<P> {
     }
 }
 // ---- end r4.2 approvals ----
+
+// ---- foreground rule ----
+/// How long an app that was asked to come forward is waited for before the action is refused.
+const BRING_WAIT: Duration = Duration::from_millis(500);
+
+impl<P: Platform> Engine<P> {
+    /// Whether `action` brings its app forward first: the rule is not `block`, the backend says the action needs the app in
+    /// front and it is not (an unknown answer is left to the backend, as before the rule existed), and there is an app in
+    /// front to hand the front back to. `Some` is that app. A person using the keyboard or mouse is `user_active`: nothing
+    /// is brought forward and nothing is sent.
+    fn bring_forward_from(&mut self, app: &str, action: &Action) -> Result<Option<String>, ErrorCode> {
+        if self.foreground_rule == ForegroundRule::Block || self.platform.foreground(app, action) != crate::Foreground::NotInFront { return Ok(None); }
+        let Some(prev) = self.platform.frontmost() else { return Ok(None) };
+        if !crate::idle_enough(self.platform.user_idle_secs()) {
+            self.last_detail = Some(format!("the person is using the keyboard or mouse, so {} was not brought forward (--foreground {}) and nothing was sent; try again in a moment", shown(app), self.foreground_rule));
+            return Err(ErrorCode::UserActive);
+        }
+        Ok(Some(prev))
+    }
+
+    /// Bring `app` forward with the backend's own activate (what `activate_app` sends), and wait a little for it to be in
+    /// front. A refusal says why in the detail; nothing has been sent to the app.
+    fn bring_forward(&mut self, app: &str, action: &Action) -> Result<(), ErrorCode> {
+        let rule = self.foreground_rule;
+        match self.platform.act(app, &Action::Activate) {
+            Err(ErrorCode::UserActive) => {
+                self.last_detail = Some(format!("the person started using the keyboard or mouse, so {} was not brought forward (--foreground {rule}) and nothing was sent; try again in a moment", shown(app)));
+                Err(ErrorCode::UserActive)
+            }
+            Err(e) => {
+                self.last_detail = Some(format!("{} could not be brought forward (--foreground {rule}): {e}. Nothing was sent", shown(app)));
+                Err(ErrorCode::ForegroundRequired)
+            }
+            Ok(_) => {
+                let t = Instant::now();
+                while self.platform.foreground(app, action) != crate::Foreground::InFront {
+                    if t.elapsed() >= BRING_WAIT {
+                        self.last_detail = Some(format!("{} was asked to come forward (--foreground {rule}) and was not in front {} ms later. Nothing was sent", shown(app), BRING_WAIT.as_millis()));
+                        return Err(ErrorCode::ForegroundRequired);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// After an action that brought `app` forward: hand the front back to `prev`, the app that had it, unless `app` is no
+    /// longer in front (something else took it) or the person used the keyboard or mouse since `since` (the front is
+    /// theirs then; the same rule as the focus watch). Says what was done, for the result.
+    fn hand_front_back(&mut self, app: &str, action: &Action, prev: &str, since: Instant) -> String {
+        if self.platform.foreground(app, action) != crate::Foreground::InFront {
+            return format!("{} is not in front now, so the front was left as it is", shown(app));
+        }
+        let idle = self.platform.user_idle_secs().map(Duration::from_secs_f64);
+        if crate::focus::used_input_since(idle, since.elapsed()) {
+            return format!("the front was left with {} because the person used the keyboard or mouse meanwhile", shown(app));
+        }
+        if self.platform.hand_front_back(prev) { format!("the front was handed back to {}", self.visible_name(prev)) }
+        else { format!("could not hand the front back to {}", self.visible_name(prev)) }
+    }
+}
+// ---- end foreground rule ----
 
 
 impl<P: Platform> Api for Engine<P> {

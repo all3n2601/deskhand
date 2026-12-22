@@ -20,6 +20,7 @@ fn engine_without_sign<P: deskhand_core::Platform>(platform: P, cli: &Cli) -> En
         .with_focus_restore(cli.restores())
         .with_clipboard(cli.clipboard)
         .with_risky(cli.risky)
+        .with_foreground(cli.foreground)
         .with_approval_ttl(cli.approval_ttl_ms.unwrap_or(deskhand_core::DEFAULT_APPROVAL_TTL_MS))
         .with_budgets(cli.budgets)
         // taint guard and shadow policy (wave 2)

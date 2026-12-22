@@ -396,6 +396,8 @@ impl<P: Platform> Hub<P> {
         self.engine.set_actor_policy(None);
         self.engine.set_actor_host(vec![]);
         self.log_approvals(); // r4.2 approvals: a request parked, an approval used or lapsed, before the act's own line
+        // the foreground rule: an app brought forward for this action is a line of its own, before the act's
+        for b in self.engine.take_brought_forward() { self.log(sid, "foreground.bring", Some(&b.app), Some(b.detail), &b.result); }
         self.engine.set_actor_host_saturated(false);
         if r.is_ok() {
             if let Some(l) = self.leases.get_mut(app) {

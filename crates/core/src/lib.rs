@@ -5,6 +5,8 @@ pub mod approvals;
 mod activity_tests;
 #[cfg(test)]
 mod approval_tests;
+#[cfg(test)]
+mod foreground_tests;
 mod capability;
 mod audit;
 mod browser;
@@ -77,7 +79,7 @@ pub use budget::{Budgets, Refusal, SessionBudget, TokenBucket};
 pub use delta::{diff, Gone, Moved, TreeDelta};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use condition::{Cmp, Condition, Spec, Verdict, View};
-pub use engine::{Activity, ActivityHook, Engine};
+pub use engine::{Activity, ActivityHook, BroughtForward, Engine};
 pub use error::ErrorCode;
 pub use events::{Event, EventKind, EventQueue, EventSink, Item, Subscription};
 pub use fake::{FakeBus, FakeMenu, FakePlatform, FakeWindow};
@@ -94,7 +96,7 @@ pub use plan::{Facts as PlanFacts, Foreground, Heal, Plan, Verdict as PlanVerdic
 pub use undo::{UndoRecord, MAX_DEPTH as UNDO_DEPTH};
 pub use outcome::{settings_url, Check, Outcome};
 pub use pointer::{Anchor, AnchorError, Button, Fraction, Pointer, PointerArgs, ScrollUnit, Spot, MAX_COORD, MAX_MARGIN, MAX_SCROLL_LINES, MAX_SCROLL_PIXELS};
-pub use policy::{AskRules, Policy, PolicyFile, SiteAsk, ASK_KINDS};
+pub use policy::{AskRules, ForegroundRule, Policy, PolicyFile, SiteAsk, ASK_KINDS};
 pub use refs::{is_ref, RefError, RefTable};
 pub use risky::{risky_at_point, risky_label, risky_node, risky_title, PointRisk, RiskyHit, RiskyMode};
 pub use stop::{StopDetector, BOUNCE as STOP_BOUNCE, MAX_TAP as STOP_MAX_TAP, WINDOW as STOP_WINDOW};
@@ -281,6 +283,15 @@ pub trait Platform {
     /// app's menu bar handles), and if so whether it is. A dry run reports it; `act` refuses such an action
     /// with `ForegroundRequired`.
     fn foreground(&self, _app: &str, _action: &Action) -> Foreground { Foreground::NotNeeded }
+    /// How long the person has been away from the keyboard and mouse, in seconds (`None`: cannot tell). The engine reads
+    /// it before it brings an app forward for one action (`--foreground allow`) and before it hands the front back.
+    fn user_idle_secs(&self) -> Option<f64> { None }
+    /// Bring the app named by a frontmost identity (as `frontmost` gives it) back to the front, and say whether it is
+    /// there now. Default: the backend's own activate, by the name in the identity.
+    fn hand_front_back(&self, identity: &str) -> bool {
+        let name = identity.split_once(" [").map_or(identity, |(n, _)| n);
+        self.act(name, &Action::Activate).is_ok()
+    }
     /// Names of the running apps this backend can read, each exactly as `tree`/`act` accept it.
     /// Default: not supported.
     fn apps(&self) -> Result<Vec<String>, ErrorCode> { Err(ErrorCode::Unsupported) }

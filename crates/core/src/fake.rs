@@ -91,6 +91,15 @@ pub struct FakePlatform {
     frontmost: RefCell<Option<String>>,
     /// Simulate an action that pulls the app to the front.
     pub steal_focus: bool,
+    /// Refuse, like the macOS backend, a pointer action or a `cmd` chord while the app is not in front
+    /// (`foreground_required`, nothing sent). Off by default: most tests do not care who is in front.
+    pub enforce_front: bool,
+    /// Simulate another app's window over every point: a pointer action is refused (`foreground_required`) even with
+    /// the app in front.
+    pub covered: bool,
+    /// Every action that went out, in order (`activate <app>` for a bring-forward or a hand-back, else the action as the
+    /// audit log describes it). A refused action is not here.
+    pub sent: RefCell<Vec<String>>,
     /// Say the shipped app-hint table was measured on this platform (a real backend that measured it says so).
     pub shipped_app_hints: bool,
     /// Simulate an app that pulls itself to the front only after a click has returned: a check made
@@ -195,6 +204,9 @@ impl FakePlatform {
             tree: RefCell::new(tree),
             frontmost: RefCell::new(Some("Terminal".to_string())),
             steal_focus: false,
+            enforce_front: false,
+            covered: false,
+            sent: RefCell::new(vec![]),
             shipped_app_hints: false,
             late_steal_focus: false,
             late_phase: std::cell::Cell::new(0),
@@ -457,6 +469,7 @@ impl Platform for FakePlatform {
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         let r = self.act_inner(app, action);
         if r.is_ok() {
+            self.sent.borrow_mut().push(match action { Action::Activate => format!("activate {app}"), a => crate::hub::describe(a) });
             self.acts_done.set(self.acts_done.get() + 1);
             let due = self.drift.borrow().as_ref().is_some_and(|(n, _)| self.acts_done.get() >= *n);
             if due {
@@ -498,6 +511,17 @@ impl Platform for FakePlatform {
     // ---- end zoom and quit_app
 
     fn shipped_app_hints(&self) -> bool { self.shipped_app_hints }
+
+    /// Busy while `user_busy` is set; otherwise idle for a long time.
+    fn user_idle_secs(&self) -> Option<f64> { Some(if self.user_busy.get() { 0.0 } else { 60.0 }) }
+
+    /// Any app can be put back in front (the fake knows only its own app otherwise).
+    fn hand_front_back(&self, identity: &str) -> bool {
+        let name = identity.split_once(" [").map_or(identity, |(n, _)| n);
+        self.sent.borrow_mut().push(format!("activate {name}"));
+        *self.frontmost.borrow_mut() = Some(name.to_string());
+        true
+    }
 
     fn frontmost(&self) -> Option<String> {
         match self.late_phase.get() {
@@ -546,6 +570,8 @@ impl Platform for FakePlatform {
 impl FakePlatform {
     fn act_inner(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         if app != self.app || (self.quit_done.get() && !matches!(action, Action::Launch { .. })) { return Err(ErrorCode::NotFound); }
+        if self.enforce_front && self.foreground(app, action) == Foreground::NotInFront { return Err(ErrorCode::ForegroundRequired); }
+        if self.covered && matches!(action, Action::Pointer(_)) { return Err(ErrorCode::ForegroundRequired); }
         if self.steal_focus {
             *self.frontmost.borrow_mut() = Some(self.app.clone());
         }

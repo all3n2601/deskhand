@@ -141,3 +141,59 @@ fn pointer_dry_run_plans_and_never_reaches_the_platform() {
     assert!(!e && t.contains("dry run of 2 steps"), "{t}");
     assert!(seen.borrow().is_empty());
 }
+
+// ---- the foreground rule: `block` (the default) is exactly what it was before the rule existed
+
+/// The fake with Terminal in front, refusing like macOS a pointer action or a `cmd` chord while TextEdit is behind.
+fn behind(rule: Option<deskhand_core::ForegroundRule>) -> Local<deskhand_core::FakePlatform> {
+    let mut p = deskhand_core::FakePlatform::new("TextEdit");
+    p.enforce_front = true;
+    let e = Engine::new(p, Policy::deny(vec![]));
+    Local(match rule { Some(r) => e.with_foreground(r), None => e })
+}
+
+fn call<P: Platform>(b: &mut Local<P>, name: &str, args: Value) -> (String, bool) {
+    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}});
+    let r: Value = serde_json::from_str(&handle(b, &req.to_string()).expect("a reply")).unwrap();
+    (r["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string(), r["result"]["isError"].as_bool().unwrap())
+}
+
+fn front_calls() -> Vec<(&'static str, Value)> {
+    vec![
+        ("click_at", json!({"app": "TextEdit", "x": 10, "y": 20})),
+        ("click_at", json!({"app": "TextEdit", "id": "0.0"})),
+        ("hover", json!({"app": "TextEdit", "x": 10, "y": 20})),
+        ("drag", json!({"app": "TextEdit", "x": 1, "y": 2, "to_x": 30, "to_y": 40})),
+        ("scroll", json!({"app": "TextEdit", "x": 5, "y": 5, "dy": 3})),
+        ("scroll", json!({"app": "TextEdit", "x": 5, "y": 5, "dy": 40, "unit": "pixels"})),
+        ("press_key", json!({"app": "TextEdit", "key": "cmd+s"})),
+    ]
+}
+
+#[test]
+fn under_block_a_pointer_action_or_a_cmd_chord_on_an_app_behind_is_refused_and_nothing_is_sent() {
+    for rule in [None, Some(deskhand_core::ForegroundRule::Block)] {
+        for (name, args) in front_calls() {
+            let mut b = behind(rule);
+            let (t, e) = call(&mut b, name, args.clone());
+            assert!(e && t.starts_with("error: foreground_required:"), "{name} {args}: {t}");
+            assert!(!t.contains("--foreground"), "block says nothing new: {t}");
+            if name != "press_key" { assert!(t.contains("activate_app"), "{name}: {t}"); }
+            assert!(b.0.platform.sent.borrow().is_empty(), "{name} {args}: nothing went out");
+            assert_eq!(b.0.platform.frontmost().as_deref(), Some("Terminal"));
+        }
+    }
+}
+
+#[test]
+fn under_allow_the_result_says_the_app_was_brought_forward_and_the_front_handed_back() {
+    for (name, args) in front_calls() {
+        let mut b = behind(Some(deskhand_core::ForegroundRule::Allow));
+        let (t, e) = call(&mut b, name, args.clone());
+        assert!(!e, "{name} {args}: {t}");
+        assert!(t.contains("[foreground: brought TextEdit forward for this action (--foreground allow); the front was handed back to Terminal]"), "{name}: {t}");
+        assert_eq!(b.0.platform.frontmost().as_deref(), Some("Terminal"));
+        let (t, e) = call(&mut b, name, { let mut a = args.clone(); a["dry_run"] = json!(true); a });
+        assert!(!e && t.contains("would bring TextEdit forward (--foreground allow)"), "{name} dry run: {t}");
+    }
+}

@@ -96,6 +96,8 @@ pub struct Facts {
     pub heal: Heal,
     /// The backend's answer to `Platform::foreground` for this action.
     pub foreground: Foreground,
+    /// What `--foreground` says to do when the app is not in front (`Block`: refuse, as before the rule existed).
+    pub rule: crate::ForegroundRule,
 }
 
 /// Whether an action needs its app in front, and if so whether it is.
@@ -247,12 +249,25 @@ fn plan_pointer(app: &str, tree: &Node, action: &Action, p: &crate::Pointer, f: 
     let mut plan = Plan::would(app, action, format!("{}{anchors}; the effect cannot be read back in general", p.describe()));
     match f.foreground {
         Foreground::NotNeeded => {}
-        Foreground::NotInFront => return Plan::refused(app, action, ErrorCode::ForegroundRequired, format!("pointer actions require {app_s} in front"))
+        Foreground::NotInFront if f.rule == crate::ForegroundRule::Block => return Plan::refused(app, action, ErrorCode::ForegroundRequired, format!("pointer actions require {app_s} in front"))
             .with_note("activate_app would bring it forward (that interrupts the person)"),
+        Foreground::NotInFront => plan = bring_forward(plan, &app_s, f.rule),
         Foreground::InFront => plan = plan.with_note(format!("{app_s} is in front")),
         Foreground::Unknown => plan = plan.doubtful(format!("pointer actions need {app_s} in front, and a dry run cannot tell whether it is")),
     }
     plan.with_note("held back, with nothing sent, while the person is using the keyboard or mouse")
+}
+
+/// An app that is not in front, under `--foreground allow` or `ask`: the plan says it would be brought forward for this one
+/// action and the front handed back, and under `ask` that a person must approve that first.
+fn bring_forward(p: Plan, app_s: &str, rule: crate::ForegroundRule) -> Plan {
+    let mut p = p.with_note(format!("{app_s} is not in front: would bring {app_s} forward (--foreground {rule}) for this one action, then hand the front back to the app in front now; nothing is brought forward while the person is using the keyboard or mouse"));
+    if rule == crate::ForegroundRule::Ask {
+        p.verdict = Verdict::WouldAsk;
+        p.code = Some(ErrorCode::ApprovalRequired.as_str().into());
+        p = p.with_note("a person must approve bringing it forward first (approval_required); one approval is good for one use");
+    }
+    p
 }
 
 fn plan_untargeted(raw_app: &str, action: &Action, f: &Facts) -> Plan {
@@ -272,7 +287,8 @@ fn plan_untargeted(raw_app: &str, action: &Action, f: &Facts) -> Plan {
             let mut p = Plan::would(app, action, format!("press {spec} in {app_name}; the effect cannot be read back in general"));
             match f.foreground {
                 Foreground::NotNeeded => {}
-                Foreground::NotInFront => return Plan::refused(app, action, ErrorCode::ForegroundRequired, format!("{spec} is handled by the front app's menu bar and {app_name} is not in front")).with_note("activate_app would bring it forward (that interrupts the person)"),
+                Foreground::NotInFront if f.rule == crate::ForegroundRule::Block => return Plan::refused(app, action, ErrorCode::ForegroundRequired, format!("{spec} is handled by the front app's menu bar and {app_name} is not in front")).with_note("activate_app would bring it forward (that interrupts the person)"),
+                Foreground::NotInFront => p = bring_forward(p, app_name, f.rule),
                 Foreground::InFront => p = p.with_note(format!("{app_name} is in front, which {spec} needs")),
                 Foreground::Unknown => p = p.doubtful(format!("{spec} needs {app_name} in front, and a dry run cannot tell whether it is")),
             }
@@ -342,7 +358,7 @@ mod tests {
         t.assign_ids();
         t
     }
-    fn facts() -> Facts { Facts { self_heal: false, heal: Heal::Unchecked, foreground: Foreground::NotNeeded } }
+    fn facts() -> Facts { Facts { self_heal: false, heal: Heal::Unchecked, foreground: Foreground::NotNeeded, rule: crate::ForegroundRule::Block } }
     fn click(id: &str) -> Action { Action::Click(ElementId(id.into())) }
     fn set(id: &str, t: &str) -> Action { Action::SetValue(ElementId(id.into()), t.into()) }
     fn perform(id: &str, v: Verb) -> Action { Action::Perform(ElementId(id.into()), v) }

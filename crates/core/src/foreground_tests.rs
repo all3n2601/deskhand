@@ -1,0 +1,219 @@
+//! The foreground rule (`--foreground block|ask|allow`): what happens to a pointer action or a `cmd` chord aimed at an
+//! app that is not in front. The fake refuses those the way the macOS backend does (`enforce_front`), and logs every
+//! action that went out (`sent`), so the order of bring-forward, act and hand-back is visible.
+use crate::*;
+
+const APP: &str = "TextEdit";
+
+/// A fake whose front app is Terminal and which refuses, like macOS, a pointer action or a `cmd` chord while
+/// TextEdit is not in front.
+fn fake() -> FakePlatform {
+    let mut p = FakePlatform::new(APP);
+    p.enforce_front = true;
+    p
+}
+
+fn engine(rule: ForegroundRule) -> Engine<FakePlatform> { Engine::new(fake(), Policy::deny(vec![])).with_foreground(rule) }
+
+fn pt(x: i32, y: i32) -> Spot { Spot::Point { x, y } }
+fn click_at(x: i32, y: i32) -> Action { Action::Pointer(Pointer::Click { at: pt(x, y), button: Button::Left, count: 1 }) }
+
+/// Every pointer tool, aimed by point and by id, and a `cmd` chord.
+fn front_actions() -> Vec<Action> {
+    vec![
+        click_at(10, 20),
+        Action::Pointer(Pointer::Click { at: Spot::Element(ElementId("0.0".into())), button: Button::Left, count: 1 }),
+        Action::Pointer(Pointer::Hover { at: pt(10, 20) }),
+        Action::Pointer(Pointer::Drag { from: pt(1, 2), to: pt(30, 40) }),
+        Action::Pointer(Pointer::Scroll { at: pt(5, 5), dx: 0, dy: 3, unit: ScrollUnit::Lines }),
+        Action::Pointer(Pointer::Scroll { at: pt(5, 5), dx: 0, dy: 40, unit: ScrollUnit::Pixels }),
+        Action::Key("cmd+s".into()),
+    ]
+}
+
+fn sent(e: &Engine<FakePlatform>) -> Vec<String> { e.platform.sent.borrow().clone() }
+fn front(e: &Engine<FakePlatform>) -> Option<String> { e.platform.frontmost() }
+
+#[test]
+fn block_is_the_default_and_refuses_with_foreground_required() {
+    for a in front_actions() {
+        for mut e in [Engine::new(fake(), Policy::deny(vec![])), engine(ForegroundRule::Block)] {
+            assert_eq!(e.act(APP, &a).unwrap_err(), ErrorCode::ForegroundRequired, "{a:?}");
+            assert!(sent(&e).is_empty(), "nothing went out for {a:?}: {:?}", sent(&e));
+            assert_eq!(front(&e).as_deref(), Some("Terminal"), "nothing was brought forward");
+            assert!(e.take_brought_forward().is_empty());
+        }
+    }
+}
+
+#[test]
+fn allow_brings_the_app_forward_acts_and_hands_the_front_back() {
+    for a in front_actions() {
+        let mut e = engine(ForegroundRule::Allow);
+        let o = e.act(APP, &a).unwrap_or_else(|c| panic!("{a:?}: {c}"));
+        assert_eq!(sent(&e), vec!["activate TextEdit".to_string(), crate::hub::describe(&a), "activate Terminal".to_string()], "{a:?}");
+        assert_eq!(front(&e).as_deref(), Some("Terminal"), "the front was handed back");
+        assert!(o.summary.contains("brought TextEdit forward for this action (--foreground allow)"), "{}", o.summary);
+        assert!(o.summary.contains("the front was handed back to Terminal"), "{}", o.summary);
+        assert!(!o.focus_stolen, "bringing it forward on purpose is not a steal");
+        assert_eq!(e.metrics.focus_steals, 0);
+        // the audit log hears about it as its own line
+        let b = e.take_brought_forward();
+        assert_eq!(b.len(), 1);
+        assert_eq!((b[0].app.as_str(), b[0].result.as_str()), (APP, "ok"));
+        assert!(b[0].detail.contains(&crate::hub::describe(&a)) && b[0].detail.contains("Terminal"), "{}", b[0].detail);
+    }
+}
+
+#[test]
+fn allow_hands_the_front_back_even_when_the_action_fails() {
+    let mut e = engine(ForegroundRule::Allow);
+    let gone = Action::Pointer(Pointer::Click { at: Spot::Element(ElementId("9.9".into())), button: Button::Left, count: 1 });
+    assert_eq!(e.act(APP, &gone).unwrap_err(), ErrorCode::NotFound);
+    assert_eq!(sent(&e), vec!["activate TextEdit", "activate Terminal"]);
+    assert_eq!(front(&e).as_deref(), Some("Terminal"));
+    let d = e.take_detail().unwrap_or_default();
+    assert!(d.contains("handed back to Terminal"), "{d}");
+}
+
+#[test]
+fn allow_does_not_activate_when_the_person_used_the_input() {
+    let mut e = engine(ForegroundRule::Allow);
+    e.platform.user_busy.set(true);
+    for a in front_actions() {
+        assert_eq!(e.act(APP, &a).unwrap_err(), ErrorCode::UserActive, "{a:?}");
+    }
+    assert!(sent(&e).is_empty(), "nothing activated, nothing sent: {:?}", sent(&e));
+    assert_eq!(front(&e).as_deref(), Some("Terminal"));
+    assert!(e.take_detail().unwrap_or_default().contains("not brought forward"));
+}
+
+#[test]
+fn allow_never_overrides_the_stop_the_budget_or_the_risky_gate() {
+    // the stop key
+    let mut e = engine(ForegroundRule::Allow);
+    e.stop();
+    assert_eq!(e.act(APP, &click_at(10, 20)).unwrap_err(), ErrorCode::Stopped);
+    assert!(sent(&e).is_empty());
+    // a budget
+    let clock = ManualClock::new(1_000_000);
+    let mut e = engine(ForegroundRule::Allow).with_clock(Box::new(clock)).with_budgets(Budgets { actions_per_minute: Some(1), ..Budgets::default() });
+    e.act(APP, &click_at(10, 20)).unwrap();
+    let before = sent(&e);
+    assert_eq!(e.act(APP, &click_at(10, 20)).unwrap_err(), ErrorCode::RateLimited);
+    assert_eq!(sent(&e), before, "the second call brought nothing forward");
+    assert_eq!(front(&e).as_deref(), Some("Terminal"));
+    // the risky gate
+    let mut delete = Node::new("", "AXButton").with_title("Delete");
+    delete.bounds = Some(Bounds::new(0, 0, 50, 20));
+    let mut win = Node::new("", "AXWindow").with_children(vec![delete]);
+    win.bounds = Some(Bounds::new(0, 0, 400, 300));
+    let mut t = Node::new("", "AXApplication").with_children(vec![win]);
+    t.assign_ids();
+    let mut p = FakePlatform::with_tree(APP, t);
+    p.enforce_front = true;
+    let mut e = Engine::new(p, Policy::deny(vec![])).with_foreground(ForegroundRule::Allow).with_risky(RiskyMode::Deny);
+    let press = Action::Pointer(Pointer::Click { at: Spot::Element(ElementId("0.0".into())), button: Button::Left, count: 1 });
+    e.tree(APP).unwrap();
+    assert_eq!(e.act(APP, &press).unwrap_err(), ErrorCode::RiskyBlocked);
+    assert_eq!(e.act(APP, &click_at(10, 10)).unwrap_err(), ErrorCode::RiskyBlocked);
+    assert!(sent(&e).is_empty());
+    assert_eq!(front(&e).as_deref(), Some("Terminal"));
+}
+
+#[test]
+fn the_allow_and_deny_lists_still_apply_first() {
+    let mut e = Engine::new(fake(), Policy::deny(vec![APP.into()])).with_foreground(ForegroundRule::Allow);
+    assert_eq!(e.act(APP, &click_at(10, 20)).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(sent(&e).is_empty());
+}
+
+#[test]
+fn a_window_covering_the_point_after_activation_is_still_refused() {
+    let mut e = engine(ForegroundRule::Allow);
+    e.platform.covered = true;
+    assert_eq!(e.act(APP, &click_at(10, 20)).unwrap_err(), ErrorCode::ForegroundRequired);
+    assert_eq!(sent(&e), vec!["activate TextEdit", "activate Terminal"], "brought forward, nothing sent, handed back");
+    assert_eq!(front(&e).as_deref(), Some("Terminal"));
+    let d = e.take_detail().unwrap_or_default();
+    assert!(d.contains("still refused") && d.contains("handed back to Terminal"), "{d}");
+}
+
+#[test]
+fn ask_answers_approval_required_first_then_acts_once_approved_and_not_twice() {
+    let clock = ManualClock::new(1_000_000);
+    let mut e = engine(ForegroundRule::Ask).with_clock(Box::new(clock)).with_approver(true);
+    let a = click_at(10, 20);
+    assert_eq!(e.act(APP, &a).unwrap_err(), ErrorCode::ApprovalRequired);
+    assert!(sent(&e).is_empty(), "nothing before a person approves");
+    let n = e.take_approval_notice().expect("a notice");
+    assert!(n.summary.contains("TextEdit") && n.summary.contains("click") && n.summary.contains("Terminal"), "names the app, the action and the app in front: {}", n.summary);
+    e.decide_approval(&n.id, true, "approver-1").unwrap();
+    let o = e.act(APP, &a).unwrap();
+    assert!(o.summary.contains("(--foreground ask)"), "{}", o.summary);
+    assert_eq!(sent(&e), vec!["activate TextEdit".to_string(), crate::hub::describe(&a), "activate Terminal".to_string()]);
+    // one approval, one use
+    assert_eq!(e.act(APP, &a).unwrap_err(), ErrorCode::ApprovalRequired);
+    assert_eq!(sent(&e).len(), 3);
+    // nobody to approve: refused, nothing brought forward
+    let mut e = engine(ForegroundRule::Ask);
+    assert_eq!(e.act(APP, &a).unwrap_err(), ErrorCode::ApprovalDenied);
+    assert!(sent(&e).is_empty());
+}
+
+#[test]
+fn dry_run_says_it_would_bring_the_app_forward_and_does_nothing() {
+    for a in front_actions() {
+        let mut e = engine(ForegroundRule::Allow);
+        let p = e.plan(APP, &a).unwrap();
+        assert_eq!(p.verdict, PlanVerdict::Would, "{a:?}: {p:?}");
+        assert!(p.notes.iter().any(|n| n.contains("would bring TextEdit forward (--foreground allow)")), "{a:?}: {:?}", p.notes);
+        let mut e = engine(ForegroundRule::Ask);
+        let p = e.plan(APP, &a).unwrap();
+        assert_eq!((p.verdict, p.code.as_deref()), (PlanVerdict::WouldAsk, Some("approval_required")), "{a:?}: {p:?}");
+        assert!(p.notes.iter().any(|n| n.contains("would bring TextEdit forward (--foreground ask)")), "{a:?}: {:?}", p.notes);
+        let mut e = engine(ForegroundRule::Block);
+        assert_eq!(e.plan(APP, &a).unwrap().code.as_deref(), Some("foreground_required"));
+        assert!(sent(&e).is_empty());
+        assert_eq!(front(&e).as_deref(), Some("Terminal"));
+    }
+}
+
+#[test]
+fn an_app_already_in_front_is_acted_on_with_no_activation_under_every_rule() {
+    for rule in [ForegroundRule::Block, ForegroundRule::Ask, ForegroundRule::Allow] {
+        for a in front_actions() {
+            let mut e = engine(rule);
+            e.platform.set_frontmost(APP);
+            let o = e.act(APP, &a).unwrap_or_else(|c| panic!("{rule:?} {a:?}: {c}"));
+            assert_eq!(sent(&e), vec![crate::hub::describe(&a)], "{rule:?}");
+            assert!(!o.summary.contains("foreground"), "{}", o.summary);
+            assert!(e.take_brought_forward().is_empty());
+        }
+    }
+}
+
+#[test]
+fn an_accessibility_action_never_activates_under_allow() {
+    let mut e = engine(ForegroundRule::Allow);
+    for a in [Action::Click(ElementId("0.0".into())), Action::SetValue(ElementId("0.1".into()), "x".into()), Action::Key("Return".into()), Action::TypeText("y".into())] {
+        e.act(APP, &a).unwrap_or_else(|c| panic!("{a:?}: {c}"));
+    }
+    assert!(!sent(&e).iter().any(|s| s.starts_with("activate")), "{:?}", sent(&e));
+    assert_eq!(front(&e).as_deref(), Some("Terminal"));
+}
+
+#[test]
+fn the_hub_writes_the_bring_forward_as_its_own_audit_line() {
+    let log = MemoryLog::new();
+    let mut h = Hub::new(engine(ForegroundRule::Allow), Box::new(ManualClock::new(1_000_000)), Box::new(log.clone()));
+    let s = h.open_session("a", Policy::deny(vec![])).unwrap();
+    h.lease(&s, APP, None).unwrap();
+    h.act(&s, APP, &click_at(10, 20)).unwrap();
+    let r = log.records();
+    let fg: Vec<_> = r.iter().filter(|x| x.event == "foreground.bring").collect();
+    assert_eq!(fg.len(), 1, "{r:?}");
+    assert_eq!((fg[0].app.as_deref(), fg[0].result.as_str(), fg[0].session.as_str()), (Some(APP), "ok", s.as_str()));
+    let act = r.iter().position(|x| x.event == "act").expect("the act's own line");
+    assert!(r.iter().position(|x| x.event == "foreground.bring").unwrap() < act, "before the act's own line");
+}

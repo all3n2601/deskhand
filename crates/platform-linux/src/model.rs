@@ -519,6 +519,8 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
         Ok(names)
     }
 
+    fn user_idle_secs(&self) -> Option<f64> { self.a11y.idle_secs() }
+
     /// The app that owns the window the toolkit calls active. Needs a window manager (or compositor)
     /// that gives windows focus; without one no window is active and this is `None`.
     fn frontmost(&self) -> Option<String> {

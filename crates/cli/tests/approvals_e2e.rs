@@ -325,3 +325,35 @@ fn auth_mode_decides_like_the_prompt_and_hides_the_authentication_processes_from
     let o = bin().args(["mcp", "--fake", "--approver", "auth"]).output().unwrap();
     assert_eq!(o.status.code(), Some(2));
 }
+
+#[test]
+fn foreground_ask_holds_a_click_on_an_app_behind_until_the_person_approves_and_the_log_has_the_bring_forward() {
+    // the fake daemon's front app is Terminal, so a pointer action on TextEdit needs it brought forward
+    let d = Daemon::start(&["--foreground", "ask"]);
+    let mut keep = d.watcher("20");
+    let mut agent = d.agent();
+    let click = Action::Pointer(deskhand_core::Pointer::Click { at: deskhand_core::Spot::Point { x: 10, y: 20 }, button: deskhand_core::Button::Left, count: 1 });
+    assert_eq!(act_when_asked(&mut agent, &click), ErrorCode::ApprovalRequired);
+    let notice = agent.approval_notice().unwrap();
+    assert!(notice.summary.contains("TextEdit") && notice.summary.contains("Terminal") && notice.summary.contains("click"), "{notice:?}");
+    let (ok, _, err) = d.cli(&["approvals", "approve", &notice.id, "--yes"]);
+    assert!(ok, "{err}");
+    let o = agent.act("TextEdit", &click).unwrap();
+    assert!(o.summary.contains("[foreground: brought TextEdit forward for this action (--foreground ask); the front was handed back to Terminal]"), "{}", o.summary);
+    assert_eq!(agent.act("TextEdit", &click).unwrap_err(), ErrorCode::ApprovalRequired, "one approval, one use");
+    drop(agent);
+    let _ = keep.kill();
+    let _ = keep.wait();
+    let t0 = Instant::now();
+    let log = loop {
+        let raw = std::fs::read_to_string(&d.audit).unwrap_or_default();
+        if raw.contains("session.close") { break raw; }
+        assert!(t0.elapsed() < Duration::from_secs(5), "{raw}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let line = log.lines().find(|l| l.contains("\"event\":\"foreground.bring\"")).unwrap_or_else(|| panic!("{log}"));
+    assert!(line.contains("\"result\":\"ok\"") && line.contains("Terminal"), "{line}");
+    // and a client cannot set the daemon's rule
+    let o = bin().args(["mcp", "--foreground", "allow", "--socket"]).arg(&d.sock).output().unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("daemon"), "{}", String::from_utf8_lossy(&o.stderr));
+}
