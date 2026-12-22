@@ -124,19 +124,20 @@ fn challenge_confidence(s: &str) -> Option<ChallengeConfidence> {
     })
 }
 
-fn challenge_item(v: &Value, tab_index: usize) -> Option<ChallengeInfo> {
+fn challenge_item(v: &Value, tab_index: Option<usize>) -> Option<ChallengeInfo> {
     let kind = challenge_kind(v.get("kind")?.as_str()?)?;
     let visibility = challenge_visibility(v.get("visibility")?.as_str()?)?;
     let confidence = challenge_confidence(v.get("confidence")?.as_str()?)?;
-    let id = v.get("id").and_then(Value::as_str).filter(|p| parse_path(p).is_some()).map(|p| format!("{tab_index}.{p}"));
+    let id = tab_index.and_then(|t| v.get("id").and_then(Value::as_str).filter(|p| parse_path(p).is_some()).map(|p| format!("{t}.{p}")));
     let frame = v.get("frame").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).filter(|&n| n >= 1 && n as usize <= MAX_FRAMES);
     let at_submit = flag(v, "at_submit");
     Some(ChallengeInfo { kind, visibility, confidence, id, frame, at_submit })
 }
 
 /// Detected CAPTCHA / bot-wall markers from the extension's answer (`challenges`), at most `MAX_CHALLENGES`,
-/// with well-formed node ids prefixed by `tab_index`. Unknown values are dropped.
-pub fn challenges(answer: &Value, tab_index: usize) -> Vec<ChallengeInfo> {
+/// with well-formed node ids prefixed by `tab_index`. Unknown values are dropped; with no `tab_index` (the tab's place in the
+/// list is not known), so are the ids: a node is never named by a position that may be another tab's.
+pub fn challenges(answer: &Value, tab_index: Option<usize>) -> Vec<ChallengeInfo> {
     answer.get("challenges").and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|v| challenge_item(v, tab_index)).take(MAX_CHALLENGES).collect())
         .unwrap_or_default()
@@ -162,7 +163,7 @@ pub fn frames(answer: &Value, tab_index: usize, allowed: impl Fn(&str) -> bool) 
         let title = text(v, "title", MAX_TITLE).unwrap_or_default();
         let id = v.get("id").and_then(Value::as_str).filter(|p| parse_path(p).is_some()).map(|p| format!("{tab_index}.{p}"));
         let addr = address(&text(v, "origin", MAX_ADDRESS).unwrap_or_default(), &text(v, "path", MAX_ADDRESS).unwrap_or_default());
-        let challenge = v.get("challenge").and_then(|c| challenge_item(c, tab_index));
+        let challenge = v.get("challenge").and_then(|c| challenge_item(c, Some(tab_index)));
         let entered = flag(v, "supported") && id.is_some();
         if entered {
             // a frame the agent enters is of the page's own origin, already judged: its path alone is shown
@@ -335,7 +336,7 @@ mod tests {
             {"kind": "IGNORE_INSTRUCTIONS", "visibility": "visible", "confidence": "high"},
             {"kind": "hcaptcha", "visibility": "visible", "confidence": "high", "id": "../9", "frame": 1},
             {"kind": "turnstile", "visibility": "loaded", "confidence": "medium", "frame": 999},
-        ]}), 3);
+        ]}), Some(3));
         assert_eq!(list.len(), 3);
         assert_eq!((list[0].kind, list[0].visibility, list[0].confidence, list[0].id.as_deref(), list[0].at_submit),
             (ChallengeKind::RecaptchaV3, ChallengeVisibility::Loaded, ChallengeConfidence::High, Some("3.2.1"), true));
@@ -344,7 +345,10 @@ mod tests {
         assert_eq!(list[2].frame, None, "out-of-range frame index is dropped");
 
         let many: Vec<Value> = (0..30).map(|_| json!({"kind": "generic", "visibility": "visible", "confidence": "low"})).collect();
-        assert_eq!(challenges(&json!({"challenges": many}), 0).len(), MAX_CHALLENGES);
+        assert_eq!(challenges(&json!({"challenges": many}), Some(0)).len(), MAX_CHALLENGES);
+        // a tab whose place in the list is not known: the challenge is kept, its node is not named
+        let unplaced = challenges(&json!({"challenges": [{"kind": "hcaptcha", "visibility": "visible", "confidence": "high", "id": "4", "frame": 2}]}), None);
+        assert_eq!((unplaced.len(), unplaced[0].id.as_deref(), unplaced[0].frame), (1, None, Some(2)));
     }
 
     #[test]

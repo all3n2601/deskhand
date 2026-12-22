@@ -1894,6 +1894,21 @@ fn form_snapshot_and_read_surface_detected_challenges_with_tab_positions_and_gui
 }
 
 #[test]
+fn a_read_numbers_a_challenge_by_the_tab_list_as_it_is_now_not_a_stale_one() {
+    let s = setup("captcha-stale", allow(&["a.test"]));
+    // the page is read (the tab list is cached with mine first), then the person opens a tab in front of it: the cache is stale
+    s.p.tree("Chrome").unwrap();
+    s.br.tabs.lock().unwrap().insert(0, FakeTab { id: 7, title: "New".into(), url: "https://b.test/new".into(), active: false });
+    *s.br.text_reply.lock().unwrap() = Some(json!({
+        "text": "# Apply",
+        "challenges": [{"kind": "turnstile", "visibility": "visible", "confidence": "high", "id": "2"}],
+    }));
+    let out = read(&s.p, 0, None, None, false).unwrap();
+    assert!(out.contains("node 1.2"), "mine is now second in the list: {out}");
+    assert!(!out.contains("node 0.2"), "never the new tab's position: {out}");
+}
+
+#[test]
 fn frames_surface_challenge_frames_without_exposing_forbidden_frame_origins() {
     let s = setup("captcha-frames", allow(&["a.test"]));
     *s.br.frames_reply.lock().unwrap() = Some(json!({

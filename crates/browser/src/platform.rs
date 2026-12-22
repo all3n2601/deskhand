@@ -734,7 +734,7 @@ fn form_snapshot(conn: &Conn, session: &str) -> Result<CapResult, ErrorCode> {
     if !conn.sites().allows_url(&url) { return Err(ErrorCode::PolicyBlocked); }
     let (fields, cut) = forms::fields(&r, index);
     let frames = r.get("frames").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
-    let challenges = forms::challenges(&r, index);
+    let challenges = forms::challenges(&r, Some(index));
     Ok(CapResult::Form { title: pagetext::clean(&str_of(&r, "title")), url: snippet(&pagetext::clean(&url), 300), fields, truncated: cut, frames, entered: forms::frame_ids(&r, index), challenges })
 }
 
@@ -810,9 +810,11 @@ fn read_text(conn: &Conn, session: &str, offset: usize, max_chars: Option<usize>
         out.push_str("the page is longer than the extension reads (a very long page, or text nested very deep): what follows is not all of it\n");
     }
     if r.get("challenges").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
-        let index = conn.known_tabs().iter().position(|x| x.tab == t.tab)
-            .or_else(|| conn.tabs().ok().and_then(|ts| ts.iter().position(|x| x.tab == t.tab)))
-            .unwrap_or(0);
+        // node ids are positions in the tab list as it is now, as `form_snapshot` numbers them: a cached list may be stale and
+        // name another tab's node. A tab no longer in the list keeps its challenges, without ids.
+        let tabs = conn.tabs()?;
+        conn.prune(&tabs);
+        let index = tabs.iter().position(|x| x.tab == t.tab);
         let challenges = forms::challenges(&r, index);
         out.push_str(&deskhand_core::format_challenges_block(&challenges, |id| id.to_string()));
     }
