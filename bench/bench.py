@@ -226,7 +226,6 @@ def main():
     a = ap.parse_args()
     servers = [
         ("deskhand-mcp", [a.theirs], {"COMPUTER_USE_BACKGROUND_ONLY": "1"}, "state"),
-        ("engine --legacy-names", [a.ours, "mcp", "--legacy-names", "--allow", "Finder,TextEdit"], {}, "state"),
         ("engine native", [a.ours, "mcp", "--allow", "Finder,TextEdit"], {}, "native"),
         ("engine native +self-heal", [a.ours, "mcp", "--self-heal", "--allow", "Finder,TextEdit"], {}, "native"),
     ]
