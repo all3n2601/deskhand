@@ -366,6 +366,9 @@ pub fn find_works_over_the_tree(b: &dyn Backend) -> Check {
     ensure!(hits.iter().any(|(n, _)| n.title == "Save"), "a role search finds the buttons");
     let (hits, extra) = t.search(None, Some("AXStaticText"), 1);
     ensure_eq!((hits.len(), extra >= 1), (1, true), "the limit is honoured and the rest counted");
+    let (hits, _) = t.search(Some("save"), Some("button"), 10);
+    ensure!(hits.iter().any(|(n, _)| n.title == "Save"), "a lowercase short role search finds Save");
+    ensure!(t.suggest("Svae", Some("button"), 3).iter().any(|s| s == "Save"), "a near-miss suggests Save");
     Ok(())
 }
 

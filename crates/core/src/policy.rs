@@ -57,6 +57,15 @@ impl ForegroundRule {
     }
 }
 
+impl ForegroundRule {
+    /// Whether an error's detail is the engine's account of a bring-forward (`--foreground allow` or `ask`) that did not get the
+    /// action sent: every such detail names the rule as `(--foreground allow)` or `(--foreground ask)`. A tool's hint for
+    /// `foreground_required` then says that, instead of the `block` hint (call activate_app).
+    pub fn is_bring_forward_detail(detail: &str) -> bool {
+        detail.contains("(--foreground allow)") || detail.contains("(--foreground ask)")
+    }
+}
+
 impl std::fmt::Display for ForegroundRule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.as_str()) }
 }
@@ -442,6 +451,8 @@ mod tests {
         assert_eq!(ForegroundRule::Block.stricter(ForegroundRule::Allow), ForegroundRule::Block);
         for r in [ForegroundRule::Block, ForegroundRule::Ask, ForegroundRule::Allow] { assert_eq!(ForegroundRule::parse(r.as_str()), Some(r)); }
         assert_eq!(ForegroundRule::parse("on"), None);
+        assert!(ForegroundRule::is_bring_forward_detail("TextEdit could not be brought forward (--foreground allow): verify_failed"));
+        assert!(!ForegroundRule::is_bring_forward_detail("pointer actions require TextEdit in front"));
     }
 
     #[test]

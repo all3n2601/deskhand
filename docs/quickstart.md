@@ -63,8 +63,8 @@ Or in any client's JSON config (Claude Desktop, Cursor and others use this shape
 | `--deny a,b` | never these apps; wins over `--allow` |
 | `--clipboard read\|write\|both` | lets the agent use the clipboard (`clipboard_read`, `clipboard_write`). **Off by default**, because the clipboard often holds passwords and private text |
 | `--daemon` | use a running `deskhand daemon` instead: sessions, leases and an append-only audit log |
-| `--legacy-names` | speak `deskhand-mcp`'s tool names ([migrating](migrating-from-deskhand-mcp.md)) |
-| `--compat` | speak `deskhand-mcp`'s tool names and shapes for all 56 of its tools, run through the engine ([migrating](migrating-from-deskhand-mcp.md)) |
+| `--foreground block\|ask\|allow` | what to do when a pointer action or `cmd` chord needs an app that is not in front: refuse (default), ask a person, or bring it forward for that one action and hand the front back ([focus.md](focus.md#foreground-actions-and-the-pointer)) |
+| `--no-indicator` | macOS: no activity pill and no pointer overlay |
 
 The policy is set by whoever starts deskhand, not by the model: the agent cannot change it, and a refused call says so.
 

@@ -9,16 +9,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// `$DESKHAND_SOCKET`, else `$XDG_RUNTIME_DIR/deskhand.sock`, else `<tmpdir>/deskhand.sock`.
-/// On macOS the tmpdir is private to the user; on shared `/tmp` prefer setting
-/// `DESKHAND_SOCKET`. On Windows the file is an `AF_UNIX` socket (at most 107
+/// `$DESKHAND_SOCKET`, else `deskhand.sock` in [`crate::default_runtime_dir`]: `$XDG_RUNTIME_DIR`, else
+/// (macOS) the user-private `$TMPDIR`, else a per-user `<tmp>/deskhand-<uid>/` that the daemon creates `0700` and
+/// every client verifies. On Windows the file is an `AF_UNIX` socket (at most 107
 /// bytes) whose ACL names only the current user.
 pub fn default_socket_path() -> PathBuf {
     if let Some(p) = std::env::var_os("DESKHAND_SOCKET") {
         return PathBuf::from(p);
     }
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    dir.join("deskhand.sock")
+    crate::default_runtime_dir().join("deskhand.sock")
 }
 
 /// Methods the daemon does not implement itself but an add-on does (plugins). `call` runs

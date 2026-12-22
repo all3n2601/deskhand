@@ -197,3 +197,16 @@ fn under_allow_the_result_says_the_app_was_brought_forward_and_the_front_handed_
         assert!(!e && t.contains("would bring TextEdit forward (--foreground allow)"), "{name} dry run: {t}");
     }
 }
+
+#[test]
+fn under_allow_a_refusal_after_the_bring_forward_does_not_send_the_model_to_activate_app() {
+    for (name, args) in front_calls() {
+        let mut b = behind(Some(deskhand_core::ForegroundRule::Allow));
+        b.0.platform.covered = true; // another app's window over every point
+        let (t, e) = call(&mut b, name, args.clone());
+        if name == "press_key" { assert!(!e, "a chord is not aimed at a point: {t}"); continue; }
+        assert!(e && t.starts_with("error: foreground_required: nothing was sent: deskhand was allowed to bring the app forward"), "{name}: {t}");
+        assert!(t.contains("activate_app and retrying will not get past that") && t.contains("Detail: TextEdit was brought forward for this action (--foreground allow)"), "{name}: {t}");
+        assert_eq!(b.0.platform.frontmost().as_deref(), Some("Terminal"), "handed back");
+    }
+}
