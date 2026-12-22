@@ -451,7 +451,7 @@ mod tests {
     use super::*;
 
     fn view(url: &str) -> Result<FormView, ToolResult> {
-        Ok(FormView { title: String::new(), url: url.into(), fields: vec![], truncated: false, frames: 0 })
+        Ok(FormView { title: String::new(), url: url.into(), fields: vec![], truncated: false, frames: 0, challenges: vec![] })
     }
 
     #[test]

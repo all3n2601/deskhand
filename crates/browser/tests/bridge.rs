@@ -194,7 +194,10 @@ fn a_closed_browser_stops_answering_and_pending_calls_fail_fast() {
         assert!(t0.elapsed() < Duration::from_secs(3), "disconnect was never noticed");
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(p.tree("Chrome").unwrap_err(), ErrorCode::NotFound);
+    // a browser that was attached a moment ago is most likely reconnecting: `unavailable`, not `not_found` (and not the desktop's window)
+    assert_eq!(p.tree("Chrome").unwrap_err(), ErrorCode::Unavailable);
+    // one that never attached is not there at all
+    assert_eq!(p.tree("Firefox").unwrap_err(), ErrorCode::NotFound);
 }
 
 #[test]

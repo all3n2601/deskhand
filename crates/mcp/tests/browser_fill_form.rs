@@ -104,7 +104,7 @@ impl Platform for Browser {
         if matches!(op, BrowserOp::FormSnapshot) { s.reads += 1; }
         match op {
             BrowserOp::FormSnapshot if s.mute => Err(ErrorCode::Unavailable),
-            BrowserOp::FormSnapshot => Ok(CapResult::Form { title: "Apply".into(), url: s.url.clone(), fields: s.fields.clone(), truncated: false, frames: 0, entered: vec![] }),
+            BrowserOp::FormSnapshot => Ok(CapResult::Form { title: "Apply".into(), url: s.url.clone(), fields: s.fields.clone(), truncated: false, frames: 0, entered: vec![], challenges: vec![] }),
             _ => Err(ErrorCode::Unsupported),
         }
     }

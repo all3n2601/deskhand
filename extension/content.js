@@ -97,16 +97,28 @@
     return f ? f(el) : null;
   }
 
+  function visibleText(el) {
+    if (el.nodeType === Node.TEXT_NODE) return el.nodeValue || "";
+    if (el.nodeType !== Node.ELEMENT_NODE || SKIP.has(el.tagName.toUpperCase()) || isHidden(el)) return "";
+    let out = "";
+    for (const c of el.childNodes) out += visibleText(c);
+    return out;
+  }
+
+  // A hidden label element still names its field (accessible-name spec), but hidden words
+  // inside a shown label must not leak into the name.
+  const refText = (r) => isHidden(r) ? r.textContent : visibleText(r);
+
   function nameOf(el) {
     const label = el.getAttribute("aria-label");
     if (clean(label)) return cut(clean(label));
     const by = el.getAttribute("aria-labelledby");
     if (by) {
-      const t = by.split(/\s+/).map((id) => el.ownerDocument.getElementById(id)?.textContent ?? "").join(" ");
+      const t = by.split(/\s+/).map((id) => { const r = el.ownerDocument.getElementById(id); return r ? refText(r) : ""; }).join(" ");
       if (clean(t)) return cut(clean(t));
     }
     if (el.labels && el.labels.length) {
-      const t = [...el.labels].map((l) => l.textContent).join(" ");
+      const t = [...el.labels].map(refText).join(" ");
       if (clean(t)) return cut(clean(t));
     }
     const alt = el.getAttribute("alt");
@@ -115,7 +127,10 @@
       return cut(clean(el.value));
     }
     const isTextRole = ["BUTTON", "A", "H1", "H2", "H3", "H4", "H5", "H6", "LABEL"].includes(el.tagName) || el.hasAttribute("role");
-    if (isTextRole && clean(el.textContent)) return cut(clean(el.textContent));
+    if (isTextRole) {
+      const txt = clean(visibleText(el));
+      if (txt) return cut(txt);
+    }
     const title = el.getAttribute("title");
     if (clean(title)) return cut(clean(title));
     const ph = el.getAttribute("placeholder");
@@ -253,12 +268,7 @@
     snapshot(); // so that the ids are the ones a read of the page gives right now
     const out = [];
     let more = false;
-    // the page's frames, and the frames inside the ones that were entered (listed, never entered)
-    const all = [...document.querySelectorAll("iframe,frame")];
-    for (const el of [...all]) {
-      const doc = frameState(el).doc;
-      if (doc && ids.get(el) !== undefined) all.push(...doc.querySelectorAll("iframe,frame"));
-    }
+    const all = allFrames();
     for (const el of all) {
       if (out.length >= MAX_FRAMES) { more = true; break; }
       const f = { title: cut(clean(el.getAttribute("title")) || clean(el.getAttribute("name"))) };
@@ -271,6 +281,8 @@
         f.title = cut(clean(st.doc.title)) || f.title;
         f.origin = location.origin;
         f.path = el.hasAttribute("srcdoc") ? "(srcdoc)" : st.doc.location.protocol === "about:" ? "about:blank" : st.doc.location.pathname;
+        const ch = detectDocChallenges(st.doc, out.length + 1, id);
+        if (ch.length > 0) f.challenge = ch[0];
       } else {
         f.supported = false;
         f.reason = st.reason;
@@ -278,6 +290,8 @@
           const u = new URL(el.src, location.href);
           if (u.protocol === "http:" || u.protocol === "https:") { f.origin = u.origin; f.path = u.pathname; }
         } catch (_) { /* no address */ }
+        const ch = classifyFrameUrl(el, document);
+        if (ch) f.challenge = { ...ch, frame: out.length + 1 };
       }
       out.push(f);
     }
@@ -851,7 +865,8 @@
     // the frames that were entered, by the id of their node: the fields below one are that frame's
     const entered = [];
     for (const [id, el] of elements) if (isFrame(el) && entered.length < MAX_FRAMES) entered.push(id);
-    return { title: document.title, url: location.href, fields, truncated, frames: frameCount(), entered };
+    const challenges = detectChallenges();
+    return { title: document.title, url: location.href, fields, truncated, frames: frameCount(), entered, challenges };
   }
 
   // ---- events -------------------------------------------------------------
@@ -1001,6 +1016,442 @@
     return { ok: out };
   }
 
+  // ---- CAPTCHA / bot-wall detection (R6.11, read-only: never solve or interact) ----
+  const MAX_CHALLENGES = 20;
+  const GENERIC_CHALLENGE_PROMPT = /^(please\s+)?(verify(\s+that)?\s+you\s+are(\s+a)?\s+human|prove\s+you\s+are(\s+a)?\s+human|i['’]?m\s+not\s+a\s+robot|i\s+am\s+not\s+a\s+robot|human\s+verification|are\s+you(\s+a)?\s+(robot|human)\??|security\s+check\s*[:!\-]|complete(\s+the)?\s+(security\s+check|captcha)|enter(\s+the)?\s+captcha(\s+code)?|press\s+(&|and)\s+hold\b|slide\s+to\s+verify|captcha(\s+(code|text|answer))?\s*[:*]?)$/i;
+  const CAPTCHA_LABEL_PROMPT = /^((enter|type|solve)\s+(the\s+)?captcha(\s+(code|text|answer))?|captcha(\s+(code|text|answer))?)$/i;
+  const PROSE_ANCESTOR = "article, blockquote, pre, code";
+  // A word every prompt above has one of (a loose net: "press" also catches "express"). Only the elements around a run of the
+  // page's text that has one are looked at; a page without any is not walked at all.
+  const GENERIC_WORD = /human|robot|captcha|security|press|slide/i;
+  const GENERIC_CANDIDATE = "h1, h2, h3, h4, h5, h6, label, button, [role='button'], [role='checkbox'], [role='dialog'], [role='alert'], p, div, span";
+
+  function allFrames() {
+    const all = [...document.querySelectorAll("iframe,frame")];
+    for (const el of [...all]) {
+      const doc = frameState(el).doc;
+      if (doc && ids.get(el) !== undefined) all.push(...doc.querySelectorAll("iframe,frame"));
+    }
+    return all;
+  }
+
+  // the element a node is inside: its parent, or for the top of an open shadow root the element that hosts it
+  const parentOf = (p) => p.parentElement ?? p.parentNode?.host ?? null;
+
+  // The document and the OPEN shadow roots in it, nested ones too. A closed root cannot be read from a page script and is not:
+  // a challenge inside one is not detected (unsupported). Only read: nothing is attached, opened or changed.
+  function openRoots(doc) {
+    const roots = [doc];
+    for (let i = 0; i < roots.length; i++) {
+      const w = doc.createTreeWalker(roots[i], NodeFilter.SHOW_ELEMENT);
+      for (let n = w.nextNode(); n; n = w.nextNode()) if (n.shadowRoot) roots.push(n.shadowRoot);
+    }
+    return roots;
+  }
+
+  function isHiddenDeep(el) {
+    for (let p = el; p && p.nodeType === Node.ELEMENT_NODE; p = parentOf(p)) {
+      if (isHidden(p)) return true;
+    }
+    return false;
+  }
+
+  function hasBox(el) {
+    try {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    } catch { return false; }
+  }
+
+  function parseHttpUrl(raw, doc) {
+    if (!raw || typeof raw !== "string") return null;
+    try {
+      const u = new URL(raw, (doc?.location?.href) || location.href);
+      return (u.protocol === "http:" || u.protocol === "https:") ? u : null;
+    } catch { return null; }
+  }
+
+  const hostIs = (host, domain) => host === domain || host.endsWith("." + domain);
+  const familyOf = (kind) => kind.startsWith("recaptcha") ? "recaptcha" : kind;
+
+  function nodeIdFor(el) {
+    for (let p = el; p && p !== p.ownerDocument?.body && p !== p.ownerDocument?.documentElement; p = parentOf(p)) {
+      const id = ids.get(p);
+      if (id !== undefined) return id;
+    }
+    const host = el?.ownerDocument && el.ownerDocument !== document ? el.ownerDocument.defaultView?.frameElement : null;
+    return host ? (ids.get(host) ?? null) : null;
+  }
+
+  function classifyFrameUrl(el, doc) {
+    const u = parseHttpUrl(el.getAttribute("src") || el.src, doc);
+    if (!u) return null;
+    const host = u.hostname.toLowerCase();
+    const path = u.pathname.toLowerCase();
+    if ((hostIs(host, "google.com") || hostIs(host, "recaptcha.net") || hostIs(host, "gstatic.com")) && path.includes("/recaptcha")) {
+      const size = (u.searchParams.get("size") || "").toLowerCase();
+      const inBadge = !!el.closest?.(".grecaptcha-badge");
+      if (size === "invisible" || inBadge || !!el.closest?.("[data-size='invisible']")) {
+        return { kind: inBadge ? "recaptcha_v3" : "recaptcha_v2", visibility: "loaded", confidence: "high" };
+      }
+      const vis = !isHiddenDeep(el) && hasBox(el) ? "visible" : "loaded";
+      return { kind: "recaptcha_v2", visibility: vis, confidence: "high" };
+    }
+    if (hostIs(host, "hcaptcha.com")) {
+      const size = (u.searchParams.get("size") || "").toLowerCase();
+      const vis = size !== "invisible" && !isHiddenDeep(el) && hasBox(el) ? "visible" : "loaded";
+      return { kind: "hcaptcha", visibility: vis, confidence: "high" };
+    }
+    if (host === "challenges.cloudflare.com" || host.endsWith(".challenges.cloudflare.com")) {
+      const isInterstitial = !!(doc?.querySelector?.("#challenge-form, #challenge-stage, .cf-browser-verification, form[action*='__cf_chl_']"));
+      const vis = !path.includes("invisible") && !isHiddenDeep(el) && hasBox(el) ? "visible" : "loaded";
+      return { kind: isInterstitial ? "cloudflare_interstitial" : "turnstile", visibility: vis, confidence: "high" };
+    }
+    if (hostIs(host, "arkoselabs.com") || hostIs(host, "funcaptcha.com")) {
+      const vis = !isHiddenDeep(el) && hasBox(el) ? "visible" : "loaded";
+      return { kind: "arkose", visibility: vis, confidence: "high" };
+    }
+    return null;
+  }
+
+  function classifyScript(el, doc) {
+    const u = parseHttpUrl(el.getAttribute("src") || el.src, doc);
+    if (!u) return null;
+    const host = u.hostname.toLowerCase();
+    const path = u.pathname.toLowerCase();
+    if ((hostIs(host, "google.com") || hostIs(host, "recaptcha.net") || hostIs(host, "gstatic.com")) && path.includes("/recaptcha")) {
+      const render = (u.searchParams.get("render") || "").trim();
+      const kind = (render && render.toLowerCase() !== "explicit") ? "recaptcha_v3" : "recaptcha";
+      return { kind, visibility: "loaded", confidence: "high" };
+    }
+    if (hostIs(host, "hcaptcha.com") && (path.includes("api.js") || path.includes("/1/"))) {
+      return { kind: "hcaptcha", visibility: "loaded", confidence: "high" };
+    }
+    if (host === "challenges.cloudflare.com" && path.includes("turnstile")) {
+      return { kind: "turnstile", visibility: "loaded", confidence: "high" };
+    }
+    if (hostIs(host, "arkoselabs.com") || hostIs(host, "funcaptcha.com")) {
+      return { kind: "arkose", visibility: "loaded", confidence: "high" };
+    }
+    return null;
+  }
+
+  function hasSubmitControl(form) {
+    for (const c of form.elements) {
+      if (isHiddenDeep(c) || c.matches?.(":disabled")) continue;
+      if (c.tagName === "BUTTON" && (c.getAttribute("type") || "submit").toLowerCase() === "submit") return true;
+      if (c.tagName === "INPUT" && ["submit", "image"].includes((c.getAttribute("type") || "").toLowerCase())) return true;
+    }
+    return false;
+  }
+
+  function submitFormsOf(doc) {
+    const all = [...doc.querySelectorAll("form")].filter((f) => !isHiddenDeep(f) && hasSubmitControl(f));
+    const nonSearch = all.filter((f) => {
+      if ((f.getAttribute("role") || "").toLowerCase() === "search") return false;
+      return [...f.elements].some((c) => {
+        if (isHiddenDeep(c)) return false;
+        const t = (c.getAttribute("type") || "text").toLowerCase();
+        return c.tagName === "TEXTAREA" || c.tagName === "SELECT" || (c.tagName === "INPUT" && !["hidden", "submit", "button", "reset", "image", "search"].includes(t));
+      });
+    });
+    return nonSearch.length > 0 ? nonSearch : all;
+  }
+
+  function formFor(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return null;
+    if (el.tagName === "FORM") return el;
+    if (el.form) return el.form;
+    return el.closest?.("form") ?? null;
+  }
+
+  // A control a person answers a check with: a box to tick, a button to press or hold, a field to type the code into.
+  const CHALLENGE_CONTROL = "input:not([type=hidden]), button, select, textarea, [role='button'], [role='checkbox'], [role='slider']";
+  // The part of a page a check is asked in: a form, a dialog or an alert.
+  const CHALLENGE_CONTEXT = "form, [role='dialog'], [role='alertdialog'], [role='alert']";
+  // A page with no more words than a bot wall has (its prompt, a line of help, a reference number).
+  const NEAR_EMPTY_PAGE = 600;
+  const hasVisibleControl = (root) => [...root.querySelectorAll(CHALLENGE_CONTROL)].some((c) => !isHiddenDeep(c));
+
+  // The element a generic "verify you are human" check is anchored to, or null. Words alone are not a check: prose names
+  // checks too (a help page's "Are you a robot?" heading, a blog's "Security check:"). A prompt counts only where a check is
+  // asked: inside a form, a dialog or an alert; on or beside a control in the same container; or on a near-empty page that has
+  // a control. A heading counts only inside a form, a dialog or an alert. Read-only: nothing is clicked, focused or scrolled.
+  function genericChallenge(doc) {
+    let pageLen = null;
+    const nearEmpty = () => {
+      if (pageLen === null) pageLen = clean(doc.body.innerText || "").length;
+      return pageLen <= NEAR_EMPTY_PAGE && hasVisibleControl(doc.body);
+    };
+    // one pass over the page's words first: most pages name no check at all, and then no element is looked at
+    if (!GENERIC_WORD.test(doc.body.textContent || "")) return null;
+    // the few elements a prompt could be: the nearest ancestors of a run of text with one of the words (a prompt is short, so
+    // its element is close to its text), in the order of the page
+    const near = new Set();
+    const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+    for (let t = walker.nextNode(); t; t = walker.nextNode()) {
+      if (!GENERIC_WORD.test(t.nodeValue)) continue;
+      for (let p = t.parentElement, i = 0; p && p !== doc.body && i < 6 && !near.has(p); p = p.parentElement, i++) near.add(p);
+    }
+    const candidates = [...near].filter((el) => el.matches(GENERIC_CANDIDATE))
+      .sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
+    for (const el of candidates) {
+      // the cheap tests first (the words, then the pattern); styles and ancestors only for an element whose words are a prompt
+      // Skip wrapper containers that have block children when checking generic div/p/span
+      if ((el.tagName === "DIV" || el.tagName === "SPAN" || el.tagName === "P") && el.querySelector("h1,h2,h3,h4,h5,h6,p,div,form,article,ul,ol,table")) continue;
+      const raw = el.textContent;
+      if (!raw || raw.length > 1000) continue;
+      const txt = clean(raw);
+      if (!txt || txt.length > 140) continue;
+      let hit = GENERIC_CHALLENGE_PROMPT.test(txt);
+      if (!hit && el.tagName === "LABEL" && CAPTCHA_LABEL_PROMPT.test(txt)) {
+        const f = formFor(el);
+        if (f && f.querySelector("input:not([type=hidden]):not([type=submit])")) hit = true;
+      }
+      if (!hit) continue;
+      if (isHiddenDeep(el) || el.closest(PROSE_ANCESTOR)) continue;
+      const f = formFor(el);
+      if (f || el.closest(CHALLENGE_CONTEXT)) return f ?? el;
+      if (/^H[1-6]$/.test(el.tagName)) continue; // a bare heading is a title, never a check
+      if (el.matches(CHALLENGE_CONTROL) || hasVisibleControl(el)) return el;
+      const box = el.parentElement;
+      if (box && box !== doc.body && box !== doc.documentElement && hasVisibleControl(box)) return el;
+      if (nearEmpty()) return el;
+    }
+    return null;
+  }
+
+  function detectDocChallenges(doc, ownFrameIndex, ownFrameId, frameMap) {
+    if (!doc) return [];
+    const items = [];
+    const seenEls = new Set();
+    const confRank = { high: 3, medium: 2, low: 1 };
+    const add = (entry, el) => {
+      if (el) seenEls.add(el);
+      items.push({ ...entry, _el: el ?? null });
+    };
+    // markers are looked for in the document and in its open shadow roots
+    const roots = openRoots(doc);
+    const all = (sel) => (roots.length === 1 ? doc.querySelectorAll(sel) : roots.flatMap((r) => [...r.querySelectorAll(sel)]));
+    // the frame index a provider's wrapper takes from the frame inside it: kept here, never written on the page's elements
+    const wrapperFrame = new WeakMap();
+
+    // 1. Cloudflare interstitial DOM markers
+    const cfNodes = all("form#challenge-form, form[action*='__cf_chl_'], #challenge-stage, #challenge-running, #cf-challenge-running, .cf-browser-verification, #cf-please-wait");
+    if (cfNodes.length > 0) {
+      const el = cfNodes[0];
+      add({ kind: "cloudflare_interstitial", visibility: "visible", confidence: "high", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: ownFrameIndex ?? null, at_submit: false }, el);
+    }
+
+    // 2. Provider frames inside this document
+    for (const ifr of all("iframe,frame")) {
+      const ch = classifyFrameUrl(ifr, doc);
+      if (!ch) continue;
+      const fIdx = frameMap?.get(ifr) ?? ownFrameIndex ?? null;
+      // if inside a known provider wrapper, let the wrapper merge the frame index rather than duplicating
+      const wrapper = ifr.closest?.(".g-recaptcha, .grecaptcha-badge, .h-captcha, .cf-turnstile, #FunCaptcha, .funcaptcha, #arkose-enforcement");
+      if (wrapper) {
+        if (wrapperFrame.get(wrapper) == null) wrapperFrame.set(wrapper, fIdx);
+        continue;
+      }
+      add({ ...ch, id: nodeIdFor(ifr) ?? ownFrameId ?? null, frame: fIdx, at_submit: false }, ifr);
+    }
+
+    // 3. Explicit provider widgets
+    for (const el of all(".g-recaptcha")) {
+      const inv = (el.getAttribute("data-size") || "").toLowerCase() === "invisible";
+      const vis = (!inv && !isHiddenDeep(el)) ? "visible" : "loaded";
+      const fIdx = wrapperFrame.get(el) ?? ownFrameIndex ?? null;
+      add({ kind: "recaptcha_v2", visibility: vis, confidence: "high", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: fIdx, at_submit: false }, el);
+    }
+    for (const el of all(".grecaptcha-badge")) {
+      const fIdx = wrapperFrame.get(el) ?? ownFrameIndex ?? null;
+      add({ kind: "recaptcha_v3", visibility: "loaded", confidence: "high", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: fIdx, at_submit: false }, el);
+    }
+    for (const el of all(".h-captcha, [data-hcaptcha-widget-id]")) {
+      if (seenEls.has(el)) continue;
+      const inv = (el.getAttribute("data-size") || "").toLowerCase() === "invisible";
+      const vis = (!inv && !isHiddenDeep(el)) ? "visible" : "loaded";
+      const fIdx = wrapperFrame.get(el) ?? ownFrameIndex ?? null;
+      add({ kind: "hcaptcha", visibility: vis, confidence: "high", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: fIdx, at_submit: false }, el);
+    }
+    for (const el of all(".cf-turnstile")) {
+      const inv = (el.getAttribute("data-size") || "").toLowerCase() === "invisible" || (el.getAttribute("data-appearance") || "").toLowerCase() === "interaction-only";
+      const vis = (!inv && !isHiddenDeep(el)) ? "visible" : "loaded";
+      const fIdx = wrapperFrame.get(el) ?? ownFrameIndex ?? null;
+      add({ kind: "turnstile", visibility: vis, confidence: "high", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: fIdx, at_submit: false }, el);
+    }
+    for (const el of all("#FunCaptcha, .funcaptcha, #arkose-enforcement, #enforcement-frame")) {
+      const vis = !isHiddenDeep(el) ? "visible" : "loaded";
+      const fIdx = wrapperFrame.get(el) ?? ownFrameIndex ?? null;
+      add({ kind: "arkose", visibility: vis, confidence: "high", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: fIdx, at_submit: false }, el);
+    }
+    for (const el of all("[data-pkey]")) {
+      if (seenEls.has(el) || el.closest("#FunCaptcha, .funcaptcha, #arkose-enforcement")) continue;
+      const vis = !isHiddenDeep(el) ? "visible" : "loaded";
+      add({ kind: "arkose", visibility: vis, confidence: "medium", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: ownFrameIndex ?? null, at_submit: false }, el);
+    }
+
+    // 4. Scripts (also used to infer bare [data-sitekey] provider)
+    const scripts = [];
+    for (const sc of all("script[src]")) {
+      const s = classifyScript(sc, doc);
+      if (s) scripts.push({ ...s, _el: sc });
+    }
+    const scriptProviders = [...new Set(scripts.map((s) => familyOf(s.kind)))];
+
+    for (const el of all("[data-sitekey]")) {
+      if (seenEls.has(el) || el.matches(".g-recaptcha, .h-captcha, .cf-turnstile")) continue;
+      const inv = (el.getAttribute("data-size") || "").toLowerCase() === "invisible";
+      const vis = (!inv && !isHiddenDeep(el)) ? "visible" : "loaded";
+      const kind = scriptProviders.length === 1 ? (scripts.find((s) => familyOf(s.kind) === scriptProviders[0])?.kind ?? "recaptcha") : "recaptcha";
+      add({ kind, visibility: vis, confidence: "medium", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: ownFrameIndex ?? null, at_submit: false }, el);
+    }
+
+    // 5. Hidden token response inputs (only when that provider isn't already recorded for the same form/doc)
+    const respRules = [
+      ["textarea[name='g-recaptcha-response'], input[name='g-recaptcha-response'], #g-recaptcha-response", "recaptcha"],
+      ["textarea[name='h-captcha-response'], input[name='h-captcha-response']", "hcaptcha"],
+      ["input[name='cf-turnstile-response']", "turnstile"],
+      ["input[name='fc-token']", "arkose"],
+    ];
+    for (const [sel, kind] of respRules) {
+      for (const el of all(sel)) {
+        const f = formFor(el);
+        const covered = items.some((x) => familyOf(x.kind) === familyOf(kind) && (!f || formFor(x._el) === f));
+        if (!covered) add({ kind, visibility: "loaded", confidence: "medium", id: nodeIdFor(el) ?? ownFrameId ?? null, frame: ownFrameIndex ?? null, at_submit: false }, el);
+      }
+    }
+
+    // 6. Cloudflare interstitial heuristic (title + concise challenge text, no prose article)
+    if (!items.some((x) => x.kind === "cloudflare_interstitial")) {
+      const title = clean(doc.title).toLowerCase();
+      const hasInterstitialTitle = title === "just a moment..." || title === "attention required! | cloudflare";
+      const CF_WORDS = /(checking your browser|checking if the site connection is secure|enable javascript and cookies to continue|ray id)/i;
+      // `innerText` lays the page out: read it only for a page whose raw words could be an interstitial's
+      const bodyText = (hasInterstitialTitle || /checking your browser/i.test(doc.body?.textContent || "")) && CF_WORDS.test(doc.body?.textContent || "") ? clean(doc.body?.innerText || "") : "";
+      const hasCfWords = CF_WORDS.test(bodyText);
+      if ((hasInterstitialTitle || /^checking your browser/i.test(bodyText)) && bodyText.length > 0 && bodyText.length <= 1200 && !doc.querySelector("article") && hasCfWords) {
+        const anchor = doc.querySelector("form, main, h1, h2") ?? doc.body;
+        add({ kind: "cloudflare_interstitial", visibility: "visible", confidence: "medium", id: nodeIdFor(anchor) ?? ownFrameId ?? null, frame: ownFrameIndex ?? null, at_submit: false }, anchor);
+      }
+    }
+
+    // 7. Merge script entries when no widget/iframe already exists for that provider, and detect forms likely to raise at submit
+    const submitForms = submitFormsOf(doc);
+    for (const sc of scripts) {
+      const fam = familyOf(sc.kind);
+      const existing = items.filter((x) => familyOf(x.kind) === fam);
+      if (existing.length > 0) {
+        // upgrade bare `recaptcha` (e.g. from badge/hidden field) to `recaptcha_v3` when script has render=<key>
+        if (sc.kind === "recaptcha_v3") {
+          for (const x of existing) if (x.kind === "recaptcha" || (x.kind === "recaptcha_v2" && x.visibility === "loaded")) x.kind = "recaptcha_v3";
+        }
+        continue;
+      }
+      add({ kind: sc.kind, visibility: "loaded", confidence: sc.confidence, id: ownFrameId ?? null, frame: ownFrameIndex ?? null, at_submit: false }, sc._el);
+    }
+
+    // Tag loaded challenges inside or near a form with a submit button as `at_submit: true`
+    const expanded = [];
+    for (const item of items) {
+      if (item.visibility !== "loaded") { expanded.push(item); continue; }
+      const f = formFor(item._el);
+      if (f && submitForms.includes(f)) {
+        item.at_submit = true;
+        item.id = nodeIdFor(f) ?? item.id;
+        expanded.push(item);
+        continue;
+      }
+      // Page-level loaded script/badge/invisible iframe: associate with nearby submit form(s) not already visibly covered
+      if (!f && submitForms.length > 0) {
+        const fam = familyOf(item.kind);
+        const targetForms = submitForms.filter((sf) => !items.some((x) => x.visibility === "visible" && familyOf(x.kind) === fam && formFor(x._el) === sf));
+        if (targetForms.length > 0) {
+          // If the marker sits in the same parent container as one specific form, target that form only
+          const sibling = item._el?.parentElement ? targetForms.find((sf) => sf.parentElement === item._el.parentElement) : null;
+          const chosen = sibling ? [sibling] : targetForms.slice(0, 5);
+          for (const sf of chosen) {
+            expanded.push({ ...item, id: nodeIdFor(sf) ?? item.id, at_submit: true });
+          }
+          continue;
+        }
+      }
+      expanded.push(item);
+    }
+
+    // 8. Generic low-confidence heuristic only when no specific provider matched in this document
+    if (expanded.length === 0 && doc.body) {
+      const anchor = genericChallenge(doc);
+      if (anchor) expanded.push({ kind: "generic", visibility: "visible", confidence: "low", id: nodeIdFor(anchor) ?? ownFrameId ?? null, frame: ownFrameIndex ?? null, at_submit: false, _el: anchor });
+    }
+
+    // Deduplicate identical (kind, visibility, id, frame, at_submit), keeping highest confidence
+    const dedup = new Map();
+    for (const c of expanded) {
+      const key = `${c.kind}|${c.visibility}|${c.id ?? ""}|${c.frame ?? ""}|${c.at_submit}`;
+      const prev = dedup.get(key);
+      if (!prev || confRank[c.confidence] > confRank[prev.confidence]) dedup.set(key, c);
+    }
+    return [...dedup.values()].map(({ _el, ...rest }) => {
+      const cleanOut = { kind: rest.kind, visibility: rest.visibility, confidence: rest.confidence };
+      if (rest.id !== null && rest.id !== undefined) cleanOut.id = rest.id;
+      if (rest.frame !== null && rest.frame !== undefined) cleanOut.frame = rest.frame;
+      if (rest.at_submit) cleanOut.at_submit = true;
+      return cleanOut;
+    });
+  }
+
+  function detectChallenges() {
+    const all = allFrames();
+    const frameMap = new Map();
+    all.forEach((el, i) => { if (i < MAX_FRAMES) frameMap.set(el, i + 1); });
+    const out = detectDocChallenges(document, null, null, frameMap);
+    // Also inspect entered same-origin frames (one level deep, never cross-origin or sandboxed)
+    for (let i = 0; i < all.length && i < MAX_FRAMES; i++) {
+      const el = all[i];
+      const st = isHidden(el) ? null : frameState(el);
+      const fid = ids.get(el);
+      if (st?.doc && fid !== undefined) {
+        for (const c of detectDocChallenges(st.doc, i + 1, fid, frameMap)) {
+          if (out.length >= MAX_CHALLENGES) break;
+          out.push(c);
+        }
+      }
+    }
+    return out.slice(0, MAX_CHALLENGES);
+  }
+
+  const hasEnterableFrame = () => [...document.querySelectorAll("iframe,frame")].some((el) => !isHidden(el) && frameState(el).doc);
+
+  function textWithChallenges(cmd) {
+    // Node ids are the last snapshot's. Without one, the page is first looked at as it is: only when that finds a challenge
+    // (which needs its node's id) or the page has a same-origin frame (entered only by a snapshot) is a snapshot taken, and the
+    // earlier state put back, so a read of a page with neither costs no outline.
+    let challenges = detectChallenges();
+    if (elements.size === 0 && (challenges.length > 0 || hasEnterableFrame())) {
+      const saved = { elements, ids, treeCut, depthCut, framesEntered, frameCut };
+      try {
+        snapshot();
+        challenges = detectChallenges();
+      } finally {
+        elements = saved.elements;
+        ids = saved.ids;
+        treeCut = saved.treeCut;
+        depthCut = saved.depthCut;
+        framesEntered = saved.framesEntered;
+        frameCut = saved.frameCut;
+      }
+    }
+    return {
+      ...pageText(),
+      title: document.title,
+      url: location.href,
+      links: cmd.links === true ? pageLinks(150) : [],
+      challenges,
+    };
+  }
+
   globalThis.__deskhand = {
     fileTarget,
     run(cmd) {
@@ -1010,7 +1461,7 @@
         case "snapshot": return { ok: snapshot() };
         case "form": return { ok: form() };
         case "frames": return { ok: frames() };
-        case "text": return { ok: { ...pageText(), title: document.title, url: location.href, links: cmd.links === true ? pageLinks(150) : [] } };
+        case "text": return { ok: textWithChallenges(cmd) };
         case "click": return click(String(cmd.el));
         case "at": return elementAt(Number(cmd.x), Number(cmd.y));
         case "append": return append(String(cmd.el), String(cmd.text ?? ""));

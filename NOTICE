@@ -12,8 +12,8 @@ Related projects (compared with or interoperated with, not code):
 - Munim Computer Use, https://github.com/munimtechnologies/munim-computer-use,
   Apache-2.0, by Munim Technologies. deskhand is benchmarked and compared
   against it (docs/vs-munim.md).
-- deskhand-mcp, a fork of the project above. The migration modes
-  (`deskhand mcp --compat` and `--legacy-names`) speak its tool names and
-  argument shapes, which are an interface, not code.
+- deskhand-mcp, a fork of the project above, which deskhand replaces. Only
+  its tool names are mentioned, in docs/migrating-from-deskhand-mcp.md; no
+  code is shared.
 
 Every line of Rust in this repository was written for deskhand.

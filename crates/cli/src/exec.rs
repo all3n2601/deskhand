@@ -7,7 +7,7 @@ pub fn engine_for<P: deskhand_core::Platform>(platform: P, cli: &Cli) -> Engine<
     let engine = engine_without_sign(platform, cli);
     #[cfg(target_os = "macos")]
     if cli.shows_indicator() {
-        // the pill: a helper process draws it, and is started at the first call about an app
+        // the pill and the agent's pointer: a helper process draws them, and is started at the first call about an app
         let sign = deskhand_platform_macos::indicator::Indicator::new();
         return engine.with_activity(Box::new(move |a| sign.report(a)));
     }

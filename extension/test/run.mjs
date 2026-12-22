@@ -30,7 +30,9 @@ if (!bin || typeof WebSocket === "undefined") {
 }
 
 const profile = mkdtempSync(join(tmpdir(), "dh-chromium-"));
-const child = spawn(bin, ["--headless", "--no-sandbox", "--disable-gpu", `--user-data-dir=${profile}`, "--remote-debugging-port=0", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+// A fixed window size: the checks place things by coordinates, and the default window differs between the
+// headless shell and full Chrome in headless mode (where some fixtures fell outside the viewport).
+const child = spawn(bin, ["--headless", "--no-sandbox", "--disable-gpu", "--window-size=1280,1024", `--user-data-dir=${profile}`, "--remote-debugging-port=0", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
 const cleanup = () => { child.kill(); try { rmSync(profile, { recursive: true, force: true }); } catch {} };
 process.on("exit", cleanup);
 
@@ -762,7 +764,9 @@ await evaluate(`document.getElementById("kpbox").remove(); document.activeElemen
   check("what the person typed goes into the fields, a password included", w.ok?.filled?.length === 2 && (await evaluate(`document.getElementById("cru").value`)) === "ada" && (await evaluate(`document.getElementById("crp").value`)) === "hunter2-s3cret", JSON.stringify(w));
   check("the answer speaks in tokens, filled in the order given", w.ok.filled.join() === [fu.token, fp.token].join());
   check("the page was told as it would be by typing: input, then change", (await evaluate(`window.__cr.join()`)) === "cru:input,cru:change,crp:input,crp:change");
-  check("no answer ever carries a value", !JSON.stringify(w).includes("hunter2") && !JSON.stringify(w).includes("ada"));
+  // the tokens are random hex, so "ada" can turn up inside one (about 1 run in 70): look at the answer without them
+  const untokened = JSON.stringify(w).replaceAll(fu.token, "").replaceAll(fp.token, "");
+  check("no answer ever carries a value", !untokened.includes("hunter2") && !untokened.includes("ada"));
 
   // what was typed is a secret from then on, a plain text field included: nothing the agent can read says it
   const after = JSON.stringify((await run({ cmd: "snapshot" })).ok) + JSON.stringify((await run({ cmd: "form" })).ok);
@@ -811,6 +815,51 @@ await evaluate(`document.getElementById("kpbox").remove(); document.activeElemen
   check("format and control characters are taken out of a label", tl.label === "Notes box", JSON.stringify(tl.label));
   check("set and append still never write a secret", (await run({ cmd: "set", el: p, value: "x" })).err === "unsupported" && (await run({ cmd: "append", el: p, text: "x" })).err === "unsupported");
   await evaluate(`document.getElementById("crbox").remove(); true`);
+}
+
+// ---- R6.12: accessible name search cases (child spans, hidden child text, shadow DOM, frames) ----
+{
+  await evaluate(`document.body.insertAdjacentHTML("beforeend", '<div id="r612">' +
+    '<button id="r612-span"><span>Next</span> <span>Step</span></button>' +
+    '<button id="r612-hid">Continue <span style="display:none">HiddenSpanDisp</span><span style="visibility:hidden">HiddenSpanVis</span><span hidden>HiddenSpanAttr</span><span aria-hidden="true">HiddenSpanAria</span></button>' +
+    '<button id="r612-icon" title="Close dialog"><span aria-hidden="true">x</span></button>' +
+    '<input id="r612-ph" type="text" placeholder="Postal code">' +
+    '<input id="r612-ti" type="text" title="Apartment suite">' +
+    '<div id="r612-open"></div><div id="r612-closed"></div>' +
+    '<iframe id="r612-sb" sandbox srcdoc="<button>Sandboxed Only</button>"></iframe>' +
+    '</div>');
+    document.getElementById("r612-open").attachShadow({ mode: "open" }).innerHTML = "<button>Open Shadow Only</button>";
+    document.getElementById("r612-closed").attachShadow({ mode: "closed" }).innerHTML = "<button>Closed Shadow Only</button>";
+    true`);
+  const rs = (await run({ cmd: "snapshot" })).ok;
+  const rnodes = all(rs);
+  const rtitles = rnodes.map((x) => x.title).filter(Boolean);
+  check("button whose text is in child spans keeps the combined name", !!findNode(rs, "AXButton", "Next Step"));
+  check("hidden child spans inside a button are excluded from its name", findNode(rs, "AXButton", "Continue") && !rtitles.some((t) => /HiddenSpan/.test(t)), JSON.stringify(rtitles.filter((t) => /Continue|HiddenSpan/.test(t))));
+  check("aria-hidden icon-only button falls through to its title", !!findNode(rs, "AXButton", "Close dialog"));
+  check("placeholder and title name inputs when no higher-precedence label is set", !!findNode(rs, "AXTextField", "Postal code") && !!findNode(rs, "AXTextField", "Apartment suite"));
+  check("open and closed shadow roots and sandboxed iframes are not entered in snapshot", !rtitles.some((t) => /Open Shadow Only|Closed Shadow Only|Sandboxed Only/.test(t)));
+  await evaluate(`document.getElementById("r612").remove(); true`);
+}
+
+// ---- accessible names from <label> and aria-labelledby carry visible words only ----
+{
+  await evaluate(`document.body.insertAdjacentHTML("beforeend", '<div id="lbl">' +
+    '<label for="lbl-card">Card holder <span style="display:none">LabelHiddenLeak</span><span aria-hidden="true">LabelAriaLeak</span></label><input id="lbl-card" type="text">' +
+    '<span id="lbl-by1">Billing</span><span id="lbl-by2">street <span aria-hidden="true">ByAriaLeak</span><span hidden>ByHiddenLeak</span></span><input id="lbl-by" type="text" aria-labelledby="lbl-by1 lbl-by2">' +
+    '<span id="lbl-hid" hidden>Hidden label names its field</span><input id="lbl-h" type="text" aria-labelledby="lbl-hid">' +
+    '<label for="lbl-pw">Account pass <span style="display:none">PwLabelLeak</span></label><input id="lbl-pw" type="password" placeholder="Your password" title="Enter password" value="PWVALUELEAK">' +
+    '</div>'); true`);
+  const ls = (await run({ cmd: "snapshot" })).ok;
+  const lj = JSON.stringify(ls);
+  check("a <label>'s hidden child text is not part of the field's name", !!findNode(ls, "AXTextField", "Card holder") && !/LabelHiddenLeak|LabelAriaLeak/.test(lj), JSON.stringify(all(ls).filter((x) => /Card/.test(x.title ?? "")).map((x) => x.title)));
+  check("an aria-labelledby target's hidden child text is not part of the field's name", !!findNode(ls, "AXTextField", "Billing street") && !/ByAriaLeak|ByHiddenLeak/.test(lj), JSON.stringify(all(ls).filter((x) => /Billing/.test(x.title ?? "")).map((x) => x.title)));
+  check("a hidden label element still names its field", !!findNode(ls, "AXTextField", "Hidden label names its field"));
+  const pwf = findNode(ls, "AXTextField", "Account pass");
+  check("a password field's label, placeholder and title never expose its value", !!pwf && pwf.value === undefined && !lj.includes("PWVALUELEAK") && !lj.includes("PwLabelLeak"), JSON.stringify(pwf));
+  const lt = (await run({ cmd: "text" })).ok.text;
+  check("page text carries neither the hidden label words nor the password", !/LabelHiddenLeak|LabelAriaLeak|ByAriaLeak|ByHiddenLeak|PwLabelLeak|PWVALUELEAK/.test(lt), lt.slice(-300));
+  await evaluate(`document.getElementById("lbl").remove(); true`);
 }
 
 // ---- size guard ----
