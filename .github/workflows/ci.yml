@@ -38,6 +38,20 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # On Linux, Node 22 (global WebSocket) and the runner's Chrome let the extension page-agent test and the
+      # trace-viewer test run for real inside cargo test instead of skipping; elsewhere they skip and say so.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: runner.os == 'Linux'
+        with:
+          node-version: "22"
+      - name: Use the runner's Chrome for the browser tests (from here on a skip is a failure)
+        if: runner.os == 'Linux'
+        run: |
+          chrome="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)"
+          if [ -z "$chrome" ]; then echo "::error::no Chrome or Chromium on this runner"; exit 1; fi
+          "$chrome" --version
+          echo "DESKHAND_CHROMIUM=$chrome" >> "$GITHUB_ENV"
+          echo "DESKHAND_REQUIRE_CHROMIUM=1" >> "$GITHUB_ENV"
       - run: cargo test --workspace --locked
 
   # Warnings are errors, on each OS (each compiles different code).
@@ -150,3 +164,63 @@ jobs:
         if: matrix.node-version == '22'
         working-directory: sdk/typescript
         run: node --test test/integration.mjs
+
+  # The extension's own tests, run directly with Node (no Rust build): the id check, the service worker
+  # against a fake browser, and the page agent in the runner's real headless Chrome. run.mjs exits 77 when it
+  # finds no Chromium; this job provides one, so here a skip is reported and fails the job.
+  extension:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Use the runner's Chrome for the browser tests (from here on a skip is a failure)
+        if: runner.os == 'Linux'
+        run: |
+          chrome="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)"
+          if [ -z "$chrome" ]; then echo "::error::no Chrome or Chromium on this runner"; exit 1; fi
+          "$chrome" --version
+          echo "DESKHAND_CHROMIUM=$chrome" >> "$GITHUB_ENV"
+          echo "DESKHAND_REQUIRE_CHROMIUM=1" >> "$GITHUB_ENV"
+      - name: Extension ids match crates/browser/src/install.rs
+        run: node extension/test/id.mjs
+      - name: Service worker against a fake browser
+        run: node extension/test/background.mjs
+      - name: Page agent in a real headless Chrome
+        run: |
+          set +e
+          node extension/test/run.mjs
+          code=$?
+          set -e
+          case "$code" in
+            0) echo "run.mjs: PASSED in $DESKHAND_CHROMIUM" ;;
+            77) echo "::error::run.mjs SKIPPED (exit 77), but this job provides Node 22 and Chrome: treated as a failure"; exit 1 ;;
+            *) echo "::error::run.mjs FAILED (exit $code)"; exit "$code" ;;
+          esac
+      - name: Not run here
+        run: |
+          echo "extension/test/firefox.mjs: NOT RUN in CI. It needs a Firefox-family browser, the macOS native-messaging host directory and a built daemon (see its header); run it by hand."
+          echo "extension/test/viewer.mjs: runs inside cargo test (crates/trace/tests/viewer_browser.rs) on the Linux leg of the test job, where a skip also fails."
+
+  # The npm launcher (npm/, unpublished) and the release scripts' tests: Node only, no network, no
+  # dependencies, on the oldest and newest Node the launcher supports.
+  node-scripts:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        node-version: ["18", "22"]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: npm launcher tests
+        working-directory: npm
+        run: npm test
+      - name: Release script tests (scripts/test)
+        run: node --test scripts/test/*.test.mjs
