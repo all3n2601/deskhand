@@ -179,7 +179,7 @@ fn replay_inner(cli: &Cli) -> Result<u8, String> {
         Backend::Daemon => {
             let mut client = Client::connect_named(&crate::socket_path(cli), "replay")
                 .map(Client::without_reconnect) // a replay never carries on in a session it did not build up
-                .map_err(|code| format!("{code} (is `deskhand daemon` running at {}?)", crate::socket_path(cli).display()))?;
+                .map_err(|code| deskhand_rpc::unreachable_message(code, &crate::socket_path(cli)))?;
             replay_trace(&trace, &mut client, &opts)
         }
         // a recording of the in-memory app starts from the scenario it names; anything else gets the plain fake

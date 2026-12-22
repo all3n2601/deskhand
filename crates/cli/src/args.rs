@@ -395,7 +395,7 @@ OPTIONS:
   --deny-sites x.com          daemon: never these sites (wins over the allow list)
   --upload-dirs /a,/b         daemon: folders browser_upload_file and file_picker_choose may hand files from (none by default: no files;
                               never the home folder or the root; keys and credentials are refused anywhere)
-  --bridge <path>  daemon: bridge socket (default $DESKHAND_BRIDGE or the temp dir)
+  --bridge <path>  daemon: bridge socket (default $DESKHAND_BRIDGE, else deskhand-bridge.sock beside the daemon socket)
   --traces <dir>   eval: save every run's trace here
   --self-heal      act on the element the agent meant even if the UI moved since it read it (refuses when unsure).
                    On by default for `mcp` and `daemon`; `--no-self-heal` turns it off
@@ -412,7 +412,9 @@ OPTIONS:
 
 The daemon owns the policy: pass --allow/--deny to `deskhand daemon`, not to
 client commands (a client that tries is refused). Default socket:
-$DESKHAND_SOCKET, else $XDG_RUNTIME_DIR/deskhand.sock, else <tmpdir>/deskhand.sock.
+$DESKHAND_SOCKET, else $XDG_RUNTIME_DIR/deskhand.sock, else (macOS, when $TMPDIR is private to you) $TMPDIR/deskhand.sock,
+else a private <tmpdir>/deskhand-<uid>/deskhand.sock (the daemon makes that folder 0700; the daemon and clients refuse a
+folder, or $XDG_RUNTIME_DIR, that is not a real 0700 folder of yours).
 On Windows that file is an AF_UNIX socket private to the current user, and the path must be under 108 bytes.
 
 Element ids come from `deskhand tree`. `--role AXTextArea` picks the first

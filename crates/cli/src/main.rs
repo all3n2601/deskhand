@@ -236,7 +236,7 @@ fn run_plugin(cli: &Cli, call: &Option<(String, String, String)>) -> Result<(), 
             Ok(())
         }
         None => {
-            let mut c = Client::connect_named(&socket_path(cli), "cli").map_err(|e| format!("{e} (is `deskhand daemon` running?)"))?;
+            let mut c = Client::connect_named(&socket_path(cli), "cli").map_err(|e| deskhand_rpc::unreachable_message(e, &socket_path(cli)))?;
             let v = c.call_detailed("plugin.list", serde_json::Value::Null).map_err(|(_, m)| m)?;
             for p in v.as_array().into_iter().flatten() {
                 println!("{} {} running={} requested={} granted={} tools={}", p["name"].as_str().unwrap_or("?"), p["version"].as_str().unwrap_or("?"),
@@ -247,7 +247,7 @@ fn run_plugin(cli: &Cli, call: &Option<(String, String, String)>) -> Result<(), 
         Some((plugin, tool, args)) => {
             if !cli.remote() { return Err("`plugin call` needs the daemon: add --daemon (or --socket)".into()); }
             let args: serde_json::Value = serde_json::from_str(args).map_err(|e| format!("args are not valid JSON: {e}"))?;
-            let mut c = Client::connect_named(&socket_path(cli), "cli").map_err(|e| format!("{e} (is `deskhand daemon` running?)"))?;
+            let mut c = Client::connect_named(&socket_path(cli), "cli").map_err(|e| deskhand_rpc::unreachable_message(e, &socket_path(cli)))?;
             let v = c.call_detailed("plugin.call", serde_json::json!({"plugin": plugin, "tool": tool, "args": args})).map_err(|(code, m)| format!("{code}: {m}"))?;
             println!("{}", if cli.json { v.to_string() } else { serde_json::to_string_pretty(&v).unwrap_or_default() });
             Ok(())
@@ -371,7 +371,7 @@ fn main() -> ExitCode {
                 Ok(c) if cli.legacy_names => serve_stdio(&mut Legacy::new(c), stdin, stdout).map_err(|e| e.to_string()),
                 Ok(c) if cli.compat => serve_stdio(&mut Compat::new(c), stdin, stdout).map_err(|e| e.to_string()),
                 Ok(mut c) => serve_stdio(&mut c, stdin, stdout).map_err(|e| e.to_string()),
-                Err(code) => Err(format!("{code} (is `deskhand daemon` running at {}?)", socket_path(&cli).display())),
+                Err(code) => Err(deskhand_rpc::unreachable_message(code, &socket_path(&cli))),
             }
         } else if cli.fake {
             let local = Local(exec::engine_for(FakePlatform::new("TextEdit"), &cli));
@@ -437,7 +437,7 @@ fn main() -> ExitCode {
             match Client::connect_named(&socket_path(&cli), "cli-watch") {
                 Ok(mut c) => watch::run_remote(&mut c, &cli, &mut out),
                 Err(code) => {
-                    eprintln!("error: {code} (is `deskhand daemon` running at {}?)", socket_path(&cli).display());
+                    eprintln!("error: {}", deskhand_rpc::unreachable_message(code, &socket_path(&cli)));
                     return ExitCode::from(1);
                 }
             }
@@ -456,14 +456,14 @@ fn main() -> ExitCode {
         let r = Client::connect_bare(&socket_path(&cli)).and_then(|mut c| deskhand_core::Api::resume(&mut c));
         return match r {
             Ok(()) => { println!("resumed: actions are accepted again"); ExitCode::SUCCESS }
-            Err(code) => { eprintln!("error: {code} (is `deskhand daemon` running at {}?)", socket_path(&cli).display()); ExitCode::from(1) }
+            Err(code) => { eprintln!("error: {}", deskhand_rpc::unreachable_message(code, &socket_path(&cli))); ExitCode::from(1) }
         };
     }
     let result = if cli.remote() {
         match Client::connect_named(&socket_path(&cli), "cli") {
             Ok(mut client) => exec::run(&mut client, &cli, &mut out, &mut err),
             Err(code) => {
-                eprintln!("error: {code} (is `deskhand daemon` running at {}?)", socket_path(&cli).display());
+                eprintln!("error: {}", deskhand_rpc::unreachable_message(code, &socket_path(&cli)));
                 return ExitCode::from(1);
             }
         }
