@@ -477,6 +477,9 @@ pub(crate) fn fail<B: Backend>(b: &mut B, code: ErrorCode, app: Option<&str>) ->
     ToolResult::err(explain_with(code, app, detail))
 }
 
+/// An `invalid_input` answer: what was wrong with the call, in words.
+pub(crate) fn bad(msg: &str) -> ToolResult { ToolResult::err(format!("error: invalid_input: {msg}")) }
+
 pub(crate) fn args<T: for<'de> Deserialize<'de>>(v: &Value) -> Result<T, ToolResult> {
     serde_json::from_value(v.clone()).map_err(|e| ToolResult::err(format!("error: invalid_input: {e}")))
 }
@@ -1448,6 +1451,8 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
                 let mut perform_args = json!({"app": a.app, "id": id, "verb": format!("scroll:{cdy}:{cdx}")});
                 if let Some(r) = a.return_state { perform_args["return_state"] = json!(r); }
                 if dry { perform_args["dry_run"] = json!(true); }
+                // `call` clears the approval id once it returns, so a retry of this scroll names it again for the nested perform
+                if let Some(approval) = arguments.get("approval_id") { perform_args["approval_id"] = approval.clone(); }
                 let moved = call(b, "perform", &perform_args)?;
                 if !(moved.is_error && moved.text.starts_with("error: unsupported:")) {
                     if moved.is_error || dry { return Some(moved); }

@@ -505,7 +505,7 @@ fn a_status_reply_that_was_slow_is_asked_for_again_but_a_browser_that_stays_sile
     assert!(seen.borrow().ops.iter().any(|o| matches!(o, BrowserOp::CredentialsCancel { .. })));
 }
 
-// ---- ported from the old compat-mode browser tests: what a point click and a hand-back still guarantee natively ----
+// ---- a point click and a hand-back: what the browser tools guarantee about the platform actions they cause ----
 
 /// The ids the platform was asked to act on, in order.
 fn acted_on(seen: &Rc<RefCell<Seen>>) -> Vec<String> {
