@@ -4,6 +4,17 @@ Reproduce: `cargo build --release -p deskhand-cli`, then
 `python3 bench/bench.py --theirs <path to deskhand-mcp's release binary> --ours ./target/release/deskhand`.
 Raw numbers from the latest run: [`bench/results.json`](../bench/results.json).
 
+## Newer: 21 December 2026, against Munim 0.20.1
+Everything below was measured against Munim **0.18.0**, the release current when the harness was written. Munim is now at 0.20.1 (60 tools). The only figures re-measured against it are the ones that touch no app, on one Apple silicon MacBook (the signed macOS binary, checksum verified; 7 starts per server, `tools/list` as compact JSON):
+
+| | deskhand native | deskhand `--compat` | Munim 0.20.1 |
+|---|---|---|---|
+| Tools | 55 | 56 | 60 |
+| `tools/list` size | 46,639 B | 70,854 B | 106,668 B |
+| Start to `initialize` (median) | 4.2 ms | 3.9 ms | 136 ms |
+
+Read and write timings were **not** re-run against 0.20.1, and Munim's own README reports faster reads for 0.20.0 than we measured for 0.18.0, so the read and write rows below are history, not a current comparison. The same day, 24 tasks on TextEdit and Calculator scored by an outside oracle gave the new engine 17 passes and the old Swift server 15, with no focus change for either (not run against Munim). Full account: [vs-munim.md](vs-munim.md).
+
 ## Method
 - Each server runs as its own stdio process (deskhand-mcp's binary directly, not through its broker; `COMPUTER_USE_BACKGROUND_ONLY=1`). Ours runs three ways: `mcp --legacy-names` (the same four tools and arguments as deskhand-mcp), `mcp` (native tools) and `mcp --self-heal` (which is now the default for `mcp`, so the last two rows measure the same thing).
 - Read test: `Finder`, read-only, 1 warm-up then 10 timed reads, median.

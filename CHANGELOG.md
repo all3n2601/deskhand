@@ -6,6 +6,9 @@ No version has been tagged yet: every crate is still `0.0.1` and the wire protoc
 
 ## [Unreleased]
 
+### Documentation
+- The README is rewritten for the engine as it is now: what it does, the 55 native tools and the 56-tool `--compat` mode, platform status, measured numbers, and its limits (pointer tools need the app in front). New [docs/vs-munim.md](docs/vs-munim.md) compares deskhand with Munim Computer Use 0.20.1 area by area, saying where Munim is ahead. `docs/parity.md` lists the 18 tools Munim added after 0.18.0, `docs/benchmark.md` says its Munim figures are for 0.18.0 and adds the start-up and tool-list figures for 0.20.1, and the quick start no longer says `--compat` covers 40 tools.
+
 ### Changed
 - The release binary is built with thin LTO, one codegen unit and stripped symbols (`[profile.release]`): `deskhand` goes from 9.7 MB to 7.3 MB (about 25% smaller download) with the same start-up (5 ms) and read times, which are spent in accessibility calls. A panic in it names addresses, not functions; `cargo build --profile release-debug` keeps line tables and symbols for that.
 

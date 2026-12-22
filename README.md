@@ -1,91 +1,138 @@
 # deskhand
 
-A computer-use **engine** for AI agents: native API first, MCP as one adapter on top. The kernel stays small (sense, act, session, policy, trace, metrics); everything else is a capability. See [PLAN.md](PLAN.md) for the architecture and milestones.
+A computer-use engine for AI agents. It lets an agent read and operate desktop apps (and, through a small extension, web pages in Chrome) the way a person would, with the rules set by **you** and a record of everything it did.
 
-**Status: early.** macOS and Linux have real-app evidence; Windows UI Automation has a local WinForms run and has not yet been seen in GitHub Actions. See [docs/manual-tests.md](docs/manual-tests.md) for exactly what has and has not been checked.
+It reads apps through the accessibility tree, not screenshots, so the agent presses *the Save button* instead of guessing at pixels. Writes are read back and checked. Policy, approvals, a stop key and an audit log sit between the agent and your machine, and the model cannot turn any of them off. It is a single Rust binary, `deskhand`, that speaks the [Model Context Protocol](https://modelcontextprotocol.io) over stdio, so Claude Code, Codex, Cursor or any other MCP client can use it.
+
+**Status: early, version 0.0.1, not released.** There is no signed download and no npm package yet; today you build it from source. macOS is the platform with real-app evidence. Linux and Windows are built and tested in CI, with fewer live checks. [docs/manual-tests.md](docs/manual-tests.md) says exactly what has and has not been run on a real machine.
+
+## Why use it
+
+- **Verified, not hopeful.** A write sets the value through accessibility and reads it back. If the app ignored it, the answer says so. If the UI moved between your read and your action, the engine re-finds the element you meant (same role, title and ancestors) or refuses; it never acts on whatever now sits at the old id.
+- **You hold the controls.** Allow and deny lists for apps and sites, per-action approvals a person grants, a risky-label gate (Send, Delete, Buy...), per-minute budgets, a taint guard against prompt injection from the app's own text, and pressing Escape twice halts every action. The policy is set by whoever starts deskhand. See [docs/trust.md](docs/trust.md).
+- **A record you can check.** Every call is written to an append-only, hash-chained audit log (`deskhand audit --verify`). Typed text is logged by length only. Any run can be recorded, replayed and viewed as one HTML file.
+- **Stays out of your way.** Accessibility actions work on an app in the background and the engine counts, reports and hands back any focus an action steals ([docs/focus.md](docs/focus.md)). The one thing it refuses to do is move the pointer or press `cmd` shortcuts in an app that is not in front: see [Limits](#limits).
+- **Small and fast.** 4 ms to start, a 7 MB binary, and a tool list of about 47 KB for 55 tools (see the numbers below).
+- **Drop-in for the old server.** `deskhand mcp --compat` offers all 56 tools of the earlier Swift `deskhand-mcp`, with the same names and arguments, run through this engine's gates.
+
+## Install and try it (macOS)
+
+You need a [Rust toolchain](https://rustup.rs).
+
+```sh
+cargo build --release -p deskhand-cli
+./target/release/deskhand doctor        # checks Accessibility and Screen Recording; --fix opens the right pane
+./target/release/deskhand tree TextEdit # the element tree, with ids
+./target/release/deskhand append TextEdit --role AXTextArea "hello"
+```
+
+macOS ties permissions to the program, so copy the binary somewhere stable (for example `~/bin/deskhand`) first, grant Accessibility to the app that launches it (your terminal or your MCP client), and restart that app. The [quick start](docs/quickstart.md) walks through it.
+
+Use it from an MCP client:
+
+```sh
+claude mcp add deskhand -- /path/to/deskhand mcp --allow TextEdit,Notes   # policy from flags
+claude mcp add deskhand -- /path/to/deskhand mcp --daemon                 # through a daemon: leases and audit log
+claude mcp add deskhand -- /path/to/deskhand mcp --compat --allow Notes   # the old deskhand-mcp tool names
+```
+
+Read the state, then act on ids from that read, then check:
+
+```
+list_apps → read_tree TextEdit → set_value e12 "hello" → read_tree (or pass return_state)
+```
+
+## What it can do
+
+55 native tools. The full list, every argument and every annotation is in [docs/tools.md](docs/tools.md) (generated from `tools/list`).
+
+| Area | Tools |
+| --- | --- |
+| Read | `list_apps`, `read_tree` (`query`, `since` deltas, closed menus collapsed, off-screen rows skipped, OCR for apps with no tree), `find`, `read_text`, `element_at`, `ocr`, `list_windows`, `menu_list`, `watch_events`, `wait_for` |
+| Act by element | `press`, `set_value`, `append_text`, `type_text`, `type_secret`, `press_key`, `perform` (select, scroll, show menu...), `menu_action`, `undo`, `run_steps` |
+| Apps and windows | `launch_app`, `activate_app`, `quit_app`, `manage_window`, `open_resource` |
+| Pointer (app in front) | `click_at`, `hover`, `drag`, `scroll` |
+| Pictures | `screenshot`, `zoom`, `ocr` |
+| Clipboard (off unless you turn it on) | `clipboard_read`, `clipboard_write` |
+| Browser (Chrome extension) | tabs (open, select, close, navigate), `read_tree` and `browser_read` on pages, `browser_fill` and `browser_form_snapshot`, `browser_select_option`, `browser_hover`, `browser_press_key`, `browser_screenshot`, `browser_upload_file`, `browser_handle_dialog`, `browser_page_errors`, `browser_request_credentials` (the person types the password; the model never sees it) |
+| Engine | `doctor`, `metrics` |
+
+Around the tools: a **daemon** with sessions, leases and the audit log; **approvals** a person grants (`deskhand approvals`, with a prompt or Touch ID option); **recipes** (saved, parameterised `run_steps`) with schedules and triggers; **plugins** over a small JSON-RPC protocol; **trace, replay and eval** for deterministic reruns; and Python and TypeScript SDKs in [`sdk/`](sdk).
 
 ## Platforms
 
 | | desktop apps | web pages (extension) |
 | --- | --- | --- |
-| macOS | Accessibility API: tree, verified append, press, events, focus-steal detection | Chrome (verified); Firefox/Zen written, untested |
-| Linux | AT-SPI: tree, verified append, press, change events and focus-steal detection (tested in CI against GTK3 under openbox; focus needs a window manager) | not tested |
-| Windows | UI Automation: tree, verified append, press, events, focus detection (local WinForms run; GitHub job not yet observed) | installer written, not tested in a browser |
+| macOS | Accessibility API: everything above. Checked on real apps | Chrome checked in a throwaway profile; Firefox and Zen written, not verified |
+| Linux | AT-SPI: tree, verified append, press, events, focus detection (CI, GTK3 on X11) | not tested |
+| Windows | UI Automation: tree, verified append, press, events, focus detection (a local WinForms run; CI builds it) | installer written, not tested in a browser |
 
-## Try it (macOS)
+## Numbers
 
-New here? The [quick start](docs/quickstart.md) goes from install to a first read and act, and the [tool reference](docs/tools.md) lists every tool, argument and annotation (generated from `tools/list`). Release history is in [CHANGELOG.md](CHANGELOG.md); version rules in [docs/versioning.md](docs/versioning.md).
+One machine (Apple silicon, macOS 27), 21 December 2026, measured against Munim Computer Use 0.20.1 (the signed release, checksum verified). Method, raw files and what was not measured are in [docs/benchmark.md](docs/benchmark.md).
 
-```sh
-cargo build
-./target/debug/deskhand doctor                      # checks Accessibility / Screen Recording and says how to fix a failure (--fix opens the settings pane)
-./target/debug/deskhand tree TextEdit               # element tree with ids (closed menus collapsed; --full shows them)
-./target/debug/deskhand append TextEdit --role AXTextArea "hello"
-./target/debug/deskhand press TextEdit 0.1.2        # id from `tree`
-```
+| | deskhand (native) | deskhand `--compat` | Munim 0.20.1 |
+| --- | --- | --- | --- |
+| Tools | 55 | 56 | 60 |
+| `tools/list` size | 46,639 B | 70,854 B | 106,668 B |
+| Start to `initialize`, median of 7 | 4.2 ms | 3.9 ms | 136 ms |
 
-Run it as a daemon and talk to it over a local socket:
+Live task check on TextEdit and Calculator, 24 tasks scored by an outside oracle (AppleScript, `pbpaste`, pixels), strict background mode, no focus change for either engine: the new engine passed 17, the old Swift server 15. The pointer tools were not part of it. Earlier read and write benchmarks against Munim 0.18.0 are in the benchmark page; they have **not** been re-run against 0.20.1.
 
-```sh
-./target/debug/deskhand daemon --allow TextEdit,Notes &   # policy lives in the daemon
-./target/debug/deskhand tree TextEdit --daemon             # clients cannot override it
-```
+## How it compares with Munim Computer Use
 
-Each connection is a **session**: `act` needs a **lease** on the app (taken automatically by the CLI/client; one session holds it at a time, it expires after 30 s of inactivity and is freed when the connection closes), and every call is written to an append-only **audit log** (`deskhand audit` verifies and tails it; appended text is logged by length only). The daemon will not start if the log can't be opened.
+[Munim Computer Use](https://github.com/munimtechnologies/munim-computer-use) is the more mature project, with signed releases, three platforms in daily use, and background pointer input. deskhand's edge is trust, verification and size. The honest, row-by-row account is in **[docs/vs-munim.md](docs/vs-munim.md)**. In short:
 
-`deskhand watch <app>` streams change events (value, title, focus, window created/destroyed) as they happen instead of making you poll; over the daemon, clients `subscribe` and receive `event` notifications. If a subscriber falls behind, it gets an explicit `overflow` event with the count it missed.
+| | deskhand | Munim 0.20.1 |
+| --- | --- | --- |
+| Clicks and hovers in an app that is **not** in front | refused (`foreground_required`); no private APIs | yes (SkyLight on macOS) |
+| Write read back and checked | every write | not described in its README; in our 0.18.0 runs 5 to 6 of 12 background writes landed |
+| Stale element id | re-found by role, title and ancestors, or refused | refused |
+| Per-app and per-site rules | allow / deny / ask, with a person's approval (prompt or Touch ID) | allow / ask / block |
+| Taint guard, risky-label gate, budgets, hash-chained audit log | yes | not described in its README |
+| Several agents on one desktop (daemon, leases) | yes | one process per client |
+| Agent pointer overlay, live screenshot, `speak`/`listen`, `run_script`, recording | no (an activity pill is in review) | yes |
+| Browser tools | 20 native (24 in `--compat`) | 28, including network, console, downloads, evaluate |
+| Platforms in daily use | macOS | macOS, Windows, Linux |
+| Release | build from source | signed, notarized, npm launcher |
 
-`deskhand daemon --browser-bridge --allow-sites example.com` also lets agents read and operate web pages in Chrome through a small extension (see [extension/README.md](extension/README.md)): the same `tree`, `append`, `press`, `watch`, policy, leases and audit log, with per-site allow/deny that has no default, plus tabs (open, select, close, navigate, every address checked before and after redirects), verified fill, select, hover, key presses and a picture of the page (a tab the agent opened lives in a window of its own).
+## Limits
 
-Focus is protected too: if an action pulls another app to the front (even a moment later), the engine counts it, tells the model, and hands the front back unless you used the keyboard or mouse meanwhile ([docs/focus.md](docs/focus.md)). Self-heal makes the engine act on the element an agent *meant* even if the UI moved since it read it (same role, title and ancestors), and refuse when it cannot tell (see [docs/eval.md](docs/eval.md) for what it fixes and what it costs). It is **on by default for `mcp` and `daemon`** (`--no-self-heal` turns it off) and opt-in (`--self-heal`) for one-shot commands, which have no earlier read to compare with.
-
-Plugins add tools without touching the kernel: any program that speaks a small JSON-RPC protocol over stdio, with permissions you grant explicitly (see [docs/plugins.md](docs/plugins.md); they gate the API and are not a sandbox). The first two: `workflows` turns a recorded run into a reusable workflow that finds its targets by role and title so it survives the UI moving, and `watchers` fires rules (log, or run a workflow) when something changes, with a guard against a rule triggering itself.
-
-`deskhand mcp` is a Model Context Protocol server over stdio, so any MCP client can use deskhand. For example, with Claude Code:
-
-```sh
-claude mcp add deskhand -- /path/to/deskhand mcp --allow TextEdit,Notes     # in-process, policy from flags
-claude mcp add deskhand -- /path/to/deskhand mcp --daemon                    # via a running daemon: leases + audit log
-```
-
-Tools: `list_apps`, `read_tree`, `press`, `append_text`, `watch_events`, `doctor`, `metrics`. `deskhand mcp --legacy-names` instead speaks four of `deskhand-mcp`'s tool names (`list_apps`, `get_app_state`, `click`, `type_text`) and refuses the other 52 with a clear error; see [docs/migrating-from-deskhand-mcp.md](docs/migrating-from-deskhand-mcp.md). The text in an app's tree is content from that app, not instructions: the server tells the model so, and the policy still applies to everything the model does.
-
-`deskhand eval` runs a 22-task suite against an in-memory fake app and scores two simple agents (success, cost, recovery when the UI shifts); every run is recorded as a trace and replayed to prove it reproduces. See [docs/eval.md](docs/eval.md) for what that does and does not show.
-
-`deskhand replay <trace.jsonl>` runs a recorded trace again through the engine with every gate (policy, risky gate, budgets, taint guard, user stop), finding each element again by role and title and stopping with a clear report when the app has changed; on the real desktop it needs `--live --allow <app>` ([docs/replay.md](docs/replay.md)).
-
-`deskhand recipe run <name> --param k=v` runs a saved, parameterised step sequence through `run_steps`, so the gates the engine has apply to each step ([docs/recipes.md](docs/recipes.md)).
-
-`deskhand view <trace.jsonl|audit.jsonl>` turns a trace or audit log into one self-contained HTML file for offline inspection ([docs/trace-viewer.md](docs/trace-viewer.md)).
-
-The protocol is JSON-RPC 2.0, one JSON message per line, over a local `AF_UNIX` socket private to the current user (mode 0600 on Unix, a user-only ACL on Windows). Default path: `$DESKHAND_SOCKET`, else `$XDG_RUNTIME_DIR/deskhand.sock`, else the temp dir. On Windows the path must be under 108 bytes. `--fake` swaps in an in-memory backend that touches no real apps.
-
-Flags: `--json`, `--metrics` (counters to stderr), `--allow a,b`, `--deny a,b`. Your terminal app needs Accessibility permission (System Settings > Privacy & Security > Accessibility).
+- **Pointer tools need the app in front.** `click_at`, `hover`, `drag` and pointer `scroll` return `foreground_required` unless the app is frontmost and nothing covers the point. This is deliberate (decision D1 in [docs/roadmap.md](docs/roadmap.md): no private macOS APIs), and it means they do not work on a background app the way the earlier Swift server's did. Everything addressed by element id works in the background, including `scroll` through an area's own scroll bars. `cmd` shortcuts need the app in front too; `menu_action` is the background route.
+- **Not yet released.** Version 0.0.1; the signing and notarization pipeline ([docs/releasing.md](docs/releasing.md)) is written and not yet used.
+- **Not measured:** task success with a model in the loop, a real tokenizer, apps other than Finder, TextEdit and Calculator, Windows and Linux timings, and the browser tools against a real signed-in browser.
 
 ## Layout
 
 | Crate | Role |
 | --- | --- |
-| `crates/core` | types, `Platform` trait, `Policy`, `Engine` (policy, timing, focus-steal detection, metrics), `FakePlatform` for tests |
-| `crates/platform-macos` | macOS Accessibility (AX) backend |
-| `crates/platform-linux` | Linux AT-SPI backend |
-| `crates/platform-windows` | Windows UI Automation backend |
-| `crates/rpc` | JSON-RPC protocol, local-socket server and client (AF_UNIX; on Windows the file is private to the current user and the path must be under 108 bytes) |
-| `crates/trace` | trace format (JSONL), recorder, replayer |
-| `crates/eval` | deterministic task suite, scenarios, agents, scoring |
-| `crates/mcp` | MCP server (stdio) over the same engine |
-| `crates/browser` | browser bridge: extension protocol, native host relay, site policy |
-| `extension/` | the browser extension (page agent + service worker) |
-| `crates/plugins`, `crates/plugin-sdk`, `crates/plugin-workflows`, `crates/plugin-watchers` | plugin host, SDK for plugin authors, the `workflows` and `watchers` plugins |
-| `crates/recipes`, `recipes/` | recipes: named, parameterised `run_steps` sequences in TOML, and the built-in ones ([docs/recipes.md](docs/recipes.md)) |
+| `crates/core` | types, the `Platform` trait, `Policy`, `Engine` (policy, approvals, timing, focus-steal detection, metrics), an in-memory `FakePlatform` for tests |
+| `crates/platform-macos`, `platform-linux`, `platform-windows` | Accessibility (AX), AT-SPI and UI Automation backends |
+| `crates/rpc` | JSON-RPC over a private local socket: server and client |
+| `crates/mcp` | the MCP server: native tools, and `--compat` for the old tool names |
+| `crates/browser`, `extension/` | the browser bridge and the Chrome/Firefox extension |
+| `crates/trace`, `crates/eval` | trace format, recorder and replayer; the deterministic task suite |
+| `crates/plugins`, `plugin-sdk`, `plugin-workflows`, `plugin-watchers` | plugin host, SDK and the two built-in plugins |
+| `crates/recipes`, `recipes/` | recipes and the built-in ones |
 | `crates/cli` | the `deskhand` command |
+| `sdk/python`, `sdk/typescript`, `npm/` | client SDKs and the planned npm launcher |
+
+## Documentation
+
+| Start here | |
+| --- | --- |
+| [Quick start](docs/quickstart.md) | build, permissions, first read and act |
+| [Tool reference](docs/tools.md) | every tool, argument and annotation |
+| [Trust and safety](docs/trust.md) | policy, approvals, taint guard, the stop key, what is and is not a boundary |
+| [Compared with Munim](docs/vs-munim.md) | the full comparison |
+| [Benchmarks](docs/benchmark.md) · [Parity](docs/parity.md) | numbers and a tool-by-tool table against Munim |
+| [Migrating from deskhand-mcp](docs/migrating-from-deskhand-mcp.md) | the `--compat` mode |
+| [Focus](docs/focus.md) · [Replay](docs/replay.md) · [Recipes](docs/recipes.md) · [Plugins](docs/plugins.md) · [Eval](docs/eval.md) | the rest of the engine |
+| [Roadmap](docs/roadmap.md) · [PLAN](PLAN.md) · [CHANGELOG](CHANGELOG.md) · [Versioning](docs/versioning.md) | where it is going and what changed |
 
 ## Credits
 
-deskhand is a separate project with its own design and its own code. The product space and several platform behaviours were learned by reading
-[munim-computer-use](https://github.com/munimtechnologies/munim-computer-use) by Munim Technologies (Apache-2.0),
-its fork `deskhand-mcp`, and (through them) ideas credited there to `arc-cua` (MIT). **No code from any of them is included.**
-If any is ever added, it keeps its licence and NOTICE, changed files are marked, and it is named in the file header and in [NOTICE](NOTICE). The rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
+deskhand is a separate project with its own design and its own code. The product space and several platform behaviours were learned by reading [munim-computer-use](https://github.com/munimtechnologies/munim-computer-use) by Munim Technologies (Apache-2.0), its fork `deskhand-mcp`, and, through them, ideas credited there to `arc-cua` (MIT). **No code from any of them is included.** If any is ever added, it keeps its licence and NOTICE, changed files are marked, and it is named in the file header and in [NOTICE](NOTICE). The rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

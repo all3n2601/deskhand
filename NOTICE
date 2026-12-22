@@ -14,8 +14,8 @@ Acknowledgements (ideas and platform knowledge, not code):
   applications through accessibility, and several platform behaviours were learned
   from studying it and its source.
 - deskhand-mcp, a fork of the project above. Its source was read for the same
-  purpose; the migration mode (`deskhand mcp --legacy-names`) speaks its tool
-  names and argument shapes, which are an interface, not code.
+  purpose; the migration modes (`deskhand mcp --compat` and `--legacy-names`) speak its
+  tool names and argument shapes, which are an interface, not code.
 - arc-cua (MIT), credited by Munim Computer Use for on-screen pruning, dialog
   scoping, settling, OCR fallback, menu shortcuts and window parking. Those ideas
   reached this project only through reading the two projects above.
