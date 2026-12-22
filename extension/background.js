@@ -183,8 +183,11 @@ async function screenshot(msg) {
 // Chrome does not allow `debugger` as an optional permission, so the extension holds it, and uses it only while the person has
 // turned the switch on in the extension's options page (`debugger` in extension storage, off until then). With it the extension can do what a page script cannot: press a key the browser treats as a person's (Enter that submits a form, Tab
 // that moves focus), answer a JavaScript dialog, and keep what went wrong in the page. It is attached only to tabs the daemon
-// opened or took over, detached when they are let go, and it never reads a request's headers, cookies or body: only the
-// address and the status. Firefox has no such API: everything here answers "unsupported" there.
+// opened or took over, and detached when they are let go. While it is attached Chrome does hand this code the `Network` events
+// with request and response headers (which can carry cookies) and some posted form data, but `onDebugEvent` ignores those fields
+// and never stores or forwards them: it keeps only the address (no query, fragment or credentials), the status of an error, and the
+// short error text. The extension never asks for a response body or the cookies (docs/extension-privacy.md, docs/extension-permissions.md).
+// Firefox has no such API: everything here answers "unsupported" there.
 const MAX_PAGE_ERRORS = 50;
 const declined = new Set(); // tabs the person cancelled the "debugging this browser" bar on: not attached again until they are let go or the switch is toggled
 const dbg = new Map();      // tab id -> { dialog, dialogs, errors, dropped, urls, waiters }
