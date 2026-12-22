@@ -127,6 +127,10 @@ fn replay_inner(cli: &Cli) -> Result<u8, String> {
         if cli.live || cli.remote() {
             return Err("this is a browser run of `deskhand eval`: it replays only on the eval's in-memory fake browser (drop --live and --daemon)".into());
         }
+        // it always runs every step and compares every result; it writes no page
+        if cli.dry_run || cli.html.is_some() {
+            return Err("this is a browser run of `deskhand eval`: it replays every step on the eval's fake browser and compares every result; --dry-run and --html do not apply".into());
+        }
         if deskhand_trace::trace_looks_redacted(&trace) {
             return Err("this trace is redacted (typed text, values and addresses were removed), so it cannot be replayed: replay the original".into());
         }
@@ -227,6 +231,7 @@ mod tests {
         assert_eq!(run_replay(&cli(&format!("replay {p} --json"))), 0);
         // asked to go to a real browser, it refuses rather than run somewhere else
         assert_eq!(run_replay(&cli(&format!("replay {p} --live --allow Chrome"))), 3);
+        assert_eq!(run_replay(&cli(&format!("replay {p} --dry-run"))), 3);
         // a redacted copy is for reading, not for replay
         std::fs::write(&path, trace.redacted().to_jsonl()).unwrap();
         assert_eq!(run_replay(&cli(&format!("replay {p}"))), 3);
