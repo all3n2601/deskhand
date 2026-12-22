@@ -348,7 +348,7 @@ check("a radio carries its option, its group and checked", fld("Red")?.option ==
 check("a read-only or disabled field is not editable", fld("Locked field")?.editable === false && fld("Off field")?.editable === false && fld("Full name")?.editable === undefined);
 check("a file input is listed, not filled, without a value", fld("Resume")?.kind === "file" && !!fld("Resume")?.unsupported && fld("Resume")?.value === undefined);
 check("a type the fill does not write is marked", fld("Start date")?.kind === "date" && /date/.test(fld("Start date")?.unsupported ?? ""));
-check("a custom widget is listed as one, to be clicked", fld("Custom combo")?.kind === "custom" && /custom widget/.test(fld("Custom combo")?.unsupported ?? ""));
+check("a combobox the page built is a custom select with what it shows, for browser_select_option", fld("Custom combo")?.kind === "custom select" && fld("Custom combo")?.unsupported === undefined && fld("Custom combo")?.value === "pick", JSON.stringify(fld("Custom combo")));
 check("a contenteditable is a rich text field with its words", fld("Notes", "rich text")?.value !== undefined && fld("Notes", "rich text")?.kind === "rich text");
 check("textarea has its value", fld("Notes area")?.kind === "textarea");
 const snapNow = (await run({ cmd: "snapshot" })).ok;

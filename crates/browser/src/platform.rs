@@ -522,7 +522,20 @@ fn browser_op(conn: &Conn, session: &str, op: &BrowserOp) -> Result<CapResult, E
         BrowserOp::RequestCredentials { fields, reason, timeout_s } => request_credentials(conn, session, fields, reason.as_deref(), *timeout_s),
         BrowserOp::CredentialsStatus { ticket } => credentials_status(conn, session, ticket),
         BrowserOp::CredentialsCancel { ticket } => credentials_cancel(conn, session, ticket),
+        BrowserOp::Dropdown { id, wait_ms, done } => dropdown(conn, session, id, *wait_ms, *done),
     }
+}
+
+/// A dropdown the page built, read for `browser_select_option` (see `BrowserOp::Dropdown`): what it is, what it shows, and the options
+/// of its open list with the ids the next read of the tab gives them. Read-only, like `form_snapshot`: the tab is judged as for any id
+/// (still there, still the page the id was read from, allowed), and the extension re-checks the address as it reads. The answer is the
+/// typed `DropdownState` as JSON text, so the engine charges it to the read budget like any page text.
+fn dropdown(conn: &Conn, session: &str, id: &str, wait_ms: u32, done: bool) -> Result<CapResult, ErrorCode> {
+    let (i, el) = split_id(id)?;
+    let tab = tab_for(conn, session, i)?;
+    let r = conn.call(json!({"cmd": "dropdown", "tab": tab.tab, "el": el, "wait_ms": wait_ms.min(3000), "done": done, "expect_url": tab.url}))?;
+    let state = crate::dropdown::state(&r, i);
+    Ok(CapResult::Text { text: serde_json::to_string(&state).map_err(|_| ErrorCode::Unavailable)? })
 }
 
 /// Put local files in a file field of the agent's tab, as choosing them in the picker would, through the debugger (the page

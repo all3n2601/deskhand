@@ -86,6 +86,8 @@ impl Platform for Scripted {
                 deskhand_core::FrameInfo { id: None, title: "Ad".into(), origin: "https://ads.test".into(), path: "/x".into(), supported: false, reason: Some("another origin or an opaque one: not entered".into()) },
                 deskhand_core::FrameInfo { id: None, title: String::new(), origin: String::new(), path: String::new(), supported: false, reason: Some("sandboxed frame".into()) },
             ] },
+            // an extension from before R6.7: a select is chosen as before (custom_select.rs tests the dropdowns)
+            BrowserOp::Dropdown { .. } => return Err(ErrorCode::Unsupported),
             BrowserOp::Screenshot { .. } => CapResult::Image(Image { width_px: 640, height_px: 480, origin_x: 0.0, origin_y: 0.0, width_pt: 640.0, height_pt: 480.0, scale: 1.0, title: "Page \"title\"".into(), png_b64: "iVBORw0KGgo=".into() }),
         })
     }

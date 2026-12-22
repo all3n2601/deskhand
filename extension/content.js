@@ -199,6 +199,7 @@
     }
     if (el.nodeType === Node.ELEMENT_NODE && isFrame(el)) return isHidden(el) ? [] : frameNode(el, depth, budget);
     if (el.nodeType !== Node.ELEMENT_NODE || SKIP.has(el.tagName) || isHidden(el)) return [];
+    if (dropMarked.has(el)) { budget.left--; return [{ role: "AXMenuItem", title: dropLabel(el), children: [], el }]; } // an option of a dropdown browser_select_option opened
     const role = roleOf(el);
     if (role && LEAF_ROLES.has(role)) {
       budget.left--;
@@ -778,6 +779,7 @@
     const f = { id, name: nameOf(el), kind: "custom" };
     const native = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
     if (locked(el)) f.editable = false;
+    if (dropField(el, f)) return f; // a dropdown the page built: browser_select_option chooses in it by label
     if (!native && !isEditable(el)) { f.unsupported = "custom widget: use browser_click"; return f; }
     // a secret is judged before anything else is read from it: not its value, and not what the page says is wrong with it
     if (isSecret(el)) { f.kind = "password"; f.secret = true; f.unsupported = "secret: ask the person to enter it"; return f; }
@@ -829,7 +831,7 @@
     let truncated = treeCut || depthCut;
     for (const [id, el] of elements) {
       const role = roleOf(el);
-      if (!FIELD_ROLES.has(role)) continue;
+      if (!FIELD_ROLES.has(role) && !((role === "AXButton" || role === "AXList") && dropKind(el) === "custom")) continue;
       if (fields.length >= MAX_FIELDS || size > FORM_BUDGET) { truncated = true; break; }
       const f = fieldInfo(el, id, role);
       size += JSON.stringify(f).length;
@@ -988,6 +990,187 @@
     return { ok: out };
   }
 
+  // ---- custom dropdowns (browser_select_option on a widget the page built) ------------------------------------------
+  // A combobox, a listbox, a button with a list of choices: not a <select>, so there is nothing to set. The daemon opens one with
+  // the ordinary press (and, for a typeahead, types the label as ordinary typing), asks here which options the list shows, presses
+  // the option it picked by its id, and asks here what the control shows afterwards. Nothing here presses, types or changes the page:
+  // it only reads, and marks the options it listed so that the outline gives each an id (`AXMenuItem`, titled with its label) that
+  // the press goes through every gate with. A list counts if the control names it (aria-controls, aria-owns), if it sits in the
+  // control's own wrapper, or, for a list the page puts elsewhere (a portal at the end of <body>), if it was not showing before.
+  const MAX_DROP_OPTIONS = 200;
+  const DROP_WAIT_MAX = 3000;
+  let dropMarked = new WeakSet(); // the option elements the last listing named: the outline shows them as menu items
+  let dropBase = new WeakSet(); //   lists that were showing before the dropdown was opened: never taken for its list
+  const dropRole = (el) => clean(el.getAttribute("role")).split(" ")[0];
+  const shownEl = (e) => e.isConnected && e.getClientRects().length > 0 && styleOf(e).visibility !== "hidden" && !e.closest("[hidden],[aria-hidden='true']");
+  const dropSubmits = (el) => {
+    const b = el.closest?.("button, input[type=submit], input[type=image]");
+    return !!b && b.form != null && (b.tagName === "INPUT" || b.type === "submit");
+  };
+  // the elements a control names as its list: its own aria-controls / aria-owns, or those of a combobox wrapped around it (ARIA 1.1)
+  function dropNamed(el) {
+    const out = [];
+    const root = el.getRootNode?.() ?? el.ownerDocument;
+    for (let n = el, i = 0; n && i < 3; n = n.parentElement, i++) {
+      if (n !== el && dropRole(n) !== "combobox") continue;
+      for (const attr of ["aria-controls", "aria-owns"]) {
+        for (const id of (n.getAttribute(attr) || "").split(/\s+/)) {
+          const t = id && (root.getElementById?.(id) ?? el.ownerDocument.getElementById(id));
+          if (t && !t.contains(el)) out.push(t);
+        }
+      }
+    }
+    return out;
+  }
+  // (a role=menu is not one: what a menu holds are commands, not a value the control keeps)
+  const isList = (t) => t.tagName === "UL" || t.tagName === "OL" || ["listbox", "tree", "grid"].includes(dropRole(t));
+  // a list of choices right beside the control, hidden until it is opened (or showing while the control says it is expanded): a ul/li
+  // dropdown that names nothing. Once a control was taken for one it stays one while its list shows (`dropSeen`).
+  let dropSeen = new WeakSet();
+  function dropNearby(el) {
+    const open = el.getAttribute("aria-expanded") === "true" || dropSeen.has(el);
+    for (const t of [el.nextElementSibling, el.previousElementSibling]) if (t && t.matches("ul, ol, [role=listbox]") && (open || !shownEl(t))) return t;
+    return null;
+  }
+  // "select" for a native select, "custom" for a dropdown the page built, null for anything else. A menu of commands (aria-haspopup
+  // "menu" or "true" on a button) is not a dropdown: what it holds are actions, not a value the control keeps.
+  function dropKind(el) {
+    if (el.tagName === "SELECT") return "select";
+    const role = dropRole(el);
+    if (role === "combobox" || role === "listbox") return "custom";
+    const popup = (el.getAttribute("aria-haspopup") || "").toLowerCase();
+    if (popup === "listbox") return "custom";
+    if (popup === "menu" || popup === "true") return null;
+    if (dropNamed(el).some(isList)) return "custom";
+    const buttonish = el.tagName === "BUTTON" || role === "button" || (el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "button");
+    if (buttonish && dropNearby(el)) { dropSeen.add(el); return "custom"; }
+    return null;
+  }
+  const dropTypeahead = (el) => el.tagName === "INPUT" && TEXT_TYPES.includes((el.getAttribute("type") || "").toLowerCase()) && !locked(el)
+    && (dropRole(el) === "combobox" || ["list", "both"].includes((el.getAttribute("aria-autocomplete") || "").toLowerCase()) || el.hasAttribute("list"));
+  const dropLocked = (el) => locked(el) || el.getAttribute("aria-disabled") === "true" || el.getAttribute("aria-readonly") === "true";
+  // the leaf-most elements of a list, of those that match
+  const leafMost = (els) => els.filter((e) => !els.some((o) => o !== e && e.contains(o)));
+  function optionsIn(c) {
+    let opts = [...c.querySelectorAll("[role=option]")];
+    if (!opts.length) opts = leafMost([...c.querySelectorAll("[class*='option' i]")].filter((e) => !/options/i.test(e.getAttribute("class") || "")));
+    if (!opts.length) opts = leafMost([...c.querySelectorAll("li")]);
+    if (!opts.length && dropRole(c) === "listbox") opts = [...c.children];
+    if (c.matches?.("[role=option]")) opts = [c];
+    return opts.filter((o) => shownEl(o) && dropLabel(o));
+  }
+  const dropLabel = (o) => cut(clean(o.getAttribute("aria-label")) || clean(wordsOf(o, 0, { truncated: false })));
+  const dropDisabled = (o) => o.getAttribute("aria-disabled") === "true" || o.hasAttribute("disabled") || (typeof o.matches === "function" && o.matches(":disabled"))
+    || /(^|[\s_-])(is-)?disabled($|[\s_-])/i.test(o.getAttribute("class") || "");
+  // where the lists a page builds live, anywhere in the document
+  const LIST_SELECTOR = "[role=listbox], [role=menu], ul, ol, [class*='menu' i], [class*='listbox' i], [class*='dropdown' i], [class*='options' i]";
+  function dropListsShowing(doc) {
+    return [...doc.querySelectorAll(LIST_SELECTOR)].filter((c) => shownEl(c) && optionsIn(c).length > 0);
+  }
+  // The open list of the dropdown `el`, as [container, options], or null.
+  function dropList(el) {
+    const pick = (c) => { if (!c || !shownEl(c)) return null; const o = optionsIn(c); return o.length ? [c, o] : null; };
+    for (const t of dropNamed(el)) { const r = pick(t); if (r) return r; }
+    if (dropRole(el) === "listbox") { const r = pick(el); if (r) return r; }
+    // in the control's own wrapper (a div combobox with its list inside it counts too)
+    for (let p = el, i = 0; p && i < 3; p = p.parentElement, i++) {
+      for (const t of p.querySelectorAll(LIST_SELECTOR)) {
+        if (t.contains(el) || dropBase.has(t)) continue;
+        const r = pick(t);
+        if (r) return r;
+      }
+    }
+    // a list the page put somewhere else that was not showing before: the last one in the document (portals are added at the end)
+    const fresh = dropListsShowing(el.ownerDocument).filter((c) => !dropBase.has(c));
+    // the innermost of nested candidates (a menu around a listbox): the one whose options are its own
+    const inner = leafMost(fresh);
+    return inner.length ? pick(inner[inner.length - 1]) : null;
+  }
+  // What the control shows as its value: a typeahead's text, else the words around its input (react-select shows the choice beside
+  // it), else its own words. A list inside the control is not its value.
+  function dropValue(el, list) {
+    const words = (root) => {
+      const walk = (n) => {
+        if (n.nodeType === Node.TEXT_NODE) return n.nodeValue;
+        if (n.nodeType !== Node.ELEMENT_NODE || skipped(n) || isField(tagOf(n)) || (list && n === list)) return "";
+        let s = "";
+        for (const c of n.childNodes) s += " " + walk(c);
+        return s;
+      };
+      return cut(clean(walk(root)));
+    };
+    if (el.tagName === "INPUT") {
+      if (clean(el.value)) return cut(clean(el.value));
+      for (let p = el.parentElement, i = 0; p && i < 3; p = p.parentElement, i++) {
+        const others = [...p.querySelectorAll("input:not([type=hidden]), select, textarea, button, label")].filter((x) => x !== el);
+        if (others.length) break;
+        const t = words(p);
+        if (t) return t;
+      }
+      return "";
+    }
+    return words(el);
+  }
+  async function dropdown(id, waitMs, done) {
+    const el = live(id);
+    if (!el) return { err: "not_found" };
+    const kind = dropKind(el);
+    if (kind !== "custom") return { ok: { kind: kind ?? "none" } };
+    if (secretLike(el)) return { ok: { kind, secret: true } }; // nothing of a secret is read, not even what it shows
+    const out = { kind, typeahead: dropTypeahead(el), locked: dropLocked(el), submits: dropSubmits(el), open: false, value: "", options: [], more: 0 };
+    if (done) {
+      dropMarked = new WeakSet();
+      await sleep(SETTLE_MS);
+      if (!live(id)) return { err: "not_found" };
+      const open = dropList(el);
+      out.open = !!open;
+      out.value = dropValue(el, open?.[0]);
+      return { ok: out };
+    }
+    const first = !waitMs;
+    if (first) {
+      dropMarked = new WeakSet();
+      // what is showing now is not this dropdown's list, unless it says it is open
+      dropBase = new WeakSet(el.getAttribute("aria-expanded") === "true" ? [] : dropListsShowing(el.ownerDocument));
+    }
+    let found = dropList(el);
+    const deadline = Date.now() + Math.min(Math.max(waitMs | 0, 0), DROP_WAIT_MAX);
+    while (!found && Date.now() < deadline) {
+      await sleep(SETTLE_MS);
+      if (!live(id)) return { err: "not_found" };
+      found = dropList(el);
+    }
+    out.value = dropValue(el, found?.[0]);
+    if (!found) return { ok: out };
+    const opts = found[1];
+    for (const o of opts) dropMarked.add(o);
+    snapshot(); // gives the marked options their ids, as the next read of the page will
+    out.open = true;
+    // where the control itself is now: a list put before it in the page moves it, and the daemon's next steps name it by position
+    if (ids.get(el) !== undefined) out.control = ids.get(el);
+    for (const o of opts.slice(0, MAX_DROP_OPTIONS)) {
+      const oid = ids.get(o);
+      if (oid === undefined) continue; // left out of the outline (too deep, or the page is too large)
+      const x = { id: oid, label: dropLabel(o) };
+      if (dropDisabled(o)) x.disabled = true;
+      if (dropSubmits(o)) x.submits = true;
+      out.options.push(x);
+    }
+    out.more = Math.max(0, opts.length - out.options.length);
+    return { ok: out };
+  }
+  // the form snapshot's line for a dropdown the page built: kind "custom select", what it shows, and how to choose
+  function dropField(el, f) {
+    if (isSecret(el) || dropKind(el) !== "custom") return null;
+    f.kind = "custom select";
+    if (dropLocked(el)) f.editable = false;
+    if (el.required || el.getAttribute("aria-required") === "true") f.required = true;
+    if (el.getAttribute("aria-invalid") === "true") f.invalid = true;
+    f.value = cutTo(dropValue(el, dropList(el)?.[0]), 120);
+    if (dropSubmits(el)) f.unsupported = "pressing it would submit its form";
+    return f;
+  }
+
   globalThis.__deskhand = {
     fileTarget,
     run(cmd) {
@@ -1013,6 +1196,7 @@
         case "cred_describe": return credDescribe(cmd.els);
         case "cred_fill": return credFill(cmd.entries);
         case "watch": return watch(cmd.on === true);
+        case "dropdown": return dropdown(String(cmd.el), Number(cmd.wait_ms) || 0, cmd.done === true);
         default: return { err: "unsupported" };
       }
     },

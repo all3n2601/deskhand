@@ -692,6 +692,10 @@ async function onCommand(msg) {
       const r = cmd === "credentials" ? await credentials(msg) : cmd === "credentials_status" ? credentialsStatus(msg) : credentialsCancel(msg);
       return reply(id, r.err ? { err: r.err } : { ok: r.ok });
     }
+    if (cmd === "dropdown") { // browser_select_option on a dropdown the page built: reads only (see content.js)
+      const r = await unlessDialog(msg.tab, () => inPage(msg.tab, msg));
+      return reply(id, r.err ? { err: r.err } : { ok: r.ok });
+    }
     if (["snapshot", "text", "form", "frames", "at", "click", "append", "set", "hover", "key", "key_probe", "type", "focus", "scroll"].includes(cmd)) {
       const r = await unlessDialog(msg.tab, () => inPage(msg.tab, msg));
       return reply(id, r.err ? { err: r.err } : { ok: r.ok });
