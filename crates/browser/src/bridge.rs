@@ -60,13 +60,15 @@ enum Phase {
     AfterSend,
 }
 
-/// `$DESKHAND_BRIDGE`, else `deskhand-bridge.sock` beside the daemon socket's default directory.
+/// `$DESKHAND_BRIDGE`, else `deskhand-bridge.sock` in the daemon socket's default directory
+/// (`deskhand_rpc::default_runtime_dir`: never the bare shared temp dir; see there). The daemon and the native
+/// host both call this, so they agree. A host from before this change looks in the shared temp dir when
+/// `$XDG_RUNTIME_DIR` is unset and will not find a new daemon's socket until it is updated; the extension reconnects.
 pub fn bridge_path() -> PathBuf {
     if let Some(p) = std::env::var_os("DESKHAND_BRIDGE") {
         return PathBuf::from(p);
     }
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    dir.join("deskhand-bridge.sock")
+    deskhand_rpc::default_runtime_dir().join("deskhand-bridge.sock")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

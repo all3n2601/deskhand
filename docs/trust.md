@@ -125,6 +125,13 @@ Policy has a third answer between allow and deny. What an `ask` rule matches is 
 - **Reads are not asked about.** An `ask` on an app holds actions in it, not reading it: use a deny, or an allow-list, for an app the agent must not even see.
 - **Not built:** hot reload of the policy (change it by restarting the daemon), per-capability rules beyond the action kinds above, and a push channel for approvers. Not exercised: a real browser or app behind any of this (the tests use the fake backend and real sockets).
 
+## Where the daemon and bridge sockets live, and how they are made
+
+- **Born private.** On Unix the socket is created `0600` and never exists with wider permissions: the daemon binds it inside a private `0700` staging directory next to the final path, sets `0600`, and renames it into place (a path too long to stage uses `bind` under `umask(0o177)` instead). On Windows the socket gets a user-only ACL right after `bind()`: `bind()` cannot take a security descriptor, so that call is not atomic there; the per-user `%TEMP%` default is what keeps another user out in between.
+- **Stale sockets.** A leftover socket from a crash is removed only if `lstat` says it is a socket (not a symlink), it is owned by the current user, nobody is listening on it, and it is still the same file just before it is removed. Anything else (a symlink, a regular file, a socket of another user) fails the start with a message and is left alone.
+- **Default directory.** `$XDG_RUNTIME_DIR`; on macOS `$TMPDIR` (user-private); otherwise a per-user directory `<tmp>/deskhand-<uid>/` that the daemon creates with mode `0700`. The daemon, the CLI and the native host all verify it before using it (a real directory, owned by the current user, mode `0700`) and refuse a directory that is not (fail closed): set `DESKHAND_SOCKET` / `DESKHAND_BRIDGE` to a private path, or fix the directory. The bare shared `/tmp` is no longer a default. An older `deskhand-browser-host` still looks in `/tmp` when `XDG_RUNTIME_DIR` is unset and so does not find a newer daemon's bridge until it is updated; the extension reconnects by itself once it is.
+- **Not covered here.** Who may connect to the bridge socket (peer-credential checks, a `hello` secret) is a separate design decision; today any process of the same user can connect.
+
 ## Replay goes through the same gates (R7.2)
 
 `deskhand replay` calls the engine's `tree`, `act` and `plan`, never a platform, so policy, the risky gate, budgets, the taint guard, the user stop and secret bindings apply to a replay under the replaying command's flags, not the recording's. In-process it defaults to `--risky deny`. A refusal ends the run (exit 2) and is never treated as a divergence. See [replay.md](replay.md).
