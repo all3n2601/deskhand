@@ -28,7 +28,7 @@ After this change there is **one** `tools/list`. It uses the native names and sh
 
 - An alias table or a hidden second name set inside the native list.
 - Weakening any gate to make an old behaviour fit.
-- The tool list growing much beyond what the seven new tools cost. `size_guards.rs` must keep guarding it, with the new ceiling written down and justified.
+- The tool list growing much beyond what the five new tools cost. `size_guards.rs` must keep guarding it, with the new ceiling written down and justified.
 - A README or doc that still says "compat", "drop-in" or "56 tools".
 
 ## Constraints
@@ -71,13 +71,13 @@ For each of these, the builder must diff the compat variant against the native o
 | `browser_click` | Dropped: `press` on an id from `read_tree`; for a point, `browser_element_at` then `press` |
 | `browser_type` | Dropped: `type_text` |
 | `browser_use_tab` | Dropped: `browser_select_tab` with `show: false` |
-| **`browser_close_all_tabs`** | **Added** under the same name |
-| **`browser_preserve_tab`** | **Added** under the same name |
+| `browser_close_all_tabs` | Dropped: a loop over `browser_tabs` and `browser_close_tab`, and tabs a session opened close when it disconnects |
+| `browser_preserve_tab` | Dropped: native `browser_release_tab` already hands back any tab the session opened or took over (compat called it) |
 | **`file_picker_state`**, **`file_picker_choose`** | **Added** (macOS) |
 | **`get_media_state`**, **`media_control`** | **Added** |
 | **`list_displays`** | **Added** (macOS) |
 
-The list goes from 55 to **62** tools. The builder confirms by reading each dropped tool's compat code that the "Dropped: X" mapping really covers its behaviour; any gap is either a fold or an entry under "Dropped" in the CHANGELOG.
+The list goes from 55 to **60** tools. The builder confirms by reading each dropped tool's compat code that the "Dropped: X" mapping really covers its behaviour; any gap is either a fold or an entry under "Dropped" in the CHANGELOG.
 
 ### The three folds
 
@@ -85,14 +85,13 @@ The list goes from 55 to **62** tools. The builder confirms by reading each drop
 2. **`scroll`** with an element id: try the area's own scroll bars first (`perform` verb `scroll:dy:dx`, which works with the app in the background), and fall back to the pointer scroll only when the area has no bar (`unsupported`). Any other refusal is final. This was compat's `scroll`.
 3. **`launch_app`**: an optional `wait_for_window_ms` that waits for a window (at most 30 s) and reports whether one appeared. This was compat's `open_app`.
 
-### The seven new tools
+### The five new tools
 
 They keep their old names and move the logic in `compat/media.rs`, `compat/picker.rs` and the `list_displays` function into native tool modules, with native conventions: an explicit `app` argument (where the tool is about an app), `return_state` where it acts, and annotations (read-only or not, destructive or not) like every other tool.
 
 - `file_picker_choose` is held by `--ask-actions`, limited to `--upload-dirs` and never chooses keys or credentials. These rules come across unchanged.
 - `media_control` presses a control, so it counts as an action for budgets and the stop key.
 - `list_displays` reads the machine, not an app, so the app policy is not asked, as before.
-- `browser_close_all_tabs` and `browser_preserve_tab` take the same `browser` argument as the other native browser tools and act only on tabs this session opened or took over.
 
 ### What goes away
 
@@ -105,17 +104,17 @@ They keep their old names and move the logic in `compat/media.rs`, `compat/picke
 
 - `crates/mcp/tests/` files built on `Compat::new(Local(Engine::new(...)))` (`click_focus`, `scroll_bars`, `compat_browser`, `displays`, `file_picker`, `media`, `open_resource`, `size_guards`, `finder_read`, `redteam`, `parity`, `browser_tools`) are re-pointed at the native backend and the new names, or deleted if they only pinned the old shape.
 - `crates/cli/tests/compat_e2e.rs` is deleted; the behaviours it covered through a daemon that are not covered by `mcp_e2e.rs` are added there.
-- `parity.rs` keeps its guarantee (every Munim tool and every native tool appears in `docs/parity.md`) and its tables are updated: the "deskhand-mcp" column goes, and the "deskhand status" column updates, since several Munim tools are now covered by the seven new ones.
+- `parity.rs` keeps its guarantee (every Munim tool and every native tool appears in `docs/parity.md`) and its tables are updated: the "deskhand-mcp" column goes, and the "deskhand status" column updates, since several Munim tools are now covered by the five new ones.
 - Snapshot tests of the tool list and the size guards are regenerated deliberately, with the new numbers recorded in the commit message.
 
 ### Order of work
 
-Suggested commits, each green on its own: (1) add the three folds and the seven tools to the native list with their tests; (2) delete compat, legacy, the flags and their tests; (3) docs, numbers, CHANGELOG, NOTICE, SVG. One PR.
+Suggested commits, each green on its own: (1) add the three folds and the five tools to the native list with their tests; (2) delete compat, legacy, the flags and their tests; (3) docs, numbers, CHANGELOG, NOTICE, SVG. One PR.
 
 ## Left to the builder
 
 - Settling every difference for the 35 shared-name tools, using the rule above.
-- The exact argument names of the seven new tools, following the conventions of `docs/tools.md`.
+- The exact argument names of the five new tools, following the conventions of `docs/tools.md`.
 - The new `size_guards` ceiling and the new numbers for the README, measured with the existing method.
 - Whether `docs/migrating-from-deskhand-mcp.md` is kept as a short table or removed.
 - Wording of descriptions: new tool descriptions are written fresh (the compat ones are in `compat.rs` `describe`, and may be reused where still true).
@@ -126,3 +125,7 @@ Suggested commits, each green on its own: (1) add the three folds and the seven 
 - **`scroll` fold** keeps the existing native contract: the bar route is tried only for an element id with `unit: lines` (the amount maps to `scroll:dy:dx`, clamped to the range `perform` accepts, about 40 points a line); `unit: pixels`, and any `x, y`, use the pointer path as today. The answer says which route ran. Native `scroll` tests that pin the pointer path for an id are updated to expect the bar route first.
 - **`PLAN.md`, `docs/roadmap.md`, `docs/audit-2026-12.md`**: historical planning notes. Mentions of `--compat` there get a one-line "removed in the one-list change" note rather than a rewrite.
 - **The `deskhand-engine` MCP registration** in the user's own Claude config runs `deskhand mcp --compat ...` and stops starting once the flag is gone. Updating a registration outside the repo is the user's call (see the question handed back with this document); the plan only reports it.
+
+## Correction after reading the code (21 December 2026)
+
+The first draft added seven tools. `browser_preserve_tab` and `browser_close_all_tabs` turned out to add no capability (see the table), so five are added and the list is **60**, not 62.
