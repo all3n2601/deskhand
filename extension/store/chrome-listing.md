@@ -26,7 +26,7 @@ What it does:
 Built-in safeguards:
 - Fail-closed site policy: the daemon refuses to start the browser bridge without `--allow-sites` or `--allow-all-sites`, and `--deny-sites` always wins. Only `http://` and `https://` pages are supported.
 - Password and secret field protection: password fields, `autocomplete` secret fields (`one-time-code`, `current-password`, `new-password`, `cc-*`), hidden elements, and user-entered credential values are never read back to the daemon.
-- Off-by-default debugger toggle: Chrome does not allow the `debugger` permission to be optional, so `manifest.chrome.json` declares it at install time while `options.html` keeps it disabled by default. Only when you manually turn it on can the daemon send trusted keys (`Enter`, `Tab`, `Escape`, `Backspace`), answer JavaScript dialogs, upload files from `--upload-dirs`, or read console/page error summaries (request headers, cookies, and response bodies are never read).
+- Off-by-default debugger toggle: Chrome does not allow the `debugger` permission to be optional, so `manifest.chrome.json` declares it at install time while `options.html` keeps it disabled by default. Only when you manually turn it on can the daemon send trusted keys (`Enter`, `Tab`, `Escape`, `Backspace`), answer JavaScript dialogs, upload files from `--upload-dirs`, or read console/page error summaries (Chrome delivers request and response headers inside debugger events; the extension ignores them, never stores or forwards them, and never requests cookies or response bodies).
 
 Privacy:
 - Zero network requests from the extension.

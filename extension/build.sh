@@ -1,5 +1,5 @@
 #!/bin/sh
-# Assemble a deterministic extension directory and zip archive:
+# Assemble a deterministic extension directory and, when zip is installed, a zip archive:
 #   extension/build.sh chrome|firefox [outdir]
 # Load the unpacked directory (chrome://extensions > Developer mode > Load unpacked, or about:debugging)
 # or upload <outdir>.zip (default: extension/dist/<target>.zip).
@@ -26,9 +26,11 @@ out_abs=$(cd "$out" && pwd)
 zip_abs="${out_abs}.zip"
 rm -f "$zip_abs"
 
+# The unpacked folder above is all "Load unpacked" (and extension/test/firefox.mjs) needs: without zip, say so and stop there.
 if ! command -v zip >/dev/null 2>&1; then
-  echo "zip is required to build $zip_abs" >&2
-  exit 1
+  echo "warning: zip not found; skipped $zip_abs (install zip to build the archive)" >&2
+  echo "$out"
+  exit 0
 fi
 
 (

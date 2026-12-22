@@ -6,7 +6,7 @@
 //   node extension/test/package.mjs   -> exit 0 pass, 1 fail, 77 skipped (no sh/zip)
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,7 +39,9 @@ const crateDirs = readdirSync(join(root, "crates"), { withFileTypes: true })
   .sort();
 const crateVersions = new Map();
 for (const c of crateDirs) {
-  const toml = readFileSync(join(root, "crates", c, "Cargo.toml"), "utf8");
+  const tomlPath = join(root, "crates", c, "Cargo.toml");
+  if (!existsSync(tomlPath)) continue; // a folder that is not a crate
+  const toml = readFileSync(tomlPath, "utf8");
   const m = toml.match(/^version\s*=\s*"([^"]+)"/m);
   if (m) crateVersions.set(c, m[1]);
 }

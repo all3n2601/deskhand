@@ -101,13 +101,13 @@
     <p>When on, deskhand can press keys the browser treats as yours (an Enter that submits a form, Tab that moves focus, Escape, Backspace), answer a JavaScript dialog (<code>alert</code>, <code>confirm</code>, <code>prompt</code>), report a page's errors, and attach files you permitted to a form.</p>
     <div class="control">
       <span id="toggle-label" class="control-label">Advanced browser control (Chrome debugger)</span>
-      <button id="toggle" type="button" role="switch" aria-checked="false" aria-labelledby="toggle-label" aria-describedby="debugger-warning">Turn on</button>
+      <button id="toggle" type="button" role="switch" aria-checked="false" aria-labelledby="toggle toggle-label" aria-describedby="debugger-warning">Turn on</button>
     </div>
     <p id="error" class="error" role="alert" hidden></p>
     <section id="debugger-warning" class="warning" aria-labelledby="warning-heading">
       <h2 id="warning-heading">Warning: debugger access</h2>
       <p><strong>Off by default.</strong> Keep this off unless you need these features and trust the local deskhand daemon and site policy.</p>
-      <p>When on, Chrome attaches the debugger only to tabs deskhand opened or you handed it, and displays a debugging banner ("started debugging this browser") on those tabs. Cancelling that banner or turning this switch off detaches all affected tabs. Request headers, cookies, and response bodies are never read.</p>
+      <p>When on, Chrome attaches the debugger only to tabs deskhand opened or you handed it, and displays a debugging banner ("started debugging this browser") on those tabs. Cancelling that banner or turning this switch off detaches all affected tabs. Chrome hands the extension request and response headers inside debugger events; the extension ignores them, never stores or forwards them, and never asks for cookies or response bodies.</p>
     </section>
     <p class="small">Even when enabled, this extension does nothing unless the deskhand native host is installed and a local deskhand daemon is running and permitted to use this browser. Chrome lists the <code>debugger</code> permission at install time because Chrome does not allow it to be optional; this switch controls whether it is ever used.</p>
   </main>
