@@ -155,7 +155,8 @@ pub fn address(origin: &str, path: &str) -> String {
 
 /// The frames of the extension's answer (`frames`) for the tab at `tab_index`, at most `MAX_FRAMES`, and whether the page has
 /// more. A frame is listed as entered only if it has a well-formed id; one that is not entered keeps its address only if
-/// `allowed` says the policy lets it be shown (otherwise the reason says so and there is no host and no path).
+/// `allowed` says the policy lets it be shown (otherwise the reason says so and there is no host, no path and no title). A
+/// frame's challenge is kept either way: its kind is one of a fixed list, never the page's words.
 pub fn frames(answer: &Value, tab_index: usize, allowed: impl Fn(&str) -> bool) -> (Vec<FrameInfo>, bool) {
     let list = answer.get("frames").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let more = flag(answer, "more") || list.len() > MAX_FRAMES;

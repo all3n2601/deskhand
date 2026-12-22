@@ -741,8 +741,9 @@ fn form_snapshot(conn: &Conn, session: &str) -> Result<CapResult, ErrorCode> {
 /// The frames of the working tab's page. Like `form_snapshot`: the address is judged before, the extension re-checks it
 /// as it reads, and the ids are positions in the tab list as it is now. The page agent enters only frames of the page's own
 /// origin, so what is listed for those is the page's own; for the others it reports only the address the page gave the frame,
-/// and that address is judged by the policy like any other (a frame to a site the policy forbids is listed by its reason
-/// alone: no host, no path).
+/// and that address is judged by the policy like any other (a frame to a site the policy forbids is listed with no host, no path
+/// and no title: by its reason and, if it holds a CAPTCHA or bot-wall, the kind of challenge, one of a fixed list and never the
+/// page's words).
 fn frames(conn: &Conn, session: &str) -> Result<CapResult, ErrorCode> {
     let t = working_tab(conn, session)?;
     let tabs = conn.tabs()?;

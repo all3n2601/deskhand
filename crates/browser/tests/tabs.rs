@@ -1472,7 +1472,7 @@ fn the_frames_come_back_as_positions_in_the_tab_list_and_the_address_is_checked_
     assert!(!more);
     // tab 0 of the list is the working one: an entered frame's id is "<tab index>.<path in page>", as read_tree gives it
     assert_eq!((frames[0].id.as_deref(), frames[0].supported, frames[0].path.as_str()), (Some("0.2"), true, "(srcdoc)"));
-    // a frame of a site the policy does not allow is listed by its reason alone: no host, no path, no title
+    // a frame of a site the policy does not allow is listed without its address: no host, no path, no title
     assert_eq!((frames[1].origin.as_str(), frames[1].path.as_str(), frames[1].title.as_str()), ("", "", ""));
     assert_eq!(frames[1].reason.as_deref(), Some("another origin or an opaque one: not entered; address hidden: site policy"));
     assert_eq!(s.br.cmds("frames")[0]["expect_url"], "https://a.test/home", "the extension is told which address was judged");
