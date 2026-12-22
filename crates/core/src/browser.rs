@@ -339,6 +339,11 @@ pub struct FormField {
     /// A radio: the group it belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// A radio: the form (or, outside any form, the document) its group is in, as a short key that is the same for
+    /// every radio of that form in one listing. A group is a name within one form: two forms may each have a group
+    /// of the same name, and choosing in one does not change the other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<String>,
     /// A select: its options.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<FormOption>,

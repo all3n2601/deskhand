@@ -139,7 +139,9 @@
   }
 
   function valueOf(el, role) {
-    if (isSecret(el)) return undefined; // secrets never leave the page
+    // secrets never leave the page: what markup says is one, and what its label or masking says is one (the same judge the
+    // fill and the form list use, so a field the fill refuses as a secret never has its value read here either)
+    if (secretLike(el)) return undefined;
     if (el.tagName === "INPUT") {
       const t = (el.getAttribute("type") || "text").toLowerCase();
       if (t === "checkbox" || t === "radio") return String(el.checked);
@@ -787,14 +789,24 @@
   const FORM_BUDGET = 600000; // characters of JSON: a message to the browser is limited to 1 MiB
   const cutTo = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
 
-  function fieldInfo(el, id, role) {
+  // The scope a radio's group lives in, as a short key the same for every radio of it in one listing: its form, or with none
+  // the document or shadow root it is in. A group is a name within one of those, so two forms may each have a group "plan".
+  const scopeOf = (el, scopes) => {
+    const s = el.form ?? el.getRootNode?.() ?? el.ownerDocument;
+    if (!scopes.has(s)) scopes.set(s, `f${scopes.size + 1}`);
+    return scopes.get(s);
+  };
+
+  function fieldInfo(el, id, role, scopes = new Map()) {
     const tag = el.tagName;
     const f = { id, name: nameOf(el), kind: "custom" };
     const native = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
     if (locked(el)) f.editable = false;
     if (!native && !isEditable(el)) { f.unsupported = "custom widget: use browser_click"; return f; }
-    // a secret is judged before anything else is read from it: not its value, and not what the page says is wrong with it
-    if (isSecret(el)) { f.kind = "password"; f.secret = true; f.unsupported = "secret: ask the person to enter it"; return f; }
+    // a secret is judged before anything else is read from it: not its value, and not what the page says is wrong with it.
+    // Judged as the fill judges it (`secretLike`: the markup, and the label or masking), so a field the fill would refuse as a
+    // secret is listed as one and never read
+    if (secretLike(el)) { f.kind = "password"; f.secret = true; f.unsupported = "secret: ask the person to enter it"; return f; }
     if (el.required || el.getAttribute("aria-required") === "true") f.required = true;
     if ((el.validity && !el.validity.valid) || el.getAttribute("aria-invalid") === "true") {
       f.invalid = true;
@@ -809,7 +821,7 @@
         f.checked = el.checked;
         if (type === "radio") {
           f.option = cutTo(clean(f.name || el.value), 80);
-          if (el.name) f.group = cutTo(clean(el.name), 80);
+          if (el.name) { f.group = cutTo(clean(el.name), 80); f.form = scopeOf(el, scopes); }
         }
         return f;
       }
@@ -841,11 +853,12 @@
     const fields = [];
     let size = 0;
     let truncated = treeCut || depthCut;
+    const scopes = new Map();
     for (const [id, el] of elements) {
       const role = roleOf(el);
       if (!FIELD_ROLES.has(role)) continue;
       if (fields.length >= MAX_FIELDS || size > FORM_BUDGET) { truncated = true; break; }
-      const f = fieldInfo(el, id, role);
+      const f = fieldInfo(el, id, role, scopes);
       size += JSON.stringify(f).length;
       fields.push(f);
     }

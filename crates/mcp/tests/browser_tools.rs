@@ -93,7 +93,7 @@ impl Platform for Scripted {
 
 /// A field with nothing set but what every field has.
 fn field() -> FormField {
-    FormField { id: String::new(), kind: String::new(), name: String::new(), value: None, checked: None, option: None, group: None, options: vec![], options_cut: None, multiple: false, required: false, invalid: false, validation: None, editable: true, secret: false, unsupported: None }
+    FormField { id: String::new(), kind: String::new(), name: String::new(), value: None, checked: None, option: None, group: None, form: None, options: vec![], options_cut: None, multiple: false, required: false, invalid: false, validation: None, editable: true, secret: false, unsupported: None }
 }
 
 fn backend() -> (Local<Scripted>, Rc<RefCell<Seen>>) { backend_with(None, false) }
