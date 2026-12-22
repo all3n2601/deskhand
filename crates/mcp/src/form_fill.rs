@@ -50,7 +50,9 @@ struct Entry {
     value: Value,
 }
 
+/// Unknown top-level keys are refused too (a misspelled `return_state` is not silently ignored), as an entry's are.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BatchArgs { app: String, entries: Vec<Entry>, return_state: Option<bool> }
 
 /// One field the plan will fill.
@@ -133,6 +135,9 @@ pub(crate) fn run<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
         return ToolResult::err(text);
     }
 
+    // NOTE the limit of the guarantee: "never half-run" holds only up to this dry run. An approval that is needed only
+    // at write time (one that lapsed between here and the write, or a redirect mid-run to a site that asks) stops the
+    // run at that field, and the fields before it are already written: the answer then lists what was kept.
     // ---- every fill dry-run before the first is written: an `ask` rule on any refuses the whole batch, and an id
     // self-heal would aim at another element than the field judged is set aside ----
     let mut asked = vec![];
@@ -272,6 +277,8 @@ pub(crate) fn run<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
 /// field may or may not have been written says to look before filling it again.
 fn stop_words(now: &Result<FormView, ToolResult>, before: &FormView, c: ErrorCode, detail: &str, name: &str, app: &str, gone: bool) -> String {
     let detail = if detail.is_empty() { String::new() } else { format!(" (detail: {detail})") };
+    // (`ApprovalRequired` and `ApprovalExpired` take no detail: the engine's own is "repeat this exact call", which would
+    // be a second, different instruction next to the one given here)
     match c {
         ErrorCode::NotFound | ErrorCode::Conflict => {
             let how = match now {
@@ -283,8 +290,8 @@ fn stop_words(now: &Result<FormView, ToolResult>, before: &FormView, c: ErrorCod
             };
             format!("{how}. Nothing was written to {name}; read browser_form_snapshot again before filling what was not tried")
         }
-        ErrorCode::ApprovalRequired => format!("a person must now approve the fill of {name}; it is held and nothing was written to it. Once they have approved it, fill {name} alone with browser_fill (the same `id` and `text`), then the fields not tried{detail}"),
-        ErrorCode::ApprovalExpired => format!("the approval lapsed and nothing was written to {name}. Fill it alone with browser_fill to ask again{detail}"),
+        ErrorCode::ApprovalRequired => format!("a person must now approve the fill of {name}; it is held and nothing was written to it. Once they have approved it, fill {name} alone with browser_fill (the same `id` and `text`), then the fields not tried"),
+        ErrorCode::ApprovalExpired => format!("the approval lapsed and nothing was written to {name}. Fill it alone with browser_fill to ask again"),
         ErrorCode::Timeout | ErrorCode::Unavailable => format!("{name} may or may not have been written ({}): check it with browser_form_snapshot before filling it again{detail}", c.as_str()),
         // refusals that wrote nothing: their own words say whether and when to try again
         ErrorCode::Stopped | ErrorCode::RateLimited | ErrorCode::PolicyBlocked | ErrorCode::Tainted | ErrorCode::ApprovalDenied | ErrorCode::UserActive
@@ -437,4 +444,26 @@ fn squash(s: &str) -> String {
 /// The first `max` characters of `s`, marked when cut.
 fn head(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_string() } else { format!("{}…", s.chars().take(max).collect::<String>()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(url: &str) -> Result<FormView, ToolResult> {
+        Ok(FormView { title: String::new(), url: url.into(), fields: vec![], truncated: false, frames: 0 })
+    }
+
+    #[test]
+    fn an_approval_stop_gives_one_retry_instruction_and_not_the_engines_own() {
+        let engine = "repeat this exact call once approved; or repeat the call without an approval_id";
+        let Ok(before) = view("https://a.test") else { unreachable!() };
+        let now = view("https://a.test");
+        for c in [ErrorCode::ApprovalRequired, ErrorCode::ApprovalExpired] {
+            let t = stop_words(&now, &before, c, engine, "e2", "Chrome", false);
+            assert!(t.contains("alone with browser_fill"), "{t}");
+            assert_eq!(t.matches("browser_fill").count(), 1, "{t}");
+            assert!(!t.to_lowercase().contains("repeat") && !t.contains("approval_id") && !t.contains("detail"), "{t}");
+        }
+    }
 }

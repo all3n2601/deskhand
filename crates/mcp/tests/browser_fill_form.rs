@@ -514,3 +514,11 @@ fn entries_take_the_shapes_the_tool_list_gives_and_no_others() {
     assert!(e && t.contains("`return_state` goes with `entries`"), "{t}");
     assert!(s.borrow().sent.is_empty());
 }
+
+#[test]
+fn a_misspelled_top_level_key_is_refused_and_nothing_is_changed() {
+    let (mut b, s) = backend();
+    let (t, e) = call(&mut b, "browser_fill", json!({"app": "Chrome", "entries": [{"id": "0.0", "value": "Ada"}], "return_stat": true}));
+    assert!(e && t.contains("invalid_input") && t.contains("return_stat") && t.contains("othing was changed"), "{t}");
+    assert!(s.borrow().sent.is_empty());
+}
