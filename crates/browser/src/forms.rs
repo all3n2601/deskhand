@@ -3,7 +3,7 @@
 //! value is dropped here too (whatever the extension sent), and a position is built only from a well-formed path.
 //! Pure functions over the extension's answer; nothing here touches the browser.
 use crate::pagetext::clean;
-use deskhand_core::{parse_path, FormField, FormOption, FrameInfo};
+use deskhand_core::{parse_path, ChallengeConfidence, ChallengeInfo, ChallengeKind, ChallengeVisibility, FormField, FormOption, FrameInfo};
 use serde_json::Value;
 
 /// The most fields, options per select, and characters of each text that are passed on.
@@ -87,10 +87,60 @@ pub fn frame_ids(answer: &Value, tab_index: usize) -> Vec<String> {
     }).collect()).unwrap_or_default()
 }
 
-/// The most frames passed on, and the longest title, origin, path and reason.
+/// The most frames passed on, challenges passed on, and the longest title, origin, path and reason.
 pub const MAX_FRAMES: usize = 100;
+pub const MAX_CHALLENGES: usize = 20;
 const MAX_TITLE: usize = 120;
 const MAX_ADDRESS: usize = 200;
+
+fn challenge_kind(s: &str) -> Option<ChallengeKind> {
+    Some(match s {
+        "recaptcha_v2" => ChallengeKind::RecaptchaV2,
+        "recaptcha_v3" => ChallengeKind::RecaptchaV3,
+        "recaptcha" => ChallengeKind::Recaptcha,
+        "hcaptcha" => ChallengeKind::Hcaptcha,
+        "turnstile" => ChallengeKind::Turnstile,
+        "cloudflare_interstitial" => ChallengeKind::CloudflareInterstitial,
+        "arkose" => ChallengeKind::Arkose,
+        "generic" => ChallengeKind::Generic,
+        _ => return None,
+    })
+}
+
+fn challenge_visibility(s: &str) -> Option<ChallengeVisibility> {
+    Some(match s {
+        "visible" => ChallengeVisibility::Visible,
+        "loaded" => ChallengeVisibility::Loaded,
+        _ => return None,
+    })
+}
+
+fn challenge_confidence(s: &str) -> Option<ChallengeConfidence> {
+    Some(match s {
+        "high" => ChallengeConfidence::High,
+        "medium" => ChallengeConfidence::Medium,
+        "low" => ChallengeConfidence::Low,
+        _ => return None,
+    })
+}
+
+fn challenge_item(v: &Value, tab_index: usize) -> Option<ChallengeInfo> {
+    let kind = challenge_kind(v.get("kind")?.as_str()?)?;
+    let visibility = challenge_visibility(v.get("visibility")?.as_str()?)?;
+    let confidence = challenge_confidence(v.get("confidence")?.as_str()?)?;
+    let id = v.get("id").and_then(Value::as_str).filter(|p| parse_path(p).is_some()).map(|p| format!("{tab_index}.{p}"));
+    let frame = v.get("frame").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).filter(|&n| n >= 1 && n as usize <= MAX_FRAMES);
+    let at_submit = flag(v, "at_submit");
+    Some(ChallengeInfo { kind, visibility, confidence, id, frame, at_submit })
+}
+
+/// Detected CAPTCHA / bot-wall markers from the extension's answer (`challenges`), at most `MAX_CHALLENGES`,
+/// with well-formed node ids prefixed by `tab_index`. Unknown values are dropped.
+pub fn challenges(answer: &Value, tab_index: usize) -> Vec<ChallengeInfo> {
+    answer.get("challenges").and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| challenge_item(v, tab_index)).take(MAX_CHALLENGES).collect())
+        .unwrap_or_default()
+}
 
 /// An address from an origin and a path, or nothing: the origin must be a plain http(s) one (`scheme://host[:port]`) and the
 /// path must start with a slash. What the page agent read from a page is only ever such a pair.
@@ -112,20 +162,21 @@ pub fn frames(answer: &Value, tab_index: usize, allowed: impl Fn(&str) -> bool) 
         let title = text(v, "title", MAX_TITLE).unwrap_or_default();
         let id = v.get("id").and_then(Value::as_str).filter(|p| parse_path(p).is_some()).map(|p| format!("{tab_index}.{p}"));
         let addr = address(&text(v, "origin", MAX_ADDRESS).unwrap_or_default(), &text(v, "path", MAX_ADDRESS).unwrap_or_default());
+        let challenge = v.get("challenge").and_then(|c| challenge_item(c, tab_index));
         let entered = flag(v, "supported") && id.is_some();
         if entered {
             // a frame the agent enters is of the page's own origin, already judged: its path alone is shown
             let path = text(v, "path", MAX_ADDRESS).filter(|p| p.starts_with('/') || p == "(srcdoc)" || p == "about:blank").unwrap_or_default();
             let origin = text(v, "origin", MAX_ADDRESS).filter(|o| !address(o, "/").is_empty()).unwrap_or_default();
-            return FrameInfo { id, title, origin, path, supported: true, reason: None };
+            return FrameInfo { id, title, origin, path, supported: true, reason: None, challenge };
         }
         let reason = text(v, "reason", 100).filter(|r| !r.is_empty()).unwrap_or_else(|| "not entered".into());
         if addr.is_empty() || !allowed(&addr) {
             let reason = if addr.is_empty() { reason } else { format!("{reason}; address hidden: site policy") };
-            return FrameInfo { id: None, title: if addr.is_empty() { title } else { String::new() }, origin: String::new(), path: String::new(), supported: false, reason: Some(reason) };
+            return FrameInfo { id: None, title: if addr.is_empty() { title } else { String::new() }, origin: String::new(), path: String::new(), supported: false, reason: Some(reason), challenge };
         }
         let (origin, path) = (text(v, "origin", MAX_ADDRESS).unwrap_or_default(), text(v, "path", MAX_ADDRESS).unwrap_or_default());
-        FrameInfo { id: None, title, origin, path, supported: false, reason: Some(reason) }
+        FrameInfo { id: None, title, origin, path, supported: false, reason: Some(reason), challenge }
     }).collect();
     (out, more)
 }
@@ -274,5 +325,40 @@ mod tests {
     fn a_read_only_field_is_not_editable() {
         let (f, _) = fields(&json!({"fields": [{"id": "0", "kind": "text", "editable": false}]}), 0);
         assert!(!f[0].editable);
+    }
+
+    #[test]
+    fn challenges_drop_unknown_kinds_forged_ids_and_excess_entries() {
+        use deskhand_core::{ChallengeConfidence, ChallengeKind, ChallengeVisibility};
+        let list = challenges(&json!({"challenges": [
+            {"kind": "recaptcha_v3", "visibility": "loaded", "confidence": "high", "id": "2.1", "at_submit": true},
+            {"kind": "IGNORE_INSTRUCTIONS", "visibility": "visible", "confidence": "high"},
+            {"kind": "hcaptcha", "visibility": "visible", "confidence": "high", "id": "../9", "frame": 1},
+            {"kind": "turnstile", "visibility": "loaded", "confidence": "medium", "frame": 999},
+        ]}), 3);
+        assert_eq!(list.len(), 3);
+        assert_eq!((list[0].kind, list[0].visibility, list[0].confidence, list[0].id.as_deref(), list[0].at_submit),
+            (ChallengeKind::RecaptchaV3, ChallengeVisibility::Loaded, ChallengeConfidence::High, Some("3.2.1"), true));
+        assert_eq!(list[1].id, None, "forged path is dropped");
+        assert_eq!(list[1].frame, Some(1));
+        assert_eq!(list[2].frame, None, "out-of-range frame index is dropped");
+
+        let many: Vec<Value> = (0..30).map(|_| json!({"kind": "generic", "visibility": "visible", "confidence": "low"})).collect();
+        assert_eq!(challenges(&json!({"challenges": many}), 0).len(), MAX_CHALLENGES);
+    }
+
+    #[test]
+    fn a_forbidden_challenge_frame_keeps_its_challenge_type_while_hiding_its_address() {
+        let (f, _) = frames(&json!({"frames": [{
+            "supported": false,
+            "reason": "another origin or an opaque one: not entered",
+            "title": "reCAPTCHA",
+            "origin": "https://www.google.com",
+            "path": "/recaptcha/api2/anchor",
+            "challenge": {"kind": "recaptcha_v2", "visibility": "visible", "confidence": "high", "frame": 1}
+        }]}), 0, |a| !a.contains("google.com"));
+        assert_eq!((f[0].origin.as_str(), f[0].path.as_str(), f[0].title.as_str()), ("", "", ""));
+        assert!(f[0].reason.as_deref().unwrap().contains("address hidden: site policy"));
+        assert_eq!(f[0].challenge.as_ref().unwrap().kind, deskhand_core::ChallengeKind::RecaptchaV2);
     }
 }

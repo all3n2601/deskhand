@@ -734,7 +734,8 @@ fn form_snapshot(conn: &Conn, session: &str) -> Result<CapResult, ErrorCode> {
     if !conn.sites().allows_url(&url) { return Err(ErrorCode::PolicyBlocked); }
     let (fields, cut) = forms::fields(&r, index);
     let frames = r.get("frames").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
-    Ok(CapResult::Form { title: pagetext::clean(&str_of(&r, "title")), url: snippet(&pagetext::clean(&url), 300), fields, truncated: cut, frames, entered: forms::frame_ids(&r, index) })
+    let challenges = forms::challenges(&r, index);
+    Ok(CapResult::Form { title: pagetext::clean(&str_of(&r, "title")), url: snippet(&pagetext::clean(&url), 300), fields, truncated: cut, frames, entered: forms::frame_ids(&r, index), challenges })
 }
 
 /// The frames of the working tab's page. Like `form_snapshot`: the address is judged before, the extension re-checks it
@@ -807,6 +808,13 @@ fn read_text(conn: &Conn, session: &str, offset: usize, max_chars: Option<usize>
     }
     if r.get("truncated").and_then(Value::as_bool) == Some(true) {
         out.push_str("the page is longer than the extension reads (a very long page, or text nested very deep): what follows is not all of it\n");
+    }
+    if r.get("challenges").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+        let index = conn.known_tabs().iter().position(|x| x.tab == t.tab)
+            .or_else(|| conn.tabs().ok().and_then(|ts| ts.iter().position(|x| x.tab == t.tab)))
+            .unwrap_or(0);
+        let challenges = forms::challenges(&r, index);
+        out.push_str(&deskhand_core::format_challenges_block(&challenges, |id| id.to_string()));
     }
     out.push('\n');
     out.push_str(&page.text);

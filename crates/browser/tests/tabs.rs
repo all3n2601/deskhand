@@ -1853,3 +1853,61 @@ fn a_file_may_only_go_to_an_open_panel_from_the_upload_folders_and_a_page_the_si
     let c = Composite { inner: Panel { inner: FakePlatform::new("TextEdit"), page: None }, browser: none.rig.platform() };
     assert_eq!(c.judge_file(&ok.join("cv.pdf").to_string_lossy()).unwrap_err(), ErrorCode::PolicyBlocked);
 }
+
+// ---------------------------------------------------------------- CAPTCHA / bot-wall detection (R6.11)
+
+#[test]
+fn form_snapshot_and_read_surface_detected_challenges_with_tab_positions_and_guidance() {
+    use deskhand_core::{ChallengeConfidence, ChallengeKind, ChallengeVisibility};
+    let s = setup("captcha", allow(&["a.test"]));
+    *s.br.form_reply.lock().unwrap() = Some(json!({
+        "fields": [{"id": "0", "kind": "text", "name": "Full name", "value": ""}],
+        "challenges": [{"kind": "recaptcha_v3", "visibility": "loaded", "confidence": "high", "id": "1", "at_submit": true}],
+    }));
+    match cap(&s.p, BrowserOp::FormSnapshot).unwrap() {
+        CapResult::Form { challenges, .. } => {
+            assert_eq!(challenges.len(), 1);
+            assert_eq!((challenges[0].kind, challenges[0].visibility, challenges[0].confidence, challenges[0].id.as_deref(), challenges[0].at_submit),
+                (ChallengeKind::RecaptchaV3, ChallengeVisibility::Loaded, ChallengeConfidence::High, Some("0.1"), true));
+        }
+        other => panic!("not a form: {other:?}"),
+    }
+
+    *s.br.text_reply.lock().unwrap() = Some(json!({
+        "text": "# Apply\nFull name",
+        "challenges": [{"kind": "turnstile", "visibility": "loaded", "confidence": "high", "id": "2", "at_submit": true}],
+    }));
+    let read_out = read(&s.p, 0, None, None, false).unwrap();
+    assert!(read_out.contains("challenges: 1 detected"), "{read_out}");
+    assert!(read_out.contains("ask the person to complete it themselves"), "{read_out}");
+    assert!(read_out.contains("Cloudflare Turnstile"), "{read_out}");
+    assert!(read_out.contains("form likely to raise a challenge at submit"), "{read_out}");
+    assert!(read_out.contains("node 0.2"), "{read_out}");
+
+    // forbidden redirect drops challenges along with page content
+    *s.br.text_reply.lock().unwrap() = Some(json!({
+        "url": "https://evil.test/login",
+        "text": "Verify",
+        "challenges": [{"kind": "generic", "visibility": "visible", "confidence": "low"}],
+    }));
+    assert_eq!(read(&s.p, 0, None, None, false).unwrap_err(), ErrorCode::PolicyBlocked);
+}
+
+#[test]
+fn frames_surface_challenge_frames_without_exposing_forbidden_frame_origins() {
+    let s = setup("captcha-frames", allow(&["a.test"]));
+    *s.br.frames_reply.lock().unwrap() = Some(json!({
+        "frames": [{
+            "supported": false,
+            "reason": "another origin or an opaque one: not entered",
+            "title": "reCAPTCHA",
+            "origin": "https://www.google.com",
+            "path": "/recaptcha/api2/anchor",
+            "challenge": {"kind": "recaptcha_v2", "visibility": "visible", "confidence": "high", "frame": 1}
+        }]
+    }));
+    let (_, list, _) = frames_of(&s.p).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!((list[0].origin.as_str(), list[0].path.as_str(), list[0].title.as_str()), ("", "", ""));
+    assert_eq!(list[0].challenge.as_ref().unwrap().kind, deskhand_core::ChallengeKind::RecaptchaV2);
+}

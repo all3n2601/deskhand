@@ -25,6 +25,16 @@ fn the_page_agent_works_in_a_real_browser() {
     }
 }
 
+#[test]
+fn the_page_agent_detects_captcha_and_bot_wall_fixtures_without_false_alarms() {
+    let Some(o) = node("extension/test/captcha.mjs") else { eprintln!("SKIPPED: node is not installed"); return };
+    match o.status.code() {
+        Some(0) => {}
+        Some(77) => eprintln!("SKIPPED: {}", String::from_utf8_lossy(&o.stdout).trim()),
+        _ => panic!("{}", String::from_utf8_lossy(&o.stdout)),
+    }
+}
+
 /// The service worker against a fake `chrome` (no browser needed, only Node): tab ownership, what is
 /// reported after a redirect, and what is closed when the daemon goes away.
 #[test]

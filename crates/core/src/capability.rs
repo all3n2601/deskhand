@@ -117,8 +117,17 @@ pub enum CapResult {
     Tab(crate::TabInfo),
     /// The fields of the current tab's page (see `BrowserOp::FormSnapshot`). `truncated`: the page has more than
     /// were listed. `frames`: embedded frames that are not entered. `entered`: the nodes (as `read_tree` gives them) of the
-    /// frames that are: the fields below one are that frame's.
-    Form { title: String, url: String, fields: Vec<crate::FormField>, truncated: bool, frames: u32, entered: Vec<String> },
+    /// frames that are: the fields below one are that frame's. `challenges`: detected CAPTCHA / bot-wall markers.
+    Form {
+        title: String,
+        url: String,
+        fields: Vec<crate::FormField>,
+        truncated: bool,
+        frames: u32,
+        entered: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        challenges: Vec<crate::ChallengeInfo>,
+    },
     /// The page's frames (see `BrowserOp::Frames`); `more`: the page has more than were listed. `page` is where the page itself is
     /// (origin and path, never a query), as the extension reports it, judged by the policy.
     Frames { page: String, frames: Vec<crate::FrameInfo>, more: bool },
@@ -239,5 +248,17 @@ mod tests {
         assert_eq!(serde_json::from_str::<CapResult>(&serde_json::to_string(&r).unwrap()).unwrap(), r);
         let one = CapResult::Tab(TabInfo { id: 2, title: None, url: None, active: false, owner: None, loading: true, current: false });
         assert_eq!(serde_json::from_str::<CapResult>(&serde_json::to_string(&one).unwrap()).unwrap(), one);
+        // Form without `challenges` (older daemon) still parses; empty challenges is omitted on the wire
+        let old_form = r#"{"type":"form","title":"T","url":"https://a.test/","fields":[],"truncated":false,"frames":0,"entered":[]}"#;
+        let parsed = serde_json::from_str::<CapResult>(old_form).unwrap();
+        assert!(matches!(parsed, CapResult::Form { ref challenges, .. } if challenges.is_empty()));
+        assert!(!serde_json::to_string(&parsed).unwrap().contains("challenges"));
+        let with_ch = CapResult::Form {
+            title: "T".into(), url: "https://a.test/".into(), fields: vec![], truncated: false, frames: 0, entered: vec![],
+            challenges: vec![crate::ChallengeInfo { kind: crate::ChallengeKind::RecaptchaV3, visibility: crate::ChallengeVisibility::Loaded, confidence: crate::ChallengeConfidence::High, id: Some("0.1".into()), frame: None, at_submit: true }],
+        };
+        let encoded = serde_json::to_string(&with_ch).unwrap();
+        assert!(encoded.contains("\"challenges\":[{"));
+        assert_eq!(serde_json::from_str::<CapResult>(&encoded).unwrap(), with_ch);
     }
 }

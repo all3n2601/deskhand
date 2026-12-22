@@ -1,0 +1,15 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
+<title>Arkose FunCaptcha fixture</title>
+<script src="https://client-api.arkoselabs.com/v2/11111111-1111-1111-1111-111111111111/api.js"></script>
+</head><body>
+  <h1>Create account</h1>
+  <form id="ark">
+    <label for="u">Email</label><input id="u" type="email">
+    <div id="FunCaptcha" data-pkey="11111111-1111-1111-1111-111111111111">
+      <iframe title="Verification challenge" src="https://client-api.arkoselabs.com/fc/gc/?pkey=11111111-1111-1111-1111-111111111111" width="308" height="252"></iframe>
+    </div>
+    <button type="submit">Create</button>
+  </form>
+</body></html>
