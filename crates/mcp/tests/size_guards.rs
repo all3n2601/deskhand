@@ -18,8 +18,9 @@ use std::sync::Arc;
 /// (the rest is in docs/tools.md). New tools should use the helpers in `schema.rs`.
 // ---- wave3/windows ----
 /// `list_windows` and `manage_window` (1,707 bytes with their data notes) and `manage_window` in run_steps' list
-/// (15 bytes): measured 1,722, bound raised by exactly 1,730 and no more.
-const WINDOW_TOOLS_BYTES: usize = 1_730;
+/// (15 bytes): measured 1,722, bound raised by exactly 1,730 and no more. R3.6 on Windows and Linux: the two descriptions now say
+/// which platforms have them and the rule for a raise (79 bytes more), bound raised by exactly that.
+const WINDOW_TOOLS_BYTES: usize = 1_809;
 // ---- end wave3/windows ----
 // ---- wave4/ocr ----
 /// The `ocr` tool (with its data note): measured 691 bytes, bound raised by exactly 691 and no more.

@@ -204,7 +204,7 @@ Linux and Windows answer `unsupported`. There is no keychain reader there; a vau
 
 **Limits, stated plainly.** This keeps the value out of the model context and out of deskhand's own logs. It does not hide the value from the app it was typed into. A secure field exposes no value to any later read, which is why a secret is only typed into one; an app that does not mark its password field as secure (some custom controls) cannot receive a secret. The JSON parser's temporary copies are not wiped, and a crash dump of the process can still hold the bytes. The keychain item is whatever the person stored under that account name; deskhand does not create it. A binding is a name match, not a check that the focused control belongs to that app beyond the app the call named. `type_secret` was not tried against a live app or a real keychain.
 
-## Window management (R3.6, macOS): `list_windows`, `manage_window`
+## Window management (R3.6): `list_windows`, `manage_window`
 
 A window operation is an action in the app it names, so it goes through every gate an action does, in the same order: the daemon's policy and the session's own, the user stop, the budgets (one action each; a list is a read charged by its size), the taint guard (refused in another app once the session read untrusted text; a window list counts as reading the app, since titles are the app's text), then the risky-action gate, and last the wait for the person (below). It adds three rules of its own.
 
@@ -214,7 +214,9 @@ A window operation is an action in the app it names, so it goes through every ga
 
 Every change is read back (position and size within 2 points, the minimized and full-screen flags, a close by the count of windows that look like the closed one). An app that clamps a size, or keeps a window below the menu bar, gets `verify_failed` with what the window did instead. `raise` is the exception: the accessibility API does not say a window is in front, so it is reported verified only when the window then reports itself as the app's main or focused window. It does not activate the app: the window comes forward inside the app, and the app can stay behind others.
 
-Not covered: windows on other Spaces are not listed by accessibility; a window of an app that hides its windows from accessibility cannot be listed or changed; Linux and Windows answer `unsupported`.
+**On Windows and Linux X11** the same sequence runs (it is shared code), with these differences. A `raise` there puts the window above other apps' windows, not only inside its app, so it follows the foreground rule like a key chord: the app must be in front (`foreground_required` and nothing written otherwise, in the plan too), or `--foreground allow|ask` brings it forward for that one action and hands the front back; no other operation needs the front. Nothing asks for the keyboard focus (no `SetForegroundWindow`, no `_NET_ACTIVE_WINDOW`, no key or pointer event), but a window manager may focus a window it restores; the focus watch (R5.2) counts that as a steal and says so. Windows has no full screen: `unsupported`. Linux X11 ids are positions in the window manager's list for the app's process, so they do not match `read_tree` ids, and an app whose windows belong to another process than its accessibility connection lists none. Wayland answers `unsupported` with the reason, on purpose.
+
+Not covered: windows on other Spaces are not listed by accessibility on macOS; a window of an app that hides its windows from accessibility cannot be listed or changed. The Windows and Linux paths have been run over mocks, and Linux X11 against openbox in CI only; nothing has been run on a person's Windows or Linux desktop.
 
 ## Text read from pixels: `ocr` and the empty-tree fallback (R2.6, macOS)
 

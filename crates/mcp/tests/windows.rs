@@ -92,7 +92,7 @@ fn what_went_wrong_is_in_the_error_text() {
     let (t, e) = tool(&mut small, "manage_window", json!({"app": "Notes", "id": "0", "op": "resize", "w": 100, "h": 100}));
     assert!(e && t.contains("verify_failed") && t.contains("Detail: the window is (0, 0) 200x200, not 100x100"), "{t}");
     let (t, e) = tool(&mut small, "manage_window", json!({"app": "Notes", "id": "0", "op": "fullscreen"}));
-    assert!(e && t.contains("error: unsupported: this platform has no window management (macOS only) or the app does not allow it"), "{t}");
+    assert!(e && t.contains("error: unsupported: this platform or session has no window management for this"), "{t}");
     let mut full = Local(Engine::new(FakePlatform::new("Notes").with_windows(vec![FakeWindow::new("Doc").fullscreen()]), Policy::deny(vec![])));
     let (t, e) = tool(&mut full, "manage_window", json!({"app": "Notes", "id": "0", "op": "move", "x": 1, "y": 1}));
     assert!(e && t.contains("error: conflict: the window's state does not allow this") && t.contains("Detail: the window is in full screen: exit_fullscreen first"), "{t}");

@@ -4,10 +4,10 @@
 //! check box flips its checked state, which is what a GTK check box does when the action is invoked.
 use super::{engine, Rig};
 use crate::{Backend, Caps, Opts, Subject, APP};
-use deskhand_core::{Bounds, Check, ErrorCode};
+use deskhand_core::{Bounds, Check, ErrorCode, WindowOp};
 use deskhand_platform_linux::input::Session;
 use deskhand_platform_linux::model::mock::{bits, Item, Mock};
-use deskhand_platform_linux::model::{A11y, AtspiPlatform, CachedItem, El, RawSink, ValueRange};
+use deskhand_platform_linux::model::{A11y, AtspiPlatform, CachedItem, El, RawSink, ValueRange, XWindow};
 use deskhand_platform_linux::roles::{STATE_ACTIVE, STATE_CHECKED, STATE_EDITABLE, STATE_FOCUSED, STATE_MULTI_LINE, STATE_SHOWING};
 use std::time::Duration;
 
@@ -61,6 +61,8 @@ impl A11y for Toggling {
     fn focus_idle(&self) -> Option<Duration> { self.0.focus_idle() }
     fn request_active_window(&self, window: u32) -> Result<(), ErrorCode> { self.0.request_active_window(window) }
     fn window_viewable(&self, window: u32) -> bool { self.0.window_viewable(window) }
+    fn x_windows(&self, pid: u32) -> Result<Vec<XWindow>, ErrorCode> { self.0.x_windows(pid) }
+    fn x_window_write(&self, window: u32, op: &WindowOp) -> Result<(), ErrorCode> { self.0.x_window_write(window, op) }
     fn idle_secs(&self) -> Option<f64> { self.0.idle_secs() }
     fn send_chord(&self, spec: &str) -> Result<(), ErrorCode> { self.0.send_chord(spec) }
     fn app_pid(&self, app: &El) -> Option<u32> { self.0.app_pid(app) }
@@ -108,6 +110,9 @@ fn fixture(lossy: bool, session: Session) -> AtspiPlatform<Toggling> {
     m.x.name_window(X_FIXTURE, APP);
     m.x.name_window(X_OTHER, "Other");
     m.x.set_active(X_FIXTURE);
+    // the window manager's own list of the two windows, by the process behind each app's connection
+    m.x.add_window(X_OTHER, 2, "Other window", Bounds::new(0, 0, 800, 600));
+    m.x.add_window(X_FIXTURE, 1, "Main", Bounds::new(0, 0, 800, 600));
     m.swallow_inserts = lossy;
     m.session = session;
     AtspiPlatform::new(Toggling(m))
@@ -132,7 +137,9 @@ fn caps(x11: bool) -> Caps {
         bounds: true,
         offscreen_pruning: true,
         dialog_scoping: false,
-        window_management: false, // wave3/windows: macOS only for now
+        window_management: x11, // R3.6: EWMH requests on X11; Wayland has no way to list or move other apps' windows
+        window_fullscreen: x11,
+        window_raise_needs_front: x11,
         focus_watch: x11, // an X11 session reads _NET_ACTIVE_WINDOW; Wayland has no focus watch, on purpose
     }
 }
