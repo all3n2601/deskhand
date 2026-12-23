@@ -245,10 +245,10 @@ def scoping():
     if LABEL in KEEPS_THE_WINDOW_FOR_A_PAGE_DIALOG:
         # a <dialog> inside the web document is the page's: the compact read still lists the rest of the app (and says nothing about a dialog)
         check("R2.2: a dialog inside a web page is still read (it is in the compact read)", find(compact, title="Confirm") and find(compact, role="AXButton", title="OK"))
-        check("R2.2: but does not narrow the read: the window's own controls are still listed", save_in_compact and find(compact, role="AXTextField", title="Name"))
+        # (the page's own controls are not listed: Chromium makes the document behind a modal <dialog> inert, so they are not showing;
+        # what must stay listed is the application's own chrome, which a scope to the dialog would have cut)
+        check("R2.2: but does not narrow the read: the application's own menu buttons (File, Edit) are still listed", find(compact, role="AXButton", title="File") and find(compact, role="AXButton", title="Edit"))
         check("R2.2: and the read does not claim a dialog scoped it", not any("dialog open" in n for n in notes), f"notes: {notes}")
-        menubars = find(compact, role="AXMenuBar")
-        info(f"[{LABEL}] the application's own menu bar is listed in the compact read with the page dialog open: {bool(menubars)}")
         return
     if LABEL not in SCOPES_A_MODAL_DIALOG:
         skip("R2.2: the compact read narrows to the dialog", f"{LABEL}: its dialog is reported MODAL false over AT-SPI (Qt 6), so it cannot be told from a non-modal one; the dump above shows what this run did")
