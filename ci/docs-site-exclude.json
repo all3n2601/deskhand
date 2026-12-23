@@ -1,0 +1,13 @@
+{
+  "_comment": "Markdown files under docs/ intentionally excluded from docs/SUMMARY.md. Checked by scripts/check-docs-site.mjs so no orphan docs slip in.",
+  "exclude": [
+    {
+      "path": "superpowers/plans/2026-12-21-one-tool-list.md",
+      "reason": "Internal implementation plan used to execute the one-tool-list refactor; not reader-facing documentation."
+    },
+    {
+      "path": "superpowers/specs/2026-12-21-one-tool-list-design.md",
+      "reason": "Internal design spec superseded by the merged code and docs/migrating-from-deskhand-mcp.md."
+    }
+  ]
+}
