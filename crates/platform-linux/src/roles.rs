@@ -1,6 +1,7 @@
 //! AT-SPI role *names* (what `GetRoleName` returns, e.g. "push button") to our roles.
-//! Names, not numbers: the names are part of the AT-SPI specification and we never have to trust
-//! a hand-copied numeric table.
+//! The bus is asked for the numeric role first (`GetRole`, what libatspi and `Cache.GetItems` use) and the
+//! number is turned into the specification's name by `role_name_from_id`; a number the table does not know
+//! falls back to `GetRoleName`. GTK4 answers `GetRoleName` with GTK's own names, not the specification's.
 
 /// Map an AT-SPI2 `AtspiRole` enum value (returned as `u32` by `org.a11y.atspi.Cache.GetItems`)
 /// to the role name string used by `ax_role` and `model.rs`.

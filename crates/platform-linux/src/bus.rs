@@ -27,6 +27,7 @@ trait A11yStatus {
 trait Accessible {
     fn get_children(&self) -> zbus::Result<Vec<(String, OwnedObjectPath)>>;
     fn get_role_name(&self) -> zbus::Result<String>;
+    fn get_role(&self) -> zbus::Result<u32>;
     fn get_state(&self) -> zbus::Result<Vec<u32>>;
     fn get_interfaces(&self) -> zbus::Result<Vec<String>>;
     #[zbus(property)]
@@ -390,7 +391,16 @@ impl A11y for Bus {
     }
 
     fn name(&self, el: &El) -> Option<String> { self.accessible(el)?.name().ok() }
-    fn role_name(&self, el: &El) -> Option<String> { self.accessible(el)?.get_role_name().ok() }
+    // The numeric role first, as libatspi reads it and as `Cache.GetItems` carries it, so a cached and a per-node read
+    // name an element alike. GTK4's `GetRoleName` answers GTK's own names ("text box" for an entry, seen in CI), which
+    // read as a group; an id the table does not know still asks for the name.
+    fn role_name(&self, el: &El) -> Option<String> {
+        let a = self.accessible(el)?;
+        match a.get_role().ok().map(role_name_from_id) {
+            Some(name) if !name.is_empty() => Some(name.to_string()),
+            _ => a.get_role_name().ok(),
+        }
+    }
     fn states(&self, el: &El) -> Vec<u32> { self.accessible(el).and_then(|a| a.get_state().ok()).unwrap_or_default() }
 
     fn interfaces(&self, el: &El) -> Vec<String> {

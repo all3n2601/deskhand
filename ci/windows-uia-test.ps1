@@ -340,7 +340,10 @@ try {
             --sizes $sizes `
             --passes $passes `
             --settle-s 1 `
-            --report-only `
+            --min-cached-speedup 1.2 `
+            --max-calls-300 10 `
+            --max-calls-1000 10 `
+            --max-calls-5000 10 `
             --out "artifacts/cache-bench-winforms.json" `
             --md "artifacts/cache-bench-winforms.md"
         Check "cache timing benchmark exited cleanly" ($LASTEXITCODE -eq 0)

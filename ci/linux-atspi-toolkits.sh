@@ -77,6 +77,14 @@ sleep 1
 
 echo "=== cache timing benchmark [$TOOLKIT] (R5.3, R2.11)"
 mkdir -p artifacts
+# None of these toolkits gives a usable bulk cache on the CI image (run 51413736214): GTK3 and Electron (atk-bridge)
+# have no Cache.GetItems, Qt 6 answers the legacy signature, GTK4 answers a partial one. So calls grow with rows on
+# Linux by nature (state + role of every row decide what is showing) and the guard is a fixed per-row cost, not a
+# sub-linear ratio: it catches one more call per row creeping in. GTK4 reads states and roles from its cache.
+case "$TOOLKIT" in
+  gtk4) PER_ROW=1.25 ;;
+  *) PER_ROW=2.25 ;;
+esac
 DESKHAND_CACHE_TRACE=1 python3 -u bench/cache_bench.py \
   --label "$TOOLKIT" \
   --dh "$DH" \
@@ -88,7 +96,8 @@ DESKHAND_CACHE_TRACE=1 python3 -u bench/cache_bench.py \
   --settle-s 2 \
   --settle-large-s 5 \
   --wait-for-text "Row 0" \
-  --report-only \
+  --max-call-growth-ratio 0 \
+  --max-calls-per-row "$PER_ROW" \
   --out "artifacts/cache-bench-$TOOLKIT.json" \
   --md "artifacts/cache-bench-$TOOLKIT.md"
 brc=$?

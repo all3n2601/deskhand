@@ -342,6 +342,23 @@ def evaluate_checks(args, results):
                 c["median_wall_ms"] <= limit,
                 f"cached={c['median_wall_ms']}ms uncached={u['median_wall_ms']}ms limit={limit:.1f}ms",
             )
+        # Guard 1b: where the platform's cache is expected to win, cached must beat uncached by a clear margin.
+        if args.min_cached_speedup is not None and n >= args.min_speedup_rows and c["median_wall_ms"] and u["median_wall_ms"] is not None:
+            speedup = u["median_wall_ms"] / c["median_wall_ms"]
+            add(
+                f"n={n}: cached at least {args.min_cached_speedup}x faster",
+                speedup >= args.min_cached_speedup,
+                f"cached={c['median_wall_ms']}ms uncached={u['median_wall_ms']}ms speedup={speedup:.2f}x",
+            )
+        # Guard 1c: a fixed per-row call cost (for platforms whose toolkits expose no usable bulk cache, so
+        # calls are linear by nature): catches an extra per-row call creeping in.
+        if args.max_calls_per_row is not None and c["max_calls"] is not None:
+            cap = args.max_calls_per_row * n + args.min_call_limit
+            add(
+                f"n={n}: cached platform_calls <= {args.max_calls_per_row}/row + {args.min_call_limit:g}",
+                c["max_calls"] <= cap,
+                f"max_calls={c['max_calls']} cap={cap:.0f} ({c['max_calls'] / n:.2f}/row)",
+            )
         # Explicit call caps per size if provided.
         cap = getattr(args, f"max_calls_{n}", None)
         if cap is not None:
@@ -372,7 +389,7 @@ def evaluate_checks(args, results):
         )
 
     # Guard 3: cached platform_calls must scale sub-linearly across sizes.
-    if args.max_call_growth_ratio is not None and len(sizes) >= 2:
+    if args.max_call_growth_ratio and len(sizes) >= 2:
         n1 = 300 if 300 in by_size else sizes[0]
         n2 = sizes[-1]
         if n2 > n1:
@@ -443,7 +460,10 @@ def main():
     ap.add_argument("--max-cached-slowdown-abs-ms", type=float, default=25.0)
     ap.add_argument("--max-superlinear-factor", type=float, default=1.5)
     ap.add_argument("--superlinear-floor-ms", type=float, default=150.0)
-    ap.add_argument("--max-call-growth-ratio", type=float, default=2.5)
+    ap.add_argument("--max-call-growth-ratio", type=float, default=2.5, help="Sub-linear guard on cached calls from 300 rows to the largest size; 0 disables it")
+    ap.add_argument("--max-calls-per-row", type=float, default=None, help="Cap cached calls at this many per row (+ --min-call-limit) at every size")
+    ap.add_argument("--min-cached-speedup", type=float, default=None, help="Require uncached/cached median wall time >= this")
+    ap.add_argument("--min-speedup-rows", type=int, default=0, help="Apply --min-cached-speedup only from this many rows")
     ap.add_argument("--min-call-limit", type=float, default=50.0)
     ap.add_argument("--max-calls-300", type=int, default=None)
     ap.add_argument("--max-calls-1000", type=int, default=None)
@@ -480,6 +500,9 @@ def main():
             "superlinear_floor_ms": args.superlinear_floor_ms,
             "max_call_growth_ratio": args.max_call_growth_ratio,
             "min_call_limit": args.min_call_limit,
+            "max_calls_per_row": args.max_calls_per_row,
+            "min_cached_speedup": args.min_cached_speedup,
+            "min_speedup_rows": args.min_speedup_rows,
             "max_calls_300": args.max_calls_300,
             "max_calls_1000": args.max_calls_1000,
             "max_calls_5000": args.max_calls_5000,
