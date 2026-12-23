@@ -21,7 +21,7 @@ Every parser that reads untrusted input (sockets, stdio, native messaging, polic
 
 Every parser enforces:
 - **Never panics** on arbitrary bytes, invalid UTF-8, deeply nested JSON/TOML, control/bidi characters, duplicate keys, or extreme integers.
-- **Never allocates unbounded memory for a bounded input**: line readers use `deskhand_rpc::read_bounded_line` (`take(max + 1)`), `host::read_frame` allocates incrementally as bytes arrive instead of reserving a declared 16 MiB length up front, `pagetext::clean_bounded` rejects oversized raw input before cleaning, and `filelog` scans lines with `AUDIT_MAX_RECORD_LINE` and reads only the tail in `predecessor()` / `cut_torn_tail()`.
+- **Never allocates unbounded memory for a bounded input**: line readers use `deskhand_rpc::read_bounded_line` (`take(max + 1)`), `host::read_frame` allocates incrementally as bytes arrive instead of reserving a declared 16 MiB length up front, `pagetext::clean_bounded` rejects oversized raw input before cleaning, and `filelog` scans lines with `AUDIT_MAX_RECORD_LINE` (4 MiB; the writer clamps each text field to 8 KiB, so the reader's limit is never reached by the daemon's own records) and reads only the tail in `predecessor()` / `cut_torn_tail()`.
 - **Round-trips where expected**: native-messaging frames (`write_frame` ↔ `read_frame`), RPC actions (`wire_action` ↔ `WireAction`), hash-chained audit logs (`AuditRecord` JSONL → `scan_audit_bytes`), valid `PolicyFile` JSON configs, and built-in recipes (`Recipe::parse` → `render`).
 - **Rejects oversize inputs with a typed error**: `LineError::Oversize`, `io::ErrorKind::InvalidData`, JSON-RPC `-32600`, `BridgeLineError::Oversize`, `PolicyFile::parse` error, `Recipe::parse` / `Schedule::parse` / `Trigger::parse` error, and `scan_audit_bytes` error.
 
@@ -39,7 +39,7 @@ Each test replays every file in `fuzz/corpus/<target>/`, then runs hundreds of d
 
 ```sh
 rustup toolchain install nightly --profile minimal
-cargo install cargo-fuzz
+cargo install cargo-fuzz --version 0.13.2 --locked
 
 cd fuzz
 cargo +nightly fuzz run rpc_line corpus/rpc_line -- -max_total_time=60
@@ -53,6 +53,17 @@ cargo +nightly fuzz run <target> artifacts/<target>/crash-<hash>
 ```
 
 Keep local fuzz runs bounded on shared machines (for example `-max_total_time=30` per target). Note that `mcp_jsonrpc` uses a non-sleeping `FastBackend` wrapper that clamps wait durations (`timeout_seconds`, `wait_timeout_ms`, `wait_for_window_ms`, `settle_ms`, `quiet_ms`) and returns immediately from `watch` so libFuzzer exercises every tool's argument parser at high throughput without sleeping.
+
+## Bounded readers: rules for new stdio loops
+
+`read_line`, `BufRead::lines()` and `read_to_end` allocate for as long as the peer sends bytes without a newline, so one hostile or buggy peer can exhaust memory. Rules for any loop that reads lines from stdin, a socket, a pipe or a child process:
+
+1. **Every new loop that reads untrusted lines must use `deskhand_rpc::read_bounded_line` / `read_bounded_line_with_terminator`** (`take(max + 1)`), never `read_line` or `.lines()`. Pick `max` from the protocol, not from available memory.
+2. **An oversize line is a per-message error, not the end of the session**, where the protocol allows it. If messages cannot contain a raw newline (JSON-RPC over stdio, as MCP forbids them), answer with a typed error, call `deskhand_rpc::discard_line` to drop the rest of that line (it holds only the reader's buffer and gives up with `InvalidData` after a cap), and keep serving. Never parse the tail of a dropped line as a new message. Where framing cannot be recovered (length-prefixed frames, auth handshakes), close the stream.
+3. **A limit must be at least as large as what the writer on the other side can produce.** A writer that is limited only by a larger reader's limit (the audit log) must clamp what the caller controls, or one request makes the file unreadable.
+4. Add the loop's input to a fuzz target and a deterministic oversize test (oversize, then a valid message, is still answered).
+
+`crates/mcp/tests/bounded_readers.rs` enforces rule 1 in CI: it scans `crates/mcp/src` and `crates/cli/src` for `read_line(`, `.lines()` / `read_to_end` / `read_to_string` on stdin-like streams, and fails with the file and line. An exception goes in its `ALLOWED` list with a reason (today only the interactive approvals prompt, which reads one answer the person typed). Open PRs that rewrite `serve_stdio` (for example elicitation and policy reload) must keep using `read_bounded_line`.
 
 ## Adding a New Fuzz Target
 
@@ -76,4 +87,4 @@ Keep local fuzz runs bounded on shared machines (for example `-max_total_time=30
 ## CI Behavior
 
 - **Blocking (all OSes):** The `test` job runs `cargo test --workspace --locked`, which executes every `tests/fuzz_props.rs` suite (seed replay + deterministic property fuzzing + oversize/B5/B9 regression tests).
-- **Non-blocking (Linux):** The `fuzz` job installs nightly only in that job, runs each libFuzzer target for 60 s (`FUZZ_SECONDS`), reports any failure as a GitHub Actions warning annotation, and uploads `fuzz/corpus` and `fuzz/artifacts` as the `fuzz-corpus-and-artifacts` artifact for 14 days. Once the job stays clean over time, remove `continue-on-error: true` to make it blocking.
+- **Non-blocking (Linux):** The `fuzz` job installs nightly and a pinned `cargo-fuzz` (`0.13.2`, `--locked`, no unlocked fallback) only in that job, in a non-blocking step (a registry outage is a warning, and the run is skipped), runs each libFuzzer target for 60 s (`FUZZ_SECONDS`), reports any failure as a GitHub Actions warning annotation, and uploads `fuzz/corpus` and `fuzz/artifacts` as the `fuzz-corpus-and-artifacts` artifact for 14 days. Once the job stays clean over time, remove `continue-on-error: true` to make it blocking.

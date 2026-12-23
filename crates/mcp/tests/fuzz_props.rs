@@ -139,13 +139,14 @@ fn mcp_corpus_seeds_never_panic() {
 
 #[test]
 fn mcp_stdio_rejects_oversize_lines_with_typed_error_and_handles_bad_utf8() {
-    // Endless input with no newline must stop near MAX_LINE and emit -32600 + InvalidData.
+    // Endless input with no newline: -32600 once, then the loop gives up after a bounded skip (InvalidData);
+    // memory stays at the reader's buffer (nothing near MAX_LINE is ever parsed as a message).
     let mut b = FastBackend::new();
     let mut out = Vec::new();
     let mut input = io::BufReader::new(Endless(b'a', 0));
     let err = serve_stdio(&mut b, &mut input, &mut out).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    assert!(input.get_ref().1 <= MAX_LINE + 16_384, "read {} bytes", input.get_ref().1);
+    assert!(input.get_ref().1 <= MAX_LINE + (256 << 20) + (1 << 20), "read {} bytes", input.get_ref().1);
     let reply: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(reply["error"]["code"], -32600, "{reply}");
 
@@ -234,4 +235,65 @@ fn mcp_deterministic_fuzz_never_panics_and_emits_valid_single_line_json() {
             assert_eq!(v["jsonrpc"], "2.0", "iter {iter}: {v}");
         }
     }
+}
+
+fn ping(id: u64) -> String { format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"ping"}}"#) }
+
+#[test]
+fn mcp_stdio_keeps_serving_after_an_oversize_line() {
+    // An oversize line is answered with -32600 and dropped; the next line is still answered, and the
+    // dropped line's tail (a valid-looking request after the padding) is never parsed as a message.
+    let mut b = FastBackend::new();
+    let mut input = Vec::new();
+    input.extend_from_slice(ping(1).as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(&vec![b'x'; MAX_LINE + 10]);
+    input.extend_from_slice(ping(99).as_bytes()); // same line: part of the oversize message
+    input.push(b'\n');
+    input.extend_from_slice(ping(7).as_bytes());
+    input.push(b'\n');
+    let mut out = Vec::new();
+    serve_stdio(&mut b, Cursor::new(input), &mut out).expect("an oversize line must not end the session");
+    let replies: Vec<Value> = out.lines().map(|l| serde_json::from_str(&l.unwrap()).unwrap()).collect();
+    assert_eq!(replies.len(), 3, "{replies:?}");
+    assert_eq!(replies[0]["id"], 1);
+    assert_eq!(replies[1]["error"]["code"], -32600);
+    assert_eq!(replies[1]["id"], Value::Null);
+    assert_eq!(replies[2]["id"], 7);
+    assert!(!replies.iter().any(|r| r["id"] == 99), "the tail of a dropped line is never a message");
+
+    // an oversize final line with no newline ends cleanly at EOF
+    let mut out = Vec::new();
+    serve_stdio(&mut b, Cursor::new(vec![b'y'; MAX_LINE + 1]), &mut out).unwrap();
+    assert_eq!(out.lines().count(), 1);
+
+    // two oversize lines in a row, then a good one
+    let mut input = Vec::new();
+    for _ in 0..2 {
+        input.extend_from_slice(&vec![b'z'; MAX_LINE + 1]);
+        input.push(b'\n');
+    }
+    input.extend_from_slice(ping(5).as_bytes());
+    input.push(b'\n');
+    let mut out = Vec::new();
+    serve_stdio(&mut b, Cursor::new(input), &mut out).unwrap();
+    let replies: Vec<Value> = out.lines().map(|l| serde_json::from_str(&l.unwrap()).unwrap()).collect();
+    assert_eq!(replies.len(), 3);
+    assert_eq!(replies[2]["id"], 5);
+}
+
+#[test]
+fn mcp_stdio_accepts_a_request_over_the_daemons_one_mib_limit() {
+    // 1,000,000 bytes of clipboard text, JSON-escaped, is more than 1 MiB: still a normal request here
+    let mut b = FastBackend::new();
+    let text = "\n".repeat(1_000_000); // each newline becomes the two bytes \n
+    let req = serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "clipboard_write", "arguments": {"text": text}}}).to_string();
+    assert!(req.len() > (1 << 20) && req.len() <= MAX_LINE);
+    let mut out = Vec::new();
+    serve_stdio(&mut b, Cursor::new(format!("{req}\n{}\n", ping(4))), &mut out).unwrap();
+    let replies: Vec<Value> = out.lines().map(|l| serde_json::from_str(&l.unwrap()).unwrap()).collect();
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(replies[0]["id"], 3);
+    assert!(replies[0]["error"]["code"] != -32600, "{}", replies[0]);
+    assert_eq!(replies[1]["id"], 4);
 }

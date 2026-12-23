@@ -534,6 +534,8 @@ const REFUSALS_LOGGED_PER_MINUTE: u32 = 10;
 #[derive(Default)]
 struct RefusalLog {
     total: u64,
+    /// Of `total`, the connections closed because the bridge was at its connection cap.
+    over_cap: u64,
     window_start_ms: u64,
     logged_in_window: u32,
     /// Refused since the last one that was written to the audit log.
@@ -638,6 +640,32 @@ impl BrowserBridge {
         (g.total, g.last.as_ref().map(|(at, why)| (now.saturating_sub(*at), why.clone())))
     }
 
+    /// A connection was closed unanswered because the bridge is at its connection cap. Counted with the other refused
+    /// peers (so `doctor` shows it as the last reason) and said on stderr, at most `REFUSALS_LOGGED_PER_MINUTE` times a
+    /// minute. Nothing is read from the peer, so there is nothing about it to log.
+    fn note_over_cap(&self) {
+        let now = self.clock.monotonic_ms();
+        let say = {
+            let mut g = lock(&self.shared.refusals);
+            g.total += 1;
+            g.over_cap += 1;
+            g.last = Some((now, format!("over_capacity: {MAX_BRIDGE_CONNECTIONS} bridge connections are already open")));
+            if now.saturating_sub(g.window_start_ms) >= 60_000 || g.total == 1 { g.window_start_ms = now; g.logged_in_window = 0; }
+            if g.logged_in_window < REFUSALS_LOGGED_PER_MINUTE {
+                g.logged_in_window += 1;
+                Some(g.over_cap)
+            } else {
+                None
+            }
+        };
+        if let Some(n) = say {
+            eprintln!("warning: browser bridge refused a connection: {MAX_BRIDGE_CONNECTIONS} are already open ({n} refused for this reason so far)");
+        }
+    }
+
+    /// How many connections were closed unanswered because the bridge was at its connection cap.
+    pub fn over_cap_refusals(&self) -> u64 { lock(&self.shared.refusals).over_cap }
+
     fn note_refused(&self, r: &Refusal, facts: &PeerFacts) {
         let now = self.clock.monotonic_ms();
         let report = {
@@ -737,6 +765,7 @@ impl BrowserBridge {
                     let Some(slot) = ConnSlot::try_acquire(&open, MAX_BRIDGE_CONNECTIONS) else {
                         // Over the connection cap: close unanswered without spawning threads (audit B5).
                         let _ = stream.shutdown(std::net::Shutdown::Both);
+                        self.note_over_cap();
                         continue;
                     };
                     let me = self.clone();

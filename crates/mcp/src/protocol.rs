@@ -1,12 +1,17 @@
 use crate::backend::Backend;
 #[cfg(test)]
 use crate::tools;
-use deskhand_rpc::{read_bounded_line, LineError};
+use deskhand_rpc::{discard_line, read_bounded_line, LineError};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
-/// Largest accepted incoming MCP JSON-RPC line, in bytes (matches daemon RPC `MAX_LINE`).
-pub const MAX_LINE: usize = deskhand_rpc::protocol::MAX_LINE;
+/// Largest accepted incoming MCP JSON-RPC line, in bytes (8 MiB). Larger than the daemon's 1 MiB RPC
+/// limit on purpose: a tool argument that is fine on its own (1,000,000 bytes of clipboard text) is bigger
+/// once JSON-escaped, and the agent must not lose its tools over it.
+pub const MAX_LINE: usize = 8 << 20;
+
+/// How much of one endless line `serve_stdio` drops while looking for its end before it gives up.
+const MAX_DISCARD: u64 = 256 << 20;
 
 /// Newest first. The first is the stateless era (`server/discover`, per-request `_meta`);
 /// the rest use the `initialize` handshake. Tool shapes are the same in all of them.
@@ -112,8 +117,10 @@ fn handle_value<B: Backend>(b: &mut B, line: &str) -> Option<Value> {
 
 /// Read requests from `input` until EOF, answering on `output`. Anything that is not a
 /// protocol message must go to stderr, never `output`.
-/// Lines longer than [`MAX_LINE`] are rejected with a JSON-RPC `-32600` error and an
-/// `InvalidData` I/O error (framing is lost once a line exceeds the cap).
+/// A line longer than [`MAX_LINE`] is answered with a JSON-RPC `-32600` error (id null) and dropped up to
+/// its newline, then serving goes on: MCP messages hold no raw newline, so the next line is a new message
+/// and the agent keeps its tools. Only a line that never ends (over `MAX_DISCARD`) stops the loop, with an
+/// `InvalidData` I/O error. Nothing after the cap is ever parsed as a message.
 pub fn serve_stdio<B: Backend>(b: &mut B, mut input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
     loop {
         let buf = match read_bounded_line(&mut input, MAX_LINE) {
@@ -123,10 +130,8 @@ pub fn serve_stdio<B: Backend>(b: &mut B, mut input: impl BufRead, mut output: i
                 let r = err(Value::Null, -32600, "request too large", None);
                 writeln!(output, "{r}")?;
                 output.flush()?;
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("request exceeds {MAX_LINE} byte limit"),
-                ));
+                discard_line(&mut input, MAX_DISCARD)?;
+                continue;
             }
             Err(LineError::Io(e)) => return Err(e),
         };

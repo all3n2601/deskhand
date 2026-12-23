@@ -67,6 +67,35 @@ pub fn read_bounded_line_with_terminator(
     read_bounded_inner(r, max)
 }
 
+/// Skip input up to and including the next `\n` (or EOF), holding no more than the reader's buffer in
+/// memory. Use it after [`LineError::Oversize`] to resynchronise a protocol whose messages cannot contain
+/// a raw newline (JSON-RPC over stdio): the rest of the oversize message is dropped, never parsed as a
+/// new one. Gives up with `InvalidData` after `max_skip` bytes without a newline, so an endless line
+/// cannot keep the loop busy for ever. Returns the number of bytes skipped.
+pub fn discard_line(r: &mut impl BufRead, max_skip: u64) -> io::Result<u64> {
+    let mut skipped = 0u64;
+    loop {
+        let chunk = match r.fill_buf() {
+            Ok(c) => c,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if chunk.is_empty() {
+            return Ok(skipped);
+        }
+        if let Some(i) = chunk.iter().position(|&b| b == b'\n') {
+            r.consume(i + 1);
+            return Ok(skipped + i as u64 + 1);
+        }
+        let n = chunk.len();
+        r.consume(n);
+        skipped += n as u64;
+        if skipped > max_skip {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("line exceeds {max_skip} bytes without a newline")));
+        }
+    }
+}
+
 fn read_bounded_inner(
     r: &mut impl BufRead,
     max: usize,

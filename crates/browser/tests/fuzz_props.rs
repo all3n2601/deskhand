@@ -232,6 +232,7 @@ fn b5_bridge_serve_enforces_connection_cap_and_releases_slots() {
     let bridge = BrowserBridge::default()
         .with_auth(auth)
         .with_handshake_timeout(Duration::from_secs(5));
+    let counter = bridge.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let serve_stop = Arc::clone(&stop);
     let server = std::thread::spawn(move || bridge.serve(listener, serve_stop));
@@ -242,10 +243,8 @@ fn b5_bridge_serve_enforces_connection_cap_and_releases_slots() {
         let s = Stream::connect(&sock).unwrap();
         held.push(s);
     }
-    // Give the accept loop a moment to take every slot.
-    std::thread::sleep(Duration::from_millis(120));
-
-    // An extra connection must be closed unanswered immediately (no thread spawned).
+    // An extra connection must be closed unanswered immediately (no thread spawned). The accept loop takes
+    // connections in order, so every held one has its slot before this one is looked at.
     let mut extra = Stream::connect(&sock).unwrap();
     let (etx, erx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -257,23 +256,31 @@ fn b5_bridge_serve_enforces_connection_cap_and_releases_slots() {
         .expect("excess connection stayed open instead of closing immediately");
     assert!(matches!(n, Ok(0) | Err(_)), "expected excess connection to close, got {n:?}");
 
-    // Closing the held connections releases slots; a new connection can complete auth + hello.
+    // The refusal was counted (it is also said on stderr).
+    assert_eq!(counter.over_cap_refusals(), 1);
+    assert!(counter.refused_peers().1.is_some_and(|(_, why)| why.starts_with("over_capacity")));
+
+    // Closing the held connections releases slots as their threads notice. A new connection can then complete
+    // auth + hello: retry until a deadline rather than sleeping a fixed time.
     drop(held);
-    std::thread::sleep(Duration::from_millis(150));
-    let mut ok = Stream::connect(&sock).unwrap();
     let secret_line = deskhand_browser::peer::auth_line(&"a".repeat(64));
-    ok.write_all(secret_line.as_bytes()).unwrap();
-    ok.write_all(b"{\"type\":\"hello\",\"browser\":\"chrome\",\"ping\":1}\n").unwrap();
-    let (otx, orx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut reply = String::new();
-        let mut r = BufReader::new(ok);
-        let _ = std::io::BufRead::read_line(&mut r, &mut reply);
-        let _ = otx.send(reply);
-    });
-    let reply = orx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("new connection timed out after slots freed");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let reply = loop {
+        let mut c = Stream::connect(&sock).unwrap();
+        // a connection over the cap is closed at once, so the writes may fail: that is just another retry
+        let sent = c.write_all(secret_line.as_bytes()).and_then(|()| c.write_all(b"{\"type\":\"hello\",\"browser\":\"chrome\",\"ping\":1}\n"));
+        let (otx, orx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reply = String::new();
+            let mut r = BufReader::new(c);
+            let _ = std::io::BufRead::read_line(&mut r, &mut reply);
+            let _ = otx.send(reply);
+        });
+        let reply = if sent.is_ok() { orx.recv_timeout(Duration::from_secs(2)).unwrap_or_default() } else { String::new() };
+        if reply.contains("\"ready\"") { break reply; }
+        assert!(std::time::Instant::now() < deadline, "no slot was free 10 s after the held connections closed (last reply {reply:?})");
+        std::thread::sleep(Duration::from_millis(25));
+    };
     assert!(reply.contains("\"ready\""), "expected ready reply after slots freed, got {reply:?}");
 
     stop.store(true, Ordering::Relaxed);

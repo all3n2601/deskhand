@@ -4,7 +4,7 @@ use deskhand_core::sha256;
 use deskhand_core::{AuditRecord, Engine, FakePlatform, Hub, ManualClock, MemoryLog, Policy};
 use deskhand_rpc::protocol::{wire_action, WireAction, MAX_LINE};
 use deskhand_rpc::{
-    cut_torn_tail_bytes, handle_line, read_bounded_line, read_bounded_line_with_terminator,
+    cut_torn_tail_bytes, discard_line, handle_line, read_bounded_line, read_bounded_line_with_terminator,
     scan_audit_bytes, verify_audit, verify_audit_chain, ConnState, FileLog, LineError,
     AUDIT_MAX_RECORD_LINE,
 };
@@ -490,4 +490,21 @@ fn a_large_previous_file_with_a_normal_last_record_is_the_predecessor() {
     assert_eq!(rep.records, seq + 1);
     assert!(rep.broken.is_none(), "{:?}", rep.broken);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn discard_line_stops_after_the_next_newline_and_is_bounded() {
+    let mut r = Cursor::new(b"abcdef\nnext\n".to_vec());
+    assert_eq!(discard_line(&mut r, 1 << 20).unwrap(), 7);
+    let mut rest = String::new();
+    r.read_to_string(&mut rest).unwrap();
+    assert_eq!(rest, "next\n");
+    // EOF without a newline ends cleanly
+    assert_eq!(discard_line(&mut Cursor::new(b"abc".to_vec()), 1 << 20).unwrap(), 3);
+    assert_eq!(discard_line(&mut Cursor::new(Vec::<u8>::new()), 1 << 20).unwrap(), 0);
+    // a line that never ends is given up on after the cap, reading only about that much
+    let mut e = io::BufReader::new(CountingEndless { byte: b'a', read_bytes: 0 });
+    let err = discard_line(&mut e, 100_000).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(e.get_ref().read_bytes <= 100_000 + 16_384, "read {}", e.get_ref().read_bytes);
 }
