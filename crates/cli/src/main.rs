@@ -138,7 +138,7 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
             eprintln!("warning: every http(s) site is open to the agent (--allow-all-sites)");
             SitePolicy::allow_all()
         } else {
-            SitePolicy::new(cli.allow_sites.clone(), cli.deny_sites.clone())
+            SitePolicy::try_new(cli.allow_sites.clone(), cli.deny_sites.clone())?
         };
         let uploads = deskhand_browser::UploadPolicy::new(&cli.upload_dirs)?;
         if uploads.is_off() {
