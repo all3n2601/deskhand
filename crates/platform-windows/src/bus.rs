@@ -35,7 +35,7 @@ mod live {
         IUIAutomationScrollItemPattern, IUIAutomationTextPattern, IUIAutomationTextRange, TextPatternRangeEndpoint_End,
         TextPatternRangeEndpoint_Start, TextUnit_Character, UIA_ExpandCollapsePatternId, UIA_RangeValuePatternId,
         UIA_ScrollItemPatternId, UIA_TextPatternId, IUIAutomationTransformPattern, IUIAutomationWindowPattern, UIA_TransformPatternId,
-        UIA_WindowPatternId, WindowVisualState_Minimized, WindowVisualState_Normal,
+        UIA_WindowPatternId, UIA_WindowIsModalPropertyId, WindowVisualState_Minimized, WindowVisualState_Normal,
     };
     use windows::Win32::System::SystemInformation::GetTickCount;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -291,11 +291,13 @@ mod live {
                     UIA_ValueValuePropertyId,
                     UIA_IsValuePatternAvailablePropertyId,
                     UIA_ToggleToggleStatePropertyId,
+                    UIA_WindowIsModalPropertyId,
                 ] {
                     req.AddProperty(prop).map_err(unavailable)?;
                 }
                 req.AddPattern(UIA_ValuePatternId).map_err(unavailable)?;
                 req.AddPattern(UIA_TogglePatternId).map_err(unavailable)?;
+                req.AddPattern(UIA_WindowPatternId).map_err(unavailable)?; // IsModal (R2.2)
             }
             Ok(req)
         }
@@ -316,6 +318,12 @@ mod live {
             let is_multiline = hwnd_is_multiline(control_type, unsafe { el.CachedNativeWindowHandle() }.unwrap_or_default());
             let name = unsafe { el.CachedName() }.ok().map(|b| String::from_utf16_lossy(&b)).unwrap_or_default();
             let is_password = unsafe { el.CachedIsPassword() }.ok().is_some_and(|v| v.as_bool());
+            // R2.2: only a window can be modal; the pattern is asked for nothing else
+            let is_modal = control_type == WINDOW
+                && unsafe { el.GetCachedPatternAs::<IUIAutomationWindowPattern>(UIA_WindowPatternId) }
+                    .ok()
+                    .and_then(|w| unsafe { w.CachedIsModal() }.ok())
+                    .is_some_and(|b| b.as_bool());
             // SECURITY: never read ValuePattern or CachedValue for a password field.
             let (can_value, value) = if is_password {
                 (false, None)
@@ -352,6 +360,7 @@ mod live {
                 bounds,
                 is_password,
                 is_multiline,
+                is_modal,
                 can_value,
                 value,
                 children,
@@ -503,6 +512,14 @@ mod live {
 
         fn is_multiline(&self, el: &El) -> bool {
             self.element(el).is_some_and(|el| multiline(&el))
+        }
+
+        // NOT verified outside CI: `WindowPattern.IsModal` of a live element (the per-node fallback of the cached read).
+        fn is_modal(&self, el: &El) -> bool {
+            self.element(el)
+                .and_then(|el| unsafe { el.GetCurrentPatternAs::<IUIAutomationWindowPattern>(UIA_WindowPatternId) }.ok())
+                .and_then(|w| unsafe { w.CurrentIsModal() }.ok())
+                .is_some_and(|b| b.as_bool())
         }
 
         fn children(&self, el: &El) -> Result<Vec<El>, ErrorCode> {
@@ -1178,6 +1195,7 @@ mod live {
         fn bounds(&self, el: &El) -> Option<Bounds> { self.bus().ok()?.bounds(el) }
         fn is_password(&self, el: &El) -> bool { self.bus().ok().is_some_and(|b| b.is_password(el)) }
         fn is_multiline(&self, el: &El) -> bool { self.bus().ok().is_some_and(|b| b.is_multiline(el)) }
+        fn is_modal(&self, el: &El) -> bool { self.bus().ok().is_some_and(|b| b.is_modal(el)) }
         fn children(&self, el: &El) -> Result<Vec<El>, ErrorCode> { self.bus()?.children(el) }
         fn value(&self, el: &El) -> Option<String> { self.bus().ok()?.value(el) }
         fn can_value(&self, el: &El) -> bool { self.bus().ok().is_some_and(|b| b.can_value(el)) }
