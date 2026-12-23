@@ -814,6 +814,26 @@ mod cocoa {
         }
     }
 
+    /// `NSRunningApplication activationPolicy` of the process `pid`: 0 regular (a Dock icon), 1 accessory (a menu-bar app),
+    /// 2 prohibited (a background helper); `None` for a process that is not an application. Read only.
+    pub fn activation_policy(pid: i32) -> Option<isize> {
+        // SAFETY: as in `activate`: objc_msgSend with the types these selectors have; nothing is kept past the pool.
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let r = (|| {
+                let cls = objc_getClass(c"NSRunningApplication".as_ptr());
+                if cls.is_null() { return None; }
+                let find: extern "C" fn(*mut c_void, *mut c_void, i32) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+                let app = find(cls, sel_registerName(c"runningApplicationWithProcessIdentifier:".as_ptr()), pid);
+                if app.is_null() { return None; }
+                let policy: extern "C" fn(*mut c_void, *mut c_void) -> isize = std::mem::transmute(objc_msgSend as *const ());
+                Some(policy(app, sel_registerName(c"activationPolicy".as_ptr())))
+            })();
+            objc_autoreleasePoolPop(pool);
+            r
+        }
+    }
+
     /// The bundle identifier of the application running as `pid` (`com.apple.finder`), or `None` for a process that is
     /// not an application or has none. Read only.
     pub fn bundle_id(pid: i32) -> Option<String> {
@@ -1070,16 +1090,19 @@ fn count_windows(all: &[(i32, Win)], pid: i32) -> u32 {
 }
 
 /// `list_apps` with what is known: the apps `list_apps` lists, each with its bundle identifier (from the same
-/// `lsappinfo` entry), the pid its name resolves to (the process `tree` and `act` reach) and how many ordinary windows
-/// it has on screen. `windows` is `None` when the window server gave no list: then the count is left out, not
-/// reported as zero.
+/// `lsappinfo` entry), its own pid, how many ordinary windows it has on screen, and whether it is the app in front
+/// (`front` is the pid in front, `None` when that could not be read: then nothing is said, not "no"). Every entry
+/// is a process, so an app running several times is several entries, numbered `instance` from 1 in pid order; the
+/// sole instance of an app has no number. `pids_of_name` gives every process whose name is that name: an entry is
+/// believed only if its pid is one of them. `windows` is `None` when the window server gave no list: then the count
+/// is left out, not reported as zero.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn app_infos_from(lsappinfo_list: &str, pid_of_name: impl Fn(&str) -> Option<i32>, exe_of_pid: impl Fn(i32) -> Option<String>, windows: Option<&[(i32, Win)]>) -> Vec<deskhand_core::AppInfo> {
-    let mut out: Vec<deskhand_core::AppInfo> = vec![];
+fn app_infos_from(lsappinfo_list: &str, pids_of_name: impl Fn(&str) -> Vec<i32>, exe_of_pid: impl Fn(i32) -> Option<String>, windows: Option<&[(i32, Win)]>, front: Option<i32>) -> Vec<deskhand_core::AppInfo> {
+    let mut out: Vec<(deskhand_core::AppInfo, i32)> = vec![];
     for e in parse_foreground_entries(lsappinfo_list) {
         // the pid is the entry's own, and the entry must agree with the process table about whose it is: an entry that
         // a hostile name forged (another app's name, another pid) does not, and is not listed
-        let Some(pid) = e.pid.filter(|p| pid_of_name(&e.name) == Some(*p)) else { continue };
+        let Some(pid) = e.pid.filter(|p| pids_of_name(&e.name).contains(p)) else { continue };
         // and so must the paths the entry gives: the executable is the one this pid runs and the bundle is around it, else
         // the entry is somebody's story about this pid and none of it is believed
         let Some(real) = exe_of_pid(pid) else { continue };
@@ -1089,11 +1112,23 @@ fn app_infos_from(lsappinfo_list: &str, pid_of_name: impl Fn(&str) -> Option<i32
         // an identifier is shown only when the entry's bundle was checked above: nothing else vouches for it
         if let (Some(b), Some(_)) = (e.bundle_id, &e.bundle_path) { i = i.with_bundle_id(b); }
         if let Some(w) = windows { i = i.with_windows(count_windows(w, pid)); }
-        out.push(i);
+        if let Some(f) = front { i = i.with_frontmost(f == pid); }
+        out.push((i, pid));
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    out.dedup_by(|a, b| a.name == b.name);
-    out
+    out.sort_by(|a, b| a.0.name.cmp(&b.0.name).then(a.1.cmp(&b.1)));
+    out.dedup_by(|a, b| a.0.name == b.0.name && a.1 == b.1);
+    // the number of each instance, for the names that appear more than once
+    let mut infos: Vec<deskhand_core::AppInfo> = Vec::with_capacity(out.len());
+    let mut n = 0u32;
+    for k in 0..out.len() {
+        let same_as_prev = k > 0 && out[k - 1].0.name == out[k].0.name;
+        let same_as_next = out.get(k + 1).is_some_and(|x| x.0.name == out[k].0.name);
+        n = if same_as_prev { n + 1 } else { 1 };
+        let mut i = out[k].0.clone();
+        if same_as_prev || same_as_next { i = i.with_instance(n); }
+        infos.push(i);
+    }
+    infos
 }
 
 /// Names that are both foreground apps and exactly resolvable by `tree` (the process name can differ
@@ -1106,11 +1141,47 @@ fn list_apps(lsappinfo_list: &str, resolves: impl Fn(&str) -> bool) -> Vec<Strin
     names
 }
 
-/// Pid of the lowest-numbered process whose executable has exactly this name. Names are compared as
-/// plain strings (never a pattern or an option), so the name `Policy` checked is the name resolved.
-/// Done in-process: a `ps` subprocess here cost about 24 ms on every read and every action.
+/// What an app name stands for among the processes: nothing, one process, or several that it cannot choose between.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+enum Found { No, One(i32), Many(Vec<i32>) }
+
+/// Of the processes that go by one name (`cands`, in pid order), the one the name means. An app that runs more than once
+/// is `Many`: the pids are given and none is chosen. A name that other, non-app processes share (an app and the
+/// background process it started under its own name) means the app; a name only helpers go by means the lowest pid, as it always did.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn narrow(cands: Vec<i32>, is_app: impl Fn(i32) -> bool) -> Found {
+    match cands.len() {
+        0 => Found::No,
+        1 => Found::One(cands[0]),
+        _ => {
+            let apps: Vec<i32> = cands.iter().copied().filter(|&p| is_app(p)).collect();
+            match apps.len() {
+                0 => Found::One(cands[0]),
+                1 => Found::One(apps[0]),
+                _ => Found::Many(apps),
+            }
+        }
+    }
+}
+
+/// Resolve an `app` argument among `pids` (every pid, ascending). `Name#pid` is the process `pid` if it runs an app called
+/// `Name` (`names_it`), and nothing otherwise: a pid is a selector, never a way to reach another app, and a reused pid
+/// reaches nothing. A bare name is `narrow`ed. Names are compared as plain strings, never as a pattern or an option.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn pick(app: &str, pids: &[i32], names_it: impl Fn(i32, &str) -> bool, is_app: impl Fn(i32) -> bool) -> Found {
+    match deskhand_core::split_instance(app) {
+        (name, Some(pid)) => match i32::try_from(pid) {
+            Ok(p) if pids.contains(&p) && names_it(p, name) => Found::One(p),
+            _ => Found::No,
+        },
+        (name, None) => narrow(pids.iter().copied().filter(|&p| names_it(p, name)).collect(), is_app),
+    }
+}
+
+/// Every process id, ascending (`ps` lists by pid: the same order as before when two processes share a name).
 #[cfg(target_os = "macos")]
-fn pid_of(app: &str) -> Option<i32> {
+fn all_pids() -> Vec<i32> {
     use std::ffi::c_int;
     extern "C" {
         fn proc_listallpids(buffer: *mut std::ffi::c_void, buffersize: c_int) -> c_int;
@@ -1118,15 +1189,62 @@ fn pid_of(app: &str) -> Option<i32> {
     // SAFETY: the call writes only inside the buffer, whose size in bytes we pass.
     let mut pids: Vec<c_int> = unsafe {
         let n = proc_listallpids(std::ptr::null_mut(), 0);
-        if n <= 0 { return None; }
+        if n <= 0 { return vec![]; }
         let mut v = vec![0 as c_int; n as usize + 64];
         let got = proc_listallpids(v.as_mut_ptr().cast(), (v.len() * std::mem::size_of::<c_int>()) as c_int);
-        if got <= 0 { return None; }
+        if got <= 0 { return vec![]; }
         v.truncate(got as usize);
         v
     };
-    pids.sort_unstable(); // `ps` lists by pid: keep the same first match when two processes share a name
-    pids.into_iter().filter(|&p| p > 0).find(|&p| exe_name(p).as_deref() == Some(app))
+    pids.sort_unstable();
+    pids.retain(|&p| p > 0);
+    pids
+}
+
+/// Whether the process is an application the system knows (a Dock icon or a menu-bar app), not a background helper.
+#[cfg(target_os = "macos")]
+fn is_gui_app(pid: i32) -> bool { cocoa::activation_policy(pid).is_some_and(|p| p == 0 || p == 1) }
+
+/// The app whose process name is exactly `app` (or `Name#pid`). Done in-process: a `ps` subprocess here cost about
+/// 24 ms on every read and every action.
+#[cfg(target_os = "macos")]
+fn find_exact(app: &str) -> Found { pick(app, &all_pids(), |p, n| exe_name(p).as_deref() == Some(n), is_gui_app) }
+
+/// The app called `app` by its bundle (`Visual Studio Code` runs as `Code`): the main process of the bundle with that name.
+#[cfg(target_os = "macos")]
+fn find_bundle(app: &str) -> Found { pick(app, &all_pids(), |p, n| exe_path(p).is_some_and(|e| is_main_process_of(&e, n)), is_gui_app) }
+
+/// The running app an `app` argument means: by process name, else by bundle name.
+#[cfg(target_os = "macos")]
+fn find_running(app: &str) -> Found {
+    match find_exact(app) { Found::No => find_bundle(app), f => f }
+}
+
+/// What a call that reads or acts on `app` may use: the one process, or nothing, with the reason left for
+/// `unavailable_detail` when the name fits several (the error then lists their pids and says how to pick one).
+#[cfg(target_os = "macos")]
+fn one_pid(app: &str, f: Found) -> Option<i32> {
+    match f {
+        Found::One(p) => Some(p),
+        Found::Many(pids) => {
+            let pids: Vec<u32> = pids.into_iter().map(|p| p as u32).collect();
+            note_unavailable(app, deskhand_core::ambiguous_detail(app, &pids));
+            None
+        }
+        Found::No => None,
+    }
+}
+
+/// The pid of the app whose process name is exactly `app`. `None` when there is none, or when the name fits
+/// several running instances (then the reason is noted; see `one_pid`). Never the lowest of several apps.
+#[cfg(target_os = "macos")]
+fn pid_of(app: &str) -> Option<i32> { one_pid(app, find_exact(app)) }
+
+/// Every process the policy must think of for `app`: the one it means, or all that it could mean (a name that fits several
+/// instances is judged as the app they all are, not as nothing).
+#[cfg(target_os = "macos")]
+fn policy_pids(app: &str) -> Vec<i32> {
+    match find_running(app) { Found::One(p) => vec![p], Found::Many(v) => v, Found::No => vec![] }
 }
 
 #[cfg(target_os = "macos")]
@@ -1699,24 +1817,9 @@ fn launchable_name(name: &str) -> bool {
 }
 
 /// The running process for an app called `name`: its process name, else the main process of the bundle
-/// with that name (they differ: "Visual Studio Code" runs as `Code`).
+/// with that name (they differ: "Visual Studio Code" runs as `Code`). `Name#pid` is that one process.
 #[cfg(target_os = "macos")]
-fn running_pid(name: &str) -> Option<i32> {
-    if let Some(p) = pid_of(name) { return Some(p); }
-    extern "C" { fn proc_listallpids(buffer: *mut std::ffi::c_void, buffersize: std::ffi::c_int) -> std::ffi::c_int; }
-    // SAFETY: as in `pid_of`.
-    let mut pids: Vec<std::ffi::c_int> = unsafe {
-        let n = proc_listallpids(std::ptr::null_mut(), 0);
-        if n <= 0 { return None; }
-        let mut v = vec![0 as std::ffi::c_int; n as usize + 64];
-        let got = proc_listallpids(v.as_mut_ptr().cast(), (v.len() * std::mem::size_of::<std::ffi::c_int>()) as std::ffi::c_int);
-        if got <= 0 { return None; }
-        v.truncate(got as usize);
-        v
-    };
-    pids.sort_unstable();
-    pids.into_iter().filter(|&p| p > 0).find(|&p| exe_path(p).is_some_and(|e| is_main_process_of(&e, name)))
-}
+fn running_pid(name: &str) -> Option<i32> { one_pid(name, find_running(name)) }
 
 /// Start an app. Quietly by default: `open -g` asks not to activate it, and if it takes the front anyway
 /// (some do, a second or two later) and the person has not touched the input, the front goes back to
@@ -1725,7 +1828,11 @@ fn running_pid(name: &str) -> Option<i32> {
 fn launch_app(app: &str, activate: bool) -> Result<Outcome, ErrorCode> {
     if !launchable_name(app) { return Err(ErrorCode::InvalidInput); }
     let previous = ax::front_pid();
-    let was_running = running_pid(app);
+    let found = find_running(app);
+    if matches!(found, Found::Many(_)) { one_pid(app, found); return Err(ErrorCode::NotFound); } // several run: say which, start nothing
+    let was_running = if let Found::One(p) = found { Some(p) } else { None };
+    // `Name#pid` picks a process that runs; it never starts one
+    if was_running.is_none() && deskhand_core::split_instance(app).1.is_some() { return Err(ErrorCode::NotFound); }
     if was_running.is_none() {
         // the name is a value of `-a`, never parsed as an option (checked by `launchable_name`)
         let ok = std::process::Command::new("open").args(["-g", "-a", app]).stdin(std::process::Stdio::null())
@@ -3100,7 +3207,7 @@ impl Platform for MacPlatform {
             note_unavailable("", "lsappinfo failed to list running apps. Check that a desktop session is active and run deskhand doctor.");
             return Err(ErrorCode::Unavailable);
         }
-        Ok(list_apps(&String::from_utf8_lossy(&o.stdout), |n| pid_of(n).is_some()))
+        Ok(list_apps(&String::from_utf8_lossy(&o.stdout), |n| !matches!(find_exact(n), Found::No)))
     }
 
     fn app_infos(&self) -> Result<Vec<deskhand_core::AppInfo>, ErrorCode> {
@@ -3113,7 +3220,10 @@ impl Platform for MacPlatform {
             return Err(ErrorCode::Unavailable);
         }
         let windows = cgwin::all_windows();
-        Ok(app_infos_from(&String::from_utf8_lossy(&o.stdout), pid_of, exe_path, windows.as_deref()))
+        // who is in front: Launch Services' answer, read only (it activates nothing)
+        let front = ax::front_pid().or_else(|| frontmost_via_lsappinfo().as_deref().and_then(pid_from_identity));
+        let pids_named = |n: &str| all_pids().into_iter().filter(|&p| exe_name(p).as_deref() == Some(n)).collect::<Vec<_>>();
+        Ok(app_infos_from(&String::from_utf8_lossy(&o.stdout), pids_named, exe_path, windows.as_deref(), front))
     }
 
     fn quit_refusal(&self, app: &str, host_pids: &[u32]) -> Option<String> { quit_refusal_of(app, host_pids) }
@@ -3181,12 +3291,18 @@ impl Platform for MacPlatform {
     /// The names on the app's bundle, so a rule written with the name a person uses also covers the
     /// process (a deny on `Microsoft Teams` must stop `MSTeams`).
     fn aliases(&self, app: &str) -> Vec<String> {
-        // resolved the way launch and activate resolve a name, so the policy sees the same process they act on
-        let Some(pid) = running_pid(app) else { return vec![] };
-        let Some(path) = exe_path(pid) else { return vec![] };
-        // the process name first, then the bundle names outermost first: the last is the app's own, which is
-        // what an allow-list is compared with
-        exe_name(pid).into_iter().chain(bundle_names(&path)).filter(|n| n != app).collect()
+        // resolved the way launch and activate resolve a name, so the policy sees the same process they act on; a name that fits
+        // several instances is judged by what they all go by (a deny of the app holds whichever of them a call would reach)
+        let mut out: Vec<String> = vec![];
+        for pid in policy_pids(app) {
+            let Some(path) = exe_path(pid) else { continue };
+            // the process name first, then the bundle names outermost first: the last is the app's own, which is
+            // what an allow-list is compared with
+            for n in exe_name(pid).into_iter().chain(bundle_names(&path)).filter(|n| n != app) {
+                if !out.contains(&n) { out.push(n); }
+            }
+        }
+        out
     }
 
     fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
@@ -3208,7 +3324,10 @@ impl Platform for MacPlatform {
     fn picker_page(&self, app: &str, picker_id: &str) -> deskhand_core::PickerPage { picker::page_of(app, picker_id) }
 
     fn own_name(&self, app: &str) -> Option<String> {
-        own_bundle_name(&exe_path(running_pid(app)?)?)
+        // several instances have one own name only if they all have the same one
+        let mut names = policy_pids(app).into_iter().map(|p| exe_path(p).and_then(|e| own_bundle_name(&e)));
+        let first = names.next()??;
+        names.all(|n| n.as_deref() == Some(first.as_str())).then_some(first)
     }
 
     fn unavailable_detail(&self, app: &str) -> Option<String> { take_unavailable_detail(app) }
@@ -4004,17 +4123,100 @@ mod tests {
 
     #[test]
     fn the_list_has_the_pid_the_name_resolves_to_and_leaves_out_what_does_not_resolve() {
-        let pids = |n: &str| match n { "Mail" => Some(412), "Google Chrome" => Some(977), "Hearth" => Some(77), _ => None };
+        let pids = |n: &str| match n { "Mail" => vec![412], "Google Chrome" => vec![977], "Hearth" => vec![77], _ => vec![] };
         let exes = real_exes;
         let all = vec![(412, w(0, 800.0, 600.0)), (977, w(0, 800.0, 600.0)), (977, w(0, 300.0, 300.0))];
-        let infos = app_infos_from(LIST, pids, exes, Some(&all));
+        let infos = app_infos_from(LIST, pids, exes, Some(&all), None);
         assert_eq!(infos.iter().map(deskhand_core::AppInfo::line).collect::<Vec<_>>(),
             ["Google Chrome  (com.google.Chrome, pid 977, 2 windows)", "Hearth  (pid 77, 0 windows)", "Mail  (com.apple.mail, pid 412, 1 window)"], "sorted by name; Ghost App has no process of that name, as in list_apps");
         // the names are the ones `list_apps` gives
-        assert_eq!(infos.iter().map(|i| i.name.clone()).collect::<Vec<_>>(), list_apps(LIST, |n| pids(n).is_some()));
+        assert_eq!(infos.iter().map(|i| i.name.clone()).collect::<Vec<_>>(), list_apps(LIST, |n| !pids(n).is_empty()));
         // no window list: the count is not claimed
-        let infos = app_infos_from(LIST, pids, exes, None);
+        let infos = app_infos_from(LIST, pids, exes, None, None);
         assert!(infos.iter().all(|i| i.windows.is_none()) && infos.iter().all(|i| i.pid.is_some()));
+    }
+
+
+    // ---- R3.5: frontmost, and several running instances of one app
+    /// Two TextEdits (pids 600 and 700) and a Mail, as `lsappinfo list` would say it.
+    fn two_textedit_list() -> String {
+        let e = |name: &str, id: &str, pid: i32| format!(" 1) \"{name}\" ASN:0x0-0x{pid:x}: \n    bundleID=\"{id}\"\n    bundle path=\"/System/Applications/{name}.app\"\n    pid = {pid} token=[x] type=\"Foreground\" flavor=3\n");
+        format!("{}{}{}", e("TextEdit", "com.apple.TextEdit", 700), e("Mail", "com.apple.mail", 412), e("TextEdit", "com.apple.TextEdit", 600))
+    }
+    fn textedit_exes(pid: i32) -> Option<String> {
+        match pid {
+            600 | 700 => Some("/System/Applications/TextEdit.app/Contents/MacOS/TextEdit".into()),
+            _ => real_exes(pid),
+        }
+    }
+    fn textedit_pids(n: &str) -> Vec<i32> { match n { "TextEdit" => vec![600, 700], "Mail" => vec![412], _ => vec![] } }
+
+    #[test]
+    fn two_instances_of_one_app_are_two_entries_numbered_in_pid_order_and_the_one_in_front_is_flagged() {
+        let infos = app_infos_from(&two_textedit_list(), textedit_pids, textedit_exes, None, Some(700));
+        assert_eq!(infos.iter().map(deskhand_core::AppInfo::line).collect::<Vec<_>>(),
+            ["Mail  (com.apple.mail, pid 412)", "TextEdit#600  (com.apple.TextEdit, pid 600, instance 1)", "TextEdit#700  (com.apple.TextEdit, pid 700, instance 2, frontmost)"],
+            "the lone Mail has no instance number; each TextEdit is addressed by its pid");
+        assert_eq!(infos.iter().map(|i| i.frontmost).collect::<Vec<_>>(), [Some(false), Some(false), Some(true)]);
+        // the front app is not one of those listed (a helper, the desktop): nobody is flagged, and it is not "unknown"
+        let infos = app_infos_from(&two_textedit_list(), textedit_pids, textedit_exes, None, Some(1));
+        assert!(infos.iter().all(|i| i.frontmost == Some(false)));
+        // the front could not be read: unknown, not "no"
+        let infos = app_infos_from(&two_textedit_list(), textedit_pids, textedit_exes, None, None);
+        assert!(infos.iter().all(|i| i.frontmost.is_none()));
+    }
+
+    #[test]
+    fn an_entry_of_another_process_that_forges_the_name_of_a_running_instance_is_not_listed_as_one() {
+        // a pid that does not run an app of that name (the list says TextEdit, the process table says Evil) is dropped
+        let forged = " 1) \"TextEdit\" ASN:0x0-0x1: \n    pid = 900 token=[x] type=\"Foreground\" flavor=3\n";
+        assert!(app_infos_from(forged, textedit_pids, textedit_exes, None, None).is_empty(), "900 runs Evil, and the name resolves to 600 and 700");
+        // the same pid listed twice is one entry
+        let twice = format!("{0}{0}", " 1) \"Mail\" ASN:0x0-0x1: \n    pid = 412 token=[x] type=\"Foreground\" flavor=3\n");
+        assert_eq!(app_infos_from(&twice, textedit_pids, textedit_exes, None, None).len(), 1);
+    }
+
+    #[test]
+    fn the_plain_name_list_names_an_app_that_runs_twice_once() {
+        assert_eq!(list_apps(&two_textedit_list(), |n| !textedit_pids(n).is_empty()), ["Mail", "TextEdit"]);
+    }
+
+    fn table<'a>(spec: &'a [(i32, &'a str, bool)]) -> (Vec<i32>, impl Fn(i32, &str) -> bool + 'a, impl Fn(i32) -> bool + 'a) {
+        let pids = spec.iter().map(|(p, _, _)| *p).collect();
+        (pids, move |p: i32, n: &str| spec.iter().any(|(q, name, _)| *q == p && *name == n), move |p: i32| spec.iter().any(|(q, _, app)| *q == p && *app))
+    }
+
+    #[test]
+    fn a_bare_name_is_one_process_or_ambiguous_and_never_silently_the_lowest() {
+        // two real apps called TextEdit: ambiguous, with both pids, in pid order
+        let (pids, names, is_app) = table(&[(10, "launchd", false), (600, "TextEdit", true), (700, "TextEdit", true)]);
+        assert_eq!(pick("TextEdit", &pids, &names, &is_app), Found::Many(vec![600, 700]));
+        // an app and a same-named process that is not an app (a helper that is its own name): the app, even when it is the higher pid
+        let (pids, names, is_app) = table(&[(300, "TextEdit", false), (700, "TextEdit", true)]);
+        assert_eq!(pick("TextEdit", &pids, &names, &is_app), Found::One(700));
+        // several processes of that name and none an app (the name of a helper): the lowest, as before
+        let (pids, names, is_app) = table(&[(300, "Helper", false), (310, "Helper", false)]);
+        assert_eq!(pick("Helper", &pids, &names, &is_app), Found::One(300));
+        // one process, or none
+        let (pids, names, is_app) = table(&[(600, "TextEdit", true)]);
+        assert_eq!(pick("TextEdit", &pids, &names, &is_app), Found::One(600));
+        assert_eq!(pick("Nothing", &pids, &names, &is_app), Found::No);
+        // names are compared as plain strings, never as a pattern
+        assert_eq!(pick(".*", &pids, &names, &is_app), Found::No);
+    }
+
+    #[test]
+    fn name_hash_pid_reaches_that_process_if_it_really_runs_an_app_of_that_name() {
+        let (pids, names, is_app) = table(&[(600, "TextEdit", true), (700, "TextEdit", true), (900, "Mail", true)]);
+        assert_eq!(pick("TextEdit#700", &pids, &names, &is_app), Found::One(700));
+        assert_eq!(pick("TextEdit#600", &pids, &names, &is_app), Found::One(600));
+        // the pid is another app's, or nobody's: nothing is reached (never the other app, never the lowest)
+        assert_eq!(pick("TextEdit#900", &pids, &names, &is_app), Found::No);
+        assert_eq!(pick("TextEdit#12345", &pids, &names, &is_app), Found::No);
+        // a pid of an app that runs only once works too
+        assert_eq!(pick("Mail#900", &pids, &names, &is_app), Found::One(900));
+        // not a selector: an ordinary name that has a `#` in it
+        assert_eq!(pick("C#", &pids, &names, &is_app), Found::No);
     }
 
     // ---- zoom and quit_app: the cut ----
@@ -4286,18 +4488,18 @@ mod tests {
         let entries = parse_foreground_entries(hostile);
         assert!(entries.iter().any(|e| e.name == "Finder" && e.pid == Some(1)), "the parser sees what the text says: {entries:?}");
         // Finder is really pid 320, so the forged one (pid 1) is not listed; the others are, with the pid of their own entry
-        let pids = |n: &str| match n { "Evil" => Some(900), "Finder" => Some(320), "Real" => Some(500), _ => None };
-        let infos = app_infos_from(hostile, pids, real_exes, None);
+        let pids = |n: &str| match n { "Evil" => vec![900], "Finder" => vec![320], "Real" => vec![500], _ => vec![] };
+        let infos = app_infos_from(hostile, pids, real_exes, None, None);
         assert_eq!(infos.iter().map(|i| (i.name.as_str(), i.pid)).collect::<Vec<_>>(), [("Evil", Some(900)), ("Real", Some(500))]);
         // a name with a control character is not an app name at all
         for bad in ["A\nB", "A\u{1b}B", "A\0B", "A\u{7f}"] {
             let list = format!(" 1) \"{bad}\" ASN:0x0-0x1: \n    bundleID=\"com.x\"\n    pid = 5 token=[x] type=\"Foreground\" flavor=3\n");
             assert!(parse_foreground_entries(&list).iter().all(|e| !e.name.chars().any(char::is_control)), "{bad:?}");
-            assert!(app_infos_from(&list, |_| Some(5), real_exes, None).is_empty(), "{bad:?}");
+            assert!(app_infos_from(&list, |_| vec![5], real_exes, None, None).is_empty(), "{bad:?}");
         }
         // the name that closes its own quote and continues the header line
         let tricky = " 1) \"X\" ASN:0x0-0x9: \" ASN:0x0-0x1: \n    bundleID=\"com.x\"\n    pid = 5 token=[x] type=\"Foreground\" flavor=3\n";
-        assert_eq!(app_infos_from(tricky, |n| (n == "X").then_some(5), real_exes, None).iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["X"]);
+        assert_eq!(app_infos_from(tricky, |n| if n == "X" { vec![5] } else { vec![] }, real_exes, None, None).iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["X"]);
     }
 
     #[test]
@@ -4311,7 +4513,7 @@ mod tests {
         };
         let finder = "/System/Library/CoreServices/Finder.app";
         let fexe = "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder";
-        let listed = |t: &str| app_infos_from(t, |n| (n == "Finder").then_some(320), real_exes, None).into_iter().map(|i| (i.name, i.bundle_id)).collect::<Vec<_>>();
+        let listed = |t: &str| app_infos_from(t, |n| if n == "Finder" { vec![320] } else { vec![] }, real_exes, None, None).into_iter().map(|i| (i.name, i.bundle_id)).collect::<Vec<_>>();
         // all three agree: listed, with the bundle id
         assert_eq!(listed(&entry("Finder", "com.apple.finder", Some(finder), Some(fexe), 320)), [("Finder".to_string(), Some("com.apple.finder".to_string()))]);
         // the right name and pid, but paths of another app (a forged entry for a real pid): dropped
@@ -4320,7 +4522,7 @@ mod tests {
         assert!(listed(&entry("Finder", "com.apple.finder", Some("/Evil.app"), Some(fexe), 320)).is_empty(), "the bundle is not around the process's executable");
         assert!(listed(&entry("Finder", "com.apple.finder", Some("/System/Library/CoreServices/Fin"), Some(fexe), 320)).is_empty(), "a path prefix is not a bundle");
         // a process that is not there is nothing to agree with
-        assert!(app_infos_from(&entry("Finder", "x", Some(finder), Some(fexe), 321), |_| Some(321), real_exes, None).is_empty());
+        assert!(app_infos_from(&entry("Finder", "x", Some(finder), Some(fexe), 321), |_| vec![321], real_exes, None, None).is_empty());
         // no path lines: still listed by name and pid, but the identifier is not shown, as nothing vouches for it
         assert_eq!(listed(&entry("Finder", "com.apple.finder", None, None, 320)), [("Finder".to_string(), None)]);
         assert_eq!(listed(&entry("Finder", "com.apple.finder", Some(finder), None, 320)), [("Finder".to_string(), Some("com.apple.finder".to_string()))]);

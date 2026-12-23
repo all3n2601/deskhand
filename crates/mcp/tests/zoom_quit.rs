@@ -539,6 +539,80 @@ fn list_apps_gives_the_exact_name_first_and_adds_what_is_known_after_it() {
     assert_eq!(tool(&mut backend(), "list_apps", json!({})).0, "TextEdit");
 }
 
+fn two_textedits() -> Local<FakePlatform> {
+    Local(Engine::new(
+        FakePlatform::new("TextEdit")
+            .with_info(AppInfo::named("TextEdit").with_bundle_id("com.apple.TextEdit").with_windows(1))
+            .with_instances(&[412, 901])
+            .with_front_instance(901),
+        Policy::deny(vec![]),
+    ))
+}
+
+#[test]
+fn list_apps_says_which_app_is_in_front_and_gives_each_instance_its_own_line_and_name() {
+    let mut b = two_textedits();
+    let (t, e) = tool(&mut b, "list_apps", json!({}));
+    assert!(!e, "{t}");
+    assert_eq!(
+        t,
+        "TextEdit#412  (com.apple.TextEdit, pid 412, instance 1, 1 window)\nTextEdit#901  (com.apple.TextEdit, pid 901, instance 2, 1 window, frontmost)",
+        "the name on each line is the one that reaches that process"
+    );
+    // a sole instance in front: the same line as before plus the flag
+    let mut b = Local(Engine::new(
+        FakePlatform::new("TextEdit").with_info(AppInfo::named("TextEdit").with_pid(412).with_frontmost(true)),
+        Policy::deny(vec![]),
+    ));
+    assert_eq!(tool(&mut b, "list_apps", json!({})).0, "TextEdit  (pid 412, frontmost)");
+}
+
+#[test]
+fn a_name_for_two_running_instances_is_an_error_that_lists_the_pids_in_every_tool_that_takes_app() {
+    let mut b = two_textedits();
+    for (name, args) in [
+        ("read_tree", json!({"app": "TextEdit"})),
+        ("screenshot", json!({"app": "TextEdit"})),
+        ("activate_app", json!({"app": "TextEdit"})),
+        ("zoom", json!({"app": "TextEdit", "x": 0, "y": 0, "w": 10, "h": 10})),
+        ("list_windows", json!({"app": "TextEdit"})),
+        ("press", json!({"app": "TextEdit", "id": "0.0"})),
+        ("type_text", json!({"app": "TextEdit", "text": "x"})),
+        ("quit_app", json!({"app": "TextEdit"})),
+    ] {
+        let (t, e) = tool(&mut b, name, args);
+        assert!(e, "{name}: {t}");
+        assert!(t.contains("ambiguous_app") && t.contains("412") && t.contains("901") && t.contains("TextEdit#412"), "{name}: {t}");
+    }
+    // a run of steps stops at it and says which
+    let (t, e) = tool(&mut b, "run_steps", json!({"steps": [{"tool": "activate_app", "app": "TextEdit"}]}));
+    assert!(e && t.contains("901"), "{t}");
+    assert!(!b.0.platform.has_quit(), "nothing was quit");
+}
+
+#[test]
+fn naming_the_instance_by_its_pid_reaches_it_and_a_stale_pid_reaches_nothing() {
+    let mut b = two_textedits();
+    let (t, e) = tool(&mut b, "read_tree", json!({"app": "TextEdit#901"}));
+    assert!(!e, "{t}");
+    assert!(!tool(&mut b, "screenshot", json!({"app": "TextEdit#412"})).1);
+    let (t, e) = tool(&mut b, "read_tree", json!({"app": "TextEdit#7"}));
+    assert!(e && t.contains("not_found"), "{t}");
+}
+
+#[test]
+fn a_policy_that_denies_the_app_denies_every_instance_of_it() {
+    let mut b = Local(Engine::new(
+        FakePlatform::new("TextEdit").with_instances(&[412, 901]),
+        Policy::deny(vec!["TextEdit".into()]),
+    ));
+    for app in ["TextEdit", "TextEdit#412", "TextEdit#1"] {
+        let (t, e) = tool(&mut b, "read_tree", json!({"app": app}));
+        assert!(e && t.contains("policy_blocked"), "{app}: {t}");
+    }
+    assert_eq!(tool(&mut b, "list_apps", json!({})).0, "no apps are available to this session", "none is offered");
+}
+
 #[test]
 fn a_hostile_bundle_id_is_left_out_and_a_hostile_name_stays_on_one_line() {
     // (a name with a line break in it is already refused by the policy and never listed; the bundle id is what an app
