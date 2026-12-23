@@ -73,8 +73,9 @@ mod live {
         LAST_UNAVAILABLE.with(|l| l.borrow_mut().take())
     }
 
-    fn unavailable<E: std::fmt::Display>(e: E) -> ErrorCode {
-        note_unavailable(format!("UI Automation call failed ({e}). Run deskhand from the signed-in interactive desktop at the same privilege level as the app."));
+    // The error itself is not put in the note (it can carry text another process chose, and the note goes to the agent).
+    fn unavailable<E: std::fmt::Display>(_e: E) -> ErrorCode {
+        note_unavailable("UI Automation call failed. Run deskhand from the signed-in interactive desktop at the same privilege level as the app.");
         ErrorCode::Unavailable
     }
 
@@ -991,8 +992,8 @@ mod live {
             if let Some(b) = g.as_ref() {
                 return Ok(Arc::clone(b));
             }
-            let b = Arc::new(Bus::connect().map_err(|e| {
-                note_unavailable(format!("UI Automation is unavailable ({e}). Run deskhand from the signed-in interactive desktop."));
+            let b = Arc::new(Bus::connect().map_err(|_e| {
+                note_unavailable("UI Automation is unavailable. Run deskhand from the signed-in interactive desktop.");
                 ErrorCode::Unavailable
             })?);
             *g = Some(Arc::clone(&b));

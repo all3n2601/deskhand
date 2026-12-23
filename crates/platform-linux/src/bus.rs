@@ -245,8 +245,10 @@ fn register_event(conn: &Connection, event: &str) {
     }
 }
 
-fn unavailable<E: std::fmt::Display>(e: E) -> ErrorCode {
-    note_unavailable(format!("AT-SPI accessibility bus call failed ({e}). Check that the app is running and at-spi2-core is active, or run deskhand doctor."));
+// The error itself is not put in the note: a D-Bus error can carry text the other side chose (an app, a service on the bus),
+// and the note goes to the agent. Only fixed words go there.
+fn unavailable<E: std::fmt::Display>(_e: E) -> ErrorCode {
+    note_unavailable("AT-SPI accessibility bus call failed. Check that the app is running and at-spi2-core is active, or run deskhand doctor.");
     ErrorCode::Unavailable
 }
 
@@ -559,8 +561,8 @@ impl LazyBus {
         if let Some(b) = g.as_ref() {
             return Ok(Arc::clone(b));
         }
-        let b = Arc::new(Bus::connect().map_err(|e| {
-            note_unavailable(format!("AT-SPI accessibility bus is unavailable ({e}). Check $DBUS_SESSION_BUS_ADDRESS and at-spi2-core, or run deskhand doctor."));
+        let b = Arc::new(Bus::connect().map_err(|_e| {
+            note_unavailable("AT-SPI accessibility bus is unavailable. Check $DBUS_SESSION_BUS_ADDRESS and at-spi2-core, or run deskhand doctor.");
             ErrorCode::Unavailable
         })?);
         *g = Some(Arc::clone(&b));
