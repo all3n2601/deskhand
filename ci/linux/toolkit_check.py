@@ -33,6 +33,8 @@ TABLE_ROWS = 200
 NO_SCREEN_POSITIONS = {"gtk4"}
 # Toolkits that build only the rows near the view: an off-screen row of these does not exist, so there is nothing to count.
 BUILDS_ONLY_VISIBLE_ROWS = {("gtk4", "table")}
+# Chromium's text inputs have no EditableText interface (only Text), so AT-SPI cannot write to them.
+NO_EDITABLE_TEXT = {"electron"}
 
 failed = 0
 
@@ -157,7 +159,7 @@ def dump_atspi(tag):
             return False
 
     def go(o, depth):
-        if depth > 10:
+        if depth > 16:
             return
         print("atspi: " + line(o, depth), flush=True)
         n = o.get_child_count()
@@ -271,7 +273,12 @@ def main():
         check("pressing Save is accepted", rc == 0, out + err)
         check("the click changed the label", wait_for(lambda: (lambda tt: tt and find(tt, role="AXStaticText", title="clicked"))(read_tree()[0])))
     names = find(compact, role="AXTextField", title="Name")
-    if names:
+    if names and LABEL in NO_EDITABLE_TEXT:
+        rc, out, err = dh("append", APP, names[0][0]["id"], "Ada")
+        info(f"append Name: {out.strip()} {err.strip()}")
+        skip("append to the name field is verified", f"{LABEL} text inputs have no EditableText interface")
+        check("append is refused as unsupported, not pretended", rc != 0 and "unsupported" in (out + err), out + err)
+    elif names:
         rc, out, err = dh("append", APP, names[0][0]["id"], "Ada")
         info(f"append Name: {out.strip()} {err.strip()}")
         check("append to the name field is verified", rc == 0 and "verified" in out and "NOT verified" not in out, out + err)

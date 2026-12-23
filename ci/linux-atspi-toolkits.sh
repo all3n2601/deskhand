@@ -29,7 +29,7 @@ done
 case "$TOOLKIT" in
   gtk3) python3 ci/linux/toolkits/gtk3.py & ;;
   gtk4) python3 ci/linux/toolkits/gtk4.py & ;;
-  qt5)  python3 ci/linux/toolkits/qt.py qt5 & ;;
+  qt5)  QT_LOGGING_RULES='qt.accessibility.*=true;qt.dbus.*=true' python3 ci/linux/toolkits/qt.py qt5 & ;;
   qt6)  python3 ci/linux/toolkits/qt.py qt6 & ;;
   # Electron has no setuid sandbox on a CI runner; the page runs in the renderer sandbox regardless
   electron) ci/linux/toolkits/electron/node_modules/.bin/electron --no-sandbox ci/linux/toolkits/electron & ;;
