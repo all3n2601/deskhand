@@ -608,6 +608,11 @@ impl<P: Platform> Hub<P> {
             .check_session_policy(sid, app)
             .and_then(|()| self.engine.check(app))
             .and_then(|()| self.engine.platform.subscribe(app, sink));
+        if matches!(r, Err(ErrorCode::Unavailable)) && self.engine.peek_detail().is_none() {
+            if let Some(d) = self.engine.platform.unavailable_detail(app) {
+                self.engine.set_detail(d);
+            }
+        }
         if r.is_ok() {
             // events carry values: a watch is a read of the app (taint guard, wave 2)
             self.engine.set_actor(sid);
