@@ -105,6 +105,8 @@ trait Component {
 
 /// `ATSPI_COORD_TYPE_SCREEN`: relative to the top-left of the screen, not to the window.
 const COORD_SCREEN: u32 = 0;
+/// `ATSPI_COORD_TYPE_WINDOW`: relative to the top-left of the element's top-level window.
+const COORD_WINDOW: u32 = 1;
 /// `ATSPI_SCROLL_ANYWHERE`: scroll the element into view wherever it ends up.
 const SCROLL_ANYWHERE: u32 = 6;
 
@@ -390,6 +392,13 @@ impl A11y for Bus {
         (w > 0 && h > 0).then(|| Bounds::new(x, y, w, h))
     }
 
+    // NOT verified outside CI: the same `Component.GetExtents`, asked in window coordinates (GTK4 answers screen
+    // coordinates with 0,0 for everything and window coordinates correctly; the `linux-atspi-toolkits` job shows it).
+    fn window_extents(&self, el: &El) -> Option<Bounds> {
+        let (x, y, w, h) = iface!(self, el, ComponentProxyBlocking).get_extents(COORD_WINDOW).ok()?;
+        (w > 0 && h > 0).then(|| Bounds::new(x, y, w, h))
+    }
+
     // ---- input beyond the tree ----------------------------------------------------------------------
     // NOT verified outside CI: the wire calls below are the AT-SPI interfaces named in each proxy, and the
     // tools are the ones `input.rs` documents; only mocks exercise them here, and the `linux-atspi` job's
@@ -583,6 +592,7 @@ impl A11y for LazyBus {
     fn insert_text(&self, el: &El, at: i32, text: &str) -> Result<bool, ErrorCode> { self.bus()?.insert_text(el, at, text) }
     fn do_action(&self, el: &El, index: i32) -> Result<bool, ErrorCode> { self.bus()?.do_action(el, index) }
     fn bounds(&self, el: &El) -> Option<Bounds> { self.bus().ok()?.bounds(el) }
+    fn window_extents(&self, el: &El) -> Option<Bounds> { self.bus().ok()?.window_extents(el) }
     fn watch(&self, app: &El, sink: RawSink) -> Result<Box<dyn FnOnce() + Send>, ErrorCode> { self.bus()?.watch(app, sink) }
     fn grab_focus(&self, el: &El) -> Result<bool, ErrorCode> { self.bus()?.grab_focus(el) }
     fn scroll_to(&self, el: &El) -> Result<bool, ErrorCode> { self.bus()?.scroll_to(el) }

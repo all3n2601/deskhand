@@ -7,6 +7,10 @@ TOOLKIT=${1:?usage: linux-atspi-toolkits.sh gtk3|gtk4|qt5|qt6|electron}
 DH=${DH:-./target/debug/deskhand}
 APP=deskhand-fixture
 export DH
+# Qt 5 does not ask the session bus where the accessibility bus is; give it the address (Qt 6 asks)
+A11Y_ADDR=$(dbus-send --session --print-reply --dest=org.a11y.Bus /org/a11y/bus org.a11y.Bus.GetAddress 2>/dev/null | sed -n 's/.*string "\(.*\)"/\1/p')
+[ "$TOOLKIT" = qt5 ] && [ -n "$A11Y_ADDR" ] && export AT_SPI_BUS_ADDRESS="$A11Y_ADDR"
+echo "=== accessibility bus address: ${A11Y_ADDR:-none}"
 
 export NO_AT_BRIDGE=0 GNOME_ACCESSIBILITY=1 GTK_A11Y=atspi
 export QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 QT_ACCESSIBILITY=1 QT_QPA_PLATFORM=xcb QT_LOGGING_RULES='qt.accessibility.*=true'
@@ -34,9 +38,12 @@ esac
 FIX=$!
 trap 'kill $FIX $WM 2>/dev/null || true' EXIT
 
+# the app's name on the bus; Electron picks its own, so it is read from what doctor lists
+APPS_RE="$APP"
+[ "$TOOLKIT" = electron ] && APPS_RE="deskhand-fixture|[Ee]lectron"
 up=0
 for i in $(seq 1 40); do
-  if $DH doctor 2>&1 | grep -q "$APP"; then up=1; break; fi
+  if $DH doctor 2>&1 | grep -Eq "applications visible: [1-9][0-9]*: .*($APPS_RE)"; then up=1; break; fi
   kill -0 $FIX 2>/dev/null || { echo "FAIL [$TOOLKIT] the fixture exited"; break; }
   sleep 1
 done
@@ -46,6 +53,9 @@ if [ "$up" != 1 ]; then
   ps -eo pid,etime,args | grep -E "python3|electron|Xvfb|openbox|at-spi" | grep -v grep || true
   xwininfo -root -tree 2>&1 | head -20 || true
   echo "FAIL [$TOOLKIT] the fixture never appeared on the accessibility bus"; exit 1; fi
+FIXTURE_APP=$($DH doctor 2>&1 | sed -n 's/.*applications visible: [0-9]*: //p' | tr ',' '\n' | sed 's/^ *//' | grep -E "^($APPS_RE)" | head -1)
+export FIXTURE_APP
+echo "=== the app is called '$FIXTURE_APP' on the bus"
 sleep 2  # let the window map and lay out before the first read
 
 python3 -u ci/linux/toolkit_check.py "$TOOLKIT"

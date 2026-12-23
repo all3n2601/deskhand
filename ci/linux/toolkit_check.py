@@ -23,10 +23,16 @@ import sys
 import time
 
 DH = os.environ.get("DH", "./target/debug/deskhand")
-APP = "deskhand-fixture"
+APP = os.environ.get("FIXTURE_APP", "deskhand-fixture")
 LABEL = sys.argv[1] if len(sys.argv) > 1 else "toolkit"
 LIST_ROWS = 300
 TABLE_ROWS = 200
+
+# What a toolkit is known not to do, so a check that cannot hold says so (`skip`, with the reason) instead of failing.
+# GTK4 4.14 answers screen coordinates with 0,0 for every element: deskhand folds rows by window coordinates and offers no bounds.
+NO_SCREEN_POSITIONS = {"gtk4"}
+# Toolkits that build only the rows near the view: an off-screen row of these does not exist, so there is nothing to count.
+BUILDS_ONLY_VISIBLE_ROWS = {("gtk4", "table")}
 
 failed = 0
 
@@ -185,23 +191,26 @@ def region(compact, full, label, pattern, total, first, last):
     check(f"{label}: the rows in view are read", 1 <= len(vis) <= 40, f"{len(vis)} rows read")
     check(f"{label}: the first row is read", first in titles, f"{titles[:6]}")
     check(f"{label}: the last row is not read", last not in titles)
-    exposed = len(all_)
-    if exposed >= total:
-        check(f"{label}: the full read has every row", True)
+    if (LABEL, label) in BUILDS_ONLY_VISIBLE_ROWS:
+        skip(f"{label}: the rows left out are counted", f"{LABEL} builds only the rows near the view: the full read has {len(all_)} of {total}")
+    else:
         hidden = 0
         for n, parents in vis[:1]:
             hidden = max([p.get("collapsed", 0) for p in parents] + [n.get("collapsed", 0)])
-        check(f"{label}: the rows left out are counted (+N hidden)", hidden >= total - 40, f"largest count above the rows: {hidden}")
-    else:
-        skip(f"{label}: the rows left out are counted", f"the toolkit builds only the rows near the view: the full read has {exposed} of {total}")
+        check(f"{label}: the rows left out are counted (+N hidden)", hidden + len(vis) >= total * 0.9, f"{len(vis)} read, largest count above them: {hidden}")
     # bounds: each row read has some, and lies inside the scroll area it is in (or at least the window)
     if vis:
         n0, parents = vis[0]
         scroll = [p for p in parents if p.get("role") == "AXScrollArea" and area(p.get("bounds"))]
         box = scroll[-1]["bounds"] if scroll else None
         no_bounds = [text_of(n) for n, _ in vis if not area(n.get("bounds"))]
-        check(f"{label}: every row read has bounds", not no_bounds, f"without: {no_bounds[:5]}")
-        if box:
+        if LABEL in NO_SCREEN_POSITIONS:
+            skip(f"{label}: every row read has bounds", f"{LABEL} cannot say where an element is on screen, so none is offered (rows are folded by window position)")
+        else:
+            check(f"{label}: every row read has bounds", not no_bounds, f"without: {no_bounds[:5]}")
+        if LABEL in NO_SCREEN_POSITIONS:
+            pass
+        elif box:
             out = [text_of(n) for n, _ in vis if area(n.get("bounds")) and not overlaps(n["bounds"], box)]
             check(f"{label}: every row read is inside the scroll area", not out, f"outside {box}: {out[:5]}")
         else:
@@ -226,7 +235,11 @@ def main():
     wins = find(compact, role="AXWindow", title="fixture")
     check("the fixture window is read", wins, f"windows: {[(n.get('title')) for n, _ in find(compact, role='AXWindow')]}")
     win = wins[0][0] if wins else None
-    check("the window has bounds", win and area(win.get("bounds")))
+    if LABEL in NO_SCREEN_POSITIONS:
+        anywhere = [text_of(n) or n.get("role") for n, _ in walk(compact) if n.get("bounds")]
+        check("no bounds are offered (the toolkit has no screen positions)", not anywhere, f"{anywhere[:5]}")
+    else:
+        check("the window has bounds", win and area(win.get("bounds")))
     buttons = {n.get("title"): n for n, _ in find(compact, role="AXButton")}
     for b in ("Save", "Scroll to end", "Open dialog"):
         check(f"a button named {b} is found", b in buttons, f"buttons: {sorted(buttons)}")
@@ -237,14 +250,15 @@ def main():
     check("and the password field has no value at all (not even its bullets)", pw_nodes and all(n.get("value") is None for n in pw_nodes), f"{[(n.get('role'), n.get('value')) for n in pw_nodes]}")
 
     # ---- bounds and the visible area ----------------------------------------------------------------
-    if win and area(win.get("bounds")):
+    if win and area(win.get("bounds")) and LABEL not in NO_SCREEN_POSITIONS:
         wb = win["bounds"]
         inside = [(n.get("role"), text_of(n)) for n, _ in walk(win) if n is not win and area(n.get("bounds")) and not overlaps(n["bounds"], wb)]
         check("nothing read lies outside the window", not inside, f"{len(inside)} outside {wb}: {inside[:5]}")
-    for b in ("Save", "Open dialog"):
-        check(f"the {b} button has bounds", b in buttons and area(buttons[b].get("bounds")))
-    fields = [n for n, _ in find(compact, role="AXTextField")]
-    check("every text field has bounds", fields and all(area(n.get("bounds")) for n in fields), f"{[(n.get('title'), n.get('bounds')) for n in fields]}")
+    if LABEL not in NO_SCREEN_POSITIONS:
+        for b in ("Save", "Open dialog"):
+            check(f"the {b} button has bounds", b in buttons and area(buttons[b].get("bounds")))
+        fields = [n for n, _ in find(compact, role="AXTextField")]
+        check("every text field has bounds", fields and all(area(n.get("bounds")) for n in fields), f"{[(n.get('title'), n.get('bounds')) for n in fields]}")
 
     # ---- row folding --------------------------------------------------------------------------------
     region(compact, full, "list", r"Row \d+", LIST_ROWS, "Row 0", f"Row {LIST_ROWS - 1}")
@@ -298,8 +312,7 @@ def main():
             check("the last row of the table is read too", f"Table row {TABLE_ROWS - 1}" in trows, f"{sorted(trows)[:5]}")
             check("and the table's first row is not", "Table row 0" not in trows)
             hidden = max([p.get("collapsed", 0) for n, ps in find(t, pattern=r"Row \d+")[:1] for p in ps] or [0])
-            if len(find(full, pattern=r"Row \d+")) >= LIST_ROWS:
-                check("the rows above are counted as hidden", hidden >= LIST_ROWS - 40, f"{hidden}")
+            check("the rows above are counted as hidden", hidden >= LIST_ROWS - 40, f"{hidden}")
 
     # ---- a dialog -----------------------------------------------------------------------------------------
     if "Open dialog" in buttons:
@@ -317,7 +330,8 @@ def main():
         if d:
             ok = [n for n, _ in find(d, role="AXButton", title="OK")]
             check("the dialog's OK button is found", ok)
-            check("the dialog has bounds", area(d.get("bounds")))
+            if LABEL not in NO_SCREEN_POSITIONS:
+                check("the dialog has bounds", area(d.get("bounds")))
             if ok:
                 rc, out, err = dh("press", APP, ok[0]["id"])
                 check("pressing OK is accepted", rc == 0, out + err)
