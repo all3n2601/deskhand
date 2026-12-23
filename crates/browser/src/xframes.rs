@@ -56,7 +56,7 @@ impl XFrame {
 /// The path of an address, without query or fragment (`/` when it has none).
 fn path_of(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let from = rest.find('/').map_or(rest.len(), |i| i);
+    let from = rest.find('/').unwrap_or(rest.len());
     let path = rest[from..].split(['?', '#']).next().unwrap_or("");
     if path.is_empty() { "/".into() } else { path.chars().take(200).collect() }
 }

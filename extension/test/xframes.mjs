@@ -44,7 +44,10 @@ const TOP = `http://127.0.0.1:${site.port}/top`;
 const THIRD = `http://${hosts.third}:${site.port}`;
 
 const profile = mkdtempSync(join(tmpdir(), "dh-chromium-"));
-const child = spawn(bin, ["--headless", "--no-sandbox", "--disable-gpu", "--window-size=1280,1024", `--user-data-dir=${profile}`, "--remote-debugging-port=0", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+// Site isolation is off: a full Chrome puts a frame of another site in a process of its own (an out-of-process iframe), which
+// `Page.getFrameTree` then lists with no address and an isolated world cannot be made in from the page's session. The headless
+// shell has it off already. Here the page agent is what is tested, in each frame; xframes-live.mjs runs the real out-of-process frames.
+const child = spawn(bin, ["--headless", "--no-sandbox", "--disable-gpu", "--window-size=1280,1024", "--disable-site-isolation-trials", "--disable-features=IsolateOrigins,site-per-process", `--user-data-dir=${profile}`, "--remote-debugging-port=0", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
 const cleanup = () => { child.kill(); site.close(); try { rmSync(profile, { recursive: true, force: true }); } catch {} };
 process.on("exit", cleanup);
 
@@ -68,7 +71,16 @@ const { result: { targetId } } = await cdp("Target.createTarget", { url: TOP });
 const { result: { sessionId } } = await cdp("Target.attachToTarget", { targetId, flatten: true });
 await cdp("Runtime.enable", {}, sessionId);
 await cdp("Page.enable", {}, sessionId);
-await new Promise((r) => setTimeout(r, 1500)); // the frames load
+const frameTree = async () => (await cdp("Page.getFrameTree", {}, sessionId)).result.frameTree;
+const collect = (t, out = []) => { out.push(t.frame); (t.childFrames ?? []).forEach((c) => collect(c, out)); return out; };
+// the frames have loaded when every one the fixture has is listed with its address (never a fixed sleep)
+const WANT = [`${THIRD}/widget`, `${THIRD}/widget?sandboxed`, "/own", "/inner"];
+let frames = [];
+for (let waited = 0; waited < 15000; waited += 100) {
+  frames = collect(await frameTree());
+  if (WANT.every((w) => frames.some((f) => f.url === w || f.url.endsWith(w)))) break;
+  await new Promise((r) => setTimeout(r, 100));
+}
 
 const agent = readFileSync(resolve(here, "../content.js"), "utf8");
 // the service worker's own probe, from its source (it is serialised into each frame, so it has no closure to lose)
@@ -76,9 +88,6 @@ const bg = readFileSync(resolve(here, "../background.js"), "utf8");
 const probeSrc = /function probeFrame\(\) \{[\s\S]*?\n\}\n/.exec(bg)?.[0];
 if (!probeSrc) { console.log("FAIL probeFrame not found in background.js"); process.exit(1); }
 
-const frameTree = async () => (await cdp("Page.getFrameTree", {}, sessionId)).result.frameTree;
-const collect = (t, out = []) => { out.push(t.frame); (t.childFrames ?? []).forEach((c) => collect(c, out)); return out; };
-const frames = collect(await frameTree());
 const frameBy = (pred) => frames.find((f, i) => i > 0 && pred(f));
 
 // an isolated world in a frame, like a content script's, with the agent loaded into it
@@ -101,6 +110,11 @@ const widgetFrame = frameBy((f) => f.url === `${THIRD}/widget`);
 const sandboxFrame = frameBy((f) => f.url === `${THIRD}/widget?sandboxed`);
 const ownFrame = frameBy((f) => f.url.endsWith("/own"));
 const innerFrame = frameBy((f) => f.url.endsWith("/inner"));
+
+// a frame the fixture should have but the browser did not list: say so, instead of failing on the first read of it
+for (const [name, f] of Object.entries({ widgetFrame, sandboxFrame, ownFrame, innerFrame })) {
+  if (!f) { console.log(`FAIL the fixture's ${name} was not listed by the browser: ${JSON.stringify(frames.map((x) => x.url))}`); process.exit(1); }
+}
 
 let failed = 0;
 const check = (name, ok, extra = "") => { console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok ? "" : "  " + extra}`); if (!ok) failed++; };
