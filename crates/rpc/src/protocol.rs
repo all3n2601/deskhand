@@ -1,4 +1,4 @@
-use deskhand_core::{ActBegun, Action, Base, LaneGuard, Outcome, TreeReadWire, ElementId, ErrorCode, Event, EventKind, EventQueue, Hub, Platform, Policy, ReadAnswer, ReadMode, ReadStart, Subscription};
+use deskhand_core::{act_shared, Action, Base, LaneGuard, Outcome, TreeReadWire, ElementId, ErrorCode, Event, EventKind, EventQueue, Hub, Platform, Policy, ReadAnswer, ReadMode, ReadStart, Subscription};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -357,39 +357,25 @@ fn act_reply<P: Platform>(hub: &mut Hub<P>, id: Value, r: Result<Outcome, ErrorC
     }
 }
 
-/// An `act` on a backend that can make the platform call of an action without the hub lock (F5): decide under the lock, wait for
-/// the app's turn first (without it), make the call without it, record under it again. `None` where the plain path must serve it:
-/// a backend or an app without that, a request that does not parse, or a session that does not exist.
+/// An `act` on a backend that can make the platform call of an action without the hub lock (F5): `act_shared`, which decides under
+/// the lock, waits for the app's turn first (without it), makes the call without it and records under it again. `None` where the plain
+/// path must serve it: a backend or an app without that, a request that does not parse, or a session that does not exist.
 fn act_outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, sid: &str, peer_pid: Option<u32>, id: Value, p: Option<Value>) -> Option<Value> {
     let a: ActParams = params(p).ok()?;
     let ActParams { app, action, approval_id } = a;
     let action = Action::try_from(action).ok()?;
-    let (lanes, key) = lock(hub).act_lane(sid, &app)?;
-    let _turn = lanes.acquire(&key); // the wait for an earlier action on this app: no hub lock held
-    let mut h = lock(hub);
-    h.note_session_peer(sid, peer_pid); // zoom and quit_app: as `session_method` does first
-    h.set_approval_id(approval_id); // for this call only (r4.2 approvals)
-    let begun = h.act_start(sid, &app, &action);
-    h.set_approval_id(None);
-    let r = match begun {
-        ActBegun::Done(r) => r, // refused before the platform was asked: answered under this one hold
-        ActBegun::Run(job) if !job.is_unlocked() => { let ran = h.act_run_here(&job); h.act_finish(job, ran) } // brings an app forward, quits, types a secret: the whole hub, as always
-        ActBegun::Run(job) => {
-            drop(h);
-            // the wait: no hub lock held, so a hung app holds up this connection and the actions queued on this app, and nobody else
-            let ran = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.fetch())) {
-                Ok(ran) => ran,
-                Err(panic) => {
-                    let lost = job.lost();
-                    let _ = lock(hub).act_finish(job, lost); // the intent line gets its closing line, the lane its turn back
-                    std::panic::resume_unwind(panic)
-                }
-            };
-            h = lock(hub);
-            h.act_finish(job, ran)
-        }
-    };
-    Some(act_reply(&mut h, id, r))
+    lock(hub).act_lane(sid, &app)?;
+    Some(act_shared(
+        hub, sid, &app, &action,
+        |h| {
+            h.note_session_peer(sid, peer_pid); // zoom and quit_app: as `session_method` does first
+            h.set_approval_id(approval_id); // for this call only (r4.2 approvals)
+        },
+        |h, r| {
+            h.set_approval_id(None);
+            act_reply(h, id, r)
+        },
+    ))
 }
 
 /// Handle one request line. Returns the response line, or `None` for a

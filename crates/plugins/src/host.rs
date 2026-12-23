@@ -105,11 +105,15 @@ impl<P: Platform + Send + 'static> Running<P> {
                 let wire: WireAction = serde_json::from_value(params.get("action").cloned().unwrap_or(Value::Null))
                     .map_err(|e| (ErrorCode::InvalidInput, e.to_string()))?;
                 let action = Action::try_from(wire).map_err(|e| (ErrorCode::InvalidInput, e))?;
-                let mut hub = lock(&self.hub);
-                if hub.lease_holder(&app).as_deref() != Some(self.session.as_str()) {
-                    hub.lease(&self.session, &app, None).map_err(|c| (c, c.as_str().to_string()))?;
+                {
+                    let mut hub = lock(&self.hub);
+                    if hub.lease_holder(&app).as_deref() != Some(self.session.as_str()) {
+                        hub.lease(&self.session, &app, None).map_err(|c| (c, c.as_str().to_string()))?;
+                    }
                 }
-                let o = hub.act(&self.session, &app, &action).map_err(|c| (c, c.as_str().to_string()))?;
+                // the daemon's own path: the app's turn is waited for without the hub lock, so a plugin's action cannot run in an app
+                // another connection's action is in, and an app that hangs holds up nobody else's
+                let o = deskhand_core::act_shared(&self.hub, &self.session, &app, &action, |_| {}, |_, r| r).map_err(|c| (c, c.as_str().to_string()))?;
                 Ok(serde_json::to_value(o).unwrap_or(Value::Null))
             }
             "kernel.subscribe" => {

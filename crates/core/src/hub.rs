@@ -549,7 +549,16 @@ impl<P: Platform> Hub<P> {
 
     /// An action, whole: `act_start`, the platform call made here under the caller's lock, `act_finish`. What an in-process
     /// caller and a backend without a `LiveSource` get; the daemon cuts the same three steps apart (see `handle_line_shared`).
+    ///
+    /// On a hub shared between threads whose backend can act without the lock, use `act_shared`: this one runs its platform call
+    /// under the caller's lock, so it refuses (`unavailable`, audited, nothing sent) rather than run in an app that another thread's
+    /// action is in without the lock.
     pub fn act(&mut self, sid: &str, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
+        if self.session(sid).is_ok() && self.lane_busy(app) {
+            self.engine.set_detail(format!("another action on {app} is still in the platform; nothing was sent. Try again in a moment"));
+            self.log(sid, "act", Some(app), Some(format!("{} (another action on this app is still running)", describe(action))), ErrorCode::Unavailable.as_str());
+            return Err(ErrorCode::Unavailable);
+        }
         match self.act_start(sid, app, action) {
             ActBegun::Done(r) => r,
             ActBegun::Run(job) => {
@@ -562,6 +571,10 @@ impl<P: Platform> Hub<P> {
     /// The lane an action on `app` waits in (F5), when the backend can make its platform calls without this lock: the daemon takes
     /// the turn, without the hub lock, before `act_start`, so two actions on one app never interleave while an action on another
     /// app goes by. `None` for a backend that cannot (every action is then made under the lock, which is a lane of its own).
+    fn lane_busy(&self, app: &str) -> bool {
+        self.live.as_ref().is_some_and(|s| s.serves(app) && s.can_act(app)) && self.lanes.depth(&self.engine.lane_key(app)) > 0
+    }
+
     pub fn act_lane(&mut self, sid: &str, app: &str) -> Option<(Arc<Lanes>, String)> {
         self.sessions.get(sid)?;
         self.live.clone().filter(|s| s.serves(app) && s.can_act(app))?;
@@ -967,6 +980,45 @@ impl<P: Platform> Hub<P> {
         m.lane_waits = self.lanes.waits();
         Ok(m)
     }
+}
+
+/// An action on a hub shared behind a mutex (F5), for every caller that is not holding the lock already: the daemon's connections and
+/// the plugin host. It waits for the app's turn without the lock, decides under it (`setup` runs first, in the same hold), makes
+/// the platform call without it when the backend can (`LiveSource::act`) and the action is a plain call, and records under it again;
+/// `done` turns the result into the caller's reply while the hold lasts, so it can take the refusal's detail. A backend that cannot
+/// act without the lock takes no turn and holds the lock throughout, as an action always did.
+pub fn act_shared<P: Platform, T>(
+    hub: &std::sync::Mutex<Hub<P>>,
+    sid: &str,
+    app: &str,
+    action: &Action,
+    setup: impl FnOnce(&mut Hub<P>),
+    done: impl FnOnce(&mut Hub<P>, Result<Outcome, ErrorCode>) -> T,
+) -> T {
+    let lock = || hub.lock().unwrap_or_else(|p| p.into_inner());
+    let lane = lock().act_lane(sid, app);
+    let _turn = lane.map(|(lanes, key)| lanes.acquire(&key)); // the wait for an earlier action on this app: no hub lock held
+    let mut h = lock();
+    setup(&mut h);
+    let r = match h.act_start(sid, app, action) {
+        ActBegun::Done(r) => r, // refused before the platform was asked: answered under this one hold
+        ActBegun::Run(job) if !job.is_unlocked() => { let ran = h.act_run_here(&job); h.act_finish(job, ran) } // brings an app forward, quits, types a secret, or no live backend: the whole hub, as always
+        ActBegun::Run(job) => {
+            drop(h);
+            // the wait: no hub lock held, so a hung app holds up this thread and the actions queued on this app, and nobody else
+            let ran = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.fetch())) {
+                Ok(ran) => ran,
+                Err(panic) => {
+                    let lost = job.lost();
+                    let _ = lock().act_finish(job, lost); // the intent line gets its closing line, the lane its turn back
+                    std::panic::resume_unwind(panic)
+                }
+            };
+            h = lock();
+            h.act_finish(job, ran)
+        }
+    };
+    done(&mut h, r)
 }
 
 #[cfg(test)]

@@ -93,7 +93,7 @@ pub use events::{Event, EventKind, EventQueue, EventSink, Item, Subscription};
 pub use fake::{FakeBus, FakeMenu, FakePlatform, FakeWindow};
 pub use fingerprint::{defaults_for as app_defaults, lesson as app_lesson, Fingerprints, Lesson, Traits as AppTraits, MAX_HINT_CHARS};
 pub use focus::{FocusCommand, FocusEvent, FocusWatch, GRACE as FOCUS_GRACE};
-pub use hub::{ActBegun, Fetched, Hub, HubActJob, ReadAnswer, ReadJob, ReadMode, ReadStart, StepSink, StepWho, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
+pub use hub::{act_shared, ActBegun, Fetched, Hub, HubActJob, ReadAnswer, ReadJob, ReadMode, ReadStart, StepSink, StepWho, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
 pub use metrics::Metrics;
 pub use ocr::PixelRead;
 pub use capability::{base64, CapResult, Capability, ClipboardMode, Image};
@@ -118,7 +118,7 @@ pub use views::{Base, TreeRead, TreeReadWire, KEPT_VIEWS};
 pub use settle::{Recv, SettleConfig, SettleEnd, SettleReport, Settler, DEFAULT_CAP_MS, DEFAULT_QUIET_MS, EVENT_BUFFER, MAX_QUIET_MS};
 pub use tree::{child_id, long_role, short_role, Bounds, Fmt, one_line, parse_path, quote, quote_title, shown, snippet, token, Node, INTERACTIVE_ROLES, MAX_TITLE_CHARS};
 // ---- taint guard and shadow policy (wave 2) ----
-pub use fake_desktop::FakeDesktop;
+pub use fake_desktop::{CallHook, FakeDesktop, SharedDesktop};
 pub use shadow::{ShadowConfig, ShadowHit, ShadowReport, RULES as SHADOW_RULES};
 pub use taint::{classify as classify_taint, AppClass, AppNames, Cross, ReadEffect, Source, TaintConfig, TaintMode, TaintState, CLIPBOARD as TAINT_CLIPBOARD};
 // ---- end taint guard and shadow policy ----
@@ -348,6 +348,9 @@ pub trait Platform {
     /// what happened with `focus_events`. Defaults do nothing, so a backend that cannot is unaffected.
     fn focus_begin(&self, _app: &str, _seq: u64, _before: Option<&str>) {}
     fn focus_end(&self) {}
+    /// The action numbered `seq` returned. Actions on different apps can be in the platform together (F5), so a backend that keeps
+    /// a window per action closes this one's and no other's. Default: `focus_end`, which closes the latest.
+    fn focus_end_for(&self, _seq: u64) { self.focus_end() }
     fn focus_events(&self) -> Vec<FocusEvent> { vec![] }
     /// Whether to bring the previous app back after a steal (default: only report).
     fn set_focus_restore(&self, _on: bool) {}

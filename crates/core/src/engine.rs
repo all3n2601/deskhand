@@ -1467,7 +1467,7 @@ impl<P: Platform> Engine<P> {
             std::thread::sleep(self.focus_settle);
             after = self.platform.frontmost();
         }
-        if !wants_front || bring.is_some() { self.platform.focus_end(); }
+        if !wants_front || bring.is_some() { self.platform.focus_end_for(seq); }
 
         self.metrics.actions += 1;
         self.metrics.action_ms += ms;

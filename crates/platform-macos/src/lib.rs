@@ -3057,6 +3057,11 @@ impl Platform for MacPlatform {
         if let Some(m) = focus_monitor::existing() { m.lock().end(std::time::Instant::now()); }
     }
 
+    /// Each action has a window of its own, so an action that returns closes its own and not that of another one still in the app.
+    fn focus_end_for(&self, seq: u64) {
+        if let Some(m) = focus_monitor::existing() { m.lock().end_seq(seq, std::time::Instant::now()); }
+    }
+
     fn focus_events(&self) -> Vec<FocusEvent> {
         focus_monitor::existing().map(|m| m.lock().take_events()).unwrap_or_default()
     }
