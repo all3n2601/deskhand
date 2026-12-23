@@ -326,8 +326,13 @@ fn the_host_stops_when_the_secret_file_cannot_be_trusted() {
     let o = Command::new(host_bin()).env("DESKHAND_BRIDGE", &s.bridge).stdin(Stdio::null()).output().unwrap();
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("deskhand-browser-host"), "{}", String::from_utf8_lossy(&o.stderr));
-    // no peer ever reached the daemon's checks: the host did not connect without a secret it could trust
-    assert!(!s.audit_text().contains("bridge.peer_refused"), "{}", s.audit_text());
+    // The host connects first and reads the secret after (so that it is the secret of the daemon it reached), then stops. The daemon
+    // may therefore log a peer that was gone before the kernel could name its program (`not_the_host`): that depends on timing and
+    // is not what is being checked. What must hold is that the host never presented a secret and never attached.
+    let log = s.audit_text();
+    assert!(!log.contains("bad_secret"), "{log}");
+    let (_, out, _) = s.cli(&["doctor"]);
+    assert!(out.contains("no browser attached"), "the host that stopped did not attach: {out}");
 }
 
 #[test]
