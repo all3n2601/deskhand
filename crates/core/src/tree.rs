@@ -364,6 +364,11 @@ impl Node {
         1 + self.children.iter().map(Node::count).sum::<usize>()
     }
 
+    /// What this subtree stands for: its nodes and what was already left out below them (`collapsed`), at least.
+    fn count_with_hidden(&self) -> usize {
+        1 + self.collapsed + self.children.iter().map(Node::count_with_hidden).sum::<usize>()
+    }
+
     /// First node with this role, pre-order.
     pub fn find_first_role(&self, role: &str) -> Option<&Node> {
         if self.role == role {
@@ -412,7 +417,8 @@ impl Node {
     /// invites acting on something that will not respond. A dialog is a sheet or popover by role (macOS),
     /// or an element the platform marked `modal` (a modal dialog, alert or file chooser on Linux, a modal
     /// window on Windows). This returns the tree cut down to the path from the root to the dialog, plus the
-    /// dialog in full. Siblings left out are counted in `collapsed` on the node that held them, ids are
+    /// dialog in full. Siblings left out are counted in `collapsed` on the node that held them, with what they had
+    /// already folded away (a window whose long list was cut is counted with the rows it did not show), ids are
     /// unchanged (an id means the same element as in the full tree), and the dialog carries a note saying
     /// what happened. Which dialog, when several are open: toolkits list a program's windows oldest first
     /// and a dialog opened from a dialog is a later one, so of the `modal` ones the last is the one in
@@ -440,7 +446,7 @@ impl Node {
                 return d;
             };
             let mut out = n.clone();
-            out.collapsed += n.children.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, c)| c.count()).sum::<usize>();
+            out.collapsed += n.children.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, c)| c.count_with_hidden()).sum::<usize>();
             out.children = vec![cut(&n.children[i], rest)];
             out
         }
@@ -1014,6 +1020,23 @@ mod tests {
         assert!(d.render().contains("-- dialog open"), "{}", d.render());
         assert!(d.render().contains("AXWindow \"Doc\" (+1 hidden)"), "{}", d.render());
         assert_eq!(d.find_by_id("0.1.1").unwrap().title, "OK", "ids are the full tree's");
+    }
+
+    #[test]
+    fn what_a_hidden_window_had_already_folded_away_is_counted_too() {
+        let mut main = Node::new("0", "AXWindow").with_title("Doc").with_children(vec![
+            Node::new("0.0", "AXButton").with_title("Bold"),
+            Node::new("0.1", "AXList").with_title("Rows").with_children(vec![Node::new("0.1.289", "AXGroup").with_title("Row 289")]),
+        ]);
+        main.children[1].collapsed = 289; // the compact read kept one row of 290
+        let t = Node::new("", "AXApplication").with_children(vec![
+            main,
+            Node::new("1", "AXWindow").with_title("Confirm").with_modal().with_children(vec![Node::new("1.0", "AXButton").with_title("OK")]),
+        ]);
+        let d = t.dialog_scoped().unwrap();
+        // the window, Bold, the list, the one row read and the 289 it folded away
+        assert_eq!(d.collapsed, 1 + 1 + 1 + 1 + 289);
+        assert!(d.render().contains("AXApplication (+293 hidden)"), "{}", d.render());
     }
 
     #[test]

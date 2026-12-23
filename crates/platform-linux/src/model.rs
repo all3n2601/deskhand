@@ -316,7 +316,7 @@ impl<B: A11y> AtspiPlatform<B> {
             .filter(|c| c.by_el.contains_key(&root));
         // `build_node` numbers each child by its index among *all* of its parent's children on the bus,
         // including ones it then hides, so ids resolve by position even with gaps.
-        match self.build_node(&root, String::new(), 0, &mut budget, Scope { clip: prune.then_some(None), relative: false }, cache.as_ref()) {
+        match self.build_node(&root, String::new(), 0, &mut budget, Scope { clip: prune.then_some(None), relative: false, in_page: false }, cache.as_ref()) {
             Read::Node(n) => Ok(n),
             _ => Err(ErrorCode::NotFound),
         }
@@ -364,7 +364,7 @@ impl<B: A11y> AtspiPlatform<B> {
         scope: Scope,
         cache: Option<&TreeCache>,
     ) -> Read {
-        let Scope { clip, relative } = scope;
+        let Scope { clip, relative, in_page } = scope;
         let cached = cache.and_then(|c| c.by_el.get(el));
         let (states, role_name) = match cached {
             Some(it) => (it.states.clone(), it.role_name.clone()),
@@ -401,10 +401,12 @@ impl<B: A11y> AtspiPlatform<B> {
         } else {
             bounds
         };
+        // (A modal dialog inside a web page is the page's, and does not hide the application's own menus and windows: the
+        // page's own reader, the browser extension, is the one that follows it.)
         // the windows themselves are never skipped; below them, what is outside the visible area is. A modal dialog that a
         // toolkit lists below the window that owns it is a window of its own, wherever it is: beside its owner or on
         // another monitor it is still the thing the person has to answer (R2.2), so the owner's area does not judge it.
-        let modal = is_modal_dialog(&role_name, &states, depth);
+        let modal = !in_page && is_modal_dialog(&role_name, &states, depth);
         if depth > 1 && !modal && clip.is_some_and(|c| off_screen(placed, c)) {
             return Read::ScrolledOut;
         }
@@ -463,7 +465,7 @@ impl<B: A11y> AtspiPlatform<B> {
                     node.collapsed += kids.len() - i; // siblings cut by the node budget
                     break;
                 }
-                match self.build_node(c, child_id(&id, i), depth + 1, budget, Scope { clip: child_clip, relative: child_relative }, cache) {
+                match self.build_node(c, child_id(&id, i), depth + 1, budget, Scope { clip: child_clip, relative: child_relative, in_page: in_page || role_name == "document web" }, cache) {
                     Read::Node(n) => node.children.push(n),
                     Read::ScrolledOut => node.collapsed += 1,
                     // A row of a list, table or tree that is not showing has been scrolled out of view (GTK3 and Qt
@@ -544,6 +546,8 @@ impl TreeCache {
 struct Scope {
     clip: Option<Option<Bounds>>,
     relative: bool,
+    /// Below a web page's document (`document web`): a `<dialog>` there belongs to the page, not to the application (R2.2).
+    in_page: bool,
 }
 
 /// What reading one element came to.
@@ -2413,6 +2417,40 @@ mod tests {
             assert!(t.find("AXWindow", Some("Confirm")).unwrap().modal, "{role}");
             assert_eq!(t.dialog_scoped().unwrap().children[0].title, "Confirm");
         }
+    }
+
+    #[test]
+    fn a_modal_dialog_inside_a_web_page_does_not_hide_the_applications_own_menus_and_windows() {
+        // Electron: a native menu bar and a second window beside the page window; the page holds a <dialog>.showModal() (MODAL)
+        let items = vec![
+            Item { name: "Web".into(), role: "application".into(), children: vec![1, 2, 7], ..Default::default() },
+            item("fixture", "frame", &[3]),
+            item("", "menu bar", &[]),
+            item("", "panel", &[4]),
+            item("page", "document web", &[5, 6]),
+            item("Save", "push button", &[]),
+            Item { states: bits(&[STATE_SHOWING, MODAL]), ..item("Confirm", "dialog", &[8]) },
+            item("Other", "frame", &[]),
+            item("OK", "push button", &[]),
+        ];
+        let t = AtspiPlatform::new(Mock::new(items, vec![0])).tree("Web").unwrap();
+        let d = t.find("AXWindow", Some("Confirm")).expect("the page's dialog is still read");
+        assert!(!d.modal, "it belongs to the page");
+        assert!(t.dialog_scoped().is_none(), "so the compact read is not narrowed to it");
+        assert!(t.find("AXButton", Some("Save")).is_some() && t.find("AXMenuBar", None).is_some() && t.find("AXWindow", Some("Other")).is_some());
+    }
+
+    #[test]
+    fn a_native_modal_dialog_of_an_app_that_also_shows_a_page_is_still_scoped() {
+        // a window of its own beside the page window is not inside the page
+        let items = vec![
+            Item { name: "Web".into(), role: "application".into(), children: vec![1, 3], ..Default::default() },
+            item("fixture", "frame", &[2]),
+            item("page", "document web", &[]),
+            Item { states: bits(&[STATE_SHOWING, MODAL]), ..item("Open file", "file chooser", &[]) },
+        ];
+        let t = AtspiPlatform::new(Mock::new(items, vec![0])).tree("Web").unwrap();
+        assert_eq!(t.dialog_scoped().unwrap().children[0].title, "Open file");
     }
 
     #[test]

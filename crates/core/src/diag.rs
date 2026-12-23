@@ -301,6 +301,43 @@ mod tests {
     }
 
     #[test]
+    fn a_long_list_inside_a_dialog_the_read_was_cut_down_to_still_says_its_rows_are_hidden() {
+        let mut t = Node::new("", "AXApplication").with_title("App").with_children(vec![
+            Node::new("0", "AXWindow").with_title("Doc").with_children(vec![Node::new("0.0", "AXButton").with_title("Save")]),
+            Node::new("1", "AXWindow").with_title("Open").with_modal().with_children(vec![
+                Node::new("1.0", "AXTable").with_children((0..30).map(|i| Node::new("", "AXRow").with_children(vec![Node::new("", "AXStaticText").with_value(format!("File {i}"))])).collect()),
+                Node::new("1.1", "AXButton").with_title("Cancel"),
+            ]),
+        ]);
+        t.assign_ids();
+        let mut e = Engine::new(FakePlatform::with_tree("App", t).with_visible_rows_limit(5), Policy::deny(vec![]));
+        let scoped = e.tree_view("App", false).unwrap();
+        assert!(scoped.find("AXButton", Some("Save")).is_none(), "scoped to the dialog");
+        let table = scoped.find("AXTable", None).unwrap();
+        assert_eq!(table.collapsed, 25);
+        assert_eq!(table.note.as_deref(), Some(VISIBLE_ROWS_NOTE), "the list in the dialog says its rows were cut");
+        assert_eq!(scoped.find("AXWindow", Some("Open")).unwrap().note.as_deref(), Some(DIALOG_SCOPED_NOTE));
+    }
+
+    #[test]
+    fn a_password_field_inside_a_dialog_stays_masked_in_the_scoped_read() {
+        let mut t = Node::new("", "AXApplication").with_title("App").with_children(vec![
+            Node::new("0", "AXWindow").with_title("Doc"),
+            Node::new("1", "AXWindow").with_title("Sign in").with_modal().with_children(vec![
+                Node::new("1.0", "AXTextField").with_title("Password").with_value("hunter2"),
+                Node::new("1.1", "AXTextField").with_title("User").with_value("ada"),
+            ]),
+        ]);
+        t.assign_ids();
+        let mut e = Engine::new(FakePlatform::with_tree("App", t), Policy::deny(vec![]));
+        let scoped = e.tree_view("App", false).unwrap();
+        let text = scoped.render();
+        assert!(text.contains("dialog open"), "{text}");
+        assert!(!text.contains("hunter2"), "the secret is never printed: {text}");
+        assert!(text.contains("(secret)") && text.contains("\"ada\""), "{text}");
+    }
+
+    #[test]
     fn a_normal_healthy_read_adds_no_note_at_all() {
         fn all_notes(n: &Node) -> Vec<&str> {
             let mut out: Vec<&str> = n.note.as_deref().into_iter().collect();
