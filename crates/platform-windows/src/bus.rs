@@ -425,6 +425,93 @@ mod live {
             assert!(super::is_null_result(&windows::core::Error::empty()));
             assert!(!super::is_null_result(&windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)));
         }
+
+        /// Diagnostic for R5.3, not a check: times `BuildUpdatedCache` variants on one live window so the cost of the
+        /// cache request can be told apart from the walk. `ci/windows-uia-test.ps1` runs it against the large-list
+        /// fixture; the owner can run it on a desktop with `DESKHAND_TIMING_APP=<process name> cargo test -p
+        /// deskhand-platform-windows --lib -- --ignored cache_request_variants --nocapture`.
+        #[test]
+        #[ignore]
+        fn cache_request_variants() {
+            use super::*;
+            use windows::Win32::Foundation::VARIANT_FALSE;
+            use windows::Win32::UI::Accessibility::{AutomationElementMode_None, IUIAutomationCondition, IUIAutomationTreeWalker};
+            let Ok(app) = std::env::var("DESKHAND_TIMING_APP") else { return };
+            let bus = Bus::connect().expect("UI Automation");
+            let w = bus.find_windows_cached(&app).expect("windows").into_iter().next().expect("a window of the app");
+            let auto = &bus.auto;
+            let view = unsafe { auto.ControlViewCondition() }.unwrap();
+            let on_screen: IUIAutomationCondition = unsafe {
+                let mut v = VARIANT::default();
+                (*v.Anonymous.Anonymous).vt = VT_BOOL;
+                (*v.Anonymous.Anonymous).Anonymous.boolVal = VARIANT_FALSE;
+                let c = auto.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &v).unwrap();
+                auto.CreateAndCondition(&view, &c).unwrap()
+            };
+            fn count(el: &IUIAutomationElement) -> usize {
+                let mut n = 1;
+                if let Ok(kids) = unsafe { el.GetCachedChildren() } {
+                    for i in 0..unsafe { kids.Length() }.unwrap_or(0) {
+                        if let Ok(k) = unsafe { kids.GetElement(i) } { n += count(&k); }
+                    }
+                }
+                n
+            }
+            let all = [
+                UIA_RuntimeIdPropertyId, UIA_ControlTypePropertyId, UIA_NamePropertyId, UIA_BoundingRectanglePropertyId,
+                UIA_IsPasswordPropertyId, UIA_IsOffscreenPropertyId, UIA_NativeWindowHandlePropertyId,
+                UIA_IsValuePatternAvailablePropertyId, UIA_ValueValuePropertyId,
+            ];
+            let five = [UIA_RuntimeIdPropertyId, UIA_ControlTypePropertyId, UIA_NamePropertyId, UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId];
+            let two = [UIA_ControlTypePropertyId, UIA_IsOffscreenPropertyId];
+            let run = |label: &str, props: &[UIA_PROPERTY_ID], cond: &IUIAutomationCondition, none: bool| {
+                let req = unsafe { auto.CreateCacheRequest() }.unwrap();
+                unsafe {
+                    req.SetTreeScope(TreeScope_Subtree).unwrap();
+                    req.SetTreeFilter(cond).unwrap();
+                    for p in props { req.AddProperty(*p).unwrap(); }
+                    if none { req.SetAutomationElementMode(AutomationElementMode_None).unwrap(); }
+                }
+                let mut ms = Vec::new();
+                let mut n = 0;
+                for _ in 0..5 {
+                    let t = std::time::Instant::now();
+                    let c = unsafe { w.BuildUpdatedCache(&req) }.unwrap();
+                    ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                    n = count(&c);
+                }
+                ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                println!("uia-variant: {label:<34} median={:>8.1} ms  elements={n}", ms[2]);
+            };
+            run("9 props, control view", &all, &view, false);
+            run("9 props, control view, mode none", &all, &view, true);
+            run("5 props, control view", &five, &view, false);
+            run("5 props, control view, mode none", &five, &view, true);
+            run("2 props, control view, mode none", &two, &view, true);
+            run("9 props, on-screen only", &all, &on_screen, false);
+            run("5 props, on-screen only, mode none", &five, &on_screen, true);
+            // the per-node baseline: every control-view child of every element, one property read each
+            let walker = unsafe { auto.ControlViewWalker() }.unwrap();
+            fn walk(wk: &IUIAutomationTreeWalker, el: &IUIAutomationElement, n: &mut usize) {
+                *n += 1;
+                if unsafe { el.CurrentIsOffscreen() }.is_ok_and(|v| v.as_bool()) { return; }
+                let mut c = unsafe { wk.GetFirstChildElement(el) }.ok();
+                while let Some(k) = c {
+                    walk(wk, &k, n);
+                    c = unsafe { wk.GetNextSiblingElement(&k) }.ok();
+                }
+            }
+            let mut ms = Vec::new();
+            let mut n = 0;
+            for _ in 0..5 {
+                n = 0;
+                let t = std::time::Instant::now();
+                walk(&walker, &w, &mut n);
+                ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("uia-variant: {:<34} median={:>8.1} ms  elements={n}", "live walk, IsOffscreen each", ms[2]);
+        }
     }
 
     fn hwnd_is_multiline(control: u32, hwnd: HWND) -> bool {

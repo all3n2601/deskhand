@@ -327,6 +327,23 @@ try {
             if ($lfEnd -and -not $lfEnd.HasExited) { Stop-Process -Id $lfEnd.Id -Force -ErrorAction SilentlyContinue }
         }
 
+        # Diagnostic, not a check: what each part of a CacheRequest costs on this provider (R5.3).
+        Write-Host "=== CacheRequest variants on the 1,000-row list fixture (diagnostic)"
+        $lfv = Start-Process -FilePath $listFixture -ArgumentList @("--rows", "1000") -PassThru
+        try {
+            for ($i = 0; $i -lt 20; $i++) {
+                $d = & $dh doctor 2>&1 | Out-String
+                if ($d -match [regex]::Escape($listApp)) { break }
+                Start-Sleep -Seconds 1
+            }
+            Start-Sleep -Seconds 1
+            $env:DESKHAND_TIMING_APP = $listApp
+            cargo test -p deskhand-platform-windows --lib --locked -- --ignored cache_request_variants --nocapture 2>&1 | Out-String | Write-Host
+            Remove-Item Env:DESKHAND_TIMING_APP -ErrorAction SilentlyContinue
+        } finally {
+            if ($lfv -and -not $lfv.HasExited) { Stop-Process -Id $lfv.Id -Force -ErrorAction SilentlyContinue }
+        }
+
         Write-Host "=== cache timing benchmark [winforms] (R5.3, R2.11)"
         New-Item -ItemType Directory -Force -Path "artifacts" | Out-Null
         $sizes = if ($env:CACHE_BENCH_SIZES) { $env:CACHE_BENCH_SIZES } else { "100,300,1000,5000" }
