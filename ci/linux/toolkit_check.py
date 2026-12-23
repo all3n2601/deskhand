@@ -36,9 +36,11 @@ TABLE_ROWS = 200
 NO_SCREEN_POSITIONS = {"gtk4"}
 # Toolkits that build only the rows near the view: an off-screen row of these does not exist, so there is nothing to count.
 BUILDS_ONLY_VISIBLE_ROWS = {("gtk4", "table")}
-# Toolkits whose modal dialog is a window of its own that says MODAL, so the compact read must narrow to it. Chromium's
-# `<dialog>.showModal()` is not asserted: whether it reaches AT-SPI as MODAL is read from the `info` lines of its run.
-SCOPES_A_MODAL_DIALOG = {"gtk3", "gtk4", "qt6"}
+# Toolkits whose modal dialog is a window of its own that says MODAL, so the compact read must narrow to it (seen in CI:
+# GTK3 a `dialog`, GTK4 a plain `frame`, both with MODAL). Not asserted: Qt 6, whose `QDialog.open()` window is a `dialog` with
+# MODAL false (its AT-SPI bridge does not send it, so a modal dialog cannot be told from a non-modal one and is not scoped),
+# and Chromium's `<dialog>.showModal()` (read from the `info` lines of its run whether it reaches AT-SPI as MODAL).
+SCOPES_A_MODAL_DIALOG = {"gtk3", "gtk4"}
 # Chromium's text inputs have no EditableText interface (only Text), so AT-SPI cannot write to them.
 NO_EDITABLE_TEXT = {"electron"}
 
@@ -239,7 +241,7 @@ def scoping(ok_id):
     dump_atspi("with the dialog open (what the toolkit says about its roles and MODAL)")
     print("=== compact tree with the dialog open (text)\n" + "\n".join(dh("tree", APP)[1].splitlines()[:40]), flush=True)
     if LABEL not in SCOPES_A_MODAL_DIALOG:
-        skip("R2.2: the compact read narrows to the dialog", f"{LABEL}: whether its dialog reaches AT-SPI as MODAL is not asserted; the info line above says what this run did")
+        skip("R2.2: the compact read narrows to the dialog", f"{LABEL}: its dialog is not reported MODAL over AT-SPI (Qt 6) or that is not known (Electron); the info line above says what this run did")
         return
     check("R2.2: the compact read says a dialog is open", any("dialog open" in n for n in notes), f"notes: {notes}")
     check("R2.2: the compact read lists the dialog's OK button", find(compact, role="AXButton", title="OK"))
