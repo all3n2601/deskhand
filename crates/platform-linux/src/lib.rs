@@ -16,11 +16,14 @@
 //! state (which needs a window manager). The focus watch (`focus`, R5.2) is X11 only: it reads
 //! `_NET_ACTIVE_WINDOW` through `x11` and asks the window manager for the old window when an action took the front;
 //! a Wayland session has none, on purpose. Not built yet: screenshots.
+//! - `ocr` (R2.6): text from a window's pixels with the optional `tesseract` program. The recogniser works; the picture of
+//!   the window it needs does not exist yet (no screenshots), so `ocr` says `unsupported` with that reason.
 mod act;
 pub mod bus;
 pub mod focus;
 pub mod input;
 pub mod model;
+pub mod ocr;
 pub mod roles;
 mod window;
 mod x11;

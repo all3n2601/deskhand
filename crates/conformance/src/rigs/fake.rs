@@ -1,7 +1,7 @@
 //! `FakePlatform`: the engine's own in-memory backend. It stands for macOS in the sense that it models
 //! sheets and verified toggles; it does not prune by geometry or know passwords.
 use super::{engine, Rig};
-use crate::{Backend, Caps, Opts, Subject, APP};
+use crate::{Backend, Caps, Ocr, Opts, Subject, APP};
 use deskhand_core::{Bounds, FakePlatform, Node};
 
 pub struct Fake;
@@ -54,6 +54,7 @@ impl Backend for Fake {
             window_fullscreen: true,
             window_raise_needs_front: false, // like macOS: a raise stays inside the app
             focus_watch: false, // it replays scripted focus events; there is no front to watch
+            ocr: Ocr::Unsupported, // the engine's pixel provider is the backend's to supply, and the fake has none
         }
     }
 
