@@ -35,3 +35,13 @@ fn the_results_are_uploaded_and_the_real_app_suite_is_never_run_here() {
     assert!(w.contains("deskhand eval") && w.contains("--llm"));
     assert!(w.contains("if: ${{ !cancelled() }}") || w.contains("if: always()"), "the artifact is uploaded even when the run failed");
 }
+
+#[test]
+fn a_router_address_comes_from_an_input_or_a_repository_variable_and_is_never_written_in_the_file() {
+    let w = text();
+    assert!(w.contains("vars.EVAL_BASE_URL") && w.contains("inputs.base_url"));
+    assert!(w.contains("--base-url \"$EVAL_BASE_URL\""));
+    // the address is passed to the one step that has the key, and no other step gets it
+    assert_eq!(w.matches("EVAL_BASE_URL:").count(), 1);
+    assert!(!w.contains("http://") && !w.contains("https://cloud.") && !w.contains("shippedbyallen"), "no address in the file");
+}
