@@ -131,11 +131,15 @@ pub fn built_from() -> Option<PathBuf> {
     p.join("extension/test").is_dir().then(|| p.canonicalize().unwrap_or(p))
 }
 
-/// The front app's name from `lsappinfo info -only name <asn>`: `"LSDisplayName"="Terminal"`.
+/// The front app's name from `lsappinfo info -only name <asn>`, which prints `"LSDisplayName"="Terminal"` on some systems and
+/// `"Terminal" ASN:0x0-0x1234: (in front)` followed by the record's fields on others.
 pub fn parse_lsappinfo_name(out: &str) -> Option<String> {
-    let v = out.lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.contains("Name")).map(|(_, v)| v.trim()))?;
-    let v = v.trim_matches('"');
-    (!v.is_empty() && v != "[ NULL ]").then(|| v.to_string())
+    let kv = out.lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.contains("Name")).map(|(_, v)| v.trim().trim_matches('"').to_string()));
+    let v = kv.or_else(|| {
+        let l = out.lines().find(|l| l.starts_with('"'))?;
+        l[1..].split_once('"').map(|(name, _)| name.to_string())
+    })?;
+    (!v.is_empty() && v != "[ NULL ]").then_some(v)
 }
 
 fn read_all(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
@@ -263,5 +267,7 @@ mod tests {
         assert_eq!(parse_lsappinfo_name("\"LSDisplayName\"=\"T3 Code\"").as_deref(), Some("T3 Code"));
         assert_eq!(parse_lsappinfo_name(""), None);
         assert_eq!(parse_lsappinfo_name("\"LSDisplayName\"=[ NULL ]"), None);
+        let long = "\"T3 Code (Nightly)\" ASN:0x0-0x2c02c: (in front) \n    bundleID=[ NULL ] \n    bundle path=[ NULL ] \n";
+        assert_eq!(parse_lsappinfo_name(long).as_deref(), Some("T3 Code (Nightly)"));
     }
 }

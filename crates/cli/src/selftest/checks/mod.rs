@@ -55,7 +55,7 @@ pub fn registry() -> Vec<Check> {
         Check { id: "r6.8-keys", rows: &["R6.8"], title: "real keys, masked and date inputs: extension/test/run.mjs and background.mjs (headless Chromium)", needs: BROWSER, run: browser::keys },
         Check { id: "r6.11-captcha", rows: &["R6.11"], title: "CAPTCHA and bot-wall fixtures: extension/test/captcha.mjs (headless Chromium)", needs: BROWSER, run: browser::captcha },
         Check { id: "r6.10-stable-ids", rows: &["R6.10"], title: "stable ids on a multi-step form: extension/test/stable-ids.mjs (Chrome for Testing, throwaway profile)", needs: BROWSER, run: browser::stable_ids },
-        Check { id: "r4.4-r4.5-browser-gates", rows: &["R4.4", "R4.5"], title: "risky gate on a Send button and type_secret into a password field: extension/test/gates-live.mjs", needs: BROWSER, run: browser::gates },
+        Check { id: "r4.4-r4.5-browser-gates", rows: &["R4.4", "R4.5"], title: "risky gate on a Send button, and type_secret refused in a page: extension/test/gates-live.mjs", needs: BROWSER, run: browser::gates },
         Check { id: FOCUS_ID, rows: &["S6"], title: "focus steals over the whole sitting: none but the foreground steps you said yes to", needs: Needs { always: true, ..DESK }, run: focus::run },
     ]
 }

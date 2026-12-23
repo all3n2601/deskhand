@@ -5,3 +5,4 @@ node_modules/
 __pycache__/
 *.pyc
 /extension/test/e2e/out/
+deskhand-selftest-results/

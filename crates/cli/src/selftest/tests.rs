@@ -278,6 +278,8 @@ fn preflight_refuses_a_wrong_front_app_unless_told_and_never_shares_textedit() {
     assert!(preflight(&o, false, Some("Terminal"), false, true).unwrap_err().contains("macOS only"));
     assert!(preflight(&o, true, Some("Terminal"), false, true).is_ok());
     assert!(preflight(&o, true, Some("ghostty"), false, true).is_ok(), "case does not matter");
+    assert!(preflight(&o, true, Some("T3 Code (Nightly)"), false, true).is_ok(), "an edition in brackets is the same app");
+    assert!(preflight(&o, true, Some("Terminally Ill"), false, true).is_err(), "a longer name is another app");
     let e = preflight(&o, true, Some("Safari"), false, true).unwrap_err();
     assert!(e.contains("Safari is in front") && e.contains("--proceed") && e.contains("--expect-front"), "{e}");
     assert!(preflight(&o, true, None, false, true).unwrap_err().contains("cannot read"));
@@ -432,13 +434,19 @@ fn a_second_sitting_resumes_keeps_what_passed_and_runs_the_rest() {
     let mut out = vec![];
     let second = run_sitting(&o, &mut svc, &synthetic(), true, &mut out).unwrap();
     let printed = String::from_utf8(out).unwrap();
-    assert!(printed.contains("PASS a-pass (earlier sitting)"), "{printed}");
+    assert!(printed.contains("PASS a-pass (earlier sitting"), "{printed}");
     assert!(second.results.iter().any(|(r, old)| r.id == "a-pass" && *old));
     assert!(second.results.iter().any(|(r, old)| r.id == "b-fail" && !old), "a failure runs again");
     assert_eq!(status_of(&second, "e-person").0, Status::Pass, "the person is here this time");
     assert!(second.results.iter().any(|(r, old)| r.id == "f-last" && !old), "the always check runs every sitting");
     assert!(summary(&second).contains("PASS (earlier sitting)"));
     assert_eq!(std::fs::read_to_string(o.results.join("runs.jsonl")).unwrap().lines().count(), 2);
+    // a third sitting that leaves b-fail out keeps its failure (and its evidence file), marked as earlier
+    let mut svc = FakeSvc::new(d.join("base"));
+    let third = run_sitting(&Opts { skip: vec!["b-fail".into()], ..o.clone() }, &mut svc, &synthetic(), true, &mut vec![]).unwrap();
+    assert!(third.results.iter().any(|(r, old)| r.id == "b-fail" && *old && r.status == Status::Fail));
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(o.results.join("b-fail.json")).unwrap()).unwrap();
+    assert_eq!(v["status"], "fail", "the earlier evidence is not overwritten by a skip");
     let _ = std::fs::remove_dir_all(&d);
 }
 

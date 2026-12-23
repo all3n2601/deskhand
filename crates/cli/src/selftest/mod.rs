@@ -110,6 +110,12 @@ pub fn parse(args: &[String]) -> Result<Opts, String> {
     Ok(o)
 }
 
+/// `front` is the app `expected` names: the same name in any case, or that name and a parenthesised edition (`T3 Code (Nightly)`).
+pub fn front_is(front: &str, expected: &str) -> bool {
+    front.eq_ignore_ascii_case(expected)
+        || front.len() > expected.len() && front.is_char_boundary(expected.len()) && front[..expected.len()].eq_ignore_ascii_case(expected) && front[expected.len()..].starts_with(" (")
+}
+
 /// Why the sitting does not start, before anything is created or started.
 pub fn preflight(o: &Opts, macos: bool, front: Option<&str>, textedit_running: bool, desktop_wanted: bool) -> Result<(), String> {
     if !macos {
@@ -117,7 +123,7 @@ pub fn preflight(o: &Opts, macos: bool, front: Option<&str>, textedit_running: b
     }
     let expected: Vec<&str> = if o.expect_front.is_empty() { TERMINALS.to_vec() } else { o.expect_front.iter().map(String::as_str).collect() };
     match front {
-        Some(f) if expected.iter().any(|e| e.eq_ignore_ascii_case(f)) => {}
+        Some(f) if expected.iter().any(|e| front_is(f, e)) => {}
         Some(f) if o.proceed => eprintln!("note: {f} is in front, which is not the expected {}; going on (--proceed)", expected.join(" / ")),
         None if o.proceed => eprintln!("note: cannot read the front app; going on (--proceed)"),
         Some(f) => return Err(format!(
@@ -359,8 +365,9 @@ pub fn run_sitting(o: &Opts, svc: &mut dyn Services, registry: &[Check], macos: 
             continue;
         }
         if let Some(why) = skip_reason(c, &gate) {
-            if let Some(prev) = earlier.iter().find(|r| r.id == c.id && r.status == Status::Pass).filter(|_| why.starts_with("passed on an earlier")) {
-                let _ = writeln!(out, "PASS {} (earlier sitting)", c.id);
+            // what an earlier sitting found stays (its file too): a check left out this time is not evidence against it
+            if let Some(prev) = earlier.iter().find(|r| r.id == c.id && (r.status != Status::Skip || why.starts_with("passed on an earlier"))) {
+                let _ = writeln!(out, "{} {} (earlier sitting; this time: {why})", prev.status.label(), c.id);
                 sitting.results.push((prev.clone(), true));
             } else {
                 let _ = writeln!(out, "SKIP {}: {why}", c.id);
