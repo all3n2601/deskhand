@@ -522,6 +522,7 @@ impl<A: Api> Api for Recorder<A> {
     /// An approval is not part of trace format v1 either: both pass straight through (a wrapper that swallowed the id would
     /// make every retry of an approved action look unapproved).
     fn set_approval_id(&mut self, id: Option<String>) { self.inner.set_approval_id(id) }
+    fn risky_mode(&mut self) -> Option<deskhand_core::RiskyMode> { self.inner.risky_mode() }
     fn approval_notice(&mut self) -> Option<deskhand_core::ApprovalNotice> { self.inner.approval_notice() }
 
     /// Browser requests are recorded (`Op::Browser`), except a picture of the page. Clipboard text and screenshots are

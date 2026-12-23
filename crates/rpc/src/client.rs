@@ -84,8 +84,6 @@ pub struct Client {
     session: Option<String>,
     /// R7.6: the last failed call was refused because the person took the app or window back (`error.data.holder` = `person`).
     last_person: bool,
-    /// The daemon's risky-action mode reported at `session.open`, if any.
-    risky: Option<deskhand_core::RiskyMode>,
 }
 
 #[derive(Clone)]
@@ -154,13 +152,12 @@ impl Client {
                 }
             }
         });
-        let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new(), held_windows: Default::default(), target: None, broken: false, reconnected: false, refs: Default::default(), read_since_reconnect: HashSet::new(), last_detail: None, last_approval: None, approval_id: None, session: None, last_person: false, risky: None };
+        let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new(), held_windows: Default::default(), target: None, broken: false, reconnected: false, refs: Default::default(), read_since_reconnect: HashSet::new(), last_detail: None, last_approval: None, approval_id: None, session: None, last_person: false };
         c.call("hello", json!({"protocol_version": PROTOCOL_VERSION}))?;
         // the client's own pid goes with the session so a quit never takes the app that runs this process (zoom and quit_app)
         if session {
             let v = c.call("session.open", json!({"name": name, "allow": allow, "deny": deny, "pid": std::process::id()}))?;
             c.session = v["session"].as_str().map(String::from);
-            c.risky = v["risky"].as_str().and_then(deskhand_core::RiskyMode::parse);
         }
         Ok(c)
     }
@@ -306,7 +303,6 @@ impl Client {
         self.broken = false;
         self.reconnected = true;
         self.read_since_reconnect.clear();
-        self.risky = fresh.risky;
         Ok(())
     }
 
@@ -589,5 +585,10 @@ impl Api for Client {
         if let deskhand_core::Capability::Ocr { app } = req { self.read_since_reconnect.insert(app.clone()); }
         Ok(r)
     }
-    fn risky_mode(&self) -> Option<deskhand_core::RiskyMode> { self.risky }
+    /// Asked of the daemon each time, so a session the taint guard has since raised to `deny` is seen as such. An older
+    /// daemon has no `risky_mode` method, and any failure (a dropped connection too) is `None`: the step is refused.
+    fn risky_mode(&mut self) -> Option<deskhand_core::RiskyMode> {
+        let v = self.call("risky_mode", Value::Null).ok()?;
+        v.get("risky").and_then(Value::as_str).and_then(deskhand_core::RiskyMode::parse)
+    }
 }

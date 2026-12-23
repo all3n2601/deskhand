@@ -68,6 +68,7 @@ impl<P: Platform> Api for Rig<P> {
     fn capability(&mut self, req: &Capability) -> Result<CapResult, ErrorCode> { Api::capability(&mut self.engine, req) }
     fn error_detail(&mut self) -> Option<String> { Api::error_detail(&mut self.engine) } // why a refusal came, where the backend says
     fn set_approval_id(&mut self, id: Option<String>) { Api::set_approval_id(&mut self.engine, id) }
+    fn risky_mode(&mut self) -> Option<deskhand_core::RiskyMode> { Api::risky_mode(&mut self.engine) }
     fn approval_notice(&mut self) -> Option<deskhand_core::ApprovalNotice> { Api::approval_notice(&mut self.engine) }
     fn plan(&mut self, app: &str, action: &Action) -> Result<deskhand_core::Plan, ErrorCode> { Api::plan(&mut self.engine, app, action) } // wave3/windows: a dry run is part of the surface
 }

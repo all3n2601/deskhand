@@ -39,6 +39,10 @@ impl RiskyMode {
     pub fn parse(s: &str) -> Option<Self> {
         match s { "allow" => Some(Self::Allow), "ask" => Some(Self::Ask), "deny" => Some(Self::Deny), _ => None }
     }
+    /// The word `parse` reads.
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Allow => "allow", Self::Ask => "ask", Self::Deny => "deny" }
+    }
 }
 
 /// The rules, already folded: each is a phrase of lower-case ASCII words (or, for CJK, a fragment).

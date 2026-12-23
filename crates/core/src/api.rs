@@ -58,6 +58,8 @@ pub trait Api {
     fn batch_end(&mut self, _summary: &BatchSummary) -> Result<(), ErrorCode> { Ok(()) }
     /// Clipboard and screenshots. Default: not supported.
     fn capability(&mut self, _req: &Capability) -> Result<CapResult, ErrorCode> { Err(ErrorCode::Unsupported) }
-    /// The engine's risky-action mode when known (`None` for a backend that does not report it).
-    fn risky_mode(&self) -> Option<crate::RiskyMode> { None }
+    /// The risky-action mode that applies to this session's next action (see `Engine::effective_risky`), asked for each
+    /// `run_steps` step a recipe marked `risky`. `None`: this backend cannot say, and such a step is refused (fail
+    /// closed), so a wrapper must pass the call on.
+    fn risky_mode(&mut self) -> Option<crate::RiskyMode> { None }
 }

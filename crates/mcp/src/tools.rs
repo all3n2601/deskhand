@@ -1081,10 +1081,25 @@ fn undo<B: Backend>(b: &mut B, app: &str, after: &After, dry: bool) -> ToolResul
     r
 }
 
+/// One step of a batch, ready to run: its tool, the tool's arguments, and whether the recipe it came from marked it
+/// `risky` (a step that saves, sends or removes something whose label the risky-action gate would not match).
 struct PlannedStep {
     tool: String,
     args: Value,
     risky: bool,
+}
+
+/// Why a step marked `risky` may not run under `mode`, the risky-action mode that applies now (`Api::risky_mode`), or
+/// `None` when it may. The marker counts as a match of the gate: it runs only under `allow`. Under `ask` there is no
+/// approval to hold for a marker, so it is refused (fail closed), and so it is when the backend cannot say its mode.
+fn marked_risky_refusal(mode: Option<deskhand_core::RiskyMode>) -> Option<(ErrorCode, &'static str)> {
+    use deskhand_core::RiskyMode;
+    match mode {
+        Some(RiskyMode::Allow) => None,
+        Some(RiskyMode::Deny) => Some((ErrorCode::RiskyBlocked, "this step is marked risky by its recipe (it saves, sends or removes something) and the risky-action gate is on (--risky deny, or the taint guard raised it)")),
+        Some(RiskyMode::Ask) => Some((ErrorCode::ApprovalDenied, "this step is marked risky by its recipe and the risky-action gate asks first (--risky ask), but a marked step cannot be held for approval, so it is refused; the person can do it themselves, or run it under --risky allow")),
+        None => Some((ErrorCode::RiskyBlocked, "this step is marked risky by its recipe and this server cannot say whether its risky-action gate is on, so it is refused")),
+    }
 }
 
 /// One step as the arguments of its tool: the step's own `app`, else the batch's, and never a per-step
@@ -1163,19 +1178,12 @@ fn plan_steps<B: Backend>(b: &mut B, plan: &[PlannedStep]) -> ToolResult {
         step["dry_run"] = Value::Bool(true);
         let r = call(b, &ps.tool, &step).unwrap_or_else(|| ToolResult::err("error: unsupported".into()));
         let body = r.text.strip_prefix(DRY).unwrap_or(&r.text);
+        // a step refused anyway says why on its own; any other step marked risky is judged as the run would judge it
         if ps.risky && !r.is_error && plan_kind(&r.text) != 2 {
-            match b.risky_mode() {
-                Some(deskhand_core::RiskyMode::Deny) => {
-                    kinds[2] += 1;
-                    lines.push(format!("{}. {}: would be REFUSED (risky_blocked): marked risky and --risky deny is on", i + 1, ps.tool));
-                    continue;
-                }
-                Some(deskhand_core::RiskyMode::Ask) => {
-                    kinds[3] += 1;
-                    lines.push(format!("{}. {}: would ask the person for approval and wait: marked risky (--risky ask)", i + 1, ps.tool));
-                    continue;
-                }
-                _ => {}
+            if let Some((code, why)) = marked_risky_refusal(b.risky_mode()) {
+                kinds[2] += 1;
+                lines.push(format!("{}. {}: would be REFUSED ({code}): {why}", i + 1, ps.tool));
+                continue;
             }
         }
         // a step that could not even be planned (an unreadable app, say) counts as refused
@@ -1262,19 +1270,12 @@ fn run_steps<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
     let mut stopped: Option<(usize, Stop)> = None;
     for (i, ps) in plan.iter().enumerate() {
         let (tool, step) = (&ps.tool, &ps.args);
-        let r = if ps.risky && matches!(b.risky_mode(), Some(deskhand_core::RiskyMode::Deny | deskhand_core::RiskyMode::Ask)) {
-            let mut dry_step = step.clone();
-            dry_step["dry_run"] = Value::Bool(true);
-            let probe = call(b, tool, &dry_step).unwrap_or_else(|| ToolResult::err("error: unsupported".into()));
-            if probe.is_error || plan_kind(&probe.text) == 2 {
-                call(b, tool, step).unwrap_or_else(|| ToolResult::err("error: unsupported".into()))
-            } else if b.risky_mode() == Some(deskhand_core::RiskyMode::Deny) {
-                ToolResult::err("error: risky_blocked: this step is marked risky and --risky deny is on. Nothing was done for this step.".into())
-            } else {
-                ToolResult::err("error: approval_denied: this step is marked risky and --risky ask is on (pass --risky allow if you mean to run it)".into())
-            }
-        } else {
-            call(b, tool, step).unwrap_or_else(|| ToolResult::err("error: unsupported".into()))
+        // a step marked risky is judged against the mode that applies now (the taint guard can raise it mid-batch), and a
+        // refused one is never sent
+        let refused = if ps.risky { marked_risky_refusal(b.risky_mode()) } else { None };
+        let r = match refused {
+            Some((code, why)) => ToolResult::err(explain_with(code, None, Some(why.into()))),
+            None => call(b, tool, step).unwrap_or_else(|| ToolResult::err("error: unsupported".into())),
         };
         journal.note(i, tool, step, &r);
         if r.is_error {

@@ -624,12 +624,7 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
                 Ok(sid) => {
                     conn.session = Some(sid.clone());
                     conn.opened = Some(sid.clone());
-                    let risky = match hub.risky_mode(&sid) {
-                        deskhand_core::RiskyMode::Allow => "allow",
-                        deskhand_core::RiskyMode::Ask => "ask",
-                        deskhand_core::RiskyMode::Deny => "deny",
-                    };
-                    ok(id, json!({"session": sid, "risky": risky}))
+                    ok(id, json!({"session": sid}))
                 }
                 Err(c) => app_err(id, c, c.as_str()),
             }
@@ -698,7 +693,7 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
                 // unknown methods are still "method not found", not "no session"
                 return match method {
                     "tree" | "act" | "plan" | "diagnostics" | "metrics" | "apps" | "app_infos" | "capability" | "lease.acquire" | "lease.release" | "subscribe" | "batch.begin" | "batch.end"
-                    | "unsubscribe" => {
+                    | "unsubscribe" | "risky_mode" => {
                         app_err(id, ErrorCode::NoSession, "open a session first (session.open)")
                     }
                     _ => err(id, METHOD_NOT_FOUND, &format!("unknown method {method}"), None),
@@ -827,6 +822,8 @@ fn session_method<P: Platform>(hub: &mut Hub<P>, sid: &str, id: Value, method: &
         }
         "diagnostics" => reply!(hub.diagnostics(sid)),
         "metrics" => reply!(hub.metrics(sid)),
+        // the risky-action mode for this session's next action (additive): `run_steps` asks it before a step marked `risky`
+        "risky_mode" => reply!(hub.risky_mode(sid).map(|m| json!({"risky": m.as_str()}))),
         "apps" => reply!(hub.apps(sid)),
         "app_infos" => reply!(hub.app_infos(sid)), // zoom and quit_app: `apps` with bundle id, pid and window count (additive)
         "capability" => {
@@ -896,6 +893,24 @@ mod tests {
     }
 
     #[test]
+    fn risky_mode_says_the_mode_for_this_session_now() {
+        let (mut h, mut c) = opened();
+        let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":1,"method":"risky_mode"}"#);
+        assert_eq!(r["result"]["risky"], "allow", "{r}");
+        for (mode, word) in [(deskhand_core::RiskyMode::Deny, "deny"), (deskhand_core::RiskyMode::Ask, "ask")] {
+            let mut h = Hub::new(
+                Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![])).with_risky(mode),
+                Box::new(ManualClock::new(1_000)),
+                Box::new(MemoryLog::new()),
+            );
+            let mut c = ConnState::default();
+            call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":0,"method":"session.open","params":{"name":"t"}}"#);
+            let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":1,"method":"risky_mode"}"#);
+            assert_eq!(r["result"]["risky"], word, "{r}");
+        }
+    }
+
+    #[test]
     fn hello_ok_and_major_mismatch() {
         let (mut h, mut c) = (hub(), ConnState::default());
         let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol_version":"0.9.3"}}"#);
@@ -908,7 +923,7 @@ mod tests {
     #[test]
     fn calls_before_session_open_are_refused() {
         let (mut h, mut c) = (hub(), ConnState::default());
-        for m in ["tree", "act", "metrics", "diagnostics", "lease.acquire", "lease.release"] {
+        for m in ["tree", "act", "metrics", "diagnostics", "lease.acquire", "lease.release", "risky_mode"] {
             let r = call(&mut h, &mut c, &format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{m}","params":{{"app":"TextEdit"}}}}"#));
             assert_eq!(r["error"]["data"]["code"], "no_session", "{m}");
         }

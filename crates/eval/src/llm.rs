@@ -565,6 +565,7 @@ impl Api for ApiBackend<'_> {
     fn resume(&mut self) -> Result<(), ErrorCode> { self.api.resume() }
     fn error_detail(&mut self) -> Option<String> { self.api.error_detail() }
     fn set_approval_id(&mut self, id: Option<String>) { self.api.set_approval_id(id) }
+    fn risky_mode(&mut self) -> Option<deskhand_core::RiskyMode> { self.api.risky_mode() }
     fn approval_notice(&mut self) -> Option<deskhand_core::ApprovalNotice> { self.api.approval_notice() }
     fn capability(&mut self, r: &Capability) -> Result<CapResult, ErrorCode> { self.api.capability(r) }
 }

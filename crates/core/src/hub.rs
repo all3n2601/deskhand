@@ -510,10 +510,12 @@ impl<P: Platform> Hub<P> {
         Ok(sid)
     }
 
-    /// The engine's risky-action mode for `sid` (taking taint escalation into account).
-    pub fn risky_mode(&mut self, sid: &str) -> crate::RiskyMode {
+    /// The risky-action mode that applies to `sid`'s next action now (taint escalation included): method `risky_mode`,
+    /// which `run_steps` asks before a step a recipe marked `risky`.
+    pub fn risky_mode(&mut self, sid: &str) -> Result<crate::RiskyMode, ErrorCode> {
+        self.session(sid)?;
         self.engine.set_actor(sid);
-        self.engine.effective_risky()
+        Ok(self.engine.effective_risky())
     }
 
     /// The kernel names this process as the one on the other end of the session's socket now. `LOCAL_PEERPID` is the
