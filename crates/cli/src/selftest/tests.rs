@@ -646,3 +646,20 @@ fn every_deskhand_command_line_a_check_runs_is_one_the_parser_takes() {
         if let Err(e) = crate::args::parse(&argv[1..]) { panic!("{argv:?}: {e}"); }
     }
 }
+
+#[test]
+fn both_private_daemons_command_lines_parse_and_see_only_the_scratch_apps() {
+    let s = Scratch::plan(std::path::Path::new("/tmp/dh-selftest-x"), "x");
+    for label in ["main", "foreground"] {
+        let argv = daemon_argv(&s, label);
+        let cli = crate::args::parse(&argv).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(cli.allow.as_deref(), Some(&["TextEdit".to_string(), "Finder".into(), "osascript".into()][..]), "{label}");
+        assert!(cli.socket.as_deref().unwrap().starts_with("/tmp/dh-selftest-x/") && cli.audit.as_deref().unwrap().starts_with("/tmp/dh-selftest-x/"));
+        assert_eq!(cli.foreground == deskhand_core::ForegroundRule::default(), label == "main", "only the second daemon takes the front");
+    }
+    let main = crate::args::parse(&daemon_argv(&s, "main")).unwrap();
+    main.site_policy().expect("the daemon builds its site policy from these flags at start-up");
+    assert_eq!(main.upload_dirs, vec![s.folder.to_string_lossy().into_owned()], "the Open panel may take files from the scratch folder only");
+    assert_eq!(main.record.as_deref(), Some(s.traces.to_str().unwrap()));
+    assert!(main.secret_binds.iter().all(|(_, apps)| apps == &vec!["osascript".to_string()]));
+}

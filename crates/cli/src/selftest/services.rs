@@ -139,6 +139,35 @@ impl Scratch {
     pub fn folder_title(&self) -> String { self.folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
 }
 
+/// The private daemon's command line (after `deskhand`). `main` is the one every native check uses; `foreground` the one the pointer
+/// steps use, started only once the person said yes. Both see only the scratch apps, and keep their socket and audit log in the
+/// scratch directory.
+pub fn daemon_argv(s: &Scratch, label: &str) -> Vec<String> {
+    let sock = s.dir.join(format!("{}.sock", &label[..1]));
+    let audit = s.dir.join(format!("audit-{label}.jsonl"));
+    let p = |x: &Path| x.to_string_lossy().into_owned();
+    let mut v: Vec<String> = vec![
+        "daemon".into(), "--socket".into(), p(&sock), "--audit".into(), p(&audit),
+        // the scratch apps only: TextEdit, the Finder window on the scratch folder, and osascript, which shows the kit's own
+        // scratch secure field (r4.5); nothing else may be read or touched through this daemon
+        "--allow".into(), "TextEdit,Finder,osascript".into(),
+    ];
+    if label == "foreground" {
+        v.extend(["--foreground".into(), "allow".into()]);
+        return v;
+    }
+    v.extend([
+        "--record".into(), p(&s.traces),
+        // a private bridge, only so the Open panel may take a file from the scratch folder (--upload-dirs needs it). No browser attaches
+        // (its secret is in the scratch directory); the site list names this machine only, which needs --allow-private-network to be valid
+        "--browser-bridge".into(), "--bridge".into(), p(&s.dir.join("b.sock")), "--allow-sites".into(), "127.0.0.1".into(), "--allow-private-network".into(),
+        "--upload-dirs".into(), p(&s.folder),
+        // a throwaway secret for this sitting, bound to the kit's own secure field only
+        "--secrets-file".into(), p(&s.secrets), "--secret-bind".into(), format!("{SECRET_NAME}=osascript"),
+    ]);
+    v
+}
+
 /// One thing to put back at the end.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CleanupStep {

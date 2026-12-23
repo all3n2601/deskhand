@@ -1,8 +1,8 @@
 //! The real services: the person at the terminal, `lsappinfo` for the front app, the private daemons the kit starts, and
 //! subprocesses. Nothing here is run by the unit tests except the pure helpers at the bottom.
 use super::desk::{self, Desk, McpDesk};
-use super::services::{remove_scratch_dir, Cleanup, CleanupLine, CleanupStep, CmdOut, Scratch, Services};
-use super::{Opts, APP};
+use super::services::{daemon_argv, remove_scratch_dir, Cleanup, CleanupLine, CleanupStep, CmdOut, Scratch, Services};
+use super::Opts;
 use deskhand_rpc::Client;
 use serde_json::json;
 use std::io::{BufRead, IsTerminal, Read, Write};
@@ -54,18 +54,13 @@ impl LiveServices {
         c
     }
 
-    fn start_daemon(&mut self, label: &'static str, extra: &[String]) -> Result<Daemon, String> {
+    fn start_daemon(&mut self, label: &'static str) -> Result<Daemon, String> {
         let s = self.scratch.as_ref().ok_or("no scratch directory")?;
         let socket = s.dir.join(format!("{}.sock", &label[..1]));
         let audit = s.dir.join(format!("audit-{label}.jsonl"));
         let log = s.dir.join(format!("daemon-{label}.log"));
-        let mut argv: Vec<String> = vec![
-            "deskhand".into(), "daemon".into(), "--socket".into(), socket.to_string_lossy().into(), "--audit".into(), audit.to_string_lossy().into(),
-            // the scratch apps only: TextEdit, the Finder window on the scratch folder, and osascript, which shows the kit's own
-            // scratch secure field (r4.5); nothing else may be read or touched through this daemon
-            "--allow".into(), format!("{APP},Finder,osascript"),
-        ];
-        argv.extend(extra.iter().cloned());
+        let mut argv = vec!["deskhand".to_string()];
+        argv.extend(daemon_argv(s, label));
         let logf = std::fs::File::create(&log).map_err(|e| format!("cannot write {}: {e}", log.display()))?;
         let child = self.command(&argv).stdin(Stdio::null()).stdout(Stdio::null()).stderr(logf).spawn()
             .map_err(|e| format!("cannot start the {label} daemon: {e}"))?;
@@ -188,7 +183,7 @@ impl Services for LiveServices {
     }
     fn foreground_session(&mut self, name: &str) -> Result<Box<dyn Desk>, String> {
         if self.fg.is_none() {
-            let d = self.start_daemon("foreground", &["--foreground".into(), "allow".into()])?;
+            let d = self.start_daemon("foreground")?;
             self.fg = Some(d);
         }
         let s = self.fg.as_ref().map(|d| d.socket.clone()).ok_or("no foreground daemon")?;
@@ -228,15 +223,7 @@ impl Services for LiveServices {
         let s = Scratch::create(&dir, &token).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         self.cleanup.push(CleanupStep::RemoveDir { path: dir.clone() });
         self.scratch = Some(s.clone());
-        let extra = vec![
-            "--record".into(), s.traces.to_string_lossy().into(),
-            // a private bridge, only so the Open panel may take a file from the scratch folder (--upload-dirs needs it); no browser attaches
-            "--browser-bridge".into(), "--bridge".into(), dir.join("b.sock").to_string_lossy().into(), "--allow-sites".into(), "127.0.0.1".into(),
-            "--upload-dirs".into(), s.folder.to_string_lossy().into(),
-            // a throwaway secret for this sitting, bound to the kit's own secure field only
-            "--secrets-file".into(), s.secrets.to_string_lossy().into(), "--secret-bind".into(), format!("{}=osascript", super::services::SECRET_NAME),
-        ];
-        let d = self.start_daemon("main", &extra)?;
+        let d = self.start_daemon("main")?;
         self.main = Some(d);
         Ok(s)
     }
