@@ -90,6 +90,39 @@ sleep 1
 TREE=$($DH tree $APP 2>&1)
 check "the click changed the label"            has 'AXStaticText "clicked"'
 
+# R2.2: while a modal dialog is open the compact read lists only it (and the path to it), counts the rest as hidden and says so;
+# the full read lists everything; ids are the same in both; once it is closed the window is listed again
+OPENID=$(echo "$TREE" | grep -F 'AXButton "Open dialog"' | sed 's/^ *\[\([0-9.]*\)\].*/\1/')
+OUT=$($DH press $APP "$OPENID" 2>&1); echo "=== press Open dialog ($OPENID): $OUT"
+SCOPED=""
+for i in 1 2 3 4 5 6 7 8; do
+  SCOPED=$($DH tree $APP 2>&1)
+  echo "$SCOPED" | grep -qF 'AXButton "OK"' && break
+  sleep 1
+done
+echo "=== tree with the dialog open (compact)"; echo "$SCOPED"
+FULLTREE=$($DH tree $APP --full 2>&1)
+hasin() { printf '%s\n' "$1" | grep -qF -- "$2"; }
+check "dialog open: the compact read lists the dialog's OK button"    hasin "$SCOPED" 'AXButton "OK"'
+check "dialog open: and says a dialog is open"                         hasin "$SCOPED" 'dialog open'
+check "dialog open: and counts what it left out"                       hasin "$SCOPED" 'hidden)'
+check "dialog open: the window under it is not listed (no Save)"       sh -c '! printf "%s\n" "$1" | grep -qF "AXButton \"Save\""' _ "$SCOPED"
+check "dialog open: nor its fields"                                    sh -c '! printf "%s\n" "$1" | grep -qF "AXTextField \"Name\""' _ "$SCOPED"
+check "dialog open: the full read still lists the window (Save)"       hasin "$FULLTREE" 'AXButton "Save"'
+check "dialog open: and the dialog's OK button"                        hasin "$FULLTREE" 'AXButton "OK"'
+check "dialog open: the full read carries no dialog note"              sh -c '! printf "%s\n" "$1" | grep -qF "dialog open"' _ "$FULLTREE"
+OKID=$(echo "$SCOPED" | grep -F 'AXButton "OK"' | sed 's/^ *\[\([0-9.]*\)\].*/\1/')
+FULLOKID=$(echo "$FULLTREE" | grep -F 'AXButton "OK"' | sed 's/^ *\[\([0-9.]*\)\].*/\1/')
+check "dialog open: the OK button has the same id in both reads"       test -n "$OKID" -a "$OKID" = "$FULLOKID"
+OUT=$($DH press $APP "$OKID" 2>&1); echo "=== press OK ($OKID): $OUT"
+for i in 1 2 3 4 5 6 7 8; do
+  TREE=$($DH tree $APP 2>&1)
+  echo "$TREE" | grep -qF 'AXButton "Save"' && break
+  sleep 1
+done
+check "dialog closed: the window is listed again"                      has 'AXButton "Save"'
+check "dialog closed: with no dialog note"                             sh -c '! printf "%s\n" "$1" | grep -qF "dialog open"' _ "$TREE"
+
 # change events: watch while a field is edited
 NAMEID=$($DH tree $APP 2>&1 | grep -F 'AXTextField "Name"' | sed 's/^ *\[\([0-9.]*\)\].*/\1/')
 echo "=== the Name field is [$NAMEID]"

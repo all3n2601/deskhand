@@ -424,7 +424,7 @@ impl<B: A11y> AtspiPlatform<B> {
             None => &[],
         };
         let mut node = Node::new(id.clone(), role);
-        node.modal = is_modal_dialog(&role_name, &states);
+        node.modal = is_modal_dialog(&role_name, &states, depth);
         node.bounds = if relative || child_relative { None } else { bounds };
         node.title = match cached {
             Some(it) => it.name.clone(),
@@ -2403,9 +2403,25 @@ mod tests {
     }
 
     #[test]
-    fn a_modal_window_that_is_not_dialog_like_is_not_scoped() {
-        // a toolkit that marks a main frame modal must not hide everything else behind it
-        let t = with_dialog("frame", &[STATE_SHOWING, MODAL]).tree("Gedit").unwrap();
+    fn a_top_level_window_that_is_modal_is_scoped_even_when_the_toolkit_calls_it_a_window() {
+        // GTK4's plain modal Gtk.Window is a "window", not a "dialog"
+        for role in ["frame", "window"] {
+            let t = with_dialog(role, &[STATE_SHOWING, MODAL]).tree("Gedit").unwrap();
+            assert!(t.find("AXWindow", Some("Confirm")).unwrap().modal, "{role}");
+            assert_eq!(t.dialog_scoped().unwrap().children[0].title, "Confirm");
+        }
+    }
+
+    #[test]
+    fn a_window_below_the_top_level_that_is_marked_modal_is_not_scoped() {
+        // 0 app -> 1 frame -> 2 window (marked modal, but only a pane of the frame, not a window of the app)
+        let items = vec![
+            Item { name: "Gedit".into(), role: "application".into(), children: vec![1], ..Default::default() },
+            item("Doc", "frame", &[2, 3]),
+            Item { states: bits(&[STATE_SHOWING, MODAL]), ..item("Inner", "window", &[]) },
+            item("Bold", "push button", &[]),
+        ];
+        let t = AtspiPlatform::new(Mock::new(items, vec![0])).tree("Gedit").unwrap();
         assert!(t.dialog_scoped().is_none());
     }
 

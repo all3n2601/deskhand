@@ -91,12 +91,16 @@ pub fn ax_role(role_name: &str, multi_line: bool) -> &'static str {
     }
 }
 
-/// Whether this element is a modal dialog: a dialog, alert, file chooser or colour/font chooser whose `MODAL` state is on,
-/// that is, one the rest of the application cannot be used under until it is dismissed (R2.2). A dialog that is not
-/// modal (a find bar, a tool palette) leaves the window under it usable and is just another window. Menus and popup
-/// menus are not dialogs here: the compact read closes them (`include_menus` opens them), which is their scoping.
-pub fn is_modal_dialog(role_name: &str, states: &[u32]) -> bool {
-    matches!(role_name, "dialog" | "alert" | "file chooser" | "color chooser" | "font chooser") && has_state(states, STATE_MODAL)
+/// Whether this element is a modal dialog: one the rest of the application cannot be used under until it is dismissed
+/// (R2.2). That is a dialog, alert, file chooser or colour/font chooser whose `MODAL` state is on, wherever it sits (a web
+/// page's `<dialog>` is inside the page), and a top-level `frame` or `window` with `MODAL` on (`depth` 1, directly under the
+/// application: GTK4's plain modal `Gtk.Window` is a `window`, not a `dialog`). A dialog that is not modal (a find bar, a tool
+/// palette) leaves the window under it usable and is just another window; a `window` below the top level is never one. Menus and
+/// popup menus are not dialogs here: the compact read closes them (`include_menus` opens them), which is their scoping.
+pub fn is_modal_dialog(role_name: &str, states: &[u32], depth: usize) -> bool {
+    let like = matches!(role_name, "dialog" | "alert" | "file chooser" | "color chooser" | "font chooser")
+        || (depth == 1 && matches!(role_name, "frame" | "window"));
+    like && has_state(states, STATE_MODAL)
 }
 
 /// Test a bit of an AT-SPI state set (`GetState` returns the bits as an array of u32 words).
@@ -144,13 +148,20 @@ mod tests {
         let modal = [1 << STATE_MODAL | 1 << STATE_SHOWING];
         let plain = [1 << STATE_SHOWING];
         for role in ["dialog", "alert", "file chooser", "color chooser", "font chooser"] {
-            assert!(is_modal_dialog(role, &modal), "{role}");
-            assert!(!is_modal_dialog(role, &plain), "{role} that is not modal leaves the window under it usable");
+            for depth in [1, 3] {
+                assert!(is_modal_dialog(role, &modal, depth), "{role} at {depth}");
+            }
+            assert!(!is_modal_dialog(role, &plain, 1), "{role} that is not modal leaves the window under it usable");
         }
-        for role in ["frame", "window", "popup menu", "menu", "push button", "panel", ""] {
-            assert!(!is_modal_dialog(role, &modal), "{role} is not a dialog even if something marks it modal");
+        for role in ["frame", "window"] {
+            assert!(is_modal_dialog(role, &modal, 1), "a top-level {role} that is modal blocks the app's other windows");
+            assert!(!is_modal_dialog(role, &modal, 2), "a {role} below the top level is never taken for a dialog");
+            assert!(!is_modal_dialog(role, &plain, 1));
         }
-        assert!(!is_modal_dialog("dialog", &[]));
+        for role in ["popup menu", "menu", "push button", "panel", ""] {
+            assert!(!is_modal_dialog(role, &modal, 1), "{role} is not a dialog even if something marks it modal");
+        }
+        assert!(!is_modal_dialog("dialog", &[], 1));
     }
 
     #[test]
