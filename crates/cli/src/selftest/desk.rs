@@ -24,27 +24,8 @@ impl Reply {
 
 pub trait Desk {
     fn tool(&mut self, name: &str, args: Value) -> Reply;
-    /// A call on the wire that no MCP tool makes (`lease.acquire` with a window). `Err` where the backend has none.
-    fn rpc(&mut self, _method: &str, _params: Value) -> Result<Value, String> { Err("this backend has no raw daemon calls".into()) }
     /// Every tool name this session offers.
     fn tool_names(&mut self) -> Option<Vec<String>>;
-}
-
-/// The raw call, for the backends that have one.
-pub trait Raw {
-    fn raw(&mut self, method: &str, params: Value) -> Result<Value, String>;
-}
-
-impl Raw for deskhand_rpc::Client {
-    fn raw(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        self.call_detailed(method, params).map_err(|(code, m)| format!("{code}: {m}"))
-    }
-}
-
-impl<P: deskhand_core::Platform> Raw for deskhand_mcp::Local<P> {
-    fn raw(&mut self, method: &str, _params: Value) -> Result<Value, String> {
-        Err(format!("{method}: an in-process engine has no daemon"))
-    }
 }
 
 /// Any MCP backend (a daemon `Client`, an in-process `Local`) as a `Desk`, through the same `handle` the stdio server uses.
@@ -84,11 +65,10 @@ pub fn reply_of(v: &Value) -> Reply {
     out
 }
 
-impl<B: Backend + Raw> Desk for McpDesk<B> {
+impl<B: Backend> Desk for McpDesk<B> {
     fn tool(&mut self, name: &str, args: Value) -> Reply {
         reply_of(&call(&mut self.0, "tools/call", json!({"name": name, "arguments": args})))
     }
-    fn rpc(&mut self, method: &str, params: Value) -> Result<Value, String> { self.0.raw(method, params) }
     fn tool_names(&mut self) -> Option<Vec<String>> {
         let v = call(&mut self.0, "tools/list", json!({}));
         let tools = v["result"]["tools"].as_array()?;
@@ -164,9 +144,12 @@ pub struct Win {
     pub bounds: Option<(i32, i32, i32, i32)>,
 }
 
+/// The windows of a list_windows answer. The lease lines after them (`leases (only the holder may act there):` and then
+/// `[0] "title": you, 25 s left ...`) are not windows.
 pub fn windows(text: &str) -> Vec<Win> {
     let mut out = vec![];
     for l in text.lines() {
+        if l.starts_with("leases (") { break; }
         let Some(rest) = l.strip_prefix('[') else { continue };
         let Some((id, rest)) = rest.split_once("] ") else { continue };
         let Some((title, after)) = quoted(rest) else { continue };

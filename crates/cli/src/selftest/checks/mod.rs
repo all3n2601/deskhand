@@ -35,6 +35,8 @@ pub use pointer::{probe_args, step_args, STEPS as POINTER_STEPS};
 pub use rollback::judge as rollback_judge;
 #[cfg(test)]
 pub use focus::steals as focus_steals;
+#[cfg(test)]
+pub use leases::{judge as leases_judge, lease_args};
 #[cfg(all(test, target_os = "macos"))]
 pub use secret::FIELD_SCRIPT;
 

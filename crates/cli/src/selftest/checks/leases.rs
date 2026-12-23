@@ -1,26 +1,39 @@
-//! R7.6: two sessions, two TextEdit windows (the scratch document and the window File > New opened). Each takes a window
-//! lease; the second cannot take the first's window; the first edits its own; the second's edit of the first's window is
-//! refused. Skipped when there is only one window (run the menus check first).
+//! R7.6: two sessions, two TextEdit windows (the scratch document and the window File > New opened), through the path an agent
+//! uses: `manage_window` with op `lease` / `release`. Each session leases one window; the second cannot lease the first's
+//! (`locked`); `list_windows` names the holders; the first edits its own window; the second's edit there is refused
+//! (`no_lease`); both release. Skipped when there is only one window (run the menus check first).
 //!
-//! The window ids passed to `lease.acquire` are the `list_windows` ids (`[id]`), and the element ids each session then acts on
-//! come from its own `read_tree` and name elements inside the leased window: the check never carries an element id from one
-//! session to the other. If window leases come to scope element ids to a window (so `e3` means "e3 of window N"), this check
-//! still holds, since it reads in each session before acting; what it asserts is only which session's edit lands.
+//! Ids: the window ids passed to `lease` are the ids `list_windows` gives, which are the windows' ids in `read_tree` (#166). Each
+//! session reads the tree itself before it acts, so the element ids it uses are its own and lie inside the leased window; no
+//! element id is carried from one session to the other. What the check asserts is which session's edit lands and the refusal
+//! codes, not how ids are spelled.
 use super::{done, Step};
-use crate::selftest::desk::{self, windows, Desk};
+use crate::selftest::desk::{self, windows, Reply};
 use crate::selftest::model::Verdict;
 use crate::selftest::{Ctx, APP};
-use serde_json::{json, Value};
+use serde_json::json;
 
 pub fn run(ctx: &mut Ctx) -> Verdict { done(go(ctx)) }
 
 pub fn list_argv(sock: &str) -> Vec<String> { vec!["deskhand".into(), "leases".into(), "list".into(), "--socket".into(), sock.into()] }
 
-fn rpc(ctx: &mut Ctx, d: &mut dyn Desk, label: &str, method: &str, params: Value) -> Result<Value, String> {
-    let r = d.rpc(method, params.clone());
-    ctx.calls.push(json!({"session": label, "rpc": method, "args": params, "error": r.is_err(), "answer": match &r { Ok(v) => v.to_string(), Err(e) => e.clone() }}));
-    r
+pub fn lease_args(window: &str, take: bool) -> serde_json::Value {
+    json!({"app": APP, "id": window, "op": if take { "lease" } else { "release" }})
 }
+
+/// What is wrong with what the two sessions saw, or nothing.
+pub fn judge(clash: &Reply, listed: &str, own: &Reply, theirs: &Reply, text: &str, token: &str) -> Vec<String> {
+    let mut bad = vec![];
+    if !(clash.error && clash.says("locked")) { bad.push(format!("the second session's lease of the first's window was not refused locked: {}", first(clash))); }
+    if !(listed.contains("you, ") && listed.contains("session ")) { bad.push("list_windows does not name both holders (you / session ...)".into()); }
+    if own.error { bad.push(format!("the holder's edit in its own window failed: {}", first(own))); }
+    if !(theirs.error && theirs.says("no_lease")) { bad.push(format!("the other session's edit in the leased window was not refused no_lease: {}", first(theirs))); }
+    if !text.contains(&format!("LEASE-A-{token}")) { bad.push("the holder's edit is not in the document".into()); }
+    if text.contains(&format!("LEASE-B-{token}")) { bad.push("the other session's edit landed in the leased window".into()); }
+    bad
+}
+
+fn first(r: &Reply) -> &str { r.text.lines().next().unwrap_or("") }
 
 fn go(ctx: &mut Ctx) -> Step<Verdict> {
     let token = ctx.scratch()?.token.clone();
@@ -31,16 +44,15 @@ fn go(ctx: &mut Ctx) -> Step<Verdict> {
     };
     let mut a = ctx.svc.session("selftest-lease-a").map_err(Verdict::fail)?;
     let mut b = ctx.svc.session("selftest-lease-b").map_err(Verdict::fail)?;
-    let la = rpc(ctx, &mut *a, "lease-a", "lease.acquire", json!({"app": APP, "window": mine.id}));
-    let lb = rpc(ctx, &mut *b, "lease-b", "lease.acquire", json!({"app": APP, "window": other.id}));
-    if la.is_err() || lb.is_err() {
-        if la.as_ref().err().or(lb.as_ref().err()).is_some_and(|e| e.contains("unsupported") || e.contains("method")) {
-            return Ok(Verdict::skip("this daemon has no window leases (lease.acquire with a window)"));
-        }
-        return Ok(Verdict::fail(format!("a window lease on a free window was refused: a={la:?} b={lb:?}")));
+    let la = ctx.tool_on(&mut *a, "lease-a", "manage_window", lease_args(&mine.id, true));
+    if la.says("unsupported") { return Ok(Verdict::skip(format!("this daemon has no window leases: {}", first(&la)))); }
+    let lb = ctx.tool_on(&mut *b, "lease-b", "manage_window", lease_args(&other.id, true));
+    if la.error || lb.error {
+        return Ok(Verdict::fail(format!("a window lease on a free window was refused: a: {}; b: {}", first(&la), first(&lb))));
     }
-    let clash = rpc(ctx, &mut *b, "lease-b", "lease.acquire", json!({"app": APP, "window": mine.id}));
-    // each session reads (names are per session), then acts in the scratch document
+    let clash = ctx.tool_on(&mut *b, "lease-b", "manage_window", lease_args(&mine.id, true));
+    let listed = ctx.tool_on(&mut *a, "lease-a", "list_windows", json!({"app": APP})).text;
+    // each session reads (element ids are per session), then acts in the scratch document
     let ta = ctx.tool_on(&mut *a, "lease-a", "read_tree", json!({"app": APP})).text;
     let tb = ctx.tool_on(&mut *b, "lease-b", "read_tree", json!({"app": APP})).text;
     let ida = desk::in_window(&desk::lines(&ta), &token, "TextArea").map(|l| l.id.clone());
@@ -50,9 +62,13 @@ fn go(ctx: &mut Ctx) -> Step<Verdict> {
     let theirs = ctx.tool_on(&mut *b, "lease-b", "append_text", json!({"app": APP, "id": idb, "text": format!(" LEASE-B-{token}")}));
     let sock = ctx.svc.socket().to_string_lossy().into_owned();
     let list = ctx.svc.run(&list_argv(&sock), std::time::Duration::from_secs(10));
+    let ra = ctx.tool_on(&mut *a, "lease-a", "manage_window", lease_args(&mine.id, false));
+    let rb = ctx.tool_on(&mut *b, "lease-b", "manage_window", lease_args(&other.id, false));
+    drop((a, b));
     let text = ctx.doc_text().unwrap_or_default();
-    let ok = clash.is_err() && !own.error && theirs.error && text.contains(&format!("LEASE-A-{token}")) && !text.contains(&format!("LEASE-B-{token}"));
-    Ok(Verdict::check(ok, "both window leases granted side by side; the other's window was refused to each; only the holder's edit landed",
-        format!("clash refused: {}, holder's edit ok: {}, other's edit refused: {} ({})", clash.is_err(), !own.error, theirs.error, super::screen::first_line(&theirs.text)))
-        .with("leases_list", list.tail(2000)).with("clash", format!("{clash:?}")))
+    let mut bad = judge(&clash, &listed, &own, &theirs, &text, &token);
+    if ra.error || rb.error { bad.push(format!("a release failed: a: {}; b: {}", first(&ra), first(&rb))); }
+    Ok(Verdict::check(bad.is_empty(), "two window leases side by side; the other's window refused locked; list_windows names both holders; only the holder's edit landed (the other's refused no_lease); both released",
+        bad.join("; "))
+        .with("list_windows_with_leases", listed).with("leases_list", list.tail(2000)).with("clash", clash.text).with("other_edit", theirs.text))
 }

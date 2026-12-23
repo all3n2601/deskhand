@@ -924,3 +924,37 @@ fn your_own_daemon_is_named_at_the_start_and_a_resume_hint_follows_the_escape_ch
     let s = run_sitting(&opts(d.join("r3")), &mut svc, &reg, true, &mut vec![]).unwrap();
     assert_eq!(resume_hint(&s), None);
 }
+
+// ---------------------------------------------------------------- r7.6: window leases through manage_window (#166)
+
+#[test]
+fn the_lease_check_uses_the_agents_path_and_names_the_refusals() {
+    assert_eq!(checks::lease_args("e2", true), json!({"app": APP, "id": "e2", "op": "lease"}));
+    assert_eq!(checks::lease_args("e2", false)["op"], "release");
+    let ok = Reply::ok("appended");
+    let locked = Reply::err("error: locked: session ab12 holds window [e2]");
+    let no_lease = Reply::err("error: no_lease: window [e2] is leased by session cd34");
+    let listed = "2 windows of TextEdit\n[e2] \"a\" @0,0 1x1\n[e5] \"b\" @0,0 1x1\nleases (only the holder may act there):\n[e2] \"a\": you, 30 s left unless you act\n[e5] \"b\": session cd34\n";
+    let text = format!("seed LEASE-A-{TOKEN}");
+    assert!(checks::leases_judge(&locked, listed, &ok, &no_lease, &text, TOKEN).is_empty());
+    let any_error = Reply::err("error: not_found: no such element");
+    assert!(!checks::leases_judge(&any_error, listed, &ok, &no_lease, &text, TOKEN).is_empty(), "any refusal is not the lease refusal");
+    assert!(!checks::leases_judge(&locked, listed, &ok, &any_error, &text, TOKEN).is_empty(), "the other's edit must be refused no_lease, not anyhow");
+    assert!(!checks::leases_judge(&locked, "[e2] \"a\" @0,0 1x1\n", &ok, &no_lease, &text, TOKEN).is_empty(), "the holders must be listed");
+    assert!(!checks::leases_judge(&locked, listed, &ok, &no_lease, &format!("{text} LEASE-B-{TOKEN}"), TOKEN).is_empty());
+    // the lease lines after the windows are not windows
+    let ws = super::desk::windows(listed);
+    assert_eq!(ws.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), ["e2", "e5"]);
+}
+
+#[test]
+fn the_lease_check_is_skipped_in_process_where_there_are_no_window_leases() {
+    let mut svc = FakeSvc::new(tmp_path("leases"));
+    svc.started = true;
+    svc.use_engine = true;
+    let desk = svc.session("x").unwrap();
+    let (v, calls, _) = ctx_run("r7.6-window-leases", &mut svc, desk);
+    assert_eq!(v.status, Status::Skip, "{}: {calls:?}", v.reason);
+    assert!(v.reason.contains("no window leases"), "{}", v.reason);
+    assert!(calls.iter().any(|c| c["tool"] == "manage_window" && c["args"]["op"] == "lease"), "the agent's path, not a raw call: {calls:?}");
+}

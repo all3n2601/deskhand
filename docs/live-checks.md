@@ -78,7 +78,7 @@ and runs `target/debug/deskhand selftest --results deskhand-selftest-results --r
 | `r3.4-rollback` | R3.4 | `run_steps` with `rollback`: an append, then a press of an element that is not there; step 1 must run, the batch must stop at step 2, the answer must say `rolled back: step 1 append_text`, and the append must be gone | no |
 | `r4.5-type-secret` | R4.5 | the kit's own secure field (a small `osascript` window, shown without activating); `type_secret` of the throwaway secret; the field's value is compared with it (the value itself is never written to evidence); no answer, read or audit line may hold it; an unbound name is refused | no |
 | `r1.6-menus` | R1.6 | `menu_list` of the menu bar and File, then `menu_action` File > New in the background (a second, empty window) | no |
-| `r7.6-window-leases` | R7.6 | two sessions take window leases on the two TextEdit windows (by `list_windows` id); the second cannot take the first's; each session reads before it acts, so the element ids are its own, inside the leased window; only the holder's edit lands; `deskhand leases list` | no |
+| `r7.6-window-leases` | R7.6 | two sessions each lease one TextEdit window with `manage_window` op `lease` (the agent's path, by `list_windows` id); the second's lease of the first's window is refused `locked`; `list_windows` names both holders; each session reads before it acts, so its element ids are its own, inside the leased window; the holder's edit lands and the other's is refused `no_lease`; both `release`; `deskhand leases list` kept as evidence | no |
 | `r3.10-file-picker` | R3.10 | File > Open… in TextEdit, `file_picker_state`, `file_picker_choose` of the scratch folder's `pick-me-<token>.txt`; TextEdit opens it. Skipped (not failed) if the panel needs TextEdit in front | no |
 | `r7.9-record` | R7.9 | `deskhand record --app TextEdit` through the private daemon while the check edits the document; the draft must exist, name TextEdit, hold none of the typed text, and pass `deskhand recipe validate` | no |
 | `r7.2-replay` | R7.2 | a session's edit is recorded by the daemon (`--record`); `deskhand replay --dry-run`, then a live replay through the daemon appends it a second time | no |
@@ -92,9 +92,11 @@ and runs `target/debug/deskhand selftest --results deskhand-selftest-results --r
 | `r4.4-r4.5-browser-gates` | R4.4, R4.5 | `node extension/test/gates-live.mjs`: a daemon with `--risky deny`; a press on **Send** is `risky_blocked` and the page's handler never runs, **Save draft** goes through; after a focus press that must work, `type_secret` is refused `unsupported` in a page's password field and a plain field, and an unbound name `policy_blocked` (no binding), and nothing is typed; the secret is in no answer, read or audit line | no |
 | `s6-focus-steals` | S6 | runs last, in every sitting that selects it (a pass is never skipped as "earlier"): the private daemon's `focus_steals` + `late_focus_steals` must be 0; the foreground daemon's at most the steps you said yes to. Metrics that cannot be read, or have no `focus_steals`, fail: an unread count is not zero | no |
 
-R7.6 note: window leases are being reworked (window-scoped element ids). The check passes only list-window ids to
-`lease.acquire` and never carries an element id from one session to another, so it does not depend on how element ids are
-scoped; if a later build changes what a lease refuses, this check's verdict is the place to look.
+R7.6 note: since #166 `list_windows` ids are the windows' `read_tree` ids, and a window lease judges an element by whether its id
+lies under the leased window's. The check passes only `list_windows` ids to `manage_window` and never carries an element id from
+one session to another, so it does not depend on how ids are spelled; it asserts the refusal codes (`locked`, `no_lease`) and
+which edit lands. The hand-run checklist in `docs/manual-tests.md` (window leases over MCP) covers what the kit does not: the
+person's take-back, a lapse after 30 s, a disconnect, and the audit lines.
 
 R6.8 note: `run.mjs` and `background.mjs` cover the page agent and the extension's background in a real headless page; the full
 path through the daemon for masked and date inputs was run once by hand (see `docs/manual-tests.md`, R6.8) and needs the
