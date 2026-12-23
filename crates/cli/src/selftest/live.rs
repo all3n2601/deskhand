@@ -1,7 +1,7 @@
 //! The real services: the person at the terminal, `lsappinfo` for the front app, the private daemons the kit starts, and
 //! subprocesses. Nothing here is run by the unit tests except the pure helpers at the bottom.
 use super::desk::{self, Desk, McpDesk};
-use super::services::{daemon_argv, make_private_dir, random_token, remove_scratch_dir, Cleanup, CleanupLine, CleanupStep, CmdOut, Scratch, Services};
+use super::services::{capture, daemon_argv, make_private_dir, random_token, remove_scratch_dir, Cleanup, CleanupLine, CleanupStep, CmdOut, Scratch, Services};
 use super::Opts;
 use deskhand_rpc::Client;
 use serde_json::json;
@@ -134,8 +134,9 @@ pub fn parse_lsappinfo_name(out: &str) -> Option<String> {
     (!v.is_empty() && v != "[ NULL ]").then_some(v)
 }
 
-fn read_all(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
-    std::thread::spawn(move || { let mut s = String::new(); let _ = r.read_to_string(&mut s); s })
+/// A child's output, read on its own thread, kept to `MAX_CAPTURE` bytes (`services::capture`).
+fn read_all(r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || capture(r))
 }
 
 /// Stop a child the kit started, and anything it started (its process group): SIGTERM so it can close its log, then SIGKILL

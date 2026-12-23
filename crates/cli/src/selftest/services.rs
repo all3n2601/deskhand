@@ -4,6 +4,24 @@ use super::desk::Desk;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// The most a subprocess's stdout or stderr is kept to (each). A script that prints more cannot make the kit allocate more: the
+/// rest is read and thrown away (so the script never blocks on a full pipe), and its size is noted at the end.
+pub const MAX_CAPTURE: u64 = 1 << 20;
+
+/// Read a subprocess's output to its end, keeping at most `MAX_CAPTURE` bytes.
+pub fn capture(mut r: impl std::io::Read) -> String {
+    let mut kept = Vec::new();
+    let _ = std::io::Read::read_to_end(&mut std::io::Read::take(&mut r, MAX_CAPTURE), &mut kept);
+    let rest = std::io::copy(&mut r, &mut std::io::sink()).unwrap_or(0);
+    let mut s = String::from_utf8_lossy(&kept).into_owned();
+    if rest > 0 { s.push_str(&format!("\n…(cut: {rest} more bytes not kept)")); }
+    s
+}
+
+/// Line helpers over text already captured (and so already bounded by `capture`).
+fn last_line(text: &str) -> &str { text.lines().last().unwrap_or_default() }
+fn json_line(text: &str) -> Option<serde_json::Value> { text.lines().find_map(|l| serde_json::from_str(l).ok()) }
+
 /// What a subprocess did. `status` is `None` when it could not be started or was killed at its timeout.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CmdOut {
@@ -16,6 +34,10 @@ pub struct CmdOut {
 impl CmdOut {
     pub fn ok(&self) -> bool { self.status == Some(0) }
     /// The last `n` characters of stdout then stderr, for evidence.
+    /// The last line of stdout (the one a script that skips itself prints its reason on).
+    pub fn last_line(&self) -> &str { last_line(&self.stdout) }
+    /// The first line of stdout that is JSON.
+    pub fn json_line(&self) -> Option<serde_json::Value> { json_line(&self.stdout) }
     pub fn tail(&self, n: usize) -> String {
         let all = format!("{}{}{}", self.stdout, if self.stderr.is_empty() { "" } else { "\n--- stderr ---\n" }, self.stderr);
         let cut = all.chars().count().saturating_sub(n);

@@ -958,3 +958,17 @@ fn the_lease_check_is_skipped_in_process_where_there_are_no_window_leases() {
     assert!(v.reason.contains("no window leases"), "{}", v.reason);
     assert!(calls.iter().any(|c| c["tool"] == "manage_window" && c["args"]["op"] == "lease"), "the agent's path, not a raw call: {calls:?}");
 }
+
+#[test]
+fn a_subprocess_output_is_kept_to_a_bound_and_the_rest_is_drained() {
+    let small = capture(std::io::Cursor::new(b"one\ntwo\n".to_vec()));
+    assert_eq!(small, "one\ntwo\n");
+    let big = vec![b'x'; (MAX_CAPTURE as usize) * 3 + 7];
+    let mut r = std::io::Cursor::new(big);
+    let kept = capture(&mut r);
+    assert!(kept.len() < MAX_CAPTURE as usize + 100, "{}", kept.len());
+    assert!(kept.ends_with(&format!("(cut: {} more bytes not kept)", MAX_CAPTURE * 2 + 7)), "{}", &kept[kept.len() - 60..]);
+    assert_eq!(r.position(), MAX_CAPTURE * 3 + 7, "read to the end, so the child never blocks on a full pipe");
+    let out = CmdOut { stdout: "noise\n{\"a\": 1}\nskipped: no Chrome\n".into(), ..CmdOut::default() };
+    assert_eq!((out.last_line(), out.json_line()), ("skipped: no Chrome", Some(json!({"a": 1}))));
+}

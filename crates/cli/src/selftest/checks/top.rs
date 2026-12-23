@@ -16,7 +16,7 @@ pub fn run(ctx: &mut Ctx) -> Verdict {
     let sock = ctx.svc.socket().to_string_lossy().into_owned();
     let [mine, theirs] = argvs(&sock);
     let out = ctx.svc.run(&mine, Duration::from_secs(15));
-    let v: Option<Value> = out.stdout.lines().find_map(|l| serde_json::from_str(l).ok());
+    let v: Option<Value> = out.json_line();
     let own = if ctx.include_real_daemon {
         let o = ctx.svc.run(&theirs, Duration::from_secs(10));
         if o.ok() { o.stdout.trim().to_string() } else { format!("not reachable (exit {:?})", o.status) }

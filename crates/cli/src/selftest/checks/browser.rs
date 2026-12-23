@@ -20,7 +20,7 @@ pub fn scripts(ctx: &mut Ctx, names: &[&str]) -> Verdict {
         ev.insert(n.to_string(), serde_json::json!({"exit": out.status, "timed_out": out.timed_out, "output": out.tail(3000)}));
         match out.status {
             Some(0) => {}
-            Some(77) => skip.push(format!("{n} skipped itself: {}", out.stdout.lines().last().unwrap_or_default())),
+            Some(77) => skip.push(format!("{n} skipped itself: {}", out.last_line())),
             s => fail.push(format!("{n} exit {s:?}{}", if out.timed_out { " (timed out)" } else { "" })),
         }
     }
