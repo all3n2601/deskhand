@@ -266,6 +266,14 @@ impl deskhand_core::LiveSource for CompositeLive {
     fn serves(&self, app: &str) -> bool { !(self.bridge.get(app).is_some() || self.bridge.recently_detached(app)) && self.inner.serves(app) }
     fn tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> { self.inner.tree_view(app, menus) }
     fn probe(&self, app: &str) -> Result<(), ErrorCode> { self.inner.probe(app) }
+    fn can_act(&self, app: &str) -> bool { self.serves(app) && self.inner.can_act(app) }
+    /// `Composite::act` for an app the extension does not serve is the desktop backend's. A browser that attached between the
+    /// hub's decision and this call is the bridge's now, so the desktop backend must not act on its window: nothing is sent.
+    fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
+        if !self.serves(app) { return Err(ErrorCode::Unavailable); }
+        self.inner.act(app, action)
+    }
+    fn unavailable_detail(&self, app: &str) -> Option<String> { self.inner.unavailable_detail(app) }
 }
 
 /// Routes browser apps to the bridge when a browser is attached, everything else to `inner`.

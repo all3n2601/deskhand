@@ -29,8 +29,9 @@ fn take_unavailable_detail(app: &str) -> Option<String> {
         .map(|(_, d)| d)
 }
 
-/// What the hub may use without its lock (R5.5). `MacPlatform` keeps no state, and every call here goes through the
-/// accessibility API, which may be used from any thread, so a read made through this runs beside any other call.
+/// What the hub may use without its lock (R5.5, F5). `MacPlatform` keeps no state, and every call here goes through the
+/// accessibility API or an event posted to a process, which may be used from any thread, so a read or an action made through
+/// this runs beside any other call.
 #[cfg(target_os = "macos")]
 struct MacLive;
 
@@ -53,6 +54,13 @@ impl deskhand_core::LiveSource for MacLive {
             Ok(())
         }
     }
+
+    /// An action is the same stateless call `MacPlatform::act` makes: an accessibility write or an event posted to the app's own
+    /// process, so one app waiting on it (a hang) holds up no other app's call. The hub serialises actions on one app.
+    fn can_act(&self, _app: &str) -> bool { true }
+    fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { Platform::act(&MacPlatform, app, action) }
+    /// The note of a failed call is kept per thread, so it is taken on the thread that made the call (`HubActJob::fetch`).
+    fn unavailable_detail(&self, app: &str) -> Option<String> { take_unavailable_detail(app) }
 }
 
 // ---- wave4/ocr: text read from a window picture with Vision ----
@@ -3155,6 +3163,11 @@ impl Platform for MacPlatform {
 
     fn focus_end(&self) {
         if let Some(m) = focus_monitor::existing() { m.lock().end(std::time::Instant::now()); }
+    }
+
+    /// Each action has a window of its own, so an action that returns closes its own and not that of another one still in the app.
+    fn focus_end_for(&self, seq: u64) {
+        if let Some(m) = focus_monitor::existing() { m.lock().end_seq(seq, std::time::Instant::now()); }
     }
 
     fn focus_events(&self) -> Vec<FocusEvent> {

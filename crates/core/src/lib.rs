@@ -27,6 +27,7 @@ mod focus_monitor;
 mod hub;
 mod input;
 mod keys;
+mod lanes;
 #[cfg(test)]
 mod live_tests;
 pub mod menu;
@@ -42,6 +43,8 @@ mod refs;
 mod policy;
 mod risky;
 mod settle;
+#[cfg(test)]
+mod split_tests;
 pub mod sha256;
 pub mod resource;
 pub mod sites;
@@ -88,7 +91,8 @@ pub use delta::{diff, Gone, Moved, TreeDelta};
 pub use diag::{append_note, attach_visible_rows_notes, empty_tree_note, is_empty_or_near_empty, looks_like_chromium_app, EmptyTreeCause, DIALOG_SCOPED_NOTE, VISIBLE_ROWS_NOTE};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use condition::{Cmp, Condition, Spec, Verdict, View};
-pub use engine::{Activity, ActivityHook, BroughtForward, Engine, PointerKind, ReadTicket};
+pub use engine::{ActJob, ActRan, ActStart, Activity, ActivityHook, BroughtForward, Engine, PointerKind, ReadTicket};
+pub use lanes::{LaneGuard, Lanes};
 pub use enumcache::{CacheCounters, CacheStats};
 pub use error::ErrorCode;
 pub use events::{Event, EventKind, EventQueue, EventSink, Item, Subscription};
@@ -96,7 +100,7 @@ pub use fake::{FakeBus, FakeMenu, FakePlatform, FakeWindow};
 pub use fingerprint::{defaults_for as app_defaults, lesson as app_lesson, Fingerprints, Lesson, Traits as AppTraits, MAX_HINT_CHARS};
 pub use focus::{FocusCommand, FocusEvent, FocusWatch, GRACE as FOCUS_GRACE};
 pub use focus_monitor::{FocusMonitor, FrontSource, SAMPLE as FOCUS_SAMPLE};
-pub use hub::{Fetched, Hub, ReadAnswer, ReadJob, ReadMode, ReadStart, StepSink, StepWho, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
+pub use hub::{act_shared, ActBegun, Fetched, Hub, HubActJob, ReadAnswer, ReadJob, ReadMode, ReadStart, StepSink, StepWho, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
 pub use metrics::{CallCounter, Metrics};
 pub use observability::{action_tool_name, capability_tool_name, outcome_kind, ActionLatencySeries, LatencyHistogram, Telemetry, TelemetrySnapshot, LATENCY_BOUNDS_MS};
 pub use ocr::PixelRead;
@@ -122,7 +126,7 @@ pub use views::{Base, TreeRead, TreeReadWire, KEPT_VIEWS};
 pub use settle::{Recv, SettleConfig, SettleEnd, SettleReport, Settler, DEFAULT_CAP_MS, DEFAULT_QUIET_MS, EVENT_BUFFER, MAX_QUIET_MS};
 pub use tree::{child_id, long_role, short_role, Bounds, Fmt, one_line, parse_path, quote, quote_title, shown, snippet, token, Node, INTERACTIVE_ROLES, MAX_TITLE_CHARS};
 // ---- taint guard and shadow policy (wave 2) ----
-pub use fake_desktop::FakeDesktop;
+pub use fake_desktop::{CallHook, FakeDesktop, SharedDesktop};
 pub use shadow::{ShadowConfig, ShadowHit, ShadowReport, RULES as SHADOW_RULES};
 pub use taint::{classify as classify_taint, AppClass, AppNames, Cross, ReadEffect, Source, TaintConfig, TaintMode, TaintState, CLIPBOARD as TAINT_CLIPBOARD};
 // ---- end taint guard and shadow policy ----
@@ -352,6 +356,9 @@ pub trait Platform {
     /// what happened with `focus_events`. Defaults do nothing, so a backend that cannot is unaffected.
     fn focus_begin(&self, _app: &str, _seq: u64, _before: Option<&str>) {}
     fn focus_end(&self) {}
+    /// The action numbered `seq` returned. Actions on different apps can be in the platform together (F5), so a backend that keeps
+    /// a window per action closes this one's and no other's. Default: `focus_end`, which closes the latest.
+    fn focus_end_for(&self, _seq: u64) { self.focus_end() }
     fn focus_events(&self) -> Vec<FocusEvent> { vec![] }
     /// Whether to bring the previous app back after a steal (default: only report).
     fn set_focus_restore(&self, _on: bool) {}
@@ -426,6 +433,17 @@ pub trait LiveSource: Send + Sync {
     /// (the call timed out), and the action is refused without taking the lock. Any other answer, including other errors, lets the
     /// action go on to the engine, which judges it as always. Default: no probe.
     fn probe(&self, _app: &str) -> Result<(), ErrorCode> { Ok(()) }
+    /// Whether `act` below may be used for `app` (F5): the backend can make the platform call of an action from any thread while
+    /// other calls run, including actions on other apps. Default: no, and every action is made under the hub lock as before.
+    fn can_act(&self, _app: &str) -> bool { false }
+    /// The same answer as `Platform::act`, made without the hub lock. Only called for an app `can_act` said yes to, for an action
+    /// that is a plain `Platform::act` call (never a quit, a secret, or one that brings its app forward). The hub has taken this
+    /// app's lane, so no other action on `app` is in it, but actions on other apps and reads of this one are.
+    fn act(&self, _app: &str, _action: &Action) -> Result<Outcome, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// The same answer as `Platform::unavailable_detail`, asked right after a call of this handle that came back `unavailable`.
+    /// A backend that keeps the reason for the last failure per thread (macOS does) keeps it on the thread that made the call, so
+    /// the hub asks on that thread, at once, and carries what it says to wherever the answer is recorded. Default: none.
+    fn unavailable_detail(&self, _app: &str) -> Option<String> { None }
 }
 
 #[cfg(test)]

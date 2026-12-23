@@ -1,4 +1,4 @@
-use deskhand_core::{Action, Base, TreeReadWire, ElementId, ErrorCode, Event, EventKind, EventQueue, Hub, Platform, Policy, ReadAnswer, ReadMode, ReadStart, Subscription};
+use deskhand_core::{act_shared, Action, Base, LaneGuard, Outcome, TreeReadWire, ElementId, ErrorCode, Event, EventKind, EventQueue, Hub, Platform, Policy, ReadAnswer, ReadMode, ReadStart, Subscription};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -266,16 +266,31 @@ fn tree_mode(a: &TreeParams) -> (bool, ReadMode) {
 
 fn lock<P: Platform>(hub: &Mutex<Hub<P>>) -> std::sync::MutexGuard<'_, Hub<P>> { hub.lock().unwrap_or_else(|p| p.into_inner()) }
 
-/// `handle_line` for a hub shared behind a mutex (R5.5): the same answers, but a `tree` read on a backend that has a
-/// `LiveSource` waits for the platform *without* the hub lock, and an `act` on an app that does not answer a quick
-/// probe is refused before the lock is taken. One hung app therefore cannot hold up reads, actions or the stop key
-/// for the others. Every check, count, audit line and answer is the engine's own: only where the thread waits differs.
-/// What is still done under the lock for the whole call: every action, and every other method.
+/// `handle_line` for a hub shared behind a mutex (R5.5, F5): the same answers, but the thread no longer holds the lock while it
+/// waits for the platform. A `tree` read and, on a backend that has a `LiveSource`, the platform call of an `act` are made without
+/// the hub lock; an `act` on an app that does not answer a quick probe is refused before it. An action is cut into decide (under the
+/// lock), do (the platform call, no hub lock, in the app's own lane so two actions on one app never interleave) and record (under
+/// the lock). One hung app therefore cannot hold up reads, actions or the stop key for the others. Every check, count, audit line
+/// and answer is the engine's own: only where the thread waits differs.
+/// What is still done under the lock for the whole call: every other method, and the actions that bring an app forward, quit one,
+/// type a secret or activate (see `ActJob::can_unlock`).
 pub fn handle_line_shared<P: Platform>(hub: &Mutex<Hub<P>>, conn: &mut ConnState, line: &str) -> Option<String> {
     if let Some(reply) = outside_lock(hub, conn, line) {
         return Some(reply.to_string());
     }
+    let _turn = capability_lane(hub, conn, line); // taken before the lock, held across it: a write to an app waits for the action in it
     handle_line(&mut *lock(hub), conn, line)
+}
+
+/// A `capability` that is about an app takes that app's lane before the hub lock, so that it cannot run in the middle of an action
+/// on the same app that is waiting in the platform without the lock.
+fn capability_lane<P: Platform>(hub: &Mutex<Hub<P>>, conn: &ConnState, line: &str) -> Option<LaneGuard> {
+    let sid = conn.session.clone()?;
+    let v: Value = serde_json::from_str(line).ok()?;
+    if v.get("method").and_then(Value::as_str) != Some("capability") { return None; }
+    let req: deskhand_core::Capability = params(v.get("params").cloned()).ok()?;
+    let (lanes, key) = lock(hub).act_lane(&sid, req.app()?)?;
+    Some(lanes.acquire(&key))
 }
 
 /// The requests `handle_line_shared` can serve without holding the lock across the platform: `None` for any other
@@ -289,7 +304,7 @@ fn outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, conn: &ConnState, line: &str) 
     let p = obj.get("params").cloned();
     match obj.get("method").and_then(Value::as_str)? {
         "tree" => tree_outside_lock(hub, &sid, conn.peer_pid, id, p),
-        "act" => act_probe_outside_lock(hub, &sid, id, p),
+        "act" => act_probe_outside_lock(hub, &sid, id.clone(), p.clone()).or_else(|| act_outside_lock(hub, &sid, conn.peer_pid, id, p)),
         _ => None,
     }
 }
@@ -333,6 +348,34 @@ fn act_probe_outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, sid: &str, id: Value
     let code = h.refuse_unresponsive(sid, &app, &action);
     let detail = h.take_detail();
     Some(app_err_detail(id, code, detail, None))
+}
+
+fn act_reply<P: Platform>(hub: &mut Hub<P>, id: Value, r: Result<Outcome, ErrorCode>) -> Value {
+    match r {
+        Ok(o) => ok(id, serde_json::to_value(o).unwrap_or(Value::Null)),
+        Err(c) => { let detail = hub.take_detail(); app_err_detail(id, c, detail, hub.take_approval_notice()) }
+    }
+}
+
+/// An `act` on a backend that can make the platform call of an action without the hub lock (F5): `act_shared`, which decides under
+/// the lock, waits for the app's turn first (without it), makes the call without it and records under it again. `None` where the plain
+/// path must serve it: a backend or an app without that, a request that does not parse, or a session that does not exist.
+fn act_outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, sid: &str, peer_pid: Option<u32>, id: Value, p: Option<Value>) -> Option<Value> {
+    let a: ActParams = params(p).ok()?;
+    let ActParams { app, action, approval_id } = a;
+    let action = Action::try_from(action).ok()?;
+    lock(hub).act_lane(sid, &app)?;
+    Some(act_shared(
+        hub, sid, &app, &action,
+        |h| {
+            h.note_session_peer(sid, peer_pid); // zoom and quit_app: as `session_method` does first
+            h.set_approval_id(approval_id); // for this call only (r4.2 approvals)
+        },
+        |h, r| {
+            h.set_approval_id(None);
+            act_reply(h, id, r)
+        },
+    ))
 }
 
 /// Handle one request line. Returns the response line, or `None` for a

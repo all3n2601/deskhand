@@ -101,6 +101,11 @@ pub struct Metrics {
     pub unlocked_reads: u64,
     /// Actions refused because the app did not answer a quick probe, before the hub lock was taken (nothing was sent).
     pub hung_app_refusals: u64,
+    // ---- F5: actions whose platform call is made without the hub lock ----
+    /// Actions whose platform call was made without the hub lock, so a hung app could not hold it.
+    pub unlocked_actions: u64,
+    /// Actions that had to wait for an earlier action on the same app to end before they started (one app takes one action at a time).
+    pub lane_waits: u64,
     // ---- r0.5: accessibility / platform call counters ----
     /// Accessibility / platform calls made during tree reads (AX on macOS, D-Bus / AT-SPI on Linux,
     /// UI Automation on Windows, or `Platform::tree` / `Platform::tree_view` boundary calls for backends
@@ -135,6 +140,15 @@ mod tests {
         for (k, v) in [("window_cache_hits", 5), ("window_cache_misses", 2), ("unlocked_reads", 4), ("hung_app_refusals", 1)] {
             assert_eq!(now[k], v, "{k}");
         }
+    }
+
+    /// F5 added two more, the same way: a payload from before has neither (read as 0), and a payload from now names them as documented.
+    #[test]
+    fn the_f5_counters_are_additive_and_named_as_documented() {
+        let before: Metrics = serde_json::from_str(r#"{"reads":3,"unlocked_reads":2}"#).unwrap();
+        assert_eq!((before.unlocked_actions, before.lane_waits), (0, 0));
+        let now = serde_json::to_value(Metrics { unlocked_actions: 7, lane_waits: 2, ..Metrics::default() }).unwrap();
+        assert_eq!((now["unlocked_actions"].as_u64(), now["lane_waits"].as_u64()), (Some(7), Some(2)));
     }
 
     /// R0.5 adds `platform_calls`: additive on the wire (absent payloads decode as 0, serialized payloads carry it).
