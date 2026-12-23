@@ -62,7 +62,15 @@ impl<P: Platform> Backend for Local<P> {
                 let _ = tx.send(e);
             }
         });
-        let _guard = self.0.platform.subscribe(app, sink)?;
+        let _guard = match self.0.platform.subscribe(app, sink) {
+            Ok(g) => g,
+            Err(e) => {
+                if e == ErrorCode::Unavailable && self.0.peek_detail().is_none() {
+                    if let Some(d) = self.0.platform.unavailable_detail(app) { self.0.set_detail(d); }
+                }
+                return Err(e);
+            }
+        };
         self.0.note_events_read(app); // events carry values: a watch is a read (taint guard)
         let deadline = Instant::now() + window;
         let mut out = vec![];

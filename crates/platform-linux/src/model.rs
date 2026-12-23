@@ -1,6 +1,6 @@
 //! Walking and acting on an accessibility tree, written against the `A11y` trait so it can be tested
 //! with an in-memory tree and run for real over D-Bus (`bus.rs`).
-use crate::input::{desktop_alias, desktop_id, entry_names, EntryInfo, Session};
+use crate::input::{desktop_alias, desktop_id, entry_names, session_refusal_detail, EntryInfo, Session};
 use crate::roles::{ax_role, has_state, STATE_ACTIVE, STATE_CHECKED, STATE_EDITABLE, STATE_MULTI_LINE, STATE_SHOWING};
 use deskhand_core::{
     child_id, clip_for_children, off_screen, parse_path, snippet, Action, Bounds, Check, ElementId, ErrorCode, Event, EventKind,
@@ -120,7 +120,12 @@ pub trait A11y: Send + Sync {
     fn launch_entry(&self, _id: &str) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
     /// The desktop entry with this id (without `.desktop`), if one is installed: what it is called and what
     /// it runs. A launch starts what the entry runs, whatever its id says.
+    /// Entry's `Name=` and `Exec=` without opening a shell.
     fn entry_info(&self, _id: &str) -> Option<EntryInfo> { None }
+    /// Why a call failed `unavailable` (AT-SPI bus down, D-Bus timeout). Default: none.
+    fn unavailable_detail(&self, _app: &str) -> Option<String> { None }
+    /// Why an empty or near-empty tree happened (AT-SPI disabled, Electron/Chromium). Default: none.
+    fn empty_tree_cause(&self, _app: &str) -> Option<deskhand_core::EmptyTreeCause> { None }
     /// Wait; a mock does not.
     fn sleep(&self, d: Duration) { std::thread::sleep(d) }
 }
@@ -139,16 +144,26 @@ pub struct AtspiPlatform<B: A11y> {
     pub a11y: Arc<B>,
     /// What the event translators' id caches count into (`Platform::cache_stats`, R5.5).
     cache_counters: Arc<deskhand_core::CacheCounters>,
+    /// AT-SPI / D-Bus calls made during tree reads (`Platform::platform_calls`, R0.5).
+    calls: Arc<deskhand_core::CallCounter>,
 }
 
 
 impl<B: A11y> AtspiPlatform<B> {
-    pub fn new(a11y: B) -> Self { Self { a11y: Arc::new(a11y), cache_counters: deskhand_core::CacheCounters::new() } }
+    pub fn new(a11y: B) -> Self { Self { a11y: Arc::new(a11y), cache_counters: deskhand_core::CacheCounters::new(), calls: deskhand_core::CallCounter::new() } }
+
+    fn find_app_root(&self, app: &str, count: bool) -> Result<El, ErrorCode> {
+        if count { self.calls.inc(); }
+        self.a11y.applications()?.into_iter().find(|el| {
+            if count { self.calls.inc(); }
+            self.a11y.name(el).as_deref() == Some(app)
+        }).ok_or(ErrorCode::NotFound)
+    }
 
     /// The application named exactly `app`. Names are compared as plain strings, so the name the
     /// policy checked is the name that gets resolved.
     pub(crate) fn app_root(&self, app: &str) -> Result<El, ErrorCode> {
-        self.a11y.applications()?.into_iter().find(|el| self.a11y.name(el).as_deref() == Some(app)).ok_or(ErrorCode::NotFound)
+        self.find_app_root(app, false)
     }
 
     /// The desktop entry an app name is the id of, if there is one (a running app's name rarely is).
@@ -173,8 +188,9 @@ impl<B: A11y> AtspiPlatform<B> {
     /// scrolled out of a scroll area, is not read at all: it costs no node budget, and its parent
     /// counts it in `collapsed`.
     fn read(&self, app: &str, prune: bool) -> Result<Node, ErrorCode> {
-        let root = self.app_root(app)?;
+        let root = self.find_app_root(app, true)?;
         let mut budget = MAX_NODES;
+        self.calls.inc();
         let cache = self
             .a11y
             .cache_items(&root)
@@ -208,7 +224,12 @@ impl<B: A11y> AtspiPlatform<B> {
         let cached = cache.and_then(|c| c.by_el.get(el));
         let (states, role_name) = match cached {
             Some(it) => (it.states.clone(), it.role_name.clone()),
-            None => (self.a11y.states(el), self.a11y.role_name(el).unwrap_or_default()),
+            None => {
+                self.calls.inc();
+                let s = self.a11y.states(el);
+                self.calls.inc();
+                (s, self.a11y.role_name(el).unwrap_or_default())
+            }
         };
         // Anything not on screen (closed menus, hidden panes) is out of the agent's view. Some
         // toolkits report no state at all; then we cannot tell, and keep the element.
@@ -218,7 +239,10 @@ impl<B: A11y> AtspiPlatform<B> {
         let bounds = match cached {
             Some(it) if it.bounds.is_some() => it.bounds.filter(Bounds::has_area),
             Some(it) if !it.interfaces.is_empty() && !it.interfaces.iter().any(|i| i == "Component") => None,
-            _ => self.a11y.bounds(el),
+            _ => {
+                self.calls.inc();
+                self.a11y.bounds(el)
+            }
         };
         // the windows themselves are never skipped; below them, what is outside the visible area is
         if depth > 1 && clip.is_some_and(|c| off_screen(bounds, c)) {
@@ -232,6 +256,7 @@ impl<B: A11y> AtspiPlatform<B> {
         let ifaces: &[String] = match cached {
             Some(it) => &it.interfaces,
             None if matches!(role, "AXTextField" | "AXTextArea") => {
+                self.calls.inc();
                 owned_ifaces = self.a11y.interfaces(el);
                 &owned_ifaces
             }
@@ -241,23 +266,32 @@ impl<B: A11y> AtspiPlatform<B> {
         node.bounds = bounds;
         node.title = match cached {
             Some(it) => it.name.clone(),
-            None => self.a11y.name(el).unwrap_or_default(),
+            None => {
+                self.calls.inc();
+                self.a11y.name(el).unwrap_or_default()
+            }
         };
         node.value = match role_name.as_str() {
             "check box" | "radio button" | "toggle button" | "check menu item" | "radio menu item" => {
                 Some(has_state(&states, STATE_CHECKED).to_string())
             }
-            _ => readable_text(&*self.a11y, el, &role_name, role, ifaces),
+            _ => readable_text(&*self.a11y, el, &role_name, role, ifaces, Some(&self.calls)),
         };
         if depth >= MAX_DEPTH {
             node.collapsed = match cache.and_then(|c| c.child_count_if_trusted(el)) {
                 Some(n) => n,
-                None => self.a11y.children(el).unwrap_or_default().len(), // at least this many: what is below was not read
+                None => {
+                    self.calls.inc();
+                    self.a11y.children(el).unwrap_or_default().len() // at least this many: what is below was not read
+                }
             };
         } else {
             let kids = match cache.and_then(|c| c.children_if_trusted(el)) {
                 Some(k) => k,
-                None => self.a11y.children(el).unwrap_or_default(),
+                None => {
+                    self.calls.inc();
+                    self.a11y.children(el).unwrap_or_default()
+                }
             };
             for (i, c) in kids.iter().enumerate() {
                 if *budget == 0 {
@@ -351,11 +385,12 @@ fn visible(role_name: &str, states: &[u32]) -> bool {
 
 /// The text of an element the tree would show the text of: a text field or area that implements
 /// `Text`, and never a password. One rule for the tree and for events.
-fn readable_text<B: A11y>(a11y: &B, el: &El, role_name: &str, role: &str, ifaces: &[String]) -> Option<String> {
+fn readable_text<B: A11y>(a11y: &B, el: &El, role_name: &str, role: &str, ifaces: &[String], calls: Option<&deskhand_core::CallCounter>) -> Option<String> {
     let texty = matches!(role, "AXTextField" | "AXTextArea") && ifaces.iter().any(|i| i == "Text");
     if !texty || role_name == "password text" {
         return None;
     }
+    if let Some(c) = calls { c.inc(); }
     a11y.text(el)
 }
 
@@ -465,7 +500,7 @@ fn translate<B: A11y>(a11y: &B, root: &El, app: &str, raw: &RawEvent, ids: &mut 
     }
     if kind == EventKind::ValueChanged {
         let ifaces = a11y.interfaces(&raw.source);
-        if let Some(text) = readable_text(a11y, &raw.source, &role_name, role, &ifaces) {
+        if let Some(text) = readable_text(a11y, &raw.source, &role_name, role, &ifaces, None) {
             e = e.with_value(snippet(&text, 200));
         }
     }
@@ -528,7 +563,9 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
     }
 
     /// Every key chord needs its app in front, as on Windows: the focused window gets what XTEST sends.
+    /// On Wayland (or with no display session) keys are unsupported anyway, so no foreground is needed.
     fn foreground(&self, app: &str, action: &Action) -> Foreground {
+        if self.a11y.session() != Session::X11 { return Foreground::NotNeeded; }
         match action {
             Action::Key(spec) if deskhand_core::parse_chord(spec).is_some_and(|c| !deskhand_core::is_system_chord(&c)) => match self.frontmost() {
                 Some(f) if f == app => Foreground::InFront,
@@ -537,6 +574,10 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
             },
             _ => Foreground::NotNeeded,
         }
+    }
+
+    fn unsupported_detail(&self, action: &Action) -> Option<String> {
+        session_refusal_detail(self.a11y.session(), action)
     }
 
     /// Every name a person sees for an app, so a deny written for any of them stops it: for a desktop entry its
@@ -604,6 +645,7 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
     }
 
     fn cache_stats(&self) -> deskhand_core::CacheStats { self.cache_counters.stats() }
+    fn platform_calls(&self) -> Option<u64> { Some(self.calls.count()) }
 
     fn diagnostics(&self) -> Vec<Check> {
         let mut d = self.a11y.diagnostics();
@@ -617,6 +659,27 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
             ),
         });
         d
+    }
+
+    fn unavailable_detail(&self, app: &str) -> Option<String> { self.a11y.unavailable_detail(app) }
+
+    fn empty_tree_cause(&self, app: &str) -> Option<deskhand_core::EmptyTreeCause> {
+        if let Some(c) = self.a11y.empty_tree_cause(app) {
+            return Some(c);
+        }
+        if deskhand_core::looks_like_chromium_app(app) {
+            return Some(deskhand_core::EmptyTreeCause::ElectronOptIn);
+        }
+        if let Ok(root) = self.app_root(app) {
+            let kids = self.a11y.children(&root).unwrap_or_default();
+            let wins: Vec<_> = kids.into_iter().filter(|k| {
+                matches!(self.a11y.role_name(k).as_deref(), Some("frame" | "window" | "dialog" | "alert"))
+            }).collect();
+            if !wins.is_empty() && wins.iter().all(|w| !has_state(&self.a11y.states(w), STATE_SHOWING)) {
+                return Some(deskhand_core::EmptyTreeCause::WindowMinimized);
+            }
+        }
+        None
     }
 }
 
@@ -1401,6 +1464,8 @@ mod tests {
 
         assert!(big_calls <= 10, "expected <= 10 bus calls for 300 elements, got {big_calls}");
         assert_eq!(small_calls, big_calls, "call count must not grow with node count");
+        assert_eq!(big.platform_calls(), Some(big_calls as u64), "Platform::platform_calls reflects bus calls");
+        assert_eq!(small.platform_calls(), Some(small_calls as u64));
         assert!(big_tree.count() > 250);
         assert!(big_tree.find("AXTextField", Some("pw1")).unwrap().value.is_none());
         assert!(small_tree.find("AXTextField", Some("pw1")).unwrap().value.is_none());
