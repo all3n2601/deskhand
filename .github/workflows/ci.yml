@@ -223,6 +223,17 @@ jobs:
             77) echo "::error::run.mjs SKIPPED (exit 77), but this job provides Node 22 and Chrome: treated as a failure"; exit 1 ;;
             *) echo "::error::run.mjs FAILED (exit $code)"; exit "$code" ;;
           esac
+      - name: Open shadow roots and selector waits in a real headless Chrome
+        run: |
+          set +e
+          node extension/test/shadow.mjs
+          code=$?
+          set -e
+          case "$code" in
+            0) echo "shadow.mjs: PASSED in $DESKHAND_CHROMIUM" ;;
+            77) echo "::error::shadow.mjs SKIPPED (exit 77), but this job provides Node 22 and Chrome: treated as a failure"; exit 1 ;;
+            *) echo "::error::shadow.mjs FAILED (exit $code)"; exit "$code" ;;
+          esac
       - name: Not run here
         run: |
           echo "extension/test/firefox.mjs: NOT RUN in CI. It needs a Firefox-family browser, the macOS native-messaging host directory and a built daemon (see its header); run it by hand."

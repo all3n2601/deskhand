@@ -1144,7 +1144,7 @@ async function onCommand(msg, from = port) {
       const r = await unlessDialog(msg.tab, () => inPage(msg.tab, msg));
       return reply(id, r.err ? { err: r.err } : { ok: r.ok });
     }
-    if (["snapshot", "text", "form", "frames", "at", "click", "append", "set", "hover", "key", "key_probe", "type", "focus", "scroll"].includes(cmd)) {
+    if (["snapshot", "text", "form", "frames", "at", "wait_selector", "click", "append", "set", "hover", "key", "key_probe", "type", "focus", "scroll"].includes(cmd)) {
       const r = await unlessDialog(msg.tab, () => inPage(msg.tab, msg));
       return reply(id, r.err ? { err: r.err } : { ok: r.ok });
     }

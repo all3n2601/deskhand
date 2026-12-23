@@ -4,7 +4,7 @@ use crate::forms;
 use crate::pagetext;
 use deskhand_core::{
     parse_chord, parse_path, quote, quote_title, risky_label, snippet, Action, BrowserOp, CapResult, Capability, Check, Chord, CredentialField, CredentialOutcome, DialogInfo, ElementId, ErrorCode, EventSink, Image,
-    Key, Mods, Named, Node, Outcome, PageErrorEntry, PickerPage, Platform, Pointer, Spot, Subscription, TabInfo, TabOwner, Verb,
+    Key, Mods, Named, Node, Outcome, PageErrorEntry, PickerPage, Platform, Pointer, SelectorState, Spot, Subscription, TabInfo, TabOwner, Verb,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -882,7 +882,30 @@ fn browser_op(conn: &Conn, session: &str, op: &BrowserOp) -> Result<CapResult, E
         BrowserOp::CredentialsStatus { ticket } => credentials_status(conn, session, ticket),
         BrowserOp::CredentialsCancel { ticket } => credentials_cancel(conn, session, ticket),
         BrowserOp::Dropdown { id, wait_ms, done, pin } => dropdown(conn, session, id, *wait_ms, *done, pin.as_deref()),
+        BrowserOp::WaitSelector { selector, wait_ms } => wait_selector(conn, session, selector, *wait_ms),
     }
+}
+
+/// The longest CSS selector `wait_for_selector` takes, in characters.
+const MAX_SELECTOR: usize = 2000;
+/// The longest the page agent waits in one call (it says so too); a longer wait is made of calls.
+const MAX_WAIT_SLICE_MS: u32 = 3000;
+
+/// How many elements the page of the working tab shows that match a CSS selector (the page and its open shadow roots), and how many do not
+/// show (see `BrowserOp::WaitSelector`), waiting up to `wait_ms` for one to show. Counts only: nothing of the page comes back. Like
+/// `form_snapshot` the tab is judged before (the agent's own, at an address the policy allows) and the extension checks the address as it
+/// looks; the address is judged once more afterwards, because the wait is long enough for a page to move, and what a forbidden page showed
+/// (even a count) is never handed on. The answer travels as JSON in `CapResult::Text` (a `SelectorState`).
+fn wait_selector(conn: &Conn, session: &str, selector: &str, wait_ms: u32) -> Result<CapResult, ErrorCode> {
+    if selector.is_empty() || selector.chars().count() > MAX_SELECTOR { return Err(ErrorCode::InvalidInput); }
+    let t = working_tab(conn, session)?;
+    let r = conn.call(json!({"cmd": "wait_selector", "tab": t.tab, "selector": selector, "wait_ms": wait_ms.min(MAX_WAIT_SLICE_MS), "expect_url": t.url}))?;
+    let now = conn.fetch_tabs()?;
+    if !now.iter().find(|x| x.tab == t.tab).is_some_and(|x| conn.sites().allows_url(&x.url)) { return Err(ErrorCode::PolicyBlocked); }
+    let n = |k: &str| r.get(k).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+    let (Some(visible), Some(hidden)) = (n("visible"), n("hidden")) else { return Err(ErrorCode::Unavailable) };
+    let state = SelectorState { visible, hidden, waited_ms: n("waited_ms").unwrap_or(0).min(MAX_WAIT_SLICE_MS + 1000) };
+    Ok(CapResult::Text { text: serde_json::to_string(&state).map_err(|_| ErrorCode::Unavailable)? })
 }
 
 /// A dropdown the page built, read for `browser_select_option` (see `BrowserOp::Dropdown`): what it is, what it shows, and the options

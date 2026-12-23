@@ -73,6 +73,10 @@ struct Browser {
     form_reply: Mutex<Option<Value>>,
     /// What a `frames` answers instead of the default two frames (fields of the answer; `url` defaults to the tab's).
     frames_reply: Mutex<Option<Value>>,
+    /// Move the working tab here the moment a `wait_selector` has answered.
+    move_after_wait: Mutex<Option<String>>,
+    /// What a `wait_selector` answers instead of one visible match and none hidden (fields of the answer).
+    wait_reply: Mutex<Option<Value>>,
     /// What `page_state` answers (None: the browser has no debugger API, so "unsupported").
     state_reply: Mutex<Option<Value>>,
     /// What `key_probe` says the focused control is (fields of the answer).
@@ -217,6 +221,16 @@ impl Browser {
                     {"id": "2", "supported": true, "title": "Payment", "origin": "https://a.test", "path": "(srcdoc)"},
                     {"supported": false, "reason": "another origin or an opaque one: not entered", "title": "Ad", "origin": "https://ads.test", "path": "/x"}]});
                 if let Some(over) = self.frames_reply.lock().unwrap().clone() { for (k, x) in over.as_object().unwrap() { ok[k] = x.clone(); } }
+                json!({"id": id, "ok": ok})
+            }
+            "wait_selector" if self.set_err.lock().unwrap().is_some() => err(&self.set_err.lock().unwrap().clone().unwrap()),
+            "wait_selector" => {
+                let mut tabs = self.tabs.lock().unwrap();
+                let Some(t) = tabs.iter_mut().find(|t| t.id == tab) else { return err("not_found") };
+                if v["expect_url"].as_str().is_some_and(|u| u != t.url) { return err("not_found"); }
+                let mut ok = json!({"visible": 1, "hidden": 0, "waited_ms": 0});
+                if let Some(over) = self.wait_reply.lock().unwrap().clone() { for (k, x) in over.as_object().unwrap() { ok[k] = x.clone(); } }
+                if let Some(to) = self.move_after_wait.lock().unwrap().take() { t.url = to; }
                 json!({"id": id, "ok": ok})
             }
             "set" if self.set_err.lock().unwrap().is_some() => err(&self.set_err.lock().unwrap().clone().unwrap()),
@@ -1794,6 +1808,65 @@ fn enter_is_refused_where_what_it_would_do_cannot_be_named() {
         assert_eq!(act(&s.p, Action::Key(key.into())).unwrap_err(), ErrorCode::Unsupported, "{key}");
     }
     assert_eq!(s.br.cmds("trusted_key").len(), before, "nothing was sent");
+}
+
+// ---------------------------------------------------------------- waiting for a selector
+
+fn waited(s: &Setup, selector: &str, wait_ms: u32) -> Result<deskhand_core::SelectorState, ErrorCode> {
+    match cap(&s.p, BrowserOp::WaitSelector { selector: selector.into(), wait_ms })? {
+        CapResult::Text { text } => Ok(serde_json::from_str(&text).expect("a SelectorState")),
+        other => panic!("not a selector state: {other:?}"),
+    }
+}
+
+#[test]
+fn a_selector_wait_asks_the_page_of_the_working_tab_and_hands_back_counts_only() {
+    let s = setup("wait", allow(&["a.test", "agent.test"]));
+    let t = tab_of(open(&s.p, "https://agent.test/"));
+    *s.br.wait_reply.lock().unwrap() = Some(json!({"visible": 2, "hidden": 3, "waited_ms": 120, "text": "Account 4242 4242 4242 4242"}));
+    let got = waited(&s, "#pay-button", 2500).unwrap();
+    assert_eq!((got.visible, got.hidden, got.waited_ms), (2, 3, 120));
+    let sent = &s.br.cmds("wait_selector")[0];
+    assert_eq!((sent["tab"].as_i64(), sent["selector"].as_str(), sent["wait_ms"].as_u64(), sent["expect_url"].as_str()), (Some(t.id), Some("#pay-button"), Some(2500), Some("https://agent.test/")));
+    let CapResult::Text { text } = cap(&s.p, BrowserOp::WaitSelector { selector: "x".into(), wait_ms: 0 }).unwrap() else { panic!() };
+    assert!(!text.contains("4242"), "nothing of the page but the counts comes back: {text}");
+    // one slice at most, whatever is asked
+    waited(&s, "#a", 600_000).unwrap();
+    assert_eq!(s.br.cmds("wait_selector").last().unwrap()["wait_ms"], 3000);
+}
+
+#[test]
+fn a_selector_wait_refuses_a_bad_selector_a_forbidden_page_and_a_page_that_moved_while_it_waited() {
+    let s = setup("wait-refuse", allow(&["a.test", "agent.test"]));
+    let t = tab_of(open(&s.p, "https://agent.test/"));
+    for bad in ["".to_string(), "x".repeat(2001)] {
+        assert_eq!(waited(&s, &bad, 100).unwrap_err(), ErrorCode::InvalidInput);
+    }
+    assert!(s.br.cmds("wait_selector").is_empty(), "nothing was asked of the page");
+    // the page says it is not CSS
+    *s.br.set_err.lock().unwrap() = Some("invalid_input".into());
+    assert_eq!(waited(&s, "div[", 100).unwrap_err(), ErrorCode::InvalidInput);
+    *s.br.set_err.lock().unwrap() = Some("unsupported".into());
+    assert_eq!(waited(&s, "div", 100).unwrap_err(), ErrorCode::Unsupported, "a page nothing can be injected into says so");
+    *s.br.set_err.lock().unwrap() = None;
+    // an answer that is not counts is no answer
+    *s.br.wait_reply.lock().unwrap() = Some(json!({"visible": "many"}));
+    assert_eq!(waited(&s, "div", 100).unwrap_err(), ErrorCode::Unavailable);
+    *s.br.wait_reply.lock().unwrap() = None;
+    // a forbidden page is not asked at all
+    s.br.tabs.lock().unwrap().iter_mut().find(|x| x.id == t.id).unwrap().url = "https://bank.test/".into();
+    let before = s.br.cmds("wait_selector").len();
+    assert_eq!(waited(&s, "div", 100).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert_eq!(s.br.cmds("wait_selector").len(), before);
+}
+
+#[test]
+fn what_a_page_that_moved_to_a_forbidden_site_while_the_wait_ran_counted_is_thrown_away() {
+    let s = setup("wait-moved", allow(&["a.test", "agent.test"]));
+    tab_of(open(&s.p, "https://agent.test/"));
+    // the fake moves the tab as it answers: the address is judged again after the wait
+    *s.br.move_after_wait.lock().unwrap() = Some("https://bank.test/".into());
+    assert_eq!(waited(&s, "div", 100).unwrap_err(), ErrorCode::PolicyBlocked, "no count from a page the policy forbids");
 }
 
 // ---------------------------------------------------------------- the page's frames

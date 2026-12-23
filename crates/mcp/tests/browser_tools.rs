@@ -7,7 +7,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 #[derive(Default)]
-struct Seen { actions: Vec<Action>, ops: Vec<BrowserOp>, stop: bool, cred_outcome: Option<deskhand_core::CredentialOutcome>, cred_ids: Vec<String>, cred_pending: u32, cred_status_fails: Option<ErrorCode>, cred_flaky: u32 }
+struct Seen { actions: Vec<Action>, ops: Vec<BrowserOp>, stop: bool, cred_outcome: Option<deskhand_core::CredentialOutcome>, cred_ids: Vec<String>, cred_pending: u32, cred_status_fails: Option<ErrorCode>, cred_flaky: u32,
+    /// What the next `WaitSelector` looks answer: (visible, hidden), or a refusal; once empty, one visible match.
+    waits: std::collections::VecDeque<Result<(u32, u32), ErrorCode>> }
 
 /// A browser that records what it is asked and answers with a script.
 struct Scripted { seen: Rc<RefCell<Seen>>, fail: Option<ErrorCode>, focus_fails: bool }
@@ -86,6 +88,10 @@ impl Platform for Scripted {
                 deskhand_core::FrameInfo { id: None, title: "Ad".into(), origin: "https://ads.test".into(), path: "/x".into(), supported: false, reason: Some("another origin or an opaque one: not entered".into()), challenge: None },
                 deskhand_core::FrameInfo { id: None, title: String::new(), origin: String::new(), path: String::new(), supported: false, reason: Some("sandboxed frame".into()), challenge: None },
             ] },
+            BrowserOp::WaitSelector { .. } => match self.seen.borrow_mut().waits.pop_front().unwrap_or(Ok((1, 0))) {
+                Ok((visible, hidden)) => CapResult::Text { text: serde_json::to_string(&deskhand_core::SelectorState { visible, hidden, waited_ms: 0 }).unwrap() },
+                Err(c) => return Err(c),
+            },
             // an extension from before R6.7: a select is chosen as before (custom_select.rs tests the dropdowns)
             BrowserOp::Dropdown { .. } => return Err(ErrorCode::Unsupported),
             BrowserOp::Screenshot { .. } => CapResult::Image(Image { width_px: 640, height_px: 480, origin_x: 0.0, origin_y: 0.0, width_pt: 640.0, height_pt: 480.0, scale: 1.0, title: "Page \"title\"".into(), png_b64: "iVBORw0KGgo=".into() }),
@@ -816,4 +822,152 @@ fn browser_form_snapshot_and_frames_surface_challenges_with_human_handoff_guidan
     let line = read.text.lines().find(|l| l.starts_with("- Cloudflare Turnstile")).expect("the challenge line");
     assert!(line.contains("node e") && !line.contains("node 0.1"), "{line}");
     assert!(read.text.find("challenges:").unwrap() < read.text.find("# Apply").unwrap(), "{}", read.text);
+}
+
+// ---------------------------------------------------------------- wait_for_selector (R6.3)
+
+fn waits(seen: &Rc<RefCell<Seen>>) -> usize { seen.borrow().ops.iter().filter(|o| matches!(o, BrowserOp::WaitSelector { .. })).count() }
+fn scripted(seen: &Rc<RefCell<Seen>>, looks: Vec<Result<(u32, u32), ErrorCode>>) { seen.borrow_mut().waits = looks.into(); }
+
+#[test]
+fn without_a_wait_nothing_is_asked_of_the_page_and_nothing_in_the_answer_changes() {
+    let (mut b, seen) = backend();
+    let plain = tool(&mut b, "press", json!({"app": "Chrome", "id": "0.2"}));
+    assert!(!plain.is_error && !plain.text.contains("readiness"), "{}", plain.text);
+    let plain = tool(&mut b, "browser_navigate", json!({"app": "Chrome", "url": "https://a.test/"}));
+    assert!(!plain.text.contains("readiness"), "{}", plain.text);
+    tool(&mut b, "read_tree", json!({"app": "Chrome"}));
+    tool(&mut b, "browser_form_snapshot", json!({"app": "Chrome"}));
+    assert_eq!(waits(&seen), 0);
+}
+
+#[test]
+fn press_with_a_wait_says_met_after_the_action_and_before_the_state() {
+    let (mut b, seen) = backend();
+    scripted(&seen, vec![Ok((0, 1)), Ok((2, 0))]);
+    let r = tool(&mut b, "press", json!({"app": "Chrome", "id": "0.2", "return_state": true, "wait_for_selector": "#pay", "wait_timeout_ms": 3000}));
+    assert!(!r.is_error, "{}", r.text);
+    let (line, state) = (r.text.find("readiness: met").expect(&r.text), r.text.find("AXWebArea").or_else(|| r.text.find("WebArea")).expect(&r.text));
+    assert!(line < state, "the readiness comes before the state it makes ready: {}", r.text);
+    assert!(r.text.contains("\"#pay\" matches 2 visible elements"), "{}", r.text);
+    assert_eq!(waits(&seen), 2, "looked, saw nothing visible, looked again");
+    let a = seen.borrow().actions.clone();
+    assert_eq!(a.len(), 1, "the press was done once: {a:?}");
+    // the page agent is asked for the selector, in slices
+    let ops = seen.borrow().ops.clone();
+    assert!(matches!(&ops[0], BrowserOp::WaitSelector { selector, wait_ms } if selector == "#pay" && *wait_ms <= 3000));
+}
+
+#[test]
+fn a_timeout_is_said_with_what_was_last_seen_and_does_not_fail_or_undo_the_action() {
+    let (mut b, seen) = backend();
+    scripted(&seen, vec![Ok((0, 2)); 50]);
+    let t = std::time::Instant::now();
+    let r = tool(&mut b, "press", json!({"app": "Chrome", "id": "0.2", "return_state": true, "wait_for_selector": "#never", "wait_timeout_ms": 300}));
+    assert!(!r.is_error, "the action itself worked: {}", r.text);
+    assert!(r.text.contains("readiness: TIMEOUT after") && r.text.contains("matches 0 visible elements and 2 hidden ones"), "{}", r.text);
+    assert!(r.text.contains("not undone") && r.text.contains("not frames, not closed shadow roots"), "{}", r.text);
+    assert!(r.text.contains("WebArea") || r.text.contains("Plan"), "the state is still returned: {}", r.text);
+    assert!(t.elapsed() < std::time::Duration::from_secs(3), "bounded by wait_timeout_ms");
+    assert_eq!(seen.borrow().actions.len(), 1, "never repeated");
+}
+
+#[test]
+fn a_wait_that_cannot_be_kept_is_refused_before_the_action() {
+    let (mut b, seen) = backend();
+    for bad in [json!({"wait_for_selector": ""}), json!({"wait_timeout_ms": 100}), json!({"wait_for_selector": "#a", "wait_timeout_ms": 9000}), json!({"wait_for_selector": 5})] {
+        let mut args = json!({"app": "Chrome", "id": "0.2"});
+        for (k, v) in bad.as_object().unwrap() { args[k] = v.clone(); }
+        let r = tool(&mut b, "press", args);
+        assert!(r.is_error && r.text.contains("invalid_input") && r.text.contains("Nothing was done"), "{bad}: {}", r.text);
+    }
+    assert!(seen.borrow().actions.is_empty() && waits(&seen) == 0);
+}
+
+#[test]
+fn a_selector_that_is_not_css_is_said_so_and_the_action_stays_done() {
+    let (mut b, seen) = backend();
+    scripted(&seen, vec![Err(ErrorCode::InvalidInput)]);
+    let r = tool(&mut b, "press", json!({"app": "Chrome", "id": "0.2", "wait_for_selector": "div["}));
+    assert!(!r.is_error && r.text.contains("readiness: not checked: that is not a valid CSS selector"), "{}", r.text);
+    assert_eq!(seen.borrow().actions.len(), 1);
+    // a read has nothing done to keep: it is refused whole
+    scripted(&seen, vec![Err(ErrorCode::InvalidInput)]);
+    let r = tool(&mut b, "read_tree", json!({"app": "Chrome", "wait_for_selector": "div["}));
+    assert!(r.is_error && r.text.contains("not a valid CSS selector"), "{}", r.text);
+}
+
+#[test]
+fn a_page_that_is_still_navigating_is_tried_again_and_one_that_never_answers_is_called_unreadable() {
+    let (mut b, seen) = backend();
+    scripted(&seen, vec![Err(ErrorCode::Unsupported), Ok((1, 0))]);
+    let r = tool(&mut b, "browser_form_snapshot", json!({"app": "Chrome", "wait_for_selector": "form", "wait_timeout_ms": 3000}));
+    assert!(!r.is_error && r.text.starts_with("readiness: met"), "{}", r.text);
+    assert_eq!(waits(&seen), 2);
+    scripted(&seen, vec![Err(ErrorCode::Unsupported); 100]);
+    let t = std::time::Instant::now();
+    let r = tool(&mut b, "read_tree", json!({"app": "Chrome", "wait_for_selector": "form", "wait_timeout_ms": 8000}));
+    assert!(r.is_error && r.text.contains("readiness: not checked: the page could not be looked at"), "{}", r.text);
+    assert!(t.elapsed() < std::time::Duration::from_secs(4), "an app that never answers is not waited for the whole time: {:?}", t.elapsed());
+}
+
+#[test]
+fn a_page_the_policy_forbids_is_refused_not_counted() {
+    let (mut b, seen) = backend();
+    scripted(&seen, vec![Err(ErrorCode::PolicyBlocked)]);
+    let r = tool(&mut b, "browser_form_snapshot", json!({"app": "Chrome", "wait_for_selector": "form"}));
+    assert!(r.is_error && r.text.contains("the site policy does not allow this page"), "{}", r.text);
+}
+
+#[test]
+fn navigate_fill_and_press_key_wait_and_say_so_on_their_own_answer() {
+    let (mut b, seen) = backend();
+    let r = tool(&mut b, "browser_navigate", json!({"app": "Chrome", "url": "https://a.test/", "wait_for_selector": "main h1"}));
+    assert!(!r.is_error && r.text.contains("navigated") && r.text.contains("readiness: met"), "{}", r.text);
+    let r = tool(&mut b, "browser_fill", json!({"app": "Chrome", "id": "0.1", "text": "Ada", "wait_for_selector": "#saved"}));
+    assert!(!r.is_error && r.text.contains("readiness: met"), "{}", r.text);
+    let r = tool(&mut b, "browser_press_key", json!({"app": "Chrome", "key": "Enter", "wait_for_selector": ".done"}));
+    assert!(!r.is_error && r.text.contains("readiness: met"), "{}", r.text);
+    assert_eq!(waits(&seen), 3);
+    // a refused action is not waited after
+    let (mut b, seen) = backend_with(Some(ErrorCode::PolicyBlocked), false);
+    let r = tool(&mut b, "browser_navigate", json!({"app": "Chrome", "url": "https://a.test/", "wait_for_selector": "main"}));
+    assert!(r.is_error && !r.text.contains("readiness"), "{}", r.text);
+    assert_eq!(waits(&seen), 0);
+}
+
+#[test]
+fn a_batch_fill_waits_once_after_the_fields_are_in_and_before_the_read() {
+    let (mut b, seen) = backend();
+    let r = tool(&mut b, "browser_fill", json!({"app": "Chrome", "entries": [{"id": "0.1", "value": "Ada"}], "return_state": true, "wait_for_selector": "#next"}));
+    assert!(r.text.contains("readiness: met"), "{}", r.text);
+    assert_eq!(waits(&seen), 1);
+    let r = tool(&mut b, "browser_fill", json!({"app": "Chrome", "entries": [{"id": "0.1", "value": "Ada"}], "wait_timeout_ms": 10}));
+    assert!(r.is_error && r.text.contains("`wait_timeout_ms` goes with `wait_for_selector`") && r.text.contains("Nothing was done"), "{}", r.text);
+}
+
+#[test]
+fn run_steps_waits_after_its_last_step_and_a_step_that_times_out_stops_the_batch() {
+    let (mut b, seen) = backend();
+    scripted(&seen, vec![Ok((0, 0)), Ok((1, 0))]);
+    let r = tool(&mut b, "run_steps", json!({"app": "Chrome", "steps": [{"tool": "press", "id": "0.2"}], "return_state": true, "wait_for_selector": "#ready", "wait_timeout_ms": 2000}));
+    assert!(!r.is_error && r.text.contains("ran all 1 steps") && r.text.contains("readiness: met"), "{}", r.text);
+    assert!(r.text.find("readiness").unwrap() < r.text.find("WebArea").or_else(|| r.text.find("Plan")).unwrap(), "{}", r.text);
+    // a step's own wait that times out: the step ran, the steps after it do not
+    scripted(&seen, vec![Ok((0, 3)); 50]);
+    let before = seen.borrow().actions.len();
+    let r = tool(&mut b, "run_steps", json!({"app": "Chrome", "steps": [{"tool": "press", "id": "0.2", "wait_for_selector": "#a", "wait_timeout_ms": 200}, {"tool": "press", "id": "0.2"}]}));
+    assert!(r.is_error && r.text.contains("readiness: TIMEOUT") && r.text.contains("stopped at step 1 of 2"), "{}", r.text);
+    assert_eq!(seen.borrow().actions.len() - before, 1, "the second step did not run");
+    // a step that cannot wait is refused up front
+    let r = tool(&mut b, "run_steps", json!({"app": "Chrome", "steps": [{"tool": "append_text", "id": "0.1", "text": "x", "wait_for_selector": "#a"}]}));
+    assert!(r.is_error && r.text.contains("cannot be used with `append_text`") && r.text.contains("Nothing was run"), "{}", r.text);
+}
+
+#[test]
+fn a_dry_run_waits_for_nothing_and_says_so() {
+    let (mut b, seen) = backend();
+    let r = tool(&mut b, "press", json!({"app": "Chrome", "id": "0.2", "dry_run": true, "wait_for_selector": "#a"}));
+    assert!(!r.is_error && r.text.contains("wait_for_selector were not applied"), "{}", r.text);
+    assert_eq!(waits(&seen), 0);
 }

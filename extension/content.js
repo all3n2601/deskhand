@@ -75,6 +75,30 @@
   const clean = (s) => (s ?? "").replace(/\s+/g, " ").trim();
   const cut = (s) => (s.length > MAX_TEXT ? s.slice(0, MAX_TEXT - 1) + "…" : s);
 
+  // ---- open shadow roots ------------------------------------------------------------------------------------------------
+  // The page as it is shown is the "composed" tree: what a host element shows is the content of its OPEN shadow root, and a
+  // <slot> shows the nodes slotted into it (its own, as a fallback, when none are). So that is what is read and listed: a control in
+  // an open root is a control like any other, with an id, and the secret guard judges it by the same rules (it is judged by what it
+  // is and what its label says, never by where it lives). A CLOSED root cannot be read from a page script: where the browser says
+  // there is one (a custom element, see `closedRootOf`) the snapshot says so with a node of its own, and the form list with a field
+  // marked unsupported, and nothing inside is read, listed or written. An element's root's host, and whether a node is inside another
+  // across roots:
+  const hostOfRoot = (el) => { const r = el.getRootNode?.(); return r && r.host ? r.host : null; };
+  const within = (p, c) => {
+    for (let n = c; n; n = n.parentElement ?? (n.parentNode && n.parentNode.host) ?? null) if (n === p) return true;
+    return false;
+  };
+  // the children of a node as the page shows them
+  function kidsOf(el) {
+    if (el.nodeType !== Node.ELEMENT_NODE) return el.childNodes;
+    if (el.shadowRoot) return el.shadowRoot.childNodes;
+    if (el.localName === "slot" && typeof el.assignedNodes === "function") {
+      const shown = el.assignedNodes({ flatten: true });
+      if (shown.length > 0) return shown;
+    }
+    return el.childNodes;
+  }
+
   // `getComputedStyle` of the window the element lives in: an element of a same-origin frame is styled there, not here
   const styleOf = (el) => (el.ownerDocument?.defaultView ?? window).getComputedStyle(el);
   function isHidden(el) {
@@ -128,12 +152,26 @@
     return found;
   }
   const NEAR_DEPTH = 6;
+  // The inputs of a document or shadow root and of every open shadow root below it (a card number is often one component and its
+  // expiry another).
+  const deepControls = (root) => {
+    const out = [];
+    for (const r of openRoots(root)) out.push(...r.querySelectorAll("input, select, textarea"));
+    return out;
+  };
+  // Whether a card number or security code is near `el`: asked where it sits and, when that is inside an open shadow root, again
+  // from the host it is in, and so on up to the document (a card form made of one component per field has each field alone in its
+  // own root). A card field inside a host is judged by the step before, so each step only asks about what lies beside it.
   function nearCard(el) {
+    for (let cur = el, hop = 0; cur && hop < 8; cur = hostOfRoot(cur), hop++) if (nearCardAround(cur)) return true;
+    return false;
+  }
+  function nearCardAround(el) {
     if (el.form) return cardFields(el.form, () => el.form.elements).some((c) => c !== el);
     const root = el.getRootNode?.() ?? el.ownerDocument;
-    const cards = cardFields(root, () => (typeof root.querySelectorAll === "function" ? root.querySelectorAll("input, select, textarea") : []));
+    const cards = cardFields(root, () => (typeof root.querySelectorAll === "function" ? deepControls(root) : []));
     if (cards.length === 0) return false;
-    const near = (p) => cards.some((c) => c !== el && p.contains(c));
+    const near = (p) => cards.some((c) => c !== el && !within(el, c) && within(p, c));
     const group = el.closest?.("fieldset, [role=form], [role=group]");
     if (group && near(group)) return true;
     let p = el.parentElement;
@@ -220,7 +258,7 @@
     if (el.nodeType === Node.TEXT_NODE) return el.nodeValue || "";
     if (el.nodeType !== Node.ELEMENT_NODE || SKIP.has(el.tagName.toUpperCase()) || isHidden(el)) return "";
     let out = "";
-    for (const c of el.childNodes) out += visibleText(c);
+    for (const c of kidsOf(el)) out += visibleText(c);
     return out;
   }
 
@@ -233,7 +271,8 @@
     if (clean(label)) return cut(clean(label));
     const by = el.getAttribute("aria-labelledby");
     if (by) {
-      const t = by.split(/\s+/).map((id) => { const r = el.ownerDocument.getElementById(id); return r ? refText(r) : ""; }).join(" ");
+      const root = el.getRootNode?.() ?? el.ownerDocument; // an id names an element of the same tree: a shadow root has its own
+      const t = by.split(/\s+/).map((id) => { const r = root.getElementById?.(id) ?? el.ownerDocument.getElementById(id); return r ? refText(r) : ""; }).join(" ");
       if (clean(t)) return cut(clean(t));
     }
     const labels = el.labels ? labelsOf(el) : [];
@@ -321,9 +360,18 @@
     return [{ role: "AXGroup", title: cut(title ? `frame ${title}` : "frame"), children: kids, el }];
   }
   // how many frames of the page are not entered (for the note "N frames not inspected")
-  const frameCount = () => [...document.querySelectorAll("iframe,frame")].filter((f) => ids.get(f) === undefined).length;
+  // (the open shadow roots the last snapshot went into are in `shadowsSeen`: no walk of the page to find them again)
+  const framesOfPage = () => [document, ...shadowsSeen].flatMap((r) => [...r.querySelectorAll("iframe,frame")]);
+  const frameCount = () => framesOfPage().filter((f) => ids.get(f) === undefined).length;
 
   // Build nodes; a node remembers its element in `el` until ids are assigned.
+  // A closed root is looked for on custom elements only (a name with a hyphen, which is what web components are): asking the browser
+  // about every element of a big page would be slow, so a closed root on a plain div or span is not detected. Where the browser has
+  // no way to say (`closedRootOf` undefined), nothing is claimed either way.
+  const CLOSED_ROOT = "closed shadow root: its contents are not inspected";
+  let closedHosts = new Set(); // the elements the last snapshot found to hold a closed root
+  let shadowsSeen = []; // the open shadow roots the last snapshot went into
+  const closedHost = (el) => el.localName.includes("-") && !el.shadowRoot && !!closedRootOf(el);
   let depthCut = false; // the last snapshot did not go below MAX_DEPTH somewhere
   function build(el, depth, budget) {
     if (depth > MAX_DEPTH) { depthCut = true; return []; }
@@ -343,7 +391,15 @@
       return [{ role, title: nameOf(el), value: valueOf(el, role), children: [], el }];
     }
     const kids = [];
-    for (const c of el.childNodes) kids.push(...build(c, depth + 1, budget));
+    if (el.shadowRoot) shadowsSeen.push(el.shadowRoot);
+    for (const c of kidsOf(el)) kids.push(...build(c, depth + 1, budget));
+    // a custom element whose shadow root is closed: what is inside cannot be read, and the outline says so where it is
+    if (closedHost(el)) {
+      budget.left--;
+      closedHosts.add(el);
+      if (!role) return [...kids, { role: "AXGroup", title: CLOSED_ROOT, children: [], el }];
+      kids.push({ role: "AXGroup", title: CLOSED_ROOT, children: [] });
+    }
     if (!role) return kids; // a plain wrapper: show what is inside, not the wrapper
     budget.left--;
     const title = nameOf(el);
@@ -385,7 +441,7 @@
     treeCut = false;
     depthCut = false;
     for (let i = 0; i < 5; i++) {
-      elements = new Map(); ids = new WeakMap();
+      elements = new Map(); ids = new WeakMap(); closedHosts = new Set(); shadowsSeen = [];
       framesEntered = 0; frameCut = false;
       const budget = { left: max };
       const kids = build(document.body ?? document.documentElement, 0, budget);
@@ -393,6 +449,9 @@
       out = finalize(root, "");
       treeCut = budget.left <= 0 || max < 2000 || frameCut;
       if (budget.left <= 0) out.children.push({ id: String(out.children.length), role: "AXStaticText", value: "[page truncated: too many elements]", children: [] });
+      // frames that were not entered (another origin, sandboxed, still loading) are said so after the rest, where no id moves
+      const skipped = framesOfPage().filter((f) => ids.get(f) === undefined && !isHiddenDeep(f)).length;
+      if (skipped > 0) out.children.push({ id: String(out.children.length), role: "AXStaticText", value: `[${skipped} frame${skipped === 1 ? "" : "s"} not entered: another origin, sandboxed or still loading. browser_frames says which and why]`, children: [] });
       if (JSON.stringify(out).length < 900000) return out;
       max = Math.floor(max / 2);
     }
@@ -461,7 +520,7 @@
     if (el.nodeType !== Node.ELEMENT_NODE || skipped(el) || isField(tagOf(el))) return "";
     if (tagOf(el) === "BR") return "\n";
     let s = "";
-    for (const c of el.childNodes) s += wordsOf(c, depth + 1, state);
+    for (const c of kidsOf(el)) s += wordsOf(c, depth + 1, state);
     return isBlock(el) ? `\n${s}\n` : s;
   }
 
@@ -511,8 +570,9 @@
         flush();
         return;
       }
-      for (const c of el.childNodes) walk(c, depth + 1);
+      for (const c of kidsOf(el)) walk(c, depth + 1);
       if (block) flush();
+      if (closedHost(el)) { flush(); push(`[closed shadow root in <${el.localName}>: its words are not read]`); }
       if (own) mark = ""; // an element with no words of its own does not hand its mark to the next one
     };
     walk(document.body ?? document.documentElement, 0);
@@ -522,12 +582,12 @@
 
   function pageLinks(max) {
     const out = [];
-    for (const a of document.querySelectorAll("a[href]")) {
+    for (const a of openRoots(document).flatMap((r) => [...r.querySelectorAll("a[href]")])) { // the page's own and those in open shadow roots
       if (out.length >= max) break;
       const href = a.href;
       if (!/^https?:/i.test(href)) continue;
       let hidden = false;
-      for (let p = a; p && !hidden; p = p.parentElement) hidden = skipped(p);
+      for (let p = a; p && !hidden; p = parentOf(p)) hidden = skipped(p);
       if (hidden) continue;
       out.push({ text: cut(clean(wordsOf(a, 0, { truncated: false }))), href });
     }
@@ -550,8 +610,9 @@
   // The control a person would be pressing at a point of the viewport (CSS pixels from its top-left corner): what is painted
   // there, and then the nearest element above it, in the page's own tree, that the last snapshot gave an id. Only a control
   // counts (a button, link, field, heading, image ...): a group, list or table at that point is not something to press, a
-  // frame cannot be entered, and neither can a shadow root (the snapshot does not list what is inside one: a point there is
-  // refused, not answered with the host's nearest link). Nothing is touched; the id then goes through the same gates as any press.
+  // frame cannot be entered, and neither can a closed shadow root (the snapshot does not list what is inside one: a point there is
+  // refused, not answered with the host's nearest link). A control inside an OPEN shadow root is listed, so it is answered. Nothing is
+  // touched; the id then goes through the same gates as any press.
   const NOT_CONTROLS = new Set(["AXGroup", "AXList", "AXTable", "AXWebArea"]);
   function elementAt(x, y) {
     if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return { err: "invalid_input" };
@@ -563,8 +624,9 @@
     }
     if (!hit) return { err: "not_found" };
     if (["IFRAME", "FRAME", "OBJECT", "EMBED"].includes(hit.tagName)) return { err: "unsupported" };
-    if (hit.getRootNode() !== document) return { err: "unsupported" }; // inside a shadow root: nothing there was listed
-    for (let el = hit; el; el = el.parentElement) {
+    if (hit.getRootNode() !== document && !hit.getRootNode().host) return { err: "unsupported" }; // inside a frame's document: not entered
+    if (closedRootOf(hit)) return { err: "unsupported" }; // painted by a closed shadow root: what is inside cannot be told
+    for (let el = hit; el; el = parentOf(el)) {
       const id = ids.get(el);
       if (id === undefined) continue;
       const role = roleOf(el);
@@ -1225,6 +1287,13 @@
       size += JSON.stringify(f).length;
       fields.push(f);
     }
+    // a closed shadow root may hold fields that cannot be listed or filled: said as a field of its own, marked unsupported
+    for (const host of closedHosts) {
+      const id = ids.get(host);
+      if (id === undefined) continue;
+      if (fields.length >= MAX_FIELDS) { truncated = true; break; }
+      fields.push({ id, name: nameOf(host) || `<${host.localName}>`, kind: "custom", unsupported: "closed shadow root: its fields are not listed or filled" });
+    }
     // the frames that were entered, by the id of their node: the fields below one are that frame's
     const entered = [];
     for (const [id, el] of elements) if (isFrame(el) && entered.length < MAX_FRAMES) entered.push(id);
@@ -1390,7 +1459,7 @@
   const GENERIC_CANDIDATE = "h1, h2, h3, h4, h5, h6, label, button, [role='button'], [role='checkbox'], [role='dialog'], [role='alert'], p, div, span";
 
   function allFrames() {
-    const all = [...document.querySelectorAll("iframe,frame")];
+    const all = openRoots(document).flatMap((r) => [...r.querySelectorAll("iframe,frame")]);
     for (const el of [...all]) {
       const doc = frameState(el).doc;
       if (doc && ids.get(el) !== undefined) all.push(...doc.querySelectorAll("iframe,frame"));
@@ -1403,8 +1472,9 @@
 
   // The document and the OPEN shadow roots in it, nested ones too. A closed root cannot be read from a page script and is not:
   // a challenge inside one is not detected (unsupported). Only read: nothing is attached, opened or changed.
-  function openRoots(doc) {
-    const roots = [doc];
+  function openRoots(start) {
+    const roots = [start];
+    const doc = start.ownerDocument ?? start; // a document, or a shadow root of one
     for (let i = 0; i < roots.length; i++) {
       const w = doc.createTreeWalker(roots[i], NodeFilter.SHOW_ELEMENT);
       for (let n = w.nextNode(); n; n = w.nextNode()) if (n.shadowRoot) roots.push(n.shadowRoot);
@@ -1785,7 +1855,7 @@
     return out.slice(0, MAX_CHALLENGES);
   }
 
-  const hasEnterableFrame = () => [...document.querySelectorAll("iframe,frame")].some((el) => !isHidden(el) && frameState(el).doc);
+  const hasEnterableFrame = () => allFrames().some((el) => !isHidden(el) && frameState(el).doc);
 
   function textWithChallenges(cmd) {
     // Node ids are the last snapshot's. Without one, the page is first looked at as it is: only when that finds a challenge
@@ -1793,7 +1863,7 @@
     // earlier state put back, so a read of a page with neither costs no outline.
     let challenges = detectChallenges();
     if (elements.size === 0 && (challenges.length > 0 || hasEnterableFrame())) {
-      const saved = { elements, ids, treeCut, depthCut, framesEntered, frameCut };
+      const saved = { elements, ids, treeCut, depthCut, framesEntered, frameCut, closedHosts, shadowsSeen };
       try {
         snapshot();
         challenges = detectChallenges();
@@ -1804,6 +1874,8 @@
         depthCut = saved.depthCut;
         framesEntered = saved.framesEntered;
         frameCut = saved.frameCut;
+        closedHosts = saved.closedHosts;
+        shadowsSeen = saved.shadowsSeen;
       }
     }
     return {
@@ -2142,6 +2214,65 @@
     return f;
   }
 
+  // ---- wait for a selector (R6.3 `wait_for_selector`) -------------------------------------------------------------------------
+  // Whether anything the page shows matches a CSS selector: in the page's own tree and in its OPEN shadow roots (not in frames, not in
+  // closed roots; the daemon's answer says so). Read-only, and it answers with counts only: how many matching elements are visible (shown,
+  // with a box, and nothing hidden around them) and how many are not, so a timeout can say what was there. Nothing of the page is returned.
+  // `wait_ms` (at most one slice, the daemon asks again for more) is spent waiting for it to be true: the page is watched for changes
+  // (a MutationObserver on the document and on each open root, new ones found as they appear) and looked at every 200 ms besides, for
+  // what changes without touching the tree (a stylesheet, a transition).
+  const MAX_SELECTOR = 2000;
+  const WAIT_SLICE_MS = 3000;
+  const MAX_MATCHES_CHECKED = 500;
+  function selectorState(selector) {
+    // A selector must not be a way to test a secret one guess at a time (`input[value^=a]`, `input[value^=a] + button`,
+    // `form:has(input[value^=a])`): a secret field is never counted, and the selector is refused when it could read a value
+    // from anything else: nothing named `value` after an attribute bracket opens (read loosely: a `]` inside a string or a
+    // comment must not hide it), no comment and no backslash (an escape could spell the name another way)
+    if (selector.includes("\\") || selector.includes("/*") || /\[[\s\S]*value/i.test(selector)) return null;
+    let list;
+    try { list = openRoots(document).flatMap((r) => [...r.querySelectorAll(selector)]).filter((el) => !secretLike(el)); } catch (_) { return null; } // not a selector
+    let visible = 0;
+    for (const el of list.slice(0, MAX_MATCHES_CHECKED)) {
+      if (!isHiddenDeep(el) && (hasBox(el) || styleOf(el).display === "contents")) visible++;
+    }
+    return { visible, hidden: list.length - visible };
+  }
+  function waitSelector(selector, waitMs) {
+    if (typeof selector !== "string" || selector.length === 0 || selector.length > MAX_SELECTOR) return Promise.resolve({ err: "invalid_input" });
+    const started = Date.now();
+    const first = selectorState(selector);
+    if (!first) return Promise.resolve({ err: "invalid_input" });
+    const limit = Math.min(Math.max(0, Number.isFinite(waitMs) ? waitMs : 0), WAIT_SLICE_MS);
+    if (first.visible > 0 || limit === 0) return Promise.resolve({ ok: { ...first, waited_ms: 0 } });
+    return new Promise((resolve) => {
+      let last = first, timer = null, tick = null, over = false;
+      const watched = new Set();
+      const mo = new MutationObserver(() => { if (timer === null) timer = setTimeout(look, 30); });
+      const watch = () => {
+        for (const r of openRoots(document)) if (!watched.has(r)) { watched.add(r); mo.observe(r, { childList: true, subtree: true, attributes: true }); }
+      };
+      const finish = () => {
+        if (over) return;
+        over = true;
+        mo.disconnect();
+        clearTimeout(timer);
+        clearInterval(tick);
+        resolve({ ok: { ...last, waited_ms: Date.now() - started } });
+      };
+      function look() {
+        timer = null;
+        if (over) return;
+        last = selectorState(selector) ?? last;
+        if (last.visible > 0 || Date.now() - started >= limit) return finish();
+        watch(); // a root attached since is watched from now on
+      }
+      watch();
+      tick = setInterval(look, 200);
+      setTimeout(() => { if (!over) last = selectorState(selector) ?? last; finish(); }, limit); // one last look at the end
+    });
+  }
+
   globalThis.__deskhand = {
     fileTarget,
     typeElement,
@@ -2189,6 +2320,7 @@
       case "cred_describe": return credDescribe(cmd.els);
       case "cred_fill": return credFill(cmd.entries);
       case "watch": return watch(cmd.on === true);
+      case "wait_selector": return waitSelector(String(cmd.selector ?? ""), Number(cmd.wait_ms) || 0);
       case "dropdown": return dropdown(String(cmd.el), Number(cmd.wait_ms) || 0, cmd.done === true, typeof cmd.pin === "string" ? cmd.pin : undefined);
       default: return { err: "unsupported" };
     }

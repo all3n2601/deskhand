@@ -19,6 +19,7 @@ mod form_fill;
 mod media_tools;
 mod protocol;
 mod schema;
+mod selector_wait;
 mod tools;
 // ---- wave3/windows ----
 mod window_tools;

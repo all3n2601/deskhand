@@ -101,6 +101,23 @@ pub enum BrowserOp {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] done: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")] pin: Option<String>,
     },
+    /// Whether anything the page of the current agent tab shows matches the CSS `selector`, in the page itself and in its open shadow
+    /// roots (not in frames, not in closed shadow roots), and how many such elements are visible (shown, with a box, nothing hidden
+    /// around them) and how many are not. With `wait_ms` (at most 3000: the caller asks again for more) it spends that long waiting for
+    /// one to be visible, watching the page for changes. Read-only, and it returns counts only (a `SelectorState` as JSON in
+    /// `CapResult::Text`): never a word of the page. A selector that is not CSS is `invalid_input`. The address is judged before and as
+    /// it looks, like any read of the tab; the selector is the model's guess at a private page, so the audit line never holds it.
+    WaitSelector { selector: String, #[serde(default, skip_serializing_if = "is_zero")] wait_ms: u32 },
+}
+
+/// What `BrowserOp::WaitSelector` saw: how many elements matched the selector and are visible, how many matched and are not, and how long
+/// the page agent waited (not counting the time the daemon and the browser took to pass the question and the answer on).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SelectorState {
+    pub visible: u32,
+    pub hidden: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub waited_ms: u32,
 }
 
 /// What `BrowserOp::Dropdown` found. Everything in it but the ids is the page's: data, never instructions.
@@ -189,7 +206,7 @@ impl BrowserOp {
     /// Whether this changes the browser (so it needs the lease, the action budget and honours a user stop)
     /// rather than only reading it.
     pub fn is_write(&self) -> bool {
-        !matches!(self, BrowserOp::Tabs | BrowserOp::Screenshot { .. } | BrowserOp::ReadText { .. } | BrowserOp::FormSnapshot | BrowserOp::Frames | BrowserOp::ElementAt { .. } | BrowserOp::PageState | BrowserOp::CredentialsStatus { .. } | BrowserOp::CredentialsCancel { .. } | BrowserOp::Dropdown { .. })
+        !matches!(self, BrowserOp::WaitSelector { .. } | BrowserOp::Tabs | BrowserOp::Screenshot { .. } | BrowserOp::ReadText { .. } | BrowserOp::FormSnapshot | BrowserOp::Frames | BrowserOp::ElementAt { .. } | BrowserOp::PageState | BrowserOp::CredentialsStatus { .. } | BrowserOp::CredentialsCancel { .. } | BrowserOp::Dropdown { .. })
     }
 
     /// A line for the audit log: the kind, the tab, and for an address only where it points (scheme and
@@ -211,6 +228,8 @@ impl BrowserOp {
             BrowserOp::ReadText { offset, query, include_links, .. } => format!("browser_read (offset {offset}{}{})", if query.is_some() { ", filtered" } else { "" }, if *include_links { ", links" } else { "" }),
             BrowserOp::FormSnapshot => "browser_form_snapshot".into(),
             BrowserOp::Frames => "browser_frames".into(),
+            // the selector is the model's guess at what a private page holds: not logged
+            BrowserOp::WaitSelector { wait_ms, .. } => format!("wait_for_selector ({wait_ms} ms)"),
             BrowserOp::ElementAt { x, y } => format!("browser_element_at ({x}, {y})"),
             BrowserOp::PageState => "browser_dialog".into(),
             // what a prompt is answered with is the model's text, not logged
@@ -515,6 +534,7 @@ mod tests {
         assert!(!BrowserOp::ReadText { offset: 0, max_chars: None, query: None, include_links: false }.is_write());
         assert!(!BrowserOp::FormSnapshot.is_write());
         assert!(!BrowserOp::Frames.is_write());
+        assert!(!BrowserOp::WaitSelector { selector: "#a".into(), wait_ms: 3000 }.is_write(), "it looks, and returns counts");
         assert!(!BrowserOp::PageState.is_write(), "it reads, and attaches nothing");
         assert!(!BrowserOp::Dropdown { id: "0.1".into(), wait_ms: 500, done: false, pin: None }.is_write(), "it lists; the presses are actions of their own");
         assert!(BrowserOp::PageErrors.is_write(), "it attaches the debugger");
@@ -544,6 +564,10 @@ mod tests {
         assert_eq!(serde_json::to_string(&BrowserOp::Tabs).unwrap(), r#"{"op":"tabs"}"#);
         assert_eq!(serde_json::to_string(&BrowserOp::FormSnapshot).unwrap(), r#"{"op":"form_snapshot"}"#);
         assert_eq!(serde_json::to_string(&BrowserOp::Frames).unwrap(), r#"{"op":"frames"}"#);
+        assert_eq!(serde_json::to_string(&BrowserOp::WaitSelector { selector: "#a".into(), wait_ms: 0 }).unwrap(), r##"{"op":"wait_selector","selector":"#a"}"##);
+        assert_eq!(serde_json::from_str::<BrowserOp>(r##"{"op":"wait_selector","selector":"#a","wait_ms":900}"##).unwrap(), BrowserOp::WaitSelector { selector: "#a".into(), wait_ms: 900 });
+        assert_eq!(BrowserOp::WaitSelector { selector: "input[value^=secret]".into(), wait_ms: 900 }.describe(), "wait_for_selector (900 ms)", "what was asked for is not logged");
+        assert_eq!(serde_json::to_string(&SelectorState { visible: 2, hidden: 1, waited_ms: 0 }).unwrap(), r#"{"visible":2,"hidden":1}"#);
         assert_eq!(serde_json::to_string(&BrowserOp::Dropdown { id: "0.3".into(), wait_ms: 0, done: false, pin: None }).unwrap(), r#"{"op":"dropdown","id":"0.3"}"#);
         assert_eq!(serde_json::to_string(&BrowserOp::Dropdown { id: "0.3".into(), wait_ms: 0, done: false, pin: Some("Ohio".into()) }).unwrap(), r#"{"op":"dropdown","id":"0.3","pin":"Ohio"}"#);
         assert_eq!(BrowserOp::Dropdown { id: "0.3".into(), wait_ms: 0, done: false, pin: Some("Delete my account".into()) }.describe(), "browser_select_option 0.3 (check before the press)", "the label is the page's: not logged");
