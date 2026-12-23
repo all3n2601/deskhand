@@ -69,7 +69,7 @@ pub(super) struct WindowLeases {
 }
 
 impl WindowLeases {
-    fn any(&self, app: &str) -> bool { self.by_app.get(app).is_some_and(|v| !v.is_empty()) }
+    pub(super) fn any(&self, app: &str) -> bool { self.by_app.get(app).is_some_and(|v| !v.is_empty()) }
     fn apps(&self) -> Vec<String> { self.by_app.iter().filter(|(_, v)| !v.is_empty()).map(|(a, _)| a.clone()).collect() }
     fn of(&self, app: &str) -> &[WindowLease] { self.by_app.get(app).map_or(&[], Vec::as_slice) }
     fn of_mut(&mut self, app: &str) -> &mut Vec<WindowLease> { self.by_app.entry(app.to_string()).or_default() }
@@ -192,7 +192,12 @@ impl<P: Platform> Hub<P> {
     /// The app's windows as the platform lists them now.
     fn windows_now(&mut self, sid: Option<&str>, app: &str) -> Result<Vec<WindowInfo>, ErrorCode> {
         match sid { Some(sid) => self.scope(sid), None => self.engine.platform.set_session(None) }
-        match self.engine.platform.capability(&Capability::Windows { app: app.to_string() }) {
+        // an action's or a plan's lease check takes the list made before the hub lock for its decision, while it is fresh (F5)
+        let listed = match sid.and_then(|_| self.engine.prefetched_windows(app)) {
+            Some(r) => r,
+            None => self.engine.platform.capability(&Capability::Windows { app: app.to_string() }),
+        };
+        match listed {
             Ok(CapResult::Windows { windows }) => Ok(windows),
             Ok(_) | Err(ErrorCode::Unsupported) => {
                 self.engine.set_detail("this platform cannot list the app's windows, so a lease on one window cannot be checked: lease the app".into());

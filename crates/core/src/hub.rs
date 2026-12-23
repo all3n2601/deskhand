@@ -322,13 +322,16 @@ impl PrefetchPlan {
     /// Make the reads, on this thread, with no lock held. A hung app holds up this thread and nobody else.
     pub fn fetch(&self) -> Prefetch {
         self.src.scope(&self.sid);
+        // the pixels first: a recogniser takes hundreds of milliseconds, and the tree reads are stamped when they end (`Prefetch::new`),
+        // so reading the pixels after them would make the trees look older than they are and the pixels' own stamp is their own
+        let pixels = self.pixels.as_ref().map(|p| p.read(&self.app));
         let mut trees: Vec<(bool, Result<Node, ErrorCode>)> = self.views.iter().map(|m| (*m, self.src.tree_view(&self.app, *m))).collect();
         let missing = |t: &Result<Node, ErrorCode>, id: &str| t.as_ref().is_ok_and(|n| n.find_by_id(id).is_none());
         if let Some(id) = &self.look_for {
             if !self.views.contains(&true) && trees.iter().any(|(m, t)| !*m && missing(t, id)) { trees.push((true, self.src.tree_view(&self.app, true))); }
         }
         let windows = self.windows.then(|| self.src.capability(&crate::Capability::Windows { app: self.app.clone() }));
-        Prefetch::new(&self.app, trees, windows).with_pixels(self.pixels.as_ref().map(|p| p.read(&self.app)))
+        Prefetch::new(&self.app, trees, windows).with_pixels(pixels)
     }
 }
 
@@ -768,8 +771,8 @@ impl<P: Platform> Hub<P> {
         // of its own on some platforms (macOS turns accessibility on in Chromium and Electron)
         if self.engine.refuses_before_reading(app) { return None; }
         let reads = self.engine.decide_reads(app, action);
-        if reads.is_empty() { return None; }
-        let windows = reads.windows && src.can_capability(&crate::Capability::Windows { app: app.to_string() });
+        // a window of the app is leased: the lease check (`authorize`) lists the app's windows, so that list is made here too
+        let windows = (reads.windows || self.window_leases.any(lease_key(app))) && src.can_capability(&crate::Capability::Windows { app: app.to_string() });
         let pixels = if reads.pixels { self.engine.pixels_for(app) } else { None };
         if reads.views.is_empty() && !windows && pixels.is_none() { return None; }
         Some(PrefetchPlan { src, sid: sid.to_string(), app: app.to_string(), views: reads.views, windows, pixels, look_for: None })
@@ -1015,11 +1018,14 @@ impl<P: Platform> Hub<P> {
         if !self.engine.permits(&session_policy, app) { return None; }
         self.drop_if_expired(app);
         if self.leases.get(lease_key(app)).is_some_and(|l| l.owner != sid) { return None; }
-        if self.plan_conflict(sid, app, action).is_some() { return None; }
+        // a window of the app leased by anyone: whether the action lands in one held by another session is judged under the lock
+        // (`plan_conflict`), with the window list made here, without it (a read of the app needs no lease, so reading it for a plan
+        // that the window's holder then refuses is no more than a `tree` call would do)
+        let window_leased = self.window_leases.any(lease_key(app));
         self.engine.set_actor(sid);
         if self.engine.plan_refuses_before_reading(app) { return None; }
         let (reads, look_for) = self.engine.plan_reads(app, action);
-        let windows = reads.windows && src.can_capability(&crate::Capability::Windows { app: app.to_string() });
+        let windows = (reads.windows || window_leased) && src.can_capability(&crate::Capability::Windows { app: app.to_string() });
         let pixels = if reads.pixels { self.engine.pixels_for(app) } else { None };
         if reads.views.is_empty() && !windows && pixels.is_none() { return None; }
         Some(PrefetchPlan { src, sid: sid.to_string(), app: app.to_string(), views: reads.views, windows, pixels, look_for })
@@ -1679,8 +1685,17 @@ pub fn subscribe_shared<P: Platform, T>(
     let started = src.subscribe(app, sink);
     let why = if matches!(started, Err(ErrorCode::Unavailable)) { src.unavailable_detail(app) } else { None };
     let mut h = hold(hub, path::SUBSCRIBE_RECORD);
+    // a watch started for a session that closed meanwhile is stopped, but after the lock is let go: stopping one can wait for the
+    // platform (macOS joins the observer's thread)
+    let (started, orphan) = match started {
+        Ok(g) if h.session(sid).is_err() => (Err(ErrorCode::NoSession), Some(g)),
+        r => (r, None),
+    };
     let r = h.subscribe_finish(sid, app, started, why);
-    done(&mut h, r)
+    let out = done(&mut h, r);
+    drop(h);
+    drop(orphan);
+    out
 }
 
 /// A plan on a hub shared between threads (F5): what it is going to read of the app is read first without the hub lock (`plan_prefetch`),

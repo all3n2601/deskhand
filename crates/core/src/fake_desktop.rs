@@ -59,7 +59,17 @@ impl Platform for FakeDesktop {
 
 // ---- F5: a fake desktop whose calls can be made from any thread, for tests of the hub lock ----
 
-/// Called at the start of every platform call a `SharedDesktop` serves: what kind it is (`read`, `read.done` after a read of the live source, `act`, `probe`, `quit`, `secret`, `capability`) and about which app.
+/// A watch whose stop tells the hook first (kind `unsubscribe`): stopping a real one can wait for the platform (macOS joins the
+/// observer's thread), so a test can park it there.
+fn told_when_stopped(hook: Option<CallHook>, app: &str, inner: Subscription) -> Subscription {
+    let app = app.to_string();
+    Subscription::new(move || {
+        if let Some(h) = &hook { h("unsubscribe", &app); }
+        drop(inner);
+    })
+}
+
+/// Called at the start of every platform call a `SharedDesktop` serves: what kind it is (`read`, `read.done` after a read of the live source, `act`, `probe`, `quit`, `secret`, `capability`, `apps`, `subscribe`, and `unsubscribe` when a watch is stopped) and about which app.
 /// A test parks a call here (on a gate it opens by hand), which is a call that never returns as far as the rest of the system can tell.
 pub type CallHook = std::sync::Arc<dyn Fn(&'static str, &str) + Send + Sync>;
 
@@ -198,7 +208,8 @@ impl crate::LiveSource for SharedLive {
     fn can_subscribe(&self, _app: &str) -> bool { self.caps.subscribe }
     fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
         if let Some(h) = &self.hook { h("subscribe", app); }
-        self.desk.lock().unwrap_or_else(|p| p.into_inner()).subscribe(app, sink)
+        let inner = self.desk.lock().unwrap_or_else(|p| p.into_inner()).subscribe(app, sink)?;
+        Ok(told_when_stopped(self.hook.clone(), app, inner))
     }
 }
 
@@ -220,7 +231,11 @@ impl Platform for SharedDesktop {
     fn aliases(&self, app: &str) -> Vec<String> { self.d().aliases(app) }
     fn own_name(&self, app: &str) -> Option<String> { self.d().own_name(app) }
     fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> { self.call("capability", req.app().unwrap_or("")); self.d().capability(req) }
-    fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> { self.call("subscribe", app); self.d().subscribe(app, sink) }
+    fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
+        self.call("subscribe", app);
+        let inner = self.d().subscribe(app, sink)?;
+        Ok(told_when_stopped(self.hook.clone(), app, inner))
+    }
     fn take_user_stop(&self) -> bool { self.stop.swap(false, std::sync::atomic::Ordering::SeqCst) | self.d().take_user_stop() }
     fn frontmost(&self) -> Option<String> { self.d().frontmost() }
     fn diagnostics(&self) -> Vec<Check> { self.d().diagnostics() }

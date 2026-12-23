@@ -808,26 +808,47 @@ impl deskhand_core::PixelProvider for HookedPixels {
 /// provider that parks the same way. `blank`: `Hung` has an empty tree (a read of it falls back to its pixels). `whole`: the daemon runs
 /// with `DESKHAND_HUB_LOCK=whole`.
 fn rest_rig(parks: &[&'static str], shape: impl FnOnce(&mut deskhand_core::LiveCaps), whole: bool, blank: bool) -> ActRig {
+    rest_rig_with(parks, shape, whole, blank, Extra::default())
+}
+
+/// What a test of the rest can change in `rest_rig`'s world.
+#[derive(Default)]
+struct Extra {
+    /// The pixel provider, in place of one that parks like a platform call.
+    pixels: Option<Box<dyn deskhand_core::PixelProvider>>,
+    /// When set, calls park only while it is true (so the test can set the world up first).
+    armed: Option<Arc<AtomicBool>>,
+    /// The apps, in place of the two plain text apps.
+    fine: Option<FakePlatform>,
+    hung: Option<FakePlatform>,
+    /// Told of every platform call first, before any park.
+    on_call: Option<deskhand_core::CallHook>,
+}
+
+fn rest_rig_with(parks: &[&'static str], shape: impl FnOnce(&mut deskhand_core::LiveCaps), whole: bool, blank: bool, extra: Extra) -> ActRig {
     let (tx, entered) = mpsc::channel();
     let gate = Arc::new(Gate { open: Mutex::new(false), cv: Condvar::new(), entered: Mutex::new(tx) });
     let (inside, max_inside) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let parks = parks.to_vec();
+    let (armed, on_call) = (extra.armed.clone(), extra.on_call.clone());
     let hook: deskhand_core::CallHook = {
         let (gate, inside, max_inside) = (Arc::clone(&gate), Arc::clone(&inside), Arc::clone(&max_inside));
         Arc::new(move |kind, app| {
-            if (app == "Hung" || app == "*") && parks.contains(&kind) {
+            if let Some(f) = &on_call { f(kind, app); }
+            if (app == "Hung" || app == "*") && parks.contains(&kind) && armed.as_ref().is_none_or(|a| a.load(Ordering::SeqCst)) {
                 max_inside.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
                 gate.park(kind);
                 inside.fetch_sub(1, Ordering::SeqCst);
             }
         })
     };
-    let hung = if blank { FakePlatform::with_tree("Hung", Node::new("", "AXApplication")) } else { text_app("Hung") };
-    let desk = FakeDesktop::new().with("Fine", text_app("Fine")).with("Hung", hung);
+    let hung = extra.hung.unwrap_or_else(|| if blank { FakePlatform::with_tree("Hung", Node::new("", "AXApplication")) } else { text_app("Hung") });
+    let desk = FakeDesktop::new().with("Fine", extra.fine.unwrap_or_else(|| text_app("Fine"))).with("Hung", hung);
     let shared = SharedDesktop::new(desk).with_hook(Arc::clone(&hook)).with_caps(shape);
     let stop = shared.stop_flag();
     let (log, clock) = (MemoryLog::new(), ManualClock::new(1_000));
-    let engine = Engine::new(shared, Policy::deny(vec![])).with_clock(Box::new(clock.clone())).with_pixels(Box::new(HookedPixels(hook)));
+    let pixels = extra.pixels.unwrap_or_else(|| Box::new(HookedPixels(hook)));
+    let engine = Engine::new(shared, Policy::deny(vec![])).with_clock(Box::new(clock.clone())).with_pixels(pixels);
     let mut hub = Hub::new(engine, Box::new(clock.clone()), Box::new(log.clone()));
     if whole { hub = hub.with_whole_lock(); }
     ActRig { rig: Rig { hub: Arc::new(Mutex::new(hub)), gate, entered, stop, log }, clock, max_inside, boom: Arc::new(AtomicBool::new(false)) }
@@ -1069,4 +1090,125 @@ fn no_path_holds_the_hub_lock_while_an_app_hangs_and_the_metrics_show_it() {
     let m = call(&r.rig.hub, &mut a, "metrics", json!({}))["result"].clone();
     let whole = m["hub_lock"]["act.whole"]["max_us"].as_u64().unwrap_or(0);
     assert!(whole >= HANG.as_micros() as u64, "the whole-lock action held the lock through the hang: {}", m["hub_lock"]);
+}
+
+/// A recogniser slower than a decision may take a read made before the lock (150 ms), that counts its runs.
+struct SlowOcr {
+    runs: Arc<AtomicUsize>,
+    delay: Duration,
+}
+
+impl deskhand_core::PixelProvider for SlowOcr {
+    fn read(&self, _app: &str) -> Result<Vec<Node>, ErrorCode> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(self.delay);
+        let mut n = Node::new("", "AXPixelText").with_title("Archive");
+        n.bounds = Some(deskhand_core::Bounds { x: 20, y: 40, w: 60, h: 20 });
+        Ok(vec![n])
+    }
+}
+
+fn max_hold(m: &Value, path: &str) -> u64 { m["hub_lock"][path]["max_us"].as_u64().unwrap_or_else(|| panic!("no {path} hold in {}", m["hub_lock"])) }
+
+#[test]
+fn a_slow_text_read_for_a_click_or_a_plan_on_it_is_made_once_and_before_the_lock() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let fine = text_app("Fine");
+    fine.set_frontmost("Fine"); // a pointer action needs the app in front: it is, so nothing is brought forward
+    let extra = Extra { pixels: Some(Box::new(SlowOcr { runs: Arc::clone(&runs), delay: Duration::from_millis(250) })), fine: Some(fine), ..Extra::default() };
+    // pointer input goes to whatever is in front (as on Windows and Linux), so the daemon takes the front's turn for the click
+    let r = rest_rig_with(&[], |c| c.input_is_global = true, false, false, extra);
+    let rig = &r.rig;
+    let mut a = session(&rig.hub, "a");
+    lease(rig, &mut a, "Fine");
+    let read = served(rig, &mut a, "capability", json!({"type": "ocr", "app": "Fine"}));
+    assert!(read.to_string().contains("o0"), "{read}");
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    let click = json!({"type": "pointer", "kind": "click", "id": "o0"});
+    let done = served(rig, &mut a, "act", json!({"app": "Fine", "action": click}));
+    assert!(done["result"].is_object(), "the click on the text read from pixels was made: {done}");
+    assert_eq!(runs.load(Ordering::SeqCst), 2, "the click's read of the pixels was made once, before the lock, and used though it took 250 ms");
+    let m = call(&rig.hub, &mut a, "metrics", json!({}))["result"].clone();
+    assert!(max_hold(&m, "act.decide") < 100_000, "the decision did not read the pixels under the lock: {}", m["hub_lock"]);
+    let plan = served(rig, &mut a, "plan", json!({"app": "Fine", "action": click}));
+    assert_ne!(plan["result"]["verdict"], "refused", "{plan}");
+    assert_eq!(runs.load(Ordering::SeqCst), 3, "the plan's read too: {plan}");
+    let m = call(&rig.hub, &mut a, "metrics", json!({}))["result"].clone();
+    assert!(max_hold(&m, "plan.decide") < 100_000, "the plan did not read the pixels under the lock: {}", m["hub_lock"]);
+    assert!(m["unlocked_decide_reads"].as_u64().unwrap() >= 2, "{m}");
+}
+
+#[test]
+fn a_plan_on_an_app_with_a_leased_window_lists_the_windows_once_and_without_the_lock() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let hung = text_app("Hung").with_windows(vec![deskhand_core::FakeWindow::new("Hung").at(0, 25, 500, 400)]);
+    let extra = Extra { armed: Some(Arc::clone(&armed)), hung: Some(hung), ..Extra::default() };
+    let r = rest_rig_with(&["capability"], |_| {}, false, false, extra);
+    let rig = &r.rig;
+    let (a, mut b, mut c) = (session(&rig.hub, "a"), session(&rig.hub, "b"), session(&rig.hub, "c"));
+    lease(rig, &mut b, "Fine");
+    // another session holds the app's one window
+    let ws = served(rig, &mut c, "capability", json!({"type": "windows", "app": "Hung"}));
+    let wid = ws["result"]["windows"][0]["id"].as_str().unwrap_or_else(|| panic!("{ws}")).to_string();
+    assert_eq!(served(rig, &mut c, "lease.acquire", json!({"app": "Hung", "window": wid}))["result"]["scope"], "window");
+    armed.store(true, Ordering::SeqCst);
+    let hung = spawn_call(rig, a, "plan", json!({"app": "Hung", "action": {"type": "click", "id": "0.0"}}));
+    assert_eq!(rig.entered.recv_timeout(WAIT), Ok("capability"), "the plan's window list is made, and parks");
+    others_are_served_with(&r, &mut b, false);
+    std::thread::sleep(HANG);
+    rig.gate.open();
+    let (mut a, answer) = hung.recv_timeout(WAIT).expect("the plan is judged once the window list comes back");
+    assert_eq!((answer["result"]["verdict"].as_str(), answer["result"]["code"].as_str()), (Some("refused"), Some("locked")), "{answer}");
+    let more: Vec<_> = rig.entered.try_iter().filter(|k| *k == "capability").collect();
+    assert!(more.is_empty(), "the window list was made once, for the plan's lease check and its reads: {more:?}");
+    let m = call(&rig.hub, &mut a, "metrics", json!({}))["result"].clone();
+    for (path, h) in m["hub_lock"].as_object().unwrap() {
+        assert!(h["max_us"].as_u64().unwrap() < (HANG / 2).as_micros() as u64, "{path} held the hub lock through the window list: {}", m["hub_lock"]);
+    }
+}
+
+#[test]
+fn a_hung_watch_stop_does_not_block_other_sessions() {
+    let r = rest_rig(&["unsubscribe"], |_| {}, false, false);
+    let rig = &r.rig;
+    let (mut a, mut b) = (session(&rig.hub, "a"), session(&rig.hub, "b"));
+    lease(rig, &mut b, "Fine");
+    let sub = call(&rig.hub, &mut a, "subscribe", json!({"app": "Hung"}));
+    let id = sub["result"]["subscription"].as_str().unwrap_or_else(|| panic!("{sub}")).to_string();
+    let hung = spawn_call(rig, a, "unsubscribe", json!({"subscription": id}));
+    let parked = rig.entered.recv_timeout(WAIT);
+    if parked != Ok("unsubscribe") { rig.gate.open(); panic!("the watch's stop is in the platform: {parked:?}"); }
+    let served_ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| others_are_served(&r, &mut b)));
+    let still = hung.try_recv().is_err();
+    rig.gate.open();
+    served_ok.unwrap();
+    assert!(still, "the stop was still parked while the others were served");
+    let (_, answer) = hung.recv_timeout(WAIT).expect("the stop finishes once the app answers");
+    assert!(answer["result"].is_object(), "{answer}");
+    assert_eq!(rig.log.records().iter().filter(|x| x.event == "unsubscribe").count(), 1);
+}
+
+#[test]
+fn a_watch_started_for_a_session_closed_meanwhile_is_stopped_without_the_lock() {
+    type Shared = Arc<Mutex<Hub<SharedDesktop>>>;
+    let hub_cell: Arc<std::sync::OnceLock<Shared>> = Arc::default();
+    let stopped_free: Arc<Mutex<Option<bool>>> = Arc::default();
+    let on_call: deskhand_core::CallHook = {
+        let (cell, seen) = (Arc::clone(&hub_cell), Arc::clone(&stopped_free));
+        Arc::new(move |kind, _| {
+            if kind == "unsubscribe" { *seen.lock().unwrap() = Some(cell.get().is_some_and(|h| h.try_lock().is_ok())); }
+        })
+    };
+    let r = rest_rig_with(&["subscribe"], |_| {}, false, false, Extra { on_call: Some(on_call), ..Extra::default() });
+    let rig = &r.rig;
+    let _ = hub_cell.set(Arc::clone(&rig.hub));
+    let a = session(&rig.hub, "a");
+    let sid = a.session.clone().unwrap();
+    let hung = spawn_call(rig, a, "subscribe", json!({"app": "Hung"}));
+    assert_eq!(rig.entered.recv_timeout(WAIT), Ok("subscribe"));
+    rig.hub.lock().unwrap().close_session(&sid);
+    rig.gate.open();
+    let (_, answer) = hung.recv_timeout(WAIT).unwrap();
+    assert_eq!(answer["error"]["data"]["code"], "no_session", "{answer}");
+    assert_eq!(*stopped_free.lock().unwrap(), Some(true), "the watch was stopped, and after the hub lock was let go");
 }

@@ -235,7 +235,7 @@ pub struct Prefetch {
     pub taken: Instant,
     pub trees: Vec<(bool, Result<Node, ErrorCode>)>,
     pub windows: Option<Result<CapResult, ErrorCode>>,
-    /// The read of the app's pixels, for a pointer action aimed at text read from them.
+    /// The read of the app's pixels, for a pointer action aimed at text read from them. Judged fresh by its own stamp, not `taken`.
     pub pixels: Option<crate::PixelAnswer>,
     used: std::cell::Cell<u64>,
 }
@@ -566,15 +566,17 @@ impl<P: Platform> Engine<P> {
         Some(r)
     }
 
+    /// The read of pixels made before the lock, judged fresh by its own stamp (it ends before the tree reads begin, so it is never
+    /// judged by theirs; and a slow recogniser's read is never judged stale by the time it took itself).
     fn prefetched_pixels(&self, app: &str) -> Option<crate::PixelAnswer> {
         let p = self.prefetch.borrow();
-        let p = p.as_ref().filter(|p| p.app == app && p.taken.elapsed() < PREFETCH_MAX_AGE)?;
-        let r = p.pixels.clone()?;
+        let p = p.as_ref().filter(|p| p.app == app)?;
+        let r = p.pixels.clone().filter(|a| a.at.elapsed() < PREFETCH_MAX_AGE)?;
         p.used.set(p.used.get() + 1);
         Some(r)
     }
 
-    fn prefetched_windows(&self, app: &str) -> Option<Result<CapResult, ErrorCode>> {
+    pub(crate) fn prefetched_windows(&self, app: &str) -> Option<Result<CapResult, ErrorCode>> {
         let p = self.prefetch.borrow();
         let p = p.as_ref().filter(|p| p.app == app && p.taken.elapsed() < PREFETCH_MAX_AGE)?;
         let r = p.windows.clone()?;
@@ -1479,7 +1481,7 @@ impl<P: Platform> Engine<P> {
         if node.children.is_empty() {
             // made already, without the hub lock, when the daemon read the app that way (F5); else here, never waiting for another read of pixels
             let answer = pre.or_else(|| self.pixels.as_ref().filter(|_| self.platform.pixels_allowed(app)).map(|p| p.try_read(app)));
-            if let Some(crate::PixelAnswer { result: read, why }) = answer {
+            if let Some(crate::PixelAnswer { result: read, why, .. }) = answer {
                 self.metrics.pixel_reads += 1;
                 match read {
                     Ok(read) => {

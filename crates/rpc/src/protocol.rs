@@ -416,15 +416,29 @@ fn plan_outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, sid: &str, peer_pid: Opti
 }
 
 /// A `subscribe` on a connection with a session (F5): the watch is started without the hub lock when the backend can (`subscribe_shared`).
-/// `None` for anything else (the plain path).
+/// An `unsubscribe`: the watch is stopped without it, and only the audit line is written under it. `None` for anything else (the plain path).
 fn subscribe_outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, conn: &mut ConnState, line: &str) -> Option<Value> {
     let sid = conn.session.clone()?;
     let v: Value = serde_json::from_str(line).ok()?;
     let obj = v.as_object()?;
-    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || obj.get("method").and_then(Value::as_str) != Some("subscribe") { return None; }
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") { return None; }
     let id = obj.get("id")?.clone();
     let p = obj.get("params").cloned();
-    Some(subscribe_method(conn, id, p, |app, sink| subscribe_shared(hub, &sid, app, sink, |_| {}, |_, r| r)))
+    match obj.get("method").and_then(Value::as_str)? {
+        "subscribe" => Some(subscribe_method(conn, id, p, |app, sink| subscribe_shared(hub, &sid, app, sink, |_| {}, |_, r| r))),
+        "unsubscribe" => {
+            let u: UnsubscribeParams = match params(p) {
+                Ok(x) => x,
+                Err(m) => return Some(err(id, INVALID_PARAMS, &format!("invalid params: {m}"), None)),
+            };
+            let Some((app, guard)) = conn.subs.remove(&u.subscription) else { return Some(app_err(id, ErrorCode::NotFound, "no such subscription")) };
+            // the watch is stopped without the hub lock (stopping one can wait for the platform: macOS joins the observer's thread)
+            drop(guard);
+            lock(hub, path::UNSUBSCRIBE).note_unsubscribed(&sid, &app);
+            Some(ok(id, json!({})))
+        }
+        _ => None,
+    }
 }
 
 /// `subscribe` on this connection: the subscription's queue and name are the connection's; `start` starts the watch (under the hub lock,

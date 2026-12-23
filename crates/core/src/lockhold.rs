@@ -69,6 +69,7 @@ pub mod path {
     pub const SUBSCRIBE_DECIDE: &str = "subscribe.decide";
     pub const SUBSCRIBE_RECORD: &str = "subscribe.record";
     pub const SUBSCRIBE_WHOLE: &str = "subscribe.whole";
+    pub const UNSUBSCRIBE: &str = "unsubscribe";
     pub const DIAGNOSTICS: &str = "diagnostics";
     pub const METRICS: &str = "metrics";
     pub const SESSION: &str = "session";
