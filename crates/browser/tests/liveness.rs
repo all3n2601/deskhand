@@ -10,6 +10,20 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// The secret these test rigs' bridges are set up with; a "host" that knows it, and runs as the test program (the one
+/// host these bridges allow), is let in.
+const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn auth() -> deskhand_browser::BridgeAuth { deskhand_browser::BridgeAuth::for_tests(SECRET) }
+
+/// Connect the way the real host does: the session secret is the first line.
+fn connect_host(path: &std::path::Path) -> Stream {
+    let s = Stream::connect(path).unwrap();
+    writeln!(&s, "{}", deskhand_browser::peer::auth_line(SECRET).trim_end()).unwrap();
+    s
+}
+
+
 /// A ping every 25 ms, silent after 800 ms without an answer: the same logic as the 2 s / 6 s default, quicker, with
 /// room for a loaded test machine.
 const FAST: Timing = Timing { ping_every_ms: 25, stale_after_ms: 800 };
@@ -24,6 +38,7 @@ impl Rig {
     fn new(name: &str) -> Self { Self::with(name, BrowserBridge::new(SitePolicy::allow_all()).with_timing(FAST)) }
 
     fn with(name: &str, bridge: BrowserBridge) -> Self {
+        let bridge = bridge.with_auth(auth());
         let path = std::env::temp_dir().join(format!("dh-live-{name}-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = deskhand_rpc::bind(&path).unwrap();
@@ -56,7 +71,7 @@ struct Ext {
 
 /// Connect as a host. `pings`: the hello says it answers pings (a current extension); false is one that predates them.
 fn extension(rig: &Rig, pings: bool) -> (Stream, Arc<Ext>) {
-    let s = Stream::connect(&rig.path).unwrap();
+    let s = connect_host(&rig.path);
     let mut w = s.try_clone().unwrap();
     let mut hello = json!({"type": "hello", "browser": "chrome"});
     if pings { hello["ping"] = json!(1); }
@@ -230,7 +245,7 @@ fn doctor_remembers_when_a_browser_that_went_away_was_last_heard_from() {
 #[test]
 fn the_extensions_own_ping_is_answered() {
     let rig = Rig::new("their-ping");
-    let s = Stream::connect(&rig.path).unwrap();
+    let s = connect_host(&rig.path);
     writeln!(&s, "{}", json!({"type": "hello", "browser": "chrome", "ping": 1})).unwrap();
     let mut lines = BufReader::new(s.try_clone().unwrap()).lines();
     let ready: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
@@ -322,7 +337,7 @@ fn a_connection_that_closes_under_a_call_claims_nothing_either_way() {
 
 /// A stand-in for the browser's other side of the daemon: stands for a host that does what a stalled one does.
 fn silent_host(rig: &Rig) -> Stream {
-    let s = Stream::connect(&rig.path).unwrap();
+    let s = connect_host(&rig.path);
     writeln!(&s, "{}", json!({"type": "hello", "browser": "chrome"})).unwrap();
     s
 }
@@ -554,7 +569,7 @@ fn the_grace_ends_early_when_the_browser_is_no_longer_running() {
 #[test]
 fn a_cleanup_that_fails_unavailable_leaves_no_note_behind() {
     let rig = Rig::with("stale-note", BrowserBridge::new(SitePolicy::new(Some(vec!["good.test".into()]), vec![])).with_timing(FAST));
-    let s = Stream::connect(&rig.path).unwrap();
+    let s = connect_host(&rig.path);
     let mut w = s.try_clone().unwrap();
     writeln!(w, "{}", json!({"type": "hello", "browser": "chrome", "ping": 1})).unwrap();
     let quiet = Arc::new(AtomicBool::new(false));

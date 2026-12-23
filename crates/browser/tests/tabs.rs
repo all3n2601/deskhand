@@ -15,6 +15,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// The secret these test rigs' bridges are set up with; a "host" that knows it, and runs as the test program (the one
+/// host these bridges allow), is let in.
+const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn auth() -> deskhand_browser::BridgeAuth { deskhand_browser::BridgeAuth::for_tests(SECRET) }
+
+/// Connect the way the real host does: the session secret is the first line.
+fn connect_host(path: &std::path::Path) -> Stream {
+    let s = Stream::connect(path).unwrap();
+    writeln!(&s, "{}", deskhand_browser::peer::auth_line(SECRET).trim_end()).unwrap();
+    s
+}
+
+
 struct Rig {
     bridge: BrowserBridge,
     path: PathBuf,
@@ -27,7 +41,7 @@ impl Rig {
         let path = std::env::temp_dir().join(format!("dh-tabs-{name}-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = deskhand_rpc::bind(&path).unwrap();
-        let bridge = BrowserBridge::new(sites).with_uploads(uploads);
+        let bridge = BrowserBridge::new(sites).with_uploads(uploads).with_auth(auth());
         let stop = Arc::new(AtomicBool::new(false));
         let (b, s) = (bridge.clone(), Arc::clone(&stop));
         std::thread::spawn(move || { let _ = b.serve(listener, s); });
@@ -319,7 +333,7 @@ impl Browser {
 }
 
 fn fake_extension(rig: &Rig, browser: &Arc<Browser>) -> Stream {
-    let s = Stream::connect(&rig.path).unwrap();
+    let s = connect_host(&rig.path);
     let mut w = s.try_clone().unwrap();
     writeln!(w, "{}", json!({"type": "hello", "browser": "chrome"})).unwrap();
     let br = Arc::clone(browser);

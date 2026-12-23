@@ -36,6 +36,8 @@ Switch the app on, then **restart that app** so it picks the permission up, and 
 
 deskhand sends no Apple Events, so the Automation permission is not needed. Linux needs the AT-SPI accessibility bus and Windows uses UI Automation; `doctor` says what is missing on those too.
 
+When an ordinary `read_tree` or action hits a suspicious state (an empty or near-empty tree from missing Accessibility permission, an Electron/Chromium app needing manual accessibility, another user account or Windows integrity level, or a minimized window; a read cut off by visible rows or an open dialog; or an `unavailable` backend error), deskhand attaches the likely cause and one fix step directly in the result's `note` (or `Detail:` on `unavailable`). See [trust.md](trust.md#diagnostics-that-name-the-cause-r49) for the full table.
+
 ## 3. Connect an MCP client
 
 Always say which apps the agent may touch. With `--allow` only those apps are reachable; without it every app that is not in `--deny` is.

@@ -21,10 +21,12 @@ pub struct BrowserPlatform {
     session: std::sync::Mutex<String>,
     /// The page-change counter of each tab read (R6.10): what a stale id says how far the page moved by.
     clocks: std::sync::Mutex<crate::pageclock::PageClocks>,
+    /// Bridge calls made during tree reads (`Platform::platform_calls`, R0.5).
+    calls: Arc<deskhand_core::CallCounter>,
 }
 
 impl BrowserPlatform {
-    pub fn new(bridge: BrowserBridge) -> Self { Self { bridge, session: std::sync::Mutex::new(String::new()), clocks: Default::default() } }
+    pub fn new(bridge: BrowserBridge) -> Self { Self { bridge, session: std::sync::Mutex::new(String::new()), clocks: Default::default(), calls: deskhand_core::CallCounter::new() } }
 
     /// The sites the daemon lets agents reach (`--allow-sites`, `--deny-sites`).
     pub fn sites(&self) -> &crate::SitePolicy { self.bridge.sites() }
@@ -151,6 +153,7 @@ fn tab_for(conn: &Conn, session: &str, index: usize, use_: Use) -> Result<Tab, E
 impl Platform for BrowserPlatform {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
         let conn = self.conn(app)?;
+        self.calls.inc();
         let tabs = conn.tabs()?;
         conn.prune(&tabs);
         // the tab the agent chose (opened or selected) if it still exists, else the one the person is looking at
@@ -166,6 +169,7 @@ impl Platform for BrowserPlatform {
             }
             let mut area = Node::new("", "AXWebArea").with_title(&t.title).with_value(&t.url);
             if Some(t.tab) == reading {
+                self.calls.inc();
                 let snap = conn.call(json!({"cmd": "snapshot", "tab": t.tab}))?;
                 let page: Node = serde_json::from_value(snap).map_err(|_| ErrorCode::Unavailable)?;
                 // The tab may have navigated between the list and the snapshot: judge the page we actually read.
@@ -227,6 +231,15 @@ impl Platform for BrowserPlatform {
             format!("attached: {}", attached.join("; "))
         };
         for d in &detached { detail.push_str("; "); detail.push_str(d); }
+        // B1: peers the bridge turned away (a host that is not this user's installed one, or an old one without the session secret)
+        let (refused, last) = self.bridge.refused_peers();
+        if let Some((ago_ms, why)) = last {
+            detail.push_str(&format!("; {refused} peer(s) refused by the bridge since this daemon started, the last {} ago ({why})", crate::liveness::ago(ago_ms)));
+            // a host from before the session secret is refused too: say what to do if the refused peer was one's own browser
+            if refused > 0 && attached.is_empty() {
+                detail.push_str("; if that was your own browser's native host, run `deskhand browser install --browser <chrome|chromium|firefox|zen>` again to replace it with the current one, then reload the extension or restart the browser");
+            }
+        }
         // optional: not having a browser attached is not a failure. One that is attached and stopped answering is.
         let silent: Vec<&str> = status.iter().filter(|s| s.attached && matches!(s.health, crate::Health::Silent { .. })).map(|s| s.name.as_str()).collect();
         let mut c = Check::new("browser bridge", silent.is_empty(), detail);
@@ -239,6 +252,7 @@ impl Platform for BrowserPlatform {
     }
 
     fn unavailable_detail(&self, app: &str) -> Option<String> { crate::bridge::take_unavailable_detail(app) }
+    fn platform_calls(&self) -> Option<u64> { Some(self.calls.count()) }
 }
 
 /// `Composite`'s handle for reading without the hub lock (R5.5): the desktop backend's, for apps the bridge does not serve.
@@ -350,6 +364,14 @@ impl<P: Platform> Platform for Composite<P> {
         let browser = self.browser.unavailable_detail(app);
         self.inner.unavailable_detail(app).or(browser)
     }
+    fn unsupported_detail(&self, action: &Action) -> Option<String> { self.inner.unsupported_detail(action) }
+    fn empty_tree_cause(&self, app: &str) -> Option<deskhand_core::EmptyTreeCause> {
+        if self.handles(app) { None } else { self.inner.empty_tree_cause(app) }
+    }
+    fn is_electron(&self, app: &str) -> bool {
+        if self.handles(app) { false } else { self.inner.is_electron(app) }
+    }
+    fn shipped_app_hints(&self) -> bool { self.inner.shipped_app_hints() }
 
     fn frontmost(&self) -> Option<String> { self.inner.frontmost() }
 
@@ -360,6 +382,13 @@ impl<P: Platform> Platform for Composite<P> {
     }
     fn cache_stats(&self) -> deskhand_core::CacheStats { self.inner.cache_stats() }
     // ---- end r5.5
+    fn platform_calls(&self) -> Option<u64> {
+        match (self.inner.platform_calls(), self.browser.platform_calls()) {
+            (Some(a), Some(b)) => Some(a + b),
+            (Some(a), None) => Some(a),
+            (None, _) => None,
+        }
+    }
 
     // wave4/ocr: the desktop backend's pixel fallback, but never for a page the extension serves (the site policy
     // judges those, through the browser tools; a picture of the window would go around it)

@@ -31,6 +31,9 @@ impl Default for FakeDesktop {
 
 impl Platform for FakeDesktop {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.need(app)?.tree(app) }
+    fn platform_calls(&self) -> Option<u64> {
+        Some(self.apps.iter().filter_map(|(_, p)| p.platform_calls()).sum())
+    }
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { self.need(app)?.act(app, action) }
     // ---- r4.5 secrets ----
     fn type_secret(&self, app: &str, secret: &crate::Secret) -> Result<Outcome, ErrorCode> { self.need(app)?.type_secret(app, secret) }

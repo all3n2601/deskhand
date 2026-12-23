@@ -47,6 +47,7 @@ suite!(
     find_works_over_the_tree,
     errors_use_the_documented_codes,
     apps_diagnostics_and_metrics,
+    a_late_front_steal_is_seen_and_handled_by_the_focus_watch,
     window_management, // wave3/windows
 );
 

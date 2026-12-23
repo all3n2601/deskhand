@@ -12,11 +12,15 @@
 //!   against a GTK app on a virtual display; the input calls are not.
 //!
 //! Change events come from AT-SPI signals; the frontmost app is whichever has a window in the ACTIVE
-//! state (which needs a window manager). Not built yet: screenshots.
+//! state (which needs a window manager). The focus watch (`focus`, R5.2) is X11 only: it reads
+//! `_NET_ACTIVE_WINDOW` through `x11` and asks the window manager for the old window when an action took the front;
+//! a Wayland session has none, on purpose. Not built yet: screenshots.
 mod act;
 pub mod bus;
+pub mod focus;
 pub mod input;
 pub mod model;
 pub mod roles;
+mod x11;
 
 pub use bus::LinuxPlatform;

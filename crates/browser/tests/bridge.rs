@@ -12,6 +12,20 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// The secret these test rigs' bridges are set up with; a "host" that knows it, and runs as the test program (the one
+/// host these bridges allow), is let in.
+const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn auth() -> deskhand_browser::BridgeAuth { deskhand_browser::BridgeAuth::for_tests(SECRET) }
+
+/// Connect the way the real host does: the session secret is the first line.
+fn connect_host(path: &std::path::Path) -> Stream {
+    let s = Stream::connect(path).unwrap();
+    writeln!(&s, "{}", deskhand_browser::peer::auth_line(SECRET).trim_end()).unwrap();
+    s
+}
+
+
 struct Rig {
     bridge: BrowserBridge,
     path: PathBuf,
@@ -25,7 +39,7 @@ impl Rig {
         let path = std::env::temp_dir().join(format!("dh-br-{name}-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = deskhand_rpc::bind(&path).unwrap();
-        let bridge = BrowserBridge::new(sites);
+        let bridge = BrowserBridge::new(sites).with_auth(auth());
         let stop = Arc::new(AtomicBool::new(false));
         let (b, s) = (bridge.clone(), Arc::clone(&stop));
         std::thread::spawn(move || { let _ = b.serve(listener, s); });
@@ -54,7 +68,7 @@ struct Page {
 /// Connect as a host, say hello, and answer commands until the socket closes.
 /// Returns a writer handle for pushing events, and the shared page state.
 fn fake_extension(rig: &Rig, browser: &str) -> (Stream, Arc<Page>) {
-    let s = Stream::connect(&rig.path).unwrap();
+    let s = connect_host(&rig.path);
     let mut w = s.try_clone().unwrap();
     writeln!(w, "{}", json!({"type": "hello", "browser": browser})).unwrap();
     let page = Arc::new(Page {
@@ -210,15 +224,46 @@ fn a_closed_browser_stops_answering_and_pending_calls_fail_fast() {
     assert_eq!(p.tree("Firefox").unwrap_err(), ErrorCode::NotFound);
 }
 
+/// The connection is marked dead first and its detach is written down a moment later. A call that landed in
+/// between found no browser and no note of one, so it was answered `not_found` (and went on to the desktop's view
+/// of the person's own browser window) instead of `unavailable`. A test that waited for `get` to turn `None` and
+/// then called once crossed that gap only now and then; it failed once on Windows CI (run 51072958976). This one
+/// asks `handles` (what `tree` asks first) in a tight loop through the whole close, so it crosses the gap every
+/// round: a browser that was attached stays the bridge's to answer for from the first instant to the last. `status`
+/// (what `doctor` prints) has the same gap: a test that waited for `get` to turn `None` and then read the doctor line
+/// failed once on Windows CI (run 51244186526, `doctor_remembers_when_a_browser_that_went_away_was_last_heard_from`),
+/// so it must list the browser, attached or detached, at every instant too.
+#[test]
+fn a_browser_that_is_closing_is_still_the_bridges_to_answer_for() {
+    let rig = Rig::new("closing");
+    let p = rig.platform();
+    for round in 0..300 {
+        let (ext_w, _page) = fake_extension(&rig, "chrome");
+        wait_attached(&rig, "Chrome");
+        ext_w.shutdown(std::net::Shutdown::Both).unwrap();
+        // let go of the handle too: with it kept, the daemon very rarely never saw the end of the connection on macOS
+        // (about one round in 1500, whatever the test does meanwhile), and the wait below then timed out
+        drop(ext_w);
+        let t0 = Instant::now();
+        loop {
+            assert!(p.handles("Chrome"), "round {round}: for a moment the bridge neither served the browser nor remembered it, so a call fell through to the desktop (`not_found`)");
+            assert!(rig.bridge.status().iter().any(|b| b.name == "Chrome"), "round {round}: for a moment `doctor` neither listed the browser as attached nor as detached");
+            if rig.bridge.get("Chrome").is_none() && rig.bridge.recently_detached("Chrome") { break; }
+            assert!(t0.elapsed() < Duration::from_secs(3), "disconnect was never noticed");
+            std::thread::yield_now();
+        }
+    }
+}
+
 #[test]
 fn only_known_browsers_can_attach_and_a_newer_connection_replaces_an_older_one() {
     let rig = Rig::new("names");
     // a host may not register under a name of its choosing (it could shadow a desktop app)
-    let s = Stream::connect(&rig.path).unwrap();
+    let s = connect_host(&rig.path);
     writeln!(&s, "{}", json!({"type": "hello", "browser": "Finder"})).unwrap();
     std::thread::sleep(Duration::from_millis(150));
     assert!(rig.bridge.names().is_empty());
-    let s2 = Stream::connect(&rig.path).unwrap();
+    let s2 = connect_host(&rig.path);
     writeln!(&s2, "{}", json!({"type": "hello", "browser": "chrome", "name": "Finder"})).unwrap();
     wait_attached(&rig, "Chrome");
     assert_eq!(rig.bridge.names(), ["Chrome"], "the name comes from the closed list, not from the host");

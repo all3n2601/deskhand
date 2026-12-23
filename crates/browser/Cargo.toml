@@ -9,6 +9,8 @@ deskhand-core = { path = "../core" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 deskhand-rpc = { path = "../rpc" }
+# the bridge's session secret: random numbers from the operating system (already in the lock file through `tempfile`)
+getrandom = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
