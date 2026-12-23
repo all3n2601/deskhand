@@ -82,9 +82,11 @@ mkdir -p artifacts
 # Linux by nature (state + role of every row decide what is showing) and the guard is a fixed per-row cost, not a
 # sub-linear ratio: it catches one more call per row creeping in. GTK4 reads states and roles from its cache.
 # Measured on CI (run 51417642523): exactly 2 calls a row (1 on GTK4) plus 40 to 190 for the rest of the fixture window.
+# GTK4's own GetItems answer grows faster than its list (cached 1,000->5,000 rows: 9.8x in run 51417642523, uncached
+# 4.7x), so its wall-scaling factor is wider; the not-slower guard still holds it to the per-node path.
 case "$TOOLKIT" in
-  gtk4) PER_ROW=1.1 ;;
-  *) PER_ROW=2.1 ;;
+  gtk4) PER_ROW=1.1; SUPERLINEAR=2.5 ;;
+  *) PER_ROW=2.1; SUPERLINEAR=1.5 ;;
 esac
 DESKHAND_CACHE_TRACE=1 python3 -u bench/cache_bench.py \
   --label "$TOOLKIT" \
@@ -100,6 +102,7 @@ DESKHAND_CACHE_TRACE=1 python3 -u bench/cache_bench.py \
   --max-call-growth-ratio 0 \
   --max-calls-per-row "$PER_ROW" \
   --min-call-limit 250 \
+  --max-superlinear-factor "$SUPERLINEAR" \
   --out "artifacts/cache-bench-$TOOLKIT.json" \
   --md "artifacts/cache-bench-$TOOLKIT.md"
 brc=$?

@@ -15,8 +15,11 @@ pub type El = (String, String);
 const MAX_NODES: usize = 2000;
 /// Lists and tables longer than this apply the visible-rows + header rule (same threshold as macOS, R2.11).
 const VISIBLE_ROW_THRESHOLD: usize = 20;
-/// The most items a `Cache.GetItems` answer may hold before it is refused and the per-node path is used.
-pub(crate) const MAX_CACHE_ITEMS: usize = 20_000;
+/// The most items a `Cache.GetItems` answer may hold before it is refused and the per-node path is used. The answer is
+/// already received and decoded when it is counted, so the limit only bounds the index built from it: at 20,000, GTK4's
+/// answer for a 5,000-row list (just over 20,000 items) was paid for (~3.8 s on CI) and then thrown away, and the read
+/// fell back to the per-node walk on top (0.60x of uncached, run 51440360212).
+pub(crate) const MAX_CACHE_ITEMS: usize = 100_000;
 /// Chromium (Electron, Chrome) wraps a page in about ten nameless panels before its first control, so a table row
 /// lands at depth 12 and its cells would be cut; the node budget, not this, is what bounds the cost of a wide tree.
 const MAX_DEPTH: usize = 24;

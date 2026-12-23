@@ -304,7 +304,7 @@ try {
                 Check "list fixture reports (+N hidden)" ($ltreeOut -match '\(\+\d+ hidden\)')
                 Check "list fixture reports visible-rows note" ($ltreeOut -match 'only visible rows were read')
                 # one call per window plus one per on-screen element that can have children: what is on screen, not the 300 rows
-                Check "list fixture cached platform_calls <= 120" ($calls -ge 1 -and $calls -le 120)
+                Check "list fixture cached platform_calls <= 40" ($calls -ge 1 -and $calls -le 40)
             }
         } finally {
             if ($lf -and -not $lf.HasExited) { Stop-Process -Id $lf.Id -Force -ErrorAction SilentlyContinue }
@@ -350,6 +350,7 @@ try {
         $sizes = if ($env:CACHE_BENCH_SIZES) { $env:CACHE_BENCH_SIZES } else { "100,300,1000,5000" }
         $passes = if ($env:CACHE_BENCH_PASSES) { $env:CACHE_BENCH_PASSES } else { "5" }
         $spawn = ('"{0}" --rows {{rows}}' -f $listFixture)
+        # Measured on CI (run 51440360212): cached 2.54x to 2.92x faster from 100 to 5,000 rows, 32 platform calls at every size.
         python -u bench/cache_bench.py `
             --label winforms `
             --dh $dh `
@@ -358,11 +359,11 @@ try {
             --sizes $sizes `
             --passes $passes `
             --settle-s 1 `
-            --min-cached-speedup 1.2 `
+            --min-cached-speedup 2.0 `
             --max-call-growth-ratio 1.2 `
-            --max-calls-300 120 `
-            --max-calls-1000 120 `
-            --max-calls-5000 120 `
+            --max-calls-300 40 `
+            --max-calls-1000 40 `
+            --max-calls-5000 40 `
             --out "artifacts/cache-bench-winforms.json" `
             --md "artifacts/cache-bench-winforms.md"
         Check "cache timing benchmark exited cleanly" ($LASTEXITCODE -eq 0)
