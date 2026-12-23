@@ -52,6 +52,7 @@ pub fn role_name_from_id(id: u32) -> &'static str {
         83 => "heading",
         88 => "link",
         94 => "document text",
+        95 => "document web", // a web page: Chromium, WebKit, Gecko (R2.2 leaves apps that show one unscoped)
         96 => "document email",
         98 => "list box",
         100 => "image map",
@@ -178,6 +179,8 @@ mod tests {
     fn role_ids_from_cache_match_role_names() {
         assert_eq!(role_name_from_id(40), "password text");
         assert_eq!(role_name_from_id(75), "application");
+        assert_eq!(role_name_from_id(95), "document web");
+        assert_eq!(role_name_from_id(94), "document text");
         assert_eq!(role_name_from_id(23), "frame");
         assert_eq!(role_name_from_id(43), "push button");
         assert_eq!(role_name_from_id(7), "check box");
