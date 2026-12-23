@@ -15,8 +15,5 @@ Related projects (compared with or interoperated with, not code):
 - deskhand-mcp, a fork of the project above, which deskhand replaces. Only
   its tool names are mentioned, in docs/migrating-from-deskhand-mcp.md; no
   code is shared.
-- arc-cua. Mentioned in docs/roadmap.md as credited by Munim Computer Use
-  (cited there and in commit 4a7d73a as MIT; upstream URL, author and
-  license text are not recorded in this repository). No code is included.
 
 Every line of Rust in this repository was written for deskhand.

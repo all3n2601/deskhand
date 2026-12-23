@@ -142,7 +142,7 @@ Live task check (21 December, on the build before the one-list change) on TextEd
 
 ## Credits
 
-deskhand is a separate project with its own design and its own code. It is compared with [munim-computer-use](https://github.com/munimtechnologies/munim-computer-use) by Munim Technologies (Apache-2.0), and of its fork `deskhand-mcp`, which deskhand replaces. [docs/roadmap.md](docs/roadmap.md) also notes `arc-cua` (cited there and in commit `4a7d73a` via Munim Computer Use's README as MIT; its upstream URL, author and license text are not recorded in this repository). **No code from any of them is included.** If any is ever added, it keeps its licence and NOTICE, changed files are marked, and it is named in the file header and in [NOTICE](NOTICE). The rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
+deskhand is a separate project with its own design and its own code. It is compared with [munim-computer-use](https://github.com/munimtechnologies/munim-computer-use) by Munim Technologies (Apache-2.0), and of its fork `deskhand-mcp`, which deskhand replaces. **No code from either is included.** If any is ever added, it keeps its licence and NOTICE, changed files are marked, and it is named in the file header and in [NOTICE](NOTICE). The rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
