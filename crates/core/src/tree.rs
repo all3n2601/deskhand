@@ -24,6 +24,11 @@ pub struct Node {
     /// Something the reader must know about how this node was shown (set by `dialog_scoped`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The platform says this element is a modal dialog: the rest of its app cannot be used until it is dismissed
+    /// (AT-SPI `MODAL` on a dialog, alert or file chooser; UI Automation `WindowPattern.IsModal`). Its role stays what the
+    /// platform calls it (a dialog is a window there, and still counts as one); `dialog_scoped` treats it like a sheet.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub modal: bool,
     /// For finding the node again, never shown: the part of its name that does not change while the page works. A
     /// container a page names by everything inside it (`<div role="dialog">` with no label) has a `title` that changes
     /// with every word that does, so it cannot say whether the container is the same one; the page then sends the name it
@@ -33,6 +38,7 @@ pub struct Node {
 }
 
 fn is_zero(n: &usize) -> bool { *n == 0 }
+fn is_false(b: &bool) -> bool { !*b }
 
 /// A rectangle in screen points: top-left corner and size, rounded to whole points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,13 +212,15 @@ impl<'a> Fmt<'a> {
 
 impl Node {
     pub fn new(id: impl Into<String>, role: impl Into<String>) -> Self {
-        Self { id: id.into(), role: role.into(), title: String::new(), value: None, children: vec![], collapsed: 0, bounds: None, note: None, anchor: None }
+        Self { id: id.into(), role: role.into(), title: String::new(), value: None, children: vec![], collapsed: 0, bounds: None, note: None, modal: false, anchor: None }
     }
 
     pub fn with_title(mut self, t: impl Into<String>) -> Self { self.title = t.into(); self }
     pub fn with_value(mut self, v: impl Into<String>) -> Self { self.value = Some(v.into()); self }
     pub fn with_children(mut self, c: Vec<Node>) -> Self { self.children = c; self }
     pub fn with_anchor(mut self, a: impl Into<String>) -> Self { self.anchor = Some(a.into()); self }
+    /// Mark this element as a modal dialog (see `modal`).
+    pub fn with_modal(mut self) -> Self { self.modal = true; self }
 
     /// Set every id from its position (root "", then "0", "0.1", ...). Scenario builders use
     /// this after inserting or reordering nodes, so ids always match positions.
@@ -399,27 +407,46 @@ impl Node {
         n
     }
 
-    /// While a sheet or popover is open, the part of the app that matters is that dialog: the window
-    /// under it cannot be used until it is dismissed, and listing its hundreds of controls costs the
-    /// reader tokens and invites acting on something that will not respond. This returns the tree cut
-    /// down to the path from the root to the first such dialog, plus the dialog in full. Siblings left
-    /// out are counted in `collapsed` on the node that held them, ids are unchanged (an id means the
-    /// same element as in the full tree), and the dialog carries a note saying what happened. `None`
-    /// when no dialog is open.
+    /// While a dialog is open, the part of the app that matters is that dialog: the window under it cannot
+    /// be used until it is dismissed, and listing its hundreds of controls costs the reader tokens and
+    /// invites acting on something that will not respond. A dialog is a sheet or popover by role (macOS),
+    /// or an element the platform marked `modal` (a modal dialog, alert or file chooser on Linux, a modal
+    /// window on Windows). This returns the tree cut down to the path from the root to the dialog, plus the
+    /// dialog in full. Siblings left out are counted in `collapsed` on the node that held them, ids are
+    /// unchanged (an id means the same element as in the full tree), and the dialog carries a note saying
+    /// what happened. Which dialog, when several are open: toolkits list a program's windows oldest first
+    /// and a dialog opened from a dialog is a later one, so of the `modal` ones the last is the one in
+    /// front; else the first sheet or popover. `None` when no dialog is open.
     pub fn dialog_scoped(&self) -> Option<Node> {
-        fn go(n: &Node) -> Option<Node> {
-            if DIALOG_ROLES.contains(&n.role.as_str()) {
+        fn path(n: &Node, here: &mut Vec<usize>, is: &dyn Fn(&Node) -> bool, last: bool) -> Option<Vec<usize>> {
+            // the deepest-last match wins when `last`: a dialog's own children are searched after it, so one in it is found
+            let mut found = if is(n) { Some(here.clone()) } else { None };
+            if found.is_some() && !last { return found; }
+            for (i, c) in n.children.iter().enumerate() {
+                here.push(i);
+                let inner = path(c, here, is, last);
+                here.pop();
+                if inner.is_some() {
+                    found = inner;
+                    if !last { break; }
+                }
+            }
+            found
+        }
+        fn cut(n: &Node, path: &[usize]) -> Node {
+            let Some((&i, rest)) = path.split_first() else {
                 let mut d = n.clone();
                 d.note = Some(crate::DIALOG_SCOPED_NOTE.into());
-                return Some(d);
-            }
-            let (i, inner) = n.children.iter().enumerate().find_map(|(i, c)| go(c).map(|g| (i, g)))?;
+                return d;
+            };
             let mut out = n.clone();
             out.collapsed += n.children.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, c)| c.count()).sum::<usize>();
-            out.children = vec![inner];
-            Some(out)
+            out.children = vec![cut(&n.children[i], rest)];
+            out
         }
-        go(self)
+        let p = path(self, &mut vec![], &|n| n.modal, true)
+            .or_else(|| path(self, &mut vec![], &|n| DIALOG_ROLES.contains(&n.role.as_str()), false))?;
+        Some(cut(self, &p))
     }
 
     fn close_menus(&mut self) {
@@ -957,6 +984,72 @@ mod tests {
         let n = t.count();
         let _ = t.dialog_scoped();
         assert_eq!(t.count(), n);
+    }
+
+    fn with_modal_window() -> Node {
+        // what Linux and Windows give: the dialog is a window of its own (a sibling of the main window under the
+        // application on Linux, a child of the window that owns it on Windows), still a window by role
+        Node::new("", "AXApplication").with_children(vec![
+            Node::new("0", "AXWindow").with_title("Doc").with_children(vec![
+                Node::new("0.0", "AXButton").with_title("Bold"),
+                Node::new("0.1", "AXWindow").with_title("Confirm").with_modal().with_children(vec![
+                    Node::new("0.1.0", "AXStaticText").with_title("Discard changes?"),
+                    Node::new("0.1.1", "AXButton").with_title("OK"),
+                ]),
+            ]),
+            Node::new("1", "AXWindow").with_title("Palette").with_children(vec![Node::new("1.0", "AXButton").with_title("Go")]),
+        ])
+    }
+
+    #[test]
+    fn a_modal_window_scopes_like_a_sheet_and_keeps_its_window_role() {
+        let t = with_modal_window();
+        let d = t.dialog_scoped().expect("a modal window is open");
+        assert_eq!(d.collapsed, 2, "the palette window and its button");
+        let owner = &d.children[0];
+        assert_eq!((owner.id.as_str(), owner.collapsed), ("0", 1), "Bold is counted");
+        let dialog = &owner.children[0];
+        assert_eq!((dialog.id.as_str(), dialog.role.as_str(), dialog.children.len()), ("0.1", "AXWindow", 2));
+        assert_eq!(dialog.note.as_deref(), Some(crate::DIALOG_SCOPED_NOTE));
+        assert!(d.render().contains("-- dialog open"), "{}", d.render());
+        assert!(d.render().contains("AXWindow \"Doc\" (+1 hidden)"), "{}", d.render());
+        assert_eq!(d.find_by_id("0.1.1").unwrap().title, "OK", "ids are the full tree's");
+    }
+
+    #[test]
+    fn a_window_that_is_not_modal_is_just_a_window() {
+        let mut t = with_modal_window();
+        t.children[0].children[1].modal = false;
+        assert!(t.dialog_scoped().is_none());
+    }
+
+    #[test]
+    fn of_several_modal_windows_the_last_listed_is_the_one_in_front() {
+        let t = Node::new("", "AXApplication").with_children(vec![
+            Node::new("0", "AXWindow").with_title("Doc").with_children(vec![Node::new("0.0", "AXButton").with_title("Bold")]),
+            Node::new("1", "AXWindow").with_title("Settings").with_modal().with_children(vec![Node::new("1.0", "AXButton").with_title("Advanced")]),
+            Node::new("2", "AXWindow").with_title("Really?").with_modal().with_children(vec![Node::new("2.0", "AXButton").with_title("Yes")]),
+        ]);
+        let d = t.dialog_scoped().unwrap();
+        assert_eq!(d.children.len(), 1);
+        assert_eq!(d.children[0].title, "Really?");
+        assert_eq!(d.collapsed, 4, "the document, Bold, Settings and Advanced");
+    }
+
+    #[test]
+    fn a_modal_window_wins_over_a_sheet_and_the_flag_is_not_sent_when_false() {
+        let t = Node::new("", "AXApplication").with_children(vec![
+            Node::new("0", "AXWindow").with_children(vec![Node::new("0.0", "AXSheet").with_title("Sheet")]),
+            Node::new("1", "AXWindow").with_title("Modal").with_modal(),
+        ]);
+        assert_eq!(t.dialog_scoped().unwrap().children[0].title, "Modal");
+        assert!(!serde_json::to_string(&sample()).unwrap().contains("modal"));
+        let json = serde_json::to_string(&Node::new("0", "AXWindow").with_modal()).unwrap();
+        assert!(json.contains(r#""modal":true"#), "{json}");
+        let back: Node = serde_json::from_str(&json).unwrap();
+        assert!(back.modal);
+        let old: Node = serde_json::from_str(r#"{"id":"0","role":"AXWindow"}"#).unwrap();
+        assert!(!old.modal, "an older daemon does not send it");
     }
 
     #[test]
