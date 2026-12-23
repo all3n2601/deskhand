@@ -46,7 +46,8 @@ done
 echo "=== focus"; echo "$DOC" | grep -i "focus" || true
 # informational: what doctor says about synthetic input in this session (no check: nothing here drives keys)
 echo "=== input"; echo "$DOC" | grep -i "synthetic input" || true
-check "the active window is the fixture's"     sh -c "echo '$DOC' | grep -q 'active window belongs to $APP'"
+# $DOC goes in as an argument, not spliced into the command: doctor lines may hold an apostrophe ("the person's idle time")
+check "the active window is the fixture's"     sh -c 'printf "%s\n" "$1" | grep -q "active window belongs to $2"' _ "$DOC" "$APP"
 
 # informational: what the toolkit itself calls each element (to keep roles.rs honest)
 python3 - <<'PY' 2>&1 | sed 's/^/atspi: /' || true
