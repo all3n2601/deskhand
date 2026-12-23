@@ -17,6 +17,9 @@ pub struct Rig<P: Platform> {
     pub shift: fn(&P),
     pub dialog: fn(&P),
     pub background: fn(&P),
+    /// Stage "the fixture app comes to the front by itself after this many ms" (`true`: by the person's own hand). `None`:
+    /// the rig cannot.
+    pub late_front: Option<fn(&P, u64, bool) -> bool>,
 }
 
 impl<P: Platform> Rig<P> {
@@ -24,13 +27,21 @@ impl<P: Platform> Rig<P> {
     where
         P: 'static,
     {
-        Box::new(Self { engine, shift, dialog, background })
+        Box::new(Self { engine, shift, dialog, background, late_front: None })
+    }
+
+    /// `boxed`, for a backend whose focus watch the suite can drive.
+    pub fn boxed_with_late_front(engine: Engine<P>, shift: fn(&P), dialog: fn(&P), background: fn(&P), late_front: fn(&P, u64, bool) -> bool) -> Box<dyn Subject>
+    where
+        P: 'static,
+    {
+        Box::new(Self { engine, shift, dialog, background, late_front: Some(late_front) })
     }
 }
 
 /// The engine the rigs wrap every platform in.
 pub fn engine<P: Platform>(platform: P, opts: &Opts) -> Engine<P> {
-    Engine::new(platform, opts.policy.clone()).with_self_heal(opts.self_heal)
+    Engine::new(platform, opts.policy.clone()).with_self_heal(opts.self_heal).with_focus_restore(opts.restore_focus)
 }
 
 impl<P: Platform> Api for Rig<P> {
@@ -51,4 +62,8 @@ impl<P: Platform> Subject for Rig<P> {
     fn shift_ui(&mut self) { (self.shift)(&self.engine.platform) }
     fn open_dialog(&mut self) { (self.dialog)(&self.engine.platform) }
     fn put_in_background(&mut self) { (self.background)(&self.engine.platform) }
+    fn app_takes_the_front_later(&mut self, after_ms: u64, by_person: bool) -> bool {
+        self.late_front.is_some_and(|f| f(&self.engine.platform, after_ms, by_person))
+    }
+    fn front(&self) -> Option<String> { self.engine.platform.frontmost() }
 }

@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """A tiny GTK3 app for testing the AT-SPI backend: a name field, a password field, a multi-line
 notes view, a Save button that changes a label, and a hidden-until-needed button."""
+import os
+
 import gi
 
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk  # noqa: E402
 
-GLib.set_prgname("deskhand-fixture")
-GLib.set_application_name("deskhand-fixture")
+# a second copy under another name stands for "another app" in the focus-watch check (ci/linux-atspi-test.sh)
+NAME = os.environ.get("DH_FIXTURE_NAME", "deskhand-fixture")
+GLib.set_prgname(NAME)
+GLib.set_application_name(NAME)
 
 win = Gtk.Window(title="fixture")
 box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
