@@ -167,7 +167,7 @@ impl HubActJob {
     pub fn fetch(&self) -> ActRan {
         let t0 = Instant::now();
         let result = match self.source.as_ref() {
-            Some(src) => src.act(&self.app, &self.action),
+            Some(src) => src.act(&self.app, self.job.action()), // what the engine decided to send (an undo is a write, a healed id is the new one), not what was asked
             None => Err(ErrorCode::Unavailable),
         };
         ActRan { result, ms: t0.elapsed().as_millis() as u64, unlocked: self.source.is_some() }

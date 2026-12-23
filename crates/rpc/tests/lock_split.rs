@@ -6,15 +6,20 @@
 //! `handle_line_shared`, which is what each daemon connection thread runs. Nothing depends on timing for the claim being
 //! proved: a read of `Fine` that finishes while `Hung`'s call is still parked can only have done so without the lock.
 //!
+//! F5 (below the read tests): the same for actions. `SharedDesktop` is a fake whose actions can be made from any thread, and whose
+//! `act` for the app `Hung` parks on the gate. An action on `Hung` is then parked in the platform; the tests show another app's read,
+//! action and the stop flag are served meanwhile, that two actions on `Hung` still take turns, and that the same scenario on a
+//! backend without a `LiveSource` blocks (the control).
+//!
 //! The control (`a_backend_without_a_live_source_still_holds_the_lock_for_the_whole_read`) is the same scenario on the
 //! old path, which does block: it shows these tests would fail against the single-lock code.
 use deskhand_core::{
-    Action, Check, Engine, ErrorCode, FakeDesktop, FakePlatform, Foreground, Hub, LiveSource, ManualClock, MemoryLog, Node, Outcome, Platform, Policy,
+    act_shared, Action, Check, Engine, ErrorCode, FakeDesktop, FakePlatform, Foreground, Hub, LiveSource, ManualClock, MemoryLog, Node, Outcome, Platform, Policy, SharedDesktop,
 };
 use deskhand_rpc::{handle_line, handle_line_shared, ConnState};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -99,15 +104,15 @@ impl Platform for Gated {
     }
 }
 
-struct Rig {
-    hub: Arc<Mutex<Hub<Gated>>>,
+struct Rig<P: Platform + Send + 'static> {
+    hub: Arc<Mutex<Hub<P>>>,
     gate: Arc<Gate>,
     entered: Receiver<&'static str>,
     stop: Arc<AtomicBool>,
     log: MemoryLog,
 }
 
-fn rig(live: bool, park_probe: bool) -> Rig {
+fn rig(live: bool, park_probe: bool) -> Rig<Gated> {
     let (tx, entered) = mpsc::channel();
     let gate = Arc::new(Gate { open: Mutex::new(false), cv: Condvar::new(), entered: Mutex::new(tx) });
     let stop = Arc::new(AtomicBool::new(false));
@@ -120,11 +125,11 @@ fn rig(live: bool, park_probe: bool) -> Rig {
 
 fn req(id: u64, method: &str, params: Value) -> String { json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string() }
 
-fn call(hub: &Mutex<Hub<Gated>>, c: &mut ConnState, method: &str, params: Value) -> Value {
+fn call<P: Platform>(hub: &Mutex<Hub<P>>, c: &mut ConnState, method: &str, params: Value) -> Value {
     serde_json::from_str(&handle_line_shared(hub, c, &req(1, method, params)).expect("a reply")).unwrap()
 }
 
-fn session(hub: &Mutex<Hub<Gated>>, name: &str) -> ConnState {
+fn session<P: Platform>(hub: &Mutex<Hub<P>>, name: &str) -> ConnState {
     let mut c = ConnState::default();
     let r = call(hub, &mut c, "session.open", json!({"name": name}));
     assert!(r["result"]["session"].is_string(), "{r}");
@@ -132,7 +137,7 @@ fn session(hub: &Mutex<Hub<Gated>>, name: &str) -> ConnState {
 }
 
 /// A call made on its own thread, whose answer arrives on a channel: so a test can tell "still parked" from "answered".
-fn spawn_call(rig: &Rig, mut conn: ConnState, method: &'static str, params: Value) -> Receiver<(ConnState, Value)> {
+fn spawn_call<P: Platform + Send + 'static>(rig: &Rig<P>, mut conn: ConnState, method: &'static str, params: Value) -> Receiver<(ConnState, Value)> {
     let (tx, rx) = mpsc::channel();
     let hub = Arc::clone(&rig.hub);
     std::thread::spawn(move || {
@@ -144,7 +149,7 @@ fn spawn_call(rig: &Rig, mut conn: ConnState, method: &'static str, params: Valu
 
 /// A call that must be served while another app's call is parked: on its own thread, so that a lock that is held makes the
 /// test fail after `WAIT` instead of hanging it.
-fn served(rig: &Rig, c: &mut ConnState, method: &'static str, params: Value) -> Value {
+fn served<P: Platform + Send + 'static>(rig: &Rig<P>, c: &mut ConnState, method: &'static str, params: Value) -> Value {
     match spawn_call(rig, std::mem::take(c), method, params).recv_timeout(WAIT) {
         Ok((conn, r)) => { *c = conn; r }
         Err(_) => panic!("{method} was not served while another app's call was parked: the hub lock is held"),
@@ -279,4 +284,229 @@ fn a_read_through_the_live_path_answers_exactly_as_one_under_the_lock() {
     assert_eq!(locked.1, shared.1, "the counters");
     assert_eq!(locked.2, shared.2, "the audit log");
     assert_eq!((locked.3, shared.3), (0, 5), "every read went the live way (a failed one too), none on the old path");
+}
+
+// ---------------------------------------------------------------- F5: actions
+
+/// Two apps again, on a desktop whose platform calls can be made from any thread. `act` calls about `Hung` park on the gate (and
+/// are counted while they are inside it); `live` says whether the backend gives the hub a handle for acting without its lock.
+struct ActRig {
+    rig: Rig<SharedDesktop>,
+    clock: ManualClock,
+    /// The most calls about `Hung` that were ever inside the platform together.
+    max_inside: Arc<AtomicUsize>,
+    /// A call about `Boom` panics once, while this is set.
+    boom: Arc<AtomicBool>,
+}
+
+fn act_rig(live: bool) -> ActRig {
+    let (tx, entered) = mpsc::channel();
+    let gate = Arc::new(Gate { open: Mutex::new(false), cv: Condvar::new(), entered: Mutex::new(tx) });
+    let (inside, max_inside, boom) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+    let hook: deskhand_core::CallHook = {
+        let (gate, inside, max_inside, boom) = (Arc::clone(&gate), Arc::clone(&inside), Arc::clone(&max_inside), Arc::clone(&boom));
+        Arc::new(move |kind, app| {
+            if kind == "act" && app == "Boom" && boom.swap(false, Ordering::SeqCst) { panic!("the platform call panicked"); }
+            if kind == "act" && app == "Hung" {
+                max_inside.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                gate.park("act");
+                inside.fetch_sub(1, Ordering::SeqCst);
+            }
+        })
+    };
+    let desk = FakeDesktop::new().with("Fine", text_app("Fine")).with("Hung", text_app("Hung")).with("Boom", text_app("Boom"));
+    let mut shared = SharedDesktop::new(desk).with_hook(hook);
+    if !live { shared = shared.without_live(); }
+    let stop = shared.stop_flag();
+    let (log, clock) = (MemoryLog::new(), ManualClock::new(1_000));
+    let hub = Hub::new(Engine::new(shared, Policy::deny(vec![])).with_clock(Box::new(clock.clone())), Box::new(clock.clone()), Box::new(log.clone()));
+    ActRig { rig: Rig { hub: Arc::new(Mutex::new(hub)), gate, entered, stop, log }, clock, max_inside, boom }
+}
+
+fn lease(rig: &Rig<SharedDesktop>, c: &mut ConnState, app: &str) { assert!(call(&rig.hub, c, "lease.acquire", json!({"app": app}))["result"].is_object()); }
+
+fn events(rig: &Rig<SharedDesktop>) -> Vec<String> {
+    rig.log.records().into_iter().filter(|r| matches!(r.event.as_str(), "act" | "act.request")).map(|r| format!("{} {} {}", r.event, r.app.unwrap_or_default(), r.result)).collect()
+}
+
+#[test]
+fn a_hung_action_does_not_block_reads_actions_or_the_stop_key_for_other_apps() {
+    let r = act_rig(true);
+    let rig = &r.rig;
+    let (mut a, mut b) = (session(&rig.hub, "a"), session(&rig.hub, "b"));
+    lease(rig, &mut a, "Hung");
+    lease(rig, &mut b, "Fine");
+
+    // session a acts on the hung app: its platform call parks, and stays parked until the end of the test
+    let hung = spawn_call(rig, a, "act", append("Hung"));
+    assert_eq!(rig.entered.recv_timeout(WAIT), Ok("act"), "the hung call is in the platform");
+
+    // ... and session b is served all the same: a read of another app, two actions in it
+    assert_eq!(served(rig, &mut b, "tree", json!({"app": "Fine"}))["result"]["role"], "AXApplication");
+    assert!(served(rig, &mut b, "act", append("Fine"))["result"].is_object());
+    assert!(served(rig, &mut b, "act", json!({"app": "Fine", "action": {"type": "set_value", "id": "0.0", "text": "x"}}))["result"].is_object());
+    assert!(hung.try_recv().is_err(), "the hung action is still parked");
+
+    // the person presses Escape twice: b's next action is refused as stopped and reads still work, while the hung call is still parked
+    rig.stop.store(true, Ordering::SeqCst);
+    let act = served(rig, &mut b, "act", append("Fine"));
+    assert_eq!(act["error"]["data"]["code"], "stopped", "{act}");
+    assert_eq!(served(rig, &mut b, "tree", json!({"app": "Fine"}))["result"]["role"], "AXApplication");
+    assert!(hung.try_recv().is_err(), "still parked");
+
+    // while it is parked, the audit log already holds its intent and none of its result, and b's actions are written around it
+    let mid = events(rig);
+    assert_eq!(mid.first().map(String::as_str), Some("act.request Hung pending"), "{mid:?}");
+    assert!(!mid.contains(&"act Hung ok".to_string()), "{mid:?}");
+    assert!(mid.contains(&"act Fine ok".to_string()), "{mid:?}");
+
+    // when the hung call does come back, its session gets the answer it asked for, recorded like any action
+    rig.gate.open();
+    let (mut a, answer) = hung.recv_timeout(WAIT).expect("the action finishes once the app answers");
+    assert!(answer["result"]["verified"].as_bool().unwrap(), "{answer}");
+    let all = events(rig);
+    let (req, done) = (all.iter().position(|e| e == "act.request Hung pending").unwrap(), all.iter().position(|e| e == "act Hung ok").unwrap());
+    let fine = all.iter().position(|e| e == "act Fine ok").unwrap();
+    assert!(req < fine && fine < done, "b's action is between a's intent and a's result: {all:?}");
+    let m = call(&rig.hub, &mut a, "metrics", json!({}));
+    assert_eq!(m["result"]["unlocked_actions"], 3, "the hung action and b's two actions that ran, none of the refused: {m}");
+    assert_eq!(m["result"]["actions"], 3, "{m}");
+    assert_eq!(m["result"]["stopped_refusals"], 1, "{m}");
+}
+
+#[test]
+fn a_backend_without_a_live_source_still_holds_the_lock_for_the_whole_action() {
+    // the control: the same hung action where the platform call is made under the hub lock, as the old code always did
+    let r = act_rig(false);
+    let rig = &r.rig;
+    let (mut a, mut b) = (session(&rig.hub, "a"), session(&rig.hub, "b"));
+    lease(rig, &mut a, "Hung");
+    lease(rig, &mut b, "Fine");
+    let hung = spawn_call(rig, a, "act", append("Hung"));
+    assert_eq!(rig.entered.recv_timeout(WAIT), Ok("act"));
+    let blocked = spawn_call(rig, std::mem::take(&mut b), "act", append("Fine"));
+    assert!(blocked.recv_timeout(BLOCKED_FOR).is_err(), "b waits for the lock a's parked action holds: this is the old behaviour");
+    rig.gate.open();
+    assert!(hung.recv_timeout(WAIT).is_ok());
+    let (mut b, reply) = blocked.recv_timeout(WAIT).expect("b is served once the lock is free");
+    assert!(reply["result"].is_object());
+    let m = call(&rig.hub, &mut b, "metrics", json!({}));
+    assert_eq!(m["result"]["unlocked_actions"], 0, "no call was made without the lock: {m}");
+}
+
+#[test]
+fn two_actions_on_one_app_take_turns_and_never_run_in_it_together() {
+    let r = act_rig(true);
+    let rig = &r.rig;
+    let (mut a, mut b) = (session(&rig.hub, "a"), session(&rig.hub, "b"));
+    lease(rig, &mut a, "Hung");
+    let first = spawn_call(rig, a, "act", append("Hung"));
+    assert_eq!(rig.entered.recv_timeout(WAIT), Ok("act"));
+
+    // a's lease lapses while its action is parked and b takes the app: b's action is legitimate, and must wait its turn
+    r.clock.advance(31_000);
+    lease(rig, &mut b, "Hung");
+    let second = spawn_call(rig, b, "act", append("Hung"));
+    assert!(rig.entered.recv_timeout(BLOCKED_FOR).is_err(), "b's action must not reach the platform while a's is in it");
+    assert!(second.try_recv().is_err(), "and is not answered");
+    assert_eq!(r.max_inside.load(Ordering::SeqCst), 1);
+
+    rig.gate.open(); // a's call returns; b's goes in (the gate stays open)
+    let (mut a, one) = first.recv_timeout(WAIT).unwrap();
+    assert!(one["result"].is_object(), "{one}");
+    let (_, two) = second.recv_timeout(WAIT).expect("b's turn comes");
+    assert!(two["result"].is_object(), "{two}");
+    assert_eq!(r.max_inside.load(Ordering::SeqCst), 1, "never two in the app together");
+    let all = events(rig);
+    let pos = |e: &str| all.iter().position(|x| x == e).unwrap_or_else(|| panic!("{e} not in {all:?}"));
+    assert!(pos("act Hung ok") < all.iter().rposition(|x| x == "act.request Hung pending").unwrap(), "a's result is written before b's intent: {all:?}");
+    let m = call(&rig.hub, &mut a, "metrics", json!({}));
+    assert_eq!(m["result"]["lane_waits"], 1, "{m}");
+}
+
+#[test]
+fn the_plugin_hosts_path_waits_for_the_app_too() {
+    // `act_shared` is what the plugin host calls; it must not run in an app a connection's action is in
+    let r = act_rig(true);
+    let rig = &r.rig;
+    let (mut a, mut p) = (session(&rig.hub, "a"), session(&rig.hub, "plugin"));
+    lease(rig, &mut a, "Hung");
+    let first = spawn_call(rig, a, "act", append("Hung"));
+    assert_eq!(rig.entered.recv_timeout(WAIT), Ok("act"));
+    r.clock.advance(31_000);
+    lease(rig, &mut p, "Hung");
+    let psid = p.session.clone().unwrap();
+    let hub = Arc::clone(&rig.hub);
+    let (tx, plugin) = mpsc::channel();
+    std::thread::spawn(move || {
+        let action = Action::AppendText(deskhand_core::ElementId("0.0".into()), "!".into());
+        let _ = tx.send(act_shared(&hub, &psid, "Hung", &action, |_| {}, |_, r| r));
+    });
+    assert!(rig.entered.recv_timeout(BLOCKED_FOR).is_err(), "the plugin's action waits for the app's turn");
+    assert!(plugin.try_recv().is_err());
+    rig.gate.open();
+    assert!(first.recv_timeout(WAIT).is_ok());
+    assert!(plugin.recv_timeout(WAIT).expect("its turn comes").is_ok());
+    assert_eq!(r.max_inside.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_panic_in_the_platform_call_closes_the_intent_and_frees_the_apps_turn() {
+    let r = act_rig(true);
+    let rig = &r.rig;
+    let mut a = session(&rig.hub, "a");
+    lease(rig, &mut a, "Boom");
+    r.boom.store(true, Ordering::SeqCst);
+    let (hub, line) = (Arc::clone(&rig.hub), req(1, "act", append("Boom")));
+    let mut conn = std::mem::take(&mut a);
+    let t = std::thread::spawn(move || { let _ = handle_line_shared(&hub, &mut conn, &line); conn });
+    assert!(t.join().is_err(), "the panic goes on to the thread, as it always did");
+    let acts: Vec<_> = rig.log.records().into_iter().filter(|x| x.app.as_deref() == Some("Boom") && x.event.starts_with("act")).map(|x| format!("{} {}", x.event, x.result)).collect();
+    assert_eq!(acts, ["act.request pending", "act unavailable"], "the intent has its closing line");
+    // the app's turn was given back and the hub is usable: the next action on it goes through
+    let mut a2 = session(&rig.hub, "a2");
+    r.clock.advance(31_000);
+    lease(rig, &mut a2, "Boom");
+    assert!(served(rig, &mut a2, "act", append("Boom"))["result"].is_object());
+}
+
+#[test]
+fn an_action_through_the_unlocked_path_answers_exactly_as_one_under_the_lock() {
+    // the same requests down both paths: the replies, the audit lines and every counter but the ones about where the call was made agree
+    let run = |shared: bool| {
+        let r = act_rig(true);
+        r.rig.gate.open();
+        let rig = &r.rig;
+        let mut c = session(&rig.hub, "same");
+        for app in ["Fine", "Hung"] { lease(rig, &mut c, app); }
+        let requests = [
+            ("act", append("Fine")),
+            ("act", json!({"app": "Fine", "action": {"type": "set_value", "id": "0.0", "text": "v"}})),
+            ("act", json!({"app": "Fine", "action": {"type": "undo"}})),
+            ("act", json!({"app": "Fine", "action": {"type": "click", "id": "9.9"}})),
+            ("act", json!({"app": "Fine", "action": {"type": "key", "key": "Return"}})),
+            ("act", json!({"app": "Fine", "action": {"type": "type_text", "text": "hi"}})),
+            ("act", append("Hung")),
+            ("act", json!({"app": "Nope", "action": {"type": "click", "id": "0.0"}})),
+            ("act", json!({"app": "Fine", "action": {"type": "nonsense"}})),
+        ];
+        let mut replies = vec![];
+        for (m, p) in requests {
+            let line = req(7, m, p);
+            let reply = if shared { handle_line_shared(&rig.hub, &mut c, &line) } else { handle_line(&mut *rig.hub.lock().unwrap(), &mut c, &line) };
+            let mut v: Value = serde_json::from_str(&reply.unwrap()).unwrap();
+            if let Some(o) = v["result"].as_object_mut() { o.remove("elapsed_ms"); }
+            replies.push(v);
+        }
+        let mut metrics = call(&rig.hub, &mut c, "metrics", json!({}))["result"].clone();
+        let unlocked = metrics["unlocked_actions"].as_u64().unwrap();
+        for k in ["unlocked_actions", "action_ms", "read_ms", "lane_waits"] { metrics.as_object_mut().unwrap().remove(k); }
+        let audit: Vec<_> = rig.log.records().into_iter().map(|x| (x.event, x.app, x.detail, x.result)).collect();
+        (replies, metrics, audit, unlocked)
+    };
+    let (locked, shared) = (run(false), run(true));
+    assert_eq!(locked.0, shared.0, "the answers");
+    assert_eq!(locked.1, shared.1, "the counters");
+    assert_eq!(locked.2, shared.2, "the audit log");
+    assert_eq!((locked.3, shared.3), (0, 7), "seven actions were let through to the platform, each through the unlocked path, none on the old one");
 }

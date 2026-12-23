@@ -40,6 +40,8 @@ mod refs;
 mod policy;
 mod risky;
 mod settle;
+#[cfg(test)]
+mod split_tests;
 pub mod sha256;
 pub mod resource;
 pub mod sites;
