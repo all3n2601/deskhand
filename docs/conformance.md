@@ -34,7 +34,7 @@ Every rig builds the same app, `Fixture`, in its own terms: a window `Main` hold
 | `set_value` | yes | **unsupported** | **unsupported** | yes | verified replace (AT-SPI has no safe replace) |
 | `type_text` | yes | yes | yes | yes | text at the caret of the focused control, read back. Linux: `EditableText.InsertText` (a non-empty selection is refused: no safe replace). Windows: `ValuePattern` when the caret is known, else Unicode `SendInput` to the foreground app |
 | `perform` | yes | yes | yes | yes | `scroll_to_visible`, `focus`, `show_menu`, `increment`, `decrement`, `select`, through UIA patterns (Windows) or AT-SPI `Component`, `Action`, `Value` and `Text` (Linux), read back where the interface allows |
-| `key` | yes | **unsupported** | yes | yes | `press_key`. Wayland has no safe synthetic input, so it is `unsupported` there on purpose; X11 uses XTEST through `xdotool`; Windows uses `SendInput` |
+| `key` | yes | **unsupported** | yes | yes | `press_key`. Wayland has no safe synthetic input, so it is `unsupported` there on purpose ([wayland.md](wayland.md)); X11 uses XTEST through `xdotool`; Windows uses `SendInput` |
 | `key_needs_front` | no | no | yes | yes | a key chord is refused with `foreground_required` unless the app is in front (input has no target but the foreground window; macOS and the fake only need it for `cmd`) |
 | `system_chords_refused` | no | no | yes | yes | the Windows or Super key and window switchers (`alt+Tab`) are never sent: they would send the next keys somewhere else |
 | `launch` | yes | yes | yes | yes | `launch_app`: Windows starts a program by bare name (system folders and `PATH`), Linux a desktop entry (`gtk-launch`); the name is validated before anything runs |

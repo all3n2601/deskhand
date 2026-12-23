@@ -236,6 +236,7 @@ dependencies = [
  "deskhand-core",
  "deskhand-eval",
  "deskhand-mcp",
+ "deskhand-observability",
  "deskhand-platform-linux",
  "deskhand-platform-macos",
  "deskhand-platform-windows",
@@ -284,6 +285,15 @@ version = "0.0.1"
 dependencies = [
  "deskhand-core",
  "deskhand-rpc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "deskhand-observability"
+version = "0.0.1"
+dependencies = [
+ "deskhand-core",
  "serde",
  "serde_json",
 ]

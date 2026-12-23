@@ -119,4 +119,4 @@ These use Unix-only APIs today. Fixing them is a prerequisite for `cargo test --
 
 ## Open items elsewhere (not Windows-specific)
 
-Munim benchmark comparison (M3.5), `deskhand-mcp` migration shim, Hermes plugin, a real OCR/vision provider, workflow scheduling, Firefox/Zen testing, tab switching and iframes in the browser bridge, Linux on Wayland/Qt/GTK4/Electron. See `PLAN.md`.
+Munim benchmark comparison (M3.5), `deskhand-mcp` migration shim, Hermes plugin, a real OCR/vision provider, workflow scheduling, Firefox/Zen testing, tab switching and iframes in the browser bridge, Linux on Wayland ([wayland.md](wayland.md)) / Qt / GTK4 / Electron. See `PLAN.md`.

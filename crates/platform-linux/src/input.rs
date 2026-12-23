@@ -13,7 +13,7 @@
 //! - **Activate** is `_NET_ACTIVE_WINDOW`, an X11 convention (`xdotool windowactivate`); a Wayland compositor
 //!   decides who is in front, and a client may not ask. **Launch** starts a desktop entry (`gtk-launch`), which
 //!   works on both.
-use deskhand_core::{is_system_chord, Chord, ErrorCode, Key, Named, Verb};
+use deskhand_core::{is_system_chord, Action, Chord, ErrorCode, Key, Named, Verb};
 
 /// The kind of display session deskhand runs in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,8 +41,32 @@ pub fn input_note(session: Session, has_xdotool: bool) -> String {
     match (session, has_xdotool) {
         (Session::X11, true) => "X11 session with xdotool: key presses and activate_app are available (to the focused window only, with the person idle)".into(),
         (Session::X11, false) => "X11 session without xdotool: press_key and activate_app are unsupported until it is installed (for example `sudo apt install xdotool`)".into(),
-        (Session::Wayland, _) => "Wayland session: press_key and activate_app are unsupported on purpose (Wayland has no safe synthetic input and does not let an app take the front); accessibility actions, type_text and launch_app work".into(),
-        (Session::Unknown, _) => "no display session found: press_key and activate_app are unsupported; accessibility actions, type_text and launch_app may work".into(),
+        (Session::Wayland, _) => "Wayland session: press_key, pointer input and activate_app are unsupported on purpose (Wayland has no safe synthetic input, no global coordinates, and does not let an app take the front); reads, accessibility actions, type_text and launch_app work".into(),
+        (Session::Unknown, _) => "no display session found: press_key and activate_app are unsupported; reads, accessibility actions, type_text and launch_app may work".into(),
+    }
+}
+
+/// Clear, stable explanation when an action fails `ErrorCode::Unsupported` because of the display session
+/// (Wayland or no display session), naming what still works. Returns `None` on X11 or for actions the session
+/// itself does not block (so other `Unsupported` causes are not blamed on Wayland).
+pub fn session_refusal_detail(session: Session, action: &Action) -> Option<String> {
+    match (session, action) {
+        (Session::Wayland, Action::Key(_)) => Some(
+            "Wayland session: press_key is unsupported on purpose (Wayland has no safe synthetic keyboard input). Reads, accessibility actions (press, append_text, perform), type_text (when the focused control exposes EditableText) and launch_app still work.".into(),
+        ),
+        (Session::Wayland, Action::Pointer(_)) => Some(
+            "Wayland session: pointer input (click_at, hover, drag, coordinate scroll) is unsupported on purpose (Wayland has no global coordinates or safe synthetic pointer input). Reads, accessibility actions (press, append_text, perform), type_text (when the focused control exposes EditableText) and launch_app still work.".into(),
+        ),
+        (Session::Wayland, Action::Activate) => Some(
+            "Wayland session: activate_app is unsupported on purpose (Wayland compositors do not let a client take the front). Reads, accessibility actions (press, append_text, perform), type_text (when the focused control exposes EditableText) and launch_app still work.".into(),
+        ),
+        (Session::Unknown, Action::Key(_)) => Some(
+            "no display session found: press_key is unsupported (set DISPLAY for X11 with xdotool). Reads and accessibility actions may still work.".into(),
+        ),
+        (Session::Unknown, Action::Activate) => Some(
+            "no display session found: activate_app is unsupported (set DISPLAY for X11 with xdotool). Reads and accessibility actions may still work.".into(),
+        ),
+        _ => None,
     }
 }
 
@@ -263,9 +287,39 @@ mod tests {
     fn doctor_says_why_input_is_or_is_not_available() {
         assert!(input_note(Session::X11, true).contains("available"));
         assert!(input_note(Session::X11, false).contains("xdotool"));
-        assert!(input_note(Session::Wayland, true).contains("no safe synthetic input"));
-        assert!(input_note(Session::Wayland, false).contains("unsupported on purpose"));
-        assert!(input_note(Session::Unknown, false).contains("no display"));
+        let w_with = input_note(Session::Wayland, true);
+        let w_without = input_note(Session::Wayland, false);
+        assert!(w_with.contains("no safe synthetic input") && w_with.contains("reads") && w_with.contains("pointer input"));
+        assert!(w_without.contains("unsupported on purpose") && w_without.contains("reads") && w_without.contains("pointer input"));
+        assert!(input_note(Session::Unknown, false).contains("no display") && input_note(Session::Unknown, false).contains("reads"));
+    }
+
+    #[test]
+    fn session_refusal_detail_names_wayland_and_what_still_works() {
+        use deskhand_core::{Button, ElementId, Pointer, Spot};
+        let from_env = session_from_env(Some("wayland"), Some("wayland-0"), Some(":0"));
+        assert_eq!(from_env, Session::Wayland);
+        for action in [
+            Action::Key("Return".into()),
+            Action::Pointer(Pointer::Click { at: Spot::Point { x: 10, y: 20 }, button: Button::Left, count: 1 }),
+            Action::Activate,
+        ] {
+            let msg = session_refusal_detail(from_env, &action).expect("Wayland refusal detail");
+            assert!(msg.contains("Wayland"), "{msg}");
+            assert!(msg.contains("unsupported"), "{msg}");
+            assert!(msg.contains("Reads") && msg.contains("accessibility actions"), "{msg}");
+        }
+        // Actions that use AT-SPI or launch are not blamed on Wayland
+        assert_eq!(session_refusal_detail(Session::Wayland, &Action::Click(ElementId("0.0".into()))), None);
+        assert_eq!(session_refusal_detail(Session::Wayland, &Action::TypeText("hi".into())), None);
+        assert_eq!(session_refusal_detail(Session::Wayland, &Action::Launch { activate: false }), None);
+        // X11 never gets a Wayland refusal message
+        assert_eq!(session_refusal_detail(Session::X11, &Action::Key("Return".into())), None);
+        assert_eq!(session_refusal_detail(Session::X11, &Action::Activate), None);
+        assert_eq!(session_refusal_detail(Session::X11, &Action::Pointer(Pointer::Click { at: Spot::Point { x: 0, y: 0 }, button: Button::Left, count: 1 })), None);
+        // Unknown session explains press_key and activate_app without blaming Wayland
+        let unk = session_refusal_detail(Session::Unknown, &Action::Key("Return".into())).unwrap();
+        assert!(unk.contains("no display session") && !unk.contains("Wayland"), "{unk}");
     }
 
     #[test]

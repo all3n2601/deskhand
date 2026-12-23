@@ -7,6 +7,7 @@ mod exec;
 mod prompt;
 mod recipecmd;
 mod schedulecmd;
+mod topcmd;
 mod triggercmd;
 mod viewcmd;
 mod fix;
@@ -117,6 +118,17 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
     // ---- r4.5 secrets: a bad vault file refuses to start, rather than failing the first type_secret
     if let Some(p) = &cli.secrets_file { deskhand_core::check_secrets_file(std::path::Path::new(p))?; }
     // ---- end r4.5 secrets ----
+    // ---- r7.8 observability: validate opt-in OTLP endpoint before binding the socket
+    let otel = match deskhand_observability::otlp::resolve_endpoint(cli.otel_endpoint.as_deref()) {
+        Some(raw) => Some(deskhand_observability::otlp::OtelEndpoint::parse(&raw, cli.otel_insecure_remote)?),
+        None => {
+            if cli.otel_insecure_remote {
+                return Err("--otel-insecure-remote requires --otel-endpoint (or DESKHAND_OTEL_ENDPOINT / OTEL_EXPORTER_OTLP_METRICS_ENDPOINT / OTEL_EXPORTER_OTLP_ENDPOINT)".into());
+            }
+            None
+        }
+    };
+    // ---- end r7.8 observability ----
     let path = socket_path(cli);
     // Fail closed: no audit log, no daemon.
     let log_path = audit_path(cli)?;
@@ -151,10 +163,10 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
         std::thread::spawn(move || { let _ = b.serve(blistener, s); });
         let composite = Composite { inner: platform, browser: BrowserPlatform::new(bridge) };
         let hub = Hub::new(exec::engine_for(composite, cli), Box::new(SystemClock), Box::new(log));
-        return finish(hub, listener, stop, cli, dialog);
+        return finish(hub, listener, stop, cli, dialog, otel);
     }
     let hub = Hub::new(exec::engine_for(platform, cli), Box::new(SystemClock), Box::new(log));
-    finish(hub, listener, stop, cli, dialog)
+    finish(hub, listener, stop, cli, dialog, otel)
 }
 
 /// The dialog this build can show for `--approver prompt` or, with `auth`, the system's Touch ID / password sheet.
@@ -178,7 +190,7 @@ fn test_dialog() -> Result<Arc<dyn prompt::Dialog>, String> {
 }
 
 /// Start plugins (if asked) and serve until killed.
-fn finish<P: Platform + Send + 'static>(mut hub: Hub<P>, listener: Listener, stop: Arc<AtomicBool>, cli: &Cli, dialog: Option<Arc<dyn prompt::Dialog>>) -> Result<(), String> {
+fn finish<P: Platform + Send + 'static>(mut hub: Hub<P>, listener: Listener, stop: Arc<AtomicBool>, cli: &Cli, dialog: Option<Arc<dyn prompt::Dialog>>, otel: Option<deskhand_observability::otlp::OtelEndpoint>) -> Result<(), String> {
     // ---- r4.2 approvals, prompt mode: the prompt is the one approver whose decision counts, attached before the first connection
     let prompt_who = match &dialog {
         Some(_) => Some(hub.attach_prompt_approver().map_err(|c| format!("cannot start the approval prompt: {c} (is the audit log writable?)"))?),
@@ -215,6 +227,19 @@ fn finish<P: Platform + Send + 'static>(mut hub: Hub<P>, listener: Listener, sto
         }
         ext = Some(host);
     }
+    // ---- r7.8 observability: opt-in OTLP/HTTP JSON metrics exporter ----
+    if let Some(ep) = otel {
+        let interval = cli
+            .otel_interval_secs
+            .map(std::time::Duration::from_secs)
+            .unwrap_or(deskhand_observability::otlp::DEFAULT_EXPORT_INTERVAL);
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            format!("otel exporter: sending counters and action latency histograms every {}s to {}\n", interval.as_secs(), ep.url).as_bytes(),
+        );
+        let _ = deskhand_observability::otlp::spawn_exporter(Arc::clone(&hub), ep, interval, Arc::clone(&stop));
+    }
+    // ---- end r7.8 observability ----
     serve_with(listener, hub, stop, ext).map_err(|e| format!("daemon stopped: {e}"))
 }
 
@@ -407,6 +432,13 @@ fn main() -> ExitCode {
         };
     }
 
+    if cli.command == Command::Top {
+        return match topcmd::run(&cli, &socket_path(&cli)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
+        };
+    }
+
     if cli.command == Command::Daemon {
         let r = if cli.fake { run_daemon(FakePlatform::new("TextEdit"), &cli) } else { run_daemon(desktop(), &cli) };
         return match r {
@@ -443,23 +475,28 @@ fn main() -> ExitCode {
             Err(code) => { eprintln!("error: {}", deskhand_rpc::unreachable_message(code, &socket_path(&cli))); ExitCode::from(1) }
         };
     }
-    let result = if cli.remote() {
+    let (result, detail) = if cli.remote() {
         match Client::connect_named(&socket_path(&cli), "cli") {
-            Ok(mut client) => exec::run(&mut client, &cli, &mut out, &mut err),
+            Ok(mut client) => (exec::run(&mut client, &cli, &mut out, &mut err), deskhand_core::Api::error_detail(&mut client)),
             Err(code) => {
                 eprintln!("error: {}", deskhand_rpc::unreachable_message(code, &socket_path(&cli)));
                 return ExitCode::from(1);
             }
         }
     } else if cli.fake {
-        exec::run(&mut exec::engine_for(FakePlatform::new("TextEdit"), &cli), &cli, &mut out, &mut err)
+        let mut eng = exec::engine_for(FakePlatform::new("TextEdit"), &cli);
+        (exec::run(&mut eng, &cli, &mut out, &mut err), eng.take_detail())
     } else {
-        exec::run(&mut exec::engine_for(desktop(), &cli), &cli, &mut out, &mut err)
+        let mut eng = exec::engine_for(desktop(), &cli);
+        (exec::run(&mut eng, &cli, &mut out, &mut err), eng.take_detail())
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(code) => {
-            eprintln!("error: {code}");
+            match detail {
+                Some(d) => eprintln!("error: {code}: {d}"),
+                None => eprintln!("error: {code}"),
+            }
             ExitCode::from(1)
         }
     }

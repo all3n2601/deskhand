@@ -245,7 +245,22 @@ fn register_event(conn: &Connection, event: &str) {
     }
 }
 
-fn unavailable<E>(_: E) -> ErrorCode { ErrorCode::Unavailable }
+fn unavailable<E: std::fmt::Display>(e: E) -> ErrorCode {
+    note_unavailable(format!("AT-SPI accessibility bus call failed ({e}). Check that the app is running and at-spi2-core is active, or run deskhand doctor."));
+    ErrorCode::Unavailable
+}
+
+std::thread_local! {
+    static LAST_UNAVAILABLE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn note_unavailable(detail: impl Into<String>) {
+    LAST_UNAVAILABLE.with(|l| *l.borrow_mut() = Some(detail.into()));
+}
+
+fn take_unavailable_detail() -> Option<String> {
+    LAST_UNAVAILABLE.with(|l| l.borrow_mut().take())
+}
 
 /// How long one call to an application may take. zbus waits forever by default, so a hung app would
 /// block the caller (and everything queued behind it) indefinitely.
@@ -544,7 +559,10 @@ impl LazyBus {
         if let Some(b) = g.as_ref() {
             return Ok(Arc::clone(b));
         }
-        let b = Arc::new(Bus::connect().map_err(unavailable)?);
+        let b = Arc::new(Bus::connect().map_err(|e| {
+            note_unavailable(format!("AT-SPI accessibility bus is unavailable ({e}). Check $DBUS_SESSION_BUS_ADDRESS and at-spi2-core, or run deskhand doctor."));
+            ErrorCode::Unavailable
+        })?);
         *g = Some(Arc::clone(&b));
         Ok(b)
     }
@@ -590,11 +608,25 @@ impl A11y for LazyBus {
     fn launch_entry(&self, id: &str) -> Result<(), ErrorCode> { self.bus()?.launch_entry(id) }
     fn process_name(&self, app: &El) -> Option<String> { self.bus().ok()?.process_name(app) }
     fn entry_info(&self, id: &str) -> Option<EntryInfo> { read_entry(id) }
+    fn unavailable_detail(&self, _app: &str) -> Option<String> { take_unavailable_detail() }
+    fn empty_tree_cause(&self, app: &str) -> Option<deskhand_core::EmptyTreeCause> {
+        let enabled = Connection::session().ok().and_then(|s| A11yStatusProxyBlocking::new(&s).ok()).and_then(|p| p.is_enabled().ok());
+        if enabled == Some(false) {
+            return Some(deskhand_core::EmptyTreeCause::MissingAccessibility);
+        }
+        if deskhand_core::looks_like_chromium_app(app) {
+            return Some(deskhand_core::EmptyTreeCause::ElectronOptIn);
+        }
+        None
+    }
     fn diagnostics(&self) -> Vec<Check> {
         match Bus::connect() {
             Ok(b) => b.diagnostics(),
-            Err(e) => vec![Check::new("accessibility bus", false, e)
-                .with_fix("deskhand needs a desktop session with the AT-SPI bus: install `at-spi2-core`, run deskhand inside the graphical session (check `echo $DBUS_SESSION_BUS_ADDRESS` is set), or start it under `dbus-run-session`")],
+            Err(e) => vec![
+                Check::new("accessibility bus", false, e)
+                    .with_fix("deskhand needs a desktop session with the AT-SPI bus: install `at-spi2-core`, run deskhand inside the graphical session (check `echo $DBUS_SESSION_BUS_ADDRESS` is set), or start it under `dbus-run-session`"),
+                Check::new("synthetic input", true, input_note(Bus::session_from_env_vars(), has_tool("xdotool"))),
+            ],
         }
     }
 }
