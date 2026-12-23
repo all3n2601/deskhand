@@ -618,8 +618,10 @@ await check("a link that goes quiet: calls fail at once saying it is reconnectin
 });
 
 await check("the extension closes a tab it opened when the session ends", async () => {
-  await goTo("/page");
-  assert(await pageContext(), "the tab is not open before");
+  // the reconnect above was a new connection: the extension closed the tabs it had opened, so this opens one of its own
+  const o = await tool("browser_open_tab", { url: URL_OK });
+  assert(!o.error, o.text);
+  assert(await until(async () => !!(await pageContext()), 6000) !== null, "the tab is not open before");
   mcp.end();
   assert(await until(async () => !(await pageContext()), 10_000) !== null, "the agent's tab is still open after the session ended");
 });
