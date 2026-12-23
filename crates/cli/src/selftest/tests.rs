@@ -16,11 +16,21 @@ use std::time::Duration;
 
 const TOKEN: &str = "t0k3n";
 
-fn tmp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("dh-st-unit-{}-{name}", std::process::id()));
+/// A directory under the temp dir for one test, removed when the test ends, passed or failed.
+struct Tmp(PathBuf);
+impl std::ops::Deref for Tmp { type Target = PathBuf; fn deref(&self) -> &PathBuf { &self.0 } }
+impl AsRef<std::path::Path> for Tmp { fn as_ref(&self) -> &std::path::Path { &self.0 } }
+impl Drop for Tmp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+
+const UNIT: &str = "dh-st-unit-";
+
+fn tmp_path(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("{UNIT}{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     d
 }
+
+fn tmp(name: &str) -> Tmp { Tmp(tmp_path(name)) }
 
 // ---------------------------------------------------------------- the fake TextEdit: an engine on the fake platform
 
@@ -77,6 +87,14 @@ struct FakeSvc {
     ran: Vec<Vec<String>>,
     run_answer: CmdOut,
     repo: Option<PathBuf>,
+    real_daemon: Option<PathBuf>,
+}
+
+/// A fake whose base is a test's own temp directory removes it when the test ends, passed or failed.
+impl Drop for FakeSvc {
+    fn drop(&mut self) {
+        if self.base.file_name().is_some_and(|n| n.to_string_lossy().starts_with(UNIT)) { let _ = std::fs::remove_dir_all(&self.base); }
+    }
 }
 
 impl FakeSvc {
@@ -84,7 +102,7 @@ impl FakeSvc {
         Self {
             base, front: vec!["Terminal".into()], front_calls: 0, change_front_at: None, interactive: true, answers: VecDeque::new(),
             told: vec![], asked: vec![], handler: friendly(), use_engine: false, started: false, textedit_running: false,
-            cleanup: Cleanup::default(), fg_running: false, ran: vec![], run_answer: CmdOut { status: Some(0), ..CmdOut::default() }, repo: None,
+            cleanup: Cleanup::default(), fg_running: false, ran: vec![], run_answer: CmdOut { status: Some(0), ..CmdOut::default() }, repo: None, real_daemon: None,
         }
     }
 }
@@ -106,6 +124,7 @@ impl Services for FakeSvc {
     }
     fn foreground_session(&mut self, n: &str) -> Result<Box<dyn Desk>, String> { self.fg_running = true; self.session(n) }
     fn foreground_running(&self) -> bool { self.fg_running }
+    fn real_daemon(&self) -> Option<PathBuf> { self.real_daemon.clone() }
     fn resume(&mut self) -> Result<(), String> { Ok(()) }
     fn run(&mut self, argv: &[String], _t: Duration) -> CmdOut { self.ran.push(argv.to_vec()); self.run_answer.clone() }
     fn spawn(&mut self, argv: &[String]) -> Result<usize, String> { self.ran.push(argv.to_vec()); Ok(0) }
@@ -131,7 +150,7 @@ impl Services for FakeSvc {
     }
 }
 
-fn opts(results: PathBuf) -> Opts { Opts { results, ..Opts::default() } }
+fn opts(results: PathBuf) -> Opts { Opts { results, build: "build-a".into(), ..Opts::default() } }
 
 fn need(desktop: bool) -> Needs { Needs { desktop, ..Needs::default() } }
 
@@ -140,6 +159,16 @@ fn c_fail(_: &mut Ctx) -> Verdict { Verdict::fail("broken").with("why", "because
 fn c_tool(ctx: &mut Ctx) -> Verdict { let r = ctx.tool("read_tree", json!({"app": APP})); Verdict::check(!r.error, "read", "no read") }
 fn c_fg(ctx: &mut Ctx) -> Verdict { let a = ctx.ask_foreground("one click"); let b = ctx.ask_foreground("one hover"); Verdict::pass(format!("{a} {b}")) }
 fn c_last(ctx: &mut Ctx) -> Verdict { Verdict::pass(format!("approved before me: {}", ctx.fg_total_before)) }
+fn c_panic(_: &mut Ctx) -> Verdict { panic!("a bug in a check") }
+
+thread_local! {
+    /// The results directory `c_pull_rug` removes, so the next evidence file cannot be written.
+    static RUG: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+fn c_pull_rug(_: &mut Ctx) -> Verdict {
+    RUG.with(|r| if let Some(p) = r.borrow().as_ref() { let _ = std::fs::remove_dir_all(p); });
+    Verdict::pass("removed the results directory")
+}
 
 fn synthetic() -> Vec<Check> {
     vec![
@@ -212,6 +241,9 @@ fn arguments_parse_and_unknown_checks_are_refused() {
     assert!(o.rerun && o.no_foreground && o.proceed);
     assert_eq!(o.expect_front, vec!["iTerm2"]);
     assert!(a("--only no-such-check").unwrap_err().contains("no check is called"));
+    assert!(a("--only R1.33").unwrap_err().contains("no check is called"), "a roadmap row no check covers is refused, not taken as nothing to run");
+    assert!(a("--skip R9").is_err());
+    assert_eq!(a("--only r1.3,s6").unwrap().only, vec!["r1.3", "s6"], "rows in any case");
     assert!(a("--bogus").unwrap_err().contains("unknown selftest argument"));
     assert!(a("--results").unwrap_err().contains("needs a value"));
     assert_eq!(a("").unwrap().results, PathBuf::from("deskhand-selftest-results"));
@@ -253,15 +285,18 @@ fn a_result_round_trips_through_its_schema_and_other_files_are_ignored() {
     let r = CheckResult {
         id: "r3.8-undo".into(), rows: vec!["R3.8".into()], title: "t".into(), status: Status::Fail, reason: "why".into(), started_unix_ms: 5,
         duration_ms: 7, front_before: Some("Terminal".into()), front_after: Some("Terminal".into()), foreground_steps: 2,
-        evidence: json!({"k": 1}).as_object().unwrap().clone(), calls: vec![json!({"tool": "undo"})],
+        evidence: json!({"k": 1}).as_object().unwrap().clone(), calls: vec![json!({"tool": "undo"})], build: "0.1.0+9-9".into(),
     };
     let v = r.to_json();
     assert_eq!(v["schema"], RESULT_SCHEMA);
-    for k in ["id", "rows", "title", "status", "reason", "started_unix_ms", "duration_ms", "front_before", "front_after", "foreground_steps", "evidence", "calls", "deskhand_version"] {
+    for k in ["id", "rows", "title", "status", "reason", "started_unix_ms", "duration_ms", "front_before", "front_after", "foreground_steps", "evidence", "calls", "deskhand_version", "build"] {
         assert!(v.get(k).is_some(), "{k}");
     }
     let back = CheckResult::from_json(&v).unwrap();
-    assert_eq!((back.id.as_str(), back.status, back.foreground_steps, back.calls.len()), ("r3.8-undo", Status::Fail, 2, 1));
+    assert_eq!((back.id.as_str(), back.status, back.foreground_steps, back.calls.len(), back.build.as_str()), ("r3.8-undo", Status::Fail, 2, 1, "0.1.0+9-9"));
+    let mut old = v.clone();
+    old.as_object_mut().unwrap().remove("build");
+    assert_eq!(CheckResult::from_json(&old).unwrap().build, "unknown", "a result from before builds were stamped matches no build");
     let mut other = v.clone();
     other["schema"] = json!("something-else/1");
     assert!(CheckResult::from_json(&other).is_none());
@@ -483,10 +518,12 @@ fn browser_only_sittings_need_no_daemon_and_run_only_the_named_scripts() {
 
 // ---------------------------------------------------------------- checks against the fake platform
 
-fn ctx_run(check: &str, svc: &mut FakeSvc, desk: Box<dyn Desk>) -> (Verdict, Vec<Value>, u32) {
+fn ctx_run(check: &str, svc: &mut FakeSvc, desk: Box<dyn Desk>) -> (Verdict, Vec<Value>, u32) { ctx_run_with(check, svc, desk, false) }
+
+fn ctx_run_with(check: &str, svc: &mut FakeSvc, desk: Box<dyn Desk>, include_real_daemon: bool) -> (Verdict, Vec<Value>, u32) {
     let s = Scratch::plan(&svc.base, TOKEN);
     let c = registry().into_iter().find(|c| c.id == check).unwrap();
-    let mut ctx = Ctx { svc, desk: Some(desk), scratch: Some(&s), calls: vec![], fg_steps: 0, fg_total_before: 0, front: Some("Terminal".into()) };
+    let mut ctx = Ctx { svc, desk: Some(desk), scratch: Some(&s), calls: vec![], fg_steps: 0, fg_total_before: 0, front: Some("Terminal".into()), include_real_daemon };
     let v = (c.run)(&mut ctx);
     (v, ctx.calls, ctx.fg_steps)
 }
@@ -502,55 +539,198 @@ fn the_fake_textedit_reads_the_way_the_checks_parse_it() {
 
 #[test]
 fn the_undo_check_passes_on_the_fake_platform() {
-    let mut svc = FakeSvc::new(tmp("undo"));
+    let mut svc = FakeSvc::new(tmp_path("undo"));
     let (v, calls, _) = ctx_run("r3.8-undo", &mut svc, engine_desk());
     assert_eq!(v.status, Status::Pass, "{}: {:?}", v.reason, calls);
 }
 
 #[test]
 fn the_rollback_check_passes_on_the_fake_platform() {
-    let mut svc = FakeSvc::new(tmp("rollback"));
+    let mut svc = FakeSvc::new(tmp_path("rollback"));
     let (v, calls, _) = ctx_run("r3.4-rollback", &mut svc, engine_desk());
     assert_eq!(v.status, Status::Pass, "{}: {:?}", v.reason, calls);
 }
 
-#[test]
-fn the_pointer_check_fails_when_a_click_behind_is_not_refused_and_asks_before_each_step() {
-    // the fake platform has no front: a click is just done, which on a real desktop would be the bug
-    let mut svc = FakeSvc::new(tmp("pointer"));
-    let (v, _, fg) = ctx_run("r1.3-pointer", &mut svc, engine_desk());
-    assert_eq!(v.status, Status::Fail);
-    assert!(v.reason.contains("foreground_required"), "{}", v.reason);
-    assert_eq!(fg, 0);
-    assert!(svc.asked.is_empty(), "nothing is asked before the refusal is seen");
-    // a scripted daemon that refuses behind, and a person who says no to every step: skipped, never run
-    let mut svc = FakeSvc::new(tmp("pointer2"));
-    svc.started = true;
-    svc.handler = Rc::new(RefCell::new(|name: &str, a: &Value| match name {
-        "click_at" => Reply::err("error: foreground_required: TextEdit is not in front"),
+/// A daemon with `--foreground block`: a dry run says it would be refused, a real click is refused; the reads see the scratch area.
+fn blocking(real_click_refused: bool) -> Handler {
+    Rc::new(RefCell::new(move |name: &str, a: &Value| match name {
+        "click_at" if a["dry_run"] == true => Reply::ok("dry run: nothing was done\nwould be REFUSED (foreground_required): pointer actions require TextEdit in front\n"),
+        "click_at" if real_click_refused => Reply::err("error: foreground_required: TextEdit is not in front"),
+        "click_at" | "hover" | "drag" | "scroll" => Reply::ok("done"),
         "list_windows" => Reply::ok(format!("[0] \"deskhand-selftest-{TOKEN}.txt\" @100,100 600x400 main\n")),
         "read_tree" => Reply::ok(format!("e1 Application \"TextEdit\"\n  e2 Window \"deskhand-selftest-{TOKEN}.txt\"\n    e3 TextArea \"\" = \"x\"\n")),
         _ => Reply::err(format!("unexpected {name} {a}")),
-    }));
+    }))
+}
+
+fn real_pointer_calls(calls: &[Value]) -> Vec<&Value> {
+    calls.iter().filter(|c| ["click_at", "hover", "drag", "scroll"].contains(&c["tool"].as_str().unwrap_or("")) && c["args"]["dry_run"] != true).collect()
+}
+
+#[test]
+fn the_pointer_check_sends_nothing_real_before_a_yes() {
+    // the fake platform has no front: even the dry run says the click would be done, which on a real desktop is the bug
+    let mut svc = FakeSvc::new(tmp_path("pointer"));
+    let (v, calls, fg) = ctx_run("r1.3-pointer", &mut svc, engine_desk());
+    assert_eq!(v.status, Status::Fail);
+    assert!(v.reason.contains("dry run") && v.reason.contains("foreground_required"), "{}", v.reason);
+    assert_eq!(fg, 0);
+    assert!(svc.asked.is_empty(), "the dry run is judged before anything is asked");
+    assert!(real_pointer_calls(&calls).is_empty(), "the dry run is the only pointer call: {calls:?}");
+    assert!(!svc.fg_running);
+
+    // a person who says no to the probe and to every step: skipped, nothing real sent, the foreground daemon never started
+    let mut svc = FakeSvc::new(tmp_path("pointer2"));
+    svc.started = true;
+    svc.handler = blocking(true);
     let desk = svc.session("x").unwrap();
     let (v, calls, fg) = ctx_run("r1.3-pointer", &mut svc, desk);
     assert_eq!(v.status, Status::Skip, "{}", v.reason);
-    assert_eq!((fg, svc.asked.len()), (0, 4), "one question per step");
-    assert!(!calls.iter().any(|c| c["session"] == "foreground" && c["tool"] != "read_tree"), "no pointer action without a yes");
+    assert_eq!((fg, svc.asked.len()), (0, 5), "the probe, then one question per step");
+    assert!(svc.asked[0].contains("PROBE") && svc.asked[0].contains("MUST be refused"), "{}", svc.asked[0]);
+    assert!(real_pointer_calls(&calls).is_empty(), "no real pointer call without a yes: {calls:?}");
+    assert!(!svc.fg_running, "the --foreground allow daemon starts only at a yes");
+}
+
+#[test]
+fn the_pointer_probe_after_a_yes_must_be_refused() {
+    let mut svc = FakeSvc::new(tmp_path("pointer3"));
+    svc.started = true;
+    svc.handler = blocking(false);
+    svc.answers = VecDeque::from(vec![true]);
+    let desk = svc.session("x").unwrap();
+    let (v, calls, _) = ctx_run("r1.3-pointer", &mut svc, desk);
+    assert_eq!(v.status, Status::Fail);
+    assert!(v.reason.contains("real click") && v.reason.contains("not refused"), "{}", v.reason);
+    assert_eq!(real_pointer_calls(&calls).len(), 1, "the one probe, sent after the yes");
+    assert!(!svc.fg_running);
+}
+
+#[test]
+fn the_pointer_steps_are_anchored_and_the_foreground_daemon_starts_at_the_first_yes() {
+    let mut svc = FakeSvc::new(tmp_path("pointer4"));
+    svc.started = true;
+    svc.handler = blocking(true);
+    // probe yes (refused), click no, hover yes, drag yes, scroll no
+    svc.answers = VecDeque::from(vec![true, false, true, true, false]);
+    let desk = svc.session("x").unwrap();
+    let (v, calls, fg) = ctx_run("r1.3-pointer", &mut svc, desk);
+    assert_eq!(v.status, Status::Pass, "{}", v.reason);
+    assert!(v.reason.contains("a real click was refused"), "{}", v.reason);
+    assert_eq!(fg, 2);
+    assert!(svc.fg_running);
+    let fg_calls: Vec<&Value> = calls.iter().filter(|c| c["session"] == "foreground").collect();
+    let tools: Vec<&str> = fg_calls.iter().map(|c| c["tool"].as_str().unwrap()).collect();
+    assert_eq!(tools, ["read_tree", "hover", "read_tree", "drag"], "a fresh read right before each step");
+    for c in fg_calls.iter().filter(|c| c["tool"] != "read_tree") {
+        assert!(c["args"]["id"] == "e3" && c["args"]["rx"].is_number() && c["args"].get("x").is_none(), "anchored to the text area: {c}");
+    }
+    for (tool, _) in checks::POINTER_STEPS {
+        let a = checks::step_args(tool, "e9");
+        assert!(a["id"] == "e9" && a["rx"].is_number() && a["ry"].is_number() && a.get("x").is_none() && a.get("y").is_none(), "{tool}: {a}");
+        if tool == "drag" { assert!(a["to_id"] == "e9" && a["to_rx"].is_number() && a.get("to_x").is_none(), "{a}"); }
+    }
+    assert_eq!(checks::probe_args("e9", true)["dry_run"], true);
+    assert!(checks::probe_args("e9", false).get("dry_run").is_none());
 }
 
 #[test]
 fn the_focus_check_fails_on_any_steal_on_the_private_daemon() {
-    let mut svc = FakeSvc::new(tmp("focus"));
+    let mut svc = FakeSvc::new(tmp_path("focus"));
     svc.started = true;
     svc.handler = Rc::new(RefCell::new(|_: &str, _: &Value| Reply::ok("{\"focus_steals\": 1, \"late_focus_steals\": 0}")));
     let desk = svc.session("x").unwrap();
     let (v, _, _) = ctx_run(FOCUS_ID, &mut svc, desk);
     assert_eq!(v.status, Status::Fail);
     assert!(v.reason.contains("private daemon 1"), "{}", v.reason);
-    let mut svc = FakeSvc::new(tmp("focus2"));
+    let mut svc = FakeSvc::new(tmp_path("focus2"));
     let (v, _, _) = ctx_run(FOCUS_ID, &mut svc, engine_desk());
     assert_eq!(v.status, Status::Pass, "{}", v.reason);
+    // metrics nobody could read are not a count of zero
+    for answer in ["{}", "not json", "{\"late_focus_steals\": 0}"] {
+        let mut svc = FakeSvc::new(tmp_path("focus3"));
+        svc.started = true;
+        let a = answer.to_string();
+        svc.handler = Rc::new(RefCell::new(move |_: &str, _: &Value| Reply::ok(a.clone())));
+        let desk = svc.session("x").unwrap();
+        let (v, _, _) = ctx_run(FOCUS_ID, &mut svc, desk);
+        assert_eq!(v.status, Status::Fail, "{answer}: {}", v.reason);
+    }
+    assert!(checks::focus_steals("", true, "private").is_err(), "a failed call");
+    assert_eq!(checks::focus_steals("{\"focus_steals\": 2, \"late_focus_steals\": 1}", false, "private"), Ok(3));
+    assert_eq!(checks::focus_steals("{\"focus_steals\": 0}", false, "private"), Ok(0));
+    // the foreground daemon's metrics must be readable too when it ran
+    let mut svc = FakeSvc::new(tmp_path("focus4"));
+    svc.started = true;
+    svc.fg_running = true;
+    let n = Rc::new(RefCell::new(0));
+    let n2 = n.clone();
+    svc.handler = Rc::new(RefCell::new(move |_: &str, _: &Value| { *n2.borrow_mut() += 1; Reply::ok(if *n2.borrow() == 1 { "{\"focus_steals\": 0}" } else { "{}" }) }));
+    let desk = svc.session("x").unwrap();
+    let (v, _, _) = ctx_run(FOCUS_ID, &mut svc, desk);
+    assert_eq!(v.status, Status::Fail, "{}", v.reason);
+    assert!(v.reason.contains("foreground"), "{}", v.reason);
+}
+
+#[test]
+fn the_rollback_check_needs_step_one_done_and_the_rolled_back_line() {
+    let good = "stopped at step 2 of 2\n1. append_text: appended\n2. press: FAILED error: not_found: no element 0.99.99\nrolled back: step 1 append_text";
+    let (m, t) = (" ROLLBACK-x", "seed x");
+    assert!(checks::rollback_judge(true, good, t, m, "x").is_empty(), "{:?}", checks::rollback_judge(true, good, t, m, "x"));
+    let no_line = good.replace("rolled back: step 1 append_text", "");
+    assert!(checks::rollback_judge(true, &no_line, t, m, "x").iter().any(|b| b.contains("rolled back")));
+    let step1_failed = "1. append_text: FAILED error: not_found\nrolled back: step 1 append_text";
+    assert!(checks::rollback_judge(true, step1_failed, t, m, "x").iter().any(|b| b.contains("step 1")));
+    assert!(!checks::rollback_judge(false, good, t, m, "x").is_empty(), "the batch must stop");
+    assert!(!checks::rollback_judge(true, good, "seed x ROLLBACK-x", m, "x").is_empty(), "the append must be gone");
+}
+
+#[test]
+fn the_top_check_reads_your_own_daemon_only_when_asked() {
+    for include in [false, true] {
+        let mut svc = FakeSvc::new(tmp_path(if include { "top2" } else { "top" }));
+        svc.started = true;
+        svc.run_answer = CmdOut { status: Some(0), stdout: "{\"active_sessions\": 1, \"actions\": 4, \"actions_per_minute\": 2.0}\n".into(), ..CmdOut::default() };
+        let desk = svc.session("x").unwrap();
+        let (v, _, _) = ctx_run_with("r7.8-top", &mut svc, desk, include);
+        assert_eq!(v.status, Status::Pass, "{}", v.reason);
+        assert_eq!(svc.ran.iter().any(|a| a.iter().any(|x| x == "--daemon")), include, "{:?}", svc.ran);
+        assert!(svc.ran.iter().all(|a| a.iter().any(|x| x == "--socket") || include), "{:?}", svc.ran);
+    }
+}
+
+#[test]
+fn answers_are_no_unless_they_say_yes() {
+    assert!(!is_yes(0, ""), "end of input");
+    assert!(!is_yes(0, "y"), "nothing read is no, whatever the buffer holds");
+    assert!(!is_yes(1, "\n"), "an empty line");
+    assert!(is_yes(2, "y\n") && is_yes(4, "yes\n") && is_yes(4, " Y \n") && is_yes(5, "YES\r\n"));
+    for no in ["n\n", "no\n", "yy\n", "yes please\n", "ja\n", "\u{1b}\u{1b}\n", "1\n"] { assert!(!is_yes(no.len(), no), "{no:?}"); }
+}
+
+#[test]
+fn a_transport_failure_is_an_error_not_an_empty_answer() {
+    let r = super::desk::reply_of(&Value::Null);
+    assert!(r.error && r.says(super::desk::TRANSPORT), "{r:?}");
+    assert!(super::desk::reply_of(&json!({"jsonrpc": "2.0", "id": 1})).error);
+    assert!(!super::desk::reply_of(&json!({"result": {"content": [{"type": "text", "text": "ok"}]}})).error);
+}
+
+#[test]
+fn scratch_names_are_random_and_the_directory_is_owner_only() {
+    let (a, b) = (random_token(), random_token());
+    assert_ne!(a, b);
+    assert!(a.len() == 10 && a.chars().all(|c| c.is_ascii_hexdigit()), "{a}");
+    let d = tmp("private");
+    std::fs::create_dir_all(&*d).unwrap();
+    let p = d.join("dh-selftest-p");
+    make_private_dir(&p).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+    assert!(make_private_dir(&p).is_err(), "a directory that is already there (someone else's) is never reused");
 }
 
 #[test]
@@ -563,7 +743,7 @@ fn small_parsers() {
 // ---------------------------------------------------------------- r4.5: the kit's own secure field
 
 fn secret_world(leak: bool) -> (FakeSvc, Scratch, String) {
-    let base = tmp(if leak { "secret-leak" } else { "secret" });
+    let base = tmp_path(if leak { "secret-leak" } else { "secret" });
     std::fs::create_dir_all(&base).unwrap();
     let s = Scratch::create(&base.join(format!("dh-selftest-{TOKEN}")), TOKEN).unwrap();
     let secret = s.secret().unwrap();
@@ -587,7 +767,7 @@ fn the_secret_check_compares_the_field_without_ever_keeping_the_value() {
     let (mut svc, s, secret) = secret_world(false);
     let desk = svc.session("x").unwrap();
     let c = registry().into_iter().find(|c| c.id == "r4.5-type-secret").unwrap();
-    let mut ctx = Ctx { svc: &mut svc, desk: Some(desk), scratch: Some(&s), calls: vec![], fg_steps: 0, fg_total_before: 0, front: None };
+    let mut ctx = Ctx { svc: &mut svc, desk: Some(desk), scratch: Some(&s), calls: vec![], fg_steps: 0, fg_total_before: 0, front: None, include_real_daemon: false };
     let v = (c.run)(&mut ctx);
     assert_eq!(v.status, Status::Pass, "{}", v.reason);
     let kept = format!("{} {:?} {:?}", v.reason, v.evidence, ctx.calls);
@@ -602,7 +782,7 @@ fn a_secret_in_an_answer_fails_the_check_and_is_blanked_in_the_evidence() {
     let (mut svc, s, secret) = secret_world(true);
     let desk = svc.session("x").unwrap();
     let c = registry().into_iter().find(|c| c.id == "r4.5-type-secret").unwrap();
-    let mut ctx = Ctx { svc: &mut svc, desk: Some(desk), scratch: Some(&s), calls: vec![], fg_steps: 0, fg_total_before: 0, front: None };
+    let mut ctx = Ctx { svc: &mut svc, desk: Some(desk), scratch: Some(&s), calls: vec![], fg_steps: 0, fg_total_before: 0, front: None, include_real_daemon: false };
     let v = (c.run)(&mut ctx);
     assert_eq!(v.status, Status::Fail);
     assert!(v.reason.contains("leaked in an answer: true"), "{}", v.reason);
@@ -662,4 +842,85 @@ fn both_private_daemons_command_lines_parse_and_see_only_the_scratch_apps() {
     assert_eq!(main.upload_dirs, vec![s.folder.to_string_lossy().into_owned()], "the Open panel may take files from the scratch folder only");
     assert_eq!(main.record.as_deref(), Some(s.traces.to_str().unwrap()));
     assert!(main.secret_binds.iter().all(|(_, apps)| apps == &vec!["osascript".to_string()]));
+}
+
+// ---------------------------------------------------------------- builds, panics, errors, your own daemon
+
+#[test]
+fn a_pass_from_another_build_is_not_a_pass() {
+    let d = tmp("build");
+    let o = opts(d.join("r"));
+    let mut svc = FakeSvc::new(d.join("base"));
+    run_sitting(&o, &mut svc, &synthetic(), true, &mut vec![]).unwrap();
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(o.results.join("a-pass.json")).unwrap()).unwrap();
+    assert_eq!(v["build"], "build-a", "every result is stamped with the build that ran it");
+    // the same build: kept
+    let mut svc = FakeSvc::new(d.join("base"));
+    let same = run_sitting(&o, &mut svc, &synthetic(), true, &mut vec![]).unwrap();
+    assert!(same.results.iter().any(|(r, old)| r.id == "a-pass" && *old));
+    // another build: run again
+    let b = Opts { build: "build-b".into(), ..o.clone() };
+    let mut svc = FakeSvc::new(d.join("base"));
+    let other = run_sitting(&b, &mut svc, &synthetic(), true, &mut vec![]).unwrap();
+    assert!(other.results.iter().any(|(r, old)| r.id == "a-pass" && !old && r.build == "build-b"), "a pass by an older build runs again");
+    // a result kept from another build says which build in the summary
+    let c = Opts { build: "build-c".into(), skip: vec!["a-pass".into()], ..o.clone() };
+    let mut svc = FakeSvc::new(d.join("base"));
+    let kept = run_sitting(&c, &mut svc, &synthetic(), true, &mut vec![]).unwrap();
+    let md = summary(&kept);
+    assert!(md.contains("build `build-c`") && md.contains("(earlier sitting, build `build-b`)"), "{md}");
+}
+
+#[test]
+fn a_check_that_panics_fails_and_the_sitting_goes_on_and_cleans_up() {
+    let d = tmp("panic");
+    let mut reg = synthetic();
+    reg.insert(1, Check { id: "a2-panic", rows: &["R9.9"], title: "panics", needs: need(true), run: c_panic });
+    let mut svc = FakeSvc::new(d.join("base"));
+    let s = run_sitting(&opts(d.join("r")), &mut svc, &reg, true, &mut vec![]).unwrap();
+    let (st, why) = status_of(&s, "a2-panic");
+    assert_eq!(st, Status::Fail);
+    assert!(why.contains("panicked") && why.contains("a bug in a check"), "{why}");
+    assert_eq!(status_of(&s, "b-fail").0, Status::Fail, "the checks after it still ran");
+    assert!(s.cleanup.iter().any(|l| l.step.contains("remove")) && svc.cleanup.is_empty());
+}
+
+#[test]
+fn an_error_after_the_start_still_cleans_up_and_says_so() {
+    let d = tmp("rug");
+    let o = opts(d.join("r"));
+    RUG.with(|r| *r.borrow_mut() = Some(o.results.clone()));
+    let reg = vec![Check { id: "a-rug", rows: &["R9.1"], title: "rug", needs: need(true), run: c_pull_rug }];
+    let mut svc = FakeSvc::new(d.join("base"));
+    let mut out = vec![];
+    let e = run_sitting(&o, &mut svc, &reg, true, &mut out).unwrap_err();
+    RUG.with(|r| *r.borrow_mut() = None);
+    let printed = String::from_utf8(out).unwrap();
+    assert!(e.contains("cannot write") && e.contains("cleaned up"), "{e}");
+    assert!(svc.cleanup.is_empty(), "every cleanup step ran");
+    assert!(!d.join("base").join(format!("dh-selftest-{TOKEN}")).exists(), "the scratch directory is gone");
+    assert!(printed.contains("STOPPING") && printed.contains("cleanup:") && printed.contains("removed"), "{printed}");
+}
+
+#[test]
+fn your_own_daemon_is_named_at_the_start_and_a_resume_hint_follows_the_escape_check() {
+    let d = tmp("real");
+    let reg = vec![Check { id: checks::USER_STOP_ID, rows: &["R4.3"], title: "stop", needs: need(true), run: c_pass }];
+    let mut svc = FakeSvc::new(d.join("base"));
+    svc.real_daemon = Some(PathBuf::from("/tmp/your/deskhand.sock"));
+    let mut out = vec![];
+    let s = run_sitting(&opts(d.join("r")), &mut svc, &reg, true, &mut out).unwrap();
+    let printed = String::from_utf8(out).unwrap();
+    assert!(printed.contains("your own daemon runs at /tmp/your/deskhand.sock") && printed.contains("never connects to it"), "{printed}");
+    assert!(printed.contains("deskhand resume --daemon"), "{printed}");
+    assert!(summary(&s).contains("deskhand resume --daemon"));
+    // skipped this time: no hint
+    let mut svc = FakeSvc::new(d.join("base"));
+    svc.real_daemon = Some(PathBuf::from("/tmp/your/deskhand.sock"));
+    let s = run_sitting(&Opts { skip: vec![checks::USER_STOP_ID.into()], ..opts(d.join("r2")) }, &mut svc, &reg, true, &mut vec![]).unwrap();
+    assert_eq!(resume_hint(&s), None);
+    // no daemon of yours: no hint
+    let mut svc = FakeSvc::new(d.join("base"));
+    let s = run_sitting(&opts(d.join("r3")), &mut svc, &reg, true, &mut vec![]).unwrap();
+    assert_eq!(resume_hint(&s), None);
 }

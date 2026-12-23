@@ -38,6 +38,8 @@ pub trait Services {
     fn session(&mut self, name: &str) -> Result<Box<dyn Desk>, String>;
     /// A session on the second private daemon, the one started with `--foreground allow` (started the first time it is asked for).
     fn foreground_session(&mut self, name: &str) -> Result<Box<dyn Desk>, String>;
+    /// Your own daemon's socket, when one is there (the default socket exists). The kit never connects to it unless asked.
+    fn real_daemon(&self) -> Option<PathBuf>;
     /// Whether the `--foreground allow` daemon has been started this sitting.
     fn foreground_running(&self) -> bool;
     /// The person's `resume` after a stop, over a connection with no session.
@@ -75,15 +77,31 @@ pub struct Scratch {
 /// The name the throwaway secret is bound under.
 pub const SECRET_NAME: &str = "selftest_pw";
 
-/// A throwaway secret for one sitting: random where the system has a source of it.
-fn throwaway_secret() -> String {
-    let mut b = [0u8; 12];
+/// Random bytes from the system, or (only where it has no `/dev/urandom`) a mix of the clock and the pid.
+fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut b = [0u8; N];
     let got = std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b)).is_ok();
     if !got {
         let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) ^ u128::from(std::process::id());
-        b.copy_from_slice(&n.to_le_bytes()[..12]);
+        for (i, x) in b.iter_mut().enumerate() { *x = n.to_le_bytes()[i % 16]; }
     }
-    format!("st-{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>())
+    b
+}
+
+fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
+
+/// A throwaway secret for one sitting.
+fn throwaway_secret() -> String { format!("st-{}", hex(&random_bytes::<12>())) }
+
+/// The token that names one sitting's scratch files and windows: random, so no other run (or a guess) can share it.
+pub fn random_token() -> String { hex(&random_bytes::<5>()) }
+
+/// Create a directory that must not exist yet, readable by its owner only.
+pub fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(dir)
 }
 
 /// What the scratch document says when it opens: a line for OCR to find, and the token that names its window.
@@ -106,10 +124,17 @@ impl Scratch {
         }
     }
 
-    /// Make the directory (which must not exist yet) and the files in it.
+    /// Make the directory (which must not exist yet; owner only) and the files in it. (The live kit makes the directory first and
+    /// queues its removal before it fills it.)
+    #[cfg(test)]
     pub fn create(dir: &Path, token: &str) -> std::io::Result<Scratch> {
+        make_private_dir(dir)?;
+        Scratch::populate(dir, token)
+    }
+
+    /// The files, in a directory `make_private_dir` made.
+    pub fn populate(dir: &Path, token: &str) -> std::io::Result<Scratch> {
         let s = Scratch::plan(dir, token);
-        std::fs::create_dir(&s.dir)?;
         std::fs::create_dir(&s.folder)?;
         std::fs::create_dir(&s.traces)?;
         std::fs::write(&s.doc, doc_seed(token))?;
@@ -129,12 +154,12 @@ impl Scratch {
         Ok(s)
     }
 
-    /// The document's window title as TextEdit shows it.
     /// The throwaway secret's value (for the check to compare with what the field got; never written to evidence).
     pub fn secret(&self) -> Option<String> {
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&self.secrets).ok()?).ok()?;
         v[SECRET_NAME].as_str().map(String::from)
     }
+    /// The document's window title as TextEdit shows it.
     pub fn doc_title(&self) -> String { self.doc.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
     pub fn folder_title(&self) -> String { self.folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
 }
@@ -206,6 +231,7 @@ pub struct Cleanup {
 }
 
 impl Cleanup {
+    pub fn is_empty(&self) -> bool { self.steps.is_empty() }
     pub fn push(&mut self, s: CleanupStep) {
         if !self.steps.contains(&s) {
             self.steps.push(s);

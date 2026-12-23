@@ -1,6 +1,11 @@
 //! R7.6: two sessions, two TextEdit windows (the scratch document and the window File > New opened). Each takes a window
 //! lease; the second cannot take the first's window; the first edits its own; the second's edit of the first's window is
 //! refused. Skipped when there is only one window (run the menus check first).
+//!
+//! The window ids passed to `lease.acquire` are the `list_windows` ids (`[id]`), and the element ids each session then acts on
+//! come from its own `read_tree` and name elements inside the leased window: the check never carries an element id from one
+//! session to the other. If window leases come to scope element ids to a window (so `e3` means "e3 of window N"), this check
+//! still holds, since it reads in each session before acting; what it asserts is only which session's edit lands.
 use super::{done, Step};
 use crate::selftest::desk::{self, windows, Desk};
 use crate::selftest::model::Verdict;

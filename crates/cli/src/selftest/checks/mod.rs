@@ -22,11 +22,19 @@ mod user_stop;
 mod yield_human;
 
 pub const FOCUS_ID: &str = "s6-focus-steals";
+/// The Escape-twice check: your own daemon, if it runs, sees the Escapes too.
+pub const USER_STOP_ID: &str = "r4.3-user-stop";
 
 #[cfg(test)]
 pub use file_picker::picker_id;
 #[cfg(test)]
 pub use yield_human::tally;
+#[cfg(test)]
+pub use pointer::{probe_args, step_args, STEPS as POINTER_STEPS};
+#[cfg(test)]
+pub use rollback::judge as rollback_judge;
+#[cfg(test)]
+pub use focus::steals as focus_steals;
 #[cfg(all(test, target_os = "macos"))]
 pub use secret::FIELD_SCRIPT;
 
@@ -59,7 +67,7 @@ pub fn registry() -> Vec<Check> {
         Check { id: "r7.2-replay", rows: &["R7.2"], title: "deskhand replay of a recorded scratch session (dry run, then live through the daemon)", needs: DESK, run: replay::run },
         Check { id: "r7.8-top", rows: &["R7.8"], title: "deskhand top --once against the running daemon", needs: DESK, run: top::run },
         Check { id: "r1.2-yield", rows: &["R1.2"], title: "typing is held back while you type, and goes on after", needs: Needs { person: true, tool: Some("type_text"), ..DESK }, run: yield_human::run },
-        Check { id: "r4.3-user-stop", rows: &["R4.3"], title: "Escape twice stops the session; resume lets it act again", needs: Needs { person: true, ..DESK }, run: user_stop::run },
+        Check { id: USER_STOP_ID, rows: &["R4.3"], title: "Escape twice stops the session; resume lets it act again", needs: Needs { person: true, ..DESK }, run: user_stop::run },
         Check { id: "r1.3-pointer", rows: &["R1.3"], title: "click_at, hover, drag and scroll: refused behind, and with --foreground allow done in front then handed back", needs: Needs { foreground: true, tool: Some("click_at"), ..DESK }, run: pointer::run },
         Check { id: "r6.8-keys", rows: &["R6.8"], title: "real keys, masked and date inputs: extension/test/run.mjs and background.mjs (headless Chromium)", needs: BROWSER, run: browser::keys },
         Check { id: "r6.11-captcha", rows: &["R6.11"], title: "CAPTCHA and bot-wall fixtures: extension/test/captcha.mjs (headless Chromium)", needs: BROWSER, run: browser::captcha },

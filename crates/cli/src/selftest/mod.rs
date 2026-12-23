@@ -44,10 +44,12 @@ pub const MARKER: &str = ".deskhand-selftest";
 pub const USAGE: &str = "\
 deskhand selftest [--results <dir>] [--only id,R1.3,..] [--skip id,..] [--rerun] [--list]
                   [--expect-front <App>]... [--proceed] [--no-foreground] [--no-browser] [--no-desktop] [--repo <dir>]
+                  [--include-real-daemon]
 
   The live check kit (macOS). Runs the checks CI cannot, on a scratch TextEdit document and a scratch Finder folder
   the kit creates and removes, through a private daemon it starts and stops, and the browser checks in a throwaway
-  headless Chrome for Testing. Resumable: a check that passed is not run again unless --rerun. See docs/live-checks.md.
+  headless Chrome for Testing. Resumable: a check that passed (with this same build) is not run again unless --rerun.
+  Ctrl-C stops between checks (at a question it means no) and cleans up. See docs/live-checks.md.
 
   --results <dir>      evidence and summary.md go here (default ./deskhand-selftest-results)
   --only a,b / --skip  check ids or roadmap rows (R1.3)
@@ -58,6 +60,7 @@ deskhand selftest [--results <dir>] [--only id,R1.3,..] [--skip id,..] [--rerun]
   --no-foreground      skip every check that brings an app forward (R1.3 pointer actions)
   --no-browser         skip the Chrome for Testing checks
   --no-desktop         skip the native checks (browser checks only)
+  --include-real-daemon  also read your own daemon (default socket) in the `top` check, read-only; off by default
   --repo <dir>         the repository whose extension/test scripts run (default: the checkout this binary was built from;
                        never guessed from the current directory)";
 
@@ -74,6 +77,21 @@ pub struct Opts {
     pub no_browser: bool,
     pub no_desktop: bool,
     pub repo: Option<PathBuf>,
+    /// `--include-real-daemon`: also read your own daemon (default socket) in the `top` check. Off by default.
+    pub include_real_daemon: bool,
+    /// This binary's identity (`build_id`), stamped into every result. Not a flag.
+    pub build: String,
+}
+
+/// This binary's identity: the version, and the executable's size and modification time. A rebuild changes it, so a pass
+/// from an older build is not taken as a pass on resume.
+pub fn build_id() -> String {
+    let meta = std::env::current_exe().and_then(std::fs::metadata);
+    let stamp = meta.map(|m| {
+        let t = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+        format!("{}-{t}", m.len())
+    }).unwrap_or_else(|_| "unknown".into());
+    format!("{}+{stamp}", env!("CARGO_PKG_VERSION"))
 }
 
 fn csv(v: &str) -> Vec<String> { v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect() }
@@ -96,15 +114,16 @@ pub fn parse(args: &[String]) -> Result<Opts, String> {
             "--no-foreground" => o.no_foreground = true,
             "--no-browser" => o.no_browser = true,
             "--no-desktop" => o.no_desktop = true,
+            "--include-real-daemon" => o.include_real_daemon = true,
             "-h" | "--help" => return Err(USAGE.to_string()),
             other => return Err(format!("unknown selftest argument {other:?}\n\n{USAGE}")),
         }
     }
-    let known: Vec<&str> = checks::registry().iter().map(|c| c.id).collect();
+    let reg = checks::registry();
     for x in o.only.iter().chain(&o.skip) {
-        let row = x.len() > 1 && (x.starts_with('R') || x.starts_with('S') || x.starts_with('r') || x.starts_with('s')) && x[1..].chars().next().is_some_and(|c| c.is_ascii_digit()) && !x.contains('-');
-        if !row && !known.contains(&x.as_str()) {
-            return Err(format!("no check is called {x:?} (see `deskhand selftest --list`)"));
+        let known = reg.iter().any(|c| c.id == x || c.rows.iter().any(|r| r.eq_ignore_ascii_case(x)));
+        if !known {
+            return Err(format!("no check is called {x:?}, and no check covers a roadmap row by that name (see `deskhand selftest --list`)"));
         }
     }
     Ok(o)
@@ -172,6 +191,8 @@ pub struct Ctx<'a> {
     pub fg_total_before: u32,
     /// The front app when the check began (what a foreground step must hand back to).
     pub front: Option<String>,
+    /// `--include-real-daemon`.
+    pub include_real_daemon: bool,
 }
 
 const KEEP: usize = 1500;
@@ -232,20 +253,34 @@ impl<'a> Ctx<'a> {
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
-#[cfg(unix)]
-extern "C" fn on_sigint(_: libc::c_int) { INTERRUPTED.store(true, Ordering::SeqCst); }
+/// Whether Ctrl-C (or SIGTERM, SIGHUP) arrived during the sitting. Checks and prompts look at it; the sitting stops at the next
+/// check and cleans up.
+pub fn interrupted() -> bool { INTERRUPTED.load(Ordering::SeqCst) }
 
-/// Ctrl-C stops the sitting between checks (and cleans up); a second one is the default (the process ends).
+#[cfg(unix)]
+extern "C" fn on_signal(_: libc::c_int) { INTERRUPTED.store(true, Ordering::SeqCst); }
+
+/// Ctrl-C, SIGTERM and SIGHUP stop the sitting between checks and answer no to a question; however many arrive, the cleanup
+/// still runs (Ctrl-\ or SIGKILL end the process outright: then see "If the kit itself was killed" in docs/live-checks.md).
+/// The daemons and scripts the kit starts are in their own process group, so a Ctrl-C at the terminal does not reach them.
 fn catch_interrupt() {
     INTERRUPTED.store(false, Ordering::SeqCst);
     #[cfg(unix)]
-    // SAFETY: the handler only stores an atomic bool. SA_RESETHAND puts the default back after the first Ctrl-C.
+    // SAFETY: the handler only stores an atomic bool; no SA_RESTART, so a blocked read returns EINTR and the prompt sees it.
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = on_sigint as *const () as usize;
-        sa.sa_flags = libc::SA_RESETHAND;
-        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        sa.sa_sigaction = on_signal as *const () as usize;
+        sa.sa_flags = 0;
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
     }
+}
+
+/// A line the person typed is yes only when it says `y` or `yes` (any case, spaces around); end of input, an empty line or
+/// anything else is no.
+pub fn is_yes(n_read: usize, line: &str) -> bool {
+    n_read > 0 && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }
@@ -259,13 +294,16 @@ pub struct Sitting {
     pub results: Vec<(CheckResult, bool)>, // (result, from an earlier sitting)
     pub cleanup: Vec<CleanupLine>,
     pub stopped: Option<String>,
+    pub build: String,
+    /// Your own daemon's socket, when one was there at the start.
+    pub real_daemon: Option<PathBuf>,
 }
 
-fn not_run(c: &Check, why: &str) -> CheckResult {
+fn not_run(c: &Check, why: &str, build: &str) -> CheckResult {
     CheckResult {
         id: c.id.into(), rows: c.rows.iter().map(|r| r.to_string()).collect(), title: c.title.into(), status: Status::Skip,
         reason: why.into(), started_unix_ms: now_ms(), duration_ms: 0, front_before: None, front_after: None, foreground_steps: 0,
-        evidence: Default::default(), calls: vec![],
+        evidence: Default::default(), calls: vec![], build: build.into(),
     }
 }
 
@@ -307,10 +345,12 @@ pub fn setup(svc: &mut dyn Services, s: &Scratch) -> Verdict {
 }
 
 /// Run one sitting: preflight, setup, every check in order (or its reason not to), cleanup. Writes the evidence files.
+/// Once anything has been created or started, the cleanup runs whatever happens after (an error, a panic in a check, a signal).
 pub fn run_sitting(o: &Opts, svc: &mut dyn Services, registry: &[Check], macos: bool, out: &mut dyn Write) -> Result<Sitting, String> {
     let earlier = prepare_results(&o.results)?;
-    let passed_before: Vec<String> = earlier.iter().filter(|r| r.status == Status::Pass).map(|r| r.id.clone()).collect();
-    let mut gate = Gate {
+    // only a pass by this same build counts as passed
+    let passed_before: Vec<String> = earlier.iter().filter(|r| r.status == Status::Pass && r.build == o.build).map(|r| r.id.clone()).collect();
+    let gate = Gate {
         only: o.only.clone(), skip: o.skip.clone(), rerun: o.rerun, passed_before, interactive: svc.interactive(),
         no_foreground: o.no_foreground, no_browser: o.no_browser, no_desktop: o.no_desktop,
         have_repo: svc.repo().is_some_and(|r| r.join("extension/test").is_dir()), tools: None,
@@ -320,10 +360,60 @@ pub fn run_sitting(o: &Opts, svc: &mut dyn Services, registry: &[Check], macos: 
     let textedit = desktop_wanted && svc.app_running(APP);
     preflight(o, macos, front_start.as_deref(), textedit, desktop_wanted)?;
 
-    let mut sitting = Sitting { started_unix_ms: now_ms(), front_start: front_start.clone(), ..Sitting::default() };
-    let _ = writeln!(out, "deskhand selftest: results in {}; front app {}", o.results.display(), front_start.as_deref().unwrap_or("unknown"));
+    let mut sitting = Sitting { started_unix_ms: now_ms(), front_start: front_start.clone(), build: o.build.clone(), ..Sitting::default() };
+    let _ = writeln!(out, "deskhand selftest ({}): results in {}; front app {}", o.build, o.results.display(), front_start.as_deref().unwrap_or("unknown"));
+    if let Some(real) = svc.real_daemon() {
+        let _ = writeln!(out, "note: your own daemon runs at {}. The kit never connects to it{}, but every deskhand daemon watches the \
+            Escape key itself: if the user-stop check runs, yours stops too until `deskhand resume --daemon`.", real.display(),
+            if o.include_real_daemon { " except to read `top` (--include-real-daemon)" } else { "" });
+        sitting.real_daemon = Some(real);
+    }
     catch_interrupt();
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sitting_body(o, svc, registry, gate, &earlier, desktop_wanted, &mut sitting, out)));
+    let err = match ran {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(e),
+        Err(p) => Some(format!("the kit itself panicked: {}", p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default())),
+    };
+    if let Some(e) = &err {
+        sitting.stopped = Some(e.clone());
+        let _ = writeln!(out, "STOPPING: {e}");
+    }
+    finish(o, svc, &mut sitting, out);
+    match err {
+        Some(e) => Err(format!("{e} (cleaned up; see above)")),
+        None => Ok(sitting),
+    }
+}
 
+/// The cleanup, the summary and the run log: every sitting that started ends here.
+fn finish(o: &Opts, svc: &mut dyn Services, sitting: &mut Sitting, out: &mut dyn Write) {
+    sitting.cleanup = svc.cleanup();
+    sitting.front_end = svc.front_app();
+    let _ = writeln!(out, "\ncleanup:");
+    for l in &sitting.cleanup {
+        let _ = writeln!(out, "  {} {}: {}", if l.ok { "done" } else { "FAILED" }, l.step, l.detail);
+    }
+    if sitting.cleanup.is_empty() { let _ = writeln!(out, "  nothing to clean up (nothing was created or started)"); }
+    if let Some(h) = resume_hint(sitting) { let _ = writeln!(out, "\n{h}"); }
+    if let Err(e) = std::fs::write(o.results.join("summary.md"), summary(sitting)) { let _ = writeln!(out, "cannot write summary.md: {e}"); }
+    if let Ok(mut runs) = std::fs::OpenOptions::new().create(true).append(true).open(o.results.join("runs.jsonl")) {
+        let _ = writeln!(runs, "{}", sitting_json(sitting));
+    }
+    let _ = writeln!(out, "\nfront app: {} at the start, {} at the end{}", sitting.front_start.as_deref().unwrap_or("?"), sitting.front_end.as_deref().unwrap_or("?"),
+        if sitting.front_start == sitting.front_end { "" } else { " (CHANGED)" });
+    let _ = writeln!(out, "summary: {}", o.results.join("summary.md").display());
+}
+
+/// When the user-stop check ran while your own daemon was up, that daemon saw the Escapes too.
+pub fn resume_hint(s: &Sitting) -> Option<String> {
+    let real = s.real_daemon.as_ref()?;
+    let ran = s.results.iter().any(|(r, old)| r.id == checks::USER_STOP_ID && !old && r.status != Status::Skip);
+    ran.then(|| format!("your own daemon ({}) watched the Escape key too and is stopped: run `deskhand resume --daemon` when you want it back", real.display()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sitting_body(o: &Opts, svc: &mut dyn Services, registry: &[Check], mut gate: Gate, earlier: &[CheckResult], desktop_wanted: bool, sitting: &mut Sitting, out: &mut dyn Write) -> Result<(), String> {
     let mut scratch: Option<Scratch> = None;
     let mut setup_failed: Option<String> = None;
     if desktop_wanted {
@@ -338,7 +428,7 @@ pub fn run_sitting(o: &Opts, svc: &mut dyn Services, registry: &[Check], macos: 
                 let mut r = CheckResult {
                     id: "setup".into(), rows: vec![], title: "Open the scratch document and folder in the background".into(), status: v.status,
                     reason: v.reason.clone(), started_unix_ms: now_ms(), duration_ms: t0.elapsed().as_millis() as u64,
-                    front_before: before.clone(), front_after: after.clone(), foreground_steps: 0, evidence: v.evidence, calls: vec![],
+                    front_before: before.clone(), front_after: after.clone(), foreground_steps: 0, evidence: v.evidence, calls: vec![], build: o.build.clone(),
                 };
                 if before != after {
                     r.status = Status::Fail;
@@ -346,9 +436,9 @@ pub fn run_sitting(o: &Opts, svc: &mut dyn Services, registry: &[Check], macos: 
                     sitting.stopped = Some(r.reason.clone());
                 }
                 if r.status != Status::Pass { setup_failed = Some(r.reason.clone()); }
-                write_result(&o.results, &r)?;
                 let _ = writeln!(out, "{} setup: {}", r.status.label(), r.reason);
                 scratch = Some(s);
+                write_result(&o.results, &r)?;
             }
             Err(e) => {
                 setup_failed = Some(format!("cannot start: {e}"));
@@ -358,77 +448,70 @@ pub fn run_sitting(o: &Opts, svc: &mut dyn Services, registry: &[Check], macos: 
     }
 
     for c in registry {
-        if let Some(why) = sitting.stopped.as_ref().map(|s| format!("not run: the sitting stopped ({s})")).or_else(|| INTERRUPTED.load(Ordering::SeqCst).then(|| "not run: interrupted (Ctrl-C)".to_string())) {
-            let r = not_run(c, &why);
+        if let Some(why) = sitting.stopped.as_ref().map(|s| format!("not run: the sitting stopped ({s})")).or_else(|| interrupted().then(|| "not run: interrupted (Ctrl-C or a signal)".to_string())) {
+            let r = not_run(c, &why, &o.build);
+            sitting.results.push((r.clone(), false));
             write_result(&o.results, &r)?;
-            sitting.results.push((r, false));
             continue;
         }
         if let Some(why) = skip_reason(c, &gate) {
             // what an earlier sitting found stays (its file too): a check left out this time is not evidence against it
             if let Some(prev) = earlier.iter().find(|r| r.id == c.id && (r.status != Status::Skip || why.starts_with("passed on an earlier"))) {
-                let _ = writeln!(out, "{} {} (earlier sitting; this time: {why})", prev.status.label(), c.id);
+                let _ = writeln!(out, "{} {} (earlier sitting, build {}; this time: {why})", prev.status.label(), c.id, prev.build);
                 sitting.results.push((prev.clone(), true));
             } else {
                 let _ = writeln!(out, "SKIP {}: {why}", c.id);
-                let r = not_run(c, &why);
+                let r = not_run(c, &why, &o.build);
+                sitting.results.push((r.clone(), false));
                 write_result(&o.results, &r)?;
-                sitting.results.push((r, false));
             }
             continue;
         }
         if c.needs.desktop {
             if let Some(f) = &setup_failed {
-                let r = not_run(c, &format!("setup failed: {f}"));
+                let r = not_run(c, &format!("setup failed: {f}"), &o.build);
+                sitting.results.push((r.clone(), false));
                 write_result(&o.results, &r)?;
-                sitting.results.push((r, false));
                 continue;
             }
         }
         let _ = writeln!(out, "---- {} [{}]: {}", c.id, c.rows.join(", "), c.title);
         let fg_so_far = sitting.results.iter().filter(|(_, old)| !old).map(|(r, _)| r.foreground_steps).sum();
-        let r = run_one(c, svc, scratch.as_ref(), fg_so_far);
+        let r = run_one(c, svc, scratch.as_ref(), fg_so_far, o);
         let _ = writeln!(out, "{} {}: {}", r.status.label(), c.id, r.reason);
         if r.front_before != r.front_after {
             sitting.stopped = Some(format!("{} changed the front app from {} to {}", c.id, r.front_before.as_deref().unwrap_or("?"), r.front_after.as_deref().unwrap_or("?")));
             let _ = writeln!(out, "STOPPING: {}", sitting.stopped.as_deref().unwrap_or_default());
         }
+        sitting.results.push((r.clone(), false));
         write_result(&o.results, &r)?;
-        sitting.results.push((r, false));
     }
-
-    sitting.cleanup = svc.cleanup();
-    sitting.front_end = svc.front_app();
-    let _ = writeln!(out, "\ncleanup:");
-    for l in &sitting.cleanup {
-        let _ = writeln!(out, "  {} {}: {}", if l.ok { "done" } else { "FAILED" }, l.step, l.detail);
-    }
-    if sitting.cleanup.is_empty() { let _ = writeln!(out, "  nothing to clean up (nothing was created or started)"); }
-    std::fs::write(o.results.join("summary.md"), summary(&sitting)).map_err(|e| format!("cannot write summary.md: {e}"))?;
-    let mut runs = std::fs::OpenOptions::new().create(true).append(true).open(o.results.join("runs.jsonl")).map_err(|e| e.to_string())?;
-    let _ = writeln!(runs, "{}", sitting_json(&sitting));
-    let _ = writeln!(out, "\nfront app: {} at the start, {} at the end{}", sitting.front_start.as_deref().unwrap_or("?"), sitting.front_end.as_deref().unwrap_or("?"),
-        if sitting.front_start == sitting.front_end { "" } else { " (CHANGED)" });
-    let _ = writeln!(out, "summary: {}", o.results.join("summary.md").display());
-    Ok(sitting)
+    Ok(())
 }
 
 /// Run one check in a fresh session, with the front app read before and after.
-pub fn run_one(c: &Check, svc: &mut dyn Services, scratch: Option<&Scratch>, fg_total_before: u32) -> CheckResult {
+pub fn run_one(c: &Check, svc: &mut dyn Services, scratch: Option<&Scratch>, fg_total_before: u32, o: &Opts) -> CheckResult {
     let front_before = svc.front_app();
     let desk = if c.needs.desktop { svc.session(&format!("selftest-{}", c.id)).ok() } else { None };
     let started = now_ms();
     let t0 = Instant::now();
     let (v, calls, fg) = {
-        let mut ctx = Ctx { svc: &mut *svc, desk, scratch, calls: vec![], fg_steps: 0, fg_total_before, front: front_before.clone() };
-        let v = if c.needs.desktop && ctx.desk.is_none() { Verdict::fail("cannot open a session on the private daemon") } else { (c.run)(&mut ctx) };
+        let mut ctx = Ctx { svc: &mut *svc, desk, scratch, calls: vec![], fg_steps: 0, fg_total_before, front: front_before.clone(), include_real_daemon: o.include_real_daemon };
+        let v = if c.needs.desktop && ctx.desk.is_none() {
+            Verdict::fail("cannot open a session on the private daemon")
+        } else {
+            // a check that panics fails, and the sitting goes on (and cleans up)
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (c.run)(&mut ctx))).unwrap_or_else(|p| {
+                Verdict::fail(format!("the check panicked: {}", p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()))
+            })
+        };
         (v, std::mem::take(&mut ctx.calls), ctx.fg_steps)
     };
     let front_after = svc.front_app();
     let mut r = CheckResult {
         id: c.id.into(), rows: c.rows.iter().map(|r| r.to_string()).collect(), title: c.title.into(), status: v.status, reason: v.reason,
         started_unix_ms: started, duration_ms: t0.elapsed().as_millis() as u64, front_before, front_after, foreground_steps: fg,
-        evidence: v.evidence, calls,
+        evidence: v.evidence, calls, build: o.build.clone(),
     };
     if r.front_before != r.front_after {
         r.status = Status::Fail;
@@ -449,6 +532,7 @@ fn sitting_json(s: &Sitting) -> Value {
         "pass": count(Status::Pass), "fail": count(Status::Fail), "skip": count(Status::Skip), "stopped": s.stopped,
         "foreground_steps": s.results.iter().filter(|(_, old)| !old).map(|(r, _)| r.foreground_steps).sum::<u32>(),
         "main_focus_steals": s.results.iter().find(|(r, old)| r.id == checks::FOCUS_ID && !old).and_then(|(r, _)| r.evidence.get("main_focus_steals").cloned()),
+        "build": s.build,
         "cleanup": s.cleanup.iter().map(|l| json!({"step": l.step, "ok": l.ok, "detail": l.detail})).collect::<Vec<_>>(),
     })
 }
@@ -459,7 +543,7 @@ fn md(s: &str) -> String { s.replace('|', "\\|").replace('\n', " ") }
 pub fn summary(s: &Sitting) -> String {
     let mut o = String::new();
     o.push_str("# deskhand live check summary\n\n");
-    o.push_str(&format!("- deskhand {} · sitting started at unix ms {}\n", env!("CARGO_PKG_VERSION"), s.started_unix_ms));
+    o.push_str(&format!("- deskhand {} (build `{}`) · sitting started at unix ms {}\n", env!("CARGO_PKG_VERSION"), s.build, s.started_unix_ms));
     o.push_str(&format!("- front app at the start: {} · at the end: {}{}\n", s.front_start.as_deref().unwrap_or("?"), s.front_end.as_deref().unwrap_or("?"),
         if s.front_start == s.front_end { " (unchanged)" } else { " (**CHANGED**)" }));
     if let Some(st) = &s.stopped { o.push_str(&format!("- **the sitting stopped early**: {}\n", md(st))); }
@@ -468,8 +552,9 @@ pub fn summary(s: &Sitting) -> String {
     o.push_str("| Roadmap row | Check | Status | Why | Evidence |\n|---|---|---|---|---|\n");
     for (r, old) in &s.results {
         o.push_str(&format!("| {} | `{}` {} | {}{} | {} | `{}.json` |\n", r.rows.join(", "), r.id, md(&r.title), r.status.label(),
-            if *old { " (earlier sitting)" } else { "" }, md(&r.reason), r.id));
+            if *old { format!(" (earlier sitting{})", if r.build == s.build { String::new() } else { format!(", build `{}`", r.build) }) } else { String::new() }, md(&r.reason), r.id));
     }
+    if let Some(h) = resume_hint(s) { o.push_str(&format!("\n**Note:** {h}\n")); }
     o.push_str("\n## Cleanup\n\n");
     if s.cleanup.is_empty() { o.push_str("- nothing was created or started\n"); }
     for l in &s.cleanup {
@@ -493,7 +578,7 @@ pub fn list(out: &mut dyn Write) {
 /// The command: `deskhand selftest ...`. Exit 0 when nothing failed, 1 when a check failed, 2 when it refused to start.
 pub fn main(args: &[String]) -> u8 {
     let o = match parse(args) {
-        Ok(o) => o,
+        Ok(o) => Opts { build: build_id(), ..o },
         Err(e) => { eprintln!("{e}"); return 2; }
     };
     if o.list {
@@ -505,7 +590,7 @@ pub fn main(args: &[String]) -> u8 {
         let mut svc = live::LiveServices::new(&o);
         match run_sitting(&o, &mut svc, &checks::registry(), true, &mut std::io::stdout()) {
             Ok(s) => u8::from(s.results.iter().any(|(r, _)| r.status == Status::Fail) || s.cleanup.iter().any(|l| !l.ok) || s.front_start != s.front_end),
-            Err(e) => { eprintln!("selftest refused to start: {e}"); 2 }
+            Err(e) => { eprintln!("selftest stopped: {e}"); 2 }
         }
     }
     #[cfg(not(target_os = "macos"))]

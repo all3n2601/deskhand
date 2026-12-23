@@ -92,7 +92,7 @@ pub struct Gate {
     pub only: Vec<String>,
     pub skip: Vec<String>,
     pub rerun: bool,
-    /// Ids that passed on an earlier sitting with this results directory.
+    /// Ids that passed on an earlier sitting with this results directory, by this same build.
     pub passed_before: Vec<String>,
     pub interactive: bool,
     pub no_foreground: bool,
@@ -158,6 +158,8 @@ pub struct CheckResult {
     pub evidence: Map<String, Value>,
     /// The tool calls the check made, in order: name, arguments, whether the answer was an error, and the answer (cut).
     pub calls: Vec<Value>,
+    /// The build that ran it (`selftest::build_id`): a pass by another build does not count as passed on resume.
+    pub build: String,
 }
 
 impl CheckResult {
@@ -177,6 +179,7 @@ impl CheckResult {
             "evidence": Value::Object(self.evidence.clone()),
             "calls": self.calls,
             "deskhand_version": env!("CARGO_PKG_VERSION"),
+            "build": self.build,
         })
     }
 
@@ -199,6 +202,7 @@ impl CheckResult {
             foreground_steps: v.get("foreground_steps").and_then(Value::as_u64).unwrap_or(0) as u32,
             evidence: v.get("evidence").and_then(Value::as_object).cloned().unwrap_or_default(),
             calls: v.get("calls").and_then(Value::as_array).cloned().unwrap_or_default(),
+            build: v.get("build").and_then(Value::as_str).unwrap_or("unknown").to_string(),
         })
     }
 }

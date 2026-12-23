@@ -1,11 +1,12 @@
 //! The real services: the person at the terminal, `lsappinfo` for the front app, the private daemons the kit starts, and
 //! subprocesses. Nothing here is run by the unit tests except the pure helpers at the bottom.
 use super::desk::{self, Desk, McpDesk};
-use super::services::{daemon_argv, remove_scratch_dir, Cleanup, CleanupLine, CleanupStep, CmdOut, Scratch, Services};
+use super::services::{daemon_argv, make_private_dir, random_token, remove_scratch_dir, Cleanup, CleanupLine, CleanupStep, CmdOut, Scratch, Services};
 use super::Opts;
 use deskhand_rpc::Client;
 use serde_json::json;
-use std::io::{BufRead, IsTerminal, Read, Write};
+use std::io::{IsTerminal, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -48,6 +49,8 @@ impl LiveServices {
     fn command(&self, argv: &[String]) -> Command {
         let mut c = Command::new(if argv[0] == "deskhand" { self.exe.as_os_str().to_owned() } else { argv[0].clone().into() });
         c.args(&argv[1..]);
+        // its own process group: a Ctrl-C at the terminal reaches the kit only, which then stops what it started, in order
+        c.process_group(0);
         if let Some(r) = &self.repo { c.current_dir(r); }
         // the extension/test scripts take the binary from here (and the browser host from beside it)
         c.env("DESKHAND_BIN", &self.exe);
@@ -76,7 +79,7 @@ impl LiveServices {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        let _ = d.child.kill();
+        end(&mut d.child);
         Err(format!("the {label} daemon did not open its socket in 10 s"))
     }
 
@@ -87,13 +90,7 @@ impl LiveServices {
     fn stop(&mut self, label: &str) -> Result<String, String> {
         let d = if self.main.as_ref().is_some_and(|d| d.label == label) { self.main.take() } else if self.fg.as_ref().is_some_and(|d| d.label == label) { self.fg.take() } else { None };
         let Some(mut d) = d else { return Ok(format!("the {label} daemon was not running")) };
-        // SIGTERM first so it can close its log, then make sure
-        // SAFETY: kill(2) on a child we started.
-        unsafe { libc::kill(d.child.id() as i32, libc::SIGTERM); }
-        let t = Instant::now();
-        while t.elapsed() < Duration::from_secs(3) && matches!(d.child.try_wait(), Ok(None)) { std::thread::sleep(Duration::from_millis(50)); }
-        let _ = d.child.kill();
-        let _ = d.child.wait();
+        end(&mut d.child);
         // keep its log and audit log with the evidence, the scratch directory goes next
         let logs = self.results.join("logs");
         let _ = std::fs::create_dir_all(&logs);
@@ -141,6 +138,41 @@ fn read_all(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String
     std::thread::spawn(move || { let mut s = String::new(); let _ = r.read_to_string(&mut s); s })
 }
 
+/// Stop a child the kit started, and anything it started (its process group): SIGTERM so it can close its log, then SIGKILL
+/// after 3 s.
+fn end(child: &mut Child) {
+    if !matches!(child.try_wait(), Ok(None)) { return; }
+    let pg = child.id() as i32;
+    // SAFETY: killpg(2) on the group of a child we started in its own group (`process_group(0)`).
+    unsafe { libc::killpg(pg, libc::SIGTERM); }
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(3) && matches!(child.try_wait(), Ok(None)) { std::thread::sleep(Duration::from_millis(50)); }
+    // SAFETY: as above; whatever is left of the group
+    unsafe { libc::killpg(pg, libc::SIGKILL); }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Read one line from the terminal without Rust's buffer (so nothing typed earlier is kept for the next question), giving up
+/// when the sitting is interrupted. `None` when interrupted.
+fn read_answer() -> Option<(usize, String)> {
+    let mut buf = Vec::new();
+    loop {
+        if super::interrupted() { return None; }
+        let mut p = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+        // SAFETY: poll(2) on one pollfd we own
+        let n = unsafe { libc::poll(&mut p, 1, 200) };
+        if n <= 0 { continue; } // timeout, or EINTR from a signal: look at the flag again
+        let mut b = [0u8; 256];
+        // SAFETY: read(2) into a buffer we own, of its length
+        let got = unsafe { libc::read(0, b.as_mut_ptr().cast(), b.len()) };
+        if got < 0 { continue; }
+        if got == 0 { return Some((buf.len(), String::from_utf8_lossy(&buf).into_owned())); }
+        buf.extend_from_slice(&b[..got as usize]);
+        if buf.contains(&b'\n') { return Some((buf.len(), String::from_utf8_lossy(&buf).into_owned())); }
+    }
+}
+
 fn collect(mut child: Child, timeout: Duration) -> CmdOut {
     let (o, e) = (child.stdout.take().map(read_all), child.stderr.take().map(read_all));
     let t = Instant::now();
@@ -148,7 +180,7 @@ fn collect(mut child: Child, timeout: Duration) -> CmdOut {
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s.code(),
-            Ok(None) if t.elapsed() >= timeout => { let _ = child.kill(); let _ = child.wait(); timed_out = true; break None; }
+            Ok(None) if t.elapsed() >= timeout || super::interrupted() => { timed_out = !super::interrupted(); end(&mut child); break None; }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(_) => break None,
         }
@@ -171,9 +203,14 @@ impl Services for LiveServices {
     fn ask(&mut self, question: &str) -> bool {
         print!("{question}");
         let _ = std::io::stdout().flush();
-        let mut line = String::new();
-        if std::io::stdin().lock().read_line(&mut line).unwrap_or(0) == 0 { return false; }
-        matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+        if super::interrupted() { println!("(interrupted: no)"); return false; }
+        // drop anything typed before the question was shown: only an answer to this question counts
+        // SAFETY: tcflush(3) on stdin; harmless when it is not a terminal
+        unsafe { libc::tcflush(0, libc::TCIFLUSH); }
+        match read_answer() {
+            Some((n, line)) => super::is_yes(n, &line),
+            None => { println!("\n(interrupted: no)"); false }
+        }
     }
     fn tell(&mut self, msg: &str) { println!("{msg}"); }
     fn sleep(&mut self, d: Duration) { std::thread::sleep(d); }
@@ -190,6 +227,10 @@ impl Services for LiveServices {
         Self::connect(&s, name)
     }
     fn foreground_running(&self) -> bool { self.fg.is_some() }
+    fn real_daemon(&self) -> Option<PathBuf> {
+        let p = deskhand_rpc::default_socket_path();
+        p.exists().then_some(p)
+    }
     fn resume(&mut self) -> Result<(), String> {
         let s = self.socket();
         let mut c = Client::connect_bare(&s).map_err(|c| deskhand_rpc::unreachable_message(c, &s))?;
@@ -218,10 +259,12 @@ impl Services for LiveServices {
         // a unix socket path must fit in about 100 bytes: a long TMPDIR would not do
         let tmp = std::env::temp_dir();
         let base = if tmp.as_os_str().len() > 40 { PathBuf::from("/tmp") } else { tmp };
-        let token = format!("{:08x}", (std::process::id() as u64 ^ super::now_ms()) & 0xffff_ffff);
+        let token = random_token();
         let dir = base.join(format!("dh-selftest-{token}"));
-        let s = Scratch::create(&dir, &token).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        make_private_dir(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        // from here the directory is ours: its removal is queued before anything can fail
         self.cleanup.push(CleanupStep::RemoveDir { path: dir.clone() });
+        let s = Scratch::populate(&dir, &token).map_err(|e| format!("cannot fill {}: {e}", dir.display()))?;
         self.scratch = Some(s.clone());
         let d = self.start_daemon("main")?;
         self.main = Some(d);
@@ -229,11 +272,7 @@ impl Services for LiveServices {
     }
     fn on_cleanup(&mut self, step: CleanupStep) { self.cleanup.push(step); }
     fn cleanup(&mut self) -> Vec<CleanupLine> {
-        for p in self.procs.iter_mut().filter_map(Option::take) {
-            let mut p = p;
-            let _ = p.kill();
-            let _ = p.wait();
-        }
+        for mut p in self.procs.iter_mut().filter_map(Option::take) { end(&mut p); }
         let mut c = std::mem::take(&mut self.cleanup);
         c.run(|s| match s {
             CleanupStep::CloseWindow { app, title_has } => self.close_window(app, title_has),
@@ -256,5 +295,18 @@ mod tests {
         assert_eq!(parse_lsappinfo_name("\"LSDisplayName\"=[ NULL ]"), None);
         let long = "\"T3 Code (Nightly)\" ASN:0x0-0x2c02c: (in front) \n    bundleID=[ NULL ] \n    bundle path=[ NULL ] \n";
         assert_eq!(parse_lsappinfo_name(long).as_deref(), Some("T3 Code (Nightly)"));
+    }
+}
+
+/// A sitting that ends any other way than through `finish` (a panic past the catch, an early return in `main`) still cleans
+/// up: whatever is left in the queue runs here, and is printed.
+impl Drop for LiveServices {
+    fn drop(&mut self) {
+        let pending = !self.cleanup.is_empty() || self.procs.iter().any(Option::is_some) || self.main.is_some() || self.fg.is_some();
+        if !pending { return; }
+        let lines = Services::cleanup(self);
+        for mut d in [self.main.take(), self.fg.take()].into_iter().flatten() { end(&mut d.child); }
+        eprintln!("selftest: cleaning up on the way out:");
+        for l in lines { eprintln!("  {} {}: {}", if l.ok { "done" } else { "FAILED" }, l.step, l.detail); }
     }
 }

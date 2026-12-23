@@ -55,10 +55,17 @@ fn call<B: Backend>(b: &mut B, method: &str, params: Value) -> Value {
     handle(b, &req.to_string()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null)
 }
 
+/// What a call says when no answer came back.
+pub const TRANSPORT: &str = "transport_failure";
+
 /// Turn a `tools/call` answer into a `Reply`.
 pub fn reply_of(v: &Value) -> Reply {
     if let Some(e) = v.get("error") {
         return Reply::err(e.get("message").and_then(Value::as_str).unwrap_or("error").to_string());
+    }
+    // no answer at all (the connection broke, or the answer did not parse) is an error, never an empty success
+    if v.get("result").is_none_or(Value::is_null) {
+        return Reply::err(format!("{TRANSPORT}: no answer from the daemon"));
     }
     let r = &v["result"];
     let mut out = Reply { error: r["isError"].as_bool().unwrap_or(false), ..Reply::default() };
