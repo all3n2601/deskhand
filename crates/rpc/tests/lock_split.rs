@@ -562,6 +562,8 @@ fn others_are_served_with(r: &ActRig, b: &mut ConnState, stop: bool) {
     assert!(served(rig, b, "act", append("Fine"))["result"].is_object());
     let w = served(rig, b, "capability", json!({"type": "windows", "app": "Fine"}));
     assert_eq!(w["result"]["type"], "windows", "{w}");
+    // `doctor` (the diagnostics method) answers too
+    assert!(served(rig, b, "diagnostics", json!({}))["result"].is_array());
     if stop {
         rig.stop.store(true, Ordering::SeqCst);
         assert_eq!(served(rig, b, "act", append("Fine"))["error"]["data"]["code"], "stopped");
@@ -788,4 +790,282 @@ fn taking_an_app_back_does_not_wait_for_a_hung_call_for_ever() {
     assert!(t1.elapsed() < Duration::from_secs(2), "an idle app is taken back at once");
     rig.gate.open();
     assert!(hung.recv_timeout(WAIT).is_ok());
+}
+
+// ---------------------------------------------------------------- the rest of F5: listings, watches, plans, pixels; the time under the lock
+
+/// A pixel provider that tells the rig's hook (kind `pixels`) before it reads, so a read of pixels parks like any platform call.
+struct HookedPixels(deskhand_core::CallHook);
+
+impl deskhand_core::PixelProvider for HookedPixels {
+    fn read(&self, app: &str) -> Result<Vec<Node>, ErrorCode> {
+        (self.0)("pixels", app);
+        Ok(vec![Node::new("", "AXPixelText").with_title("Archive")])
+    }
+}
+
+/// Two apps on a desktop whose calls of the kinds in `parks` about `Hung` (or about no app: a listing, `*`) park on the gate, with a pixel
+/// provider that parks the same way. `blank`: `Hung` has an empty tree (a read of it falls back to its pixels). `whole`: the daemon runs
+/// with `DESKHAND_HUB_LOCK=whole`.
+fn rest_rig(parks: &[&'static str], shape: impl FnOnce(&mut deskhand_core::LiveCaps), whole: bool, blank: bool) -> ActRig {
+    let (tx, entered) = mpsc::channel();
+    let gate = Arc::new(Gate { open: Mutex::new(false), cv: Condvar::new(), entered: Mutex::new(tx) });
+    let (inside, max_inside) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let parks = parks.to_vec();
+    let hook: deskhand_core::CallHook = {
+        let (gate, inside, max_inside) = (Arc::clone(&gate), Arc::clone(&inside), Arc::clone(&max_inside));
+        Arc::new(move |kind, app| {
+            if (app == "Hung" || app == "*") && parks.contains(&kind) {
+                max_inside.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                gate.park(kind);
+                inside.fetch_sub(1, Ordering::SeqCst);
+            }
+        })
+    };
+    let hung = if blank { FakePlatform::with_tree("Hung", Node::new("", "AXApplication")) } else { text_app("Hung") };
+    let desk = FakeDesktop::new().with("Fine", text_app("Fine")).with("Hung", hung);
+    let shared = SharedDesktop::new(desk).with_hook(Arc::clone(&hook)).with_caps(shape);
+    let stop = shared.stop_flag();
+    let (log, clock) = (MemoryLog::new(), ManualClock::new(1_000));
+    let engine = Engine::new(shared, Policy::deny(vec![])).with_clock(Box::new(clock.clone())).with_pixels(Box::new(HookedPixels(hook)));
+    let mut hub = Hub::new(engine, Box::new(clock.clone()), Box::new(log.clone()));
+    if whole { hub = hub.with_whole_lock(); }
+    ActRig { rig: Rig { hub: Arc::new(Mutex::new(hub)), gate, entered, stop, log }, clock, max_inside, boom: Arc::new(AtomicBool::new(false)) }
+}
+
+/// Session a makes `method`, whose platform call of `kind` parks. Meanwhile session b reads and acts in another app, lists its windows, runs
+/// `doctor` and is stopped by the person's key: all served. Then the gate opens and a's answer comes back.
+fn hung_rest(r: &ActRig, method: &'static str, params: Value, kind: &'static str) -> (ConnState, Value) {
+    let rig = &r.rig;
+    let (a, mut b) = (session(&rig.hub, "a"), session(&rig.hub, "b"));
+    lease(rig, &mut b, "Fine");
+    let hung = spawn_call(rig, a, method, params);
+    assert_eq!(rig.entered.recv_timeout(WAIT), Ok(kind), "{method}: the hung call is in the platform");
+    others_are_served(r, &mut b);
+    assert!(hung.try_recv().is_err(), "{method}: the hung call is still parked");
+    rig.gate.open();
+    hung.recv_timeout(WAIT).expect("the call finishes once the app answers")
+}
+
+fn hub_lock_paths(m: &Value) -> Vec<String> { m["hub_lock"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default() }
+
+#[test]
+fn a_hung_app_listing_does_not_block_other_sessions() {
+    for method in ["apps", "app_infos"] {
+        let r = rest_rig(&["apps"], |_| {}, false, false);
+        let (mut a, answer) = hung_rest(&r, method, json!({}), "apps");
+        let listed = answer["result"].to_string();
+        assert!(listed.contains("Fine") && listed.contains("Hung"), "{method}: {answer}");
+        assert_eq!(r.rig.log.records().iter().filter(|x| x.event == "apps").count(), 1, "{method}: one audit line, written when it came back");
+        let m = call(&r.rig.hub, &mut a, "metrics", json!({}))["result"].clone();
+        let paths = hub_lock_paths(&m);
+        assert!(paths.contains(&"apps.decide".to_string()) && paths.contains(&"apps.record".to_string()) && !paths.contains(&"apps.whole".to_string()), "{method}: {paths:?}");
+    }
+}
+
+#[test]
+fn a_hung_watch_start_does_not_block_other_sessions() {
+    let r = rest_rig(&["subscribe"], |_| {}, false, false);
+    let (_, answer) = hung_rest(&r, "subscribe", json!({"app": "Hung"}), "subscribe");
+    assert!(answer["result"]["subscription"].is_string(), "{answer}");
+    let lines: Vec<_> = r.rig.log.records().into_iter().filter(|x| x.event == "subscribe").collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!((lines[0].app.as_deref(), lines[0].result.as_str()), (Some("Hung"), "ok"));
+}
+
+#[test]
+fn a_hung_read_for_a_plan_does_not_block_other_sessions_and_the_plan_is_judged_after_it() {
+    let r = rest_rig(&["read"], |_| {}, false, false);
+    let (_, answer) = hung_rest(&r, "plan", json!({"app": "Hung", "action": {"type": "click", "id": "0.0"}}), "read");
+    // the person stopped everything while the read was parked: the plan, judged under the lock after it, says so
+    assert_eq!((answer["result"]["verdict"].as_str(), answer["result"]["code"].as_str()), (Some("refused"), Some("stopped")), "{answer}");
+}
+
+#[test]
+fn a_hung_text_read_from_pixels_does_not_block_other_sessions() {
+    let r = rest_rig(&["pixels"], |_| {}, false, false);
+    let (mut a, answer) = hung_rest(&r, "capability", json!({"type": "ocr", "app": "Hung"}), "pixels");
+    assert_eq!(answer["result"]["type"], "pixels", "{answer}");
+    assert!(answer["result"].to_string().contains("Archive"), "{answer}");
+    let m = call(&r.rig.hub, &mut a, "metrics", json!({}))["result"].clone();
+    assert_eq!(m["pixel_reads"], 1, "{m}");
+    assert!(m["unlocked_capabilities"].as_u64().unwrap() >= 2, "the ocr read and b's window listing: {m}");
+    assert_eq!(r.rig.log.records().iter().filter(|x| x.event == "capability" && x.app.as_deref() == Some("Hung")).count(), 1);
+}
+
+#[test]
+fn a_hung_empty_tree_fallback_to_pixels_does_not_block_other_sessions() {
+    let r = rest_rig(&["pixels"], |_| {}, false, true);
+    let (mut a, answer) = hung_rest(&r, "tree", json!({"app": "Hung"}), "pixels");
+    assert!(answer["result"].to_string().contains("Archive"), "the empty tree was filled from the pixels: {answer}");
+    let m = call(&r.rig.hub, &mut a, "metrics", json!({}))["result"].clone();
+    assert_eq!((m["pixel_reads"].as_u64(), m["pixel_fallbacks"].as_u64()), (Some(1), Some(1)), "{m}");
+}
+
+#[test]
+fn the_plugin_hosts_read_and_watch_wait_for_the_app_without_the_lock() {
+    // the plugin host calls `read_shared` and `subscribe_shared` directly (crates/plugins/src/host.rs)
+    for kind in ["read", "subscribe"] {
+        let r = rest_rig(&[kind], |_| {}, false, false);
+        let rig = &r.rig;
+        let sid = rig.hub.lock().unwrap().open_session("plugin", Policy::deny(vec![])).unwrap();
+        let (hub, tx) = (Arc::clone(&rig.hub), mpsc::channel());
+        let (done_tx, done) = tx;
+        std::thread::spawn(move || {
+            let ok = if kind == "read" {
+                deskhand_core::read_shared(&hub, &sid, "Hung", true, deskhand_core::ReadMode::View, |_| {}, |_, r| r.is_ok())
+            } else {
+                deskhand_core::subscribe_shared(&hub, &sid, "Hung", Arc::new(|_| {}), |_| {}, |_, r| r.is_ok())
+            };
+            let _ = done_tx.send(ok);
+        });
+        assert_eq!(rig.entered.recv_timeout(WAIT), Ok(kind));
+        let mut b = session(&rig.hub, "b");
+        lease(rig, &mut b, "Fine");
+        others_are_served(&r, &mut b);
+        assert!(done.try_recv().is_err(), "{kind}: still parked");
+        rig.gate.open();
+        assert_eq!(done.recv_timeout(WAIT), Ok(true), "{kind}");
+    }
+}
+
+#[test]
+fn controls_the_rest_still_blocks_where_the_backend_says_no_or_the_lock_is_whole() {
+    type Shape = fn(&mut deskhand_core::LiveCaps);
+    let none: Shape = |_| {};
+    let cases: [(&'static str, Value, &'static str, Shape, bool, bool); 6] = [
+        ("apps", json!({}), "apps", |c| c.apps = false, false, false),
+        ("subscribe", json!({"app": "Hung"}), "subscribe", |c| c.subscribe = false, false, false),
+        ("plan", json!({"app": "Hung", "action": {"type": "click", "id": "0.0"}}), "read", none, true, false),
+        ("capability", json!({"type": "ocr", "app": "Hung"}), "pixels", none, true, false),
+        ("tree", json!({"app": "Hung"}), "pixels", none, true, true),
+        ("apps", json!({}), "apps", none, true, false),
+    ];
+    for (method, params, kind, shape, whole, blank) in cases {
+        let r = rest_rig(&[kind], shape, whole, blank);
+        let (a, b) = (session(&r.rig.hub, "a"), session(&r.rig.hub, "b"));
+        let hung = spawn_call(&r.rig, a, method, params);
+        assert_eq!(r.rig.entered.recv_timeout(WAIT), Ok(kind), "{method}");
+        let blocked = spawn_call(&r.rig, b, "tree", json!({"app": "Fine"}));
+        assert!(blocked.recv_timeout(BLOCKED_FOR).is_err(), "{method} (whole: {whole}): made under the lock, so the others wait");
+        r.rig.gate.open();
+        assert!(hung.recv_timeout(WAIT).is_ok());
+        assert!(blocked.recv_timeout(WAIT).is_ok(), "{method}: served once the lock is free");
+    }
+}
+
+#[test]
+fn a_plan_reads_nothing_before_the_lock_when_it_is_going_to_be_refused() {
+    // every read of `Hung` parks: a plan that read anything here would never answer (`served` fails the test after `WAIT`)
+    let r = rest_rig(&["read"], |_| {}, false, false);
+    let rig = &r.rig;
+    let (mut a, mut b) = (session(&rig.hub, "a"), session(&rig.hub, "b"));
+    let click = json!({"app": "Hung", "action": {"type": "click", "id": "0.0"}});
+    // another session holds the app
+    lease(rig, &mut b, "Hung");
+    let p = served(rig, &mut a, "plan", click.clone());
+    assert_eq!(p["result"]["code"], "locked", "{p}");
+    assert!(served(rig, &mut b, "lease.release", json!({"app": "Hung"}))["result"].is_object());
+    // this session's own policy does not allow the app
+    let mut denied = ConnState::default();
+    assert!(served(rig, &mut denied, "session.open", json!({"name": "denied", "deny": ["Hung"]}))["result"]["session"].is_string());
+    let p = served(rig, &mut denied, "plan", click.clone());
+    assert_eq!(p["result"]["code"], "policy_blocked", "{p}");
+    // the person stopped everything
+    rig.stop.store(true, Ordering::SeqCst);
+    let p = served(rig, &mut a, "plan", click);
+    assert_eq!(p["result"]["code"], "stopped", "{p}");
+    assert!(rig.entered.try_recv().is_err(), "nothing was read of the app for a plan that was refused");
+}
+
+#[test]
+fn the_rest_answers_exactly_as_the_whole_lock_does() {
+    let run = |whole: bool| {
+        let r = rest_rig(&[], |_| {}, whole, true);
+        let rig = &r.rig;
+        let mut c = session(&rig.hub, "same");
+        lease(rig, &mut c, "Fine");
+        let requests = [
+            ("apps", json!({})),
+            ("app_infos", json!({})),
+            ("plan", json!({"app": "Fine", "action": {"type": "click", "id": "0.0"}})),
+            ("plan", json!({"app": "Fine", "action": {"type": "click", "id": "9.9"}})),
+            ("plan", json!({"app": "Fine", "action": {"type": "undo"}})),
+            ("plan", json!({"app": "Nope", "action": {"type": "click", "id": "0.0"}})),
+            ("act", append("Fine")),
+            ("plan", json!({"app": "Fine", "action": {"type": "undo"}})),
+            ("capability", json!({"type": "ocr", "app": "Fine"})),
+            ("capability", json!({"type": "ocr", "app": "Nope"})),
+            ("tree", json!({"app": "Hung"})),
+            ("subscribe", json!({"app": "Fine"})),
+            ("subscribe", json!({"app": "Nope"})),
+        ];
+        let mut replies = vec![];
+        for (m, p) in requests {
+            let mut v: Value = serde_json::from_str(&handle_line_shared(&rig.hub, &mut c, &req(7, m, p)).unwrap()).unwrap();
+            if let Some(o) = v["result"].as_object_mut() { o.remove("elapsed_ms"); }
+            replies.push(v);
+        }
+        let mut metrics = call(&rig.hub, &mut c, "metrics", json!({}))["result"].clone();
+        let unlocked = (metrics["unlocked_capabilities"].as_u64().unwrap(), metrics["unlocked_decide_reads"].as_u64().unwrap());
+        for k in ["unlocked_actions", "action_ms", "read_ms", "lane_waits", "front_lane_waits", "unlocked_decide_reads", "unlocked_capabilities", "unlocked_reads", "hub_lock"] { metrics.as_object_mut().unwrap().remove(k); }
+        let audit: Vec<_> = rig.log.records().into_iter().map(|x| (x.event, x.app, x.detail, x.result)).collect();
+        (replies, metrics, audit, unlocked)
+    };
+    let (whole, split) = (run(true), run(false));
+    assert_eq!(whole.0, split.0, "the answers");
+    assert_eq!(whole.1, split.1, "the counters");
+    assert_eq!(whole.2, split.2, "the audit log");
+    assert_eq!(whole.3, (0, 0), "nothing was made without the lock the whole way");
+    assert!(split.3 .0 >= 2 && split.3 .1 >= 3, "the ocr reads went the unlocked way, and the plans took their reads from before the lock: {:?}", split.3);
+}
+
+/// How long a hung call is held in the platform before it answers, for the hold-time test: far longer than any hold of the hub lock.
+const HANG: Duration = Duration::from_millis(300);
+
+#[test]
+fn no_path_holds_the_hub_lock_while_an_app_hangs_and_the_metrics_show_it() {
+    // (method, params, the call that parks, whether the caller needs the lease, whether Hung's tree is empty, a path the call must hold under)
+    let cases: [(&'static str, Value, &'static str, bool, bool, &'static str); 9] = [
+        ("act", append("Hung"), "act", true, false, "act.record"),
+        ("act", json!({"app": "Hung", "action": {"type": "quit"}}), "quit", true, false, "act.record"),
+        ("tree", json!({"app": "Hung"}), "read", false, false, "tree.record"),
+        ("tree", json!({"app": "Hung"}), "pixels", false, true, "tree.record"),
+        ("capability", json!({"type": "windows", "app": "Hung"}), "capability", false, false, "capability.record"),
+        ("capability", json!({"type": "ocr", "app": "Hung"}), "pixels", false, false, "capability.record"),
+        ("apps", json!({}), "apps", false, false, "apps.record"),
+        ("subscribe", json!({"app": "Hung"}), "subscribe", false, false, "subscribe.record"),
+        ("plan", json!({"app": "Hung", "action": {"type": "click", "id": "0.0"}}), "read", false, false, "plan.decide"),
+    ];
+    let limit = (HANG / 2).as_micros() as u64;
+    for (method, params, kind, leased, blank, held) in cases {
+        let r = rest_rig(&[kind], |_| {}, false, blank);
+        let mut a = session(&r.rig.hub, "a");
+        if leased { lease(&r.rig, &mut a, "Hung"); }
+        let hung = spawn_call(&r.rig, a, method, params);
+        assert_eq!(r.rig.entered.recv_timeout(WAIT), Ok(kind), "{method}");
+        std::thread::sleep(HANG);
+        r.rig.gate.open();
+        let (mut a, _) = hung.recv_timeout(WAIT).unwrap();
+        let m = call(&r.rig.hub, &mut a, "metrics", json!({}))["result"].clone();
+        let holds = m["hub_lock"].as_object().unwrap_or_else(|| panic!("{method}: no hub_lock in {m}"));
+        assert!(holds.contains_key(held), "{method}/{kind}: no {held} hold in {holds:?}");
+        for (path, h) in holds {
+            let max = h["max_us"].as_u64().unwrap();
+            assert!(max < limit, "{method}/{kind}: {path} held the hub lock for {max} us while the app hung for {} ms", HANG.as_millis());
+            assert_eq!(h["buckets"].as_array().unwrap().iter().map(|b| b.as_u64().unwrap()).sum::<u64>(), h["holds"].as_u64().unwrap());
+        }
+    }
+    // the control: with the whole lock the same hung action is one hold of the hub lock as long as the hang, and the metrics say so
+    let r = rest_rig(&["act"], |_| {}, true, false);
+    let mut a = session(&r.rig.hub, "a");
+    lease(&r.rig, &mut a, "Hung");
+    let hung = spawn_call(&r.rig, a, "act", append("Hung"));
+    assert_eq!(r.rig.entered.recv_timeout(WAIT), Ok("act"));
+    std::thread::sleep(HANG);
+    r.rig.gate.open();
+    let (mut a, _) = hung.recv_timeout(WAIT).unwrap();
+    let m = call(&r.rig.hub, &mut a, "metrics", json!({}))["result"].clone();
+    let whole = m["hub_lock"]["act.whole"]["max_us"].as_u64().unwrap_or(0);
+    assert!(whole >= HANG.as_micros() as u64, "the whole-lock action held the lock through the hang: {}", m["hub_lock"]);
 }
