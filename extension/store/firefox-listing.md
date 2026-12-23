@@ -18,7 +18,7 @@ deskhand browser bridge connects Firefox (and Firefox-based browsers such as Zen
 It does nothing on its own and makes no outbound network requests. It communicates exclusively through Firefox Native Messaging with the locally installed `deskhand-browser-host` binary.
 
 What it does:
-- Lets a local deskhand daemon read accessible page trees, visible text, form metadata, and same-origin iframes on sites you explicitly allow (`--allow-sites`).
+- Lets a local deskhand daemon read accessible page trees, visible text, form metadata, and same-origin iframes on sites you explicitly allow (`--allow-sites`). A frame of another site inside an allowed page is read and filled only if that site is allowed too (and passwords and card fields are never read); nothing else acts inside it.
 - Performs verified form fills, select choices, clicks, scrolling, and synthetic hover/key actions inside daemon-opened or selected tabs.
 - Captures visible-tab screenshots on allowed sites when requested.
 - Prompts you in an isolated extension popup (`prompt.html`) when a credential or sensitive field needs human entry—values you type go directly into the page and are never sent to the daemon or AI client.

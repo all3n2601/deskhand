@@ -111,7 +111,7 @@ impl Platform for Browser {
 }
 
 fn blank() -> FormField {
-    FormField { id: String::new(), kind: String::new(), name: String::new(), value: None, checked: None, option: None, group: None, form: None, options: vec![], options_cut: None, multiple: false, required: false, invalid: false, validation: None, editable: true, secret: false, unsupported: None }
+    FormField { id: String::new(), kind: String::new(), name: String::new(), value: None, checked: None, option: None, group: None, form: None, options: vec![], options_cut: None, multiple: false, required: false, invalid: false, validation: None, editable: true, secret: false, unsupported: None, third_party: None }
 }
 fn text(id: &str, name: &str) -> FormField { FormField { id: id.into(), kind: "text".into(), name: name.into(), value: Some(String::new()), ..blank() } }
 fn opt(l: &str) -> FormOption { FormOption { value: l.to_lowercase(), label: l.into(), selected: false, disabled: false } }

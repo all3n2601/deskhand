@@ -822,7 +822,7 @@ mod tests {
                 match op {
                     BrowserOp::Frames => Ok(CapResult::Frames {
                         page: "https://page.test/account/secretpage".into(),
-                        frames: vec![FrameInfo { id: None, title: "T".into(), origin: "https://f.test".into(), path: "/frames/secretframe".into(), supported: false, reason: None, challenge: None }],
+                        frames: vec![FrameInfo { id: None, title: "T".into(), origin: "https://f.test".into(), path: "/frames/secretframe".into(), supported: false, reason: None, challenge: None, third_party: false }],
                         more: false,
                     }),
                     BrowserOp::UploadFile { .. } => Ok(CapResult::Done { summary: "selected 1 file in 0.1: 'tax-return.pdf'; the field holds them".into(), verified: true }),

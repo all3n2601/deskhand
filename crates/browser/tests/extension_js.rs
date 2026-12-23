@@ -41,6 +41,17 @@ fn the_page_agent_detects_captcha_and_bot_wall_fixtures_without_false_alarms() {
     }
 }
 
+/// R6.2: frames of another origin (two hosts on one machine), through the page agent in a real headless Chromium.
+#[test]
+fn the_page_agent_reads_frames_of_another_origin_and_refuses_what_it_must() {
+    let Some(o) = node("extension/test/xframes.mjs") else { return skipped("node is not installed") };
+    match o.status.code() {
+        Some(0) => {}
+        Some(77) => skipped(String::from_utf8_lossy(&o.stdout).trim()),
+        _ => panic!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
+    }
+}
+
 /// The service worker against a fake `chrome` (no browser needed, only Node): tab ownership, what is
 /// reported after a redirect, and what is closed when the daemon goes away.
 #[test]
