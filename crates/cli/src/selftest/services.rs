@@ -68,6 +68,22 @@ pub struct Scratch {
     pub folder: PathBuf,
     pub pick: PathBuf,
     pub traces: PathBuf,
+    /// The daemon's `--secrets-file`: one throwaway secret, `selftest_pw`, made for this sitting (mode 0600).
+    pub secrets: PathBuf,
+}
+
+/// The name the throwaway secret is bound under.
+pub const SECRET_NAME: &str = "selftest_pw";
+
+/// A throwaway secret for one sitting: random where the system has a source of it.
+fn throwaway_secret() -> String {
+    let mut b = [0u8; 12];
+    let got = std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b)).is_ok();
+    if !got {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) ^ u128::from(std::process::id());
+        b.copy_from_slice(&n.to_le_bytes()[..12]);
+    }
+    format!("st-{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>())
 }
 
 /// What the scratch document says when it opens: a line for OCR to find, and the token that names its window.
@@ -86,6 +102,7 @@ impl Scratch {
             pick: folder.join(format!("pick-me-{token}.txt")),
             folder,
             traces: dir.join("traces"),
+            secrets: dir.join("secrets.json"),
         }
     }
 
@@ -98,6 +115,11 @@ impl Scratch {
         std::fs::write(&s.doc, doc_seed(token))?;
         std::fs::write(&s.pick, format!("picked by the deskhand selftest {token}\n"))?;
         std::fs::write(s.folder.join("leave-me.txt"), "the selftest never opens this one\n")?;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        std::io::Write::write_all(&mut o.open(&s.secrets)?, serde_json::json!({ SECRET_NAME: throwaway_secret() }).to_string().as_bytes())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -108,6 +130,11 @@ impl Scratch {
     }
 
     /// The document's window title as TextEdit shows it.
+    /// The throwaway secret's value (for the check to compare with what the field got; never written to evidence).
+    pub fn secret(&self) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&self.secrets).ok()?).ok()?;
+        v[SECRET_NAME].as_str().map(String::from)
+    }
     pub fn doc_title(&self) -> String { self.doc.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
     pub fn folder_title(&self) -> String { self.folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
 }

@@ -551,3 +551,82 @@ fn small_parsers() {
     assert_eq!(checks::picker_id("panels: 0"), None);
     assert_eq!(checks::tally("TTHHHE"), (3, 2, 1));
 }
+
+// ---------------------------------------------------------------- r4.5: the kit's own secure field
+
+fn secret_world(leak: bool) -> (FakeSvc, Scratch, String) {
+    let base = tmp(if leak { "secret-leak" } else { "secret" });
+    std::fs::create_dir_all(&base).unwrap();
+    let s = Scratch::create(&base.join(format!("dh-selftest-{TOKEN}")), TOKEN).unwrap();
+    let secret = s.secret().unwrap();
+    let mut svc = FakeSvc::new(base);
+    svc.started = true;
+    svc.run_answer = CmdOut { status: Some(0), stdout: format!("{secret}\n"), ..CmdOut::default() };
+    let echo = secret.clone();
+    svc.handler = Rc::new(RefCell::new(move |name: &str, a: &Value| match name {
+        "list_windows" => Reply::ok(format!("[0] \"deskhand-selftest-secure-{TOKEN}\" @60,60 440x110\n")),
+        "read_tree" => Reply::ok(format!("e1 Application \"osascript\"\n e2 Window \"deskhand-selftest-secure-{TOKEN}\"\n  e3 SecureTextField \"\"\n")),
+        "perform" => Reply::ok("focused"),
+        "type_secret" if a["name"] == "selftest_pw" => Reply::ok(if leak { format!("typed {echo}") } else { "typed the secret; not read back".into() }),
+        "type_secret" => Reply::err("error: policy_blocked: the secret is not bound to osascript"),
+        _ => Reply::err(format!("unexpected {name}")),
+    }));
+    (svc, s, secret)
+}
+
+#[test]
+fn the_secret_check_compares_the_field_without_ever_keeping_the_value() {
+    let (mut svc, s, secret) = secret_world(false);
+    let desk = svc.session("x").unwrap();
+    let c = registry().into_iter().find(|c| c.id == "r4.5-type-secret").unwrap();
+    let mut ctx = Ctx { svc: &mut svc, desk: Some(desk), scratch: Some(&s), calls: vec![], fg_steps: 0, fg_total_before: 0, front: None };
+    let v = (c.run)(&mut ctx);
+    assert_eq!(v.status, Status::Pass, "{}", v.reason);
+    let kept = format!("{} {:?} {:?}", v.reason, v.evidence, ctx.calls);
+    assert!(!kept.contains(&secret), "the value is never kept");
+    assert_eq!(v.evidence["field_holds_secret"], true);
+    assert!(svc.ran.iter().any(|a| a[0] == "osascript" && a[1] == "-l" && a[2] == "JavaScript"), "{:?}", svc.ran);
+    let _ = std::fs::remove_dir_all(&svc.base);
+}
+
+#[test]
+fn a_secret_in_an_answer_fails_the_check_and_is_blanked_in_the_evidence() {
+    let (mut svc, s, secret) = secret_world(true);
+    let desk = svc.session("x").unwrap();
+    let c = registry().into_iter().find(|c| c.id == "r4.5-type-secret").unwrap();
+    let mut ctx = Ctx { svc: &mut svc, desk: Some(desk), scratch: Some(&s), calls: vec![], fg_steps: 0, fg_total_before: 0, front: None };
+    let v = (c.run)(&mut ctx);
+    assert_eq!(v.status, Status::Fail);
+    assert!(v.reason.contains("leaked in an answer: true"), "{}", v.reason);
+    let kept = format!("{} {:?} {:?}", v.reason, v.evidence, ctx.calls);
+    assert!(!kept.contains(&secret) && kept.contains("<secret>"));
+    let _ = std::fs::remove_dir_all(&svc.base);
+}
+
+#[test]
+fn each_sitting_gets_its_own_owner_only_secret() {
+    let d = tmp("secrets");
+    std::fs::create_dir_all(&d).unwrap();
+    let a = Scratch::create(&d.join("dh-selftest-a"), "a").unwrap();
+    let b = Scratch::create(&d.join("dh-selftest-b"), "b").unwrap();
+    assert_ne!(a.secret().unwrap(), b.secret().unwrap());
+    assert!(a.secret().unwrap().len() >= 20);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&a.secrets).unwrap().permissions().mode() & 0o777, 0o600, "the daemon refuses a secrets file others can read");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Compiled, never run: running it would draw a window on this machine's screen.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_secure_field_script_compiles() {
+    let d = tmp("jxa");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("f.js"), checks::FIELD_SCRIPT).unwrap();
+    let out = std::process::Command::new("osacompile").args(["-l", "JavaScript", "-o"]).arg(d.join("f.scpt")).arg(d.join("f.js")).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = std::fs::remove_dir_all(&d);
+}

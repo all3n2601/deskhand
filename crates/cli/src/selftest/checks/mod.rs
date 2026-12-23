@@ -15,6 +15,7 @@ mod record;
 mod replay;
 mod rollback;
 mod screen;
+mod secret;
 mod top;
 mod undo;
 mod user_stop;
@@ -26,6 +27,8 @@ pub const FOCUS_ID: &str = "s6-focus-steals";
 pub use file_picker::picker_id;
 #[cfg(test)]
 pub use yield_human::tally;
+#[cfg(test)]
+pub use secret::FIELD_SCRIPT;
 
 /// Every script the browser checks run, in the order a sitting runs them.
 #[cfg(test)]
@@ -39,6 +42,7 @@ pub fn registry() -> Vec<Check> {
         Check { id: "r2.5-r2.6-screen", rows: &["R2.5", "R2.6"], title: "screenshot, zoom and ocr of the scratch window", needs: Needs { tool: Some("zoom"), ..DESK }, run: screen::run },
         Check { id: "r3.8-undo", rows: &["R3.8"], title: "undo puts back an edit of the scratch document", needs: Needs { tool: Some("undo"), ..DESK }, run: undo::run },
         Check { id: "r3.4-rollback", rows: &["R3.4"], title: "run_steps with rollback puts back its edit when a later step fails", needs: Needs { tool: Some("run_steps"), ..DESK }, run: rollback::run },
+        Check { id: "r4.5-type-secret", rows: &["R4.5"], title: "type_secret into the kit's own scratch secure field (osascript, never activated)", needs: Needs { tool: Some("type_secret"), ..DESK }, run: secret::run },
         Check { id: "r1.6-menus", rows: &["R1.6"], title: "menu_list and menu_action (File > New) in the background", needs: Needs { tool: Some("menu_action"), ..DESK }, run: menus::run },
         Check { id: "r7.6-window-leases", rows: &["R7.6"], title: "two sessions hold two TextEdit windows, and each is kept out of the other's", needs: DESK, run: leases::run },
         Check { id: "r3.10-file-picker", rows: &["R3.10"], title: "file_picker_state and file_picker_choose on TextEdit's Open panel, a file from the scratch folder", needs: Needs { tool: Some("file_picker_choose"), ..DESK }, run: file_picker::run },

@@ -58,7 +58,8 @@ deskhand selftest [--results <dir>] [--only id,R1.3,..] [--skip id,..] [--rerun]
   --no-foreground      skip every check that brings an app forward (R1.3 pointer actions)
   --no-browser         skip the Chrome for Testing checks
   --no-desktop         skip the native checks (browser checks only)
-  --repo <dir>         the repository root, for extension/test (default: the current directory if it has one)";
+  --repo <dir>         the repository whose extension/test scripts run (default: the checkout this binary was built from;
+                       never guessed from the current directory)";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Opts {

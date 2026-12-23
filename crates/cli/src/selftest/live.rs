@@ -31,7 +31,8 @@ pub struct LiveServices {
 
 impl LiveServices {
     pub fn new(o: &Opts) -> Self {
-        let repo = o.repo.clone().or_else(|| std::env::current_dir().ok().filter(|d| d.join("extension/test").is_dir()));
+        // the scripts are run with node: never guess where from. `--repo`, or else the source tree this binary was built from
+        let repo = o.repo.clone().or_else(built_from);
         Self {
             exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("deskhand")),
             repo,
@@ -60,7 +61,9 @@ impl LiveServices {
         let log = s.dir.join(format!("daemon-{label}.log"));
         let mut argv: Vec<String> = vec![
             "deskhand".into(), "daemon".into(), "--socket".into(), socket.to_string_lossy().into(), "--audit".into(), audit.to_string_lossy().into(),
-            "--allow".into(), format!("{APP},Finder"),
+            // the scratch apps only: TextEdit, the Finder window on the scratch folder, and osascript, which shows the kit's own
+            // scratch secure field (r4.5); nothing else may be read or touched through this daemon
+            "--allow".into(), format!("{APP},Finder,osascript"),
         ];
         argv.extend(extra.iter().cloned());
         let logf = std::fs::File::create(&log).map_err(|e| format!("cannot write {}: {e}", log.display()))?;
@@ -120,6 +123,12 @@ impl LiveServices {
         let r = d.tool("quit_app", json!({"app": app}));
         if r.error { Err(format!("{} (quit it yourself; choose Don't Save for the scratch documents)", r.text)) } else { Ok(r.text) }
     }
+}
+
+/// The checkout this binary was built from, when it is still there (a release binary built elsewhere has none).
+pub fn built_from() -> Option<PathBuf> {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    p.join("extension/test").is_dir().then(|| p.canonicalize().unwrap_or(p))
 }
 
 /// The front app's name from `lsappinfo info -only name <asn>`: `"LSDisplayName"="Terminal"`.
@@ -220,6 +229,8 @@ impl Services for LiveServices {
             // a private bridge, only so the Open panel may take a file from the scratch folder (--upload-dirs needs it); no browser attaches
             "--browser-bridge".into(), "--bridge".into(), dir.join("b.sock").to_string_lossy().into(), "--allow-sites".into(), "127.0.0.1".into(),
             "--upload-dirs".into(), s.folder.to_string_lossy().into(),
+            // a throwaway secret for this sitting, bound to the kit's own secure field only
+            "--secrets-file".into(), s.secrets.to_string_lossy().into(), "--secret-bind".into(), format!("{}=osascript", super::services::SECRET_NAME),
         ];
         let d = self.start_daemon("main", &extra)?;
         self.main = Some(d);
