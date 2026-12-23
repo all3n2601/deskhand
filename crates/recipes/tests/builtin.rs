@@ -547,6 +547,10 @@ fn every_step_that_changes_something_is_checked_and_a_menu_choice_is_checked_by_
                 // Calculator shows no stable text for a half-typed sum: Escape (clear) and the keys of the sum are checked by
                 // the last step's expect, which sees the result shown
                 "press_key" | "type_text" if stem == "calculator-compute" && i + 1 < n => {}
+                // kept as it was before R7.7: append_text reads its own result back (verify_failed otherwise), and an expect
+                // here (a settle while TextEdit is held) made crates/cli/tests/trigger_e2e.rs, which runs this recipe from a
+                // trigger while the person types, fail with `locked`
+                "append_text" if stem == "textedit-append-text" => {}
                 t => assert!(has, "{stem}: step {} ({t}) changes something and has no expect", i + 1),
             }
         }

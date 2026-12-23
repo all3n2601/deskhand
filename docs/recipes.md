@@ -276,7 +276,7 @@ Built into the binary from [`recipes/`](../recipes) (a project or user recipe of
 | Name | App | What it does |
 | --- | --- | --- |
 | `textedit-new-document` | TextEdit | start a new empty document (`File > New`) and type text into it, checked. Nothing is saved. |
-| `textedit-append-text` | TextEdit | add text at the end of the open document, checked |
+| `textedit-append-text` | TextEdit | add text at the end of the open document (`append_text` reads it back itself) |
 | `textedit-replace-text` | TextEdit | replace the whole text of the open document, checked (the `undo` tool takes it back) |
 | `open-file-in-app` | TextEdit | **file picker (R3.10):** `File > Open…`, `cmd+shift+G` (Go to Folder), set the path, Return, check the panel's `Open` button is there, press it, check the panel is gone |
 | `save-file-as` | TextEdit | **file picker (R3.10):** `File > Save…` on an untitled document, `cmd+shift+G`, set the folder, Return, set `Save As:`, press `Save`, check the panel is gone |
@@ -291,7 +291,7 @@ Built into the binary from [`recipes/`](../recipes) (a project or user recipe of
 | `calendar-create-event` | Calendar | `File > New Event`, set title, date and time (each checked); stops before Save unless `--param confirm=true`, and the Save step is marked `risky` (so it also needs `--allow-risky`, and the gate applies) |
 | `mail-compose-draft` | Mail | `File > New Message`, set To, Subject and body (each checked). **Never sends:** the recipe has no press and no key step at all (Send is a button, and `cmd+shift+D`); a test refuses any step text containing "send" or a label the risky gate matches |
 
-None uses `quit_app` or a pointer action, none runs a shell, types a secret or moves a window, and every step that changes something has an `expect`, or (a menu choice, which takes none) is followed by a step that has one. Two steps exist only to carry a check: `press_key Escape` after Finder's Duplicate and Move to Trash changes nothing there.
+None uses `quit_app` or a pointer action, none runs a shell, types a secret or moves a window, and every step that changes something has an `expect`, or (a menu choice, which takes none) is followed by a step that has one; the one exception is `textedit-append-text`, kept as it was (its `append_text` reads its result back itself). Two steps exist only to carry a check: `press_key Escape` after Finder's Duplicate and Move to Trash changes nothing there.
 
 **Picker flows (R3.10).** Each step works on the panel through the engine's dialog scoping (a sheet in front scopes what a `role` finds), so `set_value` with `role = "AXTextField"` lands in the Go to Folder field. `cmd+shift+G` is a `cmd` chord: on an app that is not in front it is refused with `foreground_required` (the in-process `recipe run` has no `--foreground`), so either bring TextEdit forward yourself before the run, or run through a daemon started with `--foreground allow` (or `ask`) and `recipe run --daemon`. `save-file-as` stops at its last check, without pressing anything more, if the name is taken (the panel asks to Replace) or the folder does not exist. For a web page's file field use `browser_upload_file`; `file_picker_state` / `file_picker_choose` are the agent's tools for one Open panel and are not steps.
 
