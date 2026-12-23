@@ -30,6 +30,7 @@ mod keys;
 mod live_tests;
 pub mod menu;
 mod metrics;
+pub mod observability;
 pub mod ocr;
 #[cfg(test)]
 mod ocr_tests;
@@ -95,6 +96,7 @@ pub use fingerprint::{defaults_for as app_defaults, lesson as app_lesson, Finger
 pub use focus::{FocusCommand, FocusEvent, FocusWatch, GRACE as FOCUS_GRACE};
 pub use hub::{Fetched, Hub, ReadAnswer, ReadJob, ReadMode, ReadStart, StepSink, StepWho, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
 pub use metrics::{CallCounter, Metrics};
+pub use observability::{action_tool_name, capability_tool_name, outcome_kind, ActionLatencySeries, LatencyHistogram, Telemetry, TelemetrySnapshot, LATENCY_BOUNDS_MS};
 pub use ocr::PixelRead;
 pub use capability::{base64, CapResult, Capability, ClipboardMode, Image};
 pub use input::{foreground_gate, idle_enough, is_system_chord, password_safe_chord, same_number, step_value, yield_then_gate_then_send, yield_to_human, yield_to_human_with, Step, YIELD_IDLE_SECS, YIELD_MAX_WAIT_MS};

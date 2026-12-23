@@ -75,6 +75,8 @@ pub struct Hub<P: Platform> {
     recorder: Option<Box<dyn StepSink>>,
     /// r5.5: the backend's handle for reading without this hub's lock, when it has one.
     live: Option<Arc<dyn LiveSource>>,
+    /// r7.8: privacy-safe action/latency telemetry for `metrics` and optional OTLP export.
+    telemetry: crate::observability::Telemetry,
 }
 
 /// How a read is answered: the bare tree (`tree`) or numbered, with a delta when asked (`tree_read`).
@@ -178,7 +180,7 @@ impl<P: Platform> Hub<P> {
     pub fn new(engine: Engine<P>, clock: Box<dyn Clock>, audit: Box<dyn AuditSink>) -> Self {
         let boot_ms = clock.now_ms();
         let live = engine.platform.live_source();
-        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None, recorder: None, live }
+        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None, recorder: None, live, telemetry: crate::observability::Telemetry::new() }
     }
 
     fn entry(&self, session: &str, event: &str, app: Option<&str>, detail: Option<String>, result: &str) -> NewEntry {
@@ -422,6 +424,7 @@ impl<P: Platform> Hub<P> {
             Ok(ticket) => ReadStart::Fetch(ReadJob { sid: sid.to_string(), app: app.to_string(), menus, mode, ticket, source: self.live.clone().filter(|s| s.serves(app)) }),
             Err(e) => {
                 let r = Err(e);
+                self.telemetry.record("read_tree", code_of(&r), 0.0, false);
                 self.log(sid, "tree", Some(app), None, code_of(&r));
                 self.log_shadow(sid);
                 ReadStart::Done(self.record_read(sid, app, &ReadMode::View, r))
@@ -443,6 +446,7 @@ impl<P: Platform> Hub<P> {
             ReadMode::View => Ok(ReadAnswer::View(node)),
             ReadMode::Versioned(since) => self.engine.number_read(&app, menus, node, *since).map(ReadAnswer::Versioned),
         });
+        self.telemetry.record("read_tree", code_of(&r), took.as_secs_f64() * 1000.0, false);
         self.log(&sid, "tree", Some(&app), None, code_of(&r));
         self.log_shadow(&sid);
         self.record_read(&sid, &app, &mode, r)
@@ -494,13 +498,20 @@ impl<P: Platform> Hub<P> {
     pub fn refuse_unresponsive(&mut self, sid: &str, app: &str, action: &Action) -> ErrorCode {
         let what = describe(action);
         self.engine.metrics.hung_app_refusals += 1;
+        self.telemetry.record(crate::action_tool_name(action), ErrorCode::Unavailable.as_str(), 0.0, true);
         self.engine.set_detail(format!("{app} did not answer within the backend's time limit; nothing was sent. It may be hung: try again later"));
         self.log(sid, "act", Some(app), Some(format!("{what} (app did not answer a probe)")), ErrorCode::Unavailable.as_str());
         ErrorCode::Unavailable
     }
 
     pub fn act(&mut self, sid: &str, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
+        let t0 = Instant::now();
         let r = self.act_inner(sid, app, action);
+        let ms = match &r {
+            Ok(o) => o.elapsed_ms as f64,
+            Err(_) => t0.elapsed().as_secs_f64() * 1000.0,
+        };
+        self.telemetry.record(crate::action_tool_name(action), crate::outcome_kind(&r), ms, true);
         if let (Some(rec), Some((name, now_ms))) = (self.recorder.as_mut(), self.sessions.get(sid).map(|s| (s.name.clone(), self.clock.now_ms()))) {
             rec.act(&StepWho { sid, name: &name, now_ms }, app, action, r.as_ref().map_err(|e| *e));
         }
@@ -676,6 +687,18 @@ impl<P: Platform> Hub<P> {
     /// Clipboard and screenshots for a session: the daemon's clipboard mode and policy, and this session's
     /// own policy for a screenshot's app. Audited by kind and size, never by content.
     pub fn capability(&mut self, sid: &str, req: &crate::Capability) -> Result<crate::CapResult, ErrorCode> {
+        let t0 = Instant::now();
+        let r = self.capability_inner(sid, req);
+        self.telemetry.record(
+            crate::capability_tool_name(req),
+            crate::outcome_kind(&r),
+            t0.elapsed().as_secs_f64() * 1000.0,
+            true,
+        );
+        r
+    }
+
+    fn capability_inner(&mut self, sid: &str, req: &crate::Capability) -> Result<crate::CapResult, ErrorCode> {
         let policy = self.session(sid)?.policy.clone();
         self.engine.clear_detail();
         self.engine.set_actor(sid);
@@ -850,11 +873,25 @@ impl<P: Platform> Hub<P> {
     }
     // ---- end r4.2 approvals ----
 
-    pub fn metrics(&mut self, sid: &str) -> Result<Metrics, ErrorCode> {
-        self.session(sid)?;
+    fn collect_metrics(&mut self) -> Metrics {
         let mut m = self.engine.metrics_now();
         m.audit_chain_broken = self.audit.chain_break().is_some();
-        Ok(m)
+        m.active_sessions = self.sessions.len() as u64;
+        m.uptime_ms = self.clock.now_ms().saturating_sub(self.boot_ms);
+        m.last_action = self.telemetry.last_action().map(str::to_string);
+        m.last_outcome = self.telemetry.last_outcome().map(str::to_string);
+        m
+    }
+
+    pub fn metrics(&mut self, sid: &str) -> Result<Metrics, ErrorCode> {
+        self.session(sid)?;
+        Ok(self.collect_metrics())
+    }
+
+    /// Snapshot of counters and per-action latency histograms for the opt-in OTLP exporter (R7.8).
+    pub fn telemetry_snapshot(&mut self) -> crate::observability::TelemetrySnapshot {
+        let m = self.collect_metrics();
+        self.telemetry.snapshot(m)
     }
 }
 
