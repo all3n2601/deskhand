@@ -38,6 +38,7 @@ function Visit($e, [int]$depth) {
     $guard = 0
     while ($null -ne $k -and $guard -lt 5000) { [void]$kids.Add($k); $k = $walker.GetNextSibling($k); $guard++ }
     $n = $kids.Count
+    if ($n -eq 0) { return }
     if ($n -le 14) { $idx = 0..($n - 1) }
     else {
         $set = New-Object System.Collections.Generic.SortedSet[int]

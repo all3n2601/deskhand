@@ -86,7 +86,8 @@ def read_tree(full=False):
     try:
         t = json.loads(out)
     except ValueError:
-        print(f"FAIL could not read the tree (exit {rc}): {out[:300]!r} {err[:300]!r}", flush=True)
+        # not a FAIL by itself: the app can have no window for a moment (Windows, as a modal dialog closes); the caller decides
+        print(f"info could not read the tree (exit {rc}): {out[:300]!r} {err[:300]!r}", flush=True)
         return None, time.time() - t0
     return t, time.time() - t0
 
