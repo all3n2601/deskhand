@@ -13,7 +13,7 @@ deskhand daemon --browser-bridge --allow Chrome --allow-sites example.com,docs.r
 deskhand tree Chrome --daemon
 ```
 
-The extension id is pinned by a public key in `manifest.chrome.json` (`fakedaknbclodkmheppfhhbnnobmlmhd`), so the host manifest can name exactly one allowed extension. Firefox/Zen: `extension/build.sh firefox`, `deskhand browser install --browser firefox` (or `zen`), then load it from `about:debugging` as a temporary add-on (a permanent install needs Mozilla signing, not done).
+The extension id is pinned by a public key in `manifest.chrome.json` (`fakedaknbclodkmheppfhhbnnobmlmhd`), so the host manifest can name exactly one allowed extension. The Chrome Web Store upload is `extension/build.sh chrome-store` (the same files without the pinned `key`; see `extension/store/chrome-listing.md`). Icons and the store graphics are generated, with no third-party artwork, by `node extension/store/generate-assets.mjs`. Firefox/Zen: `extension/build.sh firefox`, `deskhand browser install --browser firefox` (or `zen`), then load it from `about:debugging` as a temporary add-on (a permanent install needs Mozilla signing, not done).
 
 ## What install does
 
