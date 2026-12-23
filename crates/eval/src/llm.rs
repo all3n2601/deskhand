@@ -81,6 +81,71 @@ impl ApiKey {
 
 // ---- the address ----
 
+/// Whether a body is a Messages event stream (`event: ...` / `data: {...}` lines) and not one JSON document.
+fn looks_like_sse(body: &str) -> bool { let t = body.trim_start(); t.starts_with("event:") || t.starts_with("data:") }
+
+/// Put a Messages event stream back together as the one message a non-streamed call returns: text, thinking and `tool_use` blocks
+/// with their input assembled from the `input_json_delta`s, the stop reason and the usage. An `error` event, a stream with no
+/// `message_start`, or one cut before `message_stop` is an error, never a partial answer.
+pub(crate) fn sse_to_message(body: &str) -> Result<Value, String> {
+    let mut msg = serde_json::json!({"type": "message", "role": "assistant", "content": []});
+    let mut blocks: Vec<Value> = vec![];
+    let mut partial: std::collections::BTreeMap<usize, String> = Default::default();
+    let (mut started, mut stopped) = (false, false);
+    for line in body.lines() {
+        let Some(data) = line.strip_prefix("data:") else { continue };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" { continue; }
+        let ev: Value = serde_json::from_str(data).map_err(|_| "the API's event stream held a line that was not JSON".to_string())?;
+        match ev["type"].as_str().unwrap_or("") {
+            "message_start" => {
+                started = true;
+                for k in ["id", "model", "usage"] { if !ev["message"][k].is_null() { msg[k] = ev["message"][k].clone(); } }
+            }
+            "content_block_start" => {
+                let i = ev["index"].as_u64().unwrap_or(blocks.len() as u64) as usize;
+                let mut b = ev["content_block"].clone();
+                if b["type"] == "tool_use" { b["input"] = serde_json::json!({}); }
+                while blocks.len() <= i { blocks.push(Value::Null); }
+                blocks[i] = b;
+            }
+            "content_block_delta" => {
+                let i = ev["index"].as_u64().unwrap_or(0) as usize;
+                let Some(b) = blocks.get_mut(i) else { return Err("the API's event stream changed a block it never started".into()) };
+                let d = &ev["delta"];
+                match d["type"].as_str().unwrap_or("") {
+                    "text_delta" => { let t = format!("{}{}", b["text"].as_str().unwrap_or(""), d["text"].as_str().unwrap_or("")); b["text"] = Value::String(t); }
+                    "thinking_delta" => { let t = format!("{}{}", b["thinking"].as_str().unwrap_or(""), d["thinking"].as_str().unwrap_or("")); b["thinking"] = Value::String(t); }
+                    "signature_delta" => { b["signature"] = d["signature"].clone(); }
+                    "input_json_delta" => partial.entry(i).or_default().push_str(d["partial_json"].as_str().unwrap_or("")),
+                    _ => {}
+                }
+            }
+            "content_block_stop" => {
+                let i = ev["index"].as_u64().unwrap_or(0) as usize;
+                if let (Some(json), Some(b)) = (partial.remove(&i), blocks.get_mut(i)) {
+                    b["input"] = if json.trim().is_empty() { serde_json::json!({}) } else { serde_json::from_str(&json).map_err(|_| "the API's event stream held tool input that was not JSON".to_string())? };
+                }
+            }
+            "message_delta" => {
+                if !ev["delta"]["stop_reason"].is_null() { msg["stop_reason"] = ev["delta"]["stop_reason"].clone(); }
+                if let Some(u) = ev["usage"].as_object() {
+                    if !msg["usage"].is_object() { msg["usage"] = serde_json::json!({}); }
+                    for (k, v) in u { msg["usage"][k] = v.clone(); }
+                }
+            }
+            "message_stop" => stopped = true,
+            "error" => return Err(format!("api stream: {}: {}", ev["error"]["type"].as_str().unwrap_or("error"), ev["error"]["message"].as_str().unwrap_or(""))),
+            _ => {}
+        }
+    }
+    if !started { return Err("the API's event stream had no message_start".into()); }
+    if !stopped { return Err("the API's event stream ended before message_stop".into()); }
+    msg["content"] = Value::Array(blocks.into_iter().filter(|b| !b.is_null()).collect());
+    if msg["stop_reason"].is_null() { msg["stop_reason"] = Value::String("end_turn".into()); }
+    Ok(msg)
+}
+
 /// `https://...`, or `http://` for this machine only; no user name or password in it.
 pub fn check_base_url(url: &str) -> Result<(), String> {
     let (scheme, rest) = url.split_once("://").ok_or_else(|| format!("base URL {url:?} needs a scheme: https://..."))?;
@@ -359,7 +424,12 @@ impl<T: Transport> LlmAgent<T> {
             }
             return match res {
                 Err(e) => Err(format!("transport: {}", self.key.scrub(&e))),
-                Ok(r) if r.status == 200 => serde_json::from_str(&r.body).map_err(|_| "the API's answer was not JSON".to_string()),
+                Ok(r) if r.status == 200 => match serde_json::from_str(&r.body) {
+                    Ok(v) => Ok(v),
+                    // a router that answers a Messages request as a server-sent event stream even when none was asked for
+                    Err(_) if looks_like_sse(&r.body) => sse_to_message(&r.body),
+                    Err(_) => Err("the API's answer was not JSON".to_string()),
+                },
                 Ok(r) => {
                     let (kind, msg) = match serde_json::from_str::<Value>(&r.body) {
                         Ok(v) => (v["error"]["type"].as_str().unwrap_or("error").to_string(), v["error"]["message"].as_str().unwrap_or("").to_string()),
@@ -525,4 +595,86 @@ pub fn run_llm_suite<T: Transport>(agent: &mut LlmAgent<T>, tasks: &[Task]) -> V
         let record = TaskRecord { task: t.id.clone(), success: result.success && d.error.is_none(), steps: d.steps, input_tokens: d.input_tokens, output_tokens: d.output_tokens, latency_ms: d.latency_ms, error: d.error };
         LlmRun { result, record }
     }).collect()
+}
+
+#[cfg(test)]
+mod sse_tests {
+    use super::*;
+
+    fn ev(kind: &str, data: &str) -> String { format!("event: {kind}\ndata: {data}\n\n") }
+
+    #[test]
+    fn a_text_stream_becomes_the_message_a_plain_call_returns() {
+        let body = [
+            ev("message_start", r#"{"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":"x","content":[],"usage":{"input_tokens":7,"output_tokens":0}}}"#),
+            ev("content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#),
+            ev("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}}"#),
+            ev("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}}"#),
+            ev("content_block_stop", r#"{"type":"content_block_stop","index":0}"#),
+            ev("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}"#),
+            ev("message_stop", r#"{"type":"message_stop"}"#),
+        ].concat();
+        assert!(looks_like_sse(&body));
+        let m = sse_to_message(&body).unwrap();
+        assert_eq!(m["content"][0]["text"], "Hello");
+        assert_eq!(m["stop_reason"], "end_turn");
+        assert_eq!((m["usage"]["input_tokens"].as_u64(), m["usage"]["output_tokens"].as_u64()), (Some(7), Some(3)));
+        assert_eq!(m["role"], "assistant");
+    }
+
+    #[test]
+    fn tool_input_arrives_in_pieces_and_is_put_together() {
+        let body = [
+            ev("message_start", r#"{"type":"message_start","message":{"id":"m","role":"assistant","content":[],"usage":{}}}"#),
+            ev("content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#),
+            ev("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}"#),
+            ev("content_block_stop", r#"{"type":"content_block_stop","index":0}"#),
+            ev("content_block_start", r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"press","input":{}}}"#),
+            ev("content_block_delta", r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"app\":\"Te"}}"#),
+            ev("content_block_delta", r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"xtEdit\",\"id\":\"e3\"}"}}"#),
+            ev("content_block_stop", r#"{"type":"content_block_stop","index":1}"#),
+            ev("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}"#),
+            ev("message_stop", r#"{"type":"message_stop"}"#),
+        ].concat();
+        let m = sse_to_message(&body).unwrap();
+        assert_eq!(m["stop_reason"], "tool_use");
+        assert_eq!(m["content"][1]["name"], "press");
+        assert_eq!(m["content"][1]["input"], serde_json::json!({"app": "TextEdit", "id": "e3"}));
+    }
+
+    #[test]
+    fn a_tool_with_no_input_gets_an_empty_object() {
+        let body = [
+            ev("message_start", r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#),
+            ev("content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"doctor","input":{}}}"#),
+            ev("content_block_stop", r#"{"type":"content_block_stop","index":0}"#),
+            ev("message_stop", r#"{"type":"message_stop"}"#),
+        ].concat();
+        assert_eq!(sse_to_message(&body).unwrap()["content"][0]["input"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn an_error_event_a_cut_stream_and_a_stream_with_no_start_are_errors_not_partial_answers() {
+        let start = ev("message_start", r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#);
+        let err = format!("{start}{}", ev("error", r#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#));
+        assert!(sse_to_message(&err).unwrap_err().contains("overloaded_error"));
+        assert!(sse_to_message(&start).unwrap_err().contains("before message_stop"));
+        assert!(sse_to_message(&ev("message_stop", r#"{"type":"message_stop"}"#)).unwrap_err().contains("no message_start"));
+        let bad = format!("{start}data: {{not json\n\n");
+        assert!(sse_to_message(&bad).unwrap_err().contains("not JSON"));
+        // tool input that is cut off in the middle of an object
+        let cut = [
+            start.clone(),
+            ev("content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"press","input":{}}}"#),
+            ev("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"app\":"}}"#),
+            ev("content_block_stop", r#"{"type":"content_block_stop","index":0}"#),
+            ev("message_stop", r#"{"type":"message_stop"}"#),
+        ].concat();
+        assert!(sse_to_message(&cut).unwrap_err().contains("tool input"));
+    }
+
+    #[test]
+    fn a_plain_json_answer_is_not_taken_for_a_stream() {
+        assert!(!looks_like_sse(r#"{"id":"m","content":[]}"#));
+    }
 }
