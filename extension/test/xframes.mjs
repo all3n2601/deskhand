@@ -75,12 +75,15 @@ await cdp("Runtime.enable", {}, sessionId);
 await cdp("Page.enable", {}, sessionId);
 const frameTree = async () => (await cdp("Page.getFrameTree", {}, sessionId)).result.frameTree;
 const collect = (t, out = []) => { out.push(t.frame); (t.childFrames ?? []).forEach((c) => collect(c, out)); return out; };
-// the frames have loaded when every one the fixture has is listed with its address (never a fixed sleep)
+// the frames have loaded when every frame of the fixture (the page's six, and the one inside the widget) is listed and none is still at
+// its first, empty document: a frame that has not navigated yet is `about:blank`, which has the page's origin, so a snapshot taken then
+// would enter it as if it were the page's own (never a fixed sleep)
 const WANT = [`${THIRD}/widget`, `${THIRD}/widget?sandboxed`, "/own", "/inner"];
+const FRAMES_IN_FIXTURE = 8;
 let frames = [];
 for (let waited = 0; waited < 15000; waited += 100) {
   frames = collect(await frameTree());
-  if (WANT.every((w) => frames.some((f) => f.url === w || f.url.endsWith(w)))) break;
+  if (frames.length >= FRAMES_IN_FIXTURE && frames.every((f) => f.url && f.url !== "about:blank") && WANT.every((w) => frames.some((f) => f.url === w || f.url.endsWith(w)))) break;
   await new Promise((r) => setTimeout(r, 100));
 }
 
