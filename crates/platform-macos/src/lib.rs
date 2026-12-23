@@ -3202,36 +3202,6 @@ impl Platform for MacPlatform {
 impl Platform for MacPlatform {
     fn tree(&self, _: &str) -> Result<Node, ErrorCode> { Err(ErrorCode::Unsupported) }
     fn act(&self, _: &str, _: &Action) -> Result<Outcome, ErrorCode> { Err(ErrorCode::Unsupported) }
-    fn unavailable_detail(&self, app: &str) -> Option<String> { take_unavailable_detail(app) }
-
-    fn empty_tree_cause(&self, app: &str) -> Option<deskhand_core::EmptyTreeCause> {
-        if !ax::trusted() {
-            return Some(deskhand_core::EmptyTreeCause::MissingAccessibility);
-        }
-        if matches!((current_uid(), console_uid()), (Some(m), Some(c)) if m != c) {
-            return Some(deskhand_core::EmptyTreeCause::OtherAccountOrIntegrity);
-        }
-        if let Some(pid) = pid_of(app) {
-            if let (Some(mine), Some(theirs)) = (current_uid(), process_uid(pid)) {
-                if mine != theirs {
-                    return Some(deskhand_core::EmptyTreeCause::OtherAccountOrIntegrity);
-                }
-            }
-            if self.is_electron(app) || deskhand_core::looks_like_chromium_app(app) {
-                return Some(deskhand_core::EmptyTreeCause::ElectronOptIn);
-            }
-            if let Some(root) = ax::app_root(pid) {
-                let wins: Vec<_> = ax::children(&root)
-                    .into_iter()
-                    .filter(|c| ax::string_attr(c, "AXRole").as_deref() == Some("AXWindow"))
-                    .collect();
-                if !wins.is_empty() && wins.iter().all(|w| ax::bool_attr(w, "AXMinimized") == Some(true)) {
-                    return Some(deskhand_core::EmptyTreeCause::WindowMinimized);
-                }
-            }
-        }
-        None
-    }
 
     fn diagnostics(&self) -> Vec<Check> {
         vec![Check::new("platform", false, "the macOS backend only runs on macOS")]
