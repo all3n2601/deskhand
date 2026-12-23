@@ -1,0 +1,12 @@
+name = "demo"
+description = "Type text"
+app = "TextEdit"
+
+[params.msg]
+type = "string"
+description = "Message"
+max_len = 80
+
+[[steps]]
+tool = "type_text"
+text = "{{msg}}"

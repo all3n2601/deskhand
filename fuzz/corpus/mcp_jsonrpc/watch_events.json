@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"watch_events","arguments":{"app":"TextEdit","seconds":5,"kinds":["value_changed"]}}}

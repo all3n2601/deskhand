@@ -1,0 +1,7 @@
+recipe = "textedit-append-text"
+every = "30m"
+on_failure = "retry"
+retries = 2
+retry_delay = "30s"
+[params]
+text = "hi"

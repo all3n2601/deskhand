@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":6,"method":"lease.acquire","params":{"app":"TextEdit","window":"0","ttl_ms":5000}}
