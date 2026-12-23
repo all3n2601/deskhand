@@ -153,8 +153,9 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
         eprintln!("browser bridge listening on {} (hosts must present the session secret in {}, and run as this user from an installed deskhand-browser-host)", bpath.display(), token.path().display());
         let (refused_tx, refused_rx) = std::sync::mpsc::channel();
         let sites = cli.site_policy()?;
-        if cli.allow_all_sites {
-            eprintln!("warning: every public http(s) site is open to the agent (--allow-all-sites){}", if cli.deny_sites.is_empty() { "" } else { ", except --deny-sites" });
+        // a blocklist unless --allow-sites names the only sites: --deny-sites wins either way
+        if cli.allow_sites.is_none() {
+            eprintln!("warning: every public http(s) site is open to the agent{} (no --allow-sites); pass --deny-sites for the ones that are not", if cli.deny_sites.is_empty() { String::new() } else { format!(" except {}", cli.deny_sites.join(", ")) });
         }
         if cli.allow_private_network {
             eprintln!("warning: this machine and the local network (localhost, private ranges, link-local and metadata addresses) are open to the agent (--allow-private-network)");

@@ -24,7 +24,7 @@ What it does:
 - Prompts you in an isolated extension popup (`prompt.html`) whenever a credential or sensitive field needs human entry—what you type goes straight into the page and is never sent to the daemon or AI client.
 
 Built-in safeguards:
-- Fail-closed site policy: the daemon refuses to start the browser bridge without `--allow-sites` or `--allow-all-sites`, and `--deny-sites` always wins. Only `http://` and `https://` pages are supported.
+- Site policy chosen by the user at daemon startup: every site except the ones in `--deny-sites`, or only the ones in `--allow-sites`; `--deny-sites` always wins. Only `http://` and `https://` pages are supported.
 - Password and secret field protection: password fields, `autocomplete` secret fields (`one-time-code`, `current-password`, `new-password`, `cc-*`), hidden elements, and user-entered credential values are never read back to the daemon.
 - Off-by-default debugger toggle: Chrome does not allow the `debugger` permission to be optional, so `manifest.chrome.json` declares it at install time while `options.html` keeps it disabled by default. Only when you manually turn it on can the daemon send trusted keys (`Enter`, `Tab`, `Escape`, `Backspace`), answer JavaScript dialogs, upload files from `--upload-dirs`, or read console/page error summaries (Chrome delivers request and response headers inside debugger events; the extension ignores them, never stores or forwards them, and never requests cookies or response bodies).
 
@@ -93,7 +93,7 @@ Used only for four things the extension APIs cannot do: trusted key presses (Ent
 ### Host permission `<all_urls>`
 
 ```text
-The user decides which sites an agent may touch, and the extension is only the hands. The local daemon refuses to start the browser bridge unless the user passes --allow-sites (or, explicitly, --allow-all-sites); --deny-sites always wins; only http and https pages are ever allowed; and the extension re-checks the tab's address at the moment it acts. A broad host permission is needed because the sites cannot be known in advance, and optional host permissions would force a browser permission prompt in the middle of every agent run. Used by scripting.executeScript and tabs.captureVisibleTab. No page content is sent to any server.
+The user decides which sites an agent may touch, and the extension is only the hands. The user sets the site policy when starting the local daemon: every site except the ones in --deny-sites, or only the ones in --allow-sites; --deny-sites always wins; only http and https pages are ever allowed; and the extension re-checks the tab's address at the moment it acts. A broad host permission is needed because the sites cannot be known in advance, and optional host permissions would force a browser permission prompt in the middle of every agent run. Used by scripting.executeScript and tabs.captureVisibleTab. No page content is sent to any server.
 ```
 
 ### Single purpose and remote code
