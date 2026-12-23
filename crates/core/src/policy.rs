@@ -213,6 +213,20 @@ impl Policy {
         r.ask.apps.iter().find(|a| names.iter().any(|n| folded(a) == folded(n))).map(String::as_str)
     }
 
+    /// A bare name reaches whichever instance is running, and a rule written for one instance (`Name#412`) cannot be judged against a
+    /// process nobody has looked up. The `deny` entry that would hold the app if it were that instance, for a bare `names`: the caller
+    /// refuses the bare name while one exists.
+    pub fn deny_for_an_instance_of(&self, names: &[&str]) -> Option<&str> {
+        let r = self.rules.as_ref()?;
+        r.deny.iter().find(|a| names.iter().any(|n| instance_rule_for_bare(a, n))).map(String::as_str)
+    }
+
+    /// The same for an `ask` entry: the bare name is asked about too.
+    pub fn ask_for_an_instance_of(&self, names: &[&str]) -> Option<&str> {
+        let r = self.rules.as_ref()?;
+        r.ask.apps.iter().find(|a| names.iter().any(|n| instance_rule_for_bare(a, n))).map(String::as_str)
+    }
+
     /// Whether this kind of action (see `ASK_KINDS`) is asked about in every app.
     pub fn asks_kind(&self, kind: &str) -> bool {
         self.rules.as_ref().is_some_and(|r| r.ask.actions.iter().any(|a| a == kind))
@@ -260,6 +274,12 @@ impl Policy {
             Some(list) => allow_against.iter().any(|n| list.iter().any(|a| a == n)),
         }
     }
+}
+
+/// Whether `rule` is written for one instance (`Name#pid`) of the app `name` goes by, and `name` is bare (no `#pid` of its own).
+fn instance_rule_for_bare(rule: &str, name: &str) -> bool {
+    let (base, pid) = crate::split_instance(rule);
+    pid.is_some() && crate::split_instance(name).1.is_none() && folded(base) == folded(name)
 }
 
 /// A name as the system might compare app names when it launches or looks one up, and then some:
@@ -333,6 +353,18 @@ mod tests {
     fn allow_list_blocks_everything_else() {
         let p = Policy::allow_only(s(&["TextEdit"]));
         assert!(p.allows("TextEdit") && !p.allows("Mail"));
+    }
+
+    #[test]
+    fn a_rule_for_one_instance_is_found_for_the_bare_name_only() {
+        let d = Policy::deny(s(&["TextEdit#412"]));
+        assert_eq!(d.deny_for_an_instance_of(&["TextEdit"]), Some("TextEdit#412"));
+        assert_eq!(d.deny_for_an_instance_of(&["textedit.app"]), Some("TextEdit#412"), "folded like a deny");
+        assert_eq!(d.deny_for_an_instance_of(&["TextEdit#413"]), None, "an instance is judged by its own rule");
+        assert_eq!(d.deny_for_an_instance_of(&["Notes"]), None);
+        let a = Policy::new(None, vec![]).with_ask(AskRules { apps: s(&["TextEdit#412"]), ..Default::default() });
+        assert_eq!(a.ask_for_an_instance_of(&["TextEdit"]), Some("TextEdit#412"));
+        assert_eq!(a.ask_for_an_instance_of(&["TextEdit#413"]), None);
     }
 
     #[test]

@@ -1110,6 +1110,8 @@ impl<P: Platform> Engine<P> {
         // an allow reaches the name asked for and the app's own bundle name, not an outer app's or a helper's
         let own = self.platform.own_name(app);
         let allow: Vec<&str> = std::iter::once(app).chain(own.as_deref()).collect();
+        // a bare name reaches whichever instance runs: while a deny is written for one instance of it, the bare name is refused too
+        if pid.is_none() && policy.deny_for_an_instance_of(&deny).is_some() { return false; }
         policy.allows_names(&deny, &allow)
     }
 
@@ -2535,6 +2537,7 @@ impl<P: Platform> Engine<P> {
         let names: Vec<&str> = std::iter::once(app).chain((base != app).then_some(base)).chain(aliases.iter().map(String::as_str)).chain(per_instance.iter().map(String::as_str)).collect();
         for (who, p) in self.judges() {
             if let Some(entry) = p.asks_app(&names) { return Some(format!("{who} asks about {}", shown(entry))); }
+            if pid.is_none() { if let Some(entry) = p.ask_for_an_instance_of(&names) { return Some(format!("{who} asks about {} (the bare name could reach it)", shown(entry))); } }
             if p.asks_kind(kind) { return Some(format!("{who} asks about {kind}")); }
         }
         None
