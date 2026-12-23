@@ -110,11 +110,12 @@ pub struct ActRan {
 }
 
 /// What `Engine::act_begin` decided.
+#[allow(clippy::large_enum_variant)] // one short-lived value, moved once from the decision to the record: a box would only add an allocation per action
 pub enum ActStart {
     /// Refused without the platform: counted and explained already.
     Done(Result<Outcome, ErrorCode>),
     /// The checks passed: make the platform call, then `act_finish`.
-    Run(Box<ActJob>),
+    Run(ActJob),
 }
 
 pub struct Engine<P: Platform> {
@@ -1189,7 +1190,7 @@ impl<P: Platform> Engine<P> {
             ActStart::Done(r) => r,
             ActStart::Run(job) => {
                 let ran = self.act_run_here(&job);
-                self.act_finish(*job, ran)
+                self.act_finish(job, ran)
             }
         }
     }
@@ -1200,7 +1201,7 @@ impl<P: Platform> Engine<P> {
     pub fn act_begin(&mut self, app: &str, action: &Action) -> ActStart {
         self.activity_begin(app);
         match self.act_decide(app, action) {
-            Ok(job) => ActStart::Run(Box::new(job)),
+            Ok(job) => ActStart::Run(job),
             Err(e) => {
                 let r = Err(e);
                 self.activity_end(app, &r);
@@ -2138,6 +2139,12 @@ impl<P: Platform> Engine<P> {
 
     fn names_of(&self, app: &str) -> AppNames {
         AppNames { asked: app.to_string(), aliases: self.platform.aliases(app), own: self.platform.own_name(app) }
+    }
+
+    /// What names `app`'s lane (F5: one app takes one action at a time): the app's own name where the backend knows it, else the name
+    /// asked for, in lower case, so two spellings of one app share a lane.
+    pub fn lane_key(&self, app: &str) -> String {
+        self.platform.own_name(app).unwrap_or_else(|| app.to_string()).to_lowercase()
     }
 
     /// A read of `app` succeeded.

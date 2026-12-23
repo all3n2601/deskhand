@@ -25,6 +25,7 @@ mod focus;
 mod hub;
 mod input;
 mod keys;
+mod lanes;
 #[cfg(test)]
 mod live_tests;
 pub mod menu;
@@ -84,14 +85,15 @@ pub use budget::{Budgets, Refusal, SessionBudget, TokenBucket};
 pub use delta::{diff, Gone, Moved, TreeDelta};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use condition::{Cmp, Condition, Spec, Verdict, View};
-pub use engine::{Activity, ActivityHook, BroughtForward, Engine, PointerKind, ReadTicket};
+pub use engine::{ActJob, ActRan, ActStart, Activity, ActivityHook, BroughtForward, Engine, PointerKind, ReadTicket};
+pub use lanes::{LaneGuard, Lanes};
 pub use enumcache::{CacheCounters, CacheStats};
 pub use error::ErrorCode;
 pub use events::{Event, EventKind, EventQueue, EventSink, Item, Subscription};
 pub use fake::{FakeBus, FakeMenu, FakePlatform, FakeWindow};
 pub use fingerprint::{defaults_for as app_defaults, lesson as app_lesson, Fingerprints, Lesson, Traits as AppTraits, MAX_HINT_CHARS};
 pub use focus::{FocusCommand, FocusEvent, FocusWatch, GRACE as FOCUS_GRACE};
-pub use hub::{Fetched, Hub, ReadAnswer, ReadJob, ReadMode, ReadStart, StepSink, StepWho, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
+pub use hub::{ActBegun, Fetched, Hub, HubActJob, ReadAnswer, ReadJob, ReadMode, ReadStart, StepSink, StepWho, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
 pub use metrics::Metrics;
 pub use ocr::PixelRead;
 pub use capability::{base64, CapResult, Capability, ClipboardMode, Image};
@@ -408,6 +410,13 @@ pub trait LiveSource: Send + Sync {
     /// (the call timed out), and the action is refused without taking the lock. Any other answer, including other errors, lets the
     /// action go on to the engine, which judges it as always. Default: no probe.
     fn probe(&self, _app: &str) -> Result<(), ErrorCode> { Ok(()) }
+    /// Whether `act` below may be used for `app` (F5): the backend can make the platform call of an action from any thread while
+    /// other calls run, including actions on other apps. Default: no, and every action is made under the hub lock as before.
+    fn can_act(&self, _app: &str) -> bool { false }
+    /// The same answer as `Platform::act`, made without the hub lock. Only called for an app `can_act` said yes to, for an action
+    /// that is a plain `Platform::act` call (never a quit, a secret, or one that brings its app forward). The hub has taken this
+    /// app's lane, so no other action on `app` is in it, but actions on other apps and reads of this one are.
+    fn act(&self, _app: &str, _action: &Action) -> Result<Outcome, ErrorCode> { Err(ErrorCode::Unsupported) }
 }
 
 #[cfg(test)]

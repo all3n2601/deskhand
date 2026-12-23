@@ -1,7 +1,8 @@
 use crate::{
-    ApprovalEvent, ApprovalState, ApprovalView, Action, AuditSink, Base, Check, Clock, ElementId, Engine, ErrorCode, EventSink, LiveSource, Metrics, NewEntry, Node, Outcome, Plan, Platform,
+    ActJob, ActRan, ActStart, ApprovalEvent, ApprovalState, ApprovalView, Action, AuditSink, Base, Check, Clock, ElementId, Engine, ErrorCode, EventSink, LiveSource, Metrics, NewEntry, Node, Outcome, Plan, Platform,
     Policy, ReadTicket, Subscription, TreeRead,
 };
+use crate::{Lanes, ShadowHit};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -75,6 +76,8 @@ pub struct Hub<P: Platform> {
     recorder: Option<Box<dyn StepSink>>,
     /// r5.5: the backend's handle for reading without this hub's lock, when it has one.
     live: Option<Arc<dyn LiveSource>>,
+    /// F5: one app takes one action at a time (see `Lanes`).
+    lanes: Arc<Lanes>,
 }
 
 /// How a read is answered: the bare tree (`tree`) or numbered, with a delta when asked (`tree_read`).
@@ -134,6 +137,46 @@ pub enum ReadStart {
     Fetch(ReadJob),
 }
 
+/// An action that passed the hub's and the engine's checks and waits for the platform's call (F5). Made by `Hub::act_start`; the
+/// call is `HubActJob::fetch` (no lock) or `Hub::act_run_here` (under the caller's); `Hub::act_finish` records the answer.
+pub struct HubActJob {
+    sid: String,
+    app: String,
+    action: Action,
+    what: String,
+    job: ActJob,
+    source: Option<Arc<dyn LiveSource>>,
+    shadow: Vec<ShadowHit>,
+}
+
+/// What `Hub::act_start` decided.
+#[allow(clippy::large_enum_variant)] // one short-lived value, moved once from the decision to the record: a box would only add an allocation per action
+pub enum ActBegun {
+    /// Refused (or answered) without the platform: audited already.
+    Done(Result<Outcome, ErrorCode>),
+    /// The checks passed: make the platform call, then `Hub::act_finish`.
+    Run(HubActJob),
+}
+
+impl HubActJob {
+    /// Whether `fetch` can be called without the hub lock: the backend can act from any thread and this action is a plain call.
+    pub fn is_unlocked(&self) -> bool { self.source.is_some() }
+    pub fn session(&self) -> &str { &self.sid }
+
+    /// The platform call, made on the calling thread without touching the hub. Only for a job whose `is_unlocked` is true.
+    pub fn fetch(&self) -> ActRan {
+        let t0 = Instant::now();
+        let result = match self.source.as_ref() {
+            Some(src) => src.act(&self.app, &self.action),
+            None => Err(ErrorCode::Unavailable),
+        };
+        ActRan { result, ms: t0.elapsed().as_millis() as u64, unlocked: self.source.is_some() }
+    }
+
+    /// A call that did not come back (the thread panicked in the platform): the answer the record half is given.
+    pub fn lost(&self) -> ActRan { ActRan { result: Err(ErrorCode::Unavailable), ms: 0, unlocked: true } }
+}
+
 /// How many processes a session is protected by at most (see `Hub::note_session_peer`).
 const MAX_HOST_PIDS: usize = 8;
 
@@ -178,7 +221,7 @@ impl<P: Platform> Hub<P> {
     pub fn new(engine: Engine<P>, clock: Box<dyn Clock>, audit: Box<dyn AuditSink>) -> Self {
         let boot_ms = clock.now_ms();
         let live = engine.platform.live_source();
-        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None, recorder: None, live }
+        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None, recorder: None, live, lanes: Lanes::new() }
     }
 
     fn entry(&self, session: &str, event: &str, app: Option<&str>, detail: Option<String>, result: &str) -> NewEntry {
@@ -349,7 +392,12 @@ impl<P: Platform> Hub<P> {
     /// Write what stricter shadow rules would have refused in the call that just ran as `shadow` events:
     /// `rule: what`, result `would_block`. Nothing was refused. Counted, not returned, if the write fails.
     fn log_shadow(&mut self, sid: &str) {
-        for h in self.engine.take_shadow_hits() {
+        let hits = self.engine.take_shadow_hits();
+        self.log_shadow_hits(sid, hits);
+    }
+
+    fn log_shadow_hits(&mut self, sid: &str, hits: Vec<ShadowHit>) {
+        for h in hits {
             let app = (!h.app.is_empty()).then(|| h.app.clone());
             self.log(sid, "shadow", app.as_deref(), Some(h.detail()), "would_block");
         }
@@ -499,40 +547,106 @@ impl<P: Platform> Hub<P> {
         ErrorCode::Unavailable
     }
 
+    /// An action, whole: `act_start`, the platform call made here under the caller's lock, `act_finish`. What an in-process
+    /// caller and a backend without a `LiveSource` get; the daemon cuts the same three steps apart (see `handle_line_shared`).
     pub fn act(&mut self, sid: &str, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
-        let r = self.act_inner(sid, app, action);
+        match self.act_start(sid, app, action) {
+            ActBegun::Done(r) => r,
+            ActBegun::Run(job) => {
+                let ran = self.act_run_here(&job);
+                self.act_finish(job, ran)
+            }
+        }
+    }
+
+    /// The lane an action on `app` waits in (F5), when the backend can make its platform calls without this lock: the daemon takes
+    /// the turn, without the hub lock, before `act_start`, so two actions on one app never interleave while an action on another
+    /// app goes by. `None` for a backend that cannot (every action is then made under the lock, which is a lane of its own).
+    pub fn act_lane(&mut self, sid: &str, app: &str) -> Option<(Arc<Lanes>, String)> {
+        self.sessions.get(sid)?;
+        self.live.clone().filter(|s| s.serves(app) && s.can_act(app))?;
+        Some((Arc::clone(&self.lanes), self.engine.lane_key(app)))
+    }
+
+    /// The first half of an action (the decision), audited and gated as `act` always was: the session, the policy, the lease, the
+    /// intent line, and then every check of the engine, up to (not including) the platform call. `Run` holds the rest.
+    pub fn act_start(&mut self, sid: &str, app: &str, action: &Action) -> ActBegun {
+        match self.act_decide(sid, app, action) {
+            ActBegun::Done(r) => { self.record_act(sid, app, action, &r); ActBegun::Done(r) }
+            run => run,
+        }
+    }
+
+    /// The platform call of a started action, made here under the caller's lock.
+    pub fn act_run_here(&mut self, job: &HubActJob) -> ActRan { self.engine.act_run_here(&job.job) }
+
+    /// Copy a finished action to the live recording, when there is one.
+    fn record_act(&mut self, sid: &str, app: &str, action: &Action, r: &Result<Outcome, ErrorCode>) {
         if let (Some(rec), Some((name, now_ms))) = (self.recorder.as_mut(), self.sessions.get(sid).map(|s| (s.name.clone(), self.clock.now_ms()))) {
             rec.act(&StepWho { sid, name: &name, now_ms }, app, action, r.as_ref().map_err(|e| *e));
         }
         if self.recorder.is_some() { let _ = self.engine.take_last_read(); } // an act's own reads are not recorded: do not hold the tree
-        r
     }
 
-    fn act_inner(&mut self, sid: &str, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
-        self.session(sid)?;
+    fn act_decide(&mut self, sid: &str, app: &str, action: &Action) -> ActBegun {
+        macro_rules! done { ($e:expr) => { return ActBegun::Done(Err($e)) }; }
+        if let Err(e) = self.session(sid) { done!(e); }
         self.engine.clear_detail();
         let what = describe(action);
         if let Err(e) = self.check_session_policy(sid, app) {
             self.log(sid, "act", Some(app), Some(what), e.as_str());
-            return Err(e);
+            done!(e);
         }
         self.drop_if_expired(app);
         if self.leases.get(app).is_none_or(|l| l.owner != sid) {
             self.log(sid, "act", Some(app), Some(what), ErrorCode::NoLease.as_str());
-            return Err(ErrorCode::NoLease);
+            done!(ErrorCode::NoLease);
         }
         // Write the intent first: if we cannot record it, we do not act.
         let intent = self.entry(sid, "act.request", Some(app), Some(what.clone()), "pending");
-        self.audit.append(intent)?;
+        if let Err(e) = self.audit.append(intent) { done!(e); }
 
         self.engine.set_actor(sid);
-        let policy = self.session(sid)?.policy.clone();
+        let Ok(session) = self.session(sid) else { done!(ErrorCode::NoSession) };
+        let (policy, host, saturated) = (session.policy.clone(), session.host_pids.clone(), session.host_saturated);
         self.engine.set_actor_policy(Some(policy)); // names in a focus note follow this session's policy
-        self.engine.set_actor_host(self.session(sid)?.host_pids.clone()); // zoom and quit_app
+        self.engine.set_actor_host(host); // zoom and quit_app
         self.engine.set_approver_present(self.can_ask()); // r4.2 approvals: nobody to ask means `ask` refuses
-        self.engine.set_actor_host_saturated(self.session(sid)?.host_saturated);
+        self.engine.set_actor_host_saturated(saturated);
         self.scope(sid); // wave2/browser
-        let r = self.engine.act(app, action);
+        match self.engine.act_begin(app, action) {
+            ActStart::Done(r) => ActBegun::Done(self.act_close(sid, app, &what, r, vec![])),
+            ActStart::Run(job) => {
+                // the decision is made: what the call needs is in the job, so the engine's per-call state is let go as it was after an action
+                self.engine.set_actor_policy(None);
+                self.engine.set_actor_host(vec![]);
+                self.engine.set_actor_host_saturated(false);
+                self.log_approvals(); // r4.2 approvals: a request parked, an approval used or lapsed, before the act's own line
+                // shadow hits this decision made are this action's: taken now, so that no other call's log can write them as its own
+                let shadow = self.engine.take_shadow_hits();
+                let source = self.live.clone().filter(|s| job.can_unlock() && s.serves(app) && s.can_act(app));
+                ActBegun::Run(HubActJob { sid: sid.to_string(), app: app.to_string(), action: action.clone(), what, job, source, shadow })
+            }
+        }
+    }
+
+    /// The second half of an action (the record): the platform's answer becomes the hub's. The calling session may have closed and
+    /// other calls have run since `act_start`, so what an action leaves behind (who is acting, which backend scope) is set again.
+    pub fn act_finish(&mut self, job: HubActJob, ran: ActRan) -> Result<Outcome, ErrorCode> {
+        let HubActJob { sid, app, action, what, job, shadow, .. } = job;
+        let alive = self.session(&sid).is_ok();
+        self.engine.set_actor(&sid);
+        self.scope(&sid);
+        let r = self.engine.act_finish(job, ran); // puts back the actor's policy and process chain from the job
+        let r = self.act_close(&sid, &app, &what, r, shadow);
+        if !alive { self.engine.forget_actor(&sid); } // the session closed meanwhile: nothing is kept for it (undo, budget, what it read)
+        self.record_act(&sid, &app, &action, &r);
+        r
+    }
+
+    /// What follows the engine's answer, in the order it always did: approvals, an app brought forward, the lease renewed by
+    /// activity, the act's own line, the shadow lines. `shadow` is what the decision half already saw.
+    fn act_close(&mut self, sid: &str, app: &str, what: &str, r: Result<Outcome, ErrorCode>, shadow: Vec<ShadowHit>) -> Result<Outcome, ErrorCode> {
         self.engine.set_actor_policy(None);
         self.engine.set_actor_host(vec![]);
         self.log_approvals(); // r4.2 approvals: a request parked, an approval used or lapsed, before the act's own line
@@ -540,18 +654,19 @@ impl<P: Platform> Hub<P> {
         for b in self.engine.take_brought_forward() { self.log(sid, "foreground.bring", Some(&b.app), Some(b.detail), &b.result); }
         self.engine.set_actor_host_saturated(false);
         if r.is_ok() {
-            if let Some(l) = self.leases.get_mut(app) {
-                // activity renews: for as long as was asked if that is longer than the default, else the default
-                l.expires_ms = self.clock.now_ms() + l.ttl_ms.max(DEFAULT_LEASE_MS);
-            }
+            let now = self.clock.now_ms();
+            // activity renews: for as long as was asked if that is longer than the default, else the default; only the holder's own lease
+            // (another session may have taken the app while this action was in the platform)
+            if let Some(l) = self.leases.get_mut(app).filter(|l| l.owner == sid) { l.expires_ms = now + l.ttl_ms.max(DEFAULT_LEASE_MS); }
         }
         let detail = match &r {
             Ok(o) if o.healed_from.is_some() => format!("{what} (self-heal: asked for {})", o.healed_from.as_deref().unwrap_or("?")),
             // why it was refused (the gate's rule, a budget's retry time): the label in it is escaped, never typed text
-            Err(ErrorCode::RiskyBlocked | ErrorCode::RateLimited | ErrorCode::Tainted) => match self.engine.peek_detail() { Some(d) => format!("{what} ({d})"), None => what },
-            _ => what,
+            Err(ErrorCode::RiskyBlocked | ErrorCode::RateLimited | ErrorCode::Tainted) => match self.engine.peek_detail() { Some(d) => format!("{what} ({d})"), None => what.to_string() },
+            _ => what.to_string(),
         };
         self.log(sid, "act", Some(app), Some(detail), code_of(&r));
+        self.log_shadow_hits(sid, shadow);
         self.log_shadow(sid);
         r
     }
@@ -849,6 +964,7 @@ impl<P: Platform> Hub<P> {
         self.session(sid)?;
         let mut m = self.engine.metrics_now();
         m.audit_chain_broken = self.audit.chain_break().is_some();
+        m.lane_waits = self.lanes.waits();
         Ok(m)
     }
 }

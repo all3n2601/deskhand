@@ -12,8 +12,9 @@ const MAX_DEPTH: usize = 12;
 
 pub struct MacPlatform;
 
-/// What the hub may use without its lock (R5.5). `MacPlatform` keeps no state, and every call here goes through the
-/// accessibility API, which may be used from any thread, so a read made through this runs beside any other call.
+/// What the hub may use without its lock (R5.5, F5). `MacPlatform` keeps no state, and every call here goes through the
+/// accessibility API or an event posted to a process, which may be used from any thread, so a read or an action made through
+/// this runs beside any other call.
 #[cfg(target_os = "macos")]
 struct MacLive;
 
@@ -31,6 +32,11 @@ impl deskhand_core::LiveSource for MacLive {
         // only "cannot complete" is a hang; any other answer (no such attribute, not implemented) is the engine's to judge
         if ax::attr_status(&root, "AXRole") == ax::CANNOT_COMPLETE { Err(ErrorCode::Unavailable) } else { Ok(()) }
     }
+
+    /// An action is the same stateless call `MacPlatform::act` makes: an accessibility write or an event posted to the app's own
+    /// process, so one app waiting on it (a hang) holds up no other app's call. The hub serialises actions on one app.
+    fn can_act(&self, _app: &str) -> bool { true }
+    fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { Platform::act(&MacPlatform, app, action) }
 }
 
 // ---- wave4/ocr: text read from a window picture with Vision ----
