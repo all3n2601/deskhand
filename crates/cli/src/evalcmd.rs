@@ -1,13 +1,132 @@
 //! `deskhand eval` and `deskhand replay` (R7.2).
-use crate::args::{Cli, Command};
+use crate::args::{Cli, Command, LeaderboardCmd};
 use crate::exec::engine_for;
 use deskhand_core::FakePlatform;
-use deskhand_eval::{render, run_suite, tasks};
+use deskhand_eval::llm::{ApiKey, LlmAgent, LlmConfig, DEFAULT_BASE_URL};
+use deskhand_eval::realapps::{run_real_apps, select_real_tasks};
+use deskhand_eval::results::{now_timestamp, records_from_suite, render_summary, ResultsFile, RunRecord, TaskRecord, RESULTS_SCHEMA};
+use deskhand_eval::{render, run_llm_suite, run_suite, tasks};
 use deskhand_rpc::Client;
 use deskhand_trace::{render_html_with_replay, replay_trace, ReplayOptions, Trace, ViewOptions, MAX_STEPS, MAX_TRACE_BYTES, REPORT_FORMAT, REPORT_VERSION};
 use std::path::Path;
 
+/// `deskhand leaderboard add|render` (R7.4).
+pub fn run_leaderboard(cli: &Cli, op: &LeaderboardCmd) -> Result<(), String> {
+    use deskhand_eval::leaderboard::{append_run, read_history, render_html, render_markdown};
+    let history = std::path::PathBuf::from(cli.evalopts.history.as_deref().unwrap_or("docs/leaderboard-history.jsonl"));
+    match op {
+        LeaderboardCmd::Add(file) => {
+            let size = std::fs::metadata(file).map_err(|e| format!("cannot read {file}: {e}"))?.len();
+            if size as usize > deskhand_eval::results::MAX_RESULTS_BYTES { return Err(format!("{file} is {size} bytes; a results file is read up to {}", deskhand_eval::results::MAX_RESULTS_BYTES)); }
+            let results = ResultsFile::from_json(&std::fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?)?;
+            // all or nothing: a repeat anywhere refuses the whole file before a line is written
+            let have = read_history(&history)?;
+            for r in &results.runs {
+                if have.iter().any(|h| h.run_id == r.run_id && h.agent == r.agent && h.model == r.model && h.suite == r.suite) {
+                    return Err(format!("run {} of {} is already in {}", r.run_id, r.label(), history.display()));
+                }
+            }
+            for r in &results.runs { append_run(&history, r)?; }
+            println!("added {} run{} to {}", results.runs.len(), if results.runs.len() == 1 { "" } else { "s" }, history.display());
+            Ok(())
+        }
+        LeaderboardCmd::Render => {
+            let runs = read_history(&history)?;
+            let md = std::path::PathBuf::from(cli.out.as_deref().unwrap_or("docs/leaderboard.md"));
+            std::fs::write(&md, render_markdown(&runs)).map_err(|e| format!("cannot write {}: {e}", md.display()))?;
+            println!("wrote {} ({} runs)", md.display(), runs.len());
+            if let Some(h) = &cli.html {
+                std::fs::write(h, render_html(&runs)).map_err(|e| format!("cannot write {h}: {e}"))?;
+                println!("wrote {h}");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Write `results.json` and `results.md` into `--out-dir`, and print the summary (or the JSON with `--json`).
+fn emit_results(cli: &Cli, runs: Vec<RunRecord>) -> Result<(), String> {
+    let file = ResultsFile::new(runs);
+    for r in &file.runs { r.validate()?; }
+    if let Some(dir) = &cli.evalopts.out_dir {
+        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {dir}: {e}"))?;
+        let d = Path::new(dir);
+        std::fs::write(d.join("results.json"), file.to_json()).map_err(|e| format!("cannot write results.json: {e}"))?;
+        std::fs::write(d.join("results.md"), render_summary(&file.runs)).map_err(|e| format!("cannot write results.md: {e}"))?;
+    }
+    if cli.json { print!("{}", file.to_json()); } else { print!("{}", render_summary(&file.runs)); }
+    Ok(())
+}
+
+fn run_id_of(cli: &Cli, stamp: &str) -> String {
+    cli.evalopts.run_id.clone().unwrap_or_else(|| stamp.chars().filter(|c| c.is_ascii_alphanumeric()).collect())
+}
+
+fn llm_config(cli: &Cli) -> LlmConfig {
+    let mut cfg = LlmConfig::new(cli.evalopts.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL));
+    if let Some(m) = &cli.evalopts.model { cfg.model = m.clone(); }
+    if let Some(n) = cli.evalopts.max_turns { cfg.max_turns = n.max(1); }
+    cfg
+}
+
+/// Every task failed before a model could answer: a bad key or address, not a score.
+fn all_errored(tasks: &[TaskRecord]) -> Result<(), String> {
+    if !tasks.is_empty() && tasks.iter().all(|t| t.error.is_some() && t.steps == 0) {
+        return Err(format!("no task got a model answer; the first error: {}", tasks[0].error.as_deref().unwrap_or("")));
+    }
+    Ok(())
+}
+
+fn run_llm(cli: &Cli) -> Result<(), String> {
+    let key = ApiKey::from_env()?;
+    let cfg = llm_config(cli);
+    deskhand_eval::llm::check_base_url(&cfg.base_url)?;
+    let all = tasks();
+    let chosen: Vec<_> = if cli.evalopts.tasks.is_empty() { all } else {
+        let mut v = vec![];
+        for id in &cli.evalopts.tasks {
+            v.push(all.iter().find(|t| &t.id == id).cloned().ok_or_else(|| format!("no task {id:?}; ids look like notes-append@normal (see `deskhand eval --json`)"))?);
+        }
+        v
+    };
+    eprintln!("eval --llm: {} task{} with {} at {} (this calls the API and costs money)", chosen.len(), if chosen.len() == 1 { "" } else { "s" }, cfg.model, cfg.base_url);
+    let model = cfg.model.clone();
+    let mut agent = LlmAgent::new(key, cfg);
+    let runs = run_llm_suite(&mut agent, &chosen);
+    let tasks_rec: Vec<TaskRecord> = runs.into_iter().map(|r| r.record).collect();
+    let stamp = now_timestamp();
+    let rec = RunRecord { schema: RESULTS_SCHEMA, run_id: run_id_of(cli, &stamp), timestamp: stamp, commit: cli.evalopts.commit.clone(), suite: "fake-desktop".into(), agent: "llm".into(), model: Some(model), tasks: tasks_rec };
+    let verdict = all_errored(&rec.tasks);
+    emit_results(cli, vec![rec])?;
+    verdict
+}
+
+fn run_real(cli: &Cli) -> Result<(), String> {
+    deskhand_eval::realapps::refuse_in_ci(|n| std::env::var(n).ok())?;
+    if !cli.remote() {
+        return Err("--real-apps drives a real desktop through a daemon, which holds the policy and the stop key: start `deskhand daemon` and pass --daemon (or --socket <path>)".into());
+    }
+    let chosen = select_real_tasks(&cli.evalopts.tasks, cli.evalopts.allow_foreground)?;
+    let key = ApiKey::from_env()?;
+    let cfg = llm_config(cli);
+    deskhand_eval::llm::check_base_url(&cfg.base_url)?;
+    let path = crate::socket_path(cli);
+    let mut client = Client::connect_named(&path, "eval").map_err(|c| deskhand_rpc::unreachable_message(c, &path))?;
+    eprintln!("eval --real-apps: {} task{} ({}) with {} through the daemon at {}. They act on this machine's real apps; press Escape twice to stop. This calls the API and costs money.",
+        chosen.len(), if chosen.len() == 1 { "" } else { "s" }, chosen.iter().map(|t| t.id).collect::<Vec<_>>().join(", "), cfg.model, path.display());
+    let model = cfg.model.clone();
+    let mut agent = LlmAgent::new(key, cfg);
+    let tasks_rec = run_real_apps(&mut client, &mut agent, &chosen, cli.evalopts.allow_foreground);
+    let stamp = now_timestamp();
+    let rec = RunRecord { schema: RESULTS_SCHEMA, run_id: run_id_of(cli, &stamp), timestamp: stamp, commit: cli.evalopts.commit.clone(), suite: "real-apps".into(), agent: "llm".into(), model: Some(model), tasks: tasks_rec };
+    let verdict = all_errored(&rec.tasks);
+    emit_results(cli, vec![rec])?;
+    verdict
+}
+
 pub fn run_eval(cli: &Cli) -> Result<(), String> {
+    if cli.evalopts.real_apps { return run_real(cli); }
+    if cli.evalopts.llm { return run_llm(cli); }
     let report = run_suite();
     if let Some(dir) = &cli.traces {
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {dir}: {e}"))?;
@@ -22,6 +141,16 @@ pub fn run_eval(cli: &Cli) -> Result<(), String> {
                 t.write_private(&Path::new(dir).join(format!("{}.{}.jsonl", r.agent, r.task))).map_err(|e| format!("cannot write trace: {e}"))?;
             }
         }
+    }
+    if cli.evalopts.out_dir.is_some() {
+        // the same runs as results files, for the leaderboard: one record per agent
+        let stamp = now_timestamp();
+        let recs = records_from_suite(&report, &run_id_of(cli, &stamp), &stamp, cli.evalopts.commit.as_deref());
+        let file = ResultsFile::new(recs);
+        let dir = Path::new(cli.evalopts.out_dir.as_deref().unwrap_or("."));
+        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        std::fs::write(dir.join("results.json"), file.to_json()).map_err(|e| format!("cannot write results.json: {e}"))?;
+        std::fs::write(dir.join("results.md"), render_summary(&file.runs)).map_err(|e| format!("cannot write results.md: {e}"))?;
     }
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
