@@ -49,6 +49,7 @@ suite!(
     apps_diagnostics_and_metrics,
     a_late_front_steal_is_seen_and_handled_by_the_focus_watch,
     window_management, // wave3/windows
+    ocr,
     window_raise_follows_the_foreground_rule,
 );
 

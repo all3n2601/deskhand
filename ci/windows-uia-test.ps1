@@ -213,6 +213,24 @@ try {
     } finally {
         if ($thief -and -not $thief.HasExited) { Stop-Process -Id $thief.Id -Force -ErrorAction SilentlyContinue }
     }
+
+    # R2.6: Windows.Media.Ocr. First on a picture the test draws (known text, no window), then on the fixture's own window
+    # through PrintWindow, the way `ocr` reads it. Both need an OCR language; if the runner has none, try to add English once.
+    Write-Host "=== ocr"
+    function Run-Ocr {
+        $env:DH_OCR_APP = $app
+        $env:DESKHAND_OCR_TRACE = "1"
+        $o = cargo test -p deskhand-platform-windows --locked --lib --test ocr_live -- --ignored --nocapture windows_ocr_reads a_real_window_is_pictured 2>&1 | Out-String
+        return @{ Out = $o; Rc = $LASTEXITCODE }
+    }
+    $r = Run-Ocr
+    if ($r.Rc -ne 0 -and $r.Out -match "no OCR language") {
+        Write-Host "=== no OCR language on this runner: adding English"
+        try { Add-WindowsCapability -Online -Name "Language.OCR~~~en-US~~~~0.0.1.0" | Out-String | Write-Host } catch { Write-Host "Add-WindowsCapability failed: $_" }
+        $r = Run-Ocr
+    }
+    Write-Host $r.Out
+    Check "Windows.Media.Ocr reads a drawn picture and the fixture's real window" ($r.Rc -eq 0)
 } finally {
     if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
 }

@@ -496,3 +496,40 @@ fn the_pixel_fallback_does_not_change_what_a_normal_tree_read_costs() {
     assert_eq!((r.screen.runs(), r.e.metrics.pixel_reads), (0, 0));
     assert_eq!(r.reads.get(), 1, "one read of the app, as before");
 }
+
+/// A provider that always fails and says why (what a backend does when its recogniser is not installed).
+struct Explains(Mutex<Option<String>>);
+
+impl PixelProvider for Explains {
+    fn read(&self, _: &str) -> Result<Vec<Node>, ErrorCode> { Err(ErrorCode::Unavailable) }
+    fn read_region(&self, _: &str) -> Result<PixelRead, ErrorCode> { Err(ErrorCode::Unavailable) }
+    fn failure_detail(&self) -> Option<String> { self.0.lock().unwrap().take() }
+}
+
+#[test]
+fn a_providers_reason_is_the_detail_of_a_refused_ocr_read_and_is_not_kept_for_the_next_call() {
+    let hint = "tesseract is not installed: sudo apt install tesseract-ocr";
+    let mut e = Engine::new(FakePlatform::with_tree("Game", empty()), Policy::deny(vec![])).with_pixels(Box::new(Explains(Mutex::new(Some(hint.into())))));
+    assert_eq!(e.capability(&Capability::Ocr { app: "Game".into() }).unwrap_err(), ErrorCode::Unavailable);
+    assert_eq!(e.peek_detail(), Some(hint));
+    assert_eq!(e.metrics.pixel_reads, 0, "a read that failed is not counted as one that served");
+}
+
+#[test]
+fn a_providers_reason_is_in_the_note_of_an_empty_tree_that_could_not_be_read_from_pixels() {
+    let hint = "tesseract is not installed: sudo apt install tesseract-ocr";
+    let mut e = Engine::new(FakePlatform::with_tree("Game", empty()), Policy::deny(vec![])).with_pixels(Box::new(Explains(Mutex::new(Some(hint.into())))));
+    let t = e.tree("Game").unwrap();
+    let note = t.note.as_deref().unwrap_or_default();
+    assert!(note.contains("reading the pixels failed: unavailable") && note.contains(hint), "{note}");
+    assert!(t.children.is_empty(), "an empty tree stays empty, with the reason, and is not an error");
+}
+
+#[test]
+fn a_provider_with_nothing_more_to_say_gives_the_plain_note() {
+    let screen = Screen::default();
+    *screen.fail.lock().unwrap() = Some(ErrorCode::Timeout);
+    let mut e = Engine::new(FakePlatform::with_tree("Game", empty()), Policy::deny(vec![])).with_pixels(Box::new(screen));
+    let t = e.tree("Game").unwrap();
+    assert_eq!(t.note.as_deref(), Some("no accessibility tree, and reading the pixels failed: timeout"));
+}

@@ -3,7 +3,7 @@
 One set of scenarios, written once over `Api`, run against every backend (roadmap R5.1). It answers "does this backend behave like the others, and where it does not, is that written down?". No real app is touched: the backends run over in-memory trees.
 
 ```
-cargo test -p deskhand-conformance                       # 22 scenarios x 4 backends, one test each
+cargo test -p deskhand-conformance                       # 23 scenarios x 4 backends, one test each
 cargo test -p deskhand-conformance results_table -- --nocapture   # the table below, generated
 ```
 
@@ -13,9 +13,9 @@ cargo test -p deskhand-conformance results_table -- --nocapture   # the table be
 |---|---|
 | `Scenario` | a function `fn(&dyn Backend) -> Result<(), String>`; the list is `scenarios::ALL` |
 | `Backend` | a name, a `Caps`, and `subject(Opts)`: a fresh engine over that backend's version of the fixture app |
-| `Subject` | `Api` plus three things the *app* or the person does: `shift_ui()` (a banner appears first in the window, so ids move), `open_dialog()` and `put_in_background()` (another app comes to the front) |
+| `Subject` | `Api` plus what the *app* or the person does: `shift_ui()` (a banner appears first in the window, so ids move), `open_dialog()`, `put_in_background()` (another app comes to the front) and `show_on_screen(texts)` (what the OCR engine will find in the window), and `detail()` (what the last refusal said beyond its code) |
 | `Caps` | what the backend supports. A scenario asserts the feature works when it is claimed and is refused with `unsupported` when it is not; **nothing is skipped** |
-| `Opts` | policy, self-heal on or off, and `lossy_writes` (the app ignores writes, so a read-back cannot match) |
+| `Opts` | policy, self-heal on or off, `lossy_writes` (the app ignores writes, so a read-back cannot match), `restore_focus` and `ocr_engine_missing` (no `tesseract`, no OCR language) |
 
 Scenarios find elements by role and title, never by id, because ids are positions and fixtures differ. Every scenario is also a test of its own (`tests/conformance.rs` generates one per backend), so a failure names both.
 
@@ -48,13 +48,15 @@ Every rig builds the same app, `Fixture`, in its own terms: a window `Main` hold
 | `window_raise_needs_front` | no | n/a (unsupported) | yes | yes | a `raise` puts the window above other apps' windows (`SetWindowPos` without activation on Windows, `_NET_RESTACK_WINDOW` on X11), so it follows the foreground rule like a key chord: `foreground_required` with nothing written, in the plan and in `act`, while the app is in the background; under `--foreground allow\|ask` the engine brings it forward for that one action. macOS and the fake raise inside the app and need no front. No other window operation needs the front |
 | `focus_watch` | **unsupported** | **unsupported** | yes | yes | an app that comes to the front after an action returned is counted as a late steal and named in the next result; with restore on and the person idle the front is handed back, and a change of front the person made is neither counted nor undone (R5.2). Windows reads the foreground window and hands back with `SetForegroundWindow`; Linux X11 reads `_NET_ACTIVE_WINDOW`; Wayland has no focus watch, on purpose; macOS has one of its own (not in this suite: it touches no real app) and the fake only replays scripted events. The rigs stage the late steal with a thread that changes the mock's front, so the model and the real monitor thread run; the OS calls under them are exercised by the CI jobs, not here |
 
+| `ocr` | **unsupported** | **unsupported** | **unsupported** | yes | `ocr` lists the texts of the window as `AXPixelText` with boxes in screen points, in reading order, duplicates merged, texts below 0.3 confidence dropped, under ids (`o0`...) that `press` refuses. **Windows**: `yes` over a mock that hands canned boxes (the real call is `Windows.Media.Ocr` over a `PrintWindow` picture, see below). **Linux**: the recogniser (`tesseract`) is in place and reports `unavailable` with the install command when it is missing, but Linux has no picture of a window yet (no screenshots, R2.5), so with it installed `ocr` is `unsupported` and says why; the suite asserts both. **Fake**: no recogniser, `unsupported`. macOS has its own (Vision, not in this suite: it touches no real app) |
+
 These are what the *model* does over its mock. The Linux model has two rigs because what it can do depends on the session; what the real `xdotool`, `gtk-launch`, `SendInput`, UI Automation and AT-SPI calls do is not exercised by the suite (nor by CI: the CLI has no `type`, `key` or `perform` command to drive them), so those wire calls are marked "NOT verified outside CI" in `bus.rs` and the safety rules around them are unit-tested in `crates/platform-windows/src/act.rs` and `crates/platform-linux/src/act.rs`. Window management (R3.6) is the one exception on Linux X11: `crates/platform-linux/tests/window_live.rs` (run by the `linux-atspi` job under Xvfb and openbox) lists, moves, resizes, minimizes and closes a real GTK window through the real EWMH requests, and prints what openbox does with restore, full screen and raise. The Windows wire calls (`WindowPattern`, `TransformPattern`, `SetWindowPos`) have no live check at all: they compile for `x86_64-pc-windows-gnu` and nothing more.
 
 The generated table in the test output is the source of truth; this one is kept by hand, so when a backend gains a feature, flip its `Caps` and the matching row here in the same PR.
 
 ## Scenarios
 
-`read_tree_has_a_root_app_node`, `ids_resolve_to_what_was_read`, `press_a_button`, `press_toggles_a_checkbox`, `append_text`, `set_value`, `input_beyond_the_tree`, `keys_are_safe_to_send`, `launch_and_activate`, `writes_that_do_not_stick_fail_verification`, `secure_fields_are_never_read_or_written`, `stale_ids_self_heal`, `policy_deny_blocks_reads_and_actions`, `compact_view_hides_closed_menus`, `dialog_scoping`, `bounds_and_offscreen_pruning`, `find_works_over_the_tree`, `errors_use_the_documented_codes`, `apps_diagnostics_and_metrics`, `a_late_front_steal_is_seen_and_handled_by_the_focus_watch`, `window_management`, `window_raise_follows_the_foreground_rule`. Each one's `claim` string (in `scenarios::ALL`) says what it protects.
+`read_tree_has_a_root_app_node`, `ids_resolve_to_what_was_read`, `press_a_button`, `press_toggles_a_checkbox`, `append_text`, `set_value`, `input_beyond_the_tree`, `keys_are_safe_to_send`, `launch_and_activate`, `writes_that_do_not_stick_fail_verification`, `secure_fields_are_never_read_or_written`, `stale_ids_self_heal`, `policy_deny_blocks_reads_and_actions`, `compact_view_hides_closed_menus`, `dialog_scoping`, `bounds_and_offscreen_pruning`, `find_works_over_the_tree`, `errors_use_the_documented_codes`, `apps_diagnostics_and_metrics`, `a_late_front_steal_is_seen_and_handled_by_the_focus_watch`, `window_management`, `window_raise_follows_the_foreground_rule`, `ocr`. Each one's `claim` string (in `scenarios::ALL`) says what it protects.
 
 ## Adding a backend
 
@@ -65,6 +67,17 @@ The generated table in the test output is the source of truth; this one is kept 
 5. Update the capability table above.
 
 A real-app rig (macOS, or a Linux and a Windows run against the CI fixtures) is a `Backend` whose `subject()` drives the real engine over the fixture app in `ci/`; those are run by the `linux-atspi` and `windows-uia` jobs, not by `cargo test`, and are tracked under R5.1 and R2.10.
+
+### OCR on Windows and Linux (R2.6): what is verified where
+
+| piece | verified by |
+|---|---|
+| the shared glue (`deskhand_core::ocr::shot`: pixel boxes to screen points, one read at a time, time limit, the recogniser checked before a picture is taken, the reason a read failed) | unit tests on every machine |
+| tesseract's TSV parsed into texts; how the program is found (`PATH`, absolute directories only) and run (argument list, picture on standard input, killed after 15 s, answer capped at 4 MiB) | unit tests with stand-in programs, on Linux and macOS |
+| the real `tesseract` reading a generated picture of known text | `cargo test -p deskhand-platform-linux -- --ignored tesseract_reads`: run by the `linux-atspi` job after it installs tesseract, and by hand on a machine that has it |
+| the real `Windows.Media.Ocr` reading the same picture | `cargo test -p deskhand-platform-windows -- --ignored windows_ocr_reads`: run by the `windows-uia` job |
+| `PrintWindow` of a real window, end to end through `deskhand ocr` | the `windows-uia` job, on its WinForms fixture |
+| a picture of a window on Linux | **not built** (no screenshots yet): `ocr` is `unsupported` there |
 
 ## What the suite found
 
