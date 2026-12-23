@@ -18,7 +18,7 @@ deskhand browser bridge connects your browser to a local deskhand daemon running
 It does nothing on its own and makes no outbound network requests. It communicates exclusively over Chrome Native Messaging with the locally installed `deskhand-browser-host` binary.
 
 What it does:
-- Lets a local deskhand daemon inspect accessible page elements, visible text, form metadata, and same-origin iframes on sites you explicitly allow (`--allow-sites`).
+- Lets a local deskhand daemon inspect accessible page elements, visible text, form metadata, and same-origin iframes on sites you explicitly allow (`--allow-sites`). A frame of another site inside an allowed page is read and filled only if that site is allowed too (and passwords and card fields are never read); nothing else acts inside it.
 - Performs verified form fills, option selection, clicks, scrolling, and synthetic hover/key actions inside daemon-owned or selected tabs.
 - Captures visible-tab screenshots on allowed sites when requested.
 - Prompts you in an isolated extension popup (`prompt.html`) whenever a credential or sensitive field needs human entry—what you type goes straight into the page and is never sent to the daemon or AI client.

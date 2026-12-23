@@ -115,7 +115,14 @@ function makeBrowser(opts = {}) {
       remove: async (id) => { log.windowsRemoved.push(id); },
       onRemoved: { addListener: (f) => b.windowGone.push(f) },
     },
-    scripting: { executeScript: async ({ func, args }) => { if (!func) return []; if (!b.pageAnswer) throw new Error("not scriptable in this fake"); const r = await b.pageAnswer(args[0]); return [{ result: r }]; } },
+    scripting: { executeScript: async ({ target, func, args }) => {
+      if (!func) return [];
+      (b.scripted ??= []).push(target);
+      if (target?.allFrames && b.probeResults) return b.probeResults; // the probe of every frame of a tab (R6.2)
+      if (!b.pageAnswer) throw new Error("not scriptable in this fake");
+      const r = await b.pageAnswer(args[0]);
+      return [{ result: r, frameId: target?.frameIds?.[0] ?? 0 }];
+    } },
   });
   b.realTimeout = setTimeout;
   b.runtimeListeners = []; b.tabGone = []; b.tabUpdated = updated; b.windowGone = []; b.switchOn = false; b.storageListeners = []; b.attached = new Set(); b.dbgLog = []; b.eventListeners = []; b.detachListeners = []; b.attachFails = false;
@@ -338,6 +345,36 @@ async function ask(b, msg) {
     b.pageAnswer = async (cmd) => ({ ok: { asked: cmd.cmd } });
     const f = await ask(b, { cmd: "frames", tab: t, expect_url: "https://d.test/" });
     check("frames is a page command: it reaches the page agent", f.ok?.asked === "frames", JSON.stringify(f));
+    b.pageAnswer = was;
+  }
+
+  // R6.2: frames of another origin. Only direct children are listed, with the frame's own address; a command for a frame is one of
+  // four, goes to that frame id only, and is marked third-party; every other command is refused before anything is injected.
+  {
+    const was = b.pageAnswer;
+    b.probeResults = [
+      { frameId: 0, result: null },
+      { frameId: 7, result: { child: true, index: 1, url: "https://w.test/pay", origin: "https://w.test" } },
+      { frameId: 8, result: { child: false } },
+      { frameId: 9, result: { child: true, index: 2, url: "https://x.test/", origin: "null" } },
+      { frameId: -1, result: { child: true, index: 0, url: "https://bad.test/", origin: "https://bad.test" } },
+      { frameId: 10, result: { child: true, index: -1, url: "https://bad.test/", origin: "https://bad.test" } },
+    ];
+    const x = await ask(b, { cmd: "xframes", tab: t, expect_url: "https://d.test/" });
+    check("xframes lists direct child frames with their own address, and nothing from inside them", JSON.stringify(x.ok?.frames) === JSON.stringify([{ frame: 7, index: 1, url: "https://w.test/pay", origin: "https://w.test" }, { frame: 9, index: 2, url: "https://x.test/", origin: "null" }]), JSON.stringify(x));
+    check("xframes for a page the daemon did not judge is refused", (await ask(b, { cmd: "xframes", tab: t, expect_url: "https://other.test/" })).err === "not_found");
+    b.scripted = [];
+    b.pageAnswer = async (cmd) => ({ ok: { got: cmd.cmd, third_party: cmd.third_party, frame_arg: cmd.frame } });
+    const g = await ask(b, { cmd: "form", tab: t, frame: 7, expect_url: "https://w.test/pay" });
+    check("a form read of a frame runs in that frame only and is marked third-party", g.ok?.got === "form" && g.ok.third_party === true && b.scripted.length === 1 && JSON.stringify(b.scripted[0].frameIds) === "[7]" && !b.scripted[0].allFrames, JSON.stringify(g) + JSON.stringify(b.scripted));
+    b.scripted = [];
+    for (const cmd of ["click", "append", "key", "trusted_key", "hover", "upload", "credentials", "dropdown", "screenshot", "navigate", "perform", "scroll", "watch"]) {
+      const r = await ask(b, { cmd, tab: t, frame: 7, expect_url: "https://w.test/pay" });
+      check(`${cmd} is never sent into a frame of another origin`, r.err === "unsupported", JSON.stringify(r));
+    }
+    check("a frame command without an address the daemon judged, or with a bad frame id, is refused", (await ask(b, { cmd: "snapshot", tab: t, frame: 7 })).err === "unsupported" && (await ask(b, { cmd: "snapshot", tab: t, frame: 0, expect_url: "https://w.test/pay" })).err === "unsupported" && (await ask(b, { cmd: "snapshot", tab: t, frame: "7", expect_url: "https://w.test/pay" })).err === "unsupported" && (await ask(b, { cmd: "snapshot", tab: t, frame: -3, expect_url: "https://w.test/pay" })).err === "unsupported");
+    check("and none of those reached a page", b.scripted.length === 0, JSON.stringify(b.scripted));
+    b.probeResults = undefined;
     b.pageAnswer = was;
   }
 

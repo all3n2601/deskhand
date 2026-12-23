@@ -20,6 +20,7 @@ mod forms;
 mod pageclock;
 mod pagetext;
 mod platform;
+mod xframes;
 pub mod site;
 pub mod upload;
 

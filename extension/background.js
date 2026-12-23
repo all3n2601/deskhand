@@ -174,16 +174,62 @@ async function listTabs() {
 }
 
 // Run a command in a tab's page agent, injecting it first if needed. Pages the browser
-// forbids scripting (chrome://, the web store, PDF viewer) answer "unsupported".
-async function inPage(tabId, cmd) {
+// forbids scripting (chrome://, the web store, PDF viewer) answer "unsupported". With `frameId` the command runs in
+// that one frame of the tab (R6.2: a frame of another origin), never in the tab's own document.
+async function inPage(tabId, cmd, frameId) {
+  const target = frameId === undefined ? { tabId } : { tabId, frameIds: [frameId] };
   try {
-    await api.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
+    await api.scripting.executeScript({ target, files: ["content.js"] });
     const [res] = await api.scripting.executeScript({
-      target: { tabId },
+      target,
       func: (c) => globalThis.__deskhand.run(c),
       args: [cmd],
     });
     return res?.result ?? { err: "unavailable" };
+  } catch (_) {
+    return { err: "unsupported" };
+  }
+}
+
+// ---- R6.2: frames of another origin ------------------------------------------------------------------------------
+// The page agent of the tab's own document cannot enter a frame of another origin (the browser gives it no document for one).
+// The extension can: its script is injected into that one frame, by id. What this file does about it is small on purpose, and
+// decides nothing:
+//  - `xframes` says which direct child frames the tab has, each with the address it shows right now (the frame's own
+//    `location.href`) and where it sits among the page's frames. Only that: nothing of a frame's content is read, and no
+//    frame is entered. The daemon holds the site policy: it judges every address, and asks for the frames it allows.
+//  - a command for a frame (`frame`, the id this file gave out, and `expect_url`, the address the daemon judged) is run in that
+//    frame only if it is one of four reads and writes (`snapshot`, `text`, `form`, `set`: a click, a key, a hover, a file, a
+//    credential are never sent into a frame of another origin), and the page agent there refuses it unless the frame still shows
+//    exactly that address, has an origin of its own (not a sandboxed or opaque one), and is not the tab's own document.
+// No permission is added: `scripting` and `<all_urls>` already reach every frame of a tab (see docs/extension-permissions.md).
+const FRAME_CMDS = new Set(["snapshot", "text", "form", "set"]);
+const MAX_PROBED = 50;
+// Runs inside each frame (it is serialised: no closure may be used). A direct child of the tab's document says where it sits among
+// the document's frames, by looking itself up in `window.parent.frames`, which a parent of any origin lets be read.
+function probeFrame() {
+  try {
+    if (window === window.top) return null;
+    if (window.parent !== window.top) return { child: false };
+    let index = -1;
+    for (let i = 0; i < window.parent.length; i++) if (window.parent[i] === window) { index = i; break; }
+    return { child: true, index, url: String(location.href), origin: String(window.origin) };
+  } catch (_) { return null; }
+}
+async function xframes(msg) {
+  const tab = await api.tabs.get(msg.tab);
+  // the page the daemon judged is the page whose frames are listed
+  if (typeof msg.expect_url !== "string" || (tab.url ?? tab.pendingUrl) !== msg.expect_url) return { err: "not_found" };
+  try {
+    const res = await api.scripting.executeScript({ target: { tabId: msg.tab, allFrames: true }, func: probeFrame });
+    const frames = [];
+    for (const r of res ?? []) {
+      const v = r?.result;
+      if (!v?.child || !Number.isInteger(r.frameId) || r.frameId <= 0 || !Number.isInteger(v.index) || v.index < 0) continue;
+      if (frames.length >= MAX_PROBED) break;
+      frames.push({ frame: r.frameId, index: v.index, url: v.url, origin: v.origin });
+    }
+    return { ok: { frames } };
   } catch (_) {
     return { err: "unsupported" };
   }
@@ -1122,6 +1168,17 @@ async function onCommand(msg, from = port) {
   const reply = replyOn(from);
   try {
     if (cmd === "tabs") return reply(id, { ok: await listTabs() });
+    // a command for a frame of another origin (R6.2), whatever it is, never goes anywhere but through here: four commands, and the
+    // page agent in the frame checks the rest
+    if (msg.frame !== undefined) {
+      if (!FRAME_CMDS.has(cmd) || !Number.isInteger(msg.frame) || msg.frame <= 0 || typeof msg.expect_url !== "string") return reply(id, { err: "unsupported" });
+      const r = await unlessDialog(msg.tab, () => inPage(msg.tab, { ...msg, third_party: true }, msg.frame));
+      return reply(id, r.err ? { err: r.err } : { ok: r.ok });
+    }
+    if (cmd === "xframes") {
+      const r = await unlessDialog(msg.tab, () => xframes(msg));
+      return reply(id, r.err ? { err: r.err } : { ok: r.ok });
+    }
     if (cmd === "watch") {
       watching = msg.on === true;
       const active = (await listTabs()).find((t) => t.active);

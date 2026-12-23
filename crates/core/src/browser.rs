@@ -289,6 +289,10 @@ pub struct FrameInfo {
     /// Detected CAPTCHA or bot-wall associated with this frame, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub challenge: Option<ChallengeInfo>,
+    /// The frame is of another origin than the page and is entered anyway (R6.2): what is read from it is that site's content,
+    /// not the page's, and is shown marked as a third party's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub third_party: bool,
 }
 
 /// Which kind of CAPTCHA or bot-wall was detected on a page.
@@ -459,6 +463,10 @@ pub struct FormField {
     /// Why a fill cannot write it, if it cannot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsupported: Option<String>,
+    /// The origin of the frame this field is in, when that frame is of another origin than the page (R6.2): everything in the
+    /// field (its name, value and options) is that site's, not the page's. `None` for the page itself and its same-origin frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub third_party: Option<String>,
 }
 
 fn yes() -> bool { true }
