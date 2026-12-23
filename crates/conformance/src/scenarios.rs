@@ -25,6 +25,7 @@ pub const ALL: &[Scenario] = &[
     Scenario { name: "find_works_over_the_tree", claim: "title, value and role searches find the elements, with their place", run: find_works_over_the_tree },
     Scenario { name: "errors_use_the_documented_codes", claim: "unknown app, unknown id and malformed id are not_found / invalid_input, never a success or another code", run: errors_use_the_documented_codes },
     Scenario { name: "apps_diagnostics_and_metrics", claim: "the app is listed by a name a read accepts; doctor answers; the counters count what happened", run: apps_diagnostics_and_metrics },
+    Scenario { name: "a_late_front_steal_is_seen_and_handled_by_the_focus_watch", claim: "an app that comes to the front after the action returned is counted as a late steal and named in the next result; with restore on and the person idle the front is handed back, and a change of front the person made is neither counted nor undone, where the backend watches the front; nothing is watched elsewhere", run: a_late_front_steal_is_seen_and_handled_by_the_focus_watch },
     Scenario { name: "window_management", claim: "windows are listed and moved, resized and closed with a read-back where claimed, an unknown window is not_found and a bad size invalid_input; unsupported (and nothing changed) elsewhere", run: window_management },
 ];
 
@@ -444,5 +445,47 @@ pub fn window_management(b: &dyn Backend) -> Check {
     ensure!(o.verified, "a close is read back: {o:?}");
     let Ok(CapResult::Windows { windows: left }) = s.capability(&Capability::Windows { app: APP.into() }) else { return Err("list_windows after a close".into()) };
     ensure!(left.is_empty(), "the closed window is gone: {left:?}");
+    Ok(())
+}
+
+/// R5.2: the fixture starts in the background; after the action has returned it comes to the front by itself. A backend
+/// with a focus watch counts that as a late steal, says so in the next result, hands the front back (restore on) and, if
+/// the person touched the input at that moment, leaves everything alone and counts nothing.
+pub fn a_late_front_steal_is_seen_and_handled_by_the_focus_watch(b: &dyn Backend) -> Check {
+    let caps = b.caps();
+    type Staged = Option<(Box<dyn Subject>, deskhand_core::Outcome)>;
+    let run = |by_person: bool| -> Result<Staged, String> {
+        let mut s = b.subject(Opts { restore_focus: true, ..Opts::default() });
+        let t = s.tree(APP).must("read")?;
+        let save = id_of(&t, "AXButton", "Save")?;
+        s.put_in_background();
+        let was = s.front();
+        if !s.app_takes_the_front_later(300, by_person) { return Ok(None); }
+        ensure!(was.is_some(), "the fixture's own front is readable before the action");
+        s.act(APP, &click(&save)).must("a press while the app is in the background")?;
+        // the steal happens ~300 ms in, while the watch's window is open; give the watch and its hand-back time to finish
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        // the next call collects what the watch saw
+        let o = s.act(APP, &click(&save)).must("the next press")?;
+        Ok(Some((s, o)))
+    };
+    let Some((mut s, o)) = run(false)? else {
+        ensure!(!caps.focus_watch, "the backend claims a focus watch but the rig could not stage a late steal");
+        return Ok(());
+    };
+    ensure!(caps.focus_watch, "this backend says it has no focus watch, yet it saw a late steal: {o:?}");
+    let m = s.metrics().must("metrics")?;
+    ensure_eq!(m.focus_steals, 1, "one late steal is counted once ({m:?})");
+    ensure_eq!(m.late_focus_steals, 1, "it came after the action returned ({m:?})");
+    ensure_eq!((m.focus_restored, m.focus_restore_failures), (1, 0), "the front was handed back and that worked ({m:?})");
+    ensure!(o.summary.contains("came to the front") && o.summary.contains("handed back"), "the next result says what happened: {:?}", o.summary);
+    ensure!(s.front().as_deref() != Some(APP), "the person's app is in front again, not the fixture: {:?}", s.front());
+    // the person touched the keyboard at that moment: their change of front stands, and nothing is counted against the action
+    let (mut s, o) = run(true)?.ok_or("a rig that staged the first steal stages this one")?;
+    let m = s.metrics().must("metrics")?;
+    ensure_eq!((m.focus_steals, m.focus_restored, m.focus_restore_failures), (0, 0, 0), "a change the person made is not a steal and is not undone ({m:?})");
+    ensure!(!o.summary.contains("came to the front"), "and the result does not blame the action: {:?}", o.summary);
+    let front = s.front();
+    ensure_eq!(front.as_deref(), Some(APP), "the front stays where the person put it");
     Ok(())
 }

@@ -130,5 +130,19 @@ kill $D 2>/dev/null || true
 check "the daemon wrote an audit log"          sh -c "grep -q act.request '$AUDIT'"
 check "and it never recorded the text"         sh -c "! grep -q 'line one' '$AUDIT'"
 
+# R5.2: the focus watch on real windows under a real window manager. First what doctor says, then the X11 calls against the
+# server (_NET_ACTIVE_WINDOW read, idle counter), then a second app and a staged steal. The staged steal prints SKIPPED, with
+# why, if the window manager will not let it be staged; read the log for which case this run was in.
+echo "=== focus watch"
+$DH doctor 2>&1 | grep -i "focus watch" || true
+check "doctor says what the focus watch can do" sh -c "$DH doctor 2>&1 | grep -q 'focus watch: X11'"
+check_rc() { if [ "$2" = 0 ]; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
+cargo test -p deskhand-platform-linux --locked --test x11_live -- --ignored --nocapture --test-threads=1
+rc=$?
+check_rc "the X11 calls work against the real server" $rc
+DH_TARGET=$APP cargo test -p deskhand-platform-linux --locked --test focus_live -- --ignored --nocapture --test-threads=1
+rc=$?
+check_rc "the focus watch's statements match the real front" $rc
+
 if [ "$fail" = 0 ]; then echo "ALL LINUX CHECKS PASSED"; else echo "SOME LINUX CHECKS FAILED"; fi
 exit $fail

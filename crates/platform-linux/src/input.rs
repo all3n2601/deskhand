@@ -197,6 +197,19 @@ pub fn parse_xprintidle(out: &str) -> Option<f64> {
     Some(ms as f64 / 1000.0)
 }
 
+/// The person's idle time from the X server's idle counter (`ms_since_user_input`), when the last input event may
+/// have been one this process sent itself (`xdotool key` goes through XTEST, which the server counts as input like any other).
+/// `since_own_ms` is how long ago this process last sent input. If the last event on the server is that one (within
+/// `slack`), nobody has used the keyboard or mouse since it and what the counter says is ours: `None`, cannot tell. A
+/// later event is the person's.
+pub fn human_idle_ms(idle_ms: u64, since_own_ms: Option<u64>) -> Option<u64> {
+    const SLACK_MS: u64 = 50;
+    match since_own_ms {
+        Some(own) if idle_ms + SLACK_MS >= own => None,
+        _ => Some(idle_ms),
+    }
+}
+
 /// `old` with `ins` inserted at character offset `at` (AT-SPI counts Unicode characters, not UTF-16 units).
 pub fn splice_chars(old: &str, at: usize, ins: &str) -> Option<String> {
     let split = if at == old.chars().count() { old.len() } else { old.char_indices().nth(at)?.0 };
@@ -223,6 +236,16 @@ mod tests {
     use deskhand_core::parse_chord;
 
     fn spec(s: &str) -> Result<String, ErrorCode> { x11_chord(&parse_chord(s).unwrap()) }
+
+    #[test]
+    fn input_we_sent_is_not_the_persons_idle_time() {
+        assert_eq!(human_idle_ms(4_000, None), Some(4_000), "we never sent input: the counter is the person's");
+        assert_eq!(human_idle_ms(4_000, Some(60_000)), Some(4_000), "our last input was a minute ago and the last event is newer than that: theirs");
+        assert_eq!(human_idle_ms(1_000, Some(1_010)), None, "the last event on the server is the one we sent");
+        assert_eq!(human_idle_ms(980, Some(1_000)), None, "within the slack");
+        assert_eq!(human_idle_ms(100, Some(1_000)), Some(100), "something happened after ours: that is the person");
+        assert_eq!(human_idle_ms(0, Some(0)), None);
+    }
 
     #[test]
     fn the_session_is_wayland_if_there_is_any_sign_of_it() {

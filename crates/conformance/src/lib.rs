@@ -58,11 +58,15 @@ pub struct Caps {
     /// `list_windows` and `manage_window`: an app's windows can be listed and changed, each change read back.
     pub window_management: bool,
     // ---- end wave3/windows ----
+    /// The backend watches the front while an action runs and for a moment after, so an app that comes forward late is
+    /// reported (and counted) as a steal, handed back when the person has not touched the input, and left alone when they
+    /// have (R5.2). Where false, nothing is watched and a late steal is not seen.
+    pub focus_watch: bool,
 }
 
 impl Caps {
     /// The capabilities as `(name, supported)` rows, for the table.
-    pub fn rows(&self) -> [(&'static str, bool); 17] {
+    pub fn rows(&self) -> [(&'static str, bool); 18] {
         [
             ("checkbox_state", self.checkbox_state),
             ("press_verified", self.press_verified),
@@ -81,6 +85,7 @@ impl Caps {
             ("offscreen_pruning", self.offscreen_pruning),
             ("dialog_scoping", self.dialog_scoping),
             ("window_management", self.window_management), // wave3/windows
+            ("focus_watch", self.focus_watch),
         ]
     }
 }
@@ -92,10 +97,12 @@ pub struct Opts {
     pub self_heal: bool,
     /// Make every write silently do nothing, so a read-back cannot match.
     pub lossy_writes: bool,
+    /// Hand the front back after a steal (`--restore-focus`).
+    pub restore_focus: bool,
 }
 
 impl Default for Opts {
-    fn default() -> Self { Self { policy: Policy::deny(vec![]), self_heal: false, lossy_writes: false } }
+    fn default() -> Self { Self { policy: Policy::deny(vec![]), self_heal: false, lossy_writes: false, restore_focus: false } }
 }
 
 /// An engine over a backend's fixture, plus the two things a scenario needs to do to the app itself.
@@ -108,6 +115,12 @@ pub trait Subject: Api {
     fn open_dialog(&mut self);
     /// Another app comes to the front (the person switched), so the fixture app is in the background.
     fn put_in_background(&mut self);
+    /// `after_ms` from now the fixture app comes to the front by itself (and, with `by_person`, the person touches the
+    /// keyboard at that moment, so the change is theirs). `false` when the rig cannot stage that, which is the case where a
+    /// backend has no focus watch to test.
+    fn app_takes_the_front_later(&mut self, _after_ms: u64, _by_person: bool) -> bool { false }
+    /// The app in front now, as the backend names it.
+    fn front(&self) -> Option<String> { None }
 }
 
 /// A backend under test.
