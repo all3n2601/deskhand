@@ -6,6 +6,8 @@
 //
 //   cargo build -p deskhand-cli && node extension/test/firefox.mjs [path to the browser binary] [--only <regex>]
 //   FIREFOX_BIN=/path/to/firefox node extension/test/firefox.mjs          (DESKHAND_FIREFOX is read too)
+// The browser is only ever the one named (argument, FIREFOX_BIN, DESKHAND_FIREFOX), or on Linux `firefox` on the PATH. On macOS a run
+// with none of these skips: it never starts an installed Firefox or Zen by itself.
 //
 // Exit 0 all passed, 1 something failed, 77 skipped (no browser, no build, unsupported OS, or no Node WebSocket).
 // With DESKHAND_REQUIRE_FIREFOX=1 (CI) a skip is a failure.
@@ -13,9 +15,10 @@
 // Where the native-messaging host manifest goes (see firefox-home.mjs):
 //  - by default, into a throwaway HOME inside this test's work directory: the browser, the daemon, the host and
 //    `deskhand browser install` all run with HOME (and the XDG directories) pointing there. On Linux Firefox reads its host
-//    manifests from $HOME, so nothing outside the work directory is read or written. On macOS CFFIXED_USER_HOME is set as
+//    manifests from $HOME, so the manifest it finds is the throwaway one. On macOS CFFIXED_USER_HOME is set as
 //    well; if the browser build still reads the real ~/Library/Application Support/Mozilla/NativeMessagingHosts, the
-//    extension never connects and the test fails saying so. It never writes there.
+//    extension never connects (or the own-host check fails) and the test says so. The script never writes there (the
+//    browser itself may still keep cache or crash data under the real home on macOS).
 //  - with --i-know-real-home, into the person's real Mozilla NativeMessagingHosts directory: installed if missing and
 //    removed again at the end, left alone if already there (the behaviour this test had before). Without the flag any plan
 //    whose manifest directory resolves inside the real home is refused before anything is written.
@@ -23,14 +26,14 @@
 //
 // What it covers, and what it marks Chrome-only: see the CHECKS list printed at the end, and docs/manual-tests.md.
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, statSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, appendFileSync } from "node:fs";
+import { statSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, appendFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir, platform } from "node:os";
 import { join, dirname, resolve, basename } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { REAL_HOME_FLAG, planHome, assertWritable, realHome, isInside } from "./firefox-home.mjs";
+import { REAL_HOME_FLAG, planHome, realHome, isInside, browserCandidates, processEnvs, installManifests } from "./firefox-home.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "../..");
@@ -53,22 +56,24 @@ const skip = (why) => {
 const os = platform();
 if (os !== "darwin" && os !== "linux") skip(`${os} is not supported (Firefox on Windows reads a registry key, which this test does not write)`);
 const onPath = (name) => { const r = spawnSync("sh", ["-c", `command -v ${name}`], { encoding: "utf8" }); return r.status === 0 ? r.stdout.trim() : ""; };
-const candidates = [positional[0], process.env.FIREFOX_BIN, process.env.DESKHAND_FIREFOX,
-  ...(os === "darwin" ? ["/Applications/Firefox.app/Contents/MacOS/firefox", "/Applications/Zen.app/Contents/MacOS/zen"] : [onPath("firefox")])].filter(Boolean);
+// only a browser the person names (on Linux, also `firefox` on the PATH): never an installed macOS app by default
+const candidates = browserCandidates({ platform: os, arg: positional[0], env: process.env, onPath });
 // a directory (what some installers report) means the `firefox` binary in it
 const asBinary = (p) => { try { return statSync(p).isDirectory() ? join(p, "firefox") : p; } catch { return p; } };
 const browserPath = candidates.map(asBinary).find((p) => existsSync(p));
 const deskhand = process.env.DESKHAND_BIN || join(root, "target/debug/deskhand");
-if (!browserPath) skip("no Firefox-family browser (pass its path, or set FIREFOX_BIN)");
+if (!browserPath) skip(os === "darwin" ? "on macOS the browser is never chosen for you: pass its path (e.g. /Applications/Zen.app/Contents/MacOS/zen) or set FIREFOX_BIN" : "no Firefox-family browser (pass its path, set FIREFOX_BIN, or put firefox on the PATH)");
 if (!existsSync(deskhand)) skip(`no ${deskhand} (cargo build -p deskhand-cli, or set DESKHAND_BIN)`);
 if (typeof WebSocket === "undefined") skip("this Node has no global WebSocket (Node 22 or later)");
 
 // a unix socket path must fit in ~100 bytes, and the throwaway HOME must not be inside the real one: else /tmp
-const real = realHome();
-const base = tmpdir().length > 40 || isInside(tmpdir(), real) ? "/tmp" : tmpdir();
+let real;
+try { real = realHome(); } catch (e) { say(e.message); process.exit(1); }
+const insideAHome = (d) => [real, process.env.HOME].filter(Boolean).some((h) => isInside(d, h, os === "darwin"));
+const base = tmpdir().length > 40 || insideAHome(tmpdir()) ? "/tmp" : tmpdir();
 const work = mkdtempSync(join(base, "dhff-"));
 let plan;
-try { plan = planHome({ platform: os, work, useRealHome, home: real }); }
+try { plan = planHome({ platform: os, work, useRealHome, home: real, env: process.env }); }
 catch (e) { say(e.message); rmSync(work, { recursive: true, force: true }); process.exit(1); }
 
 const profile = join(work, "profile");
@@ -136,31 +141,14 @@ const at = (path) => `http://127.0.0.1:${portA}${path}`;
 const URL_OK = at("/page");
 const URL_BLOCKED = `http://localhost:${portA}/other`; // same server, a host the policy does not list
 
-// ---- the native-messaging manifest ----
-const MANIFEST = "dev.deskhand.engine.json";
-const installEnv = { ...plan.env };
-const first = plan.manifestDirs[0];
-const firstFile = join(first, MANIFEST);
+// ---- the environment of every process started here, and the native-messaging manifest ----
+const envs = processEnvs(plan, { bridge });
 let usedExisting = false; // --i-know-real-home found a manifest already there: its host is not this test's copy
-if (plan.real) {
-  if (existsSync(firstFile)) {
-    usedExisting = true;
-    say(`${REAL_HOME_FLAG}: using the existing ${firstFile} (left in place)`);
-  } else {
-    assertWritable(plan, first, real);
-    cleanups.push(() => spawnSync(deskhand, ["browser", "uninstall", "--browser", "firefox", "--dir", first], { env: installEnv }));
-    const r = spawnSync(deskhand, ["browser", "install", "--browser", "firefox", "--host-dir", hostDir, "--dir", first], { encoding: "utf8", env: installEnv });
-    if (r.status !== 0) { say("cannot install the native host manifest: " + (r.stderr || r.stdout)); await finish(1); }
-    say(`${REAL_HOME_FLAG}: installed ${firstFile} (removed again at the end)`);
-  }
-} else {
-  assertWritable(plan, first, real);
-  const r = spawnSync(deskhand, ["browser", "install", "--browser", "firefox", "--host-dir", hostDir, "--dir", first], { encoding: "utf8", env: installEnv });
-  if (r.status !== 0) { say("cannot install the native host manifest: " + (r.stderr || r.stdout)); await finish(1); }
-  // the same file wherever this Firefox may look for it (the XDG layout on Linux): all inside the throwaway HOME
-  for (const d of plan.manifestDirs.slice(1)) { assertWritable(plan, d, real); mkdirSync(d, { recursive: true }); copyFileSync(firstFile, join(d, MANIFEST)); }
-  say(`native host manifest in a throwaway HOME: ${plan.manifestDirs.join(", ")}`);
-}
+try {
+  const done = installManifests(plan, { deskhand, hostDir, env: envs.install, log: say });
+  usedExisting = done.usedExisting;
+  cleanups.push(done.cleanup);
+} catch (e) { say(e.message); await finish(1); }
 const hostBin = join(hostDir, "deskhand-browser-host");
 
 // ---- the extension ----
@@ -171,7 +159,7 @@ if (built.status !== 0) { say("extension build failed: " + (built.stderr || buil
 let daemon = null, daemonErr = "";
 const startDaemon = async () => {
   daemon = spawn(deskhand, ["daemon", "--socket", sock, "--audit", join(work, "audit.jsonl"), "--browser-bridge", "--bridge", bridge, "--bridge-host", hostBin,
-    "--allow", "Firefox", "--allow-sites", "127.0.0.1", "--allow-private-network", "--upload-dirs", upDir], { stdio: ["ignore", "ignore", "pipe"], env: plan.env });
+    "--allow", "Firefox", "--allow-sites", "127.0.0.1", "--allow-private-network", "--upload-dirs", upDir], { stdio: ["ignore", "ignore", "pipe"], env: envs.daemon });
   daemon.stderr.on("data", (d) => { daemonErr += d; });
   for (let i = 0; i < 50 && !existsSync(sock); i++) await delay(100);
 };
@@ -195,7 +183,7 @@ writeFileSync(join(profile, "user.js"), [
 // a free port, asked of the OS, so this can never reach another browser's debugging port
 const bport = await new Promise((r) => { const s = net.createServer(); s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
 const browser = spawn(browserPath, ["--headless", "--no-remote", "--profile", profile, "--remote-debugging-port", String(bport)], {
-  env: { ...plan.env, MOZ_HEADLESS: "1", DESKHAND_BRIDGE: bridge },
+  env: envs.browser,
   stdio: "ignore", detached: true,
 });
 cleanups.push(() => { try { process.kill(-browser.pid, "SIGKILL"); } catch {} });
@@ -212,12 +200,12 @@ if (session.error) { say("the browser refused a BiDi session: " + JSON.stringify
 const installed = await bidi("webExtension.install", { extensionData: { type: "path", path: extDir } });
 if (installed.error) { say("extension install failed: " + JSON.stringify(installed)); await finish(1); }
 
-const version = spawnSync(browserPath, ["--version"], { encoding: "utf8", env: plan.env }).stdout.trim();
+const version = spawnSync(browserPath, ["--version"], { encoding: "utf8", env: envs.browser }).stdout.trim();
 say(`browser: ${version} (${browserPath}); event page idle timeout ${IDLE_MS} ms`);
 
 // ---- MCP over stdio, through the daemon (a new client can be started: one check ends the session) ----
 function startMcp() {
-  const p = spawn(deskhand, ["mcp", "--socket", sock], { stdio: ["pipe", "pipe", "pipe"], env: plan.env });
+  const p = spawn(deskhand, ["mcp", "--socket", sock], { stdio: ["pipe", "pipe", "pipe"], env: envs.mcp });
   cleanups.push(() => p.kill("SIGKILL"));
   const waiting = new Map(); let mid = 0;
   createInterface({ input: p.stdout }).on("line", (l) => { try { const m = JSON.parse(l); waiting.get(m.id)?.(m); } catch {} });
@@ -236,7 +224,7 @@ function startMcp() {
 }
 let mcp = startMcp();
 const tool = (...a) => mcp.tool(...a);
-const doctor = () => spawnSync(deskhand, ["doctor", "--socket", sock], { encoding: "utf8", env: plan.env }).stdout.split("\n").find((l) => l.includes("browser bridge")) ?? "";
+const doctor = () => spawnSync(deskhand, ["doctor", "--socket", sock], { encoding: "utf8", env: envs.doctor }).stdout.split("\n").find((l) => l.includes("browser bridge")) ?? "";
 
 // the extension connects to the host, which connects to the daemon: wait for the browser to appear
 let up = false;
