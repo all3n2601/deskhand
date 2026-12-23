@@ -120,7 +120,7 @@ docker run --rm $RUN_FLAGS -e DESKHAND_SMOKE_HARDENED=1 deskhand-sandbox smoke
 - **Only apps that publish AT-SPI.** The fixture (GTK3) does. A Qt, Electron, Java or Flutter app has to switch its accessibility on, and none of those was tried here.
 - **No browser, no browser extension.** The `browser_*` tools need the extension in a real browser; the image has neither, so they are not available in it. Adding and testing one is future work.
 - **Not run:** screenshots, OCR, zoom and the stop key in the container; synthetic input (`press_key`, `type_text`) beyond what the fixture check uses; arm64 and amd64 hosts other than the ones named below.
-- **Nothing is pushed anywhere.** The MCP registry entry (`npm/server.json`) lists only the npm package: an OCI entry would name an image that does not exist. The image carries the `io.modelcontextprotocol.server.name` label a registry entry would need, so the entry can be added when an image is published (roadmap R8.3).
+- **Nothing is pushed anywhere.** The MCP registry entry (`npm/server.json`) carries an OCI package for `ghcr.io/all3n2601/deskhand-sandbox:<version>`, but no image is behind it: the release workflow builds and smoke-tests the image on every run and pushes it only for a pushed `v*` tag when the repository variable `DESKHAND_PUSH_IMAGE` is `true` (unset, so off). Do not publish the registry entry before the image is public; the owner steps are in [releasing.md](releasing.md#the-sandbox-image-and-its-registry-entry-r83). The image carries the `io.modelcontextprotocol.server.name` label the registry checks (roadmap R8.3).
 
 ### What was run
 

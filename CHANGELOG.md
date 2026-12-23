@@ -6,6 +6,9 @@ No version has been tagged yet: every crate is still `0.0.1` and the wire protoc
 
 ## [Unreleased]
 
+### Release preparation that needs no certificate (23 December 2026)
+- R8.1 to R8.3, prepared and unpublished: the release workflow gains a **rehearsal** input (`stop_before_publish`: the tag path up to, not including, publishing) and a read-only `collect-assets` job that checks the files a tag would release; optional **Linux detached gpg signing** and **Windows Authenticode signing** jobs that skip with a log line when their secrets are absent (never run with a real key or certificate); a **sandbox image** build job (push to ghcr.io only on a tag and only with the repository variable `DESKHAND_PUSH_IMAGE=true`, off by default) and an **OCI entry** for it in `npm/server.json`; `scripts/gen-package-manifests.mjs` with a Homebrew formula template and winget manifests generated from a release's checksums (validated with `ruby -c`, a YAML parse and `brew style`; `brew audit` and `winget validate` were not run). Nothing is published, tagged or submitted anywhere; see [docs/releasing.md](docs/releasing.md).
+
 ### One tool list (22 December 2026)
 `deskhand mcp` now offers **one** `tools/list`: 60 native tools (50,799 B; start to `initialize` 5.4 ms; measured on one MacBook, release build, 7 starts). The two migration modes are gone; the entries further down that say "under `--compat`" describe what was built along the way and are kept as history. Mapping from the old names: [docs/migrating-from-deskhand-mcp.md](docs/migrating-from-deskhand-mcp.md).
 

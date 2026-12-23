@@ -7,7 +7,7 @@
 // `[workspace.package] version` in the root Cargo.toml when a crate inherits it with `version.workspace =
 // true`, otherwise the crate's own `version`. Every workspace member must resolve to the same value, and so
 // must the two browser extension manifests and the npm launcher (package.json, server.json and each of its
-// packages, of which there must be at least one). With --tag, the tag must be `v` followed by that version (what the release workflow checks
+// packages, of which there must be at least one; an OCI package states its version as its image tag). With --tag, the tag must be `v` followed by that version (what the release workflow checks
 // before it builds anything).
 //
 // Exit 0 when everything agrees, 1 on any mismatch or unreadable file, 2 on bad arguments.
@@ -48,6 +48,15 @@ function members(rootToml) {
   return [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]);
 }
 
+// The tag of an OCI image reference ("host[:port]/path/name:tag"), or null when there is none or it is a digest.
+// The colon after the last slash is the tag's; one before it belongs to a registry port.
+function ociTag(identifier) {
+  if (typeof identifier !== "string" || identifier.includes("@")) return null;
+  const name = identifier.slice(identifier.lastIndexOf("/") + 1);
+  const i = name.lastIndexOf(":");
+  return i < 0 ? null : name.slice(i + 1) || null;
+}
+
 /** Every version statement in the tree at `root`, as [{ where, version }], plus the workspace version and any
  * structural problem found on the way (a registry entry with no packages). */
 export function collect(root) {
@@ -72,7 +81,9 @@ export function collect(root) {
   found.push({ where: "npm/server.json", version: server.version ?? null });
   const packages = Array.isArray(server.packages) ? server.packages : [];
   if (packages.length === 0) problems.push("npm/server.json: no packages (expected at least the npm package, with its version)");
-  packages.forEach((p, i) => found.push({ where: `npm/server.json packages[${i}]`, version: p?.version ?? null }));
+  // An OCI package has no version field of its own: the version is the tag in its identifier
+  // (ghcr.io/owner/image:1.2.3), and a digest or a missing tag gives null, which is reported as "no version".
+  packages.forEach((p, i) => found.push({ where: `npm/server.json packages[${i}]`, version: p?.registryType === "oci" ? ociTag(p.identifier) : p?.version ?? null }));
   return { workspace: wsVersion, found, problems };
 }
 

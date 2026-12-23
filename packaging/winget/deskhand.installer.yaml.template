@@ -1,0 +1,19 @@
+# {{HEADER}}
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+
+PackageIdentifier: {{WINGET_ID}}
+PackageVersion: {{VERSION}}
+InstallerLocale: en-US
+InstallerType: zip
+#: The zip holds a folder named like the archive with deskhand.exe in it. The portable installer type takes one
+#: executable per package, so deskhand-browser-host.exe (used by `deskhand browser install`) is not installed.
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: {{WINDOWS_FOLDER}}\deskhand.exe
+    PortableCommandAlias: deskhand
+Installers:
+  - Architecture: x64
+    InstallerUrl: {{WINDOWS_URL}}
+    InstallerSha256: {{WINDOWS_SHA256}}
+ManifestType: installer
+ManifestVersion: 1.6.0
