@@ -29,7 +29,14 @@ use std::sync::{Arc, Mutex};
 /// R5.5 is additive on 0.12.0, with no version change: the `metrics` answer gains `window_cache_hits`,
 /// `window_cache_misses`, `unlocked_reads` and `hung_app_refusals`, and `act` can answer `unavailable` (with
 /// `error.data.detail`) for an app that did not answer a quick probe. Nothing is renamed, removed or required.
-pub const PROTOCOL_VERSION: &str = "0.12.0";
+///
+/// 0.13.0 (R7.6, additive): a lease can be on one window. `lease.acquire` and `lease.release` take an optional `window` (an id
+/// from `list_windows`); the `lease.acquire` answer gains `scope` (`app` or `window`) and, for a window, `window` {id, title}.
+/// New methods: `lease.list` ({app?}; any connection), and `lease.take_back` ({app, window?, ttl_ms?}) and `lease.give_back`
+/// ({app, window?}), accepted only on a connection that has never opened a session (the person's, as `resume` and `approvals.*`
+/// are). A `no_lease` or `locked` answer to a window's lease says who holds what in `error.data.detail`. A call without `window`
+/// is the old call and means what it always did.
+pub const PROTOCOL_VERSION: &str = "0.13.0";
 
 /// Largest accepted request line, in bytes.
 pub const MAX_LINE: usize = 1 << 20;
@@ -165,6 +172,16 @@ struct LeaseParams {
     app: String,
     #[serde(default)]
     ttl_ms: Option<u64>,
+    /// R7.6: the window (its id from `list_windows`) the lease is on; absent means the whole app.
+    #[serde(default)]
+    window: Option<String>,
+}
+
+/// `lease.list`: one app's leases, or every app's.
+#[derive(Deserialize)]
+struct LeaseListParams {
+    #[serde(default)]
+    app: Option<String>,
 }
 
 /// Per-connection state. The session belongs to the connection: when the
@@ -460,6 +477,29 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
             hub.resume_by_person();
             ok(id, json!({}))
         }
+        // R7.6: who holds which lease, for anyone; taking a window back and giving it back are the person's, like resume
+        "lease.list" => {
+            let l = parse!(LeaseListParams);
+            ok(id, json!({"leases": hub.leases_list(l.app.as_deref())}))
+        }
+        "lease.take_back" | "lease.give_back" => {
+            if let Some(sid) = conn.opened.clone() {
+                hub.note_approver_refused(&sid, method);
+                return app_err(id, ErrorCode::PolicyBlocked, "taking a window back is the person's: refused on a connection that has had a session");
+            }
+            let l = parse!(LeaseParams);
+            if method == "lease.take_back" {
+                match hub.take_back(&l.app, l.window.as_deref(), l.ttl_ms) {
+                    Ok(dropped) => ok(id, json!({"dropped": dropped})),
+                    Err(c) => { let d = hub.take_detail(); app_err_detail(id, c, d, None) }
+                }
+            } else {
+                match hub.give_back(&l.app, l.window.as_deref()) {
+                    Ok(()) => ok(id, json!({})),
+                    Err(c) => { let d = hub.take_detail(); app_err_detail(id, c, d, None) }
+                }
+            }
+        }
         // Approving is the person's call, like resume: refused, and logged, on a connection that has or had a session
         "approvals.list" | "approvals.decide" => approvals_method(hub, conn, id, method, p),
         "session.close" => {
@@ -615,11 +655,14 @@ fn session_method<P: Platform>(hub: &mut Hub<P>, sid: &str, id: Value, method: &
         }
         "lease.acquire" => {
             let l = parse!(LeaseParams);
-            reply!(hub.lease(sid, &l.app, l.ttl_ms).map(|ms| json!({"ttl_ms": ms})))
+            reply!(hub.lease_scoped(sid, &l.app, l.window.as_deref(), l.ttl_ms).map(|g| match g.window {
+                Some(w) => json!({"ttl_ms": g.ttl_ms, "scope": "window", "window": w}),
+                None => json!({"ttl_ms": g.ttl_ms, "scope": "app"}),
+            }))
         }
         "lease.release" => {
             let l = parse!(LeaseParams);
-            reply!(hub.release(sid, &l.app).map(|()| json!({})))
+            reply!(hub.release_scoped(sid, &l.app, l.window.as_deref()).map(|()| json!({})))
         }
         "diagnostics" => reply!(hub.diagnostics(sid)),
         "metrics" => reply!(hub.metrics(sid)),
@@ -993,6 +1036,37 @@ mod tests {
         assert_eq!(r["result"]["after"], "hi");
         let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":5,"method":"lease.release","params":{"app":"TextEdit"}}"#);
         assert!(r["result"].is_object());
+    }
+
+    #[test]
+    fn a_window_lease_has_its_own_answer_and_taking_it_back_is_the_persons() {
+        let (mut h, mut c) = opened();
+        let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":1,"method":"lease.acquire","params":{"app":"TextEdit","window":"0","ttl_ms":5000}}"#);
+        assert_eq!((&r["result"]["scope"], &r["result"]["ttl_ms"], &r["result"]["window"]["title"]), (&json!("window"), &json!(5000), &json!("Untitled")), "{r}");
+        // an app lease answers as it did, with its scope added
+        call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":2,"method":"lease.release","params":{"app":"TextEdit","window":"0"}}"#);
+        let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":3,"method":"lease.acquire","params":{"app":"TextEdit"}}"#);
+        assert_eq!((&r["result"]["scope"], r["result"].get("window")), (&json!("app"), None), "{r}");
+        let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":4,"method":"lease.acquire","params":{"app":"TextEdit","window":"9"}}"#);
+        assert_eq!(r["error"]["data"]["code"], "not_found", "{r}");
+        // anyone lists who holds what
+        let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":5,"method":"lease.list","params":{}}"#);
+        assert_eq!((r["result"]["leases"][0]["scope"].clone(), r["result"]["leases"][0]["name"].clone()), (json!("app"), json!("t")), "{r}");
+        // a connection that has a session cannot take back; a bare one can
+        for m in ["lease.take_back", "lease.give_back"] {
+            let r = call(&mut h, &mut c, &format!(r#"{{"jsonrpc":"2.0","id":6,"method":"{m}","params":{{"app":"TextEdit"}}}}"#));
+            assert_eq!(r["error"]["data"]["code"], "policy_blocked", "{m}: {r}");
+        }
+        assert!(h.lease_holder("TextEdit").is_some(), "the refused call dropped nothing");
+        let mut person = ConnState::default();
+        let r = call(&mut h, &mut person, r#"{"jsonrpc":"2.0","id":7,"method":"lease.take_back","params":{"app":"TextEdit","ttl_ms":60000}}"#);
+        assert_eq!(r["result"]["dropped"][0]["scope"], "app", "{r}");
+        let r = call(&mut h, &mut person, r#"{"jsonrpc":"2.0","id":8,"method":"lease.acquire","params":{"app":"TextEdit"}}"#);
+        assert_eq!(r["error"]["data"]["code"], "no_session", "a bare connection still cannot lease: {r}");
+        let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":9,"method":"lease.acquire","params":{"app":"TextEdit"}}"#);
+        assert_eq!((&r["error"]["data"]["code"], r["error"]["data"]["detail"].as_str().unwrap_or("").contains("the person")), (&json!("locked"), true), "{r}");
+        let r = call(&mut h, &mut person, r#"{"jsonrpc":"2.0","id":10,"method":"lease.give_back","params":{"app":"TextEdit"}}"#);
+        assert!(r["result"].is_object(), "{r}");
     }
 
     #[test]

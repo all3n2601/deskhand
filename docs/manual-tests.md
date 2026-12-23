@@ -41,6 +41,7 @@ Result: **passed** on the dev Mac (macOS 27.2.1, Apple silicon), run 2026-12-16 
 - Real daemon (`--allow Finder`, audit log in a temp dir): `tree Finder` ok, `tree Mail` `policy_blocked`; `deskhand audit` showed 6 records with the sequence intact (session.open, tree/ok, session.close, session.open, tree/policy_blocked, session.close). Log file mode `-rw-------`.
 - Restarted the daemon on the same log: `deskhand audit` still reported 6 records, intact.
 - Lease conflicts, expiry, takeover and "connection dropped frees leases" are covered by tests with the fake backend and a manual clock, not yet exercised against a real app with two live agents.
+- Window-level leases (R7.6, [leases-windows.md](leases-windows.md)): two sessions on two windows, the conflicts, a person's take-back, lapse and a window closed mid-lease are covered by fake-backend tests only. **Not run against a real app**: the open questions for a real run are whether `list_windows` ids match `read_tree` ids on that app (the element-to-window rule depends on it) and how a title that changes while leased behaves (the lease is treated as gone).
 - Not tested: writes through the daemon on a real app; a daemon crash leaving a stale socket on a real run (covered by a unit test only).
 
 ### M2c: AXObserver event stream on TextEdit (real app)

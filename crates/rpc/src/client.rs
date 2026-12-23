@@ -57,6 +57,9 @@ pub struct Client {
     next_id: u64,
     /// Apps this client believes it holds a lease on (the server is the authority).
     held: HashSet<String>,
+    /// R7.6: windows (by id) of an app this client believes it holds a lease on. An action then takes no app lease by itself:
+    /// the app's lease would fold these in and widen what was asked for.
+    held_windows: std::collections::HashMap<String, HashSet<String>>,
     /// How to open the session again if the daemon goes away (set once the first connection works).
     target: Option<Target>,
     /// The connection died: the next call opens a new one first.
@@ -143,7 +146,7 @@ impl Client {
                 }
             }
         });
-        let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new(), target: None, broken: false, reconnected: false, refs: Default::default(), read_since_reconnect: HashSet::new(), last_detail: None, last_approval: None, approval_id: None };
+        let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new(), held_windows: Default::default(), target: None, broken: false, reconnected: false, refs: Default::default(), read_since_reconnect: HashSet::new(), last_detail: None, last_approval: None, approval_id: None };
         c.call("hello", json!({"protocol_version": PROTOCOL_VERSION}))?;
         // the client's own pid goes with the session so a quit never takes the app that runs this process (zoom and quit_app)
         if session { c.call("session.open", json!({"name": name, "allow": allow, "deny": deny, "pid": std::process::id()}))?; }
@@ -161,6 +164,38 @@ impl Client {
     pub fn release(&mut self, app: &str) -> Result<(), ErrorCode> {
         self.held.remove(app);
         self.call("lease.release", json!({"app": app})).map(|_| ())
+    }
+
+    /// R7.6: take (or renew) the lease on one window of `app`, by the id `list_windows` gave. `Err(Locked)` if another session or the
+    /// person holds the window (or the app); the reason is in `error_detail`. An action on this app then needs no app lease from this client.
+    pub fn lease_window(&mut self, app: &str, window: &str, ttl_ms: Option<u64>) -> Result<deskhand_core::Granted, ErrorCode> {
+        let v = self.call("lease.acquire", json!({"app": app, "window": window, "ttl_ms": ttl_ms}))?;
+        let w: Option<deskhand_core::LeasedWindow> = v.get("window").and_then(|w| serde_json::from_value(w.clone()).ok());
+        if let Some(w) = &w { self.held_windows.entry(app.to_string()).or_default().insert(w.id.clone()); }
+        Ok(deskhand_core::Granted { ttl_ms: v["ttl_ms"].as_u64().unwrap_or(0), window: w })
+    }
+
+    pub fn release_window(&mut self, app: &str, window: &str) -> Result<(), ErrorCode> {
+        if let Some(ws) = self.held_windows.get_mut(app) { ws.remove(window); if ws.is_empty() { self.held_windows.remove(app); } }
+        self.call("lease.release", json!({"app": app, "window": window})).map(|_| ())
+    }
+
+    /// Every lease (of `app`, or of all apps) and who holds it. Any connection may ask.
+    pub fn leases(&mut self, app: Option<&str>) -> Result<Vec<deskhand_core::LeaseView>, ErrorCode> {
+        let v = self.call("lease.list", json!({"app": app}))?;
+        serde_json::from_value(v["leases"].clone()).map_err(|_| ErrorCode::Unavailable)
+    }
+
+    /// The person takes `app` (or one window) back and holds it for `ttl_ms` (default five minutes). Only a connection that never opened a
+    /// session may ask (`connect_bare`); the daemon refuses an agent's, and logs it. Returns the leases it dropped.
+    pub fn take_back(&mut self, app: &str, window: Option<&str>, ttl_ms: Option<u64>) -> Result<Vec<deskhand_core::LeaseView>, ErrorCode> {
+        let v = self.call("lease.take_back", json!({"app": app, "window": window, "ttl_ms": ttl_ms}))?;
+        serde_json::from_value(v["dropped"].clone()).map_err(|_| ErrorCode::Unavailable)
+    }
+
+    /// The person lets go of what `take_back` held. Same rule for who may ask.
+    pub fn give_back(&mut self, app: &str, window: Option<&str>) -> Result<(), ErrorCode> {
+        self.call("lease.give_back", json!({"app": app, "window": window})).map(|_| ())
     }
 
     /// The requests waiting for a person (or every one still kept, with `all`) after `since`, for an approver. Only a
@@ -198,6 +233,7 @@ impl Client {
         std::mem::swap(&mut self.events, &mut fresh.events);
         self.next_id = fresh.next_id;
         self.held.clear();
+        self.held_windows.clear();
         self.broken = false;
         self.reconnected = true;
         self.read_since_reconnect.clear();
@@ -365,12 +401,15 @@ impl Api for Client {
         if self.reconnected && names_element(action) && !self.read_since_reconnect.contains(app) {
             return Err(ErrorCode::NotFound);
         }
-        if !self.held.contains(app) {
+        let by_window = self.held_windows.contains_key(app);
+        if !self.held.contains(app) && !by_window {
             self.lease(app, None)?;
         }
         let mut params = json!({"app": app, "action": wire_action(action)});
         if let Some(id) = approval_id { params["approval_id"] = json!(id); }
         match self.typed("act", params.clone()) {
+            // a holder of windows is not made the holder of the app: the refusal says which lease the action needed
+            Err(ErrorCode::NoLease) if by_window => Err(ErrorCode::NoLease),
             Err(ErrorCode::NoLease) => {
                 self.held.remove(app);
                 self.lease(app, None)?;
