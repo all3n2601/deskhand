@@ -1,4 +1,4 @@
-use deskhand_core::{act_shared, capability_shared, Action, Base, Outcome, TreeReadWire, ElementId, ErrorCode, Event, EventKind, EventQueue, Hub, Platform, Policy, ReadAnswer, ReadMode, ReadStart, Subscription};
+use deskhand_core::{act_shared, capability_shared, read_shared, apps_shared, subscribe_shared, plan_shared, AppsAnswer, Action, Base, Outcome, TreeReadWire, ElementId, ErrorCode, Event, EventKind, EventQueue, Hub, Platform, Policy, ReadAnswer, ReadMode, Subscription};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -349,6 +349,9 @@ fn whole_path(line: &str) -> &'static str {
 /// whole call: every other method, a backend that gives no `LiveSource` or says no to the call (`Platform::live_source`,
 /// `LiveSource::can_*`), an app in the browser bridge's reconnect gap, `ocr`, and `DESKHAND_HUB_LOCK=whole`.
 pub fn handle_line_shared<P: Platform>(hub: &Mutex<Hub<P>>, conn: &mut ConnState, line: &str) -> Option<String> {
+    if let Some(reply) = subscribe_outside_lock(hub, conn, line) {
+        return Some(reply.to_string());
+    }
     if let Some(reply) = outside_lock(hub, conn, line) {
         return Some(reply.to_string());
     }
@@ -387,7 +390,65 @@ fn outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, conn: &ConnState, line: &str) 
         "tree" => tree_outside_lock(hub, &sid, conn.peer_pid, id, p),
         "act" => act_probe_outside_lock(hub, &sid, id.clone(), p.clone()).or_else(|| act_outside_lock(hub, &sid, conn.peer_pid, id, p)),
         "capability" => capability_outside_lock(hub, &sid, conn.peer_pid, id, p),
+        "plan" => plan_outside_lock(hub, &sid, conn.peer_pid, id, p),
+        m @ ("apps" | "app_infos") => {
+            let peer_pid = conn.peer_pid;
+            Some(apps_shared(hub, &sid, m == "app_infos", |h| h.note_session_peer(&sid, peer_pid), |h, r| match r {
+                Ok(AppsAnswer::Names(v)) => ok(id, serde_json::to_value(v).unwrap_or(Value::Null)),
+                Ok(AppsAnswer::Infos(v)) => ok(id, serde_json::to_value(v).unwrap_or(Value::Null)),
+                Err(c) => { let detail = h.take_detail(); app_err_detail(id, c, detail, h.take_approval_notice()) }
+            }))
+        }
         _ => None,
+    }
+}
+
+/// A `plan` (F5): what it is going to read of the app is read first without the hub lock (`plan_shared`), then judged under it.
+fn plan_outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, sid: &str, peer_pid: Option<u32>, id: Value, p: Option<Value>) -> Option<Value> {
+    let a: ActParams = params(p).ok()?;
+    let action = Action::try_from(a.action).ok()?; // a request that does not parse: the plain path says why
+    Some(plan_shared(hub, sid, &a.app, &action, |h| h.note_session_peer(sid, peer_pid), |h, r| match r {
+        Ok(v) => ok(id, serde_json::to_value(v).unwrap_or(Value::Null)),
+        Err(c) => { let detail = h.take_detail(); app_err_detail(id, c, detail, h.take_approval_notice()) }
+    }))
+}
+
+/// A `subscribe` on a connection with a session (F5): the watch is started without the hub lock when the backend can (`subscribe_shared`).
+/// `None` for anything else (the plain path).
+fn subscribe_outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, conn: &mut ConnState, line: &str) -> Option<Value> {
+    let sid = conn.session.clone()?;
+    let v: Value = serde_json::from_str(line).ok()?;
+    let obj = v.as_object()?;
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || obj.get("method").and_then(Value::as_str) != Some("subscribe") { return None; }
+    let id = obj.get("id")?.clone();
+    let p = obj.get("params").cloned();
+    Some(subscribe_method(conn, id, p, |app, sink| subscribe_shared(hub, &sid, app, sink, |_| {}, |_, r| r)))
+}
+
+/// `subscribe` on this connection: the subscription's queue and name are the connection's; `start` starts the watch (under the hub lock,
+/// or `subscribe_shared`).
+fn subscribe_method(conn: &mut ConnState, id: Value, p: Option<Value>, start: impl FnOnce(&str, deskhand_core::EventSink) -> Result<Subscription, ErrorCode>) -> Value {
+    let s: SubscribeParams = match params(p) {
+        Ok(x) => x,
+        Err(m) => return err(id, INVALID_PARAMS, &format!("invalid params: {m}"), None),
+    };
+    if conn.subs.len() >= MAX_SUBSCRIPTIONS {
+        return app_err(id, ErrorCode::Unavailable, "too many subscriptions on this connection");
+    }
+    let sub_id = format!("sub-{}", conn.next_sub);
+    let (queue, tag, kinds) = (Arc::clone(&conn.events), sub_id.clone(), s.kinds);
+    let sink: deskhand_core::EventSink = Arc::new(move |e: Event| {
+        if kinds.as_ref().is_none_or(|k| k.contains(&e.kind)) {
+            queue.push(Delivery { subscription: tag.clone(), event: e });
+        }
+    });
+    match start(&s.app, sink) {
+        Ok(guard) => {
+            conn.next_sub += 1;
+            conn.subs.insert(sub_id.clone(), (s.app, guard));
+            ok(id, json!({"subscription": sub_id}))
+        }
+        Err(c) => app_err(id, c, c.as_str()),
     }
 }
 
@@ -402,20 +463,8 @@ fn read_reply<P: Platform>(hub: &mut Hub<P>, id: Value, r: Result<ReadAnswer, Er
 fn tree_outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, sid: &str, peer_pid: Option<u32>, id: Value, p: Option<Value>) -> Option<Value> {
     let a: TreeParams = params(p).ok()?;
     let (menus, mode) = tree_mode(&a);
-    let job = {
-        let mut h = lock(hub, path::TREE_DECIDE);
-        h.live_source()?; // none: the plain path, which holds the lock for the whole read as it always did
-        h.note_session_peer(sid, peer_pid); // zoom and quit_app: as `session_method` does first
-        match h.read_start(sid, &a.app, menus, mode) {
-            ReadStart::Done(r) => return Some(read_reply(&mut h, id, r)), // refused before the platform was asked: answered under this one hold
-            ReadStart::Fetch(job) if !job.is_unlocked() => { h.relabel(path::TREE_WHOLE); let r = h.read_run_here(job); return Some(read_reply(&mut h, id, r)); } // an app the backend routes elsewhere: the plain way
-            ReadStart::Fetch(job) => job,
-        }
-    };
-    let fetched = job.fetch(); // the wait: no lock held, so a hung app holds up this connection and nobody else
-    let mut h = lock(hub, path::TREE_RECORD);
-    let r = h.read_finish(job, fetched);
-    Some(read_reply(&mut h, id, r))
+    // a backend without a `LiveSource` is read under one hold inside `read_shared`, as the plain path reads it
+    Some(read_shared(hub, sid, &a.app, menus, mode, |h| h.note_session_peer(sid, peer_pid), |h, r| read_reply(h, id, r)))
 }
 
 fn act_probe_outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, sid: &str, id: Value, p: Option<Value>) -> Option<Value> {
@@ -604,25 +653,7 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
         "subscribe" | "unsubscribe" if conn.session.is_some() => {
             let sid = conn.session.clone().unwrap_or_default();
             if method == "subscribe" {
-                let s = parse!(SubscribeParams);
-                if conn.subs.len() >= MAX_SUBSCRIPTIONS {
-                    return app_err(id, ErrorCode::Unavailable, "too many subscriptions on this connection");
-                }
-                let sub_id = format!("sub-{}", conn.next_sub);
-                let (queue, tag, kinds) = (Arc::clone(&conn.events), sub_id.clone(), s.kinds);
-                let sink: deskhand_core::EventSink = Arc::new(move |e: Event| {
-                    if kinds.as_ref().is_none_or(|k| k.contains(&e.kind)) {
-                        queue.push(Delivery { subscription: tag.clone(), event: e });
-                    }
-                });
-                match hub.subscribe(&sid, &s.app, sink) {
-                    Ok(guard) => {
-                        conn.next_sub += 1;
-                        conn.subs.insert(sub_id.clone(), (s.app, guard));
-                        ok(id, json!({"subscription": sub_id}))
-                    }
-                    Err(c) => app_err(id, c, c.as_str()),
-                }
+                subscribe_method(conn, id, p, |app, sink| hub.subscribe(&sid, app, sink))
             } else {
                 let u = parse!(UnsubscribeParams);
                 match conn.subs.remove(&u.subscription) {

@@ -61,7 +61,7 @@ pub mod path {
     pub const CAPABILITY_RECORD: &str = "capability.record";
     pub const CAPABILITY_WHOLE: &str = "capability.whole";
     pub const PLAN_DECIDE: &str = "plan.decide";
-    pub const PLAN_RECORD: &str = "plan.record";
+    pub const PLAN_QUEUE: &str = "plan.queue";
     pub const PLAN_WHOLE: &str = "plan.whole";
     pub const APPS_DECIDE: &str = "apps.decide";
     pub const APPS_RECORD: &str = "apps.record";

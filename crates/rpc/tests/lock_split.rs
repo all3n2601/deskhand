@@ -275,7 +275,7 @@ fn a_read_through_the_live_path_answers_exactly_as_one_under_the_lock() {
         }
         let mut metrics = call(&rig.hub, &mut c, "metrics", json!({}))["result"].clone();
         let unlocked = metrics["unlocked_reads"].as_u64().unwrap();
-        for k in ["unlocked_reads", "read_ms"] { metrics.as_object_mut().unwrap().remove(k); }
+        for k in ["unlocked_reads", "read_ms", "hub_lock"] { metrics.as_object_mut().unwrap().remove(k); }
         let audit: Vec<_> = rig.log.records().into_iter().map(|r| (r.event, r.app, r.result)).collect();
         (replies, metrics, audit, unlocked)
     };
@@ -500,7 +500,7 @@ fn an_action_through_the_unlocked_path_answers_exactly_as_one_under_the_lock() {
         }
         let mut metrics = call(&rig.hub, &mut c, "metrics", json!({}))["result"].clone();
         let unlocked = metrics["unlocked_actions"].as_u64().unwrap();
-        for k in ["unlocked_actions", "action_ms", "read_ms", "lane_waits", "front_lane_waits", "unlocked_decide_reads", "unlocked_capabilities"] { metrics.as_object_mut().unwrap().remove(k); }
+        for k in ["unlocked_actions", "action_ms", "read_ms", "lane_waits", "front_lane_waits", "unlocked_decide_reads", "unlocked_capabilities", "hub_lock"] { metrics.as_object_mut().unwrap().remove(k); }
         let audit: Vec<_> = rig.log.records().into_iter().map(|x| (x.event, x.app, x.detail, x.result)).collect();
         (replies, metrics, audit, unlocked)
     };
@@ -720,7 +720,7 @@ fn the_new_unlocked_paths_answer_exactly_as_the_whole_lock_does() {
         }
         let mut metrics = call(&rig.hub, &mut c, "metrics", json!({}))["result"].clone();
         let unlocked = (metrics["unlocked_actions"].as_u64().unwrap(), metrics["unlocked_capabilities"].as_u64().unwrap());
-        for k in ["unlocked_actions", "action_ms", "read_ms", "lane_waits", "front_lane_waits", "unlocked_decide_reads", "unlocked_capabilities", "unlocked_reads"] { metrics.as_object_mut().unwrap().remove(k); }
+        for k in ["unlocked_actions", "action_ms", "read_ms", "lane_waits", "front_lane_waits", "unlocked_decide_reads", "unlocked_capabilities", "unlocked_reads", "hub_lock"] { metrics.as_object_mut().unwrap().remove(k); }
         let audit: Vec<_> = rig.log.records().into_iter().map(|x| (x.event, x.app, x.detail, x.result)).collect();
         (replies, metrics, audit, unlocked)
     };

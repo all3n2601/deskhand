@@ -618,6 +618,43 @@ impl<P: Platform> Engine<P> {
         self.session_budget().is_some_and(|b| b.would_refuse_action(now))
     }
 
+    /// What `plan` is going to read of the platform (F5, `Hub::plan_prefetch`): the compact view for an action aimed at an element or an
+    /// undo (and `look_for`, the id that, missing from it, makes the plan read the whole tree too), a window action's list, the pixels a
+    /// pointer action aimed at text read from them is found again in. Nothing for what is judged without reading (a secret, a quit, a
+    /// launch, an id read from pixels that only a pointer can aim at) and for a menu path, which is walked a level at a time.
+    pub fn plan_reads(&self, app: &str, action: &Action) -> (DecideReads, Option<String>) {
+        let mut r = DecideReads::default();
+        match action {
+            Action::TypeSecret { .. } | Action::Quit | Action::Launch { .. } | Action::Menu { .. } => return (r, None),
+            Action::Window { .. } => { r.windows = true; return (r, None); }
+            Action::Undo => {
+                let Some(rec) = self.undo.last(&self.key(app)) else { return (r, None) };
+                r.views.push(false);
+                return (r, Some(rec.id.clone()));
+            }
+            _ => {}
+        }
+        if plan::target_of(action).is_some_and(|id| self.is_pixel_id(app, id)) { return (r, None); }
+        if let Action::Pointer(p) = action {
+            if self.names_pixels(app, p) { r.pixels = self.pixels.is_some(); return (r, None); }
+        }
+        let id = plan::target_of(action).or_else(|| match action {
+            Action::Pointer(p) => p.spots().into_iter().find(|s| matches!(s, Spot::Anchor(_))).and_then(|s| s.element_id()),
+            _ => None,
+        });
+        r.views.push(false);
+        (r, id.map(str::to_string))
+    }
+
+    /// Whether `plan` is going to answer before it reads anything (the app is denied, the person stopped, the session is tainted and may
+    /// not act here, its read budget is spent), so that nothing is read for it. Counts and spends nothing. The actor is set first.
+    pub fn plan_refuses_before_reading(&mut self, app: &str) -> bool {
+        if !self.permits(&self.policy, app) || self.is_stopped() { return true; }
+        if self.guards.tracks() && self.guards.taint.mode == TaintMode::Enforce && self.guards.state.check_act(&self.actor, &self.names_of(app)).is_some() { return true; }
+        let now = self.clock.now_ms();
+        self.session_budget().is_some_and(|b| b.would_refuse_read(now))
+    }
+
     /// Hand the decision the reads made for it. Dropped by `clear_prefetch`, which says how many the decision used.
     pub fn install_prefetch(&self, p: Prefetch) { *self.prefetch.borrow_mut() = Some(p); }
 
@@ -3405,11 +3442,18 @@ impl<P: Platform> Engine<P> {
     /// The backend's running apps minus the ones the policy blocks, so an agent is never offered a
     /// name it could not use.
     pub fn apps(&mut self) -> Result<Vec<String>, ErrorCode> {
-        let mut names = match self.platform.apps() {
+        let r = self.platform.apps();
+        self.apps_from(r, None)
+    }
+
+    /// `apps`, with the platform's answer made already (F5: without the hub lock, on another thread; `detail` is what the backend said
+    /// there about a failure).
+    pub fn apps_from(&mut self, listed: Result<Vec<String>, ErrorCode>, detail: Option<String>) -> Result<Vec<String>, ErrorCode> {
+        let mut names = match listed {
             Ok(n) => n,
             Err(e) => {
                 if e == ErrorCode::Unavailable && self.last_detail.is_none() {
-                    self.last_detail = self.platform.unavailable_detail("");
+                    self.last_detail = detail.or_else(|| self.platform.unavailable_detail(""));
                 }
                 return Err(e);
             }
@@ -3424,11 +3468,17 @@ impl<P: Platform> Engine<P> {
     /// `apps`, each with what the backend knows of it (bundle id, pid, window count): the same apps, the same
     /// policy, the same order. A listing is not a read of any app, so it is not charged or counted as one.
     pub fn app_infos(&mut self) -> Result<Vec<crate::AppInfo>, ErrorCode> {
-        let mut infos = match self.platform.app_infos() {
+        let r = self.platform.app_infos();
+        self.app_infos_from(r, None)
+    }
+
+    /// `app_infos`, with the platform's answer made already (see `apps_from`).
+    pub fn app_infos_from(&mut self, listed: Result<Vec<crate::AppInfo>, ErrorCode>, detail: Option<String>) -> Result<Vec<crate::AppInfo>, ErrorCode> {
+        let mut infos = match listed {
             Ok(i) => i,
             Err(e) => {
                 if e == ErrorCode::Unavailable && self.last_detail.is_none() {
-                    self.last_detail = self.platform.unavailable_detail("");
+                    self.last_detail = detail.or_else(|| self.platform.unavailable_detail(""));
                 }
                 return Err(e);
             }

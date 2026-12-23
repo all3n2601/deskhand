@@ -91,10 +91,13 @@ pub struct LiveCaps {
     pub input_is_global: bool,
     /// A backend that puts the typed value into its own answer (a summary, a before/after, a delivery note): what the daemon must wipe.
     pub leak_secret: bool,
+    /// Listing the running apps (`apps`, `app_infos`) and starting a watch (`subscribe`).
+    pub apps: bool,
+    pub subscribe: bool,
 }
 
 impl Default for LiveCaps {
-    fn default() -> Self { Self { act: true, quit: true, secret: true, capability: true, input_is_global: false, leak_secret: false } }
+    fn default() -> Self { Self { act: true, quit: true, secret: true, capability: true, input_is_global: false, leak_secret: false, apps: true, subscribe: true } }
 }
 
 struct SharedLive {
@@ -188,6 +191,15 @@ impl crate::LiveSource for SharedLive {
         if let Some(h) = &self.hook { h("capability", req.app().unwrap_or("")); }
         self.desk.lock().unwrap_or_else(|p| p.into_inner()).capability(req)
     }
+    fn can_list_apps(&self) -> bool { self.caps.apps }
+    // a listing is about no app: the hook is told `*`
+    fn apps(&self) -> Result<Vec<String>, ErrorCode> { if let Some(h) = &self.hook { h("apps", "*"); } self.desk.lock().unwrap_or_else(|p| p.into_inner()).apps() }
+    fn app_infos(&self) -> Result<Vec<crate::AppInfo>, ErrorCode> { if let Some(h) = &self.hook { h("apps", "*"); } self.desk.lock().unwrap_or_else(|p| p.into_inner()).app_infos() }
+    fn can_subscribe(&self, _app: &str) -> bool { self.caps.subscribe }
+    fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
+        if let Some(h) = &self.hook { h("subscribe", app); }
+        self.desk.lock().unwrap_or_else(|p| p.into_inner()).subscribe(app, sink)
+    }
 }
 
 impl Platform for SharedDesktop {
@@ -201,14 +213,14 @@ impl Platform for SharedDesktop {
     fn unavailable_detail(&self, _app: &str) -> Option<String> { take_note() }
     fn type_secret(&self, app: &str, secret: &crate::Secret) -> Result<Outcome, ErrorCode> { self.call("secret", app); self.d().type_secret(app, secret) }
     fn foreground(&self, app: &str, action: &Action) -> Foreground { self.d().foreground(app, action) }
-    fn apps(&self) -> Result<Vec<String>, ErrorCode> { self.d().apps() }
-    fn app_infos(&self) -> Result<Vec<crate::AppInfo>, ErrorCode> { self.d().app_infos() }
+    fn apps(&self) -> Result<Vec<String>, ErrorCode> { self.call("apps", "*"); self.d().apps() }
+    fn app_infos(&self) -> Result<Vec<crate::AppInfo>, ErrorCode> { self.call("apps", "*"); self.d().app_infos() }
     fn quit_refusal(&self, app: &str, host_pids: &[u32]) -> Option<String> { self.d().quit_refusal(app, host_pids) }
     fn quit(&self, app: &str, host_pids: &[u32]) -> Result<Outcome, ErrorCode> { self.call("quit", app); self.d().quit(app, host_pids) }
     fn aliases(&self, app: &str) -> Vec<String> { self.d().aliases(app) }
     fn own_name(&self, app: &str) -> Option<String> { self.d().own_name(app) }
     fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> { self.call("capability", req.app().unwrap_or("")); self.d().capability(req) }
-    fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> { self.d().subscribe(app, sink) }
+    fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> { self.call("subscribe", app); self.d().subscribe(app, sink) }
     fn take_user_stop(&self) -> bool { self.stop.swap(false, std::sync::atomic::Ordering::SeqCst) | self.d().take_user_stop() }
     fn frontmost(&self) -> Option<String> { self.d().frontmost() }
     fn diagnostics(&self) -> Vec<Check> { self.d().diagnostics() }
