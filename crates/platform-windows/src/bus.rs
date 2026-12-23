@@ -349,7 +349,7 @@ mod live {
                     unsafe {
                         el.GetCachedPropertyValue(UIA_ValueValuePropertyId).ok().and_then(|mut v| {
                             let s = if v.Anonymous.Anonymous.vt == VT_BSTR {
-                                Some(String::from_utf16_lossy(v.Anonymous.Anonymous.Anonymous.bstrVal.as_wide()))
+                                Some(String::from_utf16_lossy(&v.Anonymous.Anonymous.Anonymous.bstrVal))
                             } else {
                                 None
                             };
@@ -385,8 +385,11 @@ mod live {
                             child_count = children.len();
                         }
                     }
+                    // A leaf: UI Automation answers S_OK with a NULL array, which windows-rs turns into an error
+                    // whose code is S_OK. It has no children; treating it as a failure threw the whole snapshot
+                    // away and paid for the per-node walk on top (the cached read measured ~2x slower in CI).
+                    Err(e) if is_null_result(&e) => {}
                     Err(e) => {
-                        // Leaf nodes (or elements with no cached children) may return Err/null from GetCachedChildren.
                         if trace { eprintln!("cache-trace[windows]: GetCachedChildren failed depth={depth} ct={control_type} seen={seen}: {e}"); }
                         return Err(unavailable(e));
                     }
@@ -405,6 +408,22 @@ mod live {
                 children,
                 child_count,
             }))
+        }
+    }
+
+    /// A COM call that answered S_OK with a NULL out-pointer: windows-rs reports it as an error whose code is S_OK.
+    /// `GetCachedChildren` answers that way for an element with no children.
+    fn is_null_result(e: &windows::core::Error) -> bool {
+        e.code().is_ok()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn a_null_out_pointer_is_told_apart_from_a_failure() {
+            // what windows-rs returns for S_OK + NULL (`Type::from_abi` on a null interface pointer)
+            assert!(super::is_null_result(&windows::core::Error::empty()));
+            assert!(!super::is_null_result(&windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)));
         }
     }
 
@@ -465,9 +484,8 @@ mod live {
             let trace = std::env::var_os("DESKHAND_CACHE_TRACE").is_some();
             let t0 = std::time::Instant::now();
             self.trim_cache();
-            let windows = self.find_windows_cached(app).map_err(|e| {
+            let windows = self.find_windows_cached(app).inspect_err(|e| {
                 if trace { eprintln!("cache-trace[windows]: find_windows_cached failed: {e:?}"); }
-                e
             })?;
             let t_find = t0.elapsed();
             if windows.is_empty() {
