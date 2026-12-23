@@ -346,7 +346,24 @@
     for (const c of el.childNodes) kids.push(...build(c, depth + 1, budget));
     if (!role) return kids; // a plain wrapper: show what is inside, not the wrapper
     budget.left--;
-    return [{ role, title: nameOf(el), value: valueOf(el, role), children: kids, el }];
+    const title = nameOf(el);
+    return [{ role, title, anchor: anchorOf(el, title), value: valueOf(el, role), children: kids, el }];
+  }
+
+  // The name a container was given on purpose: aria-label, aria-labelledby or title, and nothing else. `nameOf` names an element
+  // that has a `role` attribute by everything inside it, so the title of a `<div role="dialog">` with no label changes with
+  // every word in it; the daemon finds an element again after the page changed by what is above it (role and name), and a
+  // name that changes with the page cannot say whether the container is the same one. Sent (as `anchor`, never shown) only
+  // where it differs from the title, possibly as ""; a container whose title is its own name needs nothing.
+  function anchorOf(el, title) {
+    let own = clean(el.getAttribute("aria-label"));
+    if (!own) {
+      const by = el.getAttribute("aria-labelledby");
+      if (by) own = clean(by.split(/\s+/).map((id) => { const r = el.ownerDocument.getElementById(id); return r ? refText(r) : ""; }).join(" "));
+    }
+    if (!own) own = clean(el.getAttribute("title"));
+    own = cut(own);
+    return own === title ? undefined : own;
   }
 
   let elements = new Map(); // id -> element, from the last snapshot
@@ -356,6 +373,7 @@
     if (node.el) { elements.set(id, node.el); ids.set(node.el, id); }
     const out = { id, role: node.role, children: node.children.map((c, i) => finalize(c, id === "" ? String(i) : `${id}.${i}`)) };
     if (node.title) out.title = node.title;
+    if (node.anchor !== undefined) out.anchor = node.anchor;
     if (node.value !== undefined) out.value = node.value;
     return out;
   }

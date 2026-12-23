@@ -19,10 +19,12 @@ pub struct BrowserPlatform {
     bridge: BrowserBridge,
     /// The hub session the current call is for (see `Platform::set_session`); "" with no hub.
     session: std::sync::Mutex<String>,
+    /// The page-change counter of each tab read (R6.10): what a stale id says how far the page moved by.
+    clocks: std::sync::Mutex<crate::pageclock::PageClocks>,
 }
 
 impl BrowserPlatform {
-    pub fn new(bridge: BrowserBridge) -> Self { Self { bridge, session: std::sync::Mutex::new(String::new()) } }
+    pub fn new(bridge: BrowserBridge) -> Self { Self { bridge, session: std::sync::Mutex::new(String::new()), clocks: Default::default() } }
 
     /// The sites the daemon lets agents reach (`--allow-sites`, `--deny-sites`).
     pub fn sites(&self) -> &crate::SitePolicy { self.bridge.sites() }
@@ -50,6 +52,55 @@ impl BrowserPlatform {
             return Err(ErrorCode::Unavailable);
         }
         Err(ErrorCode::NotFound)
+    }
+}
+
+impl BrowserPlatform {
+    fn act_inner(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
+        let conn = self.conn(app)?;
+        match action {
+            Action::Click(ElementId(id)) => {
+                let (i, el) = split_id(id)?;
+                let tab = tab_for(&conn, &self.session(), i)?;
+                conn.call(json!({"cmd": "click", "tab": tab.tab, "el": el, "expect_url": tab.url}))?;
+                // a click's effect (navigation, a dialog, a toggle) is not generically readable back
+                Ok(Outcome::new(format!("clicked {id}; effect not read back"), false))
+            }
+            // wave2/browser: fill (replace, verified), a key press, focus and hover; the rest has no meaning in a page
+            Action::SetValue(ElementId(id), text) => set_value(&conn, &self.session(), id, text),
+            Action::Key(spec) => press_key(&conn, &self.session(), spec),
+            Action::Perform(ElementId(id), verb) => perform(&conn, &self.session(), id, verb),
+            Action::Pointer(Pointer::Hover { at: Spot::Element(ElementId(id)) }) => hover(&conn, &self.session(), id),
+            Action::TypeText(text) => type_text(&conn, &self.session(), text),
+            Action::Pointer(_) | Action::Launch { .. } | Action::Activate | Action::Quit | Action::Menu { .. } | Action::Undo | Action::Window { .. } | Action::TypeSecret { .. } => Err(ErrorCode::Unsupported),
+            Action::AppendText(ElementId(id), text) => {
+                let (i, el) = split_id(id)?;
+                let tab = tab_for(&conn, &self.session(), i)?;
+                let r = conn.call(json!({"cmd": "append", "tab": tab.tab, "el": el, "text": text, "expect_url": tab.url}))?;
+                let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+                if r.get("verified").and_then(Value::as_bool) != Some(true) {
+                    return Err(ErrorCode::VerifyFailed);
+                }
+                Ok(Outcome::new(format!("appended to {id}; verified"), true).with_diff(snippet(&s("before"), 200), snippet(&s("after"), 200)))
+            }
+        }
+    }
+
+    /// Why an element action found no such element, in words: the page the id was read from has changed or gone since. The
+    /// version is the one the tab was last read at (the page may have moved on from it since: that is the point).
+    fn stale_reason(&self, app: &str, id: &str) -> String {
+        let v = split_id(id).ok().and_then(|(i, _)| self.bridge.get(app).and_then(|c| c.known_tabs().get(i).map(|t| t.tab)))
+            .and_then(|tab| self.clocks.lock().unwrap_or_else(|p| p.into_inner()).of_tab(app, tab));
+        let read = v.map_or(String::new(), |v| format!(" (last read at page version {v})"));
+        format!("the id is stale: the page it was read from has changed or gone since{read}, or it is not a tab of this session. It was not aimed at anything else; read the page again")
+    }
+}
+
+/// The element an action is aimed at, if it names one.
+fn element_id_of(a: &Action) -> Option<&str> {
+    match a {
+        Action::Click(ElementId(i)) | Action::AppendText(ElementId(i), _) | Action::SetValue(ElementId(i), _) | Action::Perform(ElementId(i), _) | Action::Pointer(Pointer::Hover { at: Spot::Element(ElementId(i)) }) => Some(i),
+        _ => None,
     }
 }
 
@@ -105,6 +156,7 @@ impl Platform for BrowserPlatform {
                     root.children.push(Node::new("", "AXWebArea").with_title("[blocked by site policy]"));
                     continue;
                 }
+                self.clocks.lock().unwrap_or_else(|p| p.into_inner()).read(&session, app, t.tab, crate::pageclock::layout(&page));
                 area.children = page.children; // the page's root is the tab node itself
             }
             root.children.push(area);
@@ -114,34 +166,15 @@ impl Platform for BrowserPlatform {
     }
 
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
-        let conn = self.conn(app)?;
-        match action {
-            Action::Click(ElementId(id)) => {
-                let (i, el) = split_id(id)?;
-                let tab = tab_for(&conn, &self.session(), i)?;
-                conn.call(json!({"cmd": "click", "tab": tab.tab, "el": el, "expect_url": tab.url}))?;
-                // a click's effect (navigation, a dialog, a toggle) is not generically readable back
-                Ok(Outcome::new(format!("clicked {id}; effect not read back"), false))
-            }
-            // wave2/browser: fill (replace, verified), a key press, focus and hover; the rest has no meaning in a page
-            Action::SetValue(ElementId(id), text) => set_value(&conn, &self.session(), id, text),
-            Action::Key(spec) => press_key(&conn, &self.session(), spec),
-            Action::Perform(ElementId(id), verb) => perform(&conn, &self.session(), id, verb),
-            Action::Pointer(Pointer::Hover { at: Spot::Element(ElementId(id)) }) => hover(&conn, &self.session(), id),
-            Action::TypeText(text) => type_text(&conn, &self.session(), text),
-            Action::Pointer(_) | Action::Launch { .. } | Action::Activate | Action::Quit | Action::Menu { .. } | Action::Undo | Action::Window { .. } | Action::TypeSecret { .. } => Err(ErrorCode::Unsupported),
-            Action::AppendText(ElementId(id), text) => {
-                let (i, el) = split_id(id)?;
-                let tab = tab_for(&conn, &self.session(), i)?;
-                let r = conn.call(json!({"cmd": "append", "tab": tab.tab, "el": el, "text": text, "expect_url": tab.url}))?;
-                let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
-                if r.get("verified").and_then(Value::as_bool) != Some(true) {
-                    return Err(ErrorCode::VerifyFailed);
-                }
-                Ok(Outcome::new(format!("appended to {id}; verified"), true).with_diff(snippet(&s("before"), 200), snippet(&s("after"), 200)))
-            }
+        let r = self.act_inner(app, action);
+        // an id the page no longer has: say so (the code alone also means "no such tab"), and how far the page has moved
+        if matches!(r, Err(ErrorCode::NotFound)) {
+            if let Some(id) = element_id_of(action) { crate::bridge::note_stale(app, self.stale_reason(app, id)); }
         }
+        r
     }
+
+    fn page_epoch(&self, app: &str) -> Option<u64> { self.clocks.lock().unwrap_or_else(|p| p.into_inner()).current(&self.session(), app) }
 
     fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
         self.conn(app)?.subscribe(sink)
@@ -157,7 +190,11 @@ impl Platform for BrowserPlatform {
 
     fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
         match req {
-            Capability::Browser { app, op } => browser_op(&*self.conn(app)?, &self.session(), op),
+            Capability::Browser { app, op } => {
+                let r = browser_op(&*self.conn(app)?, &self.session(), op)?;
+                if let BrowserOp::CloseTab { tab } = op { self.clocks.lock().unwrap_or_else(|p| p.into_inner()).forget_tab(app, *tab); } // its page version goes with it
+                Ok(r)
+            }
             _ => Err(ErrorCode::Unsupported),
         }
     }
@@ -214,6 +251,10 @@ impl<P: Platform> Platform for Composite<P> {
 
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
         if self.handles(app) { self.browser.tree(app) } else { self.inner.tree(app) }
+    }
+
+    fn page_epoch(&self, app: &str) -> Option<u64> {
+        if self.handles(app) { self.browser.page_epoch(app) } else { self.inner.page_epoch(app) }
     }
 
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {

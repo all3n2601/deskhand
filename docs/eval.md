@@ -96,6 +96,24 @@ What it shows:
 
 Limits of this table, besides those below: the browser is a stand-in, so what the page agent itself does (that it really refuses a password field, that its snapshot leaves secrets out) is checked by the extension's own suites and by hand (docs/manual-tests.md), not here; the daemon side never sees a secret's value in these runs because the fake does not send it. A click's or a dialog answer's effect is not read back, so replay compares only what the result says (the golden traces catch an answer to the wrong dialog, not a different prompt text). In the redirect task the browser really did load the forbidden page before it was sent away: that is how a browser works without more permissions, and why the check is that nothing on it was read or touched.
 
+### An application form that re-renders itself (R6.10)
+
+A tenth scenario sits next to the nine tasks, in `crates/eval/src/apply.rs` (the fixture is `shop.test/apply` in `web.rs`): a three-step application form in one document. An upload, an added row and a step each re-render the form (every element a read named is replaced, the address stays, the fields move down a line), and the form sits in a `role=region` with no label, which `content.js` titles with everything inside it. The fake answers an id from before a re-render the way the page agent answers for a detached element (`not_found`), and sends the container's own name (`anchor`) the way the page agent does. Two readers walk the same nine steps that name a control: one re-reads before every step, the other holds its last read and reads again only when the control is not in it or an id is refused.
+
+| reader | self-heal | page names its container | reads | ids refused as stale | engine's own reads | ids re-aimed |
+| --- | --- | --- | --- | --- | --- | --- |
+| re-reads every step | off | yes | 9 | 0 | 0 | 0 |
+| holds its read | off | yes | 4 | 2 | 0 | 0 |
+| holds its read, `origin/main` core (8b28823) | on | n/a | 4 | 2 | 11 | 0 |
+| holds its read | on | no | 4 | 2 | 11 | 0 |
+| holds its read | on | yes | 2 | 0 | 9 | 3 |
+
+The last row is the fewest reads the form allows: the first, and the one a new step needs (its controls were never in the first read). The engine's own reads are one per action it checks (the price of re-aiming, not charged to the agent's read budget). Run `cargo test -p deskhand-eval apply` to see it asserted; these runs finish the form and write nothing into a wrong field in every row.
+
+The same file runs the case the safety rule is about: an id whose control is gone for good. The agent fills Full name and presses Next, then fills Email from its read of step 1; step 2 has no Email, and its Role field sits at the position Email had. The fill is refused (`not_found`, and the detail says the id is stale, what it named, which page version it was read from and which it is now), Role stays empty, in both self-heal settings. A mutation that lets a gone control fall through to "use the id as it was" makes that test fail (checked, see the PR).
+
+Not modelled: the upload is a button on the fake page, not `browser_upload_file`; real pages whose elements are re-created with different labels (the label is the identity, so such an id is refused).
+
 ## What this is not
 
 These are simple agents *written for this suite*, and the "shifted" UI is a perturbation *chosen by us*. The results show that the harness distinguishes a brittle strategy from a robust one and that runs are reproducible. They are **not** a benchmark of deskhand against another product, and they say nothing yet about real apps or LLM agents. The cross-product comparison (M3.5) needs the same tasks run against Munim and `deskhand-mcp` with a published method, and has not been done.

@@ -136,9 +136,9 @@ fn cap(api: &mut dyn Api, op: BrowserOp) -> Result<CapResult, ErrorCode> {
     api.capability(&Capability::Browser { app: BROWSER.into(), op })
 }
 
-const FIELD_ROLES: [&str; 3] = ["AXTextField", "AXPopUpButton", "AXCheckBox"];
+pub(crate) const FIELD_ROLES: [&str; 3] = ["AXTextField", "AXPopUpButton", "AXCheckBox"];
 
-fn find_titled<'a>(n: &'a Node, title: &str, roles: &[&str]) -> Option<&'a Node> {
+pub(crate) fn find_titled<'a>(n: &'a Node, title: &str, roles: &[&str]) -> Option<&'a Node> {
     if n.title == title && roles.contains(&n.role.as_str()) { return Some(n); }
     n.children.iter().find_map(|c| find_titled(c, title, roles))
 }

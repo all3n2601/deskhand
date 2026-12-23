@@ -63,6 +63,8 @@ mod shadow;
 mod taint;
 #[cfg(test)]
 mod guard_tests;
+#[cfg(test)]
+mod page_heal_tests;
 // ---- end taint guard and shadow policy ----
 #[cfg(test)]
 mod zoom_quit_tests;
@@ -367,6 +369,11 @@ pub trait Platform {
     /// Why a call about `app` just failed `unavailable`, when the backend knows more than the code says (R6.6: a
     /// browser extension that stopped answering and is reconnecting). Default: nothing more to say.
     fn unavailable_detail(&self, _app: &str) -> Option<String> { None }
+    /// How many times the page `app` shows has changed shape since it was first read (a layout that has more, fewer or other
+    /// controls or words; typing into a field is not one): the page-change counter. A backend with pages counts it; the
+    /// engine keeps the count each read was served at, so that an id the page changed under is refused as stale and says by
+    /// how many changes. Default: none (a desktop app's ids are not about page versions).
+    fn page_epoch(&self, _app: &str) -> Option<u64> { None }
     // --- app fingerprints: begin
     /// Whether the app ships the Electron framework (so its accessibility tree needs the opt-in). Asked once
     /// per app per process, for the hint on its first read. Default: not known, so no.

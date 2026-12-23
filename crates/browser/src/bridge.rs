@@ -43,6 +43,8 @@ pub(crate) fn note_gap(app: &str) {
     note_unavailable(app, Some(format!("the deskhand extension in {app} disconnected a moment ago; it reconnects by itself{}, so try again shortly. Nothing was sent. `doctor` shows when it was last heard from",
         if matches!(app, "Chrome" | "Chromium") { ", usually within 30 s" } else { "" })));
 }
+/// An element action found no such element on its page (R6.10): the id is stale. The engine picks the note up like the other.
+pub(crate) fn note_stale(app: &str, detail: String) { note_unavailable(app, Some(detail)); }
 fn forget_unavailable() { LAST_UNAVAILABLE.with(|l| *l.borrow_mut() = None); }
 
 /// What the bridge can say about the browser call that just failed `unavailable` on this thread (and forgets it).
