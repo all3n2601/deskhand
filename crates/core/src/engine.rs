@@ -1373,8 +1373,7 @@ impl<P: Platform> Engine<P> {
         { let platform = &self.platform; self.fingerprints.probe_electron(app, || platform.is_electron(app)); }
         // --- app fingerprints: end
         // reading with menus asks for everything; the compact view is the one that follows the dialog
-        let mut scoped = false;
-        if !menus { if let Some(d) = node.dialog_scoped() { node = d; self.metrics.dialog_scoped += 1; scoped = true; } }
+        if !menus { if let Some(d) = node.dialog_scoped() { node = d; self.metrics.dialog_scoped += 1; } }
         // ---- wave4/ocr: the platform sees nothing: ask the fallback, and say clearly where the answer came from.
         // A fallback that cannot read (no permission, no window) leaves the tree empty, with the reason in a note:
         // an empty tree was never an error, and it is not one now.
@@ -1407,7 +1406,8 @@ impl<P: Platform> Engine<P> {
                 crate::append_note(&mut node, crate::empty_tree_note(c));
             }
         }
-        if !menus && !scoped {
+        if !menus {
+            // also inside a dialog the read was cut down to: a long list in it is cut like any other
             crate::attach_visible_rows_notes(&mut node);
         }
         // ---- end r4.9 diagnostics

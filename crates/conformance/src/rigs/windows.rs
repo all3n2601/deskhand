@@ -63,7 +63,7 @@ impl Backend for Windows {
             secure_fields: true,
             bounds: true,
             offscreen_pruning: true,
-            dialog_scoping: false,
+            dialog_scoping: true, // R2.2: WindowPattern.IsModal narrows the compact read to the dialog
             window_management: true, // R3.6: the window patterns over the mock
             window_fullscreen: false, // Windows has no operating-system full screen
             window_raise_needs_front: true, // a raise is SetWindowPos in the z-order of every app's windows
@@ -85,7 +85,8 @@ impl Backend for Windows {
                 let mut items = p.uia.items.lock().unwrap();
                 items.push(invokable(item("OK", BUTTON, &[])));
                 let ok = items.len() - 1;
-                items.push(item("Confirm", WINDOW, &[ok]));
+                // a modal window owned by the main window: UI Automation lists it below its owner, with WindowPattern.IsModal (R2.2)
+                items.push(Item { modal: true, ..item("Confirm", WINDOW, &[ok]) });
                 let dialog = items.len() - 1;
                 items[0].children.push(dialog);
             },

@@ -29,10 +29,16 @@ pub fn off_screen(bounds: Option<Bounds>, clip: Option<Bounds>) -> bool {
 
 /// The visible area for the children of an element at `depth` (0 is the app, 1 a window): the window's
 /// own rectangle, narrowed by every scroll area on the way down. An element with no usable rectangle
-/// leaves the area as it was.
+/// leaves the area as it was. A window below the top level (a dialog that UI Automation or the toolkit lists under the
+/// window that owns it) is a window of its own: its area is its own rectangle, not the owner's, so a dialog that sticks
+/// out of its owner (or sits on another monitor) keeps all its controls.
 pub fn clip_for_children(depth: usize, role: &str, bounds: Option<Bounds>, clip: Option<Bounds>) -> Option<Bounds> {
     let Some(b) = bounds.filter(Bounds::has_area) else { return clip };
-    if depth == 1 || CLIPPING.contains(&role) {
+    if depth == 1 {
+        Some(clip.map_or(b, |c| c.intersection(&b)))
+    } else if role == "AXWindow" {
+        Some(b)
+    } else if CLIPPING.contains(&role) {
         Some(clip.map_or(b, |c| c.intersection(&b)))
     } else {
         clip
@@ -75,6 +81,24 @@ mod tests {
         assert_eq!(clip_for_children(2, "AXScrollArea", Some(Bounds::new(-50, -50, 2000, 2000)), in_window), Some(WIN));
         // the app itself (depth 0) sets no area
         assert_eq!(clip_for_children(0, "AXApplication", Some(WIN), None), None);
+    }
+
+    #[test]
+    fn a_window_below_the_top_level_is_clipped_to_itself_and_not_to_its_owner() {
+        let owner = clip_for_children(1, "AXWindow", Some(Bounds::new(0, 0, 400, 300)), None);
+        // a dialog half outside its owner, and one wholly beside it (another monitor)
+        let half = Bounds::new(300, 200, 400, 300);
+        let beside = Bounds::new(2000, 100, 300, 200);
+        assert_eq!(clip_for_children(2, "AXWindow", Some(half), owner), Some(half));
+        assert_eq!(clip_for_children(2, "AXWindow", Some(beside), owner), Some(beside));
+        // the controls in it are judged against the dialog: an OK button outside the owner is in view
+        let ok = Some(Bounds::new(2100, 250, 80, 30));
+        assert!(!off_screen(ok, clip_for_children(2, "AXWindow", Some(beside), owner)));
+        assert!(off_screen(ok, owner), "(and was judged scrolled out against the owner's area)");
+        // a window with no usable rectangle leaves the area as it was; a scroll area inside it narrows that
+        assert_eq!(clip_for_children(2, "AXWindow", None, owner), owner);
+        let in_dialog = clip_for_children(2, "AXWindow", Some(half), owner);
+        assert_eq!(clip_for_children(3, "AXScrollArea", Some(Bounds::new(310, 210, 100, 100)), in_dialog), Some(Bounds::new(310, 210, 100, 100)));
     }
 
     #[test]

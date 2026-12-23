@@ -20,7 +20,7 @@ pub const ALL: &[Scenario] = &[
     Scenario { name: "stale_ids_self_heal", claim: "after the UI shifts, a stale id is redirected to the element it was, and says so", run: stale_ids_self_heal },
     Scenario { name: "policy_deny_blocks_reads_and_actions", claim: "a denied app (any spelling) cannot be read, acted on or listed; an allow-list admits only what it names", run: policy_deny_blocks_reads_and_actions },
     Scenario { name: "compact_view_hides_closed_menus", claim: "the compact view closes menus and counts what it hid; ids are the same in both views", run: compact_view_hides_closed_menus },
-    Scenario { name: "dialog_scoping", claim: "an open sheet narrows the compact view to itself where the backend has sheets; otherwise it is just a window", run: dialog_scoping },
+    Scenario { name: "dialog_scoping", claim: "an open modal dialog or sheet narrows the compact view to the dialog and the path to it, counts what it hid, and says so; the full view and the ids are unchanged", run: dialog_scoping },
     Scenario { name: "bounds_and_offscreen_pruning", claim: "nodes carry bounds; the compact view leaves out what is scrolled out of view and says how many, where claimed", run: bounds_and_offscreen_pruning },
     Scenario { name: "find_works_over_the_tree", claim: "title, value and role searches find the elements, with their place", run: find_works_over_the_tree },
     Scenario { name: "errors_use_the_documented_codes", claim: "unknown app, unknown id and malformed id are not_found / invalid_input, never a success or another code", run: errors_use_the_documented_codes },
@@ -325,7 +325,9 @@ pub fn dialog_scoping(b: &dyn Backend) -> Check {
     ensure!(compact.find("AXButton", Some("OK")).is_some(), "the dialog is shown:\n{}", compact.render());
     if b.caps().dialog_scoping {
         ensure!(compact.find("AXButton", Some("Save")).is_none(), "the window under a sheet is hidden:\n{}", compact.render());
-        ensure!(all_nodes(&compact).iter().any(|n| n.note.is_some()), "and the dialog says what happened");
+        ensure!(all_nodes(&compact).iter().any(|n| n.note.as_deref() == Some(deskhand_core::DIALOG_SCOPED_NOTE)), "and the dialog says what happened:\n{}", compact.render());
+        ensure!(compact.render().contains("hidden)"), "and what it hid is counted, as `(+N hidden)`:\n{}", compact.render());
+        ensure!(full.find("AXButton", Some("Save")).is_some() && !all_nodes(&full).iter().any(|n| n.note.is_some()), "the full view is not scoped and carries no note");
         ensure_eq!(id_of(&compact, "AXButton", "OK")?, id_of(&full, "AXButton", "OK")?, "ids are the same in both views");
         ensure_eq!(s.metrics().must("metrics")?.dialog_scoped, 1, "scoped reads are counted");
     } else {

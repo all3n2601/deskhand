@@ -171,7 +171,7 @@ After the secret the daemon asks the kernel again and refuses if the process on 
 | Empty or near-empty tree for a running app | App is on another account or higher integrity level (UIPI) | `empty tree: app is on another account or higher integrity level. Run deskhand as the same user and privilege level as the app.` |
 | Empty or near-empty tree for a running app | Window is minimized | `empty tree: window is minimized. Restore the window with manage_window restore or activate_app, then read again.` |
 | Read cut off by visible-rows rule | Only on-screen rows of a long list were read | `only visible rows were read; more rows are hidden. Pass include_menus=true or scroll to see the rest.` |
-| Read cut off by dialog scoping | A sheet or popover is open | `dialog open: only it is shown; the rest is hidden until it is dismissed. Pass include_menus=true to see everything.` |
+| Read cut off by dialog scoping | A sheet, popover or modal dialog is open | `dialog open: only it is shown; the rest is hidden until it is dismissed. Pass include_menus=true to see everything.` |
 | Call returns `unavailable` | Backend/bus/extension failure or hung app | `error.data.detail` (and MCP `Detail: ...`) carries the platform's `unavailable_detail` with the cause and fix step |
 
 macOS `doctor` also checks whether the process runs as the logged-in console user (`user` check, since Accessibility and app lookup are per user) and reports `user stop`. Not done on macOS: distinguishing "Accessibility granted in System Settings, but TCC rejected this binary signature" from "not granted" without reading TCC internals.
