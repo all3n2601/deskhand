@@ -159,9 +159,21 @@ After the secret the daemon asks the kernel again and refuses if the process on 
 
 `deskhand replay` calls the engine's `tree`, `act` and `plan`, never a platform, so policy, the risky gate, budgets, the taint guard, the user stop and secret bindings apply to a replay under the replaying command's flags, not the recording's. In-process it defaults to `--risky deny`. A refusal ends the run (exit 2) and is never treated as a divergence. See [replay.md](replay.md).
 
-## Diagnostics that name the cause (R4.9, partly)
+## Diagnostics that name the cause (R4.9)
 
-macOS `doctor` now has a `user` check that fails with the cause when the process runs as a different account from the one logged in at the console (Accessibility and app lookup are per user), and a `user stop` line. Not done: telling "Accessibility granted but the app does not trust it" from "not granted", and tagging suspicious empty results with a cause; both need a real machine in the failing state to get right.
+`deskhand doctor` checks permissions and environment up front (with `fix:` hints and `doctor --fix` on macOS). Suspicious results from ordinary `read_tree` and action calls also attach a short diagnostic naming the likely cause and one fix step, without changing normal healthy reads (healthy reads add no `note`):
+
+| Symptom | Likely cause | What the result says |
+|---|---|---|
+| Empty or near-empty tree for a running app | Accessibility permission missing | `empty tree: Accessibility permission is missing. Enable Accessibility for the app running deskhand and restart it, or run deskhand doctor.` |
+| Empty or near-empty tree for a running app | Electron / Chromium app needs opt-in | `empty tree: Electron/Chromium app needs manual accessibility enabled. Re-read after it loads, or start the app with --force-renderer-accessibility.` |
+| Empty or near-empty tree for a running app | App is on another account or higher integrity level (UIPI) | `empty tree: app is on another account or higher integrity level. Run deskhand as the same user and privilege level as the app.` |
+| Empty or near-empty tree for a running app | Window is minimized | `empty tree: window is minimized. Restore the window with manage_window restore or activate_app, then read again.` |
+| Read cut off by visible-rows rule | Only on-screen rows of a long list were read | `only visible rows were read; more rows are hidden. Pass include_menus=true or scroll to see the rest.` |
+| Read cut off by dialog scoping | A sheet or popover is open | `dialog open: only it is shown; the rest is hidden until it is dismissed. Pass include_menus=true to see everything.` |
+| Call returns `unavailable` | Backend/bus/extension failure or hung app | `error.data.detail` (and MCP `Detail: ...`) carries the platform's `unavailable_detail` with the cause and fix step |
+
+macOS `doctor` also checks whether the process runs as the logged-in console user (`user` check, since Accessibility and app lookup are per user) and reports `user stop`. Not done on macOS: distinguishing "Accessibility granted in System Settings, but TCC rejected this binary signature" from "not granted" without reading TCC internals.
 
 ## Launching an app under a policy (Linux, Windows)
 

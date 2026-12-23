@@ -586,10 +586,16 @@ impl BrowserBridge {
     /// Every browser attached now, then every one that was and went away, by name.
     pub fn status(&self) -> Vec<BrowserStatus> {
         let now = self.clock.monotonic_ms();
-        let mut v: Vec<BrowserStatus> = lock(&self.shared.browsers).values().filter(|c| c.alive())
-            .map(|c| BrowserStatus { name: c.name.clone(), attached: true, heard_ago_ms: c.heard_ago_ms(), health: c.health() }).collect();
-        let attached: HashSet<String> = v.iter().map(|s| s.name.clone()).collect();
-        for (name, g) in lock(&self.shared.gone).iter().filter(|(n, _)| !attached.contains(*n)) {
+        // A connection is marked dead before it is taken out of the map and noted in `gone`: one that is dead and still
+        // in the map is listed as detached, so a browser is never in neither list for the moment in between.
+        let mut v: Vec<BrowserStatus> = lock(&self.shared.browsers).values()
+            .map(|c| if c.alive() {
+                BrowserStatus { name: c.name.clone(), attached: true, heard_ago_ms: c.heard_ago_ms(), health: c.health() }
+            } else {
+                BrowserStatus { name: c.name.clone(), attached: false, heard_ago_ms: c.heard_ago_ms(), health: Health::Unprobed }
+            }).collect();
+        let listed: HashSet<String> = v.iter().map(|s| s.name.clone()).collect();
+        for (name, g) in lock(&self.shared.gone).iter().filter(|(n, _)| !listed.contains(*n)) {
             v.push(BrowserStatus { name: name.clone(), attached: false, heard_ago_ms: now.saturating_sub(g.heard), health: Health::Unprobed });
         }
         v.sort_by(|a, b| (!a.attached, &a.name).cmp(&(!b.attached, &b.name)));
@@ -615,8 +621,14 @@ impl BrowserBridge {
     /// backend's view of the person's own window.
     pub fn recently_detached(&self, name: &str) -> bool {
         let now = self.clock.monotonic_ms();
-        lock(&self.shared.gone).get(name).is_some_and(|g| now.saturating_sub(g.detached) < RECONNECT_GRACE_MS)
-            && lock(&self.shared.browsers).get(name).is_none_or(|c| !c.alive())
+        // A connection is marked dead before it is taken out of the map and noted in `gone`. In that gap the
+        // browser is neither attached nor remembered, so a call found nothing and fell through to the desktop
+        // (`not_found`, and the person's own window). A dead connection still in the map is detached already.
+        let closing = lock(&self.shared.browsers).get(name).is_some_and(|c| !c.alive());
+        if closing { return true; }
+        // one lock at a time: the close path takes `browsers` and then `gone`
+        let noted = lock(&self.shared.gone).get(name).is_some_and(|g| now.saturating_sub(g.detached) < RECONNECT_GRACE_MS);
+        noted && lock(&self.shared.browsers).get(name).is_none_or(|c| !c.alive())
     }
 
     pub fn names(&self) -> Vec<String> {

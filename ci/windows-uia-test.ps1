@@ -101,6 +101,7 @@ try {
     Write-Host "=== focus"
     Write-Host ($doc -split "`n" | Where-Object { $_ -match "focus" })
     Check "the active window is the fixture's" ($doc -match "active window belongs to $app")
+    Check "doctor says what the focus watch can do" ($doc -match "focus watch")
 
     $nameId = [regex]::Match($tree, '(?m)^\s*\[([0-9.]+)\] AXTextField "Name"').Groups[1].Value
     Write-Host "=== the Name field is [$nameId]"
@@ -140,24 +141,78 @@ try {
     Write-Host "=== via daemon: $out"
     Check "append through the daemon is verified" ($out -match "verified")
 
+    # A leak is a thread left behind by each watch, so it grows with the number of watches. What the daemon showed instead
+    # was a few extra threads that appear on first use and then stay, up to 14 in all: the count after the first watch
+    # was 12 or 13 and after seven it was 12 to 14 (14 again after nineteen, in a diagnostic run that listed every thread:
+    # all idle waits, with start addresses that all resolve to ntdll's thread-start stub, so none could be attributed). Runs 50140677679, 50187136283, 51005036628, 51008051675, 51149407600,
+    # 51034628399 and 51218523855 failed the old "at most one more than after the first watch" check on exactly 12 -> 14,
+    # and the count stayed at 14 through the whole 10 s wait, so waiting longer could not have helped. So: let those threads
+    # appear first, take the baseline, then watch twelve more times. A leak adds twelve; the daemon adds nothing more.
+    function Get-ThreadLines([int]$procId) {
+        $p = Get-Process -Id $procId
+        $mods = @($p.Modules | ForEach-Object { [pscustomobject]@{ Name = $_.ModuleName; Base = [int64]$_.BaseAddress; Size = [int64]$_.ModuleMemorySize } })
+        foreach ($t in ($p.Threads | Sort-Object Id)) {
+            $a = [int64]$t.StartAddress
+            $m = $mods | Where-Object { $a -ge $_.Base -and $a -lt ($_.Base + $_.Size) } | Select-Object -First 1
+            $where = if ($m) { "{0}+0x{1:x}" -f $m.Name, ($a - $m.Base) } else { "0x{0:x}" -f $a }
+            $wait = if ($t.ThreadState -eq "Wait") { [string]$t.WaitReason } else { "" }
+            "    {0,6}  {1,-8} {2,-14} {3}" -f $t.Id, $t.ThreadState, $wait, $where
+        }
+    }
+    function Watch-Cycles([int]$n) {
+        foreach ($i in 1..$n) { & $dh watch $app --socket $sock --for 1 | Out-Null }
+        # Connection threads end a moment after the client goes: wait for the count to stop moving (up to 10 s)
+        $last = -1; $count = 0
+        foreach ($try in 1..10) {
+            Start-Sleep -Seconds 1
+            $count = (Get-Process -Id $daemon.Id).Threads.Count
+            if ($count -eq $last) { break }
+            $last = $count
+        }
+        return $count
+    }
+
     & $dh watch $app --socket $sock --for 1 | Out-Null
     Start-Sleep -Seconds 2
-    $t0 = (Get-Process -Id $daemon.Id).Threads.Count
-    foreach ($i in 1..6) { & $dh watch $app --socket $sock --for 1 | Out-Null }
-    # Connection threads end a moment after the client goes: wait for the count to settle (up to 10 s)
-    # instead of sampling once. A leak (one thread per watch) never settles back, so it still fails.
-    $t1 = 0
-    foreach ($try in 1..10) {
-        Start-Sleep -Seconds 1
-        $t1 = (Get-Process -Id $daemon.Id).Threads.Count
-        if ($t1 -le ($t0 + 1)) { break }
+    $tFirst = (Get-Process -Id $daemon.Id).Threads.Count
+    $t0 = Watch-Cycles 6
+    $linesBefore = @(Get-ThreadLines $daemon.Id)
+    $t1 = Watch-Cycles 12
+    Write-Host "=== daemon threads: $tFirst after one watch, $t0 after seven (the pool is full), $t1 after twelve more"
+    $leaked = $t1 -gt ($t0 + 3)
+    if ($leaked) {
+        Write-Host "=== threads after seven watches"; $linesBefore | ForEach-Object { Write-Host $_ }
+        Write-Host "=== threads after nineteen watches"; Get-ThreadLines $daemon.Id | ForEach-Object { Write-Host $_ }
     }
-    Write-Host "=== daemon threads: $t0 after one watch, $t1 after six more"
-    Check "stopped watches do not leak threads" ($t1 -le ($t0 + 1))
+    Check "stopped watches do not leak threads" (-not $leaked)
     Stop-Process -Id $daemon.Id -Force -ErrorAction SilentlyContinue
     $log = if (Test-Path $audit) { Get-Content $audit -Raw } else { "" }
     Check "the daemon wrote an audit log" ($log -match "act.request")
     Check "and it never recorded the text" ($log -notmatch "line one")
+
+    # R5.2: the focus watch on two real apps: the fixture and a second copy of it under another process name (so it is
+    # "another app"). The test prints SKIPPED, with why, if Windows's foreground lock does not let a steal be staged, and
+    # RESULT: lines saying whether the hand-back was allowed; read the log for which case this run was in.
+    Write-Host "=== focus watch"
+    $thiefExe = Join-Path $env:TEMP "deskhand-thief.exe"
+    & $csc /nologo /target:winexe /out:$thiefExe /r:System.Windows.Forms.dll /r:System.Drawing.dll "ci\windows\fixture.cs"
+    $thief = Start-Process -FilePath $thiefExe -PassThru
+    try {
+        for ($i = 0; $i -lt 20; $i++) {
+            $d = & $dh doctor 2>&1 | Out-String
+            if ($d -match "deskhand-thief") { break }
+            Start-Sleep -Seconds 1
+        }
+        Start-Sleep -Seconds 2
+        $env:DH_TARGET = $app
+        $env:DH_OTHER = "deskhand-thief"
+        $live = cargo test -p deskhand-platform-windows --locked --test focus_live -- --ignored --nocapture 2>&1 | Out-String
+        $liveRc = $LASTEXITCODE
+        Write-Host $live
+        Check "the focus watch's statements match the real front" ($liveRc -eq 0)
+    } finally {
+        if ($thief -and -not $thief.HasExited) { Stop-Process -Id $thief.Id -Force -ErrorAction SilentlyContinue }
+    }
 } finally {
     if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
 }

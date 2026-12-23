@@ -14,6 +14,7 @@ mod budget;
 mod clip;
 mod clock;
 mod delta;
+mod diag;
 mod condition;
 mod engine;
 pub mod enumcache;
@@ -22,6 +23,7 @@ mod events;
 mod fake;
 mod fingerprint;
 mod focus;
+mod focus_monitor;
 mod hub;
 mod input;
 mod keys;
@@ -29,6 +31,7 @@ mod keys;
 mod live_tests;
 pub mod menu;
 mod metrics;
+pub mod observability;
 pub mod ocr;
 #[cfg(test)]
 mod ocr_tests;
@@ -82,6 +85,7 @@ pub use audit::{AuditRecord, AuditSink, MemoryLog, NewEntry};
 pub use browser::{file_name_for_log, format_challenges_block, origin_for_log, BrowserOp, ChallengeConfidence, ChallengeInfo, ChallengeKind, ChallengeVisibility, CredentialField, CredentialOutcome, DialogInfo, DropdownOption, DropdownState, FormField, FrameInfo, FormOption, PageErrorEntry, SelectorState, TabInfo, TabOwner, CHALLENGE_GUIDANCE};
 pub use budget::{Budgets, Refusal, SessionBudget, TokenBucket};
 pub use delta::{diff, Gone, Moved, TreeDelta};
+pub use diag::{append_note, attach_visible_rows_notes, empty_tree_note, is_empty_or_near_empty, looks_like_chromium_app, EmptyTreeCause, DIALOG_SCOPED_NOTE, VISIBLE_ROWS_NOTE};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use condition::{Cmp, Condition, Spec, Verdict, View};
 pub use engine::{Activity, ActivityHook, BroughtForward, Engine, PointerKind, ReadTicket};
@@ -91,8 +95,10 @@ pub use events::{Event, EventKind, EventQueue, EventSink, Item, Subscription};
 pub use fake::{FakeBus, FakeMenu, FakePlatform, FakeWindow};
 pub use fingerprint::{defaults_for as app_defaults, lesson as app_lesson, Fingerprints, Lesson, Traits as AppTraits, MAX_HINT_CHARS};
 pub use focus::{FocusCommand, FocusEvent, FocusWatch, GRACE as FOCUS_GRACE};
+pub use focus_monitor::{FocusMonitor, FrontSource, SAMPLE as FOCUS_SAMPLE};
 pub use hub::{Fetched, Hub, ReadAnswer, ReadJob, ReadMode, ReadStart, StepSink, StepWho, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
-pub use metrics::Metrics;
+pub use metrics::{CallCounter, Metrics};
+pub use observability::{action_tool_name, capability_tool_name, outcome_kind, ActionLatencySeries, LatencyHistogram, Telemetry, TelemetrySnapshot, LATENCY_BOUNDS_MS};
 pub use ocr::PixelRead;
 pub use capability::{base64, CapResult, Capability, ClipboardMode, Image};
 pub use input::{foreground_gate, idle_enough, is_system_chord, password_safe_chord, same_number, step_value, yield_then_gate_then_send, yield_to_human, yield_to_human_with, Step, YIELD_IDLE_SECS, YIELD_MAX_WAIT_MS};
@@ -373,6 +379,12 @@ pub trait Platform {
     /// Why a call about `app` just failed `unavailable`, when the backend knows more than the code says (R6.6: a
     /// browser extension that stopped answering and is reconnecting). Default: nothing more to say.
     fn unavailable_detail(&self, _app: &str) -> Option<String> { None }
+    /// Why an action just failed `unsupported`, when the backend knows more than the code says (R5.4: a Linux
+    /// Wayland session refusing synthetic keys, pointer input or window activation). Default: nothing more to say.
+    fn unsupported_detail(&self, _action: &Action) -> Option<String> { None }
+    /// Why a read of a running app came back empty or near-empty (R4.9). Asked only when a read
+    /// already looks empty or near-empty; healthy reads never call it. Default: unknown (`None`).
+    fn empty_tree_cause(&self, _app: &str) -> Option<EmptyTreeCause> { None }
     /// How many times the page `app` shows has changed shape since it was first read (a layout that has more, fewer or other
     /// controls or words; typing into a field is not one): the page-change counter. A backend with pages counts it; the
     /// engine keeps the count each read was served at, so that an id the page changed under is refused as stale and says by
@@ -395,6 +407,12 @@ pub trait Platform {
     /// were asked for again (see `enumcache`). Default: no cache, nothing counted.
     fn cache_stats(&self) -> CacheStats { CacheStats::default() }
     // ---- end r5.5 ----
+    // ---- r0.5: accessibility / platform call counters ----
+    /// How many OS / accessibility / platform calls this backend made during tree reads (`metrics.platform_calls`).
+    /// Backends that count inside their read path return `Some(count)`; `None` lets the engine count each
+    /// `Platform::tree` / `Platform::tree_view` boundary call instead.
+    fn platform_calls(&self) -> Option<u64> { None }
+    // ---- end r0.5 ----
 }
 
 /// What a backend lets the hub use without the hub lock (see `Platform::live_source`).
