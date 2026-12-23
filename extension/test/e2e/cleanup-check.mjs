@@ -25,7 +25,9 @@ const alive = (needle) => (spawnSync("pgrep", ["-f", needle], { encoding: "utf8"
   const r = run({ TMPDIR: tmp, DESKHAND_E2E_ARTIFACTS: arts, DESKHAND_E2E_FAIL_AFTER_START: "1", DESKHAND_E2E_KEEP: "" });
   check("a start that fails after the daemon and the browser are up exits 1 and says why", r.status === 1 && /failing on purpose/.test(r.stdout + r.stderr), `status ${r.status}\n${(r.stdout + r.stderr).slice(-600)}`);
   await delay(800);
-  check("no work directory is left in the temp folder", readdirSync(tmp).length === 0, readdirSync(tmp).join(", "));
+  // only the run's own work directories (dhe2e-*): other tools put their scratch folders in a temp folder too (Chromium: org.chromium.Chromium.*)
+  const mine = readdirSync(tmp).filter((f) => f.startsWith("dhe2e-"));
+  check("no work directory of the run (dhe2e-*) is left in the temp folder", mine.length === 0, mine.join(", "));
   const left = alive(tmp);
   check("no process started from it is still running (browser, daemon, native host)", left.length === 0, `pids ${left.join(",")}`);
   for (const p of left) { try { process.kill(Number(p), "SIGKILL"); } catch {} }
