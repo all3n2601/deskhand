@@ -274,20 +274,20 @@ Written by the delegates that built the timing harness (`bench/cache_bench.py`),
   python3 bench/cache_bench.py --label gtk3-desktop --dh ./target/release/deskhand \
     --app-regex '^deskhand-fixture$' --spawn 'python3 ci/linux/toolkits/gtk3.py' \
     --sizes 100,300,1000,5000 --passes 12 --table-rows 0 --wait-for-text 'Row 0' \
-    --max-call-growth-ratio 0 --max-calls-per-row 2.25 \
+    --max-call-growth-ratio 0 --max-calls-per-row 2.1 --min-call-limit 250 \
     --out /tmp/cache-bench-gtk3.json --md /tmp/cache-bench-gtk3.md
   ```
-  (`gtk4.py` with `--max-calls-per-row 1.25`, `qt.py`.) Expect: no guard failing, `Match` yes on every size, `(+N hidden)` and `only visible rows were read` present. On the CI image GTK3 and Electron have no `Cache.GetItems`, Qt 6 answers its legacy signature (refused) and GTK4 answers a partial cache, so cached and uncached cost the same and calls grow by about 2 per row (1 on GTK4). Note whether a desktop's at-spi2-core differs: a `cache-trace[linux]: ok raw=N` line with N close to the number of elements would be new.
+  (`gtk4.py` with `--max-calls-per-row 1.1`, `qt.py`.) Expect: no guard failing, `Match` yes on every size, `(+N hidden)` and `only visible rows were read` present. On the CI image GTK3 and Electron have no `Cache.GetItems`, Qt 6 answers its legacy signature (refused) and GTK4 answers a partial cache, so cached and uncached cost the same and calls grow by about 2 per row (1 on GTK4). Note whether a desktop's at-spi2-core differs: a `cache-trace[linux]: ok raw=N` line with N close to the number of elements would be new.
 - **Linux scrolled list:** start `LIST_ROWS=5000 TABLE_ROWS=0 python3 ci/linux/toolkits/gtk3.py`, scroll the list to its end with the fixture's own "Scroll to end" button pressed through deskhand (`deskhand tree deskhand-fixture` for its id, then `deskhand press deskhand-fixture <id>`; background input, nothing is activated), and run `./target/release/deskhand tree deskhand-fixture --metrics`: the last rows appear, `Row 0` does not, and the rows above are counted in `(+N hidden)`.
 - **Windows desktop:** `cargo build --release -p deskhand-cli`, compile the fixture with `csc.exe /nologo /target:winexe /out:%TEMP%\deskhand-list-fixture.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll ci\windows\list_fixture.cs`, and run:
   ```powershell
   python bench/cache_bench.py --label winforms-desktop --dh .\target\release\deskhand.exe `
     --app-regex "^deskhand-list-fixture$" --spawn "$env:TEMP\deskhand-list-fixture.exe --rows {rows}" `
     --sizes 100,300,1000,5000 --passes 12 --settle-s 1 `
-    --max-calls-300 10 --max-calls-1000 10 --max-calls-5000 10 `
+    --max-call-growth-ratio 1.2 --max-calls-300 120 --max-calls-1000 120 --max-calls-5000 120 `
     --out "$env:TEMP\cache-bench-winforms.json" --md "$env:TEMP\cache-bench-winforms.md"
   ```
-  Expect cached `platform_calls` of 2 at every size (one `FindAllBuildCache`, one `BuildUpdatedCache`) and `Match` yes. Record the speedup column: CI-hosted numbers are in `docs/benchmark.md`, and a desktop with a faster CPU may differ.
+  Expect cached `platform_calls` the same at every size (one `FindAllBuildCache`, then one `BuildUpdatedCache` per on-screen element that can hold children: what is on screen, not the row count) and `Match` yes. Record the speedup column: CI-hosted numbers are in `docs/benchmark.md`, and a desktop with a faster CPU may differ.
 - **Windows CacheRequest cost split:** with `%TEMP%\deskhand-list-fixture.exe --rows 1000` running, `$env:DESKHAND_TIMING_APP="deskhand-list-fixture"; cargo test -p deskhand-platform-windows --lib --release -- --ignored cache_request_variants --nocapture` prints what each cache-request variant costs against the per-node walk.
-- **Windows scrolled list:** `%TEMP%\deskhand-list-fixture.exe --rows 5000 --scroll-end`, then `.\target\release\deskhand.exe tree deskhand-list-fixture --metrics`: `Row 4999` present, `Row 0` absent, `(+N hidden)` and `only visible rows were read` present, `platform_calls` 2.
+- **Windows scrolled list:** `%TEMP%\deskhand-list-fixture.exe --rows 5000 --scroll-end`, then `.\target\release\deskhand.exe tree deskhand-list-fixture --metrics`: `Row 4999` present, `Row 0` absent, `(+N hidden)` and `only visible rows were read` present, `platform_calls` about what the 300-row read gives.
 - **WPF / WinUI (not covered in CI):** on a throwaway WPF or WinUI app with a virtualized list of 1,000+ rows, compare `deskhand tree <app> --metrics` with `$env:DESKHAND_NO_CACHE="1"; deskhand tree <app> --metrics`: the trees should match; note whether `IsOffscreen` marks scrolled-out items, whether the header (`Header` / `HeaderItem`) stays, and the two read times.
