@@ -725,7 +725,12 @@ fn observe(mut e: Engine<FakeDesktop>) -> (Vec<String>, serde_json::Value, u64) 
     for app in ["Mail", "Safari", "Terminal", "TextEdit"] { seen.push(format!("final {app}: {}", e.platform.tree(app).unwrap().render())); }
     let mut m = serde_json::to_value(e.metrics_now()).unwrap();
     let hits = m["shadow_would_block"].as_u64().unwrap();
+    // shadow's risky check reads the platform directly (counted in shadow_reads), so subtract those real calls
+    let shadow_reads = m["shadow_reads"].as_u64().unwrap();
     let o = m.as_object_mut().unwrap();
+    if let Some(calls) = o.get_mut("platform_calls").and_then(|v| v.as_u64().map(|n| (v, n))) {
+        *calls.0 = serde_json::json!(calls.1.saturating_sub(shadow_reads));
+    }
     o.retain(|k, _| !k.starts_with("shadow_") && k != "read_ms" && k != "action_ms");
     (seen, m, hits)
 }

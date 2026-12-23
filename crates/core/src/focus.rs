@@ -172,6 +172,12 @@ impl FocusWatch {
         }
     }
 
+    /// The backend was about to hand the front back and found the person using the keyboard or mouse (idle time read
+    /// again right before the call): nothing was sent, the window closes and the front is theirs.
+    pub fn abandon_restore(&mut self) {
+        if let Some(a) = self.active.take() { self.events.push(FocusEvent::UserTookOver { seq: a.seq }); }
+    }
+
     fn finish(&mut self) {
         if let Some(a) = self.active.take() {
             if a.restoring {

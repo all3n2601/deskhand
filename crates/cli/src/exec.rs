@@ -45,7 +45,7 @@ pub fn run<A: Api>(
     err: &mut dyn Write,
 ) -> Result<(), ErrorCode> {
     match &cli.command {
-        Command::Daemon | Command::Audit | Command::Eval | Command::Mcp | Command::Plugin { .. } | Command::Browser { .. } | Command::Replay { .. } | Command::Recipe(_) | Command::Schedule(_) | Command::Trigger(_) | Command::Scheduler | Command::Record | Command::View { .. } | Command::Watch { .. } | Command::Approvals { .. } => return Err(ErrorCode::InvalidInput), // handled in main
+        Command::Daemon | Command::Audit | Command::Top | Command::Eval | Command::Mcp | Command::Plugin { .. } | Command::Browser { .. } | Command::Replay { .. } | Command::Recipe(_) | Command::Schedule(_) | Command::Trigger(_) | Command::Scheduler | Command::Record | Command::View { .. } | Command::Watch { .. } | Command::Approvals { .. } => return Err(ErrorCode::InvalidInput), // handled in main
         Command::Help => {
             writeln!(out, "{}", crate::args::USAGE).map_err(io_err)?;
         }

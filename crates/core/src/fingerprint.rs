@@ -218,6 +218,11 @@ impl Fingerprints {
         Some(now)
     }
 
+    /// Whether the platform probe reported this app as Electron (never the static `DEFAULTS` table).
+    pub fn learned_electron(&self, app: &str) -> bool {
+        self.apps.get(&key(app)).is_some_and(|p| p.traits.has(Traits::ELECTRON))
+    }
+
     /// Forget what a session was told (it closed). What was learned about apps stays: it carries no content.
     pub fn forget_session(&mut self, session: &str) { self.told.retain(|(s, _), _| s != session); }
 

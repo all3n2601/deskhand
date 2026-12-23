@@ -25,6 +25,7 @@ The extension id is pinned by a public key in `manifest.chrome.json` (`fakedaknb
 
 This extension asks for access to **all sites** (`<all_urls>`) because it must be able to act on whichever page you point an agent at. That is a lot of power, so the daemon limits it:
 
+- **Only an installed host may connect, and only with the daemon's session secret.** The daemon refuses any peer that is not your user running a `deskhand-browser-host` a browser manifest names (or the one next to the daemon, or one given with `--bridge-host`), and any whose first line is not the secret in `<bridge socket>.token` (`0600`, new on every daemon start). A host installed before this was added is refused until you run `deskhand browser install` again. `deskhand doctor` counts refused peers; the audit log has each as `bridge.peer_refused`. What it does and does not protect against: `docs/trust.md`, "Who may connect to the browser bridge".
 - **No default site policy.** `daemon --browser-bridge` refuses to start unless you pass `--allow-sites a.com,b.org` (those sites and their subdomains) or, explicitly, `--allow-all-sites`. `--deny-sites` always wins.
 - Tabs on other sites show up as `[blocked by site policy]`: no title, no address, no content. Their pages are never read.
 - Before every action the daemon re-checks the tab's current address, and the extension re-checks it again at the moment it acts, so a page that navigates (or redirects) after you read it cannot receive an action meant for the previous page.

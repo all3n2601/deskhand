@@ -13,6 +13,36 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::path::{Path, PathBuf};
 
+/// The kernel's account of the other end of a local socket. See [`Stream::peer_cred`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PeerCred {
+    pub uid: Option<u32>,
+    pub pid: Option<u32>,
+}
+
+/// A running program's executable file, as the kernel names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessExe {
+    /// Where the file is (Linux: the `/proc/<pid>/exe` link; macOS: `proc_pidpath`).
+    pub path: PathBuf,
+    /// The file the process is running, by device and inode. On Linux this is read through `/proc/<pid>/exe`, so it is the
+    /// file that was executed even if the path now names another one; on macOS it is the file the path names now.
+    pub dev: u64,
+    pub ino: u64,
+    /// The file has been deleted or replaced since the process started (Linux only: the link reads `(deleted)`).
+    pub deleted: bool,
+}
+
+/// The executable that process `pid` is running. `None` when the platform cannot say or the process is gone.
+pub fn process_exe(pid: u32) -> Option<ProcessExe> {
+    imp::process_exe(pid)
+}
+
+/// The user id this process runs as (`None` on Windows, where users are not numbers).
+pub fn current_uid() -> Option<u32> {
+    imp::current_uid()
+}
+
 pub struct Listener {
     inner: imp::Listener,
 }
@@ -62,6 +92,15 @@ impl Stream {
     /// cannot say; never a number the peer chose.
     pub fn peer_pid(&self) -> Option<u32> {
         self.inner.peer_pid()
+    }
+
+    /// Who the kernel says is on the other end of the socket: the user and the process that connected it
+    /// (macOS `LOCAL_PEERCRED` and `LOCAL_PEERPID`, Linux `SO_PEERCRED`). Each field is `None` when the platform cannot say
+    /// (Windows says neither); never a value the peer chose. On Linux the pair is fixed when the peer connected; on macOS
+    /// the pid is the last process to operate on the socket, so a caller that acts on it asks again after it has read
+    /// what it needs.
+    pub fn peer_cred(&self) -> PeerCred {
+        self.inner.peer_cred()
     }
 
     pub fn set_nonblocking(&self, yes: bool) -> io::Result<()> {
@@ -211,7 +250,7 @@ fn guard_parent(path: &Path, dirs: &[(PathBuf, bool)], create: bool) -> io::Resu
 /// Restrict `path` to the current user. `unix_mode` is the mode on Unix (`0o600` for a
 /// file or socket, `0o700` for a directory). On Windows the ACL grants only that user,
 /// with inheritance from the parent removed.
-pub(crate) fn make_private(path: &Path, unix_mode: u32) -> io::Result<()> {
+pub fn make_private(path: &Path, unix_mode: u32) -> io::Result<()> {
     imp::make_private(path, unix_mode)
 }
 
@@ -245,6 +284,8 @@ fn check_path(path: &Path) -> io::Result<()> {
 mod imp {
     use std::io::{self, Read, Write};
     use std::net::Shutdown;
+    #[cfg(target_os = "macos")]
+    use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
@@ -285,6 +326,29 @@ mod imp {
         }
         #[cfg(not(target_os = "macos"))]
         pub fn peer_pid(&self) -> Option<u32> { None }
+
+        /// macOS: `LOCAL_PEERCRED` (through `getpeereid`) for the user, `LOCAL_PEERPID` for the process.
+        #[cfg(target_os = "macos")]
+        pub fn peer_cred(&self) -> super::PeerCred {
+            use std::os::fd::AsRawFd;
+            let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
+            // SAFETY: the call writes one uid and one gid into the two variables above.
+            let rc = unsafe { libc::getpeereid(self.0.as_raw_fd(), &mut uid, &mut gid) };
+            super::PeerCred { uid: (rc == 0).then_some(uid), pid: self.peer_pid() }
+        }
+        /// Linux: `SO_PEERCRED`, the user and process that called `connect` (or `socketpair`).
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        pub fn peer_cred(&self) -> super::PeerCred {
+            use std::os::fd::AsRawFd;
+            // SAFETY: an all-zero ucred is valid; the call writes at most `len` bytes into it.
+            let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+            let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+            let rc = unsafe { libc::getsockopt(self.0.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) };
+            if rc != 0 || (len as usize) < std::mem::size_of::<libc::ucred>() { return super::PeerCred::default(); }
+            super::PeerCred { uid: Some(cred.uid), pid: (cred.pid > 0).then_some(cred.pid as u32) }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+        pub fn peer_cred(&self) -> super::PeerCred { super::PeerCred::default() }
         pub fn set_nonblocking(&self, yes: bool) -> io::Result<()> {
             self.0.set_nonblocking(yes)
         }
@@ -314,6 +378,34 @@ mod imp {
         // SAFETY: geteuid has no preconditions and cannot fail.
         unsafe { libc::geteuid() }
     }
+
+    pub fn current_uid() -> Option<u32> { Some(euid()) }
+
+    /// macOS: `proc_pidpath`, then the file that path names.
+    #[cfg(target_os = "macos")]
+    pub fn process_exe(pid: u32) -> Option<super::ProcessExe> {
+        let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        // SAFETY: the call writes at most `buf.len()` bytes into `buf`.
+        let n = unsafe { libc::proc_pidpath(pid as libc::c_int, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        if n <= 0 { return None; }
+        buf.truncate(n as usize);
+        let path = PathBuf::from(std::ffi::OsString::from_vec(buf));
+        let md = std::fs::metadata(&path).ok()?;
+        Some(super::ProcessExe { path, dev: md.dev(), ino: md.ino(), deleted: false })
+    }
+    /// Linux: the `/proc/<pid>/exe` link, and the file it opens (the executed file, whatever the path names now).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn process_exe(pid: u32) -> Option<super::ProcessExe> {
+        let link = PathBuf::from(format!("/proc/{pid}/exe"));
+        let target = std::fs::read_link(&link).ok()?;
+        let md = std::fs::metadata(&link).ok()?;
+        let text = target.to_string_lossy();
+        let deleted = text.ends_with(" (deleted)");
+        let path = if deleted { PathBuf::from(text.trim_end_matches(" (deleted)")) } else { target };
+        Some(super::ProcessExe { path, dev: md.dev(), ino: md.ino(), deleted })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+    pub fn process_exe(_pid: u32) -> Option<super::ProcessExe> { None }
 
     /// Bind so that the socket is `0600` from the instant it exists, never reachable by anyone else.
     ///
@@ -761,6 +853,8 @@ mod imp {
 
     impl Stream {
         pub fn peer_pid(&self) -> Option<u32> { None }
+        /// Windows does not say who connected an `AF_UNIX` socket here: the user-only ACL on the socket is the guard.
+        pub fn peer_cred(&self) -> super::PeerCred { super::PeerCred::default() }
 
         fn from_socket(sock: SOCKET) -> Self {
             let peers = Arc::new(Handles { sockets: Mutex::new(vec![sock]), closed: AtomicBool::new(false) });
@@ -1140,6 +1234,10 @@ mod imp {
         }
         Ok(info.ReparseTag == IO_REPARSE_TAG_AF_UNIX)
     }
+
+    pub fn current_uid() -> Option<u32> { None }
+
+    pub fn process_exe(_pid: u32) -> Option<super::ProcessExe> { None }
 
     pub fn make_private(path: &Path, _unix_mode: u32) -> io::Result<()> {
         let sid = current_user_sid()?;
