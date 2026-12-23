@@ -63,6 +63,14 @@ fn tool(c: &mut Client, name: &str, args: Value) -> (String, bool) {
 }
 
 fn audit_events(path: &std::path::Path) -> Vec<(String, String)> {
+    // the daemon writes `session.close` after the client has hung up: wait for it (the log is read once it has stopped growing), or a
+    // test that then verifies the chain counts one record more than the events it read
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < std::time::Duration::from_secs(5)
+        && !std::fs::read_to_string(path).is_ok_and(|t| t.lines().last().is_some_and(|l| l.contains("\"session.close\"")))
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     std::fs::read_to_string(path).unwrap().lines().map(|l| {
         let v: Value = serde_json::from_str(l).unwrap();
         (v["event"].as_str().unwrap().to_string(), v["detail"].as_str().unwrap_or("").to_string())
