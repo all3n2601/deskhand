@@ -411,58 +411,70 @@ handling or its terminal prompt (flush, poll) has run against a real terminal: t
   not the active app (`r4.5-type-secret` fails with the answer if not), and whether TextEdit shows its Open panel from a
   background menu choice (`r3.10-file-picker` is skipped, with the answer, if it needs the front).
 
-### R3.10 & R7.7: Built-in file-picker and app recipes (macOS): NOT RUN LIVE YET, checklist for the owner
-Written without launching or foregrounding real desktop apps. Every built-in recipe loads, passes `deskhand recipe validate`, plans on `--dry-run`, and runs to the end against a scripted per-app `FakePlatform` tree (`crates/recipes/tests/builtin.rs`, `crates/cli/tests/recipe_e2e.rs`). Run each live against a **scratch folder / scratch document** (`mkdir -p /tmp/deskhand-scratch && touch /tmp/deskhand-scratch/scratch.txt`) with `--dry-run` first, keeping the stop key (Escape twice) ready:
+### R3.10 and R7.7: file-picker, Finder, Calculator, System Settings, Calendar and Mail recipes (macOS): NOT RUN LIVE, checklist for the owner
+Written without launching, activating or typing into any real app. What ran: `cargo test` on the fake platform (every built-in plans, runs to the end on a scripted tree per recipe, and passes `deskhand recipe validate`; the risky marker, `--allow-risky`, Move to Trash, Calendar's `confirm` and Mail's missing Send each have tests, mutation-checked). Everything below is for the owner, against a scratch folder, with the stop key (Escape twice) ready. Each recipe launches its app without activating it; a `cmd` chord (the pickers' `cmd+shift+G`) needs the app in front.
 
-1. **Validate all built-ins:**
+Setup (a scratch folder, nothing of yours):
+```sh
+S=/tmp/deskhand-scratch; rm -rf "$S"; mkdir -p "$S"; printf 'scratch\n' > "$S/scratch.txt"; printf 'notes\n' > "$S/notes.txt"
+for f in recipes/*.toml; do deskhand recipe validate "$f"; done      # 15 lines, each `ok: ...`
+deskhand recipe list | grep -c built-in                              # 15
+```
+
+1. **Pickers (R3.10).** Bring TextEdit to the front yourself first (the in-process `recipe run` has no `--foreground`; without it the chord is `foreground_required`). Alternative: `deskhand daemon --allow TextEdit --foreground allow` in another terminal and add `--daemon` (drop `--allow`) to each run.
    ```sh
-   for f in recipes/*.toml; do deskhand recipe validate "$f"; done
+   deskhand recipe run open-file-in-app --allow TextEdit --param path=$S/scratch.txt --dry-run
+   deskhand recipe run open-file-in-app --allow TextEdit --param path=$S/scratch.txt          # scratch.txt opens; 6 steps, last check passes
+   deskhand recipe run textedit-new-document --allow TextEdit --param text="save test"
+   deskhand recipe run save-file-as --allow TextEdit --param folder=$S --param filename=saved.txt --dry-run
+   deskhand recipe run save-file-as --allow TextEdit --param folder=$S --param filename=saved.txt
+   ls -l $S/saved.txt                                                                          # exists
+   deskhand recipe run textedit-new-document --allow TextEdit --param text="again"
+   deskhand recipe run save-file-as --allow TextEdit --param folder=$S --param filename=saved.txt   # name taken: must STOP at its last check with Replace? showing, never press Replace; press Cancel yourself
    ```
-2. **R3.10 File-picker flows (`open-file-in-app`, `save-file-as`):**
-   - `cmd+shift+g` is a `cmd` chord, so pass `--foreground allow` (or keep TextEdit focused by hand). Verify `AXSheet` opens, Go to Folder sets the path, and `expect` confirms the sheet closes:
+   Record: whether `set_value` on `AXTextField` lands in the Go to Folder field (not the panel's search field), and whether the Save panel's name field is titled `Save As:`.
+2. **Finder (R7.7).**
    ```sh
-   deskhand recipe run open-file-in-app --allow TextEdit --foreground allow --param path=/tmp/deskhand-scratch/scratch.txt --dry-run
-   deskhand recipe run open-file-in-app --allow TextEdit --foreground allow --param path=/tmp/deskhand-scratch/scratch.txt
-   deskhand recipe run textedit-new-document --allow TextEdit --param text="scratch save test"
-   deskhand recipe run save-file-as --allow TextEdit --foreground allow --param folder=/tmp/deskhand-scratch --param filename=saved-scratch.txt --dry-run
-   deskhand recipe run save-file-as --allow TextEdit --foreground allow --param folder=/tmp/deskhand-scratch --param filename=saved-scratch.txt
+   deskhand recipe run finder-open-folder --allow Finder --param path=$S
+   deskhand recipe run finder-reveal --allow Finder --param folder=$S --param name=notes.txt          # notes.txt selected
+   deskhand recipe run finder-new-folder --allow Finder --param folder=$S --param name=new-dir && ls -d $S/new-dir
+   deskhand recipe run finder-duplicate --allow Finder --param folder=$S --param name=notes.txt && ls $S   # "notes copy.txt"
+   deskhand recipe run finder-rename --allow Finder --param folder=$S --param name="notes copy.txt" --param new_name=renamed.txt && ls $S
    ```
-3. **R7.7 Finder (`finder-open-folder`, `finder-new-folder`, `finder-rename`, `finder-duplicate`, and Move to Trash risky gate):**
-   - Open `/tmp/deskhand-scratch` first, create a scratch folder, duplicate it, rename the copy, and confirm `Move to Trash` is blocked by `--risky deny`:
+   Move to Trash, the risky one, in this order:
    ```sh
-   deskhand recipe run finder-open-folder --allow Finder --param path=/tmp/deskhand-scratch
-   deskhand recipe run finder-new-folder --allow Finder --param name=scratch-dir --dry-run
-   deskhand recipe run finder-new-folder --allow Finder --param name=scratch-dir
-   # Select scratch-dir in Finder before duplicate/rename:
-   deskhand recipe run finder-duplicate --allow Finder --dry-run
-   deskhand recipe run finder-duplicate --allow Finder
-   deskhand recipe run finder-rename --allow Finder --param name=scratch-renamed
-   # Risky check for Move to Trash (expect risky_blocked under --risky deny):
-   deskhand press Finder <move-to-trash-id> --allow Finder --risky deny
+   deskhand recipe run finder-move-to-trash --allow Finder --param folder=$S --param name=renamed.txt      # refused, names --allow-risky, nothing runs
+   deskhand recipe run finder-move-to-trash --allow Finder --param folder=$S --param name=renamed.txt --dry-run --risky deny   # step 5 "would be REFUSED (risky_blocked)"
+   deskhand recipe run finder-move-to-trash --allow Finder --param folder=$S --param name=renamed.txt --allow-risky --risky deny   # stops at step 5 of 6, risky_blocked; ls $S still shows renamed.txt
+   deskhand recipe run finder-move-to-trash --allow Finder --param folder=$S --param name=renamed.txt --allow-risky --risky ask    # approval_denied at step 5; renamed.txt still there
+   deskhand recipe run finder-move-to-trash --allow Finder --param folder=$S --param name=renamed.txt --allow-risky                # ran all 6; renamed.txt is in the Trash (Put Back to undo)
    ```
-4. **R7.7 Calculator (`calculator-compute`):**
+   Record: the menu titles `Rename` and `Move to Trash`, and whether the last check (`AXRow` containing the name is absent) holds in list view and in icon view.
+3. **Calculator.**
    ```sh
-   deskhand recipe run calculator-compute --allow Calculator --param expression="12*(3+4)" --dry-run
-   deskhand recipe run calculator-compute --allow Calculator --param expression="12*(3+4)" --return-state
-   deskhand tree Calculator --allow Calculator
+   deskhand recipe run calculator-compute --allow Calculator --param expression="12*(3+4)" --return-state   # the state shows 84
    ```
-5. **R7.7 System Settings (`system-settings-open-pane`, read-only):**
+   Record: whether background typing and Escape reach Calculator.
+4. **System Settings (read-only).**
    ```sh
-   deskhand recipe run system-settings-open-pane --allow "System Settings" --param pane=Appearance --dry-run
    deskhand recipe run system-settings-open-pane --allow "System Settings" --param pane=Appearance --return-state
    ```
-6. **R7.7 Calendar (`calendar-create-event`, stops before Save unless `confirm=true`; Save is marked `risky`):**
-   - Inspect `AXTextField` titles on a scratch calendar first (`deskhand tree Calendar --allow Calendar` while a New Event popover is open). Then verify default `confirm=false` stops before Save, `confirm=true` with `--risky deny` is refused (`risky_blocked`), and `confirm=true` with `--risky allow` saves:
+   Check the pane opened, the state shows its values, and no setting changed.
+5. **Calendar.** Use a calendar you can clean up; delete any event this makes.
    ```sh
-   deskhand recipe run calendar-create-event --allow Calendar --risky deny --param title="Scratch Event" --param date=2026-12-30 --param time="10:00 AM" --dry-run
-   deskhand recipe run calendar-create-event --allow Calendar --risky deny --param title="Scratch Event" --param date=2026-12-30 --param time="10:00 AM"
-   deskhand recipe run calendar-create-event --allow Calendar --risky deny --param title="Scratch Event" --param date=2026-12-30 --param time="10:00 AM" --param confirm=true
-   # Only if you actually want to save the scratch event (delete it afterwards):
-   deskhand recipe run calendar-create-event --allow Calendar --risky allow --param title="Scratch Event" --param date=2026-12-30 --param time="10:00 AM" --param confirm=true
+   deskhand recipe run calendar-create-event --allow Calendar --param title="deskhand scratch" --param date=2026-12-30 --param time="10:00 AM" --dry-run
+   deskhand recipe run calendar-create-event --allow Calendar --param title="deskhand scratch" --param date=2026-12-30 --param time="10:00 AM"            # 5 steps, stops before Save
+   deskhand recipe run calendar-create-event --allow Calendar --param title="deskhand scratch" --param date=2026-12-30 --param time="10:00 AM" --param confirm=true   # refused: --allow-risky
+   deskhand recipe run calendar-create-event --allow Calendar --param title="deskhand scratch" --param date=2026-12-30 --param time="10:00 AM" --param confirm=true --allow-risky --risky deny   # risky_blocked at step 6 of 6
    ```
-7. **R7.7 Mail (`mail-compose-draft`, never sends; no Send step exists):**
+   **Check first, and report:** whether Calendar's `File > New Event` already commits an event before any Save (if it does, "stops before Save" does not hold and the recipe must be redesigned), and the real titles of the title, date and time fields (the recipe assumes `Title`, `Date`, `Time`). Only if both hold, `--allow-risky` without `--risky deny` should save it.
+6. **Mail (never sends).**
    ```sh
-   deskhand recipe run mail-compose-draft --allow Mail --risky deny --param to=nobody@example.invalid --param subject="Scratch Draft" --param body="Draft body only." --dry-run
-   deskhand recipe run mail-compose-draft --allow Mail --risky deny --param to=nobody@example.invalid --param subject="Scratch Draft" --param body="Draft body only."
+   deskhand recipe show mail-compose-draft          # no press, no press_key
+   deskhand recipe run mail-compose-draft --allow Mail --risky deny --param to=nobody@example.invalid --param subject="deskhand scratch" --param body="draft only" --dry-run
+   deskhand recipe run mail-compose-draft --allow Mail --risky deny --param to=nobody@example.invalid --param subject="deskhand scratch" --param body="draft only"
    ```
-   Confirm the draft window stays unsent and close/discard the draft manually.
+   Check the message is in Drafts and not in Sent, then delete the draft. Record whether the body is an `AXTextArea` (Mail's body may be a web view, and then the body step fails its check; the draft is still never sent).
+7. **Unattended.** A schedule naming `finder-move-to-trash` (any parameters) or `calendar-create-event` with `confirm = true` must be refused by `deskhand schedule validate` (`marked risky ... not run unattended`).
+
+Not run: everything above. Not covered by any test: a live daemon answering `risky_mode` (only the fake hub over a real socket, `crates/rpc/tests/socket.rs`).

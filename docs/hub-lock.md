@@ -74,7 +74,7 @@ After the last cuts the platform could still be asked for something under the wh
 
 The time each of these holds the lock is now measured (`hub_lock` in `metrics`, below), so a regression shows.
 
-- **Methods that ask the platform nothing**: `hello`, the session and lease methods, approvals, `batch.begin`/`end`, `metrics`. Bookkeeping only.
+- **Methods that ask the platform nothing**: `hello`, the session and lease methods, approvals, `batch.begin`/`end`, `metrics`, `risky_mode`. Bookkeeping only.
 - **`diagnostics` (`doctor`)**: the backend's own checks (the permission flags, whether a bus answers), none of which is a call into an app; it is what the person runs when something hangs, so it is tested to answer while each kind of call is parked.
 - **The quick platform calls an action's decide and record steps make**: the front app, the focus watch, `own_name`, `foreground`, `pixels_allowed`. Each is a window-server or process-table question, not a call into the app's accessibility elements.
 - **A menu path in an action's decision or a plan** (`menu_walk`): each level is read after the one above it is chosen, so it cannot be read ahead without walking the menu twice. An action on a menu is still probed first (a hung app is refused before the lock), a plan of one is not. The first candidate for a further cut.
