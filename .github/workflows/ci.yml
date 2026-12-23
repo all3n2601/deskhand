@@ -294,9 +294,21 @@ jobs:
             77) echo "::error::shadow.mjs SKIPPED (exit 77), but this job provides Node 22 and Chrome: treated as a failure"; exit 1 ;;
             *) echo "::error::shadow.mjs FAILED (exit $code)"; exit "$code" ;;
           esac
+      - name: Frames of another origin in a real headless Chrome
+        run: |
+          set +e
+          node extension/test/xframes.mjs
+          code=$?
+          set -e
+          case "$code" in
+            0) echo "xframes.mjs: PASSED in $DESKHAND_CHROMIUM" ;;
+            77) echo "::error::xframes.mjs SKIPPED (exit 77), but this job provides Node 22 and Chrome: treated as a failure"; exit 1 ;;
+            *) echo "::error::xframes.mjs FAILED (exit $code)"; exit "$code" ;;
+          esac
       - name: Not run here
         run: |
           echo "extension/test/firefox.mjs: NOT RUN in CI. It needs a Firefox-family browser, the macOS native-messaging host directory and a built daemon (see its header); run it by hand."
+          echo "extension/test/xframes-live.mjs: NOT RUN in CI. It drives the real extension, native host and daemon in Chrome for Testing on macOS (see its header); run it by hand."
           echo "extension/test/viewer.mjs: runs inside cargo test (crates/trace/tests/viewer_browser.rs) on the Linux leg of the test job, where a skip also fails."
 
   # The npm launcher (npm/, unpublished) and the release scripts' tests: Node only, no network, no

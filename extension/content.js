@@ -364,6 +364,43 @@
   const framesOfPage = () => [document, ...shadowsSeen].flatMap((r) => [...r.querySelectorAll("iframe,frame")]);
   const frameCount = () => framesOfPage().filter((f) => ids.get(f) === undefined).length;
 
+  // ---- frames of another origin (R6.2) ------------------------------------------------------------------------------
+  // This script cannot enter a frame of another origin: the browser gives it no document for one. It only says which frames are
+  // worth the extension's trying (`xi`: where each sits among the page's frames, as `window[i]`), and the extension injects its
+  // own copy of this script into the frame itself, if the daemon's site policy allows that frame's address. A candidate is a frame
+  // of the page's own document (never one inside another frame, and never when this script is itself in a frame), not sandboxed
+  // (a sandbox is the page saying "keep out"), not hidden, not a CAPTCHA or bot-wall provider (those are named and left alone), of
+  // another origin than the page's, and loaded. What is read from a frame comes back marked by the daemon as a third party's.
+  const MAX_XFRAMES = 20;
+  const topFrames = () => openRoots(document).flatMap((r) => [...r.querySelectorAll("iframe,frame")]);
+  // where the frame element's window sits among the document's frames (`window[i]`), or -1: the frame itself finds its own place
+  // the same way (background.js, `probeFrame`), which is how the extension tells which frame is which
+  function frameIndex(el) {
+    try {
+      const w = el.contentWindow;
+      if (!w) return -1;
+      for (let i = 0; i < window.length; i++) if (window[i] === w) return i;
+    } catch (_) { /* no window to look up */ }
+    return -1;
+  }
+  function crossOrigin(el) {
+    if (window !== window.top || el.ownerDocument !== document || !isFrame(el)) return false;
+    if (el.hasAttribute("sandbox") || isHiddenDeep(el) || classifyFrameUrl(el, document)) return false;
+    return /^another origin/.test(frameState(el).reason ?? "");
+  }
+  // the places (see `frameIndex`) of the candidate frames, in the order of the page, at most MAX_XFRAMES
+  function xframeIndexes() {
+    if (window !== window.top) return [];
+    const out = [];
+    for (const el of topFrames()) {
+      if (out.length >= MAX_XFRAMES) break;
+      if (!crossOrigin(el)) continue;
+      const i = frameIndex(el);
+      if (i >= 0 && !out.includes(i)) out.push(i);
+    }
+    return out;
+  }
+
   // Build nodes; a node remembers its element in `el` until ids are assigned.
   // A closed root is looked for on custom elements only (a name with a hyphen, which is what web components are): asking the browser
   // about every element of a big page would be slow, so a closed root on a plain div or span is not detected. Where the browser has
@@ -435,6 +472,7 @@
   }
 
   let treeCut = false; // the last snapshot left elements out
+  let lastKids = 0; // how many nodes the last snapshot's root has (the daemon numbers the frames of another origin after them)
   function snapshot() {
     // Messages to the browser are limited to 1 MiB: shrink the tree until it fits.
     let max = 2000, out;
@@ -452,9 +490,13 @@
       // frames that were not entered (another origin, sandboxed, still loading) are said so after the rest, where no id moves
       const skipped = framesOfPage().filter((f) => ids.get(f) === undefined && !isHiddenDeep(f)).length;
       if (skipped > 0) out.children.push({ id: String(out.children.length), role: "AXStaticText", value: `[${skipped} frame${skipped === 1 ? "" : "s"} not entered: another origin, sandboxed or still loading. browser_frames says which and why]`, children: [] });
-      if (JSON.stringify(out).length < 900000) return out;
+      lastKids = out.children.length;
+      if (JSON.stringify(out).length < 900000) { const xi = xframeIndexes(); if (xi.length > 0) out.xi = xi; return out; }
       max = Math.floor(max / 2);
     }
+    lastKids = out.children.length;
+    const xi = xframeIndexes();
+    if (xi.length > 0) out.xi = xi;
     return out;
   }
 
@@ -490,10 +532,12 @@
         } catch (_) { /* no address */ }
         const ch = classifyFrameUrl(el, document);
         if (ch) f.challenge = { ...ch, frame: out.length + 1 };
+        // a frame the extension may be asked to enter (see `xframeIndexes`): where it sits, so the daemon can match it
+        if (crossOrigin(el)) { const at = frameIndex(el); if (at >= 0) f.index = at; }
       }
       out.push(f);
     }
-    return { frames: out, more, url: location.href, parentOrigin: location.origin, parentPath: location.pathname };
+    return { frames: out, more, url: location.href, parentOrigin: location.origin, parentPath: location.pathname, kids: lastKids, xi: xframeIndexes() };
   }
 
   // ---- page text -------------------------------------------------------------
@@ -1298,7 +1342,7 @@
     const entered = [];
     for (const [id, el] of elements) if (isFrame(el) && entered.length < MAX_FRAMES) entered.push(id);
     const challenges = detectChallenges();
-    return { title: document.title, url: location.href, fields, truncated, frames: frameCount(), entered, challenges };
+    return { title: document.title, url: location.href, fields, truncated, frames: frameCount(), entered, challenges, kids: lastKids, xi: xframeIndexes() };
   }
 
   // ---- events -------------------------------------------------------------
@@ -1882,6 +1926,7 @@
       ...pageText(),
       title: document.title,
       url: location.href,
+      xi: xframeIndexes(),
       links: cmd.links === true ? pageLinks(150) : [],
       challenges,
     };
@@ -2287,6 +2332,14 @@
   function runCommand(cmd) {
     // Act only on the page the daemon checked: if the address moved since, refuse.
     if (typeof cmd.expect_url === "string" && cmd.expect_url !== location.href) return { err: "not_found" };
+    // a command for a frame of another origin (R6.2, background.js sends `third_party`): the one command is judged here as well as by
+    // the daemon and the service worker. It must run in a frame (never the tab's own document), the frame must have an origin of its
+    // own (a sandboxed or opaque one reads as "null"), it must say which address the daemon judged (checked above), and it may only
+    // read the outline, the words or the form list, or fill a field (a secret field is refused by `set` as anywhere else)
+    if (cmd.third_party === true) {
+      if (window === window.top || String(window.origin) === "null" || typeof cmd.expect_url !== "string") return { err: "unsupported" };
+      if (!["snapshot", "text", "form", "set"].includes(cmd.cmd)) return { err: "unsupported" };
+    }
     switch (cmd.cmd) {
       case "snapshot": return { ok: snapshot() };
       case "form": return { ok: form() };

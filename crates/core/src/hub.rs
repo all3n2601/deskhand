@@ -7,6 +7,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod window_leases; // R7.6: leases on one window of an app, and the person taking one back
+pub use window_leases::{element_in_window, target_of, Granted, LeaseView, LeasedWindow, Target, DEFAULT_HOLD_MS, MAX_HOLD_MS, PERSON};
+
 pub const DEFAULT_LEASE_MS: u64 = 30_000;
 pub const MIN_LEASE_MS: u64 = 1_000;
 pub const MAX_LEASE_MS: u64 = 600_000;
@@ -73,6 +76,8 @@ pub struct Hub<P: Platform> {
     next: u64,
     sessions: HashMap<String, SessionState>,
     leases: HashMap<String, Lease>,
+    /// R7.6: the leases on one window of an app (`window_leases.rs`); the app's own lease above still covers every window.
+    window_leases: window_leases::WindowLeases,
     /// wave2/browser: the tabs each session opened or took over, as (app, tab), so they are let go when it ends.
     browser_tabs: HashMap<String, Vec<(String, i64)>>,
     /// r4.2 approvals: the connections that may decide a request (name to the client's own label), and the counter
@@ -242,7 +247,7 @@ impl<P: Platform> Hub<P> {
     pub fn new(engine: Engine<P>, clock: Box<dyn Clock>, audit: Box<dyn AuditSink>) -> Self {
         let boot_ms = clock.now_ms();
         let live = engine.platform.live_source();
-        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None, recorder: None, open_batches: HashMap::new(), live, lanes: Lanes::new(), telemetry: crate::observability::Telemetry::new() }
+        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), window_leases: Default::default(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None, recorder: None, open_batches: HashMap::new(), live, lanes: Lanes::new(), telemetry: crate::observability::Telemetry::new() }
     }
 
     fn entry(&self, session: &str, event: &str, app: Option<&str>, detail: Option<String>, result: &str) -> NewEntry {
@@ -282,14 +287,15 @@ impl<P: Platform> Hub<P> {
     fn drop_if_expired(&mut self, app: &str) {
         let now = self.clock.now_ms();
         if self.leases.get(lease_key(app)).is_some_and(|l| l.expires_ms <= now) {
-            if let Some(l) = self.leases.remove(lease_key(app)) { self.engine.platform.lease_ended(lease_key(app), &l.owner); } // wave2/browser
+            if let Some(l) = self.leases.remove(lease_key(app)) { if l.owner != PERSON { self.engine.platform.lease_ended(lease_key(app), &l.owner); } } // wave2/browser
         }
+        self.expire_window_leases(app); // R7.6
     }
 
     /// wave2/browser: tell the backend which session the next call is for, after noticing leases that lapsed
     /// meanwhile (nothing else looks at a lease that nobody asks about).
     fn scope(&mut self, sid: &str) {
-        let apps: Vec<String> = self.leases.keys().cloned().collect();
+        let apps: Vec<String> = self.leases.keys().cloned().chain(self.window_lease_apps()).collect();
         for app in apps { self.drop_if_expired(&app); }
         self.engine.platform.set_session(Some(sid));
     }
@@ -360,6 +366,7 @@ impl<P: Platform> Hub<P> {
         let Some(s) = self.sessions.remove(sid) else { return };
         self.open_batches.remove(sid);
         self.leases.retain(|_, l| l.owner != sid);
+        self.drop_window_leases_of(sid); // R7.6
         self.release_browser_tabs(sid); // wave2/browser
         self.engine.forget_actor(sid);
         self.log(sid, "session.close", None, Some(format!("name={}", audit_name(&s.name))), "ok");
@@ -385,14 +392,19 @@ impl<P: Platform> Hub<P> {
     }
 
     fn lease_inner(&mut self, sid: &str, app: &str, ttl_ms: Option<u64>) -> Result<u64, ErrorCode> {
+        self.engine.clear_detail();
         self.check_session_policy(sid, app)?;
         let ttl = ttl_ms.unwrap_or(DEFAULT_LEASE_MS).clamp(MIN_LEASE_MS, MAX_LEASE_MS);
         self.drop_if_expired(app);
         if let Some(l) = self.leases.get(lease_key(app)) {
             if l.owner != sid {
+                let d = format!("{} holds the lease on {}", self.holder_of(&l.owner), crate::shown(app));
+                self.engine.set_detail(d);
                 return Err(ErrorCode::Locked);
             }
         }
+        self.window_conflict_for_app(sid, app)?; // R7.6: another session's window is a lease on part of the app
+        self.fold_window_leases(sid, app); // the whole app covers what this session held of its windows
         let expires_ms = self.clock.now_ms() + ttl;
         self.leases.insert(lease_key(app).to_string(), Lease { owner: sid.to_string(), expires_ms, ttl_ms: ttl });
         Ok(ttl)
@@ -561,7 +573,7 @@ impl<P: Platform> Hub<P> {
         let daemon_policy = self.engine.policy.clone();
         if !self.engine.permits(&session_policy, app) || !self.engine.permits(&daemon_policy, app) { return None; }
         self.drop_if_expired(app);
-        if self.leases.get(lease_key(app)).is_none_or(|l| l.owner != sid) { return None; }
+        if !self.holds_any(sid, app) { return None; } // R7.6: a window's holder is probed too
         Some(src)
     }
 
@@ -682,9 +694,10 @@ impl<P: Platform> Hub<P> {
             done!(e);
         }
         self.drop_if_expired(app);
-        if self.leases.get(lease_key(app)).is_none_or(|l| l.owner != sid) {
-            self.log(sid, "act", Some(app), Some(what), ErrorCode::NoLease.as_str());
-            done!(ErrorCode::NoLease);
+        if let Err(e) = self.authorize(sid, app, action) { // R7.6: the app's lease, or the lease of the window the action lands in
+            let why = self.take_refusal_audit().map(|d| format!("{what} ({d})")).unwrap_or(what);
+            self.log(sid, "act", Some(app), Some(why), e.as_str());
+            done!(e);
         }
         // Write the intent first: if we cannot record it, we do not act.
         let intent = self.entry(sid, "act.request", Some(app), Some(what.clone()), "pending");
@@ -742,6 +755,7 @@ impl<P: Platform> Hub<P> {
             // activity renews: for as long as was asked if that is longer than the default, else the default; only the holder's own lease
             // (another session may have taken the app while this action was in the platform)
             if let Some(l) = self.leases.get_mut(lease_key(app)).filter(|l| l.owner == sid) { l.expires_ms = now + l.ttl_ms.max(DEFAULT_LEASE_MS); }
+            self.renew_window_leases(sid, app); // R7.6
         }
         let detail = match &r {
             Ok(o) if o.healed_from.is_some() => format!("{what} (self-heal: asked for {})", o.healed_from.as_deref().unwrap_or("?")),
@@ -766,14 +780,17 @@ impl<P: Platform> Hub<P> {
         let r = if self.check_session_policy(sid, app).is_err() {
             Ok(Plan::refused(app, action, ErrorCode::PolicyBlocked, "this session's policy does not allow this app; it was not read"))
         } else if self.leases.get(lease_key(app)).is_some_and(|l| l.owner != sid) {
-            Ok(Plan::refused(app, action, ErrorCode::Locked, "another session holds this app"))
+            let by = self.leases.get(lease_key(app)).map(|l| self.holder_of(&l.owner)).unwrap_or_default();
+            Ok(Plan::refused(app, action, ErrorCode::Locked, format!("{by} holds this app")))
+        } else if let Some(why) = self.plan_conflict(sid, app, action) {
+            Ok(Plan::refused(app, action, ErrorCode::Locked, why)) // R7.6: another holder has the window the action lands in
         } else {
             let policy = self.session(sid)?.policy.clone();
             self.engine.set_actor_policy(Some(policy));
             self.engine.set_actor_host(self.session(sid)?.host_pids.clone()); // zoom and quit_app
             self.engine.set_approver_present(self.can_ask()); // r4.2 approvals: only to word the forecast
             self.engine.set_actor_host_saturated(self.session(sid)?.host_saturated);
-            let held = self.leases.get(lease_key(app)).is_some_and(|l| l.owner == sid);
+            let held = self.holds_any(sid, app);
             self.scope(sid); // wave2/browser
             let r = self.engine.plan(app, action);
             self.engine.set_actor_policy(None);

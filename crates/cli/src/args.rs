@@ -97,6 +97,9 @@ pub enum Command {
     Resume,
     /// `approvals list|approve <id>|deny <id>|--watch`: the person's side of `ask` (R4.2). Needs a daemon.
     Approvals { op: ApprovalsOp },
+    /// `leases list | take-back <app> [<window>] [--for SECS] | give-back <app> [<window>]`: who holds which app or window, and the person
+    /// taking one back (R7.6). Needs a daemon.
+    Leases { op: LeasesOp },
     Watch { app: String },
     Tree { app: String },
     Press { app: String, id: String },
@@ -116,6 +119,14 @@ pub enum ApprovalsOp {
     Deny(String),
     /// Print each new request as it arrives, until stopped (or `--count`/`--for`).
     Watch,
+}
+
+/// What `deskhand leases` does. `window` is an id from `list_windows`; none means the whole app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeasesOp {
+    List,
+    TakeBack { app: String, window: Option<String> },
+    GiveBack { app: String, window: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -870,6 +881,16 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             };
             Command::Approvals { op }
         }
+        Some("leases") => {
+            let usage = "deskhand leases (list | take-back <app> [<window>] [--for SECONDS] | give-back <app> [<window>]) (--daemon | --socket <path>)";
+            let op = match pos.get(1).map(String::as_str) {
+                Some("list") if pos.len() == 2 => LeasesOp::List,
+                Some("take-back") if (3..=4).contains(&pos.len()) => LeasesOp::TakeBack { app: pos[2].clone(), window: pos.get(3).cloned() },
+                Some("give-back") if (3..=4).contains(&pos.len()) => LeasesOp::GiveBack { app: pos[2].clone(), window: pos.get(3).cloned() },
+                _ => return Err(format!("usage: {usage}")),
+            };
+            Command::Leases { op }
+        }
         Some("watch") => { need(2, "deskhand watch <app> [--kinds ..] [--count N] [--for SECONDS]")?; Command::Watch { app: pos[1].clone() } }
         Some("tree") => { need(2, "deskhand tree <app> [--json] [--full]")?; Command::Tree { app: pos[1].clone() } }
         Some("press") => {
@@ -1025,6 +1046,15 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     }
     if matches!(command, Command::Approvals { .. }) && !(daemon || socket.is_some()) {
         return Err("`approvals` talks to a running daemon (the person's side of `ask`): pass --daemon or --socket <path>".into());
+    }
+    if matches!(command, Command::Leases { .. }) && !(daemon || socket.is_some()) {
+        return Err("`leases` talks to a running daemon (who holds which app or window, and the person taking one back): pass --daemon or --socket <path>".into());
+    }
+    if for_secs.is_some() && matches!(command, Command::Leases { ref op } if !matches!(op, LeasesOp::TakeBack { .. })) {
+        return Err("--for only applies to `leases take-back` (how long the hold lasts)".into());
+    }
+    if count.is_some() && matches!(command, Command::Leases { .. }) {
+        return Err("--count does not apply to `leases`".into());
     }
     if (count.is_some() || for_secs.is_some()) && matches!(command, Command::Approvals { ref op } if *op != ApprovalsOp::Watch) {
         return Err("--count and --for only apply to `approvals --watch`".into());
@@ -1362,6 +1392,19 @@ mod tests {
         let c = p("approvals --watch --daemon --count 2 --for 5 --json").unwrap();
         assert_eq!((c.count, c.for_secs, c.json), (Some(2), Some(5), true));
         for bad in ["approvals", "approvals list", "approvals --watch", "approvals approve --daemon", "approvals approve a b --daemon", "approvals nope --daemon", "approvals list extra --daemon", "approvals approve x --watch --daemon", "approvals list --count 2 --daemon", "tree X --watch --daemon"] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_leases_command_has_three_shapes_and_needs_a_daemon() {
+        let a = |s: &str| p(s).map(|c| c.command);
+        assert_eq!(a("leases list --daemon").unwrap(), Command::Leases { op: LeasesOp::List });
+        assert_eq!(a("leases take-back TextEdit --daemon").unwrap(), Command::Leases { op: LeasesOp::TakeBack { app: "TextEdit".into(), window: None } });
+        assert_eq!(a("leases take-back TextEdit 0.2 --socket /tmp/s").unwrap(), Command::Leases { op: LeasesOp::TakeBack { app: "TextEdit".into(), window: Some("0.2".into()) } });
+        assert_eq!(a("leases give-back TextEdit 0.2 --daemon").unwrap(), Command::Leases { op: LeasesOp::GiveBack { app: "TextEdit".into(), window: Some("0.2".into()) } });
+        assert_eq!(p("leases take-back TextEdit --for 90 --daemon").unwrap().for_secs, Some(90));
+        for bad in ["leases", "leases list", "leases list --daemon extra", "leases take-back --daemon", "leases take-back A B C --daemon", "leases nope --daemon", "leases list --for 5 --daemon", "leases give-back A --for 5 --daemon", "leases list --count 2 --daemon"] {
             assert!(p(bad).is_err(), "{bad}");
         }
     }

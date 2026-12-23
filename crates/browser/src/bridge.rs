@@ -134,6 +134,9 @@ pub struct Conn {
     sites: SitePolicy,
     uploads: UploadPolicy,
     agent: Mutex<HashMap<String, Agent>>,
+    /// R6.2: for each tab, the frames of another origin its last read went into, and how many nodes the page itself had then (the
+    /// frames are numbered after them): what an id past the page's own nodes refers to.
+    xroutes: Mutex<HashMap<i64, (usize, Vec<crate::xframes::XFrame>)>>,
     /// R6.6: whether the extension still answers pings, and when it was last heard from.
     live: Mutex<Liveness>,
     clock: SharedClock,
@@ -335,7 +338,17 @@ impl Conn {
             mine.adopted.retain(live);
             if mine.current.is_some_and(|c| !live(&c)) { mine.current = None; }
         }
+        lock(&self.xroutes).retain(|t, _| live(t));
     }
+
+    /// R6.2: the frames of another origin the last read of `tab` went into (`kids` is the number of nodes the page itself had).
+    pub(crate) fn set_xroutes(&self, tab: i64, kids: usize, frames: Vec<crate::xframes::XFrame>) {
+        let mut m = lock(&self.xroutes);
+        if frames.is_empty() { m.remove(&tab); } else { m.insert(tab, (kids, frames)); }
+    }
+
+    /// The frames of another origin `tab` was last read with, and the number of the page's own nodes at that read.
+    pub(crate) fn xroutes(&self, tab: i64) -> Option<(usize, Vec<crate::xframes::XFrame>)> { lock(&self.xroutes).get(&tab).cloned() }
 
     /// The tab list as of the last `tabs()` call (what element ids in the last tree refer to).
     pub fn known_tabs(&self) -> Vec<Tab> { lock(&self.tabs).clone() }
@@ -750,6 +763,7 @@ impl BrowserBridge {
             sites: self.sites.clone(),
             uploads: self.uploads.clone(),
             agent: Mutex::new(HashMap::new()),
+            xroutes: Mutex::new(HashMap::new()),
             live: Mutex::new(Liveness::new(self.clock.monotonic_ms(), pings, self.timing)),
             clock: Arc::clone(&self.clock),
         });

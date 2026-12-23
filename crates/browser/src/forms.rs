@@ -37,8 +37,9 @@ fn name_looks_secret(name: &str) -> bool {
         || n.split(|c: char| !c.is_alphanumeric()).any(|w| w == "pin" || w == "otp")
 }
 
-/// One field of the extension's list for the tab at `tab_index`, or `None` when it is not well-formed.
-fn field(v: &Value, tab_index: usize) -> Option<FormField> {
+/// One field of the extension's list, its id built as `<prefix>.<path>` (`prefix` is the tab's place in the tab list, and for a field
+/// of a frame of another origin also the frame's node), or `None` when it is not well-formed. `third_party` is that frame's origin.
+fn field(v: &Value, prefix: &str, third_party: Option<&str>) -> Option<FormField> {
     let path = v.get("id")?.as_str()?;
     parse_path(path)?;
     let kind = kind(v);
@@ -50,7 +51,7 @@ fn field(v: &Value, tab_index: usize) -> Option<FormField> {
         Some(FormOption { value: text(o, "value", 120)?, label: text(o, "label", 120)?, selected: flag(o, "selected"), disabled: flag(o, "disabled") })
     }).collect()).unwrap_or_default() };
     Some(FormField {
-        id: format!("{tab_index}.{path}"),
+        id: format!("{prefix}.{path}"),
         kind,
         name,
         value,
@@ -68,15 +69,20 @@ fn field(v: &Value, tab_index: usize) -> Option<FormField> {
         editable: v.get("editable").and_then(Value::as_bool) != Some(false),
         secret,
         unsupported: text(v, "unsupported", MAX_NOTE).filter(|t| !t.is_empty()).or_else(|| secret.then(|| "secret: ask the person to enter it".to_string())),
+        third_party: third_party.map(String::from),
     })
 }
 
 /// The fields of the extension's answer (`fields`), at most `MAX_FIELDS`, with ids that name positions in the tab at
 /// `tab_index`. The second value says the list was cut, here or by the extension.
-pub fn fields(answer: &Value, tab_index: usize) -> (Vec<FormField>, bool) {
+pub fn fields(answer: &Value, tab_index: usize) -> (Vec<FormField>, bool) { fields_in(answer, &tab_index.to_string(), None) }
+
+/// `fields`, with ids that start with `prefix` (`<tab index>.<node of a frame>` for a frame of another origin, R6.2) and every field
+/// marked as that origin's when `third_party` is given.
+pub fn fields_in(answer: &Value, prefix: &str, third_party: Option<&str>) -> (Vec<FormField>, bool) {
     let list = answer.get("fields").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let cut = flag(answer, "truncated") || list.len() > MAX_FIELDS;
-    (list.iter().take(MAX_FIELDS).filter_map(|v| field(v, tab_index)).collect(), cut)
+    (list.iter().take(MAX_FIELDS).filter_map(|v| field(v, prefix, third_party)).collect(), cut)
 }
 
 /// The nodes of the frames the page agent entered (`entered`), as ids in the tab at `tab_index`; only well-formed paths.
@@ -171,15 +177,15 @@ pub fn frames(answer: &Value, tab_index: usize, allowed: impl Fn(&str) -> bool) 
             // a frame the agent enters is of the page's own origin, already judged: its path alone is shown
             let path = text(v, "path", MAX_ADDRESS).filter(|p| p.starts_with('/') || p == "(srcdoc)" || p == "about:blank").unwrap_or_default();
             let origin = text(v, "origin", MAX_ADDRESS).filter(|o| !address(o, "/").is_empty()).unwrap_or_default();
-            return FrameInfo { id, title, origin, path, supported: true, reason: None, challenge };
+            return FrameInfo { id, title, origin, path, supported: true, reason: None, challenge, third_party: flag(v, "third_party") };
         }
         let reason = text(v, "reason", 100).filter(|r| !r.is_empty()).unwrap_or_else(|| "not entered".into());
         if addr.is_empty() || !allowed(&addr) {
             let reason = if addr.is_empty() { reason } else { format!("{reason}; address hidden: site policy") };
-            return FrameInfo { id: None, title: if addr.is_empty() { title } else { String::new() }, origin: String::new(), path: String::new(), supported: false, reason: Some(reason), challenge };
+            return FrameInfo { id: None, title: if addr.is_empty() { title } else { String::new() }, origin: String::new(), path: String::new(), supported: false, reason: Some(reason), challenge, third_party: false };
         }
         let (origin, path) = (text(v, "origin", MAX_ADDRESS).unwrap_or_default(), text(v, "path", MAX_ADDRESS).unwrap_or_default());
-        FrameInfo { id: None, title, origin, path, supported: false, reason: Some(reason), challenge }
+        FrameInfo { id: None, title, origin, path, supported: false, reason: Some(reason), challenge, third_party: false }
     }).collect();
     (out, more)
 }
