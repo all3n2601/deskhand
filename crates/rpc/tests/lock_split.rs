@@ -323,7 +323,7 @@ fn act_rig(live: bool) -> ActRig {
     ActRig { rig: Rig { hub: Arc::new(Mutex::new(hub)), gate, entered, stop, log }, clock, max_inside, boom }
 }
 
-fn lease(rig: &Rig<SharedDesktop>, c: &mut ConnState, app: &str) { assert!(call(&rig.hub, c, "lease.acquire", json!({"app": app}))["result"].is_object()); }
+fn lease(rig: &Rig<SharedDesktop>, c: &mut ConnState, app: &str) { assert!(served(rig, c, "lease.acquire", json!({"app": app}))["result"].is_object()); } // `served`: a held lock fails the test instead of hanging it
 
 fn events(rig: &Rig<SharedDesktop>) -> Vec<String> {
     rig.log.records().into_iter().filter(|r| matches!(r.event.as_str(), "act" | "act.request")).map(|r| format!("{} {} {}", r.event, r.app.unwrap_or_default(), r.result)).collect()
