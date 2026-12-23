@@ -473,16 +473,22 @@ pub(crate) fn explain(code: ErrorCode, app: Option<&str>) -> String {
     format!("error: {code}: {hint}")
 }
 
+/// R7.6: whether a lease refusal is the person's take-back, not another agent's lease. The detail must name the person as the holder
+/// AND the daemon's lease list must show a hold of the person's on the app (`holder` is `person` only for a take-back: a session id can
+/// never be that). The detail alone is not enough: it also carries another session's self-chosen name and window titles, which could
+/// spell the same words.
+pub(crate) fn taken_back<B: Backend>(b: &mut B, code: ErrorCode, app: Option<&str>, detail: Option<&str>) -> bool {
+    matches!(code, ErrorCode::NoLease | ErrorCode::Locked)
+        && detail.is_some_and(|d| d.contains(deskhand_core::TAKEN_BACK))
+        && app.is_some_and(|a| b.lease_views(a).is_some_and(|(_, v)| v.iter().any(|l| l.holder == deskhand_core::PERSON)))
+}
+
 /// What a refusal says when the person has taken a window or the app back (R7.6).
 pub(crate) const TAKEN_BACK_HINT: &str = "the person has taken this back to use it themselves. Nothing was done. Do not retry and do not reach it another way (another tool, the app's lease): tell the person what you were doing and wait until they say it is yours again (their hold also lapses on its own). Windows you still hold are still yours";
 
 /// `explain`, plus what the engine can add about this refusal (which rule matched, when to retry).
 pub(crate) fn explain_with(code: ErrorCode, app: Option<&str>, detail: Option<String>) -> String {
-    let base = match (code, &detail) {
-        // R7.6: the person took this window (or the app) back: not a wait-and-retry like another agent's lease
-        (ErrorCode::NoLease | ErrorCode::Locked, Some(d)) if d.contains(deskhand_core::TAKEN_BACK) => format!("error: {code}: {TAKEN_BACK_HINT}"),
-        _ => explain(code, app),
-    };
+    let base = explain(code, app);
     match detail {
         Some(d) => format!("{base}. Detail: {d}"),
         None => base,
@@ -494,6 +500,7 @@ pub(crate) fn explain_with(code: ErrorCode, app: Option<&str>, detail: Option<St
 /// as plainly as an action does.
 pub(crate) fn fail<B: Backend>(b: &mut B, code: ErrorCode, app: Option<&str>) -> ToolResult {
     let detail = b.error_detail();
+    if taken_back(b, code, app, detail.as_deref()) { return ToolResult::err(format!("error: {code}: {TAKEN_BACK_HINT}. Detail: {}", detail.unwrap_or_default())); }
     ToolResult::err(explain_with(code, app, detail))
 }
 
@@ -810,7 +817,7 @@ fn run_action<B: Backend>(b: &mut B, app: &str, action: Action, after: &After) -
             // (call activate_app and retry) would send the model round the same loop
             let why = if c == ErrorCode::ForegroundRequired && d.as_deref().is_some_and(deskhand_core::ForegroundRule::is_bring_forward_detail) {
                 format!("error: {c}: {BROUGHT_FORWARD_HINT}")
-            } else if matches!(c, ErrorCode::NoLease | ErrorCode::Locked) && d.as_deref().is_some_and(|d| d.contains(deskhand_core::TAKEN_BACK)) {
+            } else if taken_back(b, c, Some(app), d.as_deref()) {
                 format!("error: {c}: {TAKEN_BACK_HINT}") // R7.6: the person's, not another agent's
             } else { (after.why)(c, Some(app)) };
             ToolResult::err(match d { Some(d) => format!("{why}. Detail: {d}"), None => why })

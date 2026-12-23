@@ -3,7 +3,7 @@
 //! ordinary `Action` (lease, audit log, user stop, budgets, taint guard, risky gate for a close), and
 //! `list_windows` is a read (`Capability::Windows`) whose titles count as text read from the app.
 use crate::backend::Backend;
-use crate::tools::{args, dry_run, explain, explain_with, fail, run_action_plain, ToolResult};
+use crate::tools::{args, dry_run, explain, explain_with, fail, run_action_plain, taken_back, ToolResult, TAKEN_BACK_HINT};
 use deskhand_core::{quote_title, shown, token, window, Action, CapResult, Capability, ErrorCode, LeaseView, WindowArgs, WindowOp, PERSON, TAKEN_BACK};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -92,6 +92,9 @@ fn lease<B: Backend>(b: &mut B, a: &ManageArgs) -> ToolResult {
         Some(Ok(None)) => ToolResult::ok(format!("released window [{}] of {}\n", token(&a.id), shown(&a.app))),
         Some(Err(c)) => {
             let detail = b.error_detail();
+            if taken_back(b, c, Some(&a.app), detail.as_deref()) {
+                return ToolResult::err(format!("error: {c}: {TAKEN_BACK_HINT}. Detail: {}", detail.unwrap_or_default()));
+            }
             ToolResult::err(match c {
                 ErrorCode::NotFound => format!("{}{}", explain_window(c, Some(&a.app)), detail.map(|d| format!(". Detail: {d}")).unwrap_or_default()),
                 _ => explain_with(c, Some(&a.app), detail),

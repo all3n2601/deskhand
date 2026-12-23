@@ -239,3 +239,17 @@ fn without_a_daemon_there_is_nothing_to_lease_and_a_lease_is_not_a_step() {
     let t = ok(&mut local, "manage_window", json!({"app": APP, "id": "0", "op": "lease", "dry_run": true}));
     assert!(t.starts_with("dry run: would lease window [0]"), "{t}");
 }
+
+/// The person's hint is never given on words alone: a session may name itself anything, and a refusal's detail carries that name.
+#[test]
+fn a_session_that_calls_itself_the_person_does_not_get_its_lease_read_as_a_take_back() {
+    let rig = Rig::start("spoof");
+    let mut a = rig.bridge();
+    let mut spoof = Client::connect_named(&rig.sock, TAKEN_BACK).unwrap();
+    ok(&mut spoof, "manage_window", lease("1"));
+    ok(&mut a, "manage_window", lease("0"));
+    let t = err(&mut a, "append_text", append("1.1", "x"));
+    assert!(t.starts_with("error: no_lease: this session's lease does not cover this") && !t.contains("Do not retry"), "{t}");
+    let t = err(&mut a, "manage_window", lease("1"));
+    assert!(t.starts_with("error: locked: another agent holds this app"), "{t}");
+}
