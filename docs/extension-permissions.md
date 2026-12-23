@@ -121,6 +121,24 @@ Other browser APIs used without an additional manifest permission:
 
 ---
 
+## Which permission the end-to-end run exercises
+
+`node extension/test/e2e/run.mjs` (CI job `browser-e2e`, Linux and macOS) loads the built extension into a headless Chrome for Testing and drives it through the native host and the daemon. It does not prove the justifications above are enough for a store review; it proves each permission is used for the thing it is declared for in a real browser:
+
+| Permission | Exercised by (scenario in `extension/test/e2e/scenarios`) |
+| --- | --- |
+| `nativeMessaging` | every scenario (the browser starts `deskhand-browser-host`); `10-reconnect` kills the daemon and the host and checks the extension attaches again by itself |
+| `scripting` | `01-read-search`, `02-fill-batch`, `03-dropdowns`, `04-captcha`, `05-wait-shadow` (page agent in the page and its open shadow roots), `06-frames` (`executeScript` into a frame of another origin; closed roots through the browser's own `chrome.dom`) |
+| `tabs` | `01-read-search` (policy redirects and refusals, tab ownership), `10-reconnect` (the tabs of a dead session are closed) |
+| `storage` | `07-keys` turns the debugger switch on and off from the options page the way a person does |
+| `debugger` | `07-keys` (real keys, real typing into masks), `08-stable-ids-upload` (`browser_upload_file`), `09-dialogs-errors` (JavaScript dialogs and page errors) |
+| `alarms` | `10-reconnect` stops the service worker over DevTools and checks the keepalive alarm brings it back |
+| `<all_urls>` | all of the above on `127.0.0.1` and `localhost` only; the site policy refusing another address is checked in `01-read-search` |
+
+Not exercised there: Firefox (no `debugger`, no `alarms`), `captureVisibleTab` (`browser_screenshot`, not tried in this run), the credentials prompt window, a signed-in everyday browser, and any real third-party site.
+
+---
+
 ## Audit notes (findings recorded, not removed)
 
 1. **`background.js` relies on the daemon for `isWeb()` on `inPage`, `screenshot`, and `debugTab`:** While `open_tab`, `navigate`, and `credentials` explicitly check `isWeb()` in `extension/background.js`, `inPage()`, `screenshot()`, and `debugTab()` rely on the daemon's `SitePolicy::allows_url` check (`http(s)` only) and `expect_url` matching rather than repeating `isWeb(tab.url)` inside `background.js`.

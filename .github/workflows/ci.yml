@@ -367,7 +367,7 @@ jobs:
       - name: Not run here
         run: |
           echo "extension/test/firefox.mjs: runs in the firefox-extension job (real Firefox on Linux, throwaway HOME). Against Zen on macOS it is run by hand (docs/manual-tests.md)."
-          echo "extension/test/xframes-live.mjs: NOT RUN in CI. It drives the real extension, native host and daemon in Chrome for Testing on macOS (see its header); run it by hand."
+          echo "extension/test/xframes-live.mjs and the other *-live.mjs scripts: NOT RUN in CI as such. The browser-e2e job below drives the real extension, native host and daemon in Chrome for Testing on Linux and macOS (extension/test/e2e/run.mjs) and covers the same ground."
           echo "extension/test/viewer.mjs: runs inside cargo test (crates/trace/tests/viewer_browser.rs) on the Linux leg of the test job, where a skip also fails."
 
   # The extension in a real Firefox (R6.5): Mozilla's build installed by setup-firefox (pinned by commit), the extension

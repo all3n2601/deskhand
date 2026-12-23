@@ -216,12 +216,15 @@ export async function createStack(opts) {
     const { result: { targetId } } = await cdp("Target.createTarget", { url: `chrome-extension://${S.extensionId}/options.html` });
     const { result: { sessionId } } = await cdp("Target.attachToTarget", { targetId, flatten: true });
     const ev = async (expression) => (await cdp("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, sessionId)).result?.result?.value;
+    // `data-on` is set by the page once it has read the extension's storage: until then the text still says the HTML's default ("off"),
+    // which is not what the switch holds (a toggle judged from it would not be pressed)
     let state = null;
-    for (let i = 0; i < 50; i++) {
-      state = await ev(`document.getElementById("state")?.textContent`);
+    for (let i = 0; i < 100; i++) {
+      const on_ = await ev(`document.getElementById("toggle")?.dataset.on`);
+      state = on_ === "true" ? "on" : on_ === "false" ? "off" : null;
       if (state === (on ? "on" : "off")) break;
-      if (state === "on" || state === "off") await ev(`document.getElementById("toggle").click(); true`);
-      await delay(200);
+      if (state) await ev(`document.getElementById("toggle").click(); true`);
+      await delay(250);
     }
     await cdp("Target.closeTarget", { targetId });
     if (state !== (on ? "on" : "off")) throw new Error(`the options page says the switch is ${state}, wanted ${on ? "on" : "off"}`);
