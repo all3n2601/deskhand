@@ -88,7 +88,7 @@ pub use apps::{ambiguous_detail, ambiguous_unaddressable_detail, from_processes,
 pub use fake::FakeQuit;
 pub use zoom::ZoomRect;
 pub use clip::{clip_for_children, off_screen};
-pub use audit::{AuditRecord, AuditSink, MemoryLog, NewEntry};
+pub use audit::{clamp_field, AuditRecord, AuditSink, MemoryLog, NewEntry, MAX_FIELD_BYTES};
 pub use browser::{file_name_for_log, format_challenges_block, origin_for_log, BrowserOp, ChallengeConfidence, ChallengeInfo, ChallengeKind, ChallengeVisibility, CredentialField, CredentialOutcome, DialogInfo, DropdownOption, DropdownState, FormField, FrameInfo, FormOption, PageErrorEntry, SelectorState, TabInfo, TabOwner, CHALLENGE_GUIDANCE};
 pub use budget::{Budgets, Refusal, SessionBudget, TokenBucket};
 pub use delta::{diff, Gone, Moved, TreeDelta};

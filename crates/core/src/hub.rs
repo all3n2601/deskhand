@@ -398,6 +398,7 @@ impl<P: Platform> Hub<P> {
             detail,
             result: result.to_string(),
         }
+        .clamped()
     }
 
     /// Log after the fact. The thing already happened, so a failure here is

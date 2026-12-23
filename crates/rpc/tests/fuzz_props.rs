@@ -334,3 +334,160 @@ fn audit_chain_round_trips_and_deterministic_fuzz_never_panics() {
         sample.clear();
     }
 }
+
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("dh-fuzz-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn entry(i: u64) -> deskhand_core::NewEntry {
+    deskhand_core::NewEntry { ts_ms: i, session: "s".into(), event: "e".into(), app: Some("TextEdit".into()), detail: Some(format!("d{i}")), result: "ok".into() }
+}
+
+/// A request line of exactly `MAX_LINE` bytes whose `app` carries the padding.
+fn largest_request(method: &str, extra: &str) -> String {
+    let head = format!(r#"{{"jsonrpc":"2.0","id":2,"method":"{method}","params":{{{extra}"app":""#);
+    let tail = r#""}}"#;
+    let pad = MAX_LINE - head.len() - tail.len();
+    let line = format!("{head}{}{tail}", "x".repeat(pad));
+    assert_eq!(line.len(), MAX_LINE);
+    line
+}
+
+#[test]
+fn the_largest_possible_request_leaves_an_audit_log_the_daemon_can_reopen() {
+    let d = scratch("maxreq");
+    let log = d.join("audit.jsonl");
+    let mut h = Hub::new(
+        Engine::new(FakePlatform::new("TextEdit"), Policy::allow_only(vec!["TextEdit".into()])),
+        Box::new(ManualClock::new(1_000)),
+        Box::new(FileLog::open(&log).unwrap()),
+    );
+    let mut c = ConnState::default();
+    handle_line(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":1,"method":"session.open","params":{"name":"s"}}"#).unwrap();
+    for method in ["lease.acquire", "tree", "lease.release"] {
+        let r = handle_line(&mut h, &mut c, &largest_request(method, "")).unwrap_or_default();
+        assert!(!r.contains("-32700"), "the request must parse so it reaches the audit path: {r:.200}");
+    }
+    drop(h);
+    // every line the writer produced is far below the reader's limit
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.lines().count() >= 2);
+    assert!(text.lines().all(|l| l.len() < 100 * 1024), "longest record {} bytes", text.lines().map(str::len).max().unwrap());
+    assert!(text.contains("[truncated"), "an oversize free-text field carries a truncation marker");
+    // and the log reopens, scans, verifies and rotates
+    let mut f = FileLog::open(&log).expect("daemon must restart after the largest request");
+    assert_eq!(verify_audit(&log).unwrap(), text.lines().count() as u64);
+    assert!(verify_audit_chain(&log).unwrap().broken.is_none());
+    deskhand_core::AuditSink::append(&mut f, entry(9)).unwrap();
+    drop(f);
+    let mut f = FileLog::open_with(&log, deskhand_rpc::AuditOptions { max_bytes: 1, keep: 0 }).unwrap();
+    deskhand_core::AuditSink::append(&mut f, entry(10)).unwrap();
+    deskhand_core::AuditSink::append(&mut f, entry(11)).unwrap();
+    drop(f);
+    let rep = verify_audit_chain(&log).unwrap();
+    assert!(rep.broken.is_none() && rep.files.len() >= 2, "rotated: {:?}", rep.files);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn every_text_field_of_an_audit_entry_is_clamped_on_append() {
+    let d = scratch("clamp");
+    let log = d.join("audit.jsonl");
+    let huge = "\u{e9}".repeat(MAX_LINE); // multi-byte: the cut must land on a character boundary
+    let mut f = FileLog::open(&log).unwrap();
+    deskhand_core::AuditSink::append(
+        &mut f,
+        deskhand_core::NewEntry { ts_ms: 1, session: huge.clone(), event: huge.clone(), app: Some(huge.clone()), detail: Some(huge.clone()), result: huge },
+    )
+    .unwrap();
+    drop(f);
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.len() < 8 * deskhand_core::MAX_FIELD_BYTES, "record is {} bytes", text.len());
+    let _ = FileLog::open(&log).unwrap();
+    assert_eq!(verify_audit(&log).unwrap(), 1);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_previous_file_ending_in_a_record_over_one_mib_is_still_a_predecessor() {
+    // a log written by a build without clamping may hold a record over 1 MiB (still under the reader's limit)
+    let d = scratch("bigpred");
+    let log = d.join("audit.jsonl");
+    let mut prev = "0".repeat(64);
+    let mut bytes = Vec::new();
+    for seq in 1..=3u64 {
+        let rec = AuditRecord { seq, ts_ms: seq, session: "s".into(), event: "e".into(), app: Some("x".repeat(if seq == 3 { MAX_LINE + 4096 } else { 8 })), detail: None, result: "ok".into(), prev: Some(prev.clone()) };
+        let line = serde_json::to_string(&rec).unwrap();
+        prev = sha256::hex(line.as_bytes());
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\n');
+    }
+    std::fs::write(d.join("audit.jsonl.1"), &bytes).unwrap();
+    std::fs::write(&log, b"").unwrap();
+    let mut f = FileLog::open(&log).expect("open after a rotated file with a large last record");
+    assert_eq!(deskhand_core::AuditSink::append(&mut f, entry(1)).unwrap(), 4);
+    drop(f);
+    let rep = verify_audit_chain(&log).unwrap();
+    assert_eq!(rep.records, 4);
+    assert!(rep.broken.is_none(), "{:?}", rep.broken);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// An active file of more than 1 MiB of valid records followed by a torn record: only the torn part goes.
+#[test]
+fn a_torn_tail_after_more_than_one_mib_of_records_is_cut_exactly_at_the_last_newline() {
+    let d = scratch("torn-big");
+    let log = d.join("audit.jsonl");
+    let mut prev = "0".repeat(64);
+    let mut bytes = Vec::new();
+    let mut seq = 0u64;
+    while bytes.len() < AUDIT_MAX_RECORD_LINE + 100_000 { // past the tail window, so the read starts mid-file
+        seq += 1;
+        let rec = AuditRecord { seq, ts_ms: seq, session: "s".into(), event: "e".into(), app: Some("TextEdit".into()), detail: Some("d".repeat(900)), result: "ok".into(), prev: Some(prev.clone()) };
+        let line = serde_json::to_string(&rec).unwrap();
+        prev = sha256::hex(line.as_bytes());
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\n');
+    }
+    let valid_len = bytes.len();
+    bytes.extend_from_slice(b"{\"seq\":999999,\"ts_ms\":1,\"sess");
+    std::fs::write(&log, &bytes).unwrap();
+    let mut f = FileLog::open(&log).expect("a torn tail must not stop the daemon, however large the file");
+    // the cut left exactly the valid prefix: the next append continues the chain at seq + 1
+    assert_eq!(std::fs::metadata(&log).unwrap().len(), valid_len as u64);
+    assert_eq!(deskhand_core::AuditSink::append(&mut f, entry(1)).unwrap(), seq + 1);
+    drop(f);
+    let rep = verify_audit_chain(&log).unwrap();
+    assert_eq!(rep.records, seq + 1);
+    assert!(rep.broken.is_none(), "{:?}", rep.broken);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A large previous file (`.1`) whose last record is ordinary: the chain continues from that record.
+#[test]
+fn a_large_previous_file_with_a_normal_last_record_is_the_predecessor() {
+    let d = scratch("pred-big");
+    let log = d.join("audit.jsonl");
+    let mut prev = "0".repeat(64);
+    let mut bytes = Vec::new();
+    let mut seq = 0u64;
+    while bytes.len() < AUDIT_MAX_RECORD_LINE + 100_000 { // past the tail window, so the read starts mid-file
+        seq += 1;
+        let rec = AuditRecord { seq, ts_ms: seq, session: "s".into(), event: "e".into(), app: None, detail: Some("d".repeat(900)), result: "ok".into(), prev: Some(prev.clone()) };
+        let line = serde_json::to_string(&rec).unwrap();
+        prev = sha256::hex(line.as_bytes());
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\n');
+    }
+    std::fs::write(d.join("audit.jsonl.1"), &bytes).unwrap();
+    let mut f = FileLog::open(&log).unwrap();
+    assert_eq!(deskhand_core::AuditSink::append(&mut f, entry(1)).unwrap(), seq + 1);
+    drop(f);
+    let rep = verify_audit_chain(&log).unwrap();
+    assert_eq!(rep.records, seq + 1);
+    assert!(rep.broken.is_none(), "{:?}", rep.broken);
+    let _ = std::fs::remove_dir_all(&d);
+}

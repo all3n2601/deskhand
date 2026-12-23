@@ -10,8 +10,10 @@ use std::time::Duration;
 
 /// The `prev` of the very first record in a log: 64 zeros.
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-/// Largest single JSONL record line accepted by the audit-log reader (1 MiB).
-pub const MAX_RECORD_LINE: usize = 1 << 20;
+/// Largest single JSONL record line accepted by the audit-log reader (4 MiB). Well above anything the
+/// writer produces (every text field is clamped to `deskhand_core::MAX_FIELD_BYTES`), and above the 1 MiB
+/// RPC request limit plus record overhead, so a record the daemon wrote can always be read back.
+pub const MAX_RECORD_LINE: usize = 4 << 20;
 
 /// Rotate once the file would grow past this many bytes (10 MB).
 pub const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024;
@@ -437,11 +439,15 @@ impl FileLog {
 impl AuditSink for FileLog {
     fn append(&mut self, e: NewEntry) -> Result<u64, ErrorCode> {
         if self.detached && self.reopen().is_err() { return Err(ErrorCode::Unavailable); }
+        let e = e.clamped();
         let seq = self.next_seq;
         // the record of an action's intent is the one that must survive a power cut
         let full = e.event == "act.request";
         let rec = AuditRecord { seq, ts_ms: e.ts_ms, session: e.session, event: e.event, app: e.app, detail: e.detail, result: e.result, prev: Some(self.last_hash.clone()) };
         let mut line = serde_json::to_string(&rec).map_err(|_| ErrorCode::Unavailable)?;
+        // cannot happen after clamping; refusing is the fail-closed backstop (the engine does not act on an
+        // intent record that failed to append) rather than writing a line the reader would reject
+        if line.len() > MAX_RECORD_LINE { return Err(ErrorCode::Unavailable); }
         let hash = sha256::hex(line.as_bytes());
         line.push('\n');
         if self.opts.max_bytes > 0 && self.len > 0 && self.len + line.len() as u64 > self.opts.max_bytes && self.rotate().is_err() {
