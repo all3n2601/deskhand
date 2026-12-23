@@ -137,11 +137,13 @@ pub struct ValueRange {
 
 pub struct AtspiPlatform<B: A11y> {
     pub a11y: Arc<B>,
+    /// What the event translators' id caches count into (`Platform::cache_stats`, R5.5).
+    cache_counters: Arc<deskhand_core::CacheCounters>,
 }
 
 
 impl<B: A11y> AtspiPlatform<B> {
-    pub fn new(a11y: B) -> Self { Self { a11y: Arc::new(a11y) } }
+    pub fn new(a11y: B) -> Self { Self { a11y: Arc::new(a11y), cache_counters: deskhand_core::CacheCounters::new() } }
 
     /// The application named exactly `app`. Names are compared as plain strings, so the name the
     /// policy checked is the name that gets resolved.
@@ -382,9 +384,62 @@ fn id_of<B: A11y>(a11y: &B, root: &El, target: &El) -> Option<String> {
     go(a11y, root, target, String::new(), 0, &mut budget)
 }
 
+/// Where each element that raised an event was last found in the tree (R5.5, F24), so the next event from it is named by checking that
+/// one path instead of searching the whole tree from the application again. A burst of events (one per key typed) comes from a handful
+/// of elements, and the search is up to `MAX_NODES` `children` calls per event.
+///
+/// A remembered path is *checked* before it is used: walk it down from the root and see that it ends at the element. That is exact, with
+/// no clock and no guess about whether the tree changed: a path that no longer leads to the element is a miss, and the full search runs
+/// as it always did. An element is on exactly one path, so a path that checks out is the id a fresh search would give.
+pub(crate) struct IdCache {
+    paths: std::collections::HashMap<El, String>,
+    counters: Arc<deskhand_core::CacheCounters>,
+}
+
+/// The most elements remembered; past it the table starts over (an event burst names a handful).
+const ID_CACHE_MAX: usize = 256;
+
+impl IdCache {
+    pub(crate) fn new(counters: Arc<deskhand_core::CacheCounters>) -> Self { Self { paths: Default::default(), counters } }
+
+    /// The id of `target` below `root`: from a checked remembered path, else by the full search (remembered when it finds one).
+    fn id_of<B: A11y>(&mut self, a11y: &B, root: &El, target: &El) -> Option<String> {
+        if let Some(id) = self.paths.get(target) {
+            if path_leads_to(a11y, root, id, target) {
+                self.counters.hit();
+                return Some(id.clone());
+            }
+        }
+        self.counters.miss();
+        let id = id_of(a11y, root, target);
+        match &id {
+            Some(found) if !found.is_empty() => {
+                if self.paths.len() >= ID_CACHE_MAX { self.paths.clear(); }
+                self.paths.insert(target.clone(), found.clone());
+            }
+            _ => { self.paths.remove(target); }
+        }
+        id
+    }
+}
+
+/// Whether walking `id` down from `root` ends at `target`: `depth` `children` calls, not a search.
+fn path_leads_to<B: A11y>(a11y: &B, root: &El, id: &str, target: &El) -> bool {
+    let Some(path) = parse_path(id) else { return false };
+    if path.len() > MAX_DEPTH { return false; }
+    let mut cur = root.clone();
+    for i in path {
+        match a11y.children(&cur).ok().and_then(|kids| kids.into_iter().nth(i)) {
+            Some(next) => cur = next,
+            None => return false,
+        }
+    }
+    cur == *target
+}
+
 /// Turn one raw AT-SPI event into ours, or `None` for the many kinds we do not report. Reads the
 /// source element *now*, so a value is whatever the field holds when we got around to asking.
-fn translate<B: A11y>(a11y: &B, root: &El, app: &str, raw: &RawEvent) -> Option<Event> {
+fn translate<B: A11y>(a11y: &B, root: &El, app: &str, raw: &RawEvent, ids: &mut IdCache) -> Option<Event> {
     let kind = match raw.kind.as_str() {
         "window:create" => EventKind::WindowCreated,
         "object:state-changed:focused" if raw.detail1 == 1 => EventKind::FocusChanged,
@@ -402,7 +457,7 @@ fn translate<B: A11y>(a11y: &B, root: &El, app: &str, raw: &RawEvent) -> Option<
     }
     let role = ax_role(&role_name, has_state(&states, STATE_MULTI_LINE));
     let mut e = Event::new(app, kind).with_role(role);
-    if let Some(id) = id_of(a11y, root, &raw.source) {
+    if let Some(id) = ids.id_of(a11y, root, &raw.source) {
         e = e.with_id(id);
     }
     if let Some(name) = a11y.name(&raw.source).filter(|n| !n.is_empty()) {
@@ -536,16 +591,19 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
     fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
         let root = self.app_root(app)?;
         let (a11y, name, r) = (Arc::clone(&self.a11y), app.to_string(), root.clone());
+        let ids = std::sync::Mutex::new(IdCache::new(Arc::clone(&self.cache_counters)));
         let cancel = self.a11y.watch(
             &root,
             Box::new(move |raw| {
-                if let Some(e) = translate(&*a11y, &r, &name, &raw) {
+                if let Some(e) = translate(&*a11y, &r, &name, &raw, &mut ids.lock().unwrap_or_else(|p| p.into_inner())) {
                     sink(e);
                 }
             }),
         )?;
         Ok(Subscription::new(cancel))
     }
+
+    fn cache_stats(&self) -> deskhand_core::CacheStats { self.cache_counters.stats() }
 
     fn diagnostics(&self) -> Vec<Check> {
         let mut d = self.a11y.diagnostics();
@@ -611,6 +669,8 @@ pub mod mock {
         /// Total D-Bus-equivalent calls made to this mock (`applications`, `cache_items`, `name`,
         /// `role_name`, `states`, `interfaces`, `children`, `text`, `char_count`, `bounds`).
         pub bus_calls: std::sync::atomic::AtomicUsize,
+        /// How many times an element's children were listed (`children`): what searching the tree for an event's element costs.
+        pub child_lists: std::sync::atomic::AtomicUsize,
         /// Make `cache_items` fail (as for an app with no `org.a11y.atspi.Cache` interface).
         pub fail_cache: bool,
         /// Truncate `cache_items` to at most this many entries (simulates a partial/mid-way failure).
@@ -659,6 +719,7 @@ pub mod mock {
                 refuse_watch: false,
                 extents_calls: Default::default(),
                 bus_calls: Default::default(),
+                child_lists: Default::default(),
                 fail_cache: false,
                 partial_cache_limit: None,
                 foreign_cache_after: None,
@@ -778,7 +839,7 @@ pub mod mock {
         fn role_name(&self, e: &El) -> Option<String> { self.count(); self.item(e).map(|i| i.role) }
         fn states(&self, e: &El) -> Vec<u32> { self.count(); self.item(e).map(|i| i.states).unwrap_or_default() }
         fn interfaces(&self, e: &El) -> Vec<String> { self.count(); self.item(e).map(|i| i.ifaces).unwrap_or_default() }
-        fn children(&self, e: &El) -> Result<Vec<El>, ErrorCode> { self.count(); Ok(self.item(e).ok_or(ErrorCode::NotFound)?.children.into_iter().map(el).collect()) }
+        fn children(&self, e: &El) -> Result<Vec<El>, ErrorCode> { self.count(); self.child_lists.fetch_add(1, std::sync::atomic::Ordering::Relaxed); Ok(self.item(e).ok_or(ErrorCode::NotFound)?.children.into_iter().map(el).collect()) }
         fn text(&self, e: &El) -> Option<String> { self.count(); self.item(e).and_then(|i| i.text) }
         fn char_count(&self, e: &El) -> Option<i32> { self.count(); self.item(e).and_then(|i| i.text).map(|t| t.chars().count() as i32) }
         fn insert_text(&self, e: &El, at: i32, text: &str) -> Result<bool, ErrorCode> {
@@ -1072,6 +1133,46 @@ mod tests {
         assert_eq!(got[0].kind, EventKind::ValueChanged);
         assert_eq!(got[0].value, None);
         assert!(!format!("{got:?}").contains("s3cret"));
+    }
+
+    // ---- R5.5 (F24): an element that raised an event is found by checking where it was last, not by searching the tree again
+    fn child_lists(p: &AtspiPlatform<Mock>) -> usize { p.a11y.child_lists.load(std::sync::atomic::Ordering::Relaxed) }
+
+    #[test]
+    fn a_burst_of_events_from_the_same_elements_searches_the_tree_once_and_then_only_checks_a_path() {
+        let p = platform();
+        let (_sub, got) = collect(&p);
+        p.a11y.fire("object:text-changed:insert", 1, 4); // Body: found by the full search, and remembered
+        p.a11y.fire("object:text-changed:insert", 1, 6); // Status: the same
+        let search = child_lists(&p);
+        assert!(search >= 4, "the full search lists children all through the tree ({search})");
+        for i in 0..40 {
+            p.a11y.fire("object:text-changed:insert", 1, if i % 2 == 0 { 4 } else { 6 });
+        }
+        assert_eq!(child_lists(&p) - search, 40 * 2, "each later event lists the two levels of its path (it was the whole search each time)");
+        let stats = p.cache_stats();
+        assert_eq!((stats.hits, stats.misses), (40, 2), "{stats:?}");
+        let got = got.lock().unwrap();
+        assert_eq!(got.len(), 42);
+        assert!(got.iter().all(|e| matches!(e.id.as_deref(), Some("0.2") | Some("0.4"))), "the ids a read gives: {got:?}");
+        assert_eq!((got[40].id.as_deref(), got[41].id.as_deref()), (Some("0.2"), Some("0.4")));
+    }
+
+    #[test]
+    fn a_remembered_path_that_no_longer_leads_to_the_element_is_not_used() {
+        let p = platform();
+        let (_sub, got) = collect(&p);
+        p.a11y.fire("object:text-changed:insert", 1, 4);
+        assert_eq!(got.lock().unwrap()[0].id.as_deref(), Some("0.2"));
+        // the frame's children are reordered with no event to say so: Body (4) is now second, where Ghost (3) used to be
+        p.a11y.items.lock().unwrap()[1].children = vec![2, 4, 3, 5, 6];
+        p.a11y.fire("object:text-changed:insert", 1, 4);
+        let got = got.lock().unwrap();
+        assert_eq!(got[1].id.as_deref(), Some("0.1"), "the checked path failed, so the search ran and found where it is now");
+        let tree = p.tree("Gedit").unwrap();
+        assert_eq!(tree.find("AXTextArea", Some("Body")).unwrap().id, "0.1", "the id a read gives");
+        let stats = p.cache_stats();
+        assert_eq!((stats.hits, stats.misses), (0, 2), "a path that does not check out is a miss: {stats:?}");
     }
 
     #[test]

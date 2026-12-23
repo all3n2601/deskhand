@@ -12,6 +12,27 @@ const MAX_DEPTH: usize = 12;
 
 pub struct MacPlatform;
 
+/// What the hub may use without its lock (R5.5). `MacPlatform` keeps no state, and every call here goes through the
+/// accessibility API, which may be used from any thread, so a read made through this runs beside any other call.
+#[cfg(target_os = "macos")]
+struct MacLive;
+
+#[cfg(target_os = "macos")]
+impl deskhand_core::LiveSource for MacLive {
+    fn tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> { MacPlatform.tree_view(app, menus) }
+
+    /// Whether the app answers one accessibility question at all. A hung app makes it wait the messaging timeout and then
+    /// fail (`unavailable`). An app that is not running (`pid_of` finds none) or a missing permission is not a hang: those
+    /// are left to the engine, which has always answered them.
+    fn probe(&self, app: &str) -> Result<(), ErrorCode> {
+        if !ax::trusted() { return Ok(()); }
+        let Some(pid) = pid_of(app) else { return Ok(()) };
+        let Some(root) = ax::app_root(pid) else { return Ok(()) };
+        // only "cannot complete" is a hang; any other answer (no such attribute, not implemented) is the engine's to judge
+        if ax::attr_status(&root, "AXRole") == ax::CANNOT_COMPLETE { Err(ErrorCode::Unavailable) } else { Ok(()) }
+    }
+}
+
 // ---- wave4/ocr: text read from a window picture with Vision ----
 #[cfg(target_os = "macos")]
 mod ocr;
@@ -496,6 +517,18 @@ mod ax {
             AXUIElementCopyAttributeValue(el.as_CFTypeRef(), key.as_CFTypeRef(), &mut out)
         };
         if err != 0 || out.is_null() { None } else { Some(unsafe { CFType::wrap_under_create_rule(out) }) }
+    }
+
+    /// `kAXErrorCannotComplete`: messaging the app failed, or it is busy or unresponsive (a call that waited out the messaging timeout).
+    pub const CANNOT_COMPLETE: i32 = -25204;
+
+    /// The error code of reading an attribute (0 = fine), and nothing else: for telling "the app does not answer" from "there is no such attribute".
+    pub fn attr_status(el: &CFType, name: &str) -> i32 {
+        let key = CFString::new(name);
+        let mut out: Ref = std::ptr::null();
+        let err = unsafe { AXUIElementCopyAttributeValue(el.as_CFTypeRef(), key.as_CFTypeRef(), &mut out) };
+        if !out.is_null() { drop(unsafe { CFType::wrap_under_create_rule(out) }); }
+        err
     }
 
     pub fn string_attr(el: &CFType, name: &str) -> Option<String> {
@@ -1041,26 +1074,43 @@ fn resolve(app: &str, path: &[usize]) -> Result<core_foundation::base::CFType, E
 /// (destroyed elements, or deeper than the tree walk goes).
 #[cfg(target_os = "macos")]
 fn element_path(el: &core_foundation::base::CFType) -> Option<String> {
-    let mut idx = vec![];
-    let mut cur = el.clone();
-    for _ in 0..=MAX_DEPTH {
-        let parent = ax::attr(&cur, "AXParent")?;
-        let i = ax::children(&parent).iter().position(|c| *c == cur)?;
-        idx.push(i);
-        let at_root = ax::string_attr(&parent, "AXRole").as_deref() == Some("AXApplication");
-        cur = parent;
-        if at_root {
-            idx.reverse();
-            return Some(idx.iter().fold(String::new(), |p, &i| child_id(&p, i)));
-        }
-    }
-    None
+    element_path_with(el, &mut |parent, _fresh| ax::children(parent))
+}
+
+/// `element_path` with the way a parent's children are listed left to the caller, so an event burst can answer from a
+/// short-lived cache (R5.5, F24). The walk itself is `deskhand_core::enumcache::locate`, which asks a fresh list before
+/// it gives up on an element a cached one did not hold.
+#[cfg(target_os = "macos")]
+fn element_path_with(el: &core_foundation::base::CFType, children: &mut dyn FnMut(&core_foundation::base::CFType, bool) -> Vec<core_foundation::base::CFType>) -> Option<String> {
+    let idx = deskhand_core::enumcache::locate(
+        el,
+        |cur| ax::attr(cur, "AXParent"),
+        |parent| ax::string_attr(parent, "AXRole").as_deref() == Some("AXApplication"),
+        children,
+        MAX_DEPTH,
+    )?;
+    Some(idx.iter().fold(String::new(), |p, &i| child_id(&p, i)))
+}
+
+/// How long a listing of an element's children serves the events of one burst. A person typing raises one event per key;
+/// anything that can change the tree's shape (a window made or closed, an element destroyed, focus moved) empties the cache first.
+#[cfg(target_os = "macos")]
+const EVENT_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// The counters every observer's cache counts into (`Platform::cache_stats`).
+#[cfg(target_os = "macos")]
+fn event_cache_counters() -> &'static std::sync::Arc<deskhand_core::CacheCounters> {
+    static COUNTERS: std::sync::OnceLock<std::sync::Arc<deskhand_core::CacheCounters>> = std::sync::OnceLock::new();
+    COUNTERS.get_or_init(deskhand_core::CacheCounters::new)
 }
 
 #[cfg(target_os = "macos")]
 struct ObserverCtx {
     app: String,
     sink: EventSink,
+    /// What listing each element's children answered a moment ago (see `EVENT_CACHE_TTL`). Only the observer's own
+    /// thread calls the callback, so the lock is never contended; it is here because the context is shared by reference.
+    children: std::sync::Mutex<deskhand_core::enumcache::EnumCache<core_foundation::base::CFType, Vec<core_foundation::base::CFType>>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -1094,8 +1144,17 @@ extern "C" fn on_notification(
         let Some(kind) = kind_of(&name) else { return };
         let el = unsafe { CFType::wrap_under_get_rule(element) };
         let mut ev = Event::new(&ctx.app, kind);
+        if kind == EventKind::ElementDestroyed { ctx.children.lock().unwrap_or_else(|p| p.into_inner()).clear(); }
         if kind != EventKind::ElementDestroyed {
-            ev.id = element_path(&el);
+            ev.id = {
+                let mut cache = ctx.children.lock().unwrap_or_else(|p| p.into_inner());
+                // the shape of the tree may have changed (or the windows been reordered): start from fresh listings
+                if matches!(kind, EventKind::WindowCreated | EventKind::FocusChanged) { cache.clear(); }
+                let now = std::time::Instant::now();
+                element_path_with(&el, &mut |parent, fresh| {
+                    if fresh { cache.refresh(parent, now, || ax::children(parent)) } else { cache.get_or_fetch(parent, now, || ax::children(parent)) }
+                })
+            };
             let f = ax::facts(&el);
             ev.title = Some(pick_label(f.title, f.description)).filter(|t| !t.is_empty());
             if kind == EventKind::ValueChanged {
@@ -2915,7 +2974,8 @@ impl Platform for MacPlatform {
     fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
         if !ax::trusted() { return Err(ErrorCode::PermissionDenied); }
         let pid = pid_of(app).ok_or(ErrorCode::NotFound)?;
-        let ctx = Box::into_raw(Box::new(ObserverCtx { app: app.to_string(), sink })) as usize;
+        let children = std::sync::Mutex::new(deskhand_core::enumcache::EnumCache::new(EVENT_CACHE_TTL, std::sync::Arc::clone(event_cache_counters())));
+        let ctx = Box::into_raw(Box::new(ObserverCtx { app: app.to_string(), sink, children })) as usize;
         let (tx, rx) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || observer_thread(pid, ctx, tx));
         let free = move || drop(unsafe { Box::from_raw(ctx as *mut ObserverCtx) });
@@ -2949,6 +3009,11 @@ impl Platform for MacPlatform {
     }
 
     fn frontmost(&self) -> Option<String> { frontmost_app() }
+
+    // ---- r5.5: reads without the hub lock; the event-id caches' counters
+    fn live_source(&self) -> Option<std::sync::Arc<dyn deskhand_core::LiveSource>> { Some(std::sync::Arc::new(MacLive)) }
+    fn cache_stats(&self) -> deskhand_core::CacheStats { event_cache_counters().stats() }
+    // ---- end r5.5
 
     // --- the foreground rule: the same idle time the focus watch reads, and the same hand-back it does
     fn user_idle_secs(&self) -> Option<f64> { ax::user_idle_secs() }

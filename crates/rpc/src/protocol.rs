@@ -1,8 +1,8 @@
-use deskhand_core::{Action, Base, TreeReadWire, ElementId, ErrorCode, Event, EventKind, EventQueue, Hub, Platform, Policy, Subscription};
+use deskhand_core::{Action, Base, TreeReadWire, ElementId, ErrorCode, Event, EventKind, EventQueue, Hub, Platform, Policy, ReadAnswer, ReadMode, ReadStart, Subscription};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Wire protocol version (semver). A client whose major differs is refused.
 /// 0.2.0: every call except `hello` needs a session (`session.open`); `act` needs a lease.
@@ -25,6 +25,10 @@ use std::sync::Arc;
 /// `would_ask`; and the methods `approvals.list` ({since?, all?, client?}) and `approvals.decide` ({id, decision:
 /// "approve"|"deny", client?}), accepted only on a connection that has never opened a session. A peer that
 /// knows none of this sees the new codes as unknown ones and reads them as a refusal.
+///
+/// R5.5 is additive on 0.12.0, with no version change: the `metrics` answer gains `window_cache_hits`,
+/// `window_cache_misses`, `unlocked_reads` and `hung_app_refusals`, and `act` can answer `unavailable` (with
+/// `error.data.detail`) for an app that did not answer a quick probe. Nothing is renamed, removed or required.
 pub const PROTOCOL_VERSION: &str = "0.12.0";
 
 /// Largest accepted request line, in bytes.
@@ -248,6 +252,89 @@ fn params<T: serde::de::DeserializeOwned>(p: Option<Value>) -> Result<T, String>
     serde_json::from_value(p.unwrap_or(Value::Null)).map_err(|e| e.to_string())
 }
 
+/// How a `tree` request asks to be answered: whether menus are open, and bare or numbered (with a delta against
+/// an earlier read when it names one).
+fn tree_mode(a: &TreeParams) -> (bool, ReadMode) {
+    let menus = a.menus.unwrap_or(true);
+    let since = match (a.since, a.since_latest) {
+        (Some(v), _) => Some(Base::Version(v)),
+        (None, Some(true)) => Some(Base::Latest),
+        _ => None,
+    };
+    (menus, if a.versioned == Some(true) || since.is_some() { ReadMode::Versioned(since) } else { ReadMode::View })
+}
+
+fn lock<P: Platform>(hub: &Mutex<Hub<P>>) -> std::sync::MutexGuard<'_, Hub<P>> { hub.lock().unwrap_or_else(|p| p.into_inner()) }
+
+/// `handle_line` for a hub shared behind a mutex (R5.5): the same answers, but a `tree` read on a backend that has a
+/// `LiveSource` waits for the platform *without* the hub lock, and an `act` on an app that does not answer a quick
+/// probe is refused before the lock is taken. One hung app therefore cannot hold up reads, actions or the stop key
+/// for the others. Every check, count, audit line and answer is the engine's own: only where the thread waits differs.
+/// What is still done under the lock for the whole call: every action, and every other method.
+pub fn handle_line_shared<P: Platform>(hub: &Mutex<Hub<P>>, conn: &mut ConnState, line: &str) -> Option<String> {
+    if let Some(reply) = outside_lock(hub, conn, line) {
+        return Some(reply.to_string());
+    }
+    handle_line(&mut *lock(hub), conn, line)
+}
+
+/// The requests `handle_line_shared` can serve without holding the lock across the platform: `None` for any other
+/// request, for one that does not parse (the plain path says why), and for a backend without a `LiveSource`.
+fn outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, conn: &ConnState, line: &str) -> Option<Value> {
+    let sid = conn.session.clone()?;
+    let v: Value = serde_json::from_str(line).ok()?;
+    let obj = v.as_object()?;
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") { return None; }
+    let id = obj.get("id")?.clone(); // a notification gets no answer, and takes the plain path
+    let p = obj.get("params").cloned();
+    match obj.get("method").and_then(Value::as_str)? {
+        "tree" => tree_outside_lock(hub, &sid, conn.peer_pid, id, p),
+        "act" => act_probe_outside_lock(hub, &sid, id, p),
+        _ => None,
+    }
+}
+
+fn read_reply<P: Platform>(hub: &mut Hub<P>, id: Value, r: Result<ReadAnswer, ErrorCode>) -> Value {
+    match r {
+        Ok(ReadAnswer::View(n)) => ok(id, serde_json::to_value(n).unwrap_or(Value::Null)),
+        Ok(ReadAnswer::Versioned(t)) => ok(id, serde_json::to_value(TreeReadWire::from(t)).unwrap_or(Value::Null)),
+        Err(c) => { let detail = hub.take_detail(); app_err_detail(id, c, detail, hub.take_approval_notice()) }
+    }
+}
+
+fn tree_outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, sid: &str, peer_pid: Option<u32>, id: Value, p: Option<Value>) -> Option<Value> {
+    let a: TreeParams = params(p).ok()?;
+    let (menus, mode) = tree_mode(&a);
+    let job = {
+        let mut h = lock(hub);
+        h.live_source()?; // none: the plain path, which holds the lock for the whole read as it always did
+        h.note_session_peer(sid, peer_pid); // zoom and quit_app: as `session_method` does first
+        match h.read_start(sid, &a.app, menus, mode) {
+            ReadStart::Done(r) => return Some(read_reply(&mut h, id, r)), // refused before the platform was asked: answered under this one hold
+            ReadStart::Fetch(job) if !job.is_unlocked() => { let r = h.read_run_here(job); return Some(read_reply(&mut h, id, r)); } // an app the backend routes elsewhere: the plain way
+            ReadStart::Fetch(job) => job,
+        }
+    };
+    let fetched = job.fetch(); // the wait: no lock held, so a hung app holds up this connection and nobody else
+    let mut h = lock(hub);
+    let r = h.read_finish(job, fetched);
+    Some(read_reply(&mut h, id, r))
+}
+
+fn act_probe_outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, sid: &str, id: Value, p: Option<Value>) -> Option<Value> {
+    let a: ActParams = params(p).ok()?;
+    let app = a.app;
+    let action = Action::try_from(a.action).ok()?;
+    let src = lock(hub).act_probe(sid, &app, &action)?;
+    if src.probe(&app) != Err(ErrorCode::Unavailable) {
+        return None; // it answered (or said something else the engine will judge): the plain path takes it from here
+    }
+    let mut h = lock(hub);
+    let code = h.refuse_unresponsive(sid, &app, &action);
+    let detail = h.take_detail();
+    Some(app_err_detail(id, code, detail, None))
+}
+
 /// Handle one request line. Returns the response line, or `None` for a
 /// notification (a request without an `id`), which gets no reply.
 pub fn handle_line<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, line: &str) -> Option<String> {
@@ -457,13 +544,8 @@ fn session_method<P: Platform>(hub: &mut Hub<P>, sid: &str, id: Value, method: &
     match method {
         "tree" => {
             let a = parse!(TreeParams);
-            let menus = a.menus.unwrap_or(true);
-            let since = match (a.since, a.since_latest) {
-                (Some(v), _) => Some(Base::Version(v)),
-                (None, Some(true)) => Some(Base::Latest),
-                _ => None,
-            };
-            if a.versioned == Some(true) || since.is_some() {
+            let (menus, mode) = tree_mode(&a);
+            if let ReadMode::Versioned(since) = mode {
                 reply!(hub.tree_read(sid, &a.app, menus, since).map(TreeReadWire::from))
             } else {
                 reply!(hub.tree_view(sid, &a.app, menus))

@@ -1,4 +1,4 @@
-use crate::protocol::{app_err, event_notification, handle_line, ok, overflow_notification, ConnState, MAX_LINE};
+use crate::protocol::{app_err, event_notification, handle_line_shared, ok, overflow_notification, ConnState, MAX_LINE};
 use crate::transport::{Listener, Stream};
 use deskhand_core::ErrorCode;
 use serde_json::Value;
@@ -159,10 +159,8 @@ fn request_loop<P: Platform>(
                 continue;
             }
         }
-        let reply = {
-            let mut h = hub.lock().unwrap_or_else(|p| p.into_inner());
-            handle_line(&mut *h, conn, line)
-        };
+        // the hub lock is taken inside, and not held while a `tree` read waits for a backend that can read without it (R5.5)
+        let reply = handle_line_shared(hub, conn, line);
         if let Some(r) = reply {
             send(writer, &r)?;
         }

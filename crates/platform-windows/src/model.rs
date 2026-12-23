@@ -140,11 +140,16 @@ pub struct RangeInfo {
 
 pub struct UiaPlatform<B: Uia> {
     pub uia: Arc<B>,
+    /// What the event translators' window-list caches count into (`Platform::cache_stats`, R5.5).
+    cache_counters: Arc<deskhand_core::CacheCounters>,
 }
+
+/// How long one listing of an app's top-level windows serves the events of a burst (R5.5, F24).
+const WINDOW_LIST_TTL: Duration = Duration::from_millis(150);
 
 impl<B: Uia> UiaPlatform<B> {
     pub fn new(uia: B) -> Self {
-        Self { uia: Arc::new(uia) }
+        Self { uia: Arc::new(uia), cache_counters: deskhand_core::CacheCounters::new() }
     }
 
     pub(crate) fn resolve(&self, app: &str, id: &str) -> Result<El, ErrorCode> {
@@ -334,8 +339,12 @@ fn id_of<B: Uia>(uia: &B, windows: &[El], target: &El) -> Option<String> {
     None
 }
 
-fn translate<B: Uia>(uia: &B, app: &str, raw: &RawEvent) -> Option<Event> {
+/// An app's top-level windows by app name, kept for `WINDOW_LIST_TTL`.
+type WindowCache = deskhand_core::enumcache::EnumCache<String, Vec<El>>;
+
+fn translate<B: Uia>(uia: &B, app: &str, raw: &RawEvent, windows_cache: &mut WindowCache) -> Option<Event> {
     if raw.kind == "window_close" {
+        windows_cache.clear(); // the set of windows just changed
         return Some(Event::new(app, EventKind::ElementDestroyed));
     }
     let kind = match raw.kind.as_str() {
@@ -349,8 +358,18 @@ fn translate<B: Uia>(uia: &B, app: &str, raw: &RawEvent) -> Option<Event> {
     // elements it has enumerated, and an unanswered question reads as "visible, not a password,
     // role unknown". An element we cannot place in the tree is one the agent could never address,
     // so it is dropped rather than described from defaults.
-    let windows = uia.windows(app).unwrap_or_default();
-    let id = id_of(uia, &windows, &raw.source);
+    // The list of windows is what a burst of events (one per key typed) asked for again and again. A listing a moment old serves a
+    // value or name change; an event that can change the set or the order of windows (one opened, focus moved) always lists afresh,
+    // and an element a cached listing does not hold is looked for in a fresh one before it is given up on.
+    let now = Instant::now();
+    let key = app.to_string();
+    let list = || uia.windows(app).unwrap_or_default();
+    let volatile = matches!(kind, EventKind::WindowCreated | EventKind::FocusChanged);
+    let (windows, from_cache) = if volatile { (windows_cache.refresh(&key, now, list), false) } else { windows_cache.get_or_fetch_from(&key, now, list) };
+    let mut id = id_of(uia, &windows, &raw.source);
+    if id.is_none() && from_cache {
+        id = id_of(uia, &windows_cache.refresh(&key, now, list), &raw.source);
+    }
     if id.is_none() && kind != EventKind::WindowCreated {
         return None;
     }
@@ -472,10 +491,11 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
         // UI Automation and the WinEvent hook can both report the same change. An event identical to
         // the one just delivered adds nothing (it describes the same state), so it is dropped.
         let last: Mutex<Option<(Event, Instant)>> = Mutex::new(None);
+        let windows_cache = Mutex::new(WindowCache::new(WINDOW_LIST_TTL, Arc::clone(&self.cache_counters)));
         let cancel = self.uia.watch(
             app,
             Box::new(move |raw| {
-                let Some(e) = translate(&*uia, &name, &raw) else { return };
+                let Some(e) = translate(&*uia, &name, &raw, &mut windows_cache.lock().unwrap_or_else(|p| p.into_inner())) else { return };
                 {
                     let mut l = last.lock().unwrap_or_else(|p| p.into_inner());
                     if l.as_ref().is_some_and(|(prev, at)| *prev == e && at.elapsed() < DUPLICATE_WINDOW) {
@@ -488,6 +508,8 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
         )?;
         Ok(Subscription::new(cancel))
     }
+
+    fn cache_stats(&self) -> deskhand_core::CacheStats { self.cache_counters.stats() }
 
     fn diagnostics(&self) -> Vec<Check> {
         let mut d = self.uia.diagnostics();
@@ -578,6 +600,8 @@ pub mod mock {
         /// `control_type`, `is_offscreen`, `bounds`, `is_password`, `is_multiline`, `children`,
         /// `value`, `can_value`, etc.).
         pub com_calls: std::sync::atomic::AtomicUsize,
+        /// How many times the windows of an app were listed (`windows`): what an event burst used to repeat per event.
+        pub window_lists: std::sync::atomic::AtomicUsize,
         /// Make `cached_windows` fail (simulates an app/provider where `CacheRequest` fails).
         pub fail_cache: bool,
         /// Fail `cached_windows` mid-way once this many elements have been read.
@@ -634,6 +658,7 @@ pub mod mock {
                 seen: Default::default(),
                 rect_calls: Default::default(),
                 com_calls: Default::default(),
+                window_lists: Default::default(),
                 fail_cache: false,
                 fail_cache_after: None,
                 focus: Mutex::new(None),
@@ -702,6 +727,7 @@ pub mod mock {
     impl Uia for Mock {
         fn windows(&self, app: &str) -> Result<Vec<El>, ErrorCode> {
             self.count();
+            self.window_lists.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut w: Vec<El> = self.apps.iter().find(|(n, _)| n == app).map(|(_, w)| w.iter().copied().map(el).collect()).unwrap_or_default();
             w.extend(self.started.lock().unwrap().iter().filter(|(n, _)| n == app).map(|(_, i)| el(*i)));
             w.iter().for_each(|e| self.see(e));
@@ -1134,6 +1160,56 @@ mod tests {
         assert_eq!(got[1].id.as_deref(), Some("0.0"));
         assert_eq!(got[1].title.as_deref(), Some("Save"));
         assert!(got.iter().all(|e| e.app == "Notepad"));
+    }
+
+    // ---- R5.5 (F24): one listing of the windows per burst of events, not one per event
+    fn lists(p: &UiaPlatform<Mock>) -> usize { p.uia.window_lists.load(std::sync::atomic::Ordering::Relaxed) }
+
+    #[test]
+    fn a_burst_of_value_events_lists_the_windows_once_and_names_every_event_the_way_a_read_does() {
+        let p = platform();
+        let (_sub, got) = collect(&p);
+        let before = lists(&p);
+        for i in 0..40 {
+            p.uia.fire("value", if i % 2 == 0 { 3 } else { 5 }); // typing in Body, a label changing
+        }
+        assert_eq!(lists(&p) - before, 1, "forty events, one enumeration of the windows (it was forty)");
+        let stats = p.cache_stats();
+        assert_eq!((stats.hits, stats.misses), (39, 1), "{stats:?}");
+        let got = got.lock().unwrap();
+        assert_eq!((got[0].id.as_deref(), got[1].id.as_deref()), (Some("0.2"), Some("0.4")), "the same ids as the tree");
+    }
+
+    #[test]
+    fn an_event_that_can_change_the_windows_lists_them_afresh() {
+        let p = platform();
+        let (_sub, _got) = collect(&p);
+        let before = lists(&p);
+        p.uia.fire("value", 3); // lists (1)
+        p.uia.fire("value", 3); // cached
+        p.uia.fire("focus", 1); // focus can reorder windows: afresh (2)
+        p.uia.fire("value", 5); // served from the listing focus just made
+        p.uia.fire("window_open", 0); // afresh (3)
+        p.uia.fire("name", 5); // cached
+        assert_eq!(lists(&p) - before, 3);
+        // a window that closed empties the cache: the next event lists again
+        p.uia.fire("window_close", 0);
+        p.uia.fire("value", 3);
+        assert_eq!(lists(&p) - before, 4);
+    }
+
+    #[test]
+    fn an_element_a_cached_listing_does_not_hold_is_looked_for_in_a_fresh_one() {
+        let p = platform();
+        let (_sub, got) = collect(&p);
+        p.uia.fire("value", 3); // the listing is cached: just window 0
+        // the app gets a second window (6) that no event announced; the cache cannot know
+        p.uia.started.lock().unwrap().push(("Notepad".into(), 6));
+        let before = lists(&p);
+        p.uia.fire("value", 6);
+        assert_eq!(lists(&p) - before, 1, "one more listing, to look again before giving up");
+        let got = got.lock().unwrap();
+        assert_eq!(got.last().unwrap().id.as_deref(), Some("1"), "found: the cache cost a call, it did not lose the element");
     }
 
     #[test]

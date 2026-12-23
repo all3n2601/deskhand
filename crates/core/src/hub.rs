@@ -1,8 +1,10 @@
 use crate::{
-    ApprovalEvent, ApprovalState, ApprovalView, Action, AuditSink, Base, Check, Clock, ElementId, Engine, ErrorCode, EventSink, Metrics, NewEntry, Node, Outcome, Plan, Platform,
-    Policy, Subscription, TreeRead,
+    ApprovalEvent, ApprovalState, ApprovalView, Action, AuditSink, Base, Check, Clock, ElementId, Engine, ErrorCode, EventSink, LiveSource, Metrics, NewEntry, Node, Outcome, Plan, Platform,
+    Policy, ReadTicket, Subscription, TreeRead,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_LEASE_MS: u64 = 30_000;
 pub const MIN_LEASE_MS: u64 = 1_000;
@@ -71,6 +73,65 @@ pub struct Hub<P: Platform> {
     decider: Option<String>,
     /// A live recording, when asked for.
     recorder: Option<Box<dyn StepSink>>,
+    /// r5.5: the backend's handle for reading without this hub's lock, when it has one.
+    live: Option<Arc<dyn LiveSource>>,
+}
+
+/// How a read is answered: the bare tree (`tree`) or numbered, with a delta when asked (`tree_read`).
+#[derive(Debug, Clone)]
+pub enum ReadMode {
+    View,
+    Versioned(Option<Base>),
+}
+
+/// The answer to a `ReadMode`.
+#[derive(Debug)]
+pub enum ReadAnswer {
+    View(Node),
+    Versioned(TreeRead),
+}
+
+/// A read that passed its checks and waits for the platform (R5.5). Made by `Hub::read_start`; `fetch` makes the platform
+/// call and needs no lock; `Hub::read_finish` turns the answer into the hub's own, with its counters, audit line and recording.
+pub struct ReadJob {
+    sid: String,
+    app: String,
+    menus: bool,
+    mode: ReadMode,
+    ticket: ReadTicket,
+    source: Option<Arc<dyn LiveSource>>,
+}
+
+/// What the platform answered, and how long it took.
+pub struct Fetched {
+    result: Result<Node, ErrorCode>,
+    took: Duration,
+    unlocked: bool,
+}
+
+impl ReadJob {
+    /// Whether `fetch` can be called without the hub lock (the backend gave a `LiveSource`).
+    pub fn is_unlocked(&self) -> bool { self.source.is_some() }
+
+    /// The platform call, made on the calling thread without touching the hub. Only for a job whose `is_unlocked` is
+    /// true: with no `LiveSource` there is nothing to call without the hub, and the answer is `unavailable`.
+    pub fn fetch(&self) -> Fetched {
+        let t0 = Instant::now();
+        match self.source.as_ref() {
+            Some(src) => Fetched { result: src.tree_view(&self.app, self.menus), took: t0.elapsed(), unlocked: true },
+            None => Fetched { result: Err(ErrorCode::Unavailable), took: t0.elapsed(), unlocked: false },
+        }
+    }
+
+    pub fn session(&self) -> &str { &self.sid }
+}
+
+/// What `Hub::read_start` decided.
+pub enum ReadStart {
+    /// Refused (or answered) without the platform: audited already.
+    Done(Result<ReadAnswer, ErrorCode>),
+    /// The checks passed: make the platform call, then `read_finish`.
+    Fetch(ReadJob),
 }
 
 /// How many processes a session is protected by at most (see `Hub::note_session_peer`).
@@ -116,7 +177,8 @@ fn code_of<T>(r: &Result<T, ErrorCode>) -> &'static str {
 impl<P: Platform> Hub<P> {
     pub fn new(engine: Engine<P>, clock: Box<dyn Clock>, audit: Box<dyn AuditSink>) -> Self {
         let boot_ms = clock.now_ms();
-        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None, recorder: None }
+        let live = engine.platform.live_source();
+        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None, recorder: None, live }
     }
 
     fn entry(&self, session: &str, event: &str, app: Option<&str>, detail: Option<String>, result: &str) -> NewEntry {
@@ -318,45 +380,123 @@ impl<P: Platform> Hub<P> {
     }
 
     pub fn tree_view(&mut self, sid: &str, app: &str, menus: bool) -> Result<Node, ErrorCode> {
-        let r = self.tree_view_inner(sid, app, menus);
-        if let (Some(rec), Some((name, now_ms))) = (self.recorder.as_mut(), self.sessions.get(sid).map(|s| (s.name.clone(), self.clock.now_ms()))) {
-            rec.tree(&StepWho { sid, name: &name, now_ms }, app, r.as_ref().map_err(|e| *e));
+        match self.read_here(sid, app, menus, ReadMode::View)? {
+            ReadAnswer::View(n) | ReadAnswer::Versioned(TreeRead::Full { tree: n, .. }) => Ok(n),
+            ReadAnswer::Versioned(_) => Err(ErrorCode::Unsupported), // a bare read is never numbered
         }
-        r
-    }
-
-    fn tree_view_inner(&mut self, sid: &str, app: &str, menus: bool) -> Result<Node, ErrorCode> {
-        self.engine.clear_detail();
-        self.engine.set_actor(sid);
-        self.scope(sid); // wave2/browser
-        let r = self.check_session_policy(sid, app).and_then(|()| self.engine.tree_view(app, menus));
-        self.log(sid, "tree", Some(app), None, code_of(&r));
-        self.log_shadow(sid);
-        r
     }
 
     /// `tree_view`, numbered, with only what changed since an earlier read by this session when asked.
     pub fn tree_read(&mut self, sid: &str, app: &str, menus: bool, since: Option<Base>) -> Result<TreeRead, ErrorCode> {
-        let r = self.tree_read_inner(sid, app, menus, since);
-        if self.recorder.is_some() {
-            // a delta does not hold the whole tree, and replay finds ids in the whole tree: the engine kept it
-            let full = self.engine.take_last_read();
-            if let (Some(rec), Some((name, now_ms))) = (self.recorder.as_mut(), self.sessions.get(sid).map(|s| (s.name.clone(), self.clock.now_ms()))) {
-                // an ok read always left its tree; if it somehow did not, there is nothing true to write down
-                let res = match (&r, full.as_ref()) { (Ok(_), Some(t)) => Some(Ok(t)), (Ok(_), None) => None, (Err(e), _) => Some(Err(*e)) };
-                if let Some(res) = res { rec.tree(&StepWho { sid, name: &name, now_ms }, app, res); }
+        match self.read_here(sid, app, menus, ReadMode::Versioned(since))? {
+            ReadAnswer::Versioned(r) => Ok(r),
+            ReadAnswer::View(tree) => Ok(TreeRead::Full { version: None, tree }), // a numbered read is never bare
+        }
+    }
+
+    /// A whole read with the platform call made here, under whatever lock the caller holds: what `tree_view` and
+    /// `tree_read` are, and what a caller does for a backend that gave no `LiveSource`.
+    pub fn read_here(&mut self, sid: &str, app: &str, menus: bool, mode: ReadMode) -> Result<ReadAnswer, ErrorCode> {
+        match self.read_start(sid, app, menus, mode) {
+            ReadStart::Done(r) => r,
+            ReadStart::Fetch(job) => self.read_run_here(job),
+        }
+    }
+
+    /// The platform call of a started read, made here under the caller's lock (what a read always was), then finished.
+    pub fn read_run_here(&mut self, job: ReadJob) -> Result<ReadAnswer, ErrorCode> {
+        let t0 = Instant::now();
+        let result = self.engine.platform.tree_view(&job.app, job.menus);
+        let f = Fetched { result, took: t0.elapsed(), unlocked: false };
+        self.read_finish(job, f)
+    }
+
+    /// The first half of a read (R5.5): the session, policy and budget checks, audited like any refusal, and nothing
+    /// asked of the platform yet. A caller that can wait for the platform without holding the hub (the daemon, for a
+    /// backend with a `LiveSource`) calls `ReadJob::fetch` after dropping its lock, then takes it again for `read_finish`.
+    pub fn read_start(&mut self, sid: &str, app: &str, menus: bool, mode: ReadMode) -> ReadStart {
+        if matches!(mode, ReadMode::View) { self.engine.clear_detail(); }
+        self.engine.set_actor(sid);
+        self.scope(sid); // wave2/browser
+        match self.check_session_policy(sid, app).and_then(|()| self.engine.read_begin(app, menus)) {
+            Ok(ticket) => ReadStart::Fetch(ReadJob { sid: sid.to_string(), app: app.to_string(), menus, mode, ticket, source: self.live.clone().filter(|s| s.serves(app)) }),
+            Err(e) => {
+                let r = Err(e);
+                self.log(sid, "tree", Some(app), None, code_of(&r));
+                self.log_shadow(sid);
+                ReadStart::Done(self.record_read(sid, app, &ReadMode::View, r))
+            }
+        }
+    }
+
+    /// The second half: the platform's answer becomes the hub's. The calling session may have closed, and other calls
+    /// have run in between, so what a read leaves behind (which session, which backend scope) is set again first.
+    pub fn read_finish(&mut self, job: ReadJob, fetched: Fetched) -> Result<ReadAnswer, ErrorCode> {
+        let ReadJob { sid, app, menus, mode, ticket, .. } = job;
+        let Fetched { result, took, unlocked } = fetched;
+        let alive = self.session(&sid).is_ok();
+        let result = if alive { result } else { Err(ErrorCode::NoSession) }; // the session closed meanwhile: nothing is kept for it
+        self.engine.set_actor(&sid);
+        self.scope(&sid);
+        if unlocked && alive { self.engine.metrics.unlocked_reads += 1; }
+        let r = self.engine.read_finish(ticket, result, took).and_then(|node| match &mode {
+            ReadMode::View => Ok(ReadAnswer::View(node)),
+            ReadMode::Versioned(since) => self.engine.number_read(&app, menus, node, *since).map(ReadAnswer::Versioned),
+        });
+        self.log(&sid, "tree", Some(&app), None, code_of(&r));
+        self.log_shadow(&sid);
+        self.record_read(&sid, &app, &mode, r)
+    }
+
+    /// Copy a finished read to the live recording, when there is one.
+    fn record_read(&mut self, sid: &str, app: &str, mode: &ReadMode, r: Result<ReadAnswer, ErrorCode>) -> Result<ReadAnswer, ErrorCode> {
+        let who = self.sessions.get(sid).map(|s| (s.name.clone(), self.clock.now_ms()));
+        match mode {
+            ReadMode::View => {
+                if let (Some(rec), Some((name, now_ms))) = (self.recorder.as_mut(), who) {
+                    let res = match &r { Ok(ReadAnswer::View(n)) | Ok(ReadAnswer::Versioned(TreeRead::Full { tree: n, .. })) => Ok(n), Ok(_) => return r, Err(e) => Err(*e) };
+                    rec.tree(&StepWho { sid, name: &name, now_ms }, app, res);
+                }
+            }
+            ReadMode::Versioned(_) => {
+                if self.recorder.is_some() {
+                    // a delta does not hold the whole tree, and replay finds ids in the whole tree: the engine kept it
+                    let full = self.engine.take_last_read();
+                    if let (Some(rec), Some((name, now_ms))) = (self.recorder.as_mut(), who) {
+                        // an ok read always left its tree; if it somehow did not, there is nothing true to write down
+                        let res = match (&r, full.as_ref()) { (Ok(_), Some(t)) => Some(Ok(t)), (Ok(_), None) => None, (Err(e), _) => Some(Err(*e)) };
+                        if let Some(res) = res { rec.tree(&StepWho { sid, name: &name, now_ms }, app, res); }
+                    }
+                }
             }
         }
         r
     }
 
-    fn tree_read_inner(&mut self, sid: &str, app: &str, menus: bool, since: Option<Base>) -> Result<TreeRead, ErrorCode> {
-        self.engine.set_actor(sid);
-        self.scope(sid); // wave2/browser
-        let r = self.check_session_policy(sid, app).and_then(|()| self.engine.tree_read(app, menus, since));
-        self.log(sid, "tree", Some(app), None, code_of(&r));
-        self.log_shadow(sid);
-        r
+    /// The backend's handle for calls that need no hub lock, if it has one.
+    pub fn live_source(&self) -> Option<Arc<dyn LiveSource>> { self.live.clone() }
+
+    /// Before an action is taken to the engine (R5.5): the handle to probe `app` with, outside the hub lock, when a probe
+    /// makes sense: the backend has one, the session exists and may use the app, holds its lease, and the action goes through the app's accessibility elements. Nothing here counts, audits or reads the app, so a refusal that follows still comes from the real checks.
+    pub fn act_probe(&mut self, sid: &str, app: &str, action: &Action) -> Option<Arc<dyn LiveSource>> {
+        let src = self.live.clone().filter(|s| s.serves(app))?;
+        // only what goes through the app's own accessibility elements: a key, a typed text or a pointer action can work on an app that answers nothing
+        if !matches!(action, Action::Click(_) | Action::AppendText(..) | Action::SetValue(..) | Action::Perform(..) | Action::Menu { .. } | Action::Undo) { return None; }
+        let session_policy = self.sessions.get(sid)?.policy.clone();
+        let daemon_policy = self.engine.policy.clone();
+        if !self.engine.permits(&session_policy, app) || !self.engine.permits(&daemon_policy, app) { return None; }
+        self.drop_if_expired(app);
+        if self.leases.get(app).is_none_or(|l| l.owner != sid) { return None; }
+        Some(src)
+    }
+
+    /// The app did not answer the probe: refuse the action as `unavailable`, with a line in the audit log, without sending anything.
+    pub fn refuse_unresponsive(&mut self, sid: &str, app: &str, action: &Action) -> ErrorCode {
+        let what = describe(action);
+        self.engine.metrics.hung_app_refusals += 1;
+        self.engine.set_detail(format!("{app} did not answer within the backend's time limit; nothing was sent. It may be hung: try again later"));
+        self.log(sid, "act", Some(app), Some(format!("{what} (app did not answer a probe)")), ErrorCode::Unavailable.as_str());
+        ErrorCode::Unavailable
     }
 
     pub fn act(&mut self, sid: &str, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {

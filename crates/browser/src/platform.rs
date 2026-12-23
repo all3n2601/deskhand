@@ -186,6 +186,19 @@ impl Platform for BrowserPlatform {
     fn unavailable_detail(&self, app: &str) -> Option<String> { crate::bridge::take_unavailable_detail(app) }
 }
 
+/// `Composite`'s handle for reading without the hub lock (R5.5): the desktop backend's, for apps the bridge does not serve.
+/// A browser the extension is attached to (or has just left, and is reconnecting) keeps going through `Composite`, under the lock.
+struct CompositeLive {
+    inner: Arc<dyn deskhand_core::LiveSource>,
+    bridge: BrowserBridge,
+}
+
+impl deskhand_core::LiveSource for CompositeLive {
+    fn serves(&self, app: &str) -> bool { !(self.bridge.get(app).is_some() || self.bridge.recently_detached(app)) && self.inner.serves(app) }
+    fn tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> { self.inner.tree_view(app, menus) }
+    fn probe(&self, app: &str) -> Result<(), ErrorCode> { self.inner.probe(app) }
+}
+
 /// Routes browser apps to the bridge when a browser is attached, everything else to `inner`.
 /// With no extension attached, "Chrome" falls through to the desktop backend (the OS accessibility
 /// tree of the browser window) rather than disappearing.
@@ -280,6 +293,14 @@ impl<P: Platform> Platform for Composite<P> {
     }
 
     fn frontmost(&self) -> Option<String> { self.inner.frontmost() }
+
+    // ---- r5.5: the desktop backend's lock-free reads, for every app the extension does not serve; its cache counters
+    fn live_source(&self) -> Option<Arc<dyn deskhand_core::LiveSource>> {
+        let inner = self.inner.live_source()?;
+        Some(Arc::new(CompositeLive { inner, bridge: self.browser.bridge.clone() }))
+    }
+    fn cache_stats(&self) -> deskhand_core::CacheStats { self.inner.cache_stats() }
+    // ---- end r5.5
 
     // wave4/ocr: the desktop backend's pixel fallback, but never for a page the extension serves (the site policy
     // judges those, through the browser tools; a picture of the window would go around it)
