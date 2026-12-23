@@ -24,7 +24,7 @@ What it does:
 - Prompts you in an isolated extension popup (`prompt.html`) when a credential or sensitive field needs human entry—values you type go directly into the page and are never sent to the daemon or AI client.
 
 Built-in safeguards:
-- Fail-closed site policy: the daemon refuses to start the browser bridge without `--allow-sites` or `--allow-all-sites`, and `--deny-sites` always overrides allow rules. Only `http://` and `https://` pages are allowed.
+- Site policy chosen by the user at daemon startup: every site except the ones in `--deny-sites`, or only the ones in `--allow-sites`; `--deny-sites` always overrides allow rules. Only `http://` and `https://` pages are allowed.
 - Secret protection: password fields, `autocomplete` secret fields (`one-time-code`, `current-password`, `new-password`, `cc-*`), hidden elements, and user-entered credential values are never read back to the daemon.
 - Minimal permissions on Firefox: `manifest.firefox.json` requests only `nativeMessaging`, `scripting`, `tabs`, and `<all_urls>` (no `debugger`, no `storage`, and no options page).
 

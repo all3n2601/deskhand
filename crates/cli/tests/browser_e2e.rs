@@ -28,13 +28,16 @@ struct Stack {
 impl Stack {
     fn start() -> Self { Self::start_with(&[]) }
 
-    fn start_with(extra: &[&std::ffi::OsStr]) -> Self {
+    /// The default stack allows `x.test` only; `extra` are more daemon flags.
+    fn start_with(extra: &[&std::ffi::OsStr]) -> Self { Self::start_sites(&["--allow-sites", "x.test"], extra) }
+
+    fn start_sites(site_flags: &[&str], extra: &[&std::ffi::OsStr]) -> Self {
         let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let p = |s: &str| std::env::temp_dir().join(format!("dh-bro-{}-{n}.{s}", std::process::id()));
         let (sock, bridge, audit) = (p("sock"), p("bridge"), p("audit"));
         for f in [&sock, &bridge, &audit, &deskhand_browser::token_path(&bridge)] { let _ = std::fs::remove_file(f); }
         let mut daemon = bin()
-            .args(["daemon", "--fake", "--browser-bridge", "--allow-sites", "x.test", "--socket"]).arg(&sock)
+            .args(["daemon", "--fake", "--browser-bridge"]).args(site_flags).arg("--socket").arg(&sock)
             .arg("--bridge").arg(&bridge).arg("--audit").arg(&audit)
             .args(extra)
             .stderr(Stdio::piped()).spawn().unwrap();
@@ -183,13 +186,23 @@ fn the_cli_reads_and_writes_a_web_page_through_the_whole_chain() {
 }
 
 #[test]
-fn the_daemon_refuses_to_open_the_bridge_without_a_site_decision() {
-    let sock = std::env::temp_dir().join(format!("dh-bro-nosite-{}.sock", std::process::id()));
-    let o = bin().args(["daemon", "--fake", "--browser-bridge", "--socket"]).arg(&sock).output().unwrap();
-    assert_eq!(o.status.code(), Some(2));
-    let err = String::from_utf8_lossy(&o.stderr);
-    assert!(err.contains("--allow-sites") && err.contains("no default"), "{err}");
-    assert!(!sock.exists());
+fn a_deny_list_alone_opens_every_other_site() {
+    let mut s = Stack::start_sites(&["--deny-sites", "bank.example"], &[]);
+    s.attach_extension();
+    let (ok, out, err) = s.cli(&["tree", "Chrome"]);
+    assert!(ok, "{err}");
+    // no --allow-sites: x.test is open, and only the denied bank tab is a placeholder
+    assert!(out.contains("[0] AXWebArea \"Sign up\" = \"https://x.test/\""), "{out}");
+    assert!(out.contains("[1] AXWebArea \"[blocked by site policy]\""), "{out}");
+    assert!(!out.contains("Bank") && !out.contains("bank.example"), "{out}");
+}
+
+#[test]
+fn allow_all_sites_still_honours_a_deny_list() {
+    let mut s = Stack::start_sites(&["--allow-all-sites", "--deny-sites", "bank.example"], &[]);
+    s.attach_extension();
+    let (_, out, _) = s.cli(&["tree", "Chrome"]);
+    assert!(out.contains("https://x.test/") && out.contains("[1] AXWebArea \"[blocked by site policy]\""), "{out}");
 }
 
 #[test]

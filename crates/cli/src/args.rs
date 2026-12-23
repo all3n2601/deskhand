@@ -307,7 +307,8 @@ impl Cli {
     /// network needs `--allow-private-network` (the daemon will not start with an entry the policy would never match), and without
     /// that flag this machine and the local network are blocked whatever the allow list is.
     pub fn site_policy(&self) -> Result<deskhand_browser::SitePolicy, String> {
-        let allow = if self.allow_all_sites { None } else { Some(self.allow_sites.clone().unwrap_or_default()) };
+        // a blocklist unless --allow-sites names the only sites (or --allow-all-sites says so); --deny-sites wins either way
+        let allow = if self.allow_all_sites { None } else { self.allow_sites.clone() };
         deskhand_browser::SitePolicy::try_with(allow, self.deny_sites.clone(), self.allow_private_network)
     }
 
@@ -482,9 +483,9 @@ OPTIONS:
   --speed N        replay: settle waits last 1/N as long (default 1; about 500 and up turns them off; at most 1000)
   --html file      replay: also write the trace page with the replay laid over each step
   --browser-bridge daemon: accept the browser extension (see extension/); needs one of:
-  --allow-sites a.com,b.org   daemon: sites the agent may use (and their subdomains)
-  --allow-all-sites           daemon: every http(s) site (an explicit choice, never the default)
-  --deny-sites x.com          daemon: never these sites (wins over the allow list; denying localhost, 127.0.0.1, 0.0.0.0, [::1] or [::] denies them all)
+  --deny-sites x.com          daemon: never these sites or their subdomains. With no --allow-sites, every other http(s) site is open (denying localhost, 127.0.0.1, 0.0.0.0, [::1] or [::] denies them all)
+  --allow-sites a.com,b.org   daemon: only these sites (and their subdomains) instead; --deny-sites still wins
+  --allow-all-sites           daemon: every http(s) site except --deny-sites (what you get with neither flag)
   --allow-private-network     daemon: also let the agent reach this machine and the local network (localhost, 127.x, 10.x, 192.168.x, 169.254.x
                               and the like, names with no dot, .local and .internal, localtest.me and nip.io style names). Blocked even under --allow-all-sites without this flag
   --upload-dirs /a,/b         daemon: folders browser_upload_file and file_picker_choose may hand files from (none by default: no files;
@@ -1108,9 +1109,6 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if browser_bridge && command != Command::Daemon {
         return Err("--browser-bridge is a `daemon` option".into());
     }
-    if browser_bridge && allow_sites.is_none() && !allow_all_sites {
-        return Err("--browser-bridge needs --allow-sites a.com,b.org (or --allow-all-sites if you really mean every site): a browser holds your logged-in accounts, so there is no default".into());
-    }
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
@@ -1716,9 +1714,10 @@ mod tests {
     }
 
     #[test]
-    fn the_browser_bridge_has_no_default_site_policy() {
-        assert!(p("daemon --browser-bridge").is_err(), "must name sites or opt in to all of them");
-        assert!(p("daemon --browser-bridge --deny-sites x.com").is_err(), "denying alone still allows everything else");
+    fn the_browser_bridge_site_policy_is_a_blocklist_unless_sites_are_named() {
+        let d = p("daemon --browser-bridge --deny-sites x.com").unwrap();
+        assert!(d.allow_sites.is_none() && !d.allow_all_sites && d.deny_sites == vec!["x.com".to_string()]);
+        assert!(p("daemon --browser-bridge").unwrap().allow_sites.is_none(), "no flags: every site but none denied");
         assert!(p("daemon --browser-bridge --allow-sites a.com --allow-all-sites").is_err());
         assert!(p("daemon --allow-sites a.com").is_err(), "site flags need the bridge");
         let u = p("daemon --browser-bridge --allow-sites a.com --upload-dirs /srv/a,/srv/b").unwrap();
