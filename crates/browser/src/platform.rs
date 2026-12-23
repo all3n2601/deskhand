@@ -335,6 +335,13 @@ impl deskhand_core::LiveSource for CompositeLive {
         route_capability(&self.browser, |a| self.attached(a) || self.browser.reconnecting(a), |a, id| self.inner.picker_page(a, id), |r| self.inner.capability(r), req)
     }
     fn picker_page(&self, app: &str, picker_id: &str) -> PickerPage { self.inner.picker_page(app, picker_id) }
+    // the running apps are the desktop backend's to list (`Composite::apps` asks it too)
+    fn can_list_apps(&self) -> bool { self.inner.can_list_apps() }
+    fn apps(&self) -> Result<Vec<String>, ErrorCode> { self.inner.apps() }
+    fn app_infos(&self) -> Result<Vec<deskhand_core::AppInfo>, ErrorCode> { self.inner.app_infos() }
+    // a browser's events are the bridge's (`Composite::subscribe`); a watch on it is started under the lock, the desktop's without it
+    fn can_subscribe(&self, app: &str) -> bool { !self.attached(app) && !self.browser.reconnecting(app) && self.inner.can_subscribe(app) }
+    fn subscribe(&self, app: &str, sink: deskhand_core::EventSink) -> Result<deskhand_core::Subscription, ErrorCode> { self.inner.subscribe(app, sink) }
 }
 
 /// Where a request goes: a tab operation to the extension, the rest to the desktop backend, with the site rules judging what leaves

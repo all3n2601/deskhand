@@ -79,6 +79,13 @@ impl deskhand_core::LiveSource for MacLive {
     fn picker_page(&self, app: &str, picker_id: &str) -> deskhand_core::PickerPage { picker::page_of(app, picker_id) }
     fn can_capability(&self, _req: &deskhand_core::Capability) -> bool { true }
     fn capability(&self, req: &deskhand_core::Capability) -> Result<deskhand_core::CapResult, ErrorCode> { Platform::capability(&MacPlatform, req) }
+    /// Listing the apps runs `lsappinfo` (a child process) and reads `NSWorkspace`: neither needs the hub, and a slow one holds up no one.
+    fn can_list_apps(&self) -> bool { true }
+    fn apps(&self) -> Result<Vec<String>, ErrorCode> { Platform::apps(&MacPlatform) }
+    fn app_infos(&self) -> Result<Vec<deskhand_core::AppInfo>, ErrorCode> { Platform::app_infos(&MacPlatform) }
+    /// Starting a watch creates the app's observer on its own thread and waits up to 5 s for it (a hung app makes it wait them all).
+    fn can_subscribe(&self, _app: &str) -> bool { true }
+    fn subscribe(&self, app: &str, sink: deskhand_core::EventSink) -> Result<deskhand_core::Subscription, ErrorCode> { Platform::subscribe(&MacPlatform, app, sink) }
 }
 
 // ---- wave4/ocr: text read from a window picture with Vision ----

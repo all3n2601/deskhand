@@ -323,6 +323,32 @@ pub fn build_otlp_payload(snapshot: &TelemetrySnapshot) -> Value {
         }
     }));
 
+    // F5: how long each code path held the hub lock (`metrics.hub_lock`); the attribute is a path name, never an app or a session
+    let hold_points: Vec<Value> = snapshot
+        .metrics
+        .hub_lock
+        .iter()
+        .map(|(path, h)| {
+            json!({
+                "attributes": [ { "key": "deskhand.lock_path", "value": { "stringValue": path } } ],
+                "startTimeUnixNano": start_ns,
+                "timeUnixNano": time_ns,
+                "count": h.holds.to_string(),
+                "sum": h.total_us as f64 / 1000.0,
+                "max": h.max_us as f64 / 1000.0,
+                "explicitBounds": deskhand_core::HOLD_BOUNDS_US.iter().map(|us| *us as f64 / 1000.0).collect::<Vec<f64>>(),
+                "bucketCounts": h.buckets.iter().map(u64::to_string).collect::<Vec<String>>()
+            })
+        })
+        .collect();
+    if !hold_points.is_empty() {
+        metrics.push(json!({
+            "name": "deskhand.hub_lock.hold",
+            "unit": "ms",
+            "histogram": { "aggregationTemporality": 2, "dataPoints": hold_points }
+        }));
+    }
+
     json!({
         "resourceMetrics": [
             {
@@ -455,6 +481,40 @@ mod tests {
     use deskhand_core::{Action, Capability, ElementId, Engine, FakePlatform, ManualClock, MemoryLog, Policy};
     use std::io::BufRead;
     use std::net::TcpListener;
+
+    #[test]
+    fn the_hub_lock_holds_are_one_histogram_point_per_path_and_left_out_when_there_are_none() {
+        let snapshot = |m: Metrics| deskhand_core::TelemetrySnapshot { start_unix_nano: 1, time_unix_nano: 2, metrics: m, latencies: vec![] };
+        let find = |v: &Value| -> Option<Value> {
+            v["resourceMetrics"][0]["scopeMetrics"][0]["metrics"].as_array().unwrap().iter().find(|m| m["name"] == "deskhand.hub_lock.hold").cloned()
+        };
+        assert!(find(&build_otlp_payload(&snapshot(Metrics::default()))).is_none(), "no holds yet: no histogram");
+        let mut m = Metrics::default();
+        let (mut a, mut b) = (deskhand_core::LockHold::default(), deskhand_core::LockHold::default());
+        a.record(std::time::Duration::from_micros(500));
+        a.record(std::time::Duration::from_millis(3));
+        b.record(std::time::Duration::from_secs(20));
+        m.hub_lock.insert("act.decide".into(), a);
+        m.hub_lock.insert("tree.whole".into(), b);
+        let h = find(&build_otlp_payload(&snapshot(m))).expect("the histogram");
+        assert_eq!((h["unit"].as_str(), h["histogram"]["aggregationTemporality"].as_u64()), (Some("ms"), Some(2)));
+        let points = h["histogram"]["dataPoints"].as_array().unwrap();
+        assert_eq!(points.len(), 2);
+        for p in points {
+            let attrs = p["attributes"].as_array().unwrap();
+            assert_eq!(attrs.len(), 1, "only the path: {p}");
+            assert_eq!(attrs[0]["key"], "deskhand.lock_path");
+            let bounds = p["explicitBounds"].as_array().unwrap();
+            let buckets: Vec<u64> = p["bucketCounts"].as_array().unwrap().iter().map(|b| b.as_str().unwrap().parse().unwrap()).collect();
+            assert_eq!(buckets.len(), bounds.len() + 1);
+            assert_eq!(buckets.iter().sum::<u64>().to_string(), p["count"].as_str().unwrap());
+            assert_eq!(bounds[0].as_f64(), Some(1.0), "in ms");
+        }
+        let decide = points.iter().find(|p| p["attributes"][0]["value"]["stringValue"] == "act.decide").unwrap();
+        assert_eq!((decide["count"].as_str(), decide["max"].as_f64(), decide["sum"].as_f64()), (Some("2"), Some(3.0), Some(3.5)));
+        let whole = points.iter().find(|p| p["attributes"][0]["value"]["stringValue"] == "tree.whole").unwrap();
+        assert_eq!(whole["bucketCounts"].as_array().unwrap().last().unwrap(), "1", "above 10 s: the last bucket");
+    }
 
     #[test]
     fn endpoint_validation_refuses_non_loopback_http_without_flag() {

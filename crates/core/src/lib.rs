@@ -29,6 +29,8 @@ mod hub;
 mod input;
 mod keys;
 mod lanes;
+pub mod lockhold;
+pub mod pixels;
 #[cfg(test)]
 mod live_tests;
 pub mod menu;
@@ -97,6 +99,8 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use condition::{Cmp, Condition, Spec, Verdict, View};
 pub use engine::{ActCall, ActJob, ActRan, ActStart, CapJob, CapRan, CapStart, DecideReads, Prefetch, Activity, ActivityHook, BroughtForward, Engine, PointerKind, ReadTicket};
 pub use lanes::{LaneGuard, Lanes, FRONT_LANE};
+pub use pixels::{PixelAnswer, PixelSource};
+pub use lockhold::{hold, hold_noting_wait, HubHold, LockHold, LockHolds, HOLD_BOUNDS_US};
 pub use enumcache::{CacheCounters, CacheStats};
 pub use error::ErrorCode;
 pub use events::{Event, EventKind, EventQueue, EventSink, Item, Subscription};
@@ -104,7 +108,7 @@ pub use fake::{FakeBus, FakeMenu, FakePlatform, FakeWindow};
 pub use fingerprint::{defaults_for as app_defaults, lesson as app_lesson, Fingerprints, Lesson, Traits as AppTraits, MAX_HINT_CHARS};
 pub use focus::{FocusCommand, FocusEvent, FocusWatch, GRACE as FOCUS_GRACE};
 pub use focus_monitor::{FocusMonitor, FrontSource, SAMPLE as FOCUS_SAMPLE};
-pub use hub::{element_in_window, target_of, ActLane, ActTurn, CapBegun, HubCapJob, PrefetchPlan, Granted, LeaseView, LeasedWindow, Target, DEFAULT_HOLD_MS, MAX_HOLD_MS, PERSON, TAKEN_BACK, act_shared, capability_shared, ActBegun, Fetched, Hub, HubActJob, ReadAnswer, ReadJob, ReadMode, ReadStart, StepSink, StepWho, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
+pub use hub::{element_in_window, target_of, ActLane, ActTurn, CapBegun, HubCapJob, PrefetchPlan, Granted, LeaseView, LeasedWindow, Target, DEFAULT_HOLD_MS, MAX_HOLD_MS, PERSON, TAKEN_BACK, act_shared, capability_shared, read_shared, apps_shared, subscribe_shared, plan_shared, AppsAnswer, ActBegun, Fetched, Hub, HubActJob, ReadAnswer, ReadJob, ReadMode, ReadStart, StepSink, StepWho, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
 pub use metrics::{CallCounter, Metrics};
 pub use observability::{action_tool_name, capability_tool_name, outcome_kind, ActionLatencySeries, LatencyHistogram, Telemetry, TelemetrySnapshot, LATENCY_BOUNDS_MS};
 pub use ocr::PixelRead;
@@ -254,7 +258,7 @@ impl Verb {
 /// (OCR, a vision model) is not part of the kernel. Provided nodes cannot be pressed or typed into (no
 /// accessibility action reaches them); a node with role `AXPixelText` can be aimed at by a pointer tool,
 /// which the engine does by reading again and finding it by its text and place (see `ocr`).
-pub trait PixelProvider: Send {
+pub trait PixelProvider: Send + Sync {
     fn read(&self, app: &str) -> Result<Vec<Node>, ErrorCode>;
     /// `read` with what else the provider knows: the region the nodes were read from, how many it left
     /// out, and what to tell the reader. The engine asks this one.
@@ -481,6 +485,18 @@ pub trait LiveSource: Send + Sync {
     fn can_capability(&self, _req: &Capability) -> bool { false }
     /// The same answer as `Platform::capability`, made without the hub lock.
     fn capability(&self, _req: &Capability) -> Result<CapResult, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// Whether `apps` and `app_infos` below may be used (F5): the backend can list the running apps from any thread while other calls run.
+    /// Default: no, and a listing is made under the hub lock as before.
+    fn can_list_apps(&self) -> bool { false }
+    /// The same answer as `Platform::apps`, made without the hub lock.
+    fn apps(&self) -> Result<Vec<String>, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// The same answer as `Platform::app_infos`, made without the hub lock.
+    fn app_infos(&self) -> Result<Vec<AppInfo>, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// Whether `subscribe` below may be used for `app` (F5). Default: no, and a watch is started under the hub lock as before.
+    fn can_subscribe(&self, _app: &str) -> bool { false }
+    /// The same answer as `Platform::subscribe`, made without the hub lock (starting a watch asks the app for its elements, which a
+    /// hung app does not answer).
+    fn subscribe(&self, _app: &str, _sink: EventSink) -> Result<Subscription, ErrorCode> { Err(ErrorCode::Unsupported) }
 }
 
 #[cfg(test)]

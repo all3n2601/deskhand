@@ -34,6 +34,7 @@ deskhand top --once --json
 - **cache hits**: `window_cache_hits`, `window_cache_misses`, and cache hit percentage.
 - **hung-app refusals**: `hung_app_refusals`, `unlocked_reads`, and total `reads`.
 - The other hub-lock counters (`unlocked_actions`, `lane_waits`, `front_lane_waits`, `unlocked_decide_reads`, `unlocked_capabilities`; see [hub-lock.md](hub-lock.md)) are in `metrics`, in `top --json`, and in the OpenTelemetry export as `deskhand.actions.unlocked`, `deskhand.actions.lane_waits`, `deskhand.actions.front_lane_waits`, `deskhand.decide_reads.unlocked` and `deskhand.capabilities.unlocked`.
+- **hub lock longest**: the longest single hold of the hub lock since the daemon started, the path it was held on (`on=act.record`, `on=tree.decide`, ...) and the total number of holds. Every path's holds, total, longest and a histogram of hold times are in `metrics` as `hub_lock` (the MCP `metrics` tool leaves the histogram out); see [hub-lock.md](hub-lock.md#time-under-the-hub-lock).
 - **guards & blocks**: `policy_blocks`, `risky_blocks`, `taint_refusals`, and approval counters (`requested / approved / refused`).
 
 ### Terminal control codes
@@ -75,6 +76,10 @@ Payloads follow the OpenTelemetry OTLP/JSON specification (`Content-Type: applic
   - One data point per observed `(deskhand.tool, deskhand.outcome)` pair.
   - `explicitBounds`: `[1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0]` ms.
   - `bucketCounts`: 14 stringified integers (`explicitBounds.len() + 1`) summing to `count`.
+
+- **Hub-lock hold histogram** (`deskhand.hub_lock.hold`, unit `"ms"`, `histogram` with `"aggregationTemporality": 2`), sent only once the lock has been held:
+  - One data point per lock path (`deskhand.lock_path`, a fixed name such as `act.decide`, `tree.record`, `plan.whole`, `diagnostics`).
+  - `explicitBounds`: `[1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0]` ms.
 
 ### Privacy guarantees
 

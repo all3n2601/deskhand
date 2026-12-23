@@ -55,10 +55,25 @@ pub type ActivityHook = Box<dyn Fn(Activity<'_>) + Send>;
 pub struct ReadTicket {
     app: String,
     menus: bool,
+    /// The pixel provider, when an empty tree is to be read from the app's pixels (F5: the read is made where the platform call is).
+    pixels: Option<crate::PixelSource>,
+    /// That read, made already (without the hub lock), for `read_finish` to use instead of making it.
+    pixel_read: Option<crate::PixelAnswer>,
 }
 
 impl ReadTicket {
     pub fn app(&self) -> &str { &self.app }
+
+    /// The empty-tree fallback of this read, made now, on this thread (no hub lock is needed): `None` when the platform's answer does not
+    /// call for one (it failed, or the tree, cut to a dialog as `read_finish` will cut it, has something in it) or there is no provider.
+    pub fn read_pixels_for(&self, fetched: &Result<Node, ErrorCode>) -> Option<crate::PixelAnswer> {
+        let src = self.pixels.as_ref()?;
+        let node = fetched.as_ref().ok()?;
+        needs_pixels(node, self.menus).then(|| src.read(&self.app))
+    }
+
+    /// Hand `read_finish` the fallback read made by `read_pixels_for`.
+    pub fn set_pixel_read(&mut self, read: Option<crate::PixelAnswer>) { self.pixel_read = read; }
     pub fn menus(&self) -> bool { self.menus }
 }
 
@@ -143,14 +158,37 @@ pub struct CapJob {
     actor: String,
     /// What the last refusal said so far, put back before the record half runs.
     detail: Option<String>,
+    /// An `ocr` request: the engine's pixel provider, or why the app cannot be read from its pixels (no provider, or an app the browser
+    /// tools read). Decided with the rest; answered by the call step, as the read always was.
+    pixels: Option<Result<crate::PixelSource, String>>,
 }
 
 impl CapJob {
     pub fn request(&self) -> &Capability { &self.req }
 
-    /// Whether the call may be made without the hub lock: a plain `Platform::capability` call. A text read from pixels (`ocr`) is the
-    /// engine's own pixel provider, which it keeps, so that one is made under the lock.
+    /// Whether the call is a plain `Platform::capability` call. A text read from pixels (`ocr`) is the engine's own pixel provider
+    /// instead (`is_pixel_read`), which is handed to the call step and may be made without the hub lock too (F5).
     pub fn is_platform_call(&self) -> bool { !matches!(self.req, Capability::Ocr { .. }) }
+
+    /// Whether the call is a read of the app's pixels (`ocr`), made through the engine's pixel provider with `read_pixels`.
+    pub fn is_pixel_read(&self) -> bool { matches!(self.req, Capability::Ocr { .. }) }
+
+    /// The `ocr` read: on the calling thread, with no hub lock needed. `under_lock`: the caller holds the hub lock, so the read does not wait
+    /// for another read of pixels (it is refused `unavailable` instead, see `PixelSource::try_read`).
+    pub fn read_pixels(&self, under_lock: bool) -> CapRan {
+        let app = self.req.app().unwrap_or("");
+        match &self.pixels {
+            Some(Ok(src)) => {
+                let a = if under_lock { src.try_read(app) } else { src.read(app) };
+                match a.result {
+                    Ok(read) => CapRan { result: Ok(CapResult::Pixels { tree: ocr::region(read, |i| format!("o{i}")) }), detail: None, unlocked: !under_lock },
+                    Err(code) => CapRan { result: Err(code), detail: a.why, unlocked: !under_lock },
+                }
+            }
+            Some(Err(why)) => CapRan { result: Err(ErrorCode::Unsupported), detail: Some(why.clone()), unlocked: !under_lock },
+            None => CapRan { result: Err(ErrorCode::Unsupported), detail: None, unlocked: !under_lock },
+        }
+    }
 }
 
 /// What the platform answered to a `capability`.
@@ -182,10 +220,12 @@ const PREFETCH_MAX_AGE: Duration = Duration::from_millis(150);
 pub struct DecideReads {
     pub views: Vec<bool>,
     pub windows: bool,
+    /// A pointer action aimed at text read from pixels: the decision reads the app's pixels again to find it.
+    pub pixels: bool,
 }
 
 impl DecideReads {
-    pub fn is_empty(&self) -> bool { self.views.is_empty() && !self.windows }
+    pub fn is_empty(&self) -> bool { self.views.is_empty() && !self.windows && !self.pixels }
 }
 
 /// The reads of one app made for one decision, without the hub lock, and when (`Engine::install_prefetch`). A result that is an
@@ -195,13 +235,24 @@ pub struct Prefetch {
     pub taken: Instant,
     pub trees: Vec<(bool, Result<Node, ErrorCode>)>,
     pub windows: Option<Result<CapResult, ErrorCode>>,
+    /// The read of the app's pixels, for a pointer action aimed at text read from them. Judged fresh by its own stamp, not `taken`.
+    pub pixels: Option<crate::PixelAnswer>,
+    /// What the hub noted of its own state when it planned these reads (which windows of the app were leased), so it can tell whether they
+    /// still hold for what it checks with them.
+    pub tag: u64,
     used: std::cell::Cell<u64>,
 }
 
 impl Prefetch {
     pub fn new(app: &str, trees: Vec<(bool, Result<Node, ErrorCode>)>, windows: Option<Result<CapResult, ErrorCode>>) -> Self {
-        Self { app: app.to_string(), taken: Instant::now(), trees, windows, used: std::cell::Cell::new(0) }
+        Self { app: app.to_string(), taken: Instant::now(), trees, windows, pixels: None, tag: 0, used: std::cell::Cell::new(0) }
     }
+
+    /// The read of the app's pixels made with the others.
+    pub fn with_pixels(mut self, read: Option<crate::PixelAnswer>) -> Self { self.pixels = read; self }
+
+    /// The hub's note (see `tag`).
+    pub fn with_tag(mut self, tag: u64) -> Self { self.tag = tag; self }
 }
 
 /// What the platform answered to an action, and how long it took.
@@ -260,7 +311,7 @@ pub struct Engine<P: Platform> {
     /// Whose reads `served` keeps apart: the daemon sets this to the session before each call, so one
     /// session's read is never the reference for another's ids.
     actor: String,
-    pixels: Option<Box<dyn PixelProvider>>,
+    pixels: Option<crate::PixelSource>,
     clipboard: ClipboardMode,
     /// The value changes each session made, for `Action::Undo`.
     undo: Stacks,
@@ -496,7 +547,7 @@ fn plan_shows_app_text(action: &Action, p: &Plan) -> bool {
 
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
-        let pixels = platform.pixel_provider(); // wave4/ocr: the backend's own fallback for an empty tree, if it has one
+        let pixels = platform.pixel_provider().map(crate::PixelSource::new); // wave4/ocr: the backend's own fallback for an empty tree, if it has one
         Self { platform, activity: None, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), served_epoch: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, keep_read: false, last_read: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), prefetch: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default(), foreground_rule: ForegroundRule::Block, brought_forward: vec![], boundary_calls: Default::default() }
     }
 
@@ -521,7 +572,20 @@ impl<P: Platform> Engine<P> {
         Some(r)
     }
 
-    fn prefetched_windows(&self, app: &str) -> Option<Result<CapResult, ErrorCode>> {
+    /// The read of pixels made before the lock, judged fresh by its own stamp (it ends before the tree reads begin, so it is never
+    /// judged by theirs; and a slow recogniser's read is never judged stale by the time it took itself).
+    fn prefetched_pixels(&self, app: &str) -> Option<crate::PixelAnswer> {
+        let p = self.prefetch.borrow();
+        let p = p.as_ref().filter(|p| p.app == app)?;
+        let r = p.pixels.clone().filter(|a| a.at.elapsed() < PREFETCH_MAX_AGE)?;
+        p.used.set(p.used.get() + 1);
+        Some(r)
+    }
+
+    /// The tag of the reads installed for this decision, if they are for this app.
+    pub(crate) fn prefetch_tag(&self, app: &str) -> Option<u64> { self.prefetch.borrow().as_ref().filter(|p| p.app == app).map(|p| p.tag) }
+
+    pub(crate) fn prefetched_windows(&self, app: &str) -> Option<Result<CapResult, ErrorCode>> {
         let p = self.prefetch.borrow();
         let p = p.as_ref().filter(|p| p.app == app && p.taken.elapsed() < PREFETCH_MAX_AGE)?;
         let r = p.windows.clone()?;
@@ -549,6 +613,7 @@ impl<P: Platform> Engine<P> {
         if let Action::Pointer(p) = action { if p.has_anchor() { r.views.push(false); } }
         if matches!(action, Action::Undo) { r.views.push(false); }
         if matches!(action, Action::Window { .. }) { r.windows = true; }
+        if let Action::Pointer(p) = action { if self.pixels.is_some() && self.names_pixels(app, p) { r.pixels = true; } }
         r.views.sort_unstable();
         r.views.dedup();
         r
@@ -562,6 +627,43 @@ impl<P: Platform> Engine<P> {
         if self.guards.tracks() && self.guards.taint.mode == TaintMode::Enforce && self.guards.state.check_act(&self.actor, &self.names_of(app)).is_some() { return true; }
         let now = self.clock.now_ms();
         self.session_budget().is_some_and(|b| b.would_refuse_action(now))
+    }
+
+    /// What `plan` is going to read of the platform (F5, `Hub::plan_prefetch`): the compact view for an action aimed at an element or an
+    /// undo (and `look_for`, the id that, missing from it, makes the plan read the whole tree too), a window action's list, the pixels a
+    /// pointer action aimed at text read from them is found again in. Nothing for what is judged without reading (a secret, a quit, a
+    /// launch, an id read from pixels that only a pointer can aim at) and for a menu path, which is walked a level at a time.
+    pub fn plan_reads(&self, app: &str, action: &Action) -> (DecideReads, Option<String>) {
+        let mut r = DecideReads::default();
+        match action {
+            Action::TypeSecret { .. } | Action::Quit | Action::Launch { .. } | Action::Menu { .. } => return (r, None),
+            Action::Window { .. } => { r.windows = true; return (r, None); }
+            Action::Undo => {
+                let Some(rec) = self.undo.last(&self.key(app)) else { return (r, None) };
+                r.views.push(false);
+                return (r, Some(rec.id.clone()));
+            }
+            _ => {}
+        }
+        if plan::target_of(action).is_some_and(|id| self.is_pixel_id(app, id)) { return (r, None); }
+        if let Action::Pointer(p) = action {
+            if self.names_pixels(app, p) { r.pixels = self.pixels.is_some(); return (r, None); }
+        }
+        let id = plan::target_of(action).or_else(|| match action {
+            Action::Pointer(p) => p.spots().into_iter().find(|s| matches!(s, Spot::Anchor(_))).and_then(|s| s.element_id()),
+            _ => None,
+        });
+        r.views.push(false);
+        (r, id.map(str::to_string))
+    }
+
+    /// Whether `plan` is going to answer before it reads anything (the app is denied, the person stopped, the session is tainted and may
+    /// not act here, its read budget is spent), so that nothing is read for it. Counts and spends nothing. The actor is set first.
+    pub fn plan_refuses_before_reading(&mut self, app: &str) -> bool {
+        if !self.permits(&self.policy, app) || self.is_stopped() { return true; }
+        if self.guards.tracks() && self.guards.taint.mode == TaintMode::Enforce && self.guards.state.check_act(&self.actor, &self.names_of(app)).is_some() { return true; }
+        let now = self.clock.now_ms();
+        self.session_budget().is_some_and(|b| b.would_refuse_read(now))
     }
 
     /// Hand the decision the reads made for it. Dropped by `clear_prefetch`, which says how many the decision used.
@@ -1079,10 +1181,8 @@ impl<P: Platform> Engine<P> {
 
     /// The call of a started `capability`, made here under whatever lock the caller holds: what a capability always was.
     pub fn capability_run_here(&mut self, job: &CapJob) -> CapRan {
-        let result = match &job.req {
-            Capability::Ocr { app } => self.ocr_read(app), // wave4/ocr: the engine's pixel provider, not the platform's capability
-            req => self.platform.capability(req),
-        };
+        if job.is_pixel_read() { return job.read_pixels(true); } // wave4/ocr: the engine's pixel provider, not the platform's capability
+        let result = self.platform.capability(&job.req);
         CapRan { result, detail: self.last_detail.take(), unlocked: false }
     }
 
@@ -1181,7 +1281,8 @@ impl<P: Platform> Engine<P> {
         if let Some(why) = self.ask_capability_why(req) { self.ask_capability_gate(req, why, presented.clone())?; }
         // ---- end r4.2 approvals ----
         if matches!(req, Capability::ClipboardWrite { .. }) { self.shadow_clipboard_write(); }
-        Ok(CapJob { req: req.clone(), presented, credentials_ticket, warning, actor: self.actor.clone(), detail: self.last_detail.take() })
+        let pixels = match req { Capability::Ocr { app } => Some(self.ocr_source(app)), _ => None };
+        Ok(CapJob { req: req.clone(), presented, credentials_ticket, warning, actor: self.actor.clone(), detail: self.last_detail.take(), pixels })
     }
 
     /// What follows the platform's answer to a request: see `capability_finish`.
@@ -1197,6 +1298,11 @@ impl<P: Platform> Engine<P> {
             },
             _ => ran.result?,
         };
+        // wave4/ocr: what the `ocr` tool read is what its ids mean (made in the call step, which may have been without the hub lock)
+        if let (Capability::Ocr { app }, CapResult::Pixels { tree }) = (req, &r) {
+            self.metrics.pixel_reads += 1;
+            self.remember_pixels(app, tree, true);
+        }
         // r4.2 approvals: where a tab landed can differ from where it was sent
         if let (Capability::Browser { .. }, CapResult::Tab(t)) = (req, &r) { self.ask_landing(req, t, presented)?; }
         match req {
@@ -1239,7 +1345,10 @@ impl<P: Platform> Engine<P> {
     }
 
     /// Register a fallback for apps whose accessibility tree comes back empty.
-    pub fn with_pixels(mut self, provider: Box<dyn PixelProvider>) -> Self { self.pixels = Some(provider); self }
+    pub fn with_pixels(mut self, provider: Box<dyn PixelProvider>) -> Self { self.pixels = Some(crate::PixelSource::new(provider)); self }
+
+    /// The pixel provider, when `app` may be read from its pixels at all (F5: handed to a call made without the hub lock).
+    pub(crate) fn pixels_for(&self, app: &str) -> Option<crate::PixelSource> { self.pixels.clone().filter(|_| self.platform.pixels_allowed(app)) }
 
     fn expected(&self, app: &str, id: &str) -> Option<Expected> {
         let (tree, _) = self.served.get(&self.key(app))?;
@@ -1350,7 +1459,7 @@ impl<P: Platform> Engine<P> {
         self.last_detail = None;
         self.last_read = None;
         match self.check(app).and_then(|()| self.check_read_budget()) {
-            Ok(()) => Ok(ReadTicket { app: app.to_string(), menus }),
+            Ok(()) => Ok(ReadTicket { app: app.to_string(), menus, pixels: self.pixels_for(app), pixel_read: None }),
             Err(e) => { self.activity_end::<()>(app, &Err(e)); Err(e) }
         }
     }
@@ -1360,12 +1469,12 @@ impl<P: Platform> Engine<P> {
     pub fn read_finish(&mut self, ticket: ReadTicket, fetched: Result<Node, ErrorCode>, platform_time: Duration) -> Result<Node, ErrorCode> {
         if self.platform.platform_calls().is_none() { self.boundary_calls.inc(); }
         let app = ticket.app.clone();
-        let r = self.tree_view_after(&ticket.app, ticket.menus, fetched, platform_time);
+        let r = self.tree_view_after(&ticket.app, ticket.menus, fetched, platform_time, ticket.pixel_read.clone());
         self.activity_end(&app, &r);
         r
     }
 
-    fn tree_view_after(&mut self, app: &str, menus: bool, fetched: Result<Node, ErrorCode>, platform_time: Duration) -> Result<Node, ErrorCode> {
+    fn tree_view_after(&mut self, app: &str, menus: bool, fetched: Result<Node, ErrorCode>, platform_time: Duration, pre: Option<crate::PixelAnswer>) -> Result<Node, ErrorCode> {
         let t0 = Instant::now();
         let mut node = fetched?;
         // --- app fingerprints: begin (what this read says about the app; no content is looked at)
@@ -1379,7 +1488,9 @@ impl<P: Platform> Engine<P> {
         // an empty tree was never an error, and it is not one now.
         let mut from_pixels = false;
         if node.children.is_empty() {
-            if let Some((read, why)) = self.pixels.as_ref().filter(|_| self.platform.pixels_allowed(app)).map(|p| { let r = p.read_region(app); let why = if r.is_err() { p.failure_detail() } else { None }; (r, why) }) {
+            // made already, without the hub lock, when the daemon read the app that way (F5); else here, never waiting for another read of pixels
+            let answer = pre.or_else(|| self.pixels.as_ref().filter(|_| self.platform.pixels_allowed(app)).map(|p| p.try_read(app)));
+            if let Some(crate::PixelAnswer { result: read, why, .. }) = answer {
                 self.metrics.pixel_reads += 1;
                 match read {
                     Ok(read) => {
@@ -1887,6 +1998,10 @@ struct PixelHit {
     region: std::sync::Arc<Node>,
 }
 
+/// Whether a read's answer calls for the empty-tree fallback (`tree_view_after`): its tree has nothing in it. Cutting the tree down to an
+/// open dialog (the compact view) never empties it, so the answer is the same before and after that cut, whichever view was asked for.
+fn needs_pixels(node: &Node, _menus: bool) -> bool { node.children.is_empty() }
+
 /// What a press, `set_value` or `perform` on a text read from pixels answers.
 fn pixel_unsupported(id: &str) -> String {
     format!("{} is text read from pixels (OCR): no accessibility element stands behind it, so press, set_value, append_text and perform cannot reach it. Aim a pointer tool at it instead (click_at, hover, scroll or drag with this `id`), or at a point", crate::token(id))
@@ -1921,25 +2036,16 @@ impl<P: Platform> Engine<P> {
         }
     }
 
-    /// The `ocr` tool: the text in the app's window, read through the pixel provider. The ids it shows are its own
-    /// (`o0`, `o1`, ...) so they cannot be taken for the ids of an accessibility tree.
-    fn ocr_read(&mut self, app: &str) -> Result<CapResult, ErrorCode> {
-        let Some(provider) = &self.pixels else {
-            self.last_detail = Some("this platform has no way to read text from pixels (macOS reads with Vision, Windows with Windows.Media.Ocr, Linux with tesseract)".into());
-            return Err(ErrorCode::Unsupported);
+    /// The `ocr` tool's pixel provider for `app`, or why the app is not read that way. The ids its read shows are its own (`o0`, `o1`,
+    /// ...) so they cannot be taken for the ids of an accessibility tree (`CapJob::read_pixels`; counted and remembered by the record step).
+    fn ocr_source(&self, app: &str) -> Result<crate::PixelSource, String> {
+        let Some(src) = &self.pixels else {
+            return Err("this platform has no way to read text from pixels (macOS reads with Vision, Windows with Windows.Media.Ocr, Linux with tesseract)".into());
         };
         if !self.platform.pixels_allowed(app) {
-            self.last_detail = Some("this app is read through the browser tools (browser_snapshot, browser_read), where the site policy applies, not from a picture of its window".into());
-            return Err(ErrorCode::Unsupported);
+            return Err("this app is read through the browser tools (browser_snapshot, browser_read), where the site policy applies, not from a picture of its window".into());
         }
-        let read = match provider.read_region(app) {
-            Ok(r) => r,
-            Err(code) => { self.last_detail = provider.failure_detail(); return Err(code); }
-        };
-        self.metrics.pixel_reads += 1;
-        let tree = ocr::region(read, |i| format!("o{i}"));
-        self.remember_pixels(app, &tree, true);
-        Ok(CapResult::Pixels { tree })
+        Ok(src.clone())
     }
 
     /// Find again, in a read made now, every text a pointer action names that was read from pixels, and turn each end
@@ -1955,7 +2061,12 @@ impl<P: Platform> Engine<P> {
         if ids.is_empty() { return Ok(None); }
         self.check_read_budget()?;
         let Some(provider) = &self.pixels else { return Err(ErrorCode::Unsupported) };
-        let read = provider.read_region(app)?;
+        // made already without the hub lock when the daemon could (F5); else here, never waiting for another read of pixels
+        let answer = match self.prefetched_pixels(app) { Some(a) => a, None => provider.try_read(app) };
+        let read = match answer.result {
+            Ok(r) => r,
+            Err(code) => { if answer.why.as_deref() == Some(crate::pixels::BUSY) { self.last_detail = answer.why; } return Err(code); }
+        };
         self.metrics.pixel_reads += 1;
         let region = std::sync::Arc::new(ocr::region(read, |i| i.to_string()));
         let mut hits = HashMap::new();
@@ -3342,11 +3453,18 @@ impl<P: Platform> Engine<P> {
     /// The backend's running apps minus the ones the policy blocks, so an agent is never offered a
     /// name it could not use.
     pub fn apps(&mut self) -> Result<Vec<String>, ErrorCode> {
-        let mut names = match self.platform.apps() {
+        let r = self.platform.apps();
+        self.apps_from(r, None)
+    }
+
+    /// `apps`, with the platform's answer made already (F5: without the hub lock, on another thread; `detail` is what the backend said
+    /// there about a failure).
+    pub fn apps_from(&mut self, listed: Result<Vec<String>, ErrorCode>, detail: Option<String>) -> Result<Vec<String>, ErrorCode> {
+        let mut names = match listed {
             Ok(n) => n,
             Err(e) => {
                 if e == ErrorCode::Unavailable && self.last_detail.is_none() {
-                    self.last_detail = self.platform.unavailable_detail("");
+                    self.last_detail = detail.or_else(|| self.platform.unavailable_detail(""));
                 }
                 return Err(e);
             }
@@ -3361,11 +3479,17 @@ impl<P: Platform> Engine<P> {
     /// `apps`, each with what the backend knows of it (bundle id, pid, window count): the same apps, the same
     /// policy, the same order. A listing is not a read of any app, so it is not charged or counted as one.
     pub fn app_infos(&mut self) -> Result<Vec<crate::AppInfo>, ErrorCode> {
-        let mut infos = match self.platform.app_infos() {
+        let r = self.platform.app_infos();
+        self.app_infos_from(r, None)
+    }
+
+    /// `app_infos`, with the platform's answer made already (see `apps_from`).
+    pub fn app_infos_from(&mut self, listed: Result<Vec<crate::AppInfo>, ErrorCode>, detail: Option<String>) -> Result<Vec<crate::AppInfo>, ErrorCode> {
+        let mut infos = match listed {
             Ok(i) => i,
             Err(e) => {
                 if e == ErrorCode::Unavailable && self.last_detail.is_none() {
-                    self.last_detail = self.platform.unavailable_detail("");
+                    self.last_detail = detail.or_else(|| self.platform.unavailable_detail(""));
                 }
                 return Err(e);
             }

@@ -146,6 +146,12 @@ impl SessionBudget {
         self.actions.as_mut().is_some_and(|b| b.ready(now_ms).is_err())
     }
 
+    /// Whether `before_read` would refuse now, changing nothing that a refusal would not (F5: nothing is read before the lock for a plan
+    /// that is going to be refused for this).
+    pub fn would_refuse_read(&mut self, now_ms: u64) -> bool {
+        self.limits.read_bytes_per_minute.is_some() && self.reads.as_mut().is_some_and(|b| b.ready(now_ms).is_err())
+    }
+
     /// A read is about to run: refuse if the session is in debt for bytes read.
     pub fn before_read(&mut self, now_ms: u64) -> Result<(), Refusal> {
         if let (Some(b), Some(limit)) = (self.reads.as_mut(), self.limits.read_bytes_per_minute) {

@@ -105,6 +105,12 @@ pub fn render_frame(m: &Metrics, actions_per_min: f64, is_tty: bool, clear_scree
         "{:<19} {:<24} unlocked_reads={} reads={}\n",
         "hung-app refusals", m.hung_app_refusals, m.unlocked_reads, m.reads
     ));
+    // F5: the longest any code path held the hub lock (a platform call back under the lock shows here as seconds)
+    let (worst_path, worst_us) = m.hub_lock.iter().max_by_key(|(_, h)| h.max_us).map_or(("-", 0), |(p, h)| (p.as_str(), h.max_us));
+    out.push_str(&format!(
+        "{:<19} {:<24} on={} holds={}\n",
+        "hub lock longest", format!("{:.1} ms", worst_us as f64 / 1000.0), worst_path, m.hub_lock.values().map(|h| h.holds).sum::<u64>()
+    ));
     out.push_str(&format!(
         "{:<19} {:<24} approvals={}/{}/{} (req/ok/refused)\n",
         "guards & blocks",
@@ -147,6 +153,14 @@ mod tests {
         let rate1 = tracker.update(t0, &m);
         assert!((rate1 - 30.0).abs() < 0.01, "15 actions in 30s = 30/min, got {rate1}");
 
+        let mut m = m;
+        let mut slow = deskhand_core::LockHold::default();
+        slow.record(Duration::from_micros(2_500));
+        let mut quick = deskhand_core::LockHold::default();
+        quick.record(Duration::from_micros(40));
+        quick.record(Duration::from_micros(60));
+        m.hub_lock.insert("act.record".into(), slow);
+        m.hub_lock.insert("tree.decide".into(), quick);
         let frame = render_frame(&m, rate1, false, true);
         assert!(!frame.contains('\x1b'), "non-TTY must emit no ANSI escapes: {frame:?}");
         for expected in [
@@ -163,6 +177,10 @@ mod tests {
             "90.0%",
             "hung-app refusals",
             "4",
+            "hub lock longest",
+            "2.5 ms",
+            "on=act.record",
+            "holds=3",
         ] {
             assert!(frame.contains(expected), "missing {expected:?} in:\n{frame}");
         }

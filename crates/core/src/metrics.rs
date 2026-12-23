@@ -113,6 +113,10 @@ pub struct Metrics {
     pub unlocked_decide_reads: u64,
     /// Requests for a screenshot, the clipboard, a window or menu list, a file panel or a tab operation whose platform call was made without the hub lock.
     pub unlocked_capabilities: u64,
+    /// How long the hub lock was held, per code path that took it (`lockhold::path`): a platform call that finds its way back under the
+    /// lock shows as long holds on the path it went into. Only path names; empty for an in-process engine (no hub).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub hub_lock: std::collections::BTreeMap<String, crate::LockHold>,
     // ---- r0.5: accessibility / platform call counters ----
     /// Accessibility / platform calls made during tree reads (AX on macOS, D-Bus / AT-SPI on Linux,
     /// UI Automation on Windows, or `Platform::tree` / `Platform::tree_view` boundary calls for backends

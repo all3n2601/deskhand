@@ -97,6 +97,8 @@ pub struct Hub<P: Platform> {
     lanes: Arc<Lanes>,
     /// r7.8: privacy-safe action/latency telemetry for `metrics` and optional OTLP export.
     telemetry: crate::observability::Telemetry,
+    /// F5: how long each path held the hub lock (`lockhold`).
+    lock_holds: crate::LockHolds,
 }
 
 /// How a read is answered: the bare tree (`tree`) or numbered, with a delta when asked (`tree_read`).
@@ -129,6 +131,8 @@ pub struct Fetched {
     result: Result<Node, ErrorCode>,
     took: Duration,
     unlocked: bool,
+    /// The empty-tree fallback, read from the app's pixels right after the platform call (F5), when the answer called for it.
+    pixels: Option<crate::PixelAnswer>,
 }
 
 impl ReadJob {
@@ -140,8 +144,14 @@ impl ReadJob {
     pub fn fetch(&self) -> Fetched {
         let t0 = Instant::now();
         match self.source.as_ref() {
-            Some(src) => Fetched { result: src.tree_view(&self.app, self.menus), took: t0.elapsed(), unlocked: true },
-            None => Fetched { result: Err(ErrorCode::Unavailable), took: t0.elapsed(), unlocked: false },
+            Some(src) => {
+                let result = src.tree_view(&self.app, self.menus);
+                let took = t0.elapsed();
+                // an empty tree is read from the app's pixels here too, still without the lock (the recogniser can take seconds)
+                let pixels = self.ticket.read_pixels_for(&result);
+                Fetched { result, took, unlocked: true, pixels }
+            }
+            None => Fetched { result: Err(ErrorCode::Unavailable), took: t0.elapsed(), unlocked: false, pixels: None },
         }
     }
 
@@ -206,6 +216,7 @@ impl HubCapJob {
     /// The platform call, made on the calling thread without touching the hub. Only for a job whose `is_unlocked` is true.
     pub fn fetch(&mut self) -> CapRan {
         let Some(src) = self.source.clone() else { return CapRan { result: Err(ErrorCode::Unavailable), detail: None, unlocked: false } };
+        if self.job.is_pixel_read() { return self.job.read_pixels(false); } // the engine's pixel provider, handed over by the decision
         src.scope(&self.sid);
         let checked = self.job.request();
         let result = src.capability(checked);
@@ -301,15 +312,28 @@ pub struct PrefetchPlan {
     app: String,
     views: Vec<bool>,
     windows: bool,
+    /// The engine's pixel provider, for a pointer action aimed at text read from pixels.
+    pixels: Option<crate::PixelSource>,
+    /// For a plan: the id that, missing from the compact view, makes the plan read the whole tree too (so that read is made here too).
+    look_for: Option<String>,
+    /// Which windows of the app were leased, and by whom, when these reads were planned (`WindowLeases::generation`, `Prefetch::tag`).
+    lease_gen: u64,
 }
 
 impl PrefetchPlan {
     /// Make the reads, on this thread, with no lock held. A hung app holds up this thread and nobody else.
     pub fn fetch(&self) -> Prefetch {
         self.src.scope(&self.sid);
-        let trees = self.views.iter().map(|m| (*m, self.src.tree_view(&self.app, *m))).collect();
+        // the pixels first: a recogniser takes hundreds of milliseconds, and the tree reads are stamped when they end (`Prefetch::new`),
+        // so reading the pixels after them would make the trees look older than they are and the pixels' own stamp is their own
+        let pixels = self.pixels.as_ref().map(|p| p.read(&self.app));
+        let mut trees: Vec<(bool, Result<Node, ErrorCode>)> = self.views.iter().map(|m| (*m, self.src.tree_view(&self.app, *m))).collect();
+        let missing = |t: &Result<Node, ErrorCode>, id: &str| t.as_ref().is_ok_and(|n| n.find_by_id(id).is_none());
+        if let Some(id) = &self.look_for {
+            if !self.views.contains(&true) && trees.iter().any(|(m, t)| !*m && missing(t, id)) { trees.push((true, self.src.tree_view(&self.app, true))); }
+        }
         let windows = self.windows.then(|| self.src.capability(&crate::Capability::Windows { app: self.app.clone() }));
-        Prefetch::new(&self.app, trees, windows)
+        Prefetch::new(&self.app, trees, windows).with_pixels(pixels).with_tag(self.lease_gen)
     }
 }
 
@@ -386,7 +410,7 @@ impl<P: Platform> Hub<P> {
     pub fn new(engine: Engine<P>, clock: Box<dyn Clock>, audit: Box<dyn AuditSink>) -> Self {
         let boot_ms = clock.now_ms();
         let live = engine.platform.live_source();
-        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), window_leases: Default::default(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None, recorder: None, open_batches: HashMap::new(), live, lanes: Lanes::new(), telemetry: crate::observability::Telemetry::new() }
+        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), window_leases: Default::default(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None, recorder: None, open_batches: HashMap::new(), live, lanes: Lanes::new(), telemetry: crate::observability::Telemetry::new(), lock_holds: Default::default() }
     }
 
     fn entry(&self, session: &str, event: &str, app: Option<&str>, detail: Option<String>, result: &str) -> NewEntry {
@@ -632,7 +656,7 @@ impl<P: Platform> Hub<P> {
     pub fn read_run_here(&mut self, job: ReadJob) -> Result<ReadAnswer, ErrorCode> {
         let t0 = Instant::now();
         let result = self.engine.platform.tree_view(&job.app, job.menus);
-        let f = Fetched { result, took: t0.elapsed(), unlocked: false };
+        let f = Fetched { result, took: t0.elapsed(), unlocked: false, pixels: None };
         self.read_finish(job, f)
     }
 
@@ -658,8 +682,9 @@ impl<P: Platform> Hub<P> {
     /// The second half: the platform's answer becomes the hub's. The calling session may have closed, and other calls
     /// have run in between, so what a read leaves behind (which session, which backend scope) is set again first.
     pub fn read_finish(&mut self, job: ReadJob, fetched: Fetched) -> Result<ReadAnswer, ErrorCode> {
-        let ReadJob { sid, app, menus, mode, ticket, .. } = job;
-        let Fetched { result, took, unlocked } = fetched;
+        let ReadJob { sid, app, menus, mode, mut ticket, .. } = job;
+        let Fetched { result, took, unlocked, pixels } = fetched;
+        ticket.set_pixel_read(pixels);
         let alive = self.session(&sid).is_ok();
         let result = if alive { result } else { Err(ErrorCode::NoSession) }; // the session closed meanwhile: nothing is kept for it
         self.engine.set_actor(&sid);
@@ -748,9 +773,11 @@ impl<P: Platform> Hub<P> {
         // of its own on some platforms (macOS turns accessibility on in Chromium and Electron)
         if self.engine.refuses_before_reading(app) { return None; }
         let reads = self.engine.decide_reads(app, action);
-        if reads.is_empty() { return None; }
-        let windows = reads.windows && src.can_capability(&crate::Capability::Windows { app: app.to_string() });
-        Some(PrefetchPlan { src, sid: sid.to_string(), app: app.to_string(), views: reads.views, windows })
+        // a window of the app is leased: the lease check (`authorize`) lists the app's windows, so that list is made here too
+        let windows = (reads.windows || self.window_leases.any(lease_key(app))) && src.can_capability(&crate::Capability::Windows { app: app.to_string() });
+        let pixels = if reads.pixels { self.engine.pixels_for(app) } else { None };
+        if reads.views.is_empty() && !windows && pixels.is_none() { return None; }
+        Some(PrefetchPlan { src, sid: sid.to_string(), app: app.to_string(), views: reads.views, windows, pixels, look_for: None, lease_gen: self.window_leases.generation(lease_key(app)) })
     }
 
     /// An action, whole: `act_start`, the platform call made here under the caller's lock, `act_finish`. What an in-process
@@ -982,7 +1009,39 @@ impl<P: Platform> Hub<P> {
     /// What `act` would do with this action, changing nothing: a read, so no lease is needed, but the
     /// session's own policy and another session's lease show up as a refused plan, as they would for the act.
     /// Audited as `plan`.
-    pub fn plan(&mut self, sid: &str, app: &str, action: &Action) -> Result<Plan, ErrorCode> {
+    pub fn plan(&mut self, sid: &str, app: &str, action: &Action) -> Result<Plan, ErrorCode> { self.plan_with(sid, app, action, None) }
+
+    /// Before a plan is made (F5): what it is going to read of the app, to read first without the hub lock. `None` when nothing is to be
+    /// read, the backend makes no read without the lock for this app, or the plan is going to be answered without reading (the session may
+    /// not use the app, another session holds it or the window the action lands in, the person stopped, a taint or a spent read budget).
+    pub fn plan_prefetch(&mut self, sid: &str, app: &str, action: &Action) -> Option<PrefetchPlan> {
+        let src = self.live.clone().filter(|s| s.serves(app))?;
+        let session_policy = self.sessions.get(sid)?.policy.clone();
+        if !self.engine.permits(&session_policy, app) { return None; }
+        self.drop_if_expired(app);
+        if self.leases.get(lease_key(app)).is_some_and(|l| l.owner != sid) { return None; }
+        // a window of the app leased by anyone: whether the action lands in one held by another session is judged under the lock
+        // (`plan_conflict`), with the window list made here, without it (a read of the app needs no lease, so reading it for a plan
+        // that the window's holder then refuses is no more than a `tree` call would do)
+        let window_leased = self.window_leases.any(lease_key(app));
+        self.engine.set_actor(sid);
+        if self.engine.plan_refuses_before_reading(app) { return None; }
+        let (reads, look_for) = self.engine.plan_reads(app, action);
+        let windows = (reads.windows || window_leased) && src.can_capability(&crate::Capability::Windows { app: app.to_string() });
+        let pixels = if reads.pixels { self.engine.pixels_for(app) } else { None };
+        if reads.views.is_empty() && !windows && pixels.is_none() { return None; }
+        Some(PrefetchPlan { src, sid: sid.to_string(), app: app.to_string(), views: reads.views, windows, pixels, look_for, lease_gen: self.window_leases.generation(lease_key(app)) })
+    }
+
+    /// `plan`, judged with the reads `plan_prefetch` made without the lock (each used only while fresh, as an action's decision uses them).
+    pub fn plan_with(&mut self, sid: &str, app: &str, action: &Action, prefetched: Option<Prefetch>) -> Result<Plan, ErrorCode> {
+        if let Some(p) = prefetched { self.engine.install_prefetch(p); }
+        let r = self.plan_judged(sid, app, action);
+        self.engine.clear_prefetch();
+        r
+    }
+
+    fn plan_judged(&mut self, sid: &str, app: &str, action: &Action) -> Result<Plan, ErrorCode> {
         self.session(sid)?;
         let what = describe(action);
         self.engine.set_actor(sid);
@@ -1019,12 +1078,30 @@ impl<P: Platform> Hub<P> {
     /// Start streaming `app`'s change events to `sink`. Read-only, so no lease is needed;
     /// both the daemon's and the session's policy apply.
     pub fn subscribe(&mut self, sid: &str, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
-        let r = self
-            .check_session_policy(sid, app)
-            .and_then(|()| self.engine.check(app))
-            .and_then(|()| self.engine.platform.subscribe(app, sink));
+        match self.subscribe_start(sid, app) {
+            Err(r) => r,
+            Ok(_) => {
+                let r = self.engine.platform.subscribe(app, sink);
+                self.subscribe_finish(sid, app, r, None)
+            }
+        }
+    }
+
+    /// The first half of `subscribe` (F5): both policies, nothing asked of the app. `Err` holds the refusal, audited already; `Ok` the
+    /// backend's handle to start the watch with, without the hub lock, when it can (starting a watch asks the app for its elements).
+    pub fn subscribe_start(&mut self, sid: &str, app: &str) -> Result<Option<Arc<dyn LiveSource>>, Result<Subscription, ErrorCode>> {
+        match self.check_session_policy(sid, app).and_then(|()| self.engine.check(app)) {
+            Ok(()) => Ok(self.live.clone().filter(|s| s.serves(app) && s.can_subscribe(app))),
+            Err(e) => Err(self.subscribe_finish(sid, app, Err(e), None)),
+        }
+    }
+
+    /// The second half of `subscribe`: what starting the watch answered becomes the hub's (the taint note, the audit line). A session that
+    /// closed meanwhile gets nothing, and the watch it would have had is stopped here.
+    pub fn subscribe_finish(&mut self, sid: &str, app: &str, started: Result<Subscription, ErrorCode>, detail: Option<String>) -> Result<Subscription, ErrorCode> {
+        let r = if self.session(sid).is_ok() { started } else { Err(ErrorCode::NoSession) }; // (dropping the guard stops the watch)
         if matches!(r, Err(ErrorCode::Unavailable)) && self.engine.peek_detail().is_none() {
-            if let Some(d) = self.engine.platform.unavailable_detail(app) {
+            if let Some(d) = detail.or_else(|| self.engine.platform.unavailable_detail(app)) {
                 self.engine.set_detail(d);
             }
         }
@@ -1077,8 +1154,22 @@ impl<P: Platform> Hub<P> {
     /// Running apps, minus whatever the daemon's policy or this session's policy blocks.
     pub fn apps(&mut self, sid: &str) -> Result<Vec<String>, ErrorCode> {
         self.session(sid)?;
+        let listed = self.engine.platform.apps();
+        self.apps_finish(sid, listed, None)
+    }
+
+    /// Before a listing of the running apps (F5): the backend's handle to list them with, without the hub lock, when it can. `Err` for a
+    /// call without a session (answered as `apps` answers it).
+    pub fn apps_start(&mut self, sid: &str) -> Result<Option<Arc<dyn LiveSource>>, ErrorCode> {
+        self.session(sid)?;
+        Ok(self.live.clone().filter(|s| s.can_list_apps()))
+    }
+
+    /// The second half of `apps`: the platform's answer (made already, maybe on another thread) becomes the hub's, with both policies and
+    /// the audit line. A session that closed meanwhile gets nothing.
+    pub fn apps_finish(&mut self, sid: &str, listed: Result<Vec<String>, ErrorCode>, detail: Option<String>) -> Result<Vec<String>, ErrorCode> {
         let policy = self.session(sid)?.policy.clone();
-        let r = self.engine.apps().map(|mut names| {
+        let r = self.engine.apps_from(listed, detail).map(|mut names| {
             names.retain(|n| self.engine.permits(&policy, n));
             names
         });
@@ -1090,8 +1181,14 @@ impl<P: Platform> Hub<P> {
     /// policies, audited as `apps`.
     pub fn app_infos(&mut self, sid: &str) -> Result<Vec<crate::AppInfo>, ErrorCode> {
         self.session(sid)?;
+        let listed = self.engine.platform.app_infos();
+        self.app_infos_finish(sid, listed, None)
+    }
+
+    /// The second half of `app_infos` (see `apps_finish`).
+    pub fn app_infos_finish(&mut self, sid: &str, listed: Result<Vec<crate::AppInfo>, ErrorCode>, detail: Option<String>) -> Result<Vec<crate::AppInfo>, ErrorCode> {
         let policy = self.session(sid)?.policy.clone();
-        let r = self.engine.app_infos().map(|mut infos| {
+        let r = self.engine.app_infos_from(listed, detail).map(|mut infos| {
             infos.retain(|i| self.engine.permits(&policy, &i.name));
             infos
         });
@@ -1124,7 +1221,8 @@ impl<P: Platform> Hub<P> {
         let started = Instant::now();
         match self.capability_decide(sid, req) {
             Ok(job) => {
-                let source = self.live.clone().filter(|s| queued && job.is_platform_call() && s.can_capability(job.request()));
+                // a text read from pixels is the engine's own provider: made without the lock whenever the daemon makes calls that way
+                let source = self.live.clone().filter(|s| queued && (job.is_pixel_read() || (job.is_platform_call() && s.can_capability(job.request()))));
                 CapBegun::Run(HubCapJob { sid: sid.to_string(), req: req.clone(), job, source, started, browser_write: self.is_browser_write(req) })
             }
             Err(e) => {
@@ -1146,7 +1244,10 @@ impl<P: Platform> Hub<P> {
     pub fn capability_lane(&mut self, sid: &str, req: &crate::Capability) -> Option<ActLane> {
         self.sessions.get(sid)?;
         let src = self.live.clone()?;
-        let unlocked = !matches!(req, crate::Capability::Ocr { .. }) && src.can_capability(req);
+        // a text read from pixels changes nothing and reads no element: like a read of the tree it takes no turn (reads of pixels wait
+        // for each other in the provider, `PixelSource`)
+        if matches!(req, crate::Capability::Ocr { .. }) { return None; }
+        let unlocked = src.can_capability(req);
         // an app's own lane is taken whenever actions on it are made without the lock, even for a request made under it: it must not run in
         // the middle of one
         let key = req.app().filter(|a| src.serves(a) && (src.can_act(a) || unlocked)).map(|a| self.engine.lane_key(a));
@@ -1382,8 +1483,12 @@ impl<P: Platform> Hub<P> {
         m.uptime_ms = self.clock.now_ms().saturating_sub(self.boot_ms);
         m.last_action = self.telemetry.last_action().map(str::to_string);
         m.last_outcome = self.telemetry.last_outcome().map(str::to_string);
+        m.hub_lock = self.lock_holds.snapshot();
         m
     }
+
+    /// A hold of the hub lock on `path` ended after `held` (`lockhold::HubHold` calls this as it lets go).
+    pub fn note_lock_hold(&mut self, path: &'static str, held: Duration) { self.lock_holds.record(path, held); }
 
     pub fn metrics(&mut self, sid: &str) -> Result<Metrics, ErrorCode> {
         self.session(sid)?;
@@ -1410,19 +1515,19 @@ pub fn act_shared<P: Platform, T>(
     setup: impl FnOnce(&mut Hub<P>),
     done: impl FnOnce(&mut Hub<P>, Result<Outcome, ErrorCode>) -> T,
 ) -> T {
-    let lock = || hub.lock().unwrap_or_else(|p| p.into_inner());
-    let lane = lock().act_lane_for(sid, app, action);
+    use crate::lockhold::{hold, hold_noting_wait, path};
+    let lane = hold(hub, path::ACT_QUEUE).act_lane_for(sid, app, action);
     let turn = lane.map(|l| l.acquire()); // the wait for an earlier action on this app, and for the front when this one uses it: no hub lock held
     // what the decision is going to read of the app, read first without the lock (a hung app holds up this thread and nobody else)
-    let plan = lock().act_prefetch(sid, app, action);
+    let plan = hold(hub, path::ACT_QUEUE).act_prefetch(sid, app, action);
     let prefetched = plan.map(|p| p.fetch());
     // a decision that had to wait for the hub lock judges by a read taken before the wait: it is not used, the decision reads for itself
-    let (mut h, contended) = lock_noting_wait(hub);
+    let (mut h, contended) = hold_noting_wait(hub, path::ACT_DECIDE);
     let prefetched = prefetched.filter(|_| !contended);
     setup(&mut h);
     let r = match h.act_start_in(sid, app, action, prefetched, turn.is_some()) {
         ActBegun::Done(r) => r, // refused before the platform was asked: answered under this one hold
-        ActBegun::Run(job) if !job.is_unlocked() => { let ran = h.act_run_here(&job); h.act_finish(job, ran) } // the backend makes no such call without the lock: the whole hub, as always
+        ActBegun::Run(job) if !job.is_unlocked() => { h.relabel(path::ACT_WHOLE); let ran = h.act_run_here(&job); h.act_finish(job, ran) } // the backend makes no such call without the lock: the whole hub, as always
         ActBegun::Run(mut job) => {
             if turn.as_ref().is_some_and(|t| t.holds_front()) { job.hold_front(); }
             if !job.front_ok() {
@@ -1436,25 +1541,16 @@ pub fn act_shared<P: Platform, T>(
                     Ok(ran) => ran,
                     Err(panic) => {
                         let lost = job.lost();
-                        let _ = lock().act_finish(job, lost); // the intent line gets its closing line, the lane its turn back
+                        let _ = hold(hub, path::ACT_RECORD).act_finish(job, lost); // the intent line gets its closing line, the lane its turn back
                         std::panic::resume_unwind(panic)
                     }
                 };
-                h = lock();
+                h = hold(hub, path::ACT_RECORD);
                 h.act_finish(job, ran)
             }
         }
     };
     done(&mut h, r)
-}
-
-/// The hub lock, and whether it was held by someone else when it was asked for.
-fn lock_noting_wait<P: Platform>(hub: &std::sync::Mutex<Hub<P>>) -> (std::sync::MutexGuard<'_, Hub<P>>, bool) {
-    match hub.try_lock() {
-        Ok(g) => (g, false),
-        Err(std::sync::TryLockError::Poisoned(p)) => (p.into_inner(), false),
-        Err(std::sync::TryLockError::WouldBlock) => (hub.lock().unwrap_or_else(|p| p.into_inner()), true),
-    }
 }
 
 /// A `capability` on a hub shared between threads (F5): the same as `act_shared`. The request waits for its app's turn (and the front's for
@@ -1467,30 +1563,160 @@ pub fn capability_shared<P: Platform, T>(
     setup: impl FnOnce(&mut Hub<P>),
     done: impl FnOnce(&mut Hub<P>, Result<crate::CapResult, ErrorCode>) -> T,
 ) -> T {
-    let lock = || hub.lock().unwrap_or_else(|p| p.into_inner());
-    let lane = lock().capability_lane(sid, req);
+    use crate::lockhold::{hold, path};
+    let lane = hold(hub, path::CAPABILITY_QUEUE).capability_lane(sid, req);
     let turn = lane.map(|l| l.acquire()); // no hub lock held while waiting
-    let mut h = lock();
+    let mut h = hold(hub, path::CAPABILITY_DECIDE);
     setup(&mut h);
     // a request that needs a turn and holds none (the lane was skipped while the backend did not serve the app) is made under the lock
     let queued = turn.is_some() || h.capability_lane(sid, req).is_none();
     let r = match h.capability_start_in(sid, req, queued) {
         CapBegun::Done(r) => r,
-        CapBegun::Run(job) if !job.is_unlocked() => { let ran = h.capability_run_here(&job); h.capability_finish(job, ran) }
+        CapBegun::Run(job) if !job.is_unlocked() => { h.relabel(path::CAPABILITY_WHOLE); let ran = h.capability_run_here(&job); h.capability_finish(job, ran) }
         CapBegun::Run(mut job) => {
             drop(h);
             let ran = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.fetch())) {
                 Ok(ran) => ran,
                 Err(panic) => {
                     let lost = job.lost();
-                    let _ = lock().capability_finish(job, lost); // the intent line gets its closing line, the turn is given back
+                    let _ = hold(hub, path::CAPABILITY_RECORD).capability_finish(job, lost); // the intent line gets its closing line, the turn is given back
                     std::panic::resume_unwind(panic)
                 }
             };
-            h = lock();
+            h = hold(hub, path::CAPABILITY_RECORD);
             h.capability_finish(job, ran)
         }
     };
+    done(&mut h, r)
+}
+
+/// A read on a hub shared between threads (R5.5, F5): decided under the hub lock (`setup` runs first, in the same hold), the platform call made
+/// without it when the backend can (`LiveSource::tree_view`, and the empty-tree fallback from the app's pixels with it), recorded under it
+/// again. What the daemon's connections and the plugin host run. A backend without a `LiveSource` is read under one hold, as always.
+pub fn read_shared<P: Platform, T>(
+    hub: &std::sync::Mutex<Hub<P>>,
+    sid: &str,
+    app: &str,
+    menus: bool,
+    mode: ReadMode,
+    setup: impl FnOnce(&mut Hub<P>),
+    done: impl FnOnce(&mut Hub<P>, Result<ReadAnswer, ErrorCode>) -> T,
+) -> T {
+    use crate::lockhold::{hold, path};
+    let mut h = hold(hub, path::TREE_DECIDE);
+    setup(&mut h);
+    match h.read_start(sid, app, menus, mode) {
+        ReadStart::Done(r) => done(&mut h, r), // refused before the platform was asked: answered under this one hold
+        ReadStart::Fetch(job) if !job.is_unlocked() => { h.relabel(path::TREE_WHOLE); let r = h.read_run_here(job); done(&mut h, r) } // an app the backend routes elsewhere: the plain way
+        ReadStart::Fetch(job) => {
+            drop(h);
+            let fetched = job.fetch(); // the wait: no lock held, so a hung app holds up this thread and nobody else
+            let mut h = hold(hub, path::TREE_RECORD);
+            let r = h.read_finish(job, fetched);
+            done(&mut h, r)
+        }
+    }
+}
+
+/// What `apps_shared` lists: the names (`apps`) or the apps with what the backend knows of each (`app_infos`).
+pub enum AppsAnswer {
+    Names(Vec<String>),
+    Infos(Vec<crate::AppInfo>),
+}
+
+/// A listing of the running apps on a hub shared between threads (F5): the backend's call made without the hub lock when it can
+/// (`LiveSource::apps`, `app_infos`; on Linux each app is asked its name, which a hung app does not answer), the policies and the audit line
+/// under it.
+pub fn apps_shared<P: Platform, T>(
+    hub: &std::sync::Mutex<Hub<P>>,
+    sid: &str,
+    infos: bool,
+    setup: impl FnOnce(&mut Hub<P>),
+    done: impl FnOnce(&mut Hub<P>, Result<AppsAnswer, ErrorCode>) -> T,
+) -> T {
+    use crate::lockhold::{hold, path};
+    let mut h = hold(hub, path::APPS_DECIDE);
+    setup(&mut h);
+    let src = match h.apps_start(sid) {
+        Err(e) => return done(&mut h, Err(e)),
+        Ok(None) => { // the backend lists under the lock: one hold, as always
+            h.relabel(path::APPS_WHOLE);
+            let r = if infos { h.app_infos(sid).map(AppsAnswer::Infos) } else { h.apps(sid).map(AppsAnswer::Names) };
+            return done(&mut h, r);
+        }
+        Ok(Some(src)) => src,
+    };
+    drop(h);
+    // why a listing was unavailable is asked on the thread that made the call
+    let detail = |unavailable: bool| if unavailable { src.unavailable_detail("") } else { None };
+    if infos {
+        let listed = src.app_infos();
+        let why = detail(matches!(listed, Err(ErrorCode::Unavailable)));
+        let mut h = hold(hub, path::APPS_RECORD);
+        let r = h.app_infos_finish(sid, listed, why).map(AppsAnswer::Infos);
+        done(&mut h, r)
+    } else {
+        let listed = src.apps();
+        let why = detail(matches!(listed, Err(ErrorCode::Unavailable)));
+        let mut h = hold(hub, path::APPS_RECORD);
+        let r = h.apps_finish(sid, listed, why).map(AppsAnswer::Names);
+        done(&mut h, r)
+    }
+}
+
+/// A watch on a hub shared between threads (F5): both policies under the hub lock, the watch started without it when the backend can
+/// (`LiveSource::subscribe`: the macOS observer waits up to 5 s for a hung app), recorded under it again.
+pub fn subscribe_shared<P: Platform, T>(
+    hub: &std::sync::Mutex<Hub<P>>,
+    sid: &str,
+    app: &str,
+    sink: EventSink,
+    setup: impl FnOnce(&mut Hub<P>),
+    done: impl FnOnce(&mut Hub<P>, Result<Subscription, ErrorCode>) -> T,
+) -> T {
+    use crate::lockhold::{hold, path};
+    let mut h = hold(hub, path::SUBSCRIBE_DECIDE);
+    setup(&mut h);
+    let src = match h.subscribe_start(sid, app) {
+        Err(r) => return done(&mut h, r),
+        Ok(None) => { h.relabel(path::SUBSCRIBE_WHOLE); let r = h.engine.platform.subscribe(app, sink); let r = h.subscribe_finish(sid, app, r, None); return done(&mut h, r); }
+        Ok(Some(src)) => src,
+    };
+    drop(h);
+    src.scope(sid);
+    let started = src.subscribe(app, sink);
+    let why = if matches!(started, Err(ErrorCode::Unavailable)) { src.unavailable_detail(app) } else { None };
+    let mut h = hold(hub, path::SUBSCRIBE_RECORD);
+    // a watch started for a session that closed meanwhile is stopped, but after the lock is let go: stopping one can wait for the
+    // platform (macOS joins the observer's thread)
+    let (started, orphan) = match started {
+        Ok(g) if h.session(sid).is_err() => (Err(ErrorCode::NoSession), Some(g)),
+        r => (r, None),
+    };
+    let r = h.subscribe_finish(sid, app, started, why);
+    let out = done(&mut h, r);
+    drop(h);
+    drop(orphan);
+    out
+}
+
+/// A plan on a hub shared between threads (F5): what it is going to read of the app is read first without the hub lock (`plan_prefetch`),
+/// then the plan is judged under it with those reads while they are fresh, as an action's decision is. A plan that had to wait for the hub
+/// lock reads for itself, under it.
+pub fn plan_shared<P: Platform, T>(
+    hub: &std::sync::Mutex<Hub<P>>,
+    sid: &str,
+    app: &str,
+    action: &Action,
+    setup: impl FnOnce(&mut Hub<P>),
+    done: impl FnOnce(&mut Hub<P>, Result<Plan, ErrorCode>) -> T,
+) -> T {
+    use crate::lockhold::{hold, hold_noting_wait, path};
+    let plan = hold(hub, path::PLAN_QUEUE).plan_prefetch(sid, app, action);
+    let prefetched = plan.map(|p| p.fetch()); // a hung app holds up this thread and nobody else
+    let (mut h, contended) = hold_noting_wait(hub, path::PLAN_DECIDE);
+    setup(&mut h);
+    let r = h.plan_with(sid, app, action, prefetched.filter(|_| !contended));
     done(&mut h, r)
 }
 

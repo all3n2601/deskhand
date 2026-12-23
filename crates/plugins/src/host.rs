@@ -96,7 +96,12 @@ impl<P: Platform + Send + 'static> Running<P> {
             "kernel.tree" => {
                 self.need(Permission::ReadTree)?;
                 let app = app(&params)?;
-                let node = lock(&self.hub).tree(&self.session, &app).map_err(|c| (c, c.as_str().to_string()))?;
+                // the daemon's own read path: the platform call is made without the hub lock, so an app that hangs holds up nobody else
+                let read = deskhand_core::read_shared(&self.hub, &self.session, &app, true, deskhand_core::ReadMode::View, |_| {}, |_, r| r);
+                let node = match read.map_err(|c| (c, c.as_str().to_string()))? {
+                    deskhand_core::ReadAnswer::View(n) | deskhand_core::ReadAnswer::Versioned(deskhand_core::TreeRead::Full { tree: n, .. }) => n,
+                    deskhand_core::ReadAnswer::Versioned(_) => return Err((ErrorCode::Unsupported, "unsupported".into())), // a bare read is never numbered
+                };
                 Ok(serde_json::to_value(node).unwrap_or(Value::Null))
             }
             "kernel.act" => {
@@ -133,7 +138,7 @@ impl<P: Platform + Send + 'static> Running<P> {
                         q.push((tag.clone(), e, SystemClock.now_ms()));
                     }
                 });
-                let guard = lock(&self.hub).subscribe(&self.session, &app, sink).map_err(|c| (c, c.as_str().to_string()))?;
+                let guard = deskhand_core::subscribe_shared(&self.hub, &self.session, &app, sink, |_| {}, |_, r| r).map_err(|c| (c, c.as_str().to_string()))?;
                 lock(&self.subs).insert(id.clone(), guard);
                 Ok(json!({"subscription": id}))
             }

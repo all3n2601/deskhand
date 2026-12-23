@@ -767,6 +767,13 @@ impl<B: Uia + 'static> deskhand_core::LiveSource for UiaLive<B> {
     fn uses_front(&self, _app: &str, action: &Action) -> bool { uses_front(action) }
     fn can_capability(&self, req: &deskhand_core::Capability) -> bool { matches!(req, deskhand_core::Capability::Windows { .. }) }
     fn capability(&self, req: &deskhand_core::Capability) -> Result<deskhand_core::CapResult, ErrorCode> { self.0.uia.enter_thread(); Platform::capability(&self.0, req) }
+    /// Listing the apps walks UI Automation's top-level windows (each asked for its process): one hung window waits the transaction timeout.
+    fn can_list_apps(&self) -> bool { true }
+    fn apps(&self) -> Result<Vec<String>, ErrorCode> { self.0.uia.enter_thread(); Platform::apps(&self.0) }
+    fn app_infos(&self) -> Result<Vec<deskhand_core::AppInfo>, ErrorCode> { self.0.uia.enter_thread(); Platform::app_infos(&self.0) }
+    /// Starting a watch lists the app's windows and registers UI Automation handlers: the same free-threaded calls a read makes.
+    fn can_subscribe(&self, _app: &str) -> bool { true }
+    fn subscribe(&self, app: &str, sink: deskhand_core::EventSink) -> Result<deskhand_core::Subscription, ErrorCode> { self.0.uia.enter_thread(); Platform::subscribe(&self.0, app, sink) }
 }
 
 /// Whether an action goes to whichever window is in front or changes what is: see `UiaLive`.
