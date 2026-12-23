@@ -798,6 +798,16 @@ impl<P: Platform> Hub<P> {
         Ok(who)
     }
 
+    /// Write down that the browser bridge turned a peer away (B1: it was not this user's installed native host, or did not know the
+    /// session secret). Under the session name `bridge`; `detail` is what the bridge says about the peer, never anything the peer
+    /// sent. Counted, not returned, if the write fails: the peer is already refused.
+    pub fn note_bridge_peer_refused(&mut self, code: &str, detail: &str, peer_pid: Option<u32>, suppressed: u64) {
+        let pid = peer_pid.map(|p| format!(" peer_pid={p}")).unwrap_or_default();
+        let more = if suppressed > 0 { format!(" ({suppressed} more refused since the last one written)") } else { String::new() };
+        let detail: String = detail.chars().filter(|c| !c.is_control()).take(300).collect();
+        self.log("bridge", "bridge.peer_refused", None, Some(format!("{code}: {detail}{pid}{more}")), ErrorCode::PolicyBlocked.as_str());
+    }
+
     /// Idempotent. When the last approver goes, a new `ask` is refused again (what is parked stays until it lapses).
     pub fn detach_approver(&mut self, who: &str) {
         if self.approvers.remove(who).is_some() {

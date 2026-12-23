@@ -770,6 +770,9 @@ struct StartOptions {
     hello: bool,
 }
 
+/// The session secret of the rig's bridge (a fresh bridge and a fake browser in one process: no file, no host program).
+const EVAL_SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
 /// A real bridge on a socket of its own, with the fake web connected to it as the extension.
 pub struct Rig {
     bridge: BrowserBridge,
@@ -790,13 +793,15 @@ impl Rig {
         *o.probe.socket.lock().unwrap_or_else(|p| p.into_inner()) = Some(path.clone());
         // from here on, `down` undoes whatever was made, on any `?` or `return Err` below
         let mut down = Teardown { stop: Arc::new(AtomicBool::new(false)), path: path.clone(), ext: None, threads: vec![] };
-        let bridge = BrowserBridge::new(sites());
+        let bridge = BrowserBridge::new(sites()).with_auth(deskhand_browser::BridgeAuth::for_tests(EVAL_SECRET));
         let (b, s, live) = (bridge.clone(), Arc::clone(&down.stop), Live::new(&o.probe));
         down.threads.push(std::thread::spawn(move || { let _live = live; let _ = b.serve(listener, s); }));
 
         let s = Stream::connect(&path).map_err(|e| format!("cannot connect the fake browser: {e}"))?;
         down.ext = Some(s.try_clone().map_err(|e| e.to_string())?); // from now on the connection is shut down with the rig
         let mut w = s.try_clone().map_err(|e| e.to_string())?;
+        // the fake browser is a thread of this process, so it is let in as the one host the rig allows, with the rig's secret
+        writeln!(w, "{}", deskhand_browser::peer::auth_line(EVAL_SECRET).trim_end()).map_err(|e| e.to_string())?;
         if o.hello { writeln!(w, "{}", json!({"type": "hello", "browser": "chrome"})).map_err(|e| e.to_string())?; }
         let web = Arc::new(Mutex::new(web));
         let (state, live) = (Arc::clone(&web), Live::new(&o.probe));

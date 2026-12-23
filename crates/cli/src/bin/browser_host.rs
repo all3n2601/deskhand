@@ -1,13 +1,14 @@
 //! `deskhand-browser-host`: the program the browser launches for native messaging.
 //! It relays between the browser (length-prefixed JSON on stdio) and the running daemon's
-//! bridge socket. Browsers pass their own arguments (the extension origin); we ignore them.
-use deskhand_browser::host::{connect, relay, write_frame};
+//! bridge socket. Browsers pass their own arguments (the extension origin); we ignore them. The first thing it sends the
+//! daemon is the daemon's session secret, read from the private file next to the socket: without it the daemon refuses the host.
+use deskhand_browser::host::{connect_authenticated, relay, write_frame};
 use deskhand_browser::bridge_path;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let path = bridge_path();
-    match connect(&path, 8) {
+    match connect_authenticated(&path, 8) {
         Ok(daemon) => match relay(std::io::stdin(), std::io::stdout(), daemon) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => { eprintln!("deskhand-browser-host: {e}"); ExitCode::from(1) }
