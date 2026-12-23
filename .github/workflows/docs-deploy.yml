@@ -26,6 +26,12 @@ jobs:
   build:
     if: ${{ inputs.confirm == 'deploy' }}
     runs-on: ubuntu-24.04
+    # A job-level permissions block replaces the workflow default, so contents is repeated.
+    # actions/configure-pages only reads the Pages settings (GET /repos/{repo}/pages): pages: read.
+    # No token override is passed, so it cannot create or change the Pages site.
+    permissions:
+      contents: read
+      pages: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:

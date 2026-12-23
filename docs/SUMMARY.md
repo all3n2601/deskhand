@@ -25,7 +25,6 @@
 - [Extension permissions](extension-permissions.md)
 - [Extension privacy policy](extension-privacy.md)
 - [Audit: December 2026](audit-2026-12.md)
-- [Audit: browser stack (December 2026)](audit-2026-12-browser.md)
 
 # Benchmarks & Quality
 

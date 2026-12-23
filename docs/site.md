@@ -7,6 +7,7 @@ The Markdown files under `docs/` can be built into a static, offline-capable HTM
 ## What is guaranteed
 
 - **Every doc is accounted for.** `scripts/check-docs-site.mjs` walks all `*.md` files under `docs/` (except `docs/SUMMARY.md`) and fails if any file is neither listed in `docs/SUMMARY.md` nor explicitly listed with a reason in `ci/docs-site-exclude.json`. It also fails on stale exclusions, duplicate entries, or files listed in both places.
+- **Non-Markdown files are accounted for too.** The same script fails on any non-`.md` file under `docs/` that no published doc links to and `ci/docs-site-assets.json` does not list with a reason, and on Markdown written as `.MD` or `.markdown`.
 - **`docs/tools.md` stays generated and test-guarded.** The site builds directly from `docs/tools.md` without forking or copying it into the repository. `scripts/check-docs-site.mjs` also verifies that `tools.md` remains in `docs/SUMMARY.md` and that `tools.html` is rendered.
 - **No external JS, CDNs, fonts, or analytics.** mdBook `v0.5.4` bundles fonts and search scripts locally (no remote Google Fonts), and `book.toml` sets `mathjax-support = false`. `scripts/check-docs-site.mjs --check-html` scans rendered HTML and CSS for external resource loads (`<script src>`, `<link href>`, `<img src>`, `<iframe src>`, CSS `@import`/`url(...)`, etc.) and common analytics/CDN references, and fails on any match.
 - **Offline internal link and anchor checking.**
@@ -35,8 +36,9 @@ Running `mdbook build` directly at the repository root also works with `book.tom
 
 1. Add a new `docs/my-page.md` file.
 2. Either add it to the right section of `docs/SUMMARY.md`, **or** add `{ "path": "my-page.md", "reason": "..." }` to `ci/docs-site-exclude.json`.
-3. Do not exclude a doc that a published doc links to — the post-build HTML checker will fail because the target `.html` page will not exist.
-4. Run `node scripts/check-docs-site.mjs` (and `node --test scripts/test/docs-site.test.mjs`).
+3. A published doc may still link to an excluded doc: the build drops that link (the label stays, followed by a plain-text pointer to the file in the repository), so nothing on the site links to it. Excluded docs are never copied into the site.
+4. A non-Markdown file under `docs/` (image, data) is copied into the site as is, so it must either be linked from a published doc or be listed with a reason in `ci/docs-site-assets.json` (`*` matches within one path segment). Markdown must use the exact `.md` extension; `.MD` or `.markdown` files are rejected.
+5. Run `node scripts/check-docs-site.mjs` (and `node --test scripts/test/docs-site.test.mjs`).
 
 ## CI job (`docs-site`)
 

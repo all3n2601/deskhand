@@ -8,6 +8,10 @@
     {
       "path": "superpowers/specs/2026-12-21-one-tool-list-design.md",
       "reason": "Internal design spec superseded by the merged code and docs/migrating-from-deskhand-mcp.md."
+    },
+    {
+      "path": "audit-2026-12-browser.md",
+      "reason": "Vulnerability write-up of the browser stack audit with most findings still open (11 of 18 at the time of writing); not published until the findings are fixed. Links to it from published docs become plain text pointing at the repository."
     }
   ]
 }

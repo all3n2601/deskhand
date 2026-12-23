@@ -16,7 +16,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statS
 import { spawnSync } from "node:child_process";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkBuiltHtml, checkNav, checkSourceLinks } from "./check-docs-site.mjs";
+import { checkAssets, checkBuiltHtml, checkNav, checkSourceLinks } from "./check-docs-site.mjs";
 
 export const MDBOOK_VERSION = "0.5.4";
 export const REPO_URL = "https://github.com/all3n2601/deskhand";
@@ -107,7 +107,30 @@ function rewriteMarkdownLinksInLine(line, rewriteTarget) {
   return out;
 }
 
-export function rewriteOutsideDocsLinks(markdown, { repoRoot, fileDir, repoUrl = REPO_URL, ref = DEFAULT_REF }) {
+// A published doc may link to a doc kept off the site (ci/docs-site-exclude.json). The target has no
+// page, and its content (e.g. an open vulnerability write-up) must not be linked from the site at all,
+// so the link is dropped: the label stays, followed by a plain-text pointer to the repository.
+export function dropExcludedDocLinks(line, { fileDir, docsDir, excludedAbs }) {
+  if (excludedAbs.size === 0) return line;
+  // Alternation: an inline code span matches first (and is returned untouched), else a link.
+  return line.replace(/(`+)[\s\S]*?\1|\[((?:[^\]\\]|\\.)*)\]\(\s*<?([^\s)>]+)>?(?:\s+"[^"]*")?\s*\)/g, (all, ticks, label, target) => {
+    if (ticks !== undefined) return all;
+    if (/^(?:[a-z][a-z0-9+.-]*:|#|\/\/)/i.test(target)) return all;
+    const pathPart = target.split("#")[0].split("?")[0];
+    if (!pathPart) return all;
+    let abs;
+    try {
+      abs = resolve(fileDir, decodeURIComponent(pathPart));
+    } catch {
+      return all;
+    }
+    if (!excludedAbs.has(abs)) return all;
+    return `${label} (not on this site; see \`docs/${toPosix(relative(docsDir, abs))}\` in the repository)`;
+  });
+}
+
+export function rewriteOutsideDocsLinks(markdown, { repoRoot, fileDir, repoUrl = REPO_URL, ref = DEFAULT_REF, excludedAbs = new Set() }) {
+  const docsDir = resolve(repoRoot, "docs");
   const lines = markdown.split(/\r?\n/);
   let fence = null;
   const out = lines.map((line) => {
@@ -124,7 +147,8 @@ export function rewriteOutsideDocsLinks(markdown, { repoRoot, fileDir, repoUrl =
       }
     }
     if (fence) return line;
-    return rewriteMarkdownLinksInLine(line, (target) => repoLinkFor(repoRoot, fileDir, target, repoUrl, ref));
+    const kept = dropExcludedDocLinks(line, { fileDir, docsDir, excludedAbs });
+    return rewriteMarkdownLinksInLine(kept, (target) => repoLinkFor(repoRoot, fileDir, target, repoUrl, ref));
   });
   return out.join("\n");
 }
@@ -155,11 +179,12 @@ function stageDocs(root, stageRoot, excludedPaths) {
     }
   }
 
+  const excludedAbs = new Set(excludedPaths.map((e) => resolve(root, "docs", e)));
   for (const file of walkMarkdown(stageDocsDir)) {
     const rel = toPosix(relative(stageDocsDir, file));
     const origDir = dirname(join(root, "docs", rel));
     const text = readFileSync(file, "utf8");
-    const rewritten = rewriteOutsideDocsLinks(text, { repoRoot: root, fileDir: origDir });
+    const rewritten = rewriteOutsideDocsLinks(text, { repoRoot: root, fileDir: origDir, excludedAbs });
     if (rewritten !== text) {
       writeFileSync(file, rewritten, "utf8");
     }
@@ -205,9 +230,11 @@ function main() {
 
   const { problems: navProblems, navPaths, excludedPaths } = checkNav(args.root);
   const linkProblems = checkSourceLinks(args.root, navPaths);
+  const assetProblems = checkAssets(args.root, navPaths);
   const preProblems = [
     ...navProblems.map((p) => `[nav] ${p}`),
     ...linkProblems.map((p) => `[source-link] ${p}`),
+    ...assetProblems.map((p) => `[asset] ${p}`),
   ];
   if (preProblems.length > 0) {
     for (const p of preProblems) console.error(p);

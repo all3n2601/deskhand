@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 
 const EXCLUDE_FILE = "ci/docs-site-exclude.json";
 const SUMMARY_FILE = "docs/SUMMARY.md";
+const ASSET_ALLOW_FILE = "ci/docs-site-assets.json";
 const REQUIRED_NAV = ["tools.md"];
 
 // Patterns that indicate external resource loads or analytics/tracking in rendered HTML/CSS/JS.
@@ -147,9 +148,14 @@ export function extractMarkdownAnchors(markdown) {
   return anchors;
 }
 
+// Replace <!-- ... --> (possibly multi-line) with blanks, keeping newlines so line numbers stay right.
+export function stripMarkdownComments(text) {
+  return text.replace(/<!--[\s\S]*?(?:-->|$)/g, (m) => m.replace(/[^\n]/g, " "));
+}
+
 export function parseSummary(summaryText) {
   const entries = [];
-  const lines = stripFencedCode(summaryText);
+  const lines = stripFencedCode(stripMarkdownComments(summaryText));
   for (let i = 0; i < lines.length; i++) {
     const line = stripInlineCode(lines[i]);
     for (const m of line.matchAll(/\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)) {
@@ -260,7 +266,7 @@ export function checkNav(root) {
 
 export function extractMarkdownLinks(markdown) {
   const links = [];
-  const lines = stripFencedCode(markdown);
+  const lines = stripFencedCode(stripMarkdownComments(markdown));
   for (let i = 0; i < lines.length; i++) {
     const clean = stripInlineCode(lines[i]);
     // Inline markdown links and images: [label](target) or ![alt](target)
@@ -275,6 +281,74 @@ export function extractMarkdownLinks(markdown) {
     }
   }
   return links;
+}
+
+function globToRegExp(glob) {
+  const esc = glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*");
+  return new RegExp(`^${esc}$`);
+}
+
+// Every non-.md file under docs/ is copied verbatim into the published site, so each must be
+// either linked from a nav doc or listed with a reason in ci/docs-site-assets.json. Markdown
+// written as .MD/.markdown/.mdown is rejected: mdBook would copy it as a raw, unchecked file.
+export function checkAssets(root, navPaths) {
+  const problems = [];
+  const docsDir = join(root, "docs");
+  const files = walkFiles(docsDir, () => true).map((f) => toPosix(relative(docsDir, f)));
+
+  const allowFull = join(root, ASSET_ALLOW_FILE);
+  const allow = [];
+  if (existsSync(allowFull)) {
+    try {
+      const parsed = JSON.parse(readFileSync(allowFull, "utf8"));
+      if (!parsed || !Array.isArray(parsed.allow)) {
+        problems.push(`${ASSET_ALLOW_FILE} must contain an "allow" array`);
+      } else {
+        parsed.allow.forEach((item, i) => {
+          if (!item || typeof item.path !== "string" || !item.path.trim()) {
+            problems.push(`${ASSET_ALLOW_FILE}[${i}]: missing non-empty "path"`);
+          } else if (typeof item.reason !== "string" || !item.reason.trim()) {
+            problems.push(`${ASSET_ALLOW_FILE}[${i}] (${item.path}): missing non-empty "reason"`);
+          } else {
+            const path = toPosix(item.path.trim());
+            allow.push({ path, re: globToRegExp(path), used: false });
+          }
+        });
+      }
+    } catch (err) {
+      problems.push(`invalid JSON in ${ASSET_ALLOW_FILE}: ${err.message}`);
+    }
+  }
+
+  const referenced = new Set();
+  for (const rel of navPaths) {
+    const full = join(docsDir, rel);
+    if (!existsSync(full)) continue;
+    for (const { target } of extractMarkdownLinks(readFileSync(full, "utf8"))) {
+      if (/^(?:https?:|mailto:|data:|javascript:|tel:|#)/i.test(target)) continue;
+      const pathPart = safeDecodeURI(target.split("#")[0].split("?")[0]);
+      if (!pathPart) continue;
+      referenced.add(toPosix(relative(docsDir, resolve(dirname(full), pathPart))));
+    }
+  }
+
+  for (const rel of files) {
+    if (/\.(?:md|markdown|mdown|mkd)$/i.test(rel)) {
+      if (!rel.endsWith(".md")) {
+        problems.push(`docs/${rel}: Markdown must use the exact lowercase ".md" extension (other spellings are published unchecked)`);
+      }
+      continue;
+    }
+    const hits = allow.filter((a) => a.re.test(rel));
+    hits.forEach((a) => (a.used = true));
+    if (hits.length === 0 && !referenced.has(rel)) {
+      problems.push(`unchecked file: "docs/${rel}" is not linked from a nav doc and not listed in ${ASSET_ALLOW_FILE}`);
+    }
+  }
+  for (const a of allow) {
+    if (!a.used) problems.push(`${ASSET_ALLOW_FILE}: stale allowlist entry matches no file: "${a.path}"`);
+  }
+  return problems;
 }
 
 export function checkSourceLinks(root, navPaths) {
@@ -586,11 +660,13 @@ function main() {
   }
   const { problems: navProblems, navPaths, excludedPaths } = checkNav(args.root);
   const linkProblems = checkSourceLinks(args.root, navPaths);
+  const assetProblems = checkAssets(args.root, navPaths);
   const htmlProblems = args.checkHtml ? checkBuiltHtml(args.checkHtml) : [];
 
   const all = [
     ...navProblems.map((p) => `[nav] ${p}`),
     ...linkProblems.map((p) => `[source-link] ${p}`),
+    ...assetProblems.map((p) => `[asset] ${p}`),
     ...htmlProblems.map((p) => `[html] ${p}`),
   ];
 
@@ -600,7 +676,7 @@ function main() {
     process.exit(1);
   }
 
-  const parts = [`${navPaths.length} nav docs`, `${excludedPaths.length} excluded`, "source links ok"];
+  const parts = [`${navPaths.length} nav docs`, `${excludedPaths.length} excluded`, "source links ok", "assets ok"];
   if (args.checkHtml) parts.push(`built HTML offline/link checks ok (${args.checkHtml})`);
   console.log(`docs site check passed: ${parts.join(", ")}`);
 }
