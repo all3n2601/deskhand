@@ -1,6 +1,6 @@
 //! Walking and acting on an accessibility tree, written against the `A11y` trait so it can be tested
 //! with an in-memory tree and run for real over D-Bus (`bus.rs`).
-use crate::input::{desktop_alias, desktop_id, entry_names, EntryInfo, Session};
+use crate::input::{desktop_alias, desktop_id, entry_names, session_refusal_detail, EntryInfo, Session};
 use crate::roles::{ax_role, has_state, STATE_ACTIVE, STATE_CHECKED, STATE_EDITABLE, STATE_MULTI_LINE, STATE_SHOWING};
 use deskhand_core::{
     child_id, clip_for_children, off_screen, parse_path, snippet, Action, Bounds, Check, ElementId, ErrorCode, Event, EventKind,
@@ -563,7 +563,9 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
     }
 
     /// Every key chord needs its app in front, as on Windows: the focused window gets what XTEST sends.
+    /// On Wayland (or with no display session) keys are unsupported anyway, so no foreground is needed.
     fn foreground(&self, app: &str, action: &Action) -> Foreground {
+        if self.a11y.session() != Session::X11 { return Foreground::NotNeeded; }
         match action {
             Action::Key(spec) if deskhand_core::parse_chord(spec).is_some_and(|c| !deskhand_core::is_system_chord(&c)) => match self.frontmost() {
                 Some(f) if f == app => Foreground::InFront,
@@ -572,6 +574,10 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
             },
             _ => Foreground::NotNeeded,
         }
+    }
+
+    fn unsupported_detail(&self, action: &Action) -> Option<String> {
+        session_refusal_detail(self.a11y.session(), action)
     }
 
     /// Every name a person sees for an app, so a deny written for any of them stops it: for a desktop entry its

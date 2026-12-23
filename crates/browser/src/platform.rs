@@ -337,6 +337,7 @@ impl<P: Platform> Platform for Composite<P> {
         let browser = self.browser.unavailable_detail(app);
         self.inner.unavailable_detail(app).or(browser)
     }
+    fn unsupported_detail(&self, action: &Action) -> Option<String> { self.inner.unsupported_detail(action) }
     fn empty_tree_cause(&self, app: &str) -> Option<deskhand_core::EmptyTreeCause> {
         if self.handles(app) { None } else { self.inner.empty_tree_cause(app) }
     }

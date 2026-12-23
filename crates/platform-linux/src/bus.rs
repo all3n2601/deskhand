@@ -560,8 +560,11 @@ impl A11y for LazyBus {
     fn diagnostics(&self) -> Vec<Check> {
         match Bus::connect() {
             Ok(b) => b.diagnostics(),
-            Err(e) => vec![Check::new("accessibility bus", false, e)
-                .with_fix("deskhand needs a desktop session with the AT-SPI bus: install `at-spi2-core`, run deskhand inside the graphical session (check `echo $DBUS_SESSION_BUS_ADDRESS` is set), or start it under `dbus-run-session`")],
+            Err(e) => vec![
+                Check::new("accessibility bus", false, e)
+                    .with_fix("deskhand needs a desktop session with the AT-SPI bus: install `at-spi2-core`, run deskhand inside the graphical session (check `echo $DBUS_SESSION_BUS_ADDRESS` is set), or start it under `dbus-run-session`"),
+                Check::new("synthetic input", true, input_note(Bus::session_from_env_vars(), has_tool("xdotool"))),
+            ],
         }
     }
 }

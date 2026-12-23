@@ -377,6 +377,9 @@ pub trait Platform {
     /// Why a call about `app` just failed `unavailable`, when the backend knows more than the code says (R6.6: a
     /// browser extension that stopped answering and is reconnecting). Default: nothing more to say.
     fn unavailable_detail(&self, _app: &str) -> Option<String> { None }
+    /// Why an action just failed `unsupported`, when the backend knows more than the code says (R5.4: a Linux
+    /// Wayland session refusing synthetic keys, pointer input or window activation). Default: nothing more to say.
+    fn unsupported_detail(&self, _action: &Action) -> Option<String> { None }
     /// Why a read of a running app came back empty or near-empty (R4.9). Asked only when a read
     /// already looks empty or near-empty; healthy reads never call it. Default: unknown (`None`).
     fn empty_tree_cause(&self, _app: &str) -> Option<EmptyTreeCause> { None }
