@@ -1,6 +1,8 @@
 //! Real binaries end to end, with a Rust stand-in for the browser extension:
 //!   fake extension <-native-messaging frames-> deskhand-browser-host <-socket-> deskhand daemon <- deskhand CLI
 use deskhand_browser::host::{read_frame, write_frame};
+use deskhand_core::{Action, Api, BrowserOp, Capability, ElementId, ErrorCode};
+use deskhand_rpc::Client;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -101,6 +103,7 @@ impl Stack {
                         json!({"id": id, "ok": {"before": before, "after": name.clone(), "verified": true}})
                     }
                     "click" | "watch" => json!({"id": id, "ok": {}}),
+                    "select" => json!({"id": id, "ok": {"tab": 5, "url": "https://x.test/", "title": "Sign up", "loading": false}}),
                     _ => json!({"id": id, "err": "unsupported"}),
                 };
                 if write_frame(&mut to_host, out.to_string().as_bytes()).is_err() { break; }
@@ -149,12 +152,27 @@ fn the_cli_reads_and_writes_a_web_page_through_the_whole_chain() {
     assert!(out.contains("[1] AXWebArea \"[blocked by site policy]\""), "{out}");
     assert!(!out.contains("Bank") && !out.contains("bank.example"), "{out}");
 
-    // append by role works on a web page exactly as on a desktop app, and is verified by read-back
-    let (ok, out, err) = s.cli(&["append", "Chrome", "--role", "AXTextField", "Ada"]);
-    assert!(ok, "{err}");
-    assert!(out.contains("verified") && out.contains("\"Ada\""), "{out}");
+    // a write to the tab the person is looking at is refused until the session has taken it over (audit B3): the CLI has no
+    // `browser_select_tab`, so it can read that page but not change it
+    let (ok, _, err) = s.cli(&["append", "Chrome", "--role", "AXTextField", "Ada"]);
+    assert!(!ok && err.contains("not_found"), "{err}");
     let (_, out, _) = s.cli(&["tree", "Chrome"]);
-    assert!(out.contains("= \"Ada\""), "{out}");
+    assert!(!out.contains("= \"Ada\""), "nothing was written: {out}");
+
+    // a session that takes the tab over writes to it exactly as it would to a desktop app, verified by read-back
+    let mut agent = Client::connect_named(&s.sock, "agent").unwrap();
+    agent.lease("Chrome", None).unwrap();
+    let tree = agent.tree("Chrome").unwrap();
+    assert!(tree.children[0].children.len() == 2);
+    assert_eq!(agent.act("Chrome", &Action::AppendText(ElementId("0.0".into()), "Ada".into())).unwrap_err(), ErrorCode::NotFound, "not its tab yet");
+    agent.capability(&Capability::Browser { app: "Chrome".into(), op: BrowserOp::SelectTab { tab: 5, show: false } }).unwrap();
+    agent.tree("Chrome").unwrap();
+    let o = agent.act("Chrome", &Action::AppendText(ElementId("0.0".into()), "Ada".into())).unwrap();
+    assert!(o.verified && o.after.as_deref() == Some("Ada"), "{o:?}");
+    assert_eq!(agent.tree("Chrome").unwrap().children[0].children[0].value.as_deref(), Some("Ada"));
+    // and the person's tab is that session's now: another session reads nothing of it
+    let (_, out, _) = s.cli(&["tree", "Chrome"]);
+    assert!(!out.contains("AXTextField"), "{out}");
 
     // the desktop backend is untouched, and every action is in the audit log
     let (ok, out, _) = s.cli(&["tree", "TextEdit"]);

@@ -63,7 +63,7 @@ impl BrowserPlatform {
         match action {
             Action::Click(ElementId(id)) => {
                 let (i, el) = split_id(id)?;
-                let tab = tab_for(&conn, &self.session(), i)?;
+                let tab = tab_for(&conn, &self.session(), i, Use::Write)?;
                 conn.call(json!({"cmd": "click", "tab": tab.tab, "el": el, "expect_url": tab.url}))?;
                 // a click's effect (navigation, a dialog, a toggle) is not generically readable back
                 Ok(Outcome::new(format!("clicked {id}; effect not read back"), false))
@@ -77,7 +77,7 @@ impl BrowserPlatform {
             Action::Pointer(_) | Action::Launch { .. } | Action::Activate | Action::Quit | Action::Menu { .. } | Action::Undo | Action::Window { .. } | Action::TypeSecret { .. } => Err(ErrorCode::Unsupported),
             Action::AppendText(ElementId(id), text) => {
                 let (i, el) = split_id(id)?;
-                let tab = tab_for(&conn, &self.session(), i)?;
+                let tab = tab_for(&conn, &self.session(), i, Use::Write)?;
                 let r = conn.call(json!({"cmd": "append", "tab": tab.tab, "el": el, "text": text, "expect_url": tab.url}))?;
                 let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
                 if r.get("verified").and_then(Value::as_bool) != Some(true) {
@@ -116,10 +116,25 @@ fn split_id(id: &str) -> Result<(usize, String), ErrorCode> {
     Ok((*tab, rest.iter().map(usize::to_string).collect::<Vec<_>>().join(".")))
 }
 
+/// What an action does to the tab it is aimed at: a read only looks, a write changes the page (a click, a fill, a key, a focus or
+/// a scroll). Writes need a tab this session has taken (see `adopted`); reads of the person's active tab stay open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use { Read, Write }
+
+/// A write aimed at a tab this session neither opened nor took over: refused, with the call that makes it the session's. That
+/// call, `browser_select_tab`, is the one `--ask-actions browser_select_tab` gates, so a write cannot reach a tab the person already
+/// had open without passing it (audit B3). Nothing is sent to the page.
+fn adopted(conn: &Conn, session: &str, tab: i64, use_: Use) -> Result<(), ErrorCode> {
+    if use_ == Use::Read || conn.owner_of(session, tab).is_some() { return Ok(()); }
+    crate::bridge::note_not_adopted(&conn.name, format!("tab {tab} is one the person had open and this session has not taken: changing a page needs the tab to be yours. Call browser_select_tab with tab {tab} (with show false it takes the tab without changing what the person sees; it may ask them first), read the page again, then retry. Reading it needs no such step"));
+    Err(ErrorCode::NotFound)
+}
+
 /// The tab an id refers to, re-checked right now: it must still exist, still be on the page the
 /// ids were read from, and that page must be allowed. (The extension checks the address again at
-/// the moment it acts, so the page we checked is the page that gets the action.)
-fn tab_for(conn: &Conn, session: &str, index: usize) -> Result<Tab, ErrorCode> {
+/// the moment it acts, so the page we checked is the page that gets the action.) A write also needs the tab to be
+/// one this session opened or took over.
+fn tab_for(conn: &Conn, session: &str, index: usize, use_: Use) -> Result<Tab, ErrorCode> {
     let known = conn.known_tabs().get(index).cloned().ok_or(ErrorCode::NotFound)?; // never read, or the list changed
     // wave2/browser: whatever way an id got here, a tab another session owns is not this session's to act on
     if conn.owned_by_other(session, known.tab) { return Err(ErrorCode::NotFound); }
@@ -130,6 +145,8 @@ fn tab_for(conn: &Conn, session: &str, index: usize) -> Result<Tab, ErrorCode> {
     if now.url != known.url {
         return Err(ErrorCode::NotFound); // navigated since the tree was read: those ids are gone
     }
+    // last, so that every refusal that would hold after a select (a forbidden site, a gone page) is the one given, not a hint to select
+    adopted(conn, session, known.tab, use_)?;
     Ok(known)
 }
 
@@ -170,6 +187,7 @@ impl Platform for BrowserPlatform {
     }
 
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
+        crate::bridge::forget_unavailable(); // a note left by an earlier call is not this call's: the stale-id note below defers to one made now
         let r = self.act_inner(app, action);
         // an id the page no longer has: say so (the code alone also means "no such tab"), and how far the page has moved
         if matches!(r, Err(ErrorCode::NotFound)) {
@@ -399,7 +417,7 @@ fn str_of(r: &Value, k: &str) -> String { r.get(k).and_then(Value::as_str).unwra
 fn set_value(conn: &Conn, session: &str, id: &str, text: &str) -> Result<Outcome, ErrorCode> {
     if text.chars().count() > MAX_FILL_CHARS { return Err(ErrorCode::InvalidInput); }
     let (i, el) = split_id(id)?;
-    let tab = tab_for(conn, session, i)?;
+    let tab = tab_for(conn, session, i, Use::Write)?;
     let r = conn.call(json!({"cmd": "set", "tab": tab.tab, "el": el, "value": text, "expect_url": tab.url}))?;
     // the page made the field a secret while it was written (a password flip): nothing it holds is shown, whatever came back
     if r.get("secret").and_then(Value::as_bool) == Some(true) || r.get("verified").and_then(Value::as_bool) != Some(true) {
@@ -410,8 +428,9 @@ fn set_value(conn: &Conn, session: &str, id: &str, text: &str) -> Result<Outcome
 }
 
 /// The tab keys and similar go to: the one the agent chose, else the one the person is looking at; its
-/// address read fresh and judged now. Returns the tab and the address that was judged.
-fn working_tab(conn: &Conn, session: &str) -> Result<Tab, ErrorCode> {
+/// address read fresh and judged now. Returns the tab and the address that was judged. A write (a key press) needs the
+/// tab to be one this session opened or took over: with none chosen the person's tab is only ever read.
+fn working_tab(conn: &Conn, session: &str, use_: Use) -> Result<Tab, ErrorCode> {
     let tabs = conn.fetch_tabs()?;
     let t = match conn.current_tab(session) {
         Some(c) => match tabs.iter().find(|t| t.tab == c) {
@@ -422,6 +441,7 @@ fn working_tab(conn: &Conn, session: &str) -> Result<Tab, ErrorCode> {
         None => tabs.iter().find(|t| t.active && !conn.owned_by_other(session, t.tab)).cloned().ok_or(ErrorCode::NotFound)?,
     };
     if !conn.sites().allows_url(&t.url) { return Err(ErrorCode::PolicyBlocked); }
+    adopted(conn, session, t.tab, use_)?;
     Ok(t)
 }
 
@@ -440,7 +460,7 @@ fn type_text(conn: &Conn, session: &str, text: &str) -> Result<Outcome, ErrorCod
     // never the person's own tab: with no tab the agent chose, whatever field the person has focused (a half-written
     // message) would take the text, and nothing here has judged that field. A key press has no such risk of leaving words.
     if conn.current_tab(session).is_none() { return Err(ErrorCode::NotFound); }
-    let tab = working_tab(conn, session)?;
+    let tab = working_tab(conn, session, Use::Read)?;
     let real = real_typing(conn, &tab, text)?;
     if real == Some(true) { return type_real(conn, &tab, text, "the field listens for keys itself"); }
     let r = conn.call(json!({"cmd": "type", "tab": tab.tab, "text": text, "expect_url": tab.url}))?;
@@ -594,7 +614,7 @@ fn real_outcome(total: usize, typed: usize, r: &Value, text: &str, why: &str) ->
 /// not performed. Say so rather than pretend.
 fn press_key(conn: &Conn, session: &str, spec: &str) -> Result<Outcome, ErrorCode> {
     let chord = parse_chord(spec).ok_or(ErrorCode::InvalidInput)?;
-    let tab = working_tab(conn, session)?;
+    let tab = working_tab(conn, session, Use::Write)?;
     if let Some(key) = trusted_name(&chord) {
         if let Some(out) = trusted_key(conn, &tab, key)? { return Ok(out); }
     }
@@ -781,7 +801,7 @@ fn trusted_key(conn: &Conn, tab: &Tab, key: RealKey) -> Result<Option<Outcome>, 
 fn perform(conn: &Conn, session: &str, id: &str, verb: &Verb) -> Result<Outcome, ErrorCode> {
     let cmd = match verb { Verb::Focus => "focus", Verb::ScrollToVisible => "scroll", _ => return Err(ErrorCode::Unsupported) };
     let (i, el) = split_id(id)?;
-    let tab = tab_for(conn, session, i)?;
+    let tab = tab_for(conn, session, i, Use::Write)?;
     let r = conn.call(json!({"cmd": cmd, "tab": tab.tab, "el": el, "expect_url": tab.url}))?;
     let verified = r.get("verified").and_then(Value::as_bool) == Some(true);
     Ok(Outcome::new(format!("{} {id}{}", verb.label(), if verified { "; verified" } else { "; effect not read back" }), verified))
@@ -789,7 +809,7 @@ fn perform(conn: &Conn, session: &str, id: &str, verb: &Verb) -> Result<Outcome,
 
 fn hover(conn: &Conn, session: &str, id: &str) -> Result<Outcome, ErrorCode> {
     let (i, el) = split_id(id)?;
-    let tab = tab_for(conn, session, i)?;
+    let tab = tab_for(conn, session, i, Use::Write)?;
     conn.call(json!({"cmd": "hover", "tab": tab.tab, "el": el, "expect_url": tab.url}))?;
     Ok(Outcome::new(format!("sent pointer and mouse move events over {id} (synthetic, isTrusted false: scripted hover handlers run, the CSS :hover state does not change); effect not read back"), false))
 }
@@ -927,7 +947,7 @@ const MAX_WAIT_SLICE_MS: u32 = 3000;
 /// (even a count) is never handed on. The answer travels as JSON in `CapResult::Text` (a `SelectorState`).
 fn wait_selector(conn: &Conn, session: &str, selector: &str, wait_ms: u32) -> Result<CapResult, ErrorCode> {
     if selector.is_empty() || selector.chars().count() > MAX_SELECTOR { return Err(ErrorCode::InvalidInput); }
-    let t = working_tab(conn, session)?;
+    let t = working_tab(conn, session, Use::Read)?;
     let r = conn.call(json!({"cmd": "wait_selector", "tab": t.tab, "selector": selector, "wait_ms": wait_ms.min(MAX_WAIT_SLICE_MS), "expect_url": t.url}))?;
     let now = conn.fetch_tabs()?;
     if !now.iter().find(|x| x.tab == t.tab).is_some_and(|x| conn.sites().allows_url(&x.url)) { return Err(ErrorCode::PolicyBlocked); }
@@ -943,7 +963,7 @@ fn wait_selector(conn: &Conn, session: &str, selector: &str, wait_ms: u32) -> Re
 /// typed `DropdownState` as JSON text, so the engine charges it to the read budget like any page text.
 fn dropdown(conn: &Conn, session: &str, id: &str, wait_ms: u32, done: bool, pin: Option<&str>) -> Result<CapResult, ErrorCode> {
     let (i, el) = split_id(id)?;
-    let tab = tab_for(conn, session, i)?;
+    let tab = tab_for(conn, session, i, Use::Read)?;
     let mut msg = json!({"cmd": "dropdown", "tab": tab.tab, "el": el, "wait_ms": wait_ms.min(3000), "done": done, "expect_url": tab.url});
     if let Some(p) = pin { msg["pin"] = json!(p.chars().take(crate::dropdown::MAX_LABEL).collect::<String>()); }
     let r = conn.call(msg)?;
@@ -959,7 +979,7 @@ fn dropdown(conn: &Conn, session: &str, id: &str, wait_ms: u32, done: bool, pin:
 fn upload_file(conn: &Conn, session: &str, id: &str, paths: &[String]) -> Result<CapResult, ErrorCode> {
     let files = conn.uploads().check_all(paths).map_err(|r| r.code())?;
     let (i, el) = split_id(id)?;
-    let tab = tab_for(conn, session, i)?;
+    let tab = tab_for(conn, session, i, Use::Write)?;
     // the agent's own tab only: the ids of a tab the person is looking at are never a place to put a file
     if conn.current_tab(session) != Some(tab.tab) { return Err(ErrorCode::NotFound); }
     let want: Vec<(String, u64)> = files.iter().map(|f| Ok((f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), std::fs::metadata(f).map_err(|_| ErrorCode::InvalidInput)?.len()))).collect::<Result<_, ErrorCode>>()?;
@@ -1002,7 +1022,7 @@ fn request_credentials(conn: &Conn, session: &str, fields: &[CredentialField], r
         els.push(el);
         kinds.push(kind);
     }
-    let tab = tab_for(conn, session, tab_index.ok_or(ErrorCode::InvalidInput)?)?;
+    let tab = tab_for(conn, session, tab_index.ok_or(ErrorCode::InvalidInput)?, Use::Write)?;
     // the agent's own tab only: asking a person to sign in on the tab they are looking at is not for the agent to start
     if conn.current_tab(session) != Some(tab.tab) { return Err(ErrorCode::NotFound); }
     let seconds = timeout_s.unwrap_or(180).clamp(10, 600);
@@ -1069,7 +1089,7 @@ fn credentials_cancel(conn: &Conn, session: &str, ticket: &str) -> Result<CapRes
 /// The tab the debugger tools work on: one the agent chose (never the person's own tab by default), at an address the policy allows.
 fn chosen_tab(conn: &Conn, session: &str) -> Result<Tab, ErrorCode> {
     if conn.current_tab(session).is_none() { return Err(ErrorCode::NotFound); }
-    working_tab(conn, session)
+    working_tab(conn, session, Use::Read)
 }
 
 fn dialog_of(r: &Value) -> Option<DialogInfo> {
@@ -1139,7 +1159,7 @@ fn strip_url(u: &str) -> String {
 fn element_at(conn: &Conn, session: &str, x: i32, y: i32) -> Result<CapResult, ErrorCode> {
     let cur = conn.current_tab(session).ok_or(ErrorCode::NotFound)?;
     let index = conn.known_tabs().iter().position(|t| t.tab == cur).ok_or(ErrorCode::NotFound)?; // never read
-    let tab = tab_for(conn, session, index)?;
+    let tab = tab_for(conn, session, index, Use::Read)?;
     let r = conn.call(json!({"cmd": "at", "tab": tab.tab, "x": x, "y": y, "expect_url": tab.url}))?;
     let path = r.get("id").and_then(Value::as_str).filter(|p| !p.is_empty() && p.split('.').all(|n| n.parse::<usize>().is_ok())).ok_or(ErrorCode::Unavailable)?;
     let title = r.get("title").and_then(Value::as_str).filter(|t| !t.is_empty()).map(String::from);
@@ -1151,7 +1171,7 @@ fn element_at(conn: &Conn, session: &str, x: i32, y: i32) -> Result<CapResult, E
 /// now (as `read_tree` numbers them: the list is read again here, so a tab opened or closed since renumbers them), so
 /// they name what `set_value` and `press` act on. What comes back is the page's: see `forms`.
 fn form_snapshot(conn: &Conn, session: &str) -> Result<CapResult, ErrorCode> {
-    let t = working_tab(conn, session)?;
+    let t = working_tab(conn, session, Use::Read)?;
     let tabs = conn.tabs()?;
     conn.prune(&tabs);
     let index = tabs.iter().position(|x| x.tab == t.tab).ok_or(ErrorCode::NotFound)?;
@@ -1171,7 +1191,7 @@ fn form_snapshot(conn: &Conn, session: &str) -> Result<CapResult, ErrorCode> {
 /// and no title: by its reason and, if it holds a CAPTCHA or bot-wall, the kind of challenge, one of a fixed list and never the
 /// page's words).
 fn frames(conn: &Conn, session: &str) -> Result<CapResult, ErrorCode> {
-    let t = working_tab(conn, session)?;
+    let t = working_tab(conn, session, Use::Read)?;
     let tabs = conn.tabs()?;
     conn.prune(&tabs);
     let index = tabs.iter().position(|x| x.tab == t.tab).ok_or(ErrorCode::NotFound)?;
@@ -1191,7 +1211,7 @@ fn frames(conn: &Conn, session: &str) -> Result<CapResult, ErrorCode> {
 /// before, the extension re-checks it as it captures, and it is judged again after: a picture taken of a page
 /// that moved to a forbidden site meanwhile is thrown away.
 fn screenshot(conn: &Conn, session: &str, max_side: Option<u32>) -> Result<CapResult, ErrorCode> {
-    let t = working_tab(conn, session)?;
+    let t = working_tab(conn, session, Use::Read)?;
     if !t.is_showing() && conn.owner_of(session, t.tab) != Some(TabOwner::Created) { return Err(ErrorCode::ForegroundRequired); }
     let r = conn.call(json!({"cmd": "screenshot", "tab": t.tab, "expect_url": t.url, "max_side": max_side.unwrap_or(1568).clamp(64, 4096)}))?;
     let after = conn.fetch_tabs()?;
@@ -1215,7 +1235,7 @@ fn screenshot(conn: &Conn, session: &str, max_side: Option<u32>) -> Result<CapRe
 /// see are dropped, and a link to a site the policy forbids is listed without its address (as a forbidden tab is
 /// listed without one).
 fn read_text(conn: &Conn, session: &str, offset: usize, max_chars: Option<usize>, query: Option<&str>, links: bool) -> Result<CapResult, ErrorCode> {
-    let t = working_tab(conn, session)?;
+    let t = working_tab(conn, session, Use::Read)?;
     let r = conn.call(json!({"cmd": "text", "tab": t.tab, "links": links, "expect_url": t.url}))?;
     let url = str_of(&r, "url");
     if !conn.sites().allows_url(&url) { return Err(ErrorCode::PolicyBlocked); }
