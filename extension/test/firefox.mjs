@@ -141,8 +141,10 @@ const MANIFEST = "dev.deskhand.engine.json";
 const installEnv = { ...plan.env };
 const first = plan.manifestDirs[0];
 const firstFile = join(first, MANIFEST);
+let usedExisting = false; // --i-know-real-home found a manifest already there: its host is not this test's copy
 if (plan.real) {
   if (existsSync(firstFile)) {
+    usedExisting = true;
     say(`${REAL_HOME_FLAG}: using the existing ${firstFile} (left in place)`);
   } else {
     assertWritable(plan, first, real);
@@ -282,6 +284,17 @@ const idIn = (text, pattern) => {
 };
 // a field's id in browser_form_snapshot's list (`eN kind "Label" ...`)
 const fieldId = (list, label) => list.split("\n").find((l) => l.includes(`"${label}"`))?.trim().split(" ")[0];
+
+// The host the browser started must be this test's own copy: that proves the browser read the manifest this test wrote. (A browser
+// that ignored the throwaway HOME and found an older manifest in the real home would start another host and could still connect.)
+const hostPids = () => spawnSync("pgrep", ["-f", hostBin], { encoding: "utf8" }).stdout.split("\n").filter(Boolean).map(Number).filter((p) => p !== daemon?.pid);
+await check("the browser started this test's own native host (it read the manifest this test wrote)", async () => {
+  if (usedExisting) return `skipped: ${REAL_HOME_FLAG} with an existing manifest, whose host is not this test's copy`;
+  const t = await until(async () => hostPids().length > 0, 5000);
+  assert(t !== null, `no process runs ${hostBin}: the browser started another host, so it did not read the manifest in ${plan.manifestDirs[0]}` +
+    (os === "darwin" && !plan.real ? ` (on macOS it may read the real ~/Library/Application Support/Mozilla/NativeMessagingHosts; see ${REAL_HOME_FLAG})` : ""));
+  return plan.manifestDirs[0];
+});
 
 // =====================================================================================================================
 // 1. tabs
@@ -596,7 +609,6 @@ await check("browser_close_tab closes a tab the agent opened", async () => {
 });
 
 // 15. health check (R6.6): a link that goes quiet, and an event page that is suspended while the daemon is away
-const hostPids = () => spawnSync("pgrep", ["-f", hostBin], { encoding: "utf8" }).stdout.split("\n").filter(Boolean).map(Number).filter((p) => p !== daemon?.pid);
 await check("a link that goes quiet: calls fail at once saying it is reconnecting, then the watchdog reconnects", async () => {
   const ok0 = await until(async () => doctor().includes("answers pings"), 20_000);
   assert(ok0 !== null, "doctor never said it answers pings: " + doctor());

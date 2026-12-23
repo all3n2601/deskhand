@@ -61,6 +61,7 @@ No permission was added for the picture. The manifest already has `tabs` and `<a
 
 What it checks (`browser_*` tools unless noted):
 
+- the browser started this test's own copy of the native host (proof it read the manifest this test wrote, not an older one in the real home);
 - tabs: open on an allowed page, `browser_tabs` marks it as yours, close it, the tabs a session opened close when it ends;
 - read: `read_tree` without a password's value or hidden elements; `browser_read` text, a `query` (text search) and `include_links` (a forbidden site's address hidden);
 - `browser_form_snapshot` (secret values withheld, the file input marked), `browser_fill` of a text field, a checkbox and a contenteditable, a password refused, `browser_select_option` on a native select, `press` running the page's handler;
