@@ -57,6 +57,11 @@ pub trait StepSink: Send {
     fn closed(&mut self, sid: &str);
 }
 
+/// What a lease is held on: the app, not one process of it. `TextEdit#101` and `TextEdit#202` are instances of `TextEdit`, and
+/// a lease on any of them, or on the bare name, is a lease on all, so a session that holds `TextEdit` cannot be bypassed by a
+/// second session naming one instance (and two sessions cannot split the instances of one app between them).
+fn lease_key(app: &str) -> &str { crate::split_instance(app).0 }
+
 /// The daemon's shared state: one engine, plus sessions, leases and the audit log.
 ///
 /// Leases are per app today (the Api has no window ids yet); window-level locks
@@ -281,8 +286,8 @@ impl<P: Platform> Hub<P> {
 
     fn drop_if_expired(&mut self, app: &str) {
         let now = self.clock.now_ms();
-        if self.leases.get(app).is_some_and(|l| l.expires_ms <= now) {
-            if let Some(l) = self.leases.remove(app) { if l.owner != PERSON { self.engine.platform.lease_ended(app, &l.owner); } } // wave2/browser
+        if self.leases.get(lease_key(app)).is_some_and(|l| l.expires_ms <= now) {
+            if let Some(l) = self.leases.remove(lease_key(app)) { if l.owner != PERSON { self.engine.platform.lease_ended(lease_key(app), &l.owner); } } // wave2/browser
         }
         self.expire_window_leases(app); // R7.6
     }
@@ -391,7 +396,7 @@ impl<P: Platform> Hub<P> {
         self.check_session_policy(sid, app)?;
         let ttl = ttl_ms.unwrap_or(DEFAULT_LEASE_MS).clamp(MIN_LEASE_MS, MAX_LEASE_MS);
         self.drop_if_expired(app);
-        if let Some(l) = self.leases.get(app) {
+        if let Some(l) = self.leases.get(lease_key(app)) {
             if l.owner != sid {
                 let d = format!("{} holds the lease on {}", self.holder_of(&l.owner), crate::shown(app));
                 self.engine.set_detail(d);
@@ -401,7 +406,7 @@ impl<P: Platform> Hub<P> {
         self.window_conflict_for_app(sid, app)?; // R7.6: another session's window is a lease on part of the app
         self.fold_window_leases(sid, app); // the whole app covers what this session held of its windows
         let expires_ms = self.clock.now_ms() + ttl;
-        self.leases.insert(app.to_string(), Lease { owner: sid.to_string(), expires_ms, ttl_ms: ttl });
+        self.leases.insert(lease_key(app).to_string(), Lease { owner: sid.to_string(), expires_ms, ttl_ms: ttl });
         Ok(ttl)
     }
 
@@ -414,8 +419,8 @@ impl<P: Platform> Hub<P> {
     fn release_inner(&mut self, sid: &str, app: &str) -> Result<(), ErrorCode> {
         self.session(sid)?;
         self.drop_if_expired(app);
-        match self.leases.get(app) {
-            Some(l) if l.owner == sid => { self.leases.remove(app); self.engine.platform.lease_ended(app, sid); Ok(()) } // wave2/browser
+        match self.leases.get(lease_key(app)) {
+            Some(l) if l.owner == sid => { self.leases.remove(lease_key(app)); self.engine.platform.lease_ended(lease_key(app), sid); Ok(()) } // wave2/browser
             _ => Err(ErrorCode::NoLease),
         }
     }
@@ -448,7 +453,7 @@ impl<P: Platform> Hub<P> {
     /// Who holds the lease on `app` right now, if anyone (for status and tests).
     pub fn lease_holder(&mut self, app: &str) -> Option<String> {
         self.drop_if_expired(app);
-        self.leases.get(app).map(|l| l.owner.clone())
+        self.leases.get(lease_key(app)).map(|l| l.owner.clone())
     }
 
     pub fn tree(&mut self, sid: &str, app: &str) -> Result<Node, ErrorCode> { self.tree_view(sid, app, true) }
@@ -749,7 +754,7 @@ impl<P: Platform> Hub<P> {
             let now = self.clock.now_ms();
             // activity renews: for as long as was asked if that is longer than the default, else the default; only the holder's own lease
             // (another session may have taken the app while this action was in the platform)
-            if let Some(l) = self.leases.get_mut(app).filter(|l| l.owner == sid) { l.expires_ms = now + l.ttl_ms.max(DEFAULT_LEASE_MS); }
+            if let Some(l) = self.leases.get_mut(lease_key(app)).filter(|l| l.owner == sid) { l.expires_ms = now + l.ttl_ms.max(DEFAULT_LEASE_MS); }
             self.renew_window_leases(sid, app); // R7.6
         }
         let detail = match &r {
@@ -774,8 +779,8 @@ impl<P: Platform> Hub<P> {
         self.drop_if_expired(app);
         let r = if self.check_session_policy(sid, app).is_err() {
             Ok(Plan::refused(app, action, ErrorCode::PolicyBlocked, "this session's policy does not allow this app; it was not read"))
-        } else if self.leases.get(app).is_some_and(|l| l.owner != sid) {
-            let by = self.leases.get(app).map(|l| self.holder_of(&l.owner)).unwrap_or_default();
+        } else if self.leases.get(lease_key(app)).is_some_and(|l| l.owner != sid) {
+            let by = self.leases.get(lease_key(app)).map(|l| self.holder_of(&l.owner)).unwrap_or_default();
             Ok(Plan::refused(app, action, ErrorCode::Locked, format!("{by} holds this app")))
         } else if let Some(why) = self.plan_conflict(sid, app, action) {
             Ok(Plan::refused(app, action, ErrorCode::Locked, why)) // R7.6: another holder has the window the action lands in
@@ -912,7 +917,7 @@ impl<P: Platform> Hub<P> {
         if browser_write {
             let app = req.app().unwrap_or_default().to_string();
             self.drop_if_expired(&app);
-            if self.leases.get(&app).is_none_or(|l| l.owner != sid) {
+            if self.leases.get(lease_key(&app)).is_none_or(|l| l.owner != sid) {
                 self.log(sid, "capability", Some(&app), Some(req.describe()), ErrorCode::NoLease.as_str());
                 return Err(ErrorCode::NoLease);
             }
@@ -950,7 +955,7 @@ impl<P: Platform> Hub<P> {
     /// wave2/browser: keep the list of tabs this session must let go of, and renew its lease (activity does).
     fn note_browser_tabs(&mut self, sid: &str, req: &crate::Capability, answer: Option<&crate::CapResult>) {
         let crate::Capability::Browser { app, op } = req else { return };
-        if let Some(l) = self.leases.get_mut(app) {
+        if let Some(l) = self.leases.get_mut(lease_key(app)) {
             l.expires_ms = self.clock.now_ms() + l.ttl_ms.max(DEFAULT_LEASE_MS);
         }
         let mine = self.browser_tabs.entry(sid.to_string()).or_default();

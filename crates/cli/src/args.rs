@@ -35,6 +35,34 @@ pub enum TriggerCmd {
     Resume(String),
 }
 
+/// `leaderboard add <results.json>` / `leaderboard render`: the eval history and the page made from it (R7.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaderboardCmd {
+    Add(String),
+    Render,
+}
+
+/// The options of `eval` (model agent, real apps, results files) and `leaderboard` (R7.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EvalOpts {
+    /// `eval --llm`: run the model agent over the fake desktop suite (needs ANTHROPIC_API_KEY).
+    pub llm: bool,
+    pub model: Option<String>,
+    pub base_url: Option<String>,
+    pub max_turns: Option<u32>,
+    /// `eval --tasks a,b`: only these task ids.
+    pub tasks: Vec<String>,
+    /// `eval --out-dir`: write `results.json` and `results.md` here.
+    pub out_dir: Option<String>,
+    /// `eval --real-apps --daemon`: the real-app suite, through a daemon, with a model.
+    pub real_apps: bool,
+    pub allow_foreground: bool,
+    /// `leaderboard`: the history file (default `docs/leaderboard-history.jsonl`).
+    pub history: Option<String>,
+    pub commit: Option<String>,
+    pub run_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Daemon,
@@ -42,6 +70,8 @@ pub enum Command {
     /// `top [--once] [--interval SECONDS] [--daemon | --socket <path>]`: live view of daemon metrics (R7.8).
     Top,
     Eval,
+    /// `leaderboard add|render` (R7.4).
+    Leaderboard(LeaderboardCmd),
     Mcp,
     /// `plugin list` / `plugin call <plugin> <tool> [json]`
     Plugin { call: Option<(String, String, String)> },
@@ -138,6 +168,8 @@ pub struct Cli {
     pub trigger_dir: Option<String>,
     /// `eval`: write each run's trace into this directory.
     pub traces: Option<String>,
+    /// `eval` and `leaderboard` options (R7.4).
+    pub evalopts: EvalOpts,
     /// `daemon`: also accept browser extensions on the bridge socket.
     pub browser_bridge: bool,
     /// `browser install|uninstall`: chrome, chromium, firefox or zen.
@@ -335,7 +367,11 @@ USAGE:
   deskhand trigger list | validate <file> | run <name> [--dry-run] | resume <name>   [--trigger-dir <dir>] [--recipe-dir <dir>]... [--json]
   deskhand scheduler (--daemon | --socket <path>) [--for SECONDS] [--schedule-dir <dir>] [--trigger-dir <dir>] [--recipe-dir <dir>]...
   deskhand record --app <name> --out <file> [--duration SECS] [--name <name>] [--daemon | --socket <path>]
-  deskhand eval [--json] [--traces <dir>]
+  deskhand eval [--json] [--traces <dir>] [--out-dir <dir>] [--commit <sha>] [--run-id <id>]
+  deskhand eval --llm [--model <id>] [--base-url <url>] [--max-turns N] [--tasks a,b] [--out-dir <dir>]   (model agent; key from ANTHROPIC_API_KEY)
+  deskhand eval --real-apps (--daemon | --socket <path>) [--allow-foreground] [--tasks a,b] [--out-dir <dir>]   (a real desktop; never in CI)
+  deskhand leaderboard add <results.json> [--history <file>]
+  deskhand leaderboard render [--history <file>] [--out <file.md>] [--html <file.html>]
   deskhand replay <trace.jsonl> [--live] [--allow-coordinates] [--dry-run] [--verify] [--no-stop-on-diverge] [--speed N] [--json] [--html out.html]
                   [--allow a,b] [--deny a,b] [--risky deny] [--max-actions-per-minute N] [--taint-guard enforce]
                   [--secrets-file path] [--secret-bind name=App1,App2] [--fake | --daemon | --socket <path>]
@@ -458,6 +494,18 @@ OPTIONS:
                    browser manifest names (`browser install`) and the one next to the daemon may connect; a host installed with
                    `browser install --dir` (which no browser reads) needs this
   --traces <dir>   eval: save every run's trace here
+  --out-dir <dir>  eval: write results.json and results.md (one record per agent: pass rate, steps, tokens, latency per task)
+  --llm            eval: run a model through the Anthropic Messages API over the fake desktop suite. The key is read from the
+                   ANTHROPIC_API_KEY environment variable and nowhere else; it costs money, and nothing runs without it
+  --model <id>     eval --llm / --real-apps: the model (default claude-opus-5-5)
+  --base-url <u>   eval --llm / --real-apps: the API address (default https://api.anthropic.com; https only, or http to this machine)
+  --max-turns N    eval --llm / --real-apps: API calls per task (default 25)
+  --tasks a,b      eval --llm / --real-apps: only these task ids
+  --real-apps      eval: the real-app suite (TextEdit, Calculator) through a daemon, with a model. A person runs it on their own
+                   machine; it refuses in CI. Only tasks that work in the background run unless --allow-foreground
+  --allow-foreground  eval --real-apps: also run the tasks that need the app in front (start the daemon with --foreground ask|allow)
+  --history <f>    leaderboard: the history file, one run a line (default docs/leaderboard-history.jsonl)
+  --commit <sha>, --run-id <id>   eval: recorded in the results (the run id defaults to its UTC time)
   --self-heal      act on the element the agent meant even if the UI moved since it read it (refuses when unsure).
                    On by default for `mcp` and `daemon`; `--no-self-heal` turns it off
   --restore-focus  after an action pulls another app to the front, bring the previous one back (only if you have not
@@ -520,6 +568,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut schedule_dir: Option<String> = None;
     let mut trigger_dir: Option<String> = None;
     let mut traces = None;
+    let mut evalopts = EvalOpts::default();
     let mut browser_bridge = false;
     let mut browser = None;
     let mut extension_ids: Vec<String> = vec![];
@@ -695,6 +744,17 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--host-dir" => host_dir = Some(it.next().ok_or("--host-dir needs a value")?.clone()),
             "--dir" => dir = Some(it.next().ok_or("--dir needs a value")?.clone()),
             "--traces" => traces = Some(it.next().ok_or("--traces needs a value")?.clone()),
+            "--llm" => evalopts.llm = true,
+            "--model" => evalopts.model = Some(it.next().ok_or("--model needs a model id")?.clone()),
+            "--base-url" => evalopts.base_url = Some(it.next().ok_or("--base-url needs a URL")?.clone()),
+            "--max-turns" => evalopts.max_turns = Some(it.next().ok_or("--max-turns needs a number")?.parse().map_err(|_| "--max-turns needs a number")?),
+            "--tasks" => evalopts.tasks = list(it.next().ok_or("--tasks needs a comma-separated list of task ids")?),
+            "--out-dir" => evalopts.out_dir = Some(it.next().ok_or("--out-dir needs a directory")?.clone()),
+            "--real-apps" => evalopts.real_apps = true,
+            "--allow-foreground" => evalopts.allow_foreground = true,
+            "--history" => evalopts.history = Some(it.next().ok_or("--history needs a file")?.clone()),
+            "--commit" => evalopts.commit = Some(it.next().ok_or("--commit needs a value")?.clone()),
+            "--run-id" => evalopts.run_id = Some(it.next().ok_or("--run-id needs a value")?.clone()),
             "--audit" => audit = Some(it.next().ok_or("--audit needs a value")?.clone()),
             "--audit-max-bytes" => audit_max_bytes = Some(it.next().ok_or("--audit-max-bytes needs a value")?.parse().map_err(|_| "--audit-max-bytes needs a number of bytes (0 turns rotation off)")?),
             "--record" => record = Some(it.next().ok_or("--record needs a directory")?.clone()),
@@ -771,7 +831,12 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             _ => return Err("usage: deskhand browser install|uninstall --browser chrome|chromium|firefox|zen".into()),
         },
         Some("mcp") => { need(1, "deskhand mcp [--daemon | --socket <path>]")?; Command::Mcp }
-        Some("eval") => { need(1, "deskhand eval [--json] [--traces <dir>]")?; Command::Eval }
+        Some("eval") => { need(1, "deskhand eval [--json] [--traces <dir>] [--out-dir <dir>] [--llm [--model id] [--base-url url] [--max-turns N] [--tasks a,b]] [--real-apps --daemon [--allow-foreground]]")?; Command::Eval }
+        Some("leaderboard") => match pos.get(1).map(String::as_str) {
+            Some("add") if pos.len() == 3 => Command::Leaderboard(LeaderboardCmd::Add(pos[2].clone())),
+            Some("render") if pos.len() == 2 => Command::Leaderboard(LeaderboardCmd::Render),
+            _ => return Err("usage: deskhand leaderboard add <results.json> [--history <file>] | deskhand leaderboard render [--history <file>] [--out <file.md>] [--html <file.html>]".into()),
+        },
         Some("replay") => { need(2, "deskhand replay <trace.jsonl> [--dry-run] [--verify] [--no-stop-on-diverge] [--speed N] [--json] [--html out.html]")?; Command::Replay { file: pos[1].clone() } }
         Some("view") => { need(2, "deskhand view <trace.jsonl|audit.jsonl> [--out file.html]")?; Command::View { file: pos[1].clone() } }
         Some("audit") => { need(1, "deskhand audit [--audit <path>] [--follow | --verify | --shadow]")?; Command::Audit }
@@ -876,8 +941,11 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if for_secs.is_some() && command == Command::Scheduler && for_secs == Some(0) {
         return Err("--for needs at least 1 second".into());
     }
-    if (speed.is_some() || html.is_some() || !stop_on_diverge || live || allow_coordinates) && !replays {
-        return Err("--speed, --html, --live, --allow-coordinates and --no-stop-on-diverge only apply to `replay`".into());
+    let renders = matches!(command, Command::Leaderboard(LeaderboardCmd::Render));
+    if html.is_some() && renders && !(speed.is_some() || !stop_on_diverge || live || allow_coordinates) {
+        // `leaderboard render --html`: the page, not a replay
+    } else if (speed.is_some() || html.is_some() || !stop_on_diverge || live || allow_coordinates) && !replays {
+        return Err("--speed, --html, --live, --allow-coordinates and --no-stop-on-diverge only apply to `replay` (and --html to `leaderboard render`)".into());
     }
     // ---- end r7.2 replay ----
     if (audit_max_bytes.is_some() || audit_keep.is_some()) && command != Command::Daemon {
@@ -909,8 +977,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if duration_secs.is_some() && !is_record {
         return Err("--duration only applies to `record`".into());
     }
-    if (out.is_some() || include_text) && !matches!(command, Command::View { .. }) && !(out.is_some() && !include_text && (from_trace || is_record)) {
-        return Err("--out and --include-text only apply to `view`".into());
+    if (out.is_some() || include_text) && !matches!(command, Command::View { .. }) && !(out.is_some() && !include_text && (from_trace || is_record || renders)) {
+        return Err("--out and --include-text only apply to `view` (and --out to `leaderboard render`)".into());
     }
     if clipboard != deskhand_core::ClipboardMode::Off && !command.acts() {
         return Err("--clipboard only applies to `mcp`, `daemon` and `recipe run`".into());
@@ -1055,7 +1123,26 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if fake && command == Command::Top {
         return Err("`top` connects to a running daemon: pass `--fake` to `deskhand daemon`, not to `top`".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, duration_secs, schedule_dir, trigger_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, bridge_hosts, host_dir, allow_sites, deny_sites, upload_dirs, allow_all_sites, allow_private_network, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, no_indicator, clipboard, risky, budgets, foreground: foreground.unwrap_or_default(), full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates, once, interval_secs, otel_endpoint, otel_insecure_remote, otel_interval_secs };
+    let eval_like = matches!(command, Command::Eval);
+    if (evalopts.llm || evalopts.model.is_some() || evalopts.base_url.is_some() || evalopts.max_turns.is_some() || !evalopts.tasks.is_empty() || evalopts.out_dir.is_some() || evalopts.real_apps || evalopts.allow_foreground || evalopts.commit.is_some() || evalopts.run_id.is_some()) && !eval_like {
+        return Err("--llm, --model, --base-url, --max-turns, --tasks, --out-dir, --real-apps, --allow-foreground, --commit and --run-id only apply to `eval`".into());
+    }
+    if evalopts.history.is_some() && !matches!(command, Command::Leaderboard(_)) {
+        return Err("--history only applies to `leaderboard`".into());
+    }
+    if (evalopts.model.is_some() || evalopts.base_url.is_some() || evalopts.max_turns.is_some()) && !(evalopts.llm || evalopts.real_apps) {
+        return Err("--model, --base-url and --max-turns configure the model agent: add --llm (fake desktop suite) or --real-apps".into());
+    }
+    if evalopts.allow_foreground && !evalopts.real_apps {
+        return Err("--allow-foreground only applies to `eval --real-apps`".into());
+    }
+    if !(evalopts.tasks.is_empty() || evalopts.llm || evalopts.real_apps) {
+        return Err("--tasks picks tasks for the model agent: add --llm or --real-apps".into());
+    }
+    if evalopts.real_apps && evalopts.llm {
+        return Err("--real-apps and --llm are two suites: run them one at a time".into());
+    }
+    let cli = Cli { command, evalopts, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, duration_secs, schedule_dir, trigger_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, bridge_hosts, host_dir, allow_sites, deny_sites, upload_dirs, allow_all_sites, allow_private_network, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, no_indicator, clipboard, risky, budgets, foreground: foreground.unwrap_or_default(), full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates, once, interval_secs, otel_endpoint, otel_insecure_remote, otel_interval_secs };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty() || !cli.ask.is_empty() || cli.policy_file.is_some() || cli.approval_ttl_ms.is_some()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny/--ask/--policy-file to `deskhand daemon`".into());
     }
@@ -1700,6 +1787,23 @@ mod tests {
         assert!(p("tree X --shadow-risky deny").is_err());
         assert!(p("mcp --daemon --taint-guard enforce").unwrap_err().contains("daemon owns"), "the daemon's setting is the daemon's");
         assert!(p("mcp --daemon --shadow-risky deny").is_err());
+    }
+
+    #[test]
+    fn the_eval_v2_flags_parse_and_only_where_they_mean_something() {
+        let c = p("eval --llm --model claude-sonnet-5-5 --base-url http://127.0.0.1:9 --max-turns 7 --tasks a@normal,b@shifted --out-dir out --commit abc --run-id r1").unwrap();
+        let e = &c.evalopts;
+        assert!(e.llm && !e.real_apps);
+        assert_eq!((e.model.as_deref(), e.base_url.as_deref(), e.max_turns, e.out_dir.as_deref(), e.commit.as_deref(), e.run_id.as_deref()), (Some("claude-sonnet-5-5"), Some("http://127.0.0.1:9"), Some(7), Some("out"), Some("abc"), Some("r1")));
+        assert_eq!(e.tasks, ["a@normal", "b@shifted"]);
+        let c = p("eval --real-apps --daemon --allow-foreground").unwrap();
+        assert!(c.evalopts.real_apps && c.evalopts.allow_foreground && c.remote());
+        assert_eq!(p("leaderboard add r.json --history h.jsonl").unwrap().command, Command::Leaderboard(LeaderboardCmd::Add("r.json".into())));
+        let r = p("leaderboard render --out page.md --html page.html").unwrap();
+        assert_eq!((r.command.clone(), r.out.as_deref(), r.html.as_deref()), (Command::Leaderboard(LeaderboardCmd::Render), Some("page.md"), Some("page.html")));
+        for bad in ["eval --model x", "eval --base-url http://127.0.0.1", "eval --max-turns 3", "eval --tasks a", "eval --allow-foreground", "eval --llm --real-apps", "eval --history h", "tree X --llm", "mcp --real-apps", "leaderboard", "leaderboard add", "leaderboard render extra", "leaderboard add a b", "eval --max-turns x", "replay t.jsonl --out x", "eval --html x"] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

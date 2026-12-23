@@ -197,11 +197,13 @@ impl<P: Platform> Hub<P> {
 
     /// Whether `sid` holds a lease of either scope on `app` (so an unlocked probe may be made for it).
     pub(super) fn holds_any(&self, sid: &str, app: &str) -> bool {
+        let app = lease_key(app);
         self.leases.get(app).is_some_and(|l| l.owner == sid) || self.window_leases.of(app).iter().any(|l| l.owner == sid)
     }
 
     /// Let go of what has lapsed on `app`. Called wherever the app's lease was dropped if it lapsed.
     pub(super) fn expire_window_leases(&mut self, app: &str) {
+        let app = lease_key(app);
         let now = self.clock.now_ms();
         let gone: Vec<WindowLease> = {
             let v = self.window_leases.of_mut(app);
@@ -215,6 +217,7 @@ impl<P: Platform> Hub<P> {
 
     /// The platform is told a session's leases on the app ended only when it holds nothing there any more.
     fn window_lease_ended(&mut self, app: &str, owner: &str) {
+        let app = lease_key(app);
         if owner != PERSON && !self.holds_any(owner, app) { self.engine.platform.lease_ended(app, owner); }
     }
 
@@ -229,6 +232,7 @@ impl<P: Platform> Hub<P> {
 
     /// Re-point the app's window leases at the windows as they are now, letting go (and writing down) those that cannot be kept.
     fn reconcile_app(&mut self, app: &str, fresh: &[WindowInfo]) {
+        let app = lease_key(app);
         let dropped = reconcile(self.window_leases.of_mut(app), fresh);
         self.window_leases.tidy(app);
         for (l, why) in dropped {
@@ -239,18 +243,19 @@ impl<P: Platform> Hub<P> {
     }
 
     /// A foreign window lease on `app` that conflicts with the session taking the whole app, if any.
-    fn foreign_window_holder(&self, sid: &str, app: &str) -> Option<&WindowLease> { self.window_leases.of(app).iter().find(|l| l.owner != sid) }
+    fn foreign_window_holder(&self, sid: &str, app: &str) -> Option<&WindowLease> { let app = lease_key(app); self.window_leases.of(app).iter().find(|l| l.owner != sid) }
 
     /// The check `act_decide` makes in place of "does this session hold the app's lease". With no window lease on the app it is
     /// exactly that (no platform call). Otherwise the windows are read once and the action is judged by where it lands.
     /// A refusal says in the detail who holds what the action needs.
     pub(super) fn authorize(&mut self, sid: &str, app: &str, action: &Action) -> Result<(), ErrorCode> {
+        let full = app; let app = lease_key(app);
         let app_owner = self.leases.get(app).map(|l| l.owner.clone());
         if !self.window_leases.any(app) {
             return if app_owner.as_deref() == Some(sid) { Ok(()) } else { Err(self.refuse_no_lease(app, app_owner.as_deref(), None)) };
         }
         // some window of the app is leased: where the action lands decides
-        let fresh = self.windows_now(Some(sid), app).map_err(|e| if e == ErrorCode::Unsupported { ErrorCode::NoLease } else { e })?;
+        let fresh = self.windows_now(Some(sid), full).map_err(|e| if e == ErrorCode::Unsupported { ErrorCode::NoLease } else { e })?;
         self.reconcile_app(app, &fresh);
         match target_of(action, &fresh) {
             Target::App => {
@@ -298,6 +303,7 @@ impl<P: Platform> Hub<P> {
 
     /// `no_lease`, with the holder in the detail when another session or the person has the app.
     fn refuse_no_lease(&mut self, app: &str, app_owner: Option<&str>, why: Option<&str>) -> ErrorCode {
+        let app = lease_key(app);
         let d = match app_owner {
             Some(o) => format!("{} holds the lease on {}{}", self.holder_of(o), crate::shown(app), why.map(|w| format!(" ({w})")).unwrap_or_default()),
             None => match why { Some(w) => w.to_string(), None => return ErrorCode::NoLease },
@@ -308,14 +314,16 @@ impl<P: Platform> Hub<P> {
 
     /// An action by `sid` on `app` succeeded: its window leases there are renewed, for as long as was asked if longer than the default.
     pub(super) fn renew_window_leases(&mut self, sid: &str, app: &str) {
+        let app = lease_key(app);
         let now = self.clock.now_ms();
         for l in self.window_leases.of_mut(app).iter_mut().filter(|l| l.owner == sid) { l.expires_ms = now + l.ttl_ms.max(DEFAULT_LEASE_MS); }
     }
 
     /// What `plan` says when another holder has what the action needs: `Some(why)` is a refused plan (`locked`).
     pub(super) fn plan_conflict(&mut self, sid: &str, app: &str, action: &Action) -> Option<String> {
+        let full = app; let app = lease_key(app);
         if !self.window_leases.any(app) { return None; }
-        let fresh = self.windows_now(Some(sid), app).ok()?;
+        let fresh = self.windows_now(Some(sid), full).ok()?;
         self.reconcile_app(app, &fresh);
         match target_of(action, &fresh) {
             Target::App => self.foreign_window_holder(sid, app).map(|l| format!("{} is held by {}", window_text(&l.window.id, &l.window.title), self.holder_of(&l.owner))),
@@ -330,8 +338,9 @@ impl<P: Platform> Hub<P> {
 
     /// What the session's own lease request needs checked when it takes the whole app: nobody else may hold a window of it.
     pub(super) fn window_conflict_for_app(&mut self, sid: &str, app: &str) -> Result<(), ErrorCode> {
+        let full = app; let app = lease_key(app);
         if !self.window_leases.any(app) { return Ok(()); }
-        if let Ok(fresh) = self.windows_now(Some(sid), app) { self.reconcile_app(app, &fresh); }
+        if let Ok(fresh) = self.windows_now(Some(sid), full) { self.reconcile_app(app, &fresh); }
         if let Some(l) = self.foreign_window_holder(sid, app) {
             let d = format!("{} is held by {}: the app cannot be leased while a window of it is", window_text(&l.window.id, &l.window.title), self.holder_of(&l.owner));
             self.engine.set_detail(d);
@@ -341,7 +350,7 @@ impl<P: Platform> Hub<P> {
     }
 
     /// The session takes the app, so what it held of its windows is folded into that.
-    pub(super) fn fold_window_leases(&mut self, sid: &str, app: &str) { self.window_leases.of_mut(app).retain(|l| l.owner != sid); self.window_leases.tidy(app); }
+    pub(super) fn fold_window_leases(&mut self, sid: &str, app: &str) { let app = lease_key(app); self.window_leases.of_mut(app).retain(|l| l.owner != sid); self.window_leases.tidy(app); }
 
     /// Take (or renew) a lease on `app`: on the whole app with `window` `None`, else on the one window `list_windows` gave that id.
     pub fn lease_scoped(&mut self, sid: &str, app: &str, window: Option<&str>, ttl_ms: Option<u64>) -> Result<Granted, ErrorCode> {
@@ -354,13 +363,14 @@ impl<P: Platform> Hub<P> {
     }
 
     fn lease_window_inner(&mut self, sid: &str, app: &str, window: &str, ttl_ms: Option<u64>) -> Result<Granted, ErrorCode> {
-        self.check_session_policy(sid, app)?;
+        let full = app; let app = lease_key(app);
+        self.check_session_policy(sid, full)?;
         let ttl = ttl_ms.unwrap_or(DEFAULT_LEASE_MS).clamp(MIN_LEASE_MS, MAX_LEASE_MS);
         self.drop_if_expired(app);
-        let fresh = self.windows_now(Some(sid), app)?;
+        let fresh = self.windows_now(Some(sid), full)?;
         self.reconcile_app(app, &fresh);
         self.engine.set_actor(sid);
-        let served = self.engine.served_window(app, window);
+        let served = self.engine.served_window(full, window);
         let at = crate::resolve_window(window, served.as_ref(), &fresh).map_err(|(code, why)| { self.engine.set_detail(why); code })?;
         let w = fresh[at.index].clone();
         let leased = LeasedWindow { id: w.id.clone(), title: w.title.clone() };
@@ -391,6 +401,7 @@ impl<P: Platform> Hub<P> {
 
     /// Let go of the lease on one window (or, with `None`, of the app: `release`).
     pub fn release_scoped(&mut self, sid: &str, app: &str, window: Option<&str>) -> Result<(), ErrorCode> {
+        let app = lease_key(app);
         let Some(window) = window else { return self.release(sid, app) };
         let r = self.release_window_inner(sid, app, window);
         self.log(sid, "lease.release", Some(app), Some(format!("window {}", crate::token(window))), code_of(&r));
@@ -398,14 +409,15 @@ impl<P: Platform> Hub<P> {
     }
 
     fn release_window_inner(&mut self, sid: &str, app: &str, window: &str) -> Result<(), ErrorCode> {
+        let full = app; let app = lease_key(app);
         self.session(sid)?;
         self.drop_if_expired(app);
         if self.window_leases.any(app) {
-            if let Ok(fresh) = self.windows_now(Some(sid), app) { self.reconcile_app(app, &fresh); }
+            if let Ok(fresh) = self.windows_now(Some(sid), full) { self.reconcile_app(app, &fresh); }
         }
         self.engine.set_actor(sid);
-        let served = self.engine.served_window(app, window);
-        let id = match self.windows_now(Some(sid), app).ok().and_then(|f| crate::resolve_window(window, served.as_ref(), &f).ok().map(|r| f[r.index].id.clone())) {
+        let served = self.engine.served_window(full, window);
+        let id = match self.windows_now(Some(sid), full).ok().and_then(|f| crate::resolve_window(window, served.as_ref(), &f).ok().map(|r| f[r.index].id.clone())) {
             Some(id) => id,
             None => window.to_string(), // the window may be gone already: what the session holds under that id can still be let go
         };
@@ -424,7 +436,7 @@ impl<P: Platform> Hub<P> {
     /// Every lease (of `app`, or of every app), as shown to whoever asks. Lapsed ones are gone first, and the windows read again where
     /// the platform can, so a window that closed is not listed as held.
     pub fn leases_list(&mut self, app: Option<&str>) -> Vec<LeaseView> {
-        let apps: Vec<String> = match app { Some(a) => vec![a.to_string()], None => { let mut v: Vec<String> = self.leases.keys().cloned().chain(self.window_leases.apps()).collect(); v.sort(); v.dedup(); v } };
+        let apps: Vec<String> = match app { Some(a) => vec![lease_key(a).to_string()], None => { let mut v: Vec<String> = self.leases.keys().cloned().chain(self.window_leases.apps()).collect(); v.sort(); v.dedup(); v } };
         let mut out = vec![];
         for a in apps {
             self.drop_if_expired(&a);
@@ -446,6 +458,7 @@ impl<P: Platform> Hub<P> {
     /// its place for `hold_ms` (default five minutes, at most an hour), so that no session can take it again the next instant.
     /// Returns what was dropped. The person's call: the RPC layer reaches it only from a connection that never had a session.
     pub fn take_back(&mut self, app: &str, window: Option<&str>, hold_ms: Option<u64>) -> Result<Vec<LeaseView>, ErrorCode> {
+        let app = lease_key(app);
         let hold = hold_ms.unwrap_or(DEFAULT_HOLD_MS).clamp(MIN_LEASE_MS, MAX_HOLD_MS);
         let r = self.take_back_inner(app, window, hold);
         let detail = Some(format!("{}hold {} s", window.map(|w| format!("window {} ", crate::token(w))).unwrap_or_default(), hold / 1000));
@@ -454,6 +467,7 @@ impl<P: Platform> Hub<P> {
     }
 
     fn take_back_inner(&mut self, app: &str, window: Option<&str>, hold: u64) -> Result<Vec<LeaseView>, ErrorCode> {
+        let full = app; let app = lease_key(app);
         self.drop_if_expired(app);
         let now = self.clock.now_ms();
         let mut dropped = vec![];
@@ -468,7 +482,7 @@ impl<P: Platform> Hub<P> {
                 self.leases.insert(app.to_string(), Lease { owner: PERSON.to_string(), expires_ms: now + hold, ttl_ms: hold });
             }
             Some(window) => {
-                let fresh = self.windows_now(None, app)?;
+                let fresh = self.windows_now(None, full)?;
                 self.reconcile_app(app, &fresh);
                 let at = crate::resolve_window(window, None, &fresh).map_err(|(code, why)| { self.engine.set_detail(why); code })?;
                 let w = fresh[at.index].clone();
@@ -485,12 +499,14 @@ impl<P: Platform> Hub<P> {
 
     /// The person lets go of what `take_back` held: the app's hold and every hold on its windows, or the one window's.
     pub fn give_back(&mut self, app: &str, window: Option<&str>) -> Result<(), ErrorCode> {
+        let app = lease_key(app);
         let r = self.give_back_inner(app, window);
         self.log(PERSON, "lease.give_back", Some(app), window.map(|w| format!("window {}", crate::token(w))), code_of(&r));
         r
     }
 
     fn give_back_inner(&mut self, app: &str, window: Option<&str>) -> Result<(), ErrorCode> {
+        let full = app; let app = lease_key(app);
         self.drop_if_expired(app);
         match window {
             None => {
@@ -504,7 +520,7 @@ impl<P: Platform> Hub<P> {
                 if found { Ok(()) } else { Err(ErrorCode::NotFound) }
             }
             Some(window) => {
-                let fresh = self.windows_now(None, app)?;
+                let fresh = self.windows_now(None, full)?;
                 self.reconcile_app(app, &fresh);
                 let id = crate::resolve_window(window, None, &fresh).map(|r| fresh[r.index].id.clone()).unwrap_or_else(|_| window.to_string());
                 let held = self.window_leases.of_mut(app);

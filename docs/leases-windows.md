@@ -53,7 +53,7 @@ The CLI is `deskhand leases list | take-back <app> [<window>] [--for <secs>] | g
 
 The lease code does not use the user-active detection, and this change does not make it. `user_active` stays where it is: the input layer holds a synthetic key or click back while the person is using the keyboard or mouse, whoever holds the lease. Taking a window back is the deliberate act; "the person started typing" remains the input layer's.
 
-## Wire (additive: 0.12.0 to 0.13.0)
+## Wire (additive: 0.13.0 to 0.14.0)
 
 - `lease.acquire` and `lease.release` take an optional `window` (the id). The `lease.acquire` answer gains `scope` (`app` or `window`) and, for a window, `window` `{id, title}`.
 - New methods `lease.list` (session or bare connection), `lease.take_back` and `lease.give_back` (bare connection only; refused and logged on a connection that has or had a session).

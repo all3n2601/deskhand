@@ -447,9 +447,10 @@ fn main() -> ExitCode {
         return ExitCode::from(evalcmd::run_replay(&cli));
     }
 
-    if cli.command == Command::Eval || matches!(cli.command, Command::View { .. }) {
+    if cli.command == Command::Eval || matches!(cli.command, Command::View { .. } | Command::Leaderboard(_)) {
         let r = match &cli.command {
             Command::Eval => evalcmd::run_eval(&cli),
+            Command::Leaderboard(op) => evalcmd::run_leaderboard(&cli, op),
             Command::View { .. } => viewcmd::run_view(&cli),
             _ => unreachable!(),
         };
