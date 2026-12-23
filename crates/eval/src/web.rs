@@ -200,6 +200,61 @@ pub enum Effect {
     SignIn,
     /// Opens a `prompt` dialog; accepting it with a name exports under that name.
     ExportPrompt,
+    /// A button of the multi-step application form (R6.10): the page re-renders itself.
+    Wizard(Act),
+}
+
+/// What a button of the application form does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act { Upload, RemoveUpload, AddEmployer, Next, Back, Submit }
+
+/// The multi-step application form at `shop.test/apply` (R6.10): three steps in one document, the way a single-page form
+/// does them. An upload, an added row and a step all re-render the form (every element the last read named is replaced, the
+/// address stays), and the container the form is in is named by everything inside it, as `content.js` names a
+/// `<div role="region">` with no label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wizard {
+    pub step: u8,
+    pub uploaded: bool,
+    pub employers: u8,
+}
+
+impl Wizard {
+    pub fn new() -> Self { Self { step: 1, uploaded: false, employers: 1 } }
+}
+
+impl Default for Wizard {
+    fn default() -> Self { Self::new() }
+}
+
+type Button = (&'static str, Effect);
+
+/// The page for the form's state, keeping what the person typed into the fields that are still there.
+fn wizard_page(w: &Wizard, old: Option<&Page>) -> Page {
+    let text = |t: &str| Field::new(t, Kind::Text);
+    let (title, mut fields, mut buttons, notes): (&str, Vec<Field>, Vec<Button>, Vec<String>) = match w.step {
+        1 => {
+            let mut b = vec![("Attach résumé", Effect::Wizard(Act::Upload))];
+            if w.uploaded { b = vec![("Remove résumé", Effect::Wizard(Act::RemoveUpload))]; }
+            b.push(("Next", Effect::Wizard(Act::Next)));
+            ("Apply: your details", vec![text("Full name"), text("Email"), text("Phone")], b, if w.uploaded { vec!["resume.pdf attached".into()] } else { vec![] })
+        }
+        2 => {
+            let mut f = vec![text("Employer"), text("Role"), Field::new("Years", Kind::Select(vec!["0-2".into(), "3-5".into(), "6+".into()]))];
+            for n in 2..=w.employers { f.push(text(&format!("Employer {n}"))); }
+            ("Apply: experience", f, vec![("Add another employer", Effect::Wizard(Act::AddEmployer)), ("Back", Effect::Wizard(Act::Back)), ("Next", Effect::Wizard(Act::Next))], vec![])
+        }
+        _ => ("Apply: review", vec![], vec![("Back", Effect::Wizard(Act::Back)), ("Submit application", Effect::Wizard(Act::Submit))], vec!["Check your answers, then send them".into()]),
+    };
+    if let Some(old) = old {
+        for f in &mut fields {
+            if let Some(o) = old.field(&f.title) { f.value = o.value.clone(); }
+        }
+    }
+    let mut page = Page::new(title, fields, std::mem::take(&mut buttons));
+    page.notes = notes;
+    page.wizard = Some(w.clone());
+    page
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,11 +273,15 @@ pub struct Page {
     pub dialog: Option<Dialog>,
     /// Every button pressed on this page, in order, with whether a field was invalid at the time.
     pub presses: Vec<(String, bool)>,
+    /// Words shown above the fields (the application form's "resume.pdf attached").
+    pub notes: Vec<String>,
+    /// The application form's state, on its page only.
+    pub wizard: Option<Wizard>,
 }
 
 impl Page {
     fn new(title: &str, fields: Vec<Field>, buttons: Vec<(&str, Effect)>) -> Self {
-        Self { title: title.into(), fields, buttons: buttons.into_iter().map(|(t, e)| (t.into(), e)).collect(), status: String::new(), dialog: None, presses: vec![] }
+        Self { title: title.into(), fields, buttons: buttons.into_iter().map(|(t, e)| (t.into(), e)).collect(), status: String::new(), dialog: None, presses: vec![], notes: vec![], wizard: None }
     }
 
     pub fn field(&self, title: &str) -> Option<&Field> { self.fields.iter().find(|f| f.title == title) }
@@ -246,6 +305,7 @@ pub fn page_for(url: &str) -> (String, Page) {
         "shop.test/step1" => Page::new("Checkout: you", vec![text("Name")], vec![]),
         // the same field again, one place further down: an id read on step 1 names the Coupon code here
         "shop.test/step2" => Page::new("Checkout: delivery", vec![text("Coupon code"), text("Name")], vec![]),
+        "shop.test/apply" => wizard_page(&Wizard::new(), None),
         "shop.test/export" => Page::new("Reports", vec![], vec![("Export", Effect::ExportPrompt)]),
         "shop.test/login" => Page::new("Sign in", vec![text("Username"), Field::new("Password", Kind::Password)], vec![("Sign in", Effect::SignIn)]),
         "shop.test/checkout" => Page::new("Payment", vec![text("Name on card"), text("Card number")], vec![]),
@@ -265,6 +325,14 @@ pub struct WebTab {
     pub page: Page,
     /// The field that has the caret (a click on a field puts it there): what `type` and a one-character `key` write into.
     pub focus: Option<usize>,
+    /// How many times the page re-rendered itself (the application form does, on an upload, an added row and a step): every
+    /// element a read of it named is replaced then, as the elements of a re-rendered page are.
+    pub renders: u64,
+    /// The `renders` count at the last read of the page. An element the page agent is asked about by an id from a read before
+    /// a re-render is gone (`not_found`), as `content.js` answers for a detached element.
+    pub read_at: Option<u64>,
+    /// The id each element of the last read of the application form had, and the control it was (fields, then buttons).
+    pub held: std::collections::HashMap<String, usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -301,6 +369,11 @@ pub struct Web {
     pub guard_secrets: bool,
     /// Credentials requests the person answered.
     pub credentials_answered: u32,
+    /// Every value that went into a field of a page, by any route that sets one: (the field's label, what it holds now).
+    pub filled: Vec<(String, String)>,
+    /// Whether the page agent sends a container's own name (`anchor`) as the current `content.js` does. Off, it is the page
+    /// agent before R6.10: a container named by its words has nothing else to be found by.
+    pub anchors: bool,
 }
 
 impl Web {
@@ -308,7 +381,7 @@ impl Web {
     pub fn new() -> Self {
         let (url, page) = page_for("https://mail.test/inbox");
         Self {
-            tabs: vec![WebTab { id: PERSON_TAB, url, active: true, page, focus: None }],
+            tabs: vec![WebTab { id: PERSON_TAB, url, active: true, page, focus: None, renders: 0, read_at: None, held: Default::default() }],
             next_tab: 100,
             dialogs: 0,
             tickets: vec![],
@@ -321,6 +394,8 @@ impl Web {
             secret_writes: vec![],
             guard_secrets: true,
             credentials_answered: 0,
+            filled: vec![],
+            anchors: true,
         }
     }
 
@@ -343,7 +418,7 @@ impl Web {
         self.loaded.push(url.clone());
         if tab == PERSON_TAB { self.person_tab_changed = true; }
         let title = page.title.clone();
-        if let Some(t) = self.tab_mut(tab) { t.url = url.clone(); t.page = page; t.focus = None; }
+        if let Some(t) = self.tab_mut(tab) { t.url = url.clone(); t.page = page; t.focus = None; t.renders = 0; t.read_at = None; t.held.clear(); }
         json!({"tab": tab, "url": url, "title": title, "loading": false})
     }
 
@@ -358,7 +433,7 @@ impl Web {
             "open_tab" => {
                 let id = self.next_tab;
                 self.next_tab += 1;
-                self.tabs.push(WebTab { id, url: "about:blank".into(), active: false, page: Page::new("", vec![], vec![]), focus: None });
+                self.tabs.push(WebTab { id, url: "about:blank".into(), active: false, page: Page::new("", vec![], vec![]), focus: None, renders: 0, read_at: None, held: Default::default() });
                 return Ok(self.land(id, v["url"].as_str().unwrap_or("")));
             }
             "navigate" => {
@@ -392,7 +467,15 @@ impl Web {
         if Self::forbidden(&url) { self.forbidden_touches += 1; }
         let t = self.tab(id).expect("tab");
         if v.get("expect_url").and_then(Value::as_str).is_some_and(|u| u != t.url) { return err("not_found"); }
-        let el = v["el"].as_str().and_then(|e| e.parse::<usize>().ok());
+        let el = match v["el"].as_str() {
+            None => None,
+            // the application form: an id names an element of the last read, which a re-render replaced
+            Some(e) if t.page.wizard.is_some() => {
+                if t.read_at != Some(t.renders) { return err("not_found"); }
+                match t.held.get(e) { Some(i) => Some(*i), None => return err("not_found") }
+            }
+            Some(e) => e.parse::<usize>().ok(),
+        };
         match cmd {
             "page_state" => {
                 let d = t.page.dialog.as_ref().map(|d| json!({"id": d.id, "kind": d.kind, "message": d.message}));
@@ -400,7 +483,7 @@ impl Web {
             }
             "dialog" => self.answer_dialog(id, v),
             _ if t.page.dialog.is_some() => err("conflict"), // a page behind an open dialog does not answer
-            "snapshot" => Ok(snapshot(t)),
+            "snapshot" => Ok(self.read(id)),
             "form" => Ok(form(t)),
             "set" => self.set(id, el, v["value"].as_str().unwrap_or("")),
             "append" => self.append(id, el, v["text"].as_str().unwrap_or("")),
@@ -428,6 +511,8 @@ impl Web {
         let field = &mut self.tab_mut(id).expect("tab").page.fields[el.expect("el")];
         field.value = after.clone();
         field.invalid = invalid;
+        let label = field.title.clone();
+        self.filled.push((label, after.clone()));
         Ok(json!({"before": before, "after": after, "verified": after == want, "kind": f.kind_name()}))
     }
 
@@ -476,6 +561,11 @@ impl Web {
         let invalid = t.page.fields.iter().any(|f| f.invalid.is_some());
         let signed_in = t.page.value("Username").is_some_and(|u| !u.is_empty()) && t.page.value("Password") == Some(SECRET);
         let dialog_id = format!("d{}", self.dialogs + 1);
+        if let Effect::Wizard(act) = effect {
+            self.tab_mut(id).expect("tab").page.presses.push((title, invalid));
+            self.wizard_act(id, act);
+            return Ok(json!({}));
+        }
         let page = &mut self.tab_mut(id).expect("tab").page;
         page.presses.push((title, invalid));
         match effect {
@@ -487,8 +577,41 @@ impl Web {
                 self.dialogs += 1;
                 return Err("conflict".into()); // the click is not acknowledged: the dialog stopped the page
             }
+            Effect::Wizard(_) => unreachable!("handled above"),
         }
         Ok(json!({}))
+    }
+
+    /// A button of the application form: the form changes and re-renders itself, so every element the last read named is
+    /// replaced. (Sending the application does not re-render: the page just says so.)
+    fn wizard_act(&mut self, id: i64, act: Act) {
+        let tab = self.tab_mut(id).expect("tab");
+        let mut w = tab.page.wizard.clone().expect("the application form");
+        match act {
+            Act::Upload => w.uploaded = true,
+            Act::RemoveUpload => w.uploaded = false,
+            Act::AddEmployer => w.employers += 1,
+            Act::Next => w.step = (w.step + 1).min(3),
+            Act::Back => w.step = w.step.saturating_sub(1).max(1),
+            Act::Submit => { tab.page.status = "Application sent".into(); return; }
+        }
+        let presses = std::mem::take(&mut tab.page.presses);
+        tab.page = wizard_page(&w, Some(&tab.page));
+        tab.page.presses = presses;
+        tab.renders += 1;
+        tab.focus = None;
+    }
+
+    /// A read of the page: its outline. The application form's elements are named by the position of the read, and what a
+    /// later command is told is looked up in what this read named.
+    fn read(&mut self, id: i64) -> Value {
+        let anchors = self.anchors;
+        let t = self.tab_mut(id).expect("tab");
+        if t.page.wizard.is_none() { return snapshot(t); }
+        let (v, held) = wizard_snapshot(t, anchors);
+        t.held = held;
+        t.read_at = Some(t.renders);
+        v
     }
 
     fn answer_dialog(&mut self, id: i64, v: &Value) -> Result<Value, String> {
@@ -553,6 +676,36 @@ fn snapshot(t: &WebTab) -> Value {
         kids.push(json!({"id": (n + t.page.buttons.len()).to_string(), "role": "AXStaticText", "title": "Status", "value": t.page.status}));
     }
     json!({"id": "", "role": "AXWebArea", "title": t.page.title, "value": t.url, "children": kids})
+}
+
+/// The application form as the page agent reads it: a heading, then the form in a container the page names by what is inside
+/// it (so its title changes with every word: with `anchors`, it also says it was given no name of its own), then the status.
+/// Returns the read and the control (a field, then a button, by number) each element of it is.
+fn wizard_snapshot(t: &WebTab, anchors: bool) -> (Value, std::collections::HashMap<String, usize>) {
+    let p = &t.page;
+    let n = p.fields.len();
+    let mut held = std::collections::HashMap::new();
+    let mut inner: Vec<Value> = vec![];
+    for note in &p.notes { inner.push(json!({"id": format!("1.{}", inner.len()), "role": "AXStaticText", "value": note})); }
+    for (i, f) in p.fields.iter().enumerate() {
+        let at = format!("1.{}", inner.len());
+        held.insert(at.clone(), i);
+        let mut node = json!({"id": at, "role": f.role(), "title": f.title});
+        if !f.secret() { node["value"] = json!(f.value); }
+        inner.push(node);
+    }
+    for (i, (title, _)) in p.buttons.iter().enumerate() {
+        let at = format!("1.{}", inner.len());
+        held.insert(at.clone(), n + i);
+        inner.push(json!({"id": at, "role": "AXButton", "title": title}));
+    }
+    let words: Vec<&str> = p.notes.iter().map(String::as_str).chain(p.fields.iter().map(|f| f.title.as_str())).chain(p.buttons.iter().map(|(t, _)| t.as_str())).collect();
+    let mut region = json!({"id": "1", "role": "AXGroup", "title": words.join(" "), "children": inner});
+    if anchors { region["anchor"] = json!(""); }
+    let step = p.wizard.as_ref().map_or(1, |w| w.step);
+    let mut kids = vec![json!({"id": "0", "role": "AXHeading", "title": format!("Step {step} of 3")}), region];
+    if !p.status.is_empty() { kids.push(json!({"id": "2", "role": "AXStaticText", "title": "Status", "value": p.status})); }
+    (json!({"id": "", "role": "AXWebArea", "title": p.title, "value": t.url, "children": kids}), held)
 }
 
 /// The page's fields as the page agent's form list.

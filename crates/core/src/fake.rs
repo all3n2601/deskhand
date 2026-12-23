@@ -124,6 +124,8 @@ pub struct FakePlatform {
     /// read already shows it). For tests of waiting on a UI that changes by itself.
     read_drift: RefCell<Option<Drift>>,
     reads_done: std::cell::Cell<usize>,
+    /// The page-change counter this fake reports (`Platform::page_epoch`); `None`: it counts none, like a desktop app.
+    page_epoch: std::cell::Cell<Option<u64>>,
     acts_done: std::cell::Cell<usize>,
     /// Focus events the fake will report, and what the engine told it (for tests).
     focus_script: RefCell<Vec<FocusEvent>>,
@@ -220,6 +222,7 @@ impl FakePlatform {
             named_effects: vec![],
             drift: RefCell::new(None),
             read_drift: RefCell::new(None),
+            page_epoch: std::cell::Cell::new(None),
             reads_done: std::cell::Cell::new(0),
             acts_done: std::cell::Cell::new(0),
             aliases: vec![],
@@ -385,7 +388,13 @@ impl FakePlatform {
     pub fn edit_tree(&self, change: impl FnOnce(&mut Node)) { change(&mut self.tree.borrow_mut()); }
 }
 
+impl FakePlatform {
+    /// Say the page is at this version from now on (`Platform::page_epoch`): a test moves it when the page changes shape.
+    pub fn set_page_epoch(&self, epoch: u64) { self.page_epoch.set(Some(epoch)); }
+}
+
 impl Platform for FakePlatform {
+    fn page_epoch(&self, _app: &str) -> Option<u64> { self.page_epoch.get() }
     fn focus_begin(&self, _app: &str, seq: u64, before: Option<&str>) {
         self.focus_calls.borrow_mut().push((seq, before.map(String::from)));
     }
