@@ -654,7 +654,7 @@ fn both_private_daemons_command_lines_parse_and_see_only_the_scratch_apps() {
         let argv = daemon_argv(&s, label);
         let cli = crate::args::parse(&argv).unwrap_or_else(|e| panic!("{label}: {e}"));
         assert_eq!(cli.allow.as_deref(), Some(&["TextEdit".to_string(), "Finder".into(), "osascript".into()][..]), "{label}");
-        assert!(cli.socket.as_deref().unwrap().starts_with("/tmp/dh-selftest-x/") && cli.audit.as_deref().unwrap().starts_with("/tmp/dh-selftest-x/"));
+        assert!(std::path::Path::new(cli.socket.as_deref().unwrap()).starts_with(&s.dir) && std::path::Path::new(cli.audit.as_deref().unwrap()).starts_with(&s.dir));
         assert_eq!(cli.foreground == deskhand_core::ForegroundRule::default(), label == "main", "only the second daemon takes the front");
     }
     let main = crate::args::parse(&daemon_argv(&s, "main")).unwrap();
