@@ -152,9 +152,48 @@ Every session pays for `tools/list` in tokens, so it was cut by 31% with no tool
 
 How: the arguments every acting tool repeats (`return_state`, `state_mode`, `settle_ms`, `expect`, `dry_run`, `app`, `id`) are written once, in a few words, in `crates/mcp/src/schema.rs`, and explained once in the server instructions and in [tools.md](tools.md); each description keeps what a model needs to choose and call the tool, and every refusal and safety sentence. Honest accounting: the instructions are sent once per session and grew from 573 B to 1,951 B, so a session saves about 12.7 KB net, not 14.1 KB. Our `read_tree` of the fixed fixture in `size_guards.rs` is unchanged at 2,255 B in 58 lines (a `version N` line, and a `-- hint:` on the root line only for apps with a known quirk). Munim's and deskhand-mcp's figures are from the runs above and were not re-measured. The tool list is not like for like with theirs: tools differ.
 
+## Cached vs uncached tree reads on Linux and Windows (R5.3, R2.11): CI-hosted runner, 23 December 2026
+**CI-hosted runner, not a desktop**: GitHub's `ubuntu-latest` (Ubuntu 24.04, 4 vCPUs, Xvfb) and `windows-latest` (Windows Server 2022, 4 vCPUs). Shared, virtualised machines, so read the ratios, not the milliseconds. Desktop runs are in [manual-tests.md](manual-tests.md) (not run yet).
+
+Reproduce: `bench/cache_bench.py`, run by the `linux-atspi-toolkits` and `windows-uia` jobs (`ci/linux-atspi-toolkits.sh`, `ci/windows-uia-test.ps1`), which upload `cache-bench-*.json` / `.md` as the `cache-bench-linux` and `cache-bench-windows` artifacts. For each list size it starts the fixture with that many rows, keeps two warm `deskhand mcp` servers (one plain, one with `DESKHAND_NO_CACHE=1`), drops a warm-up read and times 5 shuffled `read_tree` reads on each. The tables give the median wall time of one `read_tree` call (worst in brackets) and `Metrics.platform_calls` for it. "Match" is the cached and uncached outputs compared byte for byte; every size of every toolkit matched.
+
+**Windows, WinForms `ListView` (`ci/windows/list_fixture.cs`), run 51440360212:**
+
+| Rows | Cached ms | Uncached ms | Speedup | Cached calls | Uncached calls |
+|---:|---:|---:|---:|---:|---:|
+| 100 | 141.8 (142.3) | 360.3 (366.2) | 2.54x | 32 | 633 |
+| 300 | 237.4 (241.8) | 637.9 (638.7) | 2.69x | 32 | 1,033 |
+| 1,000 | 570.2 (573.7) | 1,622.7 (1,671.4) | 2.85x | 32 | 2,433 |
+| 5,000 | 2,486.4 (2,514.5) | 7,261.5 (7,278.2) | 2.92x | 32 | 10,433 |
+
+The first cached read measured (run 51411479407) was 0.44x to 0.60x of uncached. A leaf's empty cached-children answer was taken for a failure, so every read paid for the `CacheRequest` and then for the per-node walk. With that fixed, one `Subtree` request was still only 1.68x at 100 rows and 0.91x at 5,000. The cost was the provider's work on each element it visited, about 0.4 to 0.5 ms each whatever properties were asked for. On the 1,000-row list (3,016 control-view elements, the `cache_request_variants` diagnostic) it took 1,630 ms with 9 properties, 1,086 ms with 2 properties and no element references, and 970 ms for the per-node walk, which never goes below an off-screen row. The read now asks one `BuildUpdatedCache` per on-screen element that can have children (one `Subtree` request for a small control such as a row or a button). Its calls follow what is on screen, 32 here, and not the length of the list. Gates (`ci/windows-uia-test.ps1`): cached at least 2.0x faster at every size, at most 40 calls, calls from 300 to 5,000 rows growing at most 1.2x.
+
+**Linux, four toolkits (`ci/linux/toolkits/`), list only (`TABLE_ROWS=0`):**
+
+| Toolkit | Rows | Cached ms | Uncached ms | Speedup | Cached calls | Uncached calls |
+|---|---:|---:|---:|---:|---:|---:|
+| GTK3 (run 51440360212) | 100 | 107.9 | 109.5 | 1.02x | 337 | 336 |
+| | 1,000 | 698.5 | 708.0 | 1.01x | 2,137 | 2,136 |
+| | 5,000 | 4,988.9 | 5,012.1 | 1.00x | 10,137 | 10,136 |
+| Qt 6 (run 51440360212) | 100 | 104.2 | 102.5 | 0.98x | 284 | 283 |
+| | 1,000 | 728.8 | 724.7 | 0.99x | 2,084 | 2,083 |
+| | 5,000 | 3,496.3 | 3,498.0 | 1.00x | 10,084 | 10,083 |
+| Electron 33 (run 51440360212) | 100 | 131.5 | 125.4 | 0.95x | 389 | 388 |
+| | 1,000 | 686.2 | 701.3 | 1.02x | 2,189 | 2,188 |
+| | 5,000 | 3,647.3 | 3,677.9 | 1.01x | 10,189 | 10,188 |
+| GTK4 (run 51444056957) | 100 | 48.3 | 128.1 | 2.65x | 139 | 456 |
+| | 1,000 | 437.7 | 876.2 | 2.00x | 1,039 | 3,156 |
+| | 5,000 | 4,252.9 | 4,094.0 | 0.96x | 5,039 | 15,156 |
+
+On Linux the cache is mostly not there to use. On the CI image GTK3 and Electron (both through atk-bridge) have no `org.a11y.atspi.Cache.GetItems`. Qt 6 answers with the legacy `a((so)(so)(so)a(so)assusau)` signature, which is refused. Only GTK4 answers, so only GTK4 is faster cached: its cache holds states and roles, so a row costs 1 call instead of 3. Everywhere else the cached read is the per-node read plus one failed call, which is what the "Cached calls" column shows. Calls therefore grow with rows on Linux: the state and role of every row decide what is showing, about 2 calls a row plus the rest of the window. The gate is a fixed per-row cost (2.1 a row, 1.1 on GTK4, plus 250), not a sub-linear ratio: it catches one more call a row creeping in. Two fixes came out of these runs:
+- GTK4's `GetRoleName` gives GTK's own names, so the per-node read showed its text fields as groups while the cache said text. The bus now reads the numeric role first, as libatspi does.
+- GTK4's one `GetItems` call for a 5,000-row list (5,026 items) takes 3 to 3.7 s on CI, and every bus call had a 3 s limit. In some runs it timed out, and the read then paid for the per-node walk as well (0.60x, runs 51440360212 and 51442273821). `GetItems` now has its own connection with a 10 s limit. Even when it answers, GTK4's cache only breaks even at 5,000 rows (0.96x): its answer grows faster than the list.
+
+GTK's own cost per object grows with the list for both paths (GTK3 1,000 to 5,000 rows: 7.1x cached, 7.2x uncached, for 5x the rows). So the wall-scaling gate compares the cached growth with the uncached growth on the same app.
+
 ## Not measured
 - The Munim engine named in PLAN.md. Only deskhand-mcp was run.
 - A real tokenizer; real LLM agent runs; the trace-suite success rates.
-- Any app other than Finder (reads) and TextEdit (writes); Windows and Linux (their timings are untested here; CI checks only that they still work); browsers.
+- Any app other than Finder (reads) and TextEdit (writes); Windows and Linux beyond the CI-hosted cached-read benchmark above (no desktop run); browsers.
 - p95 latency, concurrent sessions, and other kinds of UI change. The stale-id result is one scenario, run once per build.
 - Variation between runs: `engine --legacy-names` write bytes were 1,656 and 2,799 in two earlier runs (the TextEdit tree differed), so treat sizes as approximate.

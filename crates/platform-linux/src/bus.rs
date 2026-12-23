@@ -139,6 +139,8 @@ const CACHE_PATH: &str = "/org/a11y/atspi/cache";
 pub struct Bus {
     conn: Connection,
     address: String,
+    /// `Cache.GetItems` only, made on first use: the same bus with `CACHE_CALL_TIMEOUT`.
+    cache_conn: std::sync::OnceLock<Connection>,
 }
 
 /// The X side of the focus watch (R5.2): one connection to the display, made on first use, and the time this process last sent
@@ -289,6 +291,10 @@ fn take_unavailable_detail() -> Option<String> {
 /// How long one call to an application may take. zbus waits forever by default, so a hung app would
 /// block the caller (and everything queued behind it) indefinitely.
 const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long the one `Cache.GetItems` call of a read may take: it stands for thousands of per-node calls. GTK4 takes 3 to
+/// 3.7 s on CI for a 5,000-row list, so under `CALL_TIMEOUT` it timed out in some runs, after which the read paid
+/// for the per-node walk as well (0.60x of uncached, runs 51440360212 and 51442273821).
+const CACHE_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Bus {
     /// Find the accessibility bus through the session bus, as AT-SPI clients do, and connect to it.
@@ -302,7 +308,18 @@ impl Bus {
             .method_timeout(CALL_TIMEOUT)
             .build()
             .map_err(|e| format!("cannot connect to the accessibility bus: {e}"))?;
-        Ok(Self { conn, address })
+        Ok(Self { conn, address, cache_conn: std::sync::OnceLock::new() })
+    }
+
+    /// The connection `Cache.GetItems` is asked on; the ordinary one if a second cannot be made.
+    fn cache_conn(&self) -> &Connection {
+        if let Some(c) = self.cache_conn.get() {
+            return c;
+        }
+        match Builder::address(self.address.as_str()).and_then(|b| b.method_timeout(CACHE_CALL_TIMEOUT).build()) {
+            Ok(c) => self.cache_conn.get_or_init(|| c),
+            Err(_) => &self.conn,
+        }
     }
 
     /// The session this process runs in, from its environment (which is the session's: the daemon is started in it).
@@ -345,7 +362,7 @@ impl A11y for Bus {
         if cache_disabled() {
             return Err(ErrorCode::Unsupported);
         }
-        let proxy = CacheProxyBlocking::builder(&self.conn)
+        let proxy = CacheProxyBlocking::builder(self.cache_conn())
             .cache_properties(CacheProperties::No)
             .destination(root.0.clone())
             .map_err(unavailable)?
