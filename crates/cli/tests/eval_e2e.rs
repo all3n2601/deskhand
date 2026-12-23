@@ -113,3 +113,125 @@ fn replay_exits_3_for_files_it_cannot_read() {
     assert_eq!(bin().args(["replay"]).output().unwrap().status.code(), Some(3));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- R7.4: the model agent, the real-app suite, results files and the leaderboard ----
+use deskhand_eval::testkit::{text_turn, tool_turn, MockAnthropic};
+use serde_json::json;
+
+const KEY: &str = "sk-ant-test-0123456789abcdefghijklmnop";
+
+fn notes_turns() -> Vec<deskhand_eval::testkit::Canned> {
+    vec![
+        tool_turn(&[("toolu_1", "append_text", json!({"app": "Pages", "role": "TextArea", "title": "Body", "text": "Buy milk"}))], 1000, 50),
+        text_turn("DONE", 1100, 5),
+    ]
+}
+
+#[test]
+fn eval_llm_runs_a_model_over_the_suite_against_a_mock_and_writes_results() {
+    let mock = MockAnthropic::start(notes_turns());
+    let dir = tmp("llm-out");
+    let o = bin().args(["eval", "--llm", "--tasks", "notes-append@normal", "--base-url", &mock.url, "--model", "claude-test-1", "--commit", "abc1234", "--out-dir"]).arg(&dir)
+        .env("ANTHROPIC_API_KEY", KEY).output().unwrap();
+    let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(o.status.success(), "{err}");
+    // the key is in no output and in no file
+    assert!(!out.contains(KEY) && !err.contains(KEY));
+    let json = std::fs::read_to_string(dir.join("results.json")).unwrap();
+    let md = std::fs::read_to_string(dir.join("results.md")).unwrap();
+    assert!(!json.contains(KEY) && !md.contains(KEY));
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let run = &v["runs"][0];
+    assert_eq!((run["agent"].as_str(), run["model"].as_str(), run["suite"].as_str(), run["commit"].as_str()), (Some("llm"), Some("claude-test-1"), Some("fake-desktop"), Some("abc1234")));
+    let t = &run["tasks"][0];
+    assert_eq!((t["task"].as_str(), t["success"].as_bool(), t["steps"].as_u64(), t["input_tokens"].as_u64(), t["output_tokens"].as_u64()), (Some("notes-append@normal"), Some(true), Some(1), Some(2100), Some(55)));
+    assert!(md.contains("1/1") && md.contains("100%"), "{md}");
+    // the request carried the key, and went to the address it was given
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[0].headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("x-api-key") && v == KEY));
+    assert!(serde_json::from_str::<serde_json::Value>(&reqs[0].body).unwrap()["model"] == "claude-test-1");
+}
+
+#[test]
+fn eval_llm_without_a_key_says_where_the_key_comes_from_and_calls_nothing() {
+    let mock = MockAnthropic::start(notes_turns());
+    let o = bin().args(["eval", "--llm", "--tasks", "notes-append@normal", "--base-url", &mock.url]).env_remove("ANTHROPIC_API_KEY").output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("ANTHROPIC_API_KEY"));
+    assert!(mock.requests().is_empty());
+}
+
+#[test]
+fn eval_llm_with_a_rejected_key_fails_and_never_prints_it() {
+    let mock = MockAnthropic::start(vec![deskhand_eval::testkit::Canned::json(401, json!({"type": "error", "error": {"type": "authentication_error", "message": format!("invalid x-api-key {KEY}")}}))]);
+    let dir = tmp("llm-401");
+    let o = bin().args(["eval", "--llm", "--tasks", "notes-append@normal", "--base-url", &mock.url, "--out-dir"]).arg(&dir).env("ANTHROPIC_API_KEY", KEY).output().unwrap();
+    let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(!o.status.success(), "a run where no task got an answer is not a score");
+    assert!(err.contains("authentication_error"), "{err}");
+    assert!(!out.contains(KEY) && !err.contains(KEY));
+    assert!(!std::fs::read_to_string(dir.join("results.json")).unwrap().contains(KEY));
+}
+
+#[test]
+fn eval_llm_refuses_an_http_address_that_is_not_this_machine() {
+    let o = bin().args(["eval", "--llm", "--tasks", "notes-append@normal", "--base-url", "http://example.com"]).env("ANTHROPIC_API_KEY", KEY).output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("https"));
+}
+
+#[test]
+fn model_flags_need_a_model_suite_and_foreground_needs_real_apps() {
+    for line in [&["eval", "--model", "x"][..], &["eval", "--tasks", "a"], &["eval", "--allow-foreground"], &["eval", "--llm", "--real-apps"], &["tree", "App", "--llm"], &["leaderboard", "render", "--model", "x"], &["eval", "--history", "h"]] {
+        let o = bin().args(line).output().unwrap();
+        assert!(!o.status.success(), "{line:?} should be a usage error");
+    }
+}
+
+#[test]
+fn real_apps_is_refused_in_ci_without_a_daemon_and_for_foreground_tasks_without_the_flag() {
+    // in CI: refused before anything else, even with a daemon named
+    let o = bin().args(["eval", "--real-apps", "--daemon"]).env("CI", "true").env("ANTHROPIC_API_KEY", KEY).output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("never run in CI"), "{}", String::from_utf8_lossy(&o.stderr));
+    // through a daemon only
+    let o = bin().args(["eval", "--real-apps"]).env_remove("CI").env_remove("GITHUB_ACTIONS").env("ANTHROPIC_API_KEY", KEY).output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--daemon"), "{}", String::from_utf8_lossy(&o.stderr));
+    // a task that needs the front, without the flag: refused before any connection or key is used
+    let o = bin().args(["eval", "--real-apps", "--daemon", "--tasks", "textedit-shortcut-replace"]).env_remove("CI").env_remove("GITHUB_ACTIONS").env_remove("ANTHROPIC_API_KEY").output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--allow-foreground"), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn the_deterministic_eval_can_write_results_files_and_the_leaderboard_takes_them() {
+    let dir = tmp("det-out");
+    let o = bin().args(["eval", "--run-id", "run-one", "--commit", "abc1234", "--out-dir"]).arg(&dir).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let results = dir.join("results.json");
+    let history = dir.join("history.jsonl");
+    let md = dir.join("board.md");
+    let html = dir.join("board.html");
+    let add = |f: &std::path::Path| bin().args(["leaderboard", "add"]).arg(f).arg("--history").arg(&history).output().unwrap();
+    let a = add(&results);
+    assert!(a.status.success(), "{}", String::from_utf8_lossy(&a.stderr));
+    assert_eq!(std::fs::read_to_string(&history).unwrap().lines().count(), 2, "scripted and role");
+    // the same results twice: refused, history unchanged
+    let again = add(&results);
+    assert!(!again.status.success() && String::from_utf8_lossy(&again.stderr).contains("already"));
+    assert_eq!(std::fs::read_to_string(&history).unwrap().lines().count(), 2);
+    let r = bin().args(["leaderboard", "render", "--history"]).arg(&history).arg("--out").arg(&md).arg("--html").arg(&html).output().unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let page = std::fs::read_to_string(&md).unwrap();
+    assert!(page.contains("| role | fake-desktop") && page.contains("100%") && page.contains("| scripted"), "{page}");
+    assert!(std::fs::read_to_string(&html).unwrap().starts_with("<!DOCTYPE html>"));
+    // rendering again gives the same bytes
+    bin().args(["leaderboard", "render", "--history"]).arg(&history).arg("--out").arg(&md).output().unwrap();
+    assert_eq!(std::fs::read_to_string(&md).unwrap(), page);
+    // a file that is not a results file is refused
+    let junk = dir.join("junk.json");
+    std::fs::write(&junk, "{\"hello\": 1}").unwrap();
+    assert!(!add(&junk).status.success());
+}

@@ -6,6 +6,9 @@ No version has been tagged yet: every crate is still `0.0.1` and the wire protoc
 
 ## [Unreleased]
 
+### Eval harness v2 (23 December 2026)
+- `deskhand eval --llm` (a model through the Anthropic Messages API over the fake desktop suite; key only from `ANTHROPIC_API_KEY`, `--base-url` for a mock, `--model`), `eval --real-apps --daemon` (a real-app suite for TextEdit and Calculator: background tasks only unless `--allow-foreground`, refused in CI, not yet run on a real desktop), results as `results.json` and `results.md` (`--out-dir`), `deskhand leaderboard add|render` with a generated [docs/leaderboard.md](docs/leaderboard.md), and a manual-dispatch workflow `.github/workflows/eval.yml` that uploads the results as an artifact (it needs the repository secret `ANTHROPIC_API_KEY`). Tested against a loopback mock only: no model run has been made. See [docs/eval.md](docs/eval.md).
+
 ### One tool list (22 December 2026)
 `deskhand mcp` now offers **one** `tools/list`: 60 native tools (50,799 B; start to `initialize` 5.4 ms; measured on one MacBook, release build, 7 starts). The two migration modes are gone; the entries further down that say "under `--compat`" describe what was built along the way and are kept as history. Mapping from the old names: [docs/migrating-from-deskhand-mcp.md](docs/migrating-from-deskhand-mcp.md).
 
