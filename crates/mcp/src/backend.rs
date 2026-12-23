@@ -67,7 +67,7 @@ impl<P: Platform> Backend for Local<P> {
     fn refs(&mut self) -> &mut RefTable { &mut self.0.refs }
     fn watch(&mut self, app: &str, kinds: Option<Vec<EventKind>>, max: usize, window: Duration)
         -> Result<Vec<Event>, ErrorCode> {
-        self.0.check(app)?;
+        self.0.check_read(app)?; // the app policy and the `read` capability (R4.1)
         let (tx, rx) = channel();
         let sink: EventSink = Arc::new(move |e: Event| {
             if kinds.as_ref().is_none_or(|k| k.contains(&e.kind)) {

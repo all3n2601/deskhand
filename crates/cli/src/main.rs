@@ -1,5 +1,6 @@
 mod approvals;
 mod leasecmd;
+mod policycmd;
 mod args;
 #[cfg(target_os = "macos")]
 mod auth;
@@ -19,7 +20,7 @@ use args::{Cli, Command};
 use deskhand_core::{FakePlatform, Hub, Platform, SystemClock};
 use deskhand_browser::install::{self as binstall, Browser};
 use deskhand_browser::{bridge_path, token_path, BrowserBridge, BrowserPlatform, Composite};
-use deskhand_mcp::{serve_stdio, Local};
+use deskhand_mcp::{serve_stdio, serve_stdio_with, Local};
 use deskhand_plugins::{discover, Grants, Permission, PluginHost};
 use deskhand_rpc::{serve_with, Extension, Listener};
 #[cfg(target_os = "macos")]
@@ -113,7 +114,9 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
         }
         // the click dialog is `osascript`'s, the system sheet is drawn by the authentication processes: no session may read or press either
         let hidden: &[&str] = if cli.approver_auth { &prompt::AUTH_APPS } else { &prompt::PROMPT_APPS };
-        patched = Cli { deny: cli.deny.iter().cloned().chain(hidden.iter().map(|s| s.to_string())).collect(), ..cli.clone() };
+        let mut policy_flags = cli.policy_flags.clone();
+        policy_flags.deny.extend(hidden.iter().map(|s| s.to_string())); // a reload of the policy file keeps them denied (R4.1)
+        patched = Cli { deny: cli.deny.iter().cloned().chain(hidden.iter().map(|s| s.to_string())).collect(), policy_flags, ..cli.clone() };
         &patched
     } else { cli };
     // ---- end r4.2 approvals ----
@@ -224,6 +227,15 @@ fn finish<P: Platform + Send + 'static>(mut hub: Hub<P>, listener: Listener, sto
     }
     // ---- end r7.2 replay ----
     let hub = Arc::new(Mutex::new(hub));
+    // ---- R4.1 policy hot reload: the policy file is read again when its content changes, and swapped in whole
+    if let Some(path) = cli.policy_file.as_ref().filter(|_| !cli.no_policy_reload) {
+        let reloader = policy_reloader(cli, path)?;
+        let (h, s) = (Arc::clone(&hub), Arc::clone(&stop));
+        let every = policy_poll_interval();
+        std::thread::spawn(move || watch_policy(reloader, every, s, move |r| h.lock().unwrap_or_else(|p| p.into_inner()).apply_policy_reload(r)));
+        eprintln!("policy: {path} is watched for changes (every {} ms); an edit that is not valid blocks everything until it is fixed", every.as_millis());
+    }
+    // ---- end R4.1 ----
     // ---- B1: a peer the browser bridge turned away is written to the audit log, by the one thread that may
     if let Some(rx) = bridge_refusals {
         let h = Arc::clone(&hub);
@@ -272,6 +284,40 @@ fn finish<P: Platform + Send + 'static>(mut hub: Hub<P>, listener: Listener, sto
     // ---- end r7.8 observability ----
     serve_with(listener, hub, stop, ext).map_err(|e| format!("daemon stopped: {e}"))
 }
+
+// ---- R4.1 policy hot reload ----
+/// The reloader for the daemon's or in-process mcp's policy file, seeded with the content read at startup (so the first poll only
+/// reports a change made since then). The flags it merges with are the command line's, before the file.
+fn policy_reloader(cli: &Cli, path: &str) -> Result<deskhand_core::PolicyReloader, String> {
+    let (r, _) = deskhand_core::PolicyReloader::start(path, cli.policy_flags.clone())?;
+    // the file may have changed between the parse at startup and now: say so on the first poll rather than miss it
+    Ok(if cli.policy_hash.as_deref() == Some(r.hash()) { r } else { r.seeded_with(cli.policy_hash.clone().unwrap_or_default()) })
+}
+
+/// How often the daemon looks at its policy file: `DESKHAND_POLICY_POLL_MS` (50 ms to 60 s), 500 ms by default.
+fn policy_poll_interval() -> std::time::Duration {
+    let ms = std::env::var("DESKHAND_POLICY_POLL_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(500).clamp(50, 60_000);
+    std::time::Duration::from_millis(ms)
+}
+
+/// One line on stderr for a reload (the daemon also writes it to the audit log). A closed stderr must not stop anything.
+fn report_reload(r: &deskhand_core::Reload, withdrawn: usize) {
+    let more = if withdrawn > 0 { format!("; {withdrawn} waiting approval(s) withdrawn") } else { String::new() };
+    let line = if r.applied() { format!("policy: reloaded {}{more}\n", r.audit_detail()) } else { format!("error: policy: {}{more}\n", r.audit_detail()) };
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+}
+
+/// Poll the policy file until `stop`, handing each change to `apply` (which returns how many approvals it withdrew).
+fn watch_policy(mut r: deskhand_core::PolicyReloader, every: std::time::Duration, stop: Arc<AtomicBool>, apply: impl Fn(&deskhand_core::Reload) -> usize) {
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        std::thread::sleep(every);
+        if let Some(change) = r.poll() {
+            let n = apply(&change);
+            report_reload(&change, n);
+        }
+    }
+}
+// ---- end R4.1 ----
 
 /// `deskhand plugin list|call`.
 fn run_plugin(cli: &Cli, call: &Option<(String, String, String)>) -> Result<(), String> {
@@ -351,6 +397,10 @@ fn main() -> ExitCode {
     }
     let cli = match args::parse(&argv) {
         Ok(c) => c,
+        Err(e) if e.starts_with(args::POLICY_FILE_REFUSED) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
         Err(e) => {
             eprintln!("error: {e}\n\n{}", args::USAGE);
             // `replay` has its own exit codes (0 ok, 1 diverged, 2 refused, 3 error): a bad command line is an error
@@ -410,6 +460,13 @@ fn main() -> ExitCode {
         };
     }
     // ---- end r4.2 approvals ----
+    // ---- R4.1: how the policy decides, offline ----
+    if let Command::Policy { op } = &cli.command {
+        return match policycmd::run(&cli, op, &mut std::io::stdout()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
+        };
+    }
     // ---- r7.6: who holds which window, and the person taking one back, over a connection with no session ----
     if let Command::Leases { op } = &cli.command {
         return match leasecmd::run(&cli, op, &socket_path(&cli), &mut std::io::stdout()) {
@@ -441,12 +498,28 @@ fn main() -> ExitCode {
                 Ok(mut c) => serve_stdio(&mut c, stdin, stdout).map_err(|e| e.to_string()),
                 Err(code) => Err(deskhand_rpc::unreachable_message(code, &socket_path(&cli))),
             }
-        } else if cli.fake {
-            let mut local = Local(exec::engine_for(FakePlatform::new("TextEdit"), &cli));
-            serve_stdio(&mut local, stdin, stdout).map_err(|e| e.to_string())
         } else {
-            let mut local = Local(exec::engine_for(desktop(), &cli));
-            serve_stdio(&mut local, stdin, stdout).map_err(|e| e.to_string())
+            // R4.1: an in-process server reads its policy file again before each request (it has no audit log: stderr says it)
+            let mut reloader = match cli.policy_file.as_deref().filter(|_| !cli.no_policy_reload).map(|p| policy_reloader(&cli, p)).transpose() {
+                Ok(r) => r,
+                Err(e) => { eprintln!("error: {e}"); return ExitCode::from(1); }
+            };
+            if let Some(r) = &reloader { eprintln!("policy: {} is read again before each request; an edit that is not valid blocks everything until it is fixed", r.path().display()); }
+            fn before<P: Platform>(reloader: &mut Option<deskhand_core::PolicyReloader>) -> impl FnMut(&mut Local<P>) + '_ {
+                move |local: &mut Local<P>| {
+                    let Some(change) = reloader.as_mut().and_then(|r| r.poll()) else { return };
+                    let eff = match &change.outcome { deskhand_core::ReloadOutcome::Applied(e) => Some(e), _ => None };
+                    let n = local.0.apply_policy(eff, change.note());
+                    report_reload(&change, n);
+                }
+            }
+            if cli.fake {
+                let mut local = Local(exec::engine_for(FakePlatform::new("TextEdit"), &cli));
+                serve_stdio_with(&mut local, stdin, stdout, before(&mut reloader)).map_err(|e| e.to_string())
+            } else {
+                let mut local = Local(exec::engine_for(desktop(), &cli));
+                serve_stdio_with(&mut local, stdin, stdout, before(&mut reloader)).map_err(|e| e.to_string())
+            }
         };
         return match r {
             Ok(()) => ExitCode::SUCCESS,

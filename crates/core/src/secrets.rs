@@ -260,7 +260,7 @@ fn o_nofollow() -> i32 {
 }
 
 #[cfg(unix)]
-fn current_uid() -> u32 {
+pub(crate) fn current_uid() -> u32 {
     extern "C" { fn getuid() -> u32; }
     // SAFETY: getuid is specified to be async-signal-safe and to take no arguments.
     unsafe { getuid() }

@@ -99,6 +99,9 @@ pub struct Hub<P: Platform> {
     telemetry: crate::observability::Telemetry,
     /// F5: how long each path held the hub lock (`lockhold`).
     lock_holds: crate::LockHolds,
+    /// R4.1: every watch started, with the flag that stops its events: a reload that refuses the app's `read` sets it. Weak, so a
+    /// watch that ended (its sink dropped) leaves nothing behind.
+    watches: Vec<(String, String, std::sync::Weak<std::sync::atomic::AtomicBool>)>,
 }
 
 /// How a read is answered: the bare tree (`tree`) or numbered, with a delta when asked (`tree_read`).
@@ -410,7 +413,7 @@ impl<P: Platform> Hub<P> {
     pub fn new(engine: Engine<P>, clock: Box<dyn Clock>, audit: Box<dyn AuditSink>) -> Self {
         let boot_ms = clock.now_ms();
         let live = engine.platform.live_source();
-        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), window_leases: Default::default(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None, recorder: None, open_batches: HashMap::new(), live, lanes: Lanes::new(), telemetry: crate::observability::Telemetry::new(), lock_holds: Default::default() }
+        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), window_leases: Default::default(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None, recorder: None, open_batches: HashMap::new(), live, lanes: Lanes::new(), telemetry: crate::observability::Telemetry::new(), lock_holds: Default::default(), watches: vec![] }
     }
 
     fn entry(&self, session: &str, event: &str, app: Option<&str>, detail: Option<String>, result: &str) -> NewEntry {
@@ -521,6 +524,9 @@ impl<P: Platform> Hub<P> {
 
     #[cfg(test)]
     pub(crate) fn remembers_undo(&self, sid: &str, app: &str) -> bool { self.engine.remembers_undo(sid, app) }
+
+    #[cfg(test)]
+    pub(crate) fn engine_mut(&mut self) -> &mut Engine<P> { &mut self.engine }
 
     #[cfg(test)]
     pub(crate) fn session_host_saturated(&self, sid: &str) -> bool { self.sessions.get(sid).is_some_and(|s| s.host_saturated) }
@@ -1078,6 +1084,7 @@ impl<P: Platform> Hub<P> {
     /// Start streaming `app`'s change events to `sink`. Read-only, so no lease is needed;
     /// both the daemon's and the session's policy apply.
     pub fn subscribe(&mut self, sid: &str, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
+        let sink = self.revocable(sid, app, sink);
         match self.subscribe_start(sid, app) {
             Err(r) => r,
             Ok(_) => {
@@ -1090,7 +1097,8 @@ impl<P: Platform> Hub<P> {
     /// The first half of `subscribe` (F5): both policies, nothing asked of the app. `Err` holds the refusal, audited already; `Ok` the
     /// backend's handle to start the watch with, without the hub lock, when it can (starting a watch asks the app for its elements).
     pub fn subscribe_start(&mut self, sid: &str, app: &str) -> Result<Option<Arc<dyn LiveSource>>, Result<Subscription, ErrorCode>> {
-        match self.check_session_policy(sid, app).and_then(|()| self.engine.check(app)) {
+        // R4.1: a watch is a read: the `read` capability applies (`check_read`), here where every watch starts (subscribe, subscribe_shared)
+        match self.check_session_policy(sid, app).and_then(|()| self.engine.check_read(app)) {
             Ok(()) => Ok(self.live.clone().filter(|s| s.serves(app) && s.can_subscribe(app))),
             Err(e) => Err(self.subscribe_finish(sid, app, Err(e), None)),
         }
@@ -1372,6 +1380,10 @@ impl<P: Platform> Hub<P> {
                     let app = (!v.app.is_empty()).then(|| v.app.clone());
                     self.log(&v.session, "approval.expire", app.as_deref(), Some(format!("id={}", v.id)), "expired");
                 }
+                ApprovalEvent::Withdrawn(v) => {
+                    let app = (!v.app.is_empty()).then(|| v.app.clone());
+                    self.log(&v.session, "approval.withdrawn", app.as_deref(), Some(format!("id={} ({})", v.id, v.decided_by.as_deref().unwrap_or("policy reload"))), "approval_denied");
+                }
             }
         }
     }
@@ -1398,6 +1410,51 @@ impl<P: Platform> Hub<P> {
         let detail: String = detail.chars().filter(|c| !c.is_control()).take(300).collect();
         self.log("bridge", "bridge.peer_refused", None, Some(format!("{code}: {detail}{pid}{more}")), ErrorCode::PolicyBlocked.as_str());
     }
+
+    // ---- R4.1 policy hot reload ----
+    /// A change of the policy file (see `PolicyReloader`): swapped in whole (a file that cannot be used blocks everything), written
+    /// to the audit log with the old and the new hash, and every request parked on `ask` judged again (one the new policy refuses
+    /// is withdrawn, and that is written down too). Returns how many were withdrawn.
+    pub fn apply_policy_reload(&mut self, r: &crate::Reload) -> usize {
+        let (eff, result) = match &r.outcome {
+            crate::ReloadOutcome::Applied(e) => (Some(e), "ok"),
+            crate::ReloadOutcome::Invalid(_) => (None, ErrorCode::PolicyBlocked.as_str()),
+        };
+        let withdrawn = self.engine.apply_policy(eff, r.note());
+        self.revoke_watches();
+        let detail = if withdrawn > 0 { format!("{} ({withdrawn} waiting approval(s) withdrawn)", r.audit_detail()) } else { r.audit_detail() };
+        self.log("policy", "policy.reload", None, Some(detail), result);
+        self.log_approvals();
+        withdrawn
+    }
+
+    /// `sink`, wrapped so a reload can stop it: events stop reaching it once its flag is set (see `revoke_watches`).
+    fn revocable(&mut self, sid: &str, app: &str, sink: EventSink) -> EventSink {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        self.watches.retain(|(_, _, w)| w.strong_count() > 0);
+        let stop = Arc::new(AtomicBool::new(false));
+        self.watches.push((sid.to_string(), app.to_string(), Arc::downgrade(&stop)));
+        Arc::new(move |ev| if !stop.load(Ordering::SeqCst) { sink(ev) })
+    }
+
+    /// After a reload: every running watch whose app the new policy may not read (the app refused, `read` denied, or the policy
+    /// broken) is stopped, and that is written down (`watch.revoked`, under the session that watched). A watch is a read: one the
+    /// rules would refuse to start does not go on either.
+    fn revoke_watches(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.watches.retain(|(_, _, w)| w.strong_count() > 0);
+        let live: Vec<_> = self.watches.iter().filter_map(|(sid, app, w)| w.upgrade().map(|f| (sid.clone(), app.clone(), f))).collect();
+        for (sid, app, flag) in live {
+            if flag.load(Ordering::SeqCst) { continue; }
+            self.engine.set_actor(&sid);
+            if self.engine.check_read(&app).is_err() {
+                flag.store(true, Ordering::SeqCst);
+                let why = self.engine.take_detail().unwrap_or_else(|| "the policy does not allow this app".into());
+                self.log(&sid, "watch.revoked", Some(&app), Some(format!("policy reload: {why}")), ErrorCode::PolicyBlocked.as_str());
+            }
+        }
+    }
+    // ---- end R4.1 policy hot reload ----
 
     /// Idempotent. When the last approver goes, a new `ask` is refused again (what is parked stays until it lapses).
     pub fn detach_approver(&mut self, who: &str) {
@@ -1677,6 +1734,7 @@ pub fn subscribe_shared<P: Platform, T>(
     use crate::lockhold::{hold, path};
     let mut h = hold(hub, path::SUBSCRIBE_DECIDE);
     setup(&mut h);
+    let sink = h.revocable(sid, app, sink);
     let src = match h.subscribe_start(sid, app) {
         Err(r) => return done(&mut h, r),
         Ok(None) => { h.relabel(path::SUBSCRIBE_WHOLE); let r = h.engine.platform.subscribe(app, sink); let r = h.subscribe_finish(sid, app, r, None); return done(&mut h, r); }

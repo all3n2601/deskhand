@@ -533,3 +533,67 @@ fn a_provider_with_nothing_more_to_say_gives_the_plain_note() {
     let t = e.tree("Game").unwrap();
     assert_eq!(t.note.as_deref(), Some("no accessibility tree, and reading the pixels failed: timeout"));
 }
+
+#[test]
+fn the_empty_tree_fallback_is_a_picture_and_the_screenshot_capability_holds_it() {
+    // mutation check: drop the `screenshot` verdict before the fallback in `tree_view_after` and the text comes back
+    for d in [Decision::Deny, Decision::Ask] {
+        let rules = CapRules { global: CapSet::default().with(Cap::Screenshot, d), apps: vec![] };
+        let mut r = rig_with(empty(), |mut e| { e.policy = Policy::deny(vec![]).with_capabilities(rules); e });
+        let t = r.e.tree("Game").unwrap();
+        assert!(t.children.is_empty(), "{d}: nothing read from the picture: {}", t.render());
+        assert!(!t.render().contains("Start"), "{d}");
+        assert_eq!(r.screen.runs(), 0, "{d}: the recogniser never ran");
+        assert!(t.note.as_deref().unwrap_or_default().contains("screenshot capability"), "{d}: {:?}", t.note);
+        // the explicit ocr tool says the same
+        assert!(r.e.capability(&Capability::Ocr { app: "Game".into() }).is_err());
+    }
+    // allowed (or no rule): the fallback reads as before
+    let rules = CapRules { global: CapSet::default().with(Cap::Screenshot, Decision::Allow), apps: vec![] };
+    let mut r = rig_with(empty(), |mut e| { e.policy = Policy::deny(vec![]).with_capabilities(rules); e });
+    assert!(r.e.tree("Game").unwrap().render().contains("Start"));
+}
+
+#[test]
+fn a_reload_that_denies_screenshots_stops_an_old_pixel_id_from_taking_a_picture() {
+    let eff = |json: &str| PolicyFlags::default().with_file(Some(PolicyFile::parse(json).unwrap())).unwrap();
+    // mutation check: drop the screenshot verdict in `resolve_pixel_spots` (and the clearing below) and the click takes a picture
+    for d in ["deny", "ask"] {
+        let mut r = rig();
+        r.e.tree("Game").unwrap();
+        assert_eq!(r.screen.runs(), 1);
+        // pixel_seen kept, so only the verdict can stop it: the reload is applied by hand without the clearing
+        r.e.policy = eff(&format!(r#"{{"version":2,"capabilities":{{"screenshot":"{d}"}}}}"#)).policy();
+        assert_eq!(r.e.act("Game", &click(el("0.1"))).unwrap_err(), ErrorCode::PolicyBlocked, "{d}");
+        assert!(r.e.take_detail().unwrap_or_default().contains("screenshot capability"), "{d}");
+        assert_eq!(r.screen.runs(), 1, "{d}: nothing photographed");
+        assert!(sent(&r).is_empty(), "{d}: nothing sent");
+    }
+    // a real reload forgets the ids read from pictures (mutation check: drop `pixel_seen.clear()` from `apply_policy`): even
+    // where screenshots are still allowed, the old id is no longer aimed at by taking a new picture
+    let mut r = rig();
+    r.e.tree("Game").unwrap();
+    r.e.apply_policy(Some(&eff(r#"{"version":2,"capabilities":{"screenshot":"allow"}}"#)), "reloaded".into());
+    let _ = r.e.act("Game", &click(el("0.1")));
+    assert_eq!(r.screen.runs(), 1, "the old pixel id took no new picture after the reload");
+}
+
+#[test]
+fn every_pointer_tool_aimed_at_a_pixel_id_is_held_by_the_screenshot_capability_before_a_token_is_spent() {
+    // mutation check: call `refuse_pixel_aim` only inside `resolve_pixel_spots` (after `spend_action`) and the point click after
+    // the refusals is rate limited
+    let eff = |json: &str| PolicyFlags::default().with_file(Some(PolicyFile::parse(json).unwrap())).unwrap();
+    for d in ["deny", "ask"] {
+        let mut r = rig_with(empty(), |e| e.with_budgets(Budgets { actions_per_minute: Some(1), ..Budgets::default() }).with_clock(Box::new(ManualClock::new(0))));
+        let CapResult::Pixels { .. } = r.e.capability(&Capability::Ocr { app: "Game".into() }).unwrap() else { panic!() };
+        r.e.policy = eff(&format!(r#"{{"version":2,"capabilities":{{"screenshot":"{d}"}}}}"#)).policy();
+        let on = |p: Pointer| Action::Pointer(p);
+        for a in [on(Pointer::Hover { at: el("o0") }), on(Pointer::Scroll { at: el("o2"), dx: 0, dy: 3, unit: ScrollUnit::Lines }),
+                  on(Pointer::Drag { from: el("o0"), to: el("o1") }), on(Pointer::Drag { from: pt(1, 1), to: el("o1") }), click(anchor("o2", 0.0, 0.0))] {
+            assert_eq!(r.e.act("Game", &a).unwrap_err(), ErrorCode::PolicyBlocked, "{d}: {a:?}");
+        }
+        assert_eq!(r.screen.runs(), 1, "{d}: only the ocr read took a picture");
+        assert!(sent(&r).is_empty(), "{d}: nothing sent");
+        assert!(r.e.act("Game", &click(pt(5, 5))).is_ok(), "{d}: the refusals spent no action token");
+    }
+}

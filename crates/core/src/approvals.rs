@@ -83,11 +83,15 @@ pub enum ApprovalEvent {
     Used(ApprovalView),
     /// A request or an approval lapsed.
     Expired(ApprovalView),
+    /// A policy reload refused what was waiting (or approved and unspent): it is denied, `decided_by` says why (R4.1).
+    Withdrawn(ApprovalView),
 }
 
 struct Record {
     view: ApprovalView,
     hash: String,
+    /// The capabilities the request needs (R4.1), so a policy reload can judge it again.
+    caps: Vec<crate::caps::Cap>,
 }
 
 /// What the engine does with the answer of `Approvals::resolve`.
@@ -103,7 +107,7 @@ pub enum Resolution {
     Refused(String),
 }
 
-pub struct Draft { pub summary: String, pub audit: String, pub why: String }
+pub struct Draft { pub summary: String, pub audit: String, pub why: String, pub caps: Vec<crate::caps::Cap> }
 
 pub struct Query<'a> {
     pub session: &'a str,
@@ -224,7 +228,7 @@ impl Approvals {
             decided_by: None,
         };
         self.counters.requested += 1;
-        self.records.push(Record { view: view.clone(), hash: q.hash.to_string() });
+        self.records.push(Record { view: view.clone(), hash: q.hash.to_string(), caps: d.caps });
         self.events.push(ApprovalEvent::Requested { view: view.clone(), audit: d.audit });
         Resolution::Wait(view)
     }
@@ -272,6 +276,25 @@ impl Approvals {
             self.counters.denied += 1;
         }
         Ok(r.view.clone())
+    }
+
+    /// Every request still waiting and every approval not yet spent, with the capabilities each needs (after lapsing what is due).
+    pub fn open_requests(&mut self, now: u64) -> Vec<(ApprovalView, Vec<crate::caps::Cap>)> {
+        self.sweep(now);
+        self.records.iter().filter(|r| matches!(r.view.state, ApprovalState::Pending | ApprovalState::Approved)).map(|r| (r.view.clone(), r.caps.clone())).collect()
+    }
+
+    /// A policy reload refuses this request or unspent approval: it is denied (and the denial stands for a fresh window, as a
+    /// person's does), `decided_by` is `by`. Nothing else is touched; `false` when it was not waiting or approved.
+    pub fn withdraw(&mut self, now: u64, id: &str, by: &str) -> bool {
+        let ttl = self.ttl_ms();
+        let Some(r) = self.records.iter_mut().find(|r| r.view.id == id && matches!(r.view.state, ApprovalState::Pending | ApprovalState::Approved)) else { return false };
+        r.view.state = ApprovalState::Denied;
+        r.view.decided_by = Some(by.chars().filter(|c| !c.is_control()).take(300).collect());
+        r.view.expires_ms = now.saturating_add(ttl);
+        self.counters.denied += 1;
+        self.events.push(ApprovalEvent::Withdrawn(r.view.clone()));
+        true
     }
 
     /// A session ended: what it asked is moot, and nobody else may use it.
@@ -603,7 +626,7 @@ mod tests {
     fn q<'a>(session: &'a str, hash: &'a str, presented: Option<&'a str>, approver: bool) -> Query<'a> {
         Query { session, app: "Mail", hash, presented, approver_present: approver }
     }
-    fn draft() -> Draft { Draft { summary: "press [0.1] AXButton \"Send\" in Mail".into(), audit: "click 0.1".into(), why: "policy".into() } }
+    fn draft() -> Draft { Draft { summary: "press [0.1] AXButton \"Send\" in Mail".into(), audit: "click 0.1".into(), why: "policy".into(), caps: vec![crate::caps::Cap::Act] } }
     fn new_id(a: &mut Approvals, now: u64, session: &str, hash: &str) -> String {
         match a.resolve(now, &q(session, hash, None, true), draft) { Resolution::Wait(v) => v.id, other => panic!("{other:?}") }
     }

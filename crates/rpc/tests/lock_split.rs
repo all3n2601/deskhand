@@ -1256,3 +1256,61 @@ fn a_window_list_made_before_the_lock_is_not_used_once_a_window_lease_changed() 
     let windows: Vec<_> = held["result"]["leases"].as_array().unwrap_or_else(|| panic!("{held}")).iter().filter_map(|l| l["window"]["title"].as_str()).collect();
     assert!(windows.contains(&"Second"), "the lease taken after the list was made is not dropped as gone by it: {held}");
 }
+
+// ---------------------------------------------------------------- R4.1 capabilities on the paths cut out of the lock
+
+/// The daemon's policy as a capability file says it (what a reload swaps in).
+fn caps_policy(file: &str) -> deskhand_core::Effective {
+    deskhand_core::PolicyFlags::default().with_file(Some(deskhand_core::PolicyFile::parse(file).unwrap())).unwrap()
+}
+
+#[test]
+fn read_deny_refuses_a_watch_through_the_shared_path_and_a_reload_stops_one_already_running() {
+    let hung = text_app("Hung");
+    let bus = hung.bus();
+    let r = rest_rig_with(&[], |_| {}, false, false, Extra { hung: Some(hung), ..Extra::default() });
+    let rig = &r.rig;
+    let sid = rig.hub.lock().unwrap().open_session("watcher", Policy::deny(vec![])).unwrap();
+    let got = Arc::new(AtomicUsize::new(0));
+    let sink: deskhand_core::EventSink = { let got = Arc::clone(&got); Arc::new(move |_| { got.fetch_add(1, Ordering::SeqCst); }) };
+    // a watch started while the app may be read gets its events
+    let sub = deskhand_core::subscribe_shared(&rig.hub, &sid, "Hung", Arc::clone(&sink), |_| {}, |_, r| r).expect("allowed");
+    bus.emit(deskhand_core::Event::new("Hung", deskhand_core::EventKind::ValueChanged));
+    assert_eq!(got.load(Ordering::SeqCst), 1);
+    // a reload denies `read` for the app: the running watch stops, and that is written down
+    let deny = r#"{"version":2,"capabilities":{"apps":{"Hung":{"read":"deny"}}}}"#;
+    let reload = deskhand_core::Reload { path: "/p.json".into(), old_hash: "sha256:aa".into(), new_hash: "sha256:bb".into(), outcome: deskhand_core::ReloadOutcome::Applied(caps_policy(deny)) };
+    rig.hub.lock().unwrap().apply_policy_reload(&reload);
+    bus.emit(deskhand_core::Event::new("Hung", deskhand_core::EventKind::ValueChanged));
+    assert_eq!(got.load(Ordering::SeqCst), 1, "no event reaches a watch the new policy may not read");
+    let revoked: Vec<_> = rig.log.records().into_iter().filter(|x| x.event == "watch.revoked").collect();
+    assert_eq!(revoked.len(), 1, "{revoked:?}");
+    assert_eq!((revoked[0].session.as_str(), revoked[0].app.as_deref(), revoked[0].result.as_str()), (sid.as_str(), Some("Hung"), "policy_blocked"));
+    assert!(revoked[0].detail.as_deref().unwrap_or("").contains("read"), "{revoked:?}");
+    drop(sub);
+    // and a new watch is refused before the platform is asked
+    let before = bus.subscriber_count();
+    let refused = deskhand_core::subscribe_shared(&rig.hub, &sid, "Hung", sink, |_| {}, |h, r| (r.err(), h.take_detail()));
+    assert_eq!(refused.0, Some(ErrorCode::PolicyBlocked), "{refused:?}");
+    assert!(refused.1.unwrap_or_default().contains("capabilities"), "the refusal names the rule");
+    assert_eq!(bus.subscriber_count(), before, "the app was never asked to start the watch");
+    // the same through the daemon's connection path
+    let mut c = session(&rig.hub, "c");
+    let answer = served(rig, &mut c, "subscribe", json!({"app": "Hung"}));
+    assert_eq!(answer["error"]["data"]["code"], "policy_blocked", "{answer}");
+    // `Fine` is untouched by the rule
+    assert!(deskhand_core::subscribe_shared(&rig.hub, &sid, "Fine", Arc::new(|_| {}), |_| {}, |_, r| r.is_ok()));
+}
+
+#[test]
+fn a_plan_is_refused_when_read_is_denied_and_reads_nothing_first() {
+    // every read of `Hung` parks: a plan that read anything here would never answer (`served` fails the test after `WAIT`)
+    let r = rest_rig(&["read", "pixels"], |_| {}, false, false);
+    let rig = &r.rig;
+    let deny = r#"{"version":2,"capabilities":{"apps":{"Hung":{"read":"deny"}}}}"#;
+    rig.hub.lock().unwrap().apply_policy_reload(&deskhand_core::Reload { path: "/p.json".into(), old_hash: "sha256:aa".into(), new_hash: "sha256:bb".into(), outcome: deskhand_core::ReloadOutcome::Applied(caps_policy(deny)) });
+    let mut a = session(&rig.hub, "a");
+    let p = served(rig, &mut a, "plan", json!({"app": "Hung", "action": {"type": "click", "id": "0.0"}}));
+    assert_eq!(p["result"]["code"], "policy_blocked", "{p}");
+    assert!(rig.entered.try_recv().is_err(), "nothing was read of the app");
+}

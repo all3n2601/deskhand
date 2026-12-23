@@ -19,6 +19,7 @@
 # Trust, Policy & Audits
 
 - [Trust, policy, and approvals](trust.md)
+- [Policy file: capabilities and hot reload](policy.md)
 - [Audit log](audit-log.md)
 - [Parser fuzzing](fuzzing.md)
 - [Focus protection](focus.md)

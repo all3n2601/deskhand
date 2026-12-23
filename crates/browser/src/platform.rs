@@ -445,6 +445,7 @@ impl<P: Platform> Platform for Composite<P> {
     // bridge on could never be stopped, and now it can open, close and navigate tabs
     fn take_user_stop(&self) -> bool { self.inner.take_user_stop() }
     fn default_opener(&self, argument: &str) -> Option<String> { self.inner.default_opener(argument) }
+    fn default_opener_for_type(&self, argument: &str) -> Option<String> { self.inner.default_opener_for_type(argument) }
 
     fn set_session(&self, session: Option<&str>) { self.browser.set_session(session); self.inner.set_session(session); }
     fn lease_ended(&self, app: &str, session: &str) { self.browser.lease_ended(app, session); self.inner.lease_ended(app, session); }

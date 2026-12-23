@@ -8,6 +8,8 @@ mod activity_tests;
 mod approval_tests;
 #[cfg(test)]
 mod foreground_tests;
+#[cfg(test)]
+mod capability_tests;
 mod capability;
 mod audit;
 mod browser;
@@ -44,6 +46,8 @@ mod plan;
 mod pointer;
 mod refs;
 mod policy;
+pub mod caps;
+mod policy_reload;
 mod risky;
 mod settle;
 #[cfg(test)]
@@ -86,7 +90,7 @@ mod zoom_quit_tests;
 pub use api::Api;
 pub use batch::BatchSummary;
 pub use approvals::{ApprovalEvent, ApprovalNotice, ApprovalState, ApprovalView, Approvals, DEFAULT_TTL_MS as DEFAULT_APPROVAL_TTL_MS};
-pub use apps::{ambiguous_detail, ambiguous_unaddressable_detail, from_processes, note_ambiguous, select_instance, split_instance, take_ambiguous, AppInfo, Proc};
+pub use apps::{ambiguous_detail, check_app_entries, ambiguous_unaddressable_detail, from_processes, note_ambiguous, select_instance, split_instance, take_ambiguous, AppInfo, Proc};
 pub use fake::FakeQuit;
 pub use zoom::ZoomRect;
 pub use clip::{clip_for_children, off_screen};
@@ -120,7 +124,9 @@ pub use plan::{Facts as PlanFacts, Foreground, Heal, Plan, Verdict as PlanVerdic
 pub use undo::{UndoRecord, MAX_DEPTH as UNDO_DEPTH};
 pub use outcome::{settings_url, Check, Outcome};
 pub use pointer::{Anchor, AnchorError, Button, Fraction, Pointer, PointerArgs, ScrollUnit, Spot, MAX_COORD, MAX_MARGIN, MAX_SCROLL_LINES, MAX_SCROLL_PIXELS};
-pub use policy::{AskRules, ForegroundRule, Policy, PolicyFile, SiteAsk, ASK_KINDS, MAX_POLICY_BYTES};
+pub use policy::{AskRules, Explanation, ForegroundRule, Policy, PolicyFile, SiteAsk, ASK_KINDS, MAX_POLICY_BYTES, POLICY_VERSION};
+pub use caps::{caps_of_action, caps_of_capability, caps_of_kind, Cap, CapRules, CapSet, CapSource, CapVerdict, Decision, CAPS};
+pub use policy_reload::{file_name as policy_file_name, policy_hash, read_once as read_policy_once, Effective, PolicyFlags, PolicyReloader, Reload, ReloadOutcome};
 pub use refs::{is_ref, RefError, RefTable};
 pub use risky::{risky_at_point, risky_label, risky_node, risky_title, PointRisk, RiskyHit, RiskyMode};
 pub use stop::{StopDetector, BOUNCE as STOP_BOUNCE, MAX_TAP as STOP_MAX_TAP, WINDOW as STOP_WINDOW};
@@ -345,6 +351,9 @@ pub trait Platform {
     /// The app the system would open `argument` (an address or an absolute path, already judged) with, by the name the policy knows it
     /// by; `None` when this platform cannot say.
     fn default_opener(&self, _argument: &str) -> Option<String> { None }
+    /// The app the system would open things of `argument`'s kind with (by its file name's extension), for a path the platform
+    /// cannot answer `default_opener` for (one that is not there); `None` when this platform cannot say.
+    fn default_opener_for_type(&self, _argument: &str) -> Option<String> { None }
     /// Whether a local file may be handed to an app (chosen in an Open panel) and, if so, the place it really is (links followed);
     /// the refusal otherwise. Nothing may, unless a platform says so: choosing a file gives an app its contents.
     fn judge_file(&self, _path: &str) -> Result<String, ErrorCode> { Err(ErrorCode::PolicyBlocked) }
