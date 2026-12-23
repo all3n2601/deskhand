@@ -62,14 +62,27 @@ def dh(*args, timeout=120):
     return p.returncode, p.stdout, p.stderr
 
 
-def read_tree(full=False):
+def parse_metrics(stderr):
+    for line in stderr.splitlines():
+        if line.startswith("metrics: "):
+            try:
+                return json.loads(line[len("metrics: ") :])
+            except ValueError:
+                return {}
+    return {}
+
+
+def read_tree(full=False, with_metrics=False):
     t0 = time.time()
-    rc, out, err = dh("tree", APP, "--json", *(["--full"] if full else []))
+    args = ["tree", APP, "--json", *(["--full"] if full else []), *(["--metrics"] if with_metrics else [])]
+    rc, out, err = dh(*args)
     try:
         t = json.loads(out)
     except ValueError:
         print(f"FAIL could not read the tree (exit {rc}): {out[:300]!r} {err[:300]!r}", flush=True)
-        return None, time.time() - t0
+        return (None, time.time() - t0, {}) if with_metrics else (None, time.time() - t0)
+    if with_metrics:
+        return t, time.time() - t0, parse_metrics(err)
     return t, time.time() - t0
 
 
@@ -197,9 +210,13 @@ def region(compact, full, label, pattern, total, first, last):
         skip(f"{label}: the rows left out are counted", f"{LABEL} builds only the rows near the view: the full read has {len(all_)} of {total}")
     else:
         hidden = 0
+        has_note = False
         for n, parents in vis[:1]:
             hidden = max([p.get("collapsed", 0) for p in parents] + [n.get("collapsed", 0)])
+            has_note = any("only visible rows were read" in (x.get("note") or "") for x in (n, *parents))
         check(f"{label}: the rows left out are counted (+N hidden)", hidden + len(vis) >= total * 0.9, f"{len(vis)} read, largest count above them: {hidden}")
+        if hidden > 0:
+            check(f"{label}: visible-rows note attached when rows are hidden", has_note)
     # bounds: each row read has some, and lies inside the scroll area it is in (or at least the window)
     if vis:
         n0, parents = vis[0]
@@ -223,9 +240,11 @@ def main():
     t0 = time.time()
     # a toolkit may still be laying out when it first shows up on the bus: wait for the last widget created
     wait_for(lambda: (lambda t: t and find(t, role="AXTextField", title="Password"))(read_tree()[0]), 15)
-    compact, secs = read_tree()
-    full, fsecs = read_tree(full=True)
-    info(f"[{LABEL}] compact read {secs:.1f}s, full read {fsecs:.1f}s")
+    compact, secs, cm = read_tree(with_metrics=True)
+    full, fsecs, fm = read_tree(full=True, with_metrics=True)
+    info(f"[{LABEL}] compact read {secs:.1f}s (platform_calls={cm.get('platform_calls')}), full read {fsecs:.1f}s (platform_calls={fm.get('platform_calls')})")
+    if cm.get("platform_calls") is not None:
+        check("compact read reports platform_calls > 0", cm["platform_calls"] > 0, f"{cm}")
     _, text, _ = dh("tree", APP)
     print("=== compact tree (text)\n" + "\n".join(text.splitlines()[:150]), flush=True)
     dump_atspi("before any action")

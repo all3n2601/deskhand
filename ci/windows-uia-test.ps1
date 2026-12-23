@@ -231,6 +231,111 @@ try {
     }
     Write-Host $r.Out
     Check "Windows.Media.Ocr reads a drawn picture and the fixture's real window" ($r.Rc -eq 0)
+
+    # R5.3 & R2.11: WinForms large-list fixture for visible-rows + header folding, real-bus call counts, and cached vs uncached timing.
+    Write-Host "=== large-list fixture (R5.3, R2.11)"
+    $listFixture = Join-Path $env:TEMP "deskhand-list-fixture.exe"
+    $listApp = "deskhand-list-fixture"
+    & $csc /nologo /target:winexe /out:$listFixture /r:System.Windows.Forms.dll /r:System.Drawing.dll "ci\windows\list_fixture.cs"
+    if ($LASTEXITCODE -ne 0) {
+        Check "list fixture compiles" $false
+    } else {
+        $lf = Start-Process -FilePath $listFixture -ArgumentList @("--rows", "300") -PassThru
+        try {
+            $lup = $false
+            for ($i = 0; $i -lt 20; $i++) {
+                $d = & $dh doctor 2>&1 | Out-String
+                if ($d -match [regex]::Escape($listApp)) { $lup = $true; break }
+                Start-Sleep -Seconds 1
+            }
+            Check "list fixture appears on UIA" $lup
+            if ($lup) {
+                Start-Sleep -Seconds 1
+                Write-Host "=== raw UIA dump of list fixture (first 5 and last 2 children)"
+                try {
+                    Add-Type -AssemblyName UIAutomationClient
+                    Add-Type -AssemblyName UIAutomationTypes
+                    $root = [System.Windows.Automation.AutomationElement]::RootElement
+                    $cond = New-Object System.Windows.Automation.PropertyCondition(
+                        [System.Windows.Automation.AutomationElement]::NameProperty, "deskhand-list-fixture")
+                    $win = $root.FindFirst([System.Windows.Automation.TreeScope]::Children, $cond)
+                    if ($null -ne $win) {
+                        $all = $win.FindAll([System.Windows.Automation.TreeScope]::Subtree, [System.Windows.Automation.Condition]::TrueCondition)
+                        Write-Host ("uia-list: total subtree elements={0}" -f $all.Count)
+                        $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+                        $lv = $walker.GetFirstChild($win)
+                        while ($null -ne $lv) {
+                            Write-Host ("uia-list: child ct={0} name={1} offscreen={2}" -f $lv.Current.ControlType.ProgrammaticName, $lv.Current.Name, $lv.Current.IsOffscreen)
+                            $kids = $lv.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
+                            Write-Host ("uia-list:   child count={0}" -f $kids.Count)
+                            for ($j = 0; $j -lt [Math]::Min(5, $kids.Count); $j++) {
+                                $k = $kids.Item($j)
+                                Write-Host ("uia-list:   [{0}] ct={1} name={2} offscreen={3} rect={4}" -f $j, $k.Current.ControlType.ProgrammaticName, $k.Current.Name, $k.Current.IsOffscreen, $k.Current.BoundingRectangle)
+                            }
+                            if ($kids.Count -gt 6) {
+                                for ($j = $kids.Count - 2; $j -lt $kids.Count; $j++) {
+                                    $k = $kids.Item($j)
+                                    Write-Host ("uia-list:   [{0}] ct={1} name={2} offscreen={3} rect={4}" -f $j, $k.Current.ControlType.ProgrammaticName, $k.Current.Name, $k.Current.IsOffscreen, $k.Current.BoundingRectangle)
+                                }
+                            }
+                            $lv = $walker.GetNextSibling($lv)
+                        }
+                    }
+                } catch {
+                    Write-Host "uia-list dump skipped: $_"
+                }
+                $ltreeOut = & $dh tree $listApp --metrics 2>&1 | Out-String
+                Write-Host "=== list fixture compact tree (first 60 lines)"
+                Write-Host (($ltreeOut -split "`n" | Select-Object -First 60) -join "`n")
+                $mMatch = [regex]::Match($ltreeOut, 'metrics: (\{.*\})')
+                $calls = if ($mMatch.Success) { (ConvertFrom-Json $mMatch.Groups[1].Value).platform_calls } else { -1 }
+                Write-Host "=== list fixture (300 rows) platform_calls=$calls"
+                Check "list fixture reads Row 0" ($ltreeOut -match 'Row 0')
+                Check "list fixture folds off-screen rows (Row 299 absent)" ($ltreeOut -notmatch 'Row 299')
+                Check "list fixture reports (+N hidden)" ($ltreeOut -match '\(\+\d+ hidden\)')
+                Check "list fixture reports visible-rows note" ($ltreeOut -match 'only visible rows were read')
+                Check "list fixture cached platform_calls <= 10" ($calls -ge 1 -and $calls -le 10)
+            }
+        } finally {
+            if ($lf -and -not $lf.HasExited) { Stop-Process -Id $lf.Id -Force -ErrorAction SilentlyContinue }
+        }
+
+        $lfEnd = Start-Process -FilePath $listFixture -ArgumentList @("--rows", "300", "--scroll-end") -PassThru
+        try {
+            $lup = $false
+            for ($i = 0; $i -lt 20; $i++) {
+                $d = & $dh doctor 2>&1 | Out-String
+                if ($d -match [regex]::Escape($listApp)) { $lup = $true; break }
+                Start-Sleep -Seconds 1
+            }
+            if ($lup) {
+                Start-Sleep -Seconds 1
+                $etree = & $dh tree $listApp 2>&1 | Out-String
+                Check "scrolled list reads Row 299" ($etree -match 'Row 299')
+                Check "scrolled list hides Row 0" ($etree -notmatch 'Row 0')
+            }
+        } finally {
+            if ($lfEnd -and -not $lfEnd.HasExited) { Stop-Process -Id $lfEnd.Id -Force -ErrorAction SilentlyContinue }
+        }
+
+        Write-Host "=== cache timing benchmark [winforms] (R5.3, R2.11)"
+        New-Item -ItemType Directory -Force -Path "artifacts" | Out-Null
+        $sizes = if ($env:CACHE_BENCH_SIZES) { $env:CACHE_BENCH_SIZES } else { "100,300,1000,5000" }
+        $passes = if ($env:CACHE_BENCH_PASSES) { $env:CACHE_BENCH_PASSES } else { "5" }
+        $spawn = ('"{0}" --rows {{rows}}' -f $listFixture)
+        python -u bench/cache_bench.py `
+            --label winforms `
+            --dh $dh `
+            --app-regex "^deskhand-list-fixture$" `
+            --spawn $spawn `
+            --sizes $sizes `
+            --passes $passes `
+            --settle-s 1 `
+            --report-only `
+            --out "artifacts/cache-bench-winforms.json" `
+            --md "artifacts/cache-bench-winforms.md"
+        Check "cache timing benchmark exited cleanly" ($LASTEXITCODE -eq 0)
+    }
 } finally {
     if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
 }

@@ -170,6 +170,19 @@ jobs:
         run: |
           npm install --prefix ci/linux/toolkits/electron --no-save --no-audit --no-fund electron@33
           dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh electron
+      - name: Publish cache benchmark summary (Linux)
+        if: ${{ !cancelled() }}
+        run: |
+          if ls artifacts/cache-bench-*.md >/dev/null 2>&1; then
+            cat artifacts/cache-bench-*.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+        with:
+          name: cache-bench-linux
+          path: artifacts/cache-bench-*
+          if-no-files-found: warn
+          retention-days: 14
 
   # The real UI Automation backend, against a real WinForms window.
   windows-uia:
@@ -184,6 +197,20 @@ jobs:
       - run: cargo build -p deskhand-cli --locked
       - name: Drive the WinForms fixture through the deskhand CLI
         run: powershell -NoProfile -ExecutionPolicy Bypass -File ci/windows-uia-test.ps1
+      - name: Publish cache benchmark summary (Windows)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          if ls artifacts/cache-bench-*.md >/dev/null 2>&1; then
+            cat artifacts/cache-bench-*.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+        with:
+          name: cache-bench-windows
+          path: artifacts/cache-bench-*
+          if-no-files-found: warn
+          retention-days: 14
 
   # The Python SDK (sdk/python): unit tests against an in-process mock daemon, then (on one leg) an
   # integration test against the real daemon's fake backend. No real apps are touched.

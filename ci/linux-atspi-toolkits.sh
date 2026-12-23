@@ -23,13 +23,14 @@ for i in $(seq 1 20); do
 done
 
 case "$TOOLKIT" in
-  gtk3) python3 ci/linux/toolkits/gtk3.py & ;;
-  gtk4) python3 ci/linux/toolkits/gtk4.py & ;;
-  qt6)  python3 ci/linux/toolkits/qt.py & ;;
+  gtk3) SPAWN="python3 ci/linux/toolkits/gtk3.py" ;;
+  gtk4) SPAWN="python3 ci/linux/toolkits/gtk4.py" ;;
+  qt6)  SPAWN="python3 ci/linux/toolkits/qt.py" ;;
   # Electron has no setuid sandbox on a CI runner; the page runs in the renderer sandbox regardless
-  electron) ci/linux/toolkits/electron/node_modules/.bin/electron --no-sandbox ci/linux/toolkits/electron & ;;
+  electron) SPAWN="ci/linux/toolkits/electron/node_modules/.bin/electron --no-sandbox ci/linux/toolkits/electron" ;;
   *) echo "unknown toolkit $TOOLKIT"; exit 2 ;;
 esac
+$SPAWN &
 FIX=$!
 trap 'kill $FIX $WM 2>/dev/null || true' EXIT
 
@@ -51,6 +52,41 @@ if [ "$up" != 1 ]; then
 FIXTURE_APP=$($DH doctor 2>&1 | sed -n 's/.*applications visible: [0-9]*: //p' | tr ',' '\n' | sed 's/^ *//' | grep -E "^($APPS_RE)" | head -1)
 export FIXTURE_APP
 echo "=== the app is called '$FIXTURE_APP' on the bus"
+if [ "$TOOLKIT" = gtk3 ]; then
+  python3 - <<'PY' || true
+import gi
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi
+for name in ("COLUMN_HEADER", "ROW_HEADER", "TABLE_CELL", "TABLE_COLUMN_HEADER", "TABLE_ROW_HEADER", "TABLE_ROW", "TREE_ITEM", "FILLER", "PANEL"):
+    val = getattr(Atspi.Role, name, None)
+    print(f"atspi-role-id: {name}={int(val) if val is not None else 'missing'}")
+PY
+fi
 sleep 2  # let the window map and lay out before the first read
 
 python3 -u ci/linux/toolkit_check.py "$TOOLKIT"
+rc=$?
+
+# Stop the toolkit_check fixture before running the multi-size cache timing harness.
+kill $FIX 2>/dev/null || true
+wait $FIX 2>/dev/null || true
+sleep 1
+
+echo "=== cache timing benchmark [$TOOLKIT] (R5.3, R2.11)"
+mkdir -p artifacts
+python3 -u bench/cache_bench.py \
+  --label "$TOOLKIT" \
+  --dh "$DH" \
+  --app-regex "^($APPS_RE)\$" \
+  --spawn "$SPAWN" \
+  --sizes "${CACHE_BENCH_SIZES:-100,300,1000,5000}" \
+  --passes "${CACHE_BENCH_PASSES:-5}" \
+  --table-rows 0 \
+  --settle-s 2 \
+  --report-only \
+  --out "artifacts/cache-bench-$TOOLKIT.json" \
+  --md "artifacts/cache-bench-$TOOLKIT.md"
+brc=$?
+
+if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+exit "$brc"
