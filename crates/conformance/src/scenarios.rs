@@ -409,6 +409,7 @@ pub fn apps_diagnostics_and_metrics(b: &dyn Backend) -> Check {
     s.act(APP, &click(&id_of(&t, "AXButton", "Save")?)).must("press")?;
     let after = s.metrics().must("metrics")?;
     ensure_eq!(after.reads - before.reads, 2, "reads counted");
+    ensure!(after.platform_calls > before.platform_calls, "platform calls counted across the two reads");
     ensure_eq!(after.actions - before.actions, 1, "actions counted");
     ensure_eq!(after.unverified_actions - before.unverified_actions, 1, "a press with no read-back is counted as unverified");
     Ok(())
