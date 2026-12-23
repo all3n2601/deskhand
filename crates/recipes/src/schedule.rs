@@ -467,7 +467,9 @@ mod tests {
         assert!(extra.check(&ok).is_err(), "an unknown parameter is refused");
         let mut quits = ok.clone();
         quits.steps.push(quits.steps[0].clone());
-        quits.steps.last_mut().unwrap().tool = "quit_app".into();
+        let last = quits.steps.last_mut().unwrap();
+        last.tool = "quit_app".into();
+        last.fields.clear();
         assert!(s.check(&quits).unwrap_err().to_string().contains("not run unattended"));
     }
 

@@ -23,9 +23,23 @@ pub fn run<B: Backend>(
     given: &BTreeMap<String, String>,
     dry_run: bool,
 ) -> Result<RunResult, RecipeError> {
+    run_with_options(backend, recipe, given, dry_run, false)
+}
+
+/// Like [`run`], with `return_state` requesting the app's UI tree after the final step (ignored on `dry_run`).
+pub fn run_with_options<B: Backend>(
+    backend: &mut B,
+    recipe: &Recipe,
+    given: &BTreeMap<String, String>,
+    dry_run: bool,
+    return_state: bool,
+) -> Result<RunResult, RecipeError> {
     let expanded = recipe.expand(given)?;
     let r = backend
-        .tool_call("run_steps", &expanded.run_steps_arguments(dry_run))
+        .tool_call(
+            "run_steps",
+            &expanded.run_steps_arguments_with(dry_run, return_state),
+        )
         .ok_or_else(|| {
             RecipeError::new("this server has no run_steps, which recipes run through")
         })?;

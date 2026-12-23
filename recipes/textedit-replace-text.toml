@@ -12,3 +12,4 @@ multiline = true
 tool = "set_value"
 role = "AXTextArea"
 text = "{{text}}"
+expect = { value_contains = { role = "AXTextArea", text = "{{text}}" } }

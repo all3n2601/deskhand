@@ -187,8 +187,21 @@ fn the_built_in_recipes_that_type_several_lines_say_so_and_the_others_do_not() {
     ] {
         assert!(by(n).params[0].multiline, "{n}");
     }
-    for n in ["finder-open-folder", "calculator-compute"] {
-        assert!(!by(n).params[0].multiline, "{n}");
+    let mail = by("mail-compose-draft");
+    assert!(!mail.params.iter().find(|p| p.name == "to").unwrap().multiline);
+    assert!(!mail.params.iter().find(|p| p.name == "subject").unwrap().multiline);
+    assert!(mail.params.iter().find(|p| p.name == "body").unwrap().multiline);
+    for n in [
+        "finder-open-folder",
+        "finder-new-folder",
+        "finder-rename",
+        "calculator-compute",
+        "open-file-in-app",
+        "save-file-as",
+        "system-settings-open-pane",
+        "calendar-create-event",
+    ] {
+        assert!(by(n).params.iter().all(|p| !p.multiline), "{n}");
     }
     let finder = by("finder-open-folder");
     let a = |v: &str| [("path".to_string(), v.to_string())].into();

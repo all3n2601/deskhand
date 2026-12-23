@@ -9,8 +9,40 @@ pub fn builtin_recipes() -> &'static [(&'static str, &'static str)] {
             include_str!("../../../recipes/calculator-compute.toml"),
         ),
         (
+            "calendar-create-event",
+            include_str!("../../../recipes/calendar-create-event.toml"),
+        ),
+        (
+            "finder-duplicate",
+            include_str!("../../../recipes/finder-duplicate.toml"),
+        ),
+        (
+            "finder-new-folder",
+            include_str!("../../../recipes/finder-new-folder.toml"),
+        ),
+        (
             "finder-open-folder",
             include_str!("../../../recipes/finder-open-folder.toml"),
+        ),
+        (
+            "finder-rename",
+            include_str!("../../../recipes/finder-rename.toml"),
+        ),
+        (
+            "mail-compose-draft",
+            include_str!("../../../recipes/mail-compose-draft.toml"),
+        ),
+        (
+            "open-file-in-app",
+            include_str!("../../../recipes/open-file-in-app.toml"),
+        ),
+        (
+            "save-file-as",
+            include_str!("../../../recipes/save-file-as.toml"),
+        ),
+        (
+            "system-settings-open-pane",
+            include_str!("../../../recipes/system-settings-open-pane.toml"),
         ),
         (
             "textedit-append-text",

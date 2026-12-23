@@ -520,6 +520,52 @@ fn a_project_recipe_is_listed_and_shown_but_runs_only_when_trusted_and_run_names
 }
 
 #[test]
+fn every_built_in_recipe_passes_deskhand_recipe_validate() {
+    let d = scratch("validate-all");
+    let repo_recipes = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("recipes");
+    let mut count = 0;
+    for entry in std::fs::read_dir(&repo_recipes).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "toml") {
+            count += 1;
+            let o = deskhand(&d, &["recipe", "validate", path.to_str().unwrap()]);
+            assert!(
+                o.status.success(),
+                "{}: {}{}",
+                path.display(),
+                out(&o),
+                err(&o)
+            );
+            assert!(out(&o).starts_with("ok: "), "{}: {}", path.display(), out(&o));
+        }
+    }
+    assert_eq!(count, deskhand_recipes::builtin_recipes().len());
+}
+
+#[test]
+fn recipe_run_accepts_return_state_and_reads_back_on_fake() {
+    let d = scratch("return-state");
+    let o = deskhand(
+        &d,
+        &[
+            "recipe",
+            "run",
+            "textedit-append-text",
+            "--fake",
+            "--param",
+            "text=returned",
+            "--return-state",
+        ],
+    );
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    let t = out(&o);
+    assert!(t.contains("ran all 1 steps") && t.contains("returned"), "{t}");
+}
+
+#[test]
 fn a_project_recipe_with_a_built_in_name_is_refused_even_when_trusted_unless_the_directory_is_named(
 ) {
     let d = scratch("shadow");
@@ -696,7 +742,7 @@ fn run_from_a_directory_whose_recipes_are_copies_of_the_built_ins_works_without_
         "{}",
         out(&o)
     );
-    assert_eq!(out(&o).lines().count(), 5, "{}", out(&o));
+    assert_eq!(out(&o).lines().count(), deskhand_recipes::builtin_recipes().len(), "{}", out(&o));
     let o = deskhand(
         &d,
         &[

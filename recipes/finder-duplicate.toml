@@ -1,0 +1,16 @@
+name = "finder-duplicate"
+description = "Duplicate the selected item in Finder via File > Duplicate and verify a copy appears."
+app = "Finder"
+
+[[steps]]
+tool = "launch_app"
+
+[[steps]]
+tool = "menu_action"
+path = ["File", "Duplicate"]
+
+[[steps]]
+tool = "perform"
+role = "AXOutline"
+verb = "focus"
+expect = { element_exists = { text = "copy" } }

@@ -34,7 +34,7 @@ A recipe is not a language. It has no conditions, no loops and no way to call an
 | `deskhand recipe validate <file>` | check a file by path (the only command that takes a path). Exit 1 and the reason if it is wrong. |
 | `deskhand recipe from-trace <trace> --name <name> [--app A] [--param name=text]... [--keep-ids] [--out file]` | turn a recording (see [replay.md](replay.md), `daemon --record`) into a recipe file, printed or written with `--out` (owner only, never over an existing file). See "From a recording" below. |
 | `deskhand record --app <name> --out <file> [--duration SECS]` | watch accessibility change events for one allowed app and write an unreviewed draft recipe (owner only, never over an existing file, never runs it). See "Record by watching" below. |
-| `deskhand recipe run <name> [--param k=v]... [--dry-run] [--trust-project-recipes] [--allow-quit]` | fill in the parameters and run the steps. `--dry-run` asks `run_steps` for its own plan and executes nothing. A recipe with a `quit_app` step (quitting can lose unsaved work; `replay` refuses it unless `--risky allow`) is not run without `--allow-quit`; a dry run needs no flag. |
+| `deskhand recipe run <name> [--param k=v]... [--dry-run] [--return-state] [--trust-project-recipes] [--allow-quit]` | fill in the parameters and run the steps. `--dry-run` asks `run_steps` for its own plan and executes nothing. `--return-state` appends the app's UI tree after the last step (for reading values back, such as Calculator's result or a System Settings pane). A recipe with a `quit_app` step (quitting can lose unsaved work; `replay` refuses it unless `--risky allow`) is not run without `--allow-quit`; a dry run needs no flag. |
 
 `--recipe-dir <dir>` (repeatable) adds directories at the front of the search path. `--json` works on `list`, `show` and `run`; `run --json` includes the `source` and `path` of the recipe it ran.
 
@@ -82,7 +82,12 @@ Every value, whatever its rules, is at most **2000 characters**, and may not con
 
 Each `[[steps]]` table has `tool` and that tool's arguments, exactly as `run_steps` takes them (see [tools.md](tools.md)): `press`, `append_text`, `set_value`, `type_text`, `type_secret`, `press_key`, `perform`, `menu_action`, `undo`, `launch_app`, `activate_app`, `click_at`, `hover`, `drag`, `scroll`, `manage_window`. A step does not repeat the app: the recipe's `app` is used. A step may name `app` only if it is the same app. A recipe works on one app.
 
-`return_state`, `state_mode` and `dry_run` are not allowed in a step: the person asks for a dry run, a recipe cannot.
+Two optional step flags govern gating without adding a control-flow language:
+
+- `when = "<bool_param>"` skips that step unless the named `bool` parameter is `true` (so a recipe can fill in a form and stop before committing unless `--param confirm=true` is passed; at least one step must remain when all `when` flags are `false`).
+- `risky = true` marks a step as risky even if its UI label is not on the generic heuristic list (for example `Save` in `calendar-create-event`): `--risky deny` refuses it with `risky_blocked` and `--risky ask` refuses it unless `--risky allow` (or default `allow`) is in force.
+
+`return_state`, `state_mode` and `dry_run` are not allowed in a step: the person asks for a dry run or state read (`--dry-run`, `--return-state`), a recipe cannot.
 
 ### Placeholders
 
@@ -264,17 +269,32 @@ deskhand trigger resume urgent
 
 ## The built-in recipes
 
-Built into the binary from [`recipes/`](../recipes) (a project or user recipe of the same name wins). All are macOS apps that ship with the system and none types a secret or moves a window.
+Built into the binary from [`recipes/`](../recipes) (a project or user recipe of the same name wins). All are macOS apps that ship with the system, none uses `quit_app`, none runs a shell, and none types a secret or moves a window.
 
 | Name | App | What it does |
 | --- | --- | --- |
-| `textedit-new-document` | TextEdit | start a new empty document (File > New) and type text into it. Nothing is saved. |
-| `textedit-append-text` | TextEdit | add text at the end of the open document |
-| `textedit-replace-text` | TextEdit | replace the whole text of the open document (the `undo` tool takes it back) |
-| `finder-open-folder` | Finder | Go > Go to Folder, type a path, Return: opens a window, changes no file |
-| `calculator-compute` | Calculator | clear, type a sum (only digits, `+ - * / . % ( )` and spaces), Return |
+| `textedit-new-document` | TextEdit | start a new empty document (`File > New`), type text into it, and verify (`expect`). Nothing is saved. |
+| `textedit-append-text` | TextEdit | add text at the end of the open document and verify (`expect`) |
+| `textedit-replace-text` | TextEdit | replace the whole text of the open document and verify (`expect`; `undo` takes it back) |
+| `open-file-in-app` | TextEdit | **R3.10 file-picker flow:** `File > Open…`, `cmd+shift+g` (Go to Folder) over dialog scoping, set path, confirm `Open`, and verify the sheet closes |
+| `save-file-as` | TextEdit | **R3.10 file-picker flow:** `File > Save…`, `cmd+shift+g` (Go to Folder) over dialog scoping, set folder and `Save As:`, confirm `Save`, and verify the sheet closes |
+| `finder-open-folder` | Finder | `Go > Go to Folder…`, type a path, `Return`: opens a window, changes no file |
+| `finder-new-folder` | Finder | `File > New Folder`, type folder name, `Return`, verify (`expect`) |
+| `finder-rename` | Finder | `File > Rename`, type new name, `Return`, verify (`expect`) |
+| `finder-duplicate` | Finder | `File > Duplicate` on selected item, verify a copy appears |
+| `calculator-compute` | Calculator | clear (`Escape`), type an arithmetic expression (only digits, `+ - * / . % ( )` and spaces), `Return`, verify display (`--return-state` or `read_tree` reads the result) |
+| `system-settings-open-pane` | System Settings | **read-only:** open a named pane from `choices` via `View > <pane>` (`--return-state` or `read_tree` reads values) |
+| `calendar-create-event` | Calendar | fill in `title`, `date`, `time` (`allowed_chars`-validated) and stop before `Save` unless `confirm=true`; the `Save` step is marked `risky = true` (blocked by `--risky deny`) |
+| `mail-compose-draft` | Mail | `File > New Message`, fill `To:`, `Subject:`, body and verify each field; **never sends** (no `Send` step exists) |
 
-**What has and has not been checked.** Every recipe loads, is checked, plans and runs to the end on the in-memory fake backend, and is refused when policy denies its app (`crates/recipes/tests/builtin.rs`). **None has been run against the real app**: the menu titles (`File > New`, `Go > Go to Folder…` with its ellipsis character), whether a background `type_text` or `Escape` reaches Calculator, and whether TextEdit's new window has the keyboard focus when `type_text` runs were not exercised. Treat them as examples to be confirmed on your machine with `--dry-run` and then a scratch document.
+**Notes on specific flows:**
+
+- **File-picker flows (R3.10):** `open-file-in-app` and `save-file-as` drive macOS `AXSheet` Open/Save panels through `run_steps`-compatible steps over dialog scoping (`cmd+shift+g` for Go to Folder, `set_value` on the scoped `AXTextField`, `press` `Open`/`Save`, and `expect` `element_absent` on `AXSheet`). For web `<input type=file>` panels, prefer `browser_upload_file` or `file_picker_state` / `file_picker_choose` (see [tools.md](tools.md)). Note that `cmd+shift+g` is a `cmd` chord and requires `--foreground allow` if the target app is not frontmost, or `--foreground block` when focused manually.
+- **Finder destructive actions:** Finder's non-destructive recipes (`finder-open-folder`, `finder-new-folder`, `finder-rename`, `finder-duplicate`) ship as built-ins. `Move to Trash` (`File > Move to Trash`) is caught by the risky-action gate (`move to trash` in `crates/core/src/risky.rs`), so any ad-hoc `Move to Trash` action requires `--allow Finder` and `--risky allow` (or is refused by `--risky deny`).
+- **Calendar confirmation and risky gate:** `calendar-create-event` defaults `confirm = false`, filling the fields and stopping before `Save` even under `--risky deny`. Passing `--param confirm=true` includes the `Save` step, which is marked `risky = true` so `--risky deny` still blocks it unless you allow it.
+- **Mail drafts:** `mail-compose-draft` has no `press` step and no `Send` step anywhere in the recipe.
+
+**What has and has not been checked.** Every recipe loads, passes `deskhand recipe validate`, is checked, plans (`--dry-run`) and runs to the end against a scripted per-app fake tree in `crates/recipes/tests/builtin.rs`, and is refused when policy denies its app. Previously only the three TextEdit recipes had been exercised live (18 Dec 2026); the new R3.10 and R7.7 recipes (`open-file-in-app`, `save-file-as`, `finder-new-folder`, `finder-rename`, `finder-duplicate`, `calculator-compute`, `system-settings-open-pane`, `calendar-create-event`, `mail-compose-draft`) have **not** been run against the real desktop apps yet — see [manual-tests.md](manual-tests.md) for the scratch commands to confirm them on your machine.
 
 ## Limits
 

@@ -1,5 +1,5 @@
 name = "calculator-compute"
-description = "Clear Calculator and enter a sum, then press equals. Read the result afterwards with read_tree."
+description = "Clear Calculator and enter a sum, then press equals. Read the result afterwards with --return-state or read_tree."
 app = "Calculator"
 
 [params.expression]
@@ -22,3 +22,4 @@ text = "{{expression}}"
 [[steps]]
 tool = "press_key"
 key = "Return"
+expect = { element_exists = { role = "AXStaticText" } }

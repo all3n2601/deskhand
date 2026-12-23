@@ -1,0 +1,16 @@
+name = "system-settings-open-pane"
+description = "Open a named System Settings pane via View menu (read-only; read values with --return-state or read_tree)."
+app = "System Settings"
+
+[params.pane]
+type = "string"
+description = "System Settings pane name to open"
+choices = ["General", "Appearance", "Accessibility", "Privacy & Security", "Displays", "Sound", "Network", "Notifications"]
+default = "General"
+
+[[steps]]
+tool = "launch_app"
+
+[[steps]]
+tool = "menu_action"
+path = ["View", "{{pane}}"]

@@ -1,0 +1,25 @@
+name = "finder-rename"
+description = "Rename the selected item in Finder via File > Rename and confirm with Return."
+app = "Finder"
+
+[params.name]
+type = "string"
+description = "New name for the selected item"
+max_len = 255
+
+[[steps]]
+tool = "launch_app"
+
+[[steps]]
+tool = "menu_action"
+path = ["File", "Rename"]
+
+[[steps]]
+tool = "type_text"
+text = "{{name}}"
+expect = { value_contains = { role = "AXTextField", text = "{{name}}" } }
+
+[[steps]]
+tool = "press_key"
+key = "Return"
+expect = { element_exists = { text = "{{name}}" } }

@@ -1,0 +1,25 @@
+name = "finder-new-folder"
+description = "Create a new folder in the front Finder window via File > New Folder and name it."
+app = "Finder"
+
+[params.name]
+type = "string"
+description = "Name for the new folder"
+max_len = 255
+
+[[steps]]
+tool = "launch_app"
+
+[[steps]]
+tool = "menu_action"
+path = ["File", "New Folder"]
+
+[[steps]]
+tool = "type_text"
+text = "{{name}}"
+expect = { value_contains = { role = "AXTextField", text = "{{name}}" } }
+
+[[steps]]
+tool = "press_key"
+key = "Return"
+expect = { element_exists = { text = "{{name}}" } }

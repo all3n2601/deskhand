@@ -317,3 +317,62 @@ fn a_recipe_may_quit_its_app_only_because_run_steps_may_and_never_zoom_or_force(
             && !deskhand_mcp::STEP_TOOLS.contains(&"zoom")
     );
 }
+
+#[test]
+fn when_requires_a_declared_bool_parameter_and_risky_must_be_bool() {
+    let base = r#"
+name = "cal"
+description = "Test when and risky."
+app = "Calendar"
+[params.title]
+type = "string"
+[params.confirm]
+type = "bool"
+default = false
+[[steps]]
+tool = "type_text"
+text = "{{title}}"
+[[steps]]
+tool = "press"
+role = "AXButton"
+title = "Save"
+when = "confirm"
+risky = true
+"#;
+    let r = Recipe::parse(base).unwrap();
+    assert!(r.steps[1].risky);
+    assert_eq!(r.steps[1].when.as_deref(), Some("confirm"));
+    let shown = r.render();
+    assert!(shown.contains("[when confirm]") && shown.contains("[risky]"), "{shown}");
+
+    // confirm=false omits step 2; confirm=true includes it with risky=true
+    let off = r.expand(&[("title".into(), "Meet".into())].into()).unwrap();
+    assert_eq!(off.steps.len(), 1);
+    let on = r.expand(&[("title".into(), "Meet".into()), ("confirm".into(), "true".into())].into()).unwrap();
+    assert_eq!(on.steps.len(), 2);
+    assert_eq!(on.steps[1]["risky"], serde_json::json!(true));
+
+    // non-bool parameter in `when` is refused
+    assert!(err(&base.replace("type = \"bool\"\ndefault = false", "type = \"string\"")).contains("bool"));
+    // unknown param in `when` is refused
+    assert!(err(&base.replace("when = \"confirm\"", "when = \"nope\"")).contains("nope"));
+    // placeholder syntax in `when` is refused
+    assert!(err(&base.replace("when = \"confirm\"", "when = \"{{confirm}}\"")).contains("when"));
+    // non-bool `risky` is refused
+    assert!(err(&base.replace("risky = true", "risky = \"yes\"")).contains("risky"));
+    // if every step has `when`, confirm=false leaves 0 steps, which is refused at parse time
+    let all_gated = r#"
+name = "cal"
+description = "All steps gated."
+app = "Calendar"
+[params.confirm]
+type = "bool"
+default = false
+[[steps]]
+tool = "press"
+role = "AXButton"
+title = "Save"
+when = "confirm"
+"#;
+    assert!(err(all_gated).contains("step"));
+}

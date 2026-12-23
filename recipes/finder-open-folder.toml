@@ -21,3 +21,4 @@ text = "{{path}}"
 [[steps]]
 tool = "press_key"
 key = "Return"
+expect = { element_exists = { role = "AXWindow" } }

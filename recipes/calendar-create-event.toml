@@ -1,0 +1,61 @@
+name = "calendar-create-event"
+description = "Start a new Calendar event with title, date and time; stops before Save unless confirm=true (the Save step is marked risky)."
+app = "Calendar"
+
+[params.title]
+type = "string"
+description = "Event title"
+max_len = 200
+
+[params.date]
+type = "string"
+description = "Event date (for example 2026-12-25)"
+max_len = 40
+allowed_chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-/, "
+
+[params.time]
+type = "string"
+description = "Event start time (for example 10:00 or 10:00 AM)"
+max_len = 20
+allowed_chars = "0123456789apmAPM: "
+
+[params.confirm]
+type = "bool"
+description = "Set to true to press Save and commit the event; when false (default), stops before Save"
+default = false
+
+[[steps]]
+tool = "launch_app"
+
+[[steps]]
+tool = "menu_action"
+path = ["File", "New Event"]
+
+[[steps]]
+tool = "set_value"
+role = "AXTextField"
+title = "Title"
+text = "{{title}}"
+expect = { value_contains = { role = "AXTextField", title = "Title", text = "{{title}}" } }
+
+[[steps]]
+tool = "set_value"
+role = "AXTextField"
+title = "Date"
+text = "{{date}}"
+expect = { value_contains = { role = "AXTextField", title = "Date", text = "{{date}}" } }
+
+[[steps]]
+tool = "set_value"
+role = "AXTextField"
+title = "Time"
+text = "{{time}}"
+expect = { value_contains = { role = "AXTextField", title = "Time", text = "{{time}}" } }
+
+[[steps]]
+tool = "press"
+role = "AXButton"
+title = "Save"
+when = "confirm"
+risky = true
+expect = { element_absent = { role = "AXButton", title = "Save" } }

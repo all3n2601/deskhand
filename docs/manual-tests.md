@@ -410,3 +410,59 @@ handling or its terminal prompt (flush, poll) has run against a real terminal: t
 - Things the kit cannot judge alone and records as evidence only: whether the `osascript` secure field accepts input while it is
   not the active app (`r4.5-type-secret` fails with the answer if not), and whether TextEdit shows its Open panel from a
   background menu choice (`r3.10-file-picker` is skipped, with the answer, if it needs the front).
+
+### R3.10 & R7.7: Built-in file-picker and app recipes (macOS): NOT RUN LIVE YET, checklist for the owner
+Written without launching or foregrounding real desktop apps. Every built-in recipe loads, passes `deskhand recipe validate`, plans on `--dry-run`, and runs to the end against a scripted per-app `FakePlatform` tree (`crates/recipes/tests/builtin.rs`, `crates/cli/tests/recipe_e2e.rs`). Run each live against a **scratch folder / scratch document** (`mkdir -p /tmp/deskhand-scratch && touch /tmp/deskhand-scratch/scratch.txt`) with `--dry-run` first, keeping the stop key (Escape twice) ready:
+
+1. **Validate all built-ins:**
+   ```sh
+   for f in recipes/*.toml; do deskhand recipe validate "$f"; done
+   ```
+2. **R3.10 File-picker flows (`open-file-in-app`, `save-file-as`):**
+   - `cmd+shift+g` is a `cmd` chord, so pass `--foreground allow` (or keep TextEdit focused by hand). Verify `AXSheet` opens, Go to Folder sets the path, and `expect` confirms the sheet closes:
+   ```sh
+   deskhand recipe run open-file-in-app --allow TextEdit --foreground allow --param path=/tmp/deskhand-scratch/scratch.txt --dry-run
+   deskhand recipe run open-file-in-app --allow TextEdit --foreground allow --param path=/tmp/deskhand-scratch/scratch.txt
+   deskhand recipe run textedit-new-document --allow TextEdit --param text="scratch save test"
+   deskhand recipe run save-file-as --allow TextEdit --foreground allow --param folder=/tmp/deskhand-scratch --param filename=saved-scratch.txt --dry-run
+   deskhand recipe run save-file-as --allow TextEdit --foreground allow --param folder=/tmp/deskhand-scratch --param filename=saved-scratch.txt
+   ```
+3. **R7.7 Finder (`finder-open-folder`, `finder-new-folder`, `finder-rename`, `finder-duplicate`, and Move to Trash risky gate):**
+   - Open `/tmp/deskhand-scratch` first, create a scratch folder, duplicate it, rename the copy, and confirm `Move to Trash` is blocked by `--risky deny`:
+   ```sh
+   deskhand recipe run finder-open-folder --allow Finder --param path=/tmp/deskhand-scratch
+   deskhand recipe run finder-new-folder --allow Finder --param name=scratch-dir --dry-run
+   deskhand recipe run finder-new-folder --allow Finder --param name=scratch-dir
+   # Select scratch-dir in Finder before duplicate/rename:
+   deskhand recipe run finder-duplicate --allow Finder --dry-run
+   deskhand recipe run finder-duplicate --allow Finder
+   deskhand recipe run finder-rename --allow Finder --param name=scratch-renamed
+   # Risky check for Move to Trash (expect risky_blocked under --risky deny):
+   deskhand press Finder <move-to-trash-id> --allow Finder --risky deny
+   ```
+4. **R7.7 Calculator (`calculator-compute`):**
+   ```sh
+   deskhand recipe run calculator-compute --allow Calculator --param expression="12*(3+4)" --dry-run
+   deskhand recipe run calculator-compute --allow Calculator --param expression="12*(3+4)" --return-state
+   deskhand tree Calculator --allow Calculator
+   ```
+5. **R7.7 System Settings (`system-settings-open-pane`, read-only):**
+   ```sh
+   deskhand recipe run system-settings-open-pane --allow "System Settings" --param pane=Appearance --dry-run
+   deskhand recipe run system-settings-open-pane --allow "System Settings" --param pane=Appearance --return-state
+   ```
+6. **R7.7 Calendar (`calendar-create-event`, stops before Save unless `confirm=true`; Save is marked `risky`):**
+   - Inspect `AXTextField` titles on a scratch calendar first (`deskhand tree Calendar --allow Calendar` while a New Event popover is open). Then verify default `confirm=false` stops before Save, `confirm=true` with `--risky deny` is refused (`risky_blocked`), and `confirm=true` with `--risky allow` saves:
+   ```sh
+   deskhand recipe run calendar-create-event --allow Calendar --risky deny --param title="Scratch Event" --param date=2026-12-30 --param time="10:00 AM" --dry-run
+   deskhand recipe run calendar-create-event --allow Calendar --risky deny --param title="Scratch Event" --param date=2026-12-30 --param time="10:00 AM"
+   deskhand recipe run calendar-create-event --allow Calendar --risky deny --param title="Scratch Event" --param date=2026-12-30 --param time="10:00 AM" --param confirm=true
+   # Only if you actually want to save the scratch event (delete it afterwards):
+   deskhand recipe run calendar-create-event --allow Calendar --risky allow --param title="Scratch Event" --param date=2026-12-30 --param time="10:00 AM" --param confirm=true
+   ```
+7. **R7.7 Mail (`mail-compose-draft`, never sends; no Send step exists):**
+   ```sh
+   deskhand recipe run mail-compose-draft --allow Mail --risky deny --param to=nobody@example.invalid --param subject="Scratch Draft" --param body="Draft body only." --dry-run
+   deskhand recipe run mail-compose-draft --allow Mail --risky deny --param to=nobody@example.invalid --param subject="Scratch Draft" --param body="Draft body only."
+   ```
+   Confirm the draft window stays unsent and close/discard the draft manually.

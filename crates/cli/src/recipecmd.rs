@@ -4,7 +4,7 @@ use crate::exec;
 use deskhand_core::FakePlatform;
 use deskhand_mcp::{Backend, Local};
 use deskhand_recipes::{
-    load_file, run as run_recipe, safe_inline, Entry, Recipe, SearchPath, Source,
+    load_file, run_with_options, safe_inline, Entry, Recipe, SearchPath, Source,
 };
 use deskhand_rpc::Client;
 use std::collections::BTreeMap;
@@ -175,13 +175,14 @@ fn run_named(cli: &Cli, name: &str) -> Result<bool, String> {
             Client::connect_named(&crate::socket_path(cli), "cli-recipe").map_err(|code| {
                 deskhand_rpc::unreachable_message(code, &crate::socket_path(cli))
             })?;
-        run_on(&mut c, &found.recipe, &params, cli.dry_run)
+        run_on(&mut c, &found.recipe, &params, cli.dry_run, cli.return_state)
     } else if cli.fake {
         run_on(
             &mut Local(exec::engine_for(FakePlatform::new("TextEdit"), cli)),
             &found.recipe,
             &params,
             cli.dry_run,
+            cli.return_state,
         )
     } else {
         run_on(
@@ -189,6 +190,7 @@ fn run_named(cli: &Cli, name: &str) -> Result<bool, String> {
             &found.recipe,
             &params,
             cli.dry_run,
+            cli.return_state,
         )
     }?;
     if cli.json {
@@ -212,8 +214,9 @@ fn run_on<B: Backend>(
     recipe: &Recipe,
     params: &BTreeMap<String, String>,
     dry_run: bool,
+    return_state: bool,
 ) -> Result<deskhand_recipes::RunResult, String> {
-    run_recipe(b, recipe, params, dry_run).map_err(|e| e.to_string())
+    run_with_options(b, recipe, params, dry_run, return_state).map_err(|e| e.to_string())
 }
 
 /// `recipe from-trace`: a recording becomes a recipe file (printed, or written with `--out`, for its owner only).

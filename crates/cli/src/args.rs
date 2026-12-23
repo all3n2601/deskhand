@@ -302,6 +302,8 @@ pub struct Cli {
     pub trust_project_recipes: bool,
     /// `recipe run`: run a recipe that has a `quit_app` step (quitting can lose unsaved work; replay refuses it unless `--risky allow`).
     pub allow_quit: bool,
+    /// `recipe run`: return the app's UI tree after the final step.
+    pub return_state: bool,
     /// `recipe`: extra directories searched before `./recipes` and `~/.config/deskhand/recipes` (repeatable).
     pub recipe_dirs: Vec<String>,
     /// `recipe from-trace`: the new recipe's name.
@@ -419,7 +421,7 @@ USAGE:
   deskhand shadow-report [--audit <path>]
   deskhand recipe list | show <name> | validate <file> [--recipe-dir <dir>]...
   deskhand recipe from-trace <trace.jsonl> --name <name> [--app A] [--param name=text]... [--keep-ids] [--out file]
-  deskhand recipe run <name> [--param k=v]... [--dry-run] [--trust-project-recipes] [--allow-quit] [--recipe-dir <dir>]... [--allow ..] [--risky deny] [--daemon]
+  deskhand recipe run <name> [--param k=v]... [--dry-run] [--return-state] [--trust-project-recipes] [--allow-quit] [--recipe-dir <dir>]... [--allow ..] [--risky deny] [--daemon]
   deskhand schedule list | validate <file> | run <name> [--dry-run] | resume <name>   [--schedule-dir <dir>] [--recipe-dir <dir>]... [--json]
   deskhand trigger list | validate <file> | run <name> [--dry-run] | resume <name>   [--trigger-dir <dir>] [--recipe-dir <dir>]... [--json]
   deskhand scheduler (--daemon | --socket <path>) [--for SECONDS] [--schedule-dir <dir>] [--trigger-dir <dir>] [--recipe-dir <dir>]...
@@ -705,6 +707,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut params: Vec<(String, String)> = vec![];
     let mut trust_project_recipes = false;
     let mut allow_quit = false;
+    let mut return_state = false;
     let mut recipe_dirs: Vec<String> = vec![];
     let mut out = None;
     let mut recipe_name: Option<String> = None;
@@ -880,6 +883,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             }
             "--trust-project-recipes" => trust_project_recipes = true,
             "--allow-quit" => allow_quit = true,
+            "--return-state" => return_state = true,
             "--recipe-dir" => recipe_dirs.push(it.next().ok_or("--recipe-dir needs a directory")?.clone()),
             // ---- r7.2 replay ----
             "--dry-run" => dry_run = true,
@@ -1158,6 +1162,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_quit && !matches!(command, Command::Recipe(RecipeCmd::Run(_))) {
         return Err("--allow-quit only applies to `recipe run`".into());
     }
+    if return_state && !matches!(command, Command::Recipe(RecipeCmd::Run(_))) {
+        return Err("--return-state only applies to `recipe run`".into());
+    }
     if !recipe_dirs.is_empty() && !matches!(command, Command::Recipe(_) | Command::Schedule(_) | Command::Trigger(_) | Command::Scheduler) {
         return Err("--recipe-dir only applies to `recipe`, `schedule`, `trigger` and `scheduler`".into());
     }
@@ -1282,7 +1289,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if evalopts.real_apps && evalopts.llm {
         return Err("--real-apps and --llm are two suites: run them one at a time".into());
     }
-    let cli = Cli { command, evalopts, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, duration_secs, schedule_dir, trigger_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, bridge_hosts, host_dir, allow_sites, deny_sites, upload_dirs, allow_all_sites, allow_private_network, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, no_indicator, clipboard, risky, budgets, foreground: foreground.unwrap_or_default(), full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, approver_notify, elicit_approvals, export_format, from_seq, to_seq, since, until, proof, allow_broken, force, policy_file, policy_flags, capabilities, policy_version, policy_hash, no_policy_reload, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates, once, interval_secs, otel_endpoint, otel_insecure_remote, otel_interval_secs };
+    let cli = Cli { command, evalopts, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, duration_secs, schedule_dir, trigger_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, bridge_hosts, host_dir, allow_sites, deny_sites, upload_dirs, allow_all_sites, allow_private_network, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, no_indicator, clipboard, risky, budgets, foreground: foreground.unwrap_or_default(), full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, approver_notify, elicit_approvals, export_format, from_seq, to_seq, since, until, proof, allow_broken, force, policy_file, policy_flags, capabilities, policy_version, policy_hash, no_policy_reload, yes, params, trust_project_recipes, allow_quit, return_state, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates, once, interval_secs, otel_endpoint, otel_insecure_remote, otel_interval_secs };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty() || !cli.ask.is_empty() || cli.policy_file.is_some() || cli.approval_ttl_ms.is_some()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny/--ask/--policy-file to `deskhand daemon`".into());
     }
@@ -1648,7 +1655,9 @@ mod tests {
     fn quitting_an_app_from_a_recipe_is_a_recipe_run_flag_and_off_by_default() {
         assert!(!p("recipe run x").unwrap().allow_quit);
         assert!(p("recipe run x --allow-quit").unwrap().allow_quit);
-        for bad in ["recipe list --allow-quit", "recipe show x --allow-quit", "mcp --allow-quit", "replay t.jsonl --allow-quit"] {
+        assert!(!p("recipe run x").unwrap().return_state);
+        assert!(p("recipe run x --return-state").unwrap().return_state);
+        for bad in ["recipe list --allow-quit", "recipe show x --allow-quit", "mcp --allow-quit", "replay t.jsonl --allow-quit", "recipe list --return-state", "tree TextEdit --return-state"] {
             assert!(p(bad).unwrap_err().contains("recipe run"), "{bad}");
         }
     }

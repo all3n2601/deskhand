@@ -203,10 +203,19 @@ fn shown(v: &str) -> String {
     }
 }
 
-/// One step as written in the file: the tool, and its arguments with placeholders still in them.
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// One step as written in the file: the tool, optional `when` bool parameter guard, optional `risky` flag,
+/// and its arguments with placeholders still in them.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Step {
     pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub risky: bool,
     pub fields: Map<String, Value>,
 }
 
@@ -229,9 +238,17 @@ pub struct Expanded {
 impl Expanded {
     /// The arguments for a `run_steps` call. `dry_run` asks `run_steps` itself for the plan.
     pub fn run_steps_arguments(&self, dry_run: bool) -> Value {
+        self.run_steps_arguments_with(dry_run, false)
+    }
+
+    /// Like [`Expanded::run_steps_arguments`], optionally asking `run_steps` for the app's state afterwards.
+    pub fn run_steps_arguments_with(&self, dry_run: bool, return_state: bool) -> Value {
         let mut v = serde_json::json!({"app": self.app, "steps": self.steps});
         if dry_run {
             v["dry_run"] = Value::Bool(true);
+        }
+        if return_state {
+            v["return_state"] = Value::Bool(true);
         }
         v
     }
@@ -377,6 +394,14 @@ impl Recipe {
                 return fail(format!("parameter `{name}` is used in {place}, which picks what is acted on, so it must declare `choices` (the fixed list of values it may take)"));
             }
         }
+        for name in &used.whens {
+            if params
+                .iter()
+                .any(|p| &p.name == name && p.kind != ParamKind::Bool)
+            {
+                return fail(format!("parameter `{name}` is used in `when`, so its type must be `bool`"));
+            }
+        }
         if let Some(p) = params
             .iter()
             .find(|p| !used.names.contains(p.name.as_str()))
@@ -399,6 +424,17 @@ impl Recipe {
         recipe
             .expand(&sample)
             .map_err(|e| RecipeError::new(format!("the recipe is not valid as written: {e}")))?;
+        if !used.whens.is_empty() {
+            for val in ["false", "true"] {
+                let mut branch = sample.clone();
+                for w in &used.whens {
+                    branch.insert(w.clone(), val.to_string());
+                }
+                recipe
+                    .expand(&branch)
+                    .map_err(|e| RecipeError::new(format!("the recipe is not valid when `{}`: {e}", val)))?;
+            }
+        }
         Ok(recipe)
     }
 
@@ -447,6 +483,12 @@ impl Recipe {
         }
         let mut steps = vec![];
         for (i, s) in self.steps.iter().enumerate() {
+            if s.when
+                .as_ref()
+                .is_some_and(|w| values.get(w.as_str()).is_some_and(|v| v == "false"))
+            {
+                continue;
+            }
             let mut fields = Map::new();
             fields.insert("tool".into(), Value::String(s.tool.clone()));
             for (k, v) in &s.fields {
@@ -457,7 +499,7 @@ impl Recipe {
                     })?,
                 );
             }
-            let expanded = Value::Object(fields);
+            let mut expanded = Value::Object(fields);
             let template = Value::Object(
                 std::iter::once(("tool".to_string(), Value::String(s.tool.clone())))
                     .chain(s.fields.clone())
@@ -469,6 +511,11 @@ impl Recipe {
                     i + 1,
                     s.tool
                 ));
+            }
+            if s.risky {
+                if let Some(obj) = expanded.as_object_mut() {
+                    obj.insert("risky".into(), Value::Bool(true));
+                }
             }
             steps.push(expanded);
         }
@@ -538,8 +585,15 @@ impl Recipe {
         s.push_str("\nsteps:\n");
         for (i, st) in self.steps.iter().enumerate() {
             let args: Vec<String> = st.fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            let mut tags = String::new();
+            if let Some(w) = &st.when {
+                tags.push_str(&format!(" [when {w}]"));
+            }
+            if st.risky {
+                tags.push_str(" [risky]");
+            }
             s.push_str(&format!(
-                "  {}. {}{}{}\n",
+                "  {}. {}{}{}{tags}\n",
                 i + 1,
                 st.tool,
                 if args.is_empty() { "" } else { " " },
@@ -713,6 +767,8 @@ struct Usage {
     names: BTreeSet<String>,
     /// parameter name -> where it picks something (a menu path, a title)
     selectors: BTreeMap<String, String>,
+    /// bool parameter names used in `when`
+    whens: BTreeSet<String>,
 }
 
 impl Usage {
@@ -769,6 +825,26 @@ fn check_step(
             None => return fail(format!("step {n}: `app` must be text")),
         }
     }
+    let when = match s.remove("when") {
+        None => None,
+        Some(Value::String(w)) => {
+            if w.contains("{{") || w.contains("}}") {
+                return fail(format!("step {n} ({tool}): `when` is a parameter name, not a `{{{{...}}}}` placeholder"));
+            }
+            if !declared.contains(w.as_str()) {
+                return fail(format!("step {n} ({tool}): `when` names `{w}` but the recipe declares no parameter `{w}`"));
+            }
+            used.whens.insert(w.clone());
+            used.names.insert(w.clone());
+            Some(w)
+        }
+        Some(_) => return fail(format!("step {n} ({tool}): `when` must be a bool parameter name")),
+    };
+    let risky = match s.remove("risky") {
+        None => false,
+        Some(Value::Bool(b)) => b,
+        Some(_) => return fail(format!("step {n} ({tool}): `risky` must be true or false")),
+    };
     let allowed = tool_fields(&tool);
     for k in s.keys() {
         if BATCH_FIELDS.contains(&k.as_str()) {
@@ -788,7 +864,12 @@ fn check_step(
     for (k, v) in &s {
         scan(n, &tool, v, &mut vec![k.clone()], declared, used)?;
     }
-    Ok(Step { tool, fields: s })
+    Ok(Step {
+        tool,
+        when,
+        risky,
+        fields: s,
+    })
 }
 
 /// Walk a step's values: a placeholder must stand in a data field and name a declared parameter.
