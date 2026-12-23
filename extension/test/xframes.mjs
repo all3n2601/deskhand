@@ -38,8 +38,10 @@ if (!bin || typeof WebSocket === "undefined") {
   process.exit(SKIP);
 }
 
-const hosts = { third: "localhost", denied: "127.0.0.1" }; // the page is on 127.0.0.1 here: `third` is the other site it embeds
-const site = await serve({ third: hosts.third, denied: "127.0.0.2" }, "127.0.0.1");
+// the page is on 127.0.0.1 here: `third` is the other site it embeds, `denied` a third one the daemon's policy would refuse. The browser is told
+// where `denied.test` is, so the frame loads (and is offered as a candidate) on every machine: 127.0.0.2 is only a loopback address on Linux.
+const hosts = { third: "localhost", denied: "denied.test" };
+const site = await serve({ third: hosts.third, denied: hosts.denied }, "127.0.0.1");
 const TOP = `http://127.0.0.1:${site.port}/top`;
 const THIRD = `http://${hosts.third}:${site.port}`;
 
@@ -47,7 +49,7 @@ const profile = mkdtempSync(join(tmpdir(), "dh-chromium-"));
 // Site isolation is off: a full Chrome puts a frame of another site in a process of its own (an out-of-process iframe), which
 // `Page.getFrameTree` then lists with no address and an isolated world cannot be made in from the page's session. The headless
 // shell has it off already. Here the page agent is what is tested, in each frame; xframes-live.mjs runs the real out-of-process frames.
-const child = spawn(bin, ["--headless", "--no-sandbox", "--disable-gpu", "--window-size=1280,1024", "--disable-site-isolation-trials", "--disable-features=IsolateOrigins,site-per-process", `--user-data-dir=${profile}`, "--remote-debugging-port=0", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+const child = spawn(bin, ["--headless", "--no-sandbox", "--disable-gpu", "--window-size=1280,1024", "--disable-site-isolation-trials", "--host-resolver-rules=MAP denied.test 127.0.0.1", "--disable-features=IsolateOrigins,site-per-process", `--user-data-dir=${profile}`, "--remote-debugging-port=0", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
 const cleanup = () => { child.kill(); site.close(); try { rmSync(profile, { recursive: true, force: true }); } catch {} };
 process.on("exit", cleanup);
 
@@ -126,16 +128,19 @@ check("the fixture loaded: a widget frame, a sandboxed one, a same-origin one an
 const snap = (await top.run({ cmd: "snapshot" })).ok;
 const places = await top.ev(`Array.from(document.querySelectorAll("iframe"), (f) => [f.id, [...Array(window.length).keys()].find((i) => window[i] === f.contentWindow) ?? -1])`);
 const place = Object.fromEntries(places);
-check("the top page offers the one frame worth trying: another origin, loaded, not sandboxed, hidden or a CAPTCHA", JSON.stringify(snap.xi) === JSON.stringify([place.w]), JSON.stringify({ xi: snap.xi, place }));
+// the page agent decides nothing about sites: every frame of another origin that loaded, is not sandboxed, hidden or a CAPTCHA is offered,
+// the denied one with the widget (the daemon's site policy refuses it later, and never asks the extension to read it)
+const CANDIDATES = [place.w, place.d];
+check("the top page offers the frames worth trying: another origin, loaded, not sandboxed, hidden or a CAPTCHA (the widget and the denied one)", JSON.stringify(snap.xi) === JSON.stringify(CANDIDATES), JSON.stringify({ xi: snap.xi, place }));
 check("the same-origin frame is entered as before and is not a candidate", all(snap).some((x) => x.title === "Own frame button") || all(snap).some((x) => x.title === "Own frame button" || x.value === "Own frame button") || JSON.stringify(snap).includes("Own frame button"));
 check("the frames not entered are still counted in the note, as before", all(snap).some((x) => /frames? not entered/.test(x.value ?? "")), JSON.stringify(all(snap).map((x) => x.value).filter(Boolean)));
 const fr = (await top.run({ cmd: "frames" })).ok;
 const listed = fr.frames.find((f) => f.index === place.w);
-check("`frames` gives the candidate its place, and names nothing else", !!listed && fr.frames.filter((f) => f.index !== undefined).length === 1 && listed.supported === false, JSON.stringify(fr.frames));
-check("`frames`, `form` and `text` carry the candidates, and `frames` and `form` the number of the page's own nodes", JSON.stringify(fr.xi) === JSON.stringify([place.w]) && fr.kids === snap.children.length, JSON.stringify([fr.xi, fr.kids, snap.children.length]));
+check("`frames` gives each candidate its place, and names nothing else", !!listed && JSON.stringify(fr.frames.filter((f) => f.index !== undefined).map((f) => f.index)) === JSON.stringify(CANDIDATES) && fr.frames.filter((f) => f.index !== undefined).every((f) => f.supported === false), JSON.stringify(fr.frames));
+check("`frames`, `form` and `text` carry the candidates, and `frames` and `form` the number of the page's own nodes", JSON.stringify(fr.xi) === JSON.stringify(CANDIDATES) && fr.kids === snap.children.length, JSON.stringify([fr.xi, fr.kids, snap.children.length]));
 const form = (await top.run({ cmd: "form" })).ok;
 const text = (await top.run({ cmd: "text" })).ok;
-check("the form list and the page text say the same", JSON.stringify(form.xi) === JSON.stringify([place.w]) && form.kids === snap.children.length && JSON.stringify(text.xi) === JSON.stringify([place.w]), JSON.stringify([form.xi, form.kids, text.xi]));
+check("the form list and the page text say the same", JSON.stringify(form.xi) === JSON.stringify(CANDIDATES) && form.kids === snap.children.length && JSON.stringify(text.xi) === JSON.stringify(CANDIDATES), JSON.stringify([form.xi, form.kids, text.xi]));
 check("what another origin's frame holds is not in the page's own outline, words or form list", !JSON.stringify([snap, form, text]).includes("Widget heading") && !JSON.stringify([snap, form, text]).includes(SECRET_PASSWORD));
 
 // ---- the probe the service worker runs in every frame ----
