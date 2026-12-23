@@ -746,6 +746,7 @@ impl BrowserBridge {
     #[doc(hidden)]
     pub fn detach_noted(&self, name: &str) -> bool {
         // the close path removes the connection and notes it under the map's lock: once it is out of the map, the note is in
+        // Both locks are held at once on purpose (`browsers` then `gone`, the close path's order): do not split this into two checks.
         lock(&self.shared.browsers).get(name).is_none() && lock(&self.shared.gone).contains_key(name)
     }
 

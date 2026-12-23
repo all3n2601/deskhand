@@ -106,6 +106,9 @@ fn extension(rig: &Rig, pings: bool) -> (Stream, Arc<Ext>) {
     (w, ext)
 }
 
+/// How long a `wait_for` may take. Generous: a green run is no slower, and a loaded CI runner needs the room.
+const WAIT: Duration = Duration::from_secs(10);
+
 fn wait_for(what: &str, limit: Duration, mut ok: impl FnMut() -> bool) {
     let t0 = Instant::now();
     while !ok() {
@@ -122,10 +125,10 @@ fn doctor(p: &BrowserPlatform) -> deskhand_core::Check { p.diagnostics().into_it
 fn an_extension_that_answers_pings_is_pinged_and_doctor_says_it_answers() {
     let rig = Rig::new("answers");
     let (_w, ext) = extension(&rig, true);
-    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
-    wait_for("a few pings answered", Duration::from_secs(3), || ext.pings.load(Ordering::SeqCst) >= 3);
+    wait_for("attached", WAIT, || rig.bridge.get("Chrome").is_some());
+    wait_for("a few pings answered", WAIT, || ext.pings.load(Ordering::SeqCst) >= 3);
     // the stand-in counts a ping when it gets it; the daemon counts the pong when the answer arrives: wait for the daemon's count
-    wait_for("the pongs to reach the daemon", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some_and(|c| c.pongs() >= 3 && c.health() == Health::Answering));
+    wait_for("the pongs to reach the daemon", WAIT, || rig.bridge.get("Chrome").is_some_and(|c| c.pongs() >= 3 && c.health() == Health::Answering));
     assert!(ext.ready_ping.load(Ordering::SeqCst), "the daemon tells the extension it answers pings too");
     assert_eq!(health(&rig), Health::Answering);
     assert!(rig.bridge.get("Chrome").unwrap().pongs() >= 3);
@@ -138,7 +141,7 @@ fn an_extension_that_answers_pings_is_pinged_and_doctor_says_it_answers() {
 fn an_extension_that_predates_pings_is_never_pinged_or_judged_silent() {
     let rig = Rig::new("old");
     let (_w, ext) = extension(&rig, false);
-    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    wait_for("attached", WAIT, || rig.bridge.get("Chrome").is_some());
     std::thread::sleep(Duration::from_millis(1_600)); // twice the silence limit
     assert_eq!(ext.pings.load(Ordering::SeqCst), 0);
     assert_eq!(health(&rig), Health::Unprobed);
@@ -151,8 +154,8 @@ fn an_extension_that_predates_pings_is_never_pinged_or_judged_silent() {
 fn a_silent_extension_wakes_waiting_calls_and_fails_the_next_at_once_saying_it_is_reconnecting() {
     let rig = Rig::new("silent");
     let (_w, ext) = extension(&rig, true);
-    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
-    wait_for("answering", Duration::from_secs(3), || ext.pings.load(Ordering::SeqCst) >= 1);
+    wait_for("attached", WAIT, || rig.bridge.get("Chrome").is_some());
+    wait_for("answering", WAIT, || ext.pings.load(Ordering::SeqCst) >= 1);
     let conn = rig.bridge.get("Chrome").unwrap();
 
     ext.frozen.store(true, Ordering::SeqCst);
@@ -189,7 +192,7 @@ fn a_silent_extension_wakes_waiting_calls_and_fails_the_next_at_once_saying_it_i
 
     // a worker that was only slow answers again: the connection heals without a reconnect
     ext.frozen.store(false, Ordering::SeqCst);
-    wait_for("answering again", Duration::from_secs(3), || conn.health() == Health::Answering);
+    wait_for("answering again", WAIT, || conn.health() == Health::Answering);
     assert!(rig.platform().tree("Chrome").is_ok());
     assert!(doctor(&rig.platform()).ok);
 }
@@ -198,7 +201,7 @@ fn a_silent_extension_wakes_waiting_calls_and_fails_the_next_at_once_saying_it_i
 fn a_reconnect_after_silence_works_at_once_and_starts_the_session_afresh() {
     let rig = Rig::new("reconnect");
     let (old_w, ext) = extension(&rig, true);
-    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    wait_for("attached", WAIT, || rig.bridge.get("Chrome").is_some());
     let p = rig.platform();
     // the session opens a tab: it is the session's own and its current one
     match p.capability(&Capability::Browser { app: "Chrome".into(), op: BrowserOp::OpenTab { url: "https://a.test/made".into() } }).unwrap() {
@@ -209,12 +212,12 @@ fn a_reconnect_after_silence_works_at_once_and_starts_the_session_afresh() {
     assert_eq!((old.current_tab(""), old.owner_of("", 40)), (Some(40), Some(TabOwner::Created)));
 
     ext.frozen.store(true, Ordering::SeqCst);
-    wait_for("silent", Duration::from_secs(3), || matches!(old.health(), Health::Silent { .. }));
+    wait_for("silent", WAIT, || matches!(old.health(), Health::Silent { .. }));
 
     // the extension's watchdog tears its port down and connects again: a new connection replaces the silent one
     let t0 = Instant::now();
     let (_new_w, _new_ext) = extension(&rig, true);
-    wait_for("replaced", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some_and(|c| !Arc::ptr_eq(&c, &old)));
+    wait_for("replaced", WAIT, || rig.bridge.get("Chrome").is_some_and(|c| !Arc::ptr_eq(&c, &old)));
     assert!(p.tree("Chrome").is_ok(), "the next call succeeds on the new connection");
     eprintln!("reconnect to first good call: {:?}", t0.elapsed());
     assert!(!old.alive(), "the silent connection is closed");
@@ -231,15 +234,15 @@ fn a_reconnect_after_silence_works_at_once_and_starts_the_session_afresh() {
 fn doctor_remembers_when_a_browser_that_went_away_was_last_heard_from() {
     let rig = Rig::new("gone");
     let (w, _ext) = extension(&rig, true);
-    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    wait_for("attached", WAIT, || rig.bridge.get("Chrome").is_some());
     w.shutdown(std::net::Shutdown::Both).unwrap();
-    wait_for("detached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_none());
+    wait_for("detached", WAIT, || rig.bridge.get("Chrome").is_none());
     let d = doctor(&rig.platform());
     assert!(d.ok, "a browser that is not attached is not a failure");
     assert!(d.detail.contains("no browser attached") && d.detail.contains("Chrome detached, last heard from"), "{}", d.detail);
     // it attaches again: the note goes
     let (_w2, _e2) = extension(&rig, true);
-    wait_for("attached again", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    wait_for("attached again", WAIT, || rig.bridge.get("Chrome").is_some());
     let d = doctor(&rig.platform());
     assert!(d.detail.contains("attached: Chrome") && !d.detail.contains("detached"), "{}", d.detail);
 }
@@ -268,13 +271,13 @@ fn with_the_default_limits_silence_is_judged_by_the_clock_not_by_waiting() {
     let clock = ManualClock::new(1_000);
     let rig = Rig::with("clock", BrowserBridge::new(SitePolicy::allow_all()).with_clock(Arc::new(clock.clone())));
     let (_w, ext) = extension(&rig, true);
-    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    wait_for("attached", WAIT, || rig.bridge.get("Chrome").is_some());
     let conn = rig.bridge.get("Chrome").unwrap();
-    wait_for("the first ping answered", Duration::from_secs(3), || conn.pongs() == 1); // at 1 s on the clock
+    wait_for("the first ping answered", WAIT, || conn.pongs() == 1); // at 1 s on the clock
     ext.frozen.store(true, Ordering::SeqCst);
     clock.advance(2_000); // at 3 s the next ping goes out and is not answered
     let sent = ext.sent_while_frozen.load(Ordering::SeqCst);
-    wait_for("the unanswered ping to go out", Duration::from_secs(3), || ext.pings_while_frozen.load(Ordering::SeqCst) >= 1);
+    wait_for("the unanswered ping to go out", WAIT, || ext.pings_while_frozen.load(Ordering::SeqCst) >= 1);
     clock.advance(5_999);
     assert_eq!(conn.health(), Health::Answering, "not yet: the ping has waited 5.999 s");
     clock.advance(1);
@@ -291,7 +294,7 @@ fn with_the_default_limits_silence_is_judged_by_the_clock_not_by_waiting() {
     // it answers again: the next ping (2 s after the last) gets a pong, and that is enough
     ext.frozen.store(false, Ordering::SeqCst);
     clock.advance(2_000);
-    wait_for("answering again", Duration::from_secs(3), || conn.health() == Health::Answering);
+    wait_for("answering again", WAIT, || conn.health() == Health::Answering);
     assert!(p.tree("Chrome").is_ok());
     assert_eq!(p.unavailable_detail("Chrome"), None);
 }
@@ -302,8 +305,8 @@ fn with_the_default_limits_silence_is_judged_by_the_clock_not_by_waiting() {
 fn a_call_woken_after_it_was_sent_does_not_say_nothing_was_sent() {
     let rig = Rig::new("woken");
     let (_w, ext) = extension(&rig, true);
-    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
-    wait_for("answering", Duration::from_secs(3), || ext.pings.load(Ordering::SeqCst) >= 1);
+    wait_for("attached", WAIT, || rig.bridge.get("Chrome").is_some());
+    wait_for("answering", WAIT, || ext.pings.load(Ordering::SeqCst) >= 1);
     let p = rig.platform();
     ext.frozen.store(true, Ordering::SeqCst);
 
@@ -325,12 +328,12 @@ fn a_call_woken_after_it_was_sent_does_not_say_nothing_was_sent() {
 fn a_connection_that_closes_under_a_call_claims_nothing_either_way() {
     let rig = Rig::new("closes");
     let (w, ext) = extension(&rig, true);
-    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
-    wait_for("answering", Duration::from_secs(3), || ext.pings.load(Ordering::SeqCst) >= 1);
+    wait_for("attached", WAIT, || rig.bridge.get("Chrome").is_some());
+    wait_for("answering", WAIT, || ext.pings.load(Ordering::SeqCst) >= 1);
     ext.frozen.store(true, Ordering::SeqCst);
     let p = rig.platform();
     let call = std::thread::spawn(move || { let r = p.tree("Chrome"); (r.unwrap_err(), p.unavailable_detail("Chrome")) });
-    wait_for("the call to be sent", Duration::from_secs(3), || ext.sent_while_frozen.load(Ordering::SeqCst) >= 1);
+    wait_for("the call to be sent", WAIT, || ext.sent_while_frozen.load(Ordering::SeqCst) >= 1);
     w.shutdown(std::net::Shutdown::Both).unwrap(); // the host goes away with the call in flight
     let (code, why) = call.join().unwrap();
     assert_eq!(code, ErrorCode::Unavailable);
@@ -358,7 +361,7 @@ fn big() -> Value { json!({"cmd": "type", "text": "x".repeat(8 << 20)}) }
 fn a_host_that_stops_reading_does_not_stop_the_daemon_reading_it() {
     let rig = Rig::new("stall-read");
     let host = silent_host(&rig); // never reads: not the daemon's `ready`, not a command
-    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    wait_for("attached", WAIT, || rig.bridge.get("Chrome").is_some());
     let conn = rig.bridge.get("Chrome").unwrap();
     let c = Arc::clone(&conn);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -377,7 +380,7 @@ fn a_host_that_stops_reading_does_not_stop_the_daemon_reading_it() {
 fn a_host_that_stops_reading_does_not_hold_up_the_bridge_or_its_replacement() {
     let rig = Rig::new("stall-replace");
     let _host = silent_host(&rig);
-    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    wait_for("attached", WAIT, || rig.bridge.get("Chrome").is_some());
     let old = rig.bridge.get("Chrome").unwrap();
     let c = Arc::clone(&old);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -401,7 +404,7 @@ fn a_host_that_stops_reading_does_not_hold_up_the_bridge_or_its_replacement() {
     });
     // the call that was stuck behind it is let go, and the new connection works
     assert_eq!(rx.recv_timeout(Duration::from_secs(3)).expect("the stuck call was not woken").unwrap_err(), ErrorCode::Unavailable);
-    wait_for("the new connection answering", Duration::from_secs(3), || e2.pings.load(Ordering::SeqCst) >= 1);
+    wait_for("the new connection answering", WAIT, || e2.pings.load(Ordering::SeqCst) >= 1);
     assert!(rig.platform().tree("Chrome").is_ok());
     eprintln!("replaced a stalled connection in {:?}", t0.elapsed());
 }
@@ -428,14 +431,14 @@ fn while_a_browser_reconnects_its_name_stays_with_the_bridge() {
     let clock = ManualClock::new(1_000);
     let rig = Rig::with("gap", BrowserBridge::new(SitePolicy::allow_all()).with_clock(Arc::new(clock.clone())));
     let (w, _ext) = extension(&rig, true);
-    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    wait_for("attached", WAIT, || rig.bridge.get("Chrome").is_some());
     let (c, desktop) = composite(&rig);
     assert!(c.tree("Chrome").is_ok());
     assert_eq!(desktop.load(Ordering::SeqCst), 0, "served by the extension");
 
     // the connection goes away (the worker was stopped, the host exited): the extension has not come back yet
     w.shutdown(std::net::Shutdown::Both).unwrap();
-    wait_for("detached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_none());
+    wait_for("detached", WAIT, || rig.bridge.get("Chrome").is_none());
     assert!(c.browser.handles("Chrome"));
     assert_eq!(c.tree("Chrome").unwrap_err(), ErrorCode::Unavailable);
     assert_eq!(c.act("Chrome", &Action::Key("Return".into())).unwrap_err(), ErrorCode::Unavailable);
@@ -452,7 +455,7 @@ fn while_a_browser_reconnects_its_name_stays_with_the_bridge() {
 
     // it reconnects: served by the extension again
     let (_w2, _e2) = extension(&rig, true);
-    wait_for("attached again", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    wait_for("attached again", WAIT, || rig.bridge.get("Chrome").is_some());
     assert!(c.tree("Chrome").is_ok());
     assert_eq!(desktop.load(Ordering::SeqCst), 1);
 }
@@ -462,11 +465,11 @@ fn a_browser_that_does_not_come_back_is_the_desktop_backends_again_after_the_gra
     let clock = ManualClock::new(1_000);
     let rig = Rig::with("grace", BrowserBridge::new(SitePolicy::allow_all()).with_clock(Arc::new(clock.clone())));
     let (w, _ext) = extension(&rig, true);
-    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    wait_for("attached", WAIT, || rig.bridge.get("Chrome").is_some());
     w.shutdown(std::net::Shutdown::Both).unwrap();
     // the detach time is stamped a moment after `get` stops finding the connection: moving the clock before then would
     // stamp it late, and the grace would outlast RECONNECT_GRACE_MS on the test's clock
-    wait_for("detached", Duration::from_secs(3), || rig.bridge.detach_noted("Chrome"));
+    wait_for("detached", WAIT, || rig.bridge.detach_noted("Chrome"));
     let (c, desktop) = composite(&rig);
     clock.advance(RECONNECT_GRACE_MS - 1);
     assert_eq!(c.tree("Chrome").unwrap_err(), ErrorCode::Unavailable);
@@ -479,11 +482,11 @@ fn a_browser_that_does_not_come_back_is_the_desktop_backends_again_after_the_gra
 fn an_unavailable_from_the_desktop_backend_never_gets_the_browsers_detail() {
     let rig = Rig::new("not-browser");
     let (_w, ext) = extension(&rig, true);
-    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
-    wait_for("answering", Duration::from_secs(3), || ext.pings.load(Ordering::SeqCst) >= 1);
+    wait_for("attached", WAIT, || rig.bridge.get("Chrome").is_some());
+    wait_for("answering", WAIT, || ext.pings.load(Ordering::SeqCst) >= 1);
     ext.frozen.store(true, Ordering::SeqCst);
     let conn = rig.bridge.get("Chrome").unwrap();
-    wait_for("silent", Duration::from_secs(3), || matches!(conn.health(), Health::Silent { .. }));
+    wait_for("silent", WAIT, || matches!(conn.health(), Health::Silent { .. }));
 
     let (c, desktop) = composite(&rig);
     let mut e = Engine::new(c, Policy::deny(vec![]));
@@ -512,11 +515,11 @@ fn in_the_gap(name: &str, running: &[&str]) -> (Rig, ManualClock, Composite<Desk
     let clock = ManualClock::new(1_000);
     let rig = Rig::with(name, BrowserBridge::new(SitePolicy::allow_all()).with_clock(Arc::new(clock.clone())));
     let (w, _ext) = extension(&rig, true);
-    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    wait_for("attached", WAIT, || rig.bridge.get("Chrome").is_some());
     w.shutdown(std::net::Shutdown::Both).unwrap();
     // the bridge stamps the gap a moment after the connection stops answering (`recently_detached` is already true while
     // the dead connection is in the map): wait until the stamp is made, before the test moves the clock
-    wait_for("detached", Duration::from_secs(3), || rig.bridge.detach_noted("Chrome"));
+    wait_for("detached", WAIT, || rig.bridge.detach_noted("Chrome"));
     let reached = Arc::new(AtomicUsize::new(0));
     let c = Composite { inner: Desk { reached: Arc::clone(&reached), running: running.iter().map(|s| s.to_string()).collect() }, browser: rig.platform() };
     (rig, clock, c, reached)
@@ -547,7 +550,7 @@ fn in_the_gap_opening_activating_and_quitting_the_browser_are_the_desktop_backen
 fn app_level_actions_still_go_to_the_extension_side_while_it_is_attached() {
     let rig = Rig::new("attached-app");
     let (_w, _ext) = extension(&rig, true);
-    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    wait_for("attached", WAIT, || rig.bridge.get("Chrome").is_some());
     let (c, desktop) = composite(&rig);
     // unchanged: the bridge keeps the browser's name while it is attached (and has no app to launch or quit)
     assert_eq!(c.act("Chrome", &Action::Launch { activate: false }).unwrap_err(), ErrorCode::Unsupported);
@@ -593,7 +596,7 @@ fn a_cleanup_that_fails_unavailable_leaves_no_note_behind() {
             let _ = writeln!(reply, "{out}");
         }
     });
-    wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
+    wait_for("attached", WAIT, || rig.bridge.get("Chrome").is_some());
     let (c, _desktop) = composite(&rig);
     // the page it landed on is forbidden: the tab is reverted, and the revert's own failure is not the call's result
     let r = c.capability(&Capability::Browser { app: "Chrome".into(), op: BrowserOp::OpenTab { url: "https://good.test/go".into() } });
