@@ -194,6 +194,12 @@ for (const bad of ["", "div[", ")(", "a b >> c", "x".repeat(2001)]) {
   const e = await wait(bad, 100);
   check(`a selector that is not valid CSS (${JSON.stringify(bad.slice(0, 12))}) is refused as invalid_input`, e.err === "invalid_input", JSON.stringify(e));
 }
+w = await wait("#pw", 0);
+check("a secret field is never counted: a selector cannot be used to test it", w.ok?.visible === 0 && w.ok.hidden === 0, JSON.stringify(w));
+w = await wait("sign-in input[type=password]", 0);
+check("...whatever the selector names about it", w.ok?.visible === 0 && w.ok.hidden === 0, JSON.stringify(w));
+w = await wait("form:has(input[value^=a])", 0);
+check("a :has() that speaks of a value is refused (it would count the form instead of the secret)", w.err === "invalid_input", JSON.stringify(w));
 const keys = Object.keys((await wait("#light", 0)).ok).sort().join(",");
 check("the answer is counts only: no text, no names, no values of the page", keys === "hidden,visible,waited_ms", keys);
 r = await run({ cmd: "wait_selector", selector: "#light", wait_ms: 0, expect_url: "https://elsewhere.test/" });
