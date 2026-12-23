@@ -142,6 +142,17 @@ If no task got a model answer (a bad key or address) the command fails instead o
 
 ### The manual workflow
 
+### Through a 9router on this machine
+
+`scripts/eval-9router.sh` runs the same `eval --llm` through a [9router](https://github.com/decolua/9router) (a local proxy that serves a Claude-style `POST /v1/messages`) instead of `api.anthropic.com`:
+
+```sh
+mkdir -p ~/.config/deskhand && umask 077 && printf '%s\n' '<the 9router key>' > ~/.config/deskhand/9router.key
+DESKHAND_9ROUTER_MODEL=<a model id your 9router serves> scripts/eval-9router.sh --out-dir eval-results
+```
+
+The key is read from that file (it must be mode `0600` or `0400`; the script refuses a looser one), handed to the eval through `ANTHROPIC_API_KEY` for that one process, and not written anywhere else. The base URL defaults to `http://localhost:20128` (`DESKHAND_9ROUTER_URL` changes it); the eval accepts `https://` or `http://` to this machine only. A hosted runner cannot reach a router on your machine, so `eval.yml` keeps using the `ANTHROPIC_API_KEY` secret. **Not verified:** that a 9router accepts the harness's `x-api-key` header and the model ids it takes; the first run says.
+
 `.github/workflows/eval.yml` is `workflow_dispatch` only: no schedule, no event trigger, the real-app suite never. It builds `deskhand`, runs `eval --llm` with the repository secret `ANTHROPIC_API_KEY` given to that one step, and uploads `eval-results/` as an artifact (always, even after a failure): `results.json`, `results.md`, and the history with this run added plus the rendered leaderboard. The job's token is read-only, so nothing is committed: the owner downloads the artifact and commits `leaderboard-history.jsonl` and `leaderboard.md` if they want the run on the page. Inputs: model, task ids (empty: all), turns per task. A test reads the workflow file and fails if it gains a schedule, a second use of the secret, write permission or `--real-apps`.
 
 ### `deskhand eval --real-apps`: real apps through a daemon
