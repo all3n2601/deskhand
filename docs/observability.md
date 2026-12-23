@@ -1,0 +1,82 @@
+# Observability: `deskhand top` and OpenTelemetry OTLP export
+
+`deskhand` collects aggregate counters and per-action latency histograms inside the daemon with **no telemetry exported by default**. Both `deskhand top` and the opt-in OTLP/HTTP JSON exporter expose operational state without ever exporting app names, element titles, typed text, secrets, clipboard contents, tree text, or file paths.
+
+---
+
+## Live view: `deskhand top`
+
+Connects to a running daemon over its control socket and displays a refreshing summary table built from the daemon's `metrics` RPC response:
+
+```sh
+deskhand top
+deskhand top --once
+deskhand top --interval 2 --socket /tmp/deskhand.sock
+deskhand top --once --json
+```
+
+### Options
+
+| Flag | Meaning |
+|---|---|
+| `--once` | Print a single frame and exit (`0`). Never emits terminal control codes. |
+| `--interval <seconds>` | Poll interval in seconds (default `1`). |
+| `--daemon` / `--socket <path>` | Connect to the daemon at the default socket (`$DESKHAND_SOCKET`) or `<path>`. |
+| `--json` | Emit each snapshot as one JSON line with `actions_per_minute` added. |
+
+### Fields shown
+
+- **sessions**: active open sessions on the daemon (plus `tainted=N` when any session is tainted, and `AUDIT_CHAIN_BROKEN` if the audit chain has a break).
+- **actions/min**: live actions per minute computed from counter deltas between refreshes (or average over daemon uptime on `--once`), plus total `actions`, `action_ms`, `unverified`, and `verify_fail`.
+- **last action**: app-agnostic tool name of the last action or capability handled by the daemon (for example `click`, `append_text`, `type_text`, `clipboard_write`) and its outcome kind (`ok` or error code such as `policy_blocked`).
+- **focus steals**: `focus_steals`, `late_focus_steals`, `focus_restored`, and `focus_restore_failures`.
+- **budget use**: `rate_limited` refusals alongside `actions`, `read_bytes`, and `focus_steals`.
+- **cache hits**: `window_cache_hits`, `window_cache_misses`, and cache hit percentage.
+- **hung-app refusals**: `hung_app_refusals`, `unlocked_reads`, and total `reads`.
+- **guards & blocks**: `policy_blocks`, `risky_blocks`, `taint_refusals`, and approval counters (`requested / approved / refused`).
+
+### Terminal control codes
+
+When `stdout` is a TTY and `deskhand top` is refreshing, frames are preceded by `\x1b[2J\x1b[H` to clear and redraw in place. When `stdout` is **not** a TTY (piped or redirected) or `--once` is used, zero ANSI/VT terminal control codes are emitted.
+
+---
+
+## Opt-in OpenTelemetry export (`--otel-endpoint`)
+
+The daemon can periodically push metrics as OpenTelemetry **OTLP/HTTP JSON** (`ExportMetricsServiceRequest`) to a collector.
+
+- **Off by default**: no background exporter thread is started and no network connections are made unless `--otel-endpoint` or an environment variable is set.
+- **Configuration** (precedence order):
+  1. `--otel-endpoint <url>` on `deskhand daemon`
+  2. `DESKHAND_OTEL_ENDPOINT`
+  3. `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`
+  4. `OTEL_EXPORTER_OTLP_ENDPOINT`
+- **Interval**: `--otel-interval <seconds>` (default `10`).
+
+### Transport and endpoint safety
+
+- **Loopback `http://` allowed by default**: `http://127.0.0.1:4318`, `http://localhost:4318`, and `http://[::1]:4318` are accepted without extra flags.
+- **Non-loopback `http://` refused by default**: plain HTTP to any non-loopback address or hostname is refused before the daemon binds its socket unless `--otel-insecure-remote` is also passed.
+- **No TLS stack bundled**: `https://` endpoints are refused at startup with a clear error. To send metrics off-host over TLS, run a local OpenTelemetry Collector on `http://127.0.0.1:4318` and configure the collector to forward over TLS.
+- **URL hygiene**: URLs with embedded credentials (`user:pass@...`), spaces, or control characters are refused.
+- **Path normalization**: when the URL path is empty or `/`, `/v1/metrics` is used; explicit paths (such as `/v1/metrics` or a custom path) are preserved.
+- **Lock-free network I/O**: the exporter holds the daemon hub mutex only long enough to copy the telemetry snapshot and releases it before connecting or writing to the socket. Export failures log a throttled warning to `stderr` and never fail agent actions.
+
+### OTLP/HTTP JSON payload
+
+Payloads follow the OpenTelemetry OTLP/JSON specification (`Content-Type: application/json`):
+
+- `resourceMetrics[0].resource.attributes`: `service.name = "deskhand"` and `service.version`.
+- `scopeMetrics[0].scope.name`: `"deskhand.observability"`.
+- **Counters** (`sum` with `"aggregationTemporality": 2` cumulative, `"isMonotonic": true`, and `"asInt"` serialized as a decimal string): all counters exposed by `Metrics` (`deskhand.reads`, `deskhand.read.bytes`, `deskhand.read.duration_ms`, `deskhand.actions`, `deskhand.action.duration_ms`, `deskhand.focus.steals`, `deskhand.budget.rate_limited`, `deskhand.cache.window_hits`, `deskhand.hung_app.refusals`, policy/risky/taint/shadow/approval counters, etc.).
+- **Gauges** (`gauge` with `"asInt"` string): `deskhand.sessions.active` and `deskhand.audit.chain_broken`.
+- **Per-action latency histogram** (`deskhand.action.latency`, unit `"ms"`, `histogram` with `"aggregationTemporality": 2`):
+  - One data point per observed `(deskhand.tool, deskhand.outcome)` pair.
+  - `explicitBounds`: `[1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0]` ms.
+  - `bucketCounts`: 14 stringified integers (`explicitBounds.len() + 1`) summing to `count`.
+
+### Privacy guarantees
+
+- `deskhand.tool` is mapped exhaustively from static enum variants (`click`, `append_text`, `type_text`, `type_secret`, `clipboard_write`, `read_tree`, `browser_navigate`, etc.).
+- `deskhand.outcome` is `"ok"` or a static `ErrorCode` string (`policy_blocked`, `not_found`, `unavailable`, etc.).
+- App names, window/element titles, typed text, secret names or values, clipboard text, URLs, and file paths never appear in `metrics`, `deskhand top`, or OTLP payloads.

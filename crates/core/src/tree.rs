@@ -410,7 +410,7 @@ impl Node {
         fn go(n: &Node) -> Option<Node> {
             if DIALOG_ROLES.contains(&n.role.as_str()) {
                 let mut d = n.clone();
-                d.note = Some("dialog open: only it is shown; the rest of the app is hidden until it is dismissed".into());
+                d.note = Some(crate::DIALOG_SCOPED_NOTE.into());
                 return Some(d);
             }
             let (i, inner) = n.children.iter().enumerate().find_map(|(i, c)| go(c).map(|g| (i, g)))?;

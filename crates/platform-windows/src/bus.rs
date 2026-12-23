@@ -61,7 +61,20 @@ mod live {
         });
     }
 
-    fn unavailable<E>(_: E) -> ErrorCode {
+    std::thread_local! {
+        static LAST_UNAVAILABLE: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    fn note_unavailable(detail: impl Into<String>) {
+        LAST_UNAVAILABLE.with(|l| *l.borrow_mut() = Some(detail.into()));
+    }
+
+    fn take_unavailable_detail() -> Option<String> {
+        LAST_UNAVAILABLE.with(|l| l.borrow_mut().take())
+    }
+
+    fn unavailable<E: std::fmt::Display>(e: E) -> ErrorCode {
+        note_unavailable(format!("UI Automation call failed ({e}). Run deskhand from the signed-in interactive desktop at the same privilege level as the app."));
         ErrorCode::Unavailable
     }
 
@@ -620,7 +633,12 @@ mod live {
             // what Windows now calls the last input is ours: remember it, so it is not mistaken for the person's
             let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
             if unsafe { GetLastInputInfo(&mut info) }.as_bool() { *self.own_input.lock().unwrap_or_else(|p| p.into_inner()) = Some(info.dwTime); }
-            if sent as usize == inputs.len() { Ok(()) } else { Err(ErrorCode::Unavailable) } // blocked: another thread's input, or an elevated target
+            if sent as usize == inputs.len() {
+                Ok(())
+            } else {
+                note_unavailable("input was blocked by Windows (UIPI): the target window may be elevated or on another desktop. Run deskhand at the same privilege level.");
+                Err(ErrorCode::Unavailable) // blocked: another thread's input, or an elevated target
+            }
         }
 
         fn activate_window(&self, el: &El) -> Result<(), ErrorCode> {
@@ -950,7 +968,10 @@ mod live {
             if let Some(b) = g.as_ref() {
                 return Ok(Arc::clone(b));
             }
-            let b = Arc::new(Bus::connect().map_err(unavailable)?);
+            let b = Arc::new(Bus::connect().map_err(|e| {
+                note_unavailable(format!("UI Automation is unavailable ({e}). Run deskhand from the signed-in interactive desktop."));
+                ErrorCode::Unavailable
+            })?);
             *g = Some(Arc::clone(&b));
             Ok(b)
         }
@@ -988,6 +1009,26 @@ mod live {
         fn send_keys(&self, events: &[KeyEvent]) -> Result<(), ErrorCode> { self.bus()?.send_keys(events) }
         fn activate_window(&self, el: &El) -> Result<(), ErrorCode> { self.bus()?.activate_window(el) }
         fn spawn(&self, program: &str) -> Result<u32, ErrorCode> { self.bus()?.spawn(program) }
+        fn unavailable_detail(&self, _app: &str) -> Option<String> { take_unavailable_detail() }
+        fn empty_tree_cause(&self, app: &str) -> Option<deskhand_core::EmptyTreeCause> {
+            let bus = self.bus().ok()?;
+            for w in top_windows(&bus.auto, app) {
+                let pid = unsafe { w.CurrentProcessId() }.unwrap_or(0);
+                if pid > 0 {
+                    let opened = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32) };
+                    match opened {
+                        Ok(h) => unsafe { let _ = CloseHandle(h); },
+                        Err(_) => return Some(deskhand_core::EmptyTreeCause::OtherAccountOrIntegrity),
+                    }
+                }
+                if let Ok(hwnd) = unsafe { w.CurrentNativeWindowHandle() } {
+                    if !hwnd.is_invalid() && unsafe { IsIconic(hwnd) }.as_bool() {
+                        return Some(deskhand_core::EmptyTreeCause::WindowMinimized);
+                    }
+                }
+            }
+            None
+        }
         fn diagnostics(&self) -> Vec<Check> {
             match Bus::connect() {
                 Ok(b) => b.diagnostics(),
