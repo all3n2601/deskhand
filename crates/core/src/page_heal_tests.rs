@@ -169,3 +169,26 @@ fn what_the_stale_reason_quotes_is_the_pages_text_and_is_quoted() {
     let why = e.take_detail().unwrap();
     assert!(!why.contains('\n') && why.contains("\\n"), "one line, the break written out: {why}");
 }
+
+#[test]
+fn a_different_unlabelled_dialog_with_a_button_of_the_same_name_is_not_the_container_that_was_meant() {
+    // two dialogs the page gave no name (anchor ""): the second shares only the label "OK" with the first
+    let dialog = |words: &str, buttons: &[&str]| {
+        let kids = buttons.iter().map(|b| Node::new("", "AXButton").with_title(*b)).collect();
+        let mut root = Node::new("", "AXApplication").with_title("App").with_children(vec![Node::new("", "AXWebArea").with_title("Apply").with_value(URL)
+            .with_children(vec![Node::new("", "AXGroup").with_title(words).with_anchor("").with_children(kids)])]);
+        root.assign_ids();
+        root
+    };
+    let mut e = engine(dialog("Delete your application? Cancel Delete OK", &["Cancel", "Delete", "OK"]), 1);
+    let ok = e.tree("App").unwrap().find("AXButton", Some("OK")).unwrap().id.clone();
+    change(&mut e, dialog("Saved. OK", &["OK"]), 2);
+    assert_eq!(e.act("App", &click(&ok)).unwrap_err(), ErrorCode::NotFound);
+    assert!(sent(&e).is_empty());
+    // the same dialog with a line added is still that dialog
+    let mut e = engine(dialog("Delete your application? Cancel Delete OK", &["Cancel", "Delete", "OK"]), 1);
+    let read = e.tree("App").unwrap();
+    let ok = read.find("AXButton", Some("OK")).unwrap().id.clone();
+    change(&mut e, dialog("Delete your application? You cannot undo this. Cancel Delete OK", &["Cancel", "Delete", "OK"]), 2);
+    assert!(e.act("App", &click(&ok)).is_ok());
+}

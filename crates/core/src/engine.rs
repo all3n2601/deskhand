@@ -179,17 +179,44 @@ struct Expected {
 struct Above {
     role: String,
     name: String,
+    /// Its title as it was shown.
+    title: String,
     /// What else names the same ancestor: a web area's address.
     alt: Option<String>,
+    /// For a container whose title is not its name (the page sent an `anchor`): the controls in it, (role, title). A name the
+    /// page gave nothing to (an empty anchor) is no name: two unlabelled dialogs have the same one. So such a container is the
+    /// same one only while half of what was in it is still in it (and at least two things were).
+    kit: Vec<(String, String)>,
+}
+
+/// The labelled controls under `n`, at most `KIT_MAX`.
+const KIT_MAX: usize = 64;
+fn kit_of(n: &Node) -> Vec<(String, String)> {
+    fn go(n: &Node, out: &mut Vec<(String, String)>) {
+        if out.len() >= KIT_MAX { return; }
+        if n.children.is_empty() && !n.title.is_empty() { out.push((n.role.clone(), n.title.clone())); }
+        for c in &n.children { go(c, out); }
+    }
+    let mut out = vec![];
+    go(n, &mut out);
+    out
 }
 
 impl Above {
     fn of(n: &Node) -> Self {
         let web = n.role == "AXWebArea" && n.value.is_some();
-        Self { role: n.role.clone(), name: n.anchor.clone().unwrap_or_else(|| n.title.clone()), alt: web.then(|| n.value.clone()).flatten() }
+        let unstable = n.anchor.as_ref().is_some_and(|a| *a != n.title);
+        Self { role: n.role.clone(), name: n.anchor.clone().unwrap_or_else(|| n.title.clone()), title: n.title.clone(), alt: web.then(|| n.value.clone()).flatten(), kit: if unstable { kit_of(n) } else { vec![] } }
     }
     fn same(&self, o: &Above) -> bool {
-        self.role == o.role && (self.name == o.name || self.alt.as_ref().is_some_and(|a| o.alt.as_ref() == Some(a)))
+        if self.role != o.role { return false; }
+        if self.alt.as_ref().is_some_and(|a| o.alt.as_ref() == Some(a)) { return true; }
+        if self.name != o.name { return false; }
+        if self.title == o.title { return true; }
+        // the title changed and the page's own name for it did not: the same container if most of it is still there
+        let mut left = o.kit.clone();
+        let kept = self.kit.iter().filter(|k| left.iter().position(|l| l == *k).map(|i| left.swap_remove(i)).is_some()).count();
+        self.kit.len() >= 2 && kept * 2 >= self.kit.len()
     }
 }
 
