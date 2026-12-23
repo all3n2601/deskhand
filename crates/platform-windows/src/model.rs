@@ -1,7 +1,7 @@
 //! Walking and acting on a UI Automation tree, written against the `Uia` trait so it can be
 //! tested with an in-memory tree and run for real against `IUIAutomation` (`bus.rs`).
 use crate::input::{exe_alias, KeyEvent};
-use crate::roles::ax_role;
+use crate::roles::{ax_role, is_row};
 use deskhand_core::{
     child_id, clip_for_children, off_screen, parse_path, snippet, Action, Bounds, Check, ElementId, ErrorCode, Event, EventKind,
     EventSink, Foreground, Node, Outcome, Platform, Subscription,
@@ -276,7 +276,19 @@ impl<B: Uia> UiaPlatform<B> {
         // Off-screen elements are out of the agent's view. A toolkit that reports nothing
         // (`None`) is kept: we cannot tell, same as the Linux backend.
         if !visible(offscreen) {
-            return Read::NotShowing;
+            // WinForms' ListView, WPF's ListBox and DataGrid and WinUI's ListView mark a row scrolled out of view off screen,
+            // instead of leaving it on screen at a position outside the viewport. In the compact view such a row is counted
+            // like one at that position; anything else that is off screen (a closed menu, a hidden pane, a scroll bar that is
+            // not shown) is out of the agent's view and not counted. Read from the cache, so it costs nothing there.
+            let row = clip.is_some()
+                && is_row(match src {
+                    NodeSource::Cached(c) => c.control_type,
+                    NodeSource::Live(el) => {
+                        self.calls.inc();
+                        self.uia.control_type(el)
+                    }
+                });
+            return Read::NotShowing { row };
         }
         let bounds = match src {
             NodeSource::Cached(c) => c.bounds.filter(Bounds::has_area),
@@ -337,8 +349,8 @@ impl<B: Uia> UiaPlatform<B> {
                     }
                     match self.build_node(NodeSource::Cached(child), child_id(&id, i), depth + 1, budget, child_clip) {
                         Read::Node(n) => node.children.push(n),
-                        Read::ScrolledOut => node.collapsed += 1,
-                        Read::NotShowing => {}
+                        Read::ScrolledOut | Read::NotShowing { row: true } => node.collapsed += 1,
+                        Read::NotShowing { row: false } => {}
                     }
                 }
             }
@@ -355,8 +367,8 @@ impl<B: Uia> UiaPlatform<B> {
                         }
                         match self.build_node(NodeSource::Live(c), child_id(&id, i), depth + 1, budget, child_clip) {
                             Read::Node(n) => node.children.push(n),
-                            Read::ScrolledOut => node.collapsed += 1,
-                            Read::NotShowing => {} // left out silently, as before
+                            Read::ScrolledOut | Read::NotShowing { row: true } => node.collapsed += 1,
+                            Read::NotShowing { row: false } => {} // left out silently, as before
                         }
                     }
                 }
@@ -424,8 +436,9 @@ enum NodeSource<'a> {
 /// What reading one element came to.
 enum Read {
     Node(Node),
-    /// Off-screen by UI Automation's own flag: out of the agent's view, not counted.
-    NotShowing,
+    /// Off-screen by UI Automation's own flag: out of the agent's view, not counted, unless it is a row (a list item, a tree
+    /// item or a data item) and the view is the compact one: a row a toolkit marks off screen was scrolled out, and is counted.
+    NotShowing { row: bool },
     /// On screen, but outside the window or scrolled out of its scroll area, in the compact view: counted.
     ScrolledOut,
 }
@@ -1883,6 +1896,60 @@ mod tests {
         assert!(t.render().contains("AXWindow \"Win\" (+1 hidden)"), "{}", t.render());
         assert_eq!(t.find("AXStaticText", Some("in view too")).unwrap().id, "0.0.0.1");
         assert_eq!(t.find("AXStaticText", Some("Footer")).unwrap().id, "0.1");
+    }
+
+    /// "Rows" -> window "Win" -> [list "Items" -> [Row 0, Row 1 in view; Row 2 (list item) and Row 3 (data item) off screen; a
+    /// horizontal scroll bar that is not shown], table "Grid" -> [data item "Cell 0" in view, "Cell 1" off screen], a closed menu, a hidden button].
+    /// What WinForms' ListView and DataGridView, WPF's ListBox and DataGrid and WinUI's ListView send for rows scrolled out of
+    /// view (R2.10, seen on the `windows-uia-toolkits` job): off screen by the flag, at a position the toolkit still reports.
+    fn rows_mock() -> Mock {
+        use crate::roles::{DATA_GRID, DATA_ITEM, LIST, LIST_ITEM, MENU_ITEM, SCROLL_BAR};
+        let off = |it: Item| Item { offscreen: Some(true), ..it };
+        let items = vec![
+            at(item("Win", WINDOW, &[1, 7, 10, 11, 12]), 0, 0, 800, 600),
+            at(item("Items", LIST, &[2, 3, 4, 5, 6]), 0, 100, 400, 40),
+            at(item("Row 0", LIST_ITEM, &[]), 0, 100, 400, 20),
+            at(item("Row 1", LIST_ITEM, &[]), 0, 120, 400, 20),
+            off(at(item("Row 2", LIST_ITEM, &[]), 0, 140, 400, 20)),
+            off(at(item("Row 3", DATA_ITEM, &[]), 0, 160, 400, 20)),
+            off(item("Horizontal", SCROLL_BAR, &[])),
+            at(item("Grid", DATA_GRID, &[8, 9]), 0, 300, 400, 40),
+            at(item("Cell 0", DATA_ITEM, &[]), 0, 300, 400, 20),
+            off(at(item("Cell 1", DATA_ITEM, &[]), 0, 320, 400, 20)),
+            off(item("File", MENU_ITEM, &[])),
+            off(item("Ghost", BUTTON, &[])),
+            at(item("Footer", TEXT, &[]), 10, 560, 100, 20),
+        ];
+        Mock::new(items, vec![("Rows".into(), vec![0])])
+    }
+
+    #[test]
+    fn rows_a_toolkit_marks_off_screen_are_counted_in_the_compact_view_not_dropped_without_a_word() {
+        for fail_cache in [false, true] {
+            let mut m = rows_mock();
+            m.fail_cache = fail_cache; // the cached read and the live fallback say the same
+            let p = UiaPlatform::new(m);
+            let compact = p.tree_view("Rows", false).unwrap();
+            let shown: Vec<_> = titles(&compact).into_iter().filter(|t| t.starts_with("Row ") || t.starts_with("Cell ")).collect();
+            assert_eq!(shown, ["Row 0", "Row 1", "Cell 0"], "cache failed: {fail_cache}: {}", compact.render());
+            assert_eq!(compact.find("AXList", Some("Items")).unwrap().collapsed, 2, "the two rows that are off screen, and not the scroll bar: {}", compact.render());
+            assert_eq!(compact.find("AXTable", Some("Grid")).unwrap().collapsed, 1, "a data item too: {}", compact.render());
+            assert_eq!(compact.find("AXWindow", Some("Win")).unwrap().collapsed, 0, "a closed menu item and a hidden button stay out without a count");
+            assert!(compact.render().contains("AXList \"Items\" (+2 hidden)"), "{}", compact.render());
+            // the full view is the "everything on screen" view: off screen is out of it, with no count, as before
+            let full = p.tree("Rows").unwrap();
+            assert!(!full.render().contains("hidden"), "{}", full.render());
+            assert!(!titles(&full).iter().any(|t| t == "Row 2"));
+            // ids are still the real positions
+            assert_eq!(compact.find("AXGroup", Some("Row 1")).unwrap().id, "0.0.1");
+        }
+    }
+
+    #[test]
+    fn rows_that_are_off_screen_cost_the_cached_read_no_extra_calls() {
+        let p = UiaPlatform::new(rows_mock());
+        let _ = p.tree_view("Rows", false).unwrap();
+        assert!(p.uia.calls() <= 5, "one bulk read, {} calls", p.uia.calls());
     }
 
     #[test]

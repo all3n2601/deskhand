@@ -35,7 +35,9 @@ TABLE_ROWS = 200
 # GTK4 4.14 answers screen coordinates with 0,0 for every element: deskhand folds rows by window coordinates and offers no bounds.
 NO_SCREEN_POSITIONS = {"gtk4"}
 # Toolkits that build only the rows near the view: an off-screen row of these does not exist, so there is nothing to count.
-BUILDS_ONLY_VISIBLE_ROWS = {("gtk4", "table")}
+# WPF and WinUI virtualize both of their lists: only the rows near the view are in the UI Automation tree (a few more than in view, which are
+# off screen and counted), the rest do not exist until they are scrolled to.
+BUILDS_ONLY_VISIBLE_ROWS = {("gtk4", "table"), ("wpf", "list"), ("wpf", "table"), ("winui", "list"), ("winui", "table")}
 # Toolkits whose modal dialog is a window of its own that says MODAL, so the compact read must narrow to it (seen in CI:
 # GTK3 a `dialog`, GTK4 a plain `frame`, both with MODAL). Not asserted: Qt 6, whose `QDialog.open()` window is a `dialog` with
 # MODAL false (its AT-SPI bridge does not send it, so a modal dialog cannot be told from a non-modal one and is not scoped),
@@ -391,7 +393,10 @@ def main():
             check("the last row of the table is read too", f"Table row {TABLE_ROWS - 1}" in trows, f"{sorted(trows)[:5]}")
             check("and the table's first row is not", "Table row 0" not in trows)
             hidden = max([p.get("collapsed", 0) for n, ps in find(t, pattern=r"Row \d+")[:1] for p in ps] or [0])
-            check("the rows above are counted as hidden", hidden >= LIST_ROWS - 40, f"{hidden}")
+            if (LABEL, "list") in BUILDS_ONLY_VISIBLE_ROWS:
+                skip("the rows above are counted as hidden", f"{LABEL} builds only the rows near the view: {hidden} were built and are counted")
+            else:
+                check("the rows above are counted as hidden", hidden >= LIST_ROWS - 40, f"{hidden}")
 
     # ---- a dialog -----------------------------------------------------------------------------------------
     if "Open dialog" in buttons:
