@@ -814,13 +814,14 @@ impl FakePlatform {
             Action::TypeSecret { .. } => Err(ErrorCode::Unsupported),
             // ---- end r4.5 secrets ----
             Action::TypeText(text) => {
-                // the fake's "caret" is the end of the first text area
-                let id = tree.find_first_role("AXTextArea").map(|n| n.id.clone()).ok_or(ErrorCode::NotFound)?;
+                // the fake's "caret" is the end of the first text area (or text field when no text area is present)
+                let id = tree.find_first_role("AXTextArea").or_else(|| tree.find_first_role("AXTextField")).map(|n| n.id.clone()).ok_or(ErrorCode::NotFound)?;
                 let node = tree.find_by_id_mut(&id).ok_or(ErrorCode::NotFound)?;
                 let old = node.value.clone().unwrap_or_default();
+                let role = node.role.clone();
                 node.value = Some(format!("{old}{text}"));
-                self.bus.emit(Event::new(&self.app, EventKind::ValueChanged).with_id(id.clone()).with_role("AXTextArea").with_value(snippet(&format!("{old}{text}"), 80)));
-                let rec = UndoRecord::new(id.clone(), node.role.clone(), node.title.clone(), old.clone(), format!("{old}{text}"));
+                self.bus.emit(Event::new(&self.app, EventKind::ValueChanged).with_id(id.clone()).with_role(&role).with_value(snippet(&format!("{old}{text}"), 80)));
+                let rec = UndoRecord::new(id.clone(), role, node.title.clone(), old.clone(), format!("{old}{text}"));
                 Ok(Outcome::new(format!("typed {} characters at the caret; verified", text.chars().count()), true).with_delivery("ax").with_undo(rec))
             }
             Action::Key(spec) => {

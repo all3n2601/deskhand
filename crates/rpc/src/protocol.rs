@@ -624,7 +624,12 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
                 Ok(sid) => {
                     conn.session = Some(sid.clone());
                     conn.opened = Some(sid.clone());
-                    ok(id, json!({"session": sid}))
+                    let risky = match hub.risky_mode(&sid) {
+                        deskhand_core::RiskyMode::Allow => "allow",
+                        deskhand_core::RiskyMode::Ask => "ask",
+                        deskhand_core::RiskyMode::Deny => "deny",
+                    };
+                    ok(id, json!({"session": sid, "risky": risky}))
                 }
                 Err(c) => app_err(id, c, c.as_str()),
             }

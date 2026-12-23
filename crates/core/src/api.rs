@@ -58,4 +58,6 @@ pub trait Api {
     fn batch_end(&mut self, _summary: &BatchSummary) -> Result<(), ErrorCode> { Ok(()) }
     /// Clipboard and screenshots. Default: not supported.
     fn capability(&mut self, _req: &Capability) -> Result<CapResult, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// The engine's risky-action mode when known (`None` for a backend that does not report it).
+    fn risky_mode(&self) -> Option<crate::RiskyMode> { None }
 }

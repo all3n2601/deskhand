@@ -88,6 +88,7 @@ impl<P: Platform> Api for Local<P> {
     fn error_detail(&mut self) -> Option<String> { self.0.take_detail() }
     fn set_approval_id(&mut self, id: Option<String>) { self.0.set_approval_id(id) }
     fn approval_notice(&mut self) -> Option<deskhand_core::ApprovalNotice> { self.0.take_approval_notice() }
+    fn risky_mode(&self) -> Option<deskhand_core::RiskyMode> { Some(self.0.effective_risky()) }
 }
 
 impl<P: Platform> Backend for Local<P> {

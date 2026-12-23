@@ -802,6 +802,19 @@ impl<P: Platform> Engine<P> {
     /// A heuristic on the label, not a security boundary: see `risky`.
     pub fn with_risky(mut self, mode: RiskyMode) -> Self { self.risky = mode; self }
 
+    /// The configured risky-action mode, raised to `Deny` when the taint guard is enforcing on a tainted actor.
+    pub fn effective_risky(&self) -> RiskyMode {
+        if self.risky == RiskyMode::Deny
+            || (self.guards.tracks()
+                && self.guards.taint.mode == TaintMode::Enforce
+                && self.guards.state.is_tainted(&self.actor))
+        {
+            RiskyMode::Deny
+        } else {
+            self.risky
+        }
+    }
+
     /// What a pointer action or a `cmd` chord on an app that is not in front does (default `Block`: refused with
     /// `foreground_required`, exactly as before the rule existed). See `ForegroundRule`.
     pub fn with_foreground(mut self, rule: ForegroundRule) -> Self { self.foreground_rule = rule; self }
