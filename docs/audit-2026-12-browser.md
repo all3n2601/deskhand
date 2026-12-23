@@ -25,6 +25,34 @@ Defensive source-code security audit of the `deskhand` browser stack at `origin/
 | Medium | 6 |
 | Low | 9 |
 
+## Status against `main` (re-checked 22 Dec 2026)
+
+Each finding was re-read against `origin/main` at `8b28823` (the audit itself was written at `e8f66b6`). The check is by reading the code and its tests plus the commit history; no finding was re-run in a browser, so "open" means "the code the finding points at is unchanged in the way the finding describes". The paths and line numbers in the findings table are as of `e8f66b6` and have moved.
+
+| ID | Status | Evidence |
+|---|---|---|
+| B1 | **Open, path part fixed** | The shared-`/tmp` default is gone: #126 puts the bridge socket in a per-user runtime directory verified by owner, mode and symlink on both bind and connect (`host::connect` and the daemon share the resolver). Still open, and waiting on an owner decision: peer-UID or secret authentication of `hello`, and refusing to evict a healthy connection (`bridge.rs` still trusts the self-declared `hello` and replaces the existing connection). |
+| B2 | **Fixed** (#126) | The socket is staged private, linked into place and never created world-connectable; stale cleanup is lstat- and owner-checked with a dev/ino re-check before unlink; the runtime directory must be a private, owner-verified directory. |
+| B3 | **Open** (owner decision) | `tab_for` still checks only `owned_by_other`, and `working_tab` still falls back to the person's active tab. See the design note below. |
+| B4 | **Partly fixed** (#119) | `valueOf`, and the form list (`fieldInfo`), now use `secretLike`, so the CSS-masked and `name="cvv"` fields no longer have their value read by `snapshot`, `form` or the `input` watch event. Still open: `press()` (synthetic text keys) and `onInput`/`onFocus` test `isSecret`, not `secretLike`; `SECRET_WORDS` still lacks `api_key`, `passwd`/`pwd`, `access token`, `private key`, `iban` and `routing number`; the Rust `forms::name_looks_secret` backstop is unchanged. |
+| B5 | **Open** | `read_line` and `lines()` in `bridge.rs` have no byte cap, no connection cap and no `hello` timeout; `host.rs` still reads daemon lines uncapped. |
+| B6 | **Open** | `tab_guard` is called only from `act_inner`, not from `capability_inner`. |
+| B7 | **Open** | `capability_kind` and `ASK_KINDS` still omit `browser_close_tab`, `browser_page_errors` and `browser_release_tab`; the `HandleDialog` approval text is unchanged. |
+| B8 part 1 | **Fixed** (#131) | `host_of` now canonicalizes IPv6 literals (any spelling is one text), unwraps IPv4-mapped addresses to IPv4, refuses anything after `]` but a port, zone ids, ports above 65535 and more than one trailing dot; entries are canonicalized the same way; an address entry never suffix-matches; `--allow-sites`/`--deny-sites` refuse an entry that can never match a host. What this does **not** do: two different host *texts* for the same machine (`localhost`, `127.0.0.2`, `0.0.0.0`, `[::]`) are still different hosts to a name-based deny, and the suggested default block of loopback, link-local (`169.254.169.254`) and RFC1918 literals under `--allow-all-sites` is not implemented, since it changes a default. |
+| B8 part 2 | **Open** (owner decision) | `judge()` still runs after the navigation settles. See the design note below. |
+| B9 | **Open** | `valueOf`, the `title_changed` event and `pageLinks` `href` are still uncapped; `inPage` has no timeout. |
+| B10 | **Open** | `system_folder()` is unchanged (Unix paths only); `sensitive()` is unchanged. |
+| B11 | **Open** | The startup detach still returns early when the debugger switch is off. |
+| B12 | **Open** | `BrowserPlatform::tree` still sends `snapshot` without `expect_url`; `inPage` still injects before any URL check. |
+| B13 | **Open** (the dialog-message and upload-summary part is fixed in #124) | `redact_json` still leaves `title`, `validation`, `name` and `options[].label`; `page_errors` still does not filter request URLs through `SitePolicy`. |
+| B14 | **Open** | `credentials()` in `background.js` still has no `owned(msg.tab)` check. |
+| B15 | **Open** | The `onMessage` relay still forwards `m.url`, and `onInput` does not check `isTrusted`. |
+| B16 | **Open** | The dialog message is still cut to 500 characters before the risk check. |
+| B17 | **Open** | `manifest()` still does not validate Chrome ids against `^[a-p]{32}$`. |
+| B18 | **Open** | `strip_url` still splits on `/` only; `browser_press_key` with an `id` still ignores an `Err` from `plan()`; `worlds` still ignores the frame id. |
+
+Summary: fixed, B2 and B8 part 1; partly fixed, B1 (the path part) and B4; open, the other 14 findings (B3, B5 to B7, B9 to B18) and B8 part 2.
+
 ## Findings
 
 | ID | Severity | Area | Location | Attack / Impact | Concrete Fix Suggestion |
@@ -76,3 +104,55 @@ Defensive source-code security audit of the `deskhand` browser stack at `origin/
   - Confirmed CSS-masked (`-webkit-text-security: disc`) and `name="cvv"` dummy inputs are refused by `set`, yet their dummy values are returned by `snapshot()`, `form()`, and `watch` `input` events, and `press()` accepts synthetic text keys (`key: "a"`).
   - Confirmed a 1.2 MB `<textarea>` produced a 1,200,588-byte `snapshot()` JSON payload, a 50,000-char `document.title` update produced a 50,000-char `title_changed` event, and a 2,017-char `href` was returned untruncated by `pageLinks()`.
   - Confirmed `pageText()` output on a 500 KB `<pre>` was capped at 400,000 chars with `truncated: true` (the unbounded issue is temporary allocation inside `wordsOf()`/`cur` before `push()`).
+
+## Design notes for the owner (not implemented)
+
+Two findings need a decision before code: the redirect window (B8 part 2) and the active-tab fallback (B3). Both are written so the choice can be made from this page. Costs are rough; "unverified" marks a browser behaviour that a spike has to confirm before anyone relies on it.
+
+### B8 part 2: the redirect window
+
+**What happens today.** `check_url` judges the address the agent asked for, before anything is sent. The browser then follows redirects on its own, and `judge()` looks at the address the tab *ended at* once navigation settles (up to 8 s). If an allowed page redirects (a 30x, a meta refresh, a script) to a denied or internal address, the browser sends that GET, with the person's cookies for that site, before the tab is closed (a tab the agent opened) or sent to `about:blank` (one it took over). The agent never reads the forbidden page. What is exposed is a *blind, credentialed GET*: a side effect on the denied site, a request to an internal endpoint (loopback, LAN, a cloud metadata address), and the timing of the answer. A page that redirects later, after `loading` ends, is caught per action by the `expect_url` and `allows_url` checks, not by `judge()`. The extension has no `webRequest` or `declarativeNetRequest` permission, so it cannot stop a request in flight (`extension/README.md` documents this).
+
+**Option 1: block in the browser with `declarativeNetRequest` session rules scoped to the agent's tabs.**
+The daemon sends the extension its `SitePolicy` (canonical entries, which this PR makes possible); the extension installs session rules with `condition.tabIds` set to the tabs the agent owns, blocking `main_frame` and `sub_frame` requests to anything outside the allow list or inside the deny list. A blocked hop never leaves the browser, so there is no redirect GET.
+- Cost: medium. A new manifest permission (`declarativeNetRequestWithHostAccess`, so no new broad-host grant, but still a permission-list change to explain in the store listing and `docs/extension-permissions.md`); the extension must create a tab blank, add its id to the rules, then navigate (today `open_tab` opens with the URL); rules are rebuilt when a tab is claimed or released; Chrome and Firefox both need a test (Firefox support for `tabIds` is unverified). Rule matching is by domain and Chrome does not unwrap IPv4-mapped IPv6, so each denied IPv4 literal needs its `[::ffff:a.b.c.d]` form emitted too (unverified whether `requestDomains` matches IP literals at all).
+- Gains: closes the window for every hop, including sub-frames, on Chrome and Firefox; the daemon check stays as the second line.
+- Risk: a policy change must reach the rules before the next navigation, or the two disagree. A bug that makes the rules too wide blocks the person's own tabs only if `tabIds` is wrong, which is testable.
+
+**Option 2: intercept with the debugger's `Fetch` domain (Chrome only).**
+With the opt-in debugger attached to an agent tab, `Fetch.enable` plus `Fetch.requestPaused` lets the extension fail a request before it is sent, deciding per request (even asking the daemon).
+- Cost: low to medium in code, but it only works while the person has turned the debugger switch on (off by default) and shows Chrome's debugging banner. Firefox has no debugger API.
+- Gains: exact, per-request, no new manifest permission.
+- Risk: the protection depends on a switch most people leave off, so by default nothing changes. It is a complement, not a fix.
+
+**Option 3: accept the window, shrink what it can reach, and say so.**
+No new permission. Document the limit in the user-facing docs (the README already says it in one sentence; make it a named limitation), and add one cheap guard: refuse loopback, link-local (`169.254.0.0/16`, `fe80::/10`) and RFC1918 literals by default even under `--allow-all-sites` (with an explicit `--allow-private-network` opt-in).
+- Cost: low. About a day including tests; the canonical host forms from this PR make the address-class check exact. It judges the address text only, so a *name* that resolves to a private address (DNS) is not caught.
+- Gains: removes the worst target class (internal endpoints) by default, for navigations as well as redirects.
+- Leaves: a blind credentialed GET to an *external* denied site (for example a state-changing GET on a site the person is logged into, reached by an allowed page's redirect) still happens.
+
+**Recommendation.** Do Option 3 now, since it is small and makes the default safer whatever else is decided, and plan Option 1 as the real fix. Run a half-day spike first to settle the three unverified points (Firefox `tabIds`, IP-literal matching, whether a block rule fires on a redirect hop that the extension itself started). Treat Option 2 as an extra for people who already run the debugger. **Owner decision needed:** is adding `declarativeNetRequestWithHostAccess` to the store build acceptable, and is the new `--allow-private-network` default acceptable?
+
+### B3: acting on the person's active tab without adopting it
+
+**What happens today.** With no tab chosen, `tree` reads the person's active tab (if the site policy allows it), and `working_tab` and the element-id path (`tab_for`) let `click`, `set_value`, `append_text`, `perform`, `hover` and synthetic key presses act on it. They never go through `browser_select_tab`, so `--ask-actions browser_select_tab` does not ask. `docs/migrating-from-deskhand-mcp.md` lists this as a deliberate loosening against the old server (which refused until the session held the tab), so changing it is a product choice as well as a fix. The site policy, the risky-label gate and the URL pin on element ids still apply.
+
+**Option 1: require adoption for anything that changes the page (the audit's fix).**
+In `tab_for` and `working_tab`, a mutating action needs `conn.owner_of(session, tab).is_some()` (or `current_tab`); reading the active tab stays as it is.
+- Cost: low (about 20 lines and tests; the existing tests that act on the fallback tab move to selecting it first). One extra call, and one approval when `--ask-actions browser_select_tab` is set, the first time the agent acts on a tab the person already had open.
+- Gains: every write to the person's own tabs passes the select-tab gate, and the same tab cannot be written to by a session that never asked.
+- Leaves: the agent can still read the active tab (text and field values) without asking.
+
+**Option 2: require adoption for reads too.**
+No implicit active tab at all: `tree` with no chosen tab reads nothing, and the agent calls `browser_tabs` then `browser_select_tab`.
+- Cost: low in code, but the largest behaviour change: the "what is on my screen" shortcut goes, every browser task starts with two calls, and the tool descriptions and docs change.
+- Gains: strictest; the select-tab ask (or `--ask-sites`) decides every look at a tab the person owns.
+- Leaves: nothing at this layer.
+
+**Option 3: keep the fallback, but make it an adoption that goes through the ask.**
+The first action on the fallback tab is treated as an implicit `browser_select_tab`: the engine plans it as a `SelectTab`, so an ask rule fires, and with no ask rule it adopts silently as today.
+- Cost: highest. The core's plan and approval binding must learn that an action on a not-yet-adopted tab carries a select (so the approved arguments are bound to it), and the platform has to tell the core which tab it will use before acting. Needs a protocol note.
+- Gains: no loss of convenience when nobody has set an ask rule, and the gate holds when they have.
+- Risk: the most code in the approval path, which is the part that must not be wrong.
+
+**Recommendation.** Option 1 now: it closes the bypass at low cost and keeps reading the active tab (which the site policy and `--ask-sites` already govern). Revisit Option 3 if people find the extra select call annoying. Choose Option 2 only if the owner wants "the agent never looks at a tab I did not hand it" to be the rule. **Owner decision needed:** is writing to the active tab without a select acceptable as a documented convenience (then change only the docs and the audit status), or should it be gated?

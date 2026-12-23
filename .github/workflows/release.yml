@@ -1,15 +1,17 @@
 # Builds, signs and notarizes the macOS binaries when a version tag is pushed, and attaches them to a draft
 # GitHub release. Needs the repository secrets listed in docs/releasing.md. What runs depends on the plan job:
 #
-#   dry-run         workflow_dispatch with dry_run (the default): build and package an UNSIGNED zip as a
-#                   workflow artifact, then stop. No signing, no release. Needs no secrets, and is chosen
-#                   whatever secrets are set (even some but not all).
+#   dry-run         workflow_dispatch with dry_run (the default): build and package an UNSIGNED macOS zip, an
+#                   UNSIGNED Linux x86_64 tarball and .deb, and an UNSIGNED Windows x86_64 zip as workflow
+#                   artifacts, then stop. No signing, no release. Needs no secrets, and is chosen whatever
+#                   secrets are set (even some but not all).
 #   signed          all six signing secrets are set: build, sign and notarize, and on a tag a draft release.
 #                   Also a workflow_dispatch with dry_run off and NO secrets: the sign job then stops at its
 #                   secrets check, as it always has, instead of quietly making an unsigned build.
-#   unsigned-draft  a pushed tag and NO signing secrets at all: build, package the UNSIGNED zip and attach it
-#                   to a draft prerelease titled UNSIGNED, so a tag never fails halfway. It is never published
-#                   by the workflow; the person reads it and deletes or keeps it.
+#   unsigned-draft  a pushed tag and NO signing secrets at all: build, package the UNSIGNED macOS, Linux and
+#                   Windows files and attach them to a draft prerelease titled UNSIGNED, so a tag never fails
+#                   halfway. It is never published by the workflow; the person reads it and deletes or keeps it.
+#   (Linux and Windows files are built only in those two modes: a signed release is macOS only so far.)
 #   (some but not all secrets set, on a pushed tag or with dry_run off: the plan job fails and names the
 #   missing ones, before anything is built.)
 #
@@ -21,6 +23,11 @@
 #                     at the end
 #   publish           can write to the repository, and has NO signing secrets
 #   package-unsigned  zips the build's binaries without signing them; no secrets, no build tooling
+#   build-linux, build-windows
+#                     compile on a hosted Linux or Windows runner; NO secrets (dry-run and unsigned-draft only)
+#   package-linux, package-windows
+#                     check the build's output as data and pack it (scripts/release-unsigned.sh); no secrets,
+#                     no build tooling; every file name says "unsigned"
 #   publish-unsigned  can write to the repository (a draft prerelease only), and has NO signing secrets
 # Actions are pinned to full commit SHAs (the tag is in the comment); the Rust toolchain is installed with
 # rustup, which the runner already has, instead of a third-party action.
@@ -31,7 +38,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Build and package an unsigned zip, then stop: no signing, no release"
+        description: "Build and package unsigned macOS, Linux and Windows files, then stop: no signing, no release"
         type: boolean
         default: true
 
@@ -233,10 +240,212 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # A pushed tag without signing secrets: a draft prerelease with the unsigned zip, labelled as such in its
-  # title and notes. Never published by the workflow.
+  # Linux x86_64, unsigned. ubuntu-22.04 (glibc 2.35) so the binary also runs on older distributions than the
+  # newest runner image would produce. Like build, it compiles and holds no secrets; the check on its output
+  # happens in package-linux. Only the two modes that make unsigned files need it.
+  build-linux:
+    needs: plan
+    if: needs.plan.outputs.mode == 'dry-run' || needs.plan.outputs.mode == 'unsigned-draft'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check the versions (and the tag)
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            node scripts/check-versions.mjs --tag "$GITHUB_REF_NAME"
+          else
+            node scripts/check-versions.mjs
+          fi
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: scripts/release-unsigned.sh linux build
+      - name: Libraries the binaries load (for the .deb Depends line)
+        run: for b in deskhand deskhand-browser-host; do echo "== $b"; ldd "dist/stage/$b"; done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned-linux-x86_64
+          path: dist/stage
+          if-no-files-found: error
+          retention-days: 1
+
+  # Windows x86_64, unsigned. The steps run in Git Bash (shell: bash) so the same script works as on Linux.
+  build-windows:
+    needs: plan
+    if: needs.plan.outputs.mode == 'dry-run' || needs.plan.outputs.mode == 'unsigned-draft'
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check the versions (and the tag)
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            node scripts/check-versions.mjs --tag "$GITHUB_REF_NAME"
+          else
+            node scripts/check-versions.mjs
+          fi
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: scripts/release-unsigned.sh windows build
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned-windows-x86_64
+          path: dist/stage
+          if-no-files-found: error
+          retention-days: 1
+
+  # The Linux tarball and .deb from the build's binaries, after the checks in scripts/release-unsigned.sh. The
+  # artifact service does not keep file modes, so the script sets them itself. No build tooling runs here.
+  package-linux:
+    needs: [plan, build-linux]
+    if: needs.plan.outputs.mode == 'dry-run' || needs.plan.outputs.mode == 'unsigned-draft'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned-linux-x86_64
+          path: dist/stage
+      - name: Package without signing (no build tools run here)
+        run: scripts/release-unsigned.sh linux package
+      - name: Packaging is reproducible (the same binaries give the same files)
+        run: |
+          mkdir -p "$RUNNER_TEMP/first"
+          cp dist/*-linux-*-unsigned.*.sha256 "$RUNNER_TEMP/first/"
+          scripts/release-unsigned.sh linux package >/dev/null
+          for f in "$RUNNER_TEMP"/first/*.sha256; do cmp "$f" "dist/$(basename "$f")"; done
+          echo "packaged twice, identical checksums"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: deskhand-linux-unsigned
+          path: |
+            dist/*-linux-*-unsigned.tar.gz
+            dist/*-linux-*-unsigned.tar.gz.sha256
+            dist/*-linux-*-unsigned.deb
+            dist/*-linux-*-unsigned.deb.sha256
+          if-no-files-found: error
+          retention-days: 7
+      - name: Summary
+        env:
+          MODE: ${{ needs.plan.outputs.mode }}
+        run: |
+          {
+            echo "### Unsigned Linux x86_64 build ($MODE)"
+            echo
+            echo "Built and packaged; **not signed** (there is no Linux signing in this pipeline). Publishing was skipped."
+            echo
+            echo '```'
+            cat dist/*-linux-*-unsigned.tar.gz.sha256 dist/*-linux-*-unsigned.deb.sha256
+            for b in deskhand deskhand-browser-host; do echo "$b: $(file -b "dist/stage/$b" | cut -d, -f1-2)"; done
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The Windows zip from the build's binaries. Packaged on Linux on purpose: it only checks and zips data.
+  package-windows:
+    needs: [plan, build-windows]
+    if: needs.plan.outputs.mode == 'dry-run' || needs.plan.outputs.mode == 'unsigned-draft'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned-windows-x86_64
+          path: dist/stage
+      - name: Package without signing (no build tools run here)
+        run: scripts/release-unsigned.sh windows package
+      - name: Packaging is reproducible (the same binaries give the same files)
+        run: |
+          mkdir -p "$RUNNER_TEMP/first"
+          cp dist/*-windows-*-unsigned.*.sha256 "$RUNNER_TEMP/first/"
+          scripts/release-unsigned.sh windows package >/dev/null
+          for f in "$RUNNER_TEMP"/first/*.sha256; do cmp "$f" "dist/$(basename "$f")"; done
+          echo "packaged twice, identical checksums"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: deskhand-windows-unsigned
+          path: |
+            dist/*-windows-*-unsigned.zip
+            dist/*-windows-*-unsigned.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+      - name: Summary
+        env:
+          MODE: ${{ needs.plan.outputs.mode }}
+        run: |
+          {
+            echo "### Unsigned Windows x86_64 build ($MODE)"
+            echo
+            echo "Built and packaged; **no Authenticode signature** (Windows signing needs a certificate that is not set up). SmartScreen warns before running it. Publishing was skipped."
+            echo
+            echo '```'
+            cat dist/*-windows-*-unsigned.zip.sha256
+            for b in deskhand.exe deskhand-browser-host.exe; do echo "$b: $(file -b "dist/stage/$b" | cut -d, -f1-2)"; done
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The finished Linux files, taken from the artifact like a downloader would: checksums match, the .deb
+  # installs, and the binary from the .deb and the one from the tarball start and are the same file. Runs on
+  # the oldest supported image; holds no secrets and is not part of what gets published.
+  smoke-linux:
+    needs: [plan, package-linux]
+    if: needs.plan.outputs.mode == 'dry-run' || needs.plan.outputs.mode == 'unsigned-draft'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: deskhand-linux-unsigned
+          path: out
+      - name: Checksums, install, start
+        working-directory: out
+        run: |
+          sha256sum -c ./*.sha256
+          sudo dpkg -i ./*-unsigned.deb
+          dpkg -s deskhand | grep -E '^(Package|Version|Depends):'
+          out="$(/usr/bin/deskhand recipe list)"
+          grep -q calculator-compute <<<"$out"
+          mkdir tar && tar -xzf ./*-unsigned.tar.gz -C tar
+          dir="$(echo tar/*/)"
+          cmp /usr/bin/deskhand "${dir}deskhand"
+          cmp /usr/bin/deskhand-browser-host "${dir}deskhand-browser-host"
+          out="$("${dir}deskhand" recipe list)"
+          grep -q calculator-compute <<<"$out"
+          echo "the .deb installs and the tarball runs"
+
+  # The finished Windows zip, taken from the artifact: checksum matches and the .exe starts.
+  smoke-windows:
+    needs: [plan, package-windows]
+    if: needs.plan.outputs.mode == 'dry-run' || needs.plan.outputs.mode == 'unsigned-draft'
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: deskhand-windows-unsigned
+          path: out
+      - name: Checksum, unzip, start
+        working-directory: out
+        run: |
+          sha256sum -c ./*.sha256
+          powershell -NoProfile -Command "Expand-Archive -Path (Get-ChildItem -Filter *-unsigned.zip).FullName -DestinationPath unz"
+          dir="$(echo unz/*/)"
+          out="$("${dir}deskhand.exe" recipe list)"
+          grep -q calculator-compute <<<"$out"
+          echo "the .exe starts"
+          powershell -NoProfile -Command "Get-ChildItem unz -Recurse -Filter *.exe | ForEach-Object { (Get-AuthenticodeSignature \$_.FullName).Status.ToString() + '  ' + \$_.Name }"
+
+  # A pushed tag without signing secrets: a draft prerelease with the unsigned macOS zip, Linux tarball and
+  # .deb and Windows zip, labelled as such in its title and notes. Never published by the workflow.
   publish-unsigned:
-    needs: [plan, package-unsigned]
+    needs: [plan, package-unsigned, package-linux, package-windows, smoke-linux, smoke-windows]
     if: needs.plan.outputs.mode == 'unsigned-draft' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
@@ -246,10 +455,18 @@ jobs:
         with:
           name: deskhand-macos-unsigned
           path: out
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: deskhand-linux-unsigned
+          path: out
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: deskhand-windows-unsigned
+          path: out
       - name: Create an UNSIGNED draft prerelease
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          notes="UNSIGNED BUILD, NOT FOR DISTRIBUTION. The signing secrets were not set when this tag was built, so the macOS binaries are neither signed with a Developer ID nor notarized: macOS warns before running them, and permissions granted to them do not survive an update. Do not publish this draft as the release. To replace it with a signed one, add the secrets (docs/releasing.md), delete this draft, and run the release workflow on the tag with dry_run off."
+          notes="UNSIGNED BUILD, NOT FOR DISTRIBUTION. The signing secrets were not set when this tag was built, so the macOS binaries are neither signed with a Developer ID nor notarized (macOS warns before running them, and permissions granted to them do not survive an update), the Windows .exe files have no Authenticode signature (SmartScreen warns), and the Linux tarball and .deb are unsigned too. Every file name says unsigned. Do not publish this draft as the release. To replace it with a signed one, add the secrets (docs/releasing.md), delete this draft, and run the release workflow on the tag with dry_run off."
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --prerelease \
             --title "$GITHUB_REF_NAME (UNSIGNED, not for distribution)" --notes "$notes" out/*
