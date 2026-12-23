@@ -91,6 +91,14 @@ pub fn ax_role(role_name: &str, multi_line: bool) -> &'static str {
     }
 }
 
+/// Whether this element is a modal dialog: a dialog, alert, file chooser or colour/font chooser whose `MODAL` state is on,
+/// that is, one the rest of the application cannot be used under until it is dismissed (R2.2). A dialog that is not
+/// modal (a find bar, a tool palette) leaves the window under it usable and is just another window. Menus and popup
+/// menus are not dialogs here: the compact read closes them (`include_menus` opens them), which is their scoping.
+pub fn is_modal_dialog(role_name: &str, states: &[u32]) -> bool {
+    matches!(role_name, "dialog" | "alert" | "file chooser" | "color chooser" | "font chooser") && has_state(states, STATE_MODAL)
+}
+
 /// Test a bit of an AT-SPI state set (`GetState` returns the bits as an array of u32 words).
 pub fn has_state(words: &[u32], bit: u32) -> bool {
     words.get((bit / 32) as usize).is_some_and(|w| w & (1 << (bit % 32)) != 0)
@@ -100,6 +108,7 @@ pub fn has_state(words: &[u32], bit: u32) -> bool {
 pub const STATE_ACTIVE: u32 = 1;
 pub const STATE_DEFUNCT: u32 = 6;
 pub const STATE_FOCUSED: u32 = 12;
+pub const STATE_MODAL: u32 = 16;
 pub const STATE_MULTI_LINE: u32 = 17;
 pub const STATE_SHOWING: u32 = 25;
 pub const STATE_EDITABLE: u32 = 7;
@@ -128,6 +137,20 @@ mod tests {
         assert_eq!(ax_role("text", true), "AXTextArea");
         assert_eq!(ax_role("terminal", false), "AXTextArea");
         assert_eq!(ax_role("document text", false), "AXTextArea");
+    }
+
+    #[test]
+    fn only_a_modal_dialog_like_window_is_a_modal_dialog() {
+        let modal = [1 << STATE_MODAL | 1 << STATE_SHOWING];
+        let plain = [1 << STATE_SHOWING];
+        for role in ["dialog", "alert", "file chooser", "color chooser", "font chooser"] {
+            assert!(is_modal_dialog(role, &modal), "{role}");
+            assert!(!is_modal_dialog(role, &plain), "{role} that is not modal leaves the window under it usable");
+        }
+        for role in ["frame", "window", "popup menu", "menu", "push button", "panel", ""] {
+            assert!(!is_modal_dialog(role, &modal), "{role} is not a dialog even if something marks it modal");
+        }
+        assert!(!is_modal_dialog("dialog", &[]));
     }
 
     #[test]

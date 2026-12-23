@@ -1,7 +1,7 @@
 //! Walking and acting on an accessibility tree, written against the `A11y` trait so it can be tested
 //! with an in-memory tree and run for real over D-Bus (`bus.rs`).
 use crate::input::{desktop_alias, desktop_id, entry_names, session_refusal_detail, EntryInfo, Session};
-use crate::roles::{ax_role, has_state, STATE_ACTIVE, STATE_CHECKED, STATE_EDITABLE, STATE_MULTI_LINE, STATE_SHOWING};
+use crate::roles::{ax_role, has_state, is_modal_dialog, STATE_ACTIVE, STATE_CHECKED, STATE_EDITABLE, STATE_MULTI_LINE, STATE_SHOWING};
 use deskhand_core::{
     child_id, clip_for_children, off_screen, parse_path, snippet, Action, Bounds, Check, ElementId, ErrorCode, Event, EventKind,
     EventSink, Foreground, Node, Outcome, Platform, Subscription,
@@ -424,6 +424,7 @@ impl<B: A11y> AtspiPlatform<B> {
             None => &[],
         };
         let mut node = Node::new(id.clone(), role);
+        node.modal = is_modal_dialog(&role_name, &states);
         node.bounds = if relative || child_relative { None } else { bounds };
         node.title = match cached {
             Some(it) => it.name.clone(),
@@ -2361,5 +2362,73 @@ mod tests {
         assert_eq!(p.focus.get().unwrap().open_windows(), [(1, true), (2, false)], "window 1 ended, window 2 is still open");
         p.focus_end_for(2);
         assert_eq!(p.focus.get().unwrap().open_windows(), [(1, true), (2, true)]);
+    }
+
+    // ---- dialog scoping (R2.2): a modal dialog, alert or file chooser narrows the compact read to itself ----
+
+    /// 0 app -> [1 frame "Doc" -> [2 "Bold", 3 group -> [4 "Italic"]], 5 <dialog role> "Confirm" -> [6 label, 7 "OK"]]
+    fn with_dialog(role: &str, dialog_states: &[u32]) -> AtspiPlatform<Mock> {
+        let items = vec![
+            Item { name: "Gedit".into(), role: "application".into(), children: vec![1, 5], ..Default::default() },
+            item("Doc", "frame", &[2, 3]),
+            item("Bold", "push button", &[]),
+            item("", "panel", &[4]),
+            item("Italic", "push button", &[]),
+            Item { states: bits(dialog_states), ..item("Confirm", role, &[6, 7]) },
+            item("Discard changes?", "label", &[]),
+            item("OK", "push button", &[]),
+        ];
+        AtspiPlatform::new(Mock::new(items, vec![0]))
+    }
+    const MODAL: u32 = crate::roles::STATE_MODAL;
+
+    #[test]
+    fn a_modal_dialog_alert_or_file_chooser_is_marked_modal_and_stays_a_window() {
+        for role in ["dialog", "alert", "file chooser", "color chooser", "font chooser"] {
+            let t = with_dialog(role, &[STATE_SHOWING, MODAL]).tree("Gedit").unwrap();
+            let d = t.find("AXWindow", Some("Confirm")).unwrap_or_else(|| panic!("{role} is a window: {}", t.render()));
+            assert!(d.modal, "{role}");
+            assert!(!t.find("AXWindow", Some("Doc")).unwrap().modal, "the main window is not");
+        }
+    }
+
+    #[test]
+    fn a_dialog_that_is_not_modal_is_not_marked_and_nothing_is_scoped() {
+        let p = with_dialog("dialog", &[STATE_SHOWING]);
+        let t = p.tree("Gedit").unwrap();
+        assert!(!t.find("AXWindow", Some("Confirm")).unwrap().modal);
+        let compact = p.tree_view("Gedit", false).unwrap();
+        assert!(compact.find("AXButton", Some("Bold")).is_some(), "the window under it can still be used, so it is listed");
+        assert!(compact.dialog_scoped().is_none());
+    }
+
+    #[test]
+    fn a_modal_window_that_is_not_dialog_like_is_not_scoped() {
+        // a toolkit that marks a main frame modal must not hide everything else behind it
+        let t = with_dialog("frame", &[STATE_SHOWING, MODAL]).tree("Gedit").unwrap();
+        assert!(t.dialog_scoped().is_none());
+    }
+
+    #[test]
+    fn the_compact_read_lists_only_the_modal_dialog_and_counts_the_rest() {
+        let p = with_dialog("dialog", &[STATE_SHOWING, MODAL]);
+        let full = p.tree_view("Gedit", true).unwrap();
+        assert!(full.find("AXButton", Some("Bold")).is_some() && full.find("AXButton", Some("OK")).is_some(), "the full read shows everything:\n{}", full.render());
+        let scoped = p.tree_view("Gedit", false).unwrap().dialog_scoped().expect("a modal dialog is open");
+        assert!(scoped.find("AXButton", Some("OK")).is_some());
+        assert!(scoped.find("AXStaticText", Some("Discard changes?")).is_some());
+        assert!(scoped.find("AXButton", Some("Bold")).is_none() && scoped.find("AXButton", Some("Italic")).is_none());
+        assert_eq!(scoped.collapsed, 4, "the main window, its two buttons and the group");
+        assert_eq!(scoped.find("AXButton", Some("OK")).unwrap().id, full.find("AXButton", Some("OK")).unwrap().id, "ids are the full tree's");
+        assert!(scoped.render().contains("-- dialog open"), "{}", scoped.render());
+    }
+
+    #[test]
+    fn a_modal_dialog_that_is_not_showing_does_not_scope() {
+        // a dialog that was closed but is still in the tree (hidden, state set without SHOWING)
+        let p = with_dialog("dialog", &[STATE_ACTIVE, MODAL]);
+        let t = p.tree("Gedit").unwrap();
+        assert!(t.find("AXWindow", Some("Confirm")).is_none());
+        assert!(t.dialog_scoped().is_none());
     }
 }
