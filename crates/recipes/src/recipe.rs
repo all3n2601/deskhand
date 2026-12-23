@@ -236,6 +236,17 @@ pub struct Expanded {
 }
 
 impl Expanded {
+    /// The (1-based) steps that will run marked `risky`: a step that saves, sends or removes something. `recipe run` needs
+    /// `--allow-risky` for them, an unattended run refuses them, and `run_steps` judges each against the risky gate.
+    pub fn risky_steps(&self) -> Vec<usize> {
+        self.steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.get("risky").and_then(Value::as_bool) == Some(true))
+            .map(|(i, _)| i + 1)
+            .collect()
+    }
+
     /// The arguments for a `run_steps` call. `dry_run` asks `run_steps` itself for the plan.
     pub fn run_steps_arguments(&self, dry_run: bool) -> Value {
         self.run_steps_arguments_with(dry_run, false)

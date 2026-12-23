@@ -1,10 +1,20 @@
 name = "finder-rename"
-description = "Rename the selected item in Finder via File > Rename and confirm with Return."
+description = "Rename one item: Go to Folder with its full path selects it, then File > Rename, the new name and Return, and check the new name is shown."
 app = "Finder"
+
+[params.folder]
+type = "string"
+description = "The folder that holds the item, for example ~/Desktop/scratch"
+max_len = 500
 
 [params.name]
 type = "string"
-description = "New name for the selected item"
+description = "The item's current name, for example draft.txt"
+max_len = 255
+
+[params.new_name]
+type = "string"
+description = "The new name, for example final.txt"
 max_len = 255
 
 [[steps]]
@@ -12,14 +22,28 @@ tool = "launch_app"
 
 [[steps]]
 tool = "menu_action"
-path = ["File", "Rename"]
+path = ["Go", "Go to Folder…"]
 
 [[steps]]
 tool = "type_text"
-text = "{{name}}"
-expect = { value_contains = { role = "AXTextField", text = "{{name}}" } }
+text = "{{folder}}/{{name}}"
+expect = { value_contains = { role = "AXTextField", text = "{{folder}}/{{name}}" } }
 
 [[steps]]
 tool = "press_key"
 key = "Return"
 expect = { element_exists = { text = "{{name}}" } }
+
+[[steps]]
+tool = "menu_action"
+path = ["File", "Rename"]
+
+[[steps]]
+tool = "type_text"
+text = "{{new_name}}"
+expect = { value_contains = { role = "AXTextField", text = "{{new_name}}" } }
+
+[[steps]]
+tool = "press_key"
+key = "Return"
+expect = { element_exists = { text = "{{new_name}}" } }

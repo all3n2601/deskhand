@@ -304,6 +304,8 @@ pub struct Cli {
     pub allow_quit: bool,
     /// `recipe run`: return the app's UI tree after the final step.
     pub return_state: bool,
+    /// `recipe run`: run steps the recipe marks `risky` (a Save, a Move to Trash). The engine's `--risky` gate still applies.
+    pub allow_risky: bool,
     /// `recipe`: extra directories searched before `./recipes` and `~/.config/deskhand/recipes` (repeatable).
     pub recipe_dirs: Vec<String>,
     /// `recipe from-trace`: the new recipe's name.
@@ -421,7 +423,7 @@ USAGE:
   deskhand shadow-report [--audit <path>]
   deskhand recipe list | show <name> | validate <file> [--recipe-dir <dir>]...
   deskhand recipe from-trace <trace.jsonl> --name <name> [--app A] [--param name=text]... [--keep-ids] [--out file]
-  deskhand recipe run <name> [--param k=v]... [--dry-run] [--return-state] [--trust-project-recipes] [--allow-quit] [--recipe-dir <dir>]... [--allow ..] [--risky deny] [--daemon]
+  deskhand recipe run <name> [--param k=v]... [--dry-run] [--return-state] [--trust-project-recipes] [--allow-quit] [--allow-risky] [--recipe-dir <dir>]... [--allow ..] [--risky deny] [--daemon]
   deskhand schedule list | validate <file> | run <name> [--dry-run] | resume <name>   [--schedule-dir <dir>] [--recipe-dir <dir>]... [--json]
   deskhand trigger list | validate <file> | run <name> [--dry-run] | resume <name>   [--trigger-dir <dir>] [--recipe-dir <dir>]... [--json]
   deskhand scheduler (--daemon | --socket <path>) [--for SECONDS] [--schedule-dir <dir>] [--trigger-dir <dir>] [--recipe-dir <dir>]...
@@ -530,6 +532,10 @@ OPTIONS:
                    recipe run: allow a recipe found only in ./recipes (it came with the directory you are in)
   --allow-quit     recipe run: allow a recipe with a quit_app step to run (quitting an app can lose unsaved work; a
                    dry run needs no flag)
+  --allow-risky    recipe run: allow the steps a recipe marks risky (Finder's Move to Trash, Calendar's Save) to run;
+                   without it such a recipe is refused (a dry run needs no flag). The engine's --risky gate still applies:
+                   under deny (or ask) a marked step is refused even with this flag
+  --return-state   recipe run: print the app's state after the last step (Calculator's result, a Settings pane)
   --daemon         send the command to the running daemon (default socket)
   --socket <path>  same, at this socket (also where `daemon` listens)
   --audit <path>   audit log file (default: per-user state dir or $DESKHAND_AUDIT)
@@ -708,6 +714,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut trust_project_recipes = false;
     let mut allow_quit = false;
     let mut return_state = false;
+    let mut allow_risky = false;
     let mut recipe_dirs: Vec<String> = vec![];
     let mut out = None;
     let mut recipe_name: Option<String> = None;
@@ -884,6 +891,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--trust-project-recipes" => trust_project_recipes = true,
             "--allow-quit" => allow_quit = true,
             "--return-state" => return_state = true,
+            "--allow-risky" => allow_risky = true,
             "--recipe-dir" => recipe_dirs.push(it.next().ok_or("--recipe-dir needs a directory")?.clone()),
             // ---- r7.2 replay ----
             "--dry-run" => dry_run = true,
@@ -1165,6 +1173,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if return_state && !matches!(command, Command::Recipe(RecipeCmd::Run(_))) {
         return Err("--return-state only applies to `recipe run`".into());
     }
+    if allow_risky && !matches!(command, Command::Recipe(RecipeCmd::Run(_))) {
+        return Err("--allow-risky only applies to `recipe run`".into());
+    }
     if !recipe_dirs.is_empty() && !matches!(command, Command::Recipe(_) | Command::Schedule(_) | Command::Trigger(_) | Command::Scheduler) {
         return Err("--recipe-dir only applies to `recipe`, `schedule`, `trigger` and `scheduler`".into());
     }
@@ -1289,7 +1300,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if evalopts.real_apps && evalopts.llm {
         return Err("--real-apps and --llm are two suites: run them one at a time".into());
     }
-    let cli = Cli { command, evalopts, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, duration_secs, schedule_dir, trigger_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, bridge_hosts, host_dir, allow_sites, deny_sites, upload_dirs, allow_all_sites, allow_private_network, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, no_indicator, clipboard, risky, budgets, foreground: foreground.unwrap_or_default(), full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, approver_notify, elicit_approvals, export_format, from_seq, to_seq, since, until, proof, allow_broken, force, policy_file, policy_flags, capabilities, policy_version, policy_hash, no_policy_reload, yes, params, trust_project_recipes, allow_quit, return_state, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates, once, interval_secs, otel_endpoint, otel_insecure_remote, otel_interval_secs };
+    let cli = Cli { command, evalopts, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, duration_secs, schedule_dir, trigger_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, bridge_hosts, host_dir, allow_sites, deny_sites, upload_dirs, allow_all_sites, allow_private_network, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, no_indicator, clipboard, risky, budgets, foreground: foreground.unwrap_or_default(), full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, approver_notify, elicit_approvals, export_format, from_seq, to_seq, since, until, proof, allow_broken, force, policy_file, policy_flags, capabilities, policy_version, policy_hash, no_policy_reload, yes, params, trust_project_recipes, allow_quit, allow_risky, return_state, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates, once, interval_secs, otel_endpoint, otel_insecure_remote, otel_interval_secs };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty() || !cli.ask.is_empty() || cli.policy_file.is_some() || cli.approval_ttl_ms.is_some()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny/--ask/--policy-file to `deskhand daemon`".into());
     }
@@ -1657,7 +1668,9 @@ mod tests {
         assert!(p("recipe run x --allow-quit").unwrap().allow_quit);
         assert!(!p("recipe run x").unwrap().return_state);
         assert!(p("recipe run x --return-state").unwrap().return_state);
-        for bad in ["recipe list --allow-quit", "recipe show x --allow-quit", "mcp --allow-quit", "replay t.jsonl --allow-quit", "recipe list --return-state", "tree TextEdit --return-state"] {
+        assert!(!p("recipe run x").unwrap().allow_risky);
+        assert!(p("recipe run x --allow-risky").unwrap().allow_risky);
+        for bad in ["recipe list --allow-quit", "recipe show x --allow-quit", "mcp --allow-quit", "replay t.jsonl --allow-quit", "recipe list --return-state", "tree TextEdit --return-state", "recipe show x --allow-risky", "mcp --allow-risky", "recipe validate f.toml --allow-risky"] {
             assert!(p(bad).unwrap_err().contains("recipe run"), "{bad}");
         }
     }

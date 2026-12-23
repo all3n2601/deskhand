@@ -29,7 +29,8 @@ fn sample_args(r: &Recipe) -> BTreeMap<String, String> {
         ("path", "~/Documents/scratch.txt"),
         ("folder", "~/Documents"),
         ("filename", "scratch.txt"),
-        ("name", "scratch-folder"),
+        ("name", "notes.txt"),
+        ("new_name", "final.txt"),
         ("expression", "2+3*4"),
         ("pane", "Appearance"),
         ("title", "Team Sync"),
@@ -113,29 +114,14 @@ fn scripted_tree(stem: &str, app: &str) -> Node {
                 ]),
             ]),
         ]),
-        "finder-open-folder" => Node::new("", "AXApplication").with_title(app).with_children(vec![
+        "finder-open-folder" | "finder-new-folder" | "finder-rename" | "finder-duplicate" | "finder-reveal"
+        | "finder-move-to-trash" => Node::new("", "AXApplication").with_title(app).with_children(vec![
             Node::new("", "AXWindow").with_title("Documents").with_children(vec![
                 Node::new("", "AXTextField").with_title("Go to the folder:").with_value(""),
                 Node::new("", "AXOutline").with_children(vec![
                     Node::new("", "AXRow").with_title("notes.txt"),
+                    Node::new("", "AXRow").with_title("other.txt"),
                 ]),
-            ]),
-        ]),
-        "finder-new-folder" | "finder-rename" => {
-            Node::new("", "AXApplication").with_title(app).with_children(vec![
-                Node::new("", "AXWindow").with_title("Documents").with_children(vec![
-                    Node::new("", "AXTextField").with_value(""),
-                    Node::new("", "AXButton").with_title("Close"),
-                ]),
-            ])
-        }
-        "finder-duplicate" => Node::new("", "AXApplication").with_title(app).with_children(vec![
-            Node::new("", "AXWindow").with_title("Documents").with_children(vec![
-                Node::new("", "AXOutline").with_children(vec![
-                    Node::new("", "AXRow").with_title("notes.txt"),
-                    Node::new("", "AXRow").with_title("notes.txt copy"),
-                ]),
-                Node::new("", "AXButton").with_title("Close"),
             ]),
         ]),
         "calculator-compute" => Node::new("", "AXApplication").with_title(app).with_children(vec![
@@ -170,7 +156,7 @@ fn scripted_tree(stem: &str, app: &str) -> Node {
             Node::new("", "AXWindow").with_title("New Message").with_children(vec![
                 Node::new("", "AXTextField").with_title("To:").with_value(""),
                 Node::new("", "AXTextField").with_title("Subject:").with_value(""),
-                Node::new("", "AXTextArea").with_value(""),
+                Node::new("", "AXTextArea").with_title("Message body").with_value(""),
                 Node::new("", "AXButton").with_title("Send"),
             ]),
         ]),
@@ -196,6 +182,17 @@ fn scripted_platform(stem: &str, app: &str) -> FakePlatform {
             t.children[0].children.retain(|c| c.role != "AXSheet");
             t.assign_ids();
         }),
+        // Finder's menu choices do nothing in the fake: the change each makes is scripted after the step that makes it
+        "finder-duplicate" => p.drift_after(5, |t| {
+            t.children[0].children[1].children.push(Node::new("", "AXRow").with_title("notes copy.txt"));
+            t.assign_ids();
+        }),
+        "finder-move-to-trash" => p.drift_after(5, |t| {
+            t.children[0].children[1].children.retain(|r| r.title != "notes.txt");
+            t.assign_ids();
+        }),
+        // a press of Send would leave its mark in the body
+        "mail-compose-draft" => p.on_click_named("Send", "Message body", " [SENT]"),
         "calendar-create-event" => p.drift_after(6, |t| {
             t.children[0].children.retain(|c| c.role != "AXPopover");
             t.assign_ids();
@@ -207,7 +204,7 @@ fn scripted_platform(stem: &str, app: &str) -> FakePlatform {
 #[test]
 fn built_in_recipes_ship_and_each_loads_with_a_name_matching_its_file() {
     let files = on_disk();
-    assert_eq!(files.len(), 13, "{} recipes", files.len());
+    assert_eq!(files.len(), 15, "{} recipes", files.len());
     for (stem, text) in &files {
         let r = Recipe::parse(text).unwrap_or_else(|e| panic!("{stem}: {e}"));
         assert_eq!(&r.name, stem);
@@ -371,6 +368,23 @@ fn calendar_stops_before_save_unless_confirm_is_true_and_save_is_marked_risky() 
         "Save was blocked before running"
     );
 
+    // confirm=true with --risky ask: a marked step cannot be held for approval, so it is refused, and Save stays unpressed
+    let mut asking = Local(Engine::new(desk(), Policy::deny(vec![])).with_risky(RiskyMode::Ask));
+    let held = run(&mut asking, &r, &confirmed, false).unwrap();
+    assert!(held.is_error && held.text.contains("approval_denied") && held.text.contains("stopped at step 6 of 6"), "{}", held.text);
+    assert!(asking.0.platform.tree("Calendar").unwrap().find("AXButton", Some("Save")).is_some());
+
+    // confirm=false with no gate at all: Save is still never pressed (it is the `when`, not the gate, that stops it)
+    let mut open = Local(Engine::new(desk(), Policy::deny(vec![])).with_risky(RiskyMode::Allow));
+    let res = run(&mut open, &r, &base, false).unwrap();
+    assert!(!res.is_error && res.text.starts_with("ran all 5 steps"), "{}", res.text);
+    assert!(open.0.platform.tree("Calendar").unwrap().find("AXButton", Some("Save")).is_some());
+    assert!(r.expand(&base).unwrap().risky_steps().is_empty() && r.expand(&confirmed).unwrap().risky_steps() == vec![6]);
+    // every step that presses Save is behind confirm and marked
+    for s in r.steps.iter().filter(|s| s.fields.get("title").and_then(|t| t.as_str()) == Some("Save")) {
+        assert!(s.risky && s.when.as_deref() == Some("confirm"), "{s:?}");
+    }
+
     // confirm=true with RiskyMode::Allow: runs all 6 steps and Save closes the popover
     let mut open = Local(Engine::new(desk(), Policy::deny(vec![])).with_risky(RiskyMode::Allow));
     let ok = run(&mut open, &r, &confirmed, false).unwrap();
@@ -378,22 +392,43 @@ fn calendar_stops_before_save_unless_confirm_is_true_and_save_is_marked_risky() 
     assert!(open.0.platform.tree("Calendar").unwrap().find("AXButton", Some("Save")).is_none());
 }
 
+/// Every text a step holds (menu paths, keys, titles, expectations), placeholders and all.
+fn texts(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::String(t) => out.push(t.clone()),
+        serde_json::Value::Array(a) => a.iter().for_each(|x| texts(x, out)),
+        serde_json::Value::Object(o) => o.values().for_each(|x| texts(x, out)),
+        _ => {}
+    }
+}
+
+fn recipe(stem: &str) -> Recipe {
+    Recipe::parse(&on_disk().into_iter().find(|(n, _)| n == stem).unwrap().1).unwrap()
+}
+
 #[test]
 fn mail_compose_draft_never_has_a_send_step() {
-    let text = on_disk()
-        .into_iter()
-        .find(|(n, _)| n == "mail-compose-draft")
-        .unwrap()
-        .1;
-    let r = Recipe::parse(&text).unwrap();
-    assert!(r.steps.iter().all(|s| s.tool != "press"));
-    assert!(!r.steps.iter().any(|s| format!("{:?}", s.fields).to_lowercase().contains("send")));
-
+    let r = recipe("mail-compose-draft");
+    for (i, s) in r.steps.iter().enumerate() {
+        // only these: nothing that presses a control or a key (Send is a button, and cmd+shift+D in Mail)
+        assert!(["launch_app", "menu_action", "set_value", "type_text", "append_text"].contains(&s.tool.as_str()), "step {}: {}", i + 1, s.tool);
+        assert!(!s.risky && s.when.is_none(), "step {}: a draft has no step that needs a say-so", i + 1);
+        let mut all = vec![];
+        texts(&serde_json::Value::Object(s.fields.clone()), &mut all);
+        for t in all {
+            assert!(!t.to_lowercase().contains("send"), "step {}: {t:?}", i + 1);
+            assert!(deskhand_core::risky_title(&t).is_none(), "step {}: {t:?} is a label the risky gate matches", i + 1);
+        }
+    }
+    // run with no gate at all: the draft is written and Send, wired to mark the body, is never pressed
     let desk = FakeDesktop::new().with("Mail", scripted_platform("mail-compose-draft", "Mail"));
-    let mut b = Local(Engine::new(desk, Policy::deny(vec![])).with_risky(RiskyMode::Deny));
+    let mut b = Local(Engine::new(desk, Policy::deny(vec![])).with_risky(RiskyMode::Allow));
     let args = sample_args(&r);
     let res = run(&mut b, &r, &args, false).unwrap();
     assert!(!res.is_error && res.text.starts_with("ran all 5 steps"), "{}", res.text);
+    let body = b.0.platform.tree("Mail").unwrap().find("AXTextArea", Some("Message body")).unwrap().value.clone().unwrap_or_default();
+    assert!(body.contains("Draft body") && !body.contains("[SENT]"), "{body:?}");
+    assert!(r.expand(&args).unwrap().risky_steps().is_empty());
 }
 
 #[test]
@@ -419,34 +454,101 @@ fn open_file_in_app_and_save_file_as_scope_to_the_dialog_and_verify_it_closes() 
     }
 }
 
+fn finder_args() -> BTreeMap<String, String> {
+    BTreeMap::from([("folder".into(), "~/Documents".into()), ("name".into(), "notes.txt".into())])
+}
+
+fn still_there(b: &Local<FakeDesktop>) -> bool {
+    b.0.platform.tree("Finder").unwrap().find("AXRow", Some("notes.txt")).is_some()
+}
+
 #[test]
-fn finder_move_to_trash_is_refused_by_the_risky_gate_and_system_settings_reads_pane() {
-    let finder_trash = Recipe::parse(
-        r#"
-name = "finder-trash-test"
-description = "Move selected item to trash."
-app = "Finder"
-[[steps]]
-tool = "menu_action"
-path = ["File", "Move to Trash"]
-"#,
-    )
-    .unwrap();
-    let desk = || FakeDesktop::new().with("Finder", scripted_platform("finder-duplicate", "Finder"));
-    let mut gated = Local(Engine::new(desk(), Policy::deny(vec![])).with_risky(RiskyMode::Deny));
-    let refused = run(&mut gated, &finder_trash, &BTreeMap::new(), false).unwrap();
-    assert!(refused.is_error && refused.text.contains("risky_blocked"), "{}", refused.text);
+fn finder_move_to_trash_is_marked_risky_and_the_gate_refuses_it_before_anything_is_trashed() {
+    let r = recipe("finder-move-to-trash");
+    let marked: Vec<_> = r.steps.iter().enumerate().filter(|(_, s)| s.risky).collect();
+    assert_eq!(marked.len(), 1, "exactly one step is marked");
+    let (i, s) = marked[0];
+    assert_eq!((i + 1, s.tool.as_str()), (5, "menu_action"));
+    assert_eq!(s.fields["path"], serde_json::json!(["File", "Move to Trash"]));
+    assert!(r.steps.iter().all(|s| s.when.is_none()), "no parameter can drop the marked step: it always needs a say-so");
+    assert_eq!(r.expand(&finder_args()).unwrap().risky_steps(), vec![5]);
+    assert!(!r.steps.iter().any(|s| s.tool == "quit_app" || s.tool == "click_at"));
 
-    let mut allowed = Local(Engine::new(desk(), Policy::deny(vec![])).with_risky(RiskyMode::Allow));
-    let ok = run(&mut allowed, &finder_trash, &BTreeMap::new(), false).unwrap();
-    assert!(!ok.is_error, "{}", ok.text);
+    let desk = || FakeDesktop::new().with("Finder", scripted_platform("finder-move-to-trash", "Finder"));
+    for (mode, code) in [(RiskyMode::Deny, "risky_blocked"), (RiskyMode::Ask, "approval_denied")] {
+        let mut b = Local(Engine::new(desk(), Policy::deny(vec![])).with_risky(mode));
+        let dry = run(&mut b, &r, &finder_args(), true).unwrap();
+        assert!(!dry.is_error && dry.text.contains(&format!("5. menu_action: would be REFUSED ({code})")), "{mode:?}: {}", dry.text);
+        let out = run(&mut b, &r, &finder_args(), false).unwrap();
+        assert!(out.is_error && out.text.contains(code) && out.text.contains("stopped at step 5 of 6"), "{mode:?}: {}", out.text);
+        assert!(still_there(&b), "{mode:?}: nothing was trashed");
+    }
+    // the label alone, without the marker, is caught too: `move to trash` is a rule of the gate
+    let unmarked = Recipe::parse(&on_disk().into_iter().find(|(n, _)| n == "finder-move-to-trash").unwrap().1.replace("risky = true\n", "")).unwrap();
+    assert!(unmarked.steps.iter().all(|s| !s.risky));
+    let mut b = Local(Engine::new(desk(), Policy::deny(vec![])).with_risky(RiskyMode::Deny));
+    let out = run(&mut b, &unmarked, &finder_args(), false).unwrap();
+    assert!(out.is_error && out.text.contains("risky_blocked") && out.text.contains("move to trash"), "{}", out.text);
+    assert!(still_there(&b));
+    // allowed: it runs to the end and the check after it sees the item gone
+    let mut b = Local(Engine::new(desk(), Policy::deny(vec![])).with_risky(RiskyMode::Allow));
+    let out = run(&mut b, &r, &finder_args(), false).unwrap();
+    assert!(!out.is_error && out.text.starts_with("ran all 6 steps"), "{}", out.text);
+    assert!(!still_there(&b));
+}
 
-    let ss_text = on_disk().into_iter().find(|(n, _)| n == "system-settings-open-pane").unwrap().1;
-    let ss = Recipe::parse(&ss_text).unwrap();
-    let mut b_ss = Local(Engine::new(
+#[test]
+fn the_other_finder_recipes_and_the_picker_recipes_mark_nothing_risky() {
+    for stem in ["finder-new-folder", "finder-rename", "finder-duplicate", "finder-reveal", "finder-open-folder", "open-file-in-app", "save-file-as", "calculator-compute", "system-settings-open-pane"] {
+        let r = recipe(stem);
+        assert!(r.steps.iter().all(|s| !s.risky), "{stem}");
+        // and none chooses a menu item or presses a control the risky gate would refuse
+        for s in &r.steps {
+            let mut all = vec![];
+            texts(&serde_json::Value::Object(s.fields.clone()), &mut all);
+            assert!(all.iter().all(|t| deskhand_core::risky_title(t).is_none()), "{stem}: {all:?}");
+        }
+    }
+}
+
+#[test]
+fn system_settings_only_opens_a_pane_from_a_fixed_list_and_reads_it_back() {
+    let ss = recipe("system-settings-open-pane");
+    assert!(ss.steps.iter().all(|s| ["launch_app", "menu_action"].contains(&s.tool.as_str())), "read-only: no step types, presses or sets anything");
+    assert!(ss.steps.iter().filter(|s| s.tool == "menu_action").all(|s| s.fields["path"][0] == "View"));
+    for bad in ["Wi-Fi", "General\n", "Users & Groups", ""] {
+        assert!(ss.expand(&BTreeMap::from([("pane".into(), bad.into())])).is_err(), "{bad:?} is not one of the choices");
+    }
+    let mut b = Local(Engine::new(
         FakeDesktop::new().with("System Settings", scripted_platform("system-settings-open-pane", "System Settings")),
         Policy::deny(vec![]),
     ));
-    let res = run_with_options(&mut b_ss, &ss, &BTreeMap::from([("pane".into(), "Appearance".into())]), false, true).unwrap();
-    assert!(!res.is_error && res.text.contains("Accent color"), "{}", res.text);
+    let res = run_with_options(&mut b, &ss, &BTreeMap::from([("pane".into(), "Appearance".into())]), false, true).unwrap();
+    assert!(!res.is_error && res.text.contains("Accent color") && res.text.contains("Blue"), "{}", res.text);
+}
+
+#[test]
+fn every_step_that_changes_something_is_checked_and_a_menu_choice_is_checked_by_the_step_after_it() {
+    for (stem, text) in on_disk() {
+        let r = Recipe::parse(&text).unwrap();
+        let n = r.steps.len();
+        for (i, s) in r.steps.iter().enumerate() {
+            let has = s.fields.contains_key("expect");
+            match s.tool.as_str() {
+                "launch_app" => {}
+                // menu_action takes no expect: the next step's check is the one that sees what the choice did (a read-only
+                // recipe that ends on its menu choice reads it back with --return-state)
+                "menu_action" => assert!(
+                    i + 1 == n && stem == "system-settings-open-pane" || r.steps.get(i + 1).is_some_and(|x| x.fields.contains_key("expect")),
+                    "{stem}: step {} ({:?}) is not checked by the step after it",
+                    i + 1,
+                    s.fields.get("path")
+                ),
+                // Calculator shows no stable text for a half-typed sum: Escape (clear) and the keys of the sum are checked by
+                // the last step's expect, which sees the result shown
+                "press_key" | "type_text" if stem == "calculator-compute" && i + 1 < n => {}
+                t => assert!(has, "{stem}: step {} ({t}) changes something and has no expect", i + 1),
+            }
+        }
+    }
 }

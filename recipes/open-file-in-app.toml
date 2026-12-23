@@ -34,4 +34,4 @@ expect = { element_exists = { role = "AXButton", title = "Open" } }
 tool = "press"
 role = "AXButton"
 title = "Open"
-expect = { element_absent = { role = "AXSheet" } }
+expect = { element_absent = { role = "AXButton", title = "Open" } }

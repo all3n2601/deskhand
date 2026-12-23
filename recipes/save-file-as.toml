@@ -46,4 +46,4 @@ expect = { value_contains = { role = "AXTextField", title = "Save As:", text = "
 tool = "press"
 role = "AXButton"
 title = "Save"
-expect = { element_absent = { role = "AXSheet" } }
+expect = { element_absent = { role = "AXButton", title = "Save" } }

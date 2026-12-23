@@ -154,6 +154,19 @@ fn run_named(cli: &Cli, name: &str) -> Result<bool, String> {
     for (k, v) in &cli.params {
         params.insert(k.clone(), v.clone());
     }
+    // a step the recipe marks risky (it saves, sends or removes something) needs the person's own say-so, as a quit does;
+    // judged as it will run, so Calendar's Save counts only with confirm=true. A dry run asks nothing and needs none.
+    let risky = found.recipe.expand(&params).map_err(|e| e.to_string())?.risky_steps();
+    if !risky.is_empty() {
+        let which = risky.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
+        if cli.dry_run {
+            eprintln!("note: step(s) {which} of this recipe are marked risky; running it for real needs --allow-risky");
+        } else if !cli.allow_risky {
+            return Err(format!(
+                "`{name}` would run step(s) {which}, which the recipe marks risky (it saves, sends or removes something), so it is not run without your say-so. Read it with `deskhand recipe show {name}`, then run it with --allow-risky (or look at what it would do with --dry-run). The engine's --risky gate still applies"
+            ));
+        }
+    }
     eprintln!(
         "recipe {} from {}{}: {} step(s) on {}{}",
         found.recipe.name,

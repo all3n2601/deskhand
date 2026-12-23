@@ -1,0 +1,41 @@
+name = "finder-move-to-trash"
+description = "Move one item to the Trash: Go to Folder with its full path selects it, then File > Move to Trash, and check it is gone. RISKY: needs --allow-risky, and --risky deny refuses it. Finder's Put Back takes it out again."
+app = "Finder"
+
+[params.folder]
+type = "string"
+description = "The folder that holds the item, for example ~/Desktop/scratch"
+max_len = 500
+
+[params.name]
+type = "string"
+description = "The item's name in that folder, for example old-notes.txt"
+max_len = 255
+
+[[steps]]
+tool = "launch_app"
+
+[[steps]]
+tool = "menu_action"
+path = ["Go", "Go to Folder…"]
+
+[[steps]]
+tool = "type_text"
+text = "{{folder}}/{{name}}"
+expect = { value_contains = { role = "AXTextField", text = "{{folder}}/{{name}}" } }
+
+[[steps]]
+tool = "press_key"
+key = "Return"
+expect = { element_exists = { text = "{{name}}" } }
+
+[[steps]]
+tool = "menu_action"
+path = ["File", "Move to Trash"]
+risky = true
+
+# Escape changes nothing here: the step is where the check goes (menu_action takes no expect)
+[[steps]]
+tool = "press_key"
+key = "Escape"
+expect = { element_absent = { role = "AXRow", text = "{{name}}" } }

@@ -17,6 +17,10 @@ pub fn builtin_recipes() -> &'static [(&'static str, &'static str)] {
             include_str!("../../../recipes/finder-duplicate.toml"),
         ),
         (
+            "finder-move-to-trash",
+            include_str!("../../../recipes/finder-move-to-trash.toml"),
+        ),
+        (
             "finder-new-folder",
             include_str!("../../../recipes/finder-new-folder.toml"),
         ),
@@ -27,6 +31,10 @@ pub fn builtin_recipes() -> &'static [(&'static str, &'static str)] {
         (
             "finder-rename",
             include_str!("../../../recipes/finder-rename.toml"),
+        ),
+        (
+            "finder-reveal",
+            include_str!("../../../recipes/finder-reveal.toml"),
         ),
         (
             "mail-compose-draft",

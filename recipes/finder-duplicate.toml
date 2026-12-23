@@ -1,16 +1,40 @@
 name = "finder-duplicate"
-description = "Duplicate the selected item in Finder via File > Duplicate and verify a copy appears."
+description = "Duplicate one item: Go to Folder with its full path selects it, then File > Duplicate, and check a copy is shown."
 app = "Finder"
+
+[params.folder]
+type = "string"
+description = "The folder that holds the item, for example ~/Desktop/scratch"
+max_len = 500
+
+[params.name]
+type = "string"
+description = "The item's name, for example notes.txt"
+max_len = 255
 
 [[steps]]
 tool = "launch_app"
 
 [[steps]]
 tool = "menu_action"
-path = ["File", "Duplicate"]
+path = ["Go", "Go to Folder…"]
 
 [[steps]]
-tool = "perform"
-role = "AXOutline"
-verb = "focus"
-expect = { element_exists = { text = "copy" } }
+tool = "type_text"
+text = "{{folder}}/{{name}}"
+expect = { value_contains = { role = "AXTextField", text = "{{folder}}/{{name}}" } }
+
+[[steps]]
+tool = "press_key"
+key = "Return"
+expect = { element_exists = { text = "{{name}}" } }
+
+[[steps]]
+tool = "menu_action"
+path = ["File", "Duplicate"]
+
+# Escape changes nothing here: the step is where the check goes (menu_action takes no expect)
+[[steps]]
+tool = "press_key"
+key = "Escape"
+expect = { element_exists = { role = "AXRow", text = "copy" } }
