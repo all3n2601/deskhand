@@ -909,6 +909,9 @@ fn the_plugin_hosts_read_and_watch_wait_for_the_app_without_the_lock() {
         let r = rest_rig(&[kind], |_| {}, false, false);
         let rig = &r.rig;
         let sid = rig.hub.lock().unwrap().open_session("plugin", Policy::deny(vec![])).unwrap();
+        // the other session is opened first: from here on every call is made where a held lock fails the test instead of hanging it
+        let mut b = session(&rig.hub, "b");
+        lease(rig, &mut b, "Fine");
         let (hub, tx) = (Arc::clone(&rig.hub), mpsc::channel());
         let (done_tx, done) = tx;
         std::thread::spawn(move || {
@@ -920,8 +923,6 @@ fn the_plugin_hosts_read_and_watch_wait_for_the_app_without_the_lock() {
             let _ = done_tx.send(ok);
         });
         assert_eq!(rig.entered.recv_timeout(WAIT), Ok(kind));
-        let mut b = session(&rig.hub, "b");
-        lease(rig, &mut b, "Fine");
         others_are_served(&r, &mut b);
         assert!(done.try_recv().is_err(), "{kind}: still parked");
         rig.gate.open();
@@ -1049,12 +1050,12 @@ fn no_path_holds_the_hub_lock_while_an_app_hangs_and_the_metrics_show_it() {
         let (mut a, _) = hung.recv_timeout(WAIT).unwrap();
         let m = call(&r.rig.hub, &mut a, "metrics", json!({}))["result"].clone();
         let holds = m["hub_lock"].as_object().unwrap_or_else(|| panic!("{method}: no hub_lock in {m}"));
-        assert!(holds.contains_key(held), "{method}/{kind}: no {held} hold in {holds:?}");
         for (path, h) in holds {
             let max = h["max_us"].as_u64().unwrap();
             assert!(max < limit, "{method}/{kind}: {path} held the hub lock for {max} us while the app hung for {} ms", HANG.as_millis());
             assert_eq!(h["buckets"].as_array().unwrap().iter().map(|b| b.as_u64().unwrap()).sum::<u64>(), h["holds"].as_u64().unwrap());
         }
+        assert!(holds.contains_key(held), "{method}/{kind}: no {held} hold in {holds:?}");
     }
     // the control: with the whole lock the same hung action is one hold of the hub lock as long as the hang, and the metrics say so
     let r = rest_rig(&["act"], |_| {}, true, false);
