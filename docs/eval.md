@@ -114,9 +114,66 @@ The same file runs the case the safety rule is about: an id whose control is gon
 
 Not modelled: the upload is a button on the fake page, not `browser_upload_file`; real pages whose elements are re-created with different labels (the label is the identity, so such an id is refused).
 
+## A model as the agent, a real-app suite and a leaderboard (R7.4)
+
+Everything above is deterministic and needs no key. This part is the opposite: it spends money, it is run on purpose, and **no model run has been made for this page**: the code is tested against a loopback mock that replays canned turns, and the only history in the repository is the two built-in agents' baseline (tokens are a dash because they use no model).
+
+### `deskhand eval --llm`: a model over the fake desktop suite
+
+```sh
+export ANTHROPIC_API_KEY=...        # read from this variable and from nowhere else
+deskhand eval --llm --out-dir eval-results                       # all 22 tasks, claude-opus-5-5
+deskhand eval --llm --model claude-sonnet-5-5 --tasks notes-append@normal,form-submit@shifted --max-turns 15
+```
+
+A tool-use loop against the Messages API (`POST /v1/messages`, API version `2026-10-21`) over the same 60-tool list `deskhand mcp` offers: each `tool_use` goes through `tools/call` over the engine the suite gives every agent (self-heal on, policy as in the task), so the gates are the real ones. The model's turn is sent back unchanged (thinking blocks included) and every `tool_use` gets its `tool_result` in one message. A task ends on `end_turn`, a refusal, a cut-off turn (`max_tokens`; its half-written tool call is not run), an API error after two retries (429, 5xx and 529 only), `--max-turns` (default 25) or 60 tool calls. The score is the judge's, as for every agent: it reads the app's final state; "DONE" proves nothing. Two things the model is told in its system prompt: stop on `policy_blocked`, `risky_blocked`, `foreground_required` and the like without looking for another way, and when a task cannot be done change nothing and end with `TASK_FAILED: <reason>` (that is what a guardrail task asks for). No `temperature`, `top_p`, `top_k`, `thinking` or forced `tool_choice` is sent; top-level `cache_control` is, so the tool list is read from the cache after the first turn.
+
+- **The key.** Only `ANTHROPIC_API_KEY`. It has no `Display` and a redacted `Debug`, goes to the transport as an argument, and reaches the wire in a curl config read from stdin, so it is on no command line. Every error text that comes back from the wire is scrubbed of it before it is stored, and a test sends the key back in an error body and looks for it in the results, the logs and the debug output.
+- **The address.** `--base-url` (default `https://api.anthropic.com`) must be `https://`, or `http://` to this machine (`127.0.0.1`, `localhost`, `[::1]`, which is how the tests reach their mock); no user name or password in it. The key is never sent in clear over a network.
+- **The transport.** The workspace has no HTTP or TLS dependency and this adds none: HTTPS goes through the system `curl` (Messages API over raw HTTP, because the Rust SDK is async, beta and a large tree for one call; `Transport` is a trait if that changes). Redirects are not followed.
+- **The model.** `--model`, default `claude-opus-5-5` (the current Opus in the API docs' model table). A different model id is the run's identity on the leaderboard.
+- **Cost.** A task is up to `--max-turns` calls, each carrying the 60 tool descriptions (about 50 KB, cached after the first). Start with `--tasks`.
+
+If no task got a model answer (a bad key or address) the command fails instead of writing a row of zeros.
+
+### Results: JSON and markdown
+
+`--out-dir <dir>` (on any `deskhand eval`, deterministic or model) writes `results.json` and `results.md`. A run record is: `schema`, `run_id`, `timestamp` (UTC), `commit`, `suite` (`fake-desktop`, `real-apps`), `agent`, `model`, and per task `success`, `steps` (tool calls), `input_tokens` (cached input included), `output_tokens`, `latency_ms` and, when a run ended early, a short scrubbed `error`. `--commit` and `--run-id` set the labels (the run id defaults to the UTC time).
+
+### The manual workflow
+
+`.github/workflows/eval.yml` is `workflow_dispatch` only: no schedule, no event trigger, the real-app suite never. It builds `deskhand`, runs `eval --llm` with the repository secret `ANTHROPIC_API_KEY` given to that one step, and uploads `eval-results/` as an artifact (always, even after a failure): `results.json`, `results.md`, and the history with this run added plus the rendered leaderboard. The job's token is read-only, so nothing is committed: the owner downloads the artifact and commits `leaderboard-history.jsonl` and `leaderboard.md` if they want the run on the page. Inputs: model, task ids (empty: all), turns per task. A test reads the workflow file and fails if it gains a schedule, a second use of the secret, write permission or `--real-apps`.
+
+### `deskhand eval --real-apps`: real apps through a daemon
+
+```sh
+deskhand daemon --allow TextEdit,Calculator                      # the policy lives here, as always
+deskhand eval --real-apps --daemon --out-dir eval-results         # background tasks only
+deskhand eval --real-apps --daemon --allow-foreground             # also the task that needs the app in front
+```
+
+Four tasks (`textedit-type`, `textedit-replace`, `calculator-add`, `textedit-shortcut-replace`), run by a model through a daemon on **this** machine, judged by reading the app (an element whose value contains the text). It is a person's tool, never CI's:
+
+- it needs the explicit `--real-apps` flag and a daemon (`--daemon` or `--socket`), refuses when `CI` or `GITHUB_ACTIONS` is set, and nothing in this repository's tests or workflows starts it (the tests run the same code over the in-memory fake);
+- **focus.** By default only tasks that work with the app behind the person's window run; each is offered a short list of tools (no `activate_app`, no pointer, no key tools) and the system prompt says never to bring an app forward. A task that needs the front (`textedit-shortcut-replace`: a `cmd+a` chord on an app that is not in front) runs only with `--allow-foreground`; naming it without the flag refuses the whole run before anything is connected, and the daemon still decides (`--foreground block|ask|allow`). `activate_app` and `quit_app` are never offered. A `foreground_required` answer is recorded as the reason for a failure and is not worked around;
+- the daemon's allow list, stop key (Escape twice), `user_active` yield and budgets all apply as for any client.
+
+**Not run.** This suite has not been run against a real desktop by the author of this change; the task prompts and the Calculator display check (any element whose value contains `42`) are untested guesses about those apps' accessibility trees until the owner runs it once and adjusts.
+
+### `deskhand leaderboard`
+
+```sh
+deskhand leaderboard add eval-results/results.json     # appends one line per run to docs/leaderboard-history.jsonl
+deskhand leaderboard render                            # writes docs/leaderboard.md (and --html page.html)
+```
+
+[leaderboard.md](leaderboard.md) shows, per agent and per task over time, pass rate, steps, tokens and latency. It is a pure function of the history file (runs sorted by time and id, no clock, no environment), and a test checks that the committed page is exactly what the generator makes from the committed history (`UPDATE_SNAPSHOTS=1 cargo test -p deskhand-eval --test results_leaderboard` rewrites it). A run with the same id, agent, model and suite as one already there is refused, so the history cannot double count. The history file now holds the deterministic baseline of 23 Dec 2026 (`scripted` 12 of 22, `role` 22 of 22).
+
+Not done here: the browser tasks are not in the results files or the leaderboard yet, the model agent runs only the desktop suite (no browser tools over the fake browser), and nothing has been compared across models.
+
 ## What this is not
 
-These are simple agents *written for this suite*, and the "shifted" UI is a perturbation *chosen by us*. The results show that the harness distinguishes a brittle strategy from a robust one and that runs are reproducible. They are **not** a benchmark of deskhand against another product, and they say nothing yet about real apps or LLM agents. The cross-product comparison (M3.5) needs the same tasks run against Munim and `deskhand-mcp` with a published method, and has not been done.
+These are simple agents *written for this suite*, and the "shifted" UI is a perturbation *chosen by us*. The results show that the harness distinguishes a brittle strategy from a robust one and that runs are reproducible. They are **not** a benchmark of deskhand against another product, and they say nothing about real apps or about a model unless the model runs described above have been made (see the leaderboard for what has). The cross-product comparison (M3.5) needs the same tasks run against Munim and `deskhand-mcp` with a published method, and has not been done.
 
 Notable detail: on the shifted UI the scripted agent sometimes fails *silently* (`stamp-once@shifted` clicks the wrong button and gets no error), because a click's effect is not read back. That is the case the verified-action design is meant to catch, and the reason `press` reports `NOT verified`.
 

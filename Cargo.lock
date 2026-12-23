@@ -275,6 +275,7 @@ version = "0.0.1"
 dependencies = [
  "deskhand-browser",
  "deskhand-core",
+ "deskhand-mcp",
  "deskhand-rpc",
  "deskhand-trace",
  "serde",
