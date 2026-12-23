@@ -73,6 +73,18 @@ impl WindowLeases {
     fn apps(&self) -> Vec<String> { self.by_app.iter().filter(|(_, v)| !v.is_empty()).map(|(a, _)| a.clone()).collect() }
     fn of(&self, app: &str) -> &[WindowLease] { self.by_app.get(app).map_or(&[], Vec::as_slice) }
     fn of_mut(&mut self, app: &str) -> &mut Vec<WindowLease> { self.by_app.entry(app.to_string()).or_default() }
+
+    /// Which windows of the app are leased, and by whom, as one number: a window list made before the hub lock is used by a lease check
+    /// only if this is what it was when the list was planned (a lease taken since, on a window that list may not show, must not be
+    /// judged, or dropped as gone, by it). A renewal does not change it.
+    pub(super) fn fingerprint(&self, app: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut held: Vec<(&str, &str)> = self.of(app).iter().map(|l| (l.owner.as_str(), l.window.id.as_str())).collect();
+        held.sort_unstable();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        held.hash(&mut h);
+        h.finish()
+    }
     fn tidy(&mut self, app: &str) { if self.by_app.get(app).is_some_and(Vec::is_empty) { self.by_app.remove(app); } }
 }
 
@@ -192,8 +204,10 @@ impl<P: Platform> Hub<P> {
     /// The app's windows as the platform lists them now.
     fn windows_now(&mut self, sid: Option<&str>, app: &str) -> Result<Vec<WindowInfo>, ErrorCode> {
         match sid { Some(sid) => self.scope(sid), None => self.engine.platform.set_session(None) }
-        // an action's or a plan's lease check takes the list made before the hub lock for its decision, while it is fresh (F5)
-        let listed = match sid.and_then(|_| self.engine.prefetched_windows(app)) {
+        // an action's or a plan's lease check takes the list made before the hub lock for its decision, while it is fresh and no window
+        // lease changed since it was made (F5)
+        let unchanged = self.engine.prefetch_tag(app) == Some(self.window_leases.fingerprint(lease_key(app)));
+        let listed = match sid.filter(|_| unchanged).and_then(|_| self.engine.prefetched_windows(app)) {
             Some(r) => r,
             None => self.engine.platform.capability(&Capability::Windows { app: app.to_string() }),
         };

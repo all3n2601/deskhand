@@ -69,7 +69,7 @@ fn told_when_stopped(hook: Option<CallHook>, app: &str, inner: Subscription) -> 
     })
 }
 
-/// Called at the start of every platform call a `SharedDesktop` serves: what kind it is (`read`, `read.done` after a read of the live source, `act`, `probe`, `quit`, `secret`, `capability`, `apps`, `subscribe`, and `unsubscribe` when a watch is stopped) and about which app.
+/// Called at the start of every platform call a `SharedDesktop` serves: what kind it is (`read`, `read.done` after a read of the live source, `act`, `probe`, `quit`, `secret`, `capability`, `capability.done` after one through the live source, `apps`, `subscribe`, and `unsubscribe` when a watch is stopped) and about which app.
 /// A test parks a call here (on a gate it opens by hand), which is a call that never returns as far as the rest of the system can tell.
 pub type CallHook = std::sync::Arc<dyn Fn(&'static str, &str) + Send + Sync>;
 
@@ -199,7 +199,9 @@ impl crate::LiveSource for SharedLive {
     fn can_capability(&self, _req: &Capability) -> bool { self.caps.capability }
     fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
         if let Some(h) = &self.hook { h("capability", req.app().unwrap_or("")); }
-        self.desk.lock().unwrap_or_else(|p| p.into_inner()).capability(req)
+        let r = self.desk.lock().unwrap_or_else(|p| p.into_inner()).capability(req);
+        if let Some(h) = &self.hook { h("capability.done", req.app().unwrap_or("")); } // what it answered is already taken when a test parks here
+        r
     }
     fn can_list_apps(&self) -> bool { self.caps.apps }
     // a listing is about no app: the hook is told `*`

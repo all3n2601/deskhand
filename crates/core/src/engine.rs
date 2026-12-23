@@ -237,16 +237,22 @@ pub struct Prefetch {
     pub windows: Option<Result<CapResult, ErrorCode>>,
     /// The read of the app's pixels, for a pointer action aimed at text read from them. Judged fresh by its own stamp, not `taken`.
     pub pixels: Option<crate::PixelAnswer>,
+    /// What the hub noted of its own state when it planned these reads (which windows of the app were leased), so it can tell whether they
+    /// still hold for what it checks with them.
+    pub tag: u64,
     used: std::cell::Cell<u64>,
 }
 
 impl Prefetch {
     pub fn new(app: &str, trees: Vec<(bool, Result<Node, ErrorCode>)>, windows: Option<Result<CapResult, ErrorCode>>) -> Self {
-        Self { app: app.to_string(), taken: Instant::now(), trees, windows, pixels: None, used: std::cell::Cell::new(0) }
+        Self { app: app.to_string(), taken: Instant::now(), trees, windows, pixels: None, tag: 0, used: std::cell::Cell::new(0) }
     }
 
     /// The read of the app's pixels made with the others.
     pub fn with_pixels(mut self, read: Option<crate::PixelAnswer>) -> Self { self.pixels = read; self }
+
+    /// The hub's note (see `tag`).
+    pub fn with_tag(mut self, tag: u64) -> Self { self.tag = tag; self }
 }
 
 /// What the platform answered to an action, and how long it took.
@@ -575,6 +581,9 @@ impl<P: Platform> Engine<P> {
         p.used.set(p.used.get() + 1);
         Some(r)
     }
+
+    /// The tag of the reads installed for this decision, if they are for this app.
+    pub(crate) fn prefetch_tag(&self, app: &str) -> Option<u64> { self.prefetch.borrow().as_ref().filter(|p| p.app == app).map(|p| p.tag) }
 
     pub(crate) fn prefetched_windows(&self, app: &str) -> Option<Result<CapResult, ErrorCode>> {
         let p = self.prefetch.borrow();

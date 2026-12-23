@@ -1640,12 +1640,11 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
 
 /// `metrics` as the tool shows it: the counters as they are, and for each code path's hub-lock holds only how many, how long in all and
 /// at most (the per-bucket counts are for `top --json` and the OpenTelemetry export; an agent's answer stays short).
+/// The fields keep the order they have always had (the struct's, not sorted).
 fn metrics_text(m: &Metrics) -> String {
-    let mut v = serde_json::to_value(m).unwrap_or(Value::Null);
-    if let Some(paths) = v.get_mut("hub_lock").and_then(Value::as_object_mut) {
-        for h in paths.values_mut() { if let Some(o) = h.as_object_mut() { o.remove("buckets"); } }
-    }
-    serde_json::to_string_pretty(&v).unwrap_or_default()
+    let mut shown = m.clone();
+    for h in shown.hub_lock.values_mut() { h.buckets.clear(); }
+    serde_json::to_string_pretty(&shown).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1663,6 +1662,9 @@ mod metrics_text_tests {
         assert_eq!((v["hub_lock"]["act.decide"]["holds"].as_u64(), v["hub_lock"]["act.decide"]["max_us"].as_u64()), (Some(1), Some(3000)));
         assert!(v["hub_lock"]["act.decide"].get("buckets").is_none());
         assert!(serde_json::from_str::<Value>(&metrics_text(&Metrics::default())).unwrap().get("hub_lock").is_none(), "empty: left out");
+        let text = metrics_text(&m);
+        let at = |k: &str| text.find(&format!("\"{k}\"")).unwrap_or_else(|| panic!("{k} in {text}"));
+        assert!(at("reads") < at("actions") && at("actions") < at("hub_lock") && at("hub_lock") < at("active_sessions"), "the counters in the order they always had (not sorted): {text}");
     }
 }
 

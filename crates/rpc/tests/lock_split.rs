@@ -1139,31 +1139,43 @@ fn a_slow_text_read_for_a_click_or_a_plan_on_it_is_made_once_and_before_the_lock
 }
 
 #[test]
-fn a_plan_on_an_app_with_a_leased_window_lists_the_windows_once_and_without_the_lock() {
-    let armed = Arc::new(AtomicBool::new(false));
-    let hung = text_app("Hung").with_windows(vec![deskhand_core::FakeWindow::new("Hung").at(0, 25, 500, 400)]);
-    let extra = Extra { armed: Some(Arc::clone(&armed)), hung: Some(hung), ..Extra::default() };
-    let r = rest_rig_with(&["capability"], |_| {}, false, false, extra);
-    let rig = &r.rig;
-    let (a, mut b, mut c) = (session(&rig.hub, "a"), session(&rig.hub, "b"), session(&rig.hub, "c"));
-    lease(rig, &mut b, "Fine");
-    // another session holds the app's one window
-    let ws = served(rig, &mut c, "capability", json!({"type": "windows", "app": "Hung"}));
-    let wid = ws["result"]["windows"][0]["id"].as_str().unwrap_or_else(|| panic!("{ws}")).to_string();
-    assert_eq!(served(rig, &mut c, "lease.acquire", json!({"app": "Hung", "window": wid}))["result"]["scope"], "window");
-    armed.store(true, Ordering::SeqCst);
-    let hung = spawn_call(rig, a, "plan", json!({"app": "Hung", "action": {"type": "click", "id": "0.0"}}));
-    assert_eq!(rig.entered.recv_timeout(WAIT), Ok("capability"), "the plan's window list is made, and parks");
-    others_are_served_with(&r, &mut b, false);
-    std::thread::sleep(HANG);
-    rig.gate.open();
-    let (mut a, answer) = hung.recv_timeout(WAIT).expect("the plan is judged once the window list comes back");
-    assert_eq!((answer["result"]["verdict"].as_str(), answer["result"]["code"].as_str()), (Some("refused"), Some("locked")), "{answer}");
-    let more: Vec<_> = rig.entered.try_iter().filter(|k| *k == "capability").collect();
-    assert!(more.is_empty(), "the window list was made once, for the plan's lease check and its reads: {more:?}");
-    let m = call(&rig.hub, &mut a, "metrics", json!({}))["result"].clone();
-    for (path, h) in m["hub_lock"].as_object().unwrap() {
-        assert!(h["max_us"].as_u64().unwrap() < (HANG / 2).as_micros() as u64, "{path} held the hub lock through the window list: {}", m["hub_lock"]);
+fn a_plan_or_an_action_on_an_app_with_a_leased_window_lists_the_windows_once_and_without_the_lock() {
+    // (who calls: the session holding the window, or another; method; params; what the answer must say)
+    for holder_calls in [false, true] {
+        let armed = Arc::new(AtomicBool::new(false));
+        let hung = text_app("Hung").with_windows(vec![deskhand_core::FakeWindow::new("Hung").at(0, 25, 500, 400)]);
+        let extra = Extra { armed: Some(Arc::clone(&armed)), hung: Some(hung), ..Extra::default() };
+        let r = rest_rig_with(&["capability"], |_| {}, false, false, extra);
+        let rig = &r.rig;
+        let (a, mut b, mut c) = (session(&rig.hub, "a"), session(&rig.hub, "b"), session(&rig.hub, "c"));
+        lease(rig, &mut b, "Fine");
+        // session c holds the app's one window
+        let ws = served(rig, &mut c, "capability", json!({"type": "windows", "app": "Hung"}));
+        let wid = ws["result"]["windows"][0]["id"].as_str().unwrap_or_else(|| panic!("{ws}")).to_string();
+        assert_eq!(served(rig, &mut c, "lease.acquire", json!({"app": "Hung", "window": wid}))["result"]["scope"], "window");
+        armed.store(true, Ordering::SeqCst);
+        let click = json!({"type": "click", "id": "0.0"});
+        let hung = if holder_calls {
+            spawn_call(rig, c, "act", json!({"app": "Hung", "action": click}))
+        } else {
+            spawn_call(rig, a, "plan", json!({"app": "Hung", "action": click}))
+        };
+        assert_eq!(rig.entered.recv_timeout(WAIT), Ok("capability"), "the window list is made, and parks");
+        others_are_served_with(&r, &mut b, false);
+        std::thread::sleep(HANG);
+        rig.gate.open();
+        let (mut x, answer) = hung.recv_timeout(WAIT).expect("judged once the window list comes back");
+        if holder_calls {
+            assert!(answer["result"].is_object(), "the holder's click lands in its window: {answer}");
+        } else {
+            assert_eq!((answer["result"]["verdict"].as_str(), answer["result"]["code"].as_str()), (Some("refused"), Some("locked")), "{answer}");
+        }
+        let more: Vec<_> = rig.entered.try_iter().filter(|k| *k == "capability").collect();
+        assert!(more.is_empty(), "holder {holder_calls}: the window list was made once, for the lease check and the reads: {more:?}");
+        let m = call(&rig.hub, &mut x, "metrics", json!({}))["result"].clone();
+        for (path, h) in m["hub_lock"].as_object().unwrap() {
+            assert!(h["max_us"].as_u64().unwrap() < (HANG / 2).as_micros() as u64, "holder {holder_calls}: {path} held the hub lock through the window list: {}", m["hub_lock"]);
+        }
     }
 }
 
@@ -1211,4 +1223,31 @@ fn a_watch_started_for_a_session_closed_meanwhile_is_stopped_without_the_lock() 
     let (_, answer) = hung.recv_timeout(WAIT).unwrap();
     assert_eq!(answer["error"]["data"]["code"], "no_session", "{answer}");
     assert_eq!(*stopped_free.lock().unwrap(), Some(true), "the watch was stopped, and after the hub lock was let go");
+}
+
+#[test]
+fn a_window_list_made_before_the_lock_is_not_used_once_a_window_lease_changed() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let hung = text_app("Hung").with_windows(vec![deskhand_core::FakeWindow::new("Hung").at(0, 25, 500, 400)]);
+    let extra = Extra { armed: Some(Arc::clone(&armed)), hung: Some(hung), ..Extra::default() };
+    let r = rest_rig_with(&["capability.done"], |_| {}, false, false, extra);
+    let rig = &r.rig;
+    let (a, mut c) = (session(&rig.hub, "a"), session(&rig.hub, "c"));
+    let list = |c: &mut ConnState| served(rig, c, "capability", json!({"type": "windows", "app": "Hung"}))["result"]["windows"].clone();
+    let first = list(&mut c)[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(served(rig, &mut c, "lease.acquire", json!({"app": "Hung", "window": first}))["result"]["scope"], "window");
+    armed.store(true, Ordering::SeqCst);
+    let plan = spawn_call(rig, a, "plan", json!({"app": "Hung", "action": {"type": "click", "id": "0.0"}}));
+    assert_eq!(rig.entered.recv_timeout(WAIT), Ok("capability.done"), "the plan's window list is made before the lock (and parks once it has its answer)");
+    armed.store(false, Ordering::SeqCst);
+    // meanwhile a second window opens and c leases it: the list the plan made does not show it
+    rig.hub.lock().unwrap().platform().with_desk(|d| d.app("Hung").unwrap().edit_windows(|w| w.push(deskhand_core::FakeWindow::new("Second").at(600, 25, 500, 400))));
+    let second = list(&mut c).as_array().unwrap().iter().find(|w| w["title"] == "Second").expect("listed")["id"].as_str().unwrap().to_string();
+    assert_eq!(served(rig, &mut c, "lease.acquire", json!({"app": "Hung", "window": second}))["result"]["scope"], "window");
+    rig.gate.open();
+    let (_, answer) = plan.recv_timeout(WAIT).unwrap();
+    assert_eq!(answer["result"]["code"], "locked", "{answer}");
+    let held = served(rig, &mut c, "lease.list", json!({"app": "Hung"}));
+    let windows: Vec<_> = held["result"]["leases"].as_array().unwrap_or_else(|| panic!("{held}")).iter().filter_map(|l| l["window"]["title"].as_str()).collect();
+    assert!(windows.contains(&"Second"), "the lease taken after the list was made is not dropped as gone by it: {held}");
 }

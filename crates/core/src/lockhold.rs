@@ -26,6 +26,8 @@ pub struct LockHold {
     pub holds: u64,
     pub total_us: u64,
     pub max_us: u64,
+    /// Left out only where a view drops it on purpose (the MCP `metrics` tool empties it); a hold always has every bucket.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub buckets: Vec<u64>,
 }
 
