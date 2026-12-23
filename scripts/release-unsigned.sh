@@ -127,7 +127,7 @@ Maintainer: deskhand contributors <noreply@users.noreply.github.com>
 Section: utils
 Priority: optional
 Installed-Size: $size
-Depends: libc6 (>= 2.35)
+Depends: libc6 (>= 2.35), libgcc-s1
 Homepage: https://github.com/all3n2601/deskhand
 Description: deskhand desktop-control server (UNSIGNED CI build, not for distribution)
  Lets an AI agent read and operate desktop apps through the accessibility tree.

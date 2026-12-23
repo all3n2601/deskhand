@@ -313,6 +313,13 @@ jobs:
           path: dist/stage
       - name: Package without signing (no build tools run here)
         run: scripts/release-unsigned.sh linux package
+      - name: Packaging is reproducible (the same binaries give the same files)
+        run: |
+          mkdir -p "$RUNNER_TEMP/first"
+          cp dist/*-linux-*-unsigned.*.sha256 "$RUNNER_TEMP/first/"
+          scripts/release-unsigned.sh linux package >/dev/null
+          for f in "$RUNNER_TEMP"/first/*.sha256; do cmp "$f" "dist/$(basename "$f")"; done
+          echo "packaged twice, identical checksums"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: deskhand-linux-unsigned
@@ -353,6 +360,13 @@ jobs:
           path: dist/stage
       - name: Package without signing (no build tools run here)
         run: scripts/release-unsigned.sh windows package
+      - name: Packaging is reproducible (the same binaries give the same files)
+        run: |
+          mkdir -p "$RUNNER_TEMP/first"
+          cp dist/*-windows-*-unsigned.*.sha256 "$RUNNER_TEMP/first/"
+          scripts/release-unsigned.sh windows package >/dev/null
+          for f in "$RUNNER_TEMP"/first/*.sha256; do cmp "$f" "dist/$(basename "$f")"; done
+          echo "packaged twice, identical checksums"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: deskhand-windows-unsigned
@@ -376,10 +390,62 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # The finished Linux files, taken from the artifact like a downloader would: checksums match, the .deb
+  # installs, and the binary from the .deb and the one from the tarball start and are the same file. Runs on
+  # the oldest supported image; holds no secrets and is not part of what gets published.
+  smoke-linux:
+    needs: [plan, package-linux]
+    if: needs.plan.outputs.mode == 'dry-run' || needs.plan.outputs.mode == 'unsigned-draft'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: deskhand-linux-unsigned
+          path: out
+      - name: Checksums, install, start
+        working-directory: out
+        run: |
+          sha256sum -c ./*.sha256
+          sudo dpkg -i ./*-unsigned.deb
+          dpkg -s deskhand | grep -E '^(Package|Version|Depends):'
+          out="$(/usr/bin/deskhand recipe list)"
+          grep -q calculator-compute <<<"$out"
+          mkdir tar && tar -xzf ./*-unsigned.tar.gz -C tar
+          dir="$(echo tar/*/)"
+          cmp /usr/bin/deskhand "${dir}deskhand"
+          cmp /usr/bin/deskhand-browser-host "${dir}deskhand-browser-host"
+          out="$("${dir}deskhand" recipe list)"
+          grep -q calculator-compute <<<"$out"
+          echo "the .deb installs and the tarball runs"
+
+  # The finished Windows zip, taken from the artifact: checksum matches and the .exe starts.
+  smoke-windows:
+    needs: [plan, package-windows]
+    if: needs.plan.outputs.mode == 'dry-run' || needs.plan.outputs.mode == 'unsigned-draft'
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: deskhand-windows-unsigned
+          path: out
+      - name: Checksum, unzip, start
+        working-directory: out
+        run: |
+          sha256sum -c ./*.sha256
+          powershell -NoProfile -Command "Expand-Archive -Path (Get-ChildItem -Filter *-unsigned.zip).FullName -DestinationPath unz"
+          dir="$(echo unz/*/)"
+          out="$("${dir}deskhand.exe" recipe list)"
+          grep -q calculator-compute <<<"$out"
+          echo "the .exe starts"
+          powershell -NoProfile -Command "Get-ChildItem unz -Recurse -Filter *.exe | ForEach-Object { (Get-AuthenticodeSignature \$_.FullName).Status.ToString() + '  ' + \$_.Name }"
+
   # A pushed tag without signing secrets: a draft prerelease with the unsigned macOS zip, Linux tarball and
   # .deb and Windows zip, labelled as such in its title and notes. Never published by the workflow.
   publish-unsigned:
-    needs: [plan, package-unsigned, package-linux, package-windows]
+    needs: [plan, package-unsigned, package-linux, package-windows, smoke-linux, smoke-windows]
     if: needs.plan.outputs.mode == 'unsigned-draft' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
