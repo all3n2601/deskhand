@@ -50,6 +50,18 @@ impl PointerKind {
 /// What `Engine::with_activity` takes. It runs on the calling thread inside every call, so it must return at once.
 pub type ActivityHook = Box<dyn Fn(Activity<'_>) + Send>;
 
+/// A read that passed its checks and waits for the platform's answer (see `Engine::read_begin`).
+#[derive(Debug)]
+pub struct ReadTicket {
+    app: String,
+    menus: bool,
+}
+
+impl ReadTicket {
+    pub fn app(&self) -> &str { &self.app }
+    pub fn menus(&self) -> bool { self.menus }
+}
+
 pub struct Engine<P: Platform> {
     pub platform: P,
     /// Told when a call about an app starts and ends, so a person can be shown that an app is being used (see `Activity`).
@@ -461,6 +473,7 @@ impl<P: Platform> Engine<P> {
     /// The full tree of the last read, once; `None` when it failed or reads are not kept.
     pub fn take_last_read(&mut self) -> Option<Node> { self.last_read.take() }
     pub fn clear_detail(&mut self) { self.last_detail = None; }
+    pub fn set_detail(&mut self, d: String) { self.last_detail = Some(d); }
     pub fn peek_detail(&self) -> Option<&str> { self.last_detail.as_deref() }
 
     fn session_budget(&mut self) -> Option<&mut SessionBudget> {
@@ -943,19 +956,38 @@ impl<P: Platform> Engine<P> {
 
     /// The tree with menus closed unless `menus`.
     pub fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
+        let ticket = self.read_begin(app, menus)?;
+        let t0 = Instant::now();
+        let fetched = self.platform.tree_view(app, menus);
+        self.read_finish(ticket, fetched, t0.elapsed())
+    }
+
+    /// The first half of a read (R5.5): the checks (policy, budget) that must pass before the platform is asked
+    /// anything. A caller that can make the platform call without holding the engine (the hub, with a
+    /// `LiveSource`) does it between this and `read_finish`; `tree_view` is both halves with the call between them.
+    /// `Err` here has already ended the activity the begin announced, exactly as a failed `tree_view` did.
+    pub fn read_begin(&mut self, app: &str, menus: bool) -> Result<ReadTicket, ErrorCode> {
         self.activity_begin(app);
-        let r = self.tree_view_inner(app, menus);
-        self.activity_end(app, &r);
+        self.last_detail = None;
+        self.last_read = None;
+        match self.check(app).and_then(|()| self.check_read_budget()) {
+            Ok(()) => Ok(ReadTicket { app: app.to_string(), menus }),
+            Err(e) => { self.activity_end::<()>(app, &Err(e)); Err(e) }
+        }
+    }
+
+    /// The second half: what the platform answered (`fetched`, which took `platform_time`), turned into the engine's
+    /// own answer with every counter, note, hint and guard the read always had.
+    pub fn read_finish(&mut self, ticket: ReadTicket, fetched: Result<Node, ErrorCode>, platform_time: Duration) -> Result<Node, ErrorCode> {
+        let app = ticket.app.clone();
+        let r = self.tree_view_after(&ticket.app, ticket.menus, fetched, platform_time);
+        self.activity_end(&app, &r);
         r
     }
 
-    fn tree_view_inner(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
-        self.last_detail = None;
-        self.last_read = None;
-        self.check(app)?;
-        self.check_read_budget()?;
+    fn tree_view_after(&mut self, app: &str, menus: bool, fetched: Result<Node, ErrorCode>, platform_time: Duration) -> Result<Node, ErrorCode> {
         let t0 = Instant::now();
-        let mut node = self.platform.tree_view(app, menus)?;
+        let mut node = fetched?;
         // --- app fingerprints: begin (what this read says about the app; no content is looked at)
         if node.children.is_empty() { self.fingerprints.learn(app, Lesson::EmptyTree); }
         { let platform = &self.platform; self.fingerprints.probe_electron(app, || platform.is_electron(app)); }
@@ -986,7 +1018,7 @@ impl<P: Platform> Engine<P> {
         if self.keeps_served() { let k = self.key(app); self.served.insert(k, (node.clone(), menus)); }
         let bytes = node.render().len();
         self.metrics.reads += 1;
-        self.metrics.read_ms += t0.elapsed().as_millis() as u64;
+        self.metrics.read_ms += (platform_time + t0.elapsed()).as_millis() as u64;
         self.metrics.read_bytes += bytes as u64;
         self.charge_read(bytes);
         self.after_read_of(app); // taint guard and shadow policy (wave 2)
@@ -999,6 +1031,11 @@ impl<P: Platform> Engine<P> {
     /// policy check and counters are `tree_view`'s; what is kept is what the caller is shown, per session.
     pub fn tree_read(&mut self, app: &str, menus: bool, since: Option<Base>) -> Result<TreeRead, ErrorCode> {
         let tree = self.tree_view(app, menus)?;
+        self.number_read(app, menus, tree, since)
+    }
+
+    /// `tree_read` after the read: the version, the delta against what the session was shown, the app hint.
+    pub fn number_read(&mut self, app: &str, menus: bool, tree: Node, since: Option<Base>) -> Result<TreeRead, ErrorCode> {
         let key = self.key(app);
         let mut read = self.views.read(key, menus, tree, since);
         // --- app fingerprints: the first full read of an app in a session (and a later one, if more has been
@@ -2769,7 +2806,11 @@ impl<P: Platform> Engine<P> {
     /// The counters, including focus events that arrived since the last call.
     pub fn metrics_now(&mut self) -> Metrics {
         self.absorb_focus();
-        self.metrics.clone()
+        let mut m = self.metrics.clone();
+        let c = self.platform.cache_stats(); // r5.5: the backend's event-id caches
+        m.window_cache_hits = c.hits;
+        m.window_cache_misses = c.misses;
+        m
     }
 
     /// The backend's running apps minus the ones the policy blocks, so an agent is never offered a
