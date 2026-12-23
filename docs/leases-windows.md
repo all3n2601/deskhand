@@ -46,7 +46,7 @@ Window ids are positions, so a lease records `(id, title as listed)` and is **re
 A person (a connection that never opened a session, exactly as for `resume` and `approvals`) can:
 
 - `lease.list`: who holds what (also allowed on a session's connection, so an agent can see why it was refused);
-- `lease.take_back {app, window?, ttl_ms?}`: drop every lease that covers the app, or the window, and put a **person hold** in its place for `ttl_ms` (default 5 minutes, at most 1 hour). While the hold stands no session can lease or act there (`locked`, "held by the person"); the previous holder's next action says its lease was taken back. Without the hold an agent would simply lease the window again the next instant;
+- `lease.take_back {app, window?, ttl_ms?}`: drop every lease that covers the app, or the window, and put a **person hold** in its place for `ttl_ms` (default 5 minutes, at most 1 hour). `lease.take_back` waits (at most 3 s, without the hub lock) for any call already in the app under the old lease to return, so nothing decided under it lands after the answer; if the app is hung the lease is taken back when the wait ends and the audit log says so (`lease.take_back.wait`). While the hold stands no session can lease or act there (`locked`, "held by the person"); the previous holder's next action says its lease was taken back. Without the hold an agent would simply lease the window again the next instant;
 - `lease.give_back {app, window?}`: lift the hold early. The hold also lapses on its own.
 
 The CLI is `deskhand leases list | take-back <app> [<window>] [--for <secs>] | give-back <app> [<window>]` (with `--daemon`). Every one of them is an audit line under the session name `person`.

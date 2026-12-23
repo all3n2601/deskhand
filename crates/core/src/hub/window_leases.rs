@@ -497,6 +497,13 @@ impl<P: Platform> Hub<P> {
         Ok(dropped)
     }
 
+    /// The person's `take_back` waited for the calls in flight in the app (without the hub lock) and one had not returned in time: the
+    /// lease is taken back anyway (the person's word is final, and a hung app must not keep it from them), and the log says so.
+    pub fn note_take_back_overran(&mut self, app: &str) {
+        let app = lease_key(app);
+        self.log(PERSON, "lease.take_back.wait", Some(app), Some("a call decided under the lease was still in the app when the wait ended; the lease was taken back anyway".into()), ErrorCode::Unavailable.as_str());
+    }
+
     /// The person lets go of what `take_back` held: the app's hold and every hold on its windows, or the one window's.
     pub fn give_back(&mut self, app: &str, window: Option<&str>) -> Result<(), ErrorCode> {
         let app = lease_key(app);

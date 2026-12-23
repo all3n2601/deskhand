@@ -599,6 +599,7 @@ impl LazyBus {
 }
 
 impl A11y for LazyBus {
+    fn concurrent(&self) -> bool { true }
     fn applications(&self) -> Result<Vec<El>, ErrorCode> { self.bus()?.applications() }
     fn cache_items(&self, root: &El) -> Result<Vec<CachedItem>, ErrorCode> { self.bus()?.cache_items(root) }
     fn name(&self, el: &El) -> Option<String> { self.bus().ok()?.name(el) }

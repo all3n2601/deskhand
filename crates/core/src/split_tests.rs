@@ -8,6 +8,7 @@
 use crate::*;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 fn mail_tree() -> Node {
     let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXWindow").with_title("Inbox").with_children(vec![
@@ -84,7 +85,7 @@ impl World {
             Way::Whole => self.hub.act(&sid, app, action),
             Way::Split => match self.hub.act_start(&sid, app, action) {
                 ActBegun::Done(r) => r,
-                ActBegun::Run(job) => {
+                ActBegun::Run(mut job) => {
                     let ran = if job.is_unlocked() { self.unlocked += 1; job.fetch() } else { self.hub.act_run_here(&job) };
                     self.hub.act_finish(job, ran)
                 }
@@ -108,7 +109,7 @@ impl World {
         let any = self.hub.open_session("meta", Policy::deny(vec![])).unwrap(); // the counters are read through a session of their own (the ones under test may be closed)
         let m = self.hub.metrics(&any).unwrap();
         let mut counters: BTreeMap<String, serde_json::Value> = serde_json::from_value(serde_json::to_value(m).unwrap()).unwrap();
-        for k in ["unlocked_actions", "unlocked_reads", "action_ms", "read_ms", "lane_waits"] { counters.remove(k); }
+        for k in ["unlocked_actions", "unlocked_reads", "action_ms", "read_ms", "lane_waits", "front_lane_waits", "unlocked_decide_reads", "unlocked_capabilities"] { counters.remove(k); }
         let audit = self.log.records().into_iter().map(|r| format!("{} {} {:?} {:?} {}", r.session, r.event, r.app, r.detail, r.result)).collect();
         (std::mem::take(&mut self.lines), audit, counters, self.unlocked)
     }
@@ -266,7 +267,7 @@ fn world() -> World {
     w
 }
 
-fn run_job(w: &mut World, job: HubActJob) -> Result<Outcome, ErrorCode> {
+fn run_job(w: &mut World, mut job: HubActJob) -> Result<Outcome, ErrorCode> {
     let ran = job.fetch();
     w.hub.act_finish(job, ran)
 }
@@ -354,16 +355,28 @@ fn a_lease_that_lapsed_and_was_taken_in_the_gap_is_not_renewed_by_the_old_holder
 }
 
 #[test]
-fn an_action_that_needs_the_whole_hub_says_so_and_is_not_made_without_it() {
+fn an_activate_a_launch_to_the_front_and_a_quit_are_made_without_the_lock_and_say_they_use_the_front() {
     let mut w = world();
     w.lease("a", "TextEdit");
     let a = w.sid("a");
     for action in [Action::Activate, Action::Quit, Action::Launch { activate: true }] {
         match w.hub.act_start(&a, "TextEdit", &action) {
-            ActBegun::Run(job) => assert!(!job.is_unlocked(), "{action:?} must keep the hub"),
+            ActBegun::Run(job) => { assert!(job.is_unlocked(), "{action:?} is made without the hub"); assert!(job.uses_front(), "{action:?} uses the front"); }
             ActBegun::Done(_) => {} // refused before the platform: nothing to make
         }
     }
+}
+
+#[test]
+fn a_backend_that_cannot_quit_or_type_a_secret_without_the_lock_keeps_those_under_it() {
+    let shared = SharedDesktop::new(desk()).with_caps(|c| { c.quit = false; c.secret = false; });
+    let mut hub = Hub::new(Engine::new(shared, deny_none()), Box::new(ManualClock::new(1_000)), Box::new(MemoryLog::new()));
+    let a = hub.open_session("a", deny_none()).unwrap();
+    hub.lease(&a, "TextEdit", None).unwrap();
+    assert!(hub.act_lane_for(&a, "TextEdit", &Action::Quit).is_none(), "no turn is taken for a call that is made under the lock");
+    assert!(hub.act_lane_for(&a, "TextEdit", &Action::TypeSecret { name: "x".into() }).is_none());
+    assert!(hub.act_lane_for(&a, "TextEdit", &set("0.1", "x")).is_some(), "a plain action still is");
+    if let ActBegun::Run(job) = hub.act_start(&a, "TextEdit", &Action::Quit) { assert!(!job.is_unlocked()); }
 }
 
 #[test]
@@ -506,7 +519,7 @@ fn an_unavailable_from_a_call_made_on_another_thread_still_says_why() {
     hub.lease(&a, "TextEdit", None).unwrap();
 
     // the call is made on one thread, and the record is written on this one: the backend's note stayed on the first
-    let ActBegun::Run(job) = hub.act_start(&a, "TextEdit", &set("0.1", "x")) else { panic!("the action should have started") };
+    let ActBegun::Run(mut job) = hub.act_start(&a, "TextEdit", &set("0.1", "x")) else { panic!("the action should have started") };
     assert!(job.is_unlocked());
     let (job, ran) = std::thread::spawn(move || { let ran = job.fetch(); (job, ran) }).join().unwrap();
     assert_eq!(ran.result.as_ref().unwrap_err(), &ErrorCode::Unavailable);
@@ -514,7 +527,7 @@ fn an_unavailable_from_a_call_made_on_another_thread_still_says_why() {
     assert_eq!(hub.take_detail().as_deref(), Some(why));
 
     // the same on one thread, and a whole act (the call under the lock) say the same thing
-    let ActBegun::Run(job) = hub.act_start(&a, "TextEdit", &set("0.1", "x")) else { panic!() };
+    let ActBegun::Run(mut job) = hub.act_start(&a, "TextEdit", &set("0.1", "x")) else { panic!() };
     let ran = job.fetch();
     assert_eq!(hub.act_finish(job, ran).unwrap_err(), ErrorCode::Unavailable);
     assert_eq!(hub.take_detail().as_deref(), Some(why));
@@ -530,11 +543,262 @@ fn a_note_left_on_a_thread_by_one_action_is_not_given_to_the_next_that_failed_wi
     let a = hub.open_session("a", deny_none()).unwrap();
     hub.lease(&a, "Terminal", None).unwrap();
     hub.lease(&a, "TextEdit", None).unwrap();
-    let ActBegun::Run(job) = hub.act_start(&a, "Terminal", &set("0.1", "x")) else { panic!() };
+    let ActBegun::Run(mut job) = hub.act_start(&a, "Terminal", &set("0.1", "x")) else { panic!() };
     let ran = job.fetch();
     let _ = hub.act_finish(job, ran);
     assert_eq!(hub.take_detail().as_deref(), Some(why));
     // an action that failed for a reason with no note (no such element) is not given the earlier one
     assert_eq!(hub.act(&a, "TextEdit", &click("9.9")).unwrap_err(), ErrorCode::NotFound);
     assert_eq!(hub.take_detail(), None);
+}
+
+// ---------------------------------------------------------------- F5, the rest: the front lane, prefetch, the way out
+
+fn deny_nothing() -> Policy { Policy::deny(vec![]) }
+
+fn hub_with(shared: SharedDesktop, tune: impl FnOnce(Engine<SharedDesktop>) -> Engine<SharedDesktop>) -> (Hub<SharedDesktop>, String) {
+    let mut hub = Hub::new(tune(Engine::new(shared, deny_nothing())), Box::new(ManualClock::new(1_000)), Box::new(MemoryLog::new()));
+    let a = hub.open_session("a", deny_nothing()).unwrap();
+    hub.lease(&a, "TextEdit", None).unwrap();
+    hub.lease(&a, "Terminal", None).unwrap();
+    (hub, a)
+}
+
+#[test]
+fn the_whole_lock_way_out_drops_the_live_source_and_every_turn() {
+    let (mut hub, a) = hub_with(SharedDesktop::new(desk()), |e| e);
+    assert!(hub.live_source().is_some() && hub.act_lane_for(&a, "TextEdit", &set("0.1", "x")).is_some());
+    let mut hub = hub.with_whole_lock();
+    assert!(hub.live_source().is_none(), "no handle to call without the lock");
+    assert!(hub.act_lane_for(&a, "TextEdit", &set("0.1", "x")).is_none(), "and no turn to queue for");
+    assert!(hub.capability_lane(&a, &Capability::Windows { app: "TextEdit".into() }).is_none());
+    assert!(hub.act(&a, "TextEdit", &set("0.1", "x")).is_ok(), "everything still works, under the lock");
+    if let ActBegun::Run(job) = hub.act_start(&a, "TextEdit", &set("0.1", "y")) { assert!(!job.is_unlocked()); }
+}
+
+#[test]
+fn a_whole_act_that_uses_the_front_refuses_while_another_action_holds_it_but_not_for_a_plain_one() {
+    let (mut hub, a) = hub_with(SharedDesktop::new(desk()).with_caps(|c| c.input_is_global = true), |e| e);
+    let lane = hub.act_lane_for(&a, "Terminal", &Action::Activate).expect("a lane");
+    let turn = lane.acquire();
+    assert!(turn.holds_front(), "an activation takes the front lane");
+    // another app's action that uses the front: refused with nothing sent; one that does not: made
+    assert_eq!(hub.act(&a, "TextEdit", &Action::Activate).unwrap_err(), ErrorCode::Unavailable);
+    assert!(hub.take_detail().unwrap().contains("nothing was sent"));
+    assert!(hub.act(&a, "TextEdit", &set("0.1", "x")).is_ok(), "a plain action does not wait for the front");
+    drop(turn);
+    assert!(hub.act(&a, "TextEdit", &Action::Activate).is_ok(), "free again");
+}
+
+#[test]
+fn an_action_that_turns_out_to_use_the_front_without_holding_it_is_refused_and_nothing_is_sent() {
+    // the daemon took no front turn (it expected none) but the decision finds the action needs the front: the call is not made without it
+    let shared = SharedDesktop::new(desk());
+    let (mut hub, a) = hub_with(shared, |e| e.with_foreground(ForegroundRule::Allow));
+    // a `cmd` chord on an app that is not in front: the backend's own `uses_front` says no here (input is not global in this fake), the
+    // engine's foreground rule says it needs the front
+    match hub.act_start(&a, "TextEdit", &Action::Key("cmd+s".into())) {
+        ActBegun::Run(mut job) => {
+            assert!(job.is_unlocked() && job.uses_front(), "needs the front");
+            assert!(!job.front_ok(), "...which this caller does not hold");
+            let ran = job.refuse_front();
+            assert_eq!(ran.result.as_ref().unwrap_err(), &ErrorCode::Unavailable);
+            let r = hub.act_finish(job, ran);
+            assert_eq!(r.unwrap_err(), ErrorCode::Unavailable);
+            assert!(hub.take_detail().unwrap().contains("nothing was sent"));
+        }
+        ActBegun::Done(r) => panic!("expected a job, got {r:?}"),
+    }
+    assert!(hub.platform().with_desk(|d| d.app("TextEdit").unwrap().sent.borrow().is_empty()), "nothing reached the app");
+}
+
+#[test]
+fn a_prefetched_read_is_used_while_fresh_and_ignored_once_stale() {
+    let run = |age: Duration| {
+        let (mut hub, a) = hub_with(SharedDesktop::new(desk()), |e| e.with_risky(RiskyMode::Deny));
+        // a read that says the app is unavailable: what the decision sees if it uses it
+        let mut p = Prefetch::new("TextEdit", vec![(true, Err(ErrorCode::Unavailable))], None);
+        p.taken = Instant::now().checked_sub(age).unwrap();
+        let r = match hub.act_start_with(&a, "TextEdit", &click("0.1"), Some(p)) { ActBegun::Done(r) => r.map(|_| ()), ActBegun::Run(_) => Ok(()) };
+        (r, hub.metrics(&a).unwrap().unlocked_decide_reads)
+    };
+    assert_eq!(run(Duration::ZERO), (Err(ErrorCode::Unavailable), 1), "a fresh read is what the decision judged by");
+    assert_eq!(run(Duration::from_secs(3)), (Ok(()), 0), "a stale one is not: the platform is asked");
+}
+
+#[test]
+fn a_prefetch_for_another_app_is_never_used() {
+    let (mut hub, a) = hub_with(SharedDesktop::new(desk()), |e| e.with_risky(RiskyMode::Deny));
+    let p = Prefetch::new("Terminal", vec![(true, Err(ErrorCode::Unavailable))], None);
+    assert!(matches!(hub.act_start_with(&a, "TextEdit", &click("0.1"), Some(p)), ActBegun::Run(_)));
+    assert_eq!(hub.metrics(&a).unwrap().unlocked_decide_reads, 0);
+}
+
+#[test]
+fn a_prefetch_is_made_only_for_a_session_that_may_act_and_holds_the_lease() {
+    let (mut hub, a) = hub_with(SharedDesktop::new(desk()), |e| e.with_risky(RiskyMode::Deny));
+    let b = hub.open_session("b", deny_nothing()).unwrap();
+    assert!(hub.act_prefetch(&a, "TextEdit", &click("0.1")).is_some(), "the lease holder's decision reads the target");
+    assert!(hub.act_prefetch(&b, "TextEdit", &click("0.1")).is_none(), "no lease: nothing is read for it (the read is not a way past the refusal)");
+    let denied = hub.open_session("c", Policy::deny(vec!["TextEdit".into()])).unwrap();
+    assert!(hub.act_prefetch(&denied, "TextEdit", &click("0.1")).is_none(), "a denied app is not read for it");
+    assert!(hub.act_prefetch(&a, "TextEdit", &Action::Key("return".into())).is_none(), "a key judges nothing: nothing to read");
+}
+
+#[test]
+fn a_capability_whole_and_cut_apart_answers_alike_and_a_panic_in_the_call_is_closed() {
+    let (mut hub, a) = hub_with(SharedDesktop::new(desk()), |e| e);
+    let req = Capability::Windows { app: "TextEdit".into() };
+    let whole = hub.capability(&a, &req).map(|r| format!("{r:?}"));
+    let cut = match hub.capability_start(&a, &req) {
+        CapBegun::Run(mut job) => { assert!(job.is_unlocked()); let ran = job.fetch(); hub.capability_finish(job, ran).map(|r| format!("{r:?}")) }
+        CapBegun::Done(r) => r.map(|r| format!("{r:?}")),
+    };
+    assert_eq!(whole, cut);
+    // a call that never came back (its thread panicked): the record half is given `unavailable` and the request is closed in the log
+    if let CapBegun::Run(job) = hub.capability_start(&a, &req) {
+        let lost = job.lost();
+        assert_eq!(hub.capability_finish(job, lost).unwrap_err(), ErrorCode::Unavailable);
+    }
+    assert_eq!(hub.metrics(&a).unwrap().unlocked_capabilities, 2);
+}
+
+#[test]
+fn a_call_made_on_another_thread_is_scoped_to_its_session_on_that_thread() {
+    // the backend's session scope is per thread: each call step sets it on the thread that makes the call, whichever thread that is
+    let (mut hub, a) = hub_with(SharedDesktop::new(desk()), |e| e);
+    let CapBegun::Run(mut cap) = hub.capability_start(&a, &Capability::Windows { app: "TextEdit".into() }) else { panic!("a job") };
+    let ActBegun::Run(mut act) = hub.act_start(&a, "TextEdit", &set("0.1", "x")) else { panic!("a job") };
+    let (mut cap_ran, mut act_ran) = (None, None);
+    let (t_cap, t_act) = {
+        let (c, a) = (&mut cap_ran, &mut act_ran);
+        std::thread::scope(|s| {
+            let h1 = s.spawn(|| { *c = Some(cap.fetch()); std::thread::current().id() });
+            let h2 = s.spawn(|| { *a = Some(act.fetch()); std::thread::current().id() });
+            (h1.join().unwrap(), h2.join().unwrap())
+        })
+    };
+    let scopes = hub.platform().scopes();
+    assert!(scopes.contains(&(t_cap, a.clone())), "the capability's call was scoped on its own thread: {scopes:?}");
+    assert!(scopes.contains(&(t_act, a.clone())), "and the action's: {scopes:?}");
+    hub.capability_finish(cap, cap_ran.unwrap()).unwrap();
+    hub.act_finish(act, act_ran.unwrap()).unwrap();
+}
+
+// ---------------------------------------------------------------- review fixes: stale reads, early refusals, lanes, leases
+
+use std::sync::{Arc, Mutex};
+
+fn mail_hub(shared: SharedDesktop, tune: impl FnOnce(Engine<SharedDesktop>) -> Engine<SharedDesktop>) -> (Mutex<Hub<SharedDesktop>>, String) {
+    let (mut hub, a) = hub_with(shared, tune);
+    hub.lease(&a, "Mail", None).unwrap();
+    (Mutex::new(hub), a)
+}
+
+#[test]
+fn a_read_taken_before_the_ui_changed_is_not_what_the_risky_gate_judges_by_once_it_is_stale() {
+    // "Archive" is read as harmless, then relabelled "Delete account" before the decision: a stale read must not carry the press through
+    let run = |age: Duration| {
+        let (mut hub, a) = hub_with(SharedDesktop::new(desk()), |e| e.with_risky(RiskyMode::Deny));
+        hub.lease(&a, "Mail", None).unwrap();
+        let plan = hub.act_prefetch(&a, "Mail", &click("0.2")).expect("the decision reads the target");
+        let mut p = plan.fetch();
+        p.taken = Instant::now().checked_sub(age).unwrap();
+        hub.platform().with_desk(|d| d.app("Mail").unwrap().edit_tree(|t| { t.find_by_id_mut("0.2").unwrap().title = "Delete account".into(); }));
+        match hub.act_start_with(&a, "Mail", &click("0.2"), Some(p)) { ActBegun::Done(r) => r.map(|_| ()), ActBegun::Run(_) => Ok(()) }
+    };
+    assert_eq!(run(Duration::from_millis(400)), Err(ErrorCode::RiskyBlocked), "a read older than the bound is not used: the decision reads the app as it is");
+    assert_eq!(run(Duration::ZERO), Ok(()), "(a read taken an instant before is still used: that is the bound's whole width, a few ms of scheduling)");
+}
+
+#[test]
+fn nothing_is_read_for_a_decision_that_is_going_to_refuse_first() {
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = |shared: SharedDesktop| { let r = Arc::clone(&reads); shared.with_hook(Arc::new(move |kind, _| { if kind == "read" { r.fetch_add(1, Ordering::SeqCst); } })) };
+    // stopped
+    let shared = counted(SharedDesktop::new(desk()));
+    let stop = shared.stop_flag();
+    let (hub, a) = mail_hub(shared, |e| e.with_risky(RiskyMode::Deny));
+    stop.store(true, Ordering::SeqCst);
+    assert_eq!(act_shared(&hub, &a, "Mail", &click("0.2"), |_| {}, |_, r| r).unwrap_err(), ErrorCode::Stopped);
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "a stopped session's decision read nothing");
+    // out of budget: the first click spends the one token, the second is refused before it reads
+    reads.store(0, Ordering::SeqCst);
+    let (hub, a) = mail_hub(counted(SharedDesktop::new(desk())), |e| e.with_risky(RiskyMode::Deny).with_budgets(Budgets { actions_per_minute: Some(1), ..Budgets::default() }));
+    assert!(act_shared(&hub, &a, "Mail", &click("0.2"), |_| {}, |_, r| r).is_ok());
+    let first = reads.swap(0, Ordering::SeqCst);
+    assert!(first >= 1, "the first, which is judged, did read the target");
+    assert_eq!(act_shared(&hub, &a, "Mail", &click("0.2"), |_| {}, |_, r| r).unwrap_err(), ErrorCode::RateLimited);
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "an empty budget read nothing");
+    // tainted: this session read an app that carries other people's text, so it may not act in another
+    reads.store(0, Ordering::SeqCst);
+    let (hub, a) = mail_hub(counted(SharedDesktop::new(desk())), |e| e.with_risky(RiskyMode::Deny).with_taint(TaintConfig { mode: TaintMode::Enforce, ..Default::default() }));
+    hub.lock().unwrap().tree(&a, "Mail").unwrap();
+    reads.store(0, Ordering::SeqCst);
+    assert_eq!(act_shared(&hub, &a, "TextEdit", &click("0.1"), |_| {}, |_, r| r).unwrap_err(), ErrorCode::Tainted);
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "a tainted session's refused action read nothing");
+}
+
+#[test]
+fn an_action_that_waited_for_the_hub_lock_does_not_judge_by_a_read_taken_before_the_wait() {
+    // the read is made (and sees "Archive"), then the lock is held by someone else while the UI changes: the decision reads again
+    let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let (parked_tx, go_rx) = (Mutex::new(parked_tx), Mutex::new(go_rx));
+    let shared = SharedDesktop::new(desk()).with_hook(Arc::new(move |kind, app| {
+        if kind == "read.done" && app == "Mail" { let _ = parked_tx.lock().unwrap().send(()); let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(10)); }
+    }));
+    let (hub, a) = mail_hub(shared, |e| e.with_risky(RiskyMode::Deny));
+    let hub = Arc::new(hub);
+    let t = { let (hub, a) = (Arc::clone(&hub), a.clone()); std::thread::spawn(move || act_shared(&hub, &a, "Mail", &click("0.2"), |_| {}, |_, r| r)) };
+    parked_rx.recv_timeout(Duration::from_secs(10)).expect("the decision's read is made and the thread waits after it");
+    let held = hub.lock().unwrap(); // someone else has the hub
+    held.platform().with_desk(|d| d.app("Mail").unwrap().edit_tree(|t| { t.find_by_id_mut("0.2").unwrap().title = "Delete account".into(); }));
+    go_tx.send(()).unwrap();
+    std::thread::sleep(Duration::from_millis(40)); // well inside the age bound: only the wait for the lock can tell the read is not to be trusted
+    drop(held);
+    assert_eq!(t.join().unwrap().unwrap_err(), ErrorCode::RiskyBlocked, "the press was judged by the app as it is");
+}
+
+#[test]
+fn an_unlocked_call_is_only_made_inside_a_turn_so_a_lane_skipped_while_the_app_was_not_served_means_the_lock() {
+    let shared = SharedDesktop::new(desk());
+    let serving = shared.serving_flag();
+    let (hub, a) = mail_hub(shared, |e| e);
+    serving.store(false, Ordering::SeqCst); // when the lane is asked for, the backend does not serve the app (a browser in its reconnect gap)
+    let flip = Arc::clone(&serving);
+    let r = act_shared(&hub, &a, "TextEdit", &set("0.1", "x"), move |_| flip.store(true, Ordering::SeqCst), |_, r| r); // ... and does by the time of the decision
+    assert!(r.is_ok());
+    let m = hub.lock().unwrap().metrics(&a).unwrap();
+    assert_eq!(m.unlocked_actions, 0, "no turn was held, so the call was made under the hub lock");
+    // the same for a capability that needs the app's lane
+    serving.store(false, Ordering::SeqCst);
+    let flip = Arc::clone(&serving);
+    let r = capability_shared(&hub, &a, &Capability::Windows { app: "TextEdit".into() }, move |_| flip.store(true, Ordering::SeqCst), |_, r| r);
+    assert!(r.is_ok());
+    assert_eq!(hub.lock().unwrap().metrics(&a).unwrap().unlocked_capabilities, 0);
+    // control: with a turn, the same call is made without the lock
+    let r = act_shared(&hub, &a, "TextEdit", &set("0.1", "y"), |_| {}, |_, r| r);
+    assert!(r.is_ok());
+    assert_eq!(hub.lock().unwrap().metrics(&a).unwrap().unlocked_actions, 1);
+}
+
+#[test]
+fn a_browser_call_that_comes_back_after_the_lease_changed_hands_renews_nothing_of_the_new_holders() {
+    let clock = ManualClock::new(1_000_000);
+    let desk = FakeDesktop::new().with("Chrome", FakePlatform::new("Chrome"));
+    let mut hub = Hub::new(Engine::new(SharedDesktop::new(desk), deny_nothing()).with_clock(Box::new(clock.clone())), Box::new(clock.clone()), Box::new(MemoryLog::new()));
+    let (s1, s2) = (hub.open_session("s1", deny_nothing()).unwrap(), hub.open_session("s2", deny_nothing()).unwrap());
+    hub.lease(&s1, "Chrome", Some(10_000)).unwrap();
+    let req = Capability::Browser { app: "Chrome".into(), op: BrowserOp::OpenTab { url: "https://x.test/".into() } };
+    let CapBegun::Run(job) = hub.capability_start(&s1, &req) else { panic!("a job") };
+    clock.advance(40_000); // s1's lease lapses while its call is in the browser, and s2 takes the app
+    hub.lease(&s2, "Chrome", Some(10_000)).unwrap();
+    let before = hub.leases_list(Some("Chrome"))[0].expires_in_ms;
+    clock.advance(3_000);
+    let tab = TabInfo { id: 7, title: Some("t".into()), url: Some("https://x.test/".into()), active: false, owner: Some(TabOwner::Created), loading: false, current: false };
+    let _ = hub.capability_finish(job, CapRan { result: Ok(CapResult::Tab(tab)), detail: None, unlocked: true });
+    let after = hub.leases_list(Some("Chrome"))[0].expires_in_ms;
+    assert_eq!(after, before - 3_000, "s1's late answer did not extend s2's lease");
+    assert_eq!(hub.leases_list(Some("Chrome"))[0].holder, s2);
 }

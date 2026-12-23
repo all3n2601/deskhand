@@ -61,6 +61,24 @@ impl deskhand_core::LiveSource for MacLive {
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { Platform::act(&MacPlatform, app, action) }
     /// The note of a failed call is kept per thread, so it is taken on the thread that made the call (`HubActJob::fetch`).
     fn unavailable_detail(&self, app: &str) -> Option<String> { take_unavailable_detail(app) }
+
+    // ---- the rest of the split (F5): quit, a typed secret, the front, and the requests `capability` carries. All of them are the same
+    // stateless calls `MacPlatform` makes under the lock: an accessibility call, an event posted to a process, a window-server request, the
+    // pasteboard or `NSWorkspace`, each of which may be used from any thread (a call that waits on a hung app waits on its own thread).
+    fn can_quit(&self, _app: &str) -> bool { true }
+    fn quit(&self, app: &str, host_pids: &[u32]) -> Result<Outcome, ErrorCode> { Platform::quit(&MacPlatform, app, host_pids) }
+    fn can_type_secret(&self, _app: &str) -> bool { true }
+    fn type_secret(&self, app: &str, secret: &deskhand_core::Secret) -> Result<Outcome, ErrorCode> { Platform::type_secret(&MacPlatform, app, secret) }
+    fn foreground(&self, app: &str, action: &Action) -> Foreground { Platform::foreground(&MacPlatform, app, action) }
+    /// What moves the front or sends to whichever app is in front: activating, launching to the front, quitting (the system hands the
+    /// front to another app), and every action that only works with its app in front (a pointer action, a `cmd` chord). Each of those
+    /// is taken one at a time across all apps; a plain write, a key without `cmd` or a press is not.
+    fn uses_front(&self, app: &str, action: &Action) -> bool {
+        action.wants_front() || matches!(action, Action::Quit) || Platform::foreground(&MacPlatform, app, action) != Foreground::NotNeeded
+    }
+    fn picker_page(&self, app: &str, picker_id: &str) -> deskhand_core::PickerPage { picker::page_of(app, picker_id) }
+    fn can_capability(&self, _req: &deskhand_core::Capability) -> bool { true }
+    fn capability(&self, req: &deskhand_core::Capability) -> Result<deskhand_core::CapResult, ErrorCode> { Platform::capability(&MacPlatform, req) }
 }
 
 // ---- wave4/ocr: text read from a window picture with Vision ----

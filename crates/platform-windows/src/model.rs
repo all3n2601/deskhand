@@ -154,6 +154,13 @@ pub trait Uia: Send + Sync {
     fn window_write(&self, _el: &El, _op: &deskhand_core::WindowOp) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
     /// Why a call failed `unavailable` (COM failure, UIPI elevation block). Default: none.
     fn unavailable_detail(&self, _app: &str) -> Option<String> { None }
+    /// Whether this transport may be used from several threads at once, each for its own app (F5): the hub then makes an action's, a
+    /// read's and a `capability`'s call without its lock, so a hung app holds up only its own thread. Default: no, and every call is made
+    /// under the hub lock. The real bus says yes (UI Automation's `CUIAutomation` is the free-threaded object; see `bus.rs`).
+    fn concurrent(&self) -> bool { false }
+    /// Called first thing in every call the hub makes without its lock, on whichever thread that is: a transport whose API needs
+    /// something set up per thread (COM) does it here. Default: nothing.
+    fn enter_thread(&self) {}
     /// Why an empty or near-empty tree happened (window minimized, UIPI/elevation, Electron). Default: none.
     fn empty_tree_cause(&self, _app: &str) -> Option<deskhand_core::EmptyTreeCause> { None }
     /// The reader of text from a window's pixels (R2.6), if this transport has one: the real bus gives `Windows.Media.Ocr` over a
@@ -196,8 +203,9 @@ pub struct UiaPlatform<B: Uia> {
     cache_counters: Arc<deskhand_core::CacheCounters>,
     /// Who is in front, remembered with their windows for the hand-back (R5.2); also what the focus watch reads.
     front: Arc<crate::focus::WinFront<B>>,
-    /// The focus watch's thread, started by the first action it is asked to watch (R5.2).
-    focus: std::sync::OnceLock<deskhand_core::FocusMonitor>,
+    /// The focus watch's thread, started by the first action it is asked to watch (R5.2). Shared with the handle the hub calls without
+    /// its lock (`UiaLive`).
+    focus: Arc<std::sync::OnceLock<deskhand_core::FocusMonitor>>,
     /// UI Automation calls made during tree reads (`Platform::platform_calls`, R0.5).
     calls: Arc<deskhand_core::CallCounter>,
 }
@@ -226,9 +234,15 @@ impl<B: Uia> UiaPlatform<B> {
         }
     }
 
+    /// A second handle on the same platform: everything it holds is shared (the transport, the front, the focus watch, the counters), so
+    /// a call made through it is a call of this one.
+    fn handle(&self) -> Self {
+        Self { uia: Arc::clone(&self.uia), cache_counters: Arc::clone(&self.cache_counters), front: Arc::clone(&self.front), focus: Arc::clone(&self.focus), calls: Arc::clone(&self.calls) }
+    }
+
     pub fn new(uia: B) -> Self {
         let uia = Arc::new(uia);
-        Self { front: Arc::new(crate::focus::WinFront::new(Arc::clone(&uia))), uia, cache_counters: deskhand_core::CacheCounters::new(), focus: std::sync::OnceLock::new(), calls: deskhand_core::CallCounter::new() }
+        Self { front: Arc::new(crate::focus::WinFront::new(Arc::clone(&uia))), uia, cache_counters: deskhand_core::CacheCounters::new(), focus: Arc::new(std::sync::OnceLock::new()), calls: deskhand_core::CallCounter::new() }
     }
 
     pub(crate) fn resolve(&self, app: &str, id: &str) -> Result<El, ErrorCode> {
@@ -594,6 +608,8 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
     // ---- R5.2: the focus watch. The rules are `deskhand_core::FocusWatch`'s; the thread is `FocusMonitor`'s.
     fn focus_begin(&self, app: &str, seq: u64, before: Option<&str>) { self.monitor().begin(app, seq, before); }
     fn focus_end(&self) { if let Some(m) = self.focus.get() { m.end(); } }
+    /// Each action has a window of its own (actions on different apps overlap, F5): one that returns closes its own and not another's.
+    fn focus_end_for(&self, seq: u64) { if let Some(m) = self.focus.get() { m.end_seq(seq); } }
     fn focus_events(&self) -> Vec<deskhand_core::FocusEvent> { self.focus.get().map(|m| m.take_events()).unwrap_or_default() }
     fn set_focus_restore(&self, on: bool) { self.monitor().set_restore(on); }
     /// The same hand-back the focus watch does (`--foreground allow` gives the front back through it too).
@@ -654,6 +670,11 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
     fn cache_stats(&self) -> deskhand_core::CacheStats { self.cache_counters.stats() }
     fn platform_calls(&self) -> Option<u64> { Some(self.calls.count()) }
 
+    // ---- R5.5 and F5: the calls the hub makes without its lock, when the transport can be used from several threads
+    fn live_source(&self) -> Option<Arc<dyn deskhand_core::LiveSource>> {
+        self.uia.concurrent().then(|| Arc::new(UiaLive(self.handle())) as Arc<dyn deskhand_core::LiveSource>)
+    }
+
     fn unavailable_detail(&self, app: &str) -> Option<String> { self.uia.unavailable_detail(app).or_else(|| deskhand_core::take_ambiguous(app)) }
 
     fn empty_tree_cause(&self, app: &str) -> Option<deskhand_core::EmptyTreeCause> {
@@ -695,6 +716,37 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
             ),
         ));
         d
+    }
+}
+
+/// What the hub may use without its lock (R5.5, F5): the same calls `UiaPlatform` makes under it, made from the calling thread. UI
+/// Automation is called from any thread (the transport says so with `Uia::concurrent` and sets up each thread in `Uia::enter_thread`),
+/// and nothing here is per call: the transport's element cache, the front and the focus watch are behind their own locks.
+///
+/// What every app shares is not made concurrent: `SendInput` goes to whichever window is in front, so a key, typed text, a raise, an
+/// activation or a launch uses the front, and the hub takes those one at a time across all apps (`uses_front`). A press, a value
+/// write or a read of one app's elements is its own and runs beside any other app's. There is no quit and no typed secret on
+/// Windows (`unsupported`), so those stay under the lock where they are refused at once.
+struct UiaLive<B: Uia + 'static>(UiaPlatform<B>);
+
+impl<B: Uia + 'static> deskhand_core::LiveSource for UiaLive<B> {
+    fn tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> { self.0.uia.enter_thread(); Platform::tree_view(&self.0, app, menus) }
+    fn can_act(&self, _app: &str) -> bool { true }
+    fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { self.0.uia.enter_thread(); Platform::act(&self.0, app, action) }
+    fn unavailable_detail(&self, app: &str) -> Option<String> { Platform::unavailable_detail(&self.0, app) }
+    fn foreground(&self, app: &str, action: &Action) -> Foreground { self.0.uia.enter_thread(); Platform::foreground(&self.0, app, action) }
+    fn uses_front(&self, _app: &str, action: &Action) -> bool { uses_front(action) }
+    fn can_capability(&self, req: &deskhand_core::Capability) -> bool { matches!(req, deskhand_core::Capability::Windows { .. }) }
+    fn capability(&self, req: &deskhand_core::Capability) -> Result<deskhand_core::CapResult, ErrorCode> { self.0.uia.enter_thread(); Platform::capability(&self.0, req) }
+}
+
+/// Whether an action goes to whichever window is in front or changes what is: see `UiaLive`.
+fn uses_front(action: &Action) -> bool {
+    match action {
+        Action::Key(_) | Action::TypeText(_) | Action::TypeSecret { .. } | Action::Pointer(_) | Action::Launch { .. } | Action::Activate | Action::Window { .. } | Action::Quit => true,
+        // giving an element the keyboard focus can bring its window forward
+        Action::Perform(_, deskhand_core::Verb::Focus) => true,
+        Action::Click(_) | Action::AppendText(..) | Action::SetValue(..) | Action::Perform(..) | Action::Menu { .. } | Action::Undo => false,
     }
 }
 
@@ -770,6 +822,8 @@ pub mod mock {
         pub apps: Vec<(String, Vec<usize>)>,
         pub foreground: Mutex<Option<String>>,
         pub swallow_sets: bool,
+        /// A transport that says it may not be called from several threads at once (`Uia::concurrent`).
+        pub serial: bool,
         pub invokes: Mutex<HashMap<usize, u32>>,
         pub watchers: Arc<Mutex<Vec<Option<RawSink>>>>,
         pub refuse_watch: bool,
@@ -863,6 +917,7 @@ pub mod mock {
                 apps,
                 foreground: Mutex::new(None),
                 swallow_sets: false,
+                serial: false,
                 invokes: Mutex::new(HashMap::new()),
                 watchers: Default::default(),
                 refuse_watch: false,
@@ -959,6 +1014,7 @@ pub mod mock {
     }
 
     impl Uia for Mock {
+        fn concurrent(&self) -> bool { !self.serial }
         fn windows(&self, app: &str) -> Result<Vec<El>, ErrorCode> {
             self.count();
             self.window_lists.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2010,5 +2066,56 @@ mod tests {
         let t = UiaPlatform::new(LeakyCache).tree("App").unwrap();
         assert_eq!(t.find("AXTextField", Some("Password")).unwrap().value, None);
         assert!(!format!("{t:?}").contains("not-a-secret"));
+    }
+
+    // ---- F5: what the hub may call without its lock
+
+    #[test]
+    fn a_transport_that_may_be_called_from_several_threads_gives_the_hub_a_handle_and_one_that_may_not_does_not() {
+        use deskhand_core::Capability;
+        let p = platform();
+        let live = p.live_source().expect("a handle for a transport that says it is safe");
+        // it answers as the platform does
+        assert_eq!(format!("{:?}", live.tree_view("Notepad", false).unwrap()), format!("{:?}", p.tree_view("Notepad", false).unwrap()));
+        assert!(live.can_act("Notepad") && !live.can_quit("Notepad") && !live.can_type_secret("Notepad"), "no quit and no typed secret here: those stay under the lock, refused at once");
+        assert!(live.can_capability(&Capability::Windows { app: "Notepad".into() }) && !live.can_capability(&Capability::ClipboardRead));
+        // a transport that does not say so keeps every call under the lock
+        let mut m = app();
+        m.serial = true;
+        assert!(UiaPlatform::new(m).live_source().is_none());
+    }
+
+    #[test]
+    fn what_goes_to_the_window_in_front_uses_the_front_and_what_is_an_elements_own_does_not() {
+        use deskhand_core::{ElementId, Verb, WindowOp};
+        let live = platform().live_source().unwrap();
+        let el = || ElementId("1".into());
+        for a in [Action::Key("return".into()), Action::TypeText("x".into()), Action::Activate, Action::Launch { activate: true }, Action::Quit, Action::Perform(el(), Verb::Focus), Action::Window { id: String::new(), title: None, op: WindowOp::Raise }] {
+            assert!(live.uses_front("Notepad", &a), "{a:?} goes to whatever is in front");
+        }
+        for a in [Action::Click(el()), Action::AppendText(el(), "x".into()), Action::SetValue(el(), "x".into()), Action::Perform(el(), Verb::Increment), Action::Undo] {
+            assert!(!live.uses_front("Notepad", &a), "{a:?} is the element's own");
+        }
+    }
+
+    #[test]
+    fn two_handles_share_one_platforms_counters_and_a_call_through_the_handle_is_counted() {
+        let p = platform();
+        let before = p.platform_calls().unwrap();
+        let live = p.live_source().unwrap();
+        live.tree_view("Notepad", false).unwrap();
+        assert!(p.platform_calls().unwrap() > before, "the call made through the handle is the platform's call");
+    }
+
+    #[test]
+    fn an_action_that_returns_closes_its_own_focus_window_and_not_another_actions() {
+        // actions on different apps are in the platform together (F5): the one that returns first must not end the other's window
+        let p = platform();
+        p.focus_begin("Notepad", 1, Some("Other"));
+        p.focus_begin("Other", 2, Some("Notepad"));
+        p.focus_end_for(1);
+        assert_eq!(p.focus.get().unwrap().open_windows(), [(1, true), (2, false)], "window 1 ended, window 2 is still open");
+        p.focus_end_for(2);
+        assert_eq!(p.focus.get().unwrap().open_windows(), [(1, true), (2, true)]);
     }
 }

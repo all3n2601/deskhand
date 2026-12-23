@@ -16,18 +16,24 @@ use std::sync::Arc;
 /// its value) -> the page's accessible elements, for the active tab only. Ids are positions
 /// ("<tab index>.<path in page>") valid for the most recent `tree` call; after navigation or any
 /// change, read again.
+#[derive(Clone)]
 pub struct BrowserPlatform {
     bridge: BrowserBridge,
-    /// The hub session the current call is for (see `Platform::set_session`); "" with no hub.
-    session: std::sync::Mutex<String>,
     /// The page-change counter of each tab read (R6.10): what a stale id says how far the page moved by.
-    clocks: std::sync::Mutex<crate::pageclock::PageClocks>,
+    clocks: Arc<std::sync::Mutex<crate::pageclock::PageClocks>>,
     /// Bridge calls made during tree reads (`Platform::platform_calls`, R0.5).
     calls: Arc<deskhand_core::CallCounter>,
 }
 
+std::thread_local! {
+    /// The hub session the calling thread's next call is for (see `Platform::set_session`); "" with no hub. Per thread, because calls for
+    /// different sessions are made at the same time from different threads once the hub lock is not held across them (F5): the thread that
+    /// is about to call says whose call it is, and no other thread's call can change that.
+    static SESSION: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
 impl BrowserPlatform {
-    pub fn new(bridge: BrowserBridge) -> Self { Self { bridge, session: std::sync::Mutex::new(String::new()), clocks: Default::default(), calls: deskhand_core::CallCounter::new() } }
+    pub fn new(bridge: BrowserBridge) -> Self { Self { bridge, clocks: Default::default(), calls: deskhand_core::CallCounter::new() } }
 
     /// The sites the daemon lets agents reach (`--allow-sites`, `--deny-sites`).
     pub fn sites(&self) -> &crate::SitePolicy { self.bridge.sites() }
@@ -35,7 +41,7 @@ impl BrowserPlatform {
     /// The folders files may be handed to an app or a page from (`--upload-dirs`).
     pub fn uploads(&self) -> &crate::upload::UploadPolicy { self.bridge.uploads() }
 
-    fn session(&self) -> String { self.session.lock().unwrap_or_else(|p| p.into_inner()).clone() }
+    fn session(&self) -> String { SESSION.with(|s| s.borrow().clone()) }
 
     /// Whether `app` is a browser this bridge serves: one attached now, or one whose connection ended a moment ago and whose
     /// extension is most likely reconnecting. The second must stay with the bridge (and answer `unavailable`): handed to the
@@ -215,7 +221,7 @@ impl Platform for BrowserPlatform {
     }
 
     fn set_session(&self, session: Option<&str>) {
-        *self.session.lock().unwrap_or_else(|p| p.into_inner()) = session.unwrap_or_default().to_string();
+        SESSION.with(|s| *s.borrow_mut() = session.unwrap_or_default().to_string());
     }
 
     fn lease_ended(&self, app: &str, session: &str) {
@@ -267,25 +273,100 @@ impl Platform for BrowserPlatform {
     fn platform_calls(&self) -> Option<u64> { Some(self.calls.count()) }
 }
 
-/// `Composite`'s handle for reading without the hub lock (R5.5): the desktop backend's, for apps the bridge does not serve.
-/// A browser the extension is attached to (or has just left, and is reconnecting) keeps going through `Composite`, under the lock.
+/// `Composite`'s handle for calls made without the hub lock (R5.5, F5): the bridge's for a browser the extension is attached to, the
+/// desktop backend's for every app the extension does not serve. A browser whose connection ended a moment ago and whose extension is
+/// most likely reconnecting keeps going through `Composite` under the lock (the gap has its own rules, see `Composite::act`).
 struct CompositeLive {
     inner: Arc<dyn deskhand_core::LiveSource>,
-    bridge: BrowserBridge,
+    browser: BrowserPlatform,
+}
+
+impl CompositeLive {
+    fn attached(&self, app: &str) -> bool { self.browser.attached(app) }
+    fn in_the_gap(&self, app: &str) -> bool { !self.attached(app) && self.browser.reconnecting(app) }
 }
 
 impl deskhand_core::LiveSource for CompositeLive {
-    fn serves(&self, app: &str) -> bool { !(self.bridge.get(app).is_some() || self.bridge.recently_detached(app)) && self.inner.serves(app) }
-    fn tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> { self.inner.tree_view(app, menus) }
-    fn probe(&self, app: &str) -> Result<(), ErrorCode> { self.inner.probe(app) }
-    fn can_act(&self, app: &str) -> bool { self.serves(app) && self.inner.can_act(app) }
-    /// `Composite::act` for an app the extension does not serve is the desktop backend's. A browser that attached between the
-    /// hub's decision and this call is the bridge's now, so the desktop backend must not act on its window: nothing is sent.
+    fn serves(&self, app: &str) -> bool { self.attached(app) || (!self.in_the_gap(app) && self.inner.serves(app)) }
+    fn tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
+        if self.attached(app) { Platform::tree_view(&self.browser, app, menus) }
+        else if self.in_the_gap(app) { Err(ErrorCode::Unavailable) } // it attached or left between the decision and this call: nothing is read of the wrong app
+        else { self.inner.tree_view(app, menus) }
+    }
+    /// An extension is not asked a quick question: a page that does not answer is the bridge's timeout, which a call answers by itself.
+    fn probe(&self, app: &str) -> Result<(), ErrorCode> { if self.attached(app) { Ok(()) } else { self.inner.probe(app) } }
+    fn can_act(&self, app: &str) -> bool { self.attached(app) || (!self.in_the_gap(app) && self.inner.can_act(app)) }
+    /// `Composite::act` for an app the extension does not serve is the desktop backend's. A browser that attached between the hub's
+    /// decision and this call is the bridge's now, so the desktop backend must not act on its window: nothing is sent. One that left
+    /// is in the gap, which is `Composite`'s to judge (under the lock): nothing is sent either.
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
-        if !self.serves(app) { return Err(ErrorCode::Unavailable); }
+        if self.attached(app) { return Platform::act(&self.browser, app, action); }
+        if self.in_the_gap(app) { return Err(ErrorCode::Unavailable); }
         self.inner.act(app, action)
     }
-    fn unavailable_detail(&self, app: &str) -> Option<String> { self.inner.unavailable_detail(app) }
+    fn unavailable_detail(&self, app: &str) -> Option<String> {
+        // only a call that went to the browser leaves a note for it (the bridge writes it as the call fails), and asking forgets it
+        let browser = self.browser.unavailable_detail(app);
+        self.inner.unavailable_detail(app).or(browser)
+    }
+    fn scope(&self, session: &str) { self.browser.set_session(Some(session)); self.inner.scope(session); }
+    fn can_quit(&self, app: &str) -> bool { self.attached(app) || (!self.in_the_gap(app) && self.inner.can_quit(app)) }
+    fn quit(&self, app: &str, host_pids: &[u32]) -> Result<Outcome, ErrorCode> {
+        if self.attached(app) { return Platform::act(&self.browser, app, &Action::Quit); }
+        if self.in_the_gap(app) { return Err(ErrorCode::Unavailable); }
+        self.inner.quit(app, host_pids)
+    }
+    fn can_type_secret(&self, app: &str) -> bool { self.attached(app) || (!self.in_the_gap(app) && self.inner.can_type_secret(app)) }
+    fn type_secret(&self, app: &str, secret: &deskhand_core::Secret) -> Result<Outcome, ErrorCode> {
+        if self.attached(app) { return Platform::type_secret(&self.browser, app, secret); }
+        if self.in_the_gap(app) { return Err(ErrorCode::Unavailable); }
+        self.inner.type_secret(app, secret)
+    }
+    fn foreground(&self, app: &str, action: &Action) -> deskhand_core::Foreground { self.inner.foreground(app, action) }
+    fn uses_front(&self, app: &str, action: &Action) -> bool { !self.attached(app) && self.inner.uses_front(app, action) } // a page is not a window: nothing in a tab touches the front
+    fn can_capability(&self, req: &Capability) -> bool {
+        match req {
+            Capability::Browser { app, .. } => self.attached(app),
+            // the gap is `Composite`'s to judge, under the lock
+            _ => req.app().is_none_or(|a| !self.in_the_gap(a)) && self.inner.can_capability(req),
+        }
+    }
+    fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
+        route_capability(&self.browser, |a| self.attached(a) || self.browser.reconnecting(a), |a, id| self.inner.picker_page(a, id), |r| self.inner.capability(r), req)
+    }
+    fn picker_page(&self, app: &str, picker_id: &str) -> PickerPage { self.inner.picker_page(app, picker_id) }
+}
+
+/// Where a request goes: a tab operation to the extension, the rest to the desktop backend, with the site rules judging what leaves
+/// for a page (a web address handed to the system's opener, a file chosen in an Open panel). `handles` says whether `app` is a browser
+/// the bridge answers for, `picker_page` what page an Open panel belongs to, `inner` what the desktop backend answers. One routing,
+/// whether `Composite` makes the call under the hub lock or its `LiveSource` without it.
+fn route_capability(
+    browser: &BrowserPlatform,
+    handles: impl Fn(&str) -> bool,
+    picker_page: impl Fn(&str, &str) -> PickerPage,
+    inner: impl Fn(&Capability) -> Result<CapResult, ErrorCode>,
+    req: &Capability,
+) -> Result<CapResult, ErrorCode> {
+    match req {
+        Capability::Browser { .. } => browser.capability(req),
+        // a web address handed to the system's opener is judged by the same site rules as one the agent opens in a tab: a daemon
+        // that keeps agents off a site does not let `open_resource` take them there in another browser
+        Capability::OpenResource { resource, .. } if deskhand_core::sites::host_of(resource).is_some() && !browser.sites().allows_url(resource) => Err(ErrorCode::PolicyBlocked),
+        // a file chosen in an app's Open panel goes to whatever page that panel belongs to: the page is judged by the same site rules
+        Capability::FilePickerChoose { app, picker_id, path: Some(_), .. } => {
+            match picker_page(app, picker_id) {
+                PickerPage::Page(page) => if !browser.sites().allows_url(&page) { return Err(ErrorCode::PolicyBlocked); },
+                // a panel whose page cannot be told (several pages or origins in the window, an address that could not be read) is
+                // not given a file: the site rules could not judge where it goes
+                PickerPage::Unknown => return Err(ErrorCode::PolicyBlocked),
+                // a panel with no web content in it: a native app's. A browser by name is still held to the site rules.
+                PickerPage::Native => if handles(app) || looks_like_browser(app) { return Err(ErrorCode::PolicyBlocked); },
+            }
+            inner(req)
+        }
+        _ => inner(req),
+    }
 }
 
 /// Routes browser apps to the bridge when a browser is attached, everything else to `inner`.
@@ -342,25 +423,7 @@ impl<P: Platform> Platform for Composite<P> {
     // wave2/browser: tab requests go to the extension; clipboard, window screenshots and menus stay with the
     // desktop backend (they were not forwarded at all before, so a daemon with the bridge on had none of them)
     fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
-        match req {
-            Capability::Browser { .. } => self.browser.capability(req),
-            // a web address handed to the system's opener is judged by the same site rules as one the agent opens in a tab: a daemon
-            // that keeps agents off a site does not let `open_resource` take them there in another browser
-            Capability::OpenResource { resource, .. } if deskhand_core::sites::host_of(resource).is_some() && !self.browser.sites().allows_url(resource) => Err(ErrorCode::PolicyBlocked),
-            // a file chosen in an app's Open panel goes to whatever page that panel belongs to: the page is judged by the same site rules
-            Capability::FilePickerChoose { app, picker_id, path: Some(_), .. } => {
-                match self.inner.picker_page(app, picker_id) {
-                    PickerPage::Page(page) => if !self.browser.sites().allows_url(&page) { return Err(ErrorCode::PolicyBlocked); },
-                    // a panel whose page cannot be told (several pages or origins in the window, an address that could not be read) is
-                    // not given a file: the site rules could not judge where it goes
-                    PickerPage::Unknown => return Err(ErrorCode::PolicyBlocked),
-                    // a panel with no web content in it: a native app's. A browser by name is still held to the site rules.
-                    PickerPage::Native => if self.handles(app) || looks_like_browser(app) { return Err(ErrorCode::PolicyBlocked); },
-                }
-                self.inner.capability(req)
-            }
-            _ => self.inner.capability(req),
-        }
+        route_capability(&self.browser, |a| self.handles(a), |a, id| self.inner.picker_page(a, id), |r| self.inner.capability(r), req)
     }
 
     /// The files that may be handed to an app are the ones `--upload-dirs` allows, judged exactly as for `browser_upload_file`: none by
@@ -398,7 +461,7 @@ impl<P: Platform> Platform for Composite<P> {
     // ---- r5.5: the desktop backend's lock-free reads, for every app the extension does not serve; its cache counters
     fn live_source(&self) -> Option<Arc<dyn deskhand_core::LiveSource>> {
         let inner = self.inner.live_source()?;
-        Some(Arc::new(CompositeLive { inner, bridge: self.browser.bridge.clone() }))
+        Some(Arc::new(CompositeLive { inner, browser: self.browser.clone() }))
     }
     fn cache_stats(&self) -> deskhand_core::CacheStats { self.inner.cache_stats() }
     // ---- end r5.5

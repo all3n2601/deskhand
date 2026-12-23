@@ -1,4 +1,4 @@
-use deskhand_core::{act_shared, Action, Base, LaneGuard, Outcome, TreeReadWire, ElementId, ErrorCode, Event, EventKind, EventQueue, Hub, Platform, Policy, ReadAnswer, ReadMode, ReadStart, Subscription};
+use deskhand_core::{act_shared, capability_shared, Action, Base, Outcome, TreeReadWire, ElementId, ErrorCode, Event, EventKind, EventQueue, Hub, Platform, Policy, ReadAnswer, ReadMode, ReadStart, Subscription};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -38,7 +38,8 @@ use std::sync::{Arc, Mutex};
 /// client ignores.
 ///
 /// R5.5 is additive on 0.12.0, with no version change: the `metrics` answer gains `window_cache_hits`,
-/// `window_cache_misses`, `unlocked_reads` and `hung_app_refusals`, and `act` can answer `unavailable` (with
+/// `window_cache_misses`, `unlocked_reads` and `hung_app_refusals` (F5 later adds `unlocked_actions`, `lane_waits`,
+/// `front_lane_waits`, `unlocked_decide_reads` and `unlocked_capabilities`, also additive), and `act` can answer `unavailable` (with
 /// `error.data.detail`) for an app that did not answer a quick probe. Nothing is renamed, removed or required.
 ///
 /// 0.14.0 (R7.6, additive): a lease can be on one window. `lease.acquire` and `lease.release` take an optional `window` (an id
@@ -303,25 +304,35 @@ fn lock<P: Platform>(hub: &Mutex<Hub<P>>) -> std::sync::MutexGuard<'_, Hub<P>> {
 /// lock), do (the platform call, no hub lock, in the app's own lane so two actions on one app never interleave) and record (under
 /// the lock). One hung app therefore cannot hold up reads, actions or the stop key for the others. Every check, count, audit line
 /// and answer is the engine's own: only where the thread waits differs.
-/// What is still done under the lock for the whole call: every other method, and the actions that bring an app forward, quit one,
-/// type a secret or activate (see `ActJob::can_unlock`).
+/// F5, second step: an action that brings an app forward, activates, quits or types a secret is cut the same way (the one that uses
+/// what every app shares, the front, also waits for the front's own turn), the reads of its decision are made first without the lock,
+/// and a `capability` is made without it when the backend can (see `docs/hub-lock.md`). What is still done under the lock for the
+/// whole call: every other method, a backend that gives no `LiveSource` or says no to the call (`Platform::live_source`,
+/// `LiveSource::can_*`), an app in the browser bridge's reconnect gap, `ocr`, and `DESKHAND_HUB_LOCK=whole`.
 pub fn handle_line_shared<P: Platform>(hub: &Mutex<Hub<P>>, conn: &mut ConnState, line: &str) -> Option<String> {
     if let Some(reply) = outside_lock(hub, conn, line) {
         return Some(reply.to_string());
     }
-    let _turn = capability_lane(hub, conn, line); // taken before the lock, held across it: a write to an app waits for the action in it
+    // the person taking an app back: a call decided under the lease being taken has to have returned first (or the wait ends), so that
+    // nothing decided under the old holder's lease lands after the answer. The wait holds no hub lock (the call needs it to finish).
+    let _turn = take_back_turn(hub, conn, line);
     handle_line(&mut *lock(hub), conn, line)
 }
 
-/// A `capability` that is about an app takes that app's lane before the hub lock, so that it cannot run in the middle of an action
-/// on the same app that is waiting in the platform without the lock.
-fn capability_lane<P: Platform>(hub: &Mutex<Hub<P>>, conn: &ConnState, line: &str) -> Option<LaneGuard> {
-    let sid = conn.session.clone()?;
+/// How long `lease.take_back` waits for the calls already in an app's lane: about the backend's own call timeout (macOS 2 s, UI
+/// Automation and AT-SPI 3 s). A hung app does not keep the person from their own machine: the lease is taken back when it ends.
+pub const TAKE_BACK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The app's turn, for a `lease.take_back` from the person's connection (one that never had a session), held while the lease is taken.
+fn take_back_turn<P: Platform>(hub: &Mutex<Hub<P>>, conn: &ConnState, line: &str) -> Option<deskhand_core::LaneGuard> {
+    if conn.opened.is_some() { return None; }
     let v: Value = serde_json::from_str(line).ok()?;
-    if v.get("method").and_then(Value::as_str) != Some("capability") { return None; }
-    let req: deskhand_core::Capability = params(v.get("params").cloned()).ok()?;
-    let (lanes, key) = lock(hub).act_lane(&sid, req.app()?)?;
-    Some(lanes.acquire(&key))
+    if v.get("method").and_then(Value::as_str) != Some("lease.take_back") { return None; }
+    let app = v.get("params")?.get("app")?.as_str()?.to_string();
+    let (lanes, key) = lock(hub).lane_of_app(&app)?;
+    let turn = lanes.acquire_within(&key, TAKE_BACK_WAIT);
+    if turn.is_none() { lock(hub).note_take_back_overran(&app); }
+    turn
 }
 
 /// The requests `handle_line_shared` can serve without holding the lock across the platform: `None` for any other
@@ -336,6 +347,7 @@ fn outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, conn: &ConnState, line: &str) 
     match obj.get("method").and_then(Value::as_str)? {
         "tree" => tree_outside_lock(hub, &sid, conn.peer_pid, id, p),
         "act" => act_probe_outside_lock(hub, &sid, id.clone(), p.clone()).or_else(|| act_outside_lock(hub, &sid, conn.peer_pid, id, p)),
+        "capability" => capability_outside_lock(hub, &sid, conn.peer_pid, id, p),
         _ => None,
     }
 }
@@ -395,7 +407,7 @@ fn act_outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, sid: &str, peer_pid: Optio
     let a: ActParams = params(p).ok()?;
     let ActParams { app, action, approval_id } = a;
     let action = Action::try_from(action).ok()?;
-    lock(hub).act_lane(sid, &app)?;
+    lock(hub).act_lane_for(sid, &app, &action)?;
     Some(act_shared(
         hub, sid, &app, &action,
         |h| {
@@ -405,6 +417,31 @@ fn act_outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, sid: &str, peer_pid: Optio
         |h, r| {
             h.set_approval_id(None);
             act_reply(h, id, r)
+        },
+    ))
+}
+
+/// A `capability` (F5): `capability_shared`, which waits for the app's turn (and the front's, for opening something) first and without
+/// the hub lock, decides under it, makes the call without it when the backend says it can for this request, and records under it again.
+/// What the backend cannot make without the lock is made under it inside the same turn. `None` for a request that does not parse (the
+/// plain path says why), and for a session that does not exist.
+fn capability_outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, sid: &str, peer_pid: Option<u32>, id: Value, p: Option<Value>) -> Option<Value> {
+    // the approval id rides next to the request's own fields; the request itself ignores it
+    let approval_id = p.as_ref().and_then(|v| v.get("approval_id")).and_then(Value::as_str).map(String::from);
+    let req: deskhand_core::Capability = params(p).ok()?;
+    lock(hub).live_source()?; // none: the plain path
+    Some(capability_shared(
+        hub, sid, &req,
+        |h| {
+            h.note_session_peer(sid, peer_pid); // zoom and quit_app: as `session_method` does first
+            h.set_approval_id(approval_id); // for this call only (r4.2 approvals)
+        },
+        |h, r| {
+            h.set_approval_id(None);
+            match r {
+                Ok(v) => ok(id, serde_json::to_value(v).unwrap_or(Value::Null)),
+                Err(c) => { let detail = h.take_detail(); app_err_detail(id, c, detail, h.take_approval_notice()) }
+            }
         },
     ))
 }

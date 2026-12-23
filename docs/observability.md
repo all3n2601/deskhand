@@ -33,6 +33,7 @@ deskhand top --once --json
 - **budget use**: `rate_limited` refusals alongside `actions`, `read_bytes`, and `focus_steals`.
 - **cache hits**: `window_cache_hits`, `window_cache_misses`, and cache hit percentage.
 - **hung-app refusals**: `hung_app_refusals`, `unlocked_reads`, and total `reads`.
+- The other hub-lock counters (`unlocked_actions`, `lane_waits`, `front_lane_waits`, `unlocked_decide_reads`, `unlocked_capabilities`; see [hub-lock.md](hub-lock.md)) are in `metrics`, in `top --json`, and in the OpenTelemetry export as `deskhand.actions.unlocked`, `deskhand.actions.lane_waits`, `deskhand.actions.front_lane_waits`, `deskhand.decide_reads.unlocked` and `deskhand.capabilities.unlocked`.
 - **guards & blocks**: `policy_blocks`, `risky_blocks`, `taint_refusals`, and approval counters (`requested / approved / refused`).
 
 ### Terminal control codes
@@ -68,7 +69,7 @@ Payloads follow the OpenTelemetry OTLP/JSON specification (`Content-Type: applic
 
 - `resourceMetrics[0].resource.attributes`: `service.name = "deskhand"` and `service.version`.
 - `scopeMetrics[0].scope.name`: `"deskhand.observability"`.
-- **Counters** (`sum` with `"aggregationTemporality": 2` cumulative, `"isMonotonic": true`, and `"asInt"` serialized as a decimal string): all counters exposed by `Metrics` (`deskhand.reads`, `deskhand.read.bytes`, `deskhand.read.duration_ms`, `deskhand.actions`, `deskhand.action.duration_ms`, `deskhand.focus.steals`, `deskhand.budget.rate_limited`, `deskhand.cache.window_hits`, `deskhand.hung_app.refusals`, policy/risky/taint/shadow/approval counters, etc.).
+- **Counters** (`sum` with `"aggregationTemporality": 2` cumulative, `"isMonotonic": true`, and `"asInt"` serialized as a decimal string): all counters exposed by `Metrics` (`deskhand.reads`, `deskhand.read.bytes`, `deskhand.read.duration_ms`, `deskhand.actions`, `deskhand.action.duration_ms`, `deskhand.focus.steals`, `deskhand.budget.rate_limited`, `deskhand.cache.window_hits`, `deskhand.hung_app.refusals`, `deskhand.reads.unlocked`, `deskhand.actions.unlocked`, `deskhand.actions.lane_waits`, `deskhand.actions.front_lane_waits`, `deskhand.decide_reads.unlocked`, `deskhand.capabilities.unlocked`, policy/risky/taint/shadow/approval counters, etc.).
 - **Gauges** (`gauge` with `"asInt"` string): `deskhand.sessions.active` and `deskhand.audit.chain_broken`.
 - **Per-action latency histogram** (`deskhand.action.latency`, unit `"ms"`, `histogram` with `"aggregationTemporality": 2`):
   - One data point per observed `(deskhand.tool, deskhand.outcome)` pair.
