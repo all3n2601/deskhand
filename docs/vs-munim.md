@@ -44,7 +44,7 @@ The read and write timings in [benchmark.md](benchmark.md) were taken against Mu
 | --- | --- | --- |
 | Accessibility tree with element ids | ✅ `read_tree` (compact; `query`; closed menus collapsed; off-screen rows skipped) | ✅ `get_app_state` |
 | Changes only (delta) | ✅ `since`, `state_mode: delta` | not described |
-| Dialog-first scoping | ✅ while a sheet, popover or modal dialog is open the compact read lists only it, counts the rest and says so (macOS sheets; Linux and Windows modal dialogs, over their mocks and, for Linux, real GTK and Qt dialogs in CI: R2.2) | ✅ |
+| Dialog-first scoping | ✅ while a sheet, popover or modal dialog is open the compact read lists only it, counts the rest and says so (macOS sheets; Linux and Windows modal dialogs, over their mocks and, for Linux, real GTK3 and GTK4 dialogs in CI; Qt 6 does not report its dialogs as modal over AT-SPI and is not scoped: R2.2) | ✅ |
 | Electron and Chromium apps | ◐ whatever the app exposes | ✅ asks the app to build its tree |
 | OCR when the tree is empty | ✅ Apple Vision (macOS) | ✅ Apple Vision, Windows OCR |
 | Screenshot of a window | ✅ one app's window, never a whole display | ✅ window or display |

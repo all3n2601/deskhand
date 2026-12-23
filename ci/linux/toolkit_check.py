@@ -39,8 +39,10 @@ BUILDS_ONLY_VISIBLE_ROWS = {("gtk4", "table")}
 # Toolkits whose modal dialog is a window of its own that says MODAL, so the compact read must narrow to it (seen in CI:
 # GTK3 a `dialog`, GTK4 a plain `frame`, both with MODAL). Not asserted: Qt 6, whose `QDialog.open()` window is a `dialog` with
 # MODAL false (its AT-SPI bridge does not send it, so a modal dialog cannot be told from a non-modal one and is not scoped),
-# and Chromium's `<dialog>.showModal()` (read from the `info` lines of its run whether it reaches AT-SPI as MODAL).
+# and Chromium's `<dialog>.showModal()`, which does reach AT-SPI as MODAL but sits inside the page's document: that is the page's
+# dialog and must NOT hide the application's own menus and windows, so for Electron the check is the opposite one (below).
 SCOPES_A_MODAL_DIALOG = {"gtk3", "gtk4"}
+KEEPS_THE_WINDOW_FOR_A_PAGE_DIALOG = {"electron"}
 # Chromium's text inputs have no EditableText interface (only Text), so AT-SPI cannot write to them.
 NO_EDITABLE_TEXT = {"electron"}
 
@@ -228,7 +230,7 @@ def region(compact, full, label, pattern, total, first, last):
             skip(f"{label}: rows inside the scroll area", "no scroll area with bounds above the rows (roles: " + ",".join(p.get("role", "?") for p in parents) + ")")
 
 
-def scoping(ok_id):
+def scoping():
     """R2.2, with the modal dialog open: the compact read is the dialog and the path to it, the full read is everything."""
     compact, _ = read_tree()
     full, _ = read_tree(full=True)
@@ -240,8 +242,16 @@ def scoping(ok_id):
     info(f"[{LABEL}] dialog open: compact read scoped={bool(notes)} (notes {notes[:1]}), Save listed in compact={save_in_compact}")
     dump_atspi("with the dialog open (what the toolkit says about its roles and MODAL)")
     print("=== compact tree with the dialog open (text)\n" + "\n".join(dh("tree", APP)[1].splitlines()[:40]), flush=True)
+    if LABEL in KEEPS_THE_WINDOW_FOR_A_PAGE_DIALOG:
+        # a <dialog> inside the web document is the page's: the compact read still lists the rest of the app (and says nothing about a dialog)
+        check("R2.2: a dialog inside a web page is still read (it is in the compact read)", find(compact, title="Confirm") and find(compact, role="AXButton", title="OK"))
+        check("R2.2: but does not narrow the read: the window's own controls are still listed", save_in_compact and find(compact, role="AXTextField", title="Name"))
+        check("R2.2: and the read does not claim a dialog scoped it", not any("dialog open" in n for n in notes), f"notes: {notes}")
+        menubars = find(compact, role="AXMenuBar")
+        info(f"[{LABEL}] the application's own menu bar is listed in the compact read with the page dialog open: {bool(menubars)}")
+        return
     if LABEL not in SCOPES_A_MODAL_DIALOG:
-        skip("R2.2: the compact read narrows to the dialog", f"{LABEL}: its dialog is not reported MODAL over AT-SPI (Qt 6) or that is not known (Electron); the info line above says what this run did")
+        skip("R2.2: the compact read narrows to the dialog", f"{LABEL}: its dialog is reported MODAL false over AT-SPI (Qt 6), so it cannot be told from a non-modal one; the dump above shows what this run did")
         return
     check("R2.2: the compact read says a dialog is open", any("dialog open" in n for n in notes), f"notes: {notes}")
     check("R2.2: the compact read lists the dialog's OK button", find(compact, role="AXButton", title="OK"))
@@ -377,7 +387,7 @@ def main():
             check("the dialog's OK button is found", ok)
             if LABEL not in NO_SCREEN_POSITIONS:
                 check("the dialog has bounds", area(d.get("bounds")))
-            scoping(ok[0]["id"] if ok else None)
+            scoping()
             if ok:
                 rc, out, err = dh("press", APP, ok[0]["id"])
                 check("pressing OK is accepted", rc == 0, out + err)
