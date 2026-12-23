@@ -154,6 +154,7 @@ impl TempBody {
         let mut dir = None;
         for _ in 0..64 {
             let d = std::env::temp_dir().join(format!("deskhand-eval-{}-{}-{:x}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed), nonce()));
+            #[allow(unused_mut)] // `mode` needs it on unix only
             let mut b = std::fs::DirBuilder::new();
             #[cfg(unix)]
             { use std::os::unix::fs::DirBuilderExt; b.mode(0o700); }
