@@ -21,7 +21,10 @@ function Line($e, [int]$depth) {
         $extra = ""
         if ($c.IsPassword) { $extra = " PASSWORD" }
         if ($c.ControlType.ProgrammaticName -eq "ControlType.Edit" -and -not $c.IsPassword) {
-            try { $v = $e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value; $extra += " value=$([string]$v.Substring(0, [Math]::Min(12, $v.Length)))" } catch {}
+            try {
+                $v = [string]$e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+                $extra += " value=" + $v.Substring(0, [Math]::Min(12, $v.Length))
+            } catch {}
         }
         "{0}{1} name='{2}' id='{3}' class={4} offscreen={5} {6} [{7}]{8}" -f ("  " * $depth), ($c.ControlType.ProgrammaticName -replace "ControlType.", ""), $c.Name, $c.AutomationId, $c.ClassName, $c.IsOffscreen, $box, $pats, $extra
     } catch { "{0}<{1}>" -f ("  " * $depth), $_.Exception.Message }
