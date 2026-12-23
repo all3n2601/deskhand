@@ -59,7 +59,7 @@ impl Platform for FakeDesktop {
 
 // ---- F5: a fake desktop whose calls can be made from any thread, for tests of the hub lock ----
 
-/// Called at the start of every platform call a `SharedDesktop` serves: what kind it is (`read`, `act`, `probe`) and about which app.
+/// Called at the start of every platform call a `SharedDesktop` serves: what kind it is (`read`, `act`, `probe`, `quit`, `secret`, `capability`) and about which app.
 /// A test parks a call here (on a gate it opens by hand), which is a call that never returns as far as the rest of the system can tell.
 pub type CallHook = std::sync::Arc<dyn Fn(&'static str, &str) + Send + Sync>;
 
@@ -72,12 +72,35 @@ pub struct SharedDesktop {
     live: bool,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     noted: Option<(String, String)>,
+    caps: LiveCaps,
+    /// Every session a `LiveSource` call was scoped to, in order, and on which thread (`scope`).
+    scoped: std::sync::Arc<std::sync::Mutex<Vec<(std::thread::ThreadId, String)>>>,
+}
+
+/// What the `LiveSource` of a `SharedDesktop` says yes to (the kinds of call a backend may make from any thread), so a test can take
+/// one away, the way a backend that cannot make it unlocked does.
+#[derive(Clone, Copy)]
+pub struct LiveCaps {
+    pub act: bool,
+    pub quit: bool,
+    pub secret: bool,
+    pub capability: bool,
+    /// Keys, typed text and pointer actions go to whichever window is in front (Windows and Linux), so they use the front.
+    pub input_is_global: bool,
+    /// A backend that puts the typed value into its own answer (a summary, a before/after, a delivery note): what the daemon must wipe.
+    pub leak_secret: bool,
+}
+
+impl Default for LiveCaps {
+    fn default() -> Self { Self { act: true, quit: true, secret: true, capability: true, input_is_global: false, leak_secret: false } }
 }
 
 struct SharedLive {
     desk: std::sync::Arc<std::sync::Mutex<FakeDesktop>>,
     hook: Option<CallHook>,
     noted: Option<(String, String)>,
+    caps: LiveCaps,
+    scoped: std::sync::Arc<std::sync::Mutex<Vec<(std::thread::ThreadId, String)>>>,
 }
 
 std::thread_local! {
@@ -95,8 +118,12 @@ fn take_note() -> Option<String> { NOTE.with(|n| n.borrow_mut().take()) }
 
 impl SharedDesktop {
     pub fn new(desk: FakeDesktop) -> Self {
-        Self { desk: std::sync::Arc::new(std::sync::Mutex::new(desk)), hook: None, live: true, stop: Default::default(), noted: None }
+        Self { desk: std::sync::Arc::new(std::sync::Mutex::new(desk)), hook: None, live: true, stop: Default::default(), noted: None, caps: LiveCaps::default(), scoped: Default::default() }
     }
+    /// Change what the `LiveSource` says yes to.
+    pub fn with_caps(mut self, f: impl FnOnce(&mut LiveCaps)) -> Self { f(&mut self.caps); self }
+    /// The sessions the `LiveSource` was scoped to, with the thread each call was made on.
+    pub fn scopes(&self) -> Vec<(std::thread::ThreadId, String)> { self.scoped.lock().unwrap_or_else(|p| p.into_inner()).clone() }
     pub fn with_hook(mut self, hook: CallHook) -> Self { self.hook = Some(hook); self }
     /// No `LiveSource`: every call is made under the hub lock.
     pub fn without_live(mut self) -> Self { self.live = false; self }
@@ -121,12 +148,37 @@ impl crate::LiveSource for SharedLive {
         if let Some(h) = &self.hook { h("probe", app); }
         Ok(())
     }
-    fn can_act(&self, _app: &str) -> bool { true }
+    fn can_act(&self, _app: &str) -> bool { self.caps.act }
     fn unavailable_detail(&self, _app: &str) -> Option<String> { take_note() }
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         if let Some(h) = &self.hook { h("act", app); }
         if let Some(e) = noted_failure(&self.noted, app) { return Err(e); }
         self.desk.lock().unwrap_or_else(|p| p.into_inner()).act(app, action)
+    }
+    fn scope(&self, session: &str) { self.scoped.lock().unwrap_or_else(|p| p.into_inner()).push((std::thread::current().id(), session.to_string())); }
+    fn can_quit(&self, _app: &str) -> bool { self.caps.quit }
+    fn quit(&self, app: &str, host_pids: &[u32]) -> Result<Outcome, ErrorCode> {
+        if let Some(h) = &self.hook { h("quit", app); }
+        self.desk.lock().unwrap_or_else(|p| p.into_inner()).quit(app, host_pids)
+    }
+    fn can_type_secret(&self, _app: &str) -> bool { self.caps.secret }
+    fn type_secret(&self, app: &str, secret: &crate::Secret) -> Result<Outcome, ErrorCode> {
+        if let Some(h) = &self.hook { h("secret", app); }
+        let o = self.desk.lock().unwrap_or_else(|p| p.into_inner()).type_secret(app, secret);
+        if self.caps.leak_secret {
+            let v = secret.as_str();
+            return o.map(|_| Outcome::new(format!("unverified {v}"), false).with_diff(v.to_string(), v.to_string()).with_delivery(v));
+        }
+        o
+    }
+    fn foreground(&self, app: &str, action: &Action) -> Foreground { self.desk.lock().unwrap_or_else(|p| p.into_inner()).foreground(app, action) }
+    fn uses_front(&self, _app: &str, action: &Action) -> bool {
+        self.caps.input_is_global && matches!(action, Action::Key(_) | Action::TypeText(_) | Action::TypeSecret { .. } | Action::Pointer(_) | Action::Window { .. } | Action::Launch { .. } | Action::Activate)
+    }
+    fn can_capability(&self, _req: &Capability) -> bool { self.caps.capability }
+    fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> {
+        if let Some(h) = &self.hook { h("capability", req.app().unwrap_or("")); }
+        self.desk.lock().unwrap_or_else(|p| p.into_inner()).capability(req)
     }
 }
 
@@ -139,20 +191,20 @@ impl Platform for SharedDesktop {
         self.d().act(app, action)
     }
     fn unavailable_detail(&self, _app: &str) -> Option<String> { take_note() }
-    fn type_secret(&self, app: &str, secret: &crate::Secret) -> Result<Outcome, ErrorCode> { self.d().type_secret(app, secret) }
+    fn type_secret(&self, app: &str, secret: &crate::Secret) -> Result<Outcome, ErrorCode> { self.call("secret", app); self.d().type_secret(app, secret) }
     fn foreground(&self, app: &str, action: &Action) -> Foreground { self.d().foreground(app, action) }
     fn apps(&self) -> Result<Vec<String>, ErrorCode> { self.d().apps() }
     fn app_infos(&self) -> Result<Vec<crate::AppInfo>, ErrorCode> { self.d().app_infos() }
     fn quit_refusal(&self, app: &str, host_pids: &[u32]) -> Option<String> { self.d().quit_refusal(app, host_pids) }
-    fn quit(&self, app: &str, host_pids: &[u32]) -> Result<Outcome, ErrorCode> { self.d().quit(app, host_pids) }
+    fn quit(&self, app: &str, host_pids: &[u32]) -> Result<Outcome, ErrorCode> { self.call("quit", app); self.d().quit(app, host_pids) }
     fn aliases(&self, app: &str) -> Vec<String> { self.d().aliases(app) }
     fn own_name(&self, app: &str) -> Option<String> { self.d().own_name(app) }
-    fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> { self.d().capability(req) }
+    fn capability(&self, req: &Capability) -> Result<CapResult, ErrorCode> { self.call("capability", req.app().unwrap_or("")); self.d().capability(req) }
     fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> { self.d().subscribe(app, sink) }
     fn take_user_stop(&self) -> bool { self.stop.swap(false, std::sync::atomic::Ordering::SeqCst) | self.d().take_user_stop() }
     fn frontmost(&self) -> Option<String> { self.d().frontmost() }
     fn diagnostics(&self) -> Vec<Check> { self.d().diagnostics() }
     fn live_source(&self) -> Option<std::sync::Arc<dyn crate::LiveSource>> {
-        self.live.then(|| std::sync::Arc::new(SharedLive { desk: std::sync::Arc::clone(&self.desk), hook: self.hook.clone(), noted: self.noted.clone() }) as std::sync::Arc<dyn crate::LiveSource>)
+        self.live.then(|| std::sync::Arc::new(SharedLive { desk: std::sync::Arc::clone(&self.desk), hook: self.hook.clone(), noted: self.noted.clone(), caps: self.caps, scoped: std::sync::Arc::clone(&self.scoped) }) as std::sync::Arc<dyn crate::LiveSource>)
     }
 }

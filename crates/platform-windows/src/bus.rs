@@ -164,9 +164,18 @@ mod live {
     /// Elements remembered before the cache is emptied (a full read is at most 2,000).
     const MAX_CACHED: usize = 10_000;
 
+    /// Elements read earlier, in two generations. Trimming makes the current one the old one and starts a new one, and a lookup
+    /// asks both: reads and actions of different apps now run on different threads (F5), and one thread's trim must not drop an
+    /// element another thread read a moment ago and is about to act on.
+    #[derive(Default)]
+    struct ElementCache {
+        cur: HashMap<String, IUIAutomationElement>,
+        old: HashMap<String, IUIAutomationElement>,
+    }
+
     struct Bus {
         auto: IUIAutomation,
-        cache: Mutex<HashMap<String, IUIAutomationElement>>,
+        cache: Mutex<ElementCache>,
         /// `GetLastInputInfo`'s tick right after our own last `SendInput`: input at that tick is ours, not the person's.
         own_input: Mutex<Option<u32>>,
     }
@@ -192,7 +201,7 @@ mod live {
                     let _ = a2.SetTransactionTimeout(TRANSACTION_TIMEOUT_MS);
                 }
             }
-            Ok(Self { auto, cache: Mutex::new(HashMap::new()), own_input: Mutex::new(None) })
+            Ok(Self { auto, cache: Mutex::new(ElementCache::default()), own_input: Mutex::new(None) })
         }
 
         /// Forget elements read earlier, once there are many. Every element ever seen would otherwise
@@ -200,25 +209,26 @@ mod live {
         /// start of a walk, which re-reads from the windows down, so no walk loses what it just read.
         fn trim_cache(&self) {
             let mut c = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            if c.len() > MAX_CACHED {
-                c.clear();
+            if c.cur.len() > MAX_CACHED {
+                c.old = std::mem::take(&mut c.cur);
             }
         }
 
         fn intern(&self, el: &IUIAutomationElement) -> Option<El> {
             let key = runtime_key(el)?;
-            self.cache.lock().unwrap_or_else(|p| p.into_inner()).insert(key.clone(), el.clone());
+            self.cache.lock().unwrap_or_else(|p| p.into_inner()).cur.insert(key.clone(), el.clone());
             Some(key)
         }
 
         fn intern_cached(&self, el: &IUIAutomationElement) -> Option<El> {
             let key = cached_runtime_key(el).or_else(|| runtime_key(el))?;
-            self.cache.lock().unwrap_or_else(|p| p.into_inner()).insert(key.clone(), el.clone());
+            self.cache.lock().unwrap_or_else(|p| p.into_inner()).cur.insert(key.clone(), el.clone());
             Some(key)
         }
 
         fn element(&self, el: &El) -> Option<IUIAutomationElement> {
-            self.cache.lock().unwrap_or_else(|p| p.into_inner()).get(el).cloned()
+            let c = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            c.cur.get(el).or_else(|| c.old.get(el)).cloned()
         }
 
         fn root_children(&self) -> Vec<IUIAutomationElement> {
@@ -1150,6 +1160,10 @@ mod live {
     }
 
     impl Uia for LazyBus {
+        // `CUIAutomation` is the free-threaded object and the element cache is behind a lock, so apps are read and acted on from
+        // several threads at once; each thread joins the multithreaded apartment first (`ensure_com` is per thread).
+        fn concurrent(&self) -> bool { true }
+        fn enter_thread(&self) { ensure_com(); }
         fn ocr_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> {
             Some(Box::new(deskhand_core::ocr::shot::ShotOcr::new(Arc::new(WindowCapture(self.clone())), Arc::new(WindowsOcr))))
         }

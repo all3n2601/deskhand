@@ -9,7 +9,7 @@ use crate::shadow::action_verb;
 use crate::{ocr, Bounds, quote, shown, AppNames, Cross, ReadEffect, ShadowConfig, ShadowHit, Source, TaintConfig, TaintMode};
 use crate::{ForegroundRule, risky_node, RiskyHit, Action, AnchorError, Fingerprints, Lesson, Pointer, Spot, Api, Base, Budgets, CapResult, Capability, Check, Clock, ClipboardMode, ElementId, ErrorCode, Event, EventSink, FocusEvent, Metrics, Node, Outcome, PixelProvider, Plan, Platform, Policy, Recv, Refusal as BudgetRefusal, RiskyMode, SessionBudget, SettleConfig, SettleReport, Settler, Subscription, SystemClock, TreeRead, UndoRecord, EVENT_BUFFER};
 // ---- r4.5 secrets ----
-use crate::secrets::{binding_allows, seal_outcome, valid_secret_name, Secrets};
+use crate::secrets::{binding_allows, seal_outcome, valid_secret_name, Secret, Secrets};
 // ---- end r4.5 secrets ----
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::collections::HashMap;
@@ -78,9 +78,13 @@ pub struct ActJob {
     anchored: Vec<String>,
     pixel_lines: Vec<String>,
     undoing: Option<UndoRecord>,
-    /// The app that was in front, when this action brought its own app forward (`--foreground allow` or `ask`).
+    /// The app that was in front, when this action brings its own app forward (`--foreground allow` or `ask`). The bring-forward
+    /// itself is done by the call step (`act_run_here`, or the daemon's call without the hub lock), not by the decision.
     bring: Option<String>,
-    brought: Option<Result<(), ErrorCode>>,
+    /// What the rule was when the decision was made (the call step words its refusals with it).
+    rule: ForegroundRule,
+    /// The backend says the action only works with the app in front (so it shares the front with every other action that does).
+    front_needed: bool,
     asked_before: bool,
     before: Option<String>,
     seq: u64,
@@ -93,11 +97,110 @@ impl ActJob {
     pub fn action(&self) -> &Action { &self.action }
     pub fn actor(&self) -> &str { &self.actor }
 
-    /// Whether the platform call may be made without the hub lock: a plain call to `Platform::act`. Not for an action that brings
-    /// its app forward (the front is the person's, so those keep the whole hub), that is meant to put its app in front, that types a
-    /// secret (the engine loads it) or that quits an app (the engine hands the platform the session's process chain).
-    pub fn can_unlock(&self) -> bool {
-        self.bring.is_none() && self.brought.is_none() && !self.wants_front && !matches!(self.action, Action::TypeSecret { .. } | Action::Quit)
+    pub fn host(&self) -> &[u32] { &self.actor_host }
+    pub fn rule(&self) -> ForegroundRule { self.rule }
+
+    /// What kind of platform call this action is, which decides what a backend must say yes to before it is made without the hub lock.
+    pub fn call(&self) -> ActCall {
+        match self.action {
+            Action::Quit => ActCall::Quit,
+            Action::TypeSecret { .. } => ActCall::Secret,
+            _ => ActCall::Plain,
+        }
+    }
+
+    /// Whether the action uses what every app shares: the front (it brings its app forward, is meant to put it in front, quits an
+    /// app, or only works with its app in front). The daemon takes the front lane for these (`Lanes`, `FRONT_LANE`).
+    pub fn uses_front(&self) -> bool { self.bring.is_some() || self.wants_front || self.front_needed || matches!(self.action, Action::Quit) }
+
+    /// Whether this action brings its app forward before it acts (`--foreground allow`, or `ask` once approved).
+    pub fn brings_forward(&self) -> bool { self.bring.is_some() }
+
+    /// Say why the call was not made, for a decision that was taken and could not be carried out (the front was in use by another
+    /// action, or a secret could not be loaded): what the record step reports as the last refusal's detail.
+    pub fn set_detail(&mut self, d: Option<String>) { self.detail = d; }
+}
+
+/// The kinds of platform call an action ends in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActCall {
+    /// `Platform::act`.
+    Plain,
+    /// `Platform::quit`, with the processes that run the session's client.
+    Quit,
+    /// `Platform::type_secret`, with a value the engine loads.
+    Secret,
+}
+
+/// A `capability` that passed every check and waits for the platform's call (F5). Made by `Engine::capability_begin`; the call is
+/// `capability_run_here`, or, for a backend with a `LiveSource` that says yes to it, the daemon's without the hub lock;
+/// `capability_finish` turns the answer into the engine's own.
+pub struct CapJob {
+    req: Capability,
+    presented: Option<String>,
+    credentials_ticket: bool,
+    warning: Option<String>,
+    actor: String,
+    /// What the last refusal said so far, put back before the record half runs.
+    detail: Option<String>,
+}
+
+impl CapJob {
+    pub fn request(&self) -> &Capability { &self.req }
+
+    /// Whether the call may be made without the hub lock: a plain `Platform::capability` call. A text read from pixels (`ocr`) is the
+    /// engine's own pixel provider, which it keeps, so that one is made under the lock.
+    pub fn is_platform_call(&self) -> bool { !matches!(self.req, Capability::Ocr { .. }) }
+}
+
+/// What the platform answered to a `capability`.
+pub struct CapRan {
+    pub result: Result<CapResult, ErrorCode>,
+    /// Why the call failed, when the call step knows (the reason a backend kept for the thread that made it, or what the engine said
+    /// while making the call itself): replaces what the decision had said.
+    pub detail: Option<String>,
+    /// The call was made without the hub lock.
+    pub unlocked: bool,
+}
+
+/// What `Engine::capability_begin` decided.
+#[allow(clippy::large_enum_variant)] // one short-lived value, moved once from the decision to the record
+pub enum CapStart {
+    /// Refused (or answered) without the platform: counted and explained already.
+    Done(Result<CapResult, ErrorCode>),
+    /// The checks passed: make the platform call, then `capability_finish`.
+    Run(CapJob),
+}
+
+/// How long a read made without the hub lock stays good for the decision it was made for. A decision that starts later asks the
+/// platform itself, as it always did.
+const PREFETCH_MAX_AGE: Duration = Duration::from_millis(2_000);
+
+/// What an action's decision will read, as `Engine::decide_reads` guesses it: the views of the tree (`true`: everything, menus
+/// included; `false`: the compact view) and whether it lists the app's windows.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DecideReads {
+    pub views: Vec<bool>,
+    pub windows: bool,
+}
+
+impl DecideReads {
+    pub fn is_empty(&self) -> bool { self.views.is_empty() && !self.windows }
+}
+
+/// The reads of one app made for one decision, without the hub lock, and when (`Engine::install_prefetch`). A result that is an
+/// error is what the decision sees, as it would have from the platform itself.
+pub struct Prefetch {
+    pub app: String,
+    pub taken: Instant,
+    pub trees: Vec<(bool, Result<Node, ErrorCode>)>,
+    pub windows: Option<Result<CapResult, ErrorCode>>,
+    used: std::cell::Cell<u64>,
+}
+
+impl Prefetch {
+    pub fn new(app: &str, trees: Vec<(bool, Result<Node, ErrorCode>)>, windows: Option<Result<CapResult, ErrorCode>>) -> Self {
+        Self { app: app.to_string(), taken: Instant::now(), trees, windows, used: std::cell::Cell::new(0) }
     }
 }
 
@@ -110,6 +213,8 @@ pub struct ActRan {
     /// Why the backend said `unavailable`, when it said so and could explain: read on the thread that made the call (a backend's
     /// note about its last failure may be per thread), so it reaches the record even when another thread writes it.
     pub detail: Option<String>,
+    /// How bringing the app forward went and what it said (`--foreground allow` or `ask`), when the call step did it.
+    pub bring: Option<(Result<(), ErrorCode>, Option<String>)>,
 }
 
 /// What `Engine::act_begin` decided.
@@ -207,6 +312,9 @@ pub struct Engine<P: Platform> {
     approved_hosts: HashMap<(String, String), u64>,
     /// The last listing of a browser's tabs for each (session, app) and when it was taken, and how long one is reused.
     tab_cache: std::cell::RefCell<TabCache>,
+    /// Reads of the app an action is about to decide on, made by the daemon without the hub lock just before (F5: the decision's own
+    /// reads). The decision uses one instead of asking the platform while the hub lock is held; see `Prefetch`.
+    prefetch: std::cell::RefCell<Option<Prefetch>>,
     tab_cache_ms: u64,
     /// The approval clock: the wall and monotonic readings of the last look, and what the clock said then.
     approval_clock: std::cell::Cell<Option<(u64, u64, u64)>>,
@@ -389,17 +497,69 @@ fn plan_shows_app_text(action: &Action, p: &Plan) -> bool {
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
         let pixels = platform.pixel_provider(); // wave4/ocr: the backend's own fallback for an empty tree, if it has one
-        Self { platform, activity: None, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), served_epoch: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, keep_read: false, last_read: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default(), foreground_rule: ForegroundRule::Block, brought_forward: vec![], boundary_calls: Default::default() }
+        Self { platform, activity: None, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), served_epoch: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, keep_read: false, last_read: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), prefetch: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default(), foreground_rule: ForegroundRule::Block, brought_forward: vec![], boundary_calls: Default::default() }
     }
 
     fn platform_tree(&self, app: &str) -> Result<Node, ErrorCode> {
         if self.platform.platform_calls().is_none() { self.boundary_calls.inc(); }
+        if let Some(r) = self.prefetched_tree(app, true) { return r; }
         self.platform.tree(app)
     }
 
     fn platform_tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
         if self.platform.platform_calls().is_none() { self.boundary_calls.inc(); }
+        if let Some(r) = self.prefetched_tree(app, menus) { return r; }
         self.platform.tree_view(app, menus)
+    }
+
+    /// The read the daemon made without the hub lock for this decision, if it is for this app and view and is still fresh.
+    fn prefetched_tree(&self, app: &str, menus: bool) -> Option<Result<Node, ErrorCode>> {
+        let p = self.prefetch.borrow();
+        let p = p.as_ref().filter(|p| p.app == app && p.taken.elapsed() < PREFETCH_MAX_AGE)?;
+        let r = p.trees.iter().find(|(m, _)| *m == menus).map(|(_, r)| r.clone())?;
+        p.used.set(p.used.get() + 1);
+        Some(r)
+    }
+
+    fn prefetched_windows(&self, app: &str) -> Option<Result<CapResult, ErrorCode>> {
+        let p = self.prefetch.borrow();
+        let p = p.as_ref().filter(|p| p.app == app && p.taken.elapsed() < PREFETCH_MAX_AGE)?;
+        let r = p.windows.clone()?;
+        p.used.set(p.used.get() + 1);
+        Some(r)
+    }
+
+    /// What the decision of this action is going to read of the platform, so the daemon can read it first, without the hub lock
+    /// (`Hub::act_prefetch`). A guess that errs on the side of reading more: a read that is not used is wasted, one that is missed is
+    /// made under the lock as it always was. Only features that are off by default read in the decision: self-heal, the risky gate and
+    /// the taint guard's warning or escalation, anchored pointer targets, an undo's check, and a window action's list.
+    pub fn decide_reads(&self, app: &str, action: &Action) -> DecideReads {
+        let mut r = DecideReads::default();
+        let named = |a: &Action| match a {
+            Action::Click(_) | Action::AppendText(..) | Action::SetValue(..) | Action::Perform(..) => true,
+            Action::Pointer(p) => p.spots().into_iter().any(|s| s.element_id().is_some()),
+            _ => false,
+        };
+        if self.self_heal && !matches!(action, Action::Undo) && named(action) {
+            // heal reads the view the agent was served, when it was served one by this engine
+            if let Some((_, menus)) = self.served.get(&self.key(app)) { r.views.push(*menus); }
+        }
+        let judged = !matches!(action, Action::Menu { .. } | Action::Quit | Action::TypeText(_) | Action::Key(_) | Action::TypeSecret { .. } | Action::Launch { .. } | Action::Activate | Action::Window { .. });
+        if (self.risky != RiskyMode::Allow || self.guards.tracks()) && judged { r.views.push(true); }
+        if let Action::Pointer(p) = action { if p.has_anchor() { r.views.push(false); } }
+        if matches!(action, Action::Undo) { r.views.push(false); }
+        if matches!(action, Action::Window { .. }) { r.windows = true; }
+        r.views.sort_unstable();
+        r.views.dedup();
+        r
+    }
+
+    /// Hand the decision the reads made for it. Dropped by `clear_prefetch`, which says how many the decision used.
+    pub fn install_prefetch(&self, p: Prefetch) { *self.prefetch.borrow_mut() = Some(p); }
+
+    /// Drop what `install_prefetch` gave, counting the reads the decision took from it.
+    pub fn clear_prefetch(&mut self) {
+        if let Some(p) = self.prefetch.borrow_mut().take() { self.metrics.unlocked_decide_reads += p.used.get(); }
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -887,14 +1047,42 @@ impl<P: Platform> Engine<P> {
     /// Clipboard and screenshot requests, after the checks that belong to the engine: the clipboard mode,
     /// a size limit on what is written, and the app policy for a screenshot.
     pub fn capability(&mut self, req: &Capability) -> Result<CapResult, ErrorCode> {
-        let app = req.app().map(str::to_string);
-        if let Some(a) = &app { self.activity_begin(a); }
-        let r = self.capability_inner(req);
+        match self.capability_begin(req) {
+            CapStart::Done(r) => r,
+            CapStart::Run(job) => {
+                let ran = self.capability_run_here(&job);
+                self.capability_finish(job, ran)
+            }
+        }
+    }
+
+    /// The first half of a `capability` (F5): every check up to the platform call, in the order they always ran. `Done` is a refusal (or
+    /// an answer) that needed no call; `Run` holds what `capability_finish` needs. A caller that can make the call without the hub lock
+    /// (the daemon, for a backend whose `LiveSource` says yes to this request) does so between the two.
+    pub fn capability_begin(&mut self, req: &Capability) -> CapStart {
+        if let Some(a) = req.app() { self.activity_begin(a); }
+        match self.capability_decide(req) {
+            Ok(job) => CapStart::Run(job),
+            Err(e) => CapStart::Done(self.capability_close(req, Err(e))),
+        }
+    }
+
+    /// The call of a started `capability`, made here under whatever lock the caller holds: what a capability always was.
+    pub fn capability_run_here(&mut self, job: &CapJob) -> CapRan {
+        let result = match &job.req {
+            Capability::Ocr { app } => self.ocr_read(app), // wave4/ocr: the engine's pixel provider, not the platform's capability
+            req => self.platform.capability(req),
+        };
+        CapRan { result, detail: self.last_detail.take(), unlocked: false }
+    }
+
+    /// What a request ends in once it is answered, whichever way it ended: the reason a listing could not be given, the activity's end.
+    fn capability_close(&mut self, req: &Capability, r: Result<CapResult, ErrorCode>) -> Result<CapResult, ErrorCode> {
         // a listing the session cannot give says why when the backend knows (a Wayland session, R3.6), as an action does
         if matches!(req, Capability::Windows { .. }) && matches!(r, Err(ErrorCode::Unsupported)) && self.last_detail.is_none() {
             self.last_detail = self.platform.unsupported_detail(&Action::Window { id: String::new(), title: None, op: crate::WindowOp::Raise });
         }
-        match &app {
+        match req.app() {
             Some(a) => self.activity_end(a, &r),
             None if matches!(r, Err(ErrorCode::Unavailable)) && self.last_detail.is_none() => {
                 self.last_detail = self.platform.unavailable_detail("");
@@ -904,7 +1092,19 @@ impl<P: Platform> Engine<P> {
         r
     }
 
-    fn capability_inner(&mut self, req: &Capability) -> Result<CapResult, ErrorCode> {
+    /// The second half of a `capability`: the answer becomes the engine's own, with every counter, charge and note it always had. Other
+    /// calls may have run since `capability_begin`, so who is acting and what the last refusal said are set again first.
+    pub fn capability_finish(&mut self, job: CapJob, ran: CapRan) -> Result<CapResult, ErrorCode> {
+        self.set_actor(&job.actor);
+        self.last_detail = ran.detail.clone().or_else(|| job.detail.clone());
+        self.last_approval = None;
+        if ran.unlocked { self.metrics.unlocked_capabilities += 1; }
+        let req = job.req.clone();
+        let r = self.capability_record(job, ran);
+        self.capability_close(&req, r)
+    }
+
+    fn capability_decide(&mut self, req: &Capability) -> Result<CapJob, ErrorCode> {
         const MAX_CLIPBOARD_WRITE: usize = 1_000_000;
         self.last_detail = None;
         self.last_approval = None;
@@ -971,15 +1171,21 @@ impl<P: Platform> Engine<P> {
         if let Some(why) = self.ask_capability_why(req) { self.ask_capability_gate(req, why, presented.clone())?; }
         // ---- end r4.2 approvals ----
         if matches!(req, Capability::ClipboardWrite { .. }) { self.shadow_clipboard_write(); }
+        Ok(CapJob { req: req.clone(), presented, credentials_ticket, warning, actor: self.actor.clone(), detail: self.last_detail.take() })
+    }
+
+    /// What follows the platform's answer to a request: see `capability_finish`.
+    fn capability_record(&mut self, job: CapJob, ran: CapRan) -> Result<CapResult, ErrorCode> {
+        let CapJob { req, presented, credentials_ticket, warning, .. } = job;
+        let req = &req;
         let mut r = match req {
-            Capability::Ocr { app } => self.ocr_read(app)?, // wave4/ocr: the engine's pixel provider, not the platform's capability
-            Capability::Zoom { .. } => match self.platform.capability(req) {
+            Capability::Zoom { .. } => match ran.result {
                 // the platform knows the window's size, so it is the one that finds the rectangle outside it
                 Err(ErrorCode::Conflict) => { self.last_detail = Some("zoom: the window moved or was resized while it was photographed, so the picture's scale cannot be trusted: try again".into()); return Err(ErrorCode::Conflict); }
                 Err(ErrorCode::InvalidInput) => { self.last_detail = Some("zoom: the rectangle is not inside the window: x and y are measured from the window's top-left corner in points, and the window's size is in the screenshot's text".into()); return Err(ErrorCode::InvalidInput); }
                 other => other?,
             },
-            _ => self.platform.capability(req)?,
+            _ => ran.result?,
         };
         // r4.2 approvals: where a tab landed can differ from where it was sent
         if let (Capability::Browser { .. }, CapResult::Tab(t)) = (req, &r) { self.ask_landing(req, t, presented)?; }
@@ -1261,16 +1467,30 @@ impl<P: Platform> Engine<P> {
         }
     }
 
-    /// The platform call of a started action, made here under whatever lock the caller holds: what an action always was.
+    /// The platform call of a started action, made here under whatever lock the caller holds: what an action always was. An app that
+    /// is to come forward for this one action (`--foreground allow` or `ask`) is brought forward first.
     pub fn act_run_here(&mut self, job: &ActJob) -> ActRan {
-        let (app, action, brought) = (job.app.as_str(), &job.action, job.brought);
+        let (app, action) = (job.app.as_str(), &job.action);
+        let bring = job.bring.as_ref().map(|_| {
+            let r = self.bring_forward(app, action);
+            (r, self.last_detail.take())
+        });
         // ---- r4.5 secrets: type_secret loads the value here and never puts it on `action`
-        let result = if let Some(Err(e)) = brought { Err(e) }
+        let result = if let Some((Err(e), _)) = bring { Err(e) }
             else if let Action::TypeSecret { name } = action { self.dispatch_secret(app, name) }
             else if let Action::Quit = action { self.platform.quit(app, &self.actor_host) } // zoom and quit_app: the platform repeats its check with the session's chain
             else { self.platform.act(app, action) };
         // ---- end r4.5 secrets ----
-        ActRan { result, ms: job.t0.elapsed().as_millis() as u64, unlocked: false, detail: None }
+        ActRan { result, ms: job.t0.elapsed().as_millis() as u64, unlocked: false, detail: None, bring }
+    }
+
+    /// For a `type_secret` whose call is made without the hub lock: the value, loaded here under the lock (the binding is judged
+    /// again first), for the one call. A refusal puts its reason in the job's detail, where the record step reports it.
+    pub fn load_secret(&mut self, job: &mut ActJob) -> Result<Secret, ErrorCode> {
+        let Action::TypeSecret { name } = &job.action else { return Err(ErrorCode::InvalidInput) };
+        let r = self.loaded_secret(&job.app, name);
+        job.detail = self.last_detail.take();
+        r
     }
 
     fn act_decide(&mut self, app: &str, action: &Action) -> Result<ActJob, ErrorCode> {
@@ -1461,10 +1681,12 @@ impl<P: Platform> Engine<P> {
         // app coming forward now for a steal by that action (and hand the front back in the middle of this one)
         else if bring.is_some() { self.platform.focus_begin(app, seq, None); }
         let t0 = Instant::now();
-        let brought = bring.as_ref().map(|_| self.bring_forward(app, action));
+        // an app that must be in front for this action to work shares the front with every other action that does (the daemon takes
+        // the front lane for it); asked here, with the app, so a backend that answers per action says it once
+        let front_needed = self.platform.foreground(app, action) != crate::Foreground::NotNeeded;
         Ok(ActJob {
             app: app.to_string(), action: action.clone(), actor: self.actor.clone(), actor_policy: self.actor_policy.clone(), actor_host: self.actor_host.clone(),
-            detail: self.last_detail.take(), warnings, healed_from, anchored, pixel_lines, undoing, bring, brought, asked_before, before, seq, wants_front, t0,
+            detail: self.last_detail.take(), warnings, healed_from, anchored, pixel_lines, undoing, bring, rule: self.foreground_rule, front_needed, asked_before, before, seq, wants_front, t0,
         })
     }
 
@@ -1472,14 +1694,16 @@ impl<P: Platform> Engine<P> {
     /// and the outcome's wording are all here, as they always were. Other calls may have run since `act_begin`, so whatever an action
     /// leaves behind belongs to (who is acting, its policy, what the last refusal said) is set again first.
     pub fn act_finish(&mut self, job: ActJob, ran: ActRan) -> Result<Outcome, ErrorCode> {
-        let ActJob { app, action, actor, actor_policy, actor_host, detail, warnings, healed_from, anchored, pixel_lines, undoing, bring, brought, asked_before, before, seq, wants_front, t0, .. } = job;
+        let ActJob { app, action, actor, actor_policy, actor_host, detail, warnings, healed_from, anchored, pixel_lines, undoing, bring, asked_before, before, seq, wants_front, t0, .. } = job;
         self.set_actor(&actor);
         self.actor_policy = actor_policy;
         self.actor_host = actor_host;
         self.last_detail = detail;
         self.last_approval = None;
         let (app, action) = (app.as_str(), &action);
-        let ActRan { result, ms, unlocked, detail: why } = ran;
+        let ActRan { result, ms, unlocked, detail: why, bring: brought } = ran;
+        // how bringing the app forward went (made by the call step) and what it said, which replaces what the decision had said so far
+        let brought = brought.map(|(r, d)| { if d.is_some() { self.last_detail = d; } r });
         if unlocked { self.metrics.unlocked_actions += 1; }
         let r = self.act_record(app, action, result, ms, warnings, healed_from, anchored, pixel_lines, undoing, bring, brought, asked_before, before, seq, wants_front, t0);
         // R4.9: the reason the platform gave on the thread that made the call, unless something already explained it
@@ -1819,7 +2043,8 @@ impl<P: Platform> Engine<P> {
     /// The app's windows, read now for the engine's own use (not charged, not shown to the model, like a
     /// self-heal read).
     fn window_list(&self, app: &str) -> Result<Vec<crate::WindowInfo>, ErrorCode> {
-        match self.platform.capability(&Capability::Windows { app: app.to_string() })? {
+        let r = match self.prefetched_windows(app) { Some(r) => r, None => self.platform.capability(&Capability::Windows { app: app.to_string() }) };
+        match r? {
             CapResult::Windows { windows } => Ok(windows),
             _ => Err(ErrorCode::Unsupported),
         }
@@ -2019,8 +2244,9 @@ impl<P: Platform> Engine<P> {
             .with_note_pub("held back, with nothing sent, while the person is using the keyboard or mouse")
     }
 
-    fn dispatch_secret(&mut self, app: &str, name: &str) -> Result<Outcome, ErrorCode> {
-        // again, so a later edit that skips the early gate still cannot type an unbound secret
+    /// The value of secret `name` for `app`, after the binding is judged once more (so a later edit that skips the early gate still
+    /// cannot type an unbound secret) and the value is known to be non-empty text. A refusal says why in the detail.
+    fn loaded_secret(&mut self, app: &str, name: &str) -> Result<Secret, ErrorCode> {
         self.gate_secret(app, name)?;
         let secret = match self.secrets.load(name) {
             Ok(s) => s,
@@ -2034,12 +2260,18 @@ impl<P: Platform> Engine<P> {
             self.last_detail = Some(format!("secret {name} is empty or not text"));
             return Err(ErrorCode::InvalidInput);
         }
+        Ok(secret)
+    }
+
+    fn dispatch_secret(&mut self, app: &str, name: &str) -> Result<Outcome, ErrorCode> {
+        let secret = self.loaded_secret(app, name)?;
         let n = secret.char_count();
         let result = self.platform.type_secret(app, &secret);
         let sealed = result.map(|o| seal_outcome(app, name, n, o, &secret));
         drop(secret);
         sealed
     }
+
     // ---- end r4.5 secrets ----
 
     fn plan_base(&mut self, app: &str, action: &Action, forecast: &mut Option<String>) -> Result<Plan, ErrorCode> {
@@ -2927,6 +3159,27 @@ impl<P: Platform> Engine<P> {
 // ---- foreground rule ----
 /// How long an app that was asked to come forward is waited for before the action is refused.
 const BRING_WAIT: Duration = Duration::from_millis(500);
+
+/// Bring `app` forward and wait a little for it to be in front: the backend's own activate (`activate`), then its answer to
+/// `foreground`. The same steps whether the engine makes them under the hub lock or the daemon makes them without it. Says why it
+/// refused (the detail), when it did; nothing has been sent to the app then.
+pub(crate) fn bring_forward_via(rule: ForegroundRule, app: &str, action: &Action, activate: impl FnOnce() -> Result<(), ErrorCode>, foreground: impl Fn() -> crate::Foreground) -> (Result<(), ErrorCode>, Option<String>) {
+    match activate() {
+        Err(ErrorCode::UserActive) => (Err(ErrorCode::UserActive), Some(format!("the person started using the keyboard or mouse, so {} was not brought forward (--foreground {rule}) and nothing was sent; try again in a moment", shown(app)))),
+        Err(e) => (Err(ErrorCode::ForegroundRequired), Some(format!("{} could not be brought forward (--foreground {rule}): {e}. Nothing was sent", shown(app)))),
+        Ok(()) => {
+            let t = Instant::now();
+            while foreground() != crate::Foreground::InFront {
+                if t.elapsed() >= BRING_WAIT {
+                    return (Err(ErrorCode::ForegroundRequired), Some(format!("{} was asked to come forward (--foreground {rule}) and was not in front {} ms later. Nothing was sent", shown(app), BRING_WAIT.as_millis())));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = action;
+            (Ok(()), None)
+        }
+    }
+}
 /// The most bring-forward records kept for the audit log: an in-process server has no hub to take them, so the oldest go.
 const MAX_BROUGHT_FORWARD: usize = 64;
 
@@ -2954,28 +3207,9 @@ impl<P: Platform> Engine<P> {
     /// Bring `app` forward with the backend's own activate (what `activate_app` sends), and wait a little for it to be in
     /// front. A refusal says why in the detail; nothing has been sent to the app.
     fn bring_forward(&mut self, app: &str, action: &Action) -> Result<(), ErrorCode> {
-        let rule = self.foreground_rule;
-        match self.platform.act(app, &Action::Activate) {
-            Err(ErrorCode::UserActive) => {
-                self.last_detail = Some(format!("the person started using the keyboard or mouse, so {} was not brought forward (--foreground {rule}) and nothing was sent; try again in a moment", shown(app)));
-                Err(ErrorCode::UserActive)
-            }
-            Err(e) => {
-                self.last_detail = Some(format!("{} could not be brought forward (--foreground {rule}): {e}. Nothing was sent", shown(app)));
-                Err(ErrorCode::ForegroundRequired)
-            }
-            Ok(_) => {
-                let t = Instant::now();
-                while self.platform.foreground(app, action) != crate::Foreground::InFront {
-                    if t.elapsed() >= BRING_WAIT {
-                        self.last_detail = Some(format!("{} was asked to come forward (--foreground {rule}) and was not in front {} ms later. Nothing was sent", shown(app), BRING_WAIT.as_millis()));
-                        return Err(ErrorCode::ForegroundRequired);
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Ok(())
-            }
-        }
+        let (r, detail) = bring_forward_via(self.foreground_rule, app, action, || self.platform.act(app, &Action::Activate).map(|_| ()), || self.platform.foreground(app, action));
+        if detail.is_some() { self.last_detail = detail; }
+        r
     }
 
     /// After an action that brought `app` forward: hand the front back to `prev`, the app that had it, unless `app` is no

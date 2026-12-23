@@ -95,8 +95,8 @@ pub use delta::{diff, Gone, Moved, TreeDelta};
 pub use diag::{append_note, attach_visible_rows_notes, empty_tree_note, is_empty_or_near_empty, looks_like_chromium_app, EmptyTreeCause, DIALOG_SCOPED_NOTE, VISIBLE_ROWS_NOTE};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use condition::{Cmp, Condition, Spec, Verdict, View};
-pub use engine::{ActJob, ActRan, ActStart, Activity, ActivityHook, BroughtForward, Engine, PointerKind, ReadTicket};
-pub use lanes::{LaneGuard, Lanes};
+pub use engine::{ActCall, ActJob, ActRan, ActStart, CapJob, CapRan, CapStart, DecideReads, Prefetch, Activity, ActivityHook, BroughtForward, Engine, PointerKind, ReadTicket};
+pub use lanes::{LaneGuard, Lanes, FRONT_LANE};
 pub use enumcache::{CacheCounters, CacheStats};
 pub use error::ErrorCode;
 pub use events::{Event, EventKind, EventQueue, EventSink, Item, Subscription};
@@ -104,7 +104,7 @@ pub use fake::{FakeBus, FakeMenu, FakePlatform, FakeWindow};
 pub use fingerprint::{defaults_for as app_defaults, lesson as app_lesson, Fingerprints, Lesson, Traits as AppTraits, MAX_HINT_CHARS};
 pub use focus::{FocusCommand, FocusEvent, FocusWatch, GRACE as FOCUS_GRACE};
 pub use focus_monitor::{FocusMonitor, FrontSource, SAMPLE as FOCUS_SAMPLE};
-pub use hub::{element_in_window, target_of, Granted, LeaseView, LeasedWindow, Target, DEFAULT_HOLD_MS, MAX_HOLD_MS, PERSON, act_shared, ActBegun, Fetched, Hub, HubActJob, ReadAnswer, ReadJob, ReadMode, ReadStart, StepSink, StepWho, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
+pub use hub::{element_in_window, target_of, ActLane, ActTurn, CapBegun, HubCapJob, PrefetchPlan, Granted, LeaseView, LeasedWindow, Target, DEFAULT_HOLD_MS, MAX_HOLD_MS, PERSON, act_shared, capability_shared, ActBegun, Fetched, Hub, HubActJob, ReadAnswer, ReadJob, ReadMode, ReadStart, StepSink, StepWho, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
 pub use metrics::{CallCounter, Metrics};
 pub use observability::{action_tool_name, capability_tool_name, outcome_kind, ActionLatencySeries, LatencyHistogram, Telemetry, TelemetrySnapshot, LATENCY_BOUNDS_MS};
 pub use ocr::PixelRead;
@@ -130,7 +130,7 @@ pub use views::{Base, TreeRead, TreeReadWire, KEPT_VIEWS};
 pub use settle::{Recv, SettleConfig, SettleEnd, SettleReport, Settler, DEFAULT_CAP_MS, DEFAULT_QUIET_MS, EVENT_BUFFER, MAX_QUIET_MS};
 pub use tree::{child_id, long_role, short_role, Bounds, Fmt, one_line, parse_path, quote, quote_title, shown, snippet, token, Node, INTERACTIVE_ROLES, MAX_TITLE_CHARS};
 // ---- taint guard and shadow policy (wave 2) ----
-pub use fake_desktop::{CallHook, FakeDesktop, SharedDesktop};
+pub use fake_desktop::{CallHook, FakeDesktop, LiveCaps, SharedDesktop};
 pub use shadow::{ShadowConfig, ShadowHit, ShadowReport, RULES as SHADOW_RULES};
 pub use taint::{classify as classify_taint, AppClass, AppNames, Cross, ReadEffect, Source, TaintConfig, TaintMode, TaintState, CLIPBOARD as TAINT_CLIPBOARD};
 // ---- end taint guard and shadow policy ----
@@ -452,6 +452,35 @@ pub trait LiveSource: Send + Sync {
     /// A backend that keeps the reason for the last failure per thread (macOS does) keeps it on the thread that made the call, so
     /// the hub asks on that thread, at once, and carries what it says to wherever the answer is recorded. Default: none.
     fn unavailable_detail(&self, _app: &str) -> Option<String> { None }
+    // ---- F5, the rest of the split: what an action that is not a plain call needs, and a `capability` ----
+    /// The hub tells this handle which session the next call is for, on the thread that is about to call (a backend whose calls
+    /// depend on the session, a browser's tabs, keeps it per thread: calls from other threads run beside this one). Default: nothing.
+    fn scope(&self, _session: &str) {}
+    /// Whether `quit` below may be used for `app`. Default: no.
+    fn can_quit(&self, _app: &str) -> bool { false }
+    /// The same answer as `Platform::quit`, made without the hub lock, with the processes that run the session's client.
+    fn quit(&self, _app: &str, _host_pids: &[u32]) -> Result<Outcome, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// Whether `type_secret` below may be used for `app`. Default: no.
+    fn can_type_secret(&self, _app: &str) -> bool { false }
+    /// The same answer as `Platform::type_secret`, made without the hub lock. The engine loaded the value under the lock and hands it
+    /// over for this one call; it is never logged and is overwritten when dropped.
+    fn type_secret(&self, _app: &str, _secret: &Secret) -> Result<Outcome, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// The same answer as `Platform::foreground`: whether the action only works with the app in front, and whether it is. Used to
+    /// wait for an app that was asked to come forward for one action (`--foreground allow`). Default: not needed.
+    fn foreground(&self, _app: &str, _action: &Action) -> Foreground { Foreground::NotNeeded }
+    /// Whether `action` on `app` uses something every app shares: the keyboard focus, the pointer or the front (a key, typed text and
+    /// a pointer action on a backend that sends them to whichever window is in front; bringing an app forward, activating, launching
+    /// to the front, raising or quitting one). Such actions are taken one at a time across all apps, in addition to one at a time per
+    /// app, or two of them on different apps could land in each other's window. Default: no (macOS delivers keys and pointer
+    /// events to the app's own process, so only the actions that move the front need it).
+    fn uses_front(&self, _app: &str, _action: &Action) -> bool { false }
+    /// The same answer as `Platform::picker_page`: what page an app's Open panel belongs to, for the site rules that judge a file chosen in
+    /// it. Default: not known.
+    fn picker_page(&self, _app: &str, _picker_id: &str) -> PickerPage { PickerPage::Unknown }
+    /// Whether `capability` below may be used for `req`. Default: no, and the request is made under the hub lock as before.
+    fn can_capability(&self, _req: &Capability) -> bool { false }
+    /// The same answer as `Platform::capability`, made without the hub lock.
+    fn capability(&self, _req: &Capability) -> Result<CapResult, ErrorCode> { Err(ErrorCode::Unsupported) }
 }
 
 #[cfg(test)]

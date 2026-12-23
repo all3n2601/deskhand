@@ -8,6 +8,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+/// The lane an action takes, after its app's own, when it uses something every app shares (the keyboard focus, the pointer, the
+/// front: `LiveSource::uses_front`). The name starts with NUL, which no app name can.
+pub const FRONT_LANE: &str = "\u{0}front";
+
 struct Lane {
     /// The next ticket to hand out, and the ticket whose turn it is.
     next: u64,
@@ -19,6 +23,7 @@ pub struct Lanes {
     lanes: Mutex<HashMap<String, Lane>>,
     turn: Condvar,
     waits: AtomicU64,
+    front_waits: AtomicU64,
 }
 
 /// A turn on one app's lane, until dropped (also when the thread panics).
@@ -38,7 +43,7 @@ impl Lanes {
         let lane = lanes.entry(key.to_string()).or_insert(Lane { next: 0, serving: 0 });
         let ticket = lane.next;
         lane.next += 1;
-        if lane.serving != ticket { self.waits.fetch_add(1, Ordering::Relaxed); }
+        if lane.serving != ticket { (if key == FRONT_LANE { &self.front_waits } else { &self.waits }).fetch_add(1, Ordering::Relaxed); }
         while lanes.get(key).is_some_and(|l| l.serving != ticket) {
             lanes = self.turn.wait(lanes).unwrap_or_else(|p| p.into_inner());
         }
@@ -47,6 +52,9 @@ impl Lanes {
 
     /// How many `acquire`s had to wait for an earlier action on the same app.
     pub fn waits(&self) -> u64 { self.waits.load(Ordering::Relaxed) }
+
+    /// How many `acquire`s of the front lane (`FRONT_LANE`) had to wait for an earlier action that uses the front.
+    pub fn front_waits(&self) -> u64 { self.front_waits.load(Ordering::Relaxed) }
 
     /// How many actions are running or queued on `key` now (for tests and status).
     pub fn depth(&self, key: &str) -> u64 { self.state().get(key).map_or(0, |l| l.next - l.serving) }

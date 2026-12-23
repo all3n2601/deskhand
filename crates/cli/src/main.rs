@@ -169,13 +169,23 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
         let (b, s) = (bridge.clone(), Arc::clone(&stop));
         std::thread::spawn(move || { let _ = b.serve(blistener, s); });
         let composite = Composite { inner: platform, browser: BrowserPlatform::new(bridge) };
-        let hub = Hub::new(exec::engine_for(composite, cli), Box::new(SystemClock), Box::new(log));
+        let hub = whole_lock_if_asked(Hub::new(exec::engine_for(composite, cli), Box::new(SystemClock), Box::new(log)));
         let done = finish(hub, listener, stop, cli, dialog, otel, Some(refused_rx));
         drop(token); // the secret goes when the daemon stops
         return done;
     }
-    let hub = Hub::new(exec::engine_for(platform, cli), Box::new(SystemClock), Box::new(log));
+    let hub = whole_lock_if_asked(Hub::new(exec::engine_for(platform, cli), Box::new(SystemClock), Box::new(log)));
     finish(hub, listener, stop, cli, dialog, otel, None)
+}
+
+/// `DESKHAND_HUB_LOCK=whole` puts every platform call back under the whole hub lock (see `docs/hub-lock.md`): the way out if a backend
+/// or an app misbehaves when it is called from several threads. Anything else (or nothing) is the default, split lock.
+fn whole_lock_if_asked<P: deskhand_core::Platform>(hub: Hub<P>) -> Hub<P> {
+    if std::env::var("DESKHAND_HUB_LOCK").is_ok_and(|v| v.eq_ignore_ascii_case("whole")) {
+        eprintln!("DESKHAND_HUB_LOCK=whole: every platform call is made under the whole hub lock (one hung app can block the others)");
+        return hub.with_whole_lock();
+    }
+    hub
 }
 
 /// The dialog this build can show for `--approver prompt` or, with `auth`, the system's Touch ID / password sheet.

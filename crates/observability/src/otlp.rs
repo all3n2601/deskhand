@@ -196,7 +196,7 @@ fn gauge_metric(name: &str, unit: &str, value: u64, time_ns: &str) -> Value {
     })
 }
 
-fn counter_entries(m: &Metrics) -> [(&'static str, &'static str, u64); 49] {
+fn counter_entries(m: &Metrics) -> [(&'static str, &'static str, u64); 54] {
     [
         ("deskhand.reads", "1", m.reads),
         ("deskhand.read.bytes", "By", m.read_bytes),
@@ -246,6 +246,11 @@ fn counter_entries(m: &Metrics) -> [(&'static str, &'static str, u64); 49] {
         ("deskhand.cache.window_hits", "1", m.window_cache_hits),
         ("deskhand.cache.window_misses", "1", m.window_cache_misses),
         ("deskhand.reads.unlocked", "1", m.unlocked_reads),
+        ("deskhand.actions.unlocked", "1", m.unlocked_actions),
+        ("deskhand.actions.lane_waits", "1", m.lane_waits),
+        ("deskhand.actions.front_lane_waits", "1", m.front_lane_waits),
+        ("deskhand.decide_reads.unlocked", "1", m.unlocked_decide_reads),
+        ("deskhand.capabilities.unlocked", "1", m.unlocked_capabilities),
         ("deskhand.hung_app.refusals", "1", m.hung_app_refusals),
     ]
 }

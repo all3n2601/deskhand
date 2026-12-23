@@ -153,6 +153,11 @@ pub trait A11y: Send + Sync {
     fn entry_info(&self, _id: &str) -> Option<EntryInfo> { None }
     /// Why a call failed `unavailable` (AT-SPI bus down, D-Bus timeout). Default: none.
     fn unavailable_detail(&self, _app: &str) -> Option<String> { None }
+    /// Whether this transport may be used from several threads at once, each for its own app (F5): the hub then makes an action's, a
+    /// read's and a `capability`'s call without its lock, so a hung app holds up only its own thread. Default: no, and every call is
+    /// made under the hub lock. The real bus says yes: the D-Bus connection is thread-safe, each call has its own 3 s timeout, and
+    /// what it keeps (the X connection, the last input) is behind a lock.
+    fn concurrent(&self) -> bool { false }
     /// Why an empty or near-empty tree happened (AT-SPI disabled, Electron/Chromium). Default: none.
     fn empty_tree_cause(&self, _app: &str) -> Option<deskhand_core::EmptyTreeCause> { None }
     /// The reader of text from a window's pixels (R2.6), if this transport has one: the real bus gives tesseract with the
@@ -194,8 +199,9 @@ pub struct AtspiPlatform<B: A11y> {
     cache_counters: Arc<deskhand_core::CacheCounters>,
     /// Who is in front by X11 window, with the accessibility lookup behind it (R5.2); also what the focus watch reads.
     front: Arc<crate::focus::LinuxFront<B>>,
-    /// The focus watch's thread, started by the first action it is asked to watch on an X11 session (R5.2).
-    focus: std::sync::OnceLock<deskhand_core::FocusMonitor>,
+    /// The focus watch's thread, started by the first action it is asked to watch on an X11 session (R5.2). Shared with the handle the
+    /// hub calls without its lock (`AtspiLive`).
+    focus: Arc<std::sync::OnceLock<deskhand_core::FocusMonitor>>,
     /// AT-SPI / D-Bus calls made during tree reads (`Platform::platform_calls`, R0.5).
     calls: Arc<deskhand_core::CallCounter>,
 }
@@ -223,9 +229,14 @@ impl<B: A11y + 'static> AtspiPlatform<B> {
 }
 
 impl<B: A11y> AtspiPlatform<B> {
+    /// A second handle on the same platform: everything it holds is shared, so a call made through it is a call of this one.
+    fn handle(&self) -> Self {
+        Self { a11y: Arc::clone(&self.a11y), cache_counters: Arc::clone(&self.cache_counters), front: Arc::clone(&self.front), focus: Arc::clone(&self.focus), calls: Arc::clone(&self.calls) }
+    }
+
     pub fn new(a11y: B) -> Self {
         let a11y = Arc::new(a11y);
-        Self { front: Arc::new(crate::focus::LinuxFront::new(Arc::clone(&a11y), active_app::<B>)), a11y, cache_counters: deskhand_core::CacheCounters::new(), focus: std::sync::OnceLock::new(), calls: deskhand_core::CallCounter::new() }
+        Self { front: Arc::new(crate::focus::LinuxFront::new(Arc::clone(&a11y), active_app::<B>)), a11y, cache_counters: deskhand_core::CacheCounters::new(), focus: Arc::new(std::sync::OnceLock::new()), calls: deskhand_core::CallCounter::new() }
     }
 
     /// The application an `app` argument means: the one called exactly that, or, as `Name#pid`, the one of that name whose
@@ -716,6 +727,36 @@ impl<B: A11y + 'static> AtspiPlatform<B> {
     }
 }
 
+/// What the hub may use without its lock (R5.5, F5): the same calls `AtspiPlatform` makes under it, made from the calling thread.
+/// AT-SPI is D-Bus, which any thread may call, and each call has its own timeout, so a hung app holds up only the thread that asked.
+///
+/// What every app shares is not made concurrent: XTEST goes to whichever window is in front, so a key, typed text, a raise, an
+/// activation or a launch uses the front, and the hub takes those one at a time across all apps (`uses_front`). A press, an append
+/// or a read of one app's elements is its own. There is no quit, pointer, value write or typed secret on Linux (`unsupported`), so
+/// those stay out of the way: refused at once under the lock.
+struct AtspiLive<B: A11y + 'static>(AtspiPlatform<B>);
+
+impl<B: A11y + 'static> deskhand_core::LiveSource for AtspiLive<B> {
+    fn tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> { Platform::tree_view(&self.0, app, menus) }
+    fn can_act(&self, _app: &str) -> bool { true }
+    fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { Platform::act(&self.0, app, action) }
+    fn unavailable_detail(&self, app: &str) -> Option<String> { Platform::unavailable_detail(&self.0, app) }
+    fn foreground(&self, app: &str, action: &Action) -> Foreground { Platform::foreground(&self.0, app, action) }
+    fn uses_front(&self, _app: &str, action: &Action) -> bool { uses_front(action) }
+    fn can_capability(&self, req: &deskhand_core::Capability) -> bool { matches!(req, deskhand_core::Capability::Windows { .. }) }
+    fn capability(&self, req: &deskhand_core::Capability) -> Result<deskhand_core::CapResult, ErrorCode> { Platform::capability(&self.0, req) }
+}
+
+/// Whether an action goes to whichever window is in front or changes what is: see `AtspiLive`.
+fn uses_front(action: &Action) -> bool {
+    match action {
+        Action::Key(_) | Action::TypeText(_) | Action::TypeSecret { .. } | Action::Pointer(_) | Action::Launch { .. } | Action::Activate | Action::Window { .. } | Action::Quit => true,
+        // giving an element the keyboard focus can bring its window forward
+        Action::Perform(_, deskhand_core::Verb::Focus) => true,
+        Action::Click(_) | Action::AppendText(..) | Action::SetValue(..) | Action::Perform(..) | Action::Menu { .. } | Action::Undo => false,
+    }
+}
+
 impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.read(app, false) }
 
@@ -913,6 +954,11 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
 
     fn cache_stats(&self) -> deskhand_core::CacheStats { self.cache_counters.stats() }
     fn platform_calls(&self) -> Option<u64> { Some(self.calls.count()) }
+
+    // ---- R5.5 and F5: the calls the hub makes without its lock, when the transport can be used from several threads
+    fn live_source(&self) -> Option<Arc<dyn deskhand_core::LiveSource>> {
+        self.a11y.concurrent().then(|| Arc::new(AtspiLive(self.handle())) as Arc<dyn deskhand_core::LiveSource>)
+    }
 
     fn diagnostics(&self) -> Vec<Check> {
         let mut d = self.a11y.diagnostics();
@@ -1210,6 +1256,7 @@ pub mod mock {
     }
 
     impl A11y for Mock {
+        fn concurrent(&self) -> bool { true }
         fn applications(&self) -> Result<Vec<El>, ErrorCode> {
             self.count();
             Ok(self.apps.iter().copied().chain(self.started.lock().unwrap().iter().copied()).map(el).collect())
@@ -2271,5 +2318,33 @@ mod tests {
             Mock::new(items, vec![0])
         }, "Rich");
         assert_equivalent_trees(|| tree_with_n_elements(MAX_NODES + 50), "Big");
+    }
+
+    // ---- F5: what the hub may call without its lock
+
+    #[test]
+    fn a_bus_that_may_be_called_from_several_threads_gives_the_hub_a_handle_that_answers_as_the_platform_does() {
+        use deskhand_core::Capability;
+        let p = platform();
+        let live = p.live_source().expect("a handle for a bus that says it is safe");
+        assert_eq!(format!("{:?}", live.tree_view("Gedit", false).unwrap()), format!("{:?}", p.tree_view("Gedit", false).unwrap()));
+        assert!(live.can_act("Gedit") && !live.can_quit("Gedit") && !live.can_type_secret("Gedit"), "no quit and no typed secret here: those stay under the lock, refused at once");
+        assert!(live.can_capability(&Capability::Windows { app: "Gedit".into() }) && !live.can_capability(&Capability::ClipboardRead));
+        let before = p.platform_calls().unwrap();
+        live.tree_view("Gedit", false).unwrap();
+        assert!(p.platform_calls().unwrap() > before, "the call made through the handle is the platform's call");
+    }
+
+    #[test]
+    fn what_goes_to_the_window_in_front_uses_the_front_and_what_is_an_elements_own_does_not() {
+        use deskhand_core::{ElementId, Verb, WindowOp};
+        let live = platform().live_source().unwrap();
+        let el = || ElementId("1".into());
+        for a in [Action::Key("return".into()), Action::TypeText("x".into()), Action::Activate, Action::Launch { activate: true }, Action::Quit, Action::Perform(el(), Verb::Focus), Action::Window { id: String::new(), title: None, op: WindowOp::Raise }] {
+            assert!(live.uses_front("Gedit", &a), "{a:?} goes to whatever is in front");
+        }
+        for a in [Action::Click(el()), Action::AppendText(el(), "x".into()), Action::SetValue(el(), "x".into()), Action::Perform(el(), Verb::Increment), Action::Undo] {
+            assert!(!live.uses_front("Gedit", &a), "{a:?} is the element's own");
+        }
     }
 }

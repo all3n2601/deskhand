@@ -500,7 +500,7 @@ fn an_action_through_the_unlocked_path_answers_exactly_as_one_under_the_lock() {
         }
         let mut metrics = call(&rig.hub, &mut c, "metrics", json!({}))["result"].clone();
         let unlocked = metrics["unlocked_actions"].as_u64().unwrap();
-        for k in ["unlocked_actions", "action_ms", "read_ms", "lane_waits"] { metrics.as_object_mut().unwrap().remove(k); }
+        for k in ["unlocked_actions", "action_ms", "read_ms", "lane_waits", "front_lane_waits", "unlocked_decide_reads", "unlocked_capabilities"] { metrics.as_object_mut().unwrap().remove(k); }
         let audit: Vec<_> = rig.log.records().into_iter().map(|x| (x.event, x.app, x.detail, x.result)).collect();
         (replies, metrics, audit, unlocked)
     };
@@ -509,4 +509,226 @@ fn an_action_through_the_unlocked_path_answers_exactly_as_one_under_the_lock() {
     assert_eq!(locked.1, shared.1, "the counters");
     assert_eq!(locked.2, shared.2, "the audit log");
     assert_eq!((locked.3, shared.3), (0, 7), "seven actions were let through to the platform, each through the unlocked path, none on the old one");
+}
+
+// ---------------------------------------------------------------- F5, the rest: bring-forward, quit, secrets, capability, decide reads
+
+const VAULT_VALUE: &str = "vault-fixture-value-1";
+
+/// Two apps (and a third), where the calls of the kinds in `parks` about `Hung` park on the gate. `shape` changes what the backend says yes to.
+fn park_rig(parks: &'static [&'static str], shape: impl FnOnce(&mut deskhand_core::LiveCaps), rule: deskhand_core::ForegroundRule) -> ActRig {
+    let (tx, entered) = mpsc::channel();
+    let gate = Arc::new(Gate { open: Mutex::new(false), cv: Condvar::new(), entered: Mutex::new(tx) });
+    let (inside, max_inside) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let hook: deskhand_core::CallHook = {
+        let (gate, inside, max_inside) = (Arc::clone(&gate), Arc::clone(&inside), Arc::clone(&max_inside));
+        Arc::new(move |kind, app| {
+            if app == "Hung" && parks.contains(&kind) {
+                max_inside.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                gate.park(kind);
+                inside.fetch_sub(1, Ordering::SeqCst);
+            }
+        })
+    };
+    let field = |name: &str| { let p = text_app(name); p.set_focus("AXSecureTextField", true); p }; // the only kind of field a secret goes to
+    let desk = FakeDesktop::new().with("Fine", field("Fine")).with("Hung", field("Hung"));
+    let shared = SharedDesktop::new(desk).with_hook(hook).with_caps(shape);
+    let stop = shared.stop_flag();
+    let secrets = deskhand_core::Secrets::memory(vec![("vault".into(), vec!["Hung".into(), "Fine".into()])], vec![("vault".into(), VAULT_VALUE.into())]);
+    let (log, clock) = (MemoryLog::new(), ManualClock::new(1_000));
+    let engine = Engine::new(shared, Policy::deny(vec![])).with_clock(Box::new(clock.clone())).with_secrets(secrets).with_foreground(rule).with_risky(deskhand_core::RiskyMode::Deny); // the risky gate reads the target in the decide step
+    let hub = Hub::new(engine, Box::new(clock.clone()), Box::new(log.clone()));
+    ActRig { rig: Rig { hub: Arc::new(Mutex::new(hub)), gate, entered, stop, log }, clock, max_inside, boom: Arc::new(AtomicBool::new(false)) }
+}
+
+/// What must hold while a call about `Hung` of this kind is parked in the platform: another session reads, acts and asks for a window
+/// listing on another app. Returns the rig, the parked call's channel and the other session.
+fn parked(parks: &'static [&'static str], shape: impl FnOnce(&mut deskhand_core::LiveCaps), rule: deskhand_core::ForegroundRule, action: Value, kind: &'static str) -> (ActRig, Receiver<(ConnState, Value)>, ConnState) {
+    let r = park_rig(parks, shape, rule);
+    let (mut a, mut b) = (session(&r.rig.hub, "a"), session(&r.rig.hub, "b"));
+    lease(&r.rig, &mut a, "Hung");
+    lease(&r.rig, &mut b, "Fine");
+    let hung = spawn_call(&r.rig, a, "act", json!({"app": "Hung", "action": action}));
+    assert_eq!(r.rig.entered.recv_timeout(WAIT), Ok(kind), "the hung call is in the platform");
+    (r, hung, b)
+}
+
+/// The others are served while the call is parked: read, plain action, capability, stop key.
+fn others_are_served(r: &ActRig, b: &mut ConnState) { others_are_served_with(r, b, true) }
+
+fn others_are_served_with(r: &ActRig, b: &mut ConnState, stop: bool) {
+    let rig = &r.rig;
+    assert_eq!(served(rig, b, "tree", json!({"app": "Fine"}))["result"]["role"], "AXApplication");
+    assert!(served(rig, b, "act", append("Fine"))["result"].is_object());
+    let w = served(rig, b, "capability", json!({"type": "windows", "app": "Fine"}));
+    assert_eq!(w["result"]["type"], "windows", "{w}");
+    if stop {
+        rig.stop.store(true, Ordering::SeqCst);
+        assert_eq!(served(rig, b, "act", append("Fine"))["error"]["data"]["code"], "stopped");
+    }
+}
+
+fn finish(r: &ActRig, hung: Receiver<(ConnState, Value)>) -> Value {
+    assert!(hung.try_recv().is_err(), "the hung call is still parked");
+    r.rig.gate.open();
+    hung.recv_timeout(WAIT).expect("the call finishes once the app answers").1
+}
+
+use deskhand_core::ForegroundRule;
+
+#[test]
+fn a_hung_bring_forward_does_not_block_other_apps() {
+    // `--foreground allow`: a chord that needs the app in front first activates it: that activation is the call that parks
+    let (r, hung, mut b) = parked(&["act"], |c| c.input_is_global = true, ForegroundRule::Allow, json!({"type": "key", "key": "cmd+s"}), "act");
+    others_are_served(&r, &mut b);
+    let answer = finish(&r, hung);
+    assert!(answer["result"].is_object() || answer["error"].is_object(), "{answer}");
+    let hub = r.rig.hub.lock().unwrap();
+    assert!(hub.platform().with_desk(|d| d.app("Hung").unwrap().sent.borrow().iter().any(|s| s.contains("activate"))), "the app was brought forward before the chord");
+}
+
+#[test]
+fn a_hung_activate_does_not_block_other_apps_but_two_uses_of_the_front_take_turns() {
+    let (r, hung, mut b) = parked(&["act"], |c| c.input_is_global = true, ForegroundRule::Block, json!({"type": "activate"}), "act");
+    let rig = &r.rig;
+    // an action on another app that also uses the front waits for the front: only one such action at a time, whichever app it is in
+    let second = spawn_call(rig, std::mem::take(&mut b), "act", json!({"app": "Fine", "action": {"type": "activate"}}));
+    assert!(second.recv_timeout(BLOCKED_FOR).is_err(), "the second use of the front waits for the first");
+    // ... while what does not use it is served
+    let mut c = session(&rig.hub, "c");
+    assert_eq!(served(rig, &mut c, "tree", json!({"app": "Fine"}))["result"]["role"], "AXApplication");
+    assert!(hung.try_recv().is_err());
+    rig.gate.open();
+    assert!(hung.recv_timeout(WAIT).is_ok());
+    let (mut b, reply) = second.recv_timeout(WAIT).expect("its turn comes");
+    assert!(reply["result"].is_object() || reply["error"].is_object(), "{reply}");
+    assert_eq!(r.max_inside.load(Ordering::SeqCst), 1);
+    let m = call(&rig.hub, &mut b, "metrics", json!({}));
+    assert!(m["result"]["front_lane_waits"].as_u64().unwrap() >= 1, "{m}");
+}
+
+#[test]
+fn a_hung_quit_does_not_block_other_apps() {
+    let (r, hung, mut b) = parked(&["quit"], |_| {}, ForegroundRule::Block, json!({"type": "quit"}), "quit");
+    others_are_served(&r, &mut b);
+    let answer = finish(&r, hung);
+    assert!(answer["result"].is_object() || answer["error"].is_object(), "{answer}");
+    let mut b = b;
+    let m = call(&r.rig.hub, &mut b, "metrics", json!({}));
+    assert!(m["result"]["unlocked_actions"].as_u64().unwrap() >= 2, "the quit went the unlocked way: {m}");
+}
+
+#[test]
+fn a_hung_typed_secret_does_not_block_other_apps_and_the_value_is_never_logged() {
+    // the backend here puts the value into its own answer (summary, before and after, delivery): none of it may reach the reply or the log
+    let (r, hung, mut b) = parked(&["secret"], |c| c.leak_secret = true, ForegroundRule::Block, json!({"type": "type_secret", "name": "vault"}), "secret");
+    others_are_served(&r, &mut b);
+    let answer = finish(&r, hung);
+    assert!(answer["result"].is_object(), "{answer}");
+    let everything = format!("{answer} {:?}", r.rig.log.records());
+    assert!(!everything.contains(VAULT_VALUE), "the secret is in the reply or the audit log");
+    assert!(everything.contains("type_secret vault"), "the name is: {everything}");
+}
+
+#[test]
+fn a_hung_capability_does_not_block_other_apps() {
+    let r = park_rig(&["capability"], |_| {}, ForegroundRule::Block);
+    let rig = &r.rig;
+    let (a, mut b) = (session(&rig.hub, "a"), session(&rig.hub, "b"));
+    let hung = spawn_call(rig, a, "capability", json!({"type": "windows", "app": "Hung"}));
+    assert_eq!(rig.entered.recv_timeout(WAIT), Ok("capability"));
+    lease(rig, &mut b, "Fine");
+    assert_eq!(served(rig, &mut b, "tree", json!({"app": "Fine"}))["result"]["role"], "AXApplication");
+    assert!(served(rig, &mut b, "act", append("Fine"))["result"].is_object());
+    let w = served(rig, &mut b, "capability", json!({"type": "windows", "app": "Fine"}));
+    assert_eq!(w["result"]["type"], "windows", "{w}");
+    assert!(hung.try_recv().is_err());
+    rig.gate.open();
+    let (mut a, answer) = hung.recv_timeout(WAIT).unwrap();
+    assert_eq!(answer["result"]["type"], "windows", "{answer}");
+    let m = call(&rig.hub, &mut a, "metrics", json!({}));
+    assert_eq!(m["result"]["unlocked_capabilities"], 2, "{m}");
+    let audited = rig.log.records().iter().filter(|x| x.event == "capability" && x.app.as_deref() == Some("Hung")).count();
+    assert_eq!(audited, 1, "one audit line for the hung one, written when it came back");
+}
+
+#[test]
+fn a_hung_read_in_the_decide_step_does_not_block_other_apps() {
+    // a click reads the target's tree to judge it (the risky-control check): that read is made before the lock, so a hung app parks there
+    let (r, hung, mut b) = parked(&["read"], |_| {}, ForegroundRule::Block, json!({"type": "click", "id": "0.0"}), "read");
+    others_are_served_with(&r, &mut b, false); // (a stop now would refuse the parked action's own decision: that is its own test)
+    let _ = finish(&r, hung);
+    let m = call(&r.rig.hub, &mut b, "metrics", json!({}));
+    assert!(m["result"]["unlocked_decide_reads"].as_u64().unwrap() >= 1, "{m}");
+}
+
+#[test]
+fn controls_a_backend_that_cannot_make_these_calls_unlocked_still_blocks_on_them() {
+    // each kind again with the backend's say taken away: the same hung call now holds the hub lock, so the others wait
+    type Take = fn(&mut deskhand_core::LiveCaps);
+    let cases: [(&'static str, Value, Take); 3] = [
+        ("quit", json!({"type": "quit"}), |c| c.quit = false),
+        ("secret", json!({"type": "type_secret", "name": "vault"}), |c| c.secret = false),
+        ("act", json!({"type": "append_text", "id": "0.0", "text": "!"}), |c| c.act = false),
+    ];
+    for (kind, action, shape) in cases {
+        let parks: &'static [&'static str] = match kind { "quit" => &["quit"], "secret" => &["secret"], _ => &["act"] };
+        let (r, hung, b) = parked(parks, shape, ForegroundRule::Block, action, kind);
+        let blocked = spawn_call(&r.rig, b, "tree", json!({"app": "Fine"}));
+        assert!(blocked.recv_timeout(BLOCKED_FOR).is_err(), "{kind}: without the backend's say the call is made under the lock and the others wait");
+        r.rig.gate.open();
+        assert!(hung.recv_timeout(WAIT).is_ok());
+        assert!(blocked.recv_timeout(WAIT).is_ok(), "{kind}: served once the lock is free");
+    }
+    // the same for a capability
+    let r = park_rig(&["capability"], |c| c.capability = false, ForegroundRule::Block);
+    let (a, b) = (session(&r.rig.hub, "a"), session(&r.rig.hub, "b"));
+    let hung = spawn_call(&r.rig, a, "capability", json!({"type": "windows", "app": "Hung"}));
+    assert_eq!(r.rig.entered.recv_timeout(WAIT), Ok("capability"));
+    let blocked = spawn_call(&r.rig, b, "tree", json!({"app": "Fine"}));
+    assert!(blocked.recv_timeout(BLOCKED_FOR).is_err(), "capability: the same");
+    r.rig.gate.open();
+    assert!(hung.recv_timeout(WAIT).is_ok());
+    assert!(blocked.recv_timeout(WAIT).is_ok());
+}
+
+#[test]
+fn the_new_unlocked_paths_answer_exactly_as_the_whole_lock_does() {
+    // activate, a chord that brings the app forward, a quit, a typed secret, a window listing and a risky-gated click: down both paths
+    let run = |shared: bool| {
+        let r = park_rig(&[], |c| c.input_is_global = true, ForegroundRule::Allow);
+        let rig = &r.rig;
+        let mut c = session(&rig.hub, "same");
+        for app in ["Fine", "Hung"] { lease(rig, &mut c, app); }
+        let requests = [
+            ("act", json!({"app": "Fine", "action": {"type": "activate"}})),
+            ("act", json!({"app": "Fine", "action": {"type": "key", "key": "cmd+s"}})),
+            ("act", json!({"app": "Fine", "action": {"type": "type_secret", "name": "vault"}})),
+            ("act", json!({"app": "Fine", "action": {"type": "type_secret", "name": "nope"}})),
+            ("act", json!({"app": "Fine", "action": {"type": "click", "id": "0.0"}})),
+            ("capability", json!({"type": "windows", "app": "Fine"})),
+            ("capability", json!({"type": "windows", "app": "Nope"})),
+            ("act", json!({"app": "Hung", "action": {"type": "quit"}})),
+        ];
+        let mut replies = vec![];
+        for (m, p) in requests {
+            let line = req(7, m, p);
+            let reply = if shared { handle_line_shared(&rig.hub, &mut c, &line) } else { handle_line(&mut *rig.hub.lock().unwrap(), &mut c, &line) };
+            let mut v: Value = serde_json::from_str(&reply.unwrap()).unwrap();
+            if let Some(o) = v["result"].as_object_mut() { o.remove("elapsed_ms"); }
+            replies.push(v);
+        }
+        let mut metrics = call(&rig.hub, &mut c, "metrics", json!({}))["result"].clone();
+        let unlocked = (metrics["unlocked_actions"].as_u64().unwrap(), metrics["unlocked_capabilities"].as_u64().unwrap());
+        for k in ["unlocked_actions", "action_ms", "read_ms", "lane_waits", "front_lane_waits", "unlocked_decide_reads", "unlocked_capabilities", "unlocked_reads"] { metrics.as_object_mut().unwrap().remove(k); }
+        let audit: Vec<_> = rig.log.records().into_iter().map(|x| (x.event, x.app, x.detail, x.result)).collect();
+        (replies, metrics, audit, unlocked)
+    };
+    let (locked, shared) = (run(false), run(true));
+    assert_eq!(locked.0, shared.0, "the answers");
+    assert_eq!(locked.1, shared.1, "the counters");
+    assert_eq!(locked.2, shared.2, "the audit log");
+    assert_eq!(locked.3, (0, 0), "nothing was made without the lock the old way");
+    assert!(shared.3 .0 >= 5 && shared.3 .1 == 2, "the new kinds went the unlocked way: {:?}", shared.3);
+    assert!(!format!("{:?}", shared.2).contains(VAULT_VALUE));
 }

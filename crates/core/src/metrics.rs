@@ -106,6 +106,13 @@ pub struct Metrics {
     pub unlocked_actions: u64,
     /// Actions that had to wait for an earlier action on the same app to end before they started (one app takes one action at a time).
     pub lane_waits: u64,
+    /// Actions that had to wait for an earlier action that uses what every app shares (the front, the keyboard focus) to end, whichever app it was on.
+    pub front_lane_waits: u64,
+    /// Reads an action's decision (self-heal, the risky gate, anchors, an undo's check, a window list) took from a read made without the hub lock
+    /// just before it, instead of reading while it held the lock.
+    pub unlocked_decide_reads: u64,
+    /// Requests for a screenshot, the clipboard, a window or menu list, a file panel or a tab operation whose platform call was made without the hub lock.
+    pub unlocked_capabilities: u64,
     // ---- r0.5: accessibility / platform call counters ----
     /// Accessibility / platform calls made during tree reads (AX on macOS, D-Bus / AT-SPI on Linux,
     /// UI Automation on Windows, or `Platform::tree` / `Platform::tree_view` boundary calls for backends
@@ -149,6 +156,15 @@ mod tests {
         assert_eq!((before.unlocked_actions, before.lane_waits), (0, 0));
         let now = serde_json::to_value(Metrics { unlocked_actions: 7, lane_waits: 2, ..Metrics::default() }).unwrap();
         assert_eq!((now["unlocked_actions"].as_u64(), now["lane_waits"].as_u64()), (Some(7), Some(2)));
+    }
+
+    /// F5's last cuts add three more, the same way (a payload from before has none of them; one from now names them as documented).
+    #[test]
+    fn the_f5_front_prefetch_and_capability_counters_are_additive_and_named_as_documented() {
+        let before: Metrics = serde_json::from_str(r#"{"reads":3,"unlocked_actions":2,"lane_waits":1}"#).unwrap();
+        assert_eq!((before.front_lane_waits, before.unlocked_decide_reads, before.unlocked_capabilities), (0, 0, 0));
+        let now = serde_json::to_value(Metrics { front_lane_waits: 3, unlocked_decide_reads: 5, unlocked_capabilities: 7, ..Metrics::default() }).unwrap();
+        assert_eq!((now["front_lane_waits"].as_u64(), now["unlocked_decide_reads"].as_u64(), now["unlocked_capabilities"].as_u64()), (Some(3), Some(5), Some(7)));
     }
 
     /// R0.5 adds `platform_calls`: additive on the wire (absent payloads decode as 0, serialized payloads carry it).
