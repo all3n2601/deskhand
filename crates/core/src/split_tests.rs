@@ -400,3 +400,141 @@ fn a_backend_without_a_live_source_has_no_lanes_and_acts_as_before() {
         ActBegun::Done(r) => panic!("{r:?}"),
     }
 }
+
+// ---- r7.8 telemetry: an action is one line in it, whichever way it was made ----
+
+/// What the telemetry holds for actions: `(tool, outcome) -> count`, and the sum of the counts.
+fn action_lines(hub: &mut Hub<SharedDesktop>) -> (BTreeMap<(String, String), u64>, u64) {
+    let snap = hub.telemetry_snapshot();
+    let lines: BTreeMap<(String, String), u64> = snap.latencies.iter().filter(|s| s.tool != "read_tree").map(|s| ((s.tool.clone(), s.outcome.clone()), s.histogram.count)).collect();
+    let total = lines.values().sum();
+    (lines, total)
+}
+
+fn line(tool: &str, outcome: &str) -> (String, String) { (tool.to_string(), outcome.to_string()) }
+
+#[test]
+fn an_action_made_without_the_lock_is_one_line_in_the_telemetry_and_in_metrics_as_a_whole_one_is() {
+    let script = |w: &mut World| {
+        w.lease("a", "TextEdit");
+        let _ = w.act("a", "TextEdit", set("0.1", "one")); // made
+        let _ = w.act("b", "TextEdit", set("0.1", "two")); // refused: b holds no lease
+        let _ = w.act("a", "TextEdit", click("9.9")); // refused by the engine after the decision: no such element
+        let _ = w.act("a", "TextEdit", Action::Undo); // made (an undo is a write)
+    };
+    let run = |way| {
+        let mut w = World::new(way, deny_none(), |e| e);
+        w.open("a", deny_none());
+        w.open("b", deny_none());
+        script(&mut w);
+        let (lines, total) = action_lines(&mut w.hub);
+        let meta = w.hub.open_session("meta", deny_none()).unwrap();
+        let m = w.hub.metrics(&meta).unwrap();
+        (lines, total, m.last_action, m.last_outcome, w.unlocked)
+    };
+    let (whole, split) = (run(Way::Whole), run(Way::Split));
+    assert_eq!(whole.0, split.0, "the split action leaves other telemetry than the whole one");
+    assert_eq!((whole.2.as_deref(), whole.3.as_deref()), (split.2.as_deref(), split.3.as_deref()));
+    let (lines, total, last_action, last_outcome, unlocked) = split;
+    assert_eq!(total, 4, "four actions asked, four lines: {lines:?}");
+    assert_eq!(lines.get(&line(crate::action_tool_name(&set("0.1", "")), "ok")), Some(&1));
+    assert_eq!(lines.get(&line(crate::action_tool_name(&set("0.1", "")), "no_lease")), Some(&1));
+    assert_eq!(last_action.as_deref(), Some(crate::action_tool_name(&Action::Undo)));
+    assert_eq!(last_outcome.as_deref(), Some("ok"));
+    assert!(unlocked >= 2, "the comparison proves nothing unless the platform calls were made without the lock ({unlocked})");
+}
+
+#[test]
+fn an_action_through_act_shared_is_recorded_once_made_refused_or_lost() {
+    let desktop = SharedDesktop::new(desk());
+    let hook_armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let armed = std::sync::Arc::clone(&hook_armed);
+    let desktop = desktop.with_hook(std::sync::Arc::new(move |kind, _app| { if kind == "act" && armed.load(Ordering::SeqCst) { panic!("the platform call panicked") } }));
+    let hub = Hub::new(Engine::new(desktop, deny_none()), Box::new(ManualClock::new(1_000)), Box::new(MemoryLog::new()));
+    let hub = std::sync::Mutex::new(hub);
+    let (a, b) = { let mut h = hub.lock().unwrap(); let a = h.open_session("a", deny_none()).unwrap(); let b = h.open_session("b", deny_none()).unwrap(); h.lease(&a, "TextEdit", None).unwrap(); (a, b) };
+    let tool = crate::action_tool_name(&set("0.1", ""));
+    let counts = || action_lines(&mut hub.lock().unwrap()).0;
+
+    assert!(act_shared(&hub, &a, "TextEdit", &set("0.1", "x"), |_| {}, |_, r| r).is_ok());
+    assert_eq!(counts(), BTreeMap::from([(line(tool, "ok"), 1)]), "made without the lock: once");
+
+    assert_eq!(act_shared(&hub, &b, "TextEdit", &set("0.1", "x"), |_| {}, |_, r| r).unwrap_err(), ErrorCode::NoLease);
+    assert_eq!(counts(), BTreeMap::from([(line(tool, "ok"), 1), (line(tool, "no_lease"), 1)]), "refused at the decision: once");
+
+    assert_eq!(act_shared(&hub, &a, "TextEdit", &click("9.9"), |_| {}, |_, r| r).unwrap_err(), ErrorCode::NotFound);
+    let click_tool = crate::action_tool_name(&click(""));
+    assert_eq!(counts().get(&line(click_tool, "not_found")), Some(&1), "refused after the platform answered: once");
+
+    hook_armed.store(true, Ordering::SeqCst);
+    let lost = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| act_shared(&hub, &a, "TextEdit", &set("0.1", "y"), |_| {}, |_, r| r)));
+    assert!(lost.is_err());
+    hook_armed.store(false, Ordering::SeqCst);
+    let lines = counts();
+    assert_eq!(lines.get(&line(tool, "unavailable")), Some(&1), "a call that panicked in the platform: once, as unavailable ({lines:?})");
+    assert_eq!(lines.values().sum::<u64>(), 4);
+    let mut h = hub.lock().unwrap();
+    let meta = h.open_session("meta", deny_none()).unwrap();
+    let m = h.metrics(&meta).unwrap();
+    assert_eq!((m.last_action.as_deref(), m.last_outcome.as_deref()), (Some(tool), Some("unavailable")));
+}
+
+#[test]
+fn a_whole_act_refused_for_a_busy_lane_and_an_unresponsive_app_are_one_line_each_too() {
+    let mut w = world();
+    w.lease("a", "TextEdit");
+    let a = w.sid("a");
+    let tool = crate::action_tool_name(&set("0.1", ""));
+    let (lanes, key) = w.hub.act_lane(&a, "TextEdit").unwrap();
+    {
+        let _turn = lanes.acquire(&key);
+        assert_eq!(w.hub.act(&a, "TextEdit", &set("0.1", "x")).unwrap_err(), ErrorCode::Unavailable);
+    }
+    assert_eq!(action_lines(&mut w.hub).0, BTreeMap::from([(line(tool, "unavailable"), 1)]), "the busy refusal");
+    assert_eq!(w.hub.refuse_unresponsive(&a, "TextEdit", &set("0.1", "x")), ErrorCode::Unavailable);
+    assert_eq!(action_lines(&mut w.hub).0, BTreeMap::from([(line(tool, "unavailable"), 2)]), "the unresponsive-app refusal");
+}
+
+// ---- r4.9: why a call was unavailable survives the move between threads ----
+
+#[test]
+fn an_unavailable_from_a_call_made_on_another_thread_still_says_why() {
+    let why = "TextEdit did not answer in time (the backend's own note)";
+    let desktop = SharedDesktop::new(desk()).with_noted_failure("TextEdit", why);
+    let mut hub = Hub::new(Engine::new(desktop, deny_none()), Box::new(ManualClock::new(1_000)), Box::new(MemoryLog::new()));
+    let a = hub.open_session("a", deny_none()).unwrap();
+    hub.lease(&a, "TextEdit", None).unwrap();
+
+    // the call is made on one thread, and the record is written on this one: the backend's note stayed on the first
+    let ActBegun::Run(job) = hub.act_start(&a, "TextEdit", &set("0.1", "x")) else { panic!("the action should have started") };
+    assert!(job.is_unlocked());
+    let (job, ran) = std::thread::spawn(move || { let ran = job.fetch(); (job, ran) }).join().unwrap();
+    assert_eq!(ran.result.as_ref().unwrap_err(), &ErrorCode::Unavailable);
+    assert_eq!(hub.act_finish(job, ran).unwrap_err(), ErrorCode::Unavailable);
+    assert_eq!(hub.take_detail().as_deref(), Some(why));
+
+    // the same on one thread, and a whole act (the call under the lock) say the same thing
+    let ActBegun::Run(job) = hub.act_start(&a, "TextEdit", &set("0.1", "x")) else { panic!() };
+    let ran = job.fetch();
+    assert_eq!(hub.act_finish(job, ran).unwrap_err(), ErrorCode::Unavailable);
+    assert_eq!(hub.take_detail().as_deref(), Some(why));
+    assert_eq!(hub.act(&a, "TextEdit", &set("0.1", "x")).unwrap_err(), ErrorCode::Unavailable);
+    assert_eq!(hub.take_detail().as_deref(), Some(why));
+}
+
+#[test]
+fn a_note_left_on_a_thread_by_one_action_is_not_given_to_the_next_that_failed_without_one() {
+    let why = "first action's note";
+    let desktop = SharedDesktop::new(desk()).with_noted_failure("Terminal", why);
+    let mut hub = Hub::new(Engine::new(desktop, deny_none()), Box::new(ManualClock::new(1_000)), Box::new(MemoryLog::new()));
+    let a = hub.open_session("a", deny_none()).unwrap();
+    hub.lease(&a, "Terminal", None).unwrap();
+    hub.lease(&a, "TextEdit", None).unwrap();
+    let ActBegun::Run(job) = hub.act_start(&a, "Terminal", &set("0.1", "x")) else { panic!() };
+    let ran = job.fetch();
+    let _ = hub.act_finish(job, ran);
+    assert_eq!(hub.take_detail().as_deref(), Some(why));
+    // an action that failed for a reason with no note (no such element) is not given the earlier one
+    assert_eq!(hub.act(&a, "TextEdit", &click("9.9")).unwrap_err(), ErrorCode::NotFound);
+    assert_eq!(hub.take_detail(), None);
+}

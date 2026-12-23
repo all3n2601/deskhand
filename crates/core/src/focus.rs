@@ -74,6 +74,8 @@ pub struct FocusWatch {
     grace: Duration,
     active: Vec<Active>,
     events: Vec<FocusEvent>,
+    /// The action whose window asked for the restore the backend is carrying out now (one at a time).
+    asked: Option<u64>,
 }
 
 impl Default for FocusWatch {
@@ -82,7 +84,7 @@ impl Default for FocusWatch {
 
 impl FocusWatch {
     pub fn new(restore: bool) -> Self {
-        Self { restore, grace: GRACE, active: vec![], events: vec![] }
+        Self { restore, grace: GRACE, active: vec![], events: vec![], asked: None }
     }
 
     pub fn with_grace(mut self, grace: Duration) -> Self { self.grace = grace; self }
@@ -126,6 +128,7 @@ impl FocusWatch {
         let mut cmd = None;
         for mut a in std::mem::take(&mut self.active) {
             if let Some(open) = self.judge(&mut a, now, front, idle, cmd.is_none()) {
+                if cmd.is_none() && open.is_some() { self.asked = Some(a.seq); }
                 if cmd.is_none() { cmd = open; }
                 self.active.push(a);
             }
@@ -174,7 +177,9 @@ impl FocusWatch {
     /// report that the request was accepted). Reported at once either way: a restore can take longer than
     /// the window, and must not then be called a failure.
     pub fn restore_result(&mut self, ok: bool) {
-        if let Some(a) = self.active.iter_mut().find(|a| a.restoring) {
+        let asked = self.asked.take();
+        let at = self.active.iter().position(|a| a.restoring && asked.is_none_or(|s| a.seq == s)).or_else(|| self.active.iter().position(|a| a.restoring));
+        if let Some(a) = at.map(|i| &mut self.active[i]) {
             a.restoring = false;
             let Some(to) = a.before.clone() else { return };
             if ok {
@@ -183,6 +188,18 @@ impl FocusWatch {
             } else {
                 self.events.push(FocusEvent::RestoreFailed { seq: a.seq, to });
             }
+        }
+    }
+
+    /// The backend was about to hand the front back and found the person using the keyboard or mouse (idle time read
+    /// again right before the call): nothing was sent, the window that asked for it closes and the front is theirs. Only that
+    /// window: another action's window, which did not ask for anything, goes on being judged.
+    pub fn abandon_restore(&mut self) {
+        let asked = self.asked.take();
+        let at = self.active.iter().position(|a| a.restoring && asked.is_none_or(|s| a.seq == s)).or_else(|| self.active.iter().position(|a| a.restoring));
+        if let Some(i) = at {
+            let a = self.active.remove(i);
+            self.events.push(FocusEvent::UserTookOver { seq: a.seq });
         }
     }
 
@@ -434,5 +451,60 @@ mod tests {
         assert_eq!(w.take_events().iter().filter(|e| matches!(e, FocusEvent::Stolen { .. })).count(), 2, "both windows saw the steal");
         w.restore_result(true);
         assert_eq!(w.take_events().iter().filter(|e| matches!(e, FocusEvent::Restored { .. })).count(), 1, "one hand-back, one result");
+    }
+
+    #[test]
+    fn abandoning_a_restore_the_person_interrupted_closes_that_window_and_asks_nothing_of_the_front() {
+        let (mut w, t0) = watch(true);
+        w.end(t0 + MS(20));
+        let idle = Some(MS(60_000));
+        assert_eq!(w.sample(t0 + MS(100), Some("Zen"), idle), Some(FocusCommand::Restore("Notes".into())));
+        let _ = w.take_events(); // the steal
+        w.abandon_restore(); // the backend looked again right before the hand-back and the person was typing
+        assert_eq!(w.take_events(), vec![FocusEvent::UserTookOver { seq: 7 }]);
+        assert!(!w.is_active(t0 + MS(110)), "the window is closed: nothing is judged or restored after this");
+        assert_eq!(w.sample(t0 + MS(120), Some("Zen"), idle), None);
+        assert!(w.take_events().is_empty());
+        w.restore_result(true); // a result that arrives for a window already closed changes nothing
+        assert!(w.take_events().is_empty());
+    }
+
+    #[test]
+    fn abandoning_a_restore_ends_only_the_window_that_asked_for_it() {
+        let t0 = Instant::now();
+        let mut w = FocusWatch::new(true);
+        let idle = Some(MS(60_000));
+        w.begin(1, "Zen", Some("Notes"), t0);
+        w.begin(2, "Mail", Some("Notes"), t0 + MS(5));
+        // the first action's app comes forward: its window asks for the front back
+        assert_eq!(w.sample(t0 + MS(100), Some("Zen"), idle), Some(FocusCommand::Restore("Notes".into())));
+        let _ = w.take_events();
+        w.abandon_restore();
+        assert_eq!(w.take_events(), vec![FocusEvent::UserTookOver { seq: 1 }], "only the window that asked");
+        // the second action, still in its app, goes on being judged: its app coming forward is its own steal, and its own hand-back
+        assert!(w.is_active(t0 + MS(110)));
+        let cmd = w.sample(t0 + MS(150), Some("Mail"), idle);
+        assert_eq!(cmd, Some(FocusCommand::Restore("Notes".into())));
+        assert!(matches!(w.take_events().as_slice(), [FocusEvent::Stolen { seq: 2, .. }]));
+        w.restore_result(true);
+        assert_eq!(w.take_events(), vec![FocusEvent::Restored { seq: 2, to: "Notes".into() }]);
+    }
+
+    #[test]
+    fn a_restore_result_belongs_to_the_window_that_asked_even_when_another_is_asking_too() {
+        let t0 = Instant::now();
+        let mut w = FocusWatch::new(true);
+        let idle = Some(MS(60_000));
+        w.begin(1, "Zen", Some("Notes"), t0);
+        w.begin(2, "Mail", Some("Notes"), t0 + MS(5));
+        assert_eq!(w.sample(t0 + MS(100), Some("Zen"), idle), Some(FocusCommand::Restore("Notes".into()))); // window 1 asks
+        let _ = w.take_events();
+        // window 2's app comes forward while 1's hand-back is still going on: it asks too, once the first is answered
+        w.restore_result(true);
+        assert_eq!(w.take_events(), vec![FocusEvent::Restored { seq: 1, to: "Notes".into() }]);
+        assert_eq!(w.sample(t0 + MS(150), Some("Mail"), idle), Some(FocusCommand::Restore("Notes".into()))); // window 2 asks
+        let _ = w.take_events();
+        w.abandon_restore();
+        assert_eq!(w.take_events(), vec![FocusEvent::UserTookOver { seq: 2 }]);
     }
 }

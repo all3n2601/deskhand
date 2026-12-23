@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/platform-macos", "crates/platform-linux", "crates/platform-windows", "crates/conformance", "crates/rpc", "crates/trace", "crates/eval", "crates/mcp", "crates/browser", "crates/plugin-sdk", "crates/plugins", "crates/plugin-workflows", "crates/plugin-watchers", "crates/cli", "crates/recipes"]
+members = ["crates/core", "crates/platform-macos", "crates/platform-linux", "crates/platform-windows", "crates/conformance", "crates/rpc", "crates/trace", "crates/eval", "crates/mcp", "crates/browser", "crates/plugin-sdk", "crates/plugins", "crates/plugin-workflows", "crates/plugin-watchers", "crates/cli", "crates/recipes", "crates/observability"]
 
 # The shipped binary: thin LTO and one codegen unit across the workspace and its dependencies, symbols stripped.
 # Measured on `deskhand-cli`: 9.7 MB -> 7.3 MB, same start-up and read times (the time is in the accessibility calls).

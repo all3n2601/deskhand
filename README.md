@@ -68,7 +68,7 @@ Around the tools: a **daemon** with sessions, leases and the audit log; **approv
 | | desktop apps | web pages (extension) |
 | --- | --- | --- |
 | macOS | Accessibility API: everything above. Checked on real apps | Chrome checked in a throwaway profile; Firefox and Zen written, not verified |
-| Linux | AT-SPI: tree, verified append, press, events, focus detection (CI, GTK3 on X11) | not tested |
+| Linux | AT-SPI: tree, verified append, press, events, focus detection (CI, GTK3 on X11). Wayland: reads and AT-SPI actions work, synthetic input and activation are explicitly unsupported ([docs/wayland.md](docs/wayland.md)) | not tested |
 | Windows | UI Automation: tree, verified append, press, events, focus detection (a local WinForms run; CI builds it) | installer written, not tested in a browser |
 
 ## Numbers

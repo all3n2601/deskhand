@@ -84,7 +84,7 @@ if (built.status !== 0) { say("extension build failed: " + (built.stderr || buil
 const inst = spawnSync(deskhand, ["browser", "install", "--browser", "chrome", "--dir", join(profile, "NativeMessagingHosts"), "--host-dir", join(work, "host")], { encoding: "utf8" });
 if (inst.status !== 0) { say("cannot write the host manifest: " + (inst.stderr || inst.stdout)); await finish(1); }
 
-const daemon = spawn(deskhand, ["daemon", "--socket", sock, "--audit", join(work, "audit.jsonl"), "--browser-bridge", "--bridge", bridge, "--allow", "Chrome", "--allow-sites", "127.0.0.1"], { stdio: ["ignore", "ignore", "pipe"] });
+const daemon = spawn(deskhand, ["daemon", "--socket", sock, "--audit", join(work, "audit.jsonl"), "--browser-bridge", "--bridge", bridge, "--bridge-host", join(work, "host", "deskhand-browser-host"), "--allow", "Chrome", "--allow-sites", "127.0.0.1"], { stdio: ["ignore", "ignore", "pipe"] });
 let daemonErr = "";
 daemon.stderr.on("data", (d) => { daemonErr += d; });
 cleanups.push(() => daemon.kill("SIGKILL"));
@@ -155,7 +155,7 @@ await check("a tab opens and its page is read", async () => {
 // The native host Chrome started for this profile is suspended (SIGSTOP): the port stays open and nothing gets through
 // either way. The daemon must call the connection silent and fail calls at once; the extension's watchdog must give
 // up on the port and connect again through a new host, and the next call must work.
-const hostPids = () => spawnSync("pgrep", ["-f", join(work, "host")], { encoding: "utf8" }).stdout.split("\n").filter(Boolean).map(Number);
+const hostPids = () => spawnSync("pgrep", ["-f", join(work, "host")], { encoding: "utf8" }).stdout.split("\n").filter(Boolean).map(Number).filter((p) => p !== daemon.pid); // the daemon's own command line names the host (--bridge-host)
 await check("a link that goes quiet: calls fail at once saying it is reconnecting, then the watchdog reconnects", async () => {
   const pids = hostPids();
   assert(pids.length === 1, "expected one host process, found " + JSON.stringify(pids));

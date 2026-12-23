@@ -31,6 +31,9 @@ impl Default for FakeDesktop {
 
 impl Platform for FakeDesktop {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.need(app)?.tree(app) }
+    fn platform_calls(&self) -> Option<u64> {
+        Some(self.apps.iter().filter_map(|(_, p)| p.platform_calls()).sum())
+    }
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { self.need(app)?.act(app, action) }
     // ---- r4.5 secrets ----
     fn type_secret(&self, app: &str, secret: &crate::Secret) -> Result<Outcome, ErrorCode> { self.need(app)?.type_secret(app, secret) }
@@ -68,20 +71,38 @@ pub struct SharedDesktop {
     hook: Option<CallHook>,
     live: bool,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    noted: Option<(String, String)>,
 }
 
 struct SharedLive {
     desk: std::sync::Arc<std::sync::Mutex<FakeDesktop>>,
     hook: Option<CallHook>,
+    noted: Option<(String, String)>,
 }
+
+std::thread_local! {
+    /// Why the last failed call of this thread failed, kept the way the macOS backend keeps it (per thread, taken once).
+    static NOTE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// An action on `app` that fails as `unavailable` with a note kept on the calling thread, when the desktop was made to (`with_noted_failure`).
+fn noted_failure(noted: &Option<(String, String)>, app: &str) -> Option<ErrorCode> {
+    let (a, why) = noted.as_ref()?;
+    (a == app).then(|| { NOTE.with(|n| *n.borrow_mut() = Some(why.clone())); ErrorCode::Unavailable })
+}
+
+fn take_note() -> Option<String> { NOTE.with(|n| n.borrow_mut().take()) }
 
 impl SharedDesktop {
     pub fn new(desk: FakeDesktop) -> Self {
-        Self { desk: std::sync::Arc::new(std::sync::Mutex::new(desk)), hook: None, live: true, stop: Default::default() }
+        Self { desk: std::sync::Arc::new(std::sync::Mutex::new(desk)), hook: None, live: true, stop: Default::default(), noted: None }
     }
     pub fn with_hook(mut self, hook: CallHook) -> Self { self.hook = Some(hook); self }
     /// No `LiveSource`: every call is made under the hub lock.
     pub fn without_live(mut self) -> Self { self.live = false; self }
+    /// Actions on `app` fail as `unavailable`, and leave `why` as the note of the thread that made the call (taken by
+    /// `unavailable_detail` on that same thread and no other), the way the macOS backend leaves its reasons.
+    pub fn with_noted_failure(mut self, app: &str, why: &str) -> Self { self.noted = Some((app.to_string(), why.to_string())); self }
     /// The person's Escape-twice flag (what a key sampler thread sets): no lock of any kind is needed to set it.
     pub fn stop_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> { std::sync::Arc::clone(&self.stop) }
     /// Look at the desktop (what a test did to an app).
@@ -101,8 +122,10 @@ impl crate::LiveSource for SharedLive {
         Ok(())
     }
     fn can_act(&self, _app: &str) -> bool { true }
+    fn unavailable_detail(&self, _app: &str) -> Option<String> { take_note() }
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         if let Some(h) = &self.hook { h("act", app); }
+        if let Some(e) = noted_failure(&self.noted, app) { return Err(e); }
         self.desk.lock().unwrap_or_else(|p| p.into_inner()).act(app, action)
     }
 }
@@ -110,7 +133,12 @@ impl crate::LiveSource for SharedLive {
 impl Platform for SharedDesktop {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.call("read", app); self.d().tree(app) }
     fn tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> { self.call("read", app); self.d().tree_view(app, menus) }
-    fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { self.call("act", app); self.d().act(app, action) }
+    fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
+        self.call("act", app);
+        if let Some(e) = noted_failure(&self.noted, app) { return Err(e); }
+        self.d().act(app, action)
+    }
+    fn unavailable_detail(&self, _app: &str) -> Option<String> { take_note() }
     fn type_secret(&self, app: &str, secret: &crate::Secret) -> Result<Outcome, ErrorCode> { self.d().type_secret(app, secret) }
     fn foreground(&self, app: &str, action: &Action) -> Foreground { self.d().foreground(app, action) }
     fn apps(&self) -> Result<Vec<String>, ErrorCode> { self.d().apps() }
@@ -125,6 +153,6 @@ impl Platform for SharedDesktop {
     fn frontmost(&self) -> Option<String> { self.d().frontmost() }
     fn diagnostics(&self) -> Vec<Check> { self.d().diagnostics() }
     fn live_source(&self) -> Option<std::sync::Arc<dyn crate::LiveSource>> {
-        self.live.then(|| std::sync::Arc::new(SharedLive { desk: std::sync::Arc::clone(&self.desk), hook: self.hook.clone() }) as std::sync::Arc<dyn crate::LiveSource>)
+        self.live.then(|| std::sync::Arc::new(SharedLive { desk: std::sync::Arc::clone(&self.desk), hook: self.hook.clone(), noted: self.noted.clone() }) as std::sync::Arc<dyn crate::LiveSource>)
     }
 }

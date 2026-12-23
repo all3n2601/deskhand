@@ -107,6 +107,9 @@ pub struct ActRan {
     pub ms: u64,
     /// The call was made without the hub lock.
     pub unlocked: bool,
+    /// Why the backend said `unavailable`, when it said so and could explain: read on the thread that made the call (a backend's
+    /// note about its last failure may be per thread), so it reaches the record even when another thread writes it.
+    pub detail: Option<String>,
 }
 
 /// What `Engine::act_begin` decided.
@@ -212,6 +215,8 @@ pub struct Engine<P: Platform> {
     foreground_rule: ForegroundRule,
     /// Each time an app was brought forward for one action, for the audit log (taken by the hub).
     brought_forward: Vec<BroughtForward>,
+    /// Fallback read-call counter when `Platform::platform_calls` returns `None`.
+    boundary_calls: crate::CallCounter,
 }
 
 /// An app brought forward for one action by `--foreground allow` or `ask`: one audit line of its own.
@@ -384,7 +389,17 @@ fn plan_shows_app_text(action: &Action, p: &Plan) -> bool {
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
         let pixels = platform.pixel_provider(); // wave4/ocr: the backend's own fallback for an empty tree, if it has one
-        Self { platform, activity: None, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), served_epoch: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, keep_read: false, last_read: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default(), foreground_rule: ForegroundRule::Block, brought_forward: vec![] }
+        Self { platform, activity: None, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), served_epoch: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, keep_read: false, last_read: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default(), foreground_rule: ForegroundRule::Block, brought_forward: vec![], boundary_calls: Default::default() }
+    }
+
+    fn platform_tree(&self, app: &str) -> Result<Node, ErrorCode> {
+        if self.platform.platform_calls().is_none() { self.boundary_calls.inc(); }
+        self.platform.tree(app)
+    }
+
+    fn platform_tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
+        if self.platform.platform_calls().is_none() { self.boundary_calls.inc(); }
+        self.platform.tree_view(app, menus)
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -635,7 +650,7 @@ impl<P: Platform> Engine<P> {
             risky_node(tree.find_by_id(id)?)
         });
         if hit.is_some() { return (Ok(hit), 0); }
-        match self.platform.tree(app) {
+        match self.platform_tree(app) {
             Ok(fresh) => (Ok(fresh.find_by_id(target).and_then(risky_node)), 1),
             Err(e) => (Err(e), 1),
         }
@@ -707,7 +722,7 @@ impl<P: Platform> Engine<P> {
             }
             // the point the backend would press at: an element's centre, or the point itself
             let read_fresh = |fresh: &mut Option<Node>, reads: &mut u64| -> Result<(), ErrorCode> {
-                if fresh.is_none() { *reads += 1; *fresh = Some(self.platform.tree(app)?); }
+                if fresh.is_none() { *reads += 1; *fresh = Some(self.platform_tree(app)?); }
                 Ok(())
             };
             let point = match &aim {
@@ -875,7 +890,13 @@ impl<P: Platform> Engine<P> {
         let app = req.app().map(str::to_string);
         if let Some(a) = &app { self.activity_begin(a); }
         let r = self.capability_inner(req);
-        if let Some(a) = &app { self.activity_end(a, &r); }
+        match &app {
+            Some(a) => self.activity_end(a, &r),
+            None if matches!(r, Err(ErrorCode::Unavailable)) && self.last_detail.is_none() => {
+                self.last_detail = self.platform.unavailable_detail("");
+            }
+            None => {}
+        }
         r
     }
 
@@ -1016,7 +1037,7 @@ impl<P: Platform> Engine<P> {
         self.metrics.heal_reads += 1;
         // read it the way it was served, so the look-alike counts are comparable
         let menus = self.served.get(&self.key(app)).is_none_or(|(_, m)| *m);
-        let fresh = self.platform.tree_view(app, menus)?;
+        let fresh = self.platform_tree_view(app, menus)?;
         // only look-alikes under the same ancestors count: the same title in another window or
         // dialog is a different element
         let target = heal_target(&fresh, &exp);
@@ -1111,6 +1132,7 @@ impl<P: Platform> Engine<P> {
     /// The second half: what the platform answered (`fetched`, which took `platform_time`), turned into the engine's
     /// own answer with every counter, note, hint and guard the read always had.
     pub fn read_finish(&mut self, ticket: ReadTicket, fetched: Result<Node, ErrorCode>, platform_time: Duration) -> Result<Node, ErrorCode> {
+        if self.platform.platform_calls().is_none() { self.boundary_calls.inc(); }
         let app = ticket.app.clone();
         let r = self.tree_view_after(&ticket.app, ticket.menus, fetched, platform_time);
         self.activity_end(&app, &r);
@@ -1125,7 +1147,8 @@ impl<P: Platform> Engine<P> {
         { let platform = &self.platform; self.fingerprints.probe_electron(app, || platform.is_electron(app)); }
         // --- app fingerprints: end
         // reading with menus asks for everything; the compact view is the one that follows the dialog
-        if !menus { if let Some(d) = node.dialog_scoped() { node = d; self.metrics.dialog_scoped += 1; } }
+        let mut scoped = false;
+        if !menus { if let Some(d) = node.dialog_scoped() { node = d; self.metrics.dialog_scoped += 1; scoped = true; } }
         // ---- wave4/ocr: the platform sees nothing: ask the fallback, and say clearly where the answer came from.
         // A fallback that cannot read (no permission, no window) leaves the tree empty, with the reason in a note:
         // an empty tree was never an error, and it is not one now.
@@ -1147,6 +1170,18 @@ impl<P: Platform> Engine<P> {
         }
         if from_pixels { self.remember_pixels(app, &node.children[0], false); } else { self.forget_pixels(app, false); }
         // ---- end wave4/ocr
+        // ---- r4.9 diagnostics: attach likely cause + fix step on suspicious reads (never on healthy reads)
+        if crate::is_empty_or_near_empty(&node) {
+            let cause = self.platform.empty_tree_cause(app)
+                .or_else(|| self.fingerprints.learned_electron(app).then_some(crate::EmptyTreeCause::ElectronOptIn));
+            if let Some(c) = cause {
+                crate::append_note(&mut node, crate::empty_tree_note(c));
+            }
+        }
+        if !menus && !scoped {
+            crate::attach_visible_rows_notes(&mut node);
+        }
+        // ---- end r4.9 diagnostics
         if self.keeps_served() {
             let k = self.key(app);
             match self.platform.page_epoch(app) { Some(e) => { self.served_epoch.insert(k.clone(), e); } None => { self.served_epoch.remove(&k); } }
@@ -1222,7 +1257,7 @@ impl<P: Platform> Engine<P> {
             else if let Action::Quit = action { self.platform.quit(app, &self.actor_host) } // zoom and quit_app: the platform repeats its check with the session's chain
             else { self.platform.act(app, action) };
         // ---- end r4.5 secrets ----
-        ActRan { result, ms: job.t0.elapsed().as_millis() as u64, unlocked: false }
+        ActRan { result, ms: job.t0.elapsed().as_millis() as u64, unlocked: false, detail: None }
     }
 
     fn act_decide(&mut self, app: &str, action: &Action) -> Result<ActJob, ErrorCode> {
@@ -1431,9 +1466,11 @@ impl<P: Platform> Engine<P> {
         self.last_detail = detail;
         self.last_approval = None;
         let (app, action) = (app.as_str(), &action);
-        let ActRan { result, ms, unlocked } = ran;
+        let ActRan { result, ms, unlocked, detail: why } = ran;
         if unlocked { self.metrics.unlocked_actions += 1; }
         let r = self.act_record(app, action, result, ms, warnings, healed_from, anchored, pixel_lines, undoing, bring, brought, asked_before, before, seq, wants_front, t0);
+        // R4.9: the reason the platform gave on the thread that made the call, unless something already explained it
+        if matches!(r, Err(ErrorCode::Unavailable | ErrorCode::NotFound)) && self.last_detail.is_none() { self.last_detail = why; }
         self.activity_end(app, &r);
         r
     }
@@ -1548,6 +1585,9 @@ impl<P: Platform> Engine<P> {
                     if let Some(d) = crate::quit::failure_detail(e) { self.last_detail = Some(d); }
                 }
                 // ---- end zoom and quit_app
+                if e == ErrorCode::Unsupported && self.last_detail.is_none() {
+                    if let Some(d) = self.platform.unsupported_detail(action) { self.last_detail = Some(d); }
+                }
                 Err(e)
             }
         }
@@ -1719,7 +1759,7 @@ impl<P: Platform> Engine<P> {
             crate::PointRisk::Unplaced(why) => Some(RiskyReason { what: format!("{why}, so deskhand cannot tell what a press at ({x}, {y}) would hit (with the gate on, a press is refused unless what is there is shown)"), refusal: "The action was refused", quotes_label: false, hit: None }),
         };
         if let Some(r) = judged(crate::risky_at_point(&hit.region, x, y), "text read from pixels") { return (Ok(Some(r)), 0); }
-        match self.platform.tree(app) {
+        match self.platform_tree(app) {
             Err(e) => (Err(e), 1),
             Ok(t) if t.children.is_empty() => (Ok(None), 1),
             Ok(t) => (Ok(judged(crate::risky_at_point(&t, x, y), "a control")), 1),
@@ -1840,8 +1880,8 @@ impl<P: Platform> Engine<P> {
         let mut lines = vec![];
         let resolved = p.resolve_anchors(|a| {
             let id = a.id.0.as_str();
-            if tree.is_none() { tree = Some((self.platform.tree_view(app, false)?, false)); }
-            if tree.as_ref().is_some_and(|(t, full)| !full && t.find_by_id(id).is_none()) { tree = Some((self.platform.tree_view(app, true)?, true)); }
+            if tree.is_none() { tree = Some((self.platform_tree_view(app, false)?, false)); }
+            if tree.as_ref().is_some_and(|(t, full)| !full && t.find_by_id(id).is_none()) { tree = Some((self.platform_tree_view(app, true)?, true)); }
             let at = tree.as_ref().and_then(|(t, _)| t.find_by_id(id)).ok_or(AnchorError::Gone).and_then(|n| a.resolve(n.bounds));
             match at {
                 Ok((x, y)) => { lines.push(format!("{} -> ({x}, {y})", a.describe())); Ok((x, y)) }
@@ -1857,9 +1897,9 @@ impl<P: Platform> Engine<P> {
     /// A fresh read in which to look for the element `id` (the compact view, then the full one: an element
     /// in a menu or scrolled out of view is only in the second).
     fn read_for(&mut self, app: &str, id: Option<&str>) -> Result<Node, ErrorCode> {
-        let t = self.platform.tree_view(app, false)?;
+        let t = self.platform_tree_view(app, false)?;
         match id {
-            Some(id) if t.find_by_id(id).is_none() => self.platform.tree_view(app, true),
+            Some(id) if t.find_by_id(id).is_none() => self.platform_tree_view(app, true),
             _ => Ok(t),
         }
     }
@@ -2297,7 +2337,15 @@ impl<P: Platform> Engine<P> {
             }
         }
         let mut forecast = None;
-        let mut p = self.plan_base(app, action, &mut forecast)?;
+        let mut p = match self.plan_base(app, action, &mut forecast) {
+            Ok(p) => p,
+            Err(e) => {
+                if e == ErrorCode::Unavailable && self.last_detail.is_none() {
+                    self.last_detail = self.platform.unavailable_detail(app);
+                }
+                return Err(e);
+            }
+        };
         let risky_ask = if self.risky == RiskyMode::Ask { forecast.clone() } else { None }; // r4.2 approvals
         // a plan shows labels and values from the app it read: that is a read of the app, however it ends
         let shows = plan_shows_app_text(action, &p); // (a refused plan names no element, so a blocked app shows nothing)
@@ -2524,8 +2572,8 @@ impl<P: Platform> Engine<P> {
         let served_entry = self.served.get(&self.key(app));
         let first_menus = served_entry.is_some_and(|(_, menus)| *menus);
         let (live, full) = {
-            let first = self.platform.tree_view(app, first_menus)?;
-            if first_menus || ids.iter().all(|i| first.find_by_id(i).is_some()) { (first, first_menus) } else { (self.platform.tree_view(app, true)?, true) }
+            let first = self.platform_tree_view(app, first_menus)?;
+            if first_menus || ids.iter().all(|i| first.find_by_id(i).is_some()) { (first, first_menus) } else { (self.platform_tree_view(app, true)?, true) }
         };
         let served_view: Option<Node> = served_entry.and_then(|(tree, menus)| (*menus == full).then(|| tree.clone())); // the agent never saw what only the full view has
         for (i, id) in ids.iter().enumerate() {
@@ -3003,13 +3051,22 @@ impl<P: Platform> Engine<P> {
         let c = self.platform.cache_stats(); // r5.5: the backend's event-id caches
         m.window_cache_hits = c.hits;
         m.window_cache_misses = c.misses;
+        m.platform_calls = self.platform.platform_calls().unwrap_or_else(|| self.boundary_calls.count());
         m
     }
 
     /// The backend's running apps minus the ones the policy blocks, so an agent is never offered a
     /// name it could not use.
     pub fn apps(&mut self) -> Result<Vec<String>, ErrorCode> {
-        let mut names = self.platform.apps()?;
+        let mut names = match self.platform.apps() {
+            Ok(n) => n,
+            Err(e) => {
+                if e == ErrorCode::Unavailable && self.last_detail.is_none() {
+                    self.last_detail = self.platform.unavailable_detail("");
+                }
+                return Err(e);
+            }
+        };
         let policy = self.policy.clone();
         names.retain(|n| self.permits(&policy, n)); // a listing is not an attempt, so no block is counted
         names.sort();
@@ -3020,7 +3077,15 @@ impl<P: Platform> Engine<P> {
     /// `apps`, each with what the backend knows of it (bundle id, pid, window count): the same apps, the same
     /// policy, the same order. A listing is not a read of any app, so it is not charged or counted as one.
     pub fn app_infos(&mut self) -> Result<Vec<crate::AppInfo>, ErrorCode> {
-        let mut infos = self.platform.app_infos()?;
+        let mut infos = match self.platform.app_infos() {
+            Ok(i) => i,
+            Err(e) => {
+                if e == ErrorCode::Unavailable && self.last_detail.is_none() {
+                    self.last_detail = self.platform.unavailable_detail("");
+                }
+                return Err(e);
+            }
+        };
         let policy = self.policy.clone();
         infos.retain(|i| self.permits(&policy, &i.name));
         infos.sort_by(|a, b| a.name.cmp(&b.name));
@@ -4464,17 +4529,17 @@ mod settle_tests {
 
     #[test]
     fn a_ticking_clock_does_not_hold_the_settle_open() {
-        let mut e = engine();
-        // one source, firing every 10 ms before and after the action
-        let (stop, h) = ticker(e.platform.bus(), 10, |_| "0.9".into());
-        std::thread::sleep(Duration::from_millis(30));
-        let t0 = Instant::now();
+        // One source that was already firing before the action and fires again around it. The fake delivers
+        // it on subscribe and after the action itself, so what is learned and what is ignored does not depend
+        // on how a ticker thread happens to be scheduled (a thread starved past the 50 ms baseline window
+        // left the source unlearned and every later tick counted: the settle ran to the cap, flaking on CI).
+        let mut p = FakePlatform::new("App");
+        p.ticking = vec![Event::new("App", EventKind::ValueChanged).with_id("0.9")];
+        let mut e = Engine::new(p, Policy::deny(vec![]));
         let (_, r) = e.act_settled("App", &Action::Key("Return".into()), &SettleConfig::quiet(100)).unwrap();
-        stop.store(true, Ordering::Relaxed);
-        h.join().unwrap();
         assert_eq!(r.end, SettleEnd::Quiet, "{r:?}");
-        assert!(r.ignored >= 1 && r.noisy_sources == 1, "{r:?}");
-        assert!(t0.elapsed() < Duration::from_millis(1500), "far below the 3 s cap: {:?}", t0.elapsed());
+        assert!(r.ignored >= 1 && r.noisy_sources == 1 && r.events == 0, "{r:?}");
+        assert!(r.waited_ms < r.cap_ms, "far below the cap: {r:?}");
     }
 
     #[test]
@@ -5321,4 +5386,25 @@ mod fingerprint_tests {
     }
 }
 // --- app fingerprints: tests (end)
+
+#[cfg(test)]
+mod platform_call_tests {
+    use super::*;
+    use crate::FakePlatform;
+
+    #[test]
+    fn boundary_fallback_counts_reads_when_backend_reports_none() {
+        struct Bare(FakePlatform);
+        impl Platform for Bare {
+            fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.0.tree(app) }
+            fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { self.0.act(app, action) }
+        }
+        let mut e = Engine::new(Bare(FakePlatform::new("TextEdit")), Policy::deny(vec![]));
+        assert_eq!(e.metrics_now().platform_calls, 0);
+        let TreeRead::Full { version: Some(v), .. } = e.tree_read("TextEdit", false, None).unwrap() else { panic!() };
+        assert_eq!(e.metrics_now().platform_calls, 1);
+        let _ = e.tree_read("TextEdit", false, Some(Base::Version(v))).unwrap();
+        assert_eq!(e.metrics_now().platform_calls, 2);
+    }
+}
 

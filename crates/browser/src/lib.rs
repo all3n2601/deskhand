@@ -15,6 +15,7 @@ mod dropdown;
 pub mod host;
 pub mod install;
 pub mod liveness;
+pub mod peer;
 mod forms;
 mod pageclock;
 mod pagetext;
@@ -22,7 +23,8 @@ mod platform;
 pub mod site;
 pub mod upload;
 
-pub use bridge::{bridge_path, BrowserBridge, BrowserStatus};
+pub use bridge::{bridge_path, BrowserBridge, BrowserStatus, PeerRefusal};
+pub use peer::{BridgeAuth, token_path};
 pub use liveness::{Health, Timing};
 pub use platform::{BrowserPlatform, Composite};
 pub use site::SitePolicy;

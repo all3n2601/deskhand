@@ -42,7 +42,7 @@ mod live {
         KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, LASTINPUTINFO, VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic,
+        DispatchMessageW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
         MsgWaitForMultipleObjects, PeekMessageW, SetForegroundWindow, ShowWindow, GUITHREADINFO, SW_RESTORE, TranslateMessage, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_FOCUS, EVENT_OBJECT_NAMECHANGE,
         EVENT_OBJECT_VALUECHANGE, GWL_STYLE, MSG, PM_REMOVE, QS_ALLINPUT, WINEVENT_OUTOFCONTEXT,
     };
@@ -61,7 +61,20 @@ mod live {
         });
     }
 
-    fn unavailable<E>(_: E) -> ErrorCode {
+    std::thread_local! {
+        static LAST_UNAVAILABLE: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    fn note_unavailable(detail: impl Into<String>) {
+        LAST_UNAVAILABLE.with(|l| *l.borrow_mut() = Some(detail.into()));
+    }
+
+    fn take_unavailable_detail() -> Option<String> {
+        LAST_UNAVAILABLE.with(|l| l.borrow_mut().take())
+    }
+
+    fn unavailable<E: std::fmt::Display>(e: E) -> ErrorCode {
+        note_unavailable(format!("UI Automation call failed ({e}). Run deskhand from the signed-in interactive desktop at the same privilege level as the app."));
         ErrorCode::Unavailable
     }
 
@@ -620,7 +633,12 @@ mod live {
             // what Windows now calls the last input is ours: remember it, so it is not mistaken for the person's
             let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
             if unsafe { GetLastInputInfo(&mut info) }.as_bool() { *self.own_input.lock().unwrap_or_else(|p| p.into_inner()) = Some(info.dwTime); }
-            if sent as usize == inputs.len() { Ok(()) } else { Err(ErrorCode::Unavailable) } // blocked: another thread's input, or an elevated target
+            if sent as usize == inputs.len() {
+                Ok(())
+            } else {
+                note_unavailable("input was blocked by Windows (UIPI): the target window may be elevated or on another desktop. Run deskhand at the same privilege level.");
+                Err(ErrorCode::Unavailable) // blocked: another thread's input, or an elevated target
+            }
         }
 
         fn activate_window(&self, el: &El) -> Result<(), ErrorCode> {
@@ -647,6 +665,10 @@ mod live {
         }
 
         fn foreground(&self) -> Option<String> {
+            self.foreground_window().map(|(name, _)| name)
+        }
+
+        fn foreground_window(&self) -> Option<(String, u64)> {
             unsafe {
                 let hwnd = GetForegroundWindow();
                 if hwnd.0.is_null() {
@@ -654,7 +676,26 @@ mod live {
                 }
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                process_name(pid as i32)
+                Some((process_name(pid as i32)?, hwnd.0 as usize as u64))
+            }
+        }
+
+        /// `SetForegroundWindow` and nothing else (R5.2): the call Windows documents for this, which it grants only to a
+        /// process that is the foreground process, was started by it, received the last input event, and so on. Not
+        /// `AttachThreadInput`, not a synthetic key to win the foreground lock, not `SPI_SETFOREGROUNDLOCKTIMEOUT`, and
+        /// no `ShowWindow`: a window that is minimised was not the front. The result of the call is not the answer
+        /// (it can say yes and the lock still flash the taskbar instead): the caller reads the foreground afterwards.
+        fn set_foreground(&self, handle: u64, app: &str) -> Result<(), ErrorCode> {
+            let hwnd = HWND(handle as usize as *mut std::ffi::c_void);
+            unsafe {
+                if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                    return Err(ErrorCode::NotFound);
+                }
+                // a window number can be reused after its window closed: it must still be the app's, or nothing is touched
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if process_name(pid as i32).as_deref() != Some(app) { return Err(ErrorCode::NotFound); }
+                if SetForegroundWindow(hwnd).as_bool() { Ok(()) } else { Err(ErrorCode::Unavailable) }
             }
         }
 
@@ -950,7 +991,10 @@ mod live {
             if let Some(b) = g.as_ref() {
                 return Ok(Arc::clone(b));
             }
-            let b = Arc::new(Bus::connect().map_err(unavailable)?);
+            let b = Arc::new(Bus::connect().map_err(|e| {
+                note_unavailable(format!("UI Automation is unavailable ({e}). Run deskhand from the signed-in interactive desktop."));
+                ErrorCode::Unavailable
+            })?);
             *g = Some(Arc::clone(&b));
             Ok(b)
         }
@@ -973,6 +1017,8 @@ mod live {
         fn can_invoke(&self, el: &El) -> bool { self.bus().ok().is_some_and(|b| b.can_invoke(el)) }
         fn invoke(&self, el: &El) -> Result<(), ErrorCode> { self.bus()?.invoke(el) }
         fn foreground(&self) -> Option<String> { self.bus().ok()?.foreground() }
+        fn foreground_window(&self) -> Option<(String, u64)> { self.bus().ok()?.foreground_window() }
+        fn set_foreground(&self, handle: u64, app: &str) -> Result<(), ErrorCode> { self.bus()?.set_foreground(handle, app) }
         fn scroll_into_view(&self, el: &El) -> Result<(), ErrorCode> { self.bus()?.scroll_into_view(el) }
         fn set_focus(&self, el: &El) -> Result<(), ErrorCode> { self.bus()?.set_focus(el) }
         fn has_focus(&self, el: &El) -> Option<bool> { self.bus().ok()?.has_focus(el) }
@@ -988,6 +1034,26 @@ mod live {
         fn send_keys(&self, events: &[KeyEvent]) -> Result<(), ErrorCode> { self.bus()?.send_keys(events) }
         fn activate_window(&self, el: &El) -> Result<(), ErrorCode> { self.bus()?.activate_window(el) }
         fn spawn(&self, program: &str) -> Result<u32, ErrorCode> { self.bus()?.spawn(program) }
+        fn unavailable_detail(&self, _app: &str) -> Option<String> { take_unavailable_detail() }
+        fn empty_tree_cause(&self, app: &str) -> Option<deskhand_core::EmptyTreeCause> {
+            let bus = self.bus().ok()?;
+            for w in top_windows(&bus.auto, app) {
+                let pid = unsafe { w.CurrentProcessId() }.unwrap_or(0);
+                if pid > 0 {
+                    let opened = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32) };
+                    match opened {
+                        Ok(h) => unsafe { let _ = CloseHandle(h); },
+                        Err(_) => return Some(deskhand_core::EmptyTreeCause::OtherAccountOrIntegrity),
+                    }
+                }
+                if let Ok(hwnd) = unsafe { w.CurrentNativeWindowHandle() } {
+                    if !hwnd.is_invalid() && unsafe { IsIconic(hwnd) }.as_bool() {
+                        return Some(deskhand_core::EmptyTreeCause::WindowMinimized);
+                    }
+                }
+            }
+            None
+        }
         fn diagnostics(&self) -> Vec<Check> {
             match Bus::connect() {
                 Ok(b) => b.diagnostics(),

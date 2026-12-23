@@ -78,6 +78,8 @@ pub struct Hub<P: Platform> {
     live: Option<Arc<dyn LiveSource>>,
     /// F5: one app takes one action at a time (see `Lanes`).
     lanes: Arc<Lanes>,
+    /// r7.8: privacy-safe action/latency telemetry for `metrics` and optional OTLP export.
+    telemetry: crate::observability::Telemetry,
 }
 
 /// How a read is answered: the bare tree (`tree`) or numbered, with a delta when asked (`tree_read`).
@@ -147,6 +149,8 @@ pub struct HubActJob {
     job: ActJob,
     source: Option<Arc<dyn LiveSource>>,
     shadow: Vec<ShadowHit>,
+    /// When the decision began, for the latency the telemetry records.
+    started: Instant,
 }
 
 /// What `Hub::act_start` decided.
@@ -170,11 +174,16 @@ impl HubActJob {
             Some(src) => src.act(&self.app, self.job.action()), // what the engine decided to send (an undo is a write, a healed id is the new one), not what was asked
             None => Err(ErrorCode::Unavailable),
         };
-        ActRan { result, ms: t0.elapsed().as_millis() as u64, unlocked: self.source.is_some() }
+        // R4.9: a backend may keep why a call failed per thread: ask here, on the thread that made the call, and carry the answer
+        let detail = match (&result, self.source.as_ref()) {
+            (Err(ErrorCode::Unavailable | ErrorCode::NotFound), Some(src)) => src.unavailable_detail(&self.app),
+            _ => None,
+        };
+        ActRan { result, ms: t0.elapsed().as_millis() as u64, unlocked: self.source.is_some(), detail }
     }
 
     /// A call that did not come back (the thread panicked in the platform): the answer the record half is given.
-    pub fn lost(&self) -> ActRan { ActRan { result: Err(ErrorCode::Unavailable), ms: 0, unlocked: true } }
+    pub fn lost(&self) -> ActRan { ActRan { result: Err(ErrorCode::Unavailable), ms: 0, unlocked: true, detail: None } }
 }
 
 /// How many processes a session is protected by at most (see `Hub::note_session_peer`).
@@ -221,7 +230,7 @@ impl<P: Platform> Hub<P> {
     pub fn new(engine: Engine<P>, clock: Box<dyn Clock>, audit: Box<dyn AuditSink>) -> Self {
         let boot_ms = clock.now_ms();
         let live = engine.platform.live_source();
-        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None, recorder: None, live, lanes: Lanes::new() }
+        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None, recorder: None, live, lanes: Lanes::new(), telemetry: crate::observability::Telemetry::new() }
     }
 
     fn entry(&self, session: &str, event: &str, app: Option<&str>, detail: Option<String>, result: &str) -> NewEntry {
@@ -473,6 +482,7 @@ impl<P: Platform> Hub<P> {
             Ok(ticket) => ReadStart::Fetch(ReadJob { sid: sid.to_string(), app: app.to_string(), menus, mode, ticket, source: self.live.clone().filter(|s| s.serves(app)) }),
             Err(e) => {
                 let r = Err(e);
+                self.telemetry.record("read_tree", code_of(&r), 0.0, false);
                 self.log(sid, "tree", Some(app), None, code_of(&r));
                 self.log_shadow(sid);
                 ReadStart::Done(self.record_read(sid, app, &ReadMode::View, r))
@@ -494,6 +504,7 @@ impl<P: Platform> Hub<P> {
             ReadMode::View => Ok(ReadAnswer::View(node)),
             ReadMode::Versioned(since) => self.engine.number_read(&app, menus, node, *since).map(ReadAnswer::Versioned),
         });
+        self.telemetry.record("read_tree", code_of(&r), took.as_secs_f64() * 1000.0, false);
         self.log(&sid, "tree", Some(&app), None, code_of(&r));
         self.log_shadow(&sid);
         self.record_read(&sid, &app, &mode, r)
@@ -545,6 +556,7 @@ impl<P: Platform> Hub<P> {
     pub fn refuse_unresponsive(&mut self, sid: &str, app: &str, action: &Action) -> ErrorCode {
         let what = describe(action);
         self.engine.metrics.hung_app_refusals += 1;
+        self.telemetry.record(crate::action_tool_name(action), ErrorCode::Unavailable.as_str(), 0.0, true);
         self.engine.set_detail(format!("{app} did not answer within the backend's time limit; nothing was sent. It may be hung: try again later"));
         self.log(sid, "act", Some(app), Some(format!("{what} (app did not answer a probe)")), ErrorCode::Unavailable.as_str());
         ErrorCode::Unavailable
@@ -560,6 +572,7 @@ impl<P: Platform> Hub<P> {
         if self.session(sid).is_ok() && self.lane_busy(app) {
             self.engine.set_detail(format!("another action on {app} is still in the platform; nothing was sent. Try again in a moment"));
             self.log(sid, "act", Some(app), Some(format!("{} (another action on this app is still running)", describe(action))), ErrorCode::Unavailable.as_str());
+            self.telemetry.record(crate::action_tool_name(action), ErrorCode::Unavailable.as_str(), 0.0, true); // r7.8: a refused action is one too
             return Err(ErrorCode::Unavailable);
         }
         match self.act_start(sid, app, action) {
@@ -587,8 +600,9 @@ impl<P: Platform> Hub<P> {
     /// The first half of an action (the decision), audited and gated as `act` always was: the session, the policy, the lease, the
     /// intent line, and then every check of the engine, up to (not including) the platform call. `Run` holds the rest.
     pub fn act_start(&mut self, sid: &str, app: &str, action: &Action) -> ActBegun {
-        match self.act_decide(sid, app, action) {
-            ActBegun::Done(r) => { self.record_act(sid, app, action, &r); ActBegun::Done(r) }
+        let t0 = Instant::now();
+        match self.act_decide(sid, app, action, t0) {
+            ActBegun::Done(r) => { self.record_act(sid, app, action, &r, t0); ActBegun::Done(r) }
             run => run,
         }
     }
@@ -596,15 +610,22 @@ impl<P: Platform> Hub<P> {
     /// The platform call of a started action, made here under the caller's lock.
     pub fn act_run_here(&mut self, job: &HubActJob) -> ActRan { self.engine.act_run_here(&job.job) }
 
-    /// Copy a finished action to the live recording, when there is one.
-    fn record_act(&mut self, sid: &str, app: &str, action: &Action, r: &Result<Outcome, ErrorCode>) {
+    /// What every finished action leaves, once, whichever way it ended (refused at the decision, made under the lock, or made
+    /// without it): its line in the telemetry (r7.8: tool name, outcome kind, latency; never text or app names) and a copy to the
+    /// live recording, when there is one. `t0` is when the decision began; a made action reports the time the platform took.
+    fn record_act(&mut self, sid: &str, app: &str, action: &Action, r: &Result<Outcome, ErrorCode>, t0: Instant) {
+        let ms = match r {
+            Ok(o) => o.elapsed_ms as f64,
+            Err(_) => t0.elapsed().as_secs_f64() * 1000.0,
+        };
+        self.telemetry.record(crate::action_tool_name(action), crate::outcome_kind(r), ms, true);
         if let (Some(rec), Some((name, now_ms))) = (self.recorder.as_mut(), self.sessions.get(sid).map(|s| (s.name.clone(), self.clock.now_ms()))) {
             rec.act(&StepWho { sid, name: &name, now_ms }, app, action, r.as_ref().map_err(|e| *e));
         }
         if self.recorder.is_some() { let _ = self.engine.take_last_read(); } // an act's own reads are not recorded: do not hold the tree
     }
 
-    fn act_decide(&mut self, sid: &str, app: &str, action: &Action) -> ActBegun {
+    fn act_decide(&mut self, sid: &str, app: &str, action: &Action, started: Instant) -> ActBegun {
         macro_rules! done { ($e:expr) => { return ActBegun::Done(Err($e)) }; }
         if let Err(e) = self.session(sid) { done!(e); }
         self.engine.clear_detail();
@@ -641,7 +662,7 @@ impl<P: Platform> Hub<P> {
                 // shadow hits this decision made are this action's: taken now, so that no other call's log can write them as its own
                 let shadow = self.engine.take_shadow_hits();
                 let source = self.live.clone().filter(|s| job.can_unlock() && s.serves(app) && s.can_act(app));
-                ActBegun::Run(HubActJob { sid: sid.to_string(), app: app.to_string(), action: action.clone(), what, job, source, shadow })
+                ActBegun::Run(HubActJob { sid: sid.to_string(), app: app.to_string(), action: action.clone(), what, job, source, shadow, started })
             }
         }
     }
@@ -649,14 +670,14 @@ impl<P: Platform> Hub<P> {
     /// The second half of an action (the record): the platform's answer becomes the hub's. The calling session may have closed and
     /// other calls have run since `act_start`, so what an action leaves behind (who is acting, which backend scope) is set again.
     pub fn act_finish(&mut self, job: HubActJob, ran: ActRan) -> Result<Outcome, ErrorCode> {
-        let HubActJob { sid, app, action, what, job, shadow, .. } = job;
+        let HubActJob { sid, app, action, what, job, shadow, started, .. } = job;
         let alive = self.session(&sid).is_ok();
         self.engine.set_actor(&sid);
         self.scope(&sid);
         let r = self.engine.act_finish(job, ran); // puts back the actor's policy and process chain from the job
         let r = self.act_close(&sid, &app, &what, r, shadow);
         if !alive { self.engine.forget_actor(&sid); } // the session closed meanwhile: nothing is kept for it (undo, budget, what it read)
-        self.record_act(&sid, &app, &action, &r);
+        self.record_act(&sid, &app, &action, &r, started);
         r
     }
 
@@ -728,6 +749,11 @@ impl<P: Platform> Hub<P> {
             .check_session_policy(sid, app)
             .and_then(|()| self.engine.check(app))
             .and_then(|()| self.engine.platform.subscribe(app, sink));
+        if matches!(r, Err(ErrorCode::Unavailable)) && self.engine.peek_detail().is_none() {
+            if let Some(d) = self.engine.platform.unavailable_detail(app) {
+                self.engine.set_detail(d);
+            }
+        }
         if r.is_ok() {
             // events carry values: a watch is a read of the app (taint guard, wave 2)
             self.engine.set_actor(sid);
@@ -802,6 +828,18 @@ impl<P: Platform> Hub<P> {
     /// Clipboard and screenshots for a session: the daemon's clipboard mode and policy, and this session's
     /// own policy for a screenshot's app. Audited by kind and size, never by content.
     pub fn capability(&mut self, sid: &str, req: &crate::Capability) -> Result<crate::CapResult, ErrorCode> {
+        let t0 = Instant::now();
+        let r = self.capability_inner(sid, req);
+        self.telemetry.record(
+            crate::capability_tool_name(req),
+            crate::outcome_kind(&r),
+            t0.elapsed().as_secs_f64() * 1000.0,
+            true,
+        );
+        r
+    }
+
+    fn capability_inner(&mut self, sid: &str, req: &crate::Capability) -> Result<crate::CapResult, ErrorCode> {
         let policy = self.session(sid)?.policy.clone();
         self.engine.clear_detail();
         self.engine.set_actor(sid);
@@ -901,6 +939,16 @@ impl<P: Platform> Hub<P> {
         Ok(who)
     }
 
+    /// Write down that the browser bridge turned a peer away (B1: it was not this user's installed native host, or did not know the
+    /// session secret). Under the session name `bridge`; `detail` is what the bridge says about the peer, never anything the peer
+    /// sent. Counted, not returned, if the write fails: the peer is already refused.
+    pub fn note_bridge_peer_refused(&mut self, code: &str, detail: &str, peer_pid: Option<u32>, suppressed: u64) {
+        let pid = peer_pid.map(|p| format!(" peer_pid={p}")).unwrap_or_default();
+        let more = if suppressed > 0 { format!(" ({suppressed} more refused since the last one written)") } else { String::new() };
+        let detail: String = detail.chars().filter(|c| !c.is_control()).take(300).collect();
+        self.log("bridge", "bridge.peer_refused", None, Some(format!("{code}: {detail}{pid}{more}")), ErrorCode::PolicyBlocked.as_str());
+    }
+
     /// Idempotent. When the last approver goes, a new `ask` is refused again (what is parked stays until it lapses).
     pub fn detach_approver(&mut self, who: &str) {
         if self.approvers.remove(who).is_some() {
@@ -976,12 +1024,26 @@ impl<P: Platform> Hub<P> {
     }
     // ---- end r4.2 approvals ----
 
-    pub fn metrics(&mut self, sid: &str) -> Result<Metrics, ErrorCode> {
-        self.session(sid)?;
+    fn collect_metrics(&mut self) -> Metrics {
         let mut m = self.engine.metrics_now();
         m.audit_chain_broken = self.audit.chain_break().is_some();
         m.lane_waits = self.lanes.waits();
-        Ok(m)
+        m.active_sessions = self.sessions.len() as u64;
+        m.uptime_ms = self.clock.now_ms().saturating_sub(self.boot_ms);
+        m.last_action = self.telemetry.last_action().map(str::to_string);
+        m.last_outcome = self.telemetry.last_outcome().map(str::to_string);
+        m
+    }
+
+    pub fn metrics(&mut self, sid: &str) -> Result<Metrics, ErrorCode> {
+        self.session(sid)?;
+        Ok(self.collect_metrics())
+    }
+
+    /// Snapshot of counters and per-action latency histograms for the opt-in OTLP exporter (R7.8).
+    pub fn telemetry_snapshot(&mut self) -> crate::observability::TelemetrySnapshot {
+        let m = self.collect_metrics();
+        self.telemetry.snapshot(m)
     }
 }
 
