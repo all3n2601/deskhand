@@ -2,7 +2,8 @@ name: eval
 # The model eval (docs/eval.md): `deskhand eval --llm` runs a model through the Anthropic Messages API over the fake desktop suite.
 # It costs money, so it runs only when a person dispatches it from the Actions tab: there is no timer and no event trigger, and
 # the real-app suite is never run here, because it drives a real desktop.
-# The key is the repository secret named in the one step that needs it. The job's token can only read the repository, so the
+# The key is the repository secret named in the one step that needs it. It goes to api.anthropic.com unless a base URL is given (the
+# `base_url` input, else the repository variable EVAL_BASE_URL): then the secret holds that router's key. The job's token can only read the repository, so the
 # run cannot commit: the updated history and the rendered leaderboard are in the artifact, for the owner to commit.
 on:
   workflow_dispatch:
@@ -13,6 +14,10 @@ on:
         required: true
       tasks:
         description: Comma-separated task ids, for example notes-append@normal,form-submit@shifted (empty runs all 22)
+        default: ""
+        required: false
+      base_url:
+        description: Base URL of a Messages-compatible router, https only (empty - the repository variable EVAL_BASE_URL, else api.anthropic.com)
         default: ""
         required: false
       max_turns:
@@ -50,6 +55,7 @@ jobs:
           EVAL_MODEL: ${{ inputs.model }}
           EVAL_TASKS: ${{ inputs.tasks }}
           EVAL_MAX_TURNS: ${{ inputs.max_turns }}
+          EVAL_BASE_URL: ${{ inputs.base_url != '' && inputs.base_url || vars.EVAL_BASE_URL }}
         run: |
           set -eu
           if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
@@ -59,6 +65,8 @@ jobs:
           mkdir -p eval-results
           set -- --llm --model "$EVAL_MODEL" --max-turns "$EVAL_MAX_TURNS" --out-dir eval-results --commit "$GITHUB_SHA"
           if [ -n "$EVAL_TASKS" ]; then set -- "$@" --tasks "$EVAL_TASKS"; fi
+          # the key goes to this address and nowhere else: the eval takes an https address (or a plain-http one on this machine) and refuses any other
+          if [ -n "$EVAL_BASE_URL" ]; then set -- "$@" --base-url "$EVAL_BASE_URL"; fi
           ./target/debug/deskhand eval "$@"
       - name: Add the run to the history and render the leaderboard (artifact only, nothing is committed)
         if: ${{ !cancelled() }}
