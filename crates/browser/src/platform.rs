@@ -209,6 +209,15 @@ impl Platform for BrowserPlatform {
             format!("attached: {}", attached.join("; "))
         };
         for d in &detached { detail.push_str("; "); detail.push_str(d); }
+        // B1: peers the bridge turned away (a host that is not this user's installed one, or an old one without the session secret)
+        let (refused, last) = self.bridge.refused_peers();
+        if let Some((ago_ms, why)) = last {
+            detail.push_str(&format!("; {refused} peer(s) refused by the bridge since this daemon started, the last {} ago ({why})", crate::liveness::ago(ago_ms)));
+            // a host from before the session secret is refused too: say what to do if the refused peer was one's own browser
+            if refused > 0 && attached.is_empty() {
+                detail.push_str("; if that was your own browser's native host, run `deskhand browser install --browser <chrome|chromium|firefox|zen>` again to replace it with the current one, then reload the extension or restart the browser");
+            }
+        }
         // optional: not having a browser attached is not a failure. One that is attached and stopped answering is.
         let silent: Vec<&str> = status.iter().filter(|s| s.attached && matches!(s.health, crate::Health::Silent { .. })).map(|s| s.name.as_str()).collect();
         let mut c = Check::new("browser bridge", silent.is_empty(), detail);

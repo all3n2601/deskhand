@@ -12,6 +12,20 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// The secret these test rigs' bridges are set up with; a "host" that knows it, and runs as the test program (the one
+/// host these bridges allow), is let in.
+const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn auth() -> deskhand_browser::BridgeAuth { deskhand_browser::BridgeAuth::for_tests(SECRET) }
+
+/// Connect the way the real host does: the session secret is the first line.
+fn connect_host(path: &std::path::Path) -> Stream {
+    let s = Stream::connect(path).unwrap();
+    writeln!(&s, "{}", deskhand_browser::peer::auth_line(SECRET).trim_end()).unwrap();
+    s
+}
+
+
 struct Rig {
     bridge: BrowserBridge,
     path: PathBuf,
@@ -25,7 +39,7 @@ impl Rig {
         let path = std::env::temp_dir().join(format!("dh-br-{name}-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = deskhand_rpc::bind(&path).unwrap();
-        let bridge = BrowserBridge::new(sites);
+        let bridge = BrowserBridge::new(sites).with_auth(auth());
         let stop = Arc::new(AtomicBool::new(false));
         let (b, s) = (bridge.clone(), Arc::clone(&stop));
         std::thread::spawn(move || { let _ = b.serve(listener, s); });
@@ -54,7 +68,7 @@ struct Page {
 /// Connect as a host, say hello, and answer commands until the socket closes.
 /// Returns a writer handle for pushing events, and the shared page state.
 fn fake_extension(rig: &Rig, browser: &str) -> (Stream, Arc<Page>) {
-    let s = Stream::connect(&rig.path).unwrap();
+    let s = connect_host(&rig.path);
     let mut w = s.try_clone().unwrap();
     writeln!(w, "{}", json!({"type": "hello", "browser": browser})).unwrap();
     let page = Arc::new(Page {
@@ -204,11 +218,11 @@ fn a_closed_browser_stops_answering_and_pending_calls_fail_fast() {
 fn only_known_browsers_can_attach_and_a_newer_connection_replaces_an_older_one() {
     let rig = Rig::new("names");
     // a host may not register under a name of its choosing (it could shadow a desktop app)
-    let s = Stream::connect(&rig.path).unwrap();
+    let s = connect_host(&rig.path);
     writeln!(&s, "{}", json!({"type": "hello", "browser": "Finder"})).unwrap();
     std::thread::sleep(Duration::from_millis(150));
     assert!(rig.bridge.names().is_empty());
-    let s2 = Stream::connect(&rig.path).unwrap();
+    let s2 = connect_host(&rig.path);
     writeln!(&s2, "{}", json!({"type": "hello", "browser": "chrome", "name": "Finder"})).unwrap();
     wait_attached(&rig, "Chrome");
     assert_eq!(rig.bridge.names(), ["Chrome"], "the name comes from the closed list, not from the host");

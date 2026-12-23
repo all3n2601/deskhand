@@ -131,6 +131,9 @@ pub struct Cli {
     pub dir: Option<String>,
     /// `daemon --browser-bridge`: bridge socket path.
     pub bridge: Option<String>,
+    /// `daemon --browser-bridge`: a native-host program to accept besides the ones the browsers' manifests name and the one next to
+    /// the daemon (for a host installed with `browser install --dir`, which no browser reads).
+    pub bridge_hosts: Vec<String>,
     /// `browser install`: copy the host binary here (default: the per-user data dir).
     pub host_dir: Option<String>,
     /// `daemon --browser-bridge`: websites the agent may use (and their subdomains).
@@ -404,6 +407,9 @@ OPTIONS:
   --upload-dirs /a,/b         daemon: folders browser_upload_file and file_picker_choose may hand files from (none by default: no files;
                               never the home folder or the root; keys and credentials are refused anywhere)
   --bridge <path>  daemon: bridge socket (default $DESKHAND_BRIDGE, else deskhand-bridge.sock beside the daemon socket)
+  --bridge-host <path>  daemon: also accept this deskhand-browser-host program on the bridge (repeatable). Without it only the host a
+                   browser manifest names (`browser install`) and the one next to the daemon may connect; a host installed with
+                   `browser install --dir` (which no browser reads) needs this
   --traces <dir>   eval: save every run's trace here
   --self-heal      act on the element the agent meant even if the UI moved since it read it (refuses when unsure).
                    On by default for `mcp` and `daemon`; `--no-self-heal` turns it off
@@ -466,6 +472,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut extension_ids: Vec<String> = vec![];
     let mut dir = None;
     let mut bridge = None;
+    let mut bridge_hosts: Vec<String> = vec![];
     let mut host_dir = None;
     let mut allow_sites = None;
     let mut deny_sites = vec![];
@@ -536,6 +543,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--for" => for_secs = Some(it.next().ok_or("--for needs a value")?.parse().map_err(|_| "--for needs a number of seconds")?),
             "--browser-bridge" => browser_bridge = true,
             "--bridge" => bridge = Some(it.next().ok_or("--bridge needs a value")?.clone()),
+            "--bridge-host" => bridge_hosts.push(it.next().ok_or("--bridge-host needs a value")?.clone()),
             "--browser" => browser = Some(it.next().ok_or("--browser needs a value")?.clone()),
             "--extension-id" => extension_ids.push(it.next().ok_or("--extension-id needs a value")?.clone()),
             "--self-heal" => self_heal = true,
@@ -912,6 +920,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if !upload_dirs.is_empty() && !browser_bridge {
         return Err("--upload-dirs only applies with `daemon --browser-bridge`".into());
     }
+    if !bridge_hosts.is_empty() && !browser_bridge {
+        return Err("--bridge-host only applies with `daemon --browser-bridge`".into());
+    }
     if browser_bridge && command != Command::Daemon {
         return Err("--browser-bridge is a `daemon` option".into());
     }
@@ -921,7 +932,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, schedule_dir, trigger_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, upload_dirs, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, no_indicator, clipboard, risky, budgets, foreground: foreground.unwrap_or_default(), full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, schedule_dir, trigger_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, bridge_hosts, host_dir, allow_sites, deny_sites, upload_dirs, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, no_indicator, clipboard, risky, budgets, foreground: foreground.unwrap_or_default(), full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty() || !cli.ask.is_empty() || cli.policy_file.is_some() || cli.approval_ttl_ms.is_some()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny/--ask/--policy-file to `deskhand daemon`".into());
     }
@@ -1452,6 +1463,9 @@ mod tests {
         assert_eq!(d.allow_sites, Some(vec!["example.com".to_string(), "docs.rs".to_string()]));
         assert_eq!(d.deny_sites, vec!["bank.example.com".to_string()]);
         assert!(p("daemon --browser-bridge --allow-all-sites").unwrap().allow_all_sites);
+        let d = p("daemon --browser-bridge --allow-all-sites --bridge-host /a/host --bridge-host /b/host").unwrap();
+        assert_eq!(d.bridge_hosts, vec!["/a/host", "/b/host"]);
+        assert!(p("daemon --bridge-host /a/host").is_err(), "it only means something with the bridge");
     }
 
     #[test]

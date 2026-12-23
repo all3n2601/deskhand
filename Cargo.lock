@@ -222,6 +222,7 @@ version = "0.0.1"
 dependencies = [
  "deskhand-core",
  "deskhand-rpc",
+ "getrandom",
  "serde",
  "serde_json",
  "winreg",
