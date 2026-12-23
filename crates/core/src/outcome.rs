@@ -28,11 +28,18 @@ pub struct Outcome {
     /// Taken by the engine, never sent anywhere (it can be a whole document).
     #[serde(skip)]
     pub undo: Option<crate::UndoRecord>,
+    /// Filled in by the engine: this change was kept in the session's undo history, so `undo` can put it back
+    /// (a change that altered nothing, is too large or is in a secret field is not kept). `run_steps` with `rollback`
+    /// counts on it, so it never undoes a change it did not make. Sent only when true; a trace leaves it out.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub undoable: bool,
 }
+
+fn is_false(b: &bool) -> bool { !*b }
 
 impl Outcome {
     pub fn new(summary: impl Into<String>, verified: bool) -> Self {
-        Self { summary: summary.into(), verified, before: None, after: None, elapsed_ms: 0, focus_stolen: false, healed_from: None, delivery: None, undo: None }
+        Self { summary: summary.into(), verified, before: None, after: None, elapsed_ms: 0, focus_stolen: false, healed_from: None, delivery: None, undo: None, undoable: false }
     }
 
     pub fn with_delivery(mut self, d: impl Into<String>) -> Self {

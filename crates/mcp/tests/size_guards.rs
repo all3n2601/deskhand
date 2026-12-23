@@ -87,7 +87,11 @@ const WAIT_FOR_SELECTOR_BYTES: usize = 1_064;
 /// R7.9: optional `role` and `title` on `press` and `perform` (same pattern as `append_text` and `set_value`), so
 /// draft recipes never record ephemeral element ids: measured 301 bytes, bound raised by 301.
 const ROLE_TARGET_BYTES: usize = 301;
-const TOOL_LIST_BYTES_MAX: usize = 33_600 + BROWSER_FILL_ENTRIES_BYTES + WINDOW_TOOLS_BYTES + OCR_TOOL_BYTES + ZOOM_QUIT_TOOLS_BYTES + BROWSER_READ_TOOL_BYTES + BROWSER_FORM_TOOL_BYTES + SELECT_OPTIONS_BYTES + TYPE_TEXT_BROWSER_BYTES + BROWSER_RELEASE_TAB_BYTES + BROWSER_ELEMENT_AT_BYTES + BROWSER_DEBUGGER_TOOLS_BYTES + BROWSER_UPLOAD_TOOL_BYTES + BROWSER_FRAMES_TOOL_BYTES + BROWSER_CREDENTIALS_TOOL_BYTES + OPEN_RESOURCE_TOOL_BYTES + DESKTOP_TOOLS_BYTES + MEDIA_TOOLS_BYTES + FOLDED_TOOLS_BYTES + CUSTOM_SELECT_BYTES + BROWSER_REAL_KEYS_BYTES + WAIT_FOR_SELECTOR_BYTES + ROLE_TARGET_BYTES;
+/// R3.4: `run_steps`' optional `rollback` (one boolean with a 40-word description) and the clause in its description that says
+/// earlier steps are not undone unless it is true: measured 269 bytes (54,124 before, 54,393 after), bound raised by exactly that.
+/// The rest (how the answer lists what was put back and what was not, what is never put back) is in `docs/tools.md`.
+const RUN_STEPS_ROLLBACK_BYTES: usize = 269;
+const TOOL_LIST_BYTES_MAX: usize = 33_600 + BROWSER_FILL_ENTRIES_BYTES + WINDOW_TOOLS_BYTES + OCR_TOOL_BYTES + ZOOM_QUIT_TOOLS_BYTES + BROWSER_READ_TOOL_BYTES + BROWSER_FORM_TOOL_BYTES + SELECT_OPTIONS_BYTES + TYPE_TEXT_BROWSER_BYTES + BROWSER_RELEASE_TAB_BYTES + BROWSER_ELEMENT_AT_BYTES + BROWSER_DEBUGGER_TOOLS_BYTES + BROWSER_UPLOAD_TOOL_BYTES + BROWSER_FRAMES_TOOL_BYTES + BROWSER_CREDENTIALS_TOOL_BYTES + OPEN_RESOURCE_TOOL_BYTES + DESKTOP_TOOLS_BYTES + MEDIA_TOOLS_BYTES + FOLDED_TOOLS_BYTES + CUSTOM_SELECT_BYTES + BROWSER_REAL_KEYS_BYTES + WAIT_FOR_SELECTOR_BYTES + ROLE_TARGET_BYTES + RUN_STEPS_ROLLBACK_BYTES;
 /// Measured: the read below is 1,710 bytes in 55 lines (R2.9: short `eN` names, no `AX`, one space of indent and
 /// closed menus folded into their menu bar item; it was 2,245 bytes in 57 lines). The Finder-shaped read in
 /// `finder_read.rs` is the guard that compares with Munim's.
