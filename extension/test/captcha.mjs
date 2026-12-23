@@ -61,12 +61,25 @@ const wsUrl = await new Promise((res, rej) => {
 const ws = new WebSocket(wsUrl);
 await new Promise((r) => (ws.onopen = r));
 let n = 0; const waiting = new Map();
-ws.onmessage = (m) => { const d = JSON.parse(m.data); if (d.id && waiting.has(d.id)) { waiting.get(d.id)(d); waiting.delete(d.id); } };
+// every CDP event seen so far, and whoever is waiting for one: a wait looks back as well as forward, so an event that
+// arrives before the wait starts is not missed
+const events = []; const watchers = new Set();
+ws.onmessage = (m) => {
+  const d = JSON.parse(m.data);
+  if (d.id && waiting.has(d.id)) { waiting.get(d.id)(d); waiting.delete(d.id); }
+  else if (d.method) { events.push(d); for (const w of [...watchers]) w(); }
+};
+const seen = (pred, what, ms = 20000) => new Promise((res, rej) => {
+  const check = () => { if (events.some(pred)) { clearTimeout(t); watchers.delete(check); res(); } };
+  const t = setTimeout(() => { watchers.delete(check); rej(new Error(`timed out waiting for ${what}`)); }, ms);
+  watchers.add(check); check();
+});
 const cdp = (method, params = {}, sessionId) => new Promise((res) => { const id = ++n; waiting.set(id, res); ws.send(JSON.stringify({ id, method, params, sessionId })); });
 
 const { result: { targetId } } = await cdp("Target.createTarget", { url: "about:blank" });
 const { result: { sessionId } } = await cdp("Target.attachToTarget", { targetId, flatten: true });
 await cdp("Page.enable", {}, sessionId);
+await cdp("Page.setLifecycleEventsEnabled", { enabled: true }, sessionId);
 await cdp("Runtime.enable", {}, sessionId);
 
 const evaluate = async (expression) => {
@@ -75,9 +88,14 @@ const evaluate = async (expression) => {
   return r.result.result.value;
 };
 
+// Ready means this navigation's `load` has fired for the page's main frame. That event waits for every iframe in the
+// page to commit and finish loading, so a cross-origin frame (or the error page that replaces one the fixture's CSP
+// blocks) is no longer the initial about:blank by then. A fixed sleep was not a readiness signal: on a slow runner the
+// frame was still about:blank and `frames` reported it as an enterable same-origin frame.
 async function openFixture(file) {
-  await cdp("Page.navigate", { url: `${baseUrl}/${file}` }, sessionId);
-  await new Promise((r) => setTimeout(r, 250));
+  const nav = (await cdp("Page.navigate", { url: `${baseUrl}/${file}` }, sessionId)).result;
+  if (nav.errorText || !nav.loaderId) throw new Error(`could not open ${file}: ${nav.errorText ?? "no navigation"}`);
+  await seen((e) => e.method === "Page.lifecycleEvent" && e.params.name === "load" && e.params.frameId === nav.frameId && e.params.loaderId === nav.loaderId, `the load of ${file}`);
   await evaluate(contentJs);
 }
 
@@ -194,8 +212,9 @@ frm = (await run({ cmd: "form" })).ok;
 check("script-only recaptcha v3 without form reports loaded without at_submit", frm.challenges.length === 1 && frm.challenges[0].kind === "recaptcha_v3" && frm.challenges[0].visibility === "loaded" && !frm.challenges[0].at_submit && frm.challenges[0].id === undefined, JSON.stringify(frm.challenges));
 
 // 12. Bare [data-sitekey] -> medium confidence, and entered same-origin frame with challenge
-await evaluate(`document.head.querySelectorAll('script').forEach(s => s.remove()); document.body.innerHTML = '<div data-sitekey="abc123"></div><iframe title="Inner" srcdoc="&lt;div class=&quot;h-captcha&quot; data-sitekey=&quot;xyz&quot;&gt;&lt;/div&gt;"></iframe>'; true`);
-await new Promise((r) => setTimeout(r, 200));
+// the srcdoc frame's own load event says its document is in; the listener is added in the same task that inserts it,
+// so the event cannot come first
+await evaluate(`(async () => { document.head.querySelectorAll('script').forEach(s => s.remove()); document.body.innerHTML = '<div data-sitekey="abc123"></div><iframe title="Inner" srcdoc="&lt;div class=&quot;h-captcha&quot; data-sitekey=&quot;xyz&quot;&gt;&lt;/div&gt;"></iframe>'; const f = document.querySelector('iframe'); await new Promise((r) => f.addEventListener('load', r, { once: true })); return true; })()`);
 frm = (await run({ cmd: "form" })).ok;
 frs = (await run({ cmd: "frames" })).ok;
 check("bare data-sitekey detected with medium confidence", frm.challenges.some((c) => c.kind === "recaptcha" && c.confidence === "medium"), JSON.stringify(frm.challenges));

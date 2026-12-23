@@ -542,8 +542,14 @@ impl BrowserBridge {
     /// backend's view of the person's own window.
     pub fn recently_detached(&self, name: &str) -> bool {
         let now = self.clock.monotonic_ms();
-        lock(&self.shared.gone).get(name).is_some_and(|g| now.saturating_sub(g.detached) < RECONNECT_GRACE_MS)
-            && lock(&self.shared.browsers).get(name).is_none_or(|c| !c.alive())
+        // A connection is marked dead before it is taken out of the map and noted in `gone`. In that gap the
+        // browser is neither attached nor remembered, so a call found nothing and fell through to the desktop
+        // (`not_found`, and the person's own window). A dead connection still in the map is detached already.
+        let closing = lock(&self.shared.browsers).get(name).is_some_and(|c| !c.alive());
+        if closing { return true; }
+        // one lock at a time: the close path takes `browsers` and then `gone`
+        let noted = lock(&self.shared.gone).get(name).is_some_and(|g| now.saturating_sub(g.detached) < RECONNECT_GRACE_MS);
+        noted && lock(&self.shared.browsers).get(name).is_none_or(|c| !c.alive())
     }
 
     pub fn names(&self) -> Vec<String> {
