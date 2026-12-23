@@ -59,12 +59,35 @@ The lease code does not use the user-active detection, and this change does not 
 - New methods `lease.list` (session or bare connection), `lease.take_back` and `lease.give_back` (bare connection only; refused and logged on a connection that has or had a session).
 - A peer that knows none of this sees nothing change: a call without `window` is the old call.
 
+## MCP (`deskhand mcp --daemon`)
+
+No new tool. `manage_window` takes two more ops, and `list_windows` says who holds what:
+
+- `manage_window {app, id, op: "lease"}` takes the window for this MCP session (`lease.acquire` with `window`); `op: "release"` lets it go. `id` is the one `list_windows` gave. The answer names the window as the daemon resolved it and says what the lease covers: only that window, not the app's own actions (a menu, `undo`, quit, keys with no window of the holder's focused), and that it lapses 30 s after the holder's last action in the app and ends when the bridge disconnects. `dry_run` says what it would do. A lease is not a `run_steps` step (refused as `invalid_input` before anything runs).
+- `list_windows` adds, only when someone holds a lease on the app, a block `leases (only the holder may act there):` with one line per lease: `[id] "title": you, N s left unless you act`, `session <id>` for another session, or `the person (taken back)`. With no lease the answer is byte for byte what it was.
+- In-process (`deskhand mcp` without `--daemon`) there is one agent and no sessions: `lease` and `release` answer `unsupported` and say the leases are the daemon's.
+- Refusals keep their codes and say what to do: `no_lease` (the action falls outside this session's leases: lease the window again, or release the window leases to act on the whole app), `locked` (another session holds the app or a window of it: wait, or take a window nobody holds). When the refusal's detail says the holder is the person (`TAKEN_BACK`, "the person (taken back)"), the hint is different: do not retry, do not reach it another way, tell the person and wait.
+- Holding windows, the bridge never takes the app's lease by itself (the `Client` rule from the wire change): an action outside its windows is refused rather than widened. With no window held it takes the app's lease on the first action, as before.
+
+Why `manage_window` and not a tool of its own: a new tool would repeat `app`, `id`, a title, annotations and a description in every session's tool list; two enum values and one sentence cost 97 bytes (`size_guards.rs`, `WINDOW_LEASE_BYTES`). The bridge learns its own session id from `session.open` (`Client::session_id`) to tell its leases from others' (every bridge's session is named `mcp`).
+
+### Window ids are `read_tree` ids
+
+A window lease judges an element by whether its id lies under the leased window's id, so the listing's ids must be the tree's. The conformance scenario `window_ids_match_the_tree` checks it on the four rigs, before and after a dialog opens:
+
+- **fake**: it listed its windows by a count of its own (and as "Untitled" whatever the tree said); it now takes its windows from the tree's `AXWindow` nodes, lists each under its node's id, and a close takes the node away and renumbers.
+- **Linux X11**: windows come from the window manager, ordered by X window id, so their positions were not the tree's. Each is now matched to the app's top-level accessible by title (one X window and one accessible with that title); one that cannot be matched is listed as `xN`, an id no element id lies under, so a lease on it covers no element (safe) and `manage_window` still reaches it. The rig's dialog is now an X window of its own listed before the main window, which the old ids got wrong.
+- **Windows**: the window list and the tree's top level are the same UI Automation list, so the ids agree by construction.
+- **Wayland**: no window list (`unsupported`), so no window lease.
+- **macOS**: ids are positions among the app root's `AXChildren`, which is what `read_tree` numbers; not in the suite (it touches no real app). See the manual check in `docs/manual-tests.md`.
+
 ## Not done, on purpose
 
-- **MCP.** The MCP bridge has no lease tool: its client takes the app lease by itself on the first action. Nothing is added to the tool list (`tools.native.json`, `docs/tools.md` and `size_guards.rs` are untouched). The Rust `Client` gets `lease_window` and `release_window` so a program, a plugin or a later MCP change can use window leases; two MCP agents still share an app by app lease today.
 - **Lanes.** An app still takes one action at a time (`Lanes`): two sessions on two windows of one app are not in the platform together. Parallel platform calls per window would be the next step after the hub-lock split (R5.5).
 - A browser's windows are not tracked: a tab operation needs the app lease.
 
 ## Tests (fake platform only)
 
 `crates/core/src/window_lease_tests.rs`: two sessions on two windows in parallel; the conflicts and the holder named in the error; app lease covering windows; person take-back, the hold, and give-back; lease expiry and renewal by activity; a window closed mid-lease (lease dropped, the next window in its position not inherited); two same-title windows; keys going to the focused window; protocol round trips in `crates/rpc`. Mutation checks are listed in the PR.
+
+MCP (R7.6, this change): `crates/mcp/tests/window_leases.rs` runs two MCP bridges (`Client` sessions named `mcp`) against a real daemon socket over the fake platform, scripted with `tools/call`: each leases a window with `manage_window` and appends to its own window from its own thread at the same time; each is refused (`no_lease`, holder named, nothing written) in the other's window, for an element action, a `set_value` and a window `move`; the other's window cannot be leased (`locked`); an app-level `undo` by a window holder is refused; a third bridge with no lease is `locked` out of the app; `list_windows` shows who holds what from each side; the person's take-back gives `no_lease` / `locked` with the do-not-retry hint while the other agent goes on, and after `give_back` the window is leased again; a bridge that disconnects frees its window; the audit log has every lease, release and refusal under its session, no window titles, and an intact hash chain. In-process: `lease` is `unsupported`, a lease is not a `run_steps` step, `dry_run` changes nothing. Id agreement: `window_ids_match_the_tree` (conformance, four rigs), `the_fake_lists_each_window_under_its_id_in_the_tree` (core), `a_listed_window_has_the_id_its_frame_has_in_the_tree_and_one_with_no_frame_cannot_cover_an_element` (Linux X11 model). Nothing here has run against a real app.

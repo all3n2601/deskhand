@@ -3,8 +3,8 @@
 //! ordinary `Action` (lease, audit log, user stop, budgets, taint guard, risky gate for a close), and
 //! `list_windows` is a read (`Capability::Windows`) whose titles count as text read from the app.
 use crate::backend::Backend;
-use crate::tools::{args, dry_run, explain, fail, run_action_plain, ToolResult};
-use deskhand_core::{window, Action, CapResult, Capability, ErrorCode, WindowArgs, WindowOp};
+use crate::tools::{args, dry_run, explain, explain_with, fail, run_action_plain, ToolResult};
+use deskhand_core::{quote_title, shown, token, window, Action, CapResult, Capability, ErrorCode, LeaseView, WindowArgs, WindowOp, PERSON, TAKEN_BACK};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -18,18 +18,18 @@ pub(crate) fn list() -> Value {
         {
             "name": "list_windows",
             "title": "List an app's windows",
-            "description": "List the app's windows: id, title, position and size in points, and main, focused, minimized, fullscreen, off-screen. Ids are positions, so list again after a window opens or closes. macOS (this Space only), Windows, Linux X11.",
+            "description": "List the app's windows: id, title, position and size in points, and main, focused, minimized, fullscreen, off-screen, and who leases it. Ids are positions, so list again after a window opens or closes. macOS (this Space only), Windows, Linux X11.",
             "inputSchema": {"type": "object", "properties": {"app": app}, "required": ["app"]},
             "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false}
         },
         {
             "name": "manage_window",
             "title": "Move, resize, close or raise a window",
-            "description": "Change one window by `id` from list_windows, (no keys), then read it back. raise does not activate the app (Windows and X11: the app must be in front). move needs x and y, resize w and h (50 to 20000). close presses its close button: it can lose unsaved work and deskhand does not check. Waits while the person uses the keyboard or mouse. macOS, Windows (no fullscreen), Linux X11.",
+            "description": "Change one window by `id` from list_windows (no keys), then read it back. raise does not activate the app (Windows and X11: the app must be in front). move needs x and y, resize w and h (50 to 20000). close presses its close button: it can lose unsaved work and deskhand does not check. lease/release: hold it for this session alone (daemon only). Waits while the person uses the keyboard or mouse. macOS, Windows (no fullscreen), Linux X11.",
             "inputSchema": {"type": "object", "properties": {
                 "app": app,
                 "id": {"type": "string", "description": "Window id from list_windows"},
-                "op": {"type": "string", "enum": window::OPS},
+                "op": {"type": "string", "enum": ops()},
                 "x": num("move: left edge"), "y": num("move: top edge"), "w": num("resize: width"), "h": num("resize: height"),
                 "dry_run": {"type": "boolean"}
             }, "required": ["app", "id", "op"]},
@@ -37,6 +37,10 @@ pub(crate) fn list() -> Value {
         }
     ])
 }
+
+/// The window operations, and the two that are not the window's but this session's hold on it (R7.6).
+fn ops() -> Vec<&'static str> { window::OPS.iter().copied().chain(LEASE_OPS).collect() }
+const LEASE_OPS: [&str; 2] = ["lease", "release"];
 
 #[derive(Deserialize)]
 struct ListArgs { app: String }
@@ -54,7 +58,46 @@ impl ManageArgs {
 /// Whether a `run_steps` step for `manage_window` is well formed (so a bad one stops the batch before anything runs).
 pub(crate) fn check_step(a: &Value) -> Result<(), String> {
     let m: ManageArgs = serde_json::from_value(a.clone()).map_err(|e| e.to_string())?;
+    if LEASE_OPS.contains(&m.op.as_str()) { return Err(format!("`{}` is not a step: call manage_window with it on its own", m.op)); }
     m.op().map(|_| ())
+}
+
+/// R7.6: who leases what in `app`, as lines after the window list. Nothing when nobody does (the listing is then what it always was).
+fn lease_lines(own: Option<&str>, leases: &[LeaseView]) -> String {
+    if leases.is_empty() { return String::new(); }
+    let mut out = String::from("leases (only the holder may act there):\n");
+    for l in leases {
+        let who = if Some(l.holder.as_str()) == own { format!("you, {} s left unless you act", l.expires_in_ms.div_ceil(1000)) }
+            else if l.holder == PERSON { TAKEN_BACK.to_string() }
+            else { format!("session {}", token(&l.holder)) };
+        match &l.window {
+            Some(w) => out.push_str(&format!("[{}] {}: {who}\n", token(&w.id), quote_title(&w.title))),
+            None => out.push_str(&format!("the whole app: {who}\n")),
+        }
+    }
+    out
+}
+
+/// `manage_window` `lease` and `release` (R7.6): the daemon's window lease for this session.
+fn lease<B: Backend>(b: &mut B, a: &ManageArgs) -> ToolResult {
+    let take = a.op == "lease";
+    if a.id.is_empty() { return ToolResult::err("error: invalid_input: `id` is empty: use an id from list_windows".into()); }
+    if a.dry_run == Some(true) { return ToolResult::ok(format!("dry run: would {} window [{}] of {}; nothing was changed", a.op, token(&a.id), shown(&a.app))); }
+    match b.window_lease(&a.app, &a.id, take) {
+        None => ToolResult::err("error: unsupported: window leases are the daemon's (`deskhand mcp --daemon`); in-process this server is the only agent and acts without one".into()),
+        Some(Ok(Some(w))) => ToolResult::ok(format!(
+            "leased window [{}] {} of {}: only this session may act in it now. Other windows, and what is the app's (a menu, quit, keys with no window of yours focused), are refused while you hold it; release it to act on the whole app. It lapses 30 s after your last action in the app and ends when you disconnect\n",
+            token(&w.id), quote_title(&w.title), shown(&a.app))),
+        Some(Ok(None)) if take => ToolResult::ok(format!("leased window [{}] of {}\n", token(&a.id), shown(&a.app))),
+        Some(Ok(None)) => ToolResult::ok(format!("released window [{}] of {}\n", token(&a.id), shown(&a.app))),
+        Some(Err(c)) => {
+            let detail = b.error_detail();
+            ToolResult::err(match c {
+                ErrorCode::NotFound => format!("{}{}", explain_window(c, Some(&a.app)), detail.map(|d| format!(". Detail: {d}")).unwrap_or_default()),
+                _ => explain_with(c, Some(&a.app), detail),
+            })
+        }
+    }
 }
 
 /// A window refusal in words that say what to do next.
@@ -73,13 +116,18 @@ pub(crate) fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Opti
         "list_windows" => {
             let a: ListArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
             match b.capability(&Capability::Windows { app: a.app.clone() }) {
-                Ok(CapResult::Windows { windows }) => ToolResult::ok(window::render(&a.app, &windows)),
+                Ok(CapResult::Windows { windows }) => {
+                    let mut text = window::render(&a.app, &windows);
+                    if let Some((own, leases)) = b.lease_views(&a.app) { text.push_str(&lease_lines(own.as_deref(), &leases)); }
+                    ToolResult::ok(text)
+                }
                 Ok(_) => ToolResult::err("error: unsupported: unexpected answer".into()),
                 Err(c) => fail(b, c, Some(&a.app)),
             }
         }
         "manage_window" => {
             let a: ManageArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
+            if LEASE_OPS.contains(&a.op.as_str()) { return Some(lease(b, &a)); }
             if arguments.get("expect").is_some() {
                 return Some(ToolResult::err("error: invalid_input: `expect` cannot be used with `manage_window`: the window is read back for you; use list_windows to look again".into()));
             }

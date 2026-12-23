@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 
 /// The owner a person's take-back is recorded under. A session id is `<hex>-<n>`, so it can never equal this.
 pub const PERSON: &str = "person";
+/// How a refusal names the person as the holder, in its detail. A client may look for it to tell "the person took this back"
+/// (do not retry, do not work around it) from another agent holding it (wait, or take something else).
+pub const TAKEN_BACK: &str = "the person (taken back)";
 /// How long a take-back holds when the person gives no time, and the longest it may hold.
 pub const DEFAULT_HOLD_MS: u64 = 300_000;
 pub const MAX_HOLD_MS: u64 = 3_600_000;
@@ -169,7 +172,7 @@ pub(super) fn reconcile(leases: &mut Vec<WindowLease>, fresh: &[WindowInfo]) -> 
 }
 
 fn holder_text(owner: &str, name: Option<&str>) -> String {
-    if owner == PERSON { "the person (taken back)".to_string() } else { match name { Some(n) => format!("session {owner} ({n})"), None => format!("session {owner}") } }
+    if owner == PERSON { TAKEN_BACK.to_string() } else { match name { Some(n) => format!("session {owner} ({n})"), None => format!("session {owner}") } }
 }
 
 fn window_plain(id: &str) -> String { format!("window [{}]", crate::token(id)) }

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod window_leases; // R7.6: leases on one window of an app, and the person taking one back
-pub use window_leases::{element_in_window, target_of, Granted, LeaseView, LeasedWindow, Target, DEFAULT_HOLD_MS, MAX_HOLD_MS, PERSON};
+pub use window_leases::{element_in_window, target_of, Granted, LeaseView, LeasedWindow, Target, DEFAULT_HOLD_MS, MAX_HOLD_MS, PERSON, TAKEN_BACK};
 
 pub const DEFAULT_LEASE_MS: u64 = 30_000;
 pub const MIN_LEASE_MS: u64 = 1_000;

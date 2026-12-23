@@ -78,6 +78,8 @@ pub struct Client {
     last_approval: Option<ApprovalNotice>,
     /// The approval id to send with the next `act` or `capability` (and only that one).
     approval_id: Option<String>,
+    /// The id the daemon gave this client's session (`session.open`), so a lease listing can say which leases are this client's.
+    session: Option<String>,
 }
 
 #[derive(Clone)]
@@ -146,10 +148,13 @@ impl Client {
                 }
             }
         });
-        let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new(), held_windows: Default::default(), target: None, broken: false, reconnected: false, refs: Default::default(), read_since_reconnect: HashSet::new(), last_detail: None, last_approval: None, approval_id: None };
+        let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new(), held_windows: Default::default(), target: None, broken: false, reconnected: false, refs: Default::default(), read_since_reconnect: HashSet::new(), last_detail: None, last_approval: None, approval_id: None, session: None };
         c.call("hello", json!({"protocol_version": PROTOCOL_VERSION}))?;
         // the client's own pid goes with the session so a quit never takes the app that runs this process (zoom and quit_app)
-        if session { c.call("session.open", json!({"name": name, "allow": allow, "deny": deny, "pid": std::process::id()}))?; }
+        if session {
+            let v = c.call("session.open", json!({"name": name, "allow": allow, "deny": deny, "pid": std::process::id()}))?;
+            c.session = v["session"].as_str().map(String::from);
+        }
         Ok(c)
     }
 
@@ -179,6 +184,9 @@ impl Client {
         if let Some(ws) = self.held_windows.get_mut(app) { ws.remove(window); if ws.is_empty() { self.held_windows.remove(app); } }
         self.call("lease.release", json!({"app": app, "window": window})).map(|_| ())
     }
+
+    /// The id of this client's session on the daemon (what `LeaseView::holder` says for its leases); `None` on a bare connection.
+    pub fn session_id(&self) -> Option<&str> { self.session.as_deref() }
 
     /// Every lease (of `app`, or of all apps) and who holds it. Any connection may ask.
     pub fn leases(&mut self, app: Option<&str>) -> Result<Vec<deskhand_core::LeaseView>, ErrorCode> {
@@ -232,6 +240,7 @@ impl Client {
         std::mem::swap(&mut self.responses, &mut fresh.responses);
         std::mem::swap(&mut self.events, &mut fresh.events);
         self.next_id = fresh.next_id;
+        std::mem::swap(&mut self.session, &mut fresh.session);
         self.held.clear();
         self.held_windows.clear();
         self.broken = false;

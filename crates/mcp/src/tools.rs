@@ -448,8 +448,8 @@ pub(crate) fn explain(code: ErrorCode, app: Option<&str>) -> String {
         ErrorCode::PermissionDenied => "the OS has not granted Accessibility to deskhand; the user must enable it in System Settings > Privacy & Security > Accessibility (run `doctor` to check)".to_string(),
         ErrorCode::NotFound => format!("no matching app or element{}; check the app name and re-read the tree for current ids", app.map(|a| format!(" ({})", shown(a))).unwrap_or_default()),
         ErrorCode::VerifyFailed => "the change was attempted but the read-back did not match; re-read the tree to see the real state before retrying".to_string(),
-        ErrorCode::Locked => "another agent holds this app right now; wait and retry later".to_string(),
-        ErrorCode::NoLease => "the lease on this app lapsed; retry".to_string(),
+        ErrorCode::Locked => "another agent holds this app, or a window of it, right now (the detail says who); wait and retry later, or work in a window nobody holds (list_windows shows the leases, manage_window `lease` takes one)".to_string(),
+        ErrorCode::NoLease => "this session's lease does not cover this: it lapsed, or a window lease covers only its own window (the detail says who holds what this needed). Nothing was done. list_windows shows the leases; take the window again with manage_window `lease`, or release your window leases to act on the whole app".to_string(),
         ErrorCode::Unsupported => "this element does not support that action".to_string(),
         ErrorCode::InvalidInput => "the arguments were not valid".to_string(),
         ErrorCode::Unavailable => "the deskhand daemon or backend could not be reached".to_string(),
@@ -473,9 +473,16 @@ pub(crate) fn explain(code: ErrorCode, app: Option<&str>) -> String {
     format!("error: {code}: {hint}")
 }
 
+/// What a refusal says when the person has taken a window or the app back (R7.6).
+pub(crate) const TAKEN_BACK_HINT: &str = "the person has taken this back to use it themselves. Nothing was done. Do not retry and do not reach it another way (another tool, the app's lease): tell the person what you were doing and wait until they say it is yours again (their hold also lapses on its own). Windows you still hold are still yours";
+
 /// `explain`, plus what the engine can add about this refusal (which rule matched, when to retry).
 pub(crate) fn explain_with(code: ErrorCode, app: Option<&str>, detail: Option<String>) -> String {
-    let base = explain(code, app);
+    let base = match (code, &detail) {
+        // R7.6: the person took this window (or the app) back: not a wait-and-retry like another agent's lease
+        (ErrorCode::NoLease | ErrorCode::Locked, Some(d)) if d.contains(deskhand_core::TAKEN_BACK) => format!("error: {code}: {TAKEN_BACK_HINT}"),
+        _ => explain(code, app),
+    };
     match detail {
         Some(d) => format!("{base}. Detail: {d}"),
         None => base,
@@ -803,6 +810,8 @@ fn run_action<B: Backend>(b: &mut B, app: &str, action: Action, after: &After) -
             // (call activate_app and retry) would send the model round the same loop
             let why = if c == ErrorCode::ForegroundRequired && d.as_deref().is_some_and(deskhand_core::ForegroundRule::is_bring_forward_detail) {
                 format!("error: {c}: {BROUGHT_FORWARD_HINT}")
+            } else if matches!(c, ErrorCode::NoLease | ErrorCode::Locked) && d.as_deref().is_some_and(|d| d.contains(deskhand_core::TAKEN_BACK)) {
+                format!("error: {c}: {TAKEN_BACK_HINT}") // R7.6: the person's, not another agent's
             } else { (after.why)(c, Some(app)) };
             ToolResult::err(match d { Some(d) => format!("{why}. Detail: {d}"), None => why })
         }
