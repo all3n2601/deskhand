@@ -15,7 +15,9 @@ pub type El = (String, String);
 const MAX_NODES: usize = 2000;
 /// The most items a `Cache.GetItems` answer may hold before it is refused and the per-node path is used.
 pub(crate) const MAX_CACHE_ITEMS: usize = 20_000;
-const MAX_DEPTH: usize = 12;
+/// Chromium (Electron, Chrome) wraps a page in about ten nameless panels before its first control, so a table row
+/// lands at depth 12 and its cells would be cut; the node budget, not this, is what bounds the cost of a wide tree.
+const MAX_DEPTH: usize = 24;
 
 /// A change the accessibility bus reported, before we turn it into an `Event`.
 /// `kind` is AT-SPI's own spelling, e.g. `object:text-changed:insert`, `window:create`.
@@ -314,7 +316,7 @@ impl<B: A11y> AtspiPlatform<B> {
         // while the rows inside it are in view: a viewport is only a frame around them, so it is looked through.
         let see_through = role_name == "viewport" && !visible(&role_name, &states);
         if !see_through && !visible(&role_name, &states) {
-            return Read::NotShowing;
+            return Read::NotShowing { row: is_row(&role_name) };
         }
         let bounds = match cached {
             _ if see_through => None,
@@ -399,8 +401,8 @@ impl<B: A11y> AtspiPlatform<B> {
                     // switch the state off for it instead of leaving it showing at a position outside the viewport),
                     // so in the compact view it is counted like one at such a position. Elsewhere not showing means
                     // closed or hidden, and is left out silently as before.
-                    Read::NotShowing if clip.is_some() && is_rows_container(&role_name) => node.collapsed += 1,
-                    Read::NotShowing => {}
+                    Read::NotShowing { row } if clip.is_some() && (row || is_rows_container(&role_name)) => node.collapsed += 1,
+                    Read::NotShowing { .. } => {}
                 }
             }
         }
@@ -479,7 +481,11 @@ struct Scope {
 enum Read {
     Node(Node),
     /// Not on screen at all (closed menus, hidden panes): out of the agent's view, not counted.
-    NotShowing,
+    NotShowing {
+        /// It is a row or a cell: not showing means scrolled out of view, whatever holds it (Chromium puts a row group between
+        /// a table and its rows).
+        row: bool,
+    },
     /// Showing, but outside the window or scrolled out of its scroll area, in the compact view: counted.
     ScrolledOut,
 }
@@ -490,6 +496,11 @@ enum Read {
 /// Roles whose children are rows or cells that a toolkit shows only while they are in view.
 fn is_rows_container(role_name: &str) -> bool {
     matches!(role_name, "list" | "list box" | "table" | "tree table" | "tree")
+}
+
+/// Roles that are one row or cell of something long.
+fn is_row(role_name: &str) -> bool {
+    matches!(role_name, "list item" | "table row" | "table cell" | "tree item")
 }
 
 /// Text that is nothing but mask characters. GTK4 and Qt do not give a password field its own role in every path
@@ -1817,6 +1828,44 @@ mod tests {
         assert_eq!(depth, MAX_DEPTH + 1 - 1, "stopped at the depth limit");
         assert_eq!(n.collapsed, 1, "and the last node says something is below it, so the cut is not silent");
         assert_eq!(t.collapsed, 0, "nodes that were fully read say nothing");
+    }
+
+    /// Electron (seen in CI): window -> ten panels -> document -> table -> row -> cells put the cells at depth 15.
+    #[test]
+    fn the_cells_of_a_table_under_chromiums_wrapper_panels_are_read() {
+        let mut items = vec![Item { name: "Web".into(), role: "application".into(), children: vec![1], ..Default::default() }];
+        items.push(item("fixture", "frame", &[2]));
+        for i in 2..=11 { items.push(item("", "panel", &[i + 1])); } // ten wrappers: items 2..=11
+        items.push(item("page", "document web", &[13]));
+        items.push(item("Table", "table", &[14]));
+        items.push(item("", "table row", &[15, 16]));
+        items.push(item("Row 0", "table cell", &[]));
+        items.push(item("Value 0", "table cell", &[]));
+        let t = AtspiPlatform::new(Mock::new(items, vec![0])).tree("Web").unwrap();
+        assert!(t.find("AXGroup", Some("Value 0")).is_some(), "{}", t.render());
+        assert_eq!(t.render().matches("hidden").count(), 0, "{}", t.render());
+    }
+
+    /// Chromium puts an unnamed `panel` between a table and its rows; a row there that is not showing is still a row out of view.
+    #[test]
+    fn rows_under_a_row_group_that_are_not_showing_are_counted_too() {
+        let hidden = |name: &str| Item { states: bits(&[STATE_ACTIVE]), ..item(name, "table row", &[]) };
+        let items = vec![
+            Item { name: "Web".into(), role: "application".into(), children: vec![1], ..Default::default() },
+            item("fixture", "frame", &[2]),
+            item("Table", "table", &[3]),
+            item("", "panel", &[4, 5, 6, 7]),
+            item("r0", "table row", &[]),
+            item("r1", "table row", &[]),
+            hidden("r2"),
+            hidden("r3"),
+        ];
+        let p = AtspiPlatform::new(Mock::new(items, vec![0]));
+        let t = p.tree_view("Web", false).unwrap();
+        assert_eq!(t.find("AXGroup", None).map(|_| ()), Some(()));
+        let group = t.find("AXTable", Some("Table")).unwrap().children.first().unwrap();
+        assert_eq!((group.children.len(), group.collapsed), (2, 2), "{}", t.render());
+        assert_eq!(p.tree("Web").unwrap().render().matches("hidden").count(), 0, "the full view says nothing");
     }
 
     fn tree_with_n_elements(total: usize) -> Mock {

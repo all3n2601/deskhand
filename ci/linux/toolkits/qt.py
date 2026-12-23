@@ -1,17 +1,12 @@
 #!/usr/bin/env python3
-"""Qt fixture for the toolkit matrix: the same widgets and names as gtk3.py, with QListWidget for the
-list and QTableWidget for the table. `qt.py qt5` uses PyQt5, `qt.py qt6` PyQt6 (both from apt)."""
+"""Qt 6 fixture for the toolkit matrix: the same widgets and names as gtk3.py, with QListWidget for the
+list and QTableWidget for the table (PyQt6 from apt). Qt 5 was tried and does not register on the bus in CI."""
 import sys
 
-which = sys.argv[1] if len(sys.argv) > 1 else "qt6"
-if which == "qt5":
-    from PyQt5.QtWidgets import (QApplication, QDialog, QLabel, QLineEdit, QListWidget, QPushButton, QTableWidget,
-                                 QTableWidgetItem, QVBoxLayout, QWidget)
-    PASSWORD = QLineEdit.Password
-else:
-    from PyQt6.QtWidgets import (QApplication, QDialog, QLabel, QLineEdit, QListWidget, QPushButton, QTableWidget,
-                                 QTableWidgetItem, QVBoxLayout, QWidget)
-    PASSWORD = QLineEdit.EchoMode.Password
+from PyQt6.QtWidgets import (QApplication, QDialog, QLabel, QLineEdit, QListWidget, QPushButton, QTableWidget,
+                             QTableWidgetItem, QVBoxLayout, QWidget)
+
+PASSWORD = QLineEdit.EchoMode.Password
 
 LIST_ROWS = 300
 TABLE_ROWS = 200
@@ -78,4 +73,4 @@ opener.clicked.connect(open_dialog)
 for w in (name, pw, status, save, scroll, opener, items, table):
     lay.addWidget(w)
 win.show()
-sys.exit((getattr(app, "exec", None) or app.exec_)())
+sys.exit(app.exec())

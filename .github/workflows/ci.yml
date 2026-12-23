@@ -142,10 +142,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install the accessibility stack and the GTK3, GTK4, Qt5 and Qt6 runtimes
+      - name: Install the accessibility stack and the GTK3, GTK4 and Qt6 runtimes
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends at-spi2-core dbus-x11 xvfb x11-utils openbox python3-gi gir1.2-gtk-3.0 gir1.2-gtk-4.0 gir1.2-atspi-2.0 libatk-adaptor python3-pyqt5 python3-pyqt6 libxcb-cursor0 libxcb-xinerama0
+          sudo apt-get install -y --no-install-recommends at-spi2-core dbus-x11 xvfb x11-utils openbox python3-gi gir1.2-gtk-3.0 gir1.2-gtk-4.0 gir1.2-atspi-2.0 libatk-adaptor python3-pyqt6 libxcb-cursor0
       - run: cargo build -p deskhand-cli --locked
       - name: GTK3
         if: ${{ !cancelled() }}
@@ -153,9 +153,8 @@ jobs:
       - name: GTK4
         if: ${{ !cancelled() }}
         run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh gtk4
-      - name: Qt5 (PyQt5)
-        if: ${{ !cancelled() }}
-        run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh qt5
+      # Qt 5 (PyQt5 from apt) was tried and is not here: its accessibility bridge never registers with the registry in
+      # this session ("Not connected to D-Bus server"), so there is nothing to read; see docs/conformance.md.
       - name: Qt6 (PyQt6)
         if: ${{ !cancelled() }}
         run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh qt6
