@@ -45,9 +45,19 @@ pub struct StepWho<'a> {
 pub trait StepSink: Send {
     fn tree(&mut self, who: &StepWho, app: &str, result: Result<&Node, ErrorCode>);
     fn act(&mut self, who: &StepWho, app: &str, action: &Action, result: Result<&Outcome, ErrorCode>);
+    /// A `run_steps` batch begins (R3.4): until `batch_end`, the session's reads and actions belong to one segment. Default:
+    /// nothing, so each is recorded by itself as before.
+    fn batch_begin(&mut self, _who: &StepWho, _planned: usize, _rollback: bool) {}
+    /// The batch ended; write the segment. A session that closes first has its open batch written as incomplete.
+    fn batch_end(&mut self, _who: &StepWho, _summary: &crate::BatchSummary) {}
     /// The session is over; its file is complete.
     fn closed(&mut self, sid: &str);
 }
+
+/// What a lease is held on: the app, not one process of it. `TextEdit#101` and `TextEdit#202` are instances of `TextEdit`, and
+/// a lease on any of them, or on the bare name, is a lease on all, so a session that holds `TextEdit` cannot be bypassed by a
+/// second session naming one instance (and two sessions cannot split the instances of one app between them).
+fn lease_key(app: &str) -> &str { crate::split_instance(app).0 }
 
 /// The daemon's shared state: one engine, plus sessions, leases and the audit log.
 ///
@@ -74,6 +84,8 @@ pub struct Hub<P: Platform> {
     decider: Option<String>,
     /// A live recording, when asked for.
     recorder: Option<Box<dyn StepSink>>,
+    /// R3.4: the sessions that have a `run_steps` batch open, with its planned step count.
+    open_batches: HashMap<String, usize>,
     /// r5.5: the backend's handle for reading without this hub's lock, when it has one.
     live: Option<Arc<dyn LiveSource>>,
     /// F5: one app takes one action at a time (see `Lanes`).
@@ -230,7 +242,7 @@ impl<P: Platform> Hub<P> {
     pub fn new(engine: Engine<P>, clock: Box<dyn Clock>, audit: Box<dyn AuditSink>) -> Self {
         let boot_ms = clock.now_ms();
         let live = engine.platform.live_source();
-        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None, recorder: None, live, lanes: Lanes::new(), telemetry: crate::observability::Telemetry::new() }
+        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None, recorder: None, open_batches: HashMap::new(), live, lanes: Lanes::new(), telemetry: crate::observability::Telemetry::new() }
     }
 
     fn entry(&self, session: &str, event: &str, app: Option<&str>, detail: Option<String>, result: &str) -> NewEntry {
@@ -269,8 +281,8 @@ impl<P: Platform> Hub<P> {
 
     fn drop_if_expired(&mut self, app: &str) {
         let now = self.clock.now_ms();
-        if self.leases.get(app).is_some_and(|l| l.expires_ms <= now) {
-            if let Some(l) = self.leases.remove(app) { self.engine.platform.lease_ended(app, &l.owner); } // wave2/browser
+        if self.leases.get(lease_key(app)).is_some_and(|l| l.expires_ms <= now) {
+            if let Some(l) = self.leases.remove(lease_key(app)) { self.engine.platform.lease_ended(lease_key(app), &l.owner); } // wave2/browser
         }
     }
 
@@ -346,6 +358,7 @@ impl<P: Platform> Hub<P> {
     /// Idempotent. Releases every lease the session holds.
     pub fn close_session(&mut self, sid: &str) {
         let Some(s) = self.sessions.remove(sid) else { return };
+        self.open_batches.remove(sid);
         self.leases.retain(|_, l| l.owner != sid);
         self.release_browser_tabs(sid); // wave2/browser
         self.engine.forget_actor(sid);
@@ -375,13 +388,13 @@ impl<P: Platform> Hub<P> {
         self.check_session_policy(sid, app)?;
         let ttl = ttl_ms.unwrap_or(DEFAULT_LEASE_MS).clamp(MIN_LEASE_MS, MAX_LEASE_MS);
         self.drop_if_expired(app);
-        if let Some(l) = self.leases.get(app) {
+        if let Some(l) = self.leases.get(lease_key(app)) {
             if l.owner != sid {
                 return Err(ErrorCode::Locked);
             }
         }
         let expires_ms = self.clock.now_ms() + ttl;
-        self.leases.insert(app.to_string(), Lease { owner: sid.to_string(), expires_ms, ttl_ms: ttl });
+        self.leases.insert(lease_key(app).to_string(), Lease { owner: sid.to_string(), expires_ms, ttl_ms: ttl });
         Ok(ttl)
     }
 
@@ -394,8 +407,8 @@ impl<P: Platform> Hub<P> {
     fn release_inner(&mut self, sid: &str, app: &str) -> Result<(), ErrorCode> {
         self.session(sid)?;
         self.drop_if_expired(app);
-        match self.leases.get(app) {
-            Some(l) if l.owner == sid => { self.leases.remove(app); self.engine.platform.lease_ended(app, sid); Ok(()) } // wave2/browser
+        match self.leases.get(lease_key(app)) {
+            Some(l) if l.owner == sid => { self.leases.remove(lease_key(app)); self.engine.platform.lease_ended(lease_key(app), sid); Ok(()) } // wave2/browser
             _ => Err(ErrorCode::NoLease),
         }
     }
@@ -428,7 +441,7 @@ impl<P: Platform> Hub<P> {
     /// Who holds the lease on `app` right now, if anyone (for status and tests).
     pub fn lease_holder(&mut self, app: &str) -> Option<String> {
         self.drop_if_expired(app);
-        self.leases.get(app).map(|l| l.owner.clone())
+        self.leases.get(lease_key(app)).map(|l| l.owner.clone())
     }
 
     pub fn tree(&mut self, sid: &str, app: &str) -> Result<Node, ErrorCode> { self.tree_view(sid, app, true) }
@@ -548,7 +561,7 @@ impl<P: Platform> Hub<P> {
         let daemon_policy = self.engine.policy.clone();
         if !self.engine.permits(&session_policy, app) || !self.engine.permits(&daemon_policy, app) { return None; }
         self.drop_if_expired(app);
-        if self.leases.get(app).is_none_or(|l| l.owner != sid) { return None; }
+        if self.leases.get(lease_key(app)).is_none_or(|l| l.owner != sid) { return None; }
         Some(src)
     }
 
@@ -597,6 +610,40 @@ impl<P: Platform> Hub<P> {
         Some((Arc::clone(&self.lanes), self.engine.lane_key(app)))
     }
 
+    /// A `run_steps` batch of `planned` steps begins for this session (R3.4): one line in the audit log, and the recording (if
+    /// any) starts one segment. The steps are audited one by one as they run. A batch still open from before is ended first,
+    /// as cut short, so its segment is never lost.
+    pub fn batch_begin(&mut self, sid: &str, planned: usize, rollback: bool) -> Result<(), ErrorCode> {
+        self.session(sid)?;
+        if let Some(old) = self.open_batches.remove(sid) {
+            self.batch_finish(sid, &crate::BatchSummary { planned: old, cut_short: true, ..Default::default() });
+        }
+        let detail = format!("steps={planned} rollback={rollback}");
+        let e = self.entry(sid, "batch.begin", None, Some(detail), "ok");
+        self.audit.append(e)?; // fails closed, like the intent line of an action: nothing runs that the log could not record
+        self.open_batches.insert(sid.to_string(), planned);
+        if let (Some(rec), Some((name, now_ms))) = (self.recorder.as_mut(), self.sessions.get(sid).map(|s| (s.name.clone(), self.clock.now_ms()))) {
+            rec.batch_begin(&StepWho { sid, name: &name, now_ms }, planned, rollback);
+        }
+        Ok(())
+    }
+
+    /// The batch ended: its line in the audit log (counts and step numbers, no text) and its segment in the recording.
+    pub fn batch_end(&mut self, sid: &str, summary: &crate::BatchSummary) -> Result<(), ErrorCode> {
+        self.session(sid)?;
+        if self.open_batches.remove(sid).is_none() { return Err(ErrorCode::InvalidInput); } // an end with no begin
+        // `cut_short` is the daemon's word, never the client's
+        self.batch_finish(sid, &crate::BatchSummary { cut_short: false, ..summary.clone() });
+        Ok(())
+    }
+
+    fn batch_finish(&mut self, sid: &str, summary: &crate::BatchSummary) {
+        self.log(sid, "batch.end", None, Some(summary.detail()), "ok");
+        if let (Some(rec), Some((name, now_ms))) = (self.recorder.as_mut(), self.sessions.get(sid).map(|s| (s.name.clone(), self.clock.now_ms()))) {
+            rec.batch_end(&StepWho { sid, name: &name, now_ms }, summary);
+        }
+    }
+
     /// The first half of an action (the decision), audited and gated as `act` always was: the session, the policy, the lease, the
     /// intent line, and then every check of the engine, up to (not including) the platform call. `Run` holds the rest.
     pub fn act_start(&mut self, sid: &str, app: &str, action: &Action) -> ActBegun {
@@ -635,7 +682,7 @@ impl<P: Platform> Hub<P> {
             done!(e);
         }
         self.drop_if_expired(app);
-        if self.leases.get(app).is_none_or(|l| l.owner != sid) {
+        if self.leases.get(lease_key(app)).is_none_or(|l| l.owner != sid) {
             self.log(sid, "act", Some(app), Some(what), ErrorCode::NoLease.as_str());
             done!(ErrorCode::NoLease);
         }
@@ -694,7 +741,7 @@ impl<P: Platform> Hub<P> {
             let now = self.clock.now_ms();
             // activity renews: for as long as was asked if that is longer than the default, else the default; only the holder's own lease
             // (another session may have taken the app while this action was in the platform)
-            if let Some(l) = self.leases.get_mut(app).filter(|l| l.owner == sid) { l.expires_ms = now + l.ttl_ms.max(DEFAULT_LEASE_MS); }
+            if let Some(l) = self.leases.get_mut(lease_key(app)).filter(|l| l.owner == sid) { l.expires_ms = now + l.ttl_ms.max(DEFAULT_LEASE_MS); }
         }
         let detail = match &r {
             Ok(o) if o.healed_from.is_some() => format!("{what} (self-heal: asked for {})", o.healed_from.as_deref().unwrap_or("?")),
@@ -718,7 +765,7 @@ impl<P: Platform> Hub<P> {
         self.drop_if_expired(app);
         let r = if self.check_session_policy(sid, app).is_err() {
             Ok(Plan::refused(app, action, ErrorCode::PolicyBlocked, "this session's policy does not allow this app; it was not read"))
-        } else if self.leases.get(app).is_some_and(|l| l.owner != sid) {
+        } else if self.leases.get(lease_key(app)).is_some_and(|l| l.owner != sid) {
             Ok(Plan::refused(app, action, ErrorCode::Locked, "another session holds this app"))
         } else {
             let policy = self.session(sid)?.policy.clone();
@@ -726,7 +773,7 @@ impl<P: Platform> Hub<P> {
             self.engine.set_actor_host(self.session(sid)?.host_pids.clone()); // zoom and quit_app
             self.engine.set_approver_present(self.can_ask()); // r4.2 approvals: only to word the forecast
             self.engine.set_actor_host_saturated(self.session(sid)?.host_saturated);
-            let held = self.leases.get(app).is_some_and(|l| l.owner == sid);
+            let held = self.leases.get(lease_key(app)).is_some_and(|l| l.owner == sid);
             self.scope(sid); // wave2/browser
             let r = self.engine.plan(app, action);
             self.engine.set_actor_policy(None);
@@ -853,7 +900,7 @@ impl<P: Platform> Hub<P> {
         if browser_write {
             let app = req.app().unwrap_or_default().to_string();
             self.drop_if_expired(&app);
-            if self.leases.get(&app).is_none_or(|l| l.owner != sid) {
+            if self.leases.get(lease_key(&app)).is_none_or(|l| l.owner != sid) {
                 self.log(sid, "capability", Some(&app), Some(req.describe()), ErrorCode::NoLease.as_str());
                 return Err(ErrorCode::NoLease);
             }
@@ -891,7 +938,7 @@ impl<P: Platform> Hub<P> {
     /// wave2/browser: keep the list of tabs this session must let go of, and renew its lease (activity does).
     fn note_browser_tabs(&mut self, sid: &str, req: &crate::Capability, answer: Option<&crate::CapResult>) {
         let crate::Capability::Browser { app, op } = req else { return };
-        if let Some(l) = self.leases.get_mut(app) {
+        if let Some(l) = self.leases.get_mut(lease_key(app)) {
             l.expires_ms = self.clock.now_ms() + l.ttl_ms.max(DEFAULT_LEASE_MS);
         }
         let mine = self.browser_tabs.entry(sid.to_string()).or_default();

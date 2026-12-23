@@ -81,6 +81,8 @@ Set it with `--foreground block|ask|allow` on `deskhand mcp` and `deskhand daemo
 
 **What `allow` never overrides.** `user_active` (if you are using the keyboard or mouse, nothing is activated and nothing is sent), the stop key, the per-minute budgets, the risky-label gate, the app allow and deny lists (they are checked first, so a denied app is never brought forward), and a window covering the point after the app is forward (still refused, and the front is handed back). `dry_run` and the plan say "would bring X forward (--foreground allow)" and do nothing.
 
+**A window `raise` on Windows and X11.** There a raise puts the window above other apps' windows (not only inside its app, as on macOS), so `manage_window raise` is held by the same rule: `block` answers `foreground_required` (in the dry run too) with nothing written, and `allow` or `ask` bring the app forward for that one raise and hand the front back. The raise itself does not activate anything (`SetWindowPos` without activation on Windows, `_NET_RESTACK_WINDOW` on X11); only the bring-forward does, through `activate_app`'s own path. `move`, `resize`, `minimize`, `restore`, `close` and the full-screen operations need no front.
+
 **Waiting for the front.** Under `--foreground allow` the bring-forward waits at most 500 ms for the app to come to the front; if it arrives later, the call answers `foreground_required`, nothing was done, and the late arrival is not handed back.
 
 **The agent pointer in pictures.** A full-screen screenshot or OCR taken within about a second of a pointer action can capture the agent pointer overlay (drawn by deskhand, not app content).

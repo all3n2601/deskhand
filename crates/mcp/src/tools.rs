@@ -1,7 +1,8 @@
 use crate::backend::Backend;
 use crate::conditions::{self, Expect};
+use crate::rollback;
 use crate::selector_wait::{self, Wait};
-use deskhand_core::{is_ref, long_role, menu, one_line, quote, quote_title, shown, token, Action, Base, CapResult, Capability, Check, Condition, ElementId, ErrorCode, Event, EventKind, Fmt, Fraction, MenuError, Node, Outcome, Pointer, PointerArgs, RefError, ScrollUnit, SettleReport, TreeRead, Verb};
+use deskhand_core::{BatchSummary, is_ref, long_role, menu, one_line, quote, quote_title, shown, token, Action, Base, CapResult, Capability, Check, Condition, ElementId, ErrorCode, Event, EventKind, Fmt, Fraction, MenuError, Node, Outcome, Pointer, PointerArgs, RefError, ScrollUnit, SettleReport, TreeRead, Verb};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -17,7 +18,7 @@ pub fn list() -> Value {
         {
             "name": "list_apps",
             "title": "List running apps",
-            "description": "List the running apps you may use: the exact name other tools accept, then (macOS) bundle id, pid and window count in parentheses.",
+            "description": "List the running apps you may use: the exact name other tools accept, then (where known) bundle id, pid, window count and `frontmost` in parentheses. An app running several times has a line per instance starting `Name#pid`: pass that as `app` (a bare name is refused, with the pids).",
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false}
         },
@@ -149,7 +150,7 @@ pub fn list() -> Value {
         {
             "name": "run_steps",
             "title": "Run several actions",
-            "description": "Run up to 20 actions in order. All are checked first: if any is wrong nothing runs and the error names it. Then they stop at the first failure; earlier steps are not undone. A step is `{\"tool\": ..., ...its arguments}`; `app` may be given once at the top level. Ids in later steps must stay valid after earlier ones: use `role`/`title` where the UI will change. A step's own `return_state` is ignored (use the top-level one); a step's `expect` stops the batch if unmet.",
+            "description": "Run up to 20 actions in order. All are checked first: if any is wrong nothing runs and the error names it. Then they stop at the first failure; earlier steps are not undone unless `rollback` is true. A step is `{\"tool\": ..., ...its arguments}`; `app` may be given once at the top level. Ids in later steps must stay valid after earlier ones: use `role`/`title` where the UI will change. A step's own `return_state` is ignored (use the top-level one); a step's `expect` stops the batch if unmet.",
             "inputSchema": {"type": "object", "properties": {
                 "app": {"type": "string", "description": "Default app for steps without one"},
                 "steps": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"type": "object", "properties": {"tool": {"type": "string", "enum": ["press", "append_text", "set_value", "type_text", "type_secret", "press_key", "perform", "menu_action", "undo", "manage_window", "launch_app", "activate_app", "quit_app", "click_at", "hover", "drag", "scroll"]}}, "required": ["tool"], "additionalProperties": true}},
@@ -157,7 +158,8 @@ pub fn list() -> Value {
                 "state_mode": state_mode(),
                 "settle_ms": settle_ms(),
                 "wait_for_selector": wait_for_selector(), "wait_timeout_ms": wait_timeout_ms(),
-                "dry_run": dry_run()
+                "dry_run": dry_run(),
+                "rollback": {"type": "boolean", "description": "On a failure put back earlier set_value/append_text/type_text edits through undo history (default false). The answer says which steps were put back and which not; presses, keys and menus never are"}
             }, "required": ["steps"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": true, "openWorldHint": false}
         },
@@ -421,11 +423,14 @@ pub struct ToolResult {
     pub is_error: bool,
     /// Pictures that go with the text: (MIME type, base64 data).
     pub images: Vec<(String, String)>,
+    /// The action wrote a value and the engine kept the change in the session's undo history (so `undo` can put it back).
+    /// `run_steps` with `rollback` counts on it: it undoes only changes it knows were kept.
+    pub(crate) undoable: bool,
 }
 
 impl ToolResult {
-    pub(crate) fn ok(text: String) -> Self { Self { text, is_error: false, images: vec![] } }
-    pub(crate) fn err(text: String) -> Self { Self { text, is_error: true, images: vec![] } }
+    pub(crate) fn ok(text: String) -> Self { Self { text, is_error: false, images: vec![], undoable: false } }
+    pub(crate) fn err(text: String) -> Self { Self { text, is_error: true, images: vec![], undoable: false } }
 }
 
 /// What a refused picture says. The picture tools (`screenshot`, `zoom`, and the `ocr` that `read_tree` can fall
@@ -788,7 +793,9 @@ fn run_action<B: Backend>(b: &mut B, app: &str, action: Action, after: &After) -
                 text.push_str("\n\n");
                 text.push_str(&state_text(b, app, after.state, after.redact_values));
             }
-            if failed { ToolResult::err(text) } else { ToolResult::ok(text) }
+            let mut r = if failed { ToolResult::err(text) } else { ToolResult::ok(text) };
+            r.undoable = o.undoable; // a write whose `expect` then failed is in the history all the same
+            r
         }
         Err(c) => {
             let d = b.error_detail();
@@ -991,7 +998,7 @@ struct FindArgs { app: String, text: Option<String>, role: Option<String>, limit
 #[derive(Deserialize)]
 struct ReadTextArgs { app: String, id: String, offset: Option<usize>, length: Option<usize> }
 #[derive(Deserialize)]
-struct StepsArgs { app: Option<String>, steps: Vec<Value>, return_state: Option<bool>, state_mode: Option<String>, settle_ms: Option<u64>, dry_run: Option<bool> }
+struct StepsArgs { app: Option<String>, steps: Vec<Value>, return_state: Option<bool>, state_mode: Option<String>, settle_ms: Option<u64>, dry_run: Option<bool>, rollback: Option<bool> }
 
 /// A menu problem as a tool error: the code, and the words that say what to do about it.
 fn menu_error_text(e: MenuError, app: &str) -> String {
@@ -1177,6 +1184,10 @@ fn batch_wait(plan: &[(String, Value)]) -> Result<(), String> {
     Ok(())
 }
 
+/// What stopped a batch (R3.4).
+#[derive(Clone, Copy)]
+enum Stop { Failed, Held, NotReady }
+
 /// Check every step, then run them in order, stopping at the first failure.
 fn run_steps<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
     let a: StepsArgs = match args(arguments) { Ok(a) => a, Err(e) => return e };
@@ -1198,14 +1209,20 @@ fn run_steps<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
     // a batch that ends by quitting the app has nothing left to read: say so instead of trying (zoom and quit_app)
     let quit_last = plan.last().filter(|(t, _)| t == "quit_app").and_then(|(_, v)| v.get("app").and_then(Value::as_str)).map(String::from);
     let last_app = plan.last().filter(|(t, _)| t != "quit_app").and_then(|(_, v)| v.get("app").and_then(Value::as_str)).map(String::from);
+    let rollback = a.rollback == Some(true);
+    // R3.4: the bracket around the batch. A daemon audits it and keeps the whole batch as one trace segment; the steps in
+    // between are ordinary calls. A refusal to take the mark does not stop the batch (the steps are audited one by one anyway).
+    let _ = b.batch_begin(plan.len(), rollback);
+    let mut journal = rollback::Journal::default();
+    // what stopped the batch: the step, and whether it is held for the person's approval (not a failure) or the page was not ready
+    let mut stopped: Option<(usize, Stop)> = None;
     for (i, (tool, step)) in plan.iter().enumerate() {
         let r = call(b, tool, step).unwrap_or_else(|| ToolResult::err("error: unsupported".into()));
+        journal.note(i, tool, step, &r);
         if r.is_error {
             lines.push(format!("{}. {tool}: FAILED {}", i + 1, r.text));
-            lines.push(format!("stopped at step {} of {}; the {} step(s) before it ran and were not undone", i + 1, plan.len(), i));
-            // r4.2 approvals: repeating the whole batch would run the steps before it a second time
-            if r.text.contains("approval_required") { lines.push(format!("once the person has approved it, send the steps from step {} on only (the earlier steps already ran, and a repeated batch would run them again)", i + 1)); }
-            return ToolResult::err(lines.join("\n"));
+            stopped = Some((i, if r.text.contains("approval_required") { Stop::Held } else { Stop::Failed }));
+            break;
         }
         // the step's outcome line, and what its `expect` found
         let verdict = r.text.lines().find(|l| l.starts_with("expect: ")).map(|l| format!(" | {l}")).unwrap_or_default();
@@ -1213,10 +1230,44 @@ fn run_steps<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
         // a step that waited for the page and found it not ready: the steps after it were written for the page that was to be there
         if let Some(line) = r.text.lines().find(|l| l.starts_with("readiness: TIMEOUT")) {
             lines.push(line.to_string());
-            lines.push(format!("stopped at step {} of {}: the step itself ran and was not undone, but the page was not ready for the steps after it. Look again (read_tree with the same wait_for_selector), then send the steps from step {} on", i + 1, plan.len(), i + 2));
-            return ToolResult::err(lines.join("\n"));
+            stopped = Some((i, Stop::NotReady));
+            break;
         }
     }
+    if let Some((i, why)) = stopped {
+        let n = plan.len();
+        let mut summary = BatchSummary { planned: n, rollback, ran: i + 1, failed_at: Some(i + 1), ..Default::default() };
+        match (why, rollback) {
+            // a step held for the person is waiting, not failed: the steps before it stay, as they always did
+            (Stop::Held, true) => {
+                lines.push(format!("stopped at step {} of {n}; rollback was asked, but step {} is waiting for the person (held, not failed), so nothing was rolled back and the {i} step(s) before it stay as they are", i + 1, i + 1));
+                lines.push(format!("once the person has approved it, send the steps from step {} on only (the earlier steps already ran, and a repeated batch would run them again)", i + 1));
+            }
+            (Stop::Held, false) => {
+                lines.push(format!("stopped at step {} of {n}; the {i} step(s) before it ran and were not undone", i + 1));
+                // r4.2 approvals: repeating the whole batch would run the steps before it a second time
+                lines.push(format!("once the person has approved it, send the steps from step {} on only (the earlier steps already ran, and a repeated batch would run them again)", i + 1));
+            }
+            (Stop::Failed, false) => lines.push(format!("stopped at step {} of {n}; the {i} step(s) before it ran and were not undone", i + 1)),
+            (Stop::NotReady, false) => lines.push(format!("stopped at step {} of {n}: the step itself ran and was not undone, but the page was not ready for the steps after it. Look again (read_tree with the same wait_for_selector), then send the steps from step {} on", i + 1, i + 2)),
+            (stop, true) => {
+                let rep = journal.roll_back(b, i);
+                let head = match stop {
+                    Stop::NotReady => format!("stopped at step {} of {n}: the page was not ready for the steps after it. Rollback was asked, so the value edits of the steps that ran were put back where the undo history allowed (below)", i + 1),
+                    _ => format!("stopped at step {} of {n}; rollback was asked, so the value edits of the steps that ran were put back where the undo history allowed (below)", i + 1),
+                };
+                lines.push(head);
+                let said = journal.lines(&rep);
+                if said.is_empty() { lines.push("nothing before it changed a value, so there was nothing to roll back".into()); }
+                lines.extend(said);
+                if matches!(stop, Stop::NotReady) { lines.push("look again (read_tree with the same wait_for_selector), then send the whole batch again".into()); }
+                (summary.rolled_back, summary.not_rolled_back) = rollback::Journal::numbers(&rep);
+            }
+        }
+        let _ = b.batch_end(&summary);
+        return ToolResult::err(lines.join("\n"));
+    }
+    let _ = b.batch_end(&BatchSummary { planned: plan.len(), rollback, ran: plan.len(), ..Default::default() });
     let mut text = format!("ran all {} steps\n{}", plan.len(), lines.join("\n"));
     if let Some(w) = &wait {
         // after the last step, before the state is read: the same wait a single action has
