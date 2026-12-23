@@ -1,0 +1,85 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>deskhand shadow DOM fixture</title></head>
+<body>
+  <!-- R6.2/R6.3: controls inside OPEN shadow roots are read, listed and filled; the secret guard judges them like any other; a
+       closed root and a frame that cannot be entered are said so, never skipped silently. Everything here is built by script so that
+       the page is the same on every run. -->
+  <h1>Shadow fixture</h1>
+  <button id="light">Light button</button>
+
+  <!-- a sign-in component: a name, a password and a button in its own root, with a slot that shows the light DOM beside them -->
+  <sign-in id="signin"><button id="slotted">Slotted help</button><span slot="note">Slotted note</span><button id="unslotted-hidden" slot="nowhere">Slot nobody has</button></sign-in>
+
+  <!-- a card form made of one component per field: each field is alone in its own root -->
+  <pay-form id="pay"></pay-form>
+
+  <!-- a nested component, a form control set, and words only a shadow root has -->
+  <ship-to id="ship"></ship-to>
+
+  <!-- an open root on a built-in element, with a same-origin frame in it -->
+  <div id="framehost"></div>
+
+  <!-- a custom element whose root is closed (the test says so through the extension's API, as a browser does) -->
+  <closed-box id="closed"></closed-box>
+
+  <!-- a frame that cannot be entered (sandboxed) -->
+  <iframe id="sandboxed" sandbox srcdoc="<button>Sandboxed Only</button>"></iframe>
+
+  <!-- elements that appear later (the test adds them), for wait_for_selector -->
+  <div id="late-area"></div>
+  <late-box id="late-box"></late-box>
+  <div id="toggle" style="display:none">Toggled into view</div>
+  <div id="never-shown" style="display:none">Always hidden</div>
+
+  <script>
+    window.__closedRoots = new WeakMap();
+    window.__heard = [];
+
+    class SignIn extends HTMLElement {
+      constructor() {
+        super();
+        const r = this.attachShadow({ mode: "open" });
+        r.innerHTML = `
+          <h2>Sign in</h2>
+          <label for="who">User name</label><input id="who" type="text" value="">
+          <label for="pw">Account password</label><input id="pw" type="password" value="">
+          <input id="otp" type="text" autocomplete="one-time-code" aria-label="Code">
+          <input id="tok" type="text" aria-label="Recovery code">
+          <button id="go">Sign in now</button>
+          <slot></slot><slot name="note"></slot>`;
+      }
+    }
+    customElements.define("sign-in", SignIn);
+    document.getElementById("signin").addEventListener("input", (e) => window.__heard.push(e.type + ":" + (e.composedPath()[0].id || "?")));
+
+    function field(tag, html) {
+      customElements.define(tag, class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML = html; } });
+    }
+    field("card-number", `<label>Card number <input type="text" inputmode="numeric"></label>`);
+    field("card-expiry", `<label>Month <input type="month"></label>`);
+    field("card-code", `<label>Security code <input type="text"></label>`);
+    customElements.define("pay-form", class extends HTMLElement {
+      constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML = `<div><card-number></card-number><card-expiry></card-expiry><card-code></card-code></div><button>Pay later</button>`; }
+    });
+
+    customElements.define("addr-line", class extends HTMLElement {
+      constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML = `<label>City <input type="text" id="city" value="Oslo"></label><label>Newsletter <input type="checkbox" id="news"></label><label for="plan">Plan</label><select id="plan"><option>Free</option><option>Pro</option></select><p>Words only in the shadow</p>`; }
+    });
+    customElements.define("ship-to", class extends HTMLElement {
+      constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML = `<fieldset><legend>Ship to</legend><addr-line></addr-line><div hidden><button>Hidden in shadow</button></div></fieldset>`; }
+    });
+
+    {
+      const r = document.getElementById("framehost").attachShadow({ mode: "open" });
+      r.innerHTML = `<iframe srcdoc="<button>In a frame in a shadow root</button>"></iframe>`;
+    }
+
+    customElements.define("closed-box", class extends HTMLElement {
+      constructor() { super(); const r = this.attachShadow({ mode: "closed" }); window.__closedRoots.set(this, r); r.innerHTML = `<input type="password" aria-label="Closed secret"><button>Closed Shadow Only</button>`; }
+    });
+
+    customElements.define("late-box", class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: "open" }); } });
+    // the test adds `#late-one` to #late-area and `#late-two` to the root of #late-box at moments of its own choosing
+    window.showToggle = () => { document.getElementById("toggle").style.display = "block"; };
+  </script>
+</body></html>

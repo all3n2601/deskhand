@@ -35,6 +35,12 @@ pub(crate) fn expect() -> Value {
         }})
 }
 
+/// `wait_for_selector` and `wait_timeout_ms` (a browser tab only): wait until something the page shows matches a CSS selector. Said once in the
+/// server instructions and in `docs/tools.md` (the limits, 1 to 2000 characters and 0 to 8000 ms with a default of 5000, are
+/// checked by `selector_wait::parse`); here only what a model needs to call it.
+pub(crate) fn wait_for_selector() -> Value { json!({"type": "string", "description": "Browser: CSS selector to wait for"}) }
+pub(crate) fn wait_timeout_ms() -> Value { json!({"type": "integer", "minimum": 0, "maximum": 8000}) }
+
 /// A bare 0 to 1 fraction, and a bare count of points: pointer arguments whose meaning the tool text gives.
 pub(crate) fn frac() -> Value { json!({"type": "number", "minimum": 0, "maximum": 1}) }
 pub(crate) fn pts() -> Value { json!({"type": "integer", "minimum": 0}) }

@@ -1,5 +1,6 @@
 use crate::backend::Backend;
 use crate::conditions::{self, Expect};
+use crate::selector_wait::{self, Wait};
 use deskhand_core::{is_ref, long_role, menu, one_line, quote, quote_title, shown, token, Action, Base, CapResult, Capability, Check, Condition, ElementId, ErrorCode, Event, EventKind, Fmt, Fraction, MenuError, Node, Outcome, Pointer, PointerArgs, RefError, ScrollUnit, SettleReport, TreeRead, Verb};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -9,7 +10,7 @@ const DEFAULT_MAX_LINES: usize = 400;
 
 /// Tool definitions, in MCP `tools/list` shape.
 pub fn list() -> Value {
-    use crate::schema::{app, dry_run, expect, frac, id, pts, return_state, settle_ms, state_mode};
+    use crate::schema::{app, dry_run, expect, frac, id, pts, return_state, settle_ms, state_mode, wait_for_selector, wait_timeout_ms};
     // anchored pointer targets: a spot inside an element, as fractions of its bounds read when acting
     let (frac, pts) = (frac(), pts());
     let mut tools = json!([
@@ -31,7 +32,8 @@ pub fn list() -> Value {
                 "query": {"type": "string", "description": "Matching lines (any case) with their parents"},
                 "include_bounds": {"type": "boolean", "description": "Add ` @x,y wxh` (screen points) to each line"},
                 "since": {"type": "integer", "minimum": 0, "description": "A `version` from an earlier read (same include_menus): only what changed"},
-                "include_menus": {"type": "boolean", "description": "Also menus and off-screen elements (default: `(+N hidden)`)"}
+                "include_menus": {"type": "boolean", "description": "Also menus and off-screen elements (default: `(+N hidden)`)"},
+                "wait_for_selector": wait_for_selector(), "wait_timeout_ms": wait_timeout_ms()
             }, "required": ["app"]},
             "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false}
         },
@@ -40,7 +42,8 @@ pub fn list() -> Value {
             "title": "Press a control",
             "description": "Press (click) the element with this id. An element with no press action (a text field) is given keyboard focus instead, and the answer says so. The effect is not read back: check with read_tree or return_state.",
             "inputSchema": {"type": "object", "properties": {"app": app(), "id": id(),
-                "return_state": return_state(), "state_mode": state_mode(), "expect": expect(), "settle_ms": settle_ms(), "dry_run": dry_run()}, "required": ["app", "id"]},
+                "return_state": return_state(), "state_mode": state_mode(), "expect": expect(), "settle_ms": settle_ms(), "dry_run": dry_run(),
+                "wait_for_selector": wait_for_selector(), "wait_timeout_ms": wait_timeout_ms()}, "required": ["app", "id"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": true, "openWorldHint": false}
         },
         {
@@ -151,6 +154,7 @@ pub fn list() -> Value {
                 "return_state": return_state(),
                 "state_mode": state_mode(),
                 "settle_ms": settle_ms(),
+                "wait_for_selector": wait_for_selector(), "wait_timeout_ms": wait_timeout_ms(),
                 "dry_run": dry_run()
             }, "required": ["steps"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": true, "openWorldHint": false}
@@ -695,6 +699,9 @@ fn cut_lines(text: &str, max: usize) -> String {
     out
 }
 
+/// The readiness line of a `wait_for_selector` that came before a read, as the first line of the answer.
+fn ready_head(ready: &Option<String>) -> String { ready.as_ref().map_or(String::new(), |l| format!("{l}\n")) }
+
 /// Start of every dry-run answer; `run_steps` strips it to list the plans.
 const DRY: &str = "dry run, nothing was changed: ";
 
@@ -705,7 +712,7 @@ pub(crate) fn dry_run<B: Backend>(b: &mut B, app: &str, action: &Action, ignored
     match b.plan(app, action) {
         Ok(p) => {
             let mut text = format!("{DRY}{}", p.render());
-            if ignored { text.push_str("  - return_state, state_mode, expect and settle_ms were not applied: a dry run waits for nothing and checks nothing\n"); }
+            if ignored { text.push_str("  - return_state, state_mode, expect, settle_ms and wait_for_selector were not applied: a dry run waits for nothing and checks nothing\n"); }
             ToolResult::ok(text)
         }
         Err(ErrorCode::Unsupported) => ToolResult::err("error: unsupported: this backend cannot do a dry run".into()),
@@ -729,18 +736,21 @@ struct After {
     why: fn(ErrorCode, Option<&str>) -> String,
     /// `type_secret`: values in `expect` and `return_state` are lengths, so the secret cannot come back.
     redact_values: bool,
+    /// `wait_for_selector` (a browser tab): waited for once the app has settled, before `expect` is checked and the state read.
+    wait: Option<Wait>,
 }
 
 impl After {
     fn new(return_state: Option<bool>, state_mode: Option<&str>, settle_ms: Option<u64>, expect: &Option<Expect>, target: Option<deskhand_core::Spec>) -> Result<Self, ToolResult> {
         let expect = conditions::conditions(expect, target).map_err(|m| ToolResult::err(format!("error: invalid_input: {m}")))?;
         let state = state_arg(return_state, state_mode)?;
-        Ok(Self { state, settle_ms, expect, why: explain, redact_values: false })
+        Ok(Self { state, settle_ms, expect, why: explain, redact_values: false, wait: None })
     }
     /// Only a caller that will read the app afterwards pays for the wait.
-    fn settles(&self) -> bool { self.state != State::Off || !self.expect.is_empty() }
-    fn none() -> Self { Self { state: State::Off, settle_ms: None, expect: vec![], why: explain, redact_values: false } }
+    fn settles(&self) -> bool { self.state != State::Off || !self.expect.is_empty() || self.wait.is_some() }
+    fn none() -> Self { Self { state: State::Off, settle_ms: None, expect: vec![], why: explain, redact_values: false, wait: None } }
     fn redacted(mut self) -> Self { self.redact_values = true; self }
+    fn waiting(mut self, wait: Option<Wait>) -> Self { self.wait = wait; self }
 }
 
 /// Act (and, if the caller will read the app afterwards, wait for it to settle), say what happened,
@@ -755,6 +765,8 @@ fn run_action<B: Backend>(b: &mut B, app: &str, action: Action, after: &After) -
         Ok((o, report)) => {
             let mut text = outcome_text(&o);
             if let Some(line) = report.as_ref().and_then(SettleReport::line) { text.push_str(&format!("\n{line}")); }
+            // the page may not have drawn what the next step needs when it goes quiet: wait for it, before it is checked and read
+            if let Some(w) = &after.wait { text.push_str(&format!("\n{}", selector_wait::wait(b, app, w).line(w, true))); }
             let mut failed = false;
             if !after.expect.is_empty() {
                 let (block, ok) = if after.redact_values {
@@ -792,7 +804,7 @@ pub(crate) fn run_action_plain<B: Backend>(b: &mut B, app: &str, action: Action,
 
 /// `run_action`, or with `dry` only the plan of it: nothing is waited for or checked either.
 fn run_or_plan<B: Backend>(b: &mut B, app: &str, action: Action, after: &After, dry: bool) -> ToolResult {
-    if dry { return dry_run(b, app, &action, after.state != State::Off || after.settle_ms.is_some() || !after.expect.is_empty()); }
+    if dry { return dry_run(b, app, &action, after.state != State::Off || after.settle_ms.is_some() || !after.expect.is_empty() || after.wait.is_some()); }
     run_action(b, app, action, after)
 }
 
@@ -1077,6 +1089,12 @@ fn step_arguments(step: &Value, default_app: Option<&str>) -> Result<(String, Va
             .and_then(|p| pointer_for(tool, &p)).map(|_| ()),
         _ => serde_json::from_value::<AppOnly>(a.clone()).map(|_| ()).map_err(|e| e.to_string()),
     };
+    // a step's own wait: only `press` has one (the others would ignore it, which is not what was asked), and it must be a wait that can be kept
+    let ok = ok.and_then(|()| {
+        if a.get("wait_for_selector").is_none() && a.get("wait_timeout_ms").is_none() { return Ok(()); }
+        if tool != "press" { return Err(format!("`wait_for_selector` cannot be used with `{tool}` (it goes with `press`, or at the top level of run_steps, after the last step)")); }
+        selector_wait::parse(&a).map(|_| ()).map_err(|e| e.text)
+    });
     // an `expect` must make sense for this step, so a bad one stops the batch before anything runs
     let ok = ok.and_then(|()| match tool {
         "press" | "append_text" | "set_value" | "type_text" | "type_secret" | "press_key" | "perform" => {
@@ -1154,6 +1172,7 @@ fn batch_wait(plan: &[(String, Value)]) -> Result<(), String> {
 fn run_steps<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
     let a: StepsArgs = match args(arguments) { Ok(a) => a, Err(e) => return e };
     let state = match state_arg(a.return_state, a.state_mode.as_deref()) { Ok(s) => s, Err(e) => return e };
+    let wait = match selector_wait::parse(arguments) { Ok(w) => w, Err(e) => return e };
     if a.steps.is_empty() || a.steps.len() > MAX_STEPS {
         return ToolResult::err(format!("error: invalid_input: give between 1 and {MAX_STEPS} steps (got {})", a.steps.len()));
     }
@@ -1182,8 +1201,21 @@ fn run_steps<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
         // the step's outcome line, and what its `expect` found
         let verdict = r.text.lines().find(|l| l.starts_with("expect: ")).map(|l| format!(" | {l}")).unwrap_or_default();
         lines.push(format!("{}. {tool}: {}{verdict}", i + 1, r.text.lines().next().unwrap_or("")));
+        // a step that waited for the page and found it not ready: the steps after it were written for the page that was to be there
+        if let Some(line) = r.text.lines().find(|l| l.starts_with("readiness: TIMEOUT")) {
+            lines.push(line.to_string());
+            lines.push(format!("stopped at step {} of {}: the step itself ran and was not undone, but the page was not ready for the steps after it. Look again (read_tree with the same wait_for_selector), then send the steps from step {} on", i + 1, plan.len(), i + 2));
+            return ToolResult::err(lines.join("\n"));
+        }
     }
     let mut text = format!("ran all {} steps\n{}", plan.len(), lines.join("\n"));
+    if let Some(w) = &wait {
+        // after the last step, before the state is read: the same wait a single action has
+        match &last_app {
+            Some(app) => { text.push('\n'); text.push_str(&selector_wait::wait(b, app, w).line(w, true)); }
+            None => text.push_str("\nreadiness: not checked: the last step names no app that can be waited in"),
+        }
+    }
     if state != State::Off {
         if let Some(app) = last_app {
             // read the app after it has gone quiet, like a single action with return_state does
@@ -1354,13 +1386,16 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
         }
         "read_tree" => {
             let a: TreeArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
+            // R6.3: a browser tab is waited for first, so what is read is the page that is there once the control the caller wants is
+            let wait = match selector_wait::parse(arguments) { Ok(w) => w, Err(e) => return Some(e) };
+            let ready = match selector_wait::before_read(b, &a.app, &wait) { Ok(r) => r, Err(e) => return Some(e) };
             let bounds = a.include_bounds == Some(true);
             // positions on screen are not part of what a delta compares, so a read that wants them is a full one
             let since = a.since.filter(|_| !bounds).map(Base::Version);
             match b.tree_read(&a.app, a.include_menus == Some(true), since) {
                 Ok(TreeRead::Delta { version, base, delta }) => {
                     let text = delta_for_model(b, &a.app, &delta);
-                    ToolResult::ok(format!("version {version} (only what changed since version {base})\n{}", cut_lines(&text, a.max_lines.unwrap_or(DEFAULT_MAX_LINES))))
+                    ToolResult::ok(format!("{}version {version} (only what changed since version {base})\n{}", ready_head(&ready), cut_lines(&text, a.max_lines.unwrap_or(DEFAULT_MAX_LINES))))
                 }
                 Ok(TreeRead::Full { version, tree }) => {
                     let body = render_for_model(b, &a.app, &tree, a.max_depth, a.max_lines.unwrap_or(DEFAULT_MAX_LINES), a.query.as_deref(), bounds);
@@ -1371,14 +1406,15 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
                         (None, Some(_)) => "(full read: this daemon cannot send only what changed, and numbers no reads)\n".to_string(),
                         (None, None) => String::new(),
                     };
-                    ToolResult::ok(format!("{head}{body}"))
+                    ToolResult::ok(format!("{}{head}{body}", ready_head(&ready)))
                 }
                 Err(c) => fail(b, c, Some(&a.app)),
             }
         }
         "press" => {
             let a: PressArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
-            let after = match After::new(a.return_state, a.state_mode.as_deref(), a.settle_ms, &a.expect, conditions::target_spec(Some(&a.id), None, None)) { Ok(x) => x, Err(e) => return Some(e) };
+            let wait = match selector_wait::parse(arguments) { Ok(w) => w, Err(e) => return Some(e) };
+            let after = match After::new(a.return_state, a.state_mode.as_deref(), a.settle_ms, &a.expect, conditions::target_spec(Some(&a.id), None, None)) { Ok(x) => x.waiting(wait), Err(e) => return Some(e) };
             let dry = a.dry_run == Some(true);
             let pressed = run_or_plan(b, &a.app, Action::Click(ElementId(a.id)), &after, dry);
             // An element with no press action (a text field or area, the usual thing to press) is given keyboard focus instead, which is what
@@ -1448,7 +1484,9 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
             if a.verb == "select" && a.start.is_none() {
                 return Some(ToolResult::err("error: invalid_input: select needs `start` (and usually `length`)".into()));
             }
-            let after = match After::new(a.return_state, a.state_mode.as_deref(), a.settle_ms, &a.expect, conditions::target_spec(Some(&a.id), None, None)) { Ok(x) => x, Err(e) => return Some(e) };
+            // (not in the tool's list: `press` hands its wait on when it gives a field focus instead)
+            let wait = match selector_wait::parse(arguments) { Ok(w) => w, Err(e) => return Some(e) };
+            let after = match After::new(a.return_state, a.state_mode.as_deref(), a.settle_ms, &a.expect, conditions::target_spec(Some(&a.id), None, None)) { Ok(x) => x.waiting(wait), Err(e) => return Some(e) };
             run_or_plan(b, &a.app, Action::Perform(ElementId(a.id), verb), &after, a.dry_run == Some(true))
         }
         "menu_list" => {

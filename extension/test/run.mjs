@@ -535,7 +535,7 @@ await evaluate(`document.getElementById("atbox").insertAdjacentHTML('beforeend',
 await run({ cmd: "snapshot" });
 check("a point on words inside a navigation group is not a control: the group is not pressed", (await at("atnav")).err === "unsupported");
 r = await run({ cmd: "at", ...(JSON.parse(await evaluate(`(() => { const r = document.getElementById("athost").shadowRoot.getElementById("shbtn").getBoundingClientRect(); return JSON.stringify({ x: r.left + 5, y: r.top + 5 }); })()`))) });
-check("a point inside a shadow root is refused, not answered with something around the host", r.err === "unsupported", JSON.stringify(r));
+check("a point inside an open shadow root names the control there (the snapshot lists it), not something around the host", r.ok?.role === "AXButton" && r.ok.title === "In shadow" && r.ok.id !== undefined, JSON.stringify(r));
 await evaluate(`document.getElementById("atbox").remove(); true`);
 
 // ---- what a real key press would land on ----
@@ -838,7 +838,7 @@ await evaluate(`document.getElementById("kpbox").remove(); document.activeElemen
   check("hidden child spans inside a button are excluded from its name", findNode(rs, "AXButton", "Continue") && !rtitles.some((t) => /HiddenSpan/.test(t)), JSON.stringify(rtitles.filter((t) => /Continue|HiddenSpan/.test(t))));
   check("aria-hidden icon-only button falls through to its title", !!findNode(rs, "AXButton", "Close dialog"));
   check("placeholder and title name inputs when no higher-precedence label is set", !!findNode(rs, "AXTextField", "Postal code") && !!findNode(rs, "AXTextField", "Apartment suite"));
-  check("open and closed shadow roots and sandboxed iframes are not entered in snapshot", !rtitles.some((t) => /Open Shadow Only|Closed Shadow Only|Sandboxed Only/.test(t)));
+  check("an open shadow root is entered, a closed one and a sandboxed iframe are not", rtitles.includes("Open Shadow Only") && !rtitles.some((t) => /Closed Shadow Only|Sandboxed Only/.test(t)));
   await evaluate(`document.getElementById("r612").remove(); true`);
 }
 

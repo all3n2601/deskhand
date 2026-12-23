@@ -29,6 +29,7 @@
 //! select that resets the postcode), and such a field is reported as not kept, not as committed.
 use crate::backend::Backend;
 use crate::browser_tools::{form_view, why, FormView};
+use crate::selector_wait;
 use crate::tools::{args, explain, ToolResult};
 use deskhand_core::{parse_path, quote, token, Action, ElementId, ErrorCode, FormField, PlanVerdict};
 use serde::Deserialize;
@@ -53,7 +54,9 @@ struct Entry {
 /// Unknown top-level keys are refused too (a misspelled `return_state` is not silently ignored), as an entry's are.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BatchArgs { app: String, entries: Vec<Entry>, return_state: Option<bool> }
+struct BatchArgs { app: String, entries: Vec<Entry>, return_state: Option<bool>,
+    /// `wait_for_selector` and `wait_timeout_ms` are checked by `selector_wait::parse` from the call itself; here they only have to be allowed.
+    #[serde(rename = "wait_for_selector")] _wait_for_selector: Option<Value>, #[serde(rename = "wait_timeout_ms")] _wait_timeout_ms: Option<Value> }
 
 /// One field the plan will fill.
 struct Fill {
@@ -91,6 +94,7 @@ pub(crate) fn run<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
     }
     let app = a.app.as_str();
     let return_state = a.return_state == Some(true);
+    let wait = match selector_wait::parse(arguments) { Ok(w) => w, Err(e) => return e };
     let before = match form_view(b, app, false) { Ok(v) => v, Err(e) => return e };
     // the names the model knows the fields by; something that is not a position at all is shown as given, not named
     let names: Vec<String> = a.entries.iter().map(|e| if parse_path(&e.id).is_some() { b.refs().name(app, &e.id) } else { token(&e.id) }).collect();
@@ -194,6 +198,9 @@ pub(crate) fn run<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
     }
     let total = a.entries.len();
 
+    // R6.3: a form that draws more once it is filled (a field that appears, a button that enables) is waited for, so that the one read
+    // below, and `return_state`'s list, are of the page that is there then. Not after a stop: the steps after it will not be taken.
+    let ready = match (&wait, stop.is_none()) { (Some(w), true) => Some(selector_wait::wait(b, app, w).line(w, true)), _ => None };
     // ---- the one read after the run: what the fields hold now (and return_state's list) ----
     let now = form_view(b, app, return_state);
     let same_page = matches!(&now, Ok(v) if v.url == before.url);
@@ -263,6 +270,7 @@ pub(crate) fn run<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
         };
         text.push_str(&format!("\nstopped at {}: {words}\n{kept_line}\nnot tried: {}", names[fills[*i].at], list(untried)));
     }
+    if let Some(line) = &ready { text.push_str(&format!("\n{line}")); }
     if return_state {
         match &now {
             Ok(v) => { text.push_str("\n\n"); text.push_str(&v.render()); }
