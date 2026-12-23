@@ -917,6 +917,9 @@ async function debugCommand(msg) {
     case "type_probe": return typeProbe(msg);
     case "trusted_type": return trustedType(msg);
     case "page_state": {
+      // Firefox (and Zen) have no debugger API: say so, as every other debugger command does, rather than "the switch is off",
+      // which would send the person looking for an options switch this browser does not have (R6.5)
+      if (!debuggerSupported()) return { err: "unsupported" };
       if (!owned(msg.tab)) return { err: "not_found" };
       const on = await debuggerOn(); // reads only: nothing is attached for this
       const dialog = dbg.get(msg.tab)?.dialog ?? null;

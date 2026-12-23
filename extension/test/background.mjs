@@ -136,8 +136,11 @@ function makeBrowser(opts = {}) {
   b.hostMissing = !!opts.hostMissing;
   b.fireAlarm = (name) => b.alarmListeners.forEach((f) => f({ name }));
   b.port = () => ports[ports.length - 1];
+  // Firefox: `browser` as well as `chrome`, a Firefox user agent, and no debugger API at all
+  if (opts.firefox) Object.defineProperty(chrome, "debugger", { value: undefined, configurable: true });
   const ctx = vm.createContext({
-    chrome, crypto: globalThis.crypto, navigator: opts.navigator ?? { userAgent: "Chrome" }, setTimeout: fast, clearTimeout, console, Uint8Array, Blob, atob, btoa, String, Math, Number, Set, Map, URL, Promise, Array, Object,
+    ...(opts.firefox ? { browser: chrome } : {}),
+    chrome, crypto: globalThis.crypto, navigator: opts.navigator ?? { userAgent: opts.firefox ? "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0" : "Chrome" }, setTimeout: fast, clearTimeout, console, Uint8Array, Blob, atob, btoa, String, Math, Number, Set, Map, URL, Promise, Array, Object,
     createImageBitmap: async () => ({ width: b.picture.w, height: b.picture.h }),
     OffscreenCanvas: class { constructor(w, h) { this.w = w; this.h = h; b.canvas = [w, h]; } getContext() { return { drawImage() {} }; } async convertToBlob() { return new Blob([Buffer.from("SMALLER")]); } },
   });
@@ -483,6 +486,24 @@ async function ask(b, msg) {
   d.switchOn = true; d.attachFails = true;
   const t = (await ask(d, { cmd: "open_tab", url: "https://x.test/" })).ok.tab;
   check("a browser that will not attach (another debugger is on the tab) leaves the tab working, and the tools say unavailable", (await ask(d, { cmd: "trusted_key", tab: t, key: "Tab" })).err === "unavailable" && (await ask(d, { cmd: "page_state", tab: t })).ok.attached === false);
+}
+{
+  // R6.5, Firefox: no debugger API. Every debugger command, page_state included, says "unsupported" (the daemon then reports no
+  // debugger and refuses dialogs, uploads and page errors as unsupported), never "permission_denied", which would send the person
+  // looking for an options switch Firefox does not have; and nothing touches a debugger, even with the stored switch on.
+  const b = makeBrowser({ firefox: true });
+  b.switchOn = true;
+  check("Firefox: the hello names the browser as firefox", b.sent.find((m) => m.type === "hello")?.browser === "firefox", JSON.stringify(b.sent[0]));
+  const t = (await ask(b, { cmd: "open_tab", url: "https://ff.test/" })).ok.tab;
+  const answers = {
+    page_state: await ask(b, { cmd: "page_state", tab: t }),
+    page_errors: await ask(b, { cmd: "page_errors", tab: t }),
+    upload: await ask(b, { cmd: "upload", tab: t, el: "1", files: ["/srv/up/a.txt"] }),
+    dialog: await ask(b, { cmd: "dialog", tab: t, dialog: "d1", accept: false }),
+    trusted_key: await ask(b, { cmd: "trusted_key", tab: t, key: "Tab" }),
+  };
+  check("Firefox: page_state, page_errors, upload, dialog and trusted_key all answer unsupported", Object.values(answers).every((r) => r.err === "unsupported"), JSON.stringify(answers));
+  check("Firefox: no debugger was attached and no debugger command sent", b.attached.size === 0 && b.dbgLog.length === 0);
 }
 {
   // the switch is turned on after the service worker started: it works from then on
