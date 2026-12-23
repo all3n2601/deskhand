@@ -4348,17 +4348,17 @@ mod settle_tests {
 
     #[test]
     fn a_ticking_clock_does_not_hold_the_settle_open() {
-        let mut e = engine();
-        // one source, firing every 10 ms before and after the action
-        let (stop, h) = ticker(e.platform.bus(), 10, |_| "0.9".into());
-        std::thread::sleep(Duration::from_millis(30));
-        let t0 = Instant::now();
+        // One source that was already firing before the action and fires again around it. The fake delivers
+        // it on subscribe and after the action itself, so what is learned and what is ignored does not depend
+        // on how a ticker thread happens to be scheduled (a thread starved past the 50 ms baseline window
+        // left the source unlearned and every later tick counted: the settle ran to the cap, flaking on CI).
+        let mut p = FakePlatform::new("App");
+        p.ticking = vec![Event::new("App", EventKind::ValueChanged).with_id("0.9")];
+        let mut e = Engine::new(p, Policy::deny(vec![]));
         let (_, r) = e.act_settled("App", &Action::Key("Return".into()), &SettleConfig::quiet(100)).unwrap();
-        stop.store(true, Ordering::Relaxed);
-        h.join().unwrap();
         assert_eq!(r.end, SettleEnd::Quiet, "{r:?}");
-        assert!(r.ignored >= 1 && r.noisy_sources == 1, "{r:?}");
-        assert!(t0.elapsed() < Duration::from_millis(1500), "far below the 3 s cap: {:?}", t0.elapsed());
+        assert!(r.ignored >= 1 && r.noisy_sources == 1 && r.events == 0, "{r:?}");
+        assert!(r.waited_ms < r.cap_ms, "far below the cap: {r:?}");
     }
 
     #[test]
