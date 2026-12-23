@@ -18,7 +18,7 @@ pub mod liveness;
 pub mod peer;
 mod forms;
 mod pageclock;
-mod pagetext;
+pub mod pagetext;
 mod platform;
 mod xframes;
 pub mod site;

@@ -11,6 +11,9 @@ Every record carries `prev`, the SHA-256 (hex) of the previous record's line exa
 
 What it does not do: someone who rewrites the whole file and every hash after the change, or cuts records off the end, leaves a chain that checks out. Keep the head hash from `audit --verify` somewhere the log's writer cannot reach (another machine, a ticket) and compare it later.
 
+## Long values
+A record is one line, and the reader refuses a line over 4 MiB. Callers control some text (`app`, `detail`, the session name: an RPC request may be 1 MiB), so the writer cuts every text field to 8 KiB and ends a cut value with `...[truncated N bytes]`. The cut is made before the record is hashed, so the chain stays valid; the action itself is not affected. A record that still could not be written fails the append, and an action whose intent record cannot be written does not run.
+
 ## Batches (`run_steps`)
 A `run_steps` batch (R3.4) is bracketed by two records in the session's own line of events: `batch.begin` (detail `steps=N rollback=true|false`) and `batch.end` (detail `ran=K of N rollback=... failed_at=S rolled_back=1,2 not_rolled_back=3`, the last three only when they apply, and `cut_short=true` when the batch had no end of its own: another began first). Between them are the ordinary per-step records (`act`, the intent lines and, with `rollback`, the `act undo` of each step put back). Step numbers and counts only, never a value or a text. They are written through the same sink as every record, so the hash chain covers them and `deskhand audit --verify` checks them like any other. If the log cannot record `batch.begin`, the batch is simply not marked (no segment, no `batch.end`); its steps still run and still fail closed one by one. `batch.end` is written after the fact, like the result of an action. An older daemon that does not know the two methods just writes no brackets.
 

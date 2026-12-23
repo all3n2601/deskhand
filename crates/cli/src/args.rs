@@ -1076,7 +1076,16 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     // the policy file is read now, so a file that cannot be understood stops the command before anything starts
     // (fail closed: never "no rules")
     if let Some(path) = &policy_file {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read the policy file {path}: {e}"))?;
+        use std::io::Read;
+        let f = std::fs::File::open(path).map_err(|e| format!("cannot read the policy file {path}: {e}"))?;
+        let mut bytes = Vec::new();
+        f.take(deskhand_core::MAX_POLICY_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("cannot read the policy file {path}: {e}"))?;
+        if bytes.len() > deskhand_core::MAX_POLICY_BYTES {
+            return Err(format!("{path}: policy file is too large (the limit is {} bytes)", deskhand_core::MAX_POLICY_BYTES));
+        }
+        let text = String::from_utf8(bytes).map_err(|_| format!("{path}: policy file is not valid UTF-8"))?;
         let f = deskhand_core::PolicyFile::parse(&text).map_err(|e| format!("{path}: {e}"))?;
         // both given: the stricter of the two for an allow-list (an app must be on both), everything for deny and ask
         allow = match (allow.take(), f.allow) {

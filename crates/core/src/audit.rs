@@ -34,6 +34,35 @@ pub struct NewEntry {
     pub result: String,
 }
 
+/// Longest value, in bytes, kept for any one text field of an audit record. Longer values are cut at a
+/// character boundary and end in a marker saying how much was dropped. Callers control `app`, `detail`
+/// and `session` (an RPC request may be 1 MiB), and the audit reader refuses a line over its limit, so
+/// one oversize record would otherwise stop the daemon from reopening its own log.
+pub const MAX_FIELD_BYTES: usize = 8 * 1024;
+
+/// Cut `s` to at most [`MAX_FIELD_BYTES`] bytes plus a `...[truncated N bytes]` marker.
+pub fn clamp_field(s: &str) -> String {
+    if s.len() <= MAX_FIELD_BYTES { return s.to_string(); }
+    let mut cut = MAX_FIELD_BYTES;
+    while !s.is_char_boundary(cut) { cut -= 1; }
+    format!("{}...[truncated {} bytes]", &s[..cut], s.len() - cut)
+}
+
+impl NewEntry {
+    /// The entry with every text field bounded by [`MAX_FIELD_BYTES`]. The record that is hashed and
+    /// written is the clamped one, so the hash chain stays valid; the action itself is unaffected.
+    pub fn clamped(self) -> Self {
+        Self {
+            ts_ms: self.ts_ms,
+            session: clamp_field(&self.session),
+            event: clamp_field(&self.event),
+            app: self.app.as_deref().map(clamp_field),
+            detail: self.detail.as_deref().map(clamp_field),
+            result: clamp_field(&self.result),
+        }
+    }
+}
+
 /// Append-only destination for audit records. There is deliberately no way to
 /// read, edit or delete through this trait.
 pub trait AuditSink: Send {

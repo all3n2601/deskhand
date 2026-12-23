@@ -88,7 +88,7 @@ pub use apps::{ambiguous_detail, ambiguous_unaddressable_detail, from_processes,
 pub use fake::FakeQuit;
 pub use zoom::ZoomRect;
 pub use clip::{clip_for_children, off_screen};
-pub use audit::{AuditRecord, AuditSink, MemoryLog, NewEntry};
+pub use audit::{clamp_field, AuditRecord, AuditSink, MemoryLog, NewEntry, MAX_FIELD_BYTES};
 pub use browser::{file_name_for_log, format_challenges_block, origin_for_log, BrowserOp, ChallengeConfidence, ChallengeInfo, ChallengeKind, ChallengeVisibility, CredentialField, CredentialOutcome, DialogInfo, DropdownOption, DropdownState, FormField, FrameInfo, FormOption, PageErrorEntry, SelectorState, TabInfo, TabOwner, CHALLENGE_GUIDANCE};
 pub use budget::{Budgets, Refusal, SessionBudget, TokenBucket};
 pub use delta::{diff, Gone, Moved, TreeDelta};
@@ -116,7 +116,7 @@ pub use plan::{Facts as PlanFacts, Foreground, Heal, Plan, Verdict as PlanVerdic
 pub use undo::{UndoRecord, MAX_DEPTH as UNDO_DEPTH};
 pub use outcome::{settings_url, Check, Outcome};
 pub use pointer::{Anchor, AnchorError, Button, Fraction, Pointer, PointerArgs, ScrollUnit, Spot, MAX_COORD, MAX_MARGIN, MAX_SCROLL_LINES, MAX_SCROLL_PIXELS};
-pub use policy::{AskRules, ForegroundRule, Policy, PolicyFile, SiteAsk, ASK_KINDS};
+pub use policy::{AskRules, ForegroundRule, Policy, PolicyFile, SiteAsk, ASK_KINDS, MAX_POLICY_BYTES};
 pub use refs::{is_ref, RefError, RefTable};
 pub use risky::{risky_at_point, risky_label, risky_node, risky_title, PointRisk, RiskyHit, RiskyMode};
 pub use stop::{StopDetector, BOUNCE as STOP_BOUNCE, MAX_TAP as STOP_MAX_TAP, WINDOW as STOP_WINDOW};

@@ -1,7 +1,7 @@
 //! The native-messaging host: a relay between the browser (length-prefixed JSON on stdio)
 //! and the daemon's bridge socket (one JSON message per line). It holds no state and makes no
 //! decisions: policy, leases and auditing all live in the daemon.
-use deskhand_rpc::Stream;
+use deskhand_rpc::{read_bounded_line, Stream};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 
@@ -11,21 +11,31 @@ pub const MAX_MESSAGE: usize = 1 << 20;
 pub const MAX_FROM_BROWSER: usize = 16 << 20;
 
 /// Read one native-messaging frame: a 4-byte little-endian length, then that many bytes of JSON.
-/// `Ok(None)` at a clean end of input.
+/// `Ok(None)` at a clean end of input before any byte of the header.
+/// Allocates incrementally as bytes actually arrive, so a truncated 4-byte header claiming
+/// `MAX_FROM_BROWSER` bytes never reserves 16 MiB up front.
 pub fn read_frame(r: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     let mut len = [0u8; 4];
-    match r.read_exact(&mut len) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+    match r.read(&mut len[..1])? {
+        0 => return Ok(None),
+        _ => r.read_exact(&mut len[1..])?,
     }
     let n = u32::from_le_bytes(len) as usize;
     if n > MAX_FROM_BROWSER {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("message of {n} bytes is over the {MAX_FROM_BROWSER} limit")));
     }
-    let mut buf = vec![0u8; n];
-    r.read_exact(&mut buf)?;
+    let mut buf = Vec::with_capacity(n.min(4096));
+    r.take(n as u64).read_to_end(&mut buf)?;
+    if buf.len() != n {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated native-messaging frame"));
+    }
     Ok(Some(buf))
+}
+
+/// Read one daemon-to-browser line capped at `MAX_MESSAGE` bytes (audit B5).
+/// Returns `Ok(None)` at EOF, or `io::ErrorKind::InvalidData` if the line exceeds `MAX_MESSAGE`.
+pub fn read_daemon_line(r: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
+    read_bounded_line(r, MAX_MESSAGE).map_err(io::Error::from)
 }
 
 pub fn write_frame(w: &mut impl Write, body: &[u8]) -> io::Result<()> {
@@ -45,15 +55,19 @@ pub fn relay(
 ) -> io::Result<()> {
     let mut to_daemon = daemon.try_clone()?;
     let shutdown = daemon.try_clone()?;
+    let shutdown_on_daemon_exit = daemon.try_clone()?;
 
-    // daemon -> browser
+    // daemon -> browser (bounded at MAX_MESSAGE bytes, audit B5)
     let t = std::thread::spawn(move || {
-        for line in BufReader::new(daemon).lines() {
-            let Ok(line) = line else { break };
-            if write_frame(&mut to_browser, line.as_bytes()).is_err() {
+        let mut reader = BufReader::new(daemon);
+        while let Ok(Some(line)) = read_daemon_line(&mut reader) {
+            if write_frame(&mut to_browser, &line).is_err() {
                 break;
             }
         }
+        // Shut down both directions so the daemon peer sees the disconnect right away even if
+        // the browser->daemon thread is still waiting on browser stdin.
+        let _ = shutdown_on_daemon_exit.shutdown(std::net::Shutdown::Both);
     });
 
     // browser -> daemon

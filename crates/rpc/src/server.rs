@@ -1,9 +1,10 @@
-use crate::protocol::{app_err, event_notification, handle_line_shared, ok, overflow_notification, ConnState, MAX_LINE};
+use crate::framing::{read_bounded_line, LineError};
+use crate::protocol::{app_err, event_notification, handle_line_shared, ok, overflow_notification, ConnState, MAX_LINE, PARSE_ERROR};
 use crate::transport::{Listener, Stream};
 use deskhand_core::ErrorCode;
 use serde_json::Value;
 use deskhand_core::{Hub, Item, Platform};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -136,17 +137,24 @@ fn request_loop<P: Platform>(
     ext: Option<&dyn Extension>,
 ) -> io::Result<()> {
     loop {
-        let mut line = String::new();
-        let n = reader.take(MAX_LINE as u64 + 1).read_line(&mut line)?;
-        if n == 0 {
-            return Ok(());
-        }
-        if line.len() > MAX_LINE {
-            let r = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"request too large"}}"#;
-            send(writer, r)?;
-            return Ok(()); // framing is lost after an oversize line; drop the connection
-        }
-        let line = line.trim();
+        let buf = match read_bounded_line(reader, MAX_LINE) {
+            Ok(Some(b)) => b,
+            Ok(None) => return Ok(()),
+            Err(LineError::Oversize { .. }) => {
+                let r = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"request too large"}}"#;
+                send(writer, r)?;
+                return Ok(()); // framing is lost after an oversize line; drop the connection
+            }
+            Err(LineError::Io(e)) => return Err(e),
+        };
+        let line = match std::str::from_utf8(&buf) {
+            Ok(s) => s.trim(),
+            Err(e) => {
+                let r = serde_json::json!({"jsonrpc":"2.0","id":null,"error":{"code":PARSE_ERROR,"message":format!("parse error: {e}")}}).to_string();
+                send(writer, &r)?;
+                continue;
+            }
+        };
         if line.is_empty() {
             continue;
         }

@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":4,"method":"act","params":{"app":"TextEdit","action":{"type":"pointer","kind":"drag","id":"0.3","rx":0.1,"ry":0.5,"to_id":"0.3","to_rx":0.9,"to_ry":0.5}}}

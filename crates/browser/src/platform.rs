@@ -1354,8 +1354,9 @@ fn read_text(conn: &Conn, session: &str, offset: usize, max_chars: Option<usize>
     let r = conn.call(json!({"cmd": "text", "tab": t.tab, "links": links, "expect_url": t.url}))?;
     let url = str_of(&r, "url");
     if !conn.sites().allows_url(&url) { return Err(ErrorCode::PolicyBlocked); }
-    let mut full = pagetext::clean(&str_of(&r, "text"));
-    if full.len() > 2_000_000 { return Err(ErrorCode::Unavailable); }
+    // Audit B9: reject oversized raw page text before cloning or cleaning it.
+    let raw_text = r.get("text").and_then(Value::as_str).unwrap_or_default();
+    let mut full = pagetext::clean_bounded(raw_text).ok_or(ErrorCode::Unavailable)?;
     // R6.2: the words of the frames of other sites the policy allows follow the page's own, every line marked as a third party's
     let others = xframes::probe(conn, t.tab, &url, &xframes::hints(&r));
     if !others.is_empty() {

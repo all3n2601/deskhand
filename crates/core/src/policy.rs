@@ -156,8 +156,14 @@ struct FileAsk {
     #[serde(default)] risky: bool,
 }
 
+/// Largest policy file accepted by [`PolicyFile::parse`] (256 KiB).
+pub const MAX_POLICY_BYTES: usize = 256 * 1024;
+
 impl PolicyFile {
     pub fn parse(text: &str) -> Result<Self, String> {
+        if text.len() > MAX_POLICY_BYTES {
+            return Err(format!("policy file is too large ({} bytes; the limit is {MAX_POLICY_BYTES})", text.len()));
+        }
         // straight into the structs, which refuse an unknown key and a repeated one (a `Value` would keep the last
         // and hide the first); a list `[]` also parses as a struct, so the first character is checked
         if !text.trim_start().starts_with('{') { return Err("not a valid policy file: it must be one JSON object".into()); }

@@ -1,0 +1,6 @@
+name = "x"
+description = "d"
+app = "A"
+[[steps]]
+tool = "type_text"
+text = "{{{{a}}}}"
