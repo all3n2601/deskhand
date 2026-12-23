@@ -414,7 +414,7 @@ OPTIONS:
   --allow-all-sites           daemon: every http(s) site (an explicit choice, never the default)
   --deny-sites x.com          daemon: never these sites (wins over the allow list; denying localhost, 127.0.0.1, 0.0.0.0, [::1] or [::] denies them all)
   --allow-private-network     daemon: also let the agent reach this machine and the local network (localhost, 127.x, 10.x, 192.168.x, 169.254.x
-                              and the like, names with no dot, .local and .internal). Blocked even under --allow-all-sites without this flag
+                              and the like, names with no dot, .local and .internal, localtest.me and nip.io style names). Blocked even under --allow-all-sites without this flag
   --upload-dirs /a,/b         daemon: folders browser_upload_file and file_picker_choose may hand files from (none by default: no files;
                               never the home folder or the root; keys and credentials are refused anywhere)
   --bridge <path>  daemon: bridge socket (default $DESKHAND_BRIDGE, else deskhand-bridge.sock beside the daemon socket)

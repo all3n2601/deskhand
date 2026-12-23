@@ -2449,7 +2449,7 @@ fn through_the_hub_a_refused_write_carries_what_to_do_so_the_select_is_the_only_
 
 const PRIVATE_TARGETS: &[&str] = &[
     "http://127.0.0.1:8080/admin", "http://localhost/", "http://0.0.0.0/", "http://[::]/", "http://[::1]/", "http://[::ffff:7f00:1]/", "http://169.254.169.254/latest/meta-data/",
-    "http://10.0.0.1/", "http://192.168.1.1/", "http://printer.local/", "http://intranet/",
+    "http://10.0.0.1/", "http://192.168.1.1/", "http://printer.local/", "http://intranet/", "http://localtest.me/", "http://10-0-0-1.nip.io/",
 ];
 
 #[test]

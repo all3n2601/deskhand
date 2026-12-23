@@ -95,7 +95,7 @@ mod tests {
         "http://127.0.0.1/", "http://127.0.0.2:8080/x", "http://localhost/", "http://LOCALHOST./", "http://app.localhost:3000/", "http://0.0.0.0/", "http://[::]/", "http://[::1]/", "http://[0:0:0:0:0:0:0:1]/",
         "http://[::ffff:127.0.0.1]/", "http://[::ffff:7f00:1]/", "http://[::7f00:1]/", "http://[64:ff9b::7f00:1]/", "http://[2002:7f00:1::]/",
         "http://169.254.169.254/latest/meta-data/", "http://[::ffff:169.254.169.254]/", "http://[fe80::1]/", "http://metadata.google.internal/computeMetadata/v1/",
-        "http://10.0.0.1/", "http://172.16.0.1/", "http://192.168.1.1/admin", "http://100.64.0.1/", "http://[fd00::1]/", "http://printer.local/", "http://router/", "https://u:p@192.168.0.1:8443/",
+        "http://10.0.0.1/", "http://172.16.0.1/", "http://192.168.1.1/admin", "http://100.64.0.1/", "http://[fd00::1]/", "http://printer.local/", "http://router/", "http://localtest.me:3000/", "http://app.lvh.me/", "http://10-0-0-1.nip.io/", "http://a.169.254.169.254.sslip.io/", "https://u:p@192.168.0.1:8443/",
     ];
 
     #[test]

@@ -114,6 +114,12 @@ impl Private {
 /// out of the root). A name that ends in one is the local network whatever comes before it.
 const LOCAL_ENDINGS: [&str; 8] = ["local", "internal", "localdomain", "lan", "home.arpa", "intranet", "corp", "home"];
 
+/// Public names that always answer with a loopback address (`localtest.me`, `foo.lvh.me`): a page on one of them is this machine.
+const LOOPBACK_DOMAINS: [&str; 5] = ["localtest.me", "lvh.me", "vcap.me", "local.gd", "localhost.direct"];
+/// Public wildcard-DNS services that answer with whatever address is written in the name (`10-0-0-1.nip.io`, `app.169.254.169.254.sslip.io`,
+/// also in hex): the name says nothing the text check can rely on, so the whole domain is held to the local network's rule.
+const ADDRESS_IN_NAME_DOMAINS: [&str; 4] = ["nip.io", "sslip.io", "xip.io", "traefik.me"];
+
 /// The class of an IPv4 address that is not on the public internet, if it is not.
 fn private_v4(a: std::net::Ipv4Addr) -> Option<Private> {
     let o = a.octets();
@@ -148,8 +154,9 @@ fn private_v6(a: std::net::Ipv6Addr) -> Option<Private> {
 }
 
 /// Whether `host` (as `host_of` gives it: lower case, an IPv6 address in brackets, an IPv4-mapped address already plain IPv4) is
-/// on this machine or the local network, and which. Judged on the text alone: a public name that the DNS later points at a
-/// private address is not caught here (the daemon does not resolve names). `None` for anything on the public internet.
+/// on this machine or the local network, and which. Judged on the text alone: the daemon does not resolve names, so a public name that
+/// the DNS points at a private address is caught only for the wildcard-DNS services that exist to do that (`LOOPBACK_DOMAINS`,
+/// `ADDRESS_IN_NAME_DOMAINS`); any other such name, and a rebinding one, is not. `None` for anything on the public internet.
 pub fn private_network(host: &str) -> Option<Private> {
     if let Some(v6) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
         return private_v6(v6.parse().ok()?);
@@ -157,6 +164,9 @@ pub fn private_network(host: &str) -> Option<Private> {
     if is_plain_ipv4(host) { return private_v4(host.parse().ok()?); }
     if host == "localhost" || host.ends_with(".localhost") { return Some(Private::ThisMachine); }
     if !host.contains('.') { return Some(Private::LocalNetwork); } // a bare name is looked up on the local network, search domains and all
+    let under = |d: &&str| host.strip_suffix(*d).is_some_and(|p| p.is_empty() || p.ends_with('.'));
+    if LOOPBACK_DOMAINS.iter().any(under) { return Some(Private::ThisMachine); }
+    if ADDRESS_IN_NAME_DOMAINS.iter().any(under) { return Some(Private::LocalNetwork); }
     LOCAL_ENDINGS.iter().any(|e| host.strip_suffix(e).is_some_and(|p| p.ends_with('.'))).then_some(Private::LocalNetwork)
 }
 
@@ -368,6 +378,8 @@ mod tests {
             ("169.254.169.254", LinkLocal), ("169.254.0.1", LinkLocal), ("[fe80::1]", LinkLocal), ("[febf::1]", LinkLocal), ("[::ffff:169.254.169.254]", LinkLocal),
             ("10.0.0.1", LocalNetwork), ("10.255.255.255", LocalNetwork), ("172.16.0.1", LocalNetwork), ("172.31.255.255", LocalNetwork), ("192.168.1.1", LocalNetwork), ("100.64.0.1", LocalNetwork), ("100.127.255.255", LocalNetwork),
             ("[fd00::1]", LocalNetwork), ("[fc00::1]", LocalNetwork), ("[fec0::1]", LocalNetwork), ("[64:ff9b::a00:1]", LocalNetwork), ("[2002:c0a8:101::1]", LocalNetwork), ("[::ffff:192.168.1.1]", LocalNetwork),
+            ("localtest.me", ThisMachine), ("app.lvh.me", ThisMachine), ("a.b.vcap.me", ThisMachine), ("local.gd", ThisMachine), ("x.localhost.direct", ThisMachine),
+            ("10-0-0-1.nip.io", LocalNetwork), ("app.169.254.169.254.sslip.io", LocalNetwork), ("7f000001.nip.io", LocalNetwork), ("nip.io", LocalNetwork), ("a.xip.io", LocalNetwork), ("x.traefik.me", LocalNetwork),
             ("printer.local", LocalNetwork), ("a.b.internal", LocalNetwork), ("nas.lan", LocalNetwork), ("x.home.arpa", LocalNetwork), ("router", LocalNetwork), ("intranet", LocalNetwork), ("wiki.corp", LocalNetwork),
             ("224.0.0.1", Reserved), ("255.255.255.255", Reserved), ("240.0.0.1", Reserved), ("192.0.0.8", Reserved), ("198.18.0.1", Reserved), ("[ff02::1]", Reserved),
         ] {
@@ -376,7 +388,7 @@ mod tests {
         for host in [
             "example.com", "a.test", "8.8.8.8", "1.1.1.1", "172.15.255.255", "172.32.0.1", "100.63.255.255", "100.128.0.1", "169.253.1.1", "169.255.0.1", "192.167.1.1", "192.169.0.1", "11.0.0.1", "126.255.255.255", "223.255.255.255",
             "[2001:db8::1]", "[2606:4700:4700::1111]", "[64:ff9b::808:808]", "[2002:808:808::1]", "[::808:808]", "[fbff::1]", "[fe00::1]",
-            "localhost.example.com", "mylocal.com", "notlocalhost.com", "x.local.com", "local.example", "internal.example.org", "lanes.example", "homes.example", "corp.example.com",
+            "localhost.example.com", "notlocaltest.me", "mylvh.me", "anip.io", "nip.io.example.com", "mylocal.com", "notlocalhost.com", "x.local.com", "local.example", "internal.example.org", "lanes.example", "homes.example", "corp.example.com",
         ] {
             assert_eq!(class(host), None, "{host} is on the public internet");
         }
