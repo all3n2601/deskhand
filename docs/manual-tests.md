@@ -265,3 +265,29 @@ Clean up: `exec 4>&-; kill %1`, close the two documents without saving.
 - **Also worth a look:** a window whose title changes while leased (save `Untitled` as a file): the lease is dropped as `lease.window_gone` (known limit in `docs/leases-windows.md`). Two documents with the same title cannot be told apart, so a lease on either may be dropped as ambiguous.
 - **Linux X11 (not run):** window ids are now matched to the app's top-level accessibles by title (one X window and one accessible per title), and a window that cannot be matched is listed as `xN`. The R3.6 checklist above says X11 ids are "not the read_tree ids": that was true before this change. Check with two gedit windows (`list_windows` ids against `read_tree` titles), and read the `RESULT: window id ...` line the `linux-atspi` CI job now prints from `window_live.rs`.
 - **Windows (not run):** the window list and the tree's top level are one UI Automation list, so ids should agree; check with two Notepad windows as in step 1.
+
+### R5.3 & R2.11 cached vs uncached tree reads and visible-rows folding (Linux, Windows): desktop checks NOT RUN YET
+Written by the delegates that built the timing harness (`bench/cache_bench.py`), the `DESKHAND_NO_CACHE=1` switch, visible-rows + header folding on Linux and Windows, and the large-list `Metrics.platform_calls` guards. Automated runs: mocks (`cargo test -p deskhand-platform-linux -p deskhand-platform-windows -p deskhand-conformance`) and the CI-hosted runners (`linux-atspi-toolkits`, `windows-uia`; numbers in `docs/benchmark.md`). Nothing here has run on a real Linux or Windows desktop. Use only the throwaway fixtures below, never a private app; nothing is activated or typed into.
+- **Linux desktop (X11 or Wayland), each of GTK3, GTK4, Qt 6, Electron:** `cargo build --release -p deskhand-cli`, then (Electron needs `npm install --prefix ci/linux/toolkits/electron --no-save electron@33` first and `--spawn 'ci/linux/toolkits/electron/node_modules/.bin/electron ci/linux/toolkits/electron' --app-regex '^electron$'`):
+  ```sh
+  DESKHAND_CACHE_TRACE=1 ./target/release/deskhand tree deskhand-fixture --metrics   # with one fixture already running: says whether Cache.GetItems answered
+  python3 bench/cache_bench.py --label gtk3-desktop --dh ./target/release/deskhand \
+    --app-regex '^deskhand-fixture$' --spawn 'python3 ci/linux/toolkits/gtk3.py' \
+    --sizes 100,300,1000,5000 --passes 12 --table-rows 0 --wait-for-text 'Row 0' \
+    --max-call-growth-ratio 0 --max-calls-per-row 2.25 \
+    --out /tmp/cache-bench-gtk3.json --md /tmp/cache-bench-gtk3.md
+  ```
+  (`gtk4.py` with `--max-calls-per-row 1.25`, `qt.py`.) Expect: no guard failing, `Match` yes on every size, `(+N hidden)` and `only visible rows were read` present. On the CI image GTK3 and Electron have no `Cache.GetItems`, Qt 6 answers its legacy signature (refused) and GTK4 answers a partial cache, so cached and uncached cost the same and calls grow by about 2 per row (1 on GTK4). Note whether a desktop's at-spi2-core differs: a `cache-trace[linux]: ok raw=N` line with N close to the number of elements would be new.
+- **Linux scrolled list:** start `LIST_ROWS=5000 TABLE_ROWS=0 python3 ci/linux/toolkits/gtk3.py`, scroll the list to its end with the fixture's own "Scroll to end" button pressed through deskhand (`deskhand tree deskhand-fixture` for its id, then `deskhand press deskhand-fixture <id>`; background input, nothing is activated), and run `./target/release/deskhand tree deskhand-fixture --metrics`: the last rows appear, `Row 0` does not, and the rows above are counted in `(+N hidden)`.
+- **Windows desktop:** `cargo build --release -p deskhand-cli`, compile the fixture with `csc.exe /nologo /target:winexe /out:%TEMP%\deskhand-list-fixture.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll ci\windows\list_fixture.cs`, and run:
+  ```powershell
+  python bench/cache_bench.py --label winforms-desktop --dh .\target\release\deskhand.exe `
+    --app-regex "^deskhand-list-fixture$" --spawn "$env:TEMP\deskhand-list-fixture.exe --rows {rows}" `
+    --sizes 100,300,1000,5000 --passes 12 --settle-s 1 `
+    --max-calls-300 10 --max-calls-1000 10 --max-calls-5000 10 `
+    --out "$env:TEMP\cache-bench-winforms.json" --md "$env:TEMP\cache-bench-winforms.md"
+  ```
+  Expect cached `platform_calls` of 2 at every size (one `FindAllBuildCache`, one `BuildUpdatedCache`) and `Match` yes. Record the speedup column: CI-hosted numbers are in `docs/benchmark.md`, and a desktop with a faster CPU may differ.
+- **Windows CacheRequest cost split:** with `%TEMP%\deskhand-list-fixture.exe --rows 1000` running, `$env:DESKHAND_TIMING_APP="deskhand-list-fixture"; cargo test -p deskhand-platform-windows --lib --release -- --ignored cache_request_variants --nocapture` prints what each cache-request variant costs against the per-node walk.
+- **Windows scrolled list:** `%TEMP%\deskhand-list-fixture.exe --rows 5000 --scroll-end`, then `.\target\release\deskhand.exe tree deskhand-list-fixture --metrics`: `Row 4999` present, `Row 0` absent, `(+N hidden)` and `only visible rows were read` present, `platform_calls` 2.
+- **WPF / WinUI (not covered in CI):** on a throwaway WPF or WinUI app with a virtualized list of 1,000+ rows, compare `deskhand tree <app> --metrics` with `$env:DESKHAND_NO_CACHE="1"; deskhand tree <app> --metrics`: the trees should match; note whether `IsOffscreen` marks scrolled-out items, whether the header (`Header` / `HeaderItem`) stays, and the two read times.
