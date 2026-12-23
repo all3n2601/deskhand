@@ -51,6 +51,8 @@ impl Backend for Fake {
             offscreen_pruning: false,
             dialog_scoping: true,
             window_management: true, // wave3/windows: the fake keeps windows of its own
+            window_fullscreen: true,
+            window_raise_needs_front: false, // like macOS: a raise stays inside the app
             focus_watch: false, // it replays scripted focus events; there is no front to watch
         }
     }

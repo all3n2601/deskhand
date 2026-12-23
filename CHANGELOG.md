@@ -6,6 +6,8 @@ No version has been tagged yet: every crate is still `0.0.1` and the wire protoc
 
 ## [Unreleased]
 
+- `list_windows` and `manage_window` (raise, move, resize, minimize, restore, close, full screen) on **Windows** (UI Automation `WindowPattern` and `TransformPattern`; `raise` is `SetWindowPos` without activation; no full screen, which Windows does not have: `unsupported`) and **Linux X11** (EWMH requests to the window manager, never a key and never `_NET_ACTIVE_WINDOW`; Wayland stays `unsupported`, now with the reason in the detail), R3.6. On both, a `raise` puts the window above other apps' windows, so it follows the foreground rule: `foreground_required` (plan and act) while the app is in the background, and `--foreground allow|ask` brings the app forward for that one action; nothing else needs the front. Two conformance scenarios and two capabilities (`window_fullscreen`, `window_raise_needs_front`) cover it over the mocks; the `linux-atspi` CI job drives a real GTK window under openbox. Not run on a real Windows or Linux desktop: see [docs/manual-tests.md](docs/manual-tests.md). macOS is unchanged.
+
 ### One tool list (22 December 2026)
 `deskhand mcp` now offers **one** `tools/list`: 60 native tools (50,799 B; start to `initialize` 5.4 ms; measured on one MacBook, release build, 7 starts). The two migration modes are gone; the entries further down that say "under `--compat`" describe what was built along the way and are kept as history. Mapping from the old names: [docs/migrating-from-deskhand-mcp.md](docs/migrating-from-deskhand-mcp.md).
 

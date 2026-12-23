@@ -30,7 +30,7 @@ fn num(n: f64) -> String { format!("{n}") }
 impl<B: A11y + 'static> AtspiPlatform<B> {
     /// Hold until the person has stopped using the keyboard and mouse (at most five seconds). The time
     /// waited is counted from the sleeps, so a mock transport with no real sleep still ends.
-    fn wait_for_human(&self) -> Result<(), ErrorCode> {
+    pub(crate) fn wait_for_human(&self) -> Result<(), ErrorCode> {
         let waited = Cell::new(Duration::ZERO);
         yield_to_human_with(|| self.a11y.idle_secs(), || waited.get(), |d| { self.a11y.sleep(d); waited.set(waited.get() + d); })
     }
