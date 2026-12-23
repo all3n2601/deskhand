@@ -2209,8 +2209,9 @@
   function selectorState(selector) {
     // A selector must not be a way to test a secret one guess at a time (`input[value^=a]`, `input[value^=a] + button`,
     // `form:has(input[value^=a])`): a secret field is never counted, and the selector is refused when it could read a value
-    // from anything else: no attribute test that names `value`, and no backslash (an escape could spell the name another way)
-    if (selector.includes("\\") || /\[[^\]]*value/i.test(selector)) return null;
+    // from anything else: nothing named `value` after an attribute bracket opens (read loosely: a `]` inside a string or a
+    // comment must not hide it), no comment and no backslash (an escape could spell the name another way)
+    if (selector.includes("\\") || selector.includes("/*") || /\[[\s\S]*value/i.test(selector)) return null;
     let list;
     try { list = openRoots(document).flatMap((r) => [...r.querySelectorAll(selector)]).filter((el) => !secretLike(el)); } catch (_) { return null; } // not a selector
     let visible = 0;

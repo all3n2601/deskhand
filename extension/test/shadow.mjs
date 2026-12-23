@@ -198,7 +198,7 @@ w = await wait("#pw", 0);
 check("a secret field is never counted: a selector cannot be used to test it", w.ok?.visible === 0 && w.ok.hidden === 0, JSON.stringify(w));
 w = await wait("sign-in input[type=password]", 0);
 check("...whatever the selector names about it", w.ok?.visible === 0 && w.ok.hidden === 0, JSON.stringify(w));
-for (const probe of ["form:has(input[value^=a])", "input[value^=a] + button", "input[ VALUE *= 'a' ] ~ *", ":is(input[value$=z])", "input[\\76 alue^=a]", "input[type=password][value]"]) {
+for (const probe of ["form:has(input[value^=a])", "input[value^=a] + button", "input[ VALUE *= 'a' ] ~ *", ":is(input[value$=z])", "input[\\76 alue^=a]", "input[type=password][value]", "input[/*]*/value^=a] + button", "input[title=\"]\"][value^=a] + button", "input[/**/ value^=a]"]) {
   w = await wait(probe, 0);
   check(`a selector that could read a value is refused (${probe})`, w.err === "invalid_input", JSON.stringify(w));
 }
