@@ -991,6 +991,138 @@ fn a_backend_that_only_lists_names_still_answers_app_infos() {
     );
 }
 
+// ---------------------------------------------------------------- frontmost and several instances (R3.5)
+
+fn two_textedits() -> FakePlatform {
+    FakePlatform::new("TextEdit").with_instances(&[101, 202])
+}
+
+#[test]
+fn each_running_instance_is_listed_with_its_place_pid_and_whether_it_is_in_front() {
+    let mut e = Engine::new(two_textedits().with_front_instance(202), Policy::deny(vec![]));
+    assert_eq!(
+        e.app_infos().unwrap(),
+        vec![
+            AppInfo::named("TextEdit").with_pid(101).with_instance(1).with_frontmost(false),
+            AppInfo::named("TextEdit").with_pid(202).with_instance(2).with_frontmost(true),
+        ],
+        "two entries, not one: the listing never folds instances of one name together"
+    );
+    // the plain list is still the names, once each
+    assert_eq!(e.apps().unwrap(), ["TextEdit"]);
+    // one running instance: no instance number, and the flag as the backend says it
+    let mut e = Engine::new(FakePlatform::new("TextEdit").with_instances(&[7]).with_front_instance(7), Policy::deny(vec![]));
+    assert_eq!(e.app_infos().unwrap(), vec![AppInfo::named("TextEdit").with_pid(7).with_frontmost(true)]);
+}
+
+#[test]
+fn a_name_that_matches_two_instances_is_refused_with_their_pids_and_nothing_is_done() {
+    let mut e = Engine::new(two_textedits(), Policy::deny(vec![]));
+    let said = |e: &mut Engine<FakePlatform>| e.take_detail().unwrap_or_default();
+    assert_eq!(e.tree("TextEdit").unwrap_err(), ErrorCode::NotFound);
+    let d = said(&mut e);
+    assert!(d.contains("ambiguous_app") && d.contains("101") && d.contains("202") && d.contains("TextEdit#101"), "{d}");
+    assert_eq!(e.act("TextEdit", &Action::TypeText("x".into())).unwrap_err(), ErrorCode::NotFound);
+    assert!(said(&mut e).contains("202"), "an action says so too");
+    assert_eq!(e.act("TextEdit", &Action::Activate).unwrap_err(), ErrorCode::NotFound);
+    assert!(said(&mut e).contains("101"));
+    assert_eq!(e.capability(&zoom("TextEdit", 0.0, 0.0, 10.0, 10.0)).unwrap_err(), ErrorCode::NotFound);
+    assert!(said(&mut e).contains("ambiguous_app"), "a capability too");
+    assert_eq!(e.platform.zoom_requests.borrow().len(), 0, "nothing reached the app");
+}
+
+#[test]
+fn naming_the_pid_reaches_that_one_instance() {
+    let mut e = Engine::new(two_textedits(), Policy::deny(vec![]));
+    assert!(e.tree("TextEdit#101").is_ok());
+    assert!(e.tree("TextEdit#202").is_ok());
+    assert!(e.capability(&zoom("TextEdit#202", 0.0, 0.0, 10.0, 10.0)).is_ok());
+    // a pid that is not an instance of this app (reused, or another app's) reaches nothing, and the refusal lists the real ones
+    assert_eq!(e.tree("TextEdit#303").unwrap_err(), ErrorCode::NotFound);
+    assert_eq!(e.tree("Other#101").unwrap_err(), ErrorCode::NotFound);
+    // an app with a single instance is reached by its name and by its pid
+    let mut one = Engine::new(FakePlatform::new("TextEdit").with_instances(&[7]), Policy::deny(vec![]));
+    assert!(one.tree("TextEdit").is_ok());
+    assert!(one.tree("TextEdit#7").is_ok());
+    assert_eq!(one.tree("TextEdit#8").unwrap_err(), ErrorCode::NotFound);
+}
+
+#[test]
+fn the_policy_judges_an_instance_by_the_name_of_its_app() {
+    // a deny of the app reaches every instance, running or not, and is judged before anything is looked up
+    for asked in ["TextEdit", "TextEdit#101", "TextEdit#999"] {
+        let mut e = Engine::new(two_textedits(), Policy::deny(vec!["TextEdit".into()]));
+        assert_eq!(e.tree(asked).unwrap_err(), ErrorCode::PolicyBlocked, "{asked}");
+        assert_eq!(e.act(asked, &Action::Activate).unwrap_err(), ErrorCode::PolicyBlocked, "{asked}");
+    }
+    // a deny written for one instance holds that one only
+    let mut e = Engine::new(two_textedits(), Policy::deny(vec!["TextEdit#101".into()]));
+    assert_eq!(e.tree("TextEdit#101").unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(e.tree("TextEdit#202").is_ok());
+    // an allow of the app lets an instance of it through, and nothing else's
+    let mut e = Engine::new(two_textedits().with_own_name("TextEdit"), Policy::allow_only(vec!["TextEdit".into()]));
+    assert!(e.tree("TextEdit#202").is_ok());
+    assert_eq!(e.tree("Calculator#202").unwrap_err(), ErrorCode::PolicyBlocked);
+    // the listing shows the instances the policy allows, judged like the calls
+    let mut e = Engine::new(two_textedits(), Policy::deny(vec!["TextEdit".into()]));
+    assert!(e.app_infos().unwrap().is_empty());
+    let mut e = Engine::new(two_textedits(), Policy::deny(vec!["TextEdit#202".into()]));
+    assert_eq!(e.app_infos().unwrap().iter().filter_map(|i| i.pid).collect::<Vec<_>>(), [101], "the denied instance is not offered");
+}
+
+#[test]
+fn a_rule_written_for_one_instance_by_another_name_of_the_app_holds_it() {
+    let p = || FakePlatform::new("MSTeams").with_alias("Microsoft Teams").with_instances(&[5, 6]);
+    let mut e = Engine::new(p(), Policy::deny(vec!["Microsoft Teams#5".into()]));
+    assert_eq!(e.tree("MSTeams#5").unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(e.tree("MSTeams#6").is_ok(), "the other instance is not named by the rule");
+    // an ask rule written that way holds it too
+    let ask = AskRules { apps: vec!["Microsoft Teams#5".into()], ..Default::default() };
+    let mut e = Engine::new(p(), Policy::deny(vec![]).with_ask(ask));
+    assert!(matches!(e.act("MSTeams#5", &Action::Activate), Err(ErrorCode::ApprovalRequired | ErrorCode::ApprovalDenied)));
+    assert!(e.act("MSTeams#6", &Action::Activate).is_ok());
+}
+
+#[test]
+fn a_lease_on_an_app_is_a_lease_on_every_instance_of_it() {
+    let (mut h, _log) = hub(two_textedits());
+    let a = h.open_session("a", Policy::deny(vec![])).unwrap();
+    let b = h.open_session("b", Policy::deny(vec![])).unwrap();
+    h.lease(&a, "TextEdit", None).unwrap();
+    // the second session cannot take the app by naming one of its instances, nor act on one
+    assert_eq!(h.lease(&b, "TextEdit#101", None).unwrap_err(), ErrorCode::Locked);
+    assert_eq!(h.act(&b, "TextEdit#101", &Action::Activate).unwrap_err(), ErrorCode::NoLease);
+    // the holder acts on an instance under its lease
+    assert!(h.act(&a, "TextEdit#101", &Action::Activate).is_ok());
+    // and the other way round: a lease taken through an instance is the app's
+    h.release(&a, "TextEdit").unwrap();
+    h.lease(&b, "TextEdit#202", None).unwrap();
+    assert_eq!(h.lease(&a, "TextEdit", None).unwrap_err(), ErrorCode::Locked);
+    assert_eq!(h.act(&a, "TextEdit#101", &Action::Activate).unwrap_err(), ErrorCode::NoLease);
+}
+
+#[test]
+fn an_ask_rule_for_an_app_also_holds_its_instances() {
+    // nobody is connected to approve, so a held action is refused (ask fails closed); an action nothing holds runs
+    let ask = AskRules { apps: vec!["TextEdit".into()], ..Default::default() };
+    let mut e = Engine::new(two_textedits(), Policy::deny(vec![]).with_ask(ask));
+    assert!(matches!(e.act("TextEdit#101", &Action::Activate), Err(ErrorCode::ApprovalRequired | ErrorCode::ApprovalDenied)));
+    let other = AskRules { apps: vec!["Calculator".into()], ..Default::default() };
+    let mut e = Engine::new(two_textedits(), Policy::deny(vec![]).with_ask(other));
+    assert!(e.act("TextEdit#101", &Action::Activate).is_ok());
+}
+
+#[test]
+fn through_the_daemon_an_ambiguous_name_says_which_pids() {
+    let (mut h, _log) = hub(two_textedits());
+    let a = h.open_session("a", Policy::deny(vec![])).unwrap();
+    assert_eq!(h.tree(&a, "TextEdit").unwrap_err(), ErrorCode::NotFound);
+    let d = h.take_detail().unwrap_or_default();
+    assert!(d.contains("101") && d.contains("202"), "{d}");
+    assert!(h.tree(&a, "TextEdit#202").is_ok());
+    assert_eq!(h.app_infos(&a).unwrap().len(), 2);
+}
+
 // ---------------------------------------------------------------- every sibling path
 
 /// The checks that apply to every kind of read are applied to a zoom too: taint, shadow and the trust ledger.

@@ -2,7 +2,7 @@
 
 All notable changes to deskhand are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows [semantic versioning](docs/versioning.md) (crates, wire protocol and tool surface each have their own rules there).
 
-No version has been tagged yet: every crate is still `0.0.1` and the wire protocol stands at `0.12.0`. Everything merged so far is listed under **Unreleased**, rebuilt from the merged pull requests (#1 to #32, 16 to 17 Dec 2026) from their titles and descriptions, so it is a summary and not a commit log. The first tagged release is planned as `0.1.0` (see [docs/versioning.md](docs/versioning.md)).
+No version has been tagged yet: every crate is still `0.0.1` and the wire protocol stands at `0.13.0`. Everything merged so far is listed under **Unreleased**, rebuilt from the merged pull requests (#1 to #32, 16 to 17 Dec 2026) from their titles and descriptions, so it is a summary and not a commit log. The first tagged release is planned as `0.1.0` (see [docs/versioning.md](docs/versioning.md)).
 
 ## [Unreleased]
 
@@ -22,6 +22,7 @@ No version has been tagged yet: every crate is still `0.0.1` and the wire protoc
 - Three folds into native tools: `press` on an element with no press action (a text field or area) gives it keyboard focus and says so; `scroll` by element id tries the area's own scroll bars first (works with the app in the background) and uses the pointer only when the area has none; `launch_app` takes `wait_for_window_ms` (at most 30 s) and reports whether a window appeared. A `run_steps` batch may wait for windows at most 60 s in all and is refused before anything runs if it would wait longer.
 - `--foreground block|ask|allow` on `mcp` and `daemon`, and a `foreground` key in the policy file (default `block`, today's behaviour). Under `allow`, or `ask` once a person approves, a pointer action (`click_at`, `hover`, `drag`, point or pixel `scroll`) or `cmd` chord on an app that is not in front brings that app forward for that one action, acts, and hands the front back. It never overrides `user_active`, the stop key, budgets, the risky-label gate, the app allow and deny lists, or a window covering the point; an `ask` rule on `activate_app` also holds the bring-forward and merges with `--foreground ask` into one approval. Your real pointer is never moved. See [docs/focus.md](docs/focus.md#foreground-actions-and-the-pointer). Not yet run against real apps.
 - An agent pointer overlay on macOS, drawn by the same helper as the activity pill: a click-through pointer, never takes focus, shown only for pointer actions that passed every gate. `--no-indicator` turns it off. Not yet run against real apps.
+- `list_apps` says which app is `frontmost` and lists each running instance of an app on its own line as `Name#pid` (roadmap R3.5; protocol 0.13.0, additive). `Name#pid` works as `app` in every tool; a bare name that fits several instances is refused with their pids and nothing is done; a policy rule for `Name` covers every instance.
 
 #### Dropped
 Behaviour the compat tools had that the native tools do not. The audit is [docs/superpowers/specs/2026-12-21-one-tool-list-gaps.md](docs/superpowers/specs/2026-12-21-one-tool-list-gaps.md).

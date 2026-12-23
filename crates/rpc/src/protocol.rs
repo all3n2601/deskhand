@@ -18,6 +18,11 @@ use std::sync::{Arc, Mutex};
 /// 0.12.0: tree nodes may carry `bounds` {x,y,w,h} in screen points (additive).
 /// 0.11.0: method `capability` (clipboard and window screenshots; additive).
 /// 0.10.0: `act` accepts `{"type":"launch","activate"}` and `{"type":"activate"}` (additive).
+/// 0.13.0: `app_infos` entries may carry `frontmost` (bool: this is the app in front; absent when the backend cannot tell) and
+/// `instance` (1-based, in pid order; set only on an app with several running instances). Wherever a call takes an `app`, `Name#pid`
+/// (a decimal pid after the last `#`) names one process of the app called `Name`; a bare name that matches more than one running
+/// instance is refused as `not_found` with `error.data.detail` starting `ambiguous_app:` and listing the pids (additive: an older
+/// daemon lists one entry per name and resolves a bare name to its lowest pid; an older client ignores the new fields).
 ///
 /// Approvals (R4.2) are additive on 0.12.0, with no version change: error codes `approval_required`,
 /// `approval_denied` and `approval_expired`; `error.data.approval` ({id, summary, expires_ms, expires_in_ms}) on
@@ -35,7 +40,7 @@ use std::sync::{Arc, Mutex};
 /// R5.5 is additive on 0.12.0, with no version change: the `metrics` answer gains `window_cache_hits`,
 /// `window_cache_misses`, `unlocked_reads` and `hung_app_refusals`, and `act` can answer `unavailable` (with
 /// `error.data.detail`) for an app that did not answer a quick probe. Nothing is renamed, removed or required.
-pub const PROTOCOL_VERSION: &str = "0.12.0";
+pub const PROTOCOL_VERSION: &str = "0.13.0";
 
 /// Largest accepted request line, in bytes.
 pub const MAX_LINE: usize = 1 << 20;
@@ -971,6 +976,26 @@ mod tests {
         assert_eq!((r["result"]["type"].as_str(), r["result"]["width_pt"].as_f64()), (Some("image"), Some(100.5)), "{r}");
         assert_eq!(call(&mut h, &mut c, &req(r#"{"type":"zoom","app":"TextEdit","x":10,"y":10,"w":-5,"h":50}"#))["error"]["data"]["code"], "invalid_input");
         assert_eq!(call(&mut h, &mut c, &req(r#"{"type":"zoom","app":"TextEdit","x":10,"y":10}"#))["error"]["code"], INVALID_PARAMS);
+    }
+
+    #[test]
+    fn app_infos_carry_frontmost_and_instance_and_a_bare_name_for_two_instances_is_refused_with_the_pids() {
+        // protocol 0.13.0: additive fields on `app_infos`, `Name#pid` as `app`, and the refusal that lists the pids
+        assert_eq!(PROTOCOL_VERSION, "0.13.0");
+        let mut h = Hub::new(Engine::new(FakePlatform::new("TextEdit").with_instances(&[412, 901]).with_front_instance(901), Policy::deny(vec![])), Box::new(ManualClock::new(1_000)), Box::new(MemoryLog::new()));
+        let mut c = ConnState::default();
+        call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":0,"method":"session.open","params":{"name":"t"}}"#);
+        let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":1,"method":"app_infos"}"#);
+        assert_eq!(r["result"], json!([
+            {"name": "TextEdit", "pid": 412, "frontmost": false, "instance": 1},
+            {"name": "TextEdit", "pid": 901, "frontmost": true, "instance": 2},
+        ]), "{r}");
+        let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":2,"method":"tree","params":{"app":"TextEdit"}}"#);
+        assert_eq!(r["error"]["data"]["code"], "not_found", "{r}");
+        let detail = r["error"]["data"]["detail"].as_str().unwrap_or_default();
+        assert!(detail.starts_with("ambiguous_app:") && detail.contains("412") && detail.contains("901"), "{r}");
+        let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":3,"method":"tree","params":{"app":"TextEdit#901"}}"#);
+        assert!(r["result"].is_object(), "{r}");
     }
 
     #[test]
