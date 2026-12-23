@@ -20,14 +20,27 @@ pub struct Rig<P: Platform> {
     /// Stage "the fixture app comes to the front by itself after this many ms" (`true`: by the person's own hand). `None`:
     /// the rig cannot.
     pub late_front: Option<fn(&P, u64, bool) -> bool>,
+    /// Put texts on the fixture's screen for the recogniser (`Subject::show_on_screen`). `None`: no recogniser to feed.
+    pub screen: Option<ScreenFn<P>>,
 }
+
+/// Puts `(text, confidence, x, y, w, h)` texts where the platform's mock recogniser will see them.
+pub type ScreenFn<P> = fn(&P, &[(&str, f32, i32, i32, i32, i32)]);
 
 impl<P: Platform> Rig<P> {
     pub fn boxed(engine: Engine<P>, shift: fn(&P), dialog: fn(&P), background: fn(&P)) -> Box<dyn Subject>
     where
         P: 'static,
     {
-        Box::new(Self { engine, shift, dialog, background, late_front: None })
+        Box::new(Self { engine, shift, dialog, background, late_front: None, screen: None })
+    }
+
+    /// `boxed_with_late_front`, for a backend whose recogniser the suite can feed (`Subject::show_on_screen`).
+    pub fn boxed_with_screen(engine: Engine<P>, shift: fn(&P), dialog: fn(&P), background: fn(&P), late_front: fn(&P, u64, bool) -> bool, screen: ScreenFn<P>) -> Box<dyn Subject>
+    where
+        P: 'static,
+    {
+        Box::new(Self { engine, shift, dialog, background, late_front: Some(late_front), screen: Some(screen) })
     }
 
     /// `boxed`, for a backend whose focus watch the suite can drive.
@@ -35,7 +48,7 @@ impl<P: Platform> Rig<P> {
     where
         P: 'static,
     {
-        Box::new(Self { engine, shift, dialog, background, late_front: Some(late_front) })
+        Box::new(Self { engine, shift, dialog, background, late_front: Some(late_front), screen: None })
     }
 }
 
@@ -66,4 +79,8 @@ impl<P: Platform> Subject for Rig<P> {
         self.late_front.is_some_and(|f| f(&self.engine.platform, after_ms, by_person))
     }
     fn front(&self) -> Option<String> { self.engine.platform.frontmost() }
+    fn show_on_screen(&mut self, words: &[(&str, f32, i32, i32, i32, i32)]) -> bool {
+        match self.screen { Some(f) => { f(&self.engine.platform, words); true } None => false }
+    }
+    fn detail(&mut self) -> Option<String> { self.engine.take_detail() }
 }

@@ -140,6 +140,9 @@ pub trait A11y: Send + Sync {
     fn unavailable_detail(&self, _app: &str) -> Option<String> { None }
     /// Why an empty or near-empty tree happened (AT-SPI disabled, Electron/Chromium). Default: none.
     fn empty_tree_cause(&self, _app: &str) -> Option<deskhand_core::EmptyTreeCause> { None }
+    /// The reader of text from a window's pixels (R2.6), if this transport has one: the real bus gives tesseract with the
+    /// window capture it has (none yet), a mock gives canned answers. Default: none, and `ocr` is `unsupported`.
+    fn ocr_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> { None }
     /// Wait; a mock does not.
     fn sleep(&self, d: Duration) { std::thread::sleep(d) }
 }
@@ -576,6 +579,8 @@ impl<B: A11y + 'static> AtspiPlatform<B> {
 impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.read(app, false) }
 
+    fn pixel_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> { self.a11y.ocr_provider() }
+
     /// The compact view also leaves out what is scrolled out of view (counted in `collapsed`); with
     /// `menus` everything that is showing is read.
     fn tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
@@ -852,6 +857,9 @@ pub mod mock {
         pub on_idle: Mutex<Option<Box<dyn FnMut(&Mock) + Send>>>,
         /// The X server and window manager, for the focus watch (R5.2).
         pub x: XDesk,
+        /// `ocr_provider` says the `tesseract` program is installed. It is composed as the real bus composes it, with no
+        /// window capture (Linux has none yet), so `ocr` is `unsupported`, or `unavailable` with the install hint when this is false.
+        pub tesseract_installed: bool,
     }
 
     /// The X11 side of the mock: which window is active, what the accessibility tree calls each window's app, the idle
@@ -943,6 +951,7 @@ pub mod mock {
                 slept: Mutex::new(Duration::ZERO),
                 on_idle: Mutex::new(None),
                 x: XDesk::default(),
+                tesseract_installed: true,
             }
         }
         /// Deliver a raw event to every live watcher.
@@ -1170,6 +1179,15 @@ pub mod mock {
         }
         fn entry_info(&self, id: &str) -> Option<EntryInfo> { self.infos.iter().find(|(i, _)| i == id).map(|(_, e)| e.clone()) }
         fn sleep(&self, d: Duration) { *self.slept.lock().unwrap() += d; }
+        fn ocr_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> {
+            use deskhand_core::ocr::shot::{Failure, Recognizer, Shot, ShotOcr};
+            struct Stub(bool);
+            impl Recognizer for Stub {
+                fn check(&self) -> Result<(), Failure> { if self.0 { Ok(()) } else { Err(Failure::new(ErrorCode::Unavailable, crate::ocr::INSTALL_HINT)) } }
+                fn recognize(&self, _: &Shot) -> Result<Vec<deskhand_core::ocr::Observation>, Failure> { Ok(vec![]) }
+            }
+            Some(Box::new(ShotOcr::new(Arc::new(crate::ocr::NoWindowCapture), Arc::new(Stub(self.tesseract_installed)))))
+        }
         fn watch(&self, app: &El, sink: RawSink) -> Result<Box<dyn FnOnce() + Send>, ErrorCode> {
             if self.refuse_watch || self.item(app).is_none() {
                 return Err(ErrorCode::Unavailable);

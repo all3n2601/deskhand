@@ -140,6 +140,9 @@ pub trait Uia: Send + Sync {
     fn unavailable_detail(&self, _app: &str) -> Option<String> { None }
     /// Why an empty or near-empty tree happened (window minimized, UIPI/elevation, Electron). Default: none.
     fn empty_tree_cause(&self, _app: &str) -> Option<deskhand_core::EmptyTreeCause> { None }
+    /// The reader of text from a window's pixels (R2.6), if this transport has one: the real bus gives `Windows.Media.Ocr` over a
+    /// `PrintWindow` picture, a mock gives canned answers. Default: none, and `ocr` is `unsupported`.
+    fn ocr_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> { None }
     /// Wait; a mock does not.
     fn sleep(&self, d: Duration) { std::thread::sleep(d) }
 }
@@ -451,6 +454,8 @@ fn translate<B: Uia>(uia: &B, app: &str, raw: &RawEvent, windows_cache: &mut Win
 impl<B: Uia + 'static> Platform for UiaPlatform<B> {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.read(app, false) }
 
+    fn pixel_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> { self.uia.ocr_provider() }
+
     /// The compact view also leaves out what is scrolled out of view (counted in `collapsed`); with
     /// `menus` everything that is on screen is read.
     fn tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
@@ -676,6 +681,9 @@ pub mod mock {
 
     const GROUP_PLACEHOLDER: u32 = 50026;
 
+    /// A text the mock OCR engine finds: (text, confidence, x, y, w, h), the box in points from the window's top left corner.
+    pub type ScreenText = (String, f32, i32, i32, i32, i32);
+
     pub struct Mock {
         pub items: Mutex<Vec<Item>>,
         /// (process name, window indexes). Names are already without `.exe`.
@@ -747,6 +755,13 @@ pub mod mock {
         /// A callback run on every `idle_secs` call, for a test that changes the world during a wait.
         #[allow(clippy::type_complexity)]
         pub on_idle: Mutex<Option<Box<dyn FnMut(&Mock) + Send>>>,
+        /// What the OCR engine would find in the app's main window: (text, confidence, x, y, w, h), the box in points from the
+        /// window's top left corner. The picture the mock hands the recogniser is the window at one tenth of its size.
+        pub screen: Arc<Mutex<Vec<ScreenText>>>,
+        /// No OCR language is installed (the recogniser cannot run: `unavailable` with the hint).
+        pub no_ocr_language: bool,
+        /// The window cannot be pictured (minimised, protected): `unavailable`.
+        pub unpicturable: bool,
     }
 
     impl Mock {
@@ -792,6 +807,9 @@ pub mod mock {
                 activated: Default::default(),
                 slept: Mutex::new(Duration::ZERO),
                 on_idle: Mutex::new(None),
+                screen: Default::default(),
+                no_ocr_language: false,
+                unpicturable: false,
             }
         }
         fn app_of(&self, window: usize) -> Option<String> {
@@ -1094,6 +1112,32 @@ pub mod mock {
             Ok(4242)
         }
         fn sleep(&self, d: Duration) { *self.slept.lock().unwrap() += d; }
+        fn ocr_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> {
+            use deskhand_core::ocr::shot::{Failure, Recognizer, Shot, ShotOcr, WindowPicture};
+            use deskhand_core::ocr::{Observation, WindowRect};
+            /// One tenth of a point to a pixel, so the conversion back to points is part of what the suite checks.
+            const SCALE: i32 = 10;
+            struct Pic { windows: Vec<(String, Bounds)>, unpicturable: bool }
+            impl WindowPicture for Pic {
+                fn capture(&self, app: &str) -> Result<Shot, Failure> {
+                    if self.unpicturable { return Err(Failure::new(ErrorCode::Unavailable, "the app's window is minimised")); }
+                    let (_, b) = self.windows.iter().find(|(a, _)| a == app).ok_or(ErrorCode::NotFound)?;
+                    let (w, h) = ((b.w / SCALE) as u32, (b.h / SCALE) as u32);
+                    Shot::new(WindowRect { x: f64::from(b.x), y: f64::from(b.y), w: f64::from(b.w), h: f64::from(b.h) }, w, h, vec![255; (w * h * 4) as usize]).map_err(Failure::from)
+                }
+            }
+            struct Reco { screen: Arc<Mutex<Vec<ScreenText>>>, language: bool }
+            impl Recognizer for Reco {
+                fn check(&self) -> Result<(), Failure> { if self.language { Ok(()) } else { Err(Failure::new(ErrorCode::Unavailable, crate::ocr::NO_LANGUAGE_HINT)) } }
+                fn recognize(&self, shot: &Shot) -> Result<Vec<Observation>, Failure> {
+                    let s = f64::from(SCALE);
+                    Ok(self.screen.lock().unwrap().iter().filter_map(|(t, c, x, y, w, h)| Observation::from_pixels(t.clone(), *c, [f64::from(*x) / s, f64::from(*y) / s, f64::from(*w) / s, f64::from(*h) / s], (shot.width, shot.height))).collect())
+                }
+            }
+            let items = self.items.lock().unwrap();
+            let windows = self.apps.iter().filter_map(|(a, w)| Some((a.clone(), items.get(*w.first()?)?.rect?))).collect();
+            Some(Box::new(ShotOcr::new(Arc::new(Pic { windows, unpicturable: self.unpicturable }), Arc::new(Reco { screen: Arc::clone(&self.screen), language: !self.no_ocr_language }))))
+        }
         fn watch(&self, app: &str, sink: RawSink) -> Result<Box<dyn FnOnce() + Send>, ErrorCode> {
             if self.refuse_watch || self.windows(app)?.is_empty() {
                 return Err(ErrorCode::Unavailable);

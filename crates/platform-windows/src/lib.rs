@@ -8,6 +8,7 @@
 //!   reach background windows; `SendInput` (keys, and text for controls with no usable pattern) only goes out
 //!   when the app is the foreground app and the person has been idle (see its module docs).
 //! - `input`: the pure rules for that (key codes, Unicode text, the person's idle time, launchable names).
+//! - `ocr` (R2.6): text from a window's pixels with `Windows.Media.Ocr`, on a `PrintWindow` picture of the app's main window.
 //! - `bus`: the real `IUIAutomation` and `SendInput` transport. Only built on Windows.
 //!
 //! An app's name is the process image name without `.exe` (`notepad`, not `notepad.exe`),
@@ -19,6 +20,7 @@ pub mod bus;
 pub mod focus;
 pub mod input;
 pub mod model;
+pub mod ocr;
 pub mod roles;
 
 pub use bus::WindowsPlatform;

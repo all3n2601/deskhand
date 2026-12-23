@@ -3,7 +3,7 @@
 //! an X11 session (keys through XTEST, `_NET_ACTIVE_WINDOW`). The mock is wrapped so that "do action" on a
 //! check box flips its checked state, which is what a GTK check box does when the action is invoked.
 use super::{engine, Rig};
-use crate::{Backend, Caps, Opts, Subject, APP};
+use crate::{Backend, Caps, Ocr, Opts, Subject, APP};
 use deskhand_core::{Bounds, Check, ErrorCode};
 use deskhand_platform_linux::input::Session;
 use deskhand_platform_linux::model::mock::{bits, Item, Mock};
@@ -66,6 +66,7 @@ impl A11y for Toggling {
     fn app_pid(&self, app: &El) -> Option<u32> { self.0.app_pid(app) }
     fn activate_pid(&self, pid: u32) -> Result<(), ErrorCode> { self.0.activate_pid(pid) }
     fn launch_entry(&self, id: &str) -> Result<(), ErrorCode> { self.0.launch_entry(id) }
+    fn ocr_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> { self.0.ocr_provider() }
     fn sleep(&self, d: Duration) { self.0.sleep(d) }
 }
 
@@ -83,7 +84,7 @@ fn field(mut it: Item, text: &str, multi_line: bool) -> Item {
     it
 }
 
-fn fixture(lossy: bool, session: Session) -> AtspiPlatform<Toggling> {
+fn fixture(lossy: bool, session: Session, tesseract: bool) -> AtspiPlatform<Toggling> {
     let items = vec![
         Item { name: APP.into(), role: "application".into(), children: vec![1], pid: Some(1), ..Default::default() }, // 0
         Item { states: bits(&[STATE_SHOWING, STATE_ACTIVE]), x_window: Some(X_FIXTURE), ..at(item("Main", "frame", &[2, 3, 4, 5, 6, 7, 8, 12]), 0, 0, 800, 600) }, // 1
@@ -110,6 +111,7 @@ fn fixture(lossy: bool, session: Session) -> AtspiPlatform<Toggling> {
     m.x.set_active(X_FIXTURE);
     m.swallow_inserts = lossy;
     m.session = session;
+    m.tesseract_installed = tesseract;
     AtspiPlatform::new(Toggling(m))
 }
 
@@ -134,12 +136,13 @@ fn caps(x11: bool) -> Caps {
         dialog_scoping: false,
         window_management: false, // wave3/windows: macOS only for now
         focus_watch: x11, // an X11 session reads _NET_ACTIVE_WINDOW; Wayland has no focus watch, on purpose
+        ocr: Ocr::NeedsWindowCapture, // tesseract is the recogniser; Linux has no picture of a window to give it yet
     }
 }
 
 fn subject(opts: Opts, session: Session) -> Box<dyn Subject> {
     Rig::boxed_with_late_front(
-        engine(fixture(opts.lossy_writes, session), &opts),
+        engine(fixture(opts.lossy_writes, session, !opts.ocr_engine_missing), &opts),
         |p| {
             let mut items = p.a11y.0.items.lock().unwrap();
             items.push(item("Banner", "label", &[]));

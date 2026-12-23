@@ -62,11 +62,26 @@ pub struct Caps {
     /// reported (and counted) as a steal, handed back when the person has not touched the input, and left alone when they
     /// have (R5.2). Where false, nothing is watched and a late steal is not seen.
     pub focus_watch: bool,
+    /// `ocr`: text read from a window's pixels (R2.6). See [`Ocr`].
+    pub ocr: Ocr,
+}
+
+/// How far a backend's `ocr` has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ocr {
+    /// No recogniser at all: `ocr` is `unsupported`, whatever is installed.
+    Unsupported,
+    /// A recogniser is in place and says so when it is missing (`unavailable`, with what to install), but the backend cannot
+    /// yet take the picture of a window it reads: with the recogniser present `ocr` is `unsupported`, and says what is missing.
+    NeedsWindowCapture,
+    /// Text is read: each piece with its box in screen points, in reading order, duplicates merged, and `unavailable` with what
+    /// to install when the recogniser is missing.
+    Reads,
 }
 
 impl Caps {
     /// The capabilities as `(name, supported)` rows, for the table.
-    pub fn rows(&self) -> [(&'static str, bool); 18] {
+    pub fn rows(&self) -> [(&'static str, bool); 19] {
         [
             ("checkbox_state", self.checkbox_state),
             ("press_verified", self.press_verified),
@@ -86,6 +101,7 @@ impl Caps {
             ("dialog_scoping", self.dialog_scoping),
             ("window_management", self.window_management), // wave3/windows
             ("focus_watch", self.focus_watch),
+            ("ocr", self.ocr == Ocr::Reads),
         ]
     }
 }
@@ -99,10 +115,12 @@ pub struct Opts {
     pub lossy_writes: bool,
     /// Hand the front back after a steal (`--restore-focus`).
     pub restore_focus: bool,
+    /// The recogniser `ocr` needs is not there (no `tesseract` on Linux, no OCR language on Windows).
+    pub ocr_engine_missing: bool,
 }
 
 impl Default for Opts {
-    fn default() -> Self { Self { policy: Policy::deny(vec![]), self_heal: false, lossy_writes: false, restore_focus: false } }
+    fn default() -> Self { Self { policy: Policy::deny(vec![]), self_heal: false, lossy_writes: false, restore_focus: false, ocr_engine_missing: false } }
 }
 
 /// An engine over a backend's fixture, plus the two things a scenario needs to do to the app itself.
@@ -121,6 +139,11 @@ pub trait Subject: Api {
     fn app_takes_the_front_later(&mut self, _after_ms: u64, _by_person: bool) -> bool { false }
     /// The app in front now, as the backend names it.
     fn front(&self) -> Option<String> { None }
+    /// Put these texts in the fixture's window as the recogniser will see them: `(text, confidence, x, y, w, h)`, the box in points
+    /// from the window's top left corner. `false` when the rig has no recogniser to feed.
+    fn show_on_screen(&mut self, _words: &[(&str, f32, i32, i32, i32, i32)]) -> bool { false }
+    /// What the last refusal said beyond its code (taken).
+    fn detail(&mut self) -> Option<String> { None }
 }
 
 /// A backend under test.

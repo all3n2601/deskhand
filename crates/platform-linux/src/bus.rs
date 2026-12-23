@@ -611,6 +611,10 @@ impl A11y for LazyBus {
     fn process_name(&self, app: &El) -> Option<String> { self.bus().ok()?.process_name(app) }
     fn entry_info(&self, id: &str) -> Option<EntryInfo> { read_entry(id) }
     fn unavailable_detail(&self, _app: &str) -> Option<String> { take_unavailable_detail() }
+    fn ocr_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> {
+        // tesseract if it is installed, with the window capture Linux has (none yet): see `ocr`
+        Some(Box::new(deskhand_core::ocr::shot::ShotOcr::new(Arc::new(crate::ocr::NoWindowCapture), Arc::new(crate::ocr::Tesseract::on_path()))))
+    }
     fn empty_tree_cause(&self, app: &str) -> Option<deskhand_core::EmptyTreeCause> {
         let enabled = Connection::session().ok().and_then(|s| A11yStatusProxyBlocking::new(&s).ok()).and_then(|p| p.is_enabled().ok());
         if enabled == Some(false) {

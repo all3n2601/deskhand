@@ -255,6 +255,10 @@ pub trait PixelProvider: Send {
     /// `read` with what else the provider knows: the region the nodes were read from, how many it left
     /// out, and what to tell the reader. The engine asks this one.
     fn read_region(&self, app: &str) -> Result<ocr::PixelRead, ErrorCode> { self.read(app).map(ocr::PixelRead::plain) }
+    /// Why the last `read_region` failed, when there is more to say than its code (what to install, what is
+    /// missing), taken: a second call gives `None`. The engine shows it as the detail of the refusal, or in the
+    /// note of an empty tree. Default: nothing more to say.
+    fn failure_detail(&self) -> Option<String> { None }
 }
 
 /// Where a file chosen in an app's Open panel would go, as far as the platform can tell.
