@@ -226,3 +226,18 @@ Written by the worker that built them, who was told never to take the front. Bot
 - `firefox.mjs` writes (and removes again) a `dev.deskhand.engine.json` in the person's own `~/Library/Application Support/Mozilla/NativeMessagingHosts`, as it did before; if that file already exists it is used and left, and its host must be a current one (a copy from before B1 is refused: run `deskhand browser install --browser zen` first).
 - Refusals, against the real daemon and the real host binary (`crates/cli/tests/browser_e2e.rs`): a process that read the secret file but is not the host is closed unanswered and logged `bridge.peer_refused ... not_the_host` with its pid and program; the real host with a different secret is logged `bad_secret` and never attaches; a host whose secret file is group-readable stops without connecting; `browser install` plus a daemon told about that copy (`--bridge-host`) attaches, and without it the same copy is refused.
 - Not run: Linux (the Linux kernel calls compile and are covered by CI's test jobs only), Windows (compiled only), headed Chrome, a signed-in everyday browser, Firefox itself, and a second local user (the wrong-uid case is a unit test with the kernel's answer replaced, since a second uid needs root).
+
+## Parser fuzzing and bridge limits (R4.7; audit B5, B9): manual checks
+Automated coverage runs in `cargo test` (`tests/fuzz_props.rs` across `core`, `rpc`, `mcp`, `browser`, `recipes`) and in CI's non-blocking `fuzz` job (60 s per libFuzzer target). Items to run manually when you have time:
+- **Longer libFuzzer campaign (nightly Rust + `cargo-fuzz`):**
+  ```sh
+  rustup toolchain install nightly --profile minimal && cargo install cargo-fuzz
+  cd fuzz
+  for t in rpc_line mcp_jsonrpc bridge_line native_host_frame policy_file recipe_toml audit_log; do
+    cargo +nightly fuzz run "$t" "corpus/$t" -- -max_total_time=600
+  done
+  ```
+  Promote any crash found into a minimised seed in `fuzz/corpus/<target>/` and a regression test (see `docs/fuzzing.md`).
+- **Live browser bridge flood (no real desktop apps or user profiles):** start `deskhand daemon --browser-bridge --bridge <tmp>/bridge.sock --bridge-host <host>` and open 20 raw connections against `<tmp>/bridge.sock`; confirm connections past 16 close immediately without spawning extra threads and that once closed, a real native host attaches cleanly.
+- **Audit B9 JS items (out of scope for Rust parsers):** `valueOf()`, `titleObserver`, `pageLinks` `href`, and `inPage` timeout in `extension/content.js` / `extension/background.js` were not modified in this PR; verify separately in headless Chrome for Testing against throwaway `127.0.0.1` fixtures.
+- **CI `fuzz` job green-check:** inspect the `fuzz` job log and `fuzz-corpus-and-artifacts` upload on GitHub Actions; once clean across several runs, remove `continue-on-error: true` from `.github/workflows/ci.yml`.

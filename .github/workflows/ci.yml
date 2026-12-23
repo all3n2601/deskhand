@@ -389,3 +389,61 @@ jobs:
       - name: Report cargo-deny findings
         if: steps.deny.outcome == 'failure'
         run: echo "::warning::cargo-deny reported findings (non-blocking); see the cargo-deny step's log"
+
+  # R4.7: timeboxed libFuzzer run for every untrusted-input parser (docs/fuzzing.md).
+  # The deterministic property and seed-corpus tests run inside `cargo test --workspace --locked` above
+  # and are strictly blocking on all three OSes. Only the timeboxed libFuzzer step below is non-blocking
+  # at first (findings show as warning annotations and uploaded artifacts); drop continue-on-error once
+  # it has stayed clean.
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install nightly toolchain (this job only) and cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal
+          rustup component add --toolchain nightly rust-src
+          if ! cargo +nightly fuzz --version >/dev/null 2>&1; then
+            cargo install cargo-fuzz --locked || cargo install cargo-fuzz
+          fi
+          cargo +nightly --version
+          cargo +nightly fuzz --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - id: libfuzzer
+        continue-on-error: true
+        working-directory: fuzz
+        run: |
+          set -u
+          budget="${FUZZ_SECONDS:-60}"
+          failed=""
+          mkdir -p artifacts
+          for target in rpc_line mcp_jsonrpc bridge_line native_host_frame policy_file recipe_toml audit_log; do
+            echo "::group::fuzz $target (${budget}s)"
+            if ! cargo +nightly fuzz run "$target" "corpus/$target" -- -max_total_time="$budget" -print_final_stats=1; then
+              echo "::warning::libFuzzer target $target reported a failure (non-blocking); inspect uploaded fuzz artifacts"
+              failed="$failed $target"
+            fi
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then
+            echo "FAILED_TARGETS=$failed" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+      - name: Report libFuzzer findings
+        if: steps.libfuzzer.outcome == 'failure'
+        run: echo "::warning::libFuzzer reported findings on:${{ steps.libfuzzer.outputs.FAILED_TARGETS }} (non-blocking); see uploaded fuzz-corpus-and-artifacts"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: fuzz-corpus-and-artifacts
+          path: |
+            fuzz/corpus
+            fuzz/artifacts
+          if-no-files-found: ignore
+          retention-days: 14
