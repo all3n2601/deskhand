@@ -129,6 +129,7 @@ pub struct FakePlatform {
     /// read already shows it). For tests of waiting on a UI that changes by itself.
     read_drift: RefCell<Option<Drift>>,
     reads_done: std::cell::Cell<usize>,
+    calls: Arc<crate::CallCounter>,
     /// The page-change counter this fake reports (`Platform::page_epoch`); `None`: it counts none, like a desktop app.
     page_epoch: std::cell::Cell<Option<u64>>,
     acts_done: std::cell::Cell<usize>,
@@ -230,6 +231,7 @@ impl FakePlatform {
             read_drift: RefCell::new(None),
             page_epoch: std::cell::Cell::new(None),
             reads_done: std::cell::Cell::new(0),
+            calls: crate::CallCounter::new(),
             acts_done: std::cell::Cell::new(0),
             aliases: vec![],
             launch_alias: None,
@@ -475,6 +477,7 @@ impl Platform for FakePlatform {
     }
 
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
+        self.calls.inc();
         if app != self.app || self.quit_done.get() { return Err(ErrorCode::NotFound); }
         self.reads_done.set(self.reads_done.get() + 1);
         let due = self.read_drift.borrow().as_ref().is_some_and(|(n, _)| self.reads_done.get() >= *n);
@@ -483,6 +486,8 @@ impl Platform for FakePlatform {
         }
         Ok(self.tree.borrow().clone())
     }
+
+    fn platform_calls(&self) -> Option<u64> { Some(self.calls.count()) }
 
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         let r = self.act_inner(app, action);

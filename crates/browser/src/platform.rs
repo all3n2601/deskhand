@@ -21,10 +21,12 @@ pub struct BrowserPlatform {
     session: std::sync::Mutex<String>,
     /// The page-change counter of each tab read (R6.10): what a stale id says how far the page moved by.
     clocks: std::sync::Mutex<crate::pageclock::PageClocks>,
+    /// Bridge calls made during tree reads (`Platform::platform_calls`, R0.5).
+    calls: Arc<deskhand_core::CallCounter>,
 }
 
 impl BrowserPlatform {
-    pub fn new(bridge: BrowserBridge) -> Self { Self { bridge, session: std::sync::Mutex::new(String::new()), clocks: Default::default() } }
+    pub fn new(bridge: BrowserBridge) -> Self { Self { bridge, session: std::sync::Mutex::new(String::new()), clocks: Default::default(), calls: deskhand_core::CallCounter::new() } }
 
     /// The sites the daemon lets agents reach (`--allow-sites`, `--deny-sites`).
     pub fn sites(&self) -> &crate::SitePolicy { self.bridge.sites() }
@@ -134,6 +136,7 @@ fn tab_for(conn: &Conn, session: &str, index: usize) -> Result<Tab, ErrorCode> {
 impl Platform for BrowserPlatform {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
         let conn = self.conn(app)?;
+        self.calls.inc();
         let tabs = conn.tabs()?;
         conn.prune(&tabs);
         // the tab the agent chose (opened or selected) if it still exists, else the one the person is looking at
@@ -149,6 +152,7 @@ impl Platform for BrowserPlatform {
             }
             let mut area = Node::new("", "AXWebArea").with_title(&t.title).with_value(&t.url);
             if Some(t.tab) == reading {
+                self.calls.inc();
                 let snap = conn.call(json!({"cmd": "snapshot", "tab": t.tab}))?;
                 let page: Node = serde_json::from_value(snap).map_err(|_| ErrorCode::Unavailable)?;
                 // The tab may have navigated between the list and the snapshot: judge the page we actually read.
@@ -221,6 +225,7 @@ impl Platform for BrowserPlatform {
     }
 
     fn unavailable_detail(&self, app: &str) -> Option<String> { crate::bridge::take_unavailable_detail(app) }
+    fn platform_calls(&self) -> Option<u64> { Some(self.calls.count()) }
 }
 
 /// `Composite`'s handle for reading without the hub lock (R5.5): the desktop backend's, for apps the bridge does not serve.
@@ -342,6 +347,13 @@ impl<P: Platform> Platform for Composite<P> {
     }
     fn cache_stats(&self) -> deskhand_core::CacheStats { self.inner.cache_stats() }
     // ---- end r5.5
+    fn platform_calls(&self) -> Option<u64> {
+        match (self.inner.platform_calls(), self.browser.platform_calls()) {
+            (Some(a), Some(b)) => Some(a + b),
+            (Some(a), None) => Some(a),
+            (None, _) => None,
+        }
+    }
 
     // wave4/ocr: the desktop backend's pixel fallback, but never for a page the extension serves (the site policy
     // judges those, through the browser tools; a picture of the window would go around it)

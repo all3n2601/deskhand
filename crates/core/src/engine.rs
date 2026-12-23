@@ -156,6 +156,8 @@ pub struct Engine<P: Platform> {
     foreground_rule: ForegroundRule,
     /// Each time an app was brought forward for one action, for the audit log (taken by the hub).
     brought_forward: Vec<BroughtForward>,
+    /// Fallback read-call counter when `Platform::platform_calls` returns `None`.
+    boundary_calls: crate::CallCounter,
 }
 
 /// An app brought forward for one action by `--foreground allow` or `ask`: one audit line of its own.
@@ -328,7 +330,17 @@ fn plan_shows_app_text(action: &Action, p: &Plan) -> bool {
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
         let pixels = platform.pixel_provider(); // wave4/ocr: the backend's own fallback for an empty tree, if it has one
-        Self { platform, activity: None, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), served_epoch: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, keep_read: false, last_read: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default(), foreground_rule: ForegroundRule::Block, brought_forward: vec![] }
+        Self { platform, activity: None, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), served_epoch: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, keep_read: false, last_read: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default(), foreground_rule: ForegroundRule::Block, brought_forward: vec![], boundary_calls: Default::default() }
+    }
+
+    fn platform_tree(&self, app: &str) -> Result<Node, ErrorCode> {
+        if self.platform.platform_calls().is_none() { self.boundary_calls.inc(); }
+        self.platform.tree(app)
+    }
+
+    fn platform_tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
+        if self.platform.platform_calls().is_none() { self.boundary_calls.inc(); }
+        self.platform.tree_view(app, menus)
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -576,7 +588,7 @@ impl<P: Platform> Engine<P> {
             risky_node(tree.find_by_id(id)?)
         });
         if hit.is_some() { return (Ok(hit), 0); }
-        match self.platform.tree(app) {
+        match self.platform_tree(app) {
             Ok(fresh) => (Ok(fresh.find_by_id(target).and_then(risky_node)), 1),
             Err(e) => (Err(e), 1),
         }
@@ -648,7 +660,7 @@ impl<P: Platform> Engine<P> {
             }
             // the point the backend would press at: an element's centre, or the point itself
             let read_fresh = |fresh: &mut Option<Node>, reads: &mut u64| -> Result<(), ErrorCode> {
-                if fresh.is_none() { *reads += 1; *fresh = Some(self.platform.tree(app)?); }
+                if fresh.is_none() { *reads += 1; *fresh = Some(self.platform_tree(app)?); }
                 Ok(())
             };
             let point = match &aim {
@@ -957,7 +969,7 @@ impl<P: Platform> Engine<P> {
         self.metrics.heal_reads += 1;
         // read it the way it was served, so the look-alike counts are comparable
         let menus = self.served.get(&self.key(app)).is_none_or(|(_, m)| *m);
-        let fresh = self.platform.tree_view(app, menus)?;
+        let fresh = self.platform_tree_view(app, menus)?;
         // only look-alikes under the same ancestors count: the same title in another window or
         // dialog is a different element
         let target = heal_target(&fresh, &exp);
@@ -1052,6 +1064,7 @@ impl<P: Platform> Engine<P> {
     /// The second half: what the platform answered (`fetched`, which took `platform_time`), turned into the engine's
     /// own answer with every counter, note, hint and guard the read always had.
     pub fn read_finish(&mut self, ticket: ReadTicket, fetched: Result<Node, ErrorCode>, platform_time: Duration) -> Result<Node, ErrorCode> {
+        if self.platform.platform_calls().is_none() { self.boundary_calls.inc(); }
         let app = ticket.app.clone();
         let r = self.tree_view_after(&ticket.app, ticket.menus, fetched, platform_time);
         self.activity_end(&app, &r);
@@ -1609,7 +1622,7 @@ impl<P: Platform> Engine<P> {
             crate::PointRisk::Unplaced(why) => Some(RiskyReason { what: format!("{why}, so deskhand cannot tell what a press at ({x}, {y}) would hit (with the gate on, a press is refused unless what is there is shown)"), refusal: "The action was refused", quotes_label: false, hit: None }),
         };
         if let Some(r) = judged(crate::risky_at_point(&hit.region, x, y), "text read from pixels") { return (Ok(Some(r)), 0); }
-        match self.platform.tree(app) {
+        match self.platform_tree(app) {
             Err(e) => (Err(e), 1),
             Ok(t) if t.children.is_empty() => (Ok(None), 1),
             Ok(t) => (Ok(judged(crate::risky_at_point(&t, x, y), "a control")), 1),
@@ -1730,8 +1743,8 @@ impl<P: Platform> Engine<P> {
         let mut lines = vec![];
         let resolved = p.resolve_anchors(|a| {
             let id = a.id.0.as_str();
-            if tree.is_none() { tree = Some((self.platform.tree_view(app, false)?, false)); }
-            if tree.as_ref().is_some_and(|(t, full)| !full && t.find_by_id(id).is_none()) { tree = Some((self.platform.tree_view(app, true)?, true)); }
+            if tree.is_none() { tree = Some((self.platform_tree_view(app, false)?, false)); }
+            if tree.as_ref().is_some_and(|(t, full)| !full && t.find_by_id(id).is_none()) { tree = Some((self.platform_tree_view(app, true)?, true)); }
             let at = tree.as_ref().and_then(|(t, _)| t.find_by_id(id)).ok_or(AnchorError::Gone).and_then(|n| a.resolve(n.bounds));
             match at {
                 Ok((x, y)) => { lines.push(format!("{} -> ({x}, {y})", a.describe())); Ok((x, y)) }
@@ -1747,9 +1760,9 @@ impl<P: Platform> Engine<P> {
     /// A fresh read in which to look for the element `id` (the compact view, then the full one: an element
     /// in a menu or scrolled out of view is only in the second).
     fn read_for(&mut self, app: &str, id: Option<&str>) -> Result<Node, ErrorCode> {
-        let t = self.platform.tree_view(app, false)?;
+        let t = self.platform_tree_view(app, false)?;
         match id {
-            Some(id) if t.find_by_id(id).is_none() => self.platform.tree_view(app, true),
+            Some(id) if t.find_by_id(id).is_none() => self.platform_tree_view(app, true),
             _ => Ok(t),
         }
     }
@@ -2408,8 +2421,8 @@ impl<P: Platform> Engine<P> {
         let served_entry = self.served.get(&self.key(app));
         let first_menus = served_entry.is_some_and(|(_, menus)| *menus);
         let (live, full) = {
-            let first = self.platform.tree_view(app, first_menus)?;
-            if first_menus || ids.iter().all(|i| first.find_by_id(i).is_some()) { (first, first_menus) } else { (self.platform.tree_view(app, true)?, true) }
+            let first = self.platform_tree_view(app, first_menus)?;
+            if first_menus || ids.iter().all(|i| first.find_by_id(i).is_some()) { (first, first_menus) } else { (self.platform_tree_view(app, true)?, true) }
         };
         let served_view: Option<Node> = served_entry.and_then(|(tree, menus)| (*menus == full).then(|| tree.clone())); // the agent never saw what only the full view has
         for (i, id) in ids.iter().enumerate() {
@@ -2887,6 +2900,7 @@ impl<P: Platform> Engine<P> {
         let c = self.platform.cache_stats(); // r5.5: the backend's event-id caches
         m.window_cache_hits = c.hits;
         m.window_cache_misses = c.misses;
+        m.platform_calls = self.platform.platform_calls().unwrap_or_else(|| self.boundary_calls.count());
         m
     }
 
@@ -5205,4 +5219,25 @@ mod fingerprint_tests {
     }
 }
 // --- app fingerprints: tests (end)
+
+#[cfg(test)]
+mod platform_call_tests {
+    use super::*;
+    use crate::FakePlatform;
+
+    #[test]
+    fn boundary_fallback_counts_reads_when_backend_reports_none() {
+        struct Bare(FakePlatform);
+        impl Platform for Bare {
+            fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.0.tree(app) }
+            fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { self.0.act(app, action) }
+        }
+        let mut e = Engine::new(Bare(FakePlatform::new("TextEdit")), Policy::deny(vec![]));
+        assert_eq!(e.metrics_now().platform_calls, 0);
+        let TreeRead::Full { version: Some(v), .. } = e.tree_read("TextEdit", false, None).unwrap() else { panic!() };
+        assert_eq!(e.metrics_now().platform_calls, 1);
+        let _ = e.tree_read("TextEdit", false, Some(Base::Version(v))).unwrap();
+        assert_eq!(e.metrics_now().platform_calls, 2);
+    }
+}
 
