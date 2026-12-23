@@ -60,6 +60,8 @@ mod views;
 pub mod window;
 #[cfg(test)]
 mod window_tests;
+#[cfg(test)]
+mod window_lease_tests;
 // ---- end wave3/windows ----
 // ---- zoom and quit_app (R2.5, R3.5) ----
 pub mod apps;
@@ -102,7 +104,7 @@ pub use fake::{FakeBus, FakeMenu, FakePlatform, FakeWindow};
 pub use fingerprint::{defaults_for as app_defaults, lesson as app_lesson, Fingerprints, Lesson, Traits as AppTraits, MAX_HINT_CHARS};
 pub use focus::{FocusCommand, FocusEvent, FocusWatch, GRACE as FOCUS_GRACE};
 pub use focus_monitor::{FocusMonitor, FrontSource, SAMPLE as FOCUS_SAMPLE};
-pub use hub::{act_shared, ActBegun, Fetched, Hub, HubActJob, ReadAnswer, ReadJob, ReadMode, ReadStart, StepSink, StepWho, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
+pub use hub::{element_in_window, target_of, Granted, LeaseView, LeasedWindow, Target, DEFAULT_HOLD_MS, MAX_HOLD_MS, PERSON, act_shared, ActBegun, Fetched, Hub, HubActJob, ReadAnswer, ReadJob, ReadMode, ReadStart, StepSink, StepWho, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
 pub use metrics::{CallCounter, Metrics};
 pub use observability::{action_tool_name, capability_tool_name, outcome_kind, ActionLatencySeries, LatencyHistogram, Telemetry, TelemetrySnapshot, LATENCY_BOUNDS_MS};
 pub use ocr::PixelRead;

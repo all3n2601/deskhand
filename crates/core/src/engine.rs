@@ -1839,6 +1839,11 @@ impl<P: Platform> Engine<P> {
         }
     }
 
+    /// The window `id` was when this actor last listed the app's windows (R7.6: a window lease checks the id against it).
+    pub(crate) fn served_window(&self, app: &str, id: &str) -> Option<crate::WindowInfo> {
+        self.windows_served.get(&self.key(app)).and_then(|l| l.iter().find(|w| w.id == id)).cloned()
+    }
+
     /// The window as it is now, for a failure's detail (`None` when it cannot be found again).
     fn window_now(&self, app: &str, id: &str, title: Option<&str>) -> Option<crate::WindowInfo> {
         let list = self.window_list(app).ok()?;

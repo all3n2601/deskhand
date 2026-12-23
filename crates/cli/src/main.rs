@@ -1,4 +1,5 @@
 mod approvals;
+mod leasecmd;
 mod args;
 #[cfg(target_os = "macos")]
 mod auth;
@@ -398,6 +399,14 @@ fn main() -> ExitCode {
         };
     }
     // ---- end r4.2 approvals ----
+    // ---- r7.6: who holds which window, and the person taking one back, over a connection with no session ----
+    if let Command::Leases { op } = &cli.command {
+        return match leasecmd::run(&cli, op, &socket_path(&cli), &mut std::io::stdout()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
+        };
+    }
+    // ---- end r7.6 ----
 
     if cli.command == Command::Mcp {
         // ---- r4.5 secrets ----

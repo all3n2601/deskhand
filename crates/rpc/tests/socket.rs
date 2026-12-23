@@ -868,3 +868,90 @@ fn a_browser_write_takes_the_lease_it_needs_and_a_read_does_not() {
     let mut other2 = Client::connect_named(&d2.path, "other").unwrap();
     assert!(other2.act("TextEdit", &append("0.1", "x")).is_ok(), "a read left the app free");
 }
+
+// ---- R7.6: window-level leases and handoff, over a real socket, fake backend ----
+/// One line out and one in on a raw stream: what a peer that knows nothing of window leases sends.
+fn wire(s: &mut Stream, reader: &mut BufReader<Stream>, id: u32, method: &str, params: serde_json::Value) -> serde_json::Value {
+    writeln!(s, "{}", serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+fn two_window_app() -> FakePlatform {
+    use deskhand_core::{FakeWindow, Node};
+    let window = |n: u32, title: &str| Node::new(n.to_string(), "AXWindow").with_title(title).with_children(vec![
+        Node::new(format!("{n}.0"), "AXButton").with_title("Close"),
+        Node::new(format!("{n}.1"), "AXTextArea").with_value(""),
+    ]);
+    let tree = Node::new("", "AXApplication").with_title("TextEdit").with_children(vec![window(0, "Notes"), window(1, "Report")]);
+    FakePlatform::with_tree("TextEdit", tree).with_windows(vec![FakeWindow::new("Notes").at(0, 25, 500, 400), FakeWindow::new("Report").at(600, 25, 500, 400).main()])
+}
+
+#[test]
+fn two_clients_work_on_two_windows_of_one_app_and_a_person_takes_one_back() {
+    let d = Daemon::start_platform("winlease", Policy::deny(vec![]), Box::new(MemoryLog::new()), two_window_app());
+    let mut a = Client::connect_named(&d.path, "agent-a").unwrap();
+    let mut b = Client::connect_named(&d.path, "agent-b").unwrap();
+    let list = |c: &mut Client| match c.capability(&Capability::Windows { app: "TextEdit".into() }) { Ok(CapResult::Windows { windows }) => windows, other => panic!("{other:?}") };
+    let ws = list(&mut a);
+    assert_eq!(ws.iter().map(|w| w.title.as_str()).collect::<Vec<_>>(), ["Notes", "Report"]);
+
+    let g = a.lease_window("TextEdit", &ws[0].id, None).unwrap();
+    assert_eq!(g.window.map(|w| w.title), Some("Notes".to_string()));
+    b.lease_window("TextEdit", &ws[1].id, None).unwrap();
+    // each works in its own window, with no app lease taken by either
+    a.act("TextEdit", &append("0.1", "from a")).unwrap();
+    b.act("TextEdit", &append("1.1", "from b")).unwrap();
+    // an action outside a client's window is refused, and the client does not quietly take the app instead
+    assert_eq!(a.act("TextEdit", &append("1.1", "x")).unwrap_err(), ErrorCode::NoLease);
+    assert!(Api::error_detail(&mut a).unwrap_or_default().contains("agent-b"));
+    // the same window twice is a conflict, with the holder named
+    assert_eq!(a.lease_window("TextEdit", &ws[1].id, None).unwrap_err(), ErrorCode::Locked);
+    assert!(Api::error_detail(&mut a).unwrap_or_default().contains("agent-b"));
+    assert_eq!(a.lease("TextEdit", None).unwrap_err(), ErrorCode::Locked, "the whole app is not free while b has a window");
+    let tree = a.tree("TextEdit").unwrap();
+    assert_eq!((tree.find_by_id("0.1").unwrap().value.as_deref(), tree.find_by_id("1.1").unwrap().value.as_deref()), (Some("from a"), Some("from b")));
+
+    // anyone can see who holds what
+    let all = a.leases(None).unwrap();
+    assert_eq!(all.iter().map(|l| (l.scope.as_str(), l.name.as_str())).collect::<Vec<_>>(), [("window", "agent-a"), ("window", "agent-b")]);
+
+    // an agent's connection cannot take a window back; a connection with no session can
+    assert_eq!(a.take_back("TextEdit", Some("1"), None).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert_eq!(a.give_back("TextEdit", Some("1")).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert_eq!(b.leases(Some("TextEdit")).unwrap().len(), 2, "nothing was dropped by the refused call");
+    let mut person = Client::connect_bare(&d.path).unwrap();
+    let dropped = person.take_back("TextEdit", Some("0"), Some(60_000)).unwrap();
+    assert_eq!(dropped.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["agent-a"]);
+    assert_eq!(a.act("TextEdit", &append("0.1", "late")).unwrap_err(), ErrorCode::NoLease);
+    assert!(Api::error_detail(&mut a).unwrap_or_default().contains("the person"));
+    assert_eq!(a.lease_window("TextEdit", &ws[0].id, None).unwrap_err(), ErrorCode::Locked);
+    b.act("TextEdit", &append("1.1", " again")).unwrap();
+    let held = person.leases(None).unwrap();
+    assert_eq!(held.iter().map(|l| l.holder.as_str()).filter(|h| *h == "person").count(), 1);
+    person.give_back("TextEdit", Some("0")).unwrap();
+    a.lease_window("TextEdit", &ws[0].id, None).unwrap();
+    a.act("TextEdit", &append("0.1", " back")).unwrap();
+    a.release_window("TextEdit", &ws[0].id).unwrap();
+    assert_eq!(a.release_window("TextEdit", &ws[0].id).unwrap_err(), ErrorCode::NoLease);
+}
+
+#[test]
+fn a_connection_that_drops_frees_its_window_leases_and_an_old_client_sees_the_old_answer() {
+    let d = Daemon::start_platform("winlease-drop", Policy::deny(vec![]), Box::new(MemoryLog::new()), two_window_app());
+    let mut b = Client::connect_named(&d.path, "b").unwrap();
+    {
+        let mut a = Client::connect_named(&d.path, "a").unwrap();
+        a.lease_window("TextEdit", "0", None).unwrap();
+        assert_eq!(b.lease_window("TextEdit", "0", None).unwrap_err(), ErrorCode::Locked);
+    }
+    eventually(|| b.lease_window("TextEdit", "0", None).ok());
+    // a call that says nothing of windows is the call it always was, and so is its answer
+    let mut s = Stream::connect(&d.path).unwrap();
+    let mut r = BufReader::new(s.try_clone().unwrap());
+    wire(&mut s, &mut r, 1, "hello", serde_json::json!({"protocol_version": "0.12.0"}));
+    wire(&mut s, &mut r, 2, "session.open", serde_json::json!({"name": "old"}));
+    let reply = wire(&mut s, &mut r, 3, "lease.acquire", serde_json::json!({"app": "TextEdit", "ttl_ms": 5000}));
+    assert_eq!(reply["error"]["data"]["code"], "locked", "b holds window 0: the app cannot be leased, and the old peer is told so as it was told of a held app");
+}
