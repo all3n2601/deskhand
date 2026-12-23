@@ -113,6 +113,11 @@ pub struct FakePlatform {
     pub corrupt_writes: bool,
     /// Simulate a backend that cannot deliver events (`subscribe` says unsupported).
     pub no_events: bool,
+    /// A clock-like source that is always ticking (a settle test's "ticking clock"). Each event is delivered to
+    /// a new subscriber the moment it subscribes, so a settle's baseline always learns it, and once more after
+    /// every successful action, so it is also firing while the settle waits. No thread and no wall-clock
+    /// pacing: a thread that ticks every few ms can be starved past the baseline window on a loaded machine.
+    pub ticking: Vec<Event>,
     bus: FakeBus,
     /// Clicking `.0` appends `.2` to the text control `.1` (a scripted app behavior).
     click_effects: Vec<(String, String, String)>,
@@ -124,6 +129,7 @@ pub struct FakePlatform {
     /// read already shows it). For tests of waiting on a UI that changes by itself.
     read_drift: RefCell<Option<Drift>>,
     reads_done: std::cell::Cell<usize>,
+    calls: Arc<crate::CallCounter>,
     /// The page-change counter this fake reports (`Platform::page_epoch`); `None`: it counts none, like a desktop app.
     page_epoch: std::cell::Cell<Option<u64>>,
     acts_done: std::cell::Cell<usize>,
@@ -223,6 +229,7 @@ impl FakePlatform {
             late_phase: std::cell::Cell::new(0),
             corrupt_writes: false,
             no_events: false,
+            ticking: vec![],
             bus: FakeBus::default(),
             click_effects: vec![],
             named_effects: vec![],
@@ -230,6 +237,7 @@ impl FakePlatform {
             read_drift: RefCell::new(None),
             page_epoch: std::cell::Cell::new(None),
             reads_done: std::cell::Cell::new(0),
+            calls: crate::CallCounter::new(),
             acts_done: std::cell::Cell::new(0),
             aliases: vec![],
             launch_alias: None,
@@ -491,6 +499,7 @@ impl Platform for FakePlatform {
     }
 
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
+        self.calls.inc();
         if app != self.app || self.quit_done.get() { return Err(ErrorCode::NotFound); }
         if self.unavailable.borrow().is_some() { return Err(ErrorCode::Unavailable); }
         self.reads_done.set(self.reads_done.get() + 1);
@@ -524,10 +533,12 @@ impl Platform for FakePlatform {
     fn unavailable_detail(&self, app: &str) -> Option<String> {
         if app.is_empty() || app == self.app { self.unavailable.borrow().clone() } else { None }
     }
+    fn platform_calls(&self) -> Option<u64> { Some(self.calls.count()) }
 
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         let r = self.act_inner(app, action);
         if r.is_ok() {
+            for tick in &self.ticking { self.bus.emit(tick.clone()); }
             self.sent.borrow_mut().push(match action { Action::Activate => format!("activate {app}"), a => crate::hub::describe(a) });
             self.acts_done.set(self.acts_done.get() + 1);
             let due = self.drift.borrow().as_ref().is_some_and(|(n, _)| self.acts_done.get() >= *n);
@@ -545,7 +556,8 @@ impl Platform for FakePlatform {
         if self.unavailable.borrow().is_some() { return Err(ErrorCode::Unavailable); }
         if self.no_events { return Err(ErrorCode::Unsupported); }
         let id = { let mut n = self.bus.next.lock().unwrap_or_else(|p| p.into_inner()); *n += 1; *n };
-        self.bus.sinks.lock().unwrap_or_else(|p| p.into_inner()).push((id, app.to_string(), sink));
+        self.bus.sinks.lock().unwrap_or_else(|p| p.into_inner()).push((id, app.to_string(), Arc::clone(&sink)));
+        for tick in &self.ticking { sink(tick.clone()); }
         let sinks = Arc::clone(&self.bus.sinks);
         Ok(Subscription::new(move || {
             sinks.lock().unwrap_or_else(|p| p.into_inner()).retain(|(i, _, _)| *i != id);

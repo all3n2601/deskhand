@@ -200,6 +200,37 @@ fn a_closed_browser_stops_answering_and_pending_calls_fail_fast() {
     assert_eq!(p.tree("Firefox").unwrap_err(), ErrorCode::NotFound);
 }
 
+/// The connection is marked dead first and its detach is written down a moment later. A call that landed in
+/// between found no browser and no note of one, so it was answered `not_found` (and went on to the desktop's view
+/// of the person's own browser window) instead of `unavailable`. A test that waited for `get` to turn `None` and
+/// then called once crossed that gap only now and then; it failed once on Windows CI (run 51072958976). This one
+/// asks `handles` (what `tree` asks first) in a tight loop through the whole close, so it crosses the gap every
+/// round: a browser that was attached stays the bridge's to answer for from the first instant to the last. `status`
+/// (what `doctor` prints) has the same gap: a test that waited for `get` to turn `None` and then read the doctor line
+/// failed once on Windows CI (run 51244186526, `doctor_remembers_when_a_browser_that_went_away_was_last_heard_from`),
+/// so it must list the browser, attached or detached, at every instant too.
+#[test]
+fn a_browser_that_is_closing_is_still_the_bridges_to_answer_for() {
+    let rig = Rig::new("closing");
+    let p = rig.platform();
+    for round in 0..300 {
+        let (ext_w, _page) = fake_extension(&rig, "chrome");
+        wait_attached(&rig, "Chrome");
+        ext_w.shutdown(std::net::Shutdown::Both).unwrap();
+        // let go of the handle too: with it kept, the daemon very rarely never saw the end of the connection on macOS
+        // (about one round in 1500, whatever the test does meanwhile), and the wait below then timed out
+        drop(ext_w);
+        let t0 = Instant::now();
+        loop {
+            assert!(p.handles("Chrome"), "round {round}: for a moment the bridge neither served the browser nor remembered it, so a call fell through to the desktop (`not_found`)");
+            assert!(rig.bridge.status().iter().any(|b| b.name == "Chrome"), "round {round}: for a moment `doctor` neither listed the browser as attached nor as detached");
+            if rig.bridge.get("Chrome").is_none() && rig.bridge.recently_detached("Chrome") { break; }
+            assert!(t0.elapsed() < Duration::from_secs(3), "disconnect was never noticed");
+            std::thread::yield_now();
+        }
+    }
+}
+
 #[test]
 fn only_known_browsers_can_attach_and_a_newer_connection_replaces_an_older_one() {
     let rig = Rig::new("names");

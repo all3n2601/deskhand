@@ -94,7 +94,7 @@ pub use fake::{FakeBus, FakeMenu, FakePlatform, FakeWindow};
 pub use fingerprint::{defaults_for as app_defaults, lesson as app_lesson, Fingerprints, Lesson, Traits as AppTraits, MAX_HINT_CHARS};
 pub use focus::{FocusCommand, FocusEvent, FocusWatch, GRACE as FOCUS_GRACE};
 pub use hub::{Fetched, Hub, ReadAnswer, ReadJob, ReadMode, ReadStart, StepSink, StepWho, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
-pub use metrics::Metrics;
+pub use metrics::{CallCounter, Metrics};
 pub use ocr::PixelRead;
 pub use capability::{base64, CapResult, Capability, ClipboardMode, Image};
 pub use input::{foreground_gate, idle_enough, is_system_chord, password_safe_chord, same_number, step_value, yield_then_gate_then_send, yield_to_human, yield_to_human_with, Step, YIELD_IDLE_SECS, YIELD_MAX_WAIT_MS};
@@ -400,6 +400,12 @@ pub trait Platform {
     /// were asked for again (see `enumcache`). Default: no cache, nothing counted.
     fn cache_stats(&self) -> CacheStats { CacheStats::default() }
     // ---- end r5.5 ----
+    // ---- r0.5: accessibility / platform call counters ----
+    /// How many OS / accessibility / platform calls this backend made during tree reads (`metrics.platform_calls`).
+    /// Backends that count inside their read path return `Some(count)`; `None` lets the engine count each
+    /// `Platform::tree` / `Platform::tree_view` boundary call instead.
+    fn platform_calls(&self) -> Option<u64> { None }
+    // ---- end r0.5 ----
 }
 
 /// What a backend lets the hub use without the hub lock (see `Platform::live_source`).
