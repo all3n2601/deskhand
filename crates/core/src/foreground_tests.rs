@@ -280,3 +280,71 @@ fn a_dry_run_under_allow_asks_when_a_rule_asks_about_activate_app_and_says_when_
     let p = engine(ForegroundRule::Ask).with_approver(true).plan(APP, &click_at(10, 20)).unwrap();
     assert!(!p.notes.iter().any(|n| n == nobody), "{:?}", p.notes);
 }
+
+// ---- a window raise on a backend where it puts the window above other apps' windows (Windows, X11; R3.6) ----
+
+fn raise_engine(rule: ForegroundRule) -> Engine<FakePlatform> {
+    let mut p = FakePlatform::new(APP).with_windows(vec![FakeWindow::new("Doc").at(0, 0, 400, 300)]);
+    p.enforce_front = true;
+    p.window_raise_needs_front = true;
+    Engine::new(p, Policy::deny(vec![])).with_foreground(rule)
+}
+
+fn window(op: WindowOp) -> Action { Action::Window { id: "0".into(), title: None, op } }
+
+#[test]
+fn a_raise_of_an_app_in_the_background_is_foreground_required_under_block_and_nothing_goes_out() {
+    let mut e = raise_engine(ForegroundRule::Block);
+    assert_eq!(e.act(APP, &window(WindowOp::Raise)).unwrap_err(), ErrorCode::ForegroundRequired);
+    assert!(sent(&e).is_empty(), "{:?}", sent(&e));
+    assert_eq!(front(&e).as_deref(), Some("Terminal"));
+    // the dry run says the same, with the way out
+    let p = e.plan(APP, &window(WindowOp::Raise)).unwrap();
+    assert_eq!((p.verdict, p.code.as_deref()), (PlanVerdict::Refused, Some("foreground_required")), "{p:?}");
+    assert!(p.notes.iter().any(|n| n.contains("--foreground allow")), "{:?}", p.notes);
+    // every other window operation needs no front
+    assert!(e.act(APP, &window(WindowOp::Move { x: 5, y: 6 })).unwrap().verified);
+}
+
+#[test]
+fn a_raise_under_allow_brings_the_app_forward_for_that_one_action_and_hands_the_front_back() {
+    let mut e = raise_engine(ForegroundRule::Allow);
+    let o = e.act(APP, &window(WindowOp::Raise)).unwrap();
+    assert_eq!(sent(&e).first().map(String::as_str), Some("activate TextEdit"), "{:?}", sent(&e));
+    assert_eq!(sent(&e).last().map(String::as_str), Some("activate Terminal"), "{:?}", sent(&e));
+    assert_eq!(front(&e).as_deref(), Some("Terminal"));
+    assert!(o.summary.contains("brought TextEdit forward for this action (--foreground allow)"), "{}", o.summary);
+    let b = e.take_brought_forward();
+    assert_eq!((b.len(), b[0].app.as_str()), (1, APP), "the audit log hears about it");
+    let p = e.plan(APP, &window(WindowOp::Raise)).unwrap();
+    assert_eq!(p.verdict, PlanVerdict::Would);
+    assert!(p.notes.iter().any(|n| n.contains("would bring TextEdit forward (--foreground allow)")), "{:?}", p.notes);
+    // ask: the plan says a person must approve first, and nothing is activated by planning
+    let mut e = raise_engine(ForegroundRule::Ask);
+    let p = e.plan(APP, &window(WindowOp::Raise)).unwrap();
+    assert_eq!((p.verdict, p.code.as_deref()), (PlanVerdict::WouldAsk, Some("approval_required")), "{p:?}");
+    assert!(sent(&e).is_empty());
+}
+
+#[test]
+fn a_raise_of_the_app_in_front_needs_no_activation_under_any_rule() {
+    for rule in [ForegroundRule::Block, ForegroundRule::Ask, ForegroundRule::Allow] {
+        let mut e = raise_engine(rule);
+        e.platform.set_frontmost(APP);
+        e.act(APP, &window(WindowOp::Raise)).unwrap_or_else(|c| panic!("{rule:?}: {c}"));
+        assert!(!sent(&e).iter().any(|s| s.starts_with("activate")), "{rule:?}: {:?}", sent(&e));
+        assert!(e.take_brought_forward().is_empty());
+    }
+}
+
+#[test]
+fn a_raise_that_stays_inside_the_app_never_needs_the_front() {
+    // macOS and the fake as it is by default: `NotNeeded`, so no rule applies and nothing is brought forward
+    for rule in [ForegroundRule::Block, ForegroundRule::Allow] {
+        let mut e = Engine::new(FakePlatform::new(APP).with_windows(vec![FakeWindow::new("Doc").at(0, 0, 400, 300)]), Policy::deny(vec![])).with_foreground(rule);
+        e.act(APP, &window(WindowOp::Raise)).unwrap();
+        assert!(!sent(&e).iter().any(|s| s.starts_with("activate")), "{rule:?}: {:?}", sent(&e));
+        let plan = e.plan(APP, &window(WindowOp::Raise)).unwrap();
+        assert!(plan.notes.iter().any(|n| n.contains("the app is not activated")), "{:?}", plan.notes);
+    }
+}

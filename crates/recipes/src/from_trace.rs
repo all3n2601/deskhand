@@ -148,6 +148,9 @@ pub fn recipe_from_trace(trace: &Trace, o: &FromTrace) -> Result<Converted, Stri
         return Err("a parameter name is given twice".into());
     }
 
+    // a `run_steps` batch segment is read as the calls it holds, in order
+    let flat = trace.flattened();
+    let trace = &flat;
     if trace.steps.len() > deskhand_trace::MAX_STEPS {
         return Err(format!("the trace has {} steps; at most {} are read", trace.steps.len(), deskhand_trace::MAX_STEPS));
     }
@@ -167,6 +170,7 @@ pub fn recipe_from_trace(trace: &Trace, o: &FromTrace) -> Result<Converted, Stri
             }
             (Op::Tree { .. }, Res::Err(_)) => {}
             (Op::Browser { .. }, Res::Err(_)) => {}
+            (Op::Batch(_), _) => {} // opened up above
             // a tab opened or a page navigated cannot be left out: the steps after it would aim at another page
             (Op::Browser { request, .. }, Res::Ok(_)) => return Err(format!("step {} is a browser request ({}); recipes do not hold browser steps", st.i, request.describe())),
             (Op::Act { app, action }, Res::Err(code)) => {

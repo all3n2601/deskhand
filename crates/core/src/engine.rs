@@ -890,6 +890,10 @@ impl<P: Platform> Engine<P> {
         let app = req.app().map(str::to_string);
         if let Some(a) = &app { self.activity_begin(a); }
         let r = self.capability_inner(req);
+        // a listing the session cannot give says why when the backend knows (a Wayland session, R3.6), as an action does
+        if matches!(req, Capability::Windows { .. }) && matches!(r, Err(ErrorCode::Unsupported)) && self.last_detail.is_none() {
+            self.last_detail = self.platform.unsupported_detail(&Action::Window { id: String::new(), title: None, op: crate::WindowOp::Raise });
+        }
         match &app {
             Some(a) => self.activity_end(a, &r),
             None if matches!(r, Err(ErrorCode::Unavailable)) && self.last_detail.is_none() => {
@@ -1538,7 +1542,7 @@ impl<P: Platform> Engine<P> {
                         self.undo.pop(&key);
                         o.summary = format!("undid the last change to {} ({}); {}", rec.id, rec.role, o.summary);
                     }
-                    None => if let Some(rec) = changed { let key = self.key(app); self.undo.keep(key, rec); },
+                    None => if let Some(rec) = changed { let key = self.key(app); o.undoable = self.undo.keep(key, rec); },
                 }
                 o.elapsed_ms = ms;
                 o.focus_stolen = stolen;
@@ -1813,7 +1817,11 @@ impl<P: Platform> Engine<P> {
     /// title it listed. A refusal carries the reason as the error detail.
     fn resolve_window(&mut self, app: &str, id: &str) -> Result<(String, String, Option<String>), ErrorCode> {
         self.metrics.heal_reads += 1;
-        let fresh = self.window_list(app)?;
+        let fresh = match self.window_list(app) {
+            // a session that has no window management says why, as it does for a listing (a Wayland session)
+            Err(ErrorCode::Unsupported) => { self.last_detail = self.platform.unsupported_detail(&Action::Window { id: id.to_string(), title: None, op: crate::WindowOp::Raise }); return Err(ErrorCode::Unsupported); }
+            r => r?,
+        };
         let listed = self.windows_served.get(&self.key(app)).and_then(|l| l.iter().find(|w| w.id == id)).cloned();
         match crate::resolve_window(id, listed.as_ref(), &fresh) {
             Ok(r) => { let w = &fresh[r.index]; Ok((w.id.clone(), w.title.clone(), r.healed_from)) }
@@ -1859,7 +1867,16 @@ impl<P: Platform> Engine<P> {
         p.target = Some(at);
         if let Some(from) = r.healed_from { p.healed_to = Some(w.id.clone()); p.notes.push(format!("{} now names another window: the one listed as {from} was found by its title", crate::token(&w.id))); }
         match op {
-            crate::WindowOp::Raise => p.notes.push("the app is not activated: the window comes forward inside the app, and the app may stay behind others".into()),
+            crate::WindowOp::Raise => {
+                // a backend that cannot raise inside an app (Windows, X11) needs the app in front: the same rule as a key chord
+                let front = self.platform.foreground(app, action);
+                if front == crate::Foreground::NotNeeded {
+                    p.notes.push("the app is not activated: the window comes forward inside the app, and the app may stay behind others".into());
+                }
+                let target = p.target.take();
+                p = plan::window_front(p, app, action, front, self.foreground_rule);
+                if p.target.is_none() { p.target = target; }
+            }
             crate::WindowOp::Close => p.notes.push("closing can lose unsaved work and deskhand does not check for it; the close button is pressed, never a key".into()),
             _ => {}
         }

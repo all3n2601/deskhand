@@ -128,6 +128,16 @@ pub trait A11y: Send + Sync {
     fn app_pid(&self, _app: &El) -> Option<u32> { None }
     /// Ask the window manager to make this process's window the active one (`_NET_ACTIVE_WINDOW`). X11 only.
     fn activate_pid(&self, _pid: u32) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// The top-level windows of process `pid` that the window manager manages, with their place and state (`_NET_CLIENT_LIST`
+    /// and the window properties around it), in a stable order (by window id). X11 with an EWMH window manager only:
+    /// `Unsupported` anywhere else (Wayland: a client cannot see or move other clients' windows), `Unavailable` with no
+    /// window manager that publishes the list. R3.6.
+    fn x_windows(&self, _pid: u32) -> Result<Vec<XWindow>, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// One window operation as the EWMH request an application sends the window manager (`_NET_MOVERESIZE_WINDOW`,
+    /// `WM_CHANGE_STATE`, `_NET_CLOSE_WINDOW`, `_NET_RESTACK_WINDOW`, `_NET_WM_STATE`), and nothing else: no key, no
+    /// pointer, no activation request. `Ok` means the request went out, not that the window manager did it: the caller reads
+    /// `x_windows` afterwards.
+    fn x_window_write(&self, _window: u32, _op: &deskhand_core::WindowOp) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
     /// The name of the program behind an application's bus connection (its executable's base name).
     fn process_name(&self, _app: &El) -> Option<String> { None }
     /// Start a desktop entry by id (`gtk-launch`). `NotFound` if there is no such entry.
@@ -142,6 +152,22 @@ pub trait A11y: Send + Sync {
     fn empty_tree_cause(&self, _app: &str) -> Option<deskhand_core::EmptyTreeCause> { None }
     /// Wait; a mock does not.
     fn sleep(&self, d: Duration) { std::thread::sleep(d) }
+}
+
+/// A top-level window the window manager manages (`_NET_CLIENT_LIST`), as `list_windows` needs it (R3.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XWindow {
+    pub id: u32,
+    pub title: String,
+    /// The client area in root coordinates (what `_NET_MOVERESIZE_WINDOW` with static gravity sets), not the frame the
+    /// window manager draws around it; `None` for a minimized window, which no longer has a place.
+    pub bounds: Option<Bounds>,
+    pub minimized: bool,
+    pub fullscreen: bool,
+    /// It is the window `_NET_ACTIVE_WINDOW` names.
+    pub active: bool,
+    /// No other window of the same process is above it in `_NET_CLIENT_LIST_STACKING`.
+    pub on_top: bool,
 }
 
 /// What the `Value` interface reports for a slider or spin button.
@@ -604,7 +630,8 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
             Action::Key(spec) => self.press_key(app, spec),
             Action::Launch { activate } => self.launch(app, *activate),
             Action::Activate => self.activate(app),
-            Action::SetValue(..) | Action::Menu { .. } | Action::Undo | Action::Pointer(_) | Action::Window { .. } | Action::TypeSecret { .. } | Action::Quit => Err(ErrorCode::Unsupported), // Window: wave3/windows, macOS only for now; TypeSecret: r4.5, macOS only; Quit: macOS only for now
+            Action::Window { id, title, op } => self.manage_window(app, id, title.as_deref(), op), // R3.6, `window.rs`
+            Action::SetValue(..) | Action::Menu { .. } | Action::Undo | Action::Pointer(_) | Action::TypeSecret { .. } | Action::Quit => Err(ErrorCode::Unsupported), // TypeSecret: r4.5, macOS only; Quit: macOS only for now
             Action::AppendText(ElementId(id), text) => {
                 let el = self.resolve(app, id)?;
                 let ifaces = self.a11y.interfaces(&el);
@@ -632,6 +659,8 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
     /// On Wayland (or with no display session) keys are unsupported anyway, so no foreground is needed.
     fn foreground(&self, app: &str, action: &Action) -> Foreground {
         if self.a11y.session() != Session::X11 { return Foreground::NotNeeded; }
+        // a raise puts the window above other apps' windows, which changes what the person sees: the same rule
+        if let Some(f) = self.window_foreground(app, action) { return f; }
         match action {
             Action::Key(spec) if deskhand_core::parse_chord(spec).is_some_and(|c| !deskhand_core::is_system_chord(&c)) => match self.frontmost() {
                 Some(f) if f == app => Foreground::InFront,
@@ -639,6 +668,13 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
                 None => Foreground::Unknown,
             },
             _ => Foreground::NotNeeded,
+        }
+    }
+
+    fn capability(&self, req: &deskhand_core::Capability) -> Result<deskhand_core::CapResult, ErrorCode> {
+        match req {
+            deskhand_core::Capability::Windows { app } => self.list_windows(app).map(|windows| deskhand_core::CapResult::Windows { windows }),
+            _ => Err(ErrorCode::Unsupported),
         }
     }
 
@@ -871,6 +907,27 @@ pub mod mock {
         pub unreadable: std::sync::atomic::AtomicBool,
         /// The accessibility tree still names the app that was active before (it lags the window manager).
         pub stale_names: std::sync::atomic::AtomicBool,
+        /// The managed windows (`_NET_CLIENT_LIST`), for window management (R3.6): put some here with `add_window`.
+        pub wins: Mutex<Vec<MockXWindow>>,
+        /// `_NET_CLIENT_LIST_STACKING`, bottom to top.
+        pub stack: Mutex<Vec<u32>>,
+        /// The window manager accepts a window request and does nothing (a window that keeps its size, will not close).
+        pub ignore_window_writes: std::sync::atomic::AtomicBool,
+        /// No window manager publishes `_NET_CLIENT_LIST`.
+        pub no_client_list: std::sync::atomic::AtomicBool,
+        /// Every `x_window_write`, in order, as (window, operation).
+        pub window_writes: Mutex<Vec<(u32, deskhand_core::WindowOp)>>,
+    }
+
+    /// One window the mock window manager manages.
+    #[derive(Debug, Clone)]
+    pub struct MockXWindow {
+        pub id: u32,
+        pub pid: u32,
+        pub title: String,
+        pub bounds: Bounds,
+        pub minimized: bool,
+        pub fullscreen: bool,
     }
 
     impl Default for XDesk {
@@ -886,12 +943,22 @@ pub mod mock {
                 ignore_requests: Default::default(),
                 unreadable: Default::default(),
                 stale_names: Default::default(),
+                wins: Default::default(),
+                stack: Default::default(),
+                ignore_window_writes: Default::default(),
+                no_client_list: Default::default(),
+                window_writes: Default::default(),
             }
         }
     }
 
     impl XDesk {
         pub fn set_active(&self, w: u32) { *self.active.lock().unwrap() = w; }
+        /// A managed window of process `pid`, on top of the stack.
+        pub fn add_window(&self, id: u32, pid: u32, title: &str, bounds: Bounds) {
+            self.wins.lock().unwrap().push(MockXWindow { id, pid, title: title.into(), bounds, minimized: false, fullscreen: false });
+            self.stack.lock().unwrap().push(id);
+        }
         /// Say which app the accessibility tree has for a window.
         pub fn name_window(&self, w: u32, app: &str) { self.names.lock().unwrap().insert(w, app.to_string()); }
         pub fn active(&self) -> u32 { *self.active.lock().unwrap() }
@@ -1126,6 +1193,43 @@ pub mod mock {
             Ok(())
         }
         fn window_viewable(&self, window: u32) -> bool { self.x.names.lock().unwrap().contains_key(&window) && !self.x.closed.lock().unwrap().contains(&window) }
+        fn x_windows(&self, pid: u32) -> Result<Vec<XWindow>, ErrorCode> {
+            if self.session != Session::X11 { return Err(ErrorCode::Unsupported); }
+            if self.x.no_client_list.load(std::sync::atomic::Ordering::SeqCst) { return Err(ErrorCode::Unavailable); }
+            let wins = self.x.wins.lock().unwrap();
+            let stack = self.x.stack.lock().unwrap();
+            let top = stack.iter().rev().find(|w| wins.iter().any(|x| x.id == **w && x.pid == pid)).copied();
+            let mut out: Vec<XWindow> = wins.iter().filter(|w| w.pid == pid).map(|w| XWindow {
+                id: w.id,
+                title: w.title.clone(),
+                bounds: if w.minimized { None } else { Some(w.bounds) },
+                minimized: w.minimized,
+                fullscreen: w.fullscreen,
+                active: self.x.active() == w.id,
+                on_top: top == Some(w.id),
+            }).collect();
+            out.sort_by_key(|w| w.id);
+            Ok(out)
+        }
+        fn x_window_write(&self, window: u32, op: &deskhand_core::WindowOp) -> Result<(), ErrorCode> {
+            use deskhand_core::WindowOp as W;
+            if self.session != Session::X11 { return Err(ErrorCode::Unsupported); }
+            self.x.window_writes.lock().unwrap().push((window, *op));
+            if self.x.ignore_window_writes.load(std::sync::atomic::Ordering::SeqCst) { return Ok(()); }
+            let mut wins = self.x.wins.lock().unwrap();
+            let i = wins.iter().position(|w| w.id == window).ok_or(ErrorCode::NotFound)?;
+            match *op {
+                W::Move { x, y } => { wins[i].bounds.x = x; wins[i].bounds.y = y; }
+                W::Resize { w, h } => { wins[i].bounds.w = w; wins[i].bounds.h = h; }
+                W::Minimize => wins[i].minimized = true,
+                W::Restore => wins[i].minimized = false,
+                W::Fullscreen => wins[i].fullscreen = true,
+                W::ExitFullscreen => wins[i].fullscreen = false,
+                W::Close => { wins.remove(i); self.x.stack.lock().unwrap().retain(|w| *w != window); }
+                W::Raise => { let mut st = self.x.stack.lock().unwrap(); st.retain(|w| *w != window); st.push(window); }
+            }
+            Ok(())
+        }
         fn idle_secs(&self) -> Option<f64> {
             let hook = self.on_idle.lock().unwrap().take();
             if let Some(mut f) = hook {

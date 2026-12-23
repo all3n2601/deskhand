@@ -87,7 +87,8 @@ pub fn from_trace(name: &str, trace: &Trace, params: &BTreeMap<String, String>) 
     }
     let mut screens: BTreeMap<String, Node> = BTreeMap::new();
     let (mut steps, mut declared) = (vec![], BTreeSet::new());
-    for s in &trace.steps {
+    let flat = trace.flattened(); // a `run_steps` batch segment is read as the calls it holds
+    for s in &flat.steps {
         match (&s.op, &s.result) {
             (Op::Tree { app }, Res::Ok(v)) => {
                 if let Ok(n) = serde_json::from_value::<Node>(v.clone()) {
