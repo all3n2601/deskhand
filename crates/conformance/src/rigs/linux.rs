@@ -8,7 +8,7 @@ use deskhand_core::{Bounds, Check, ErrorCode, WindowOp};
 use deskhand_platform_linux::input::Session;
 use deskhand_platform_linux::model::mock::{bits, Item, Mock};
 use deskhand_platform_linux::model::{A11y, AtspiPlatform, CachedItem, El, RawSink, ValueRange, XWindow};
-use deskhand_platform_linux::roles::{STATE_ACTIVE, STATE_CHECKED, STATE_EDITABLE, STATE_FOCUSED, STATE_MULTI_LINE, STATE_SHOWING};
+use deskhand_platform_linux::roles::{STATE_ACTIVE, STATE_CHECKED, STATE_EDITABLE, STATE_FOCUSED, STATE_MODAL, STATE_MULTI_LINE, STATE_SHOWING};
 use std::time::Duration;
 
 pub struct Linux;
@@ -140,7 +140,7 @@ fn caps(x11: bool) -> Caps {
         secure_fields: true,
         bounds: true,
         offscreen_pruning: true,
-        dialog_scoping: false,
+        dialog_scoping: true, // R2.2: a MODAL dialog, alert or file chooser narrows the compact read to itself
         window_management: x11, // R3.6: EWMH requests on X11; Wayland has no way to list or move other apps' windows
         window_fullscreen: x11,
         window_raise_needs_front: x11,
@@ -162,7 +162,8 @@ fn subject(opts: Opts, session: Session) -> Box<dyn Subject> {
             let mut items = p.a11y.0.items.lock().unwrap();
             items.push(action(item("OK", "push button", &[])));
             let ok = items.len() - 1;
-            items.push(item("Confirm", "dialog", &[ok]));
+            // a modal dialog is a window of its own under the application, marked MODAL (R2.2)
+            items.push(Item { states: bits(&[STATE_SHOWING, STATE_MODAL]), ..item("Confirm", "dialog", &[ok]) });
             let dialog = items.len() - 1;
             items[0].children.push(dialog);
             drop(items);
