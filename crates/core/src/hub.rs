@@ -45,6 +45,11 @@ pub struct StepWho<'a> {
 pub trait StepSink: Send {
     fn tree(&mut self, who: &StepWho, app: &str, result: Result<&Node, ErrorCode>);
     fn act(&mut self, who: &StepWho, app: &str, action: &Action, result: Result<&Outcome, ErrorCode>);
+    /// A `run_steps` batch begins (R3.4): until `batch_end`, the session's reads and actions belong to one segment. Default:
+    /// nothing, so each is recorded by itself as before.
+    fn batch_begin(&mut self, _who: &StepWho, _planned: usize, _rollback: bool) {}
+    /// The batch ended; write the segment. A session that closes first has its open batch written as incomplete.
+    fn batch_end(&mut self, _who: &StepWho, _summary: &crate::BatchSummary) {}
     /// The session is over; its file is complete.
     fn closed(&mut self, sid: &str);
 }
@@ -79,6 +84,8 @@ pub struct Hub<P: Platform> {
     decider: Option<String>,
     /// A live recording, when asked for.
     recorder: Option<Box<dyn StepSink>>,
+    /// R3.4: the sessions that have a `run_steps` batch open, with its planned step count.
+    open_batches: HashMap<String, usize>,
     /// r5.5: the backend's handle for reading without this hub's lock, when it has one.
     live: Option<Arc<dyn LiveSource>>,
     /// F5: one app takes one action at a time (see `Lanes`).
@@ -235,7 +242,7 @@ impl<P: Platform> Hub<P> {
     pub fn new(engine: Engine<P>, clock: Box<dyn Clock>, audit: Box<dyn AuditSink>) -> Self {
         let boot_ms = clock.now_ms();
         let live = engine.platform.live_source();
-        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None, recorder: None, live, lanes: Lanes::new(), telemetry: crate::observability::Telemetry::new() }
+        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None, recorder: None, open_batches: HashMap::new(), live, lanes: Lanes::new(), telemetry: crate::observability::Telemetry::new() }
     }
 
     fn entry(&self, session: &str, event: &str, app: Option<&str>, detail: Option<String>, result: &str) -> NewEntry {
@@ -351,6 +358,7 @@ impl<P: Platform> Hub<P> {
     /// Idempotent. Releases every lease the session holds.
     pub fn close_session(&mut self, sid: &str) {
         let Some(s) = self.sessions.remove(sid) else { return };
+        self.open_batches.remove(sid);
         self.leases.retain(|_, l| l.owner != sid);
         self.release_browser_tabs(sid); // wave2/browser
         self.engine.forget_actor(sid);
@@ -600,6 +608,40 @@ impl<P: Platform> Hub<P> {
         self.sessions.get(sid)?;
         self.live.clone().filter(|s| s.serves(app) && s.can_act(app))?;
         Some((Arc::clone(&self.lanes), self.engine.lane_key(app)))
+    }
+
+    /// A `run_steps` batch of `planned` steps begins for this session (R3.4): one line in the audit log, and the recording (if
+    /// any) starts one segment. The steps are audited one by one as they run. A batch still open from before is ended first,
+    /// as cut short, so its segment is never lost.
+    pub fn batch_begin(&mut self, sid: &str, planned: usize, rollback: bool) -> Result<(), ErrorCode> {
+        self.session(sid)?;
+        if let Some(old) = self.open_batches.remove(sid) {
+            self.batch_finish(sid, &crate::BatchSummary { planned: old, cut_short: true, ..Default::default() });
+        }
+        let detail = format!("steps={planned} rollback={rollback}");
+        let e = self.entry(sid, "batch.begin", None, Some(detail), "ok");
+        self.audit.append(e)?; // fails closed, like the intent line of an action: nothing runs that the log could not record
+        self.open_batches.insert(sid.to_string(), planned);
+        if let (Some(rec), Some((name, now_ms))) = (self.recorder.as_mut(), self.sessions.get(sid).map(|s| (s.name.clone(), self.clock.now_ms()))) {
+            rec.batch_begin(&StepWho { sid, name: &name, now_ms }, planned, rollback);
+        }
+        Ok(())
+    }
+
+    /// The batch ended: its line in the audit log (counts and step numbers, no text) and its segment in the recording.
+    pub fn batch_end(&mut self, sid: &str, summary: &crate::BatchSummary) -> Result<(), ErrorCode> {
+        self.session(sid)?;
+        if self.open_batches.remove(sid).is_none() { return Err(ErrorCode::InvalidInput); } // an end with no begin
+        // `cut_short` is the daemon's word, never the client's
+        self.batch_finish(sid, &crate::BatchSummary { cut_short: false, ..summary.clone() });
+        Ok(())
+    }
+
+    fn batch_finish(&mut self, sid: &str, summary: &crate::BatchSummary) {
+        self.log(sid, "batch.end", None, Some(summary.detail()), "ok");
+        if let (Some(rec), Some((name, now_ms))) = (self.recorder.as_mut(), self.sessions.get(sid).map(|s| (s.name.clone(), self.clock.now_ms()))) {
+            rec.batch_end(&StepWho { sid, name: &name, now_ms }, summary);
+        }
     }
 
     /// The first half of an action (the decision), audited and gated as `act` always was: the session, the policy, the lease, the

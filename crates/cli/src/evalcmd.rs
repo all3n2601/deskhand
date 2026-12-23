@@ -118,8 +118,8 @@ fn replay_inner(cli: &Cli) -> Result<u8, String> {
     }
     let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
     let trace = Trace::from_jsonl(&text)?;
-    if trace.steps.len() > MAX_STEPS {
-        return Err(format!("{file} has {} steps; a replay takes at most {MAX_STEPS}", trace.steps.len()));
+    if trace.flat_len() > MAX_STEPS {
+        return Err(format!("{file} has {} steps; a replay takes at most {MAX_STEPS}", trace.flat_len()));
     }
     // a browser run of `deskhand eval` replays against the eval's own fake browser, which `replay` has no way to build
     if trace.header.backend == "fake-browser" {
@@ -298,7 +298,7 @@ mod tests {
         assert_eq!(r.verdict, Verdict::Refused, "{r:?}");
         assert_eq!(calls.get(), 0, "the platform was never touched for an app the policy denies");
         // and for an app it names, the dry run reads but acts on nothing
-        let trace = Trace { steps: trace.steps.iter().cloned().map(|mut s| { match &mut s.op { Op::Tree { app } | Op::Act { app, .. } | Op::Browser { app, .. } => *app = "Notes".into() } s }).collect(), ..trace };
+        let trace = Trace { steps: trace.steps.iter().cloned().map(|mut s| { match &mut s.op { Op::Tree { app } | Op::Act { app, .. } | Op::Browser { app, .. } => *app = "Notes".into(), Op::Batch(_) => {} } s }).collect(), ..trace };
         let r = replay_on(Counting { calls: calls.clone(), acts: acts.clone() }, &trace, &c, &opts);
         assert_eq!(r.verdict, Verdict::Ok, "{r:?}");
         assert!(calls.get() > 0 && acts.get() == 0, "it reads the allowed app and acts on nothing: {} calls, {} acts", calls.get(), acts.get());

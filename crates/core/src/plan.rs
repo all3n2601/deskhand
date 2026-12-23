@@ -270,6 +270,22 @@ fn bring_forward(p: Plan, app_s: &str, rule: crate::ForegroundRule) -> Plan {
     p
 }
 
+/// A `raise` on a backend where raising a window puts it in front of other apps' windows (Windows and X11: there is no
+/// raise inside an app only), so the app has to be in front first. What a dry run says of that: refused under
+/// `block`, a bring-forward note under `allow` and `ask`, doubtful when the backend cannot tell. `NotNeeded` and
+/// `InFront` leave the plan as it is (macOS raises inside the app, and says `NotNeeded`).
+pub fn window_front(p: Plan, app: &str, action: &Action, foreground: Foreground, rule: crate::ForegroundRule) -> Plan {
+    let app_s = shown(app);
+    match foreground {
+        Foreground::NotNeeded => p,
+        Foreground::InFront => p.with_note(format!("{app_s} is in front, which a raise needs here")),
+        Foreground::NotInFront if rule == crate::ForegroundRule::Block => Plan::refused(app, action, ErrorCode::ForegroundRequired, format!("raising a window puts it in front of other apps' windows here, so {app_s} must be in front first"))
+            .with_note("activate_app would bring it forward (that interrupts the person); --foreground allow would do that for this one action"),
+        Foreground::NotInFront => bring_forward(p, &app_s, rule),
+        Foreground::Unknown => p.doubtful(format!("a raise needs {app_s} in front here, and a dry run cannot tell whether it is")),
+    }
+}
+
 fn plan_untargeted(raw_app: &str, action: &Action, f: &Facts) -> Plan {
     let (app, app_s) = (raw_app, shown(raw_app));
     let app_name = app_s.as_str();
@@ -496,6 +512,27 @@ mod tests {
         assert_eq!(p.code.as_deref(), Some("not_found"));
         let p = undo_plan("App", &a, None, Ok(()));
         assert_eq!((p.verdict, p.code.as_deref()), (Verdict::Refused, Some("not_found")));
+    }
+
+    #[test]
+    fn a_window_raise_plan_follows_the_foreground_rule_only_where_the_backend_asks_for_the_front() {
+        use crate::ForegroundRule::{Allow, Ask, Block};
+        let raise = Action::Window { id: "0".into(), title: None, op: crate::WindowOp::Raise };
+        let would = || Plan::would("App", &raise, "raise window [0]");
+        let run = |f, rule| window_front(would(), "App", &raise, f, rule);
+        // macOS: a raise stays inside the app, so the plan is untouched
+        let p = run(Foreground::NotNeeded, Block);
+        assert_eq!((p.verdict, p.notes.len()), (Verdict::Would, 0));
+        assert_eq!(run(Foreground::InFront, Block).verdict, Verdict::Would);
+        let p = run(Foreground::NotInFront, Block);
+        assert_eq!((p.verdict, p.code.as_deref()), (Verdict::Refused, Some("foreground_required")));
+        assert!(p.notes.iter().any(|n| n.contains("--foreground allow")), "{:?}", p.notes);
+        let p = run(Foreground::NotInFront, Allow);
+        assert_eq!(p.verdict, Verdict::Would);
+        assert!(p.notes.iter().any(|n| n.contains("would bring App forward (--foreground allow)")), "{:?}", p.notes);
+        let p = run(Foreground::NotInFront, Ask);
+        assert_eq!((p.verdict, p.code.as_deref()), (Verdict::WouldAsk, Some("approval_required")));
+        assert_eq!(run(Foreground::Unknown, Block).verdict, Verdict::Doubtful, "a front that cannot be read is not guessed");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! deskhand-core: platform-neutral types and the engine. No OS calls.
 mod api;
+mod batch;
 pub mod approvals;
 #[cfg(test)]
 mod activity_tests;
@@ -79,6 +80,7 @@ mod page_heal_tests;
 mod zoom_quit_tests;
 
 pub use api::Api;
+pub use batch::BatchSummary;
 pub use approvals::{ApprovalEvent, ApprovalNotice, ApprovalState, ApprovalView, Approvals, DEFAULT_TTL_MS as DEFAULT_APPROVAL_TTL_MS};
 pub use apps::{ambiguous_detail, ambiguous_unaddressable_detail, from_processes, note_ambiguous, select_instance, split_instance, take_ambiguous, AppInfo, Proc};
 pub use fake::FakeQuit;

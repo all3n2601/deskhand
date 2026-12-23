@@ -145,5 +145,12 @@ DH_TARGET=$APP cargo test -p deskhand-platform-linux --locked --test focus_live 
 rc=$?
 check_rc "the focus watch's statements match the real front" $rc
 
+# R3.6: list_windows and manage_window on a real window under the real window manager (EWMH requests: move, resize, minimize,
+# close asserted; restore, full screen and raise printed as RESULT lines, because what a window manager does with them is its own)
+echo "=== window management"
+cargo test -p deskhand-platform-linux --locked --test window_live -- --ignored --nocapture --test-threads=1
+rc=$?
+check_rc "windows are listed and managed through the window manager" $rc
+
 if [ "$fail" = 0 ]; then echo "ALL LINUX CHECKS PASSED"; else echo "SOME LINUX CHECKS FAILED"; fi
 exit $fail

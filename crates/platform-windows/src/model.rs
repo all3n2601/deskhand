@@ -142,6 +142,16 @@ pub trait Uia: Send + Sync {
     fn activate_window(&self, _el: &El) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
     /// Start a program by its (already validated) name and say its process id. `NotFound` if there is none.
     fn spawn(&self, _program: &str) -> Result<u32, ErrorCode> { Err(ErrorCode::Unsupported) }
+
+    // ---- window management (R3.6, see `window.rs`) ----------------------------------------------------
+
+    /// What the top-level window's `WindowPattern` and `TransformPattern` say now. `None`: it has no `WindowPattern`
+    /// (a pane, or something that is not a window), so there is nothing to manage.
+    fn window_facts(&self, _el: &El) -> Option<WindowFacts> { None }
+    /// One window write: `WindowPattern.SetWindowVisualState` (minimize, restore) and `Close`, `TransformPattern.Move`
+    /// and `Resize`, and a z-order raise through `SetWindowPos` with `SWP_NOACTIVATE` (UI Automation has no raise). Never
+    /// reads back (the caller does), and never activates a window. `Unsupported`: the window's patterns do not allow it.
+    fn window_write(&self, _el: &El, _op: &deskhand_core::WindowOp) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
     /// Why a call failed `unavailable` (COM failure, UIPI elevation block). Default: none.
     fn unavailable_detail(&self, _app: &str) -> Option<String> { None }
     /// Why an empty or near-empty tree happened (window minimized, UIPI/elevation, Electron). Default: none.
@@ -158,6 +168,23 @@ pub struct RangeInfo {
     pub max: f64,
     pub small_change: f64,
     pub read_only: bool,
+}
+
+/// What UI Automation's window patterns say about one top-level window (R3.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WindowFacts {
+    /// `WindowPattern.CurrentWindowVisualState` is minimized.
+    pub minimized: bool,
+    /// `WindowPattern.CurrentCanMinimize`.
+    pub can_minimize: bool,
+    /// `TransformPattern.CurrentCanMove`; false without the pattern.
+    pub can_move: bool,
+    /// `TransformPattern.CurrentCanResize`; false without the pattern.
+    pub can_resize: bool,
+    /// No visible, un-minimized window of the same process is above it in the z-order: what a raise puts it at.
+    pub top: bool,
+    /// It is the foreground window.
+    pub foreground: bool,
 }
 
 pub struct UiaPlatform<B: Uia> {
@@ -182,6 +209,20 @@ impl<B: Uia + 'static> UiaPlatform<B> {
 }
 
 impl<B: Uia> UiaPlatform<B> {
+    /// Is `app` in front? `Name#pid` is in front only if that very process owns the foreground window.
+    fn front_of(&self, app: &str) -> Foreground {
+        let (name, pid) = deskhand_core::split_instance(app);
+        match self.uia.foreground() {
+            Some(f) if f == name => match (pid, self.uia.foreground_pid()) {
+                (None, _) => Foreground::InFront,
+                (Some(want), Some(have)) => if want == have { Foreground::InFront } else { Foreground::NotInFront },
+                (Some(_), None) => Foreground::Unknown,
+            },
+            Some(_) => Foreground::NotInFront,
+            None => Foreground::Unknown,
+        }
+    }
+
     pub fn new(uia: B) -> Self {
         let uia = Arc::new(uia);
         Self { front: Arc::new(crate::focus::WinFront::new(Arc::clone(&uia))), uia, cache_counters: deskhand_core::CacheCounters::new(), focus: std::sync::OnceLock::new(), calls: deskhand_core::CallCounter::new() }
@@ -495,7 +536,8 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
             Action::Key(spec) => self.press_key(app, spec),
             Action::Launch { activate } => self.launch(app, *activate),
             Action::Activate => self.activate(app),
-            Action::Menu { .. } | Action::Undo | Action::Pointer(_) | Action::Window { .. } | Action::TypeSecret { .. } | Action::Quit => Err(ErrorCode::Unsupported), // Window: wave3/windows, macOS only for now; TypeSecret: r4.5, macOS only; Quit: macOS only for now
+            Action::Window { id, title, op } => self.manage_window(app, id, title.as_deref(), op), // R3.6, `window.rs`
+            Action::Menu { .. } | Action::Undo | Action::Pointer(_) | Action::TypeSecret { .. } | Action::Quit => Err(ErrorCode::Unsupported), // TypeSecret: r4.5, macOS only; Quit: macOS only for now
             Action::SetValue(ElementId(id), text) => {
                 let el = self.resolve(app, id)?;
                 if !self.uia.can_value(&el) || self.uia.is_password(&el) {
@@ -554,24 +596,21 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
 
     fn user_idle_secs(&self) -> Option<f64> { self.uia.idle_secs() }
 
+    fn capability(&self, req: &deskhand_core::Capability) -> Result<deskhand_core::CapResult, ErrorCode> {
+        match req {
+            deskhand_core::Capability::Windows { app } => self.list_windows(app).map(|windows| deskhand_core::CapResult::Windows { windows }),
+            _ => Err(ErrorCode::Unsupported),
+        }
+    }
+
     /// `SendInput` goes to the foreground window, so every key chord needs its app in front (whereas on
     /// macOS only `cmd` shortcuts do). A chord that is refused anyway (the Windows key, window switchers,
     /// something that is not a chord) is `NotNeeded`: the dry run's own verdict says why.
     fn foreground(&self, app: &str, action: &Action) -> Foreground {
         match action {
-            Action::Key(spec) if deskhand_core::parse_chord(spec).is_some_and(|c| !deskhand_core::is_system_chord(&c)) => {
-                // `Name#pid` is in front only if that very process owns the foreground window
-                let (name, pid) = deskhand_core::split_instance(app);
-                match self.uia.foreground() {
-                    Some(f) if f == name => match (pid, self.uia.foreground_pid()) {
-                        (None, _) => Foreground::InFront,
-                        (Some(want), Some(have)) => if want == have { Foreground::InFront } else { Foreground::NotInFront },
-                        (Some(_), None) => Foreground::Unknown,
-                    },
-                    Some(_) => Foreground::NotInFront,
-                    None => Foreground::Unknown,
-                }
-            }
+            Action::Key(spec) if deskhand_core::parse_chord(spec).is_some_and(|c| !deskhand_core::is_system_chord(&c)) => self.front_of(app),
+            // a raise puts the window above other apps' windows, which changes what the person sees: it follows the same rule
+            Action::Window { op: deskhand_core::WindowOp::Raise, .. } => self.front_of(app),
             _ => Foreground::NotNeeded,
         }
     }
@@ -684,6 +723,11 @@ pub mod mock {
         pub range: Option<RangeInfo>,
         /// `TextPattern` selection as `(start, length)` in UTF-16 units; `None` for an element without the pattern.
         pub selection: Option<(usize, usize)>,
+        /// A top-level window that is minimized (its `WindowPattern` says so, and it is off screen).
+        pub minimized: bool,
+        /// A top-level window that cannot be moved or resized (`TransformPattern.CanMove` and `CanResize` are false), as a
+        /// maximized one cannot.
+        pub fixed: bool,
     }
 
     impl Default for Item {
@@ -704,6 +748,8 @@ pub mod mock {
                 expand: None,
                 range: None,
                 selection: None,
+                minimized: false,
+                fixed: false,
             }
         }
     }
@@ -777,6 +823,14 @@ pub mod mock {
         pub fg_pid: Mutex<Option<u32>>,
         /// Handles of windows that have been closed.
         pub gone: Mutex<Vec<u64>>,
+        /// Windows (item indexes) closed by `window_write`: they are no longer listed.
+        pub closed_windows: Mutex<Vec<usize>>,
+        /// The window each app's z-order has on top (item index); an app not here has its first window on top.
+        pub top_window: Mutex<HashMap<String, usize>>,
+        /// `window_write` says yes and changes nothing, like an app that keeps its size or will not close.
+        pub ignore_window_writes: std::sync::atomic::AtomicBool,
+        /// Every `window_write`, in order, as (item index, operation).
+        pub window_writes: Mutex<Vec<(usize, deskhand_core::WindowOp)>>,
         /// `activate_window` does nothing, like a foreground lock.
         pub refuse_activate: bool,
         pub activated: Mutex<Vec<usize>>,
@@ -828,6 +882,10 @@ pub mod mock {
                 gone: Default::default(),
                 procs: vec![],
                 fg_pid: Mutex::new(None),
+                closed_windows: Default::default(),
+                top_window: Default::default(),
+                ignore_window_writes: Default::default(),
+                window_writes: Default::default(),
                 refuse_activate: false,
                 activated: Default::default(),
                 slept: Mutex::new(Duration::ZERO),
@@ -889,6 +947,8 @@ pub mod mock {
             let app = self.instance_of(app)?; // as the real bus does: the name, once the process asked for is known to be there
             let mut w: Vec<El> = self.apps.iter().find(|(n, _)| n == app).map(|(_, w)| w.iter().copied().map(el).collect()).unwrap_or_default();
             w.extend(self.started.lock().unwrap().iter().filter(|(n, _)| n == app).map(|(_, i)| el(*i)));
+            let closed = self.closed_windows.lock().unwrap();
+            w.retain(|e| !closed.contains(&idx(e)));
             w.iter().for_each(|e| self.see(e));
             Ok(w)
         }
@@ -900,6 +960,7 @@ pub mod mock {
             let app = self.instance_of(app)?;
             let mut win_ids: Vec<usize> = self.apps.iter().find(|(n, _)| n == app).map(|(_, w)| w.clone()).unwrap_or_default();
             win_ids.extend(self.started.lock().unwrap().iter().filter(|(n, _)| n == app).map(|(_, i)| *i));
+            win_ids.retain(|i| !self.closed_windows.lock().unwrap().contains(i));
             if win_ids.is_empty() {
                 return Ok(Vec::new());
             }
@@ -1131,6 +1192,39 @@ pub mod mock {
             }
             if let Some((vk, to)) = self.focus_after_key {
                 if events.iter().any(|e| !e.up && e.code == crate::input::KeyCode::Vk(vk)) { *self.focus.lock().unwrap() = Some(to); }
+            }
+            Ok(())
+        }
+        fn window_facts(&self, e: &El) -> Option<WindowFacts> {
+            self.count();
+            let app = self.app_of(idx(e))?;
+            let it = self.item(idx(e))?;
+            let first = self.windows(&app).ok()?.first().map(idx);
+            let top = self.top_window.lock().unwrap().get(&app).copied().or(first) == Some(idx(e));
+            Some(WindowFacts {
+                minimized: it.minimized,
+                can_minimize: true,
+                can_move: !it.fixed && !it.minimized,
+                can_resize: !it.fixed && !it.minimized,
+                top,
+                foreground: self.foreground.lock().unwrap().as_deref() == Some(app.as_str()) && top,
+            })
+        }
+        fn window_write(&self, e: &El, op: &deskhand_core::WindowOp) -> Result<(), ErrorCode> {
+            use deskhand_core::WindowOp as W;
+            self.window_writes.lock().unwrap().push((idx(e), *op));
+            if self.ignore_window_writes.load(std::sync::atomic::Ordering::SeqCst) { return Ok(()); }
+            let app = self.app_of(idx(e)).ok_or(ErrorCode::NotFound)?;
+            let mut items = self.items.lock().unwrap();
+            let it = items.get_mut(idx(e)).ok_or(ErrorCode::NotFound)?;
+            match *op {
+                W::Move { x, y } => if let Some(r) = it.rect.as_mut() { r.x = x; r.y = y; },
+                W::Resize { w, h } => if let Some(r) = it.rect.as_mut() { r.w = w; r.h = h; },
+                W::Minimize => { it.minimized = true; it.offscreen = Some(true); }
+                W::Restore => { it.minimized = false; it.offscreen = Some(false); }
+                W::Close => { self.closed_windows.lock().unwrap().push(idx(e)); }
+                W::Raise => { self.top_window.lock().unwrap().insert(app, idx(e)); }
+                W::Fullscreen | W::ExitFullscreen => return Err(ErrorCode::Unsupported),
             }
             Ok(())
         }

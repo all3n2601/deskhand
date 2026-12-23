@@ -31,6 +31,12 @@ use std::sync::{Arc, Mutex};
 /// "approve"|"deny", client?}), accepted only on a connection that has never opened a session. A peer that
 /// knows none of this sees the new codes as unknown ones and reads them as a refusal.
 ///
+/// R3.4 is additive on 0.12.0, with no version change: the methods `batch.begin` ({steps, rollback?}) and `batch.end` (a batch
+/// summary: planned, rollback, ran, failed_at?, rolled_back?, not_rolled_back?) bracket a `run_steps` batch (audited as
+/// `batch.begin` and `batch.end`, and kept as one segment in a live recording), and an `act` outcome may carry `undoable: true`
+/// (the change was kept in the session's undo history). A daemon that does not know the methods answers "unknown method", which a
+/// client ignores.
+///
 /// R5.5 is additive on 0.12.0, with no version change: the `metrics` answer gains `window_cache_hits`,
 /// `window_cache_misses`, `unlocked_reads` and `hung_app_refusals`, and `act` can answer `unavailable` (with
 /// `error.data.detail`) for an app that did not answer a quick probe. Nothing is renamed, removed or required.
@@ -142,6 +148,9 @@ struct TreeParams {
     /// Only what changed since this session's most recent read of the app (implies `versioned`).
     since_latest: Option<bool>,
 }
+
+#[derive(Deserialize)]
+struct BatchBeginParams { steps: usize, #[serde(default)] rollback: bool }
 
 #[derive(Deserialize)]
 struct ActParams { app: String, action: WireAction, #[serde(default)] approval_id: Option<String> }
@@ -511,7 +520,7 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
             let Some(sid) = conn.session.clone() else {
                 // unknown methods are still "method not found", not "no session"
                 return match method {
-                    "tree" | "act" | "plan" | "diagnostics" | "metrics" | "apps" | "app_infos" | "capability" | "lease.acquire" | "lease.release" | "subscribe"
+                    "tree" | "act" | "plan" | "diagnostics" | "metrics" | "apps" | "app_infos" | "capability" | "lease.acquire" | "lease.release" | "subscribe" | "batch.begin" | "batch.end"
                     | "unsubscribe" => {
                         app_err(id, ErrorCode::NoSession, "open a session first (session.open)")
                     }
@@ -617,6 +626,16 @@ fn session_method<P: Platform>(hub: &mut Hub<P>, sid: &str, id: Value, method: &
                 Err(m) => return err(id, INVALID_PARAMS, &format!("invalid params: {m}"), None),
             };
             reply!(hub.plan(sid, &a.app, &action))
+        }
+        // R3.4: the bracket around a `run_steps` batch (additive on 0.12.0: an older daemon answers "unknown method" and the client
+        // goes on, so the steps are recorded one by one as before)
+        "batch.begin" => {
+            let b = parse!(BatchBeginParams);
+            reply!(hub.batch_begin(sid, b.steps, b.rollback).map(|()| json!({})))
+        }
+        "batch.end" => {
+            let s = parse!(deskhand_core::BatchSummary);
+            reply!(hub.batch_end(sid, &s).map(|()| json!({})))
         }
         "lease.acquire" => {
             let l = parse!(LeaseParams);
@@ -1127,6 +1146,27 @@ mod tests {
         let r = call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":2,"method":"metrics"}"#);
         assert_eq!(r["result"]["reads"], 1);
     }
+    // ---- R3.4 batches ----
+    #[test]
+    fn batch_marks_need_a_session_pair_up_and_never_take_cut_short_from_the_client() {
+        let log = MemoryLog::new();
+        let mut h = Hub::new(Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![])), Box::new(ManualClock::new(1_000)), Box::new(log.clone()));
+        let mut bare = ConnState::default();
+        assert_eq!(rpc(&mut h, &mut bare, "batch.begin", json!({"steps": 2}))["error"]["data"]["code"], "no_session");
+        let mut c = open(&mut h, "agent");
+        assert_eq!(rpc(&mut h, &mut c, "batch.end", json!({"planned": 1, "ran": 1}))["error"]["data"]["code"], "invalid_input", "an end with no begin");
+        assert_eq!(rpc(&mut h, &mut c, "batch.begin", json!({"steps": 3, "rollback": true}))["result"], json!({}));
+        // a client that claims its own batch was cut short is not believed: that word is the daemon's
+        assert_eq!(rpc(&mut h, &mut c, "batch.end", json!({"planned": 3, "ran": 3, "rollback": true, "cut_short": true}))["result"], json!({}));
+        let ev: Vec<(String, Option<String>)> = log.records().into_iter().filter(|r| r.event.starts_with("batch.")).map(|r| (r.event, r.detail)).collect();
+        assert_eq!(ev, [("batch.begin".to_string(), Some("steps=3 rollback=true".to_string())), ("batch.end".to_string(), Some("ran=3 of 3 rollback=true".to_string()))]);
+        // a second begin while one is open ends the first as cut short
+        rpc(&mut h, &mut c, "batch.begin", json!({"steps": 1}));
+        rpc(&mut h, &mut c, "batch.begin", json!({"steps": 2}));
+        let last: Vec<String> = log.records().into_iter().filter(|r| r.event == "batch.end").filter_map(|r| r.detail).collect();
+        assert!(last[1].contains("cut_short=true"), "{last:?}");
+    }
+
     // ---- r4.2 approvals ----
     fn asking_hub() -> (Hub<FakePlatform>, MemoryLog) {
         let log = MemoryLog::new();
