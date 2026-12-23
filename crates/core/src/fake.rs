@@ -96,6 +96,9 @@ pub struct FakePlatform {
     /// Refuse, like the macOS backend, a pointer action or a `cmd` chord while the app is not in front
     /// (`foreground_required`, nothing sent). Off by default: most tests do not care who is in front.
     pub enforce_front: bool,
+    /// A `raise` of a window needs its app in front, as on Windows and X11 where it puts the window above other apps' windows
+    /// (the backend says `Foreground::NotInFront`; with `enforce_front`, `act` refuses). Off by default, like macOS.
+    pub window_raise_needs_front: bool,
     /// Simulate another app's window over every point: a pointer action is refused (`foreground_required`) even with
     /// the app in front.
     pub covered: bool,
@@ -222,6 +225,7 @@ impl FakePlatform {
             steal_focus: false,
             steal_focus_to: None,
             enforce_front: false,
+            window_raise_needs_front: false,
             covered: false,
             sent: RefCell::new(vec![]),
             shipped_app_hints: false,
@@ -478,6 +482,9 @@ impl Platform for FakePlatform {
                 if self.frontmost.borrow().as_deref() == Some(app) { Foreground::InFront } else { Foreground::NotInFront }
             }
             Action::Pointer(_) => {
+                if self.frontmost.borrow().as_deref() == Some(app) { Foreground::InFront } else { Foreground::NotInFront }
+            }
+            Action::Window { op: crate::WindowOp::Raise, .. } if self.window_raise_needs_front => {
                 if self.frontmost.borrow().as_deref() == Some(app) { Foreground::InFront } else { Foreground::NotInFront }
             }
             _ => Foreground::NotNeeded,

@@ -60,6 +60,12 @@ pub fn session_refusal_detail(session: Session, action: &Action) -> Option<Strin
         (Session::Wayland, Action::Activate) => Some(
             "Wayland session: activate_app is unsupported on purpose (Wayland compositors do not let a client take the front). Reads, accessibility actions (press, append_text, perform), type_text (when the focused control exposes EditableText) and launch_app still work.".into(),
         ),
+        (Session::Wayland, Action::Window { .. }) => Some(
+            "Wayland session: list_windows and manage_window are unsupported on purpose (a Wayland client cannot list, move, resize, raise or close other apps' windows; the compositor owns them). Reads, accessibility actions (press, append_text, perform), type_text (when the focused control exposes EditableText) and launch_app still work.".into(),
+        ),
+        (Session::Unknown, Action::Window { .. }) => Some(
+            "no display session found: list_windows and manage_window are unsupported (they need an X11 session with an EWMH window manager; set DISPLAY). Reads and accessibility actions may still work.".into(),
+        ),
         (Session::Unknown, Action::Key(_)) => Some(
             "no display session found: press_key is unsupported (set DISPLAY for X11 with xdotool). Reads and accessibility actions may still work.".into(),
         ),

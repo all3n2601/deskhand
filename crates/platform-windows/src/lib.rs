@@ -7,6 +7,7 @@
 //! - `act`: `Perform`, `TypeText`, `Key`, `Launch` and `Activate`, on the same trait. UI Automation patterns
 //!   reach background windows; `SendInput` (keys, and text for controls with no usable pattern) only goes out
 //!   when the app is the foreground app and the person has been idle (see its module docs).
+//! - `window`: `list_windows` and `manage_window` (R3.6) through the window patterns, on the same trait.
 //! - `input`: the pure rules for that (key codes, Unicode text, the person's idle time, launchable names).
 //! - `bus`: the real `IUIAutomation` and `SendInput` transport. Only built on Windows.
 //!
@@ -20,5 +21,6 @@ pub mod focus;
 pub mod input;
 pub mod model;
 pub mod roles;
+mod window;
 
 pub use bus::WindowsPlatform;

@@ -63,7 +63,9 @@ impl Backend for Windows {
             bounds: true,
             offscreen_pruning: true,
             dialog_scoping: false,
-            window_management: false, // wave3/windows: macOS only for now
+            window_management: true, // R3.6: the window patterns over the mock
+            window_fullscreen: false, // Windows has no operating-system full screen
+            window_raise_needs_front: true, // a raise is SetWindowPos in the z-order of every app's windows
             focus_watch: true,
         }
     }

@@ -18,6 +18,7 @@ mod desktop_tools;
 mod form_fill;
 mod media_tools;
 mod protocol;
+mod rollback;
 mod schema;
 mod selector_wait;
 mod tools;
