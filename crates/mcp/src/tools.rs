@@ -17,7 +17,7 @@ pub fn list() -> Value {
         {
             "name": "list_apps",
             "title": "List running apps",
-            "description": "List the running apps you may use: the exact name other tools accept, then (macOS) bundle id, pid and window count in parentheses.",
+            "description": "List the running apps you may use: the exact name other tools accept, then (where known) bundle id, pid, window count and `frontmost` in parentheses. An app running several times has a line per instance starting `Name#pid`: pass that as `app` (a bare name is refused, with the pids).",
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false}
         },

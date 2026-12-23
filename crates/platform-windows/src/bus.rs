@@ -99,6 +99,20 @@ mod live {
         }
     }
 
+    /// Whether `pid` is a process that `app` means: it runs an app of that name, and, when `app` is `Name#pid`, it is that pid.
+    fn is_instance(app: &str, pid: i32) -> bool {
+        let (name, sel) = deskhand_core::split_instance(app);
+        sel.is_none_or(|s| i64::from(s) == i64::from(pid)) && process_name(pid).as_deref() == Some(name)
+    }
+
+    /// Of the windows (with the pid of the process that owns each) of the processes called `app`'s name, the ones the call means:
+    /// all of one process's, or the named process's. A bare name two processes go by is refused (`select_instance`).
+    fn of_instance<T>(app: &str, cands: Vec<(T, u32)>) -> Result<Vec<T>, ErrorCode> {
+        let pids: Vec<u32> = cands.iter().map(|(_, p)| *p).collect();
+        let chosen = deskhand_core::select_instance(app, &pids)?;
+        Ok(cands.into_iter().filter(|(_, p)| chosen.is_none_or(|c| c == *p)).map(|(t, _)| t).collect())
+    }
+
     unsafe fn safearray_i32_key(sa: *mut SAFEARRAY) -> Option<String> {
         if sa.is_null() {
             return None;
@@ -231,19 +245,20 @@ mod live {
             }
             let arr = unsafe { root.FindAllBuildCache(TreeScope_Children, &cond, &req) }.map_err(unavailable)?;
             let len = unsafe { arr.Length() }.map_err(unavailable)?;
+            let name = deskhand_core::split_instance(app).0;
             let mut out = Vec::new();
             for i in 0..len {
                 let Ok(el) = (unsafe { arr.GetElement(i) }) else { continue };
                 let pid = unsafe { el.CachedProcessId() }.unwrap_or(0);
-                if process_name(pid).as_deref() != Some(app) {
+                if process_name(pid).as_deref() != Some(name) {
                     continue;
                 }
                 let kind = unsafe { el.CachedControlType() }.map(|id| id.0 as u32).unwrap_or(0);
                 if kind == WINDOW {
-                    out.push(el);
+                    out.push((el, pid.max(0) as u32));
                 }
             }
-            Ok(out)
+            of_instance(app, out)
         }
 
         fn subtree_cache_request(&self) -> Result<IUIAutomationCacheRequest, ErrorCode> {
@@ -355,10 +370,11 @@ mod live {
     impl Uia for Bus {
         fn windows(&self, app: &str) -> Result<Vec<El>, ErrorCode> {
             self.trim_cache();
-            let mut out = vec![];
+            let name = deskhand_core::split_instance(app).0;
+            let mut found = vec![];
             for el in self.root_children() {
                 let pid = unsafe { el.CurrentProcessId() }.unwrap_or(0);
-                if process_name(pid).as_deref() != Some(app) {
+                if process_name(pid).as_deref() != Some(name) {
                     continue;
                 }
                 // Top-level windows only. A pane that happens to share the process (the
@@ -367,6 +383,11 @@ mod live {
                 if kind != WINDOW {
                     continue;
                 }
+                found.push((el, pid.max(0) as u32));
+            }
+            // `Name#pid` is one process's windows; a bare name that two processes go by is refused, not merged
+            let mut out = vec![];
+            for el in of_instance(app, found)? {
                 if let Some(key) = self.intern(&el) {
                     out.push(key);
                 }
@@ -409,6 +430,36 @@ mod live {
             }
             names.sort();
             Ok(names)
+        }
+
+        fn processes(&self) -> Result<Vec<(String, u32)>, ErrorCode> {
+            let mut procs: Vec<(String, u32)> = Vec::new();
+            for el in self.root_children() {
+                if control_id(&el) != WINDOW {
+                    continue;
+                }
+                let pid = unsafe { el.CurrentProcessId() }.unwrap_or(0);
+                if let Some(name) = process_name(pid) {
+                    let pid = pid as u32;
+                    if !procs.iter().any(|(_, p)| *p == pid) {
+                        procs.push((name, pid));
+                    }
+                }
+            }
+            procs.sort();
+            Ok(procs)
+        }
+
+        fn foreground_pid(&self) -> Option<u32> {
+            unsafe {
+                let hwnd = GetForegroundWindow();
+                if hwnd.0.is_null() {
+                    return None;
+                }
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                (pid != 0).then_some(pid)
+            }
         }
 
         fn name(&self, el: &El) -> Option<String> {
@@ -596,7 +647,7 @@ mod live {
             // the system-wide focus, when it is the app's (that is the foreground app's control)
             if let Ok(el) = unsafe { self.auto.GetFocusedElement() } {
                 let pid = unsafe { el.CurrentProcessId() }.unwrap_or(0);
-                if process_name(pid).as_deref() == Some(app) { return self.intern(&el); }
+                if is_instance(app, pid) { return self.intern(&el); }
             }
             // an app in the background keeps its own focus: the focus window of its window's UI thread
             for w in self.windows(app).ok()? {
@@ -607,7 +658,7 @@ mod live {
                 if unsafe { GetGUIThreadInfo(thread, &mut info) }.is_err() || info.hwndFocus.is_invalid() { continue; }
                 let Ok(el) = (unsafe { self.auto.ElementFromHandle(info.hwndFocus) }) else { continue };
                 let pid = unsafe { el.CurrentProcessId() }.unwrap_or(0);
-                if process_name(pid).as_deref() == Some(app) { return self.intern(&el); }
+                if is_instance(app, pid) { return self.intern(&el); }
             }
             None
         }
@@ -803,7 +854,7 @@ mod live {
         let mut child = unsafe { walker.GetFirstChildElement(&root) }.ok();
         while let Some(el) = child {
             let pid = unsafe { el.CurrentProcessId() }.unwrap_or(0);
-            if process_name(pid).as_deref() == Some(app) && control_id(&el) == WINDOW {
+            if is_instance(app, pid) && control_id(&el) == WINDOW {
                 out.push(el.clone());
             }
             child = unsafe { walker.GetNextSiblingElement(&el) }.ok();
@@ -1005,6 +1056,8 @@ mod live {
         fn windows(&self, app: &str) -> Result<Vec<El>, ErrorCode> { self.bus()?.windows(app) }
         fn cached_windows(&self, app: &str) -> Result<Vec<CachedTree>, ErrorCode> { self.bus()?.cached_windows(app) }
         fn app_names(&self) -> Result<Vec<String>, ErrorCode> { self.bus()?.app_names() }
+        fn processes(&self) -> Result<Vec<(String, u32)>, ErrorCode> { self.bus()?.processes() }
+        fn foreground_pid(&self) -> Option<u32> { self.bus().ok()?.foreground_pid() }
         fn name(&self, el: &El) -> Option<String> { self.bus().ok()?.name(el) }
         fn control_type(&self, el: &El) -> u32 { self.bus().map(|b| b.control_type(el)).unwrap_or(0) }
         fn is_offscreen(&self, el: &El) -> Option<bool> { self.bus().ok()?.is_offscreen(el) }

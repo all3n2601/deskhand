@@ -186,6 +186,10 @@ pub struct FakePlatform {
     pub quit_hosts: RefCell<Vec<Vec<u32>>>,
     /// What `app_infos` says about the app beyond its name.
     info: RefCell<Option<crate::AppInfo>>,
+    /// The pids of the running instances of this app (none: one app, no pid to address). With two or more a bare name is ambiguous.
+    instances: Vec<u32>,
+    /// Which instance is in front (`app_infos`' `frontmost`).
+    front_instance: Option<u32>,
     /// The size of the fake window in points: what a zoom rectangle must lie inside.
     window_pt: (f64, f64),
     /// Make every zoom fail with this code (a window that moved while it was photographed, say).
@@ -267,6 +271,8 @@ impl FakePlatform {
             quit_protected_host: std::cell::Cell::new(None),
             quit_hosts: RefCell::new(vec![]),
             info: RefCell::new(None),
+            instances: vec![],
+            front_instance: None,
             window_pt: (400.0, 300.0),
             zoom_requests: RefCell::new(vec![]),
             zoom_error: std::cell::Cell::new(None),
@@ -304,6 +310,11 @@ impl FakePlatform {
     pub fn with_quit_protected(self, why: &str) -> Self { *self.quit_protected.borrow_mut() = Some(why.to_string()); self }
     /// Quitting this app is refused for a session whose client says it is process `pid` (the app runs that process's host).
     pub fn with_quit_protected_host(self, pid: u32) -> Self { self.quit_protected_host.set(Some(pid)); self }
+    /// The app runs as these processes: `list_apps` lists each (an `instance` number when there are several), the
+    /// bare name is refused as ambiguous when there are two or more, and `Name#pid` reaches one.
+    pub fn with_instances(mut self, pids: &[u32]) -> Self { self.instances = pids.to_vec(); self }
+    /// Which of the instances is the one in front.
+    pub fn with_front_instance(mut self, pid: u32) -> Self { self.front_instance = Some(pid); self }
     /// What `list_apps` says about the app beyond its name.
     pub fn with_info(self, i: crate::AppInfo) -> Self { *self.info.borrow_mut() = Some(i); self }
     /// Make every zoom fail with this code.
@@ -442,7 +453,7 @@ impl Platform for FakePlatform {
                 Ok(CapResult::Done { summary: format!("copied {} characters", text.chars().count()), verified: true })
             }
             Capability::MenuList { app, path } => {
-                if *app != self.app { return Err(ErrorCode::NotFound); }
+                if !self.is_mine(app) { return Err(ErrorCode::NotFound); }
                 let (path, items) = menu::list(path, |h: Option<&Vec<usize>>| self.menu_level(h.map_or(&[][..], |v| v.as_slice()))).map_err(|e| e.code())?;
                 Ok(CapResult::Menu { path, items })
             }
@@ -450,11 +461,11 @@ impl Platform for FakePlatform {
             Capability::OpenResource { .. } | Capability::FilePickerState { .. } | Capability::FilePickerChoose { .. } | Capability::ListDisplays => Err(ErrorCode::Unsupported),
             Capability::Ocr { .. } => Err(ErrorCode::Unsupported), // wave4/ocr: the engine's pixel provider answers it, never the platform
             Capability::Windows { app } => { // wave3/windows
-                if *app != self.app { return Err(ErrorCode::NotFound); }
+                if !self.is_mine(app) { return Err(ErrorCode::NotFound); }
                 Ok(CapResult::Windows { windows: crate::WindowSystem::windows(self)? })
             }
             Capability::Zoom { app, x, y, w, h, .. } => { // zoom: the fake window is `window_pt`, photographed at 2 pixels a point
-                if *app != self.app { return Err(ErrorCode::NotFound); }
+                if !self.is_mine(app) { return Err(ErrorCode::NotFound); }
                 self.zoom_requests.borrow_mut().push((*x, *y, *w, *h));
                 if let Some(c) = self.zoom_error.get() { return Err(c); }
                 let crop = crate::zoom::ZoomRect::new(*x, *y, *w, *h).crop(self.window_pt.0, self.window_pt.1, (self.window_pt.0 * 2.0) as u32, (self.window_pt.1 * 2.0) as u32).map_err(|_| ErrorCode::InvalidInput)?;
@@ -462,7 +473,7 @@ impl Platform for FakePlatform {
                     png_b64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==".into() }))
             }
             Capability::Screenshot { app, .. } => {
-                if *app != self.app { return Err(ErrorCode::NotFound); }
+                if !self.is_mine(app) { return Err(ErrorCode::NotFound); }
                 // a 1x1 transparent PNG
                 Ok(CapResult::Image(Image { width_px: 1, height_px: 1, origin_x: 10.0, origin_y: 20.0, width_pt: 400.0, height_pt: 300.0, scale: 1.0, title: "fake".into(),
                     png_b64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==".into() }))
@@ -487,12 +498,12 @@ impl Platform for FakePlatform {
     fn launch_needs_allow(&self) -> bool { self.launch_needs_allow }
 
     fn own_name(&self, app: &str) -> Option<String> {
-        if app != self.app { return None; }
+        if !self.names_me(app) { return None; }
         self.own_name.clone().or_else(|| self.aliases(app).last().cloned())
     }
 
     fn aliases(&self, app: &str) -> Vec<String> {
-        if app != self.app { return vec![]; }
+        if !self.names_me(app) { return vec![]; }
         let mut v = self.aliases.clone();
         if self.launched.get() { v.extend(self.launch_alias.clone()); }
         v
@@ -500,7 +511,7 @@ impl Platform for FakePlatform {
 
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
         self.calls.inc();
-        if app != self.app || self.quit_done.get() { return Err(ErrorCode::NotFound); }
+        if !self.is_mine(app) || self.quit_done.get() { return Err(ErrorCode::NotFound); }
         if self.unavailable.borrow().is_some() { return Err(ErrorCode::Unavailable); }
         self.reads_done.set(self.reads_done.get() + 1);
         let due = self.read_drift.borrow().as_ref().is_some_and(|(n, _)| self.reads_done.get() >= *n);
@@ -528,10 +539,10 @@ impl Platform for FakePlatform {
         Ok(t)
     }
 
-    fn is_electron(&self, app: &str) -> bool { app == self.app && self.electron }
-    fn empty_tree_cause(&self, app: &str) -> Option<crate::EmptyTreeCause> { (app == self.app).then_some(self.empty_cause).flatten() }
+    fn is_electron(&self, app: &str) -> bool { self.names_me(app) && self.electron }
+    fn empty_tree_cause(&self, app: &str) -> Option<crate::EmptyTreeCause> { (self.names_me(app)).then_some(self.empty_cause).flatten() }
     fn unavailable_detail(&self, app: &str) -> Option<String> {
-        if app.is_empty() || app == self.app { self.unavailable.borrow().clone() } else { None }
+        if app.is_empty() || self.names_me(app) { self.unavailable.borrow().clone().or_else(|| crate::take_ambiguous(app)) } else { None }
     }
     fn platform_calls(&self) -> Option<u64> { Some(self.calls.count()) }
 
@@ -552,7 +563,7 @@ impl Platform for FakePlatform {
     }
 
     fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
-        if app != self.app { return Err(ErrorCode::NotFound); }
+        if !self.is_mine(app) { return Err(ErrorCode::NotFound); }
         if self.unavailable.borrow().is_some() { return Err(ErrorCode::Unavailable); }
         if self.no_events { return Err(ErrorCode::Unsupported); }
         let id = { let mut n = self.bus.next.lock().unwrap_or_else(|p| p.into_inner()); *n += 1; *n };
@@ -573,14 +584,23 @@ impl Platform for FakePlatform {
     fn app_infos(&self) -> Result<Vec<crate::AppInfo>, ErrorCode> {
         if self.unavailable.borrow().is_some() { return Err(ErrorCode::Unavailable); }
         if self.quit_done.get() { return Ok(vec![]); }
-        Ok(vec![self.info.borrow().clone().unwrap_or_else(|| crate::AppInfo::named(self.app.clone()))])
+        let base = self.info.borrow().clone().unwrap_or_else(|| crate::AppInfo::named(self.app.clone()));
+        if self.instances.is_empty() { return Ok(vec![base]); }
+        let several = self.instances.len() > 1;
+        let mut pids = self.instances.clone();
+        pids.sort_unstable();
+        Ok(pids.iter().enumerate().map(|(i, p)| {
+            let mut a = base.clone().with_pid(*p).with_frontmost(self.front_instance == Some(*p));
+            if several { a = a.with_instance(i as u32 + 1); }
+            a
+        }).collect())
     }
     fn quit(&self, app: &str, host_pids: &[u32]) -> Result<Outcome, ErrorCode> {
         self.quit_hosts.borrow_mut().push(host_pids.to_vec());
         self.act(app, &Action::Quit)
     }
     fn quit_refusal(&self, app: &str, host_pids: &[u32]) -> Option<String> {
-        if app != self.app { return None; }
+        if !self.names_me(app) { return None; }
         if self.quit_protected_host.get().is_some_and(|p| host_pids.contains(&p)) { return Some("that app is running this agent (the session's client is one of its processes)".into()); }
         self.quit_protected.borrow().clone()
     }
@@ -615,7 +635,7 @@ impl Platform for FakePlatform {
 
     // ---- r4.5 secrets ----
     fn type_secret(&self, app: &str, secret: &crate::Secret) -> Result<Outcome, ErrorCode> {
-        if app != self.app { return Err(ErrorCode::NotFound); }
+        if !self.is_mine(app) { return Err(ErrorCode::NotFound); }
         let role = self.focus_role.borrow().clone();
         let secure = role == "AXSecureTextField";
         if !crate::accepts_secret(&role, secure.then_some("AXSecureTextField")) {
@@ -644,8 +664,30 @@ impl Platform for FakePlatform {
 }
 
 impl FakePlatform {
+    /// Whether `app` names this fake: its name, or `Name#pid` for one of its running instances. Judged the same for a
+    /// bare name that is ambiguous (policy asks this, and an ambiguous name is still this app's).
+    fn names_me(&self, app: &str) -> bool {
+        if app == self.app { return true; }
+        match crate::split_instance(app) {
+            (name, Some(pid)) => name == self.app && self.instances.contains(&pid),
+            _ => false,
+        }
+    }
+    /// Whether a read or an action on `app` reaches this fake: as `names_me`, except that a bare name with several running
+    /// instances reaches none of them, and says so (`take_ambiguous`).
+    fn is_mine(&self, app: &str) -> bool {
+        if !self.names_me(app) { return false; }
+        if app == self.app && self.instances.len() > 1 {
+            let mut pids = self.instances.clone();
+            pids.sort_unstable();
+            crate::note_ambiguous(app, crate::ambiguous_detail(app, &pids));
+            return false;
+        }
+        true
+    }
+
     fn act_inner(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
-        if app != self.app || (self.quit_done.get() && !matches!(action, Action::Launch { .. })) { return Err(ErrorCode::NotFound); }
+        if !self.is_mine(app) || (self.quit_done.get() && !matches!(action, Action::Launch { .. })) { return Err(ErrorCode::NotFound); }
         if self.unavailable.borrow().is_some() { return Err(ErrorCode::Unavailable); }
         if self.enforce_front && self.foreground(app, action) == Foreground::NotInFront { return Err(ErrorCode::ForegroundRequired); }
         if self.covered && matches!(action, Action::Pointer(_)) { return Err(ErrorCode::ForegroundRequired); }

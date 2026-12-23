@@ -59,6 +59,12 @@ pub trait Uia: Send + Sync {
     }
     /// Process names (without `.exe`) that own a top-level window, for `doctor`.
     fn app_names(&self) -> Result<Vec<String>, ErrorCode>;
+    /// Every process that owns a top-level window, as `(name without .exe, pid)`, once per process. `windows(app)` also takes
+    /// `Name#pid` and then means that process's windows only, and refuses a bare name that two processes go by (see
+    /// `deskhand_core::select_instance`). Default: not known, and `list_apps` gives names only.
+    fn processes(&self) -> Result<Vec<(String, u32)>, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// The process id that owns the foreground window (`GetForegroundWindow`); `None` when it cannot be told.
+    fn foreground_pid(&self) -> Option<u32> { None }
     fn name(&self, el: &El) -> Option<String>;
     fn control_type(&self, el: &El) -> u32;
     /// `None` when the toolkit did not say (keep the element). `Some(true)` is off-screen.
@@ -518,6 +524,26 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
         self.front.read()
     }
 
+    /// The apps with a pid each (one entry per process, so an app running twice is two entries) and whether each is the one that
+    /// owns the foreground window: from the foreground window, with no UI Automation call. Where the process list is not known, names only.
+    fn app_infos(&self) -> Result<Vec<deskhand_core::AppInfo>, ErrorCode> {
+        let Ok(procs) = self.uia.processes() else {
+            return Ok(self.apps()?.into_iter().map(deskhand_core::AppInfo::named).collect());
+        };
+        let front = self.uia.foreground_window().map(|(name, _)| name);
+        let front_pid = self.uia.foreground_pid();
+        let procs = procs.into_iter().map(|(name, pid)| {
+            // the pid when it is known, else the name: a backend that gives no foreground pid still says which app, unless it has several
+            let frontmost = match (&front, front_pid) {
+                (None, _) => None,
+                (Some(f), Some(fp)) => Some(*f == name && fp == pid),
+                (Some(f), None) => Some(*f == name),
+            };
+            deskhand_core::Proc { name, pid: Some(pid), frontmost }
+        }).collect();
+        Ok(deskhand_core::from_processes(procs))
+    }
+
     // ---- R5.2: the focus watch. The rules are `deskhand_core::FocusWatch`'s; the thread is `FocusMonitor`'s.
     fn focus_begin(&self, app: &str, seq: u64, before: Option<&str>) { self.monitor().begin(app, seq, before); }
     fn focus_end(&self) { if let Some(m) = self.focus.get() { m.end(); } }
@@ -533,18 +559,26 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
     /// something that is not a chord) is `NotNeeded`: the dry run's own verdict says why.
     fn foreground(&self, app: &str, action: &Action) -> Foreground {
         match action {
-            Action::Key(spec) if deskhand_core::parse_chord(spec).is_some_and(|c| !deskhand_core::is_system_chord(&c)) => match self.uia.foreground() {
-                Some(f) if f == app => Foreground::InFront,
-                Some(_) => Foreground::NotInFront,
-                None => Foreground::Unknown,
-            },
+            Action::Key(spec) if deskhand_core::parse_chord(spec).is_some_and(|c| !deskhand_core::is_system_chord(&c)) => {
+                // `Name#pid` is in front only if that very process owns the foreground window
+                let (name, pid) = deskhand_core::split_instance(app);
+                match self.uia.foreground() {
+                    Some(f) if f == name => match (pid, self.uia.foreground_pid()) {
+                        (None, _) => Foreground::InFront,
+                        (Some(want), Some(have)) => if want == have { Foreground::InFront } else { Foreground::NotInFront },
+                        (Some(_), None) => Foreground::Unknown,
+                    },
+                    Some(_) => Foreground::NotInFront,
+                    None => Foreground::Unknown,
+                }
+            }
             _ => Foreground::NotNeeded,
         }
     }
 
     /// `notepad.exe` and `notepad` are one program: a deny written either way has to stop both.
     fn aliases(&self, app: &str) -> Vec<String> {
-        exe_alias(app).into_iter().collect()
+        exe_alias(deskhand_core::split_instance(app).0).into_iter().collect()
     }
 
     fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
@@ -576,7 +610,7 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
     fn cache_stats(&self) -> deskhand_core::CacheStats { self.cache_counters.stats() }
     fn platform_calls(&self) -> Option<u64> { Some(self.calls.count()) }
 
-    fn unavailable_detail(&self, app: &str) -> Option<String> { self.uia.unavailable_detail(app) }
+    fn unavailable_detail(&self, app: &str) -> Option<String> { self.uia.unavailable_detail(app).or_else(|| deskhand_core::take_ambiguous(app)) }
 
     fn empty_tree_cause(&self, app: &str) -> Option<deskhand_core::EmptyTreeCause> {
         if let Some(c) = self.uia.empty_tree_cause(app) {
@@ -737,6 +771,10 @@ pub mod mock {
         pub refuse_set_foreground: std::sync::atomic::AtomicBool,
         /// `set_foreground` says yes and changes nothing.
         pub ignore_set_foreground: std::sync::atomic::AtomicBool,
+        /// Processes that own a top-level window, `(name, pid)` (empty: `processes` is not known).
+        pub procs: Vec<(String, u32)>,
+        /// The pid that owns the foreground window.
+        pub fg_pid: Mutex<Option<u32>>,
         /// Handles of windows that have been closed.
         pub gone: Mutex<Vec<u64>>,
         /// `activate_window` does nothing, like a foreground lock.
@@ -788,11 +826,21 @@ pub mod mock {
                 refuse_set_foreground: Default::default(),
                 ignore_set_foreground: Default::default(),
                 gone: Default::default(),
+                procs: vec![],
+                fg_pid: Mutex::new(None),
                 refuse_activate: false,
                 activated: Default::default(),
                 slept: Mutex::new(Duration::ZERO),
                 on_idle: Mutex::new(None),
             }
+        }
+        /// What the real bus does with `Name#pid`: the name, if that process exists, and a refusal of a bare name that fits two processes.
+        fn instance_of<'a>(&self, app: &'a str) -> Result<&'a str, ErrorCode> {
+            let name = deskhand_core::split_instance(app).0;
+            if self.procs.is_empty() { return Ok(app); }
+            let pids: Vec<u32> = self.procs.iter().filter(|(n, _)| n == name).map(|(_, p)| *p).collect();
+            deskhand_core::select_instance(app, &pids)?;
+            Ok(name)
         }
         fn app_of(&self, window: usize) -> Option<String> {
             let started = self.started.lock().unwrap();
@@ -838,6 +886,7 @@ pub mod mock {
         fn windows(&self, app: &str) -> Result<Vec<El>, ErrorCode> {
             self.count();
             self.window_lists.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let app = self.instance_of(app)?; // as the real bus does: the name, once the process asked for is known to be there
             let mut w: Vec<El> = self.apps.iter().find(|(n, _)| n == app).map(|(_, w)| w.iter().copied().map(el).collect()).unwrap_or_default();
             w.extend(self.started.lock().unwrap().iter().filter(|(n, _)| n == app).map(|(_, i)| el(*i)));
             w.iter().for_each(|e| self.see(e));
@@ -848,6 +897,7 @@ pub mod mock {
             if self.fail_cache {
                 return Err(ErrorCode::Unsupported);
             }
+            let app = self.instance_of(app)?;
             let mut win_ids: Vec<usize> = self.apps.iter().find(|(n, _)| n == app).map(|(_, w)| w.clone()).unwrap_or_default();
             win_ids.extend(self.started.lock().unwrap().iter().filter(|(n, _)| n == app).map(|(_, i)| *i));
             if win_ids.is_empty() {
@@ -906,6 +956,10 @@ pub mod mock {
             }
             Ok(out)
         }
+        fn processes(&self) -> Result<Vec<(String, u32)>, ErrorCode> {
+            if self.procs.is_empty() { Err(ErrorCode::Unsupported) } else { Ok(self.procs.clone()) }
+        }
+        fn foreground_pid(&self) -> Option<u32> { *self.fg_pid.lock().unwrap() }
         fn app_names(&self) -> Result<Vec<String>, ErrorCode> {
             self.count();
             Ok(self.apps.iter().map(|(n, _)| n.clone()).collect())
@@ -1235,6 +1289,63 @@ mod tests {
         assert_eq!(p.capability(&deskhand_core::Capability::Zoom { app: name.clone(), x: 0.0, y: 0.0, w: 50.0, h: 50.0, max_side: None }).unwrap_err(), ErrorCode::Unsupported);
         assert_eq!(p.app_infos().unwrap(), p.apps().unwrap().into_iter().map(deskhand_core::AppInfo::named).collect::<Vec<_>>(), "names only, as before");
         assert_eq!(p.quit_refusal(&name, &[1]), None);
+    }
+
+
+    // ---- R3.5: frontmost and several processes of one app
+    fn two_notepads() -> UiaPlatform<Mock> {
+        let mut m = app();
+        m.procs = vec![("Notepad".into(), 4100), ("Notepad".into(), 2200), ("Other".into(), 900)];
+        UiaPlatform::new(m)
+    }
+
+    #[test]
+    fn each_process_of_an_app_is_an_entry_and_the_one_that_owns_the_foreground_window_is_flagged() {
+        let p = two_notepads();
+        *p.uia.foreground.lock().unwrap() = Some("Notepad".into());
+        *p.uia.fg_pid.lock().unwrap() = Some(4100);
+        let lines: Vec<String> = p.app_infos().unwrap().iter().map(deskhand_core::AppInfo::line).collect();
+        assert_eq!(lines, ["Notepad#2200  (pid 2200, instance 1)", "Notepad#4100  (pid 4100, instance 2, frontmost)", "Other  (pid 900)"]);
+        // nothing is in front (a locked screen): not "no", nothing said
+        *p.uia.foreground.lock().unwrap() = None;
+        assert!(p.app_infos().unwrap().iter().all(|i| i.frontmost.is_none()));
+        // the foreground pid cannot be read: the name decides, and it says so only about what it knows
+        *p.uia.foreground.lock().unwrap() = Some("Other".into());
+        *p.uia.fg_pid.lock().unwrap() = None;
+        let infos = p.app_infos().unwrap();
+        assert_eq!(infos.iter().find(|i| i.name == "Other").unwrap().frontmost, Some(true));
+        // a backend that does not list processes gives the names, as before
+        assert_eq!(platform().app_infos().unwrap(), platform().apps().unwrap().into_iter().map(deskhand_core::AppInfo::named).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_name_two_processes_go_by_is_refused_with_their_pids_and_name_hash_pid_reaches_one() {
+        let p = two_notepads();
+        assert_eq!(p.tree("Notepad").unwrap_err(), ErrorCode::NotFound);
+        let why = p.unavailable_detail("Notepad").expect("why");
+        assert!(why.contains("ambiguous_app") && why.contains("2200") && why.contains("4100"), "{why}");
+        assert!(p.act("Notepad", &Action::Click(ElementId("0.0".into()))).is_err());
+        assert!(p.tree("Notepad#4100").is_ok());
+        assert!(p.tree("Notepad#2200").is_ok());
+        assert_eq!(p.tree("Notepad#900").unwrap_err(), ErrorCode::NotFound, "another app's pid reaches nothing");
+        assert!(p.tree("Other").is_ok(), "an app with one process is as before");
+    }
+
+    #[test]
+    fn a_key_chord_needs_that_very_process_in_front() {
+        let p = two_notepads();
+        let key = Action::Key("ctrl+a".into());
+        *p.uia.foreground.lock().unwrap() = Some("Notepad".into());
+        *p.uia.fg_pid.lock().unwrap() = Some(4100);
+        assert_eq!(p.foreground("Notepad#4100", &key), Foreground::InFront);
+        assert_eq!(p.foreground("Notepad#2200", &key), Foreground::NotInFront, "the other Notepad is not the one in front");
+        *p.uia.fg_pid.lock().unwrap() = None;
+        assert_eq!(p.foreground("Notepad#2200", &key), Foreground::Unknown, "the process cannot be told: not guessed");
+    }
+
+    #[test]
+    fn a_deny_written_with_exe_covers_an_instance_of_it() {
+        assert_eq!(platform().aliases("Notepad.exe#12"), ["Notepad"]);
     }
 
     #[test]

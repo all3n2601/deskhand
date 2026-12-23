@@ -1098,7 +1098,9 @@ impl<P: Platform> Engine<P> {
     /// Whether `policy` lets this app through, judged on every name the app goes by.
     pub fn permits(&self, policy: &Policy, app: &str) -> bool {
         let aliases = self.platform.aliases(app);
-        let deny: Vec<&str> = std::iter::once(app).chain(aliases.iter().map(String::as_str)).collect();
+        // `Name#pid` is one instance of `Name`: a deny of the app reaches it, whether or not that process is there to be looked up
+        let base = crate::split_instance(app).0;
+        let deny: Vec<&str> = std::iter::once(app).chain((base != app).then_some(base)).chain(aliases.iter().map(String::as_str)).collect();
         // an allow reaches the name asked for and the app's own bundle name, not an outer app's or a helper's
         let own = self.platform.own_name(app);
         let allow: Vec<&str> = std::iter::once(app).chain(own.as_deref()).collect();
@@ -2181,7 +2183,10 @@ impl<P: Platform> Engine<P> {
     fn keeps_served(&self) -> bool { self.self_heal || self.risky != RiskyMode::Allow || self.guards.tracks() || self.policy.has_ask() }
 
     fn names_of(&self, app: &str) -> AppNames {
-        AppNames { asked: app.to_string(), aliases: self.platform.aliases(app), own: self.platform.own_name(app) }
+        let mut aliases = self.platform.aliases(app);
+        let base = crate::split_instance(app).0;
+        if base != app { aliases.push(base.to_string()); } // an instance of `Name` is `Name` to the taint guard too
+        AppNames { asked: app.to_string(), aliases, own: self.platform.own_name(app) }
     }
 
     /// What names `app`'s lane (F5: one app takes one action at a time): the app's own name where the backend knows it, else the name
@@ -2495,7 +2500,8 @@ impl<P: Platform> Engine<P> {
     fn ask_policy_why(&self, app: &str, kind: &str) -> Option<String> {
         if !self.judges().iter().any(|(_, p)| p.has_ask()) { return None; } // no rules, no cost: not even the app's aliases are looked up
         let aliases = self.platform.aliases(app);
-        let names: Vec<&str> = std::iter::once(app).chain(aliases.iter().map(String::as_str)).collect();
+        let base = crate::split_instance(app).0;
+        let names: Vec<&str> = std::iter::once(app).chain((base != app).then_some(base)).chain(aliases.iter().map(String::as_str)).collect();
         for (who, p) in self.judges() {
             if let Some(entry) = p.asks_app(&names) { return Some(format!("{who} asks about {}", shown(entry))); }
             if p.asks_kind(kind) { return Some(format!("{who} asks about {kind}")); }
@@ -3087,9 +3093,11 @@ impl<P: Platform> Engine<P> {
             }
         };
         let policy = self.policy.clone();
-        infos.retain(|i| self.permits(&policy, &i.name));
-        infos.sort_by(|a, b| a.name.cmp(&b.name));
-        infos.dedup_by(|a, b| a.name == b.name);
+        // judged by the name that reaches each instance, as a call would be (so a deny of one instance, or an alias the
+        // process is known by, holds in the listing as it does in a call)
+        infos.retain(|i| self.permits(&policy, &i.selector()));
+        infos.sort_by(|a, b| a.name.cmp(&b.name).then(a.pid.cmp(&b.pid)));
+        infos.dedup_by(|a, b| a.name == b.name && a.pid == b.pid);
         Ok(infos)
     }
 }

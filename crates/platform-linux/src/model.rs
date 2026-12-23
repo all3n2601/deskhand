@@ -166,16 +166,16 @@ pub struct AtspiPlatform<B: A11y> {
     calls: Arc<deskhand_core::CallCounter>,
 }
 
+/// The application whose window the toolkit calls active (the first one that has one).
+pub(crate) fn active_app_el<A: A11y + ?Sized>(a11y: &A) -> Option<El> {
+    a11y.applications().ok()?.into_iter().find(|app| a11y.children(app).unwrap_or_default().iter().any(|w| has_state(&a11y.states(w), STATE_ACTIVE)))
+}
+
 /// The app whose window the toolkit calls active, by the accessibility tree: several D-Bus calls, so the focus watch asks
 /// it only when the X11 active window changes.
 pub(crate) fn active_app<A: A11y + ?Sized>(a11y: &A) -> Option<String> {
-    for app in a11y.applications().ok()? {
-        let active = a11y.children(&app).unwrap_or_default().iter().any(|w| has_state(&a11y.states(w), STATE_ACTIVE));
-        if active {
-            return a11y.name(&app).filter(|n| !n.is_empty());
-        }
-    }
-    None
+    let app = active_app_el(a11y)?;
+    a11y.name(&app).filter(|n| !n.is_empty())
 }
 
 
@@ -194,12 +194,37 @@ impl<B: A11y> AtspiPlatform<B> {
         Self { front: Arc::new(crate::focus::LinuxFront::new(Arc::clone(&a11y), active_app::<B>)), a11y, cache_counters: deskhand_core::CacheCounters::new(), focus: std::sync::OnceLock::new(), calls: deskhand_core::CallCounter::new() }
     }
 
+    /// The application an `app` argument means: the one called exactly that, or, as `Name#pid`, the one of that name whose
+    /// process is `pid`. A name that two applications go by (two processes) is refused rather than resolved to the first, and
+    /// says so (`take_ambiguous`): nothing is read or done.
     fn find_app_root(&self, app: &str, count: bool) -> Result<El, ErrorCode> {
         if count { self.calls.inc(); }
-        self.a11y.applications()?.into_iter().find(|el| {
+        let (name, sel) = deskhand_core::split_instance(app);
+        let mut named: Vec<(El, Option<u32>)> = vec![];
+        for el in self.a11y.applications()? {
             if count { self.calls.inc(); }
-            self.a11y.name(el).as_deref() == Some(app)
-        }).ok_or(ErrorCode::NotFound)
+            if self.a11y.name(&el).as_deref() == Some(name) {
+                let pid = self.a11y.app_pid(&el);
+                named.push((el, pid));
+            }
+        }
+        if let Some(want) = sel {
+            return named.into_iter().find(|(_, p)| *p == Some(want)).map(|(el, _)| el).ok_or(ErrorCode::NotFound);
+        }
+        if named.len() > 1 {
+            // one process that registered twice is one app; two that cannot be told apart by pid are not
+            let known: Vec<u32> = named.iter().filter_map(|(_, p)| *p).collect();
+            let same_process = known.len() == named.len() && known.iter().all(|p| *p == known[0]);
+            if !same_process {
+                let mut distinct = known.clone();
+                distinct.sort_unstable();
+                distinct.dedup();
+                let why = if known.len() == named.len() && distinct.len() > 1 { deskhand_core::ambiguous_detail(name, &distinct) } else { deskhand_core::ambiguous_unaddressable_detail(name, named.len()) };
+                deskhand_core::note_ambiguous(app, why);
+                return Err(ErrorCode::NotFound);
+            }
+        }
+        named.into_iter().next().map(|(el, _)| el).ok_or(ErrorCode::NotFound)
     }
 
     /// The application named exactly `app`. Names are compared as plain strings, so the name the
@@ -633,11 +658,22 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
     fn foreground(&self, app: &str, action: &Action) -> Foreground {
         if self.a11y.session() != Session::X11 { return Foreground::NotNeeded; }
         match action {
-            Action::Key(spec) if deskhand_core::parse_chord(spec).is_some_and(|c| !deskhand_core::is_system_chord(&c)) => match self.frontmost() {
-                Some(f) if f == app => Foreground::InFront,
-                Some(_) => Foreground::NotInFront,
-                None => Foreground::Unknown,
-            },
+            Action::Key(spec) if deskhand_core::parse_chord(spec).is_some_and(|c| !deskhand_core::is_system_chord(&c)) => {
+                // `Name#pid` is in front only if the application with the active window is that process
+                let (name, pid) = deskhand_core::split_instance(app);
+                match self.frontmost() {
+                    Some(f) if f == name => match pid {
+                        None => Foreground::InFront,
+                        Some(want) => match active_app_el(&*self.a11y).and_then(|el| self.a11y.app_pid(&el)) {
+                            Some(have) if have == want => Foreground::InFront,
+                            Some(_) => Foreground::NotInFront,
+                            None => Foreground::Unknown,
+                        },
+                    },
+                    Some(_) => Foreground::NotInFront,
+                    None => Foreground::Unknown,
+                }
+            }
             _ => Foreground::NotNeeded,
         }
     }
@@ -651,6 +687,9 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
     /// the name of the process behind it (so an entry that started some other program is judged by what runs
     /// once it runs). What an entry's `Exec=` says is not used for this: it cannot be proved.
     fn aliases(&self, app: &str) -> Vec<String> {
+        let full = app;
+        // `Name#pid` goes by the names `Name` does (the instance is found through `full` below)
+        let app = deskhand_core::split_instance(app).0;
         let mut v: Vec<String> = match self.entry(app) {
             Some((_, info)) => entry_names(app, &info),
             None => desktop_alias(app).into_iter().collect(),
@@ -658,7 +697,9 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
         // the spelling with the suffix is the same entry (`notes` and `notes.desktop`)
         if desktop_id(app).is_some() && desktop_alias(app).is_none() { v.push(format!("{app}.desktop")); }
         let stem = desktop_alias(app).unwrap_or_else(|| app.to_string());
-        if let Some(p) = self.app_root(&stem).ok().and_then(|root| self.a11y.process_name(&root)) {
+        // the process behind the application: that of the instance asked for, or of the name's only one
+        let looked = if full != app { full.to_string() } else { stem };
+        if let Some(p) = self.app_root(&looked).ok().and_then(|root| self.a11y.process_name(&root)) {
             if p != app && !v.contains(&p) { v.push(p); }
         }
         v
@@ -667,6 +708,7 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
     /// The identity an allow-list compares an app with: the desktop id it was asked for, in its other spelling
     /// (`gedit` and `gedit.desktop`). Never `Name=` (an entry names itself) and never what it runs.
     fn own_name(&self, app: &str) -> Option<String> {
+        let app = deskhand_core::split_instance(app).0;
         desktop_id(app)?;
         Some(desktop_alias(app).unwrap_or_else(|| format!("{app}.desktop")))
     }
@@ -679,6 +721,20 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
         names.sort();
         names.dedup();
         Ok(names)
+    }
+
+    /// The apps with a pid each (one entry per application, so a program running twice is two entries) and whether each is the
+    /// one with the active window. Nothing is said about the front when no window is active (no window manager, or nothing
+    /// focused): that is not the same as "not in front".
+    fn app_infos(&self) -> Result<Vec<deskhand_core::AppInfo>, ErrorCode> {
+        let apps = self.a11y.applications()?;
+        let active: Vec<bool> = apps.iter().map(|app| self.a11y.children(app).unwrap_or_default().iter().any(|w| has_state(&self.a11y.states(w), STATE_ACTIVE))).collect();
+        let tell = active.iter().any(|a| *a);
+        let procs = apps.iter().zip(&active).filter_map(|(el, active)| {
+            let name = self.a11y.name(el).filter(|n| !n.is_empty())?;
+            Some(deskhand_core::Proc { name, pid: self.a11y.app_pid(el), frontmost: tell.then_some(*active) })
+        }).collect();
+        Ok(deskhand_core::from_processes(procs))
     }
 
     fn user_idle_secs(&self) -> Option<f64> { self.a11y.idle_secs() }
@@ -740,7 +796,7 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
         d
     }
 
-    fn unavailable_detail(&self, app: &str) -> Option<String> { self.a11y.unavailable_detail(app) }
+    fn unavailable_detail(&self, app: &str) -> Option<String> { self.a11y.unavailable_detail(app).or_else(|| deskhand_core::take_ambiguous(app)) }
 
     fn empty_tree_cause(&self, app: &str) -> Option<deskhand_core::EmptyTreeCause> {
         if let Some(c) = self.a11y.empty_tree_cause(app) {
@@ -1285,6 +1341,85 @@ mod tests {
         assert_eq!(p.capability(&deskhand_core::Capability::Zoom { app: name.clone(), x: 0.0, y: 0.0, w: 50.0, h: 50.0, max_side: None }).unwrap_err(), ErrorCode::Unsupported);
         assert_eq!(p.app_infos().unwrap(), p.apps().unwrap().into_iter().map(deskhand_core::AppInfo::named).collect::<Vec<_>>(), "names only, as before");
         assert_eq!(p.quit_refusal(&name, &[1]), None);
+    }
+
+
+    // ---- R3.5: frontmost and several processes of one program
+    /// Two Gedits (processes 100 and 200, each with a window) and an Other (300).
+    fn two_gedits() -> AtspiPlatform<Mock> { two_gedits_with(|_| {}) }
+    fn two_gedits_with(set_up: impl FnOnce(&mut Mock)) -> AtspiPlatform<Mock> {
+        let items = vec![
+            Item { name: "Gedit".into(), role: "application".into(), children: vec![1], pid: Some(100), ..Default::default() },
+            item("Doc A", "frame", &[]),
+            Item { name: "Gedit".into(), role: "application".into(), children: vec![3], pid: Some(200), ..Default::default() },
+            item("Doc B", "frame", &[]),
+            Item { name: "Other".into(), role: "application".into(), pid: Some(300), ..Default::default() },
+        ];
+        let mut m = Mock::new(items, vec![0, 2, 4]);
+        set_up(&mut m);
+        AtspiPlatform::new(m)
+    }
+
+    #[test]
+    fn each_application_of_a_program_is_an_entry_and_the_one_with_the_active_window_is_flagged() {
+        let p = two_gedits();
+        // nothing is active (no window manager): nothing is said about the front
+        let lines: Vec<String> = p.app_infos().unwrap().iter().map(deskhand_core::AppInfo::line).collect();
+        assert_eq!(lines, ["Gedit#100  (pid 100, instance 1)", "Gedit#200  (pid 200, instance 2)", "Other  (pid 300)"]);
+        assert!(p.app_infos().unwrap().iter().all(|i| i.frontmost.is_none()));
+        // the second Gedit's window becomes the active one
+        p.a11y.items.lock().unwrap()[3].states = bits(&[STATE_SHOWING, STATE_ACTIVE]);
+        let infos = p.app_infos().unwrap();
+        assert_eq!(infos.iter().map(|i| (i.pid, i.frontmost)).collect::<Vec<_>>(), [(Some(100), Some(false)), (Some(200), Some(true)), (Some(300), Some(false))]);
+        assert_eq!(infos[1].line(), "Gedit#200  (pid 200, instance 2, frontmost)");
+        // the plain list is the names, once each
+        assert_eq!(p.apps().unwrap(), ["Gedit", "Other"]);
+    }
+
+    #[test]
+    fn a_name_two_applications_go_by_is_refused_with_their_pids_and_name_hash_pid_reaches_one() {
+        let p = two_gedits();
+        assert_eq!(p.tree("Gedit").unwrap_err(), ErrorCode::NotFound);
+        let why = p.unavailable_detail("Gedit").expect("why");
+        assert!(why.contains("ambiguous_app") && why.contains("100") && why.contains("200") && why.contains("Gedit#100"), "{why}");
+        assert_eq!(p.act("Gedit", &Action::Click(ElementId("0.0".into()))).unwrap_err(), ErrorCode::NotFound);
+        assert_eq!(p.tree("Gedit#200").unwrap().children[0].title, "Doc B");
+        assert_eq!(p.tree("Gedit#100").unwrap().children[0].title, "Doc A");
+        // a pid that is not a Gedit's reaches nothing, whatever else has it
+        assert_eq!(p.tree("Gedit#300").unwrap_err(), ErrorCode::NotFound);
+        assert_eq!(p.tree("Gedit#999").unwrap_err(), ErrorCode::NotFound);
+        assert!(p.tree("Other").is_ok());
+        assert!(p.tree("Other#300").is_ok());
+    }
+
+    #[test]
+    fn two_applications_whose_pids_are_unknown_cannot_be_told_apart_and_say_so() {
+        let p = two_gedits_with(|m| for i in [0usize, 2] { m.items.lock().unwrap()[i].pid = None; });
+        assert_eq!(p.tree("Gedit").unwrap_err(), ErrorCode::NotFound);
+        let why = p.unavailable_detail("Gedit").expect("why");
+        assert!(why.contains("ambiguous_app") && !why.contains('#'), "no selector is offered when there is no pid to select by: {why}");
+        // two registrations of one process are one app, as before
+        let q = two_gedits();
+        q.a11y.items.lock().unwrap()[2].pid = Some(100);
+        assert!(q.tree("Gedit").is_ok());
+    }
+
+    #[test]
+    fn an_instance_is_in_front_only_if_it_is_the_one_with_the_active_window() {
+        let p = two_gedits_with(|m| m.session = Session::X11);
+        p.a11y.items.lock().unwrap()[3].states = bits(&[STATE_SHOWING, STATE_ACTIVE]);
+        let key = Action::Key("ctrl+a".into());
+        assert_eq!(p.foreground("Gedit#200", &key), Foreground::InFront);
+        assert_eq!(p.foreground("Gedit#100", &key), Foreground::NotInFront, "the other Gedit has no active window");
+        assert_eq!(p.foreground("Other#300", &key), Foreground::NotInFront);
+    }
+
+    #[test]
+    fn a_deny_written_for_a_program_covers_an_instance_of_it() {
+        let p = two_gedits();
+        // the aliases of `Gedit#200` are those of `Gedit` (the engine adds the plain name itself)
+        assert_eq!(p.aliases("Gedit#200"), p.aliases("Gedit"));
+        assert_eq!(p.own_name("Gedit#200"), p.own_name("Gedit"));
     }
 
     #[test]

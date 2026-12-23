@@ -80,7 +80,7 @@ mod zoom_quit_tests;
 
 pub use api::Api;
 pub use approvals::{ApprovalEvent, ApprovalNotice, ApprovalState, ApprovalView, Approvals, DEFAULT_TTL_MS as DEFAULT_APPROVAL_TTL_MS};
-pub use apps::AppInfo;
+pub use apps::{ambiguous_detail, ambiguous_unaddressable_detail, from_processes, note_ambiguous, select_instance, split_instance, take_ambiguous, AppInfo, Proc};
 pub use fake::FakeQuit;
 pub use zoom::ZoomRect;
 pub use clip::{clip_for_children, off_screen};

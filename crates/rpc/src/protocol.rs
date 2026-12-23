@@ -18,6 +18,11 @@ use std::sync::{Arc, Mutex};
 /// 0.12.0: tree nodes may carry `bounds` {x,y,w,h} in screen points (additive).
 /// 0.11.0: method `capability` (clipboard and window screenshots; additive).
 /// 0.10.0: `act` accepts `{"type":"launch","activate"}` and `{"type":"activate"}` (additive).
+/// 0.13.0: `app_infos` entries may carry `frontmost` (bool: this is the app in front; absent when the backend cannot tell) and
+/// `instance` (1-based, in pid order; set only on an app with several running instances). Wherever a call takes an `app`, `Name#pid`
+/// (a decimal pid after the last `#`) names one process of the app called `Name`; a bare name that matches more than one running
+/// instance is refused as `not_found` with `error.data.detail` starting `ambiguous_app:` and listing the pids (additive: an older
+/// daemon lists one entry per name and resolves a bare name to its lowest pid; an older client ignores the new fields).
 ///
 /// Approvals (R4.2) are additive on 0.12.0, with no version change: error codes `approval_required`,
 /// `approval_denied` and `approval_expired`; `error.data.approval` ({id, summary, expires_ms, expires_in_ms}) on
@@ -29,7 +34,7 @@ use std::sync::{Arc, Mutex};
 /// R5.5 is additive on 0.12.0, with no version change: the `metrics` answer gains `window_cache_hits`,
 /// `window_cache_misses`, `unlocked_reads` and `hung_app_refusals`, and `act` can answer `unavailable` (with
 /// `error.data.detail`) for an app that did not answer a quick probe. Nothing is renamed, removed or required.
-pub const PROTOCOL_VERSION: &str = "0.12.0";
+pub const PROTOCOL_VERSION: &str = "0.13.0";
 
 /// Largest accepted request line, in bytes.
 pub const MAX_LINE: usize = 1 << 20;
