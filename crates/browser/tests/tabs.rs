@@ -2753,6 +2753,25 @@ fn a_fill_into_the_widget_goes_to_that_frame_at_the_judged_address_and_what_it_h
     assert!(last.get("frame").is_none() && last["el"] == "0" && last["expect_url"] == "https://a.test/home", "{last}");
 }
 
+/// The frames' ids are numbered after the page's own nodes: when the page has grown since they were handed out, an id meant for
+/// one of the page's own new fields would be the id of a field of another site's frame, and the value would go there.
+#[test]
+fn a_fill_is_not_sent_into_a_frame_when_the_page_has_more_or_fewer_nodes_than_when_its_ids_were_handed_out() {
+    let s = with_widget("x-grown");
+    take_mine(&s);
+    s.p.tree("Chrome").unwrap();
+    let sets = |s: &Setup| s.br.cmds("set").len();
+    // the page now has three nodes at the top: "0.2" is its own third node, no longer the widget's
+    *s.br.snap_extra.lock().unwrap() = Some(json!({"xi": [0, 1], "children": [
+        {"id": "0", "role": "AXTextField", "title": "Name", "value": ""}, {"id": "1", "role": "AXButton", "title": "Go"}, {"id": "2", "role": "AXTextField", "title": "New", "value": ""}]}));
+    let n = sets(&s);
+    assert_eq!(act(&s.p, Action::SetValue(id("0.2.1"), "secret address".into())).unwrap_err(), ErrorCode::NotFound);
+    assert_eq!(sets(&s), n, "nothing was sent to the frame, or to the page");
+    // the routes are forgotten until the page is read again: the same id is then the page's own, never a frame's
+    let _ = act(&s.p, Action::SetValue(id("0.2.1"), "x".into()));
+    assert!(!s.br.cmds("set").iter().any(|c| c.get("frame").is_some() && c["value"] == "secret address"));
+}
+
 #[test]
 fn nothing_but_a_read_or_a_fill_is_ever_sent_into_a_frame_of_another_site() {
     let s = with_widget("x-refuse");

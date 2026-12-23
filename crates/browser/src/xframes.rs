@@ -122,6 +122,8 @@ pub fn kids_of(answer: &Value) -> Option<usize> { answer.get("kids").and_then(Va
 
 /// What an id says about where it is.
 pub struct Target {
+    /// How many nodes the page's own outline had when the frame was numbered (`route` knows it, `still_current` checks it).
+    pub kids: usize,
     pub frame: XFrame,
     /// The id inside the frame, as its own page agent numbered it.
     pub local: String,
@@ -135,9 +137,21 @@ pub fn route(conn: &Conn, tab: i64, el: &str) -> Result<Option<Target>, ErrorCod
     let Ok(first) = head.parse::<usize>() else { return Ok(None) };
     let Some(frame) = first.checked_sub(kids).and_then(|k| frames.get(k)) else { return Ok(None) };
     match rest {
-        Some(local) if !local.is_empty() => Ok(Some(Target { frame: frame.clone(), local: local.to_string() })),
+        Some(local) if !local.is_empty() => Ok(Some(Target { kids, frame: frame.clone(), local: local.to_string() })),
         _ => Err(ErrorCode::Unsupported),
     }
+}
+
+/// The ids of a frame of another site are numbered after the page's own nodes, so they hold only while the page has as many nodes
+/// at the top as when they were handed out. Before a value is written into one, the page is read again: if it has grown or shrunk,
+/// an id the caller means for one of the page's own fields could be the one of a frame's field now, and the value would go to
+/// another site. Then nothing is sent, the routes are forgotten and the ids are gone (`NotFound`: read the page again).
+pub fn still_current(conn: &Conn, tab: i64, expect_url: &str, kids: usize) -> Result<(), ErrorCode> {
+    let now = conn.call(json!({"cmd": "snapshot", "tab": tab, "expect_url": expect_url}))?;
+    let count = now.get("children").and_then(Value::as_array).map(Vec::len);
+    if count == Some(kids) { return Ok(()); }
+    conn.set_xroutes(tab, 0, Vec::new());
+    Err(ErrorCode::NotFound)
 }
 
 /// Refuse an action that is not a read or a fill when it is aimed inside a frame of another origin. Nothing is sent.

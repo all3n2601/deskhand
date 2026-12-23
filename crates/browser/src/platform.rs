@@ -441,6 +441,7 @@ fn set_value(conn: &Conn, session: &str, id: &str, text: &str) -> Result<Outcome
     // R6.2: a field of a frame of another site: the frame's address is judged again now, and the fill is read back there
     if let Some(t) = xframes::route(conn, tab.tab, &el)? {
         if !conn.sites().allows_url(&t.frame.url) { return Err(ErrorCode::PolicyBlocked); }
+        xframes::still_current(conn, tab.tab, &tab.url, t.kids)?; // the page has the nodes it had when this id was handed out
         let r = conn.call(json!({"cmd": "set", "tab": tab.tab, "frame": t.frame.frame, "el": t.local, "value": text, "expect_url": t.frame.url}))?;
         if r.get("secret").and_then(Value::as_bool) == Some(true) || r.get("verified").and_then(Value::as_bool) != Some(true) { return Err(ErrorCode::VerifyFailed); }
         let kind = str_of(&r, "kind");
