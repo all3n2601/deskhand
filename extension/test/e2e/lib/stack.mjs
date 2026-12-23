@@ -15,6 +15,7 @@ import net from "node:net";
 import { homedir, tmpdir, platform } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -83,7 +84,7 @@ export async function createStack(opts) {
   };
   delete env.DESKHAND_SOCKET; delete env.DESKHAND_AUDIT;
   const cleanups = [];
-  const S = { work, profile, sock, bridge, audit, home, chrome, deskhand, artifacts, env, extDir, hostDir, cleanups, log };
+  const S = { work, profile, sock, bridge, audit, audit_path: audit, home, chrome, deskhand, artifacts, env, extDir, hostDir, cleanups, log };
 
   const logFile = (name) => join(artifacts, name);
   writeFileSync(logFile("daemon.log"), ""); writeFileSync(logFile("browser.log"), ""); writeFileSync(logFile("mcp-transcript.jsonl"), "");
@@ -157,9 +158,9 @@ export async function createStack(opts) {
   let cid = 0; const cwait = new Map();
   cdpSocket.onmessage = (m) => { const d = JSON.parse(m.data); if (d.id && cwait.has(d.id)) { cwait.get(d.id)(d); cwait.delete(d.id); } };
   cleanups.push(() => { try { cdpSocket.close(); } catch {} });
-  const cdp = (method, params = {}, sessionId) => new Promise((res) => {
+  const cdp = (method, params = {}, sessionId, timeout = 15_000) => new Promise((res) => {
     const id = ++cid; cwait.set(id, res); cdpSocket.send(JSON.stringify({ id, method, params, sessionId }));
-    setTimeout(() => { if (cwait.delete(id)) res({ error: { message: `${method} timed out` } }); }, 30_000);
+    setTimeout(() => { if (cwait.delete(id)) res({ error: { message: `${method} timed out` } }); }, timeout);
   });
   S.cdp = cdp;
   const targets = async () => (await cdp("Target.getTargets")).result?.targetInfos ?? [];
@@ -189,7 +190,7 @@ export async function createStack(opts) {
       const t = (await targets()).filter((x) => x.type === "page" && x.url.startsWith(urlPrefix)).pop();
       if (!t) return null;
       const { result: { sessionId } } = await cdp("Target.attachToTarget", { targetId: t.targetId, flatten: true });
-      const shot = await cdp("Page.captureScreenshot", { format: "png" }, sessionId);
+      const shot = await cdp("Page.captureScreenshot", { format: "png" }, sessionId, 5_000); // a page behind a dialog does not answer
       await cdp("Target.detachFromTarget", { sessionId });
       if (!shot.result?.data) return null;
       const f = join(artifacts, `${name.replace(/[^a-z0-9._-]+/gi, "-")}.png`);
@@ -199,37 +200,46 @@ export async function createStack(opts) {
   };
   S.pages = async () => (await targets()).filter((x) => x.type === "page").map((x) => x.url);
 
-  // the extension's id, from its service worker
-  const ext = async () => (await targets()).find((t) => t.type === "service_worker" && t.url.startsWith("chrome-extension://") && t.url.endsWith("/background.js"));
-  for (let i = 0; i < 100 && !(await ext()); i++) await delay(200);
-  const sw = await ext();
-  if (!sw) throw new Error("the extension did not load (no service worker); browser said:\n" + browserErr.slice(-800));
-  S.extensionId = new URL(sw.url).host;
-  /** Set a key of the extension's own storage, from a page of the extension (its options page), as the person's click would. */
-  S.extStorage = async (obj) => {
+  // the extension's id: the browser derives it from the manifest's pinned key (the built-in component extensions of Chrome for Testing
+  // have service workers of their own, so the first one is not ours)
+  const manifest = JSON.parse(readFileSync(join(extDir, "manifest.json"), "utf8"));
+  const idFromKey = (key) => createHash("sha256").update(Buffer.from(key, "base64")).digest().subarray(0, 16).toString("hex").replace(/[0-9a-f]/g, (h) => String.fromCharCode("a".charCodeAt(0) + parseInt(h, 16)));
+  S.extensionId = idFromKey(manifest.key);
+  const ours = async () => (await targets()).find((t) => t.type === "service_worker" && t.url === `chrome-extension://${S.extensionId}/background.js`);
+  for (let i = 0; i < 100 && !(await ours()); i++) await delay(200);
+  if (!(await ours())) throw new Error(`the extension did not load (no service worker for ${S.extensionId}); browser said:\n` + browserErr.slice(-800));
+  /**
+   * The debugger switch, flipped the way the person does it: the extension's options page, its toggle button. Off until then. Returns
+   * what the page says afterwards ("on" or "off").
+   */
+  S.setDebugger = async (on) => {
     const { result: { targetId } } = await cdp("Target.createTarget", { url: `chrome-extension://${S.extensionId}/options.html` });
     const { result: { sessionId } } = await cdp("Target.attachToTarget", { targetId, flatten: true });
-    let v;
-    for (let i = 0; i < 20; i++) {
-      v = await cdp("Runtime.evaluate", { expression: `(async () => { await chrome.storage.local.set(${JSON.stringify(obj)}); return JSON.stringify(await chrome.storage.local.get(null)); })()`, returnByValue: true, awaitPromise: true }, sessionId);
-      if (!v.result?.exceptionDetails && v.result?.result?.value) break;
+    const ev = async (expression) => (await cdp("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, sessionId)).result?.result?.value;
+    let state = null;
+    for (let i = 0; i < 50; i++) {
+      state = await ev(`document.getElementById("state")?.textContent`);
+      if (state === (on ? "on" : "off")) break;
+      if (state === "on" || state === "off") await ev(`document.getElementById("toggle").click(); true`);
       await delay(200);
     }
     await cdp("Target.closeTarget", { targetId });
-    return v.result?.result?.value;
+    if (state !== (on ? "on" : "off")) throw new Error(`the options page says the switch is ${state}, wanted ${on ? "on" : "off"}`);
+    await delay(300);
+    return state;
   };
-  /** The debugger switch of the extension's options page (off until the person turns it on). */
-  S.setDebugger = async (on) => { await S.extStorage({ debugger: on }); await delay(400); };
 
   // ---- MCP over stdio, through the daemon ----
-  let mcp, mid = 0; const waiting = new Map();
+  let mcp, mid = 0, waiting = new Map();
   const transcript = (o) => appendFileSync(logFile("mcp-transcript.jsonl"), JSON.stringify(o) + "\n");
   S.startMcp = async () => {
+    const mine = new Map(); // this process's own calls: an older process that exits later must not take this one's with it
+    waiting = mine;
     mcp = spawn(deskhand, ["mcp", "--socket", sock], { stdio: ["pipe", "pipe", "pipe"], env });
     S.mcp = mcp;
     mcp.stderr.on("data", (c) => appendFileSync(logFile("daemon.log"), `[mcp stderr] ${c}`));
-    createInterface({ input: mcp.stdout }).on("line", (l) => { try { const m = JSON.parse(l); waiting.get(m.id)?.(m); } catch {} });
-    mcp.on("exit", () => { for (const [, f] of waiting) f({ error: { message: "the mcp process exited" } }); waiting.clear(); });
+    createInterface({ input: mcp.stdout }).on("line", (l) => { try { const m = JSON.parse(l); mine.get(m.id)?.(m); } catch {} });
+    mcp.on("exit", () => { for (const [, f] of mine) f({ error: { message: "the mcp process exited" } }); mine.clear(); });
     const init = await S.rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "deskhand-e2e", version: "0" } });
     if (init.error) throw new Error("mcp initialize failed: " + JSON.stringify(init.error));
     mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
@@ -237,9 +247,9 @@ export async function createStack(opts) {
   S.stopMcp = () => { try { mcp?.kill("SIGKILL"); } catch {} };
   cleanups.push(() => S.stopMcp());
   S.rpc = (method, params = {}, timeout = 60_000) => new Promise((res) => {
-    const id = ++mid; waiting.set(id, res);
-    try { mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n"); } catch (e) { waiting.delete(id); return res({ error: { message: String(e) } }); }
-    setTimeout(() => { if (waiting.delete(id)) res({ error: { message: `${method} timed out` } }); }, timeout);
+    const id = ++mid, mine = waiting; mine.set(id, res);
+    try { mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n"); } catch (e) { mine.delete(id); return res({ error: { message: String(e) } }); }
+    setTimeout(() => { if (mine.delete(id)) res({ error: { message: `${method} timed out` } }); }, timeout);
   });
   S.calls = 0;
   /** Call a tool (app defaults to "Chrome"). Returns { text, error, ms, raw }. */

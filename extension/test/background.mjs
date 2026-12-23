@@ -401,6 +401,18 @@ async function ask(b, msg) {
   b.emit("Page.javascriptDialogOpening", { type: "alert", message: "hi" });
   check("a page command that is waiting when a dialog opens is answered conflict", (await waiting).err === "conflict");
   await ask(b, { cmd: "dialog", tab: t, dialog: "d3", accept: true });
+  // a click whose handler opens a dialog (alert, confirm, prompt) happened: it is answered ok with `dialog: true`, not refused (found by
+  // extension/test/e2e: press on such a button said `conflict`, a text about menu items, with the click already done)
+  b.pageAnswer = () => new Promise(() => {});
+  const clicking = ask(b, { cmd: "click", tab: t, el: "1.2", expect_url: "https://d.test/" });
+  await sleep(20);
+  b.emit("Page.javascriptDialogOpening", { type: "alert", message: "saved" });
+  r = await clicking;
+  check("a click whose handler opens a dialog is answered ok with dialog true, not conflict", r.ok?.dialog === true && !r.err, JSON.stringify(r));
+  b.pageAnswer = async () => { throw new Error("a page command ran behind an open dialog"); };
+  r = await ask(b, { cmd: "click", tab: t, el: "1.2", expect_url: "https://d.test/" });
+  check("a click while a dialog is already open is refused conflict and never sent to the page", r.err === "conflict" && !r.ok, JSON.stringify(r));
+  await ask(b, { cmd: "dialog", tab: t, dialog: (await ask(b, { cmd: "page_state", tab: t })).ok.dialog.id, accept: true });
 
   // trusted keys
   const sentKeys = () => b.dbgLog.filter((l) => l[0] === "Input.dispatchKeyEvent");

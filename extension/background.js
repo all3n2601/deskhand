@@ -492,13 +492,15 @@ function detach(tabId) {
   Promise.resolve(api.debugger.detach({ tabId })).catch(() => {});
 }
 
-// A page command that would hang behind an open dialog answers "conflict" instead (the daemon says a dialog is open).
+// A page command that would hang behind an open dialog answers "conflict" instead (the daemon says a dialog is open). A dialog that
+// opens while the command is on its way is marked `opened`: the command was sent, and the dialog came after it (a click whose
+// handler calls alert() is that: the click happened, it is not a refusal).
 async function unlessDialog(tabId, work) {
   const st = dbg.get(tabId);
   if (!st) return work();
   if (st.dialog) return { err: "conflict" };
   let wake;
-  const opened = new Promise((res) => { wake = () => res({ err: "conflict" }); st.waiters.add(wake); });
+  const opened = new Promise((res) => { wake = () => res({ err: "conflict", opened: true }); st.waiters.add(wake); });
   try { return await Promise.race([work(), opened]); } finally { st.waiters.delete(wake); }
 }
 
@@ -1207,6 +1209,8 @@ async function onCommand(msg, from = port) {
     }
     if (["snapshot", "text", "form", "frames", "at", "wait_selector", "click", "append", "set", "hover", "key", "key_probe", "type", "focus", "scroll"].includes(cmd)) {
       const r = await unlessDialog(msg.tab, () => inPage(msg.tab, msg));
+      // a click whose handler opened a dialog (alert, confirm, prompt) happened: the page is held behind the dialog, not the click refused
+      if (cmd === "click" && r.err === "conflict" && r.opened) return reply(id, { ok: { dialog: true } });
       return reply(id, r.err ? { err: r.err } : { ok: r.ok });
     }
     reply(id, { err: "unsupported" });

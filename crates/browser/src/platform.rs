@@ -64,6 +64,15 @@ impl BrowserPlatform {
     }
 }
 
+/// What a click answers: that it was sent, or that its handler opened a JavaScript dialog (alert, confirm, prompt), which holds the page
+/// until it is answered: every other call fails with `conflict` until then, so the agent is told where to look.
+fn click_outcome(id: &str, r: &Value) -> Outcome {
+    if r.get("dialog").and_then(Value::as_bool) == Some(true) {
+        return Outcome::new(format!("clicked {id}; the page opened a dialog: read it (browser_dialog) and answer it (browser_handle_dialog) before anything else, the page does not answer until then"), false);
+    }
+    Outcome::new(format!("clicked {id}; effect not read back"), false)
+}
+
 impl BrowserPlatform {
     fn act_inner(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         let conn = self.conn(app)?;
@@ -72,9 +81,9 @@ impl BrowserPlatform {
                 let (i, el) = split_id(id)?;
                 let tab = tab_for(&conn, &self.session(), i, Use::Write)?;
                 xframes::refuse_inside(&conn, tab.tab, &el)?; // R6.2: a frame of another site is read and filled, never clicked
-                conn.call(json!({"cmd": "click", "tab": tab.tab, "el": el, "expect_url": tab.url}))?;
-                // a click's effect (navigation, a dialog, a toggle) is not generically readable back
-                Ok(Outcome::new(format!("clicked {id}; effect not read back"), false))
+                let r = conn.call(json!({"cmd": "click", "tab": tab.tab, "el": el, "expect_url": tab.url}))?;
+                // a click's effect (navigation, a toggle) is not generically readable back; a dialog is: the page is held behind it
+                Ok(click_outcome(id, &r))
             }
             // wave2/browser: fill (replace, verified), a key press, focus and hover; the rest has no meaning in a page
             Action::SetValue(ElementId(id), text) => set_value(&conn, &self.session(), id, text),
@@ -1605,6 +1614,18 @@ mod tests {
             let o = real_outcome(4, 1, &r, "0115", "x");
             assert!(!o.verified && o.summary.contains("cannot be told"), "{o:?}");
         }
+    }
+
+    #[test]
+    fn a_click_whose_handler_opened_a_dialog_says_so_and_where_to_look() {
+        // regression (found by the end-to-end run, extension/test/e2e): a button that calls alert() answered `conflict` with a text about
+        // disabled menu items; the click had happened, and nothing said a dialog was holding the page
+        let o = click_outcome("1.2", &json!({"dialog": true}));
+        assert!(!o.verified && o.summary.contains("clicked 1.2") && o.summary.contains("browser_dialog") && o.summary.contains("browser_handle_dialog"), "{o:?}");
+        let o = click_outcome("1.2", &json!({}));
+        assert_eq!(o.summary, "clicked 1.2; effect not read back");
+        let o = click_outcome("1.2", &json!({"dialog": false}));
+        assert_eq!(o.summary, "clicked 1.2; effect not read back");
     }
 
     #[test]

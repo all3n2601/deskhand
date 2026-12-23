@@ -1006,3 +1006,14 @@ fn a_dry_run_waits_for_nothing_and_says_so() {
     assert!(!r.is_error && r.text.contains("wait_for_selector were not applied"), "{}", r.text);
     assert_eq!(waits(&seen), 0);
 }
+
+#[test]
+fn a_conflict_on_a_browser_tab_names_the_dialog_that_holds_the_page_and_the_tools_for_it() {
+    // regression (found by the end-to-end run, extension/test/e2e): `press` and `read_tree` behind an open alert answered a generic
+    // `conflict` text about disabled menu items and said nothing of the dialog or of browser_dialog and browser_handle_dialog
+    let (mut b, _) = backend_with(Some(ErrorCode::Conflict), false);
+    for (name, args) in [("press", json!({"app": "Chrome", "id": "0.1"})), ("set_value", json!({"app": "Chrome", "id": "0.1", "text": "x"}))] {
+        let r = tool(&mut b, name, args);
+        assert!(r.is_error && r.text.contains("conflict") && r.text.contains("JavaScript dialog") && r.text.contains("browser_dialog") && r.text.contains("browser_handle_dialog"), "{name}: {}", r.text);
+    }
+}
