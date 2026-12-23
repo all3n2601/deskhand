@@ -303,7 +303,8 @@ try {
                 Check "list fixture folds off-screen rows (Row 299 absent)" ($ltreeOut -notmatch 'Row 299')
                 Check "list fixture reports (+N hidden)" ($ltreeOut -match '\(\+\d+ hidden\)')
                 Check "list fixture reports visible-rows note" ($ltreeOut -match 'only visible rows were read')
-                Check "list fixture cached platform_calls <= 10" ($calls -ge 1 -and $calls -le 10)
+                # one call per window plus one per on-screen element that can have children: what is on screen, not the 300 rows
+                Check "list fixture cached platform_calls <= 120" ($calls -ge 1 -and $calls -le 120)
             }
         } finally {
             if ($lf -and -not $lf.HasExited) { Stop-Process -Id $lf.Id -Force -ErrorAction SilentlyContinue }
@@ -358,9 +359,10 @@ try {
             --passes $passes `
             --settle-s 1 `
             --min-cached-speedup 1.2 `
-            --max-calls-300 10 `
-            --max-calls-1000 10 `
-            --max-calls-5000 10 `
+            --max-call-growth-ratio 1.2 `
+            --max-calls-300 120 `
+            --max-calls-1000 120 `
+            --max-calls-5000 120 `
             --out "artifacts/cache-bench-winforms.json" `
             --md "artifacts/cache-bench-winforms.md"
         Check "cache timing benchmark exited cleanly" ($LASTEXITCODE -eq 0)

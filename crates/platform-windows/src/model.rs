@@ -50,6 +50,8 @@ pub struct CachedTree {
     pub children: Vec<CachedTree>,
     /// Total direct children (equals `children.len()` unless truncated at `MAX_DEPTH`).
     pub child_count: usize,
+    /// On a window: the `BuildUpdatedCache` calls its read took (`Metrics.platform_calls`). 0 counts as one.
+    pub cache_calls: u64,
 }
 
 /// The questions we ask UI Automation. A failure to answer about one element (it vanished,
@@ -459,7 +461,7 @@ impl<B: Uia> UiaPlatform<B> {
         if self.uia.use_cache() {
             self.calls.inc(); // FindAllBuildCache
             if let Ok(windows) = self.uia.cached_windows(app) {
-                self.calls.add(windows.len() as u64); // BuildUpdatedCache per window
+                self.calls.add(windows.iter().map(|w| w.cache_calls.max(1)).sum::<u64>()); // BuildUpdatedCache calls
                 if windows.is_empty() {
                     return Err(ErrorCode::NotFound);
                 }
@@ -1227,7 +1229,7 @@ pub mod mock {
                     can_value: it.can_value,
                     value: if it.password { None } else { it.value.clone() },
                     children,
-                    child_count: it.children.len(),
+                    child_count: it.children.len(), cache_calls: 0,
                 }))
             }
             for w_idx in win_ids {
@@ -2180,7 +2182,7 @@ mod tests {
                     is_multiline: false,
                     can_value: false,
                     value: None,
-                    child_count: 1,
+                    child_count: 1, cache_calls: 0,
                     children: vec![CachedTree {
                         el: "1".into(),
                         name: "Password".into(),
@@ -2192,7 +2194,7 @@ mod tests {
                         can_value: true,
                         value: Some("not-a-secret".into()),
                         children: vec![],
-                        child_count: 0,
+                        child_count: 0, cache_calls: 0,
                     }],
                 }])
             }
@@ -2214,6 +2216,50 @@ mod tests {
         let t = UiaPlatform::new(LeakyCache).tree("App").unwrap();
         assert_eq!(t.find("AXTextField", Some("Password")).unwrap().value, None);
         assert!(!format!("{t:?}").contains("not-a-secret"));
+    }
+
+    #[test]
+    fn platform_calls_count_every_build_updated_cache_a_cached_read_made() {
+        // the live bus walks a level at a time and says how many BuildUpdatedCache calls a window took
+        struct Counted(u64);
+        impl Uia for Counted {
+            fn windows(&self, _: &str) -> Result<Vec<El>, ErrorCode> { Ok(vec!["0".into()]) }
+            fn cached_windows(&self, _: &str) -> Result<Vec<CachedTree>, ErrorCode> {
+                Ok(vec![CachedTree {
+                    el: "0".into(),
+                    name: "Win".into(),
+                    control_type: WINDOW,
+                    is_offscreen: Some(false),
+                    bounds: None,
+                    is_password: false,
+                    is_multiline: false,
+                    can_value: false,
+                    value: None,
+                    children: vec![],
+                    child_count: 0,
+                    cache_calls: self.0,
+                }])
+            }
+            fn app_names(&self) -> Result<Vec<String>, ErrorCode> { Ok(vec!["App".into()]) }
+            fn name(&self, _: &El) -> Option<String> { None }
+            fn control_type(&self, _: &El) -> u32 { 0 }
+            fn is_offscreen(&self, _: &El) -> Option<bool> { None }
+            fn is_password(&self, _: &El) -> bool { false }
+            fn is_multiline(&self, _: &El) -> bool { false }
+            fn children(&self, _: &El) -> Result<Vec<El>, ErrorCode> { Ok(vec![]) }
+            fn value(&self, _: &El) -> Option<String> { None }
+            fn can_value(&self, _: &El) -> bool { false }
+            fn set_value(&self, _: &El, _: &str) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+            fn can_invoke(&self, _: &El) -> bool { false }
+            fn invoke(&self, _: &El) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+            fn foreground(&self) -> Option<String> { None }
+            fn diagnostics(&self) -> Vec<Check> { vec![] }
+        }
+        for (said, counted) in [(0, 2), (1, 2), (37, 38)] {
+            let p = UiaPlatform::new(Counted(said));
+            p.tree("App").unwrap();
+            assert_eq!(p.platform_calls(), Some(counted), "FindAllBuildCache + {said} BuildUpdatedCache (0 counts as one)");
+        }
     }
 
     // ---- F5: what the hub may call without its lock

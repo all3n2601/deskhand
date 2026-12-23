@@ -381,11 +381,18 @@ def evaluate_checks(args, results):
         if t1 is None or t2 is None:
             continue
         row_ratio = n2 / n1
-        limit = max(t1 * row_ratio * args.max_superlinear_factor, args.superlinear_floor_ms)
+        # The toolkit's own cost per element can grow with the list (GTK's does, uncached as much as cached), so the
+        # cached path may grow as fast as the rows or as the per-node path on the same app, whichever is more, and
+        # by at most the factor beyond that.
+        u1 = by_size[n1]["uncached"]["median_wall_ms"]
+        u2 = by_size[n2]["uncached"]["median_wall_ms"]
+        uncached_ratio = (u2 / u1) if (u1 and u2) else row_ratio
+        allowed = max(row_ratio, uncached_ratio)
+        limit = max(t1 * allowed * args.max_superlinear_factor, args.superlinear_floor_ms)
         add(
             f"cached wall scaling {n1}->{n2}",
             t2 <= limit,
-            f"t({n1})={t1}ms t({n2})={t2}ms ratio={t2 / max(t1, 0.1):.2f}x (rows {row_ratio:.2f}x, limit {limit:.1f}ms)",
+            f"t({n1})={t1}ms t({n2})={t2}ms ratio={t2 / max(t1, 0.1):.2f}x (rows {row_ratio:.2f}x, uncached {uncached_ratio:.2f}x, limit {limit:.1f}ms)",
         )
 
     # Guard 3: cached platform_calls must scale sub-linearly across sizes.

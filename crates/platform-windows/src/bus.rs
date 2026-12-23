@@ -29,7 +29,7 @@ mod live {
         IUIAutomationFocusChangedEventHandler, IUIAutomationFocusChangedEventHandler_Impl, IUIAutomationInvokePattern,
         IUIAutomationPropertyChangedEventHandler, IUIAutomationPropertyChangedEventHandler_Impl,
         IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Children,
-        TreeScope_Element, TreeScope_Subtree, UIA_BoundingRectanglePropertyId,
+        TreeScope, TreeScope_Element, TreeScope_Subtree, UIA_BoundingRectanglePropertyId,
         UIA_ControlTypePropertyId, UIA_EVENT_ID, UIA_IsOffscreenPropertyId,
         UIA_IsPasswordPropertyId, UIA_IsValuePatternAvailablePropertyId, UIA_NamePropertyId,
         UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_RuntimeIdPropertyId,
@@ -277,43 +277,32 @@ mod live {
             of_instance(app, out)
         }
 
-        fn subtree_cache_request(&self) -> Result<IUIAutomationCacheRequest, ErrorCode> {
+        /// A cache request for every property `read_cached_node` reads, over `scope` of the control view.
+        fn cache_request(&self, scope: TreeScope) -> Result<IUIAutomationCacheRequest, ErrorCode> {
             let req = unsafe { self.auto.CreateCacheRequest() }.map_err(unavailable)?;
             let cond = unsafe { self.auto.ControlViewCondition() }.map_err(unavailable)?;
             unsafe {
-                req.SetTreeScope(TreeScope_Subtree).map_err(unavailable)?;
+                req.SetTreeScope(scope).map_err(unavailable)?;
                 req.SetTreeFilter(&cond).map_err(unavailable)?;
-                // Only request the properties `read_cached_node` actually reads (no dead AutomationId,
-                // FrameworkId, ToggleToggleState, or pattern COM wrappers).
-                for prop in [
-                    UIA_RuntimeIdPropertyId,
-                    UIA_ControlTypePropertyId,
-                    UIA_NamePropertyId,
-                    UIA_BoundingRectanglePropertyId,
-                    UIA_IsPasswordPropertyId,
-                    UIA_IsOffscreenPropertyId,
-                    UIA_NativeWindowHandlePropertyId,
-                    UIA_IsValuePatternAvailablePropertyId,
-                    UIA_ValueValuePropertyId,
-                ] {
+                for prop in CACHED_PROPS {
                     req.AddProperty(prop).map_err(unavailable)?;
                 }
             }
             Ok(req)
         }
 
-        // NOT verified outside CI: reads only cached properties and `GetCachedChildren` populated
-        // by `BuildUpdatedCache`.
-        fn read_cached_node(&self, el: &IUIAutomationElement, depth: usize, seen: &mut usize) -> Result<Option<CachedTree>, ErrorCode> {
-            let trace = std::env::var_os("DESKHAND_CACHE_TRACE").is_some();
+        // NOT verified outside CI: reads only cached properties, and children from `GetCachedChildren` of a
+        // `BuildUpdatedCache` made for this element or one above it (see `Kids`).
+        fn read_cached_node(&self, el: &IUIAutomationElement, kids: Kids, depth: usize, walk: &mut CacheWalk) -> Result<Option<CachedTree>, ErrorCode> {
+            let trace = walk.trace;
             // Cap total cached elements so a hostile app cannot make us hold an unbounded tree, while
             // letting long lists (e.g. 5,000 rows where only the last 20 are on screen) reach the
             // visible-rows filter without earlier off-screen rows exhausting `MAX_NODES`.
-            if *seen >= crate::model::MAX_CACHE_ITEMS {
-                if trace { eprintln!("cache-trace[windows]: seen={seen} >= MAX_CACHE_ITEMS={}", crate::model::MAX_CACHE_ITEMS); }
+            if walk.seen >= crate::model::MAX_CACHE_ITEMS {
+                if trace { eprintln!("cache-trace[windows]: seen={} >= MAX_CACHE_ITEMS={}", walk.seen, crate::model::MAX_CACHE_ITEMS); }
                 return Err(ErrorCode::Unavailable);
             }
-            *seen += 1;
+            walk.seen += 1;
             let is_offscreen = match unsafe { el.CachedIsOffscreen() } {
                 Ok(v) => Some(v.as_bool()),
                 Err(_) => None,
@@ -365,7 +354,24 @@ mod live {
             let mut children = Vec::new();
             let mut child_count = 0usize;
             if is_offscreen != Some(true) {
-                match unsafe { el.GetCachedChildren() } {
+                // Nothing below an off-screen element is ever fetched: the cost of a cached read follows what is on
+                // screen, not the length of a list (a subtree request fetched every cell of every row, ~0.5 ms each
+                // on the CI WinForms list, and lost to the per-node walk from 1,000 rows).
+                let (holder, below) = match kids {
+                    Kids::InSubtree => (el.clone(), Kids::InSubtree),
+                    Kids::Cached => (el.clone(), Kids::Fetch),
+                    Kids::Fetch => {
+                        let small = small_subtree(control_type);
+                        walk.calls += 1;
+                        let req = if small { &walk.subtree } else { &walk.children };
+                        let h = unsafe { el.BuildUpdatedCache(req) }.map_err(|e| {
+                            if trace { eprintln!("cache-trace[windows]: BuildUpdatedCache failed depth={depth} ct={control_type}: {e}"); }
+                            unavailable(e)
+                        })?;
+                        (h, if small { Kids::InSubtree } else { Kids::Fetch })
+                    }
+                };
+                match unsafe { holder.GetCachedChildren() } {
                     Ok(kids) => {
                         let n = unsafe { kids.Length() }.map_err(|e| {
                             if trace { eprintln!("cache-trace[windows]: kids.Length failed depth={depth} ct={control_type}: {e}"); }
@@ -378,7 +384,7 @@ mod live {
                                     if trace { eprintln!("cache-trace[windows]: kids.GetElement({i}) failed depth={depth} ct={control_type}: {e}"); }
                                     unavailable(e)
                                 })?;
-                                if let Some(node) = self.read_cached_node(&child, depth + 1, seen)? {
+                                if let Some(node) = self.read_cached_node(&child, below, depth + 1, walk)? {
                                     children.push(node);
                                 }
                             }
@@ -390,7 +396,7 @@ mod live {
                     // away and paid for the per-node walk on top (the cached read measured ~2x slower in CI).
                     Err(e) if is_null_result(&e) => {}
                     Err(e) => {
-                        if trace { eprintln!("cache-trace[windows]: GetCachedChildren failed depth={depth} ct={control_type} seen={seen}: {e}"); }
+                        if trace { eprintln!("cache-trace[windows]: GetCachedChildren failed depth={depth} ct={control_type} seen={}: {e}", walk.seen); }
                         return Err(unavailable(e));
                     }
                 }
@@ -407,8 +413,64 @@ mod live {
                 value,
                 children,
                 child_count,
+                cache_calls: 0,
             }))
         }
+    }
+
+    /// Every property `read_cached_node` reads.
+    const CACHED_PROPS: [UIA_PROPERTY_ID; 9] = [
+        UIA_RuntimeIdPropertyId,
+        UIA_ControlTypePropertyId,
+        UIA_NamePropertyId,
+        UIA_BoundingRectanglePropertyId,
+        UIA_IsPasswordPropertyId,
+        UIA_IsOffscreenPropertyId,
+        UIA_NativeWindowHandlePropertyId,
+        UIA_IsValuePatternAvailablePropertyId,
+        UIA_ValueValuePropertyId,
+    ];
+
+    /// Where an element's children come from in a cached read.
+    #[derive(Clone, Copy)]
+    enum Kids {
+        /// Its own cached children, and theirs, all the way down (it came from a `Subtree` request).
+        InSubtree,
+        /// Its own cached children; theirs still have to be fetched (the window, from an `Element | Children` request).
+        Cached,
+        /// One `BuildUpdatedCache` for this element: `Subtree` when `small_subtree`, else `Children`.
+        Fetch,
+    }
+
+    /// One cached read of a window: its two requests and what it has spent.
+    struct CacheWalk {
+        children: IUIAutomationCacheRequest,
+        subtree: IUIAutomationCacheRequest,
+        seen: usize,
+        calls: u64,
+        trace: bool,
+    }
+
+    /// Controls whose whole subtree is small (a row's cells, a button's label, a header's items): one `Subtree` request
+    /// reads all of it. Anything that can hold a long list or a closed menu (windows, panes, groups, lists, trees, tree
+    /// items, combo boxes, menus) is read a level at a time, so that nothing below an off-screen element is fetched.
+    fn small_subtree(control: u32) -> bool {
+        matches!(
+            control,
+            roles::LIST_ITEM
+                | roles::DATA_ITEM
+                | roles::BUTTON
+                | roles::TEXT
+                | roles::IMAGE
+                | roles::HYPERLINK
+                | roles::CHECKBOX
+                | roles::RADIO_BUTTON
+                | roles::EDIT
+                | roles::HEADER
+                | roles::HEADER_ITEM
+                | roles::SCROLL_BAR
+                | roles::SLIDER
+        )
     }
 
     /// A COM call that answered S_OK with a NULL out-pointer: windows-rs reports it as an error whose code is S_OK.
@@ -511,6 +573,16 @@ mod live {
             }
             ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
             println!("uia-variant: {:<34} median={:>8.1} ms  elements={n}", "live walk, IsOffscreen each", ms[2]);
+            let mut ms = Vec::new();
+            let mut calls = 0;
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                let trees = bus.cached_windows(&app).expect("cached read");
+                ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                calls = trees.iter().map(|t| t.cache_calls).sum::<u64>();
+            }
+            ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("uia-variant: {:<34} median={:>8.1} ms  calls={calls}", "cached_windows (level walk)", ms[2]);
         }
     }
 
@@ -578,20 +650,27 @@ mod live {
             if windows.is_empty() {
                 return Ok(Vec::new());
             }
-            let req = self.subtree_cache_request()?;
+            let root = self.cache_request(TreeScope(TreeScope_Element.0 | TreeScope_Children.0))?;
+            let mut walk = CacheWalk {
+                children: self.cache_request(TreeScope_Children)?,
+                subtree: self.cache_request(TreeScope_Subtree)?,
+                seen: 0,
+                calls: 0,
+                trace,
+            };
             let mut out = Vec::with_capacity(windows.len());
-            let mut seen = 0usize;
             for w in windows {
                 let tb = std::time::Instant::now();
-                let cached = unsafe { w.BuildUpdatedCache(&req) }.map_err(|e| {
+                let before = walk.calls;
+                walk.calls += 1;
+                let cached = unsafe { w.BuildUpdatedCache(&root) }.map_err(|e| {
                     if trace { eprintln!("cache-trace[windows]: BuildUpdatedCache failed after {:?}: {e}", tb.elapsed()); }
                     unavailable(e)
                 })?;
-                let t_build = tb.elapsed();
-                let tr = std::time::Instant::now();
-                let node = self.read_cached_node(&cached, 1, &mut seen)?;
-                if trace { eprintln!("cache-trace[windows]: find={t_find:?} build={t_build:?} read={:?} seen={seen}", tr.elapsed()); }
-                if let Some(tree) = node {
+                let node = self.read_cached_node(&cached, Kids::Cached, 1, &mut walk)?;
+                if trace { eprintln!("cache-trace[windows]: find={t_find:?} read={:?} calls={} seen={}", tb.elapsed(), walk.calls - before, walk.seen); }
+                if let Some(mut tree) = node {
+                    tree.cache_calls = walk.calls - before;
                     out.push(tree);
                 }
             }

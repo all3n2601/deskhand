@@ -81,9 +81,10 @@ mkdir -p artifacts
 # have no Cache.GetItems, Qt 6 answers the legacy signature, GTK4 answers a partial one. So calls grow with rows on
 # Linux by nature (state + role of every row decide what is showing) and the guard is a fixed per-row cost, not a
 # sub-linear ratio: it catches one more call per row creeping in. GTK4 reads states and roles from its cache.
+# Measured on CI (run 51417642523): exactly 2 calls a row (1 on GTK4) plus 40 to 190 for the rest of the fixture window.
 case "$TOOLKIT" in
-  gtk4) PER_ROW=1.25 ;;
-  *) PER_ROW=2.25 ;;
+  gtk4) PER_ROW=1.1 ;;
+  *) PER_ROW=2.1 ;;
 esac
 DESKHAND_CACHE_TRACE=1 python3 -u bench/cache_bench.py \
   --label "$TOOLKIT" \
@@ -98,6 +99,7 @@ DESKHAND_CACHE_TRACE=1 python3 -u bench/cache_bench.py \
   --wait-for-text "Row 0" \
   --max-call-growth-ratio 0 \
   --max-calls-per-row "$PER_ROW" \
+  --min-call-limit 250 \
   --out "artifacts/cache-bench-$TOOLKIT.json" \
   --md "artifacts/cache-bench-$TOOLKIT.md"
 brc=$?
