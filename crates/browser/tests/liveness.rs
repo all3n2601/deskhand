@@ -124,6 +124,8 @@ fn an_extension_that_answers_pings_is_pinged_and_doctor_says_it_answers() {
     let (_w, ext) = extension(&rig, true);
     wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
     wait_for("a few pings answered", Duration::from_secs(3), || ext.pings.load(Ordering::SeqCst) >= 3);
+    // the stand-in counts a ping when it gets it; the daemon counts the pong when the answer arrives: wait for the daemon's count
+    wait_for("the pongs to reach the daemon", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some_and(|c| c.pongs() >= 3 && c.health() == Health::Answering));
     assert!(ext.ready_ping.load(Ordering::SeqCst), "the daemon tells the extension it answers pings too");
     assert_eq!(health(&rig), Health::Answering);
     assert!(rig.bridge.get("Chrome").unwrap().pongs() >= 3);
@@ -462,7 +464,9 @@ fn a_browser_that_does_not_come_back_is_the_desktop_backends_again_after_the_gra
     let (w, _ext) = extension(&rig, true);
     wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
     w.shutdown(std::net::Shutdown::Both).unwrap();
-    wait_for("detached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_none());
+    // the detach time is stamped a moment after `get` stops finding the connection: moving the clock before then would
+    // stamp it late, and the grace would outlast RECONNECT_GRACE_MS on the test's clock
+    wait_for("detached", Duration::from_secs(3), || rig.bridge.detach_noted("Chrome"));
     let (c, desktop) = composite(&rig);
     clock.advance(RECONNECT_GRACE_MS - 1);
     assert_eq!(c.tree("Chrome").unwrap_err(), ErrorCode::Unavailable);
@@ -510,8 +514,9 @@ fn in_the_gap(name: &str, running: &[&str]) -> (Rig, ManualClock, Composite<Desk
     let (w, _ext) = extension(&rig, true);
     wait_for("attached", Duration::from_secs(3), || rig.bridge.get("Chrome").is_some());
     w.shutdown(std::net::Shutdown::Both).unwrap();
-    // the bridge records the gap a moment after the connection stops answering: wait for that, not just for it to be gone
-    wait_for("detached", Duration::from_secs(3), || rig.bridge.recently_detached("Chrome"));
+    // the bridge stamps the gap a moment after the connection stops answering (`recently_detached` is already true while
+    // the dead connection is in the map): wait until the stamp is made, before the test moves the clock
+    wait_for("detached", Duration::from_secs(3), || rig.bridge.detach_noted("Chrome"));
     let reached = Arc::new(AtomicUsize::new(0));
     let c = Composite { inner: Desk { reached: Arc::clone(&reached), running: running.iter().map(|s| s.to_string()).collect() }, browser: rig.platform() };
     (rig, clock, c, reached)
