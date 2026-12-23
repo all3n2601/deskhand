@@ -391,15 +391,22 @@ fn build_trace_payload(trace: &Trace, options: ViewOptions) -> PagePayload {
     } else {
         trace.redacted()
     };
-    let title = format!("trace · {} · {} steps", trace.header.backend, trace.steps.len());
+    // a batch segment (`run_steps`) is shown as its calls in order, each marked with its place in the batch; the rows are
+    // numbered the way a replay numbers them
+    let flat = trace.flat();
+    let title = format!("trace · {} · {} steps", trace.header.backend, flat.len());
     let mut trees: Vec<TreeBlock> = vec![];
     let mut diffs: Vec<Vec<DiffLine>> = vec![];
     let mut last_tree: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut last_tree_idx: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     let mut timeline = vec![];
 
-    for s in &trace.steps {
-        let (kind, app, action) = step_labels(s);
+    for (s, seat) in &flat {
+        let (kind, app, mut action) = step_labels(s);
+        if let Some(b) = seat {
+            action = format!("[batch {}: call {} of {}] {action}", b.batch, b.at, b.of);
+            if b.at == 1 { action.push_str(&format!(" ({})", b.outcome)); }
+        }
         let (result, before, after, tree_text) = step_detail(s);
         let mut tree_idx = None;
         let mut diff_idx = None;
@@ -480,6 +487,7 @@ fn step_labels(s: &Step) -> (String, String, String) {
         Op::Act { app, action } => ("act".into(), app.clone(), action_summary(action)),
         // the audit log's wording: kind, tab and, for an address, only scheme and host
         Op::Browser { app, request } => ("browser".into(), app.clone(), request.describe()),
+        Op::Batch(b) => ("batch".into(), String::new(), b.describe()),
     }
 }
 
@@ -609,6 +617,24 @@ mod tests {
         let html = render_html(&ViewInput::Trace(t), ViewOptions::default());
         let n = html.matches("\"i\":").count();
         assert_eq!(n, 3, "three timeline rows embedded");
+    }
+
+    #[test]
+    fn a_batch_is_shown_as_its_calls_in_place_marked_with_its_batch_and_how_it_ended_and_stays_redacted() {
+        use deskhand_core::BatchSummary;
+        let mut r = Recorder::new(Engine::new(FakePlatform::new("TextEdit"), Policy::deny(vec![])));
+        r.tree("TextEdit").unwrap();
+        r.batch_begin(2, true).unwrap();
+        r.act("TextEdit", &Action::AppendText(ElementId("0.1".into()), "batched-secret".into())).unwrap();
+        let _ = r.act("TextEdit", &Action::Click(ElementId("9.9".into())));
+        r.batch_end(&BatchSummary { planned: 2, rollback: true, ran: 2, failed_at: Some(2), not_rolled_back: vec![1], ..Default::default() }).unwrap();
+        let t = r.into_trace(Header::new("fake", None, 0));
+        let html = render_html(&ViewInput::Trace(t.clone()), ViewOptions::default());
+        assert!(html.contains("[batch 1: call 1 of 2]") && html.contains("[batch 1: call 2 of 2]"), "{html}");
+        assert!(html.contains("failed at step 2") && html.contains("not rolled back: 1"), "the first call says how the batch ended: {html}");
+        assert!(!html.contains("batched-secret"), "typed text inside a batch is redacted by default: {html}");
+        assert_eq!(html.matches("\"i\":").count(), 3, "a read and the batch's two calls, numbered as a replay numbers them");
+        assert!(render_html(&ViewInput::Trace(t), ViewOptions { include_text: true }).contains("batched-secret"));
     }
 
     #[test]

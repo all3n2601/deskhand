@@ -1542,7 +1542,7 @@ impl<P: Platform> Engine<P> {
                         self.undo.pop(&key);
                         o.summary = format!("undid the last change to {} ({}); {}", rec.id, rec.role, o.summary);
                     }
-                    None => if let Some(rec) = changed { let key = self.key(app); self.undo.keep(key, rec); },
+                    None => if let Some(rec) = changed { let key = self.key(app); o.undoable = self.undo.keep(key, rec); },
                 }
                 o.elapsed_ms = ms;
                 o.focus_stolen = stolen;
