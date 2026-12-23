@@ -401,8 +401,11 @@ impl<B: A11y> AtspiPlatform<B> {
         } else {
             bounds
         };
-        // the windows themselves are never skipped; below them, what is outside the visible area is
-        if depth > 1 && clip.is_some_and(|c| off_screen(placed, c)) {
+        // the windows themselves are never skipped; below them, what is outside the visible area is. A modal dialog that a
+        // toolkit lists below the window that owns it is a window of its own, wherever it is: beside its owner or on
+        // another monitor it is still the thing the person has to answer (R2.2), so the owner's area does not judge it.
+        let modal = is_modal_dialog(&role_name, &states, depth);
+        if depth > 1 && !modal && clip.is_some_and(|c| off_screen(placed, c)) {
             return Read::ScrolledOut;
         }
         *budget = budget.saturating_sub(1);
@@ -424,7 +427,7 @@ impl<B: A11y> AtspiPlatform<B> {
             None => &[],
         };
         let mut node = Node::new(id.clone(), role);
-        node.modal = is_modal_dialog(&role_name, &states, depth);
+        node.modal = modal;
         node.bounds = if relative || child_relative { None } else { bounds };
         node.title = match cached {
             Some(it) => it.name.clone(),
@@ -2446,5 +2449,43 @@ mod tests {
         let t = p.tree("Gedit").unwrap();
         assert!(t.find("AXWindow", Some("Confirm")).is_none());
         assert!(t.dialog_scoped().is_none());
+    }
+
+    /// 0 app -> 1 frame "Doc" (0,0 400x300) -> [2 "Bold", 3 `role` "Confirm" (`rect`) below the frame, MODAL or not -> [4 "OK" (`ok`)]]
+    fn owned_dialog_at(role: &str, rect: Bounds, ok: Bounds, modal: bool) -> AtspiPlatform<Mock> {
+        let at = |mut it: Item, b: Bounds| { it.extents = Some(b); it };
+        let states = if modal { bits(&[STATE_SHOWING, MODAL]) } else { bits(&[STATE_SHOWING]) };
+        let items = vec![
+            Item { name: "Gedit".into(), role: "application".into(), children: vec![1], ..Default::default() },
+            at(item("Doc", "frame", &[2, 3]), Bounds::new(0, 0, 400, 300)),
+            at(item("Bold", "push button", &[]), Bounds::new(10, 10, 60, 20)),
+            Item { states, ..at(item("Confirm", role, &[4]), rect) },
+            at(item("OK", "push button", &[]), ok),
+        ];
+        AtspiPlatform::new(Mock::new(items, vec![0]))
+    }
+
+    #[test]
+    fn a_modal_dialog_outside_or_half_outside_the_window_that_lists_it_keeps_its_controls_in_the_compact_read() {
+        for (name, rect, ok) in [
+            ("beside", Bounds::new(2000, 100, 300, 200), Bounds::new(2100, 250, 80, 30)),
+            ("half out", Bounds::new(300, 200, 400, 300), Bounds::new(600, 450, 80, 30)),
+        ] {
+            let p = owned_dialog_at("dialog", rect, ok, true);
+            let compact = p.tree_view("Gedit", false).unwrap();
+            assert!(compact.find("AXWindow", Some("Confirm")).is_some_and(|d| d.modal), "{name}: the dialog is kept:\n{}", compact.render());
+            assert!(compact.find("AXButton", Some("OK")).is_some(), "{name}: so is its OK button (judged against the dialog, not the window above it):\n{}", compact.render());
+            let scoped = compact.dialog_scoped().unwrap_or_else(|| panic!("{name}: scoping must apply"));
+            assert_eq!(scoped.find("AXButton", Some("OK")).unwrap().id, "0.1.0");
+            assert!(scoped.find("AXButton", Some("Bold")).is_none(), "{name}: the window's controls are hidden");
+        }
+    }
+
+    #[test]
+    fn a_dialog_that_is_not_modal_outside_the_window_above_it_is_still_counted_and_left_out() {
+        let p = owned_dialog_at("dialog", Bounds::new(2000, 100, 300, 200), Bounds::new(2100, 250, 80, 30), false);
+        let compact = p.tree_view("Gedit", false).unwrap();
+        assert!(compact.find("AXWindow", Some("Confirm")).is_none());
+        assert_eq!(compact.find("AXWindow", Some("Doc")).unwrap().collapsed, 1, "counted, as before");
     }
 }
