@@ -1,0 +1,103 @@
+#!/bin/bash
+# The sandbox self-test: runs inside the image, started by `deskhand-sandbox smoke` (see entrypoint.sh), with the
+# desktop up and a deskhand daemon running under the image's default policy (plus one extra allowed window, see
+# entrypoint.sh). It lists the fixture app, reads its tree, performs a verified action through the daemon, and
+# checks that the policy holds: an app that is not allowed is hidden and a risky press is refused.
+#
+#   docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 -e DESKHAND_SMOKE_HARDENED=1 deskhand-sandbox smoke
+#
+# With DESKHAND_SMOKE_HARDENED=1 it also checks that the container really runs the way docs/sandbox.md says to run
+# it: not as root, a read-only root file system, no network interface up but loopback and no route.
+#
+# Exit 0 only if every check passed. Output goes to stdout; the process is not an MCP server.
+set -u
+DH=${DH:-deskhand}
+APP=deskhand-fixture
+RISKY=smoke-risky
+OTHER=smoke-other
+SOCK=${DESKHAND_SOCKET:?DESKHAND_SOCKET is not set}
+fail=0
+
+check() { # name, command...
+  local name=$1; shift
+  if "$@" >/dev/null 2>&1; then echo "ok   $name"; else echo "FAIL $name"; fail=1; fi
+}
+not() { ! "$@"; }
+# Whether the shell variable named $1 contains the text $2 (a variable, not a pipe, so quotes in the output are harmless).
+holds() { grep -qF -- "$2" <<<"${!1}"; }
+
+# Two more windows: one with a button labelled "Delete", and one the policy does not allow at all.
+cat >/tmp/smoke-window.py <<'PY'
+import sys
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk
+prog, label = sys.argv[1], sys.argv[2]
+GLib.set_prgname(prog)
+GLib.set_application_name(prog)
+win = Gtk.Window(title=prog)
+box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+status = Gtk.Label(label="untouched")
+button = Gtk.Button(label=label)
+button.connect("clicked", lambda _b: status.set_text("pressed"))
+box.pack_start(status, False, False, 0)
+box.pack_start(button, False, False, 0)
+win.add(box)
+win.connect("destroy", Gtk.main_quit)
+win.show_all()
+Gtk.main()
+PY
+python3 /tmp/smoke-window.py "$RISKY" Delete >/dev/null 2>&1 </dev/null &
+python3 /tmp/smoke-window.py "$OTHER" Hello >/dev/null 2>&1 </dev/null &
+
+# `doctor` reads the accessibility bus in this process (no policy), so it shows every window that is there.
+for _ in $(seq 1 60); do
+  DOC=$($DH doctor 2>&1)
+  if echo "$DOC" | grep -q "$APP" && echo "$DOC" | grep -q "$RISKY" && echo "$DOC" | grep -q "$OTHER"; then break; fi
+  sleep 0.5
+done
+echo "=== doctor"; echo "$DOC"
+check "the fixture app is listed"                     holds DOC "$APP"
+check "the other windows are on the bus too"          holds DOC "$RISKY"
+
+# ---- read, through the daemon ----
+TREE=$($DH tree $APP --socket "$SOCK" 2>&1); echo "=== tree $APP"; echo "$TREE"
+check "a button named Save is found"                  holds TREE 'AXButton "Save"'
+check "the name field is a text field"                holds TREE 'AXTextField "Name"'
+check "the password is never read"                    not holds TREE hunter2
+
+# ---- one verified action, through the daemon ----
+OUT=$($DH append $APP --role AXTextField "Ada" --socket "$SOCK" 2>&1); echo "=== append: $OUT"
+check "typing into the name field is verified"        holds OUT verified
+TREE=$($DH tree $APP --socket "$SOCK" 2>&1)
+check "and the field now holds what was typed"        holds TREE '"Name" = "Ada"'
+
+# ---- the policy holds ----
+OUT=$($DH tree $OTHER --socket "$SOCK" 2>&1); echo "=== tree $OTHER (not allowed): $OUT"
+check "an app that is not allowed is refused"         holds OUT policy_blocked
+
+RTREE=$($DH tree $RISKY --socket "$SOCK" 2>&1); echo "=== tree $RISKY"; echo "$RTREE"
+ID=$(echo "$RTREE" | grep -F 'AXButton "Delete"' | sed 's/^ *\[\([0-9.]*\)\].*/\1/')
+check "the Delete button is found"                    test -n "$ID"
+OUT=$($DH press $RISKY "$ID" --socket "$SOCK" 2>&1); echo "=== press Delete ($ID): $OUT"
+check "a press on Delete is refused as risky"         holds OUT risky_blocked
+sleep 1
+RTREE=$($DH tree $RISKY --socket "$SOCK" 2>&1)
+check "and the window did not change"                 holds RTREE 'AXStaticText "untouched"'
+
+# ---- the daemon wrote an audit log without the typed text ----
+check "the daemon wrote an audit log"                 sh -c "grep -q act.request '$DESKHAND_AUDIT'"
+check "and it never recorded the text"                sh -c "! grep -q Ada '$DESKHAND_AUDIT'"
+
+# ---- the container runs the way docs/sandbox.md says ----
+if [ "${DESKHAND_SMOKE_HARDENED:-0}" = 1 ]; then
+  up() { local i; for i in /sys/class/net/*; do [ "$(basename "$i")" != lo ] && [ "$(cat "$i/operstate" 2>/dev/null)" = up ] && return 0; done; return 1; }
+  echo "=== hardening: uid $(id -u); routes: $(($(wc -l </proc/net/route) - 1))"
+  check "it does not run as root"                     sh -c '[ "$(id -u)" != 0 ]'
+  check "the root file system is mounted read-only"   sh -c 'awk '"'"'$2 == "/" { print $4 }'"'"' /proc/mounts | tr , "\n" | grep -qx ro'
+  check "no network interface is up but loopback"    not up
+  check "and there is no route out"                   test "$(wc -l </proc/net/route)" = 1
+fi
+
+if [ "$fail" = 0 ]; then echo "ALL SANDBOX CHECKS PASSED"; else echo "SOME SANDBOX CHECKS FAILED"; fi
+exit $fail
