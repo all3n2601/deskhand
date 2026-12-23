@@ -81,6 +81,16 @@ impl ApiKey {
 
 // ---- the address ----
 
+/// A 200 answer: one JSON message, or (a router that answers a Messages request as server-sent events even when none was asked
+/// for) an event stream put back together. Text that came from the wire is scrubbed of the key before it becomes an error.
+fn parse_answer(key: &ApiKey, body: &str) -> Result<Value, String> {
+    match serde_json::from_str(body) {
+        Ok(v) => Ok(v),
+        Err(_) if looks_like_sse(body) => sse_to_message(body).map_err(|e| key.scrub(&e)),
+        Err(_) => Err("the API's answer was not JSON".to_string()),
+    }
+}
+
 /// Whether a body is a Messages event stream (`event: ...` / `data: {...}` lines) and not one JSON document.
 fn looks_like_sse(body: &str) -> bool { let t = body.trim_start(); t.starts_with("event:") || t.starts_with("data:") }
 
@@ -424,12 +434,7 @@ impl<T: Transport> LlmAgent<T> {
             }
             return match res {
                 Err(e) => Err(format!("transport: {}", self.key.scrub(&e))),
-                Ok(r) if r.status == 200 => match serde_json::from_str(&r.body) {
-                    Ok(v) => Ok(v),
-                    // a router that answers a Messages request as a server-sent event stream even when none was asked for
-                    Err(_) if looks_like_sse(&r.body) => sse_to_message(&r.body),
-                    Err(_) => Err("the API's answer was not JSON".to_string()),
-                },
+                Ok(r) if r.status == 200 => parse_answer(&self.key, &r.body),
                 Ok(r) => {
                     let (kind, msg) = match serde_json::from_str::<Value>(&r.body) {
                         Ok(v) => (v["error"]["type"].as_str().unwrap_or("error").to_string(), v["error"]["message"].as_str().unwrap_or("").to_string()),
@@ -671,6 +676,16 @@ mod sse_tests {
             ev("message_stop", r#"{"type":"message_stop"}"#),
         ].concat();
         assert!(sse_to_message(&cut).unwrap_err().contains("tool input"));
+    }
+
+    #[test]
+    fn the_key_in_a_stream_error_is_scrubbed_before_it_is_an_error_text() {
+        let key = ApiKey::new("sk-secret-123456").unwrap();
+        let body = format!("{}{}", ev("message_start", r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#),
+            ev("error", r#"{"type":"error","error":{"type":"authentication_error","message":"bad key sk-secret-123456"}}"#));
+        let e = parse_answer(&key, &body).unwrap_err();
+        assert!(e.contains("authentication_error") && !e.contains("sk-secret-123456"), "{e}");
+        assert!(e.contains("<redacted>"), "{e}");
     }
 
     #[test]
