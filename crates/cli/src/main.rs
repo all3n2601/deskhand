@@ -443,23 +443,28 @@ fn main() -> ExitCode {
             Err(code) => { eprintln!("error: {}", deskhand_rpc::unreachable_message(code, &socket_path(&cli))); ExitCode::from(1) }
         };
     }
-    let result = if cli.remote() {
+    let (result, detail) = if cli.remote() {
         match Client::connect_named(&socket_path(&cli), "cli") {
-            Ok(mut client) => exec::run(&mut client, &cli, &mut out, &mut err),
+            Ok(mut client) => (exec::run(&mut client, &cli, &mut out, &mut err), deskhand_core::Api::error_detail(&mut client)),
             Err(code) => {
                 eprintln!("error: {}", deskhand_rpc::unreachable_message(code, &socket_path(&cli)));
                 return ExitCode::from(1);
             }
         }
     } else if cli.fake {
-        exec::run(&mut exec::engine_for(FakePlatform::new("TextEdit"), &cli), &cli, &mut out, &mut err)
+        let mut eng = exec::engine_for(FakePlatform::new("TextEdit"), &cli);
+        (exec::run(&mut eng, &cli, &mut out, &mut err), eng.take_detail())
     } else {
-        exec::run(&mut exec::engine_for(desktop(), &cli), &cli, &mut out, &mut err)
+        let mut eng = exec::engine_for(desktop(), &cli);
+        (exec::run(&mut eng, &cli, &mut out, &mut err), eng.take_detail())
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(code) => {
-            eprintln!("error: {code}");
+            match detail {
+                Some(d) => eprintln!("error: {code}: {d}"),
+                None => eprintln!("error: {code}"),
+            }
             ExitCode::from(1)
         }
     }

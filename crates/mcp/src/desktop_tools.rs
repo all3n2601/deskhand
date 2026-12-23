@@ -74,7 +74,13 @@ fn displays<B: Backend>(b: &mut B) -> ToolResult {
         Ok(CapResult::Text { text }) => ToolResult::ok(text),
         Ok(_) => ToolResult::err("error: unsupported: unexpected answer".into()),
         Err(ErrorCode::Unsupported) => ToolResult::err("error: unsupported: listing displays is only done on macOS so far".into()),
-        Err(ErrorCode::Unavailable) => ToolResult::err("error: unavailable: the system did not list the displays".into()),
+        Err(ErrorCode::Unavailable) => {
+            let base = "error: unavailable: the system did not list the displays";
+            ToolResult::err(match b.error_detail() {
+                Some(d) => format!("{base}. Detail: {d}"),
+                None => base.into(),
+            })
+        }
         Err(c) => ToolResult::err(explain_with(c, None, None)),
     }
 }

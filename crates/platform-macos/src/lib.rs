@@ -12,6 +12,23 @@ const MAX_DEPTH: usize = 12;
 
 pub struct MacPlatform;
 
+#[cfg(target_os = "macos")]
+std::thread_local! {
+    static LAST_UNAVAILABLE: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn note_unavailable(app: &str, detail: impl Into<String>) {
+    LAST_UNAVAILABLE.with(|l| *l.borrow_mut() = Some((app.to_string(), detail.into())));
+}
+
+#[cfg(target_os = "macos")]
+fn take_unavailable_detail(app: &str) -> Option<String> {
+    LAST_UNAVAILABLE.with(|l| l.borrow_mut().take())
+        .filter(|(a, _)| a.is_empty() || app.is_empty() || a == app)
+        .map(|(_, d)| d)
+}
+
 /// What the hub may use without its lock (R5.5). `MacPlatform` keeps no state, and every call here goes through the
 /// accessibility API, which may be used from any thread, so a read made through this runs beside any other call.
 #[cfg(target_os = "macos")]
@@ -29,7 +46,12 @@ impl deskhand_core::LiveSource for MacLive {
         let Some(pid) = pid_of(app) else { return Ok(()) };
         let Some(root) = ax::app_root(pid) else { return Ok(()) };
         // only "cannot complete" is a hang; any other answer (no such attribute, not implemented) is the engine's to judge
-        if ax::attr_status(&root, "AXRole") == ax::CANNOT_COMPLETE { Err(ErrorCode::Unavailable) } else { Ok(()) }
+        if ax::attr_status(&root, "AXRole") == ax::CANNOT_COMPLETE {
+            note_unavailable(app, format!("{app} did not answer within the backend's time limit. It may be hung; try again or restart {app}."));
+            Err(ErrorCode::Unavailable)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -961,6 +983,13 @@ fn console_user_check(mine: Option<u32>, console: Option<u32>) -> Check {
 }
 
 #[cfg(target_os = "macos")]
+fn process_uid(pid: i32) -> Option<u32> {
+    let o = std::process::Command::new("/bin/ps").args(["-o", "uid=", "-p", &pid.to_string()]).output().ok()?;
+    if !o.status.success() { return None; }
+    String::from_utf8_lossy(&o.stdout).trim().parse().ok()
+}
+
+#[cfg(target_os = "macos")]
 fn current_uid() -> Option<u32> {
     let o = std::process::Command::new("/usr/bin/id").arg("-u").output().ok()?;
     String::from_utf8_lossy(&o.stdout).trim().parse().ok()
@@ -1430,7 +1459,10 @@ fn capture_window_part(app: &str, max_side: Option<u32>, rect: Option<&deskhand_
     let run = |cmd: &mut Command| cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
     let result = (|| {
         // -x no sound, -o no shadow, -l one window by id
-        if !run(Command::new("screencapture").args(["-x", "-o", "-t", "png", "-l", &win.id.to_string()]).arg(&path)) { return Err(ErrorCode::Unavailable); }
+        if !run(Command::new("screencapture").args(["-x", "-o", "-t", "png", "-l", &win.id.to_string()]).arg(&path)) {
+            note_unavailable(app, "window capture failed (`screencapture`). Check Screen Recording permission and run deskhand doctor.");
+            return Err(ErrorCode::Unavailable);
+        }
         // the pixels-per-point of the picture is its size over the window's, so the window must be the size it was when the
         // picture was taken: read again now, and refused if it moved or resized meanwhile (a picture of a window in motion
         // has no scale that can be trusted)
@@ -1562,16 +1594,28 @@ fn clipboard_capability(req: &Capability) -> Result<CapResult, ErrorCode> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let read = || -> Result<String, ErrorCode> {
-        let o = Command::new("pbpaste").args(["-Prefer", "txt"]).stdin(Stdio::null()).stderr(Stdio::null()).output().map_err(|_| ErrorCode::Unavailable)?;
-        if !o.status.success() { return Err(ErrorCode::Unavailable); }
+        let o = Command::new("pbpaste").args(["-Prefer", "txt"]).stdin(Stdio::null()).stderr(Stdio::null()).output().map_err(|_| {
+            note_unavailable("", "clipboard command (`pbpaste`) failed. Check that the user pasteboard service is running.");
+            ErrorCode::Unavailable
+        })?;
+        if !o.status.success() {
+            note_unavailable("", "clipboard command (`pbpaste`) failed. Check that the user pasteboard service is running.");
+            return Err(ErrorCode::Unavailable);
+        }
         Ok(String::from_utf8_lossy(&o.stdout[..o.stdout.len().min(1_000_000)]).into_owned())
     };
     match req {
         Capability::ClipboardRead => Ok(CapResult::Text { text: read()? }),
         Capability::ClipboardWrite { text } => {
-            let mut c = Command::new("pbcopy").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|_| ErrorCode::Unavailable)?;
+            let mut c = Command::new("pbcopy").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|_| {
+                note_unavailable("", "clipboard command (`pbcopy`) failed. Check that the user pasteboard service is running.");
+                ErrorCode::Unavailable
+            })?;
             c.stdin.take().ok_or(ErrorCode::Unavailable)?.write_all(text.as_bytes()).map_err(|_| ErrorCode::Unavailable)?;
-            if !c.wait().map(|s| s.success()).unwrap_or(false) { return Err(ErrorCode::Unavailable); }
+            if !c.wait().map(|s| s.success()).unwrap_or(false) {
+                note_unavailable("", "clipboard command (`pbcopy`) failed. Check that the user pasteboard service is running.");
+                return Err(ErrorCode::Unavailable);
+            }
             let back = read()?;
             if back == *text { Ok(CapResult::Done { summary: format!("copied {} characters; read back and matches", text.chars().count()), verified: true }) }
             else { Err(ErrorCode::VerifyFailed) }
@@ -2976,7 +3020,11 @@ impl Platform for MacPlatform {
                     ax::visible_row_indexes(el, &f.children).and_then(|(rows, header)| visible_children(f.children.len(), &rows, header))
                 } else { None };
                 let wanted: Vec<usize> = match &only {
-                    Some((keep, hidden)) => { node.collapsed += hidden; keep.clone() }
+                    Some((keep, hidden)) => {
+                        node.collapsed += hidden;
+                        if *hidden > 0 { node.note = Some(deskhand_core::VISIBLE_ROWS_NOTE.into()); }
+                        keep.clone()
+                    }
                     None => (0..f.children.len()).collect(),
                 };
                 for (n, &i) in wanted.iter().enumerate() {
@@ -3028,19 +3076,34 @@ impl Platform for MacPlatform {
                 free();
             })),
             Ok(Err(e)) => { let _ = thread.join(); free(); Err(e) }
-            Err(_) => Err(ErrorCode::Unavailable), // thread never reported; leak ctx rather than risk a use-after-free
+            Err(_) => {
+                note_unavailable(app, format!("accessibility observer for {app} did not respond in time. Check if {app} is hung and run deskhand doctor."));
+                Err(ErrorCode::Unavailable) // thread never reported; leak ctx rather than risk a use-after-free
+            }
         }
     }
 
     fn apps(&self) -> Result<Vec<String>, ErrorCode> {
-        let o = std::process::Command::new("lsappinfo").arg("list").output().map_err(|_| ErrorCode::Unavailable)?;
-        if !o.status.success() { return Err(ErrorCode::Unavailable); }
+        let o = std::process::Command::new("lsappinfo").arg("list").output().map_err(|_| {
+            note_unavailable("", "lsappinfo failed to list running apps. Check that a desktop session is active and run deskhand doctor.");
+            ErrorCode::Unavailable
+        })?;
+        if !o.status.success() {
+            note_unavailable("", "lsappinfo failed to list running apps. Check that a desktop session is active and run deskhand doctor.");
+            return Err(ErrorCode::Unavailable);
+        }
         Ok(list_apps(&String::from_utf8_lossy(&o.stdout), |n| pid_of(n).is_some()))
     }
 
     fn app_infos(&self) -> Result<Vec<deskhand_core::AppInfo>, ErrorCode> {
-        let o = std::process::Command::new("lsappinfo").arg("list").output().map_err(|_| ErrorCode::Unavailable)?;
-        if !o.status.success() { return Err(ErrorCode::Unavailable); }
+        let o = std::process::Command::new("lsappinfo").arg("list").output().map_err(|_| {
+            note_unavailable("", "lsappinfo failed to list running apps. Check that a desktop session is active and run deskhand doctor.");
+            ErrorCode::Unavailable
+        })?;
+        if !o.status.success() {
+            note_unavailable("", "lsappinfo failed to list running apps. Check that a desktop session is active and run deskhand doctor.");
+            return Err(ErrorCode::Unavailable);
+        }
         let windows = cgwin::all_windows();
         Ok(app_infos_from(&String::from_utf8_lossy(&o.stdout), pid_of, exe_path, windows.as_deref()))
     }
@@ -3135,6 +3198,37 @@ impl Platform for MacPlatform {
         own_bundle_name(&exe_path(running_pid(app)?)?)
     }
 
+    fn unavailable_detail(&self, app: &str) -> Option<String> { take_unavailable_detail(app) }
+
+    fn empty_tree_cause(&self, app: &str) -> Option<deskhand_core::EmptyTreeCause> {
+        if !ax::trusted() {
+            return Some(deskhand_core::EmptyTreeCause::MissingAccessibility);
+        }
+        if matches!((current_uid(), console_uid()), (Some(m), Some(c)) if m != c) {
+            return Some(deskhand_core::EmptyTreeCause::OtherAccountOrIntegrity);
+        }
+        if let Some(pid) = pid_of(app) {
+            if let (Some(mine), Some(theirs)) = (current_uid(), process_uid(pid)) {
+                if mine != theirs {
+                    return Some(deskhand_core::EmptyTreeCause::OtherAccountOrIntegrity);
+                }
+            }
+            if self.is_electron(app) || deskhand_core::looks_like_chromium_app(app) {
+                return Some(deskhand_core::EmptyTreeCause::ElectronOptIn);
+            }
+            if let Some(root) = ax::app_root(pid) {
+                let wins: Vec<_> = ax::children(&root)
+                    .into_iter()
+                    .filter(|c| ax::string_attr(c, "AXRole").as_deref() == Some("AXWindow"))
+                    .collect();
+                if !wins.is_empty() && wins.iter().all(|w| ax::bool_attr(w, "AXMinimized") == Some(true)) {
+                    return Some(deskhand_core::EmptyTreeCause::WindowMinimized);
+                }
+            }
+        }
+        None
+    }
+
     fn diagnostics(&self) -> Vec<Check> {
         let ax_ok = ax::trusted();
         let sr_ok = ax::screen_recording();
@@ -3151,6 +3245,7 @@ impl Platform for MacPlatform {
 impl Platform for MacPlatform {
     fn tree(&self, _: &str) -> Result<Node, ErrorCode> { Err(ErrorCode::Unsupported) }
     fn act(&self, _: &str, _: &Action) -> Result<Outcome, ErrorCode> { Err(ErrorCode::Unsupported) }
+
     fn diagnostics(&self) -> Vec<Check> {
         vec![Check::new("platform", false, "the macOS backend only runs on macOS")]
     }

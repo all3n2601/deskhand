@@ -337,6 +337,13 @@ impl<P: Platform> Platform for Composite<P> {
         let browser = self.browser.unavailable_detail(app);
         self.inner.unavailable_detail(app).or(browser)
     }
+    fn empty_tree_cause(&self, app: &str) -> Option<deskhand_core::EmptyTreeCause> {
+        if self.handles(app) { None } else { self.inner.empty_tree_cause(app) }
+    }
+    fn is_electron(&self, app: &str) -> bool {
+        if self.handles(app) { false } else { self.inner.is_electron(app) }
+    }
+    fn shipped_app_hints(&self) -> bool { self.inner.shipped_app_hints() }
 
     fn frontmost(&self) -> Option<String> { self.inner.frontmost() }
 
