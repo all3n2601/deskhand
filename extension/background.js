@@ -23,8 +23,9 @@ let watching = false;
 // reconnects if the port is gone; while connected the worker pings the daemon and, after MAX_UNANSWERED pings with
 // nothing heard back, tears the port down and connects again. Each message on the port also counts as activity, so
 // a worker in use is not suspended. The watchdog only runs when the daemon's `ready` says it answers pings (an older
-// daemon never would), and the alarm only where the browser has `alarms` (feature-detected: Firefox event pages
-// without the permission keep working as before).
+// daemon never would), and the alarm only where the browser has `alarms` (feature-detected). Both manifests declare it: Firefox
+// suspends its MV3 event page when idle just as Chrome stops a worker, and without the alarm a suspended page never reconnected
+// (seen in real Firefox, R6.5).
 const PING_EVERY_MS = 5000;
 const MAX_UNANSWERED = 3; // 15 to 20 s of silence: the check runs every 5 s, and the third unanswered ping is judged at the next one
 const STABLE_MS = 20000; // a connection must stay up this long before the next outage starts its backoff from 1 s again

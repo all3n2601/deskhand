@@ -366,14 +366,19 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
+      # The action is pinned by commit, but the Firefox it downloads is deliberately floating (latest / latest-esr, straight from
+      # Mozilla) and its checksum is not verified here: the point of this job is to catch a new Firefox breaking the extension.
+      # It runs headless against 127.0.0.1 fixtures with read-only permissions and no secrets.
       - uses: browser-actions/setup-firefox@0bc507ddf224827e3b1af68e014d5e42ab93e795 # v1.7.2
         id: firefox
         with:
           firefox-version: ${{ matrix.firefox }}
       - name: Firefox
+        env:
+          FIREFOX_BIN: ${{ steps.firefox.outputs.firefox-path }}
         run: |
-          echo "path: ${{ steps.firefox.outputs.firefox-path }}"
-          "${{ steps.firefox.outputs.firefox-path }}" --version
+          echo "path: $FIREFOX_BIN"
+          "$FIREFOX_BIN" --version
       - name: The manifest plan never reaches the real home
         run: node extension/test/firefox-safety.mjs
       - run: cargo build -p deskhand-cli --locked
