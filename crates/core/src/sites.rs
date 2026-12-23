@@ -81,6 +81,91 @@ fn is_plain_ipv4(host: &str) -> bool {
     parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit()) && (*p == "0" || !p.starts_with('0')) && p.parse::<u16>().is_ok_and(|n| n <= 255))
 }
 
+/// Where on the network a host (as `host_of` gives it) is, when that is not the public internet: an address or name a browser
+/// reaches on this machine or the local network, never a public site. A page the agent may read is not a reason to let it
+/// aim the person's browser, and their cookies, at their own machine, their router or a cloud metadata service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Private {
+    /// This machine: loopback (`127.0.0.0/8`, `::1`), the unspecified address (`0.0.0.0`, `::`, which a browser connects to
+    /// this machine by) and `localhost` and its subdomains.
+    ThisMachine,
+    /// A link-local address (`169.254.0.0/16`, which holds the cloud metadata services, and `fe80::/10`).
+    LinkLocal,
+    /// The local network: private ranges (`10/8`, `172.16/12`, `192.168/16`, carrier-grade `100.64/10`, `fc00::/7`), and names
+    /// that only a local resolver answers: no dot at all, or a private-use ending (`.local`, `.internal`, `.lan`, ...).
+    LocalNetwork,
+    /// Not a unicast address a site is at (multicast, the reserved block `240.0.0.0/4` with the broadcast address).
+    Reserved,
+}
+
+impl Private {
+    /// For an error or a log line.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Private::ThisMachine => "this machine (loopback, localhost, 0.0.0.0, [::])",
+            Private::LinkLocal => "a link-local address (169.254.0.0/16 holds cloud metadata services)",
+            Private::LocalNetwork => "the local network (a private range, or a name only a local resolver answers)",
+            Private::Reserved => "a reserved or multicast address",
+        }
+    }
+}
+
+/// Names that only a local resolver, never the public DNS, answers (RFC 6761, RFC 6762, RFC 8375, and the endings ICANN keeps
+/// out of the root). A name that ends in one is the local network whatever comes before it.
+const LOCAL_ENDINGS: [&str; 8] = ["local", "internal", "localdomain", "lan", "home.arpa", "intranet", "corp", "home"];
+
+/// The class of an IPv4 address that is not on the public internet, if it is not.
+fn private_v4(a: std::net::Ipv4Addr) -> Option<Private> {
+    let o = a.octets();
+    Some(match o {
+        [0, ..] | [127, ..] => Private::ThisMachine,
+        [169, 254, ..] => Private::LinkLocal,
+        [10, ..] | [192, 168, ..] => Private::LocalNetwork,
+        [172, b, ..] if (16..=31).contains(&b) => Private::LocalNetwork,
+        [100, b, ..] if (64..=127).contains(&b) => Private::LocalNetwork,
+        [192, 0, 0, _] | [198, 18 | 19, ..] => Private::Reserved,
+        [224..=255, ..] => Private::Reserved,
+        _ => return None,
+    })
+}
+
+/// The class of an IPv6 address, looking through the ways an IPv4 address rides inside one (a browser, or the network, hands
+/// the packet to that IPv4 address): the deprecated IPv4-compatible form (`::7f00:1`), the NAT64 prefix (`64:ff9b::/96`) and
+/// 6to4 (`2002::/16`). IPv4-mapped addresses never get here: `host_of` has already turned them into the IPv4 address.
+fn private_v6(a: std::net::Ipv6Addr) -> Option<Private> {
+    if a.is_unspecified() || a.is_loopback() { return Some(Private::ThisMachine); }
+    let s = a.segments();
+    let v4 = |hi: u16, lo: u16| std::net::Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
+    if s[..6] == [0, 0, 0, 0, 0, 0] { return private_v4(v4(s[6], s[7])); }
+    if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] { return private_v4(v4(s[6], s[7])); }
+    if s[0] == 0x2002 { return private_v4(v4(s[1], s[2])); }
+    Some(match s[0] {
+        x if x & 0xffc0 == 0xfe80 => Private::LinkLocal,
+        x if x & 0xfe00 == 0xfc00 || x & 0xffc0 == 0xfec0 => Private::LocalNetwork,
+        x if x & 0xff00 == 0xff00 => Private::Reserved,
+        _ => return None,
+    })
+}
+
+/// Whether `host` (as `host_of` gives it: lower case, an IPv6 address in brackets, an IPv4-mapped address already plain IPv4) is
+/// on this machine or the local network, and which. Judged on the text alone: a public name that the DNS later points at a
+/// private address is not caught here (the daemon does not resolve names). `None` for anything on the public internet.
+pub fn private_network(host: &str) -> Option<Private> {
+    if let Some(v6) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return private_v6(v6.parse().ok()?);
+    }
+    if is_plain_ipv4(host) { return private_v4(host.parse().ok()?); }
+    if host == "localhost" || host.ends_with(".localhost") { return Some(Private::ThisMachine); }
+    if !host.contains('.') { return Some(Private::LocalNetwork); } // a bare name is looked up on the local network, search domains and all
+    LOCAL_ENDINGS.iter().any(|e| host.strip_suffix(e).is_some_and(|p| p.ends_with('.'))).then_some(Private::LocalNetwork)
+}
+
+/// Whether `a` and `b` (hosts or normalized entries) are two names for this machine: `localhost`, any `127.x.y.z`, `0.0.0.0`,
+/// `[::1]`, `[::]`. A deny entry for one of them denies all, since a browser reaches the same machine by each.
+pub fn same_machine(a: &str, b: &str) -> bool {
+    private_network(a) == Some(Private::ThisMachine) && private_network(b) == Some(Private::ThisMachine)
+}
+
 /// Does `host` (as `host_of` gives it) fall under `entry` (as `normalize_site_entry` gives it)? A name matches itself
 /// and what is under it. An address is only ever itself: `1.1.1.1` is not under the entry `1.1`, and `127.0.0.1`
 /// is not under `0.1`, since a number is not a domain.
@@ -270,6 +355,41 @@ mod tests {
         assert_eq!(h("https://good.com#@evil.com/"), Some("good.com".into()));
         assert_eq!(h("http://127.0.0.1:8765/page.html"), Some("127.0.0.1".into()));
         assert_eq!(h("http://[::1]:3000/"), Some("[::1]".into()));
+    }
+
+    #[test]
+    fn the_classes_of_private_and_public_hosts() {
+        use Private::*;
+        let class = |u: &str| host_of(&format!("http://{u}/")).and_then(|h| private_network(&h));
+        for (host, want) in [
+            ("localhost", ThisMachine), ("LOCALHOST.", ThisMachine), ("app.localhost", ThisMachine), ("127.0.0.1", ThisMachine), ("127.255.255.254", ThisMachine), ("0.0.0.0", ThisMachine), ("0.1.2.3", ThisMachine),
+            ("[::1]", ThisMachine), ("[::]", ThisMachine), ("[::ffff:127.0.0.1]", ThisMachine), ("[::ffff:7f00:1]", ThisMachine), ("[::7f00:1]", ThisMachine),
+            ("[64:ff9b::7f00:1]", ThisMachine), ("[2002:7f00:1::]", ThisMachine),
+            ("169.254.169.254", LinkLocal), ("169.254.0.1", LinkLocal), ("[fe80::1]", LinkLocal), ("[febf::1]", LinkLocal), ("[::ffff:169.254.169.254]", LinkLocal),
+            ("10.0.0.1", LocalNetwork), ("10.255.255.255", LocalNetwork), ("172.16.0.1", LocalNetwork), ("172.31.255.255", LocalNetwork), ("192.168.1.1", LocalNetwork), ("100.64.0.1", LocalNetwork), ("100.127.255.255", LocalNetwork),
+            ("[fd00::1]", LocalNetwork), ("[fc00::1]", LocalNetwork), ("[fec0::1]", LocalNetwork), ("[64:ff9b::a00:1]", LocalNetwork), ("[2002:c0a8:101::1]", LocalNetwork), ("[::ffff:192.168.1.1]", LocalNetwork),
+            ("printer.local", LocalNetwork), ("a.b.internal", LocalNetwork), ("nas.lan", LocalNetwork), ("x.home.arpa", LocalNetwork), ("router", LocalNetwork), ("intranet", LocalNetwork), ("wiki.corp", LocalNetwork),
+            ("224.0.0.1", Reserved), ("255.255.255.255", Reserved), ("240.0.0.1", Reserved), ("192.0.0.8", Reserved), ("198.18.0.1", Reserved), ("[ff02::1]", Reserved),
+        ] {
+            assert_eq!(class(host), Some(want), "{host}");
+        }
+        for host in [
+            "example.com", "a.test", "8.8.8.8", "1.1.1.1", "172.15.255.255", "172.32.0.1", "100.63.255.255", "100.128.0.1", "169.253.1.1", "169.255.0.1", "192.167.1.1", "192.169.0.1", "11.0.0.1", "126.255.255.255", "223.255.255.255",
+            "[2001:db8::1]", "[2606:4700:4700::1111]", "[64:ff9b::808:808]", "[2002:808:808::1]", "[::808:808]", "[fbff::1]", "[fe00::1]",
+            "localhost.example.com", "mylocal.com", "notlocalhost.com", "x.local.com", "local.example", "internal.example.org", "lanes.example", "homes.example", "corp.example.com",
+        ] {
+            assert_eq!(class(host), None, "{host} is on the public internet");
+        }
+    }
+
+    #[test]
+    fn every_name_for_this_machine_is_the_same_machine() {
+        for (a, b) in [("localhost", "127.0.0.1"), ("127.0.0.1", "127.0.0.2"), ("127.0.0.1", "0.0.0.0"), ("[::1]", "127.0.0.1"), ("[::]", "localhost"), ("a.localhost", "[::1]")] {
+            assert!(same_machine(a, b) && same_machine(b, a), "{a} {b}");
+        }
+        for (a, b) in [("127.0.0.1", "10.0.0.1"), ("localhost", "example.com"), ("127.0.0.1", "169.254.169.254"), ("10.0.0.1", "10.0.0.1"), ("example.com", "example.com")] {
+            assert!(!same_machine(a, b), "{a} {b}");
+        }
     }
 
     #[test]

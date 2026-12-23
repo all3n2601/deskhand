@@ -140,6 +140,9 @@ pub struct Cli {
     pub upload_dirs: Vec<String>,
     /// `daemon --browser-bridge`: explicitly allow every http(s) site.
     pub allow_all_sites: bool,
+    /// `daemon --browser-bridge`: let the agent reach this machine and the local network (loopback, `localhost`, private ranges, link-local and
+    /// cloud metadata addresses), which is blocked even under `--allow-all-sites`.
+    pub allow_private_network: bool,
     /// `daemon`: directory of plugins to start; `plugin list`: directory to inspect.
     pub plugins: Option<String>,
     /// `daemon`: `name=perm,perm` grants (repeatable). A plugin gets only what it requests AND is granted here.
@@ -235,6 +238,15 @@ impl Command {
 }
 
 impl Cli {
+    /// The sites the browser bridge lets agents reach, from `--allow-sites` or `--allow-all-sites`, `--deny-sites` and
+    /// `--allow-private-network`. A deny list is kept under `--allow-all-sites`, an allow entry for this machine or the local
+    /// network needs `--allow-private-network` (the daemon will not start with an entry the policy would never match), and without
+    /// that flag this machine and the local network are blocked whatever the allow list is.
+    pub fn site_policy(&self) -> Result<deskhand_browser::SitePolicy, String> {
+        let allow = if self.allow_all_sites { None } else { Some(self.allow_sites.clone().unwrap_or_default()) };
+        deskhand_browser::SitePolicy::try_with(allow, self.deny_sites.clone(), self.allow_private_network)
+    }
+
     /// Whether a focus steal is undone. Long-lived servers default to yes; they are the ones that outlive an action.
     pub fn restores(&self) -> bool {
         self.restore_focus || (matches!(self.command, Command::Mcp | Command::Daemon) && !self.no_restore_focus)
@@ -400,7 +412,9 @@ OPTIONS:
   --browser-bridge daemon: accept the browser extension (see extension/); needs one of:
   --allow-sites a.com,b.org   daemon: sites the agent may use (and their subdomains)
   --allow-all-sites           daemon: every http(s) site (an explicit choice, never the default)
-  --deny-sites x.com          daemon: never these sites (wins over the allow list)
+  --deny-sites x.com          daemon: never these sites (wins over the allow list; denying localhost, 127.0.0.1, 0.0.0.0, [::1] or [::] denies them all)
+  --allow-private-network     daemon: also let the agent reach this machine and the local network (localhost, 127.x, 10.x, 192.168.x, 169.254.x
+                              and the like, names with no dot, .local and .internal). Blocked even under --allow-all-sites without this flag
   --upload-dirs /a,/b         daemon: folders browser_upload_file and file_picker_choose may hand files from (none by default: no files;
                               never the home folder or the root; keys and credentials are refused anywhere)
   --bridge <path>  daemon: bridge socket (default $DESKHAND_BRIDGE, else deskhand-bridge.sock beside the daemon socket)
@@ -471,6 +485,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut deny_sites = vec![];
     let mut upload_dirs = vec![];
     let mut allow_all_sites = false;
+    let mut allow_private_network = false;
     let mut plugins = None;
     let mut grants: Vec<(String, Vec<String>)> = vec![];
     let mut self_heal = false;
@@ -621,6 +636,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--deny-sites" => deny_sites = list(it.next().ok_or("--deny-sites needs a value")?),
             "--upload-dirs" => upload_dirs = list(it.next().ok_or("--upload-dirs needs a value")?),
             "--allow-all-sites" => allow_all_sites = true,
+            "--allow-private-network" => allow_private_network = true,
             "--host-dir" => host_dir = Some(it.next().ok_or("--host-dir needs a value")?.clone()),
             "--dir" => dir = Some(it.next().ok_or("--dir needs a value")?.clone()),
             "--traces" => traces = Some(it.next().ok_or("--traces needs a value")?.clone()),
@@ -906,8 +922,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if (plugins.is_some() || !grants.is_empty()) && !matches!(command, Command::Daemon | Command::Plugin { .. }) {
         return Err("--plugins/--grant only apply to `daemon` and `plugin`".into());
     }
-    if (allow_sites.is_some() || allow_all_sites || !deny_sites.is_empty()) && !browser_bridge {
-        return Err("--allow-sites/--allow-all-sites/--deny-sites only apply with `daemon --browser-bridge`".into());
+    if (allow_sites.is_some() || allow_all_sites || allow_private_network || !deny_sites.is_empty()) && !browser_bridge {
+        return Err("--allow-sites/--allow-all-sites/--deny-sites/--allow-private-network only apply with `daemon --browser-bridge`".into());
     }
     if !upload_dirs.is_empty() && !browser_bridge {
         return Err("--upload-dirs only applies with `daemon --browser-bridge`".into());
@@ -921,7 +937,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, schedule_dir, trigger_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, upload_dirs, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, no_indicator, clipboard, risky, budgets, foreground: foreground.unwrap_or_default(), full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, schedule_dir, trigger_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, upload_dirs, allow_all_sites, allow_private_network, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, no_indicator, clipboard, risky, budgets, foreground: foreground.unwrap_or_default(), full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty() || !cli.ask.is_empty() || cli.policy_file.is_some() || cli.approval_ttl_ms.is_some()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny/--ask/--policy-file to `deskhand daemon`".into());
     }
@@ -1452,6 +1468,30 @@ mod tests {
         assert_eq!(d.allow_sites, Some(vec!["example.com".to_string(), "docs.rs".to_string()]));
         assert_eq!(d.deny_sites, vec!["bank.example.com".to_string()]);
         assert!(p("daemon --browser-bridge --allow-all-sites").unwrap().allow_all_sites);
+    }
+
+    #[test]
+    fn the_private_network_is_blocked_unless_the_flag_says_otherwise() {
+        let policy = |args: &str| p(args).unwrap().site_policy();
+        let all = policy("daemon --browser-bridge --allow-all-sites").unwrap();
+        assert!(!all.allows_private_network() && !all.allows_url("http://localhost:3000/") && !all.allows_url("http://169.254.169.254/") && all.allows_url("https://example.com/"));
+        let open = policy("daemon --browser-bridge --allow-all-sites --allow-private-network").unwrap();
+        assert!(open.allows_private_network() && open.allows_url("http://localhost:3000/") && open.allows_url("http://10.0.0.1/"));
+        // an allow entry for it needs the flag, and the daemon says so instead of starting with a rule that never matches
+        let err = policy("daemon --browser-bridge --allow-sites 127.0.0.1").unwrap_err();
+        assert!(err.contains("--allow-private-network"), "{err}");
+        let ok = policy("daemon --browser-bridge --allow-sites 127.0.0.1 --allow-private-network").unwrap();
+        assert!(ok.allows_url("http://127.0.0.1:8080/") && !ok.allows_url("http://localhost/") && !ok.allows_url("https://example.com/"));
+        assert!(p("daemon --allow-private-network").is_err(), "the flag needs the bridge");
+        assert!(p("tree X --browser-bridge --allow-sites a.com --allow-private-network").is_err());
+    }
+
+    #[test]
+    fn a_deny_list_is_kept_under_allow_all_sites() {
+        let all = p("daemon --browser-bridge --allow-all-sites --deny-sites bank.example,localhost --allow-private-network").unwrap().site_policy().unwrap();
+        assert!(!all.allows_url("https://bank.example/") && !all.allows_url("https://www.bank.example/login") && all.allows_url("https://example.com/"));
+        assert!(!all.allows_url("http://127.0.0.1/") && !all.allows_url("http://[::1]/") && !all.allows_url("http://0.0.0.0/"), "denying localhost denies every name for this machine");
+        assert!(all.allows_url("http://10.0.0.1/"), "and nothing else on the private network");
     }
 
     #[test]

@@ -90,7 +90,7 @@ const built = spawnSync("sh", [join(root, "extension/build.sh"), "firefox", extD
 if (built.status !== 0) { console.log("extension build failed:", built.stderr || built.stdout); await finish(1); }
 
 // ---- daemon ----
-const daemon = spawn(deskhand, ["daemon", "--socket", sock, "--audit", join(work, "audit.jsonl"), "--browser-bridge", "--bridge", bridge, "--allow", "Firefox", "--allow-sites", "127.0.0.1"], { stdio: ["ignore", "ignore", "pipe"] });
+const daemon = spawn(deskhand, ["daemon", "--socket", sock, "--audit", join(work, "audit.jsonl"), "--browser-bridge", "--bridge", bridge, "--allow", "Firefox", "--allow-sites", "127.0.0.1", "--allow-private-network"], { stdio: ["ignore", "ignore", "pipe"] });
 let daemonErr = "";
 daemon.stderr.on("data", (d) => { daemonErr += d; });
 cleanups.push(() => daemon.kill("SIGKILL"));

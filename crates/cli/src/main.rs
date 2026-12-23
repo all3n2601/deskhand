@@ -15,7 +15,7 @@ mod watch;
 use args::{Cli, Command};
 use deskhand_core::{FakePlatform, Hub, Platform, SystemClock};
 use deskhand_browser::install::{self as binstall, Browser};
-use deskhand_browser::{bridge_path, BrowserBridge, BrowserPlatform, Composite, SitePolicy};
+use deskhand_browser::{bridge_path, BrowserBridge, BrowserPlatform, Composite};
 use deskhand_mcp::{serve_stdio, Local};
 use deskhand_plugins::{discover, Grants, Permission, PluginHost};
 use deskhand_rpc::{serve_with, Extension, Listener};
@@ -134,12 +134,13 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
         let bpath = cli.bridge.as_ref().map(PathBuf::from).unwrap_or_else(bridge_path);
         let blistener = bind(&bpath).map_err(|e| format!("cannot open the browser bridge: {e}"))?;
         eprintln!("browser bridge listening on {}", bpath.display());
-        let sites = if cli.allow_all_sites {
-            eprintln!("warning: every http(s) site is open to the agent (--allow-all-sites)");
-            SitePolicy::allow_all()
-        } else {
-            SitePolicy::try_new(cli.allow_sites.clone(), cli.deny_sites.clone())?
-        };
+        let sites = cli.site_policy()?;
+        if cli.allow_all_sites {
+            eprintln!("warning: every public http(s) site is open to the agent (--allow-all-sites){}", if cli.deny_sites.is_empty() { "" } else { ", except --deny-sites" });
+        }
+        if cli.allow_private_network {
+            eprintln!("warning: this machine and the local network (localhost, private ranges, link-local and metadata addresses) are open to the agent (--allow-private-network)");
+        }
         let uploads = deskhand_browser::UploadPolicy::new(&cli.upload_dirs)?;
         if uploads.is_off() {
             eprintln!("browser uploads are off (no --upload-dirs): browser_upload_file refuses every file");
