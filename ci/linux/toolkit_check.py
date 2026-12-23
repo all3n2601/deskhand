@@ -102,14 +102,22 @@ def text_of(n):
     return n.get("title") or n.get("value") or ""
 
 
-def find(t, role=None, title=None, pattern=None):
+def texts_of(n):
+    """Every text a node shows: its title and its value (a WinForms DataGridView cell is titled 'Name Row 3, Not sorted.' and holds its text as its value)."""
+    return [t for t in (n.get("title"), n.get("value")) if t]
+
+
+def find(t, role=None, title=None, pattern=None, outside=None):
+    """Nodes by role, title and a pattern their title or value matches; `outside`: not under a node of that role (a WinForms DataGridView names its own rows 'Row 3')."""
     out = []
     for n, parents in walk(t):
+        if outside and any(p.get("role") == outside for p in parents):
+            continue
         if role and n.get("role") != role:
             continue
         if title is not None and n.get("title") != title:
             continue
-        if pattern is not None and not re.fullmatch(pattern, text_of(n)):
+        if pattern is not None and not any(re.fullmatch(pattern, t) for t in texts_of(n)):
             continue
         out.append((n, parents))
     return out
@@ -218,9 +226,10 @@ def dump_atspi(tag):
 
 def region(compact, full, label, pattern, total, first, last):
     """Checks for one scrolling region (the list or the table)."""
-    vis = find(compact, pattern=pattern)
-    all_ = find(full, pattern=pattern)
-    titles = [text_of(n) for n, _ in vis]
+    outside = "AXTable" if label == "list" else None
+    vis = find(compact, pattern=pattern, outside=outside)
+    all_ = find(full, pattern=pattern, outside=outside)
+    titles = [t for n, _ in vis for t in texts_of(n) if re.fullmatch(pattern, t)]
     info(f"{label}: compact read has {len(vis)} matching nodes, full read {len(all_)}; first {titles[:3]} last {titles[-2:]}")
     check(f"{label}: the rows in view are read", 1 <= len(vis) <= 40, f"{len(vis)} rows read")
     check(f"{label}: the first row is read", first in titles, f"{titles[:6]}")
@@ -373,7 +382,7 @@ def main():
             t, _ = read_tree()
             if not t:
                 return None
-            rows = {text_of(n) for n, _ in find(t, pattern=r"Row \d+")}
+            rows = {x for n, _ in find(t, pattern=r"Row \d+", outside="AXTable") for x in texts_of(n)}
             return t if f"Row {LIST_ROWS - 1}" in rows else None
 
         t = wait_for(at_end, 10)
@@ -388,12 +397,12 @@ def main():
             save_dump("compact-tree-after-scroll.txt", after)
             save_dump("compact-tree-after-scroll.json", json.dumps(t2, indent=1))
         if t:
-            rows = {text_of(n) for n, _ in find(t, pattern=r"Row \d+")}
-            trows = {text_of(n) for n, _ in find(t, pattern=r"Table row \d+")}
+            rows = {x for n, _ in find(t, pattern=r"Row \d+", outside="AXTable") for x in texts_of(n)}
+            trows = {x for n, _ in find(t, pattern=r"Table row \d+") for x in texts_of(n)}
             check("and the first row is no longer read", "Row 0" not in rows, f"{sorted(rows)[:5]}")
             check("the last row of the table is read too", f"Table row {TABLE_ROWS - 1}" in trows, f"{sorted(trows)[:5]}")
             check("and the table's first row is not", "Table row 0" not in trows)
-            hidden = max([p.get("collapsed", 0) for n, ps in find(t, pattern=r"Row \d+")[:1] for p in ps] or [0])
+            hidden = max([p.get("collapsed", 0) for n, ps in find(t, pattern=r"Row \d+", outside="AXTable")[:1] for p in ps] or [0])
             if (LABEL, "list") in BUILDS_ONLY_VISIBLE_ROWS:
                 skip("the rows above are counted as hidden", f"{LABEL} builds only the rows near the view: {hidden} were built and are counted")
             else:

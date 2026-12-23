@@ -315,7 +315,7 @@ impl<B: Uia> UiaPlatform<B> {
             }
         };
         let role = ax_role(control, multiline);
-        let child_clip = clip.map(|c| clip_for_children(depth, role, bounds, c));
+        let child_clip = clip.map(|c| clip_children(depth, role, bounds, c));
         let mut node = Node::new(id.clone(), role);
         // R2.2: only a window can be modal, so no other element costs the question
         node.modal = role == "AXWindow" && match src {
@@ -441,6 +441,20 @@ enum Read {
     NotShowing { row: bool },
     /// On screen, but outside the window or scrolled out of its scroll area, in the compact view: counted.
     ScrolledOut,
+}
+
+/// The visible area for the children of an element: what the shared rule says (the window, narrowed by scroll panes), and also
+/// a list, tree, table or data grid's own rectangle. On Windows that rectangle is the viewport the control shows (WinForms'
+/// ListView and DataGridView, WPF's ListBox and DataGrid, WinUI's ListView), not the height of all its rows: a toolkit does not
+/// flag a data grid's rows below the viewport as off screen, they sit at positions below the grid and, with only the window to
+/// clip them, 10 rows under a 150 px grid were read as rows in view (R2.10, seen on the `windows-uia-toolkits` job). A list
+/// whose rectangle is its whole content (a web page's `ul`) is no narrower than the area it is already clipped to.
+fn clip_children(depth: usize, role: &str, bounds: Option<Bounds>, clip: Option<Bounds>) -> Option<Bounds> {
+    let area = clip_for_children(depth, role, bounds, clip);
+    match bounds.filter(Bounds::has_area) {
+        Some(b) if matches!(role, "AXList" | "AXTable") => Some(area.map_or(b, |c| c.intersection(&b))),
+        _ => area,
+    }
 }
 
 fn visible(offscreen: Option<bool>) -> bool {
@@ -1943,6 +1957,34 @@ mod tests {
             // ids are still the real positions
             assert_eq!(compact.find("AXGroup", Some("Row 1")).unwrap().id, "0.0.1");
         }
+    }
+
+    /// A data grid whose rows below its viewport are not flagged off screen: they are on screen as far as the toolkit says, at positions
+    /// under the grid but inside the window (WinForms' DataGridView, seen on the `windows-uia-toolkits` job: rows 6 to 15 of a grid that
+    /// shows 5 were read as rows in view, 10 empty `Row n` groups, and only the rest, below the window, were counted).
+    #[test]
+    fn rows_under_a_grids_viewport_but_inside_the_window_are_counted_not_read() {
+        use crate::roles::{DATA_GRID, DATA_ITEM};
+        let row = |name: &str, y: i32| at(item(name, DATA_ITEM, &[]), 0, y, 400, 20);
+        let items = vec![
+            at(item("Win", WINDOW, &[1, 7]), 0, 0, 800, 600),
+            at(item("Grid", DATA_GRID, &[2, 3, 4, 5, 6]), 0, 300, 400, 40),
+            row("Row 0", 300),
+            row("Row 1", 320),
+            row("Row 2", 340), // under the grid's 40 px viewport, inside the window
+            row("Row 3", 360),
+            row("Row 4", 5000), // below the window
+            at(item("Footer", TEXT, &[]), 10, 560, 100, 20),
+        ];
+        let p = UiaPlatform::new(Mock::new(items, vec![("Grid".into(), vec![0])]));
+        let compact = p.tree_view("Grid", false).unwrap();
+        let rows: Vec<_> = titles(&compact).into_iter().filter(|t| t.starts_with("Row ")).collect();
+        assert_eq!(rows, ["Row 0", "Row 1"], "{}", compact.render());
+        assert_eq!(compact.find("AXTable", Some("Grid")).unwrap().collapsed, 3, "{}", compact.render());
+        assert!(compact.find("AXStaticText", Some("Footer")).is_some(), "what is outside the grid but in the window is still read");
+        // the full view has them all, as before
+        let full = p.tree("Grid").unwrap();
+        assert_eq!(titles(&full).iter().filter(|t| t.starts_with("Row ")).count(), 5);
     }
 
     #[test]
