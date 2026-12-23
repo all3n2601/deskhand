@@ -20,6 +20,7 @@ switch ($Toolkit) {
     "winforms" {
         $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
         & $csc /nologo /target:winexe /out:"$bin\$app.exe" /r:System.Windows.Forms.dll /r:System.Drawing.dll "$src\fixture.cs"
+        Copy-Item "$src\deskhand-fixture.exe.config" "$bin\$app.exe.config"
     }
     "wpf" {
         dotnet build "$src\deskhand-fixture.csproj" -c Release -o $bin --nologo -v minimal
