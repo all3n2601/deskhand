@@ -5,7 +5,7 @@
   "description": "Lets a local deskhand daemon read and operate web pages you allow. Does nothing unless the native host is installed and running.",
   "homepage_url": "https://github.com/all3n2601/deskhand",
   "icons": { "48": "icons/icon-48.png", "96": "icons/icon-96.png" },
-  "permissions": ["nativeMessaging", "scripting", "tabs"],
+  "permissions": ["nativeMessaging", "scripting", "tabs", "alarms"],
   "host_permissions": ["<all_urls>"],
   "background": { "scripts": ["background.js"] },
   "browser_specific_settings": {

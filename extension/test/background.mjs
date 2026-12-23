@@ -1211,6 +1211,13 @@ async function ask(b, msg) {
   check("when the daemon goes away nobody is left waiting at a window for it", b.log.windowsRemoved.includes(w.id));
 }
 
+// ---- R6.5: both manifests ask for `alarms` ----
+// The keepalive alarm is what brings a stopped background back. Firefox's MV3 background is an event page, and the real-Firefox
+// test (firefox.mjs, the firefox-extension CI job) showed it suspended while the daemon was away and never reconnecting without it.
+for (const m of ["chrome", "firefox"]) {
+  const man = JSON.parse(readFileSync(resolve(here, `../manifest.${m}.json`), "utf8"));
+  check(`manifest.${m}.json declares alarms (the keepalive that wakes a stopped background)`, man.permissions.includes("alarms"), JSON.stringify(man.permissions));
+}
 // ---- R6.6: keepalive, watchdog, reconnect and backoff ----
 // The fake runs timers 50x faster: a 5 s ping is 100 ms here, a 1 s backoff 20 ms.
 const hellos = (b) => b.sent.filter((m) => m.type === "hello");
