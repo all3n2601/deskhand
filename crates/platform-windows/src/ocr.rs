@@ -61,20 +61,24 @@ pub(crate) mod winrt {
         CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
     };
     use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};
 
     /// `PW_RENDERFULLCONTENT`: the window renders itself in full, even a DirectX or XAML one, and not what is on top of it.
     const PW_RENDERFULLCONTENT: u32 = 2;
 
-    /// The thread is a member of the multithreaded apartment while this lives (a thread that is already in another
-    /// apartment keeps it: the calls below work in either).
-    struct Apartment(bool);
-    impl Apartment {
-        fn enter() -> Self { Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok()) }
+    /// Puts the calling thread in the multithreaded apartment, once, and leaves it there until the thread ends (a thread that is
+    /// already in another apartment keeps it: the calls below work in either). It is never undone by hand: WinRT factories are
+    /// cached for the process, and tearing the apartment down between two calls on one thread leaves them pointing at it.
+    fn ensure_apartment() {
+        std::thread_local! { static READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+        READY.with(|r| if !r.get() { let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }; r.set(true); });
     }
-    impl Drop for Apartment {
-        fn drop(&mut self) { if self.0 { unsafe { CoUninitialize() } } }
+
+    /// A line on standard error saying where a read is, when `DESKHAND_OCR_TRACE` is set (CI sets it; a crash inside Windows
+    /// leaves nothing else to go on). Never says what was recognised.
+    fn trace(stage: &str) {
+        if std::env::var_os("DESKHAND_OCR_TRACE").is_some() { eprintln!("ocr trace: {stage}"); }
     }
 
     fn no_language() -> Failure { Failure::new(ErrorCode::Unavailable, NO_LANGUAGE_HINT) }
@@ -85,24 +89,30 @@ pub(crate) mod winrt {
 
     /// Whether an OCR engine can be made for the person's languages.
     pub fn check() -> Result<(), Failure> {
-        let _com = Apartment::enter();
+        ensure_apartment();
+        trace("check");
         engine().map(|_| ())
     }
 
     /// Every line of text in the picture.
     pub fn recognize(shot: &Shot) -> Result<Vec<Observation>, Failure> {
-        let _com = Apartment::enter();
+        ensure_apartment();
+        trace("recognize: start");
         let fail = |what: &str, e: windows::core::Error| Failure::new(ErrorCode::Unavailable, format!("Windows.Media.Ocr failed at {what}: {e}"));
         let engine = engine()?;
+        trace("engine made");
         let max = OcrEngine::MaxImageDimension().unwrap_or(2600);
         if shot.width > max || shot.height > max {
             return Err(Failure::new(ErrorCode::Unsupported, format!("the window's picture is {}x{} pixels and Windows.Media.Ocr reads at most {max} on a side", shot.width, shot.height)));
         }
+        trace("writing the buffer");
         let writer = DataWriter::new().map_err(|e| fail("DataWriter", e))?;
         writer.WriteBytes(&shot.bgra).map_err(|e| fail("WriteBytes", e))?;
         let buffer = writer.DetachBuffer().map_err(|e| fail("DetachBuffer", e))?;
         let bitmap = SoftwareBitmap::CreateCopyFromBuffer(&buffer, BitmapPixelFormat::Bgra8, shot.width as i32, shot.height as i32).map_err(|e| fail("SoftwareBitmap", e))?;
+        trace("bitmap made; recognising");
         let result = engine.RecognizeAsync(&bitmap).and_then(|op| op.get()).map_err(|e| fail("RecognizeAsync", e))?;
+        trace("recognised; reading lines");
         let mut lines: Vec<Words> = vec![];
         for line in &result.Lines().map_err(|e| fail("Lines", e))? {
             let mut words: Words = vec![];
@@ -112,6 +122,7 @@ pub(crate) mod winrt {
             }
             lines.push(words);
         }
+        trace("done");
         Ok(merge_lines(&lines, shot.width, shot.height))
     }
 

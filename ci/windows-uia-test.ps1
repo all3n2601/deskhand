@@ -219,6 +219,7 @@ try {
     Write-Host "=== ocr"
     function Run-Ocr {
         $env:DH_OCR_APP = $app
+        $env:DESKHAND_OCR_TRACE = "1"
         $o = cargo test -p deskhand-platform-windows --locked --lib --test ocr_live -- --ignored --nocapture windows_ocr_reads a_real_window_is_pictured 2>&1 | Out-String
         return @{ Out = $o; Rc = $LASTEXITCODE }
     }
