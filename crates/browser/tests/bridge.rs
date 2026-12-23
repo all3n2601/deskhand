@@ -205,7 +205,10 @@ fn a_closed_browser_stops_answering_and_pending_calls_fail_fast() {
 /// of the person's own browser window) instead of `unavailable`. A test that waited for `get` to turn `None` and
 /// then called once crossed that gap only now and then; it failed once on Windows CI (run 51072958976). This one
 /// asks `handles` (what `tree` asks first) as fast as it can through the whole close, so it crosses the gap every
-/// round: a browser that was attached stays the bridge's to answer for from the first instant to the last.
+/// round: a browser that was attached stays the bridge's to answer for from the first instant to the last. `status`
+/// (what `doctor` prints) has the same gap: a test that waited for `get` to turn `None` and then read the doctor line
+/// failed once on Windows CI (run 51244186526, `doctor_remembers_when_a_browser_that_went_away_was_last_heard_from`),
+/// so it must list the browser, attached or detached, at every instant too.
 #[test]
 fn a_browser_that_is_closing_is_still_the_bridges_to_answer_for() {
     let rig = Rig::new("closing");
@@ -217,6 +220,7 @@ fn a_browser_that_is_closing_is_still_the_bridges_to_answer_for() {
         let t0 = Instant::now();
         loop {
             assert!(p.handles("Chrome"), "round {round}: for a moment the bridge neither served the browser nor remembered it, so a call fell through to the desktop (`not_found`)");
+            assert!(rig.bridge.status().iter().any(|b| b.name == "Chrome"), "round {round}: for a moment `doctor` neither listed the browser as attached nor as detached");
             if rig.bridge.get("Chrome").is_none() && rig.bridge.recently_detached("Chrome") { break; }
             assert!(t0.elapsed() < Duration::from_secs(3), "disconnect was never noticed");
         }

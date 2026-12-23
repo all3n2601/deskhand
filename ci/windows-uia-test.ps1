@@ -140,17 +140,22 @@ try {
     Write-Host "=== via daemon: $out"
     Check "append through the daemon is verified" ($out -match "verified")
 
-    # The daemon's threads: each with the module its start routine lives in, so an extra thread is named, not just counted.
-    function Show-Threads([string]$label, [int]$procId) {
+    # A leak is a thread left behind by each watch, so it grows with the number of watches. What the daemon showed instead
+    # was a few extra threads that appear on first use and then stay, up to 14 in all: the count after the first watch
+    # was 12 or 13 and after seven it was 12 to 14 (14 again after nineteen, in a diagnostic run that listed every thread:
+    # all idle waits, with start addresses that all resolve to ntdll's thread-start stub, so none could be attributed). Runs 50140677679, 50187136283, 51005036628, 51008051675, 51149407600,
+    # 51034628399 and 51218523855 failed the old "at most one more than after the first watch" check on exactly 12 -> 14,
+    # and the count stayed at 14 through the whole 10 s wait, so waiting longer could not have helped. So: let those threads
+    # appear first, take the baseline, then watch twelve more times. A leak adds twelve; the daemon adds nothing more.
+    function Get-ThreadLines([int]$procId) {
         $p = Get-Process -Id $procId
         $mods = @($p.Modules | ForEach-Object { [pscustomobject]@{ Name = $_.ModuleName; Base = [int64]$_.BaseAddress; Size = [int64]$_.ModuleMemorySize } })
-        Write-Host "=== threads ($label): $($p.Threads.Count)"
         foreach ($t in ($p.Threads | Sort-Object Id)) {
             $a = [int64]$t.StartAddress
             $m = $mods | Where-Object { $a -ge $_.Base -and $a -lt ($_.Base + $_.Size) } | Select-Object -First 1
             $where = if ($m) { "{0}+0x{1:x}" -f $m.Name, ($a - $m.Base) } else { "0x{0:x}" -f $a }
             $wait = if ($t.ThreadState -eq "Wait") { [string]$t.WaitReason } else { "" }
-            Write-Host ("    {0,6}  {1,-8} {2,-14} {3}" -f $t.Id, $t.ThreadState, $wait, $where)
+            "    {0,6}  {1,-8} {2,-14} {3}" -f $t.Id, $t.ThreadState, $wait, $where
         }
     }
     function Watch-Cycles([int]$n) {
@@ -168,14 +173,17 @@ try {
 
     & $dh watch $app --socket $sock --for 1 | Out-Null
     Start-Sleep -Seconds 2
-    $t0 = (Get-Process -Id $daemon.Id).Threads.Count
-    Show-Threads "after one watch" $daemon.Id
-    $t1 = Watch-Cycles 6
-    Show-Threads "after six more" $daemon.Id
-    $t2 = Watch-Cycles 6
-    Show-Threads "after six more again" $daemon.Id
-    Write-Host "=== daemon threads: $t0 after one watch, $t1 after six more, $t2 after six more again"
-    Check "stopped watches do not leak threads" ($t1 -le ($t0 + 1))
+    $tFirst = (Get-Process -Id $daemon.Id).Threads.Count
+    $t0 = Watch-Cycles 6
+    $linesBefore = @(Get-ThreadLines $daemon.Id)
+    $t1 = Watch-Cycles 12
+    Write-Host "=== daemon threads: $tFirst after one watch, $t0 after seven (the pool is full), $t1 after twelve more"
+    $leaked = $t1 -gt ($t0 + 3)
+    if ($leaked) {
+        Write-Host "=== threads after seven watches"; $linesBefore | ForEach-Object { Write-Host $_ }
+        Write-Host "=== threads after nineteen watches"; Get-ThreadLines $daemon.Id | ForEach-Object { Write-Host $_ }
+    }
+    Check "stopped watches do not leak threads" (-not $leaked)
     Stop-Process -Id $daemon.Id -Force -ErrorAction SilentlyContinue
     $log = if (Test-Path $audit) { Get-Content $audit -Raw } else { "" }
     Check "the daemon wrote an audit log" ($log -match "act.request")
