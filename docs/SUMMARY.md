@@ -20,6 +20,7 @@
 
 - [Trust, policy, and approvals](trust.md)
 - [Audit log](audit-log.md)
+- [Parser fuzzing](fuzzing.md)
 - [Focus protection](focus.md)
 - [Sandbox image](sandbox.md)
 - [Extension permissions](extension-permissions.md)
