@@ -71,18 +71,18 @@ fn a_steal_is_seen_on_the_real_front_and_what_is_said_matches_who_is_in_front() 
     conn.set_input_focus(InputFocus::POINTER_ROOT, target_window, x11rb::CURRENT_TIME).unwrap();
     conn.flush().unwrap();
     let staged = Instant::now();
-    if !wait_for("the target to be active", 2, || p.a11y.active_window() == Some(target_window)) {
-        println!("SKIPPED: the window manager did not make {target} active after XSetInputFocus (active is {:?}), so no steal was staged", p.a11y.active_window());
-        println!("events during the failed attempt: {:?}", p.focus_events());
-        return;
-    }
-    println!("staged: {target} active {} ms after the request", staged.elapsed().as_millis());
+    // Judged by what the watch said, not by polling the active window: when the hand-back works the old window is back
+    // within a few ms, so a poll can miss the target's moment in front (the first CI run did exactly that).
     let mut events = vec![];
     wait_for("the watch to finish", 5, || {
         events.extend(p.focus_events());
         events.iter().any(|e| matches!(e, FocusEvent::Restored { .. } | FocusEvent::RestoreFailed { .. } | FocusEvent::UserTookOver { .. }))
     });
-    println!("events: {events:?}");
+    println!("events {} ms after the request: {events:?}", staged.elapsed().as_millis());
+    if events.is_empty() {
+        println!("SKIPPED: the window manager did not make {target} active after XSetInputFocus (active is {:?}), so no steal was staged", p.a11y.active_window());
+        return;
+    }
     let active = p.a11y.active_window();
     assert!(events.iter().any(|e| matches!(e, FocusEvent::Stolen { to, .. } if *to == target)) || events.iter().any(|e| matches!(e, FocusEvent::UserTookOver { .. })),
         "the target coming forward is a steal (or the server's idle counter said the display was in use): {events:?}");
