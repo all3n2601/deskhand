@@ -79,11 +79,13 @@ export async function createStack(opts) {
   const work = mkdtempSync(join(shortTmp(), "dhe2e-"));
   const home = join(work, "home"), profile = join(work, "profile"), hostDir = join(work, "host"), extDir = join(work, "ext");
   const sock = join(work, "d.sock"), bridge = join(work, "b.sock"), audit = join(work, "audit.jsonl");
-  for (const d of [home, profile, join(home, ".config"), join(home, ".cache"), join(home, ".local/share")]) mkdirSync(d, { recursive: true });
+  const tmp = join(work, "tmp");
+  for (const d of [home, profile, tmp, join(home, ".config"), join(home, ".cache"), join(home, ".local/share")]) mkdirSync(d, { recursive: true });
   // every process below gets this environment: no real home, no real config
   const env = {
     ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), XDG_CACHE_HOME: join(home, ".cache"), XDG_DATA_HOME: join(home, ".local/share"),
     DESKHAND_BRIDGE: bridge,
+    TMPDIR: tmp, // the browser's own scratch folders (Linux: org.chromium.Chromium.*, left behind by a killed browser) go with the work directory
     DESKHAND_NO_INDICATOR: "1", // the on-screen "an app is being used" pill is a window: a test run shows none (macOS)
   };
   delete env.DESKHAND_SOCKET; delete env.DESKHAND_AUDIT;
