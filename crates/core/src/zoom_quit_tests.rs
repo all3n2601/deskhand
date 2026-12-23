@@ -1071,6 +1071,37 @@ fn the_policy_judges_an_instance_by_the_name_of_its_app() {
 }
 
 #[test]
+fn a_rule_written_for_one_instance_by_another_name_of_the_app_holds_it() {
+    let p = || FakePlatform::new("MSTeams").with_alias("Microsoft Teams").with_instances(&[5, 6]);
+    let mut e = Engine::new(p(), Policy::deny(vec!["Microsoft Teams#5".into()]));
+    assert_eq!(e.tree("MSTeams#5").unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(e.tree("MSTeams#6").is_ok(), "the other instance is not named by the rule");
+    // an ask rule written that way holds it too
+    let ask = AskRules { apps: vec!["Microsoft Teams#5".into()], ..Default::default() };
+    let mut e = Engine::new(p(), Policy::deny(vec![]).with_ask(ask));
+    assert!(matches!(e.act("MSTeams#5", &Action::Activate), Err(ErrorCode::ApprovalRequired | ErrorCode::ApprovalDenied)));
+    assert!(e.act("MSTeams#6", &Action::Activate).is_ok());
+}
+
+#[test]
+fn a_lease_on_an_app_is_a_lease_on_every_instance_of_it() {
+    let (mut h, _log) = hub(two_textedits());
+    let a = h.open_session("a", Policy::deny(vec![])).unwrap();
+    let b = h.open_session("b", Policy::deny(vec![])).unwrap();
+    h.lease(&a, "TextEdit", None).unwrap();
+    // the second session cannot take the app by naming one of its instances, nor act on one
+    assert_eq!(h.lease(&b, "TextEdit#101", None).unwrap_err(), ErrorCode::Locked);
+    assert_eq!(h.act(&b, "TextEdit#101", &Action::Activate).unwrap_err(), ErrorCode::NoLease);
+    // the holder acts on an instance under its lease
+    assert!(h.act(&a, "TextEdit#101", &Action::Activate).is_ok());
+    // and the other way round: a lease taken through an instance is the app's
+    h.release(&a, "TextEdit").unwrap();
+    h.lease(&b, "TextEdit#202", None).unwrap();
+    assert_eq!(h.lease(&a, "TextEdit", None).unwrap_err(), ErrorCode::Locked);
+    assert_eq!(h.act(&a, "TextEdit#101", &Action::Activate).unwrap_err(), ErrorCode::NoLease);
+}
+
+#[test]
 fn an_ask_rule_for_an_app_also_holds_its_instances() {
     // nobody is connected to approve, so a held action is refused (ask fails closed); an action nothing holds runs
     let ask = AskRules { apps: vec!["TextEdit".into()], ..Default::default() };

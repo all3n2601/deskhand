@@ -1097,6 +1097,7 @@ pub mod mock {
             String::from_utf16(u.get(s..s + l)?).ok()
         }
         fn focused(&self, app: &str) -> Option<El> {
+            let app = self.instance_of(app).ok()?; // as the real bus: a name two processes go by has no focus to give
             if !self.apps.iter().any(|(n, _)| n == app) { return None; }
             (*self.focus.lock().unwrap()).map(el)
         }
@@ -1329,6 +1330,15 @@ mod tests {
         assert!(p.tree("Notepad#2200").is_ok());
         assert_eq!(p.tree("Notepad#900").unwrap_err(), ErrorCode::NotFound, "another app's pid reaches nothing");
         assert!(p.tree("Other").is_ok(), "an app with one process is as before");
+    }
+
+    #[test]
+    fn the_focused_control_of_a_name_two_processes_go_by_is_not_given_to_either() {
+        let p = two_notepads();
+        *p.uia.focus.lock().unwrap() = Some(3);
+        assert_eq!(p.uia.focused("Notepad"), None, "typing must not land in whichever Notepad has the focus");
+        assert!(p.uia.focused("Notepad#4100").is_some());
+        assert_eq!(p.uia.focused("Notepad#1"), None);
     }
 
     #[test]

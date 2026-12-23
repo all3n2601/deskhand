@@ -644,6 +644,9 @@ mod live {
         }
 
         fn focused(&self, app: &str) -> Option<El> {
+            // a bare name that two processes go by is refused here as everywhere (the system focus would otherwise pick one
+            // for the caller), and `Name#pid` must be a process that exists
+            if self.windows(app).is_err() { return None; }
             // the system-wide focus, when it is the app's (that is the foreground app's control)
             if let Ok(el) = unsafe { self.auto.GetFocusedElement() } {
                 let pid = unsafe { el.CurrentProcessId() }.unwrap_or(0);
