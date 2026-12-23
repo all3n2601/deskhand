@@ -52,7 +52,7 @@ struct Out {
     recorded: Option<String>,
 }
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     let mut o = String::from("\"");
     for c in s.chars() {
         match c {

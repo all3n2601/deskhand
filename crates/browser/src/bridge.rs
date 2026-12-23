@@ -1,6 +1,7 @@
 //! The daemon's end of the bridge: a socket that browser hosts connect to, and a per-browser
 //! connection that turns "ask the extension" into a blocking call with a timeout.
 use crate::liveness::{ago, Health, Liveness, Timing};
+use crate::peer::{BridgeAuth, PeerFacts, Refusal, HANDSHAKE_TIMEOUT, MAX_AUTH_LINE, MAX_HELLO_LINE};
 use crate::site::SitePolicy;
 use crate::upload::UploadPolicy;
 use deskhand_core::{Clock, ErrorCode, Event, EventKind, EventSink, Subscription, SystemClock, TabOwner};
@@ -8,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use deskhand_rpc::{Listener, Stream};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::cell::RefCell;
@@ -44,8 +45,14 @@ pub(crate) fn note_gap(app: &str) {
         if matches!(app, "Chrome" | "Chromium") { ", usually within 30 s" } else { "" })));
 }
 /// An element action found no such element on its page (R6.10): the id is stale. The engine picks the note up like the other.
-pub(crate) fn note_stale(app: &str, detail: String) { note_unavailable(app, Some(detail)); }
-fn forget_unavailable() { LAST_UNAVAILABLE.with(|l| *l.borrow_mut() = None); }
+/// A call that already said why it failed (a write refused because the tab is not the session's) keeps its own words.
+pub(crate) fn note_stale(app: &str, detail: String) {
+    if LAST_UNAVAILABLE.with(|l| l.borrow().as_ref().is_some_and(|(a, d)| a == app && d.is_some())) { return; }
+    note_unavailable(app, Some(detail));
+}
+/// An action was refused because its tab is not one this session opened or took over (audit B3). The words are the refusal's.
+pub(crate) fn note_not_adopted(app: &str, detail: String) { note_unavailable(app, Some(detail)); }
+pub(crate) fn forget_unavailable() { LAST_UNAVAILABLE.with(|l| *l.borrow_mut() = None); }
 
 /// What the bridge can say about the browser call that just failed `unavailable` on this thread (and forgets it).
 /// `None` when the last call on this thread did not go to the browser `app`, or the bridge has nothing to add.
@@ -441,6 +448,35 @@ struct Shared {
     browsers: Mutex<HashMap<String, Arc<Conn>>>,
     /// Browsers that were attached and are not now. For `doctor`, and for serving the name while it reconnects.
     gone: Mutex<HashMap<String, Gone>>,
+    /// Peers the bridge turned away (B1), for `doctor` and for the audit log.
+    refusals: Mutex<RefusalLog>,
+}
+
+/// How many refused peers are written to the audit log per minute before the rest are only counted (a process that
+/// reconnects in a loop must not fill the log).
+const REFUSALS_LOGGED_PER_MINUTE: u32 = 10;
+
+#[derive(Default)]
+struct RefusalLog {
+    total: u64,
+    window_start_ms: u64,
+    logged_in_window: u32,
+    /// Refused since the last one that was written to the audit log.
+    suppressed: u64,
+    /// When the last was refused (monotonic ms), and why.
+    last: Option<(u64, String)>,
+}
+
+/// A peer the bridge refused: what to write to the audit log. Never holds a secret or anything the peer sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerRefusal {
+    /// A short stable word (`wrong_user`, `not_the_host`, `no_secret`, `bad_secret`, ...).
+    pub code: &'static str,
+    pub detail: String,
+    /// The process the kernel named, if it did.
+    pub peer_pid: Option<u32>,
+    /// More were refused since the last one reported, and were not reported (rate limit).
+    pub suppressed: u64,
 }
 
 /// A browser whose connection went away (monotonic ms).
@@ -460,6 +496,12 @@ pub struct BrowserBridge {
     uploads: UploadPolicy,
     timing: Timing,
     clock: SharedClock,
+    /// Who may connect. `None` accepts nobody (`serve` refuses to start): there is no unauthenticated mode.
+    auth: Option<BridgeAuth>,
+    /// How long a peer has to finish the handshake (`HANDSHAKE_TIMEOUT`; tests shorten it).
+    handshake: Duration,
+    /// Where refused peers are reported, to be written to the audit log.
+    refused: Option<Sender<PeerRefusal>>,
 }
 
 impl Default for BrowserBridge {
@@ -501,7 +543,44 @@ impl BrowserStatus {
 impl BrowserBridge {
     /// A bridge that lets agents see and act only on pages `sites` allows. `Default` allows none.
     pub fn new(sites: SitePolicy) -> Self {
-        Self { shared: Arc::default(), sites, uploads: UploadPolicy::default(), timing: Timing::default(), clock: Arc::new(SystemClock) }
+        Self { shared: Arc::default(), sites, uploads: UploadPolicy::default(), timing: Timing::default(), clock: Arc::new(SystemClock), auth: None, handshake: HANDSHAKE_TIMEOUT, refused: None }
+    }
+
+    /// Who may connect as a native host (B1). Without this the bridge accepts nobody.
+    pub fn with_auth(mut self, auth: BridgeAuth) -> Self { self.auth = Some(auth); self }
+
+    /// How long a peer has to finish the handshake. Tests shorten it.
+    #[doc(hidden)]
+    pub fn with_handshake_timeout(mut self, d: Duration) -> Self { self.handshake = d; self }
+
+    /// Report every refused peer here (rate limited), for the daemon to write to its audit log.
+    pub fn with_refusal_reports(mut self, tx: Sender<PeerRefusal>) -> Self { self.refused = Some(tx); self }
+
+    /// How many peers were refused since the daemon started, and the last reason with how long ago it was.
+    pub fn refused_peers(&self) -> (u64, Option<(u64, String)>) {
+        let now = self.clock.monotonic_ms();
+        let g = lock(&self.shared.refusals);
+        (g.total, g.last.as_ref().map(|(at, why)| (now.saturating_sub(*at), why.clone())))
+    }
+
+    fn note_refused(&self, r: &Refusal, facts: &PeerFacts) {
+        let now = self.clock.monotonic_ms();
+        let report = {
+            let mut g = lock(&self.shared.refusals);
+            g.total += 1;
+            g.last = Some((now, format!("{}: {}", r.code(), r.detail())));
+            if now.saturating_sub(g.window_start_ms) >= 60_000 || g.total == 1 { g.window_start_ms = now; g.logged_in_window = 0; }
+            if g.logged_in_window < REFUSALS_LOGGED_PER_MINUTE {
+                g.logged_in_window += 1;
+                Some(std::mem::take(&mut g.suppressed))
+            } else {
+                g.suppressed += 1;
+                None
+            }
+        };
+        if let (Some(suppressed), Some(tx)) = (report, &self.refused) {
+            let _ = tx.send(PeerRefusal { code: r.code(), detail: r.detail(), peer_pid: facts.cred.pid, suppressed });
+        }
     }
 
     /// How often extensions are pinged and when one that does not answer is called silent (R6.6). Tests shorten it.
@@ -513,10 +592,16 @@ impl BrowserBridge {
     /// Every browser attached now, then every one that was and went away, by name.
     pub fn status(&self) -> Vec<BrowserStatus> {
         let now = self.clock.monotonic_ms();
-        let mut v: Vec<BrowserStatus> = lock(&self.shared.browsers).values().filter(|c| c.alive())
-            .map(|c| BrowserStatus { name: c.name.clone(), attached: true, heard_ago_ms: c.heard_ago_ms(), health: c.health() }).collect();
-        let attached: HashSet<String> = v.iter().map(|s| s.name.clone()).collect();
-        for (name, g) in lock(&self.shared.gone).iter().filter(|(n, _)| !attached.contains(*n)) {
+        // A connection is marked dead before it is taken out of the map and noted in `gone`: one that is dead and still
+        // in the map is listed as detached, so a browser is never in neither list for the moment in between.
+        let mut v: Vec<BrowserStatus> = lock(&self.shared.browsers).values()
+            .map(|c| if c.alive() {
+                BrowserStatus { name: c.name.clone(), attached: true, heard_ago_ms: c.heard_ago_ms(), health: c.health() }
+            } else {
+                BrowserStatus { name: c.name.clone(), attached: false, heard_ago_ms: c.heard_ago_ms(), health: Health::Unprobed }
+            }).collect();
+        let listed: HashSet<String> = v.iter().map(|s| s.name.clone()).collect();
+        for (name, g) in lock(&self.shared.gone).iter().filter(|(n, _)| !listed.contains(*n)) {
             v.push(BrowserStatus { name: name.clone(), attached: false, heard_ago_ms: now.saturating_sub(g.heard), health: Health::Unprobed });
         }
         v.sort_by(|a, b| (!a.attached, &a.name).cmp(&(!b.attached, &b.name)));
@@ -542,8 +627,14 @@ impl BrowserBridge {
     /// backend's view of the person's own window.
     pub fn recently_detached(&self, name: &str) -> bool {
         let now = self.clock.monotonic_ms();
-        lock(&self.shared.gone).get(name).is_some_and(|g| now.saturating_sub(g.detached) < RECONNECT_GRACE_MS)
-            && lock(&self.shared.browsers).get(name).is_none_or(|c| !c.alive())
+        // A connection is marked dead before it is taken out of the map and noted in `gone`. In that gap the
+        // browser is neither attached nor remembered, so a call found nothing and fell through to the desktop
+        // (`not_found`, and the person's own window). A dead connection still in the map is detached already.
+        let closing = lock(&self.shared.browsers).get(name).is_some_and(|c| !c.alive());
+        if closing { return true; }
+        // one lock at a time: the close path takes `browsers` and then `gone`
+        let noted = lock(&self.shared.gone).get(name).is_some_and(|g| now.saturating_sub(g.detached) < RECONNECT_GRACE_MS);
+        noted && lock(&self.shared.browsers).get(name).is_none_or(|c| !c.alive())
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -552,8 +643,17 @@ impl BrowserBridge {
         v
     }
 
+    /// A peer failed authentication: close it without an answer, count it and report it.
+    fn refuse(&self, r: &Refusal, facts: &PeerFacts, socket: &Stream) {
+        let _ = socket.shutdown(std::net::Shutdown::Both);
+        self.note_refused(r, facts);
+    }
+
     /// Accept host connections on `listener` until `stop` is set.
     pub fn serve(&self, listener: Listener, stop: Arc<AtomicBool>) -> std::io::Result<()> {
+        if self.auth.is_none() {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the browser bridge has no peer authentication configured, so it accepts nobody (BrowserBridge::with_auth)"));
+        }
         listener.set_nonblocking(true)?;
         while !stop.load(Ordering::Relaxed) {
             match listener.accept() {
@@ -570,12 +670,63 @@ impl BrowserBridge {
 
     /// Hosts get a name from their hello. Names are a closed set: a host cannot register as
     /// anything else, so it cannot shadow a desktop app that is not a browser.
+    ///
+    /// Before any of that the peer is authenticated (B1, see `peer`): the kernel must name it as this user running an
+    /// installed deskhand native host, its first line must be the daemon's session secret, and the kernel must still name
+    /// the same process after it has said so. Anything else is closed without an answer and reported.
     fn connection(&self, stream: Stream) {
+        let Some(auth) = &self.auth else { return };
         let _ = stream.set_nonblocking(false);
-        let (Ok(writer), Ok(shutdown)) = (stream.try_clone(), stream.try_clone()) else { return };
+        let (Ok(writer), Ok(shutdown), Ok(cutoff)) = (stream.try_clone(), stream.try_clone(), stream.try_clone()) else { return };
+
+        // 1. who is on the other end, before a byte is read
+        let facts = auth.probe(&stream);
+        if let Err(r) = auth.judge_peer(&facts) { return self.refuse(&r, &facts, &shutdown); }
+
+        // 2. the handshake has a deadline: a peer that says nothing is cut off, not waited for
+        let done = Arc::new(AtomicBool::new(false));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        {
+            let (done, timed_out, limit) = (Arc::clone(&done), Arc::clone(&timed_out), self.handshake);
+            std::thread::spawn(move || {
+                let t0 = std::time::Instant::now();
+                while t0.elapsed() < limit {
+                    if done.load(Ordering::Relaxed) { return; }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if !done.swap(true, Ordering::Relaxed) {
+                    timed_out.store(true, Ordering::Relaxed);
+                    let _ = cutoff.shutdown(std::net::Shutdown::Both);
+                }
+            });
+        }
+        let refuse_with = |r: Refusal| {
+            let r = if timed_out.load(Ordering::Relaxed) { Refusal::Timeout } else { r };
+            done.store(true, Ordering::Relaxed);
+            self.refuse(&r, &facts, &shutdown);
+        };
+
         let mut reader = BufReader::new(stream);
+        // 3. the secret, on a bounded line
         let mut first = String::new();
-        if reader.read_line(&mut first).unwrap_or(0) == 0 { return; }
+        let got = (&mut reader).take(MAX_AUTH_LINE).read_line(&mut first).unwrap_or(0);
+        if got == 0 || !first.ends_with('\n') { return refuse_with(Refusal::NoSecret); }
+        if let Err(r) = auth.judge_line(&first) { return refuse_with(r); }
+        // the process on the socket is still the one that was checked (a descriptor can be handed to another process)
+        let again = auth.probe(reader.get_ref());
+        if let Err(r) = auth.judge_peer(&again) { return refuse_with(r); }
+        if again.cred != facts.cred && again.cred.pid.is_some() && facts.cred.pid.is_some() { return refuse_with(Refusal::PeerChanged); }
+
+        // 4. the hello
+        let mut first = String::new();
+        let got = (&mut reader).take(MAX_HELLO_LINE).read_line(&mut first).unwrap_or(0);
+        if got == 0 || !first.ends_with('\n') {
+            if timed_out.load(Ordering::Relaxed) { return refuse_with(Refusal::Timeout); }
+            done.store(true, Ordering::Relaxed);
+            return;
+        }
+        done.store(true, Ordering::Relaxed);
+        if timed_out.load(Ordering::Relaxed) { return; }
         let Ok(hello) = serde_json::from_str::<Value>(&first) else { return };
         if hello.get("type").and_then(Value::as_str) != Some("hello") { return; }
         let name = match hello.get("browser").and_then(Value::as_str) {

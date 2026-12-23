@@ -39,6 +39,8 @@ pub enum TriggerCmd {
 pub enum Command {
     Daemon,
     Audit,
+    /// `top [--once] [--interval SECONDS] [--daemon | --socket <path>]`: live view of daemon metrics (R7.8).
+    Top,
     Eval,
     Mcp,
     /// `plugin list` / `plugin call <plugin> <tool> [json]`
@@ -55,6 +57,8 @@ pub enum Command {
     Trigger(TriggerCmd),
     /// `scheduler [--for SECONDS]`: run every schedule when it is due, through a daemon.
     Scheduler,
+    /// `record --app <name> --out <file> [--duration SECS]`: observe accessibility events and write a draft recipe.
+    Record,
     /// `view <trace.jsonl|audit.jsonl> [--out file.html] [--include-text]`
     View { file: String },
     /// `doctor [--fix]`: `--fix` opens the System Settings pane for each failing permission (macOS).
@@ -115,6 +119,8 @@ pub struct Cli {
     pub count: Option<u64>,
     /// `watch`: stop after this many seconds.
     pub for_secs: Option<u64>,
+    /// `record`: stop after this many seconds.
+    pub duration_secs: Option<u64>,
     /// `schedule` and `scheduler`: the directory of schedule files (default `~/.config/deskhand/schedules`).
     pub schedule_dir: Option<String>,
     /// `trigger` and `scheduler`: the directory of trigger files (default `~/.config/deskhand/triggers`).
@@ -131,6 +137,9 @@ pub struct Cli {
     pub dir: Option<String>,
     /// `daemon --browser-bridge`: bridge socket path.
     pub bridge: Option<String>,
+    /// `daemon --browser-bridge`: a native-host program to accept besides the ones the browsers' manifests name and the one next to
+    /// the daemon (for a host installed with `browser install --dir`, which no browser reads).
+    pub bridge_hosts: Vec<String>,
     /// `browser install`: copy the host binary here (default: the per-user data dir).
     pub host_dir: Option<String>,
     /// `daemon --browser-bridge`: websites the agent may use (and their subdomains).
@@ -140,6 +149,9 @@ pub struct Cli {
     pub upload_dirs: Vec<String>,
     /// `daemon --browser-bridge`: explicitly allow every http(s) site.
     pub allow_all_sites: bool,
+    /// `daemon --browser-bridge`: let the agent reach this machine and the local network (loopback, `localhost`, private ranges, link-local and
+    /// cloud metadata addresses), which is blocked even under `--allow-all-sites`.
+    pub allow_private_network: bool,
     /// `daemon`: directory of plugins to start; `plugin list`: directory to inspect.
     pub plugins: Option<String>,
     /// `daemon`: `name=perm,perm` grants (repeatable). A plugin gets only what it requests AND is granted here.
@@ -226,6 +238,18 @@ pub struct Cli {
     /// `replay`: also replay pointer steps aimed at a raw screen point (never re-resolved).
     pub allow_coordinates: bool,
     // ---- end r7.2 replay ----
+    // ---- r7.8 observability ----
+    /// `top`: print one frame and exit.
+    pub once: bool,
+    /// `top`: refresh interval in seconds (default 1).
+    pub interval_secs: Option<u64>,
+    /// `daemon`: opt-in OpenTelemetry OTLP/HTTP JSON metrics endpoint URL.
+    pub otel_endpoint: Option<String>,
+    /// `daemon`: allow plaintext `http://` OTLP export to non-loopback hosts.
+    pub otel_insecure_remote: bool,
+    /// `daemon`: OTLP export interval in seconds (default 10).
+    pub otel_interval_secs: Option<u64>,
+    // ---- end r7.8 observability ----
 }
 
 impl Command {
@@ -235,6 +259,15 @@ impl Command {
 }
 
 impl Cli {
+    /// The sites the browser bridge lets agents reach, from `--allow-sites` or `--allow-all-sites`, `--deny-sites` and
+    /// `--allow-private-network`. A deny list is kept under `--allow-all-sites`, an allow entry for this machine or the local
+    /// network needs `--allow-private-network` (the daemon will not start with an entry the policy would never match), and without
+    /// that flag this machine and the local network are blocked whatever the allow list is.
+    pub fn site_policy(&self) -> Result<deskhand_browser::SitePolicy, String> {
+        let allow = if self.allow_all_sites { None } else { Some(self.allow_sites.clone().unwrap_or_default()) };
+        deskhand_browser::SitePolicy::try_with(allow, self.deny_sites.clone(), self.allow_private_network)
+    }
+
     /// Whether a focus steal is undone. Long-lived servers default to yes; they are the ones that outlive an action.
     pub fn restores(&self) -> bool {
         self.restore_focus || (matches!(self.command, Command::Mcp | Command::Daemon) && !self.no_restore_focus)
@@ -268,7 +301,9 @@ deskhand: computer-use engine (M1.5)
 
 USAGE:
   deskhand daemon [--socket <path>] [--audit <path>]
+                  [--otel-endpoint <url> [--otel-insecure-remote] [--otel-interval SECONDS]]
   deskhand audit [--audit <path>] [--follow | --verify]
+  deskhand top [--once] [--interval SECONDS] [--daemon | --socket <path>] [--json]
   deskhand daemon ... [--plugins <dir> [--grant name=read_tree,act]...]
   deskhand plugin list [--plugins <dir> | --daemon]
   deskhand plugin call <plugin> <tool> [json-args] --daemon
@@ -288,6 +323,7 @@ USAGE:
   deskhand schedule list | validate <file> | run <name> [--dry-run] | resume <name>   [--schedule-dir <dir>] [--recipe-dir <dir>]... [--json]
   deskhand trigger list | validate <file> | run <name> [--dry-run] | resume <name>   [--trigger-dir <dir>] [--recipe-dir <dir>]... [--json]
   deskhand scheduler (--daemon | --socket <path>) [--for SECONDS] [--schedule-dir <dir>] [--trigger-dir <dir>] [--recipe-dir <dir>]...
+  deskhand record --app <name> --out <file> [--duration SECS] [--name <name>] [--daemon | --socket <path>]
   deskhand eval [--json] [--traces <dir>]
   deskhand replay <trace.jsonl> [--live] [--allow-coordinates] [--dry-run] [--verify] [--no-stop-on-diverge] [--speed N] [--json] [--html out.html]
                   [--allow a,b] [--deny a,b] [--risky deny] [--max-actions-per-minute N] [--taint-guard enforce]
@@ -306,6 +342,7 @@ OPTIONS:
   --kinds a,b      watch: value_changed, title_changed, focus_changed, window_created, element_destroyed
   --count N        watch: exit after N events
   --for SECONDS    watch: exit after this long
+  --duration SECS  record: stop observing after SECS seconds
   --fix            doctor: open System Settings at each permission that is missing (macOS)
   --metrics        print counters (reads, bytes, focus steals ...) to stderr
   --allow a,b      only these apps may be touched
@@ -400,10 +437,15 @@ OPTIONS:
   --browser-bridge daemon: accept the browser extension (see extension/); needs one of:
   --allow-sites a.com,b.org   daemon: sites the agent may use (and their subdomains)
   --allow-all-sites           daemon: every http(s) site (an explicit choice, never the default)
-  --deny-sites x.com          daemon: never these sites (wins over the allow list)
+  --deny-sites x.com          daemon: never these sites (wins over the allow list; denying localhost, 127.0.0.1, 0.0.0.0, [::1] or [::] denies them all)
+  --allow-private-network     daemon: also let the agent reach this machine and the local network (localhost, 127.x, 10.x, 192.168.x, 169.254.x
+                              and the like, names with no dot, .local and .internal, localtest.me and nip.io style names). Blocked even under --allow-all-sites without this flag
   --upload-dirs /a,/b         daemon: folders browser_upload_file and file_picker_choose may hand files from (none by default: no files;
                               never the home folder or the root; keys and credentials are refused anywhere)
   --bridge <path>  daemon: bridge socket (default $DESKHAND_BRIDGE, else deskhand-bridge.sock beside the daemon socket)
+  --bridge-host <path>  daemon: also accept this deskhand-browser-host program on the bridge (repeatable). Without it only the host a
+                   browser manifest names (`browser install`) and the one next to the daemon may connect; a host installed with
+                   `browser install --dir` (which no browser reads) needs this
   --traces <dir>   eval: save every run's trace here
   --self-heal      act on the element the agent meant even if the UI moved since it read it (refuses when unsure).
                    On by default for `mcp` and `daemon`; `--no-self-heal` turns it off
@@ -416,6 +458,11 @@ OPTIONS:
   --full           `tree`: show closed menus, elements scrolled out of view and every line, not the compact view
   --fake           use the in-memory fake backend (tests and demos; no real apps are touched)
   --no-indicator   mcp/daemon: no on-screen pill saying which app is being used (macOS; also DESKHAND_NO_INDICATOR=1)
+  --once           top: print one frame without terminal control codes and exit
+  --interval N     top: refresh interval in seconds (default 1)
+  --otel-endpoint URL       daemon: opt-in OTLP/HTTP JSON metrics exporter (or DESKHAND_OTEL_ENDPOINT / OTEL_EXPORTER_OTLP_*_ENDPOINT)
+  --otel-insecure-remote    daemon: allow plaintext http:// OTLP export to non-loopback hosts
+  --otel-interval N         daemon: OTLP metrics export interval in seconds (default 10)
   --fake           in-memory fake backend; touches no real apps (tests, demos)
 
 The daemon owns the policy: pass --allow/--deny to `deskhand daemon`, not to
@@ -458,6 +505,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut kinds = None;
     let mut count = None;
     let mut for_secs = None;
+    let mut duration_secs = None;
     let mut schedule_dir: Option<String> = None;
     let mut trigger_dir: Option<String> = None;
     let mut traces = None;
@@ -466,11 +514,13 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut extension_ids: Vec<String> = vec![];
     let mut dir = None;
     let mut bridge = None;
+    let mut bridge_hosts: Vec<String> = vec![];
     let mut host_dir = None;
     let mut allow_sites = None;
     let mut deny_sites = vec![];
     let mut upload_dirs = vec![];
     let mut allow_all_sites = false;
+    let mut allow_private_network = false;
     let mut plugins = None;
     let mut grants: Vec<(String, Vec<String>)> = vec![];
     let mut self_heal = false;
@@ -520,6 +570,13 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut live = false;
     let mut allow_coordinates = false;
     // ---- end r7.2 replay ----
+    // ---- r7.8 observability ----
+    let mut once = false;
+    let mut interval_secs: Option<u64> = None;
+    let mut otel_endpoint: Option<String> = None;
+    let mut otel_insecure_remote = false;
+    let mut otel_interval_secs: Option<u64> = None;
+    // ---- end r7.8 observability ----
     let mut pos: Vec<String> = vec![];
 
     let mut it = args.iter();
@@ -534,8 +591,10 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--kinds" => kinds = Some(list(it.next().ok_or("--kinds needs a value")?)),
             "--count" => count = Some(it.next().ok_or("--count needs a value")?.parse().map_err(|_| "--count needs a number")?),
             "--for" => for_secs = Some(it.next().ok_or("--for needs a value")?.parse().map_err(|_| "--for needs a number of seconds")?),
+            "--duration" => duration_secs = Some(positive::<u64>(it.next(), "--duration")?),
             "--browser-bridge" => browser_bridge = true,
             "--bridge" => bridge = Some(it.next().ok_or("--bridge needs a value")?.clone()),
+            "--bridge-host" => bridge_hosts.push(it.next().ok_or("--bridge-host needs a value")?.clone()),
             "--browser" => browser = Some(it.next().ok_or("--browser needs a value")?.clone()),
             "--extension-id" => extension_ids.push(it.next().ok_or("--extension-id needs a value")?.clone()),
             "--self-heal" => self_heal = true,
@@ -621,6 +680,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--deny-sites" => deny_sites = list(it.next().ok_or("--deny-sites needs a value")?),
             "--upload-dirs" => upload_dirs = list(it.next().ok_or("--upload-dirs needs a value")?),
             "--allow-all-sites" => allow_all_sites = true,
+            "--allow-private-network" => allow_private_network = true,
             "--host-dir" => host_dir = Some(it.next().ok_or("--host-dir needs a value")?.clone()),
             "--dir" => dir = Some(it.next().ok_or("--dir needs a value")?.clone()),
             "--traces" => traces = Some(it.next().ok_or("--traces needs a value")?.clone()),
@@ -665,6 +725,16 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--allow-coordinates" => allow_coordinates = true,
             "--html" => html = Some(it.next().ok_or("--html needs a value")?.clone()),
             // ---- end r7.2 replay ----
+            // ---- r7.8 observability ----
+            "--once" => once = true,
+            "--interval" => interval_secs = Some(positive(it.next(), "--interval")?),
+            "--otel-endpoint" => {
+                if otel_endpoint.is_some() { return Err("--otel-endpoint is given twice".into()); }
+                otel_endpoint = Some(it.next().ok_or("--otel-endpoint needs a URL")?.clone());
+            }
+            "--otel-insecure-remote" => otel_insecure_remote = true,
+            "--otel-interval" => otel_interval_secs = Some(positive(it.next(), "--otel-interval")?),
+            // ---- end r7.8 observability ----
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => pos.push(a.clone()),
         }
@@ -694,6 +764,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         Some("replay") => { need(2, "deskhand replay <trace.jsonl> [--dry-run] [--verify] [--no-stop-on-diverge] [--speed N] [--json] [--html out.html]")?; Command::Replay { file: pos[1].clone() } }
         Some("view") => { need(2, "deskhand view <trace.jsonl|audit.jsonl> [--out file.html]")?; Command::View { file: pos[1].clone() } }
         Some("audit") => { need(1, "deskhand audit [--audit <path>] [--follow | --verify | --shadow]")?; Command::Audit }
+        Some("top") => { need(1, "deskhand top [--once] [--interval SECONDS] [--daemon | --socket <path>]")?; Command::Top }
         // the shadow-rule summary: `audit --shadow` by another name (wave 2)
         Some("shadow-report") => { need(1, "deskhand shadow-report [--audit <path>]")?; shadow_report = true; Command::Audit }
         Some("recipe") => match pos.get(1).map(String::as_str) {
@@ -719,6 +790,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             _ => return Err("usage: deskhand trigger list | validate <file> | run <name> [--dry-run] | resume <name> [--trigger-dir <dir>] [--recipe-dir <dir>]...".into()),
         },
         Some("scheduler") => { need(1, "deskhand scheduler (--daemon | --socket <path>) [--for SECONDS] [--schedule-dir <dir>] [--trigger-dir <dir>] [--recipe-dir <dir>]...")?; Command::Scheduler }
+        Some("record") => { need(1, "deskhand record --app <name> --out <file> [--duration SECS]")?; Command::Record }
         Some("doctor") => { need(1, "deskhand doctor [--fix]")?; Command::Doctor { fix } }
         Some("resume") => { need(1, "deskhand resume (--daemon | --socket <path>)")?; Command::Resume }
         Some("approvals") => {
@@ -812,7 +884,11 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         return Err("--full only applies to `tree`".into());
     }
     let from_trace = matches!(command, Command::Recipe(RecipeCmd::FromTrace(_)));
-    if (out.is_some() || include_text) && !matches!(command, Command::View { .. }) && !(out.is_some() && !include_text && from_trace) {
+    let is_record = command == Command::Record;
+    if duration_secs.is_some() && !is_record {
+        return Err("--duration only applies to `record`".into());
+    }
+    if (out.is_some() || include_text) && !matches!(command, Command::View { .. }) && !(out.is_some() && !include_text && (from_trace || is_record)) {
         return Err("--out and --include-text only apply to `view`".into());
     }
     if clipboard != deskhand_core::ClipboardMode::Off && !command.acts() {
@@ -841,11 +917,27 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if !params.is_empty() && !matches!(command, Command::Recipe(RecipeCmd::Run(_) | RecipeCmd::FromTrace(_))) {
         return Err("--param only applies to `recipe run` and `recipe from-trace`".into());
     }
-    if (recipe_name.is_some() || recipe_app.is_some() || keep_ids) && !from_trace {
-        return Err("--name, --app and --keep-ids only apply to `recipe from-trace`".into());
+    if keep_ids && !from_trace {
+        return Err("--keep-ids only applies to `recipe from-trace`".into());
+    }
+    if recipe_name.is_some() && !from_trace && !is_record {
+        return Err("--name only applies to `recipe from-trace` and `record`".into());
+    }
+    if recipe_app.is_some() && !from_trace && !is_record {
+        return Err("--app only applies to `recipe from-trace` and `record`".into());
     }
     if from_trace && recipe_name.is_none() {
         return Err("recipe from-trace needs --name <recipe name>".into());
+    }
+    if is_record {
+        if duration_secs.is_some() && for_secs.is_some() {
+            return Err("use --duration or --for, not both".into());
+        }
+        let app = recipe_app.as_deref().ok_or("record needs --app <name>")?;
+        deskhand_recipes::check_app(app).map_err(|e| e.to_string())?;
+        if out.as_deref().is_none_or(|o| o.trim().is_empty()) {
+            return Err("record needs --out <file>".into());
+        }
     }
     if trust_project_recipes && !matches!(command, Command::Recipe(RecipeCmd::Run(_))) {
         return Err("--trust-project-recipes only applies to `recipe run`".into());
@@ -906,11 +998,14 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if (plugins.is_some() || !grants.is_empty()) && !matches!(command, Command::Daemon | Command::Plugin { .. }) {
         return Err("--plugins/--grant only apply to `daemon` and `plugin`".into());
     }
-    if (allow_sites.is_some() || allow_all_sites || !deny_sites.is_empty()) && !browser_bridge {
-        return Err("--allow-sites/--allow-all-sites/--deny-sites only apply with `daemon --browser-bridge`".into());
+    if (allow_sites.is_some() || allow_all_sites || allow_private_network || !deny_sites.is_empty()) && !browser_bridge {
+        return Err("--allow-sites/--allow-all-sites/--deny-sites/--allow-private-network only apply with `daemon --browser-bridge`".into());
     }
     if !upload_dirs.is_empty() && !browser_bridge {
         return Err("--upload-dirs only applies with `daemon --browser-bridge`".into());
+    }
+    if !bridge_hosts.is_empty() && !browser_bridge {
+        return Err("--bridge-host only applies with `daemon --browser-bridge`".into());
     }
     if browser_bridge && command != Command::Daemon {
         return Err("--browser-bridge is a `daemon` option".into());
@@ -921,7 +1016,16 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if allow_sites.is_some() && allow_all_sites {
         return Err("use --allow-sites or --allow-all-sites, not both".into());
     }
-    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, schedule_dir, trigger_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, host_dir, allow_sites, deny_sites, upload_dirs, allow_all_sites, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, no_indicator, clipboard, risky, budgets, foreground: foreground.unwrap_or_default(), full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates };
+    if (otel_endpoint.is_some() || otel_insecure_remote || otel_interval_secs.is_some()) && command != Command::Daemon {
+        return Err("--otel-endpoint, --otel-insecure-remote and --otel-interval only apply to `daemon`".into());
+    }
+    if (once || interval_secs.is_some()) && command != Command::Top {
+        return Err("--once and --interval only apply to `top`".into());
+    }
+    if fake && command == Command::Top {
+        return Err("`top` connects to a running daemon: pass `--fake` to `deskhand daemon`, not to `top`".into());
+    }
+    let cli = Cli { command, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, duration_secs, schedule_dir, trigger_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, bridge_hosts, host_dir, allow_sites, deny_sites, upload_dirs, allow_all_sites, allow_private_network, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, no_indicator, clipboard, risky, budgets, foreground: foreground.unwrap_or_default(), full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates, once, interval_secs, otel_endpoint, otel_insecure_remote, otel_interval_secs };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty() || !cli.ask.is_empty() || cli.policy_file.is_some() || cli.approval_ttl_ms.is_some()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny/--ask/--policy-file to `deskhand daemon`".into());
     }
@@ -1452,6 +1556,33 @@ mod tests {
         assert_eq!(d.allow_sites, Some(vec!["example.com".to_string(), "docs.rs".to_string()]));
         assert_eq!(d.deny_sites, vec!["bank.example.com".to_string()]);
         assert!(p("daemon --browser-bridge --allow-all-sites").unwrap().allow_all_sites);
+        let d = p("daemon --browser-bridge --allow-all-sites --bridge-host /a/host --bridge-host /b/host").unwrap();
+        assert_eq!(d.bridge_hosts, vec!["/a/host", "/b/host"]);
+        assert!(p("daemon --bridge-host /a/host").is_err(), "it only means something with the bridge");
+    }
+
+    #[test]
+    fn the_private_network_is_blocked_unless_the_flag_says_otherwise() {
+        let policy = |args: &str| p(args).unwrap().site_policy();
+        let all = policy("daemon --browser-bridge --allow-all-sites").unwrap();
+        assert!(!all.allows_private_network() && !all.allows_url("http://localhost:3000/") && !all.allows_url("http://169.254.169.254/") && all.allows_url("https://example.com/"));
+        let open = policy("daemon --browser-bridge --allow-all-sites --allow-private-network").unwrap();
+        assert!(open.allows_private_network() && open.allows_url("http://localhost:3000/") && open.allows_url("http://10.0.0.1/"));
+        // an allow entry for it needs the flag, and the daemon says so instead of starting with a rule that never matches
+        let err = policy("daemon --browser-bridge --allow-sites 127.0.0.1").unwrap_err();
+        assert!(err.contains("--allow-private-network"), "{err}");
+        let ok = policy("daemon --browser-bridge --allow-sites 127.0.0.1 --allow-private-network").unwrap();
+        assert!(ok.allows_url("http://127.0.0.1:8080/") && !ok.allows_url("http://localhost/") && !ok.allows_url("https://example.com/"));
+        assert!(p("daemon --allow-private-network").is_err(), "the flag needs the bridge");
+        assert!(p("tree X --browser-bridge --allow-sites a.com --allow-private-network").is_err());
+    }
+
+    #[test]
+    fn a_deny_list_is_kept_under_allow_all_sites() {
+        let all = p("daemon --browser-bridge --allow-all-sites --deny-sites bank.example,localhost --allow-private-network").unwrap().site_policy().unwrap();
+        assert!(!all.allows_url("https://bank.example/") && !all.allows_url("https://www.bank.example/login") && all.allows_url("https://example.com/"));
+        assert!(!all.allows_url("http://127.0.0.1/") && !all.allows_url("http://[::1]/") && !all.allows_url("http://0.0.0.0/"), "denying localhost denies every name for this machine");
+        assert!(all.allows_url("http://10.0.0.1/"), "and nothing else on the private network");
     }
 
     #[test]
@@ -1552,5 +1683,50 @@ mod tests {
         assert!(p("doctor --shadow").is_err());
         assert!(p("audit --shadow --verify").is_err() && p("shadow-report --follow").is_err());
         assert!(p("shadow-report extra").is_err());
+    }
+
+    #[test]
+    fn record_command_requires_app_and_out_and_rejects_bad_flags() {
+        let c = p("record --app TextEdit --out draft.yaml --duration 5").unwrap();
+        assert_eq!(c.command, Command::Record);
+        assert_eq!(c.recipe_app.as_deref(), Some("TextEdit"));
+        assert_eq!(c.out.as_deref(), Some("draft.yaml"));
+        assert_eq!(c.duration_secs, Some(5));
+
+        for bad in [
+            "record",
+            "record --app TextEdit",
+            "record --out draft.yaml",
+            "record --app TextEdit --out draft.yaml --duration 0",
+            "record --app -bad --out draft.yaml",
+            "record --app TextEdit --out draft.yaml --duration 2 --for 2",
+            "record --app TextEdit --out draft.yaml --keep-ids",
+            "watch TextEdit --duration 5",
+        ] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn observability_top_and_otel_flags_parse_and_validate() {
+        let t = p("top --once --interval 2 --socket /tmp/d.sock").unwrap();
+        assert_eq!(t.command, Command::Top);
+        assert!(t.once);
+        assert_eq!(t.interval_secs, Some(2));
+        assert_eq!(t.socket.as_deref(), Some("/tmp/d.sock"));
+        assert!(p("top").unwrap().command == Command::Top);
+        assert!(p("top --fake").is_err());
+        assert!(p("top --interval 0").is_err());
+        assert!(p("tree TextEdit --once").is_err());
+        assert!(p("tree TextEdit --interval 1").is_err());
+
+        let d = p("daemon --otel-endpoint http://127.0.0.1:4318 --otel-interval 5 --otel-insecure-remote").unwrap();
+        assert_eq!(d.command, Command::Daemon);
+        assert_eq!(d.otel_endpoint.as_deref(), Some("http://127.0.0.1:4318"));
+        assert!(d.otel_insecure_remote);
+        assert_eq!(d.otel_interval_secs, Some(5));
+        assert!(p("daemon --otel-interval 0").is_err());
+        assert!(p("mcp --otel-endpoint http://127.0.0.1:4318").is_err());
+        assert!(p("tree TextEdit --otel-insecure-remote").is_err());
     }
 }

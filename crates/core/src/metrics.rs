@@ -1,4 +1,20 @@
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+/// Counts accessibility / platform calls made during tree reads (R0.5). Backends with direct OS or
+/// bus access increment this inside their read path and expose it via `Platform::platform_calls`.
+#[derive(Debug, Default)]
+pub struct CallCounter {
+    calls: AtomicU64,
+}
+
+impl CallCounter {
+    pub fn new() -> Arc<Self> { Arc::new(Self::default()) }
+    pub fn inc(&self) { self.calls.fetch_add(1, Ordering::Relaxed); }
+    pub fn add(&self, n: u64) { self.calls.fetch_add(n, Ordering::Relaxed); }
+    pub fn count(&self) -> u64 { self.calls.load(Ordering::Relaxed) }
+}
 
 /// Counters the plan's benchmarks read from. Plain integers; the engine owns them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +101,29 @@ pub struct Metrics {
     pub unlocked_reads: u64,
     /// Actions refused because the app did not answer a quick probe, before the hub lock was taken (nothing was sent).
     pub hung_app_refusals: u64,
+    // ---- F5: actions whose platform call is made without the hub lock ----
+    /// Actions whose platform call was made without the hub lock, so a hung app could not hold it.
+    pub unlocked_actions: u64,
+    /// Actions that had to wait for an earlier action on the same app to end before they started (one app takes one action at a time).
+    pub lane_waits: u64,
+    // ---- r0.5: accessibility / platform call counters ----
+    /// Accessibility / platform calls made during tree reads (AX on macOS, D-Bus / AT-SPI on Linux,
+    /// UI Automation on Windows, or `Platform::tree` / `Platform::tree_view` boundary calls for backends
+    /// without finer-grained counting).
+    pub platform_calls: u64,
+    // ---- r7.8 observability (additive on 0.12.0) ----
+    /// Currently open sessions on the daemon (0 for an in-process engine).
+    #[serde(default)]
+    pub active_sessions: u64,
+    /// Daemon uptime in milliseconds as reported by its clock.
+    #[serde(default)]
+    pub uptime_ms: u64,
+    /// App-agnostic tool name of the last action/capability handled by the daemon (never text, paths, secrets, or app names).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_action: Option<String>,
+    /// Outcome kind of `last_action` (`"ok"` or an `ErrorCode` string).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<String>,
 }
 
 #[cfg(test)]
@@ -101,5 +140,23 @@ mod tests {
         for (k, v) in [("window_cache_hits", 5), ("window_cache_misses", 2), ("unlocked_reads", 4), ("hung_app_refusals", 1)] {
             assert_eq!(now[k], v, "{k}");
         }
+    }
+
+    /// F5 added two more, the same way: a payload from before has neither (read as 0), and a payload from now names them as documented.
+    #[test]
+    fn the_f5_counters_are_additive_and_named_as_documented() {
+        let before: Metrics = serde_json::from_str(r#"{"reads":3,"unlocked_reads":2}"#).unwrap();
+        assert_eq!((before.unlocked_actions, before.lane_waits), (0, 0));
+        let now = serde_json::to_value(Metrics { unlocked_actions: 7, lane_waits: 2, ..Metrics::default() }).unwrap();
+        assert_eq!((now["unlocked_actions"].as_u64(), now["lane_waits"].as_u64()), (Some(7), Some(2)));
+    }
+
+    /// R0.5 adds `platform_calls`: additive on the wire (absent payloads decode as 0, serialized payloads carry it).
+    #[test]
+    fn the_r0_5_platform_calls_counter_is_additive_and_named_as_documented() {
+        let before: Metrics = serde_json::from_str(r#"{"reads":2}"#).unwrap();
+        assert_eq!((before.reads, before.platform_calls), (2, 0));
+        let now = serde_json::to_value(Metrics { platform_calls: 9, ..Metrics::default() }).unwrap();
+        assert_eq!(now["platform_calls"], 9);
     }
 }

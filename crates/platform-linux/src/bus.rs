@@ -138,6 +138,59 @@ pub struct Bus {
     address: String,
 }
 
+/// The X side of the focus watch (R5.2): one connection to the display, made on first use, and the time this process last sent
+/// input of its own. Kept apart from the accessibility bus so reading the front does not depend on it.
+#[derive(Default)]
+pub struct XState {
+    slot: Mutex<XSlot>,
+    /// When this process last sent input of its own (XTEST, through `send_chord`): the X server's idle counter cannot tell it
+    /// from the person's.
+    own_input: Mutex<Option<std::time::Instant>>,
+}
+
+#[derive(Default)]
+struct XSlot {
+    conn: Option<crate::x11::X11>,
+    /// When a connection was last tried and failed, so a machine without a reachable display is not retried every 15 ms.
+    failed_at: Option<std::time::Instant>,
+}
+
+const X_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl XState {
+    /// Run `f` on the X connection of an X11 session, connecting on first use. An `Err` from `f` is a broken connection:
+    /// it is dropped and a new one is made after `X_RETRY`.
+    fn with_x<T>(&self, f: impl FnOnce(&crate::x11::X11) -> Result<T, ()>) -> Option<T> {
+        if Bus::session_from_env_vars() != Session::X11 { return None; }
+        let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.conn.is_none() {
+            if slot.failed_at.is_some_and(|t| t.elapsed() < X_RETRY) { return None; }
+            slot.conn = crate::x11::X11::connect();
+            slot.failed_at = if slot.conn.is_none() { Some(std::time::Instant::now()) } else { None };
+        }
+        match f(slot.conn.as_ref()?) {
+            Ok(v) => Some(v),
+            Err(()) => { slot.conn = None; slot.failed_at = Some(std::time::Instant::now()); None }
+        }
+    }
+
+    pub fn active_window(&self) -> Option<u32> { self.with_x(|x| x.active_window()).flatten() }
+
+    pub fn focus_idle(&self) -> Option<std::time::Duration> {
+        let idle = self.with_x(|x| x.idle()).flatten()?;
+        let since_own = self.own_input.lock().unwrap_or_else(|p| p.into_inner()).map(|t| t.elapsed().as_millis() as u64);
+        crate::input::human_idle_ms(idle.as_millis() as u64, since_own).map(std::time::Duration::from_millis)
+    }
+
+    pub fn request_active_window(&self, window: u32) -> Result<(), ErrorCode> {
+        self.with_x(|x| x.request_active(window)).ok_or(ErrorCode::Unavailable)
+    }
+
+    pub fn window_viewable(&self, window: u32) -> bool { self.with_x(|x| x.viewable(window)).unwrap_or(false) }
+
+    fn note_own_input(&self) { *self.own_input.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now()); }
+}
+
 /// Interface of the signal a cancelled watch sends itself to end its reader thread.
 const WAKE_INTERFACE: &str = "dev.deskhand.Wake";
 
@@ -192,7 +245,24 @@ fn register_event(conn: &Connection, event: &str) {
     }
 }
 
-fn unavailable<E>(_: E) -> ErrorCode { ErrorCode::Unavailable }
+// The error itself is not put in the note: a D-Bus error can carry text the other side chose (an app, a service on the bus),
+// and the note goes to the agent. Only fixed words go there.
+fn unavailable<E: std::fmt::Display>(_e: E) -> ErrorCode {
+    note_unavailable("AT-SPI accessibility bus call failed. Check that the app is running and at-spi2-core is active, or run deskhand doctor.");
+    ErrorCode::Unavailable
+}
+
+std::thread_local! {
+    static LAST_UNAVAILABLE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn note_unavailable(detail: impl Into<String>) {
+    LAST_UNAVAILABLE.with(|l| *l.borrow_mut() = Some(detail.into()));
+}
+
+fn take_unavailable_detail() -> Option<String> {
+    LAST_UNAVAILABLE.with(|l| l.borrow_mut().take())
+}
 
 /// How long one call to an application may take. zbus waits forever by default, so a hung app would
 /// block the caller (and everything queued behind it) indefinitely.
@@ -482,6 +552,7 @@ impl A11y for Bus {
 #[derive(Clone, Default)]
 pub struct LazyBus {
     inner: Arc<Mutex<Option<Arc<Bus>>>>,
+    x: Arc<XState>,
 }
 
 impl LazyBus {
@@ -490,7 +561,10 @@ impl LazyBus {
         if let Some(b) = g.as_ref() {
             return Ok(Arc::clone(b));
         }
-        let b = Arc::new(Bus::connect().map_err(unavailable)?);
+        let b = Arc::new(Bus::connect().map_err(|_e| {
+            note_unavailable("AT-SPI accessibility bus is unavailable. Check $DBUS_SESSION_BUS_ADDRESS and at-spi2-core, or run deskhand doctor.");
+            ErrorCode::Unavailable
+        })?);
         *g = Some(Arc::clone(&b));
         Ok(b)
     }
@@ -521,18 +595,40 @@ impl A11y for LazyBus {
     fn select_range(&self, el: &El, start: i32, end: i32) -> Result<bool, ErrorCode> { self.bus()?.select_range(el, start, end) }
     fn text_range(&self, el: &El, start: i32, end: i32) -> Option<String> { self.bus().ok()?.text_range(el, start, end) }
     fn session(&self) -> Session { Bus::session_from_env_vars() }
+    fn active_window(&self) -> Option<u32> { self.x.active_window() }
+    fn focus_idle(&self) -> Option<std::time::Duration> { self.x.focus_idle() }
+    fn request_active_window(&self, window: u32) -> Result<(), ErrorCode> { self.x.request_active_window(window) }
+    fn window_viewable(&self, window: u32) -> bool { self.x.window_viewable(window) }
     fn idle_secs(&self) -> Option<f64> { self.bus().ok()?.idle_secs() }
-    fn send_chord(&self, spec: &str) -> Result<(), ErrorCode> { self.bus()?.send_chord(spec) }
+    fn send_chord(&self, spec: &str) -> Result<(), ErrorCode> {
+        // the X server counts what XTEST sends as input like the person's, so the time is kept: see `XState::focus_idle`
+        self.x.note_own_input();
+        self.bus()?.send_chord(spec)
+    }
     fn app_pid(&self, app: &El) -> Option<u32> { self.bus().ok()?.app_pid(app) }
     fn activate_pid(&self, pid: u32) -> Result<(), ErrorCode> { self.bus()?.activate_pid(pid) }
     fn launch_entry(&self, id: &str) -> Result<(), ErrorCode> { self.bus()?.launch_entry(id) }
     fn process_name(&self, app: &El) -> Option<String> { self.bus().ok()?.process_name(app) }
     fn entry_info(&self, id: &str) -> Option<EntryInfo> { read_entry(id) }
+    fn unavailable_detail(&self, _app: &str) -> Option<String> { take_unavailable_detail() }
+    fn empty_tree_cause(&self, app: &str) -> Option<deskhand_core::EmptyTreeCause> {
+        let enabled = Connection::session().ok().and_then(|s| A11yStatusProxyBlocking::new(&s).ok()).and_then(|p| p.is_enabled().ok());
+        if enabled == Some(false) {
+            return Some(deskhand_core::EmptyTreeCause::MissingAccessibility);
+        }
+        if deskhand_core::looks_like_chromium_app(app) {
+            return Some(deskhand_core::EmptyTreeCause::ElectronOptIn);
+        }
+        None
+    }
     fn diagnostics(&self) -> Vec<Check> {
         match Bus::connect() {
             Ok(b) => b.diagnostics(),
-            Err(e) => vec![Check::new("accessibility bus", false, e)
-                .with_fix("deskhand needs a desktop session with the AT-SPI bus: install `at-spi2-core`, run deskhand inside the graphical session (check `echo $DBUS_SESSION_BUS_ADDRESS` is set), or start it under `dbus-run-session`")],
+            Err(e) => vec![
+                Check::new("accessibility bus", false, e)
+                    .with_fix("deskhand needs a desktop session with the AT-SPI bus: install `at-spi2-core`, run deskhand inside the graphical session (check `echo $DBUS_SESSION_BUS_ADDRESS` is set), or start it under `dbus-run-session`"),
+                Check::new("synthetic input", true, input_note(Bus::session_from_env_vars(), has_tool("xdotool"))),
+            ],
         }
     }
 }

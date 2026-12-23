@@ -80,6 +80,18 @@ pub trait Uia: Send + Sync {
     fn invoke(&self, el: &El) -> Result<(), ErrorCode>;
     /// Process name (without `.exe`) of the foreground window, if we can tell.
     fn foreground(&self) -> Option<String>;
+    /// The foreground window as `(process name without .exe, window handle)`: `GetForegroundWindow` and the owning
+    /// process, with no UI Automation call, so it is cheap enough for the focus watch to ask every 15 ms. The handle
+    /// is opaque (an `HWND` on the real bus) and 0 when the transport has none; `set_foreground` takes it back.
+    /// Default: the name from `foreground()` and no handle.
+    fn foreground_window(&self) -> Option<(String, u64)> { self.foreground().map(|n| (n, 0)) }
+    /// Ask Windows to make the window `handle` (from `foreground_window`) the foreground window, by
+    /// `SetForegroundWindow` and nothing else: no input is synthesised, no thread is attached, no lock timeout is
+    /// changed. `app` is the process the handle was seen to belong to: a handle that now belongs to another process (the
+    /// window was closed and its number reused) is `Err(NotFound)`, as is one that is gone, hidden or minimised. Windows
+    /// may refuse (the foreground lock): `Err(Unavailable)`. `Ok` means the call was accepted, not that the window is in
+    /// front: the caller reads `foreground_window` afterwards.
+    fn set_foreground(&self, _handle: u64, _app: &str) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
     fn diagnostics(&self) -> Vec<Check>;
     fn watch(&self, app: &str, sink: RawSink) -> Result<Box<dyn FnOnce() + Send>, ErrorCode> {
         let _ = (app, sink);
@@ -124,6 +136,10 @@ pub trait Uia: Send + Sync {
     fn activate_window(&self, _el: &El) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
     /// Start a program by its (already validated) name and say its process id. `NotFound` if there is none.
     fn spawn(&self, _program: &str) -> Result<u32, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// Why a call failed `unavailable` (COM failure, UIPI elevation block). Default: none.
+    fn unavailable_detail(&self, _app: &str) -> Option<String> { None }
+    /// Why an empty or near-empty tree happened (window minimized, UIPI/elevation, Electron). Default: none.
+    fn empty_tree_cause(&self, _app: &str) -> Option<deskhand_core::EmptyTreeCause> { None }
     /// Wait; a mock does not.
     fn sleep(&self, d: Duration) { std::thread::sleep(d) }
 }
@@ -142,14 +158,27 @@ pub struct UiaPlatform<B: Uia> {
     pub uia: Arc<B>,
     /// What the event translators' window-list caches count into (`Platform::cache_stats`, R5.5).
     cache_counters: Arc<deskhand_core::CacheCounters>,
+    /// Who is in front, remembered with their windows for the hand-back (R5.2); also what the focus watch reads.
+    front: Arc<crate::focus::WinFront<B>>,
+    /// The focus watch's thread, started by the first action it is asked to watch (R5.2).
+    focus: std::sync::OnceLock<deskhand_core::FocusMonitor>,
+    /// UI Automation calls made during tree reads (`Platform::platform_calls`, R0.5).
+    calls: Arc<deskhand_core::CallCounter>,
 }
 
 /// How long one listing of an app's top-level windows serves the events of a burst (R5.5, F24).
 const WINDOW_LIST_TTL: Duration = Duration::from_millis(150);
 
+impl<B: Uia + 'static> UiaPlatform<B> {
+    fn monitor(&self) -> &deskhand_core::FocusMonitor {
+        self.focus.get_or_init(|| deskhand_core::FocusMonitor::spawn(Arc::clone(&self.front) as Arc<dyn deskhand_core::FrontSource>))
+    }
+}
+
 impl<B: Uia> UiaPlatform<B> {
     pub fn new(uia: B) -> Self {
-        Self { uia: Arc::new(uia), cache_counters: deskhand_core::CacheCounters::new() }
+        let uia = Arc::new(uia);
+        Self { front: Arc::new(crate::focus::WinFront::new(Arc::clone(&uia))), uia, cache_counters: deskhand_core::CacheCounters::new(), focus: std::sync::OnceLock::new(), calls: deskhand_core::CallCounter::new() }
     }
 
     pub(crate) fn resolve(&self, app: &str, id: &str) -> Result<El, ErrorCode> {
@@ -170,7 +199,10 @@ impl<B: Uia> UiaPlatform<B> {
     fn build_node(&self, src: NodeSource<'_>, id: String, depth: usize, budget: &mut usize, clip: Option<Option<Bounds>>) -> Read {
         let offscreen = match src {
             NodeSource::Cached(c) => c.is_offscreen,
-            NodeSource::Live(el) => self.uia.is_offscreen(el),
+            NodeSource::Live(el) => {
+                self.calls.inc();
+                self.uia.is_offscreen(el)
+            }
         };
         // Off-screen elements are out of the agent's view. A toolkit that reports nothing
         // (`None`) is kept: we cannot tell, same as the Linux backend.
@@ -179,7 +211,10 @@ impl<B: Uia> UiaPlatform<B> {
         }
         let bounds = match src {
             NodeSource::Cached(c) => c.bounds.filter(Bounds::has_area),
-            NodeSource::Live(el) => self.uia.bounds(el),
+            NodeSource::Live(el) => {
+                self.calls.inc();
+                self.uia.bounds(el)
+            }
         };
         // the windows themselves are never skipped; below them, what is outside the visible area is
         if depth > 1 && clip.is_some_and(|c| off_screen(bounds, c)) {
@@ -188,7 +223,12 @@ impl<B: Uia> UiaPlatform<B> {
         *budget = budget.saturating_sub(1);
         let (control, multiline) = match src {
             NodeSource::Cached(c) => (c.control_type, c.is_multiline),
-            NodeSource::Live(el) => (self.uia.control_type(el), self.uia.is_multiline(el)),
+            NodeSource::Live(el) => {
+                self.calls.inc();
+                let ct = self.uia.control_type(el);
+                self.calls.inc();
+                (ct, self.uia.is_multiline(el))
+            }
         };
         let role = ax_role(control, multiline);
         let child_clip = clip.map(|c| clip_for_children(depth, role, bounds, c));
@@ -196,11 +236,14 @@ impl<B: Uia> UiaPlatform<B> {
         node.bounds = bounds;
         node.title = match src {
             NodeSource::Cached(c) => c.name.clone(),
-            NodeSource::Live(el) => self.uia.name(el).unwrap_or_default(),
+            NodeSource::Live(el) => {
+                self.calls.inc();
+                self.uia.name(el).unwrap_or_default()
+            }
         };
         node.value = match src {
             NodeSource::Cached(c) => cached_readable_value(c, role),
-            NodeSource::Live(el) => readable_value(&*self.uia, el, role),
+            NodeSource::Live(el) => readable_value(&*self.uia, el, role, Some(&self.calls)),
         };
         match src {
             NodeSource::Cached(c) if depth >= MAX_DEPTH => {
@@ -220,6 +263,7 @@ impl<B: Uia> UiaPlatform<B> {
                 }
             }
             NodeSource::Live(el) => {
+                self.calls.inc();
                 let kids = self.uia.children(el).unwrap_or_default();
                 if depth >= MAX_DEPTH {
                     node.collapsed = kids.len(); // at least this many: what is below was not read
@@ -245,7 +289,9 @@ impl<B: Uia> UiaPlatform<B> {
         let mut budget = MAX_NODES;
         let mut node = Node::new("", "AXApplication");
         node.title = app.to_string();
+        self.calls.inc(); // FindAllBuildCache
         if let Ok(windows) = self.uia.cached_windows(app) {
+            self.calls.add(windows.len() as u64); // BuildUpdatedCache per window
             if windows.is_empty() {
                 return Err(ErrorCode::NotFound);
             }
@@ -259,6 +305,7 @@ impl<B: Uia> UiaPlatform<B> {
             }
             return Ok(node);
         }
+        self.calls.inc();
         let windows = self.uia.windows(app)?;
         if windows.is_empty() {
             return Err(ErrorCode::NotFound);
@@ -296,10 +343,19 @@ fn visible(offscreen: Option<bool>) -> bool {
 
 /// The text a read would show: a text field or area that has a value, never a password.
 /// One rule for the tree and for events.
-fn readable_value<B: Uia>(uia: &B, el: &El, role: &str) -> Option<String> {
-    if !matches!(role, "AXTextField" | "AXTextArea") || uia.is_password(el) || !uia.can_value(el) {
+fn readable_value<B: Uia>(uia: &B, el: &El, role: &str, calls: Option<&deskhand_core::CallCounter>) -> Option<String> {
+    if !matches!(role, "AXTextField" | "AXTextArea") {
         return None;
     }
+    if let Some(c) = calls { c.inc(); }
+    if uia.is_password(el) {
+        return None;
+    }
+    if let Some(c) = calls { c.inc(); }
+    if !uia.can_value(el) {
+        return None;
+    }
+    if let Some(c) = calls { c.inc(); }
     uia.value(el)
 }
 
@@ -385,7 +441,7 @@ fn translate<B: Uia>(uia: &B, app: &str, raw: &RawEvent, windows_cache: &mut Win
         e = e.with_title(name);
     }
     if kind == EventKind::ValueChanged {
-        if let Some(text) = readable_value(uia, &raw.source, role) {
+        if let Some(text) = readable_value(uia, &raw.source, role, None) {
             e = e.with_value(snippet(&text, 200));
         }
     }
@@ -459,8 +515,16 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
     }
 
     fn frontmost(&self) -> Option<String> {
-        self.uia.foreground().filter(|n| !n.is_empty())
+        self.front.read()
     }
+
+    // ---- R5.2: the focus watch. The rules are `deskhand_core::FocusWatch`'s; the thread is `FocusMonitor`'s.
+    fn focus_begin(&self, app: &str, seq: u64, before: Option<&str>) { self.monitor().begin(app, seq, before); }
+    fn focus_end(&self) { if let Some(m) = self.focus.get() { m.end(); } }
+    fn focus_events(&self) -> Vec<deskhand_core::FocusEvent> { self.focus.get().map(|m| m.take_events()).unwrap_or_default() }
+    fn set_focus_restore(&self, on: bool) { self.monitor().set_restore(on); }
+    /// The same hand-back the focus watch does (`--foreground allow` gives the front back through it too).
+    fn hand_front_back(&self, identity: &str) -> bool { self.front.hand_back(identity) }
 
     fn user_idle_secs(&self) -> Option<f64> { self.uia.idle_secs() }
 
@@ -510,6 +574,24 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
     }
 
     fn cache_stats(&self) -> deskhand_core::CacheStats { self.cache_counters.stats() }
+    fn platform_calls(&self) -> Option<u64> { Some(self.calls.count()) }
+
+    fn unavailable_detail(&self, app: &str) -> Option<String> { self.uia.unavailable_detail(app) }
+
+    fn empty_tree_cause(&self, app: &str) -> Option<deskhand_core::EmptyTreeCause> {
+        if let Some(c) = self.uia.empty_tree_cause(app) {
+            return Some(c);
+        }
+        if deskhand_core::looks_like_chromium_app(app) {
+            return Some(deskhand_core::EmptyTreeCause::ElectronOptIn);
+        }
+        if let Ok(wins) = self.uia.windows(app) {
+            if !wins.is_empty() && wins.iter().all(|w| self.uia.is_offscreen(w) == Some(true)) {
+                return Some(deskhand_core::EmptyTreeCause::WindowMinimized);
+            }
+        }
+        None
+    }
 
     fn diagnostics(&self) -> Vec<Check> {
         let mut d = self.uia.diagnostics();
@@ -521,6 +603,19 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
                 "no window is active: focus_steals reads 0 (blind) until one is",
             ),
         });
+        // R5.2: say what the focus watch can do here, with what one look at the front costs on this machine
+        const LOOKS: u32 = 50;
+        let t = Instant::now();
+        let seen = (0..LOOKS).filter(|_| self.uia.foreground_window().is_some()).count();
+        let per_look = t.elapsed().as_micros() as u64 / LOOKS as u64;
+        d.push(Check::new(
+            "focus watch",
+            true,
+            format!(
+                "a steal is seen by reading the foreground window every 15 ms while an action runs and for 1.5 s after (one read {per_look} us{}); the front is handed back with SetForegroundWindow only, which Windows refuses unless deskhand is allowed to take the foreground (foreground lock), in which case the result says `could not hand the front back` and no other method is tried; never while you are using the keyboard or mouse",
+                if seen == 0 { ", but no window is in the foreground now" } else { "" }
+            ),
+        ));
         d
     }
 }
@@ -634,6 +729,16 @@ pub mod mock {
         pub spawned: Mutex<Vec<String>>,
         /// Window indexes started by `spawn`, with the app name they belong to.
         pub started: Mutex<Vec<(String, usize)>>,
+        /// Window handle of each app's main window, for `foreground_window` and `set_foreground` (R5.2).
+        pub windows_by_app: Mutex<HashMap<String, u64>>,
+        /// Every `set_foreground` handle, in order.
+        pub set_foreground_calls: Mutex<Vec<u64>>,
+        /// `set_foreground` says no, like the foreground lock does.
+        pub refuse_set_foreground: std::sync::atomic::AtomicBool,
+        /// `set_foreground` says yes and changes nothing.
+        pub ignore_set_foreground: std::sync::atomic::AtomicBool,
+        /// Handles of windows that have been closed.
+        pub gone: Mutex<Vec<u64>>,
         /// `activate_window` does nothing, like a foreground lock.
         pub refuse_activate: bool,
         pub activated: Mutex<Vec<usize>>,
@@ -678,6 +783,11 @@ pub mod mock {
                 programs: vec![],
                 spawned: Default::default(),
                 started: Default::default(),
+                windows_by_app: Default::default(),
+                set_foreground_calls: Default::default(),
+                refuse_set_foreground: Default::default(),
+                ignore_set_foreground: Default::default(),
+                gone: Default::default(),
                 refuse_activate: false,
                 activated: Default::default(),
                 slept: Mutex::new(Duration::ZERO),
@@ -871,6 +981,21 @@ pub mod mock {
         }
         fn foreground(&self) -> Option<String> {
             self.foreground.lock().unwrap().clone()
+        }
+        fn foreground_window(&self) -> Option<(String, u64)> {
+            let name = self.foreground.lock().unwrap().clone()?;
+            let handle = self.windows_by_app.lock().unwrap().get(&name).copied().unwrap_or(0);
+            Some((name, handle))
+        }
+        fn set_foreground(&self, handle: u64, app: &str) -> Result<(), ErrorCode> {
+            self.set_foreground_calls.lock().unwrap().push(handle);
+            if self.gone.lock().unwrap().contains(&handle) { return Err(ErrorCode::NotFound); }
+            if self.windows_by_app.lock().unwrap().get(app) != Some(&handle) { return Err(ErrorCode::NotFound); } // the number now belongs to another app
+            if self.refuse_set_foreground.load(std::sync::atomic::Ordering::SeqCst) { return Err(ErrorCode::Unavailable); }
+            if self.ignore_set_foreground.load(std::sync::atomic::Ordering::SeqCst) { return Ok(()); }
+            let app = self.windows_by_app.lock().unwrap().iter().find(|(_, h)| **h == handle).map(|(n, _)| n.clone()).ok_or(ErrorCode::NotFound)?;
+            *self.foreground.lock().unwrap() = Some(app);
+            Ok(())
         }
         fn diagnostics(&self) -> Vec<Check> {
             vec![Check::new("mock uia", true, "in-memory")]
@@ -1517,6 +1642,8 @@ mod tests {
 
         assert!(big_calls <= 5, "expected <= 5 COM calls for 300 elements, got {big_calls}");
         assert_eq!(small_calls, big_calls, "COM call count must not grow with node count");
+        assert_eq!(big.platform_calls(), Some(big_calls as u64), "Platform::platform_calls reflects COM calls");
+        assert_eq!(small.platform_calls(), Some(small_calls as u64));
         assert!(big_tree.count() > 250);
         assert!(big_tree.find("AXTextField", Some("pw1")).unwrap().value.is_none());
         assert!(small_tree.find("AXTextField", Some("pw1")).unwrap().value.is_none());

@@ -16,6 +16,7 @@
 //! `before + text` (SetValue replaces the whole value), and reads it back.
 mod act;
 pub mod bus;
+pub mod focus;
 pub mod input;
 pub mod model;
 pub mod roles;

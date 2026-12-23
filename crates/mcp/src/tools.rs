@@ -40,10 +40,12 @@ pub fn list() -> Value {
         {
             "name": "press",
             "title": "Press a control",
-            "description": "Press (click) the element with this id. An element with no press action (a text field) is given keyboard focus instead, and the answer says so. The effect is not read back: check with read_tree or return_state.",
+            "description": "Press (click) the element with this id, or by `role` (and `title`). An element with no press action (a text field) is given keyboard focus instead, and the answer says so. The effect is not read back: check with read_tree or return_state.",
             "inputSchema": {"type": "object", "properties": {"app": app(), "id": id(),
+                "role": {"type": "string", "description": "Instead of id, e.g. Button"},
+                "title": {"type": "string", "description": "With role: exact title"},
                 "return_state": return_state(), "state_mode": state_mode(), "expect": expect(), "settle_ms": settle_ms(), "dry_run": dry_run(),
-                "wait_for_selector": wait_for_selector(), "wait_timeout_ms": wait_timeout_ms()}, "required": ["app", "id"]},
+                "wait_for_selector": wait_for_selector(), "wait_timeout_ms": wait_timeout_ms()}, "required": ["app"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": true, "openWorldHint": false}
         },
         {
@@ -215,15 +217,17 @@ pub fn list() -> Value {
         {
             "name": "perform",
             "title": "Accessibility action",
-            "description": "Act on an element through accessibility (no pointer or keys; app stays back): `scroll_to_visible`, `focus`, `show_menu` (context menu), `increment` / `decrement` (sliders, steppers), `select` (`length` characters from offset `start` of a text field; 0 puts the caret there). The result says whether it was read back.",
+            "description": "Act on an element (`id`, or `role` and `title`) through accessibility (no pointer or keys; app stays back): `scroll_to_visible`, `focus`, `show_menu` (context menu), `increment` / `decrement` (sliders, steppers), `select` (`length` characters from offset `start` of a text field; 0 puts the caret there). The result says whether it was read back.",
             "inputSchema": {"type": "object", "properties": {
                 "app": app(),
                 "id": id(),
+                "role": {"type": "string", "description": "Instead of id"},
+                "title": {"type": "string", "description": "With role: exact title"},
                 "verb": {"type": "string", "enum": ["scroll_to_visible", "focus", "show_menu", "increment", "decrement", "select"]},
                 "start": {"type": "integer", "minimum": 0, "description": "With select: start offset"},
                 "length": {"type": "integer", "minimum": 0, "description": "With select: characters (0 = caret)"},
                 "return_state": return_state(), "state_mode": state_mode(), "expect": expect(), "settle_ms": settle_ms(), "dry_run": dry_run()
-            }, "required": ["app", "id", "verb"]},
+            }, "required": ["app", "verb"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false}
         },
     ]);
@@ -686,7 +690,10 @@ fn state_text<B: Backend>(b: &mut B, app: &str, state: State, redact: bool) -> S
             if redact { crate::conditions::blank_delta(&mut delta); }
             format!("version {version} (only what changed since version {base})\n{}", cut_lines(&delta_for_model(b, app, &delta), DEFAULT_MAX_LINES))
         }
-        Err(c) => format!("(could not re-read {}: {c})", shown(app)),
+        Err(c) => match b.error_detail() {
+            Some(d) => format!("(could not re-read {}: {c}: {d})", shown(app)),
+            None => format!("(could not re-read {}: {c})", shown(app)),
+        },
     }
 }
 
@@ -859,7 +866,7 @@ fn checks_text(cs: &[Check]) -> String {
 #[derive(Deserialize)]
 struct TreeArgs { app: String, max_depth: Option<usize>, max_lines: Option<usize>, include_menus: Option<bool>, include_bounds: Option<bool>, query: Option<String>, since: Option<u64> }
 #[derive(Deserialize)]
-struct PressArgs { app: String, id: String, return_state: Option<bool>, state_mode: Option<String>, expect: Option<Expect>, settle_ms: Option<u64>, dry_run: Option<bool> }
+struct PressArgs { app: String, id: Option<String>, role: Option<String>, title: Option<String>, return_state: Option<bool>, state_mode: Option<String>, expect: Option<Expect>, settle_ms: Option<u64>, dry_run: Option<bool> }
 #[derive(Deserialize)]
 struct LaunchArgs { app: String, activate: Option<bool>, wait_for_window_ms: Option<u64>, dry_run: Option<bool> }
 #[derive(Deserialize)]
@@ -879,7 +886,7 @@ struct SecretArgs { app: String, name: String, return_state: Option<bool>, state
 #[derive(Deserialize)]
 struct KeyArgs { app: String, key: String, return_state: Option<bool>, state_mode: Option<String>, expect: Option<Expect>, settle_ms: Option<u64>, dry_run: Option<bool> }
 #[derive(Deserialize)]
-struct PerformArgs { app: String, id: String, verb: String, start: Option<usize>, length: Option<usize>, return_state: Option<bool>, state_mode: Option<String>, expect: Option<Expect>, settle_ms: Option<u64>, dry_run: Option<bool> }
+struct PerformArgs { app: String, id: Option<String>, role: Option<String>, title: Option<String>, verb: String, start: Option<usize>, length: Option<usize>, return_state: Option<bool>, state_mode: Option<String>, expect: Option<Expect>, settle_ms: Option<u64>, dry_run: Option<bool> }
 #[derive(Deserialize)]
 struct AppendArgs { app: String, text: String, id: Option<String>, role: Option<String>, title: Option<String>, return_state: Option<bool>, state_mode: Option<String>, expect: Option<Expect>, settle_ms: Option<u64>, dry_run: Option<bool> }
 #[derive(Deserialize)]
@@ -1066,7 +1073,8 @@ fn step_arguments(step: &Value, default_app: Option<&str>) -> Result<(String, Va
     let a = Value::Object(a);
     // parse with the same argument types the tool itself uses, so "valid here" means "valid there"
     let ok: Result<(), String> = match tool {
-        "press" => serde_json::from_value::<PressArgs>(a.clone()).map(|_| ()).map_err(|e| e.to_string()),
+        "press" => serde_json::from_value::<PressArgs>(a.clone()).map_err(|e| e.to_string())
+            .and_then(|p| if p.id.is_none() && p.role.is_none() { Err("needs an `id`, or a `role`".into()) } else { Ok(()) }),
         "append_text" | "set_value" => serde_json::from_value::<AppendArgs>(a.clone()).map_err(|e| e.to_string())
             .and_then(|t| if t.id.is_none() && t.role.is_none() { Err("needs an `id`, or a `role`".into()) } else { Ok(()) }),
         "type_text" => serde_json::from_value::<TypeArgs>(a.clone()).map(|_| ()).map_err(|e| e.to_string()),
@@ -1075,6 +1083,7 @@ fn step_arguments(step: &Value, default_app: Option<&str>) -> Result<(String, Va
         "press_key" => serde_json::from_value::<KeyArgs>(a.clone()).map_err(|e| e.to_string())
             .and_then(|k| if deskhand_core::parse_chord(&k.key).is_some() { Ok(()) } else { Err(format!("{:?} is not a key", k.key)) }),
         "perform" => serde_json::from_value::<PerformArgs>(a.clone()).map_err(|e| e.to_string()).and_then(|p| {
+            if p.id.is_none() && p.role.is_none() { return Err("needs an `id`, or a `role`".into()); }
             let spelled = if p.verb == "select" { format!("select:{}:{}", p.start.unwrap_or(0), p.length.unwrap_or(0)) } else { p.verb.clone() };
             if Verb::parse(&spelled).is_none() { Err(format!("unknown verb {:?}", p.verb)) }
             else if p.verb == "select" && p.start.is_none() { Err("select needs `start`".into()) } else { Ok(()) }
@@ -1414,13 +1423,15 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
         "press" => {
             let a: PressArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
             let wait = match selector_wait::parse(arguments) { Ok(w) => w, Err(e) => return Some(e) };
-            let after = match After::new(a.return_state, a.state_mode.as_deref(), a.settle_ms, &a.expect, conditions::target_spec(Some(&a.id), None, None)) { Ok(x) => x.waiting(wait), Err(e) => return Some(e) };
+            let after = match After::new(a.return_state, a.state_mode.as_deref(), a.settle_ms, &a.expect, conditions::target_spec(a.id.as_deref(), a.role.as_deref(), a.title.as_deref())) { Ok(x) => x.waiting(wait), Err(e) => return Some(e) };
+            let id = match target_id(b, &a.app, a.id, a.role, a.title.as_deref()) { Ok(id) => id, Err(e) => return Some(e) };
             let dry = a.dry_run == Some(true);
-            let pressed = run_or_plan(b, &a.app, Action::Click(ElementId(a.id)), &after, dry);
+            let pressed = run_or_plan(b, &a.app, Action::Click(ElementId(id.clone())), &after, dry);
             // An element with no press action (a text field or area, the usual thing to press) is given keyboard focus instead, which is what
             // pressing a field is for. Only `unsupported` falls back: any other refusal (risky_blocked, policy_blocked, stopped, ...) is final.
             if dry || !(pressed.is_error && pressed.text.starts_with("error: unsupported:")) { return Some(pressed); }
             let mut again = arguments.clone();
+            again["id"] = json!(id);
             again["verb"] = json!("focus");
             match call(b, "perform", &again) {
                 Some(focused) if !focused.is_error => ToolResult::ok(format!("{} (this element has no press action, so it was given keyboard focus, which is what clicking a field is for; nothing was clicked with a pointer: click_at, with the app in front, does a real click)", focused.text.trim_end())),
@@ -1486,8 +1497,9 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
             }
             // (not in the tool's list: `press` hands its wait on when it gives a field focus instead)
             let wait = match selector_wait::parse(arguments) { Ok(w) => w, Err(e) => return Some(e) };
-            let after = match After::new(a.return_state, a.state_mode.as_deref(), a.settle_ms, &a.expect, conditions::target_spec(Some(&a.id), None, None)) { Ok(x) => x.waiting(wait), Err(e) => return Some(e) };
-            run_or_plan(b, &a.app, Action::Perform(ElementId(a.id), verb), &after, a.dry_run == Some(true))
+            let after = match After::new(a.return_state, a.state_mode.as_deref(), a.settle_ms, &a.expect, conditions::target_spec(a.id.as_deref(), a.role.as_deref(), a.title.as_deref())) { Ok(x) => x.waiting(wait), Err(e) => return Some(e) };
+            let id = match target_id(b, &a.app, a.id, a.role, a.title.as_deref()) { Ok(id) => id, Err(e) => return Some(e) };
+            run_or_plan(b, &a.app, Action::Perform(ElementId(id), verb), &after, a.dry_run == Some(true))
         }
         "menu_list" => {
             let a: MenuListArgs = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
@@ -1542,13 +1554,13 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
             match b.watch(&a.app, a.kinds, max, Duration::from_secs(secs)) {
                 Ok(evs) if evs.is_empty() => ToolResult::ok(format!("no changes in {secs}s")),
                 Ok(evs) => ToolResult::ok(evs.iter().map(event_line).collect::<Vec<_>>().join("\n")),
-                Err(c) => ToolResult::err(explain(c, Some(&a.app))),
+                Err(c) => fail(b, c, Some(&a.app)),
             }
         }
         "list_apps" => match b.app_infos() {
             Ok(a) if a.is_empty() => ToolResult::ok("no apps are available to this session".into()),
             Ok(a) => ToolResult::ok(deskhand_core::apps::render(&a)),
-            Err(c) => ToolResult::err(explain(c, None)),
+            Err(c) => fail(b, c, None),
         },
         "doctor" => match b.diagnostics() {
             Ok(cs) => ToolResult::ok(checks_text(&cs)),
@@ -2113,6 +2125,20 @@ mod short_name_tests {
         assert!(f.starts_with(&format!("{field} TextField \"Name\" = \"old\"  (in Window \"Main\")")), "{f}");
         let (r, e) = run(&mut b, "read_text", json!({"app": "Form", "id": field}));
         assert!(!e && r.starts_with(&format!("TextField {field} characters 0..3 of 3")), "{r}");
+    }
+
+    #[test]
+    fn press_and_perform_also_target_by_role_and_title() {
+        let mut b = backend();
+        let (t, e) = run(&mut b, "run_steps", json!({"app": "Form", "steps": [
+            {"tool": "perform", "role": "AXTextField", "title": "Name", "verb": "focus"},
+            {"tool": "press", "role": "Button", "title": "Go"},
+        ]}));
+        assert!(!e, "{t}");
+        let (t, e) = run(&mut b, "run_steps", json!({"app": "Form", "steps": [{"tool": "press"}]}));
+        assert!(e && t.contains("`id`, or a `role`"), "{t}");
+        let (t, e) = run(&mut b, "run_steps", json!({"app": "Form", "steps": [{"tool": "perform", "verb": "focus"}]}));
+        assert!(e && t.contains("`id`, or a `role`"), "{t}");
     }
 }
 

@@ -1,0 +1,10 @@
+# The image build context is the repository root (docker build -f docker/Dockerfile .): keep out what the
+# build never needs, so the context is small and a stray local file cannot end up in a layer.
+.git
+target
+node_modules
+extension/dist
+dist
+**/*.log
+.env
+.env.*

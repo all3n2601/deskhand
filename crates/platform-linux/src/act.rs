@@ -607,6 +607,30 @@ mod tests {
     }
 
     #[test]
+    fn wayland_refusals_surface_a_clear_detail_through_the_engine_even_when_in_background() {
+        use deskhand_core::{Button, Engine, ForegroundRule, Pointer, Policy, Spot};
+        let mut m = mock();
+        m.session = Session::Wayland;
+        let p = AtspiPlatform::new(m);
+        front(&p, OTHER_FRAME);
+        assert_eq!(p.foreground(APP, &Action::Key("Return".into())), Foreground::NotNeeded);
+        let mut e = Engine::new(p, Policy::deny(vec![])).with_foreground(ForegroundRule::Allow);
+        for action in [
+            Action::Key("Return".into()),
+            Action::Pointer(Pointer::Click { at: Spot::Point { x: 10, y: 20 }, button: Button::Left, count: 1 }),
+            Action::Activate,
+        ] {
+            assert_eq!(e.act(APP, &action).unwrap_err(), ErrorCode::Unsupported, "{action:?}");
+            let d = e.take_detail().expect("expected Wayland refusal detail");
+            assert!(d.contains("Wayland") && d.contains("Reads"), "{action:?}: {d}");
+        }
+        // Reads and AT-SPI actions still work on Wayland
+        assert!(e.tree(APP).is_ok());
+        assert!(e.act(APP, &Action::TypeText("ok".into())).unwrap().verified);
+        assert!(e.act(APP, &Action::Click(ElementId(id(SAVE)))).is_ok());
+    }
+
+    #[test]
     fn a_key_for_an_app_that_is_not_in_front_is_refused_and_nothing_is_sent() {
         let p = platform();
         front(&p, OTHER_FRAME);

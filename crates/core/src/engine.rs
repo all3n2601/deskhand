@@ -62,6 +62,65 @@ impl ReadTicket {
     pub fn menus(&self) -> bool { self.menus }
 }
 
+/// An action that passed every check and waits for the platform's call (R5.5, F5). Made by `Engine::act_begin`; the call is made
+/// by `act_run_here`, or, for a backend with a `LiveSource`, by the daemon without the hub lock; `Engine::act_finish` turns the
+/// answer into the engine's own. It holds everything the second half needs, so no engine state has to survive the gap.
+pub struct ActJob {
+    app: String,
+    action: Action,
+    actor: String,
+    actor_policy: Option<Policy>,
+    actor_host: Vec<u32>,
+    /// What the last refusal said so far, put back before the record half runs (other calls clear it in the gap).
+    detail: Option<String>,
+    warnings: Vec<String>,
+    healed_from: Option<String>,
+    anchored: Vec<String>,
+    pixel_lines: Vec<String>,
+    undoing: Option<UndoRecord>,
+    /// The app that was in front, when this action brought its own app forward (`--foreground allow` or `ask`).
+    bring: Option<String>,
+    brought: Option<Result<(), ErrorCode>>,
+    asked_before: bool,
+    before: Option<String>,
+    seq: u64,
+    wants_front: bool,
+    t0: Instant,
+}
+
+impl ActJob {
+    pub fn app(&self) -> &str { &self.app }
+    pub fn action(&self) -> &Action { &self.action }
+    pub fn actor(&self) -> &str { &self.actor }
+
+    /// Whether the platform call may be made without the hub lock: a plain call to `Platform::act`. Not for an action that brings
+    /// its app forward (the front is the person's, so those keep the whole hub), that is meant to put its app in front, that types a
+    /// secret (the engine loads it) or that quits an app (the engine hands the platform the session's process chain).
+    pub fn can_unlock(&self) -> bool {
+        self.bring.is_none() && self.brought.is_none() && !self.wants_front && !matches!(self.action, Action::TypeSecret { .. } | Action::Quit)
+    }
+}
+
+/// What the platform answered to an action, and how long it took.
+pub struct ActRan {
+    pub result: Result<Outcome, ErrorCode>,
+    pub ms: u64,
+    /// The call was made without the hub lock.
+    pub unlocked: bool,
+    /// Why the backend said `unavailable`, when it said so and could explain: read on the thread that made the call (a backend's
+    /// note about its last failure may be per thread), so it reaches the record even when another thread writes it.
+    pub detail: Option<String>,
+}
+
+/// What `Engine::act_begin` decided.
+#[allow(clippy::large_enum_variant)] // one short-lived value, moved once from the decision to the record: a box would only add an allocation per action
+pub enum ActStart {
+    /// Refused without the platform: counted and explained already.
+    Done(Result<Outcome, ErrorCode>),
+    /// The checks passed: make the platform call, then `act_finish`.
+    Run(ActJob),
+}
+
 pub struct Engine<P: Platform> {
     pub platform: P,
     /// Told when a call about an app starts and ends, so a person can be shown that an app is being used (see `Activity`).
@@ -156,6 +215,8 @@ pub struct Engine<P: Platform> {
     foreground_rule: ForegroundRule,
     /// Each time an app was brought forward for one action, for the audit log (taken by the hub).
     brought_forward: Vec<BroughtForward>,
+    /// Fallback read-call counter when `Platform::platform_calls` returns `None`.
+    boundary_calls: crate::CallCounter,
 }
 
 /// An app brought forward for one action by `--foreground allow` or `ask`: one audit line of its own.
@@ -328,7 +389,17 @@ fn plan_shows_app_text(action: &Action, p: &Plan) -> bool {
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
         let pixels = platform.pixel_provider(); // wave4/ocr: the backend's own fallback for an empty tree, if it has one
-        Self { platform, activity: None, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), served_epoch: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, keep_read: false, last_read: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default(), foreground_rule: ForegroundRule::Block, brought_forward: vec![] }
+        Self { platform, activity: None, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), served_epoch: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, keep_read: false, last_read: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default(), foreground_rule: ForegroundRule::Block, brought_forward: vec![], boundary_calls: Default::default() }
+    }
+
+    fn platform_tree(&self, app: &str) -> Result<Node, ErrorCode> {
+        if self.platform.platform_calls().is_none() { self.boundary_calls.inc(); }
+        self.platform.tree(app)
+    }
+
+    fn platform_tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
+        if self.platform.platform_calls().is_none() { self.boundary_calls.inc(); }
+        self.platform.tree_view(app, menus)
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -337,6 +408,9 @@ impl<P: Platform> Engine<P> {
     }
 
     fn key(&self, app: &str) -> (String, String) { (self.actor.clone(), app.to_string()) }
+
+    #[cfg(test)]
+    pub(crate) fn remembers_undo(&self, who: &str, app: &str) -> bool { self.undo.last(&(who.to_string(), app.to_string())).is_some() }
 
     /// Forget what a session last read and any focus note it was owed (it closed).
     pub fn forget_actor(&mut self, who: &str) {
@@ -576,7 +650,7 @@ impl<P: Platform> Engine<P> {
             risky_node(tree.find_by_id(id)?)
         });
         if hit.is_some() { return (Ok(hit), 0); }
-        match self.platform.tree(app) {
+        match self.platform_tree(app) {
             Ok(fresh) => (Ok(fresh.find_by_id(target).and_then(risky_node)), 1),
             Err(e) => (Err(e), 1),
         }
@@ -648,7 +722,7 @@ impl<P: Platform> Engine<P> {
             }
             // the point the backend would press at: an element's centre, or the point itself
             let read_fresh = |fresh: &mut Option<Node>, reads: &mut u64| -> Result<(), ErrorCode> {
-                if fresh.is_none() { *reads += 1; *fresh = Some(self.platform.tree(app)?); }
+                if fresh.is_none() { *reads += 1; *fresh = Some(self.platform_tree(app)?); }
                 Ok(())
             };
             let point = match &aim {
@@ -816,7 +890,13 @@ impl<P: Platform> Engine<P> {
         let app = req.app().map(str::to_string);
         if let Some(a) = &app { self.activity_begin(a); }
         let r = self.capability_inner(req);
-        if let Some(a) = &app { self.activity_end(a, &r); }
+        match &app {
+            Some(a) => self.activity_end(a, &r),
+            None if matches!(r, Err(ErrorCode::Unavailable)) && self.last_detail.is_none() => {
+                self.last_detail = self.platform.unavailable_detail("");
+            }
+            None => {}
+        }
         r
     }
 
@@ -957,7 +1037,7 @@ impl<P: Platform> Engine<P> {
         self.metrics.heal_reads += 1;
         // read it the way it was served, so the look-alike counts are comparable
         let menus = self.served.get(&self.key(app)).is_none_or(|(_, m)| *m);
-        let fresh = self.platform.tree_view(app, menus)?;
+        let fresh = self.platform_tree_view(app, menus)?;
         // only look-alikes under the same ancestors count: the same title in another window or
         // dialog is a different element
         let target = heal_target(&fresh, &exp);
@@ -1052,6 +1132,7 @@ impl<P: Platform> Engine<P> {
     /// The second half: what the platform answered (`fetched`, which took `platform_time`), turned into the engine's
     /// own answer with every counter, note, hint and guard the read always had.
     pub fn read_finish(&mut self, ticket: ReadTicket, fetched: Result<Node, ErrorCode>, platform_time: Duration) -> Result<Node, ErrorCode> {
+        if self.platform.platform_calls().is_none() { self.boundary_calls.inc(); }
         let app = ticket.app.clone();
         let r = self.tree_view_after(&ticket.app, ticket.menus, fetched, platform_time);
         self.activity_end(&app, &r);
@@ -1066,7 +1147,8 @@ impl<P: Platform> Engine<P> {
         { let platform = &self.platform; self.fingerprints.probe_electron(app, || platform.is_electron(app)); }
         // --- app fingerprints: end
         // reading with menus asks for everything; the compact view is the one that follows the dialog
-        if !menus { if let Some(d) = node.dialog_scoped() { node = d; self.metrics.dialog_scoped += 1; } }
+        let mut scoped = false;
+        if !menus { if let Some(d) = node.dialog_scoped() { node = d; self.metrics.dialog_scoped += 1; scoped = true; } }
         // ---- wave4/ocr: the platform sees nothing: ask the fallback, and say clearly where the answer came from.
         // A fallback that cannot read (no permission, no window) leaves the tree empty, with the reason in a note:
         // an empty tree was never an error, and it is not one now.
@@ -1088,6 +1170,18 @@ impl<P: Platform> Engine<P> {
         }
         if from_pixels { self.remember_pixels(app, &node.children[0], false); } else { self.forget_pixels(app, false); }
         // ---- end wave4/ocr
+        // ---- r4.9 diagnostics: attach likely cause + fix step on suspicious reads (never on healthy reads)
+        if crate::is_empty_or_near_empty(&node) {
+            let cause = self.platform.empty_tree_cause(app)
+                .or_else(|| self.fingerprints.learned_electron(app).then_some(crate::EmptyTreeCause::ElectronOptIn));
+            if let Some(c) = cause {
+                crate::append_note(&mut node, crate::empty_tree_note(c));
+            }
+        }
+        if !menus && !scoped {
+            crate::attach_visible_rows_notes(&mut node);
+        }
+        // ---- end r4.9 diagnostics
         if self.keeps_served() {
             let k = self.key(app);
             match self.platform.page_epoch(app) { Some(e) => { self.served_epoch.insert(k.clone(), e); } None => { self.served_epoch.remove(&k); } }
@@ -1127,14 +1221,46 @@ impl<P: Platform> Engine<P> {
         Ok(read)
     }
 
+    /// An action, whole: `act_begin`, the platform call made here, `act_finish`. What an in-process caller uses; the daemon cuts the same
+    /// three steps apart so that the platform call is made without the hub lock (R5.5, F5).
     pub fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
-        self.activity_begin(app);
-        let r = self.act_inner(app, action);
-        self.activity_end(app, &r);
-        r
+        match self.act_begin(app, action) {
+            ActStart::Done(r) => r,
+            ActStart::Run(job) => {
+                let ran = self.act_run_here(&job);
+                self.act_finish(job, ran)
+            }
+        }
     }
 
-    fn act_inner(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
+    /// The first half of an action (the decision): everything up to the platform call. Policy, stop flag, taint, secrets, budget,
+    /// self-heal, the risky gate, approvals, the foreground rule and the focus watch's start are all here, in the order they always
+    /// ran. `Done` is a refusal (or an answer) that needed no platform call; `Run` carries everything `act_finish` needs.
+    pub fn act_begin(&mut self, app: &str, action: &Action) -> ActStart {
+        self.activity_begin(app);
+        match self.act_decide(app, action) {
+            Ok(job) => ActStart::Run(job),
+            Err(e) => {
+                let r = Err(e);
+                self.activity_end(app, &r);
+                ActStart::Done(r)
+            }
+        }
+    }
+
+    /// The platform call of a started action, made here under whatever lock the caller holds: what an action always was.
+    pub fn act_run_here(&mut self, job: &ActJob) -> ActRan {
+        let (app, action, brought) = (job.app.as_str(), &job.action, job.brought);
+        // ---- r4.5 secrets: type_secret loads the value here and never puts it on `action`
+        let result = if let Some(Err(e)) = brought { Err(e) }
+            else if let Action::TypeSecret { name } = action { self.dispatch_secret(app, name) }
+            else if let Action::Quit = action { self.platform.quit(app, &self.actor_host) } // zoom and quit_app: the platform repeats its check with the session's chain
+            else { self.platform.act(app, action) };
+        // ---- end r4.5 secrets ----
+        ActRan { result, ms: job.t0.elapsed().as_millis() as u64, unlocked: false, detail: None }
+    }
+
+    fn act_decide(&mut self, app: &str, action: &Action) -> Result<ActJob, ErrorCode> {
         self.last_detail = None;
         self.last_approval = None;
         let presented = self.presented_approval.take(); // for this call only, whatever happens to it
@@ -1323,13 +1449,34 @@ impl<P: Platform> Engine<P> {
         else if bring.is_some() { self.platform.focus_begin(app, seq, None); }
         let t0 = Instant::now();
         let brought = bring.as_ref().map(|_| self.bring_forward(app, action));
-        // ---- r4.5 secrets: type_secret loads the value here and never puts it on `action`
-        let result = if let Some(Err(e)) = brought { Err(e) }
-            else if let Action::TypeSecret { name } = action { self.dispatch_secret(app, name) }
-            else if let Action::Quit = action { self.platform.quit(app, &self.actor_host) } // zoom and quit_app: the platform repeats its check with the session's chain
-            else { self.platform.act(app, action) };
-        // ---- end r4.5 secrets ----
-        let ms = t0.elapsed().as_millis() as u64;
+        Ok(ActJob {
+            app: app.to_string(), action: action.clone(), actor: self.actor.clone(), actor_policy: self.actor_policy.clone(), actor_host: self.actor_host.clone(),
+            detail: self.last_detail.take(), warnings, healed_from, anchored, pixel_lines, undoing, bring, brought, asked_before, before, seq, wants_front, t0,
+        })
+    }
+
+    /// The second half of an action (the record): the platform's answer becomes the engine's. Counters, the focus verdict, undo, taint
+    /// and the outcome's wording are all here, as they always were. Other calls may have run since `act_begin`, so whatever an action
+    /// leaves behind belongs to (who is acting, its policy, what the last refusal said) is set again first.
+    pub fn act_finish(&mut self, job: ActJob, ran: ActRan) -> Result<Outcome, ErrorCode> {
+        let ActJob { app, action, actor, actor_policy, actor_host, detail, warnings, healed_from, anchored, pixel_lines, undoing, bring, brought, asked_before, before, seq, wants_front, t0, .. } = job;
+        self.set_actor(&actor);
+        self.actor_policy = actor_policy;
+        self.actor_host = actor_host;
+        self.last_detail = detail;
+        self.last_approval = None;
+        let (app, action) = (app.as_str(), &action);
+        let ActRan { result, ms, unlocked, detail: why } = ran;
+        if unlocked { self.metrics.unlocked_actions += 1; }
+        let r = self.act_record(app, action, result, ms, warnings, healed_from, anchored, pixel_lines, undoing, bring, brought, asked_before, before, seq, wants_front, t0);
+        // R4.9: the reason the platform gave on the thread that made the call, unless something already explained it
+        if matches!(r, Err(ErrorCode::Unavailable | ErrorCode::NotFound)) && self.last_detail.is_none() { self.last_detail = why; }
+        self.activity_end(app, &r);
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn act_record(&mut self, app: &str, action: &Action, result: Result<Outcome, ErrorCode>, ms: u64, warnings: Vec<String>, healed_from: Option<String>, anchored: Vec<String>, pixel_lines: Vec<String>, undoing: Option<UndoRecord>, bring: Option<String>, brought: Option<Result<(), ErrorCode>>, asked_before: bool, before: Option<String>, seq: u64, wants_front: bool, t0: Instant) -> Result<Outcome, ErrorCode> {
         // the agent's pointer is shown only for a pointer action the backend delivered: every gate passed (the backend's own
         // check for a window over the point and for the front included), and a bring-forward, if there was one, worked
         if result.is_ok() { self.activity_pointer(app, action); }
@@ -1360,7 +1507,7 @@ impl<P: Platform> Engine<P> {
             std::thread::sleep(self.focus_settle);
             after = self.platform.frontmost();
         }
-        if !wants_front || bring.is_some() { self.platform.focus_end(); }
+        if !wants_front || bring.is_some() { self.platform.focus_end_for(seq); }
 
         self.metrics.actions += 1;
         self.metrics.action_ms += ms;
@@ -1438,6 +1585,9 @@ impl<P: Platform> Engine<P> {
                     if let Some(d) = crate::quit::failure_detail(e) { self.last_detail = Some(d); }
                 }
                 // ---- end zoom and quit_app
+                if e == ErrorCode::Unsupported && self.last_detail.is_none() {
+                    if let Some(d) = self.platform.unsupported_detail(action) { self.last_detail = Some(d); }
+                }
                 Err(e)
             }
         }
@@ -1609,7 +1759,7 @@ impl<P: Platform> Engine<P> {
             crate::PointRisk::Unplaced(why) => Some(RiskyReason { what: format!("{why}, so deskhand cannot tell what a press at ({x}, {y}) would hit (with the gate on, a press is refused unless what is there is shown)"), refusal: "The action was refused", quotes_label: false, hit: None }),
         };
         if let Some(r) = judged(crate::risky_at_point(&hit.region, x, y), "text read from pixels") { return (Ok(Some(r)), 0); }
-        match self.platform.tree(app) {
+        match self.platform_tree(app) {
             Err(e) => (Err(e), 1),
             Ok(t) if t.children.is_empty() => (Ok(None), 1),
             Ok(t) => (Ok(judged(crate::risky_at_point(&t, x, y), "a control")), 1),
@@ -1730,8 +1880,8 @@ impl<P: Platform> Engine<P> {
         let mut lines = vec![];
         let resolved = p.resolve_anchors(|a| {
             let id = a.id.0.as_str();
-            if tree.is_none() { tree = Some((self.platform.tree_view(app, false)?, false)); }
-            if tree.as_ref().is_some_and(|(t, full)| !full && t.find_by_id(id).is_none()) { tree = Some((self.platform.tree_view(app, true)?, true)); }
+            if tree.is_none() { tree = Some((self.platform_tree_view(app, false)?, false)); }
+            if tree.as_ref().is_some_and(|(t, full)| !full && t.find_by_id(id).is_none()) { tree = Some((self.platform_tree_view(app, true)?, true)); }
             let at = tree.as_ref().and_then(|(t, _)| t.find_by_id(id)).ok_or(AnchorError::Gone).and_then(|n| a.resolve(n.bounds));
             match at {
                 Ok((x, y)) => { lines.push(format!("{} -> ({x}, {y})", a.describe())); Ok((x, y)) }
@@ -1747,9 +1897,9 @@ impl<P: Platform> Engine<P> {
     /// A fresh read in which to look for the element `id` (the compact view, then the full one: an element
     /// in a menu or scrolled out of view is only in the second).
     fn read_for(&mut self, app: &str, id: Option<&str>) -> Result<Node, ErrorCode> {
-        let t = self.platform.tree_view(app, false)?;
+        let t = self.platform_tree_view(app, false)?;
         match id {
-            Some(id) if t.find_by_id(id).is_none() => self.platform.tree_view(app, true),
+            Some(id) if t.find_by_id(id).is_none() => self.platform_tree_view(app, true),
             _ => Ok(t),
         }
     }
@@ -2034,6 +2184,12 @@ impl<P: Platform> Engine<P> {
         AppNames { asked: app.to_string(), aliases: self.platform.aliases(app), own: self.platform.own_name(app) }
     }
 
+    /// What names `app`'s lane (F5: one app takes one action at a time): the app's own name where the backend knows it, else the name
+    /// asked for, in lower case, so two spellings of one app share a lane.
+    pub fn lane_key(&self, app: &str) -> String {
+        self.platform.own_name(app).unwrap_or_else(|| app.to_string()).to_lowercase()
+    }
+
     /// A read of `app` succeeded.
     fn after_read_of(&mut self, app: &str) {
         let names = self.names_of(app);
@@ -2181,7 +2337,15 @@ impl<P: Platform> Engine<P> {
             }
         }
         let mut forecast = None;
-        let mut p = self.plan_base(app, action, &mut forecast)?;
+        let mut p = match self.plan_base(app, action, &mut forecast) {
+            Ok(p) => p,
+            Err(e) => {
+                if e == ErrorCode::Unavailable && self.last_detail.is_none() {
+                    self.last_detail = self.platform.unavailable_detail(app);
+                }
+                return Err(e);
+            }
+        };
         let risky_ask = if self.risky == RiskyMode::Ask { forecast.clone() } else { None }; // r4.2 approvals
         // a plan shows labels and values from the app it read: that is a read of the app, however it ends
         let shows = plan_shows_app_text(action, &p); // (a refused plan names no element, so a blocked app shows nothing)
@@ -2408,8 +2572,8 @@ impl<P: Platform> Engine<P> {
         let served_entry = self.served.get(&self.key(app));
         let first_menus = served_entry.is_some_and(|(_, menus)| *menus);
         let (live, full) = {
-            let first = self.platform.tree_view(app, first_menus)?;
-            if first_menus || ids.iter().all(|i| first.find_by_id(i).is_some()) { (first, first_menus) } else { (self.platform.tree_view(app, true)?, true) }
+            let first = self.platform_tree_view(app, first_menus)?;
+            if first_menus || ids.iter().all(|i| first.find_by_id(i).is_some()) { (first, first_menus) } else { (self.platform_tree_view(app, true)?, true) }
         };
         let served_view: Option<Node> = served_entry.and_then(|(tree, menus)| (*menus == full).then(|| tree.clone())); // the agent never saw what only the full view has
         for (i, id) in ids.iter().enumerate() {
@@ -2887,13 +3051,22 @@ impl<P: Platform> Engine<P> {
         let c = self.platform.cache_stats(); // r5.5: the backend's event-id caches
         m.window_cache_hits = c.hits;
         m.window_cache_misses = c.misses;
+        m.platform_calls = self.platform.platform_calls().unwrap_or_else(|| self.boundary_calls.count());
         m
     }
 
     /// The backend's running apps minus the ones the policy blocks, so an agent is never offered a
     /// name it could not use.
     pub fn apps(&mut self) -> Result<Vec<String>, ErrorCode> {
-        let mut names = self.platform.apps()?;
+        let mut names = match self.platform.apps() {
+            Ok(n) => n,
+            Err(e) => {
+                if e == ErrorCode::Unavailable && self.last_detail.is_none() {
+                    self.last_detail = self.platform.unavailable_detail("");
+                }
+                return Err(e);
+            }
+        };
         let policy = self.policy.clone();
         names.retain(|n| self.permits(&policy, n)); // a listing is not an attempt, so no block is counted
         names.sort();
@@ -2904,7 +3077,15 @@ impl<P: Platform> Engine<P> {
     /// `apps`, each with what the backend knows of it (bundle id, pid, window count): the same apps, the same
     /// policy, the same order. A listing is not a read of any app, so it is not charged or counted as one.
     pub fn app_infos(&mut self) -> Result<Vec<crate::AppInfo>, ErrorCode> {
-        let mut infos = self.platform.app_infos()?;
+        let mut infos = match self.platform.app_infos() {
+            Ok(i) => i,
+            Err(e) => {
+                if e == ErrorCode::Unavailable && self.last_detail.is_none() {
+                    self.last_detail = self.platform.unavailable_detail("");
+                }
+                return Err(e);
+            }
+        };
         let policy = self.policy.clone();
         infos.retain(|i| self.permits(&policy, &i.name));
         infos.sort_by(|a, b| a.name.cmp(&b.name));
@@ -4348,17 +4529,17 @@ mod settle_tests {
 
     #[test]
     fn a_ticking_clock_does_not_hold_the_settle_open() {
-        let mut e = engine();
-        // one source, firing every 10 ms before and after the action
-        let (stop, h) = ticker(e.platform.bus(), 10, |_| "0.9".into());
-        std::thread::sleep(Duration::from_millis(30));
-        let t0 = Instant::now();
+        // One source that was already firing before the action and fires again around it. The fake delivers
+        // it on subscribe and after the action itself, so what is learned and what is ignored does not depend
+        // on how a ticker thread happens to be scheduled (a thread starved past the 50 ms baseline window
+        // left the source unlearned and every later tick counted: the settle ran to the cap, flaking on CI).
+        let mut p = FakePlatform::new("App");
+        p.ticking = vec![Event::new("App", EventKind::ValueChanged).with_id("0.9")];
+        let mut e = Engine::new(p, Policy::deny(vec![]));
         let (_, r) = e.act_settled("App", &Action::Key("Return".into()), &SettleConfig::quiet(100)).unwrap();
-        stop.store(true, Ordering::Relaxed);
-        h.join().unwrap();
         assert_eq!(r.end, SettleEnd::Quiet, "{r:?}");
-        assert!(r.ignored >= 1 && r.noisy_sources == 1, "{r:?}");
-        assert!(t0.elapsed() < Duration::from_millis(1500), "far below the 3 s cap: {:?}", t0.elapsed());
+        assert!(r.ignored >= 1 && r.noisy_sources == 1 && r.events == 0, "{r:?}");
+        assert!(r.waited_ms < r.cap_ms, "far below the cap: {r:?}");
     }
 
     #[test]
@@ -5205,4 +5386,25 @@ mod fingerprint_tests {
     }
 }
 // --- app fingerprints: tests (end)
+
+#[cfg(test)]
+mod platform_call_tests {
+    use super::*;
+    use crate::FakePlatform;
+
+    #[test]
+    fn boundary_fallback_counts_reads_when_backend_reports_none() {
+        struct Bare(FakePlatform);
+        impl Platform for Bare {
+            fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.0.tree(app) }
+            fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { self.0.act(app, action) }
+        }
+        let mut e = Engine::new(Bare(FakePlatform::new("TextEdit")), Policy::deny(vec![]));
+        assert_eq!(e.metrics_now().platform_calls, 0);
+        let TreeRead::Full { version: Some(v), .. } = e.tree_read("TextEdit", false, None).unwrap() else { panic!() };
+        assert_eq!(e.metrics_now().platform_calls, 1);
+        let _ = e.tree_read("TextEdit", false, Some(Base::Version(v))).unwrap();
+        assert_eq!(e.metrics_now().platform_calls, 2);
+    }
+}
 

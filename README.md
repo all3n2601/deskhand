@@ -68,7 +68,7 @@ Around the tools: a **daemon** with sessions, leases and the audit log; **approv
 | | desktop apps | web pages (extension) |
 | --- | --- | --- |
 | macOS | Accessibility API: everything above. Checked on real apps | Chrome checked in a throwaway profile; Firefox and Zen written, not verified |
-| Linux | AT-SPI: tree, verified append, press, events, focus detection (CI, GTK3 on X11) | not tested |
+| Linux | AT-SPI: tree, verified append, press, events, focus detection (CI, GTK3 on X11). Wayland: reads and AT-SPI actions work, synthetic input and activation are explicitly unsupported ([docs/wayland.md](docs/wayland.md)) | not tested |
 | Windows | UI Automation: tree, verified append, press, events, focus detection (a local WinForms run; CI builds it) | installer written, not tested in a browser |
 
 ## Numbers
@@ -133,6 +133,7 @@ Live task check (21 December, on the build before the one-list change) on TextEd
 | --- | --- |
 | [Quick start](docs/quickstart.md) | build, permissions, first read and act |
 | [Tool reference](docs/tools.md) | every tool, argument and annotation |
+| [Sandbox image](docs/sandbox.md) | a container with a virtual Linux desktop, so an agent works in a box (not published; build it yourself) |
 | [Trust and safety](docs/trust.md) | policy, approvals, taint guard, the stop key, what is and is not a boundary |
 | [Compared with Munim](docs/vs-munim.md) | the full comparison |
 | [Benchmarks](docs/benchmark.md) · [Parity](docs/parity.md) | numbers and a tool-by-tool table against Munim |

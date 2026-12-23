@@ -37,6 +37,8 @@ fn fixture(lossy: bool) -> UiaPlatform<Mock> {
     // the fixture is the foreground app with its Name field focused, and the person is away from the keyboard
     *m.foreground.lock().unwrap() = Some(APP.into());
     *m.focus.lock().unwrap() = Some(3);
+    // each app has a window of its own to hand the front back to (R5.2)
+    m.windows_by_app.lock().unwrap().extend([(APP.to_string(), 1), ("Other".to_string(), 2)]);
     UiaPlatform::new(m)
 }
 
@@ -62,11 +64,12 @@ impl Backend for Windows {
             offscreen_pruning: true,
             dialog_scoping: false,
             window_management: false, // wave3/windows: macOS only for now
+            focus_watch: true,
         }
     }
 
     fn subject(&self, opts: Opts) -> Box<dyn Subject> {
-        Rig::boxed(
+        Rig::boxed_with_late_front(
             engine(fixture(opts.lossy_writes), &opts),
             |p| {
                 let mut items = p.uia.items.lock().unwrap();
@@ -83,6 +86,16 @@ impl Backend for Windows {
                 items[0].children.push(dialog);
             },
             |p| *p.uia.foreground.lock().unwrap() = Some("Other".into()),
+            // the fixture comes to the front by itself after a while; the person's keyboard may have been touched in that moment
+            |p, after_ms, by_person| {
+                let m = std::sync::Arc::clone(&p.uia);
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(after_ms));
+                    if by_person { *m.idle.lock().unwrap() = Some(0.03); }
+                    *m.foreground.lock().unwrap() = Some(APP.into());
+                });
+                true
+            },
         )
     }
 }

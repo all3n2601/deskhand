@@ -111,6 +111,25 @@ jobs:
       - name: Drive the GTK fixture through the deskhand CLI
         run: dbus-run-session -- xvfb-run -a sh ci/linux-atspi-test.sh
 
+  # The sandbox image (docs/sandbox.md): built from this checkout, then smoke-tested inside itself, run the way the
+  # docs say to run it (no network, read-only root, no capabilities, not root). The image is only built here: it
+  # is not pushed to any registry and no job logs in to one.
+  docker-sandbox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build the image
+        run: docker build -f docker/Dockerfile -t deskhand-sandbox:ci .
+      - name: Smoke test inside the container
+        run: |
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 \
+            --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 --memory 2g \
+            -e DESKHAND_SMOKE_HARDENED=1 \
+            deskhand-sandbox:ci smoke
+
   # The real UI Automation backend, against a real WinForms window.
   windows-uia:
     runs-on: windows-latest

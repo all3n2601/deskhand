@@ -5,9 +5,10 @@
 //! value measured when the guard was written, so a deliberate small change fits and a bloat does not.
 //! If one fails: first ask whether the growth is worth its cost per call. If it is, raise the bound here in the
 //! same PR and say why in the description. Never loosen a bound to make an unrelated change pass.
-use deskhand_core::{Engine, FakePlatform, Node, Policy};
+use deskhand_core::{Action, CallCounter, Engine, ErrorCode, FakePlatform, Node, Outcome, Platform, Policy};
 use deskhand_mcp::{handle, Backend, Local};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 /// Measured: 31,103 bytes of compact JSON for the 38 native tools (about 7,800 tokens at bytes / 4), 8% headroom.
 /// Before the trim it was 45,195. History: 28 tools measured 37,054; the ten browser tools added 6,943. The cut
@@ -83,12 +84,23 @@ const BROWSER_REAL_KEYS_BYTES: usize = 499;
 /// the rest is said once in the server instructions and in `docs/tools.md`): measured 1,064 bytes (52,708 before, 53,772 after), bound
 /// raised by exactly that.
 const WAIT_FOR_SELECTOR_BYTES: usize = 1_064;
-const TOOL_LIST_BYTES_MAX: usize = 33_600 + BROWSER_FILL_ENTRIES_BYTES + WINDOW_TOOLS_BYTES + OCR_TOOL_BYTES + ZOOM_QUIT_TOOLS_BYTES + BROWSER_READ_TOOL_BYTES + BROWSER_FORM_TOOL_BYTES + SELECT_OPTIONS_BYTES + TYPE_TEXT_BROWSER_BYTES + BROWSER_RELEASE_TAB_BYTES + BROWSER_ELEMENT_AT_BYTES + BROWSER_DEBUGGER_TOOLS_BYTES + BROWSER_UPLOAD_TOOL_BYTES + BROWSER_FRAMES_TOOL_BYTES + BROWSER_CREDENTIALS_TOOL_BYTES + OPEN_RESOURCE_TOOL_BYTES + DESKTOP_TOOLS_BYTES + MEDIA_TOOLS_BYTES + FOLDED_TOOLS_BYTES + CUSTOM_SELECT_BYTES + BROWSER_REAL_KEYS_BYTES + WAIT_FOR_SELECTOR_BYTES;
+/// R7.9: optional `role` and `title` on `press` and `perform` (same pattern as `append_text` and `set_value`), so
+/// draft recipes never record ephemeral element ids: measured 301 bytes, bound raised by 301.
+const ROLE_TARGET_BYTES: usize = 301;
+const TOOL_LIST_BYTES_MAX: usize = 33_600 + BROWSER_FILL_ENTRIES_BYTES + WINDOW_TOOLS_BYTES + OCR_TOOL_BYTES + ZOOM_QUIT_TOOLS_BYTES + BROWSER_READ_TOOL_BYTES + BROWSER_FORM_TOOL_BYTES + SELECT_OPTIONS_BYTES + TYPE_TEXT_BROWSER_BYTES + BROWSER_RELEASE_TAB_BYTES + BROWSER_ELEMENT_AT_BYTES + BROWSER_DEBUGGER_TOOLS_BYTES + BROWSER_UPLOAD_TOOL_BYTES + BROWSER_FRAMES_TOOL_BYTES + BROWSER_CREDENTIALS_TOOL_BYTES + OPEN_RESOURCE_TOOL_BYTES + DESKTOP_TOOLS_BYTES + MEDIA_TOOLS_BYTES + FOLDED_TOOLS_BYTES + CUSTOM_SELECT_BYTES + BROWSER_REAL_KEYS_BYTES + WAIT_FOR_SELECTOR_BYTES + ROLE_TARGET_BYTES;
 /// Measured: the read below is 1,710 bytes in 55 lines (R2.9: short `eN` names, no `AX`, one space of indent and
 /// closed menus folded into their menu bar item; it was 2,245 bytes in 57 lines). The Finder-shaped read in
 /// `finder_read.rs` is the guard that compares with Munim's.
 const READ_TREE_BYTES_MAX: usize = 1_880;
 const READ_TREE_LINES_MAX: usize = 61;
+/// Golden accessibility/platform call counts for `read_tree` on `FakePlatform` (roadmap R0.5).
+/// Measured: `FakePlatform` answers `tree` in 1 call; a delta read (`since`) also makes 1 call to read
+/// and diff the current tree, and prints 2 lines when one field changes (measured: 2 lines; bound 4).
+/// To update: measure `metrics_now().platform_calls` and `text.lines().count()` on `fixed_app()` and explain why
+/// any growth is justified in the PR description. Never loosen a bound to hide an accidental per-node call.
+const READ_TREE_PLATFORM_CALLS: u64 = 1;
+const DELTA_READ_PLATFORM_CALLS_MAX: u64 = 1;
+const DELTA_READ_LINES_MAX: usize = 4;
 
 fn fixed_app() -> Node {
     let menu = |i: usize, name: &str| {
@@ -116,12 +128,15 @@ fn backend() -> Local<FakePlatform> {
     Local(Engine::new(FakePlatform::with_tree("Fixture", fixed_app()), Policy::deny(vec![])))
 }
 
-fn read_tree_text() -> String {
-    let mut b = backend();
-    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "read_tree", "arguments": {"app": "Fixture"}}});
-    let reply: Value = serde_json::from_str(&handle(&mut b, &req.to_string()).expect("a reply")).unwrap();
+fn call_tool(b: &mut Local<impl Platform>, name: &str, args: Value) -> String {
+    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}});
+    let reply: Value = serde_json::from_str(&handle(b, &req.to_string()).expect("a reply")).unwrap();
     assert_eq!(reply["result"]["isError"], false, "{reply}");
     reply["result"]["content"][0]["text"].as_str().unwrap().to_string()
+}
+
+fn read_tree_text() -> String {
+    call_tool(&mut backend(), "read_tree", json!({"app": "Fixture"}))
 }
 
 #[test]
@@ -145,6 +160,50 @@ fn the_guard_reads_something_real() {
     let text = read_tree_text();
     assert!(text.contains("File 0.txt") && text.contains("Documents"), "{text}");
     assert!(text.lines().count() > 20, "{text}");
+}
+
+#[test]
+fn a_read_and_delta_read_stay_within_platform_call_and_line_bounds() {
+    let mut b = backend();
+    let full = call_tool(&mut b, "read_tree", json!({"app": "Fixture"}));
+    assert_eq!(b.0.metrics_now().platform_calls, READ_TREE_PLATFORM_CALLS);
+    assert!(full.lines().count() <= READ_TREE_LINES_MAX);
+    let metrics_json: Value = serde_json::from_str(&call_tool(&mut b, "metrics", json!({}))).unwrap();
+    assert_eq!(metrics_json["platform_calls"], READ_TREE_PLATFORM_CALLS);
+
+    let v: u64 = full.lines().next().unwrap().strip_prefix("version ").unwrap().parse().unwrap();
+    b.0.platform.edit_tree(|root| {
+        root.find_by_id_mut("1.2").unwrap().value = Some("Updated quarterly numbers.\n".into());
+    });
+    let before = b.0.metrics_now().platform_calls;
+    let delta = call_tool(&mut b, "read_tree", json!({"app": "Fixture", "since": v}));
+    let added = b.0.metrics_now().platform_calls - before;
+    assert!(delta.contains("only what changed since version"), "{delta}");
+    assert!(added <= DELTA_READ_PLATFORM_CALLS_MAX, "delta read made {added} platform calls, over {DELTA_READ_PLATFORM_CALLS_MAX}");
+    assert!(delta.lines().count() <= DELTA_READ_LINES_MAX, "delta read printed {} lines, over {DELTA_READ_LINES_MAX}:\n{delta}", delta.lines().count());
+}
+
+#[test]
+fn adding_a_per_node_platform_call_exceeds_the_golden() {
+    struct PerNodeCalls {
+        inner: FakePlatform,
+        extra: Arc<CallCounter>,
+    }
+    impl Platform for PerNodeCalls {
+        fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
+            let t = self.inner.tree(app)?;
+            // deliberately simulate a regression that adds one OS/bus call per node visited
+            self.extra.add(t.count() as u64);
+            Ok(t)
+        }
+        fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> { self.inner.act(app, action) }
+        fn platform_calls(&self) -> Option<u64> { Some(self.inner.platform_calls().unwrap_or(0) + self.extra.count()) }
+    }
+    let wrapped = PerNodeCalls { inner: FakePlatform::with_tree("Fixture", fixed_app()), extra: CallCounter::new() };
+    let mut b = Local(Engine::new(wrapped, Policy::deny(vec![])));
+    let _ = call_tool(&mut b, "read_tree", json!({"app": "Fixture"}));
+    let calls = b.0.metrics_now().platform_calls;
+    assert!(calls > READ_TREE_PLATFORM_CALLS, "a per-node call regression ({calls}) must trip the golden bound ({READ_TREE_PLATFORM_CALLS})");
 }
 
 #[test]

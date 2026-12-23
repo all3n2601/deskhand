@@ -49,7 +49,7 @@ Rules every backend has kept (and tests enforce):
 - **Hidden elements are invisible** (off-screen, collapsed). Ids still count them by position so ids stay stable.
 - **One visibility/text rule for tree and events** (see `visible()` and `readable_text()` in `crates/platform-linux/src/model.rs`). An event must never say more than a read would.
 - Cap depth and node count (the Linux backend uses depth 8 and 2000 nodes).
-- Background first: do not steal focus to act. Report it if it happened (`focus_steals`).
+- Background first: do not steal focus to act. Report it if it happened (`focus_steals`). A watcher reads the foreground window for 1.5 s after each action and hands the front back with `SetForegroundWindow` only (which the foreground lock often refuses, and nothing else is tried): see [focus.md](focus.md#windows-and-linux-r52).
 
 ## Suggested design: copy the Linux split
 
@@ -119,4 +119,4 @@ These use Unix-only APIs today. Fixing them is a prerequisite for `cargo test --
 
 ## Open items elsewhere (not Windows-specific)
 
-Munim benchmark comparison (M3.5), `deskhand-mcp` migration shim, Hermes plugin, a real OCR/vision provider, workflow scheduling, Firefox/Zen testing, tab switching and iframes in the browser bridge, Linux on Wayland/Qt/GTK4/Electron. See `PLAN.md`.
+Munim benchmark comparison (M3.5), `deskhand-mcp` migration shim, Hermes plugin, a real OCR/vision provider, workflow scheduling, Firefox/Zen testing, tab switching and iframes in the browser bridge, Linux on Wayland ([wayland.md](wayland.md)) / Qt / GTK4 / Electron. See `PLAN.md`.

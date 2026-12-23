@@ -1,6 +1,6 @@
 //! Walking and acting on an accessibility tree, written against the `A11y` trait so it can be tested
 //! with an in-memory tree and run for real over D-Bus (`bus.rs`).
-use crate::input::{desktop_alias, desktop_id, entry_names, EntryInfo, Session};
+use crate::input::{desktop_alias, desktop_id, entry_names, session_refusal_detail, EntryInfo, Session};
 use crate::roles::{ax_role, has_state, STATE_ACTIVE, STATE_CHECKED, STATE_EDITABLE, STATE_MULTI_LINE, STATE_SHOWING};
 use deskhand_core::{
     child_id, clip_for_children, off_screen, parse_path, snippet, Action, Bounds, Check, ElementId, ErrorCode, Event, EventKind,
@@ -107,6 +107,20 @@ pub trait A11y: Send + Sync {
     fn session(&self) -> Session { Session::Unknown }
     /// How long, in seconds, the person has been away from the keyboard and mouse; `None` when it cannot be read.
     fn idle_secs(&self) -> Option<f64> { None }
+    /// The window the window manager calls active (`_NET_ACTIVE_WINDOW` on the root window, X11 only): one property read
+    /// on the X connection, cheap enough for the focus watch to ask every 15 ms. `Some(0)`: no window is active.
+    /// `None`: not an X11 session, no X connection, or no window manager that publishes the property.
+    fn active_window(&self) -> Option<u32> { None }
+    /// How long the *person* has been away from keyboard and mouse, from the X server's own idle counter, with input this
+    /// process sent itself (XTEST, through `send_chord`) not counted as theirs. `None`: cannot be told, or the last input
+    /// was ours.
+    fn focus_idle(&self) -> Option<Duration> { None }
+    /// Ask the window manager to make `window` the active one: the EWMH client message, sent as an application, and nothing
+    /// else. The window manager may refuse (focus-stealing prevention); `Ok` means the request went out, not that it took
+    /// effect, so the caller reads `active_window` afterwards.
+    fn request_active_window(&self, _window: u32) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// Whether the window exists and is on screen.
+    fn window_viewable(&self, _window: u32) -> bool { false }
     /// Press this `xdotool key` spec (XTEST: the focused window receives it). X11 only; the caller has already
     /// checked the session, the app in front and the person.
     fn send_chord(&self, _spec: &str) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
@@ -120,7 +134,12 @@ pub trait A11y: Send + Sync {
     fn launch_entry(&self, _id: &str) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
     /// The desktop entry with this id (without `.desktop`), if one is installed: what it is called and what
     /// it runs. A launch starts what the entry runs, whatever its id says.
+    /// Entry's `Name=` and `Exec=` without opening a shell.
     fn entry_info(&self, _id: &str) -> Option<EntryInfo> { None }
+    /// Why a call failed `unavailable` (AT-SPI bus down, D-Bus timeout). Default: none.
+    fn unavailable_detail(&self, _app: &str) -> Option<String> { None }
+    /// Why an empty or near-empty tree happened (AT-SPI disabled, Electron/Chromium). Default: none.
+    fn empty_tree_cause(&self, _app: &str) -> Option<deskhand_core::EmptyTreeCause> { None }
     /// Wait; a mock does not.
     fn sleep(&self, d: Duration) { std::thread::sleep(d) }
 }
@@ -139,16 +158,54 @@ pub struct AtspiPlatform<B: A11y> {
     pub a11y: Arc<B>,
     /// What the event translators' id caches count into (`Platform::cache_stats`, R5.5).
     cache_counters: Arc<deskhand_core::CacheCounters>,
+    /// Who is in front by X11 window, with the accessibility lookup behind it (R5.2); also what the focus watch reads.
+    front: Arc<crate::focus::LinuxFront<B>>,
+    /// The focus watch's thread, started by the first action it is asked to watch on an X11 session (R5.2).
+    focus: std::sync::OnceLock<deskhand_core::FocusMonitor>,
+    /// AT-SPI / D-Bus calls made during tree reads (`Platform::platform_calls`, R0.5).
+    calls: Arc<deskhand_core::CallCounter>,
+}
+
+/// The app whose window the toolkit calls active, by the accessibility tree: several D-Bus calls, so the focus watch asks
+/// it only when the X11 active window changes.
+pub(crate) fn active_app<A: A11y + ?Sized>(a11y: &A) -> Option<String> {
+    for app in a11y.applications().ok()? {
+        let active = a11y.children(&app).unwrap_or_default().iter().any(|w| has_state(&a11y.states(w), STATE_ACTIVE));
+        if active {
+            return a11y.name(&app).filter(|n| !n.is_empty());
+        }
+    }
+    None
 }
 
 
+impl<B: A11y + 'static> AtspiPlatform<B> {
+    /// Whether there is a focus watch here: an X11 session (Wayland lets a client neither see the front nor take it).
+    fn focus_supported(&self) -> bool { self.a11y.session() == Session::X11 }
+
+    fn monitor(&self) -> &deskhand_core::FocusMonitor {
+        self.focus.get_or_init(|| deskhand_core::FocusMonitor::spawn(Arc::clone(&self.front) as Arc<dyn deskhand_core::FrontSource>))
+    }
+}
+
 impl<B: A11y> AtspiPlatform<B> {
-    pub fn new(a11y: B) -> Self { Self { a11y: Arc::new(a11y), cache_counters: deskhand_core::CacheCounters::new() } }
+    pub fn new(a11y: B) -> Self {
+        let a11y = Arc::new(a11y);
+        Self { front: Arc::new(crate::focus::LinuxFront::new(Arc::clone(&a11y), active_app::<B>)), a11y, cache_counters: deskhand_core::CacheCounters::new(), focus: std::sync::OnceLock::new(), calls: deskhand_core::CallCounter::new() }
+    }
+
+    fn find_app_root(&self, app: &str, count: bool) -> Result<El, ErrorCode> {
+        if count { self.calls.inc(); }
+        self.a11y.applications()?.into_iter().find(|el| {
+            if count { self.calls.inc(); }
+            self.a11y.name(el).as_deref() == Some(app)
+        }).ok_or(ErrorCode::NotFound)
+    }
 
     /// The application named exactly `app`. Names are compared as plain strings, so the name the
     /// policy checked is the name that gets resolved.
     pub(crate) fn app_root(&self, app: &str) -> Result<El, ErrorCode> {
-        self.a11y.applications()?.into_iter().find(|el| self.a11y.name(el).as_deref() == Some(app)).ok_or(ErrorCode::NotFound)
+        self.find_app_root(app, false)
     }
 
     /// The desktop entry an app name is the id of, if there is one (a running app's name rarely is).
@@ -173,8 +230,9 @@ impl<B: A11y> AtspiPlatform<B> {
     /// scrolled out of a scroll area, is not read at all: it costs no node budget, and its parent
     /// counts it in `collapsed`.
     fn read(&self, app: &str, prune: bool) -> Result<Node, ErrorCode> {
-        let root = self.app_root(app)?;
+        let root = self.find_app_root(app, true)?;
         let mut budget = MAX_NODES;
+        self.calls.inc();
         let cache = self
             .a11y
             .cache_items(&root)
@@ -208,7 +266,12 @@ impl<B: A11y> AtspiPlatform<B> {
         let cached = cache.and_then(|c| c.by_el.get(el));
         let (states, role_name) = match cached {
             Some(it) => (it.states.clone(), it.role_name.clone()),
-            None => (self.a11y.states(el), self.a11y.role_name(el).unwrap_or_default()),
+            None => {
+                self.calls.inc();
+                let s = self.a11y.states(el);
+                self.calls.inc();
+                (s, self.a11y.role_name(el).unwrap_or_default())
+            }
         };
         // Anything not on screen (closed menus, hidden panes) is out of the agent's view. Some
         // toolkits report no state at all; then we cannot tell, and keep the element.
@@ -218,7 +281,10 @@ impl<B: A11y> AtspiPlatform<B> {
         let bounds = match cached {
             Some(it) if it.bounds.is_some() => it.bounds.filter(Bounds::has_area),
             Some(it) if !it.interfaces.is_empty() && !it.interfaces.iter().any(|i| i == "Component") => None,
-            _ => self.a11y.bounds(el),
+            _ => {
+                self.calls.inc();
+                self.a11y.bounds(el)
+            }
         };
         // the windows themselves are never skipped; below them, what is outside the visible area is
         if depth > 1 && clip.is_some_and(|c| off_screen(bounds, c)) {
@@ -232,6 +298,7 @@ impl<B: A11y> AtspiPlatform<B> {
         let ifaces: &[String] = match cached {
             Some(it) => &it.interfaces,
             None if matches!(role, "AXTextField" | "AXTextArea") => {
+                self.calls.inc();
                 owned_ifaces = self.a11y.interfaces(el);
                 &owned_ifaces
             }
@@ -241,23 +308,32 @@ impl<B: A11y> AtspiPlatform<B> {
         node.bounds = bounds;
         node.title = match cached {
             Some(it) => it.name.clone(),
-            None => self.a11y.name(el).unwrap_or_default(),
+            None => {
+                self.calls.inc();
+                self.a11y.name(el).unwrap_or_default()
+            }
         };
         node.value = match role_name.as_str() {
             "check box" | "radio button" | "toggle button" | "check menu item" | "radio menu item" => {
                 Some(has_state(&states, STATE_CHECKED).to_string())
             }
-            _ => readable_text(&*self.a11y, el, &role_name, role, ifaces),
+            _ => readable_text(&*self.a11y, el, &role_name, role, ifaces, Some(&self.calls)),
         };
         if depth >= MAX_DEPTH {
             node.collapsed = match cache.and_then(|c| c.child_count_if_trusted(el)) {
                 Some(n) => n,
-                None => self.a11y.children(el).unwrap_or_default().len(), // at least this many: what is below was not read
+                None => {
+                    self.calls.inc();
+                    self.a11y.children(el).unwrap_or_default().len() // at least this many: what is below was not read
+                }
             };
         } else {
             let kids = match cache.and_then(|c| c.children_if_trusted(el)) {
                 Some(k) => k,
-                None => self.a11y.children(el).unwrap_or_default(),
+                None => {
+                    self.calls.inc();
+                    self.a11y.children(el).unwrap_or_default()
+                }
             };
             for (i, c) in kids.iter().enumerate() {
                 if *budget == 0 {
@@ -351,11 +427,12 @@ fn visible(role_name: &str, states: &[u32]) -> bool {
 
 /// The text of an element the tree would show the text of: a text field or area that implements
 /// `Text`, and never a password. One rule for the tree and for events.
-fn readable_text<B: A11y>(a11y: &B, el: &El, role_name: &str, role: &str, ifaces: &[String]) -> Option<String> {
+fn readable_text<B: A11y>(a11y: &B, el: &El, role_name: &str, role: &str, ifaces: &[String], calls: Option<&deskhand_core::CallCounter>) -> Option<String> {
     let texty = matches!(role, "AXTextField" | "AXTextArea") && ifaces.iter().any(|i| i == "Text");
     if !texty || role_name == "password text" {
         return None;
     }
+    if let Some(c) = calls { c.inc(); }
     a11y.text(el)
 }
 
@@ -465,11 +542,35 @@ fn translate<B: A11y>(a11y: &B, root: &El, app: &str, raw: &RawEvent, ids: &mut 
     }
     if kind == EventKind::ValueChanged {
         let ifaces = a11y.interfaces(&raw.source);
-        if let Some(text) = readable_text(a11y, &raw.source, &role_name, role, &ifaces) {
+        if let Some(text) = readable_text(a11y, &raw.source, &role_name, role, &ifaces, None) {
             e = e.with_value(snippet(&text, 200));
         }
     }
     Some(e)
+}
+
+impl<B: A11y + 'static> AtspiPlatform<B> {
+    /// What the focus watch can do in this session, for `doctor` (R5.2, R5.4). Informational: a Wayland session or a
+    /// missing window manager is a setup fact, not a failure of deskhand.
+    fn focus_watch_check(&self) -> Check {
+        match self.a11y.session() {
+            Session::X11 => {
+                const LOOKS: u32 = 50;
+                let t = std::time::Instant::now();
+                let readable = (0..LOOKS).filter(|_| self.a11y.active_window().is_some()).count();
+                let per_look = t.elapsed().as_micros() as u64 / LOOKS as u64;
+                if readable == 0 {
+                    return Check::new("focus watch", true, "X11, but the active window cannot be read (no window manager that publishes _NET_ACTIVE_WINDOW, or no connection to the display): steals are not seen while an action runs and the front is never handed back")
+                        .with_fix("run a window manager (any EWMH one: openbox, mutter, kwin, xfwm4) and run deskhand with DISPLAY set to the session's display");
+                }
+                let idle = if self.a11y.focus_idle().is_some() { "the person's idle time is read from the X server (MIT-SCREEN-SAVER)" } else { "the person's idle time cannot be read, so a steal is reported but the front is never handed back" };
+                Check::new("focus watch", true, format!(
+                    "X11: _NET_ACTIVE_WINDOW is read every 15 ms while an action runs and for 1.5 s after (one read {per_look} us); {idle}; the front is handed back by asking the window manager as an application, which it may refuse (focus-stealing prevention), in which case the result says `could not hand the front back` and nothing else is tried; never while you are using the keyboard or mouse"))
+            }
+            Session::Wayland => Check::new("focus watch", true, "Wayland: not available, on purpose. A Wayland client cannot ask which window is in front and cannot take the front (the compositor decides), so there is no focus watch and no hand-back; only the comparison of the active window before and after an action remains, where the toolkit reports it"),
+            Session::Unknown => Check::new("focus watch", true, "no X11 or Wayland session found in the environment (DISPLAY, WAYLAND_DISPLAY, XDG_SESSION_TYPE): no focus watch and no hand-back"),
+        }
+    }
 }
 
 impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
@@ -528,7 +629,9 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
     }
 
     /// Every key chord needs its app in front, as on Windows: the focused window gets what XTEST sends.
+    /// On Wayland (or with no display session) keys are unsupported anyway, so no foreground is needed.
     fn foreground(&self, app: &str, action: &Action) -> Foreground {
+        if self.a11y.session() != Session::X11 { return Foreground::NotNeeded; }
         match action {
             Action::Key(spec) if deskhand_core::parse_chord(spec).is_some_and(|c| !deskhand_core::is_system_chord(&c)) => match self.frontmost() {
                 Some(f) if f == app => Foreground::InFront,
@@ -537,6 +640,10 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
             },
             _ => Foreground::NotNeeded,
         }
+    }
+
+    fn unsupported_detail(&self, action: &Action) -> Option<String> {
+        session_refusal_detail(self.a11y.session(), action)
     }
 
     /// Every name a person sees for an app, so a deny written for any of them stops it: for a desktop entry its
@@ -579,13 +686,25 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
     /// The app that owns the window the toolkit calls active. Needs a window manager (or compositor)
     /// that gives windows focus; without one no window is active and this is `None`.
     fn frontmost(&self) -> Option<String> {
-        for app in self.a11y.applications().ok()? {
-            let active = self.a11y.children(&app).unwrap_or_default().iter().any(|w| has_state(&self.a11y.states(w), STATE_ACTIVE));
-            if active {
-                return self.a11y.name(&app).filter(|n| !n.is_empty());
-            }
-        }
-        None
+        let app = active_app(&*self.a11y)?;
+        if self.focus_supported() { self.front.note_front(&app); } // which X window that is, for a later hand-back
+        Some(app)
+    }
+
+    // ---- R5.2: the focus watch (X11 only). The rules are `deskhand_core::FocusWatch`'s; the thread is `FocusMonitor`'s.
+    fn focus_begin(&self, app: &str, seq: u64, before: Option<&str>) {
+        if !self.focus_supported() { return; }
+        self.front.note_before(before);
+        self.monitor().begin(app, seq, before);
+    }
+    fn focus_end(&self) { if let Some(m) = self.focus.get() { m.end(); } }
+    fn focus_events(&self) -> Vec<deskhand_core::FocusEvent> { self.focus.get().map(|m| m.take_events()).unwrap_or_default() }
+    fn set_focus_restore(&self, on: bool) { if self.focus_supported() { self.monitor().set_restore(on); } }
+    /// The same hand-back the focus watch does on X11; elsewhere the backend's own activate (which a Wayland session refuses).
+    fn hand_front_back(&self, identity: &str) -> bool {
+        if self.focus_supported() { return self.front.hand_back(identity); }
+        let name = identity.split_once(" [").map_or(identity, |(n, _)| n);
+        self.act(name, &Action::Activate).is_ok()
     }
 
     fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
@@ -604,6 +723,7 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
     }
 
     fn cache_stats(&self) -> deskhand_core::CacheStats { self.cache_counters.stats() }
+    fn platform_calls(&self) -> Option<u64> { Some(self.calls.count()) }
 
     fn diagnostics(&self) -> Vec<Check> {
         let mut d = self.a11y.diagnostics();
@@ -616,7 +736,29 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
                 "no window is active (a window manager is needed): focus_steals reads 0 (blind) until one is",
             ),
         });
+        d.push(self.focus_watch_check());
         d
+    }
+
+    fn unavailable_detail(&self, app: &str) -> Option<String> { self.a11y.unavailable_detail(app) }
+
+    fn empty_tree_cause(&self, app: &str) -> Option<deskhand_core::EmptyTreeCause> {
+        if let Some(c) = self.a11y.empty_tree_cause(app) {
+            return Some(c);
+        }
+        if deskhand_core::looks_like_chromium_app(app) {
+            return Some(deskhand_core::EmptyTreeCause::ElectronOptIn);
+        }
+        if let Ok(root) = self.app_root(app) {
+            let kids = self.a11y.children(&root).unwrap_or_default();
+            let wins: Vec<_> = kids.into_iter().filter(|k| {
+                matches!(self.a11y.role_name(k).as_deref(), Some("frame" | "window" | "dialog" | "alert"))
+            }).collect();
+            if !wins.is_empty() && wins.iter().all(|w| !has_state(&self.a11y.states(w), STATE_SHOWING)) {
+                return Some(deskhand_core::EmptyTreeCause::WindowMinimized);
+            }
+        }
+        None
     }
 }
 
@@ -652,6 +794,8 @@ pub mod mock {
         pub selection: Option<(i32, i32)>,
         /// The process id behind an application's bus connection.
         pub pid: Option<u32>,
+        /// The X window this item stands for: its ACTIVE state then follows the window manager (`Mock::x`), as a toolkit's does.
+        pub x_window: Option<u32>,
     }
 
     pub struct Mock {
@@ -706,6 +850,63 @@ pub mod mock {
         /// A callback run on every `idle_secs` call, for a test that changes the world during a wait.
         #[allow(clippy::type_complexity)]
         pub on_idle: Mutex<Option<Box<dyn FnMut(&Mock) + Send>>>,
+        /// The X server and window manager, for the focus watch (R5.2).
+        pub x: XDesk,
+    }
+
+    /// The X11 side of the mock: which window is active, what the accessibility tree calls each window's app, the idle
+    /// counter, and every `_NET_ACTIVE_WINDOW` request. Windows 0x10, 0x20 and 0x30 are Gedit, Calc and Mail.
+    pub struct XDesk {
+        active: Mutex<u32>,
+        names: Mutex<HashMap<u32, String>>,
+        closed: Mutex<Vec<u32>>,
+        idle: Mutex<Option<Duration>>,
+        last_name: Mutex<Option<String>>,
+        lookups: std::sync::atomic::AtomicUsize,
+        /// Every window `request_active_window` was asked for.
+        pub requests: Mutex<Vec<u32>>,
+        /// The window manager accepts a request and does nothing (focus-stealing prevention).
+        pub ignore_requests: std::sync::atomic::AtomicBool,
+        /// `_NET_ACTIVE_WINDOW` cannot be read (no window manager that publishes it).
+        pub unreadable: std::sync::atomic::AtomicBool,
+        /// The accessibility tree still names the app that was active before (it lags the window manager).
+        pub stale_names: std::sync::atomic::AtomicBool,
+    }
+
+    impl Default for XDesk {
+        fn default() -> Self {
+            Self {
+                active: Mutex::new(0),
+                names: Mutex::new([(0x10, "Gedit"), (0x20, "Calc"), (0x30, "Mail")].into_iter().map(|(w, n)| (w, n.to_string())).collect()),
+                closed: Default::default(),
+                idle: Mutex::new(Some(Duration::from_secs(60))),
+                last_name: Default::default(),
+                lookups: Default::default(),
+                requests: Default::default(),
+                ignore_requests: Default::default(),
+                unreadable: Default::default(),
+                stale_names: Default::default(),
+            }
+        }
+    }
+
+    impl XDesk {
+        pub fn set_active(&self, w: u32) { *self.active.lock().unwrap() = w; }
+        /// Say which app the accessibility tree has for a window.
+        pub fn name_window(&self, w: u32, app: &str) { self.names.lock().unwrap().insert(w, app.to_string()); }
+        pub fn active(&self) -> u32 { *self.active.lock().unwrap() }
+        pub fn set_idle(&self, i: Option<Duration>) { *self.idle.lock().unwrap() = i; }
+        pub fn close(&self, w: u32) { self.closed.lock().unwrap().push(w); }
+        /// How many times the accessibility tree was asked who is in front.
+        pub fn lookups(&self) -> usize { self.lookups.load(std::sync::atomic::Ordering::SeqCst) }
+        /// The accessibility tree's answer for the app in front: what `active_app` finds.
+        pub fn name_of_active(&self) -> Option<String> {
+            self.lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.stale_names.load(std::sync::atomic::Ordering::SeqCst) { return self.last_name.lock().unwrap().clone(); }
+            let n = self.names.lock().unwrap().get(&self.active()).cloned();
+            *self.last_name.lock().unwrap() = n.clone();
+            n
+        }
     }
 
     impl Mock {
@@ -741,6 +942,7 @@ pub mod mock {
                 activated: Default::default(),
                 slept: Mutex::new(Duration::ZERO),
                 on_idle: Mutex::new(None),
+                x: XDesk::default(),
             }
         }
         /// Deliver a raw event to every live watcher.
@@ -837,7 +1039,15 @@ pub mod mock {
         }
         fn name(&self, e: &El) -> Option<String> { self.count(); self.item(e).map(|i| i.name) }
         fn role_name(&self, e: &El) -> Option<String> { self.count(); self.item(e).map(|i| i.role) }
-        fn states(&self, e: &El) -> Vec<u32> { self.count(); self.item(e).map(|i| i.states).unwrap_or_default() }
+        fn states(&self, e: &El) -> Vec<u32> {
+            self.count();
+            let Some(it) = self.item(e) else { return vec![] };
+            match it.x_window {
+                Some(w) if self.x.active() == w => set_bit(&it.states, STATE_ACTIVE),
+                Some(_) => clear_bit(&it.states, STATE_ACTIVE),
+                None => it.states,
+            }
+        }
         fn interfaces(&self, e: &El) -> Vec<String> { self.count(); self.item(e).map(|i| i.ifaces).unwrap_or_default() }
         fn children(&self, e: &El) -> Result<Vec<El>, ErrorCode> { self.count(); self.child_lists.fetch_add(1, std::sync::atomic::Ordering::Relaxed); Ok(self.item(e).ok_or(ErrorCode::NotFound)?.children.into_iter().map(el).collect()) }
         fn text(&self, e: &El) -> Option<String> { self.count(); self.item(e).and_then(|i| i.text) }
@@ -905,6 +1115,17 @@ pub mod mock {
             Some(t.chars().skip(usize::try_from(s).ok()?).take(usize::try_from(end - s).ok()?).collect())
         }
         fn session(&self) -> Session { self.session }
+        fn active_window(&self) -> Option<u32> {
+            if self.x.unreadable.load(std::sync::atomic::Ordering::SeqCst) { return None; }
+            Some(self.x.active())
+        }
+        fn focus_idle(&self) -> Option<Duration> { *self.x.idle.lock().unwrap() }
+        fn request_active_window(&self, window: u32) -> Result<(), ErrorCode> {
+            self.x.requests.lock().unwrap().push(window);
+            if !self.x.ignore_requests.load(std::sync::atomic::Ordering::SeqCst) { self.x.set_active(window); }
+            Ok(())
+        }
+        fn window_viewable(&self, window: u32) -> bool { self.x.names.lock().unwrap().contains_key(&window) && !self.x.closed.lock().unwrap().contains(&window) }
         fn idle_secs(&self) -> Option<f64> {
             let hook = self.on_idle.lock().unwrap().take();
             if let Some(mut f) = hook {
@@ -930,6 +1151,8 @@ pub mod mock {
                 let mine = items[a].pid == Some(pid);
                 if let Some(&w) = items[a].children.first() {
                     items[w].states = if mine { set_bit(&items[w].states, STATE_ACTIVE) } else { clear_bit(&items[w].states, STATE_ACTIVE) };
+                    // a window that stands for an X window is active because the window manager made it so
+                    if let (true, Some(x)) = (mine, items[w].x_window) { self.x.set_active(x); }
                 }
             }
             Ok(())
@@ -1401,6 +1624,8 @@ mod tests {
 
         assert!(big_calls <= 10, "expected <= 10 bus calls for 300 elements, got {big_calls}");
         assert_eq!(small_calls, big_calls, "call count must not grow with node count");
+        assert_eq!(big.platform_calls(), Some(big_calls as u64), "Platform::platform_calls reflects bus calls");
+        assert_eq!(small.platform_calls(), Some(small_calls as u64));
         assert!(big_tree.count() > 250);
         assert!(big_tree.find("AXTextField", Some("pw1")).unwrap().value.is_none());
         assert!(small_tree.find("AXTextField", Some("pw1")).unwrap().value.is_none());

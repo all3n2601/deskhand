@@ -51,6 +51,7 @@ impl Backend for Fake {
             offscreen_pruning: false,
             dialog_scoping: true,
             window_management: true, // wave3/windows: the fake keeps windows of its own
+            focus_watch: false, // it replays scripted focus events; there is no front to watch
         }
     }
 

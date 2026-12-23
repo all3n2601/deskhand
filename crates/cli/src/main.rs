@@ -6,7 +6,9 @@ mod evalcmd;
 mod exec;
 mod prompt;
 mod recipecmd;
+mod recordcmd;
 mod schedulecmd;
+mod topcmd;
 mod triggercmd;
 mod viewcmd;
 mod fix;
@@ -15,7 +17,7 @@ mod watch;
 use args::{Cli, Command};
 use deskhand_core::{FakePlatform, Hub, Platform, SystemClock};
 use deskhand_browser::install::{self as binstall, Browser};
-use deskhand_browser::{bridge_path, BrowserBridge, BrowserPlatform, Composite, SitePolicy};
+use deskhand_browser::{bridge_path, token_path, BrowserBridge, BrowserPlatform, Composite};
 use deskhand_mcp::{serve_stdio, Local};
 use deskhand_plugins::{discover, Grants, Permission, PluginHost};
 use deskhand_rpc::{serve_with, Extension, Listener};
@@ -117,6 +119,17 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
     // ---- r4.5 secrets: a bad vault file refuses to start, rather than failing the first type_secret
     if let Some(p) = &cli.secrets_file { deskhand_core::check_secrets_file(std::path::Path::new(p))?; }
     // ---- end r4.5 secrets ----
+    // ---- r7.8 observability: validate opt-in OTLP endpoint before binding the socket
+    let otel = match deskhand_observability::otlp::resolve_endpoint(cli.otel_endpoint.as_deref()) {
+        Some(raw) => Some(deskhand_observability::otlp::OtelEndpoint::parse(&raw, cli.otel_insecure_remote)?),
+        None => {
+            if cli.otel_insecure_remote {
+                return Err("--otel-insecure-remote requires --otel-endpoint (or DESKHAND_OTEL_ENDPOINT / OTEL_EXPORTER_OTLP_METRICS_ENDPOINT / OTEL_EXPORTER_OTLP_ENDPOINT)".into());
+            }
+            None
+        }
+    };
+    // ---- end r7.8 observability ----
     let path = socket_path(cli);
     // Fail closed: no audit log, no daemon.
     let log_path = audit_path(cli)?;
@@ -132,29 +145,36 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
 
     if cli.browser_bridge {
         let bpath = cli.bridge.as_ref().map(PathBuf::from).unwrap_or_else(bridge_path);
+        // B1: the session secret exists before the socket does, so a host that finds the socket finds the secret. Both fail closed.
+        let (auth, token) = deskhand_browser::BridgeAuth::create(&token_path(&bpath)).map_err(|e| format!("cannot open the browser bridge: {e}"))?;
+        let auth = auth.with_extra_hosts(cli.bridge_hosts.iter().map(PathBuf::from).collect());
         let blistener = bind(&bpath).map_err(|e| format!("cannot open the browser bridge: {e}"))?;
-        eprintln!("browser bridge listening on {}", bpath.display());
-        let sites = if cli.allow_all_sites {
-            eprintln!("warning: every http(s) site is open to the agent (--allow-all-sites)");
-            SitePolicy::allow_all()
-        } else {
-            SitePolicy::try_new(cli.allow_sites.clone(), cli.deny_sites.clone())?
-        };
+        eprintln!("browser bridge listening on {} (hosts must present the session secret in {}, and run as this user from an installed deskhand-browser-host)", bpath.display(), token.path().display());
+        let (refused_tx, refused_rx) = std::sync::mpsc::channel();
+        let sites = cli.site_policy()?;
+        if cli.allow_all_sites {
+            eprintln!("warning: every public http(s) site is open to the agent (--allow-all-sites){}", if cli.deny_sites.is_empty() { "" } else { ", except --deny-sites" });
+        }
+        if cli.allow_private_network {
+            eprintln!("warning: this machine and the local network (localhost, private ranges, link-local and metadata addresses) are open to the agent (--allow-private-network)");
+        }
         let uploads = deskhand_browser::UploadPolicy::new(&cli.upload_dirs)?;
         if uploads.is_off() {
             eprintln!("browser uploads are off (no --upload-dirs): browser_upload_file refuses every file");
         } else {
             eprintln!("browser uploads may take files from: {}", uploads.dirs().iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", "));
         }
-        let bridge = BrowserBridge::new(sites).with_uploads(uploads);
+        let bridge = BrowserBridge::new(sites).with_uploads(uploads).with_auth(auth).with_refusal_reports(refused_tx);
         let (b, s) = (bridge.clone(), Arc::clone(&stop));
         std::thread::spawn(move || { let _ = b.serve(blistener, s); });
         let composite = Composite { inner: platform, browser: BrowserPlatform::new(bridge) };
         let hub = Hub::new(exec::engine_for(composite, cli), Box::new(SystemClock), Box::new(log));
-        return finish(hub, listener, stop, cli, dialog);
+        let done = finish(hub, listener, stop, cli, dialog, otel, Some(refused_rx));
+        drop(token); // the secret goes when the daemon stops
+        return done;
     }
     let hub = Hub::new(exec::engine_for(platform, cli), Box::new(SystemClock), Box::new(log));
-    finish(hub, listener, stop, cli, dialog)
+    finish(hub, listener, stop, cli, dialog, otel, None)
 }
 
 /// The dialog this build can show for `--approver prompt` or, with `auth`, the system's Touch ID / password sheet.
@@ -178,7 +198,7 @@ fn test_dialog() -> Result<Arc<dyn prompt::Dialog>, String> {
 }
 
 /// Start plugins (if asked) and serve until killed.
-fn finish<P: Platform + Send + 'static>(mut hub: Hub<P>, listener: Listener, stop: Arc<AtomicBool>, cli: &Cli, dialog: Option<Arc<dyn prompt::Dialog>>) -> Result<(), String> {
+fn finish<P: Platform + Send + 'static>(mut hub: Hub<P>, listener: Listener, stop: Arc<AtomicBool>, cli: &Cli, dialog: Option<Arc<dyn prompt::Dialog>>, otel: Option<deskhand_observability::otlp::OtelEndpoint>, bridge_refusals: Option<std::sync::mpsc::Receiver<deskhand_browser::PeerRefusal>>) -> Result<(), String> {
     // ---- r4.2 approvals, prompt mode: the prompt is the one approver whose decision counts, attached before the first connection
     let prompt_who = match &dialog {
         Some(_) => Some(hub.attach_prompt_approver().map_err(|c| format!("cannot start the approval prompt: {c} (is the audit log writable?)"))?),
@@ -192,6 +212,16 @@ fn finish<P: Platform + Send + 'static>(mut hub: Hub<P>, listener: Listener, sto
     }
     // ---- end r7.2 replay ----
     let hub = Arc::new(Mutex::new(hub));
+    // ---- B1: a peer the browser bridge turned away is written to the audit log, by the one thread that may
+    if let Some(rx) = bridge_refusals {
+        let h = Arc::clone(&hub);
+        std::thread::spawn(move || {
+            for r in rx {
+                eprintln!("browser bridge refused a peer: {}: {}", r.code, r.detail);
+                h.lock().unwrap_or_else(|p| p.into_inner()).note_bridge_peer_refused(r.code, &r.detail, r.peer_pid, r.suppressed);
+            }
+        });
+    }
     if let (Some(who), Some(d)) = (prompt_who, dialog) {
         let (h, s) = (Arc::clone(&hub), Arc::clone(&stop));
         std::thread::spawn(move || prompt::run_loop(h, who, d, s));
@@ -215,6 +245,19 @@ fn finish<P: Platform + Send + 'static>(mut hub: Hub<P>, listener: Listener, sto
         }
         ext = Some(host);
     }
+    // ---- r7.8 observability: opt-in OTLP/HTTP JSON metrics exporter ----
+    if let Some(ep) = otel {
+        let interval = cli
+            .otel_interval_secs
+            .map(std::time::Duration::from_secs)
+            .unwrap_or(deskhand_observability::otlp::DEFAULT_EXPORT_INTERVAL);
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            format!("otel exporter: sending counters and action latency histograms every {}s to {}\n", interval.as_secs(), ep.url).as_bytes(),
+        );
+        let _ = deskhand_observability::otlp::spawn_exporter(Arc::clone(&hub), ep, interval, Arc::clone(&stop));
+    }
+    // ---- end r7.8 observability ----
     serve_with(listener, hub, stop, ext).map_err(|e| format!("daemon stopped: {e}"))
 }
 
@@ -318,6 +361,13 @@ fn main() -> ExitCode {
         };
     }
 
+    if cli.command == Command::Record {
+        return match recordcmd::run(&cli) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
+        };
+    }
+
     if let Command::Trigger(c) = &cli.command {
         return match triggercmd::run(&cli, c) {
             Ok(true) => ExitCode::SUCCESS,
@@ -407,6 +457,13 @@ fn main() -> ExitCode {
         };
     }
 
+    if cli.command == Command::Top {
+        return match topcmd::run(&cli, &socket_path(&cli)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
+        };
+    }
+
     if cli.command == Command::Daemon {
         let r = if cli.fake { run_daemon(FakePlatform::new("TextEdit"), &cli) } else { run_daemon(desktop(), &cli) };
         return match r {
@@ -443,23 +500,28 @@ fn main() -> ExitCode {
             Err(code) => { eprintln!("error: {}", deskhand_rpc::unreachable_message(code, &socket_path(&cli))); ExitCode::from(1) }
         };
     }
-    let result = if cli.remote() {
+    let (result, detail) = if cli.remote() {
         match Client::connect_named(&socket_path(&cli), "cli") {
-            Ok(mut client) => exec::run(&mut client, &cli, &mut out, &mut err),
+            Ok(mut client) => (exec::run(&mut client, &cli, &mut out, &mut err), deskhand_core::Api::error_detail(&mut client)),
             Err(code) => {
                 eprintln!("error: {}", deskhand_rpc::unreachable_message(code, &socket_path(&cli)));
                 return ExitCode::from(1);
             }
         }
     } else if cli.fake {
-        exec::run(&mut exec::engine_for(FakePlatform::new("TextEdit"), &cli), &cli, &mut out, &mut err)
+        let mut eng = exec::engine_for(FakePlatform::new("TextEdit"), &cli);
+        (exec::run(&mut eng, &cli, &mut out, &mut err), eng.take_detail())
     } else {
-        exec::run(&mut exec::engine_for(desktop(), &cli), &cli, &mut out, &mut err)
+        let mut eng = exec::engine_for(desktop(), &cli);
+        (exec::run(&mut eng, &cli, &mut out, &mut err), eng.take_detail())
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(code) => {
-            eprintln!("error: {code}");
+            match detail {
+                Some(d) => eprintln!("error: {code}: {d}"),
+                None => eprintln!("error: {code}"),
+            }
             ExitCode::from(1)
         }
     }
