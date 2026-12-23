@@ -85,6 +85,19 @@ pub struct Metrics {
     pub unlocked_reads: u64,
     /// Actions refused because the app did not answer a quick probe, before the hub lock was taken (nothing was sent).
     pub hung_app_refusals: u64,
+    // ---- r7.8 observability (additive on 0.12.0) ----
+    /// Currently open sessions on the daemon (0 for an in-process engine).
+    #[serde(default)]
+    pub active_sessions: u64,
+    /// Daemon uptime in milliseconds as reported by its clock.
+    #[serde(default)]
+    pub uptime_ms: u64,
+    /// App-agnostic tool name of the last action/capability handled by the daemon (never text, paths, secrets, or app names).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_action: Option<String>,
+    /// Outcome kind of `last_action` (`"ok"` or an `ErrorCode` string).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<String>,
 }
 
 #[cfg(test)]
