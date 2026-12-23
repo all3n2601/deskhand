@@ -61,20 +61,18 @@ fn the_foreground_is_read_cheaply_and_a_steal_is_judged_against_the_real_front()
     let window = p.uia.windows(&target).expect("the target's windows").into_iter().next().expect("the target has a window");
     let staged_at = Instant::now();
     let _ = p.uia.activate_window(&window); // the target "pulls itself forward"; the foreground lock may say no
-    if !wait_for("the target to come forward", 2, || p.frontmost().as_deref() == Some(target.as_str())) {
-        println!("SKIPPED: Windows did not let this process bring {target} to the front (the foreground lock), so no steal was staged; front is {:?}", p.frontmost());
-        // what the watch saw during the failed attempt is printed, not asserted: Windows can pass through a transient
-        // foreground window while it refuses a request, and that is the real front changing, whatever staged it
-        println!("events during the failed attempt: {:?}", p.focus_events());
-        return;
-    }
-    println!("staged: {target} is in front {} ms after the request", staged_at.elapsed().as_millis());
+    // Judge by what the watch said, not by polling the front: when the hand-back works it puts the front back within a
+    // few ms, so a poll can miss the target's moment in front altogether (the first CI run did exactly that).
     let mut events = vec![];
     wait_for("the watch to finish", 4, || {
         events.extend(p.focus_events());
         events.iter().any(|e| matches!(e, FocusEvent::Restored { .. } | FocusEvent::RestoreFailed { .. } | FocusEvent::UserTookOver { .. }))
     });
-    println!("events: {events:?}");
+    println!("events {} ms after the request: {events:?}", staged_at.elapsed().as_millis());
+    if events.is_empty() {
+        println!("SKIPPED: Windows did not let this process bring {target} to the front (the foreground lock), so no steal was staged; front is {:?}", p.frontmost());
+        return;
+    }
     let front = p.frontmost();
     assert!(events.iter().any(|e| matches!(e, FocusEvent::Stolen { to, .. } if *to == target)) || events.iter().any(|e| matches!(e, FocusEvent::UserTookOver { .. })),
         "the target coming to the front is a steal (or the machine was in use): {events:?}");
