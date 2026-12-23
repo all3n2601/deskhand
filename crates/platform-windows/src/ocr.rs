@@ -145,7 +145,7 @@ pub(crate) mod winrt {
                     let _ = GdiFlush();
                     let shot = if painted {
                         let mut bgra = std::slice::from_raw_parts(bits as *const u8, w as usize * h as usize * 4).to_vec();
-                        for px in bgra.chunks_exact_mut(4) { px[3] = 255; } // PrintWindow leaves the alpha as it found it
+                        for px in bgra.as_chunks_mut::<4>().0 { px[3] = 255; } // PrintWindow leaves the alpha as it found it
                         Ok(Shot { win: WindowRect { x: f64::from(rc.left), y: f64::from(rc.top), w: f64::from(w), h: f64::from(h) }, width: w as u32, height: h as u32, bgra })
                     } else {
                         Err(Failure::new(ErrorCode::Unavailable, "the window would not paint itself into a picture (PrintWindow failed: a protected or elevated window, or one on another desktop)"))

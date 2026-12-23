@@ -70,7 +70,7 @@ impl Shot {
         let mut raw = Vec::with_capacity((w * 3 + 1) * h);
         for row in self.bgra.chunks_exact(w * 4) {
             raw.push(0); // filter: none
-            for px in row.chunks_exact(4) { raw.extend([px[2], px[1], px[0]]); }
+            for px in row.as_chunks::<4>().0 { raw.extend([px[2], px[1], px[0]]); }
         }
         let mut z = vec![0x78, 0x01];
         let blocks: Vec<&[u8]> = raw.chunks(65_535).collect();
@@ -378,7 +378,7 @@ mod tests {
         let s = sample_caps("HELLO", 4);
         assert!(s.check().is_ok());
         assert_eq!(&s.bgra[..4], &[255, 255, 255, 255], "corner is paper");
-        assert!(s.bgra.chunks_exact(4).any(|p| p[0] == 0), "has ink");
+        assert!(s.bgra.as_chunks::<4>().0.iter().any(|p| p[0] == 0), "has ink");
         assert_eq!((s.win.w, s.win.h), (f64::from(s.width), f64::from(s.height)));
     }
 }
