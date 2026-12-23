@@ -98,10 +98,10 @@ pub fn random_token() -> String { hex(&random_bytes::<5>()) }
 
 /// Create a directory that must not exist yet, readable by its owner only.
 pub fn make_private_dir(dir: &Path) -> std::io::Result<()> {
-    let mut b = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-    b.create(dir)
+    return std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(dir);
+    #[cfg(not(unix))]
+    std::fs::DirBuilder::new().create(dir)
 }
 
 /// What the scratch document says when it opens: a line for OCR to find, and the token that names its window.

@@ -283,6 +283,19 @@ impl Services for LiveServices {
     }
 }
 
+/// A sitting that ends any other way than through `finish` (a panic past the catch, an early return in `main`) still cleans
+/// up: whatever is left in the queue runs here, and is printed.
+impl Drop for LiveServices {
+    fn drop(&mut self) {
+        let pending = !self.cleanup.is_empty() || self.procs.iter().any(Option::is_some) || self.main.is_some() || self.fg.is_some();
+        if !pending { return; }
+        let lines = Services::cleanup(self);
+        for mut d in [self.main.take(), self.fg.take()].into_iter().flatten() { end(&mut d.child); }
+        eprintln!("selftest: cleaning up on the way out:");
+        for l in lines { eprintln!("  {} {}: {}", if l.ok { "done" } else { "FAILED" }, l.step, l.detail); }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,18 +308,5 @@ mod tests {
         assert_eq!(parse_lsappinfo_name("\"LSDisplayName\"=[ NULL ]"), None);
         let long = "\"T3 Code (Nightly)\" ASN:0x0-0x2c02c: (in front) \n    bundleID=[ NULL ] \n    bundle path=[ NULL ] \n";
         assert_eq!(parse_lsappinfo_name(long).as_deref(), Some("T3 Code (Nightly)"));
-    }
-}
-
-/// A sitting that ends any other way than through `finish` (a panic past the catch, an early return in `main`) still cleans
-/// up: whatever is left in the queue runs here, and is printed.
-impl Drop for LiveServices {
-    fn drop(&mut self) {
-        let pending = !self.cleanup.is_empty() || self.procs.iter().any(Option::is_some) || self.main.is_some() || self.fg.is_some();
-        if !pending { return; }
-        let lines = Services::cleanup(self);
-        for mut d in [self.main.take(), self.fg.take()].into_iter().flatten() { end(&mut d.child); }
-        eprintln!("selftest: cleaning up on the way out:");
-        for l in lines { eprintln!("  {} {}: {}", if l.ok { "done" } else { "FAILED" }, l.step, l.detail); }
     }
 }

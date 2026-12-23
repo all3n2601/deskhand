@@ -23,10 +23,15 @@ and runs `target/debug/deskhand selftest --results deskhand-selftest-results --r
   started it). `target/debug/deskhand doctor` says what is missing.
 - For the browser checks: `npx playwright install chromium` once (Chrome for Testing goes into `~/Library/Caches/ms-playwright`).
 - Keep the stop key in reach: pressing Escape twice stops every action of the private daemon.
+- **Your own daemon.** If one runs on the default socket, the kit says so at the start and never connects to it (except to read
+  one `top` frame with `--include-real-daemon`). But every deskhand daemon watches the Escape key itself: the Escape-twice check
+  (`r4.3-user-stop`) stops yours too, until `deskhand resume --daemon`. The kit warns before that check and prints the reminder at
+  the end. Stop your daemon first, or `--skip R4.3`, if you would rather it stayed untouched.
 
 ## What keeps it safe
 
-- **Scratch only.** The kit makes one temp directory (`/tmp/dh-selftest-<token>` or under `$TMPDIR`), with a scratch document
+- **Scratch only.** The kit makes one new temp directory (`/tmp/dh-selftest-<token>` or under `$TMPDIR`; the token is random,
+  the directory is owner-only (0700) and must not exist yet; its removal is queued before anything is put in it), with a scratch document
   `deskhand-selftest-<token>.txt`, a scratch folder `deskhand-selftest-<token>-folder` (two small files), a throwaway secret
   (`secrets.json`, mode 0600) and a trace directory (0700). Every window it works in carries the token in its title.
 - **Its own daemon.** A private `deskhand daemon` on a socket and audit log inside that directory, with `--allow
@@ -34,21 +39,32 @@ and runs `target/debug/deskhand selftest --results deskhand-selftest-results --r
   field), `--foreground block` (the default), `--record` into the scratch traces, `--upload-dirs` the scratch folder only (behind
   a private browser bridge that no browser attaches to), and the throwaway secret bound to `osascript` only. Your own daemon,
   your MCP registrations and your audit log are never touched. A second private daemon with `--foreground allow` is started only
-  for the pointer steps, and only after you say yes to the first one.
+  for the pointer steps, and only after you say yes to the first one (not before, and not at all if you say no to all four).
 - **Nothing in front unless you say so.** Every native check runs in the background. The kit reads the front app (with
   `lsappinfo`, no permission needed) before and after setup and every check; a check that changed it fails, and the sitting stops
   there (the remaining checks are recorded as not run, and the cleanup still runs).
 - **It refuses to start** when the front app is not one it expects (common terminals and editors; `--expect-front <App>` names
   yours, `--proceed` starts anyway), when it cannot read the front app (unless `--proceed`), when TextEdit already runs (no
   override), or when the results directory is not empty and not its own.
-- **Foreground steps are asked one at a time.** Before each pointer action it says what it will do, that it brings TextEdit
-  forward and moves the pointer, and what it hands the front back to; anything but `y` skips that step. With no terminal on
-  stdin, every check that needs you is skipped.
+- **Nothing real before a yes.** The pointer check first sends only a *dry run* of a click (it must say it would be refused
+  `foreground_required`). The one real click on the blocking daemon, which MUST be refused and moves nothing, is sent only if you
+  say yes to it. Then each foreground step is asked one at a time: it says what it will do, that it brings TextEdit forward and
+  moves the pointer, and what it hands the front back to. Each step aims at the scratch text area by its element id and a spot
+  inside it (`id` + `rx`/`ry`, a drag's end by `to_id`/`to_rx`/`to_ry`), read again just before the step, so a window you moved in
+  between is hit where it is now, never at a remembered screen position.
+- **Only `y` or `yes` is yes** (any case, spaces around). An empty line, end of input, Ctrl-C or anything else is no. Whatever you
+  typed before a question appeared is thrown away, so an early Enter cannot answer it. With no terminal on stdin, every check that
+  needs you is skipped.
 - **Browser checks** run only the named scripts under `extension/test` (never `firefox.mjs`, which starts the installed Zen, and
   never a glob): each starts its own private daemon and a headless Chrome for Testing with a throwaway `--user-data-dir`, serves
   its fixture on 127.0.0.1, writes the native-messaging manifest into that throwaway profile only, and removes everything after.
   `--repo` (or the checkout the binary was built from) says where the scripts are; the kit never guesses from the current directory.
-- **Cleanup, printed.** At the end (and after Ctrl-C, which stops between checks) it closes the windows it opened (by token),
+- **Ctrl-C, SIGTERM, SIGHUP.** The daemons and scripts the kit starts run in their own process group, so a Ctrl-C reaches only
+  the kit. It then answers no to a question that is open, ends a running script (its whole process group), runs no further check,
+  and cleans up. A second Ctrl-C does not skip the cleanup. An error inside the kit, or a check that panics, also ends in the
+  cleanup (a panicking check fails and the sitting goes on). Only Ctrl-\\ or `kill -9` end the kit without it: see *If the kit
+  itself was killed* below.
+- **Cleanup, printed.** At the end it closes the windows it opened (by token),
   quits TextEdit (it launched it; never forced: with unsaved changes TextEdit stays open and the kit says so), stops its daemons
   (their logs and audit logs are copied to `<results>/logs/` first), and removes the scratch directory (only a directory named
   `dh-selftest-*`). Each step is printed with what it did, and listed in `summary.md`.
@@ -59,22 +75,26 @@ and runs `target/debug/deskhand selftest --results deskhand-selftest-results --r
 |---|---|---|---|
 | `r2.5-r2.6-screen` | R2.5, R2.6 | `screenshot`, `zoom` and `ocr` of the scratch window; OCR must read the seeded line `QUICK BROWN FOX` | no |
 | `r3.8-undo` | R3.8 | append a marker to the document, `undo`, the marker is gone and the rest stays | no |
-| `r3.4-rollback` | R3.4 | `run_steps` with `rollback`: an append, then a press of an element that is not there; the batch stops and the append is put back | no |
+| `r3.4-rollback` | R3.4 | `run_steps` with `rollback`: an append, then a press of an element that is not there; step 1 must run, the batch must stop at step 2, the answer must say `rolled back: step 1 append_text`, and the append must be gone | no |
 | `r4.5-type-secret` | R4.5 | the kit's own secure field (a small `osascript` window, shown without activating); `type_secret` of the throwaway secret; the field's value is compared with it (the value itself is never written to evidence); no answer, read or audit line may hold it; an unbound name is refused | no |
 | `r1.6-menus` | R1.6 | `menu_list` of the menu bar and File, then `menu_action` File > New in the background (a second, empty window) | no |
-| `r7.6-window-leases` | R7.6 | two sessions take window leases on the two TextEdit windows; the second cannot take the first's; only the holder's edit lands; `deskhand leases list` | no |
+| `r7.6-window-leases` | R7.6 | two sessions take window leases on the two TextEdit windows (by `list_windows` id); the second cannot take the first's; each session reads before it acts, so the element ids are its own, inside the leased window; only the holder's edit lands; `deskhand leases list` | no |
 | `r3.10-file-picker` | R3.10 | File > Open… in TextEdit, `file_picker_state`, `file_picker_choose` of the scratch folder's `pick-me-<token>.txt`; TextEdit opens it. Skipped (not failed) if the panel needs TextEdit in front | no |
 | `r7.9-record` | R7.9 | `deskhand record --app TextEdit` through the private daemon while the check edits the document; the draft must exist, name TextEdit, hold none of the typed text, and pass `deskhand recipe validate` | no |
 | `r7.2-replay` | R7.2 | a session's edit is recorded by the daemon (`--record`); `deskhand replay --dry-run`, then a live replay through the daemon appends it a second time | no |
-| `r7.8-top` | R7.8 | `deskhand top --once --json` against the private daemon (sessions, actions, rate). If your own daemon runs on the default socket it is read too, read-only, as extra evidence | no |
+| `r7.8-top` | R7.8 | `deskhand top --once --json` against the private daemon (sessions, actions, rate). Your own daemon is not read unless you pass `--include-real-daemon` (then one frame, read-only, kept as evidence; it does not decide the verdict) | no |
 | `r1.2-yield` | R1.2 | you type in the terminal for about 6 s; meanwhile `type_text` into the document every 300 ms must come back `user_active`; after you stop, typing goes through | **yes** |
 | `r4.3-user-stop` | R4.3 | you press Escape twice; the next action is `stopped`, `metrics` counts it, `resume` lets the next one through | **yes** |
-| `r1.3-pointer` | R1.3 | `click_at` behind your terminal is refused `foreground_required`; then, each after a yes, `click_at`, `hover`, `drag`, `scroll` with `--foreground allow`, each handing the front back | **yes, foreground** |
+| `r1.3-pointer` | R1.3 | a dry run of `click_at` behind your terminal must say `foreground_required`; after a yes, one real click must be refused the same way; then, each after a yes, `click_at`, `hover`, `drag`, `scroll` (anchored to the text area) with `--foreground allow`, each handing the front back | **yes, foreground** |
 | `r6.8-keys` | R6.8 | `node extension/test/run.mjs` and `background.mjs` (in-page agent in headless Chromium: real keys, masks, dates, the secret guard) | no |
 | `r6.11-captcha` | R6.11 | `node extension/test/captcha.mjs` (CAPTCHA and bot-wall fixtures, headless Chromium) | no |
 | `r6.10-stable-ids` | R6.10 | `node extension/test/stable-ids.mjs` (three-step form that re-renders, through the daemon, Chrome for Testing) | no |
-| `r4.4-r4.5-browser-gates` | R4.4, R4.5 | `node extension/test/gates-live.mjs`: a daemon with `--risky deny`; a press on **Send** is `risky_blocked` and the page's handler never runs, **Save draft** goes through; `type_secret` is refused in a page (password field, plain field, unbound name) and types nothing; the secret is in no answer, read or audit line | no |
-| `s6-focus-steals` | S6 | runs last, in every sitting that selects it (a pass is never skipped as "earlier"): the private daemon's `focus_steals` + `late_focus_steals` must be 0; the foreground daemon's at most the steps you said yes to | no |
+| `r4.4-r4.5-browser-gates` | R4.4, R4.5 | `node extension/test/gates-live.mjs`: a daemon with `--risky deny`; a press on **Send** is `risky_blocked` and the page's handler never runs, **Save draft** goes through; after a focus press that must work, `type_secret` is refused `unsupported` in a page's password field and a plain field, and an unbound name `policy_blocked` (no binding), and nothing is typed; the secret is in no answer, read or audit line | no |
+| `s6-focus-steals` | S6 | runs last, in every sitting that selects it (a pass is never skipped as "earlier"): the private daemon's `focus_steals` + `late_focus_steals` must be 0; the foreground daemon's at most the steps you said yes to. Metrics that cannot be read, or have no `focus_steals`, fail: an unread count is not zero | no |
+
+R7.6 note: window leases are being reworked (window-scoped element ids). The check passes only list-window ids to
+`lease.acquire` and never carries an element id from one session to another, so it does not depend on how element ids are
+scoped; if a later build changes what a lease refuses, this check's verdict is the place to look.
 
 R6.8 note: `run.mjs` and `background.mjs` cover the page agent and the extension's background in a real headless page; the full
 path through the daemon for masked and date inputs was run once by hand (see `docs/manual-tests.md`, R6.8) and needs the
@@ -87,8 +107,8 @@ extension's debugger switch, which the kit does not turn on.
 - `<check-id>.json`, one per check, schema `deskhand.selftest.result/1`: `id`, `rows` (roadmap rows), `title`, `status`
   (`pass`/`fail`/`skip`), `reason`, `started_unix_ms`, `duration_ms`, `front_before`, `front_after`, `foreground_steps` (yeses),
   `evidence` (what the check kept: answers, exit codes, script output), `calls` (each tool call: session, tool, arguments, error,
-  answer cut to 1500 characters), `deskhand_version`. `setup.json` is the opening of the scratch files.
-- `summary.md`: front app at the start and end, counts, one table row per check with its roadmap rows, why, and the evidence
+  answer cut to 1500 characters), `deskhand_version`, `build` (the version and the binary's size and time: a rebuild changes it). `setup.json` is the opening of the scratch files.
+- `summary.md`: the build, front app at the start and end, counts, one table row per check with its roadmap rows, why, and the evidence
   file, and the cleanup. **Paste this back.**
 - `runs.jsonl`: one line per sitting (counts, foreground steps, the private daemon's focus steals, the cleanup).
 - `logs/`: each private daemon's stderr and audit log.
@@ -96,11 +116,14 @@ extension's debugger switch, which the kit does not turn on.
 The evidence holds what the checks read from the scratch windows and what they typed there (all of it the kit's own text), and
 never the throwaway secret. Look before you share it anyway.
 
-**Resuming.** Run it again with the same results directory: checks that passed are kept (`PASS (earlier sitting)`) and not run
-again, the rest run. `--rerun` runs everything. A check left out this time (`--only`, `--skip`, `--no-foreground` ...) keeps
+**Resuming.** Run it again with the same results directory: checks that passed *with this same build* are kept
+(`PASS (earlier sitting)`) and not run again, the rest run. After a rebuild every check runs again; a result kept from another
+build (a check left out this time) says which build in `summary.md`. `--rerun` runs everything. A check left out this time (`--only`, `--skip`, `--no-foreground` ...) keeps
 what an earlier sitting found. `s6-focus-steals` runs every sitting.
 
-Exit status: 0 nothing failed, 1 a check or a cleanup step failed or the front app changed, 2 it refused to start.
+Exit status: 0 nothing failed, 1 a check or a cleanup step failed or the front app changed, 2 it refused to start or stopped on
+an error of its own (after cleaning up; the message says which). `--only`/`--skip` with a name that is no check id and no roadmap
+row a check covers is refused (exit 2), not taken as "nothing to run".
 
 ## When something is off
 
@@ -111,3 +134,17 @@ Exit status: 0 nothing failed, 1 a check or a cleanup step failed or the front a
 - *screen check fails with Screen Recording*: grant it to your terminal and run `--only R2.5`.
 - *a foreground step fails with "the front was not handed back"*: that is a finding for R1.3; the sitting stopped there on purpose.
 - *TextEdit did not quit at the end*: it had unsaved scratch changes; quit it and choose Don't Save (the files are gone anyway).
+- *your own daemon ignores everything after the sitting*: the Escape check stopped it too; `deskhand resume --daemon`.
+
+### If the kit itself was killed
+
+Ctrl-\\, `kill -9`, or a closed laptop lid mid-sitting can leave things behind (nothing outside the scratch directory):
+
+```sh
+ps ax -o pid,pgid,command | grep 'dh-selftest-' | grep -v grep   # private daemons and scripts, by their scratch paths
+kill <pid> ...                                                    # or kill -- -<pgid> for a script and its Chrome
+ls -d /tmp/dh-selftest-* "$TMPDIR"dh-selftest-* 2>/dev/null       # the scratch directories
+rm -rf /tmp/dh-selftest-<token>                                   # after checking it is one
+```
+
+Then close the scratch TextEdit window (Don't Save) and the Finder window named `deskhand-selftest-<token>-folder`, if open.

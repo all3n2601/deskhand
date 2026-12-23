@@ -383,9 +383,14 @@ Run with `cargo build -p deskhand-cli && node extension/test/e2e/run.mjs` (CI jo
 Built by a worker that was told never to take the front or drive real apps: the harness (registry, result schema, skip rule,
 refusals, cleanup, resume, the front-app watch) is unit-tested on fakes, and some checks (undo, rollback, the secret check's
 redaction, the pointer check's refusal path, the focus count) run against the fake platform or scripted daemons. Only the
-browser side ran for real: `node extension/test/gates-live.mjs` (new; R4.4 and the page side of R4.5) passed 11/11 in headless
-Chrome for Testing 160.0.8195.19 with a throwaway profile, failed 2/11 with `--risky deny` taken out (mutation check), and
-`deskhand selftest --no-desktop --only R4.4,R6.11` ran it and `captcha.mjs` through the kit (2 pass). Nothing native has run.
+browser side ran for real: `node extension/test/gates-live.mjs` (new; R4.4 and the page side of R4.5) passed in headless
+Chrome for Testing 160.0.8195.19 with a throwaway profile (11/11 first; 14/14 after the review made each refusal name its code
+and each focus press prove itself), failed 2/11 with `--risky deny` taken out, and failed one check each with a bound name in the
+"unbound" case and with the focus press aimed at the wrong field (mutation checks); `deskhand selftest --no-desktop --only
+R4.4,R6.11` ran it and `captcha.mjs` through the kit (2 pass). Nothing native has run, and nothing of the kit's Ctrl-C/SIGTERM
+handling or its terminal prompt (flush, poll) has run against a real terminal: those are unit-tested only where pure (`is_yes`).
+- If your own daemon is running: the Escape check stops it too (the kit warns and prints `deskhand resume --daemon` at the end);
+  stop it first or `--skip R4.3` if you prefer.
 - Quit TextEdit, bring your terminal forward, then: `scripts/live-check.sh` (asks before every foreground step), or
   `scripts/live-check.sh --no-foreground` first and `scripts/live-check.sh --only R1.3` after.
 - Paste back `deskhand-selftest-results/summary.md`; keep the directory (evidence JSON per check, daemon logs) for questions.

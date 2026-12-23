@@ -132,7 +132,7 @@ async function inPage(expression, url = URL_FORM) {
   await cdp("Target.detachFromTarget", { sessionId });
   return r.result?.result?.value;
 }
-const pageState = () => inPage(`JSON.stringify({ sent: window.sent, saved: window.saved, pw: document.getElementById("pw").value, note: document.getElementById("note").value, user: document.getElementById("user").value })`).then(JSON.parse);
+const pageState = () => inPage(`JSON.stringify({ sent: window.sent, saved: window.saved, pw: document.getElementById("pw").value, note: document.getElementById("note").value, user: document.getElementById("user").value, focused: document.activeElement && document.activeElement.id })`).then(JSON.parse);
 
 // ---- MCP over stdio, through the daemon; every call is metered ----
 const mcp = spawn(deskhand, ["mcp", "--socket", sock], { stdio: ["pipe", "pipe", "pipe"] });
@@ -183,18 +183,25 @@ check("R4.4 a press on Save draft, next to it, goes through", !r.error && s.save
 // ---- R4.5: type_secret, page side. A page's secrets go through browser_request_credentials (the person types them); type_secret,
 // which types a bound secret for the agent, is refused in a tab everywhere, and nothing is typed. The native field is checked by
 // `deskhand selftest` (r4.5-type-secret).
-await act("press", { id: ids["Password"] });
+// each refusal below must be the one named, after a focus press that worked: any other error (a missing element, a dead
+// connection) would also leave the field empty, and is not the refusal this checks
+const focusOn = async (label, id) => {
+  const f = await act("press", { id: ids[label] });
+  const st = await pageState();
+  check(`R4.5 the press that puts focus in ${label} works`, !f.error && st.focused === id, `${f.text}\nfocused: ${st.focused}`);
+};
+await focusOn("Password", "pw");
 r = await act("type_secret", { name: "selftest_pw" });
 s = await pageState();
-check("R4.5 type_secret into a page's password field is refused (a page's secrets are the person's to type) and types nothing", r.error && s.pw === "", `${r.text}\n(password field holds ${s.pw.length} characters)`);
+check("R4.5 type_secret into a page's password field is refused unsupported (a page's secrets are the person's to type) and types nothing", r.error && /^error: unsupported:/.test(r.text) && s.pw === "", `${r.text}\n(password field holds ${s.pw.length} characters)`);
 check("R4.5 and its answer does not carry the value", !r.text.includes(SECRET), r.text);
-await act("press", { id: ids["Note"] });
+await focusOn("Note", "note");
 r = await act("type_secret", { name: "selftest_pw" });
 s = await pageState();
-check("R4.5 type_secret into a plain text field is refused and types nothing", r.error && s.note === "", `${r.text}\n${JSON.stringify({ note: s.note.length })}`);
-await act("press", { id: ids["Password"] });
+check("R4.5 type_secret into a plain text field is refused unsupported and types nothing", r.error && /^error: unsupported:/.test(r.text) && s.note === "", `${r.text}\n${JSON.stringify({ note: s.note.length })}`);
+await focusOn("Password", "pw");
 r = await act("type_secret", { name: "not_bound" });
-check("R4.5 a secret name that is not bound is refused", r.error, r.text);
+check("R4.5 a secret name that is not bound is refused policy_blocked for having no binding", r.error && /^error: policy_blocked:/.test(r.text) && /not_bound has no binding/.test(r.text), r.text);
 const reread = (await act("read_tree", {})).text;
 check("R4.5 a read after it shows no value in the password field", !reread.includes(SECRET), "the secret is in a read");
 await delay(300);

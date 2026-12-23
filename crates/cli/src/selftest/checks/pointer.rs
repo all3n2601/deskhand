@@ -55,9 +55,9 @@ fn go(ctx: &mut Ctx) -> Step<Verdict> {
             .with("dry_run", dry.text));
     }
     // 2. the real probe, only after a yes
-    let probe = if ctx.svc.ask(&format!(
+    let probe = if ctx.svc.ask(
         "PROBE (R1.3): one real click on the scratch document, sent to the private daemon that runs with --foreground block.\n  \
-         It MUST be refused (foreground_required): nothing comes forward and the pointer does not move. Send it? [y/N] ")) {
+         It MUST be refused (foreground_required): nothing comes forward and the pointer does not move. Send it? [y/N] ") {
         let id = area(ctx)?;
         let r = ctx.tool("click_at", probe_args(&id, false));
         if !r.says("foreground_required") {
