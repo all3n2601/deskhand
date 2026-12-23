@@ -63,7 +63,10 @@ pub(crate) fn check_step(a: &Value) -> Result<(), String> {
 }
 
 /// R7.6: who leases what in `app`, as lines after the window list. Nothing when nobody does (the listing is then what it always was).
-fn lease_lines(own: Option<&str>, leases: &[LeaseView]) -> String {
+/// The daemon lists a window lease under the id its last check resolved (listing leases reads no windows: it must not wait on the app),
+/// so each is shown against `windows`, the listing just made: under the id the window has now, found by id and title, else by its one
+/// title; a lease whose window is in neither way is said to be checked on the holder's next action.
+fn lease_lines(own: Option<&str>, leases: &[LeaseView], windows: &[deskhand_core::WindowInfo]) -> String {
     if leases.is_empty() { return String::new(); }
     let mut out = String::from("leases (only the holder may act there):\n");
     for l in leases {
@@ -71,7 +74,16 @@ fn lease_lines(own: Option<&str>, leases: &[LeaseView]) -> String {
             else if l.holder == PERSON { TAKEN_BACK.to_string() }
             else { format!("session {}", token(&l.holder)) };
         match &l.window {
-            Some(w) => out.push_str(&format!("[{}] {}: {who}\n", token(&w.id), quote_title(&w.title))),
+            Some(w) => {
+                let same = windows.iter().find(|n| n.id == w.id && n.title == w.title).or_else(|| {
+                    let mut t = windows.iter().filter(|n| n.title == w.title);
+                    match (t.next(), t.next()) { (Some(n), None) => Some(n), _ => None }
+                });
+                match same {
+                    Some(n) => out.push_str(&format!("[{}] {}: {who}\n", token(&n.id), quote_title(&n.title))),
+                    None => out.push_str(&format!("(was [{}] {}, not in this list: checked on the holder's next action): {who}\n", token(&w.id), quote_title(&w.title))),
+                }
+            }
             None => out.push_str(&format!("the whole app: {who}\n")),
         }
     }
@@ -86,16 +98,20 @@ fn lease<B: Backend>(b: &mut B, a: &ManageArgs) -> ToolResult {
     match b.window_lease(&a.app, &a.id, take) {
         None => ToolResult::err("error: unsupported: window leases are the daemon's (`deskhand mcp --daemon`); in-process this server is the only agent and acts without one".into()),
         Some(Ok(Some(w))) => ToolResult::ok(format!(
-            "leased window [{}] {} of {}: only this session may act in it now. Other windows, and what is the app's (a menu, quit, keys with no window of yours focused), are refused while you hold it; release it to act on the whole app. It lapses 30 s after your last action in the app and ends when you disconnect\n",
+            "leased window [{}] {} of {}: only this session may act in it now. Other windows, and what is the app's (a menu, quit, keys with no window of yours focused), are refused while you hold it; release it to act on the whole app. It lapses 30 s after your last action in the app, ends when you disconnect, and is dropped if the window's title changes (list_windows and lease it again)\n",
             token(&w.id), quote_title(&w.title), shown(&a.app))),
-        Some(Ok(None)) if take => ToolResult::ok(format!("leased window [{}] of {}\n", token(&a.id), shown(&a.app))),
+        // a grant that names no window is not a window lease (the client refuses one from an older daemon): never say it is
+        Some(Ok(None)) if take => ToolResult::err(format!("error: unsupported: the daemon did not lease window [{}] of {}: it has no window leases; update it, or let your first action take the app's lease", token(&a.id), shown(&a.app))),
         Some(Ok(None)) => ToolResult::ok(format!("released window [{}] of {}\n", token(&a.id), shown(&a.app))),
+        // nothing to let go of is not a failure: the lease lapsed, was taken back, or went with its window, and is gone either way
+        Some(Err(ErrorCode::NoLease)) if !take => { let _ = b.error_detail(); ToolResult::ok(format!("nothing to release: this session holds no lease on window [{}] of {} (it lapsed, was taken back, or its window closed). Nothing changed\n", token(&a.id), shown(&a.app))) }
         Some(Err(c)) => {
             let detail = b.error_detail();
-            if taken_back(b, c, Some(&a.app), detail.as_deref()) {
+            if taken_back(b, c) {
                 return ToolResult::err(format!("error: {c}: {TAKEN_BACK_HINT}. Detail: {}", detail.unwrap_or_default()));
             }
             ToolResult::err(match c {
+                ErrorCode::Unsupported => format!("error: unsupported: this window cannot be leased{}", detail.map(|d| format!(". Detail: {d}")).unwrap_or_default()),
                 ErrorCode::NotFound => format!("{}{}", explain_window(c, Some(&a.app)), detail.map(|d| format!(". Detail: {d}")).unwrap_or_default()),
                 _ => explain_with(c, Some(&a.app), detail),
             })
@@ -121,7 +137,7 @@ pub(crate) fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Opti
             match b.capability(&Capability::Windows { app: a.app.clone() }) {
                 Ok(CapResult::Windows { windows }) => {
                     let mut text = window::render(&a.app, &windows);
-                    if let Some((own, leases)) = b.lease_views(&a.app) { text.push_str(&lease_lines(own.as_deref(), &leases)); }
+                    if let Some((own, leases)) = b.lease_views(&a.app) { text.push_str(&lease_lines(own.as_deref(), &leases, &windows)); }
                     ToolResult::ok(text)
                 }
                 Ok(_) => ToolResult::err("error: unsupported: unexpected answer".into()),

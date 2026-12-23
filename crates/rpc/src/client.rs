@@ -80,6 +80,8 @@ pub struct Client {
     approval_id: Option<String>,
     /// The id the daemon gave this client's session (`session.open`), so a lease listing can say which leases are this client's.
     session: Option<String>,
+    /// R7.6: the last failed call was refused because the person took the app or window back (`error.data.holder` = `person`).
+    last_person: bool,
 }
 
 #[derive(Clone)]
@@ -148,7 +150,7 @@ impl Client {
                 }
             }
         });
-        let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new(), held_windows: Default::default(), target: None, broken: false, reconnected: false, refs: Default::default(), read_since_reconnect: HashSet::new(), last_detail: None, last_approval: None, approval_id: None, session: None };
+        let mut c = Self { writer, responses, events, next_id: 1, held: HashSet::new(), held_windows: Default::default(), target: None, broken: false, reconnected: false, refs: Default::default(), read_since_reconnect: HashSet::new(), last_detail: None, last_approval: None, approval_id: None, session: None, last_person: false };
         c.call("hello", json!({"protocol_version": PROTOCOL_VERSION}))?;
         // the client's own pid goes with the session so a quit never takes the app that runs this process (zoom and quit_app)
         if session {
@@ -173,17 +175,49 @@ impl Client {
 
     /// R7.6: take (or renew) the lease on one window of `app`, by the id `list_windows` gave. `Err(Locked)` if another session or the
     /// person holds the window (or the app); the reason is in `error_detail`. An action on this app then needs no app lease from this client.
+    ///
+    /// A daemon from before window leases (protocol 0.14.0) ignores `window` and grants the whole app: its answer names no window. That is
+    /// refused here (`unsupported`, with why in `error_detail`), and the app lease it granted is let go again unless this client held it
+    /// before, so asking for a window never ends up holding the app.
     pub fn lease_window(&mut self, app: &str, window: &str, ttl_ms: Option<u64>) -> Result<deskhand_core::Granted, ErrorCode> {
+        let had_app = self.held.contains(app);
         let v = self.call("lease.acquire", json!({"app": app, "window": window, "ttl_ms": ttl_ms}))?;
         let w: Option<deskhand_core::LeasedWindow> = v.get("window").and_then(|w| serde_json::from_value(w.clone()).ok());
-        if let Some(w) = &w { self.held_windows.entry(app.to_string()).or_default().insert(w.id.clone()); }
-        Ok(deskhand_core::Granted { ttl_ms: v["ttl_ms"].as_u64().unwrap_or(0), window: w })
+        let Some(w) = w else {
+            if !had_app { let _ = self.call("lease.release", json!({"app": app})); }
+            self.last_detail = Some(format!("the daemon has no window leases (it is older than protocol 0.14.0 and took the lease on the whole app instead, which was let go again): update it, or lease {app}"));
+            return Err(ErrorCode::Unsupported);
+        };
+        self.held_windows.entry(app.to_string()).or_default().insert(w.id.clone());
+        Ok(deskhand_core::Granted { ttl_ms: v["ttl_ms"].as_u64().unwrap_or(0), window: Some(w) })
     }
 
+    /// Let go of the lease on one window. Whatever the answer, what this client believes it holds of `app` is read again from the
+    /// daemon afterwards: the window may have been resolved to another id when it was leased, or the lease may have lapsed or been
+    /// taken back, and a stale belief would keep the client from ever taking the app's lease again.
     pub fn release_window(&mut self, app: &str, window: &str) -> Result<(), ErrorCode> {
-        if let Some(ws) = self.held_windows.get_mut(app) { ws.remove(window); if ws.is_empty() { self.held_windows.remove(app); } }
-        self.call("lease.release", json!({"app": app, "window": window})).map(|_| ())
+        let r = self.call("lease.release", json!({"app": app, "window": window})).map(|_| ());
+        self.resync_leases(app);
+        r
     }
+
+    /// R7.6: what this client holds of `app`, read again from the daemon (`lease.list`). The last error's detail, approval notice and
+    /// person mark are kept: this is bookkeeping after a call, and the caller still reads that call's answer. Nothing changes if the
+    /// daemon cannot list leases.
+    fn resync_leases(&mut self, app: &str) {
+        let kept = (self.last_detail.take(), self.last_approval.take(), self.last_person);
+        if let (Some(own), Ok(views)) = (self.session.clone(), self.leases(Some(app))) {
+            let key = deskhand_core::split_instance(app).0;
+            let mine: HashSet<String> = views.iter().filter(|l| l.holder == own && l.scope == "window" && deskhand_core::split_instance(&l.app).0 == key).filter_map(|l| l.window.as_ref().map(|w| w.id.clone())).collect();
+            if mine.is_empty() { self.held_windows.remove(app); } else { self.held_windows.insert(app.to_string(), mine); }
+            if !views.iter().any(|l| l.holder == own && l.scope == "app" && deskhand_core::split_instance(&l.app).0 == key) { self.held.remove(app); }
+        }
+        (self.last_detail, self.last_approval, self.last_person) = kept;
+    }
+
+    /// R7.6: the last failed call was refused because the person took the app or a window of it back (`error.data.holder`), as the
+    /// daemon found it, not as any words in the detail say.
+    pub fn refused_by_person(&self) -> bool { self.last_person }
 
     /// The id of this client's session on the daemon (what `LeaseView::holder` says for its leases); `None` on a bare connection.
     pub fn session_id(&self) -> Option<&str> { self.session.as_deref() }
@@ -253,6 +287,7 @@ impl Client {
         let unavailable = (ErrorCode::Unavailable, None);
         self.last_detail = None;
         self.last_approval = None;
+        self.last_person = false;
         if self.broken { self.reconnect().map_err(|c| (c, None))?; }
         let mut id = self.next_id;
         self.next_id += 1;
@@ -280,6 +315,7 @@ impl Client {
         if let Some(e) = resp.get("error") {
             self.last_detail = e["data"]["detail"].as_str().map(String::from);
             self.last_approval = e["data"].get("approval").and_then(|a| serde_json::from_value(a.clone()).ok());
+            self.last_person = e["data"]["holder"] == deskhand_core::PERSON;
             return Err((decode_error(e), e["message"].as_str().map(String::from)));
         }
         resp.get("result").cloned().ok_or(unavailable)
@@ -417,8 +453,9 @@ impl Api for Client {
         let mut params = json!({"app": app, "action": wire_action(action)});
         if let Some(id) = approval_id { params["approval_id"] = json!(id); }
         match self.typed("act", params.clone()) {
-            // a holder of windows is not made the holder of the app: the refusal says which lease the action needed
-            Err(ErrorCode::NoLease) if by_window => Err(ErrorCode::NoLease),
+            // a holder of windows is not made the holder of the app: the refusal says which lease the action needed. What it holds is
+            // read again, so a lease that lapsed or went with its window does not keep it from taking the app's lease on the next action
+            Err(ErrorCode::NoLease) if by_window => { self.resync_leases(app); Err(ErrorCode::NoLease) }
             Err(ErrorCode::NoLease) => {
                 self.held.remove(app);
                 self.lease(app, None)?;
@@ -503,11 +540,15 @@ impl Api for Client {
             deskhand_core::Capability::FilePickerChoose { app, .. } => Some(app.clone()),
             _ => None,
         };
+        // R7.6: a holder of windows is never made the holder of the app by a write that is the app's (a tab, an Open panel): the
+        // daemon refuses it for want of the app's lease, and says so
+        let by_window = write_app.as_ref().is_some_and(|a| self.held_windows.contains_key(a));
         if let Some(app) = &write_app {
             if self.broken { self.reconnect()?; }
-            if !self.held.contains(app) { self.lease(app, None)?; }
+            if !self.held.contains(app) && !by_window { self.lease(app, None)?; }
         }
         let r = match (self.typed("capability", params.clone()), &write_app) {
+            (Err(ErrorCode::NoLease), Some(app)) if by_window => { self.resync_leases(app); return Err(ErrorCode::NoLease); }
             (Err(ErrorCode::NoLease), Some(app)) => {
                 self.held.remove(app);
                 self.lease(app, None)?;

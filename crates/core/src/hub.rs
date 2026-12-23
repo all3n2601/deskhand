@@ -537,8 +537,8 @@ impl<P: Platform> Hub<P> {
         self.drop_if_expired(app);
         if let Some(l) = self.leases.get(lease_key(app)) {
             if l.owner != sid {
-                let d = format!("{} holds the lease on {}", self.holder_of(&l.owner), crate::shown(app));
-                self.engine.set_detail(d);
+                let (d, owner) = (format!("{} holds the lease on {}", self.holder_of(&l.owner), crate::shown(app)), l.owner.clone());
+                self.refuse_held_by(d, &owner); // R7.6: marks a take-back of the person's
                 return Err(ErrorCode::Locked);
             }
         }

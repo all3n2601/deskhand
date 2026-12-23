@@ -15,8 +15,11 @@ use std::time::{Duration, Instant};
 const APP: &str = "TextEdit";
 
 /// Two windows, each with a close button and a text area: `0` Notes and `1` Report, in `read_tree` and in `list_windows` alike.
-fn two_windows() -> Node {
-    let window = |n: u32, title: &str, x: i32| {
+fn two_windows() -> Node { windows(&["Notes", "Report"]) }
+
+/// Windows with these titles, side by side, each with a close button and a text area.
+fn windows(titles: &[&str]) -> Node {
+    let window = |n: usize, title: &str, x: i32| {
         let mut w = Node::new(n.to_string(), "AXWindow").with_title(title).with_children(vec![
             Node::new(format!("{n}.0"), "AXButton").with_title("Close"),
             Node::new(format!("{n}.1"), "AXTextArea").with_value(""),
@@ -24,10 +27,11 @@ fn two_windows() -> Node {
         w.bounds = Some(deskhand_core::Bounds::new(x, 25, 500, 400));
         w
     };
-    Node::new("", "AXApplication").with_title(APP).with_children(vec![window(0, "Notes", 0), window(1, "Report", 600)])
+    Node::new("", "AXApplication").with_title(APP).with_children(titles.iter().enumerate().map(|(i, t)| window(i, t, 600 * i as i32)).collect())
 }
 
 struct Rig {
+    hub: Arc<Mutex<Hub<FakePlatform>>>,
     sock: PathBuf,
     audit: PathBuf,
     stop: Arc<AtomicBool>,
@@ -35,18 +39,21 @@ struct Rig {
 }
 
 impl Rig {
-    fn start(tag: &str) -> Self {
+    fn start(tag: &str) -> Self { Self::start_with(tag, two_windows()) }
+
+    fn start_with(tag: &str, tree: Node) -> Self {
         let base = std::env::temp_dir().join(format!("dh-wl-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let (sock, audit) = (base.join("d.sock"), base.join("audit.jsonl"));
         let listener = bind(&sock).unwrap();
-        let hub = Hub::new(Engine::new(FakePlatform::with_tree(APP, two_windows()), Policy::deny(vec![])), Box::new(SystemClock), Box::new(FileLog::open(&audit).unwrap()));
+        let hub = Hub::new(Engine::new(FakePlatform::with_tree(APP, tree).with_menus(vec![deskhand_core::FakeMenu::menu("File", vec![deskhand_core::FakeMenu::item("Close")])]), Policy::deny(vec![])), Box::new(SystemClock), Box::new(FileLog::open(&audit).unwrap()));
         let hub = Arc::new(Mutex::new(hub));
         let stop = Arc::new(AtomicBool::new(false));
         let s = Arc::clone(&stop);
-        let handle = std::thread::spawn(move || { serve(listener, hub, s).unwrap(); });
-        Rig { sock, audit, stop, handle: Some(handle) }
+        let h = Arc::clone(&hub);
+        let handle = std::thread::spawn(move || { serve(listener, h, s).unwrap(); });
+        Rig { hub, sock, audit, stop, handle: Some(handle) }
     }
 
     /// What `deskhand mcp --daemon` opens.
@@ -240,16 +247,166 @@ fn without_a_daemon_there_is_nothing_to_lease_and_a_lease_is_not_a_step() {
     assert!(t.starts_with("dry run: would lease window [0]"), "{t}");
 }
 
-/// The person's hint is never given on words alone: a session may name itself anything, and a refusal's detail carries that name.
+/// The person's hint is never given on words alone: a session may name itself anything and an app may title a window anything, and a
+/// refusal's detail carries both. Here the person really holds a window of the app, and another session, named with the person's
+/// words, holds a window titled with them: only a refusal the person's hold caused gets the hint (the daemon's `error.data.holder`).
 #[test]
-fn a_session_that_calls_itself_the_person_does_not_get_its_lease_read_as_a_take_back() {
-    let rig = Rig::start("spoof");
+fn a_session_or_a_title_that_spells_the_persons_words_is_not_taken_for_the_person_even_while_the_person_holds_a_window() {
+    let spoofed = format!("Q3 {TAKEN_BACK}");
+    let rig = Rig::start_with("spoof", windows(&["Notes", &spoofed, "Draft"]));
     let mut a = rig.bridge();
     let mut spoof = Client::connect_named(&rig.sock, TAKEN_BACK).unwrap();
     ok(&mut spoof, "manage_window", lease("1"));
-    ok(&mut a, "manage_window", lease("0"));
+    ok(&mut a, "manage_window", lease("2"));
+    rig.person().take_back(APP, Some("0"), Some(60_000)).unwrap();
+    // in the spoofer's window: the detail spells the person's words twice (name and title), and it is still another agent's
     let t = err(&mut a, "append_text", append("1.1", "x"));
-    assert!(t.starts_with("error: no_lease: this session's lease does not cover this") && !t.contains("Do not retry"), "{t}");
+    assert!(t.contains(TAKEN_BACK) && t.starts_with("error: no_lease: this session's lease does not cover this") && !t.contains("Do not retry"), "{t}");
     let t = err(&mut a, "manage_window", lease("1"));
-    assert!(t.starts_with("error: locked: another agent holds this app"), "{t}");
+    assert!(t.starts_with("error: locked: another agent holds this app") && !t.contains("Do not retry"), "{t}");
+    // in the person's window: the hint, for an action and for a lease
+    let t = err(&mut a, "append_text", append("0.1", "x"));
+    assert!(t.starts_with("error: no_lease: the person has taken this back") && t.contains("Do not retry"), "{t}");
+    let t = err(&mut a, "manage_window", lease("0"));
+    assert!(t.starts_with("error: locked: the person has taken this back"), "{t}");
+    // its own window still works
+    ok(&mut a, "append_text", append("2.1", "mine"));
+}
+
+/// A bridge never believes it holds a window it does not: after the ids renumbered under its lease, after its lease lapsed, or after
+/// the person took it, letting go (or being refused) reads what it holds again, so it is not stuck refusing every later action.
+#[test]
+fn a_lease_holder_is_never_stuck_after_a_renumbering_a_lapse_or_a_release_of_nothing() {
+    let rig = Rig::start("stuck");
+    let (mut a, mut b) = (rig.bridge(), rig.bridge());
+    // a holds Report (1); b holds Notes (0) and closes it: Report is window 0 now
+    ok(&mut a, "manage_window", lease("1"));
+    ok(&mut b, "manage_window", lease("0"));
+    ok(&mut b, "manage_window", json!({"app": APP, "id": "0", "op": "close"}));
+    ok(&mut b, "manage_window", release("0"));
+    let listed = ok(&mut a, "list_windows", json!({"app": APP}));
+    assert!(listed.contains("[0] \"Report\": you, "), "the lease is shown under the id its window has now: {listed}");
+    // a lets go by the id it sees now, which is not the id it leased: nothing of it is left on either side
+    let t = ok(&mut a, "manage_window", release("0"));
+    assert!(t.contains("released window [0]") || t.contains("nothing to release"), "{t}");
+    assert!(a.leases(Some(APP)).unwrap().is_empty());
+    // and its next action takes the app's lease as for any agent that holds no window
+    ok(&mut a, "append_text", append("0.1", "after"));
+    assert_eq!(value(&mut a, "0.1"), "after");
+    a.release(APP).unwrap();
+
+    // a lease that lapses: the refusal is the last one, and release says there is nothing to let go of
+    a.lease_window(APP, "0", Some(1_000)).unwrap();
+    std::thread::sleep(Duration::from_millis(1_200));
+    let t = err(&mut a, "append_text", append("0.1", "late"));
+    assert!(t.starts_with("error: no_lease:"), "{t}");
+    let t = ok(&mut a, "manage_window", release("0"));
+    assert!(t.starts_with("nothing to release"), "{t}");
+    ok(&mut a, "append_text", append("0.1", "!"));
+    a.release(APP).unwrap();
+    // the same with no release in between: the refusal itself sets the bridge straight
+    a.lease_window(APP, "0", Some(1_000)).unwrap();
+    std::thread::sleep(Duration::from_millis(1_200));
+    assert!(err(&mut a, "append_text", append("0.1", "late")).starts_with("error: no_lease:"));
+    ok(&mut a, "append_text", append("0.1", "?"));
+    assert_eq!(value(&mut a, "0.1"), "after!?");
+}
+
+/// What is the app's and not a window's, done by a capability (an Open panel's file, a browser tab), never widens a window holder to
+/// the whole app: it is refused, and no app lease is left behind.
+#[test]
+fn a_window_holder_is_not_widened_to_the_app_by_a_capability_write() {
+    let rig = Rig::start("widen");
+    let mut a = rig.bridge();
+    ok(&mut a, "manage_window", lease("0"));
+    let own = a.session_id().unwrap().to_string();
+    let pick = deskhand_core::Capability::FilePickerChoose { app: APP.into(), picker_id: "p0".into(), path: Some("/tmp/x".into()), timeout_ms: 100 };
+    assert_eq!(deskhand_core::Api::capability(&mut a, &pick).unwrap_err(), deskhand_core::ErrorCode::NoLease);
+    let held = a.leases(Some(APP)).unwrap();
+    assert!(held.iter().all(|l| !(l.holder == own && l.scope == "app")), "no app lease was taken: {held:?}");
+    assert!(held.iter().any(|l| l.holder == own && l.scope == "window"), "the window lease is kept: {held:?}");
+}
+
+/// A window the platform cannot place in the tree (`xN`: an X11 window no top-level element carries the title of) is not leased.
+#[test]
+fn a_window_with_no_place_in_the_tree_is_refused_with_a_reason() {
+    let rig = Rig::start("xn");
+    rig.hub.lock().unwrap().platform().edit_windows(|ws| ws.push(deskhand_core::FakeWindow::new("Inspector").at(10, 10, 200, 200)));
+    let mut a = rig.bridge();
+    let listed = ok(&mut a, "list_windows", json!({"app": APP}));
+    assert!(listed.contains("[x2] \"Inspector\""), "{listed}");
+    let t = err(&mut a, "manage_window", lease("x2"));
+    assert!(t.starts_with("error: unsupported: this window cannot be leased") && t.contains("lease the app instead"), "{t}");
+    assert!(a.leases(Some(APP)).unwrap().is_empty());
+}
+
+/// Every kind of action is held to the window it lands in, over MCP as in the hub: b holds Report and nothing of Notes, where the keyboard
+/// focus is. A key or typed text goes to the focused window; a point lands in the window under it; a menu and an undo are the app's.
+#[test]
+fn every_kind_of_action_into_a_window_held_by_another_is_refused_over_mcp() {
+    let rig = Rig::start("matrix");
+    let (mut a, mut b) = (rig.bridge(), rig.bridge());
+    ok(&mut a, "manage_window", lease("0"));
+    ok(&mut b, "manage_window", lease("1"));
+    let refused: Vec<(&str, Value)> = vec![
+        ("type_text", json!({"app": APP, "text": "x"})),
+        ("press_key", json!({"app": APP, "key": "return"})),
+        ("click_at", json!({"app": APP, "x": 100, "y": 100})),
+        ("hover", json!({"app": APP, "x": 100, "y": 100})),
+        ("drag", json!({"app": APP, "x": 700, "y": 100, "to_x": 100, "to_y": 100})),
+        ("scroll", json!({"app": APP, "x": 100, "y": 100, "dy": 3})),
+        ("press", json!({"app": APP, "id": "0.0"})),
+        ("perform", json!({"app": APP, "id": "0.1", "verb": "focus"})),
+        ("set_value", json!({"app": APP, "id": "0.1", "text": "x"})),
+        ("menu_action", json!({"app": APP, "path": ["File", "Close"]})),
+        ("undo", json!({"app": APP})),
+        ("run_steps", json!({"app": APP, "steps": [{"tool": "append_text", "id": "0.1", "text": "x"}]})),
+    ];
+    for (name, args) in refused {
+        let t = err(&mut b, name, args);
+        assert!(t.contains("no_lease"), "{name}: {t}");
+    }
+    assert_eq!(value(&mut a, "0.1"), "", "nothing reached a's window");
+    // and the same in b's own window goes through
+    ok(&mut b, "append_text", append("1.1", "mine"));
+    ok(&mut b, "click_at", json!({"app": APP, "x": 700, "y": 100}));
+}
+
+/// A daemon from before window leases (protocol 0.13) ignores `window` and grants the whole app. The bridge must not report a window
+/// lease it does not have, and must not keep the app lease it was handed instead.
+#[test]
+fn a_daemon_from_before_window_leases_is_not_taken_for_one_and_the_app_lease_it_gave_is_let_go() {
+    use std::io::{BufRead, BufReader, Write};
+    let base = std::env::temp_dir().join(format!("dh-wl-old-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let sock = base.join("old.sock");
+    let listener = bind(&sock).unwrap();
+    let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let log = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        let stream = listener.accept().unwrap();
+        let mut out = stream.try_clone().unwrap();
+        for line in BufReader::new(stream).lines() {
+            let Ok(line) = line else { break };
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let (method, params) = (req["method"].as_str().unwrap_or_default().to_string(), req["params"].clone());
+            log.lock().unwrap().push((method.clone(), params));
+            let result = match method.as_str() {
+                "hello" => json!({"protocol_version": "0.13.0"}),
+                "session.open" => json!({"session": "old-1"}),
+                "lease.acquire" => json!({"ttl_ms": 30_000}), // the old answer: the app, whatever `window` said
+                _ => json!({}),
+            };
+            if writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": req["id"], "result": result})).is_err() { break; }
+        }
+    });
+    let mut a = Client::connect_named(&sock, "mcp").unwrap();
+    let t = err(&mut a, "manage_window", lease("0"));
+    assert!(t.starts_with("error: unsupported:") && t.contains("older than protocol 0.14.0") && !t.contains("leased window"), "{t}");
+    let calls = seen.lock().unwrap().clone();
+    let release = calls.iter().find(|(m, _)| m == "lease.release").unwrap_or_else(|| panic!("the app lease was not let go: {calls:?}"));
+    assert_eq!(release.1, json!({"app": APP}), "the whole app's lease, the one the old daemon gave");
+    drop(a);
+    let _ = std::fs::remove_dir_all(&base);
 }

@@ -47,7 +47,10 @@ use std::sync::{Arc, Mutex};
 /// New methods: `lease.list` ({app?}; any connection), and `lease.take_back` ({app, window?, ttl_ms?}) and `lease.give_back`
 /// ({app, window?}), accepted only on a connection that has never opened a session (the person's, as `resume` and `approvals.*`
 /// are). A `no_lease` or `locked` answer to a window's lease says who holds what in `error.data.detail`. A call without `window`
-/// is the old call and means what it always did.
+/// is the old call and means what it always did. Also additive, in the same version: a `no_lease` or `locked` answer to `act`,
+/// `capability` or `lease.acquire` that the person's take-back caused carries `error.data.holder` = `"person"`, set from who the hub
+/// found holding it (never read from the detail's words, which carry session names and window titles). Absent: not the person, or a
+/// daemon from before the field.
 pub const PROTOCOL_VERSION: &str = "0.14.0";
 
 /// Largest accepted request line, in bytes.
@@ -280,6 +283,16 @@ fn app_err_detail(id: Value, code: ErrorCode, detail: Option<String>, approval: 
     err(id, APP_ERROR, code.as_str(), Some(data))
 }
 
+/// `app_err_detail` for a refusal the hub just made: the detail and approval it left, and `data.holder` = `"person"` when the hub marked
+/// this very refusal as the person's take-back (R7.6).
+fn hub_err<P: Platform>(hub: &mut Hub<P>, id: Value, code: ErrorCode) -> Value {
+    let detail = hub.take_detail();
+    let person = hub.take_person_refusal(detail.as_deref());
+    let mut v = app_err_detail(id, code, detail, hub.take_approval_notice());
+    if person { v["error"]["data"]["holder"] = json!(deskhand_core::PERSON); }
+    v
+}
+
 fn params<T: serde::de::DeserializeOwned>(p: Option<Value>) -> Result<T, String> {
     serde_json::from_value(p.unwrap_or(Value::Null)).map_err(|e| e.to_string())
 }
@@ -396,7 +409,7 @@ fn act_probe_outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, sid: &str, id: Value
 fn act_reply<P: Platform>(hub: &mut Hub<P>, id: Value, r: Result<Outcome, ErrorCode>) -> Value {
     match r {
         Ok(o) => ok(id, serde_json::to_value(o).unwrap_or(Value::Null)),
-        Err(c) => { let detail = hub.take_detail(); app_err_detail(id, c, detail, hub.take_approval_notice()) }
+        Err(c) => hub_err(hub, id, c),
     }
 }
 
@@ -440,7 +453,7 @@ fn capability_outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, sid: &str, peer_pid
             h.set_approval_id(None);
             match r {
                 Ok(v) => ok(id, serde_json::to_value(v).unwrap_or(Value::Null)),
-                Err(c) => { let detail = h.take_detail(); app_err_detail(id, c, detail, h.take_approval_notice()) }
+                Err(c) => hub_err(h, id, c),
             }
         },
     ))
@@ -671,7 +684,7 @@ fn session_method<P: Platform>(hub: &mut Hub<P>, sid: &str, id: Value, method: &
         ($r:expr) => {
             match $r {
                 Ok(v) => ok(id, serde_json::to_value(v).unwrap_or(Value::Null)),
-                Err(c) => { let detail = hub.take_detail(); app_err_detail(id, c, detail, hub.take_approval_notice()) }
+                Err(c) => hub_err(hub, id, c),
             }
         };
     }

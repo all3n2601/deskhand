@@ -428,12 +428,12 @@ impl FakePlatform {
     pub fn window_state(&self) -> Vec<crate::WindowInfo> { self.list_windows() }
     /// Change the app's windows from outside, as the person or the app would.
     pub fn edit_windows(&self, change: impl FnOnce(&mut Vec<FakeWindow>)) { change(&mut self.windows.borrow_mut()); }
-    /// The n-th window is listed under the id of the tree's n-th window node; one beyond the tree's windows (a test that took a
-    /// node away, or one that changed the windows behind the tree's back) keeps its position as its id.
+    /// The n-th window is listed under the id of the tree's n-th window node; one beyond the tree's windows (a test that changed the
+    /// windows behind the tree's back) is `xN`, as Linux X11 lists a window it cannot place in the tree: an id no element lies under.
     fn list_windows(&self) -> Vec<crate::WindowInfo> {
         let t = self.tree.borrow();
         let ids: Vec<String> = window_nodes(&t).iter().map(|n| n.id.clone()).collect();
-        self.windows.borrow().iter().enumerate().map(|(i, w)| { let mut info = w.info.clone(); info.id = ids.get(i).cloned().unwrap_or_else(|| i.to_string()); info }).collect()
+        self.windows.borrow().iter().enumerate().map(|(i, w)| { let mut info = w.info.clone(); info.id = ids.get(i).cloned().unwrap_or_else(|| format!("x{i}")); info }).collect()
     }
     fn apply_window_op(&self, i: usize, op: &crate::WindowOp) {
         use crate::WindowOp as Op;

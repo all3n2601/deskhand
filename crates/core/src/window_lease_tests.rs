@@ -420,3 +420,84 @@ fn an_app_with_no_window_lease_is_checked_exactly_as_before() {
     assert_eq!(h.act(&b, APP, &append("0.1")).unwrap_err(), ErrorCode::NoLease);
     assert_eq!(h.lease_holder(APP), Some(a));
 }
+
+/// A refusal is marked the person's (`take_person_refusal`) only when the holder really is the person: a session that names itself with
+/// the person's words, or a window titled with them, is not, even while the person really holds another window of the app.
+#[test]
+fn only_a_real_take_back_is_marked_as_the_persons_whatever_a_name_or_a_title_says() {
+    let (mut h, _, _) = world_with(vec![FakeWindow::new("Notes").at(0, 25, 500, 400), FakeWindow::new(&format!("x {TAKEN_BACK}")).at(600, 25, 500, 400)]);
+    let (a, spoof) = (open(&mut h, "agent-a"), open(&mut h, TAKEN_BACK));
+    lease_w(&mut h, &a, "0").unwrap();
+    lease_w(&mut h, &spoof, "1").unwrap();
+    // the person holds a window of the app: window 0, taken from a
+    h.take_back(APP, Some("0"), None).unwrap();
+    // a acts in the spoofer's window: the detail carries the spoofer's name and the window's title, both spelling the person's words
+    assert_eq!(h.act(&a, APP, &append("1.1")).unwrap_err(), ErrorCode::NoLease);
+    let d = h.take_detail();
+    assert!(d.as_deref().unwrap_or_default().contains(TAKEN_BACK), "{d:?}");
+    assert!(!h.take_person_refusal(d.as_deref()), "a session's name is not the person");
+    assert_eq!(lease_w(&mut h, &a, "1").unwrap_err(), ErrorCode::Locked);
+    let d = h.take_detail();
+    assert!(!h.take_person_refusal(d.as_deref()));
+    // the person's own hold is marked, for an action and for a lease
+    assert_eq!(h.act(&a, APP, &append("0.1")).unwrap_err(), ErrorCode::NoLease);
+    let d = h.take_detail();
+    assert!(h.take_person_refusal(d.as_deref()), "{d:?}");
+    assert!(!h.take_person_refusal(d.as_deref()), "once");
+    assert_eq!(lease_w(&mut h, &a, "0").unwrap_err(), ErrorCode::Locked);
+    let d = h.take_detail();
+    assert!(h.take_person_refusal(d.as_deref()), "{d:?}");
+    // a mark left from an earlier refusal does not stick to a later, different one (here a refusal that is not about a holder at all)
+    assert_eq!(h.act(&a, APP, &append("0.1")).unwrap_err(), ErrorCode::NoLease);
+    let _ = h.take_detail();
+    assert_eq!(lease_w(&mut h, &a, "7").unwrap_err(), ErrorCode::NotFound);
+    let d = h.take_detail();
+    assert!(d.is_some() && !h.take_person_refusal(d.as_deref()), "{d:?}");
+    // the whole app taken back: the app lease request is marked too
+    h.give_back(APP, Some("0")).unwrap();
+    h.take_back(APP, None, None).unwrap();
+    assert_eq!(h.lease(&a, APP, None).unwrap_err(), ErrorCode::Locked);
+    let d = h.take_detail();
+    assert!(h.take_person_refusal(d.as_deref()), "{d:?}");
+}
+
+/// A window the platform cannot place in the tree (`xN`: no element id lies under it) is not leased: the lease would cover nothing an
+/// agent can act on and still keep everyone else off the app.
+#[test]
+fn a_window_with_no_place_in_the_tree_cannot_be_leased() {
+    let (mut h, _, _) = world();
+    let a = open(&mut h, "agent-a");
+    h.platform().edit_windows(|ws| ws.push(FakeWindow::new("Inspector").at(10, 10, 200, 200)));
+    let listed = list_windows(&mut h, &a);
+    assert_eq!(listed[2].id, "x2", "{listed:?}");
+    assert_eq!(lease_w(&mut h, &a, "x2").unwrap_err(), ErrorCode::Unsupported);
+    assert!(detail(&mut h).contains("lease the app instead"));
+    assert!(h.leases_list(Some(APP)).is_empty(), "nothing was granted");
+    // the windows the tree has are leased as before
+    lease_w(&mut h, &a, "1").unwrap();
+}
+
+/// Listing the leases is bookkeeping: it makes no platform call, so a hung app cannot hold the hub (and every other session) while
+/// someone asks who holds what. The platform here trips (panics) on any read of the windows once armed: a hang it stands for would
+/// be one that never returns under the hub lock.
+#[test]
+fn listing_the_leases_reads_nothing_from_the_platform_so_a_hung_app_cannot_stall_it() {
+    struct Tripwire { inner: FakePlatform, armed: std::cell::Cell<bool> }
+    impl Platform for Tripwire {
+        fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.inner.tree(app) }
+        fn act(&self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> { self.inner.act(app, a) }
+        fn apps(&self) -> Result<Vec<String>, ErrorCode> { self.inner.apps() }
+        fn capability(&self, r: &Capability) -> Result<CapResult, ErrorCode> {
+            assert!(!(self.armed.get() && matches!(r, Capability::Windows { .. })), "the windows were read: a hung app would hold the hub here");
+            self.inner.capability(r)
+        }
+    }
+    let p = Tripwire { inner: FakePlatform::with_tree(APP, tree()).with_windows(windows()), armed: std::cell::Cell::new(false) };
+    let mut h = Hub::new(Engine::new(p, Policy::deny(vec![])), Box::new(ManualClock::new(1_000_000)), Box::new(MemoryLog::new()));
+    let (a, b) = (h.open_session("agent-a", Policy::deny(vec![])).unwrap(), h.open_session("agent-b", Policy::deny(vec![])).unwrap());
+    h.lease_scoped(&a, APP, Some("0"), None).unwrap();
+    h.lease_scoped(&b, APP, Some("1"), None).unwrap();
+    h.platform().armed.set(true);
+    assert_eq!(h.leases_list(Some(APP)).len(), 2);
+    assert_eq!(h.leases_list(None).len(), 2);
+}
