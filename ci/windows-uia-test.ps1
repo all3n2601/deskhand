@@ -140,19 +140,41 @@ try {
     Write-Host "=== via daemon: $out"
     Check "append through the daemon is verified" ($out -match "verified")
 
+    # The daemon's threads: each with the module its start routine lives in, so an extra thread is named, not just counted.
+    function Show-Threads([string]$label, [int]$procId) {
+        $p = Get-Process -Id $procId
+        $mods = @($p.Modules | ForEach-Object { [pscustomobject]@{ Name = $_.ModuleName; Base = [int64]$_.BaseAddress; Size = [int64]$_.ModuleMemorySize } })
+        Write-Host "=== threads ($label): $($p.Threads.Count)"
+        foreach ($t in ($p.Threads | Sort-Object Id)) {
+            $a = [int64]$t.StartAddress
+            $m = $mods | Where-Object { $a -ge $_.Base -and $a -lt ($_.Base + $_.Size) } | Select-Object -First 1
+            $where = if ($m) { "{0}+0x{1:x}" -f $m.Name, ($a - $m.Base) } else { "0x{0:x}" -f $a }
+            $wait = if ($t.ThreadState -eq "Wait") { [string]$t.WaitReason } else { "" }
+            Write-Host ("    {0,6}  {1,-8} {2,-14} {3}" -f $t.Id, $t.ThreadState, $wait, $where)
+        }
+    }
+    function Watch-Cycles([int]$n) {
+        foreach ($i in 1..$n) { & $dh watch $app --socket $sock --for 1 | Out-Null }
+        # Connection threads end a moment after the client goes: wait for the count to stop moving (up to 10 s)
+        $last = -1; $count = 0
+        foreach ($try in 1..10) {
+            Start-Sleep -Seconds 1
+            $count = (Get-Process -Id $daemon.Id).Threads.Count
+            if ($count -eq $last) { break }
+            $last = $count
+        }
+        return $count
+    }
+
     & $dh watch $app --socket $sock --for 1 | Out-Null
     Start-Sleep -Seconds 2
     $t0 = (Get-Process -Id $daemon.Id).Threads.Count
-    foreach ($i in 1..6) { & $dh watch $app --socket $sock --for 1 | Out-Null }
-    # Connection threads end a moment after the client goes: wait for the count to settle (up to 10 s)
-    # instead of sampling once. A leak (one thread per watch) never settles back, so it still fails.
-    $t1 = 0
-    foreach ($try in 1..10) {
-        Start-Sleep -Seconds 1
-        $t1 = (Get-Process -Id $daemon.Id).Threads.Count
-        if ($t1 -le ($t0 + 1)) { break }
-    }
-    Write-Host "=== daemon threads: $t0 after one watch, $t1 after six more"
+    Show-Threads "after one watch" $daemon.Id
+    $t1 = Watch-Cycles 6
+    Show-Threads "after six more" $daemon.Id
+    $t2 = Watch-Cycles 6
+    Show-Threads "after six more again" $daemon.Id
+    Write-Host "=== daemon threads: $t0 after one watch, $t1 after six more, $t2 after six more again"
     Check "stopped watches do not leak threads" ($t1 -le ($t0 + 1))
     Stop-Process -Id $daemon.Id -Force -ErrorAction SilentlyContinue
     $log = if (Test-Path $audit) { Get-Content $audit -Raw } else { "" }
