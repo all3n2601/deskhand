@@ -1,4 +1,9 @@
 //! UI Automation transport. Compiled on every OS; the COM calls exist only on Windows.
+/// Environment switch that disables UI Automation `CacheRequest` so benchmarks can compare cached vs uncached reads.
+pub fn cache_disabled() -> bool {
+    matches!(std::env::var("DESKHAND_NO_CACHE").as_deref(), Ok("1") | Ok("true") | Ok("TRUE"))
+}
+
 #[cfg(windows)]
 mod live {
     use crate::input::{human_idle_ms, KeyCode, KeyEvent};
@@ -302,11 +307,14 @@ mod live {
 
         // NOT verified outside CI: reads only cached properties and `GetCachedChildren` populated
         // by `BuildUpdatedCache`.
-        fn read_cached_node(&self, el: &IUIAutomationElement, depth: usize, budget: &mut usize) -> Result<Option<CachedTree>, ErrorCode> {
-            // a hostile or huge app must not make us hold an unbounded tree: stop reading and interning at the same limit the model applies
-            if *budget == 0 { return Ok(None); }
-            *budget -= 1;
-            let Some(key) = self.intern_cached(el) else { return Ok(None) };
+        fn read_cached_node(&self, el: &IUIAutomationElement, depth: usize, seen: &mut usize) -> Result<Option<CachedTree>, ErrorCode> {
+            // Cap total cached elements so a hostile app cannot make us hold an unbounded tree, while
+            // letting long lists (e.g. 5,000 rows where only the last 20 are on screen) reach the
+            // visible-rows filter without earlier off-screen rows exhausting `MAX_NODES`.
+            if *seen >= crate::model::MAX_CACHE_ITEMS {
+                return Err(ErrorCode::Unavailable);
+            }
+            *seen += 1;
             let is_offscreen = match unsafe { el.CachedIsOffscreen() } {
                 Ok(v) => Some(v.as_bool()),
                 Err(_) => None,
@@ -316,8 +324,15 @@ mod live {
             let is_multiline = hwnd_is_multiline(control_type, unsafe { el.CachedNativeWindowHandle() }.unwrap_or_default());
             let name = unsafe { el.CachedName() }.ok().map(|b| String::from_utf16_lossy(&b)).unwrap_or_default();
             let is_password = unsafe { el.CachedIsPassword() }.ok().is_some_and(|v| v.as_bool());
+            let key = if is_offscreen == Some(true) {
+                // Off-screen items are never acted on, so don't bloat the element cache (or fall back to live GetRuntimeId).
+                cached_runtime_key(el).unwrap_or_default()
+            } else {
+                let Some(key) = self.intern_cached(el) else { return Ok(None) };
+                key
+            };
             // SECURITY: never read ValuePattern or CachedValue for a password field.
-            let (can_value, value) = if is_password {
+            let (can_value, value) = if is_password || is_offscreen == Some(true) {
                 (false, None)
             } else if let Ok(p) = unsafe { el.GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) } {
                 let val = unsafe { p.CachedValue() }.ok().map(|b| String::from_utf16_lossy(&b));
@@ -332,16 +347,13 @@ mod live {
                 let n = unsafe { kids.Length() }.map_err(unavailable)?.max(0) as usize;
                 child_count = n;
                 if depth < MAX_DEPTH {
-                    let mut cut = false;
                     for i in 0..n as i32 {
-                        if *budget == 0 { cut = true; break; }
                         let child = unsafe { kids.GetElement(i) }.map_err(unavailable)?;
-                        if let Some(node) = self.read_cached_node(&child, depth + 1, budget)? {
+                        if let Some(node) = self.read_cached_node(&child, depth + 1, seen)? {
                             children.push(node);
                         }
                     }
-                    // a cut keeps the real count so the model can say how much was left out
-                    if !cut { child_count = children.len(); }
+                    child_count = children.len();
                 }
             }
             Ok(Some(CachedTree {
@@ -406,9 +418,14 @@ mod live {
             Ok(out)
         }
 
+        fn use_cache(&self) -> bool { !super::cache_disabled() }
+
         // NOT verified outside CI: UI Automation `CacheRequest` (`FindAllBuildCache` +
         // `BuildUpdatedCache`) is exercised only by the `windows-uia` job.
         fn cached_windows(&self, app: &str) -> Result<Vec<CachedTree>, ErrorCode> {
+            if super::cache_disabled() {
+                return Err(ErrorCode::Unsupported);
+            }
             self.trim_cache();
             let windows = self.find_windows_cached(app)?;
             if windows.is_empty() {
@@ -416,10 +433,10 @@ mod live {
             }
             let req = self.subtree_cache_request()?;
             let mut out = Vec::with_capacity(windows.len());
-            let mut budget = crate::model::MAX_NODES;
+            let mut seen = 0usize;
             for w in windows {
                 let cached = unsafe { w.BuildUpdatedCache(&req) }.map_err(unavailable)?;
-                if let Some(tree) = self.read_cached_node(&cached, 1, &mut budget)? {
+                if let Some(tree) = self.read_cached_node(&cached, 1, &mut seen)? {
                     out.push(tree);
                 }
             }
@@ -1167,6 +1184,7 @@ mod live {
         fn ocr_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> {
             Some(Box::new(deskhand_core::ocr::shot::ShotOcr::new(Arc::new(WindowCapture(self.clone())), Arc::new(WindowsOcr))))
         }
+        fn use_cache(&self) -> bool { !super::cache_disabled() }
         fn windows(&self, app: &str) -> Result<Vec<El>, ErrorCode> { self.bus()?.windows(app) }
         fn cached_windows(&self, app: &str) -> Result<Vec<CachedTree>, ErrorCode> { self.bus()?.cached_windows(app) }
         fn app_names(&self) -> Result<Vec<String>, ErrorCode> { self.bus()?.app_names() }

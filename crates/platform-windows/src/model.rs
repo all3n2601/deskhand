@@ -13,6 +13,11 @@ use std::time::{Duration, Instant};
 pub type El = String;
 
 pub(crate) const MAX_NODES: usize = 2000;
+/// Lists and tables longer than this apply the visible-rows + header rule (same threshold as macOS, R2.11).
+const VISIBLE_ROW_THRESHOLD: usize = 20;
+/// Most elements a bulk `CacheRequest` snapshot may walk before falling back to the per-node path (matches Linux).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const MAX_CACHE_ITEMS: usize = 20_000;
 pub(crate) const MAX_DEPTH: usize = 12;
 /// Two identical events closer together than this are one change seen by two listeners.
 const DUPLICATE_WINDOW: Duration = Duration::from_millis(150);
@@ -52,6 +57,8 @@ pub struct CachedTree {
 pub trait Uia: Send + Sync {
     /// Top-level windows whose process image name (without `.exe`) is exactly `app`.
     fn windows(&self, app: &str) -> Result<Vec<El>, ErrorCode>;
+    /// Whether bulk `CacheRequest` reads should be attempted (false when `DESKHAND_NO_CACHE=1`).
+    fn use_cache(&self) -> bool { true }
     /// Bulk-read all top-level windows of `app` and their subtrees with a `CacheRequest`.
     /// `Unsupported` when caching is unavailable or fails, so the caller falls back to per-node reads.
     fn cached_windows(&self, _app: &str) -> Result<Vec<CachedTree>, ErrorCode> {
@@ -260,7 +267,7 @@ impl<B: Uia> UiaPlatform<B> {
     /// (itself `None` until a window sets it). Skipped elements cost no node budget and their parent counts
     /// them in `collapsed`. When reading via `NodeSource::Cached`, all properties and children come
     /// from the `CacheRequest` snapshot with no further COM calls.
-    fn build_node(&self, src: NodeSource<'_>, id: String, depth: usize, budget: &mut usize, clip: Option<Option<Bounds>>) -> Read {
+    fn build_node(&self, src: NodeSource<'_>, id: String, depth: usize, budget: &mut usize, clip: Option<Option<Bounds>>, keep_header: bool) -> Read {
         let offscreen = match src {
             NodeSource::Cached(c) => c.is_offscreen,
             NodeSource::Live(el) => {
@@ -268,10 +275,34 @@ impl<B: Uia> UiaPlatform<B> {
                 self.uia.is_offscreen(el)
             }
         };
+        let mut control = match src {
+            NodeSource::Cached(c) => Some(c.control_type),
+            NodeSource::Live(_) => None,
+        };
+        let mut forced = false;
+        let mut child_clip_override = false;
         // Off-screen elements are out of the agent's view. A toolkit that reports nothing
         // (`None`) is kept: we cannot tell, same as the Linux backend.
         if !visible(offscreen) {
-            return Read::NotShowing;
+            let ct = match control {
+                Some(ct) => ct,
+                None if keep_header => match src {
+                    NodeSource::Live(el) => {
+                        self.calls.inc();
+                        let c = self.uia.control_type(el);
+                        control = Some(c);
+                        c
+                    }
+                    NodeSource::Cached(c) => c.control_type,
+                },
+                None => 0,
+            };
+            if keep_header && is_header(ct) {
+                forced = true;
+                child_clip_override = true;
+            } else {
+                return Read::NotShowing { row: is_row(ct) };
+            }
         }
         let bounds = match src {
             NodeSource::Cached(c) => c.bounds.filter(Bounds::has_area),
@@ -280,22 +311,40 @@ impl<B: Uia> UiaPlatform<B> {
                 self.uia.bounds(el)
             }
         };
-        // the windows themselves are never skipped; below them, what is outside the visible area is
-        if depth > 1 && clip.is_some_and(|c| off_screen(bounds, c)) {
-            return Read::ScrolledOut;
-        }
-        *budget = budget.saturating_sub(1);
         let (control, multiline) = match src {
             NodeSource::Cached(c) => (c.control_type, c.is_multiline),
             NodeSource::Live(el) => {
-                self.calls.inc();
-                let ct = self.uia.control_type(el);
+                let ct = match control {
+                    Some(ct) => ct,
+                    None => {
+                        self.calls.inc();
+                        self.uia.control_type(el)
+                    }
+                };
+                if depth > 1 && clip.is_some_and(|c| off_screen(bounds, c)) {
+                    if keep_header && is_header(ct) {
+                        forced = true;
+                        child_clip_override = true;
+                    } else {
+                        return Read::ScrolledOut;
+                    }
+                }
                 self.calls.inc();
                 (ct, self.uia.is_multiline(el))
             }
         };
+        // the windows themselves are never skipped; below them, what is outside the visible area is
+        if matches!(src, NodeSource::Cached(_)) && depth > 1 && clip.is_some_and(|c| off_screen(bounds, c)) {
+            if keep_header && is_header(control) {
+                forced = true;
+                child_clip_override = true;
+            } else {
+                return Read::ScrolledOut;
+            }
+        }
+        *budget = budget.saturating_sub(1);
         let role = ax_role(control, multiline);
-        let child_clip = clip.map(|c| clip_for_children(depth, role, bounds, c));
+        let child_clip = if child_clip_override { None } else { clip.map(|c| clip_for_children(depth, role, bounds, c)) };
         let mut node = Node::new(id.clone(), role);
         node.bounds = bounds;
         node.title = match src {
@@ -314,15 +363,48 @@ impl<B: Uia> UiaPlatform<B> {
                 node.collapsed = c.child_count;
             }
             NodeSource::Cached(c) => {
-                for (i, child) in c.children.iter().enumerate() {
-                    if *budget == 0 {
-                        node.collapsed += c.children.len() - i;
-                        break;
+                let is_long_rows = clip.is_some() && is_rows_container(c.control_type) && c.children.len() > VISIBLE_ROW_THRESHOLD;
+                let only = if is_long_rows {
+                    cached_visible_row_indexes(&c.children, child_clip.flatten())
+                } else {
+                    None
+                };
+                match only {
+                    Some((keep, hidden)) => {
+                        node.collapsed += hidden;
+                        if hidden > 0 {
+                            node.note = Some(deskhand_core::VISIBLE_ROWS_NOTE.into());
+                        }
+                        for (n, i) in keep.iter().copied().enumerate() {
+                            if *budget == 0 {
+                                node.collapsed += keep.len() - n;
+                                break;
+                            }
+                            let child = &c.children[i];
+                            let is_hdr = is_header(child.control_type);
+                            match self.build_node(NodeSource::Cached(child), child_id(&id, i), depth + 1, budget, if is_hdr { None } else { child_clip }, is_hdr) {
+                                Read::Node { node: cn, .. } => node.children.push(cn),
+                                Read::ScrolledOut | Read::NotShowing { .. } => node.collapsed += 1,
+                            }
+                        }
                     }
-                    match self.build_node(NodeSource::Cached(child), child_id(&id, i), depth + 1, budget, child_clip) {
-                        Read::Node(n) => node.children.push(n),
-                        Read::ScrolledOut => node.collapsed += 1,
-                        Read::NotShowing => {}
+                    None => {
+                        let before_collapsed = node.collapsed;
+                        for (i, child) in c.children.iter().enumerate() {
+                            if *budget == 0 {
+                                node.collapsed += c.children.len() - i;
+                                break;
+                            }
+                            match self.build_node(NodeSource::Cached(child), child_id(&id, i), depth + 1, budget, child_clip, false) {
+                                Read::Node { node: n, .. } => node.children.push(n),
+                                Read::ScrolledOut => node.collapsed += 1,
+                                Read::NotShowing { row } if clip.is_some() && (row || is_rows_container(c.control_type)) => node.collapsed += 1,
+                                Read::NotShowing { .. } => {}
+                            }
+                        }
+                        if is_long_rows && node.collapsed > before_collapsed {
+                            node.note = Some(deskhand_core::VISIBLE_ROWS_NOTE.into());
+                        }
                     }
                 }
             }
@@ -332,42 +414,65 @@ impl<B: Uia> UiaPlatform<B> {
                 if depth >= MAX_DEPTH {
                     node.collapsed = kids.len(); // at least this many: what is below was not read
                 } else {
+                    let is_long_rows = clip.is_some() && is_rows_container(control) && kids.len() > VISIBLE_ROW_THRESHOLD;
+                    let before_collapsed = node.collapsed;
+                    let mut kept_non_header = 0usize;
+                    let mut forced_positions: Vec<usize> = Vec::new();
                     for (i, c) in kids.iter().enumerate() {
                         if *budget == 0 {
                             node.collapsed += kids.len() - i; // siblings cut by the node budget
                             break;
                         }
-                        match self.build_node(NodeSource::Live(c), child_id(&id, i), depth + 1, budget, child_clip) {
-                            Read::Node(n) => node.children.push(n),
+                        match self.build_node(NodeSource::Live(c), child_id(&id, i), depth + 1, budget, child_clip, is_long_rows) {
+                            Read::Node { node: n, forced: child_forced } => {
+                                if child_forced {
+                                    forced_positions.push(node.children.len());
+                                } else if is_long_rows {
+                                    kept_non_header += 1;
+                                }
+                                node.children.push(n);
+                            }
                             Read::ScrolledOut => node.collapsed += 1,
-                            Read::NotShowing => {} // left out silently, as before
+                            Read::NotShowing { row } if clip.is_some() && (row || is_rows_container(control)) => node.collapsed += 1,
+                            Read::NotShowing { .. } => {} // left out silently, as before
                         }
+                    }
+                    if is_long_rows && kept_non_header == 0 && !forced_positions.is_empty() {
+                        for idx in forced_positions.into_iter().rev() {
+                            node.children.remove(idx);
+                            node.collapsed += 1;
+                        }
+                    }
+                    if is_long_rows && node.collapsed > before_collapsed {
+                        node.note = Some(deskhand_core::VISIBLE_ROWS_NOTE.into());
                     }
                 }
             }
         }
-        Read::Node(node)
+        Read::Node { node, forced }
     }
 
     fn read(&self, app: &str, prune: bool) -> Result<Node, ErrorCode> {
         let mut budget = MAX_NODES;
         let mut node = Node::new("", "AXApplication");
         node.title = app.to_string();
-        self.calls.inc(); // FindAllBuildCache
-        if let Ok(windows) = self.uia.cached_windows(app) {
-            self.calls.add(windows.len() as u64); // BuildUpdatedCache per window
-            if windows.is_empty() {
-                return Err(ErrorCode::NotFound);
-            }
-            for (i, w) in windows.iter().enumerate() {
-                if budget == 0 {
-                    break;
+        if self.uia.use_cache() {
+            self.calls.inc(); // FindAllBuildCache
+            if let Ok(windows) = self.uia.cached_windows(app) {
+                self.calls.add(windows.len() as u64); // BuildUpdatedCache per window
+                if windows.is_empty() {
+                    return Err(ErrorCode::NotFound);
                 }
-                if let Read::Node(n) = self.build_node(NodeSource::Cached(w), child_id("", i), 1, &mut budget, prune.then_some(None)) {
-                    node.children.push(n);
+                for (i, w) in windows.iter().enumerate() {
+                    if budget == 0 {
+                        break;
+                    }
+                    if let Read::Node { node: n, .. } = self.build_node(NodeSource::Cached(w), child_id("", i), 1, &mut budget, prune.then_some(None), false) {
+                        node.children.push(n);
+                    }
                 }
+                return Ok(node);
             }
-            return Ok(node);
         }
         self.calls.inc();
         let windows = self.uia.windows(app)?;
@@ -378,7 +483,7 @@ impl<B: Uia> UiaPlatform<B> {
             if budget == 0 {
                 break;
             }
-            if let Read::Node(n) = self.build_node(NodeSource::Live(w), child_id("", i), 1, &mut budget, prune.then_some(None)) {
+            if let Read::Node { node: n, .. } = self.build_node(NodeSource::Live(w), child_id("", i), 1, &mut budget, prune.then_some(None), false) {
                 node.children.push(n);
             }
         }
@@ -394,11 +499,54 @@ enum NodeSource<'a> {
 
 /// What reading one element came to.
 enum Read {
-    Node(Node),
-    /// Off-screen by UI Automation's own flag: out of the agent's view, not counted.
-    NotShowing,
+    Node { node: Node, forced: bool },
+    /// Off-screen by UI Automation's own flag: out of the agent's view, not counted (except rows in a compact view).
+    NotShowing { row: bool },
     /// On screen, but outside the window or scrolled out of its scroll area, in the compact view: counted.
     ScrolledOut,
+}
+
+fn is_rows_container(control: u32) -> bool {
+    matches!(control, crate::roles::LIST | crate::roles::TREE | crate::roles::TABLE | crate::roles::DATA_GRID)
+}
+
+fn is_row(control: u32) -> bool {
+    matches!(control, crate::roles::LIST_ITEM | crate::roles::TREE_ITEM | crate::roles::DATA_ITEM)
+}
+
+fn is_header(control: u32) -> bool {
+    matches!(control, crate::roles::HEADER | crate::roles::HEADER_ITEM)
+}
+
+/// Same rule as macOS `visible_children` (R2.11): keep only the visible rows and header(s), by their real
+/// child index, and report how many were left out.
+fn visible_children(total: usize, visible: &[usize], headers: &[usize]) -> Option<(Vec<usize>, usize)> {
+    if visible.is_empty() || visible.len() >= total {
+        return None;
+    }
+    let mut keep: Vec<usize> = visible
+        .iter()
+        .copied()
+        .chain(headers.iter().copied())
+        .filter(|&i| i < total)
+        .collect();
+    keep.sort_unstable();
+    keep.dedup();
+    let hidden = total - keep.len();
+    (hidden > 0).then_some((keep, hidden))
+}
+
+fn cached_visible_row_indexes(kids: &[CachedTree], clip: Option<Bounds>) -> Option<(Vec<usize>, usize)> {
+    let mut visible_rows = Vec::new();
+    let mut headers = Vec::new();
+    for (i, ch) in kids.iter().enumerate() {
+        if is_header(ch.control_type) {
+            headers.push(i);
+        } else if visible(ch.is_offscreen) && !off_screen(ch.bounds.filter(Bounds::has_area), clip) {
+            visible_rows.push(i);
+        }
+    }
+    visible_children(kids.len(), &visible_rows, &headers)
 }
 
 fn visible(offscreen: Option<bool>) -> bool {
@@ -2117,5 +2265,160 @@ mod tests {
         assert_eq!(p.focus.get().unwrap().open_windows(), [(1, true), (2, false)], "window 1 ended, window 2 is still open");
         p.focus_end_for(2);
         assert_eq!(p.focus.get().unwrap().open_windows(), [(1, true), (2, true)]);
+    }
+
+    // ---- R2.11 & R5.3: visible-rows + header folding and sub-linear call counts for 300/1,000/5,000-row lists
+
+    fn long_list_mock(total: usize, visible_start: usize, visible_count: usize, header_at_end: bool) -> Mock {
+        let pane = Bounds::new(0, 100, 400, 200);
+        let mut kids = Vec::with_capacity(total + 1);
+        let mut items = vec![
+            at(item("Win", WINDOW, &[1]), 0, 0, 800, 600),
+            at(item("Pane", crate::roles::PANE, &[2]), pane.x, pane.y, pane.w, pane.h),
+            at(item("Items", crate::roles::LIST, &[]), 0, 100, 400, (total as i32) * 20),
+        ];
+        let header_idx = 3;
+        items.push(Item {
+            offscreen: Some(true), // scrolled out, yet kept because it is the header
+            ..at(item("Header", crate::roles::HEADER, &[]), 0, -40, 400, 20)
+        });
+        if !header_at_end {
+            kids.push(header_idx);
+        }
+        for i in 0..total {
+            let in_view = i >= visible_start && i < visible_start + visible_count;
+            let y = if in_view {
+                100 + ((i - visible_start) as i32) * 20
+            } else if i < visible_start {
+                -1000
+            } else {
+                2000
+            };
+            let idx = items.len();
+            items.push(Item {
+                offscreen: Some(!in_view),
+                ..at(item(&format!("Row {i}"), crate::roles::LIST_ITEM, &[]), 0, y, 400, 20)
+            });
+            kids.push(idx);
+        }
+        if header_at_end {
+            kids.push(header_idx);
+        }
+        items[2].children = kids;
+        Mock::new(items, vec![("BigList".into(), vec![0])])
+    }
+
+    #[test]
+    fn visible_children_rule_matches_macos_semantics() {
+        assert_eq!(visible_children(500, &[], &[0]), None);
+        assert_eq!(visible_children(30, &(0..30).collect::<Vec<_>>(), &[]), None);
+        let vis: Vec<usize> = (100..140).collect();
+        let (keep, hidden) = visible_children(5_003, &vis, &[5_002]).unwrap();
+        assert_eq!((keep.len(), keep.first(), keep.last(), hidden), (41, Some(&100), Some(&5_002), 5_003 - 41));
+        assert_eq!(visible_children(50, &[3, 4, 4, 99], &[3, 60]), Some((vec![3, 4], 48)));
+        assert_eq!(visible_children(25, &(1..25).collect::<Vec<_>>(), &[0]), None);
+    }
+
+    #[test]
+    fn visible_rows_and_header_are_kept_with_real_ids_and_hidden_count_on_windows() {
+        for header_at_end in [false, true] {
+            let cached_p = UiaPlatform::new(long_list_mock(300, 100, 10, header_at_end));
+            let mut no_cache = long_list_mock(300, 100, 10, header_at_end);
+            no_cache.fail_cache = true;
+            let uncached_p = UiaPlatform::new(no_cache);
+
+            let compact = cached_p.tree_view("BigList", false).unwrap();
+            let fallback = uncached_p.tree_view("BigList", false).unwrap();
+            assert_eq!(compact, fallback, "cached and uncached folded trees must match (header_at_end={header_at_end})");
+
+            let list = compact.find("AXList", Some("Items")).unwrap();
+            assert_eq!(list.children.len(), 11, "10 visible rows + header");
+            assert_eq!(list.collapsed, 290, "300 rows + 1 header - 11 kept");
+            assert_eq!(list.note.as_deref(), Some(deskhand_core::VISIBLE_ROWS_NOTE));
+
+            let row_offset = if header_at_end { 0 } else { 1 };
+            let header_pos = if header_at_end { 300 } else { 0 };
+            assert_eq!(list.find("AXHeading", Some("Header")).unwrap().id, format!("0.0.0.{header_pos}"));
+            assert_eq!(list.find("AXGroup", Some("Row 100")).unwrap().id, format!("0.0.0.{}", 100 + row_offset));
+            assert_eq!(list.find("AXGroup", Some("Row 109")).unwrap().id, format!("0.0.0.{}", 109 + row_offset));
+            assert!(list.find("AXGroup", Some("Row 0")).is_none());
+            assert!(list.find("AXGroup", Some("Row 299")).is_none());
+        }
+
+        // Scrolled to the end of a 5,000-row list
+        let end_p = UiaPlatform::new(long_list_mock(5_000, 4_990, 10, false));
+        let end_tree = end_p.tree_view("BigList", false).unwrap();
+        let list = end_tree.find("AXList", Some("Items")).unwrap();
+        assert_eq!(list.children.len(), 11);
+        assert_eq!(list.collapsed, 4_990);
+        assert_eq!(list.note.as_deref(), Some(deskhand_core::VISIBLE_ROWS_NOTE));
+        assert_eq!(list.find("AXHeading", Some("Header")).unwrap().id, "0.0.0.0");
+        assert_eq!(list.find("AXGroup", Some("Row 4999")).unwrap().id, "0.0.0.5000");
+
+        // Short list (<= 20 rows) does not attach VISIBLE_ROWS_NOTE even if scrolled out
+        let short_p = UiaPlatform::new(long_list_mock(15, 0, 15, false));
+        let short_list = short_p.tree_view("BigList", false).unwrap();
+        assert_eq!(short_list.find("AXList", Some("Items")).unwrap().collapsed, 6, "5 rows + header outside the 200px pane");
+        assert!(short_list.find("AXList", Some("Items")).unwrap().note.is_none());
+
+        // When no non-header row is visible, a lone header is not kept (matches macOS visible_children)
+        let none_vis = UiaPlatform::new(long_list_mock(50, 100, 0, false));
+        let mut none_uncached_m = long_list_mock(50, 100, 0, false);
+        none_uncached_m.fail_cache = true;
+        let none_uncached = UiaPlatform::new(none_uncached_m);
+        assert_eq!(none_vis.tree_view("BigList", false).unwrap(), none_uncached.tree_view("BigList", false).unwrap());
+    }
+
+    #[test]
+    fn platform_calls_scale_sublinearly_for_300_1000_5000_row_lists() {
+        let mut cached_counts = Vec::new();
+        let mut uncached_counts = Vec::new();
+        for n in [300, 1_000, 5_000] {
+            let p = UiaPlatform::new(long_list_mock(n, 0, 10, false));
+            let t = p.tree_view("BigList", false).unwrap();
+            let calls = p.platform_calls().unwrap();
+            assert_eq!(calls, p.uia.calls() as u64, "platform_calls tracks mock COM calls at n={n}");
+            assert_eq!(t.find("AXList", Some("Items")).unwrap().children.len(), 11);
+            assert_eq!(t.find("AXList", Some("Items")).unwrap().collapsed, n - 10);
+            cached_counts.push(calls);
+
+            let mut um = long_list_mock(n, 0, 10, false);
+            um.fail_cache = true;
+            let up = UiaPlatform::new(um);
+            let _ = up.tree_view("BigList", false).unwrap();
+            uncached_counts.push(up.platform_calls().unwrap());
+        }
+        assert!(cached_counts[2] <= 5, "cached calls at 5,000 rows stayed constant: {cached_counts:?}");
+        assert_eq!(cached_counts[0], cached_counts[1], "300 vs 1,000 rows must be flat: {cached_counts:?}");
+        assert_eq!(cached_counts[1], cached_counts[2], "1,000 vs 5,000 rows must be flat: {cached_counts:?}");
+        assert!(uncached_counts[2] > uncached_counts[1] * 3, "uncached calls scale linearly: {uncached_counts:?}");
+        assert!(cached_counts[2] * 100 < uncached_counts[2], "cache cuts 5,000-row calls by >100x: {cached_counts:?} vs {uncached_counts:?}");
+    }
+
+    #[test]
+    fn use_cache_false_bypasses_cached_windows() {
+        struct NoCache(Mock);
+        impl Uia for NoCache {
+            fn use_cache(&self) -> bool { false }
+            fn windows(&self, app: &str) -> Result<Vec<El>, ErrorCode> { self.0.windows(app) }
+            fn cached_windows(&self, _: &str) -> Result<Vec<CachedTree>, ErrorCode> { panic!("cached_windows must not be called when use_cache() is false") }
+            fn app_names(&self) -> Result<Vec<String>, ErrorCode> { self.0.app_names() }
+            fn name(&self, el: &El) -> Option<String> { self.0.name(el) }
+            fn control_type(&self, el: &El) -> u32 { self.0.control_type(el) }
+            fn is_offscreen(&self, el: &El) -> Option<bool> { self.0.is_offscreen(el) }
+            fn bounds(&self, el: &El) -> Option<Bounds> { self.0.bounds(el) }
+            fn is_password(&self, el: &El) -> bool { self.0.is_password(el) }
+            fn is_multiline(&self, el: &El) -> bool { self.0.is_multiline(el) }
+            fn children(&self, el: &El) -> Result<Vec<El>, ErrorCode> { self.0.children(el) }
+            fn value(&self, el: &El) -> Option<String> { self.0.value(el) }
+            fn can_value(&self, el: &El) -> bool { self.0.can_value(el) }
+            fn set_value(&self, el: &El, text: &str) -> Result<(), ErrorCode> { self.0.set_value(el, text) }
+            fn can_invoke(&self, el: &El) -> bool { self.0.can_invoke(el) }
+            fn invoke(&self, el: &El) -> Result<(), ErrorCode> { self.0.invoke(el) }
+            fn foreground(&self) -> Option<String> { self.0.foreground() }
+            fn diagnostics(&self) -> Vec<Check> { vec![] }
+        }
+        let p = UiaPlatform::new(NoCache(app()));
+        assert!(p.tree_view("Notepad", false).is_ok());
     }
 }

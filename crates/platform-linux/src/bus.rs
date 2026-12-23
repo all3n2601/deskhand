@@ -325,7 +325,14 @@ macro_rules! iface {
     };
 }
 
+/// Environment switch that disables `Cache.GetItems` so benchmarks can compare cached vs uncached reads.
+pub fn cache_disabled() -> bool {
+    matches!(std::env::var("DESKHAND_NO_CACHE").as_deref(), Ok("1") | Ok("true") | Ok("TRUE"))
+}
+
 impl A11y for Bus {
+    fn use_cache(&self) -> bool { !cache_disabled() }
+
     fn applications(&self) -> Result<Vec<El>, ErrorCode> {
         let root = (REGISTRY.0.to_string(), REGISTRY.1.to_string());
         self.children(&root)
@@ -334,6 +341,9 @@ impl A11y for Bus {
     // NOT verified outside CI: `org.a11y.atspi.Cache.GetItems` is exercised only by the
     // `linux-atspi` CI job against a real accessibility bus.
     fn cache_items(&self, root: &El) -> Result<Vec<CachedItem>, ErrorCode> {
+        if cache_disabled() {
+            return Err(ErrorCode::Unsupported);
+        }
         let proxy = CacheProxyBlocking::builder(&self.conn)
             .cache_properties(CacheProperties::No)
             .destination(root.0.clone())
@@ -600,6 +610,7 @@ impl LazyBus {
 
 impl A11y for LazyBus {
     fn concurrent(&self) -> bool { true }
+    fn use_cache(&self) -> bool { !cache_disabled() }
     fn applications(&self) -> Result<Vec<El>, ErrorCode> { self.bus()?.applications() }
     fn cache_items(&self, root: &El) -> Result<Vec<CachedItem>, ErrorCode> { self.bus()?.cache_items(root) }
     fn name(&self, el: &El) -> Option<String> { self.bus().ok()?.name(el) }

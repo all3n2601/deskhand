@@ -13,6 +13,8 @@ use std::time::Duration;
 pub type El = (String, String);
 
 const MAX_NODES: usize = 2000;
+/// Lists and tables longer than this apply the visible-rows + header rule (same threshold as macOS, R2.11).
+const VISIBLE_ROW_THRESHOLD: usize = 20;
 /// The most items a `Cache.GetItems` answer may hold before it is refused and the per-node path is used.
 pub(crate) const MAX_CACHE_ITEMS: usize = 20_000;
 /// Chromium (Electron, Chrome) wraps a page in about ten nameless panels before its first control, so a table row
@@ -54,6 +56,8 @@ pub struct CachedItem {
 pub trait A11y: Send + Sync {
     /// Applications registered with the accessibility registry.
     fn applications(&self) -> Result<Vec<El>, ErrorCode>;
+    /// Whether bulk `Cache.GetItems` reads should be attempted (false when `DESKHAND_NO_CACHE=1`).
+    fn use_cache(&self) -> bool { true }
     /// Bulk-read every cached accessible item of the application at `root`
     /// (`org.a11y.atspi.Cache.GetItems`). `Unsupported` when the application has no cache interface.
     fn cache_items(&self, _root: &El) -> Result<Vec<CachedItem>, ErrorCode> {
@@ -302,22 +306,25 @@ impl<B: A11y> AtspiPlatform<B> {
     fn read(&self, app: &str, prune: bool) -> Result<Node, ErrorCode> {
         let root = self.find_app_root(app, true)?;
         let mut budget = MAX_NODES;
-        self.calls.inc();
-        let cache = self
-            .a11y
-            .cache_items(&root)
-            .ok()
-            // a cache past the limit is refused (the per-node path has its own budget), and only items on
-            // the app's own bus name are believed: a cached role or interface list from anywhere else could
-            // hide that an element is a password field
-            .filter(|items| items.len() <= MAX_CACHE_ITEMS)
-            .map(|items| items.into_iter().filter(|i| i.el.0 == root.0).collect::<Vec<_>>())
-            .map(TreeCache::new)
-            .filter(|c| c.by_el.contains_key(&root));
+        let cache = if self.a11y.use_cache() {
+            self.calls.inc();
+            self.a11y
+                .cache_items(&root)
+                .ok()
+                // a cache past the limit is refused (the per-node path has its own budget), and only items on
+                // the app's own bus name are believed: a cached role or interface list from anywhere else could
+                // hide that an element is a password field
+                .filter(|items| items.len() <= MAX_CACHE_ITEMS)
+                .map(|items| items.into_iter().filter(|i| i.el.0 == root.0).collect::<Vec<_>>())
+                .map(TreeCache::new)
+                .filter(|c| c.by_el.contains_key(&root))
+        } else {
+            None
+        };
         // `build_node` numbers each child by its index among *all* of its parent's children on the bus,
         // including ones it then hides, so ids resolve by position even with gaps.
-        match self.build_node(&root, String::new(), 0, &mut budget, Scope { clip: prune.then_some(None), relative: false }, cache.as_ref()) {
-            Read::Node(n) => Ok(n),
+        match self.build_node(&root, String::new(), 0, &mut budget, Scope { clip: prune.then_some(None), relative: false, keep_header: false }, cache.as_ref()) {
+            Read::Node { node, .. } => Ok(node),
             _ => Err(ErrorCode::NotFound),
         }
     }
@@ -326,25 +333,32 @@ impl<B: A11y> AtspiPlatform<B> {
     /// that is itself at 0,0 is asked; one that is anywhere else has screen positions that mean something. The window
     /// must answer window coordinates at all, and some element must have a screen position of 0,0 and a window
     /// position that is not: then every position below it is read in window coordinates (GTK4, seen in CI).
-    fn positions_are_window_relative(&self, window: &El, window_bounds: Option<Bounds>) -> bool {
+    fn positions_are_window_relative(&self, window: &El, window_bounds: Option<Bounds>, cache: Option<&TreeCache>) -> bool {
         if !window_bounds.is_some_and(|b| b.x == 0 && b.y == 0) {
             return false;
         }
+        self.calls.inc();
         if self.a11y.window_extents(window).is_none() {
             return false;
         }
-        self.calls.inc();
         // look at the first few elements below the window, breadth first: one of them proves it
         let mut queue = std::collections::VecDeque::from([window.clone()]);
         let mut seen = 0;
         while let Some(e) = queue.pop_front() {
             if seen >= 48 { break; }
             seen += 1;
-            self.calls.inc();
-            let kids = self.a11y.children(&e).unwrap_or_default();
+            let kids = match cache.and_then(|c| c.children_if_trusted(&e)) {
+                Some(k) => k,
+                None => {
+                    self.calls.inc();
+                    self.a11y.children(&e).unwrap_or_default()
+                }
+            };
             for k in kids.into_iter().take(24) {
                 self.calls.inc();
-                let (screen, win) = (self.a11y.bounds(&k), self.a11y.window_extents(&k));
+                let screen = self.a11y.bounds(&k);
+                self.calls.inc();
+                let win = self.a11y.window_extents(&k);
                 if screen.is_some_and(|b| b.x == 0 && b.y == 0) && win.is_some_and(|b| b.x != 0 || b.y != 0) {
                     return true;
                 }
@@ -364,7 +378,7 @@ impl<B: A11y> AtspiPlatform<B> {
         scope: Scope,
         cache: Option<&TreeCache>,
     ) -> Read {
-        let Scope { clip, relative } = scope;
+        let Scope { clip, relative, keep_header } = scope;
         let cached = cache.and_then(|c| c.by_el.get(el));
         let (states, role_name) = match cached {
             Some(it) => (it.states.clone(), it.role_name.clone()),
@@ -375,13 +389,21 @@ impl<B: A11y> AtspiPlatform<B> {
                 (s, self.a11y.role_name(el).unwrap_or_default())
             }
         };
+        let header_node = is_header(&role_name);
         // Anything not on screen (closed menus, hidden panes) is out of the agent's view. Some
         // toolkits report no state at all; then we cannot tell, and keep the element.
         // GTK3 switches SHOWING off for a viewport once its scroll area has been scrolled (and gives it no position),
         // while the rows inside it are in view: a viewport is only a frame around them, so it is looked through.
         let see_through = role_name == "viewport" && !visible(&role_name, &states);
+        let mut forced = false;
+        let mut child_clip_override = false;
         if !see_through && !visible(&role_name, &states) {
-            return Read::NotShowing { row: is_row(&role_name) };
+            if keep_header && header_node {
+                forced = true;
+                child_clip_override = true;
+            } else {
+                return Read::NotShowing { row: is_row(&role_name) };
+            }
         }
         let bounds = match cached {
             _ if see_through => None,
@@ -403,15 +425,20 @@ impl<B: A11y> AtspiPlatform<B> {
         };
         // the windows themselves are never skipped; below them, what is outside the visible area is
         if depth > 1 && clip.is_some_and(|c| off_screen(placed, c)) {
-            return Read::ScrolledOut;
+            if keep_header && header_node {
+                forced = true;
+                child_clip_override = true;
+            } else {
+                return Read::ScrolledOut { header: header_node };
+            }
         }
         *budget = budget.saturating_sub(1);
         let role = ax_role(&role_name, has_state(&states, STATE_MULTI_LINE));
         // What hangs directly under an application is a top-level window, whatever the toolkit calls it: a Qt
         // `QWidget` with no `QMainWindow` around it is a `filler`, which would otherwise be a plain group.
         let role = if depth == 1 && role == "AXGroup" { "AXWindow" } else { role };
-        let child_clip = clip.map(|c| clip_for_children(depth, role, placed, c));
-        let child_relative = relative || (depth == 1 && self.positions_are_window_relative(el, bounds));
+        let child_clip = if child_clip_override { None } else { clip.map(|c| clip_for_children(depth, role, placed, c)) };
+        let child_relative = relative || (depth == 1 && self.positions_are_window_relative(el, bounds, cache));
         // only text fields need to know whether they implement `Text`: one call fewer for every other node
         let owned_ifaces;
         let ifaces: &[String] = match cached {
@@ -454,24 +481,76 @@ impl<B: A11y> AtspiPlatform<B> {
                     self.a11y.children(el).unwrap_or_default()
                 }
             };
-            for (i, c) in kids.iter().enumerate() {
-                if *budget == 0 {
-                    node.collapsed += kids.len() - i; // siblings cut by the node budget
-                    break;
+            // R2.11: for a long list or table in the compact view, keep only the visible rows and header
+            // (same rule as macOS `AXVisibleRows` / `AXHeader`), mapping each back to its real child index.
+            let is_long_rows = clip.is_some() && is_rows_container(&role_name) && kids.len() > VISIBLE_ROW_THRESHOLD;
+            let only = if is_long_rows {
+                cache.and_then(|c| cached_visible_row_indexes(&kids, c, child_clip.flatten()))
+            } else {
+                None
+            };
+            match only {
+                Some((keep, hidden)) => {
+                    node.collapsed += hidden;
+                    if hidden > 0 {
+                        node.note = Some(deskhand_core::VISIBLE_ROWS_NOTE.into());
+                    }
+                    for (n, i) in keep.iter().copied().enumerate() {
+                        if *budget == 0 {
+                            node.collapsed += keep.len() - n;
+                            break;
+                        }
+                        let is_hdr = cache.and_then(|c| c.by_el.get(&kids[i])).is_some_and(|it| is_header(&it.role_name));
+                        let cscope = Scope { clip: if is_hdr { None } else { child_clip }, relative: child_relative, keep_header: is_hdr };
+                        match self.build_node(&kids[i], child_id(&id, i), depth + 1, budget, cscope, cache) {
+                            Read::Node { node: child, .. } => node.children.push(child),
+                            Read::ScrolledOut { .. } => node.collapsed += 1,
+                            Read::NotShowing { .. } => node.collapsed += 1,
+                        }
+                    }
                 }
-                match self.build_node(c, child_id(&id, i), depth + 1, budget, Scope { clip: child_clip, relative: child_relative }, cache) {
-                    Read::Node(n) => node.children.push(n),
-                    Read::ScrolledOut => node.collapsed += 1,
-                    // A row of a list, table or tree that is not showing has been scrolled out of view (GTK3 and Qt
-                    // switch the state off for it instead of leaving it showing at a position outside the viewport),
-                    // so in the compact view it is counted like one at such a position. Elsewhere not showing means
-                    // closed or hidden, and is left out silently as before.
-                    Read::NotShowing { row } if clip.is_some() && (row || is_rows_container(&role_name)) => node.collapsed += 1,
-                    Read::NotShowing { .. } => {}
+                None => {
+                    let before_collapsed = node.collapsed;
+                    let mut kept_non_header = 0usize;
+                    let mut forced_positions: Vec<usize> = Vec::new();
+                    for (i, c) in kids.iter().enumerate() {
+                        if *budget == 0 {
+                            node.collapsed += kids.len() - i; // siblings cut by the node budget
+                            break;
+                        }
+                        let cscope = Scope { clip: child_clip, relative: child_relative, keep_header: is_long_rows };
+                        match self.build_node(c, child_id(&id, i), depth + 1, budget, cscope, cache) {
+                            Read::Node { node: n, forced: child_forced } => {
+                                if child_forced {
+                                    forced_positions.push(node.children.len());
+                                } else if is_long_rows {
+                                    kept_non_header += 1;
+                                }
+                                node.children.push(n);
+                            }
+                            Read::ScrolledOut { .. } => node.collapsed += 1,
+                            // A row of a list, table or tree that is not showing has been scrolled out of view (GTK3 and Qt
+                            // switch the state off for it instead of leaving it showing at a position outside the viewport),
+                            // so in the compact view it is counted like one at such a position. Elsewhere not showing means
+                            // closed or hidden, and is left out silently as before.
+                            Read::NotShowing { row } if clip.is_some() && (row || is_rows_container(&role_name)) => node.collapsed += 1,
+                            Read::NotShowing { .. } => {}
+                        }
+                    }
+                    // Same rule as macOS `visible_children`: when no non-header row is visible, don't keep a lone forced header.
+                    if is_long_rows && kept_non_header == 0 && !forced_positions.is_empty() {
+                        for idx in forced_positions.into_iter().rev() {
+                            node.children.remove(idx);
+                            node.collapsed += 1;
+                        }
+                    }
+                    if is_long_rows && node.collapsed > before_collapsed {
+                        node.note = Some(deskhand_core::VISIBLE_ROWS_NOTE.into());
+                    }
                 }
             }
         }
-        Read::Node(node)
+        Read::Node { node, forced }
     }
 }
 
@@ -535,16 +614,17 @@ impl TreeCache {
 
 /// What a subtree is read under. `clip`: `None` reads everything; `Some(area)` skips what lies outside `area` (itself
 /// `None` until a window sets it). `relative`: positions below are read in window coordinates (see
-/// `positions_are_window_relative`).
+/// `positions_are_window_relative`). `keep_header`: direct child of a long list/table where a header is kept even if scrolled out.
 #[derive(Clone, Copy)]
 struct Scope {
     clip: Option<Option<Bounds>>,
     relative: bool,
+    keep_header: bool,
 }
 
 /// What reading one element came to.
 enum Read {
-    Node(Node),
+    Node { node: Node, forced: bool },
     /// Not on screen at all (closed menus, hidden panes): out of the agent's view, not counted.
     NotShowing {
         /// It is a row or a cell: not showing means scrolled out of view, whatever holds it (Chromium puts a row group between
@@ -552,7 +632,10 @@ enum Read {
         row: bool,
     },
     /// Showing, but outside the window or scrolled out of its scroll area, in the compact view: counted.
-    ScrolledOut,
+    ScrolledOut {
+        #[allow(dead_code)]
+        header: bool,
+    },
 }
 
 /// Whether the tree would show this element. Anything not on screen is out of the agent's view;
@@ -566,6 +649,47 @@ fn is_rows_container(role_name: &str) -> bool {
 /// Roles that are one row or cell of something long.
 fn is_row(role_name: &str) -> bool {
     matches!(role_name, "list item" | "table row" | "table cell" | "tree item")
+}
+
+/// Roles that label columns/rows of a list or table (kept even when scrolled out, matching macOS `AXHeader`).
+fn is_header(role_name: &str) -> bool {
+    matches!(role_name, "header" | "column header" | "row header" | "table column header" | "table row header")
+}
+
+/// Same rule as macOS `visible_children` (R2.11): keep only the visible rows and header(s), by their real
+/// child index, and report how many were left out. Returns `None` when nothing is visible, all non-header
+/// items are visible, or nothing would be skipped.
+fn visible_children(total: usize, visible: &[usize], headers: &[usize]) -> Option<(Vec<usize>, usize)> {
+    if visible.is_empty() || visible.len() >= total {
+        return None;
+    }
+    let mut keep: Vec<usize> = visible
+        .iter()
+        .copied()
+        .chain(headers.iter().copied())
+        .filter(|&i| i < total)
+        .collect();
+    keep.sort_unstable();
+    keep.dedup();
+    let hidden = total - keep.len();
+    (hidden > 0).then_some((keep, hidden))
+}
+
+/// Use the bulk `Cache.GetItems` snapshot to pick the visible rows and header(s) of a long list/table
+/// with zero extra bus calls. Returns `None` if any child is missing from the cache so the caller falls
+/// back cleanly.
+fn cached_visible_row_indexes(kids: &[El], cache: &TreeCache, clip: Option<Bounds>) -> Option<(Vec<usize>, usize)> {
+    let mut visible_rows = Vec::new();
+    let mut headers = Vec::new();
+    for (i, k) in kids.iter().enumerate() {
+        let it = cache.by_el.get(k)?;
+        if is_header(&it.role_name) {
+            headers.push(i);
+        } else if visible(&it.role_name, &it.states) && !off_screen(it.bounds.filter(Bounds::has_area), clip) {
+            visible_rows.push(i);
+        }
+    }
+    visible_children(kids.len(), &visible_rows, &headers)
 }
 
 /// Text that is nothing but mask characters. GTK4 and Qt do not give a password field its own role in every path
@@ -1346,7 +1470,10 @@ pub mod mock {
             // like the real bus: no area (or no `Component`) is "not known"
             self.item(e).and_then(|i| i.extents).filter(Bounds::has_area)
         }
-        fn window_extents(&self, e: &El) -> Option<Bounds> { self.item(e).and_then(|i| i.window_extents).filter(Bounds::has_area) }
+        fn window_extents(&self, e: &El) -> Option<Bounds> {
+            self.count();
+            self.item(e).and_then(|i| i.window_extents).filter(Bounds::has_area)
+        }
         fn diagnostics(&self) -> Vec<Check> { vec![Check::new("mock bus", true, "in-memory")] }
         fn grab_focus(&self, e: &El) -> Result<bool, ErrorCode> {
             if !self.item(e).is_some_and(|i| i.focusable) { return Ok(false); }
@@ -2361,5 +2488,166 @@ mod tests {
         assert_eq!(p.focus.get().unwrap().open_windows(), [(1, true), (2, false)], "window 1 ended, window 2 is still open");
         p.focus_end_for(2);
         assert_eq!(p.focus.get().unwrap().open_windows(), [(1, true), (2, true)]);
+    }
+
+    // ---- R2.11 & R5.3: visible-rows + header folding and sub-linear call counts for 300/1,000/5,000-row lists
+
+    fn long_list_mock(total: usize, visible_start: usize, visible_count: usize, header_at_end: bool) -> Mock {
+        let pane = Bounds::new(0, 100, 400, 200);
+        let mut kids = Vec::with_capacity(total + 1);
+        let mut items = vec![
+            Item { name: "BigList".into(), role: "application".into(), ifaces: vec!["Accessible".into()], children: vec![1], ..Default::default() },
+            at(Item { ifaces: vec!["Accessible".into(), "Component".into()], ..item("Win", "frame", &[2]) }, 0, 0, 800, 600),
+            at(Item { ifaces: vec!["Accessible".into(), "Component".into()], ..item("Pane", "scroll pane", &[3]) }, pane.x, pane.y, pane.w, pane.h),
+            at(Item { ifaces: vec!["Accessible".into(), "Component".into()], ..item("Items", "list box", &[]) }, 0, 100, 400, (total as i32) * 20),
+        ];
+        let header_idx = 4;
+        items.push(Item {
+            states: bits(&[STATE_ACTIVE]), // scrolled out, yet still kept because it is the header
+            ifaces: vec!["Accessible".into(), "Component".into()],
+            ..at(item("Header", "header", &[]), 0, -40, 400, 20)
+        });
+        if !header_at_end {
+            kids.push(header_idx);
+        }
+        for i in 0..total {
+            let in_view = i >= visible_start && i < visible_start + visible_count;
+            let y = if in_view {
+                100 + ((i - visible_start) as i32) * 20
+            } else if i < visible_start {
+                -1000
+            } else {
+                2000
+            };
+            let st = if in_view { bits(&[STATE_SHOWING, STATE_ACTIVE]) } else { bits(&[STATE_ACTIVE]) };
+            let idx = items.len();
+            items.push(Item {
+                states: st,
+                ifaces: vec!["Accessible".into(), "Component".into()],
+                ..at(item(&format!("Row {i}"), "list item", &[]), 0, y, 400, 20)
+            });
+            kids.push(idx);
+        }
+        if header_at_end {
+            kids.push(header_idx);
+        }
+        items[3].children = kids;
+        Mock::new(items, vec![0])
+    }
+
+    #[test]
+    fn visible_children_rule_matches_macos_semantics() {
+        assert_eq!(visible_children(500, &[], &[0]), None, "empty visible falls back");
+        assert_eq!(visible_children(30, &(0..30).collect::<Vec<_>>(), &[]), None, "all visible falls back");
+        let vis: Vec<usize> = (100..140).collect();
+        let (keep, hidden) = visible_children(5_003, &vis, &[5_002]).unwrap();
+        assert_eq!(keep.len(), 41);
+        assert_eq!((keep.first(), keep.last()), (Some(&100), Some(&5_002)));
+        assert_eq!(hidden, 5_003 - 41);
+        // out-of-range indices are ignored and duplicates deduped
+        let (keep, hidden) = visible_children(50, &[3, 4, 4, 99], &[3, 60]).unwrap();
+        assert_eq!((keep, hidden), (vec![3, 4], 48));
+        // header + visible covering everything skips nothing -> None
+        assert_eq!(visible_children(25, &(1..25).collect::<Vec<_>>(), &[0]), None);
+    }
+
+    #[test]
+    fn visible_rows_and_header_are_kept_with_real_ids_and_hidden_count_on_linux() {
+        for header_at_end in [false, true] {
+            let cached_p = AtspiPlatform::new(long_list_mock(300, 100, 10, header_at_end));
+            let mut no_cache = long_list_mock(300, 100, 10, header_at_end);
+            no_cache.fail_cache = true;
+            let uncached_p = AtspiPlatform::new(no_cache);
+
+            let compact = cached_p.tree_view("BigList", false).unwrap();
+            let fallback = uncached_p.tree_view("BigList", false).unwrap();
+            assert_eq!(compact, fallback, "cached and uncached folded trees must match (header_at_end={header_at_end})");
+
+            let list = compact.find("AXList", Some("Items")).unwrap();
+            assert_eq!(list.children.len(), 11, "10 visible rows + header");
+            assert_eq!(list.collapsed, 290, "300 rows + 1 header - 11 kept");
+            assert_eq!(list.note.as_deref(), Some(deskhand_core::VISIBLE_ROWS_NOTE));
+
+            let row_offset = if header_at_end { 0 } else { 1 };
+            let header_pos = if header_at_end { 300 } else { 0 };
+            assert_eq!(list.find("AXStaticText", Some("Header")).unwrap().id, format!("0.0.0.{header_pos}"));
+            assert_eq!(list.find("AXGroup", Some("Row 100")).unwrap().id, format!("0.0.0.{}", 100 + row_offset));
+            assert_eq!(list.find("AXGroup", Some("Row 109")).unwrap().id, format!("0.0.0.{}", 109 + row_offset));
+            assert!(list.find("AXGroup", Some("Row 0")).is_none());
+            assert!(list.find("AXGroup", Some("Row 299")).is_none());
+            assert!(compact.find_by_id(&format!("0.0.0.{}", 105 + row_offset)).unwrap().title == "Row 105");
+        }
+
+        // Scrolled to the end of a 5,000-row list
+        let end_p = AtspiPlatform::new(long_list_mock(5_000, 4_990, 10, false));
+        let end_tree = end_p.tree_view("BigList", false).unwrap();
+        let list = end_tree.find("AXList", Some("Items")).unwrap();
+        assert_eq!(list.children.len(), 11);
+        assert_eq!(list.collapsed, 4_990);
+        assert_eq!(list.note.as_deref(), Some(deskhand_core::VISIBLE_ROWS_NOTE));
+        assert_eq!(list.find("AXStaticText", Some("Header")).unwrap().id, "0.0.0.0");
+        assert_eq!(list.find("AXGroup", Some("Row 4999")).unwrap().id, "0.0.0.5000");
+
+        // Short list (<= 20 rows) does not attach VISIBLE_ROWS_NOTE even if scrolled out
+        let short_p = AtspiPlatform::new(long_list_mock(15, 0, 15, false));
+        let short_list = short_p.tree_view("BigList", false).unwrap();
+        assert_eq!(short_list.find("AXList", Some("Items")).unwrap().collapsed, 6, "5 rows + header outside the 200px pane");
+        assert!(short_list.find("AXList", Some("Items")).unwrap().note.is_none());
+
+        // When no non-header row is visible, a lone header is not kept (matches macOS visible_children)
+        let none_vis = AtspiPlatform::new(long_list_mock(50, 100, 0, false));
+        let mut none_uncached_m = long_list_mock(50, 100, 0, false);
+        none_uncached_m.fail_cache = true;
+        let none_uncached = AtspiPlatform::new(none_uncached_m);
+        assert_eq!(none_vis.tree_view("BigList", false).unwrap(), none_uncached.tree_view("BigList", false).unwrap());
+    }
+
+    #[test]
+    fn platform_calls_scale_sublinearly_for_300_1000_5000_row_lists() {
+        let mut cached_counts = Vec::new();
+        let mut uncached_counts = Vec::new();
+        for n in [300, 1_000, 5_000] {
+            let p = AtspiPlatform::new(long_list_mock(n, 0, 10, false));
+            let t = p.tree_view("BigList", false).unwrap();
+            let calls = p.platform_calls().unwrap();
+            assert_eq!(calls, p.a11y.calls() as u64, "platform_calls tracks mock bus calls at n={n}");
+            assert_eq!(t.find("AXList", Some("Items")).unwrap().children.len(), 11);
+            assert_eq!(t.find("AXList", Some("Items")).unwrap().collapsed, n - 10);
+            cached_counts.push(calls);
+
+            let mut um = long_list_mock(n, 0, 10, false);
+            um.fail_cache = true;
+            let up = AtspiPlatform::new(um);
+            let _ = up.tree_view("BigList", false).unwrap();
+            uncached_counts.push(up.platform_calls().unwrap());
+        }
+        assert!(cached_counts[2] <= 30, "cached calls at 5,000 rows stayed tiny: {cached_counts:?}");
+        assert_eq!(cached_counts[0], cached_counts[1], "300 vs 1,000 rows must be flat: {cached_counts:?}");
+        assert_eq!(cached_counts[1], cached_counts[2], "1,000 vs 5,000 rows must be flat: {cached_counts:?}");
+        assert!(uncached_counts[2] > uncached_counts[1] * 3, "uncached calls scale linearly: {uncached_counts:?}");
+        assert!(cached_counts[2] * 100 < uncached_counts[2], "cache cuts 5,000-row calls by >100x: {cached_counts:?} vs {uncached_counts:?}");
+    }
+
+    #[test]
+    fn use_cache_false_bypasses_cache_items() {
+        struct NoCache(Mock);
+        impl A11y for NoCache {
+            fn use_cache(&self) -> bool { false }
+            fn applications(&self) -> Result<Vec<El>, ErrorCode> { self.0.applications() }
+            fn cache_items(&self, _: &El) -> Result<Vec<CachedItem>, ErrorCode> { panic!("cache_items must not be called when use_cache() is false") }
+            fn name(&self, el: &El) -> Option<String> { self.0.name(el) }
+            fn role_name(&self, el: &El) -> Option<String> { self.0.role_name(el) }
+            fn states(&self, el: &El) -> Vec<u32> { self.0.states(el) }
+            fn interfaces(&self, el: &El) -> Vec<String> { self.0.interfaces(el) }
+            fn children(&self, el: &El) -> Result<Vec<El>, ErrorCode> { self.0.children(el) }
+            fn text(&self, el: &El) -> Option<String> { self.0.text(el) }
+            fn char_count(&self, el: &El) -> Option<i32> { self.0.char_count(el) }
+            fn insert_text(&self, el: &El, at: i32, text: &str) -> Result<bool, ErrorCode> { self.0.insert_text(el, at, text) }
+            fn do_action(&self, el: &El, index: i32) -> Result<bool, ErrorCode> { self.0.do_action(el, index) }
+            fn bounds(&self, el: &El) -> Option<Bounds> { self.0.bounds(el) }
+            fn diagnostics(&self) -> Vec<Check> { vec![] }
+        }
+        let p = AtspiPlatform::new(NoCache(app()));
+        assert!(p.tree_view("Gedit", false).is_ok());
     }
 }
