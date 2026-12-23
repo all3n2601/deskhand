@@ -2,7 +2,7 @@ use crate::backend::Backend;
 use crate::conditions::{self, Expect};
 use crate::rollback;
 use crate::selector_wait::{self, Wait};
-use deskhand_core::{BatchSummary, is_ref, long_role, menu, one_line, quote, quote_title, shown, token, Action, Base, CapResult, Capability, Check, Condition, ElementId, ErrorCode, Event, EventKind, Fmt, Fraction, MenuError, Node, Outcome, Pointer, PointerArgs, RefError, ScrollUnit, SettleReport, TreeRead, Verb};
+use deskhand_core::{BatchSummary, is_ref, long_role, menu, one_line, quote, quote_title, shown, token, Action, Base, CapResult, Capability, Check, Condition, ElementId, ErrorCode, Event, EventKind, Fmt, Fraction, MenuError, Metrics, Node, Outcome, Pointer, PointerArgs, RefError, ScrollUnit, SettleReport, TreeRead, Verb};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -1631,11 +1631,41 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
             Err(c) => ToolResult::err(explain(c, None)),
         },
         "metrics" => match b.metrics() {
-            Ok(m) => ToolResult::ok(serde_json::to_string_pretty(&m).unwrap_or_default()),
+            Ok(m) => ToolResult::ok(metrics_text(&m)),
             Err(c) => ToolResult::err(explain(c, None)),
         },
         _ => return None,
     })
+}
+
+/// `metrics` as the tool shows it: the counters as they are, and for each code path's hub-lock holds only how many, how long in all and
+/// at most (the per-bucket counts are for `top --json` and the OpenTelemetry export; an agent's answer stays short).
+/// The fields keep the order they have always had (the struct's, not sorted).
+fn metrics_text(m: &Metrics) -> String {
+    let mut shown = m.clone();
+    for h in shown.hub_lock.values_mut() { h.buckets.clear(); }
+    serde_json::to_string_pretty(&shown).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod metrics_text_tests {
+    use super::*;
+
+    #[test]
+    fn the_hub_lock_holds_are_shown_without_their_buckets() {
+        let mut m = Metrics { reads: 2, ..Metrics::default() };
+        let mut h = deskhand_core::LockHold::default();
+        h.record(std::time::Duration::from_millis(3));
+        m.hub_lock.insert("act.decide".into(), h);
+        let v: Value = serde_json::from_str(&metrics_text(&m)).unwrap();
+        assert_eq!(v["reads"], 2);
+        assert_eq!((v["hub_lock"]["act.decide"]["holds"].as_u64(), v["hub_lock"]["act.decide"]["max_us"].as_u64()), (Some(1), Some(3000)));
+        assert!(v["hub_lock"]["act.decide"].get("buckets").is_none());
+        assert!(serde_json::from_str::<Value>(&metrics_text(&Metrics::default())).unwrap().get("hub_lock").is_none(), "empty: left out");
+        let text = metrics_text(&m);
+        let at = |k: &str| text.find(&format!("\"{k}\"")).unwrap_or_else(|| panic!("{k} in {text}"));
+        assert!(at("reads") < at("actions") && at("actions") < at("hub_lock") && at("hub_lock") < at("active_sessions"), "the counters in the order they always had (not sorted): {text}");
+    }
 }
 
 #[cfg(test)]

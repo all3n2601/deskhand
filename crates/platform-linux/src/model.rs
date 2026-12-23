@@ -922,6 +922,13 @@ impl<B: A11y + 'static> deskhand_core::LiveSource for AtspiLive<B> {
     fn uses_front(&self, _app: &str, action: &Action) -> bool { uses_front(action) }
     fn can_capability(&self, req: &deskhand_core::Capability) -> bool { matches!(req, deskhand_core::Capability::Windows { .. }) }
     fn capability(&self, req: &deskhand_core::Capability) -> Result<deskhand_core::CapResult, ErrorCode> { Platform::capability(&self.0, req) }
+    /// Listing the apps asks every application on the bus for its name (3 s each for a hung one): D-Bus calls, safe from any thread.
+    fn can_list_apps(&self) -> bool { true }
+    fn apps(&self) -> Result<Vec<String>, ErrorCode> { Platform::apps(&self.0) }
+    fn app_infos(&self) -> Result<Vec<deskhand_core::AppInfo>, ErrorCode> { Platform::app_infos(&self.0) }
+    /// Starting a watch finds the app's root (a bus call) and opens the watch's own connection.
+    fn can_subscribe(&self, _app: &str) -> bool { true }
+    fn subscribe(&self, app: &str, sink: deskhand_core::EventSink) -> Result<deskhand_core::Subscription, ErrorCode> { Platform::subscribe(&self.0, app, sink) }
 }
 
 /// Whether an action goes to whichever window is in front or changes what is: see `AtspiLive`.
