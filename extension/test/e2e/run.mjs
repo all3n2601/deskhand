@@ -75,6 +75,11 @@ for (let i = 0; i < scenarioFiles.length; i++) {
   if (only && !only.includes(name)) continue;
   const mod = await import(join(e2eDir, "scenarios", scenarioFiles[i]));
   say(`\n== ${name}: ${mod.title} [${mod.rows}]`);
+  // a scenario starts with no tab of the agent's open: two tabs at one address would make "the page" ambiguous when it is looked at
+  for (const l of (await stack.tool("browser_tabs")).text.split("\n")) {
+    const m = /^tab (\d+) .*\[yours/.exec(l);
+    if (m) await stack.tool("browser_close_tab", { tab: Number(m[1]) });
+  }
   const sc = { name, started: Date.now() };
   const ctx = Object.assign(Object.create(stack), {
     assert, idIn, refOf, delay, repoRoot, e2eDir,
