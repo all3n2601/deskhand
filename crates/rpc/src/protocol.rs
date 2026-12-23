@@ -345,9 +345,11 @@ fn whole_path(line: &str) -> &'static str {
 /// and answer is the engine's own: only where the thread waits differs.
 /// F5, second step: an action that brings an app forward, activates, quits or types a secret is cut the same way (the one that uses
 /// what every app shares, the front, also waits for the front's own turn), the reads of its decision are made first without the lock,
-/// and a `capability` is made without it when the backend can (see `docs/hub-lock.md`). What is still done under the lock for the
-/// whole call: every other method, a backend that gives no `LiveSource` or says no to the call (`Platform::live_source`,
-/// `LiveSource::can_*`), an app in the browser bridge's reconnect gap, `ocr`, and `DESKHAND_HUB_LOCK=whole`.
+/// and a `capability` is made without it when the backend can (see `docs/hub-lock.md`). Third step: `apps`/`app_infos`, the start
+/// of a `subscribe`, the reads of a `plan`, `ocr` and every other read of pixels are made without it too. What is still done under
+/// the lock for the whole call: every other method, a backend that gives no `LiveSource` or says no to the call
+/// (`Platform::live_source`, `LiveSource::can_*`), an app in the browser bridge's reconnect gap, and `DESKHAND_HUB_LOCK=whole`.
+/// Every hold is timed per path (`metrics.hub_lock`).
 pub fn handle_line_shared<P: Platform>(hub: &Mutex<Hub<P>>, conn: &mut ConnState, line: &str) -> Option<String> {
     if let Some(reply) = subscribe_outside_lock(hub, conn, line) {
         return Some(reply.to_string());
