@@ -85,6 +85,11 @@ pub struct Metrics {
     pub unlocked_reads: u64,
     /// Actions refused because the app did not answer a quick probe, before the hub lock was taken (nothing was sent).
     pub hung_app_refusals: u64,
+    // ---- F5: actions whose platform call is made without the hub lock ----
+    /// Actions whose platform call was made without the hub lock, so a hung app could not hold it.
+    pub unlocked_actions: u64,
+    /// Actions that had to wait for an earlier action on the same app to end before they started (one app takes one action at a time).
+    pub lane_waits: u64,
 }
 
 #[cfg(test)]

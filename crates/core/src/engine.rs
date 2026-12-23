@@ -62,6 +62,61 @@ impl ReadTicket {
     pub fn menus(&self) -> bool { self.menus }
 }
 
+/// An action that passed every check and waits for the platform's call (R5.5, F5). Made by `Engine::act_begin`; the call is made
+/// by `act_run_here`, or, for a backend with a `LiveSource`, by the daemon without the hub lock; `Engine::act_finish` turns the
+/// answer into the engine's own. It holds everything the second half needs, so no engine state has to survive the gap.
+pub struct ActJob {
+    app: String,
+    action: Action,
+    actor: String,
+    actor_policy: Option<Policy>,
+    actor_host: Vec<u32>,
+    /// What the last refusal said so far, put back before the record half runs (other calls clear it in the gap).
+    detail: Option<String>,
+    warnings: Vec<String>,
+    healed_from: Option<String>,
+    anchored: Vec<String>,
+    pixel_lines: Vec<String>,
+    undoing: Option<UndoRecord>,
+    /// The app that was in front, when this action brought its own app forward (`--foreground allow` or `ask`).
+    bring: Option<String>,
+    brought: Option<Result<(), ErrorCode>>,
+    asked_before: bool,
+    before: Option<String>,
+    seq: u64,
+    wants_front: bool,
+    t0: Instant,
+}
+
+impl ActJob {
+    pub fn app(&self) -> &str { &self.app }
+    pub fn action(&self) -> &Action { &self.action }
+    pub fn actor(&self) -> &str { &self.actor }
+
+    /// Whether the platform call may be made without the hub lock: a plain call to `Platform::act`. Not for an action that brings
+    /// its app forward (the front is the person's, so those keep the whole hub), that is meant to put its app in front, that types a
+    /// secret (the engine loads it) or that quits an app (the engine hands the platform the session's process chain).
+    pub fn can_unlock(&self) -> bool {
+        self.bring.is_none() && self.brought.is_none() && !self.wants_front && !matches!(self.action, Action::TypeSecret { .. } | Action::Quit)
+    }
+}
+
+/// What the platform answered to an action, and how long it took.
+pub struct ActRan {
+    pub result: Result<Outcome, ErrorCode>,
+    pub ms: u64,
+    /// The call was made without the hub lock.
+    pub unlocked: bool,
+}
+
+/// What `Engine::act_begin` decided.
+pub enum ActStart {
+    /// Refused without the platform: counted and explained already.
+    Done(Result<Outcome, ErrorCode>),
+    /// The checks passed: make the platform call, then `act_finish`.
+    Run(Box<ActJob>),
+}
+
 pub struct Engine<P: Platform> {
     pub platform: P,
     /// Told when a call about an app starts and ends, so a person can be shown that an app is being used (see `Activity`).
@@ -1127,14 +1182,46 @@ impl<P: Platform> Engine<P> {
         Ok(read)
     }
 
+    /// An action, whole: `act_begin`, the platform call made here, `act_finish`. What an in-process caller uses; the daemon cuts the same
+    /// three steps apart so that the platform call is made without the hub lock (R5.5, F5).
     pub fn act(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
-        self.activity_begin(app);
-        let r = self.act_inner(app, action);
-        self.activity_end(app, &r);
-        r
+        match self.act_begin(app, action) {
+            ActStart::Done(r) => r,
+            ActStart::Run(job) => {
+                let ran = self.act_run_here(&job);
+                self.act_finish(*job, ran)
+            }
+        }
     }
 
-    fn act_inner(&mut self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
+    /// The first half of an action (the decision): everything up to the platform call. Policy, stop flag, taint, secrets, budget,
+    /// self-heal, the risky gate, approvals, the foreground rule and the focus watch's start are all here, in the order they always
+    /// ran. `Done` is a refusal (or an answer) that needed no platform call; `Run` carries everything `act_finish` needs.
+    pub fn act_begin(&mut self, app: &str, action: &Action) -> ActStart {
+        self.activity_begin(app);
+        match self.act_decide(app, action) {
+            Ok(job) => ActStart::Run(Box::new(job)),
+            Err(e) => {
+                let r = Err(e);
+                self.activity_end(app, &r);
+                ActStart::Done(r)
+            }
+        }
+    }
+
+    /// The platform call of a started action, made here under whatever lock the caller holds: what an action always was.
+    pub fn act_run_here(&mut self, job: &ActJob) -> ActRan {
+        let (app, action, brought) = (job.app.as_str(), &job.action, job.brought);
+        // ---- r4.5 secrets: type_secret loads the value here and never puts it on `action`
+        let result = if let Some(Err(e)) = brought { Err(e) }
+            else if let Action::TypeSecret { name } = action { self.dispatch_secret(app, name) }
+            else if let Action::Quit = action { self.platform.quit(app, &self.actor_host) } // zoom and quit_app: the platform repeats its check with the session's chain
+            else { self.platform.act(app, action) };
+        // ---- end r4.5 secrets ----
+        ActRan { result, ms: job.t0.elapsed().as_millis() as u64, unlocked: false }
+    }
+
+    fn act_decide(&mut self, app: &str, action: &Action) -> Result<ActJob, ErrorCode> {
         self.last_detail = None;
         self.last_approval = None;
         let presented = self.presented_approval.take(); // for this call only, whatever happens to it
@@ -1323,13 +1410,32 @@ impl<P: Platform> Engine<P> {
         else if bring.is_some() { self.platform.focus_begin(app, seq, None); }
         let t0 = Instant::now();
         let brought = bring.as_ref().map(|_| self.bring_forward(app, action));
-        // ---- r4.5 secrets: type_secret loads the value here and never puts it on `action`
-        let result = if let Some(Err(e)) = brought { Err(e) }
-            else if let Action::TypeSecret { name } = action { self.dispatch_secret(app, name) }
-            else if let Action::Quit = action { self.platform.quit(app, &self.actor_host) } // zoom and quit_app: the platform repeats its check with the session's chain
-            else { self.platform.act(app, action) };
-        // ---- end r4.5 secrets ----
-        let ms = t0.elapsed().as_millis() as u64;
+        Ok(ActJob {
+            app: app.to_string(), action: action.clone(), actor: self.actor.clone(), actor_policy: self.actor_policy.clone(), actor_host: self.actor_host.clone(),
+            detail: self.last_detail.take(), warnings, healed_from, anchored, pixel_lines, undoing, bring, brought, asked_before, before, seq, wants_front, t0,
+        })
+    }
+
+    /// The second half of an action (the record): the platform's answer becomes the engine's. Counters, the focus verdict, undo, taint
+    /// and the outcome's wording are all here, as they always were. Other calls may have run since `act_begin`, so whatever an action
+    /// leaves behind belongs to (who is acting, its policy, what the last refusal said) is set again first.
+    pub fn act_finish(&mut self, job: ActJob, ran: ActRan) -> Result<Outcome, ErrorCode> {
+        let ActJob { app, action, actor, actor_policy, actor_host, detail, warnings, healed_from, anchored, pixel_lines, undoing, bring, brought, asked_before, before, seq, wants_front, t0, .. } = job;
+        self.set_actor(&actor);
+        self.actor_policy = actor_policy;
+        self.actor_host = actor_host;
+        self.last_detail = detail;
+        self.last_approval = None;
+        let (app, action) = (app.as_str(), &action);
+        let ActRan { result, ms, unlocked } = ran;
+        if unlocked { self.metrics.unlocked_actions += 1; }
+        let r = self.act_record(app, action, result, ms, warnings, healed_from, anchored, pixel_lines, undoing, bring, brought, asked_before, before, seq, wants_front, t0);
+        self.activity_end(app, &r);
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn act_record(&mut self, app: &str, action: &Action, result: Result<Outcome, ErrorCode>, ms: u64, warnings: Vec<String>, healed_from: Option<String>, anchored: Vec<String>, pixel_lines: Vec<String>, undoing: Option<UndoRecord>, bring: Option<String>, brought: Option<Result<(), ErrorCode>>, asked_before: bool, before: Option<String>, seq: u64, wants_front: bool, t0: Instant) -> Result<Outcome, ErrorCode> {
         // the agent's pointer is shown only for a pointer action the backend delivered: every gate passed (the backend's own
         // check for a window over the point and for the front included), and a bring-forward, if there was one, worked
         if result.is_ok() { self.activity_pointer(app, action); }
