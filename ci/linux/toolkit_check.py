@@ -49,6 +49,9 @@ KEEPS_THE_WINDOW_FOR_A_PAGE_DIALOG = {"electron"}
 NO_EDITABLE_TEXT = {"electron"}
 # Toolkits whose modal dialog is not a window of its own but a node inside the main window (a page's <dialog>, a XAML ContentDialog).
 DIALOG_IN_PAGE = {"electron", "winui"}
+# Windows toolkits (ci/windows-uia-toolkits.ps1). Their lists and tables are not inside a scroll-area node, so the rectangle of the nearest
+# list or table above a row stands in for the scroll area: that is the viewport on Windows, and it is what the live clipping is checked against.
+WINDOWS_TOOLKITS = {"winforms", "wpf", "winui"}
 # On Windows the same driver runs (ci/windows-uia-toolkits.ps1): RAW_DUMP_CMD prints what the toolkit says through UI Automation,
 # and the trees are also written under TOOLKIT_DUMP_DIR for the job to upload.
 RAW_DUMP_CMD = os.environ.get("RAW_DUMP_CMD")
@@ -246,6 +249,9 @@ def region(compact, full, label, pattern, total, first, last):
         n0, parents = vis[0]
         scroll = [p for p in parents if p.get("role") == "AXScrollArea" and area(p.get("bounds"))]
         box = scroll[-1]["bounds"] if scroll else None
+        if box is None and LABEL in WINDOWS_TOOLKITS:
+            holders = [p for p in parents if p.get("role") in ("AXList", "AXTable") and area(p.get("bounds"))]
+            box = holders[-1]["bounds"] if holders else None
         no_bounds = [text_of(n) for n, _ in vis if not area(n.get("bounds"))]
         if LABEL in NO_SCREEN_POSITIONS:
             skip(f"{label}: every row read has bounds", f"{LABEL} cannot say where an element is on screen, so none is offered (rows are folded by window position)")
@@ -413,11 +419,16 @@ def main():
         rc, out, err = dh("press", APP, buttons["Open dialog"]["id"])
         check("pressing Open dialog is accepted", rc == 0, out + err)
 
-        def dialog():
-            t, _ = read_tree()
+        def dialog(t=None):
+            t = t or read_tree()[0]
             # Electron's dialog is the page's own <dialog>, and WinUI's a popup in the window, not a window of its own
             ws = (find(t, title="Confirm") if LABEL in DIALOG_IN_PAGE else find(t, role="AXWindow", title="Confirm")) if t else []
             return ws[0][0] if ws else None
+
+        def gone():
+            # gone means a tree was read and has no dialog: a failed read is no answer (an app can have no window for a moment)
+            t = read_tree()[0]
+            return t is not None and dialog(t) is None
 
         d = wait_for(dialog, 10)
         check("the dialog is read as a window", d)
@@ -430,8 +441,8 @@ def main():
             if ok:
                 rc, out, err = dh("press", APP, ok[0]["id"])
                 check("pressing OK is accepted", rc == 0, out + err)
-                gone = wait_for(lambda: not dialog(), 10)
-                check("the dialog is gone after OK", gone)
+                gone_ok = wait_for(gone, 10)
+                check("the dialog is gone after OK", gone_ok)
                 after = wait_for(lambda: (lambda t: t and find(t, role="AXButton", title="Save"))(read_tree()[0]), 10)
                 check("R2.2: once the dialog is closed the compact read lists the window under it again", after)
                 t, _ = read_tree()
