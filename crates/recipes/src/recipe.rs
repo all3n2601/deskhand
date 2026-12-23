@@ -274,12 +274,12 @@ const BATCH_FIELDS: [&str; 3] = ["dry_run", "return_state", "state_mode"];
 /// tool, and nothing it ignores.
 fn tool_fields(tool: &str) -> &'static [&'static str] {
     match tool {
-        "press" => &["id", "expect", "settle_ms"],
+        "press" => &["id", "role", "title", "expect", "settle_ms"],
         "append_text" | "set_value" => &["id", "role", "title", "text", "expect", "settle_ms"],
         "type_text" => &["text", "expect", "settle_ms"],
         "type_secret" => &["name", "expect", "settle_ms"],
         "press_key" => &["key", "expect", "settle_ms"],
-        "perform" => &["id", "verb", "start", "length", "expect", "settle_ms"],
+        "perform" => &["id", "role", "title", "verb", "start", "length", "expect", "settle_ms"],
         "menu_action" => &["path"],
         "launch_app" => &["activate"],
         "undo" | "activate_app" => &[],
@@ -551,7 +551,7 @@ impl Recipe {
     }
 }
 
-fn check_app(app: &str) -> Res<()> {
+pub fn check_app(app: &str) -> Res<()> {
     if app.contains("{{") || app.contains("}}") {
         return fail(
             "`app` cannot contain `{{`: the app is fixed in the recipe and is never a parameter",

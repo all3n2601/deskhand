@@ -6,6 +6,7 @@ mod evalcmd;
 mod exec;
 mod prompt;
 mod recipecmd;
+mod recordcmd;
 mod schedulecmd;
 mod triggercmd;
 mod viewcmd;
@@ -314,6 +315,13 @@ fn main() -> ExitCode {
         return match recipecmd::run(&cli, c) {
             Ok(true) => ExitCode::SUCCESS,
             Ok(false) => ExitCode::from(1),
+            Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
+        };
+    }
+
+    if cli.command == Command::Record {
+        return match recordcmd::run(&cli) {
+            Ok(()) => ExitCode::SUCCESS,
             Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
         };
     }
