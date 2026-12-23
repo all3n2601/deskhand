@@ -11,9 +11,19 @@
 #   unsigned-draft  a pushed tag and NO signing secrets at all: build, package the UNSIGNED macOS, Linux and
 #                   Windows files and attach them to a draft prerelease titled UNSIGNED, so a tag never fails
 #                   halfway. It is never published by the workflow; the person reads it and deletes or keeps it.
-#   (Linux and Windows files are built only in those two modes: a signed release is macOS only so far.)
+#   rehearsal       workflow_dispatch with stop_before_publish: the tag path (unsigned-draft with no signing
+#                   secrets, signed with all six) is planned, built, signed where secrets exist, packaged and its
+#                   release files collected and checked exactly as for a pushed tag, then it stops. Nothing is
+#                   published, whatever ref it runs on (even a tag). It overrides dry_run.
+#   (Linux and Windows files are built in the two unsigned modes, and in a signed run only when their own signing
+#   secrets are set: a signed release never carries a file that is not signed.)
 #   (some but not all secrets set, on a pushed tag or with dry_run off: the plan job fails and names the
 #   missing ones, before anything is built.)
+#
+# Linux and Windows signing are separate from the six macOS secrets and optional: with LINUX_GPG_PRIVATE_KEY_BASE64
+# set the Linux files get a detached gpg signature; with WINDOWS_CERT_PFX_BASE64 and WINDOWS_CERT_PASSWORD set the
+# Windows .exe files are signed with Authenticode. A dry run never signs. When a secret is absent the plan job
+# says so in its log and the signing job is skipped. None of this has been run with a real key or certificate.
 #
 # Separate jobs, so that each one holds only what it needs:
 #   plan              decides the above from whether the secrets are set (never their values); no checkout
@@ -21,6 +31,8 @@
 #                     misconfigured run stops before anything is compiled
 #   sign              holds the certificate and the notarization key, runs NO build tooling, and deletes both
 #                     at the end
+#   collect-assets    gathers what a tag would release, checks it (checksums, signatures) and decides nothing
+#                     about publishing; read-only, NO secrets; the same job runs in a rehearsal
 #   publish           can write to the repository, and has NO signing secrets
 #   package-unsigned  zips the build's binaries without signing them; no secrets, no build tooling
 #   build-linux, build-windows
@@ -28,7 +40,14 @@
 #   package-linux, package-windows
 #                     check the build's output as data and pack it (scripts/release-unsigned.sh); no secrets,
 #                     no build tooling; every file name says "unsigned"
+#   sign-linux        holds the gpg key, runs no build tooling, deletes the keyring at the end
+#   sign-windows      holds the code-signing certificate, runs no build tooling, deletes it at the end
 #   publish-unsigned  can write to the repository (a draft prerelease only), and has NO signing secrets
+#   image, image-push the headless sandbox image (docker/Dockerfile): built and smoke-tested on every run, pushed
+#                     to ghcr.io only on a pushed tag and only if the repository VARIABLE DESKHAND_PUSH_IMAGE is
+#                     "true" (unset by default); the push job is the only one with packages: write
+#   package-manifests Homebrew formula and winget manifests from the unsigned run's checksums (dry run and
+#                     unsigned draft only; never attached to a release, never submitted anywhere)
 # Actions are pinned to full commit SHAs (the tag is in the comment); the Rust toolchain is installed with
 # rustup, which the runner already has, instead of a third-party action.
 name: release
@@ -41,6 +60,10 @@ on:
         description: "Build and package unsigned macOS, Linux and Windows files, then stop: no signing, no release"
         type: boolean
         default: true
+      stop_before_publish:
+        description: "Rehearse the tag path (what a pushed v* tag does) up to, but not including, publishing; overrides dry run"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -56,6 +79,12 @@ jobs:
     permissions: {}
     outputs:
       mode: ${{ steps.plan.outputs.mode }}
+      rehearsal: ${{ steps.plan.outputs.rehearsal }}
+      sign_linux: ${{ steps.plan.outputs.sign_linux }}
+      sign_windows: ${{ steps.plan.outputs.sign_windows }}
+      build_linux: ${{ steps.plan.outputs.build_linux }}
+      build_windows: ${{ steps.plan.outputs.build_windows }}
+      push_image: ${{ steps.plan.outputs.push_image }}
     steps:
       # Each secret is turned into true or false by the expression; the values never reach this job.
       # If the signing secrets ever move into a GitHub Environment on the sign job, this job must use the same
@@ -65,6 +94,11 @@ jobs:
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
           DRY_RUN: ${{ inputs.dry_run }}
+          STOP_BEFORE_PUBLISH: ${{ inputs.stop_before_publish }}
+          PUSH_IMAGE_VAR: ${{ vars.DESKHAND_PUSH_IMAGE }}
+          HAS_LINUX_GPG_PRIVATE_KEY_BASE64: ${{ secrets.LINUX_GPG_PRIVATE_KEY_BASE64 != '' }}
+          HAS_WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 != '' }}
+          HAS_WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD != '' }}
           HAS_MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 != '' }}
           HAS_MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD != '' }}
           HAS_MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY != '' }}
@@ -77,22 +111,66 @@ jobs:
             var="HAS_$name"
             if [ "${!var}" = true ]; then set=$((set + 1)); else missing="$missing $name"; fi
           done
-          if [ "$EVENT" = workflow_dispatch ] && [ "$DRY_RUN" = true ]; then
+          rehearsal=false
+          if [ "$EVENT" = workflow_dispatch ] && [ "$STOP_BEFORE_PUBLISH" = true ]; then rehearsal=true; fi
+          if [ "$EVENT" = workflow_dispatch ] && [ "$DRY_RUN" = true ] && [ "$rehearsal" = false ]; then
             mode=dry-run
           elif [ "$set" -ne 0 ] && [ "$set" -ne 6 ]; then
             echo "::error::Some signing secrets are set and some are not. Missing:$missing (see docs/releasing.md)."
             exit 1
           elif [ "$set" -eq 6 ]; then
             mode=signed
-          elif [ "$EVENT" = push ] && [[ "$REF" == refs/tags/v* ]]; then
+          elif { [ "$EVENT" = push ] && [[ "$REF" == refs/tags/v* ]]; } || [ "$rehearsal" = true ]; then
             mode=unsigned-draft
             echo "::warning::No signing secrets: this tag gets an UNSIGNED draft prerelease, not a signed release (see docs/releasing.md)."
           else
             mode=signed
           fi
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          echo "Release plan: **$mode** (event $EVENT, ref $REF, $set of 6 signing secrets set)" >> "$GITHUB_STEP_SUMMARY"
-          echo "plan: $mode"
+          # Linux and Windows signing: optional, independent of the six macOS secrets, never in a dry run.
+          sign_linux=false; sign_windows=false
+          if [ "$mode" = dry-run ]; then
+            echo "dry run: nothing is signed (no Linux detached signature, no Windows Authenticode), whatever secrets are set"
+          else
+            if [ "$HAS_LINUX_GPG_PRIVATE_KEY_BASE64" = true ]; then
+              sign_linux=true
+            else
+              echo "::notice::LINUX_GPG_PRIVATE_KEY_BASE64 is not set: skipping the Linux detached signature (the Linux files are not signed)."
+            fi
+            if [ "$HAS_WINDOWS_CERT_PFX_BASE64" = true ] && [ "$HAS_WINDOWS_CERT_PASSWORD" = true ]; then
+              sign_windows=true
+            elif [ "$HAS_WINDOWS_CERT_PFX_BASE64" = true ] || [ "$HAS_WINDOWS_CERT_PASSWORD" = true ]; then
+              echo "::error::Only one of WINDOWS_CERT_PFX_BASE64 and WINDOWS_CERT_PASSWORD is set; set both or neither (see docs/releasing.md)."
+              exit 1
+            else
+              echo "::notice::WINDOWS_CERT_PFX_BASE64 is not set: skipping Windows Authenticode signing (the .exe files are not signed)."
+            fi
+          fi
+          # Linux and Windows files: always in the two unsigned modes; in a signed run only when they get signed.
+          build_linux=false; build_windows=false
+          if [ "$mode" = dry-run ] || [ "$mode" = unsigned-draft ]; then build_linux=true; build_windows=true; fi
+          if [ "$mode" = signed ] && [ "$sign_linux" = true ]; then build_linux=true; fi
+          if [ "$mode" = signed ] && [ "$sign_windows" = true ]; then build_windows=true; fi
+          # The sandbox image is pushed only for a pushed tag, never in a rehearsal, and only if the owner
+          # turned it on with a repository variable.
+          push_image=false
+          if [ "$EVENT" = push ] && [[ "$REF" == refs/tags/v* ]] && [ "$rehearsal" = false ] && [ "$PUSH_IMAGE_VAR" = true ]; then push_image=true; fi
+          {
+            echo "mode=$mode"
+            echo "rehearsal=$rehearsal"
+            echo "sign_linux=$sign_linux"
+            echo "sign_windows=$sign_windows"
+            echo "build_linux=$build_linux"
+            echo "build_windows=$build_windows"
+            echo "push_image=$push_image"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "Release plan: **$mode** (event $EVENT, ref $REF, $set of 6 signing secrets set)"
+            echo
+            echo "- rehearsal (stop before publishing): $rehearsal"
+            echo "- Linux detached signature: $sign_linux; Windows Authenticode: $sign_windows"
+            echo "- sandbox image pushed to ghcr.io: $push_image (repository variable DESKHAND_PUSH_IMAGE is \"$PUSH_IMAGE_VAR\")"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "plan: $mode (rehearsal $rehearsal, sign linux $sign_linux, sign windows $sign_windows, push image $push_image)"
 
   # needs plan: a run the plan job refuses (some secrets set, some not) never spends a universal macOS build.
   # The plan job is never skipped, so the jobs that need build see it succeed or fail as before.
@@ -185,16 +263,18 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
+  # Signed tag: the draft release from the files collect-assets gathered and checked (the signed macOS zip, plus
+  # the Linux and Windows files that were signed, with their checksums and signatures). Not run in a rehearsal.
   publish:
-    needs: [plan, sign]
-    if: needs.plan.outputs.mode == 'signed' && startsWith(github.ref, 'refs/tags/')
+    needs: [plan, collect-assets]
+    if: needs.plan.outputs.mode == 'signed' && needs.plan.outputs.rehearsal != 'true' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: deskhand-macos
+          name: release-files
           path: out
       - name: Create a draft release
         env:
@@ -240,12 +320,12 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # Linux x86_64, unsigned. ubuntu-22.04 (glibc 2.35) so the binary also runs on older distributions than the
-  # newest runner image would produce. Like build, it compiles and holds no secrets; the check on its output
-  # happens in package-linux. Only the two modes that make unsigned files need it.
+  # Linux x86_64. ubuntu-22.04 (glibc 2.35) so the binary also runs on older distributions than the newest runner
+  # image would produce. Like build, it compiles and holds no secrets; the check on its output happens in
+  # package-linux. Built in the two unsigned modes, and in a signed run only when the Linux files get signed.
   build-linux:
     needs: plan
-    if: needs.plan.outputs.mode == 'dry-run' || needs.plan.outputs.mode == 'unsigned-draft'
+    if: needs.plan.outputs.build_linux == 'true'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -269,10 +349,10 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Windows x86_64, unsigned. The steps run in Git Bash (shell: bash) so the same script works as on Linux.
+  # Windows x86_64. The steps run in Git Bash (shell: bash) so the same script works as on Linux.
   build-windows:
     needs: plan
-    if: needs.plan.outputs.mode == 'dry-run' || needs.plan.outputs.mode == 'unsigned-draft'
+    if: needs.plan.outputs.build_windows == 'true'
     runs-on: windows-latest
     defaults:
       run:
@@ -297,11 +377,66 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # Authenticode-signs the two .exe files the build made (never in a dry run: the plan job leaves sign_windows
+  # false there). Holds the certificate, runs NO build tooling, and deletes the certificate file at the end. The
+  # signed files go to package-windows, which checks that a signature is attached before it zips them.
+  # NOT RUN YET: written against signtool's documented options and never run with a certificate (docs/releasing.md).
+  sign-windows:
+    needs: [plan, build-windows]
+    if: needs.plan.outputs.sign_windows == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned-windows-x86_64
+          path: dist/stage
+      - name: Check the signing secrets exist
+        shell: bash
+        env:
+          CERT: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if [ -z "$CERT" ] || [ -z "$PASSWORD" ]; then
+            echo "::error::Windows signing secrets are not set (see docs/releasing.md). Not signing."
+            exit 1
+          fi
+      - name: Sign with Authenticode and verify (no build tools run here)
+        shell: pwsh
+        env:
+          CERT: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          # An RFC 3161 timestamp keeps the signature valid after the certificate expires.
+          TIMESTAMP_URL: http://timestamp.digicert.com
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pfx = Join-Path $env:RUNNER_TEMP 'codesign.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT))
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } | Select-Object -Last 1
+          if (-not $signtool) { throw 'signtool.exe not found on this runner' }
+          foreach ($exe in 'deskhand.exe', 'deskhand-browser-host.exe') {
+            $f = Join-Path 'dist\stage' $exe
+            & $signtool.FullName sign /fd sha256 /td sha256 /tr $env:TIMESTAMP_URL /f $pfx /p $env:PASSWORD $f
+            if ($LASTEXITCODE -ne 0) { throw "signtool sign failed for $exe" }
+            & $signtool.FullName verify /pa /v $f
+            if ($LASTEXITCODE -ne 0) { throw "signtool verify failed for $exe" }
+          }
+      - name: Remove the certificate file
+        if: always()
+        shell: pwsh
+        run: Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $env:RUNNER_TEMP 'codesign.pfx')
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: signed-windows-x86_64
+          path: dist/stage
+          if-no-files-found: error
+          retention-days: 1
+
   # The Linux tarball and .deb from the build's binaries, after the checks in scripts/release-unsigned.sh. The
   # artifact service does not keep file modes, so the script sets them itself. No build tooling runs here.
   package-linux:
     needs: [plan, build-linux]
-    if: needs.plan.outputs.mode == 'dry-run' || needs.plan.outputs.mode == 'unsigned-draft'
+    if: needs.plan.outputs.build_linux == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -311,7 +446,7 @@ jobs:
         with:
           name: unsigned-linux-x86_64
           path: dist/stage
-      - name: Package without signing (no build tools run here)
+      - name: Package (no build tools run here)
         run: scripts/release-unsigned.sh linux package
       - name: Packaging is reproducible (the same binaries give the same files)
         run: |
@@ -335,9 +470,9 @@ jobs:
           MODE: ${{ needs.plan.outputs.mode }}
         run: |
           {
-            echo "### Unsigned Linux x86_64 build ($MODE)"
+            echo "### Linux x86_64 build ($MODE)"
             echo
-            echo "Built and packaged; **not signed** (there is no Linux signing in this pipeline). Publishing was skipped."
+            echo "Built and packaged; the files themselves carry **no signature**. A detached gpg signature is made by the sign-linux job only when LINUX_GPG_PRIVATE_KEY_BASE64 is set. Publishing was skipped."
             echo
             echo '```'
             cat dist/*-linux-*-unsigned.tar.gz.sha256 dist/*-linux-*-unsigned.deb.sha256
@@ -345,11 +480,15 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # The Windows zip from the build's binaries. Packaged on Linux on purpose: it only checks and zips data.
+  # The Windows zip from the build's binaries (the signed ones when sign-windows ran). Packaged on Linux on
+  # purpose: it only checks and zips data. A signed run needs the signed .exe files to carry a signature, which the
+  # script checks; the zip is then named without "-unsigned".
   package-windows:
-    needs: [plan, build-windows]
-    if: needs.plan.outputs.mode == 'dry-run' || needs.plan.outputs.mode == 'unsigned-draft'
+    needs: [plan, build-windows, sign-windows]
+    if: ${{ !cancelled() && needs.plan.outputs.build_windows == 'true' && needs.build-windows.result == 'success' && (needs.sign-windows.result == 'success' || needs.sign-windows.result == 'skipped') }}
     runs-on: ubuntu-latest
+    outputs:
+      artifact: ${{ steps.name.outputs.artifact }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -358,34 +497,56 @@ jobs:
         with:
           name: unsigned-windows-x86_64
           path: dist/stage
-      - name: Package without signing (no build tools run here)
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.sign-windows.result == 'success'
+        with:
+          name: signed-windows-x86_64
+          path: signed
+      - name: Use the signed binaries
+        if: needs.sign-windows.result == 'success'
+        run: cp -f signed/*.exe dist/stage/
+      - id: name
+        env:
+          SIGNED: ${{ needs.sign-windows.result == 'success' && '1' || '' }}
+        run: |
+          if [ "$SIGNED" = 1 ]; then echo "artifact=deskhand-windows-signed" >> "$GITHUB_OUTPUT"; else echo "artifact=deskhand-windows-unsigned" >> "$GITHUB_OUTPUT"; fi
+      - name: Package (no build tools run here)
+        env:
+          DESKHAND_WINDOWS_SIGNED: ${{ needs.sign-windows.result == 'success' && '1' || '' }}
         run: scripts/release-unsigned.sh windows package
       - name: Packaging is reproducible (the same binaries give the same files)
+        env:
+          DESKHAND_WINDOWS_SIGNED: ${{ needs.sign-windows.result == 'success' && '1' || '' }}
         run: |
           mkdir -p "$RUNNER_TEMP/first"
-          cp dist/*-windows-*-unsigned.*.sha256 "$RUNNER_TEMP/first/"
+          cp dist/deskhand-*-windows-*.sha256 "$RUNNER_TEMP/first/"
           scripts/release-unsigned.sh windows package >/dev/null
           for f in "$RUNNER_TEMP"/first/*.sha256; do cmp "$f" "dist/$(basename "$f")"; done
           echo "packaged twice, identical checksums"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: deskhand-windows-unsigned
+          name: ${{ steps.name.outputs.artifact }}
           path: |
-            dist/*-windows-*-unsigned.zip
-            dist/*-windows-*-unsigned.zip.sha256
+            dist/deskhand-*-windows-*.zip
+            dist/deskhand-*-windows-*.zip.sha256
           if-no-files-found: error
           retention-days: 7
       - name: Summary
         env:
           MODE: ${{ needs.plan.outputs.mode }}
+          ARTIFACT: ${{ steps.name.outputs.artifact }}
         run: |
           {
-            echo "### Unsigned Windows x86_64 build ($MODE)"
+            echo "### Windows x86_64 build ($MODE): $ARTIFACT"
             echo
-            echo "Built and packaged; **no Authenticode signature** (Windows signing needs a certificate that is not set up). SmartScreen warns before running it. Publishing was skipped."
+            if [ "$ARTIFACT" = deskhand-windows-signed ]; then
+              echo "The .exe files carry an Authenticode signature (checked here and by signtool in sign-windows). Publishing was skipped."
+            else
+              echo "Built and packaged; **no Authenticode signature** (sign-windows runs only when WINDOWS_CERT_PFX_BASE64 and WINDOWS_CERT_PASSWORD are set). SmartScreen warns before running it. Publishing was skipped."
+            fi
             echo
             echo '```'
-            cat dist/*-windows-*-unsigned.zip.sha256
+            cat dist/deskhand-*-windows-*.zip.sha256
             for b in deskhand.exe deskhand-browser-host.exe; do echo "$b: $(file -b "dist/stage/$b" | cut -d, -f1-2)"; done
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
@@ -395,7 +556,7 @@ jobs:
   # the oldest supported image; holds no secrets and is not part of what gets published.
   smoke-linux:
     needs: [plan, package-linux]
-    if: needs.plan.outputs.mode == 'dry-run' || needs.plan.outputs.mode == 'unsigned-draft'
+    if: needs.plan.outputs.build_linux == 'true'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -421,7 +582,9 @@ jobs:
   # The finished Windows zip, taken from the artifact: checksum matches and the .exe starts.
   smoke-windows:
     needs: [plan, package-windows]
-    if: needs.plan.outputs.mode == 'dry-run' || needs.plan.outputs.mode == 'unsigned-draft'
+    # An explicit status check: package-windows hangs below sign-windows, which is skipped when nothing is signed,
+    # and a plain `if` would then skip this job too.
+    if: ${{ !cancelled() && needs.plan.outputs.build_windows == 'true' && needs.package-windows.result == 'success' }}
     runs-on: windows-latest
     defaults:
       run:
@@ -429,44 +592,336 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: deskhand-windows-unsigned
+          name: ${{ needs.package-windows.outputs.artifact }}
           path: out
       - name: Checksum, unzip, start
         working-directory: out
         run: |
           sha256sum -c ./*.sha256
-          powershell -NoProfile -Command "Expand-Archive -Path (Get-ChildItem -Filter *-unsigned.zip).FullName -DestinationPath unz"
+          powershell -NoProfile -Command "Expand-Archive -Path (Get-ChildItem -Filter *.zip).FullName -DestinationPath unz"
           dir="$(echo unz/*/)"
           out="$("${dir}deskhand.exe" recipe list)"
           grep -q calculator-compute <<<"$out"
           echo "the .exe starts"
           powershell -NoProfile -Command "Get-ChildItem unz -Recurse -Filter *.exe | ForEach-Object { (Get-AuthenticodeSignature \$_.FullName).Status.ToString() + '  ' + \$_.Name }"
 
+  # A detached, armored gpg signature (.asc) for the Linux tarball and .deb, made only when
+  # LINUX_GPG_PRIVATE_KEY_BASE64 is set (the plan job leaves sign_linux false otherwise, and says so in its log).
+  # The files themselves are not changed, so their names still say "unsigned"; the signature is the .asc beside
+  # them, verified here with the key's own public half, which is attached too. Holds the key, runs NO build
+  # tooling, and deletes the keyring at the end. Taken after smoke-linux, so only files that start get signed.
+  # NOT RUN YET with a real key (docs/releasing.md).
+  sign-linux:
+    needs: [plan, package-linux, smoke-linux]
+    if: needs.plan.outputs.sign_linux == 'true'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: deskhand-linux-unsigned
+          path: out
+      - name: Check the signing key exists
+        env:
+          KEY: ${{ secrets.LINUX_GPG_PRIVATE_KEY_BASE64 }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::error::LINUX_GPG_PRIVATE_KEY_BASE64 is not set (see docs/releasing.md). Not signing."
+            exit 1
+          fi
+      - name: Sign the tarball and the .deb (detached, armored) and verify
+        env:
+          KEY: ${{ secrets.LINUX_GPG_PRIVATE_KEY_BASE64 }}
+          PASSPHRASE: ${{ secrets.LINUX_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          install -d -m 700 "$GNUPGHOME"
+          echo "$KEY" | base64 --decode | gpg --batch --quiet --import
+          secret_keys="$(gpg --batch --list-secret-keys --with-colons | grep -c '^sec:' || true)"
+          if [ "$secret_keys" -ne 1 ]; then
+            echo "::error::The imported key file must hold exactly one secret key, found $secret_keys."
+            exit 1
+          fi
+          fpr="$(gpg --batch --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')"
+          mkdir -p sigs
+          for f in out/*-unsigned.tar.gz out/*-unsigned.deb; do
+            printf '%s' "$PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+              --local-user "$fpr" --armor --detach-sign --output "sigs/$(basename "$f").asc" "$f"
+            gpg --batch --verify "sigs/$(basename "$f").asc" "$f"
+          done
+          gpg --batch --armor --export "$fpr" > sigs/deskhand-linux-signing-key.pub.asc
+          {
+            echo "### Linux detached signatures"
+            echo
+            echo "Signed with key \`$fpr\`. Verify with \`gpg --import deskhand-linux-signing-key.pub.asc\` and \`gpg --verify <file>.asc <file>\`; compare the fingerprint with the one the project publishes."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove the keyring
+        if: always()
+        run: |
+          GNUPGHOME="$RUNNER_TEMP/gnupg" gpgconf --kill gpg-agent || true
+          rm -rf "$RUNNER_TEMP/gnupg"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: deskhand-linux-signatures
+          path: sigs/*.asc
+          if-no-files-found: error
+          retention-days: 7
+
+  # What a tag would release, gathered in one place and checked, so that a rehearsal runs everything a real tag
+  # does except the last step. Read-only, no secrets. It re-checks every checksum, and every Linux signature with
+  # the public key that came with it, and fails if a file the plan promised is missing. Then it writes what
+  # publishing will do into the run summary. Not run for a dry run (that one is the unsigned build only).
+  collect-assets:
+    needs: [plan, sign, package-unsigned, package-linux, package-windows, smoke-linux, smoke-windows, sign-linux, sign-windows]
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.mode != 'dry-run' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.plan.outputs.mode == 'signed'
+        with:
+          name: deskhand-macos
+          path: out
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.plan.outputs.mode == 'unsigned-draft'
+        with:
+          name: deskhand-macos-unsigned
+          path: out
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.plan.outputs.build_linux == 'true'
+        with:
+          name: deskhand-linux-unsigned
+          path: out
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.plan.outputs.sign_linux == 'true'
+        with:
+          name: deskhand-linux-signatures
+          path: out
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.plan.outputs.build_windows == 'true'
+        with:
+          name: ${{ needs.package-windows.outputs.artifact }}
+          path: out
+      - name: Check the files
+        env:
+          MODE: ${{ needs.plan.outputs.mode }}
+          BUILD_LINUX: ${{ needs.plan.outputs.build_linux }}
+          SIGN_LINUX: ${{ needs.plan.outputs.sign_linux }}
+          BUILD_WINDOWS: ${{ needs.plan.outputs.build_windows }}
+          SIGN_WINDOWS: ${{ needs.plan.outputs.sign_windows }}
+        run: |
+          set -euo pipefail
+          cd out
+          find . -maxdepth 1 -type f -printf '%s  %f\n' | sort -k2
+          expect() { compgen -G "$1" >/dev/null || { echo "::error::expected $1 in the collected files and found none"; exit 1; }; }
+          if [ "$MODE" = signed ]; then expect 'deskhand-*-macos.zip'; else expect 'deskhand-*-macos-unsigned.zip'; fi
+          if [ "$BUILD_LINUX" = true ]; then expect 'deskhand-*-linux-*.tar.gz'; expect 'deskhand-*-linux-*.deb'; fi
+          if [ "$BUILD_WINDOWS" = true ]; then expect 'deskhand-*-windows-*.zip'; fi
+          sha256sum -c ./*.sha256
+          if [ "$SIGN_LINUX" = true ]; then
+            expect 'deskhand-linux-signing-key.pub.asc'
+            export GNUPGHOME="$RUNNER_TEMP/gnupg-verify"
+            install -d -m 700 "$GNUPGHOME"
+            gpg --batch --quiet --import deskhand-linux-signing-key.pub.asc
+            for f in deskhand-*-linux-*.tar.gz deskhand-*-linux-*.deb; do gpg --batch --verify "$f.asc" "$f"; done
+            gpgconf --kill gpg-agent || true
+          fi
+          if [ "$SIGN_WINDOWS" = true ]; then expect 'deskhand-*-windows-x86_64.zip'; fi
+      - name: Write the draft's title and notes, and say what publishing will do
+        env:
+          MODE: ${{ needs.plan.outputs.mode }}
+          REHEARSAL: ${{ needs.plan.outputs.rehearsal }}
+          SIGN_LINUX: ${{ needs.plan.outputs.sign_linux }}
+          SIGN_WINDOWS: ${{ needs.plan.outputs.sign_windows }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          mkdir meta
+          signed_note=""
+          [ "$SIGN_LINUX" = true ] && signed_note="$signed_note The Linux tarball and .deb come with a detached gpg signature (.asc) and the public key; their names still say unsigned because the files themselves are unchanged."
+          [ "$SIGN_WINDOWS" = true ] && signed_note="$signed_note The Windows .exe files carry an Authenticode signature."
+          if [ "$MODE" = unsigned-draft ]; then
+            printf '%s' "$GITHUB_REF_NAME (UNSIGNED, not for distribution)" > meta/title.txt
+            printf '%s\n' "UNSIGNED BUILD, NOT FOR DISTRIBUTION. The signing secrets were not set when this tag was built, so the macOS binaries are neither signed with a Developer ID nor notarized (macOS warns before running them, and permissions granted to them do not survive an update). Unless a note below says otherwise, the Windows .exe files have no Authenticode signature (SmartScreen warns) and the Linux tarball and .deb have no signature. Every unsigned file name says unsigned.$signed_note Do not publish this draft as the release. To replace it with a signed one, add the secrets (docs/releasing.md), delete this draft, and run the release workflow on the tag with dry_run off." > meta/notes.md
+          fi
+          if [ "$MODE" = signed ] && [ "$REHEARSAL" != true ] && [[ "$GITHUB_REF" == refs/tags/* ]]; then publishing="a DRAFT release (never published by the workflow)"
+          elif [ "$MODE" = unsigned-draft ] && [ "$REHEARSAL" != true ] && [ "$EVENT" = push ] && [[ "$GITHUB_REF" == refs/tags/* ]]; then publishing="a DRAFT PRERELEASE titled UNSIGNED (never published by the workflow)"
+          elif [ "$REHEARSAL" = true ]; then publishing="nothing: this is a rehearsal (stop_before_publish), so the publish job is skipped"
+          else publishing="nothing: this ref is not a pushed v* tag"
+          fi
+          {
+            echo "### Release files collected ($MODE)"
+            echo
+            echo "Publishing will create: $publishing."
+            echo
+            echo '```'
+            find out -maxdepth 1 -type f -printf '%f\n' | sort
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-files
+          path: out/*
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: needs.plan.outputs.mode == 'unsigned-draft'
+        with:
+          name: release-meta
+          path: meta/*
+          if-no-files-found: error
+          retention-days: 7
+
   # A pushed tag without signing secrets: a draft prerelease with the unsigned macOS zip, Linux tarball and
-  # .deb and Windows zip, labelled as such in its title and notes. Never published by the workflow.
+  # .deb and Windows zip (and whatever Linux and Windows signing secrets made signed), labelled as such in its
+  # title and notes, both written by collect-assets. Never published by the workflow. Not run in a rehearsal.
   publish-unsigned:
-    needs: [plan, package-unsigned, package-linux, package-windows, smoke-linux, smoke-windows]
-    if: needs.plan.outputs.mode == 'unsigned-draft' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: [plan, collect-assets]
+    if: needs.plan.outputs.mode == 'unsigned-draft' && needs.plan.outputs.rehearsal != 'true' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: deskhand-macos-unsigned
+          name: release-files
           path: out
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: deskhand-linux-unsigned
-          path: out
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: deskhand-windows-unsigned
-          path: out
+          name: release-meta
+          path: meta
       - name: Create an UNSIGNED draft prerelease
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          notes="UNSIGNED BUILD, NOT FOR DISTRIBUTION. The signing secrets were not set when this tag was built, so the macOS binaries are neither signed with a Developer ID nor notarized (macOS warns before running them, and permissions granted to them do not survive an update), the Windows .exe files have no Authenticode signature (SmartScreen warns), and the Linux tarball and .deb are unsigned too. Every file name says unsigned. Do not publish this draft as the release. To replace it with a signed one, add the secrets (docs/releasing.md), delete this draft, and run the release workflow on the tag with dry_run off."
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --prerelease \
-            --title "$GITHUB_REF_NAME (UNSIGNED, not for distribution)" --notes "$notes" out/*
+            --title "$(cat meta/title.txt)" --notes-file meta/notes.md out/*
+
+  # The sandbox image (docker/Dockerfile, docs/sandbox.md): built from this checkout and smoke-tested the way the
+  # docs say to run it. Built on every run, so a dry run and a rehearsal exercise it. Pushing is the next job's, and
+  # only when the plan says push_image (a pushed v* tag, not a rehearsal, repository variable DESKHAND_PUSH_IMAGE
+  # set to "true"); by default nothing leaves the runner. No secrets, no token that can write.
+  image:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check the versions (and the tag)
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            node scripts/check-versions.mjs --tag "$GITHUB_REF_NAME"
+          else
+            node scripts/check-versions.mjs
+          fi
+      - name: Build the image
+        run: docker build -f docker/Dockerfile -t deskhand-sandbox:candidate .
+      - name: Smoke test inside the container
+        run: |
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 \
+            --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 --memory 2g \
+            -e DESKHAND_SMOKE_HARDENED=1 \
+            deskhand-sandbox:candidate smoke
+      - name: Keep the tested image for the push job
+        if: needs.plan.outputs.push_image == 'true'
+        run: docker save deskhand-sandbox:candidate | gzip -1 > "$RUNNER_TEMP/image.tar.gz"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: needs.plan.outputs.push_image == 'true'
+        with:
+          name: sandbox-image
+          path: ${{ runner.temp }}/image.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+      - name: Summary
+        env:
+          PUSH: ${{ needs.plan.outputs.push_image }}
+        run: |
+          {
+            echo "### Sandbox image"
+            echo
+            echo "Built and smoke-tested. Push to ghcr.io: $PUSH (needs a pushed v* tag and the repository variable DESKHAND_PUSH_IMAGE=true)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Pushes exactly the image the job above tested, as ghcr.io/<owner>/deskhand-sandbox:<version> (the reference
+  # npm/server.json names, checked here), never :latest. The only job here with packages: write. Off by default.
+  image-push:
+    needs: [plan, image]
+    if: needs.plan.outputs.push_image == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sandbox-image
+          path: ${{ runner.temp }}
+      - name: Load, tag and check the reference against server.json
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          gunzip -c "$RUNNER_TEMP/image.tar.gz" | docker load
+          version="${GITHUB_REF_NAME#v}"
+          ref="ghcr.io/${OWNER,,}/deskhand-sandbox:$version"
+          want="$(jq -r '.packages[] | select(.registryType == "oci") | .identifier' npm/server.json)"
+          if [ "$ref" != "$want" ]; then
+            echo "::error::npm/server.json names $want but this run would push $ref"
+            exit 1
+          fi
+          docker tag deskhand-sandbox:candidate "$ref"
+          echo "REF=$ref" >> "$GITHUB_ENV"
+      - name: Log in and push
+        env:
+          TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          docker push "$REF"
+          docker logout ghcr.io
+          echo "pushed $REF" >> "$GITHUB_STEP_SUMMARY"
+
+  # Homebrew formula and winget manifests from this run's checksums (scripts/gen-package-manifests.mjs), as
+  # workflow artifacts only. They are generated from UNSIGNED files (--allow-unsigned, which also stamps them),
+  # so they are a check that the generator and the templates work on a real run, never something to submit.
+  # The generator checks them (YAML parse, formula syntax) before this job uploads anything.
+  package-manifests:
+    needs: [plan, package-unsigned, package-linux, package-windows]
+    if: ${{ !cancelled() && !failure() && (needs.plan.outputs.mode == 'dry-run' || needs.plan.outputs.mode == 'unsigned-draft') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: deskhand-macos-unsigned
+          path: checksums
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: deskhand-linux-unsigned
+          path: checksums
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.package-windows.outputs.artifact }}
+          path: checksums
+      - name: Generate and check the manifests
+        run: |
+          node scripts/gen-package-manifests.mjs --checksums checksums --out manifests --allow-unsigned --check
+          find manifests -type f | sort
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: package-manifests-UNSIGNED-do-not-publish
+          path: manifests
+          if-no-files-found: error
+          retention-days: 7

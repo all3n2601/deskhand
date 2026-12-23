@@ -1,0 +1,22 @@
+# {{HEADER}}
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: {{WINGET_ID}}
+PackageVersion: {{VERSION}}
+PackageLocale: en-US
+Publisher: deskhand contributors
+PublisherUrl: https://github.com/all3n2601
+PackageName: deskhand
+PackageUrl: https://github.com/all3n2601/deskhand
+License: Apache-2.0
+LicenseUrl: https://github.com/all3n2601/deskhand/blob/main/LICENSE
+ShortDescription: Read and operate native desktop apps via accessibility APIs, under an allow/deny policy you set.
+Moniker: deskhand
+Tags:
+  - mcp
+  - computer-use
+  - accessibility
+  - automation
+ReleaseNotesUrl: https://github.com/all3n2601/deskhand/releases/tag/v{{VERSION}}
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

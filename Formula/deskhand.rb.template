@@ -1,0 +1,58 @@
+#: Homebrew formula template for deskhand (roadmap R8.2). Not a formula yet: it has a .template extension so no tap
+#: picks it up, and the double-brace placeholders are filled in by scripts/gen-package-manifests.mjs from a release's
+#: .sha256 files. The result goes into the owner's tap (docs/releasing.md); nothing here publishes it.
+#:
+#: Lines that start with "#:" are notes for this template and are dropped from the output. The "# @if NAME" ...
+#: "# @end NAME" (and "# @ifnot NAME") lines are directives of the generator, dropped too. This file is valid Ruby
+#: as it stands, so `ruby -c Formula/deskhand.rb.template` is a first syntax check.
+
+# {{HEADER}}
+class Deskhand < Formula
+  desc "Operate native desktop apps via accessibility APIs, under a policy you set"
+  homepage "https://github.com/all3n2601/deskhand"
+  license "Apache-2.0"
+
+  #: The macOS zip is one universal binary (arm64 and x86_64) from scripts/release-macos.sh, so both arms name it.
+  #: Homebrew reads the version from the URL: there is no separate `version` line. On Linux only x86_64 has a file.
+  on_macos do
+    on_arm do
+      url "{{MACOS_URL}}"
+      sha256 "{{MACOS_SHA256}}"
+    end
+    on_intel do
+      url "{{MACOS_URL}}"
+      sha256 "{{MACOS_SHA256}}"
+    end
+  end
+
+  # @if linux
+  on_linux do
+    on_intel do
+      url "{{LINUX_URL}}"
+      sha256 "{{LINUX_SHA256}}"
+    end
+  end
+  # @end linux
+  # @ifnot linux
+  depends_on :macos
+  # @end linux
+
+  def install
+    # `deskhand browser install` looks for the browser host next to the deskhand executable.
+    bin.install "deskhand", "deskhand-browser-host"
+  end
+
+  def caveats
+    <<~EOS
+      deskhand needs the Accessibility permission (and Screen Recording for screenshots) on macOS. Run
+        deskhand doctor
+      to see what is missing and where to grant it. The permission belongs to the deskhand binary: after an
+      upgrade it may have to be granted again if the binary's signature changed.
+    EOS
+  end
+
+  test do
+    # Needs no desktop session: lists the built-in recipes.
+    assert_match "calculator-compute", shell_output("#{bin}/deskhand recipe list")
+  end
+end

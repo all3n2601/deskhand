@@ -42,6 +42,35 @@
           "isRequired": false
         }
       ]
+    },
+    {
+      "registryType": "oci",
+      "registryBaseUrl": "https://ghcr.io",
+      "identifier": "ghcr.io/all3n2601/deskhand-sandbox:0.0.1",
+      "transport": {
+        "type": "stdio"
+      },
+      "runtimeHint": "docker",
+      "runtimeArguments": [
+        { "type": "named", "name": "--interactive", "description": "Keep stdin open: the MCP client talks to the server over it." },
+        { "type": "named", "name": "--rm", "description": "Remove the container when the client disconnects." },
+        { "type": "named", "name": "--network", "value": "none", "description": "No network at all: deskhand needs only unix sockets inside the container." },
+        { "type": "named", "name": "--read-only", "description": "Read-only root file system." },
+        { "type": "named", "name": "--tmpfs", "value": "/tmp:rw,noexec,nosuid,nodev,mode=1777", "description": "Memory-backed /tmp for the sockets and caches the virtual desktop writes." },
+        { "type": "named", "name": "--cap-drop", "value": "ALL", "description": "No Linux capabilities." },
+        { "type": "named", "name": "--security-opt", "value": "no-new-privileges", "description": "No way to gain any." }
+      ],
+      "packageArguments": [
+        { "type": "positional", "value": "mcp" }
+      ],
+      "environmentVariables": [
+        {
+          "name": "DESKHAND_SANDBOX_ALLOW",
+          "description": "Comma-separated app names the agent may touch inside the container. Defaults to the bundled test app only.",
+          "default": "deskhand-fixture",
+          "isRequired": false
+        }
+      ]
     }
   ]
 }

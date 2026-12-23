@@ -15,8 +15,8 @@ const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 // crates: path -> a TOML version value ('"1.2.3"'), "inherit" (version.workspace = true), "inherit-table"
 // (version = { workspace = true }) or null (no version line). serverPkgs: the packages' versions in server.json
 // (an entry of MISSING has no version field); null leaves the packages key out. MISSING for chrome, firefox, npm
-// or server leaves that file's version field out.
-function fakeRepo({ ws = null, crates = { "crates/a": '"1.2.3"', "crates/b": '"1.2.3"' }, chrome = "1.2.3", firefox = "1.2.3", npm = "1.2.3", server = "1.2.3", serverPkg = "1.2.3", serverPkgs = [serverPkg] } = {}) {
+// or server leaves that file's version field out. ociIdentifiers: OCI packages (no version field) added after them.
+function fakeRepo({ ws = null, crates = { "crates/a": '"1.2.3"', "crates/b": '"1.2.3"' }, chrome = "1.2.3", firefox = "1.2.3", npm = "1.2.3", server = "1.2.3", serverPkg = "1.2.3", serverPkgs = [serverPkg], ociIdentifiers = [] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "dh-versions-"));
   const write = (p, s) => { mkdirSync(dirname(join(dir, p)), { recursive: true }); writeFileSync(join(dir, p), s); };
   const list = Object.keys(crates).map((c) => `  "${c}",`).join("\n");
@@ -29,7 +29,9 @@ function fakeRepo({ ws = null, crates = { "crates/a": '"1.2.3"', "crates/b": '"1
   write("extension/manifest.firefox.json", JSON.stringify({ manifest_version: 3, ...versionField(firefox) }));
   write("npm/package.json", JSON.stringify({ name: "x", ...versionField(npm) }));
   const packages = serverPkgs === null ? undefined : serverPkgs.map((v, i) => ({ identifier: `x${i}`, ...versionField(v) }));
-  write("npm/server.json", JSON.stringify({ name: "x", ...versionField(server), packages }));
+  // OCI packages carry no version field: the image tag is their version.
+  const oci = ociIdentifiers.map((identifier) => ({ registryType: "oci", identifier }));
+  write("npm/server.json", JSON.stringify({ name: "x", ...versionField(server), packages: packages === undefined ? undefined : [...packages, ...oci] }));
   return dir;
 }
 
@@ -182,4 +184,18 @@ test("the command line exits 0 when versions agree, 1 when they do not, 2 on bad
 test("the real tree agrees with itself", () => {
   const r = check(repoRoot);
   assert.deepEqual(r.problems, [], r.problems.join("\n"));
+});
+
+test("an OCI package's version is its image tag, and a wrong, missing or digest tag fails", () => {
+  withRepo({ ociIdentifiers: ["ghcr.io/o/img:1.2.3"] }, (dir) => {
+    const r = check(dir);
+    assert.deepEqual(r.problems, []);
+    assert.equal(r.found.at(-1).version, "1.2.3");
+  });
+  // a registry port is not a tag
+  withRepo({ ociIdentifiers: ["localhost:5000/o/img:1.2.3"] }, (dir) => assert.deepEqual(check(dir).problems, []));
+  withRepo({ ociIdentifiers: ["ghcr.io/o/img:1.2.4"] }, (dir) => assert.deepEqual(check(dir).problems, ["npm/server.json packages[1]: 1.2.4 (expected 1.2.3)"]));
+  for (const id of ["ghcr.io/o/img", "localhost:5000/o/img", "ghcr.io/o/img:", "ghcr.io/o/img@sha256:" + "a".repeat(64)]) {
+    withRepo({ ociIdentifiers: [id] }, (dir) => assert.deepEqual(check(dir).problems, ["npm/server.json packages[1]: no version"], id));
+  }
 });
