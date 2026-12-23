@@ -350,7 +350,8 @@ try {
         $sizes = if ($env:CACHE_BENCH_SIZES) { $env:CACHE_BENCH_SIZES } else { "100,300,1000,5000" }
         $passes = if ($env:CACHE_BENCH_PASSES) { $env:CACHE_BENCH_PASSES } else { "5" }
         $spawn = ('"{0}" --rows {{rows}}' -f $listFixture)
-        # Measured on CI (run 51440360212): cached 2.54x to 2.92x faster from 100 to 5,000 rows, 32 platform calls at every size.
+        # Measured on CI: cached 2.21x to 2.92x faster from 100 to 5,000 rows across runs (51440360212, 51447281634), 32 platform
+        # calls at every size. 1.6x still catches the 0.44x to 0.91x of the subtree request this replaced.
         python -u bench/cache_bench.py `
             --label winforms `
             --dh $dh `
@@ -359,7 +360,7 @@ try {
             --sizes $sizes `
             --passes $passes `
             --settle-s 1 `
-            --min-cached-speedup 2.0 `
+            --min-cached-speedup 1.6 `
             --max-call-growth-ratio 1.2 `
             --max-calls-300 40 `
             --max-calls-1000 40 `

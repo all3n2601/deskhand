@@ -295,14 +295,7 @@ mod live {
         // `BuildUpdatedCache` made for this element or one above it (see `Kids`).
         fn read_cached_node(&self, el: &IUIAutomationElement, kids: Kids, depth: usize, walk: &mut CacheWalk) -> Result<Option<CachedTree>, ErrorCode> {
             let trace = walk.trace;
-            // Cap total cached elements so a hostile app cannot make us hold an unbounded tree, while
-            // letting long lists (e.g. 5,000 rows where only the last 20 are on screen) reach the
-            // visible-rows filter without earlier off-screen rows exhausting `MAX_NODES`.
-            if walk.seen >= crate::model::MAX_CACHE_ITEMS {
-                if trace { eprintln!("cache-trace[windows]: seen={} >= MAX_CACHE_ITEMS={}", walk.seen, crate::model::MAX_CACHE_ITEMS); }
-                return Err(ErrorCode::Unavailable);
-            }
-            walk.seen += 1;
+            walk.held += 1;
             let is_offscreen = match unsafe { el.CachedIsOffscreen() } {
                 Ok(v) => Some(v.as_bool()),
                 Err(_) => None,
@@ -365,8 +358,12 @@ mod live {
             };
             let mut children = Vec::new();
             let mut child_count = 0usize;
-            if is_offscreen != Some(true) {
-                // Nothing below an off-screen element is ever fetched: the cost of a cached read follows what is on
+            let reads_below = crate::model::cache_reads_below(is_offscreen, control_type);
+            if reads_below {
+                walk.seen += 1;
+            }
+            if reads_below {
+                // Nothing below an off-screen element is ever fetched (a header excepted): the cost of a cached read follows what is on
                 // screen, not the length of a list (a subtree request fetched every cell of every row, ~0.5 ms each
                 // on the CI WinForms list, and lost to the per-node walk from 1,000 rows).
                 let (holder, below) = match kids {
@@ -391,7 +388,16 @@ mod live {
                         })?.max(0) as usize;
                         child_count = n;
                         if depth < MAX_DEPTH {
+                            let mut cut = false;
                             for i in 0..n as i32 {
+                                // A hostile or huge app must not make us hold an unbounded tree: past the limits the read is
+                                // cut, not abandoned (the per-node walk would pay for it all again), and the parent keeps its
+                                // real count so the model reports what was left out.
+                                if walk.seen >= crate::model::MAX_CACHE_ITEMS || walk.held >= MAX_CACHE_HELD {
+                                    if trace { eprintln!("cache-trace[windows]: cut at on-screen={} held={}", walk.seen, walk.held); }
+                                    cut = true;
+                                    break;
+                                }
                                 let child = unsafe { kids.GetElement(i) }.map_err(|e| {
                                     if trace { eprintln!("cache-trace[windows]: kids.GetElement({i}) failed depth={depth} ct={control_type}: {e}"); }
                                     unavailable(e)
@@ -400,7 +406,9 @@ mod live {
                                     children.push(node);
                                 }
                             }
-                            child_count = children.len();
+                            if !cut {
+                                child_count = children.len();
+                            }
                         }
                     }
                     // A leaf: UI Automation answers S_OK with a NULL array, which windows-rs turns into an error
@@ -457,10 +465,17 @@ mod live {
     }
 
     /// One cached read of a window: its two requests and what it has spent.
+    /// Most elements one cached read holds in all, off-screen ones included (they have no children read below them);
+    /// `MAX_CACHE_ITEMS` bounds the ones on screen. Past either the read is cut (R5.3).
+    const MAX_CACHE_HELD: usize = 200_000;
+
     struct CacheWalk {
         children: IUIAutomationCacheRequest,
         subtree: IUIAutomationCacheRequest,
+        /// Elements read whose children are read too (on screen, or a header).
         seen: usize,
+        /// Every element read.
+        held: usize,
         calls: u64,
         trace: bool,
     }
@@ -669,6 +684,7 @@ mod live {
                 children: self.cache_request(TreeScope_Children)?,
                 subtree: self.cache_request(TreeScope_Subtree)?,
                 seen: 0,
+                held: 0,
                 calls: 0,
                 trace,
             };

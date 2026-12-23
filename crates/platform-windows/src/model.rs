@@ -15,7 +15,7 @@ pub type El = String;
 pub(crate) const MAX_NODES: usize = 2000;
 /// Lists and tables longer than this apply the visible-rows + header rule (same threshold as macOS, R2.11).
 const VISIBLE_ROW_THRESHOLD: usize = 20;
-/// Most elements a bulk `CacheRequest` snapshot may walk before falling back to the per-node path (matches Linux).
+/// Most on-screen elements a cached read walks before it is cut (what is past the limit is counted as left out).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const MAX_CACHE_ITEMS: usize = 20_000;
 pub(crate) const MAX_DEPTH: usize = 12;
@@ -384,6 +384,8 @@ impl<B: Uia> UiaPlatform<B> {
                 node.collapsed = c.child_count;
             }
             NodeSource::Cached(c) => {
+                // a cached read cut at its limits keeps the real count: what it did not read is left out, and said so
+                node.collapsed += c.child_count.saturating_sub(c.children.len());
                 let is_long_rows = clip.is_some() && is_rows_container(c.control_type) && c.children.len() > VISIBLE_ROW_THRESHOLD;
                 let only = if is_long_rows {
                     cached_visible_row_indexes(&c.children, child_clip.flatten())
@@ -581,6 +583,13 @@ fn cached_visible_row_indexes(kids: &[CachedTree], clip: Option<Bounds>) -> Opti
         }
     }
     visible_children(kids.len(), &visible_rows, &headers)
+}
+
+/// Whether a cached read fetches what is below an element: not below one that is off screen, except a header, which the
+/// read keeps (and reads into) even when scrolled out (R2.11). One rule for the live bus and the mock.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn cache_reads_below(offscreen: Option<bool>, control: u32) -> bool {
+    visible(offscreen) || is_header(control)
 }
 
 fn visible(offscreen: Option<bool>) -> bool {
@@ -1253,7 +1262,8 @@ pub mod mock {
                 let e = el(cur);
                 mock.see(&e);
                 let mut children = Vec::new();
-                if visible(it.offscreen) && depth < MAX_DEPTH {
+                let below = cache_reads_below(it.offscreen, it.control);
+                if below && depth < MAX_DEPTH {
                     for &k in &it.children {
                         if let Some(child) = build_mock_cached(mock, items, k, depth + 1, seen_nodes, visited)? {
                             children.push(child);
@@ -1272,7 +1282,8 @@ pub mod mock {
                     can_value: it.can_value,
                     value: if it.password { None } else { it.value.clone() },
                     children,
-                    child_count: it.children.len(), cache_calls: 0,
+                    // as the bus: nothing is counted below what is not read below
+                    child_count: if below { it.children.len() } else { 0 }, cache_calls: 0,
                 }))
             }
             for w_idx in win_ids {
@@ -2267,48 +2278,65 @@ mod tests {
         assert!(!format!("{t:?}").contains("not-a-secret"));
     }
 
+    /// A transport whose cached read is the one tree given.
+    struct Fixed(CachedTree);
+    impl Uia for Fixed {
+        fn windows(&self, _: &str) -> Result<Vec<El>, ErrorCode> { Ok(vec!["0".into()]) }
+        fn cached_windows(&self, _: &str) -> Result<Vec<CachedTree>, ErrorCode> { Ok(vec![self.0.clone()]) }
+        fn app_names(&self) -> Result<Vec<String>, ErrorCode> { Ok(vec!["App".into()]) }
+        fn name(&self, _: &El) -> Option<String> { None }
+        fn control_type(&self, _: &El) -> u32 { 0 }
+        fn is_offscreen(&self, _: &El) -> Option<bool> { None }
+        fn is_password(&self, _: &El) -> bool { false }
+        fn is_multiline(&self, _: &El) -> bool { false }
+        fn children(&self, _: &El) -> Result<Vec<El>, ErrorCode> { Ok(vec![]) }
+        fn value(&self, _: &El) -> Option<String> { None }
+        fn can_value(&self, _: &El) -> bool { false }
+        fn set_value(&self, _: &El, _: &str) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+        fn can_invoke(&self, _: &El) -> bool { false }
+        fn invoke(&self, _: &El) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+        fn foreground(&self) -> Option<String> { None }
+        fn diagnostics(&self) -> Vec<Check> { vec![] }
+    }
+
+    fn cached(name: &str, control: u32, children: Vec<CachedTree>, child_count: usize) -> CachedTree {
+        CachedTree {
+            el: name.into(),
+            name: name.into(),
+            control_type: control,
+            is_offscreen: Some(false),
+            bounds: None,
+            is_password: false,
+            is_multiline: false,
+            is_modal: false,
+            can_value: false,
+            value: None,
+            children,
+            child_count,
+            cache_calls: 0,
+        }
+    }
+
     #[test]
     fn platform_calls_count_every_build_updated_cache_a_cached_read_made() {
         // the live bus walks a level at a time and says how many BuildUpdatedCache calls a window took
-        struct Counted(u64);
-        impl Uia for Counted {
-            fn windows(&self, _: &str) -> Result<Vec<El>, ErrorCode> { Ok(vec!["0".into()]) }
-            fn cached_windows(&self, _: &str) -> Result<Vec<CachedTree>, ErrorCode> {
-                Ok(vec![CachedTree {
-                    el: "0".into(),
-                    name: "Win".into(),
-                    control_type: WINDOW,
-                    is_offscreen: Some(false),
-                    bounds: None,
-                    is_password: false,
-                    is_multiline: false,
-                    can_value: false,
-                    value: None,
-                    children: vec![],
-                    child_count: 0,
-                    cache_calls: self.0,
-                    is_modal: false,
-                }])
-            }
-            fn app_names(&self) -> Result<Vec<String>, ErrorCode> { Ok(vec!["App".into()]) }
-            fn name(&self, _: &El) -> Option<String> { None }
-            fn control_type(&self, _: &El) -> u32 { 0 }
-            fn is_offscreen(&self, _: &El) -> Option<bool> { None }
-            fn is_password(&self, _: &El) -> bool { false }
-            fn is_multiline(&self, _: &El) -> bool { false }
-            fn children(&self, _: &El) -> Result<Vec<El>, ErrorCode> { Ok(vec![]) }
-            fn value(&self, _: &El) -> Option<String> { None }
-            fn can_value(&self, _: &El) -> bool { false }
-            fn set_value(&self, _: &El, _: &str) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
-            fn can_invoke(&self, _: &El) -> bool { false }
-            fn invoke(&self, _: &El) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
-            fn foreground(&self) -> Option<String> { None }
-            fn diagnostics(&self) -> Vec<Check> { vec![] }
-        }
         for (said, counted) in [(0, 2), (1, 2), (37, 38)] {
-            let p = UiaPlatform::new(Counted(said));
+            let p = UiaPlatform::new(Fixed(CachedTree { cache_calls: said, ..cached("Win", WINDOW, vec![], 0) }));
             p.tree("App").unwrap();
             assert_eq!(p.platform_calls(), Some(counted), "FindAllBuildCache + {said} BuildUpdatedCache (0 counts as one)");
+        }
+    }
+
+    #[test]
+    fn a_cached_read_cut_at_its_limit_counts_what_it_left_out() {
+        // the bus stops past MAX_CACHE_ITEMS and keeps the real count: 3 of 50 buttons were read
+        let read: Vec<CachedTree> = (0..3).map(|i| cached(&format!("B{i}"), BUTTON, vec![], 0)).collect();
+        let p = UiaPlatform::new(Fixed(cached("Win", WINDOW, vec![cached("Pane", crate::roles::PANE, read, 50)], 1)));
+        for compact in [false, true] {
+            let t = p.tree_view("App", compact).unwrap();
+            let pane = t.find("AXGroup", Some("Pane")).or_else(|| t.find("AXScrollArea", Some("Pane"))).expect("the pane");
+            assert_eq!(pane.children.len(), 3, "compact={compact}");
+            assert_eq!(pane.collapsed, 47, "what the cut left out is counted (compact={compact})");
         }
     }
 
@@ -2376,8 +2404,13 @@ mod tests {
         let header_idx = 3;
         items.push(Item {
             offscreen: Some(true), // scrolled out, yet kept because it is the header
-            ..at(item("Header", crate::roles::HEADER, &[]), 0, -40, 400, 20)
+            ..at(item("Header", crate::roles::HEADER, &[4, 5]), 0, -40, 400, 20)
         });
+        // its column titles: a provider may flag the header off screen and say nothing about them (WinForms leaves
+        // IsOffscreen to each element); the per-node read then keeps them, and so must the cached one
+        for title in ["Name", "Value"] {
+            items.push(Item { offscreen: None, ..at(item(title, crate::roles::HEADER_ITEM, &[]), 0, -40, 200, 20) });
+        }
         if !header_at_end {
             kids.push(header_idx);
         }

@@ -355,8 +355,9 @@ def evaluate_checks(args, results):
         add(f"n={n}: no read errors", c["errors"] == 0 and u["errors"] == 0, f"cached_err={c['errors']} uncached_err={u['errors']}")
         if not args.allow_mismatch:
             add(f"n={n}: cached matches uncached", r["trees_match"], r["mismatch_preview"] or "exact match")
+        timed = args.wall_guards_max_rows is None or n <= args.wall_guards_max_rows
         # Guard 1: cached must not be slower than uncached beyond the allowed margin.
-        if c["median_wall_ms"] is not None and u["median_wall_ms"] is not None:
+        if timed and c["median_wall_ms"] is not None and u["median_wall_ms"] is not None:
             limit = u["median_wall_ms"] * args.max_cached_slowdown_ratio + args.max_cached_slowdown_abs_ms
             add(
                 f"n={n}: cached not slower than uncached",
@@ -364,7 +365,7 @@ def evaluate_checks(args, results):
                 f"cached={c['median_wall_ms']}ms uncached={u['median_wall_ms']}ms limit={limit:.1f}ms",
             )
         # Guard 1b: where the platform's cache is expected to win, cached must beat uncached by a clear margin.
-        if args.min_cached_speedup is not None and n >= args.min_speedup_rows and c["median_wall_ms"] and u["median_wall_ms"] is not None:
+        if timed and args.min_cached_speedup is not None and n >= args.min_speedup_rows and c["median_wall_ms"] and u["median_wall_ms"] is not None:
             speedup = u["median_wall_ms"] / c["median_wall_ms"]
             add(
                 f"n={n}: cached at least {args.min_cached_speedup}x faster",
@@ -396,6 +397,8 @@ def evaluate_checks(args, results):
     for i in range(len(sizes) - 1):
         n1, n2 = sizes[i], sizes[i + 1]
         if n1 <= 0 or n2 <= n1:
+            continue
+        if args.wall_guards_max_rows is not None and n2 > args.wall_guards_max_rows:
             continue
         t1 = by_size[n1]["cached"]["median_wall_ms"]
         t2 = by_size[n2]["cached"]["median_wall_ms"]
@@ -492,6 +495,7 @@ def main():
     ap.add_argument("--max-calls-per-row", type=float, default=None, help="Cap cached calls at this many per row (+ --min-call-limit) at every size")
     ap.add_argument("--min-cached-speedup", type=float, default=None, help="Require uncached/cached median wall time >= this")
     ap.add_argument("--min-speedup-rows", type=int, default=0, help="Apply --min-cached-speedup only from this many rows")
+    ap.add_argument("--wall-guards-max-rows", type=int, default=None, help="Apply the wall-time guards only up to this many rows (call-count guards still apply at every size)")
     ap.add_argument("--min-call-limit", type=float, default=50.0)
     ap.add_argument("--max-calls-300", type=int, default=None)
     ap.add_argument("--max-calls-1000", type=int, default=None)
@@ -531,6 +535,7 @@ def main():
             "max_calls_per_row": args.max_calls_per_row,
             "min_cached_speedup": args.min_cached_speedup,
             "min_speedup_rows": args.min_speedup_rows,
+            "wall_guards_max_rows": args.wall_guards_max_rows,
             "max_calls_300": args.max_calls_300,
             "max_calls_1000": args.max_calls_1000,
             "max_calls_5000": args.max_calls_5000,

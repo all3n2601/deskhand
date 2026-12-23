@@ -27,17 +27,23 @@ pub fn role_name_from_id(id: u32) -> &'static str {
         33 => "menu",
         34 => "menu bar",
         35 => "menu item",
+        37 => "page tab",
+        38 => "page tab list",
         39 => "panel",
         40 => "password text",
         41 => "popup menu",
+        42 => "progress bar",
         43 => "push button",
         44 => "radio button",
         45 => "radio menu item",
         47 => "row header",
         48 => "scroll bar",
         49 => "scroll pane",
+        50 => "separator",
         51 => "slider",
         52 => "spin button",
+        53 => "split pane",
+        54 => "status bar",
         55 => "table",
         56 => "table cell",
         57 => "table column header",
@@ -46,6 +52,8 @@ pub fn role_name_from_id(id: u32) -> &'static str {
         60 => "terminal",
         61 => "text",
         62 => "toggle button",
+        63 => "tool bar",
+        64 => "tool tip",
         65 => "tree",
         66 => "tree table",
         68 => "viewport",
@@ -58,6 +66,8 @@ pub fn role_name_from_id(id: u32) -> &'static str {
         81 => "caption",
         82 => "document frame",
         83 => "heading",
+        85 => "section",
+        87 => "form",
         88 => "link",
         90 => "table row",
         91 => "tree item",
@@ -195,6 +205,10 @@ mod tests {
         assert_eq!(role_name_from_id(43), "push button");
         assert_eq!(role_name_from_id(7), "check box");
         assert_eq!(role_name_from_id(61), "text");
+        // the AT-SPI2 enum (atspi-constants.h), checked against `ax_role`'s names
+        for (id, name) in [(37, "page tab"), (38, "page tab list"), (42, "progress bar"), (50, "separator"), (63, "tool bar"), (64, "tool tip")] {
+            assert_eq!(role_name_from_id(id), name);
+        }
         assert_eq!(role_name_from_id(79), "entry");
         assert_eq!(role_name_from_id(49), "scroll pane");
         // Verified against gi.repository.Atspi.Role on Ubuntu 24.04 CI.
