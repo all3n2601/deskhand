@@ -91,4 +91,4 @@ What the owner must do before it can be used:
 2. Reserve the name: `deskhand` may already be taken on npm. If it is, use a scoped name and change `name`, `mcpName` and `identifier` together.
 3. Remove `"private": true`, sign in with `npm login`, and `npm publish` from `npm/`.
 4. Publish the registry entry from `npm/` with `mcp-publisher login github` then `mcp-publisher publish`. The registry checks that the published npm package's `mcpName` equals `server.json`'s `name` (`io.github.all3n2601/deskhand`, which GitHub login for that account can prove).
-5. Not done at all: Homebrew tap, winget, a Docker image for a headless desktop (roadmap R8.2, R8.3). A Linux or Windows release has to exist first for the launcher to fetch.
+5. Not done at all: Homebrew tap, winget (roadmap R8.2), publishing the Docker image to a registry and an OCI entry for it in `npm/server.json` (roadmap R8.3). The image itself exists (`docker/`, [sandbox.md](sandbox.md); the `docker-sandbox` CI job builds it and runs its smoke test) but nothing is pushed anywhere and it is not in the registry entry. A Linux or Windows release has to exist first for the launcher to fetch.
