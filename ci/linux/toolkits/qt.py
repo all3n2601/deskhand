@@ -18,7 +18,6 @@ TABLE_ROWS = 200
 
 app = QApplication(sys.argv[:1])
 app.setApplicationName("deskhand-fixture")
-app.setApplicationDisplayName("deskhand-fixture")
 
 win = QWidget()
 win.setWindowTitle("fixture")

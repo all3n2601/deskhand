@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>fixture</title>
+<style>
+  body { font: 14px sans-serif; margin: 8px; }
+  .area { height: 150px; overflow: auto; border: 1px solid #888; margin: 6px 0; }
+  li { list-style: none; height: 20px; }
+  td { height: 20px; padding: 0 12px; }
+</style>
+</head>
+<body>
+<input aria-label="Name" type="text">
+<input aria-label="Password" type="password" value="hunter2">
+<p id="status">idle</p>
+<button id="save">Save</button>
+<button id="scroll">Scroll to end</button>
+<button id="open">Open dialog</button>
+<div class="area" id="listarea"><ul aria-label="Items" id="items"></ul></div>
+<div class="area" id="tablearea">
+  <table aria-label="Table"><thead><tr><th>Name</th><th>Value</th></tr></thead><tbody id="rows"></tbody></table>
+</div>
+<dialog id="dlg" aria-label="Confirm"><p>Really?</p><button id="ok">OK</button></dialog>
+<script>
+  const items = document.getElementById("items");
+  for (let i = 0; i < 300; i++) { const li = document.createElement("li"); li.textContent = "Row " + i; items.appendChild(li); }
+  const rows = document.getElementById("rows");
+  for (let i = 0; i < 200; i++) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = "<td>Table row " + i + "</td><td>Value " + i + "</td>";
+    rows.appendChild(tr);
+  }
+  document.getElementById("save").onclick = () => { document.getElementById("status").textContent = "clicked"; };
+  document.getElementById("scroll").onclick = () => {
+    for (const id of ["listarea", "tablearea"]) { const a = document.getElementById(id); a.scrollTop = a.scrollHeight; }
+  };
+  document.getElementById("open").onclick = () => document.getElementById("dlg").showModal();
+  document.getElementById("ok").onclick = () => document.getElementById("dlg").close();
+</script>
+</body>
+</html>

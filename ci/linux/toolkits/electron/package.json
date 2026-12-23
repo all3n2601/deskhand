@@ -1,0 +1,7 @@
+{
+  "name": "deskhand-fixture",
+  "productName": "deskhand-fixture",
+  "version": "0.0.0",
+  "private": true,
+  "main": "main.js"
+}

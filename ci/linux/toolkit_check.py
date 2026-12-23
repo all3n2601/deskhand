@@ -107,7 +107,7 @@ def wait_for(fn, secs=8.0):
         time.sleep(0.5)
 
 
-def dump_atspi():
+def dump_atspi(tag):
     """What the toolkit itself reports, to read next to deskhand's view (informational)."""
     try:
         import gi
@@ -117,32 +117,57 @@ def dump_atspi():
     except Exception as e:  # noqa: BLE001
         info(f"no python Atspi to dump the raw tree: {e}")
         return
+    print(f"=== raw AT-SPI {tag} (a long list shows its first 3 and last 2 children and up to 10 that are showing)", flush=True)
 
     def line(o, depth):
         try:
-            st = o.get_state_set()
-            showing = st.contains(Atspi.StateType.SHOWING)
+            showing = o.get_state_set().contains(Atspi.StateType.SHOWING)
             comp = o.get_component_iface()
-            ext = comp.get_extents(Atspi.CoordType.SCREEN) if comp else None
-            box = f"@{ext.x},{ext.y} {ext.width}x{ext.height}" if ext else "no-component"
-            ifaces = ",".join(i for i in o.get_interfaces() if i in ("Action", "Text", "EditableText", "Value", "Selection", "Table")) \
-                if hasattr(o, "get_interfaces") else ""
-            return f"{'  ' * depth}{o.get_role_name()!r} name={o.get_name()!r} showing={showing} {box} [{ifaces}]"
+            box = "no-component"
+            if comp:
+                e = comp.get_extents(Atspi.CoordType.SCREEN)
+                box = f"@{e.x},{e.y} {e.width}x{e.height}"
+                if e.x == 0 and e.y == 0 and depth > 1:  # a toolkit that cannot say where: ask the other ways
+                    w = comp.get_extents(Atspi.CoordType.WINDOW)
+                    pa = comp.get_extents(Atspi.CoordType.PARENT)
+                    box += f" window@{w.x},{w.y} parent@{pa.x},{pa.y}"
+            ifaces = ",".join(i for i in o.get_interfaces() if i in ("Action", "Text", "EditableText", "Value", "Selection", "Table", "Component"))
+            extra = ""
+            role = o.get_role_name()
+            if role in ("text", "entry", "password text"):
+                try:
+                    extra = f" text={Atspi.Text.get_text(o, 0, 12)!r}"
+                    extra += f" attrs={dict(o.get_attributes() or {})}"
+                except Exception as e:  # noqa: BLE001
+                    extra = f" text=<{e}>"
+            return f"{'  ' * depth}{role!r} name={o.get_name()!r} showing={showing} {box} [{ifaces}]{extra}"
         except Exception as e:  # noqa: BLE001
             return f"{'  ' * depth}<{e}>"
+
+    def showing(o):
+        try:
+            return o.get_state_set().contains(Atspi.StateType.SHOWING)
+        except Exception:  # noqa: BLE001
+            return False
 
     def go(o, depth):
         if depth > 10:
             return
         print("atspi: " + line(o, depth), flush=True)
         n = o.get_child_count()
-        idx = list(range(n)) if n <= 14 else list(range(0, 6)) + list(range(n - 2, n))
-        for k, i in enumerate(idx):
-            if n > 14 and k == 6:
-                print(f"atspi: {'  ' * (depth + 1)}... {n - 8} more of {n} children", flush=True)
+        if n <= 14:
+            idx = list(range(n))
+        else:
+            kids = [o.get_child_at_index(i) for i in range(n)]
+            idx = sorted(set(range(3)) | {n - 2, n - 1} | set([i for i, k in enumerate(kids) if k is not None and showing(k)][:10]))
+        last = -1
+        for i in idx:
+            if i != last + 1:
+                print(f"atspi: {'  ' * (depth + 1)}... (children {last + 1} to {i - 1} of {n} left out)", flush=True)
             c = o.get_child_at_index(i)
             if c is not None:
                 go(c, depth + 1)
+            last = i
 
     desktop = Atspi.get_desktop(0)
     for i in range(desktop.get_child_count()):
@@ -185,13 +210,14 @@ def region(compact, full, label, pattern, total, first, last):
 
 def main():
     t0 = time.time()
+    # a toolkit may still be laying out when it first shows up on the bus: wait for the last widget created
+    wait_for(lambda: (lambda t: t and find(t, role="AXTextField", title="Password"))(read_tree()[0]), 15)
     compact, secs = read_tree()
     full, fsecs = read_tree(full=True)
     info(f"[{LABEL}] compact read {secs:.1f}s, full read {fsecs:.1f}s")
     _, text, _ = dh("tree", APP)
     print("=== compact tree (text)\n" + "\n".join(text.splitlines()[:150]), flush=True)
-    print("=== raw AT-SPI (first and last children of long lists)", flush=True)
-    dump_atspi()
+    dump_atspi("before any action")
     if compact is None or full is None:
         print(f"SOME [{LABEL}] CHECKS FAILED")
         return 1
@@ -207,6 +233,8 @@ def main():
     check("the status label is static text", find(compact, role="AXStaticText", title="idle"))
     check("the name field is a text field", find(compact, role="AXTextField", title="Name"))
     check("the password is never read", "hunter2" not in json.dumps(compact) and "hunter2" not in json.dumps(full))
+    pw_nodes = [n for n, _ in find(compact, title="Password")]
+    check("and the password field has no value at all (not even its bullets)", pw_nodes and all(n.get("value") is None for n in pw_nodes), f"{[(n.get('role'), n.get('value')) for n in pw_nodes]}")
 
     # ---- bounds and the visible area ----------------------------------------------------------------
     if win and area(win.get("bounds")):
@@ -257,6 +285,12 @@ def main():
 
         t = wait_for(at_end, 10)
         check("after scrolling, the last row of the list is read", t)
+        time.sleep(1)
+        dump_atspi("after Scroll to end")
+        t2, _ = read_tree()
+        if t2:
+            t = t2
+            print("=== compact tree after scrolling (text, first 60 lines)\n" + "\n".join(dh("tree", APP)[1].splitlines()[:60]), flush=True)
         if t:
             rows = {text_of(n) for n, _ in find(t, pattern=r"Row \d+")}
             trows = {text_of(n) for n, _ in find(t, pattern=r"Table row \d+")}
@@ -274,7 +308,8 @@ def main():
 
         def dialog():
             t, _ = read_tree()
-            ws = find(t, role="AXWindow", title="Confirm") if t else []
+            # Electron's dialog is the page's own <dialog>, not a window of its own
+            ws = (find(t, title="Confirm") if LABEL == "electron" else find(t, role="AXWindow", title="Confirm")) if t else []
             return ws[0][0] if ws else None
 
         d = wait_for(dialog, 10)

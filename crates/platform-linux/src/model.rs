@@ -292,6 +292,9 @@ impl<B: A11y> AtspiPlatform<B> {
         }
         *budget = budget.saturating_sub(1);
         let role = ax_role(&role_name, has_state(&states, STATE_MULTI_LINE));
+        // What hangs directly under an application is a top-level window, whatever the toolkit calls it: a Qt
+        // `QWidget` with no `QMainWindow` around it is a `filler`, which would otherwise be a plain group.
+        let role = if depth == 1 && role == "AXGroup" { "AXWindow" } else { role };
         let child_clip = clip.map(|c| clip_for_children(depth, role, bounds, c));
         // only text fields need to know whether they implement `Text`: one call fewer for every other node
         let owned_ifaces;
@@ -343,7 +346,12 @@ impl<B: A11y> AtspiPlatform<B> {
                 match self.build_node(c, child_id(&id, i), depth + 1, budget, child_clip, cache) {
                     Read::Node(n) => node.children.push(n),
                     Read::ScrolledOut => node.collapsed += 1,
-                    Read::NotShowing => {} // left out silently, as before
+                    // A row of a list, table or tree that is not showing has been scrolled out of view (GTK3 and Qt
+                    // switch the state off for it instead of leaving it showing at a position outside the viewport),
+                    // so in the compact view it is counted like one at such a position. Elsewhere not showing means
+                    // closed or hidden, and is left out silently as before.
+                    Read::NotShowing if clip.is_some() && is_rows_container(&role_name) => node.collapsed += 1,
+                    Read::NotShowing => {}
                 }
             }
         }
@@ -421,6 +429,18 @@ enum Read {
 /// Whether the tree would show this element. Anything not on screen is out of the agent's view;
 /// some toolkits report no state at all, and then we cannot tell and keep it. One rule for the tree
 /// and for events, so an event can never say more than a read would.
+/// Roles whose children are rows or cells that a toolkit shows only while they are in view.
+fn is_rows_container(role_name: &str) -> bool {
+    matches!(role_name, "list" | "list box" | "table" | "tree table" | "tree")
+}
+
+/// Text that is nothing but mask characters. GTK4 and Qt do not give a password field its own role in every path
+/// (GTK4 says plain `text`; Qt's cache can say so too), but what their `Text` interface returns for one is the
+/// bullets on screen, never the secret; a field that reads like that is treated as the password it is.
+fn is_masked(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| matches!(c, '\u{2022}' | '\u{25cf}' | '\u{2219}' | '\u{00b7}' | '\u{2217}' | '*'))
+}
+
 fn visible(role_name: &str, states: &[u32]) -> bool {
     states.is_empty() || role_name == "application" || has_state(states, STATE_SHOWING)
 }
@@ -433,7 +453,7 @@ fn readable_text<B: A11y>(a11y: &B, el: &El, role_name: &str, role: &str, ifaces
         return None;
     }
     if let Some(c) = calls { c.inc(); }
-    a11y.text(el)
+    a11y.text(el).filter(|t| role != "AXTextField" || !is_masked(t))
 }
 
 /// Find `target` below `root` and name it the way `tree` would, so an event's id matches the id an
@@ -614,6 +634,9 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
                     return Err(ErrorCode::Unsupported); // passwords are for the human, not the model
                 }
                 let before = self.a11y.text(&el).unwrap_or_default();
+                if !has_state(&states, STATE_MULTI_LINE) && is_masked(&before) {
+                    return Err(ErrorCode::Unsupported); // a field that shows only bullets is a password with no role to say so
+                }
                 let at = self.a11y.char_count(&el).unwrap_or_else(|| before.chars().count() as i32);
                 if !self.a11y.insert_text(&el, at, text)? {
                     return Err(ErrorCode::Unsupported);
@@ -1524,6 +1547,75 @@ mod tests {
         p.a11y.items.lock().unwrap()[1].extents = None; // the window itself says nothing: nothing to compare with
         let all = titles(&p.tree_view("Geo", false).unwrap());
         assert!(all.iter().any(|x| x == "Beyond"), "no window area, no verdict: {all:?}");
+    }
+
+    /// What GTK3 (`list box`) and Qt (`list`, `table`) do with rows scrolled out of view: the state set loses SHOWING, so the
+    /// row is not "outside the viewport" by its extents but not showing at all (R2.10, seen in CI on both toolkits).
+    #[test]
+    fn rows_a_toolkit_marks_not_showing_are_counted_in_the_compact_view_not_dropped_without_a_word() {
+        let not_showing = |name: &str| Item { states: bits(&[STATE_ACTIVE]), ..at(item(name, "list item", &[]), 0, 5000, 400, 20) };
+        let items = vec![
+            Item { name: "Rows".into(), role: "application".into(), children: vec![1], ..Default::default() },
+            at(item("Win", "frame", &[2, 7, 8]), 0, 0, 800, 600),
+            at(item("Items", "list box", &[3, 4, 5, 6]), 0, 100, 400, 40),
+            at(item("Row 0", "list item", &[]), 0, 100, 400, 20),
+            at(item("Row 1", "list item", &[]), 0, 120, 400, 20),
+            not_showing("Row 2"),
+            not_showing("Row 3"),
+            Item { states: bits(&[STATE_ACTIVE]), ..item("File", "menu", &[]) }, // a closed menu: not a row
+            Item { states: bits(&[STATE_ACTIVE]), ..item("Ghost", "push button", &[]) },
+        ];
+        let p = AtspiPlatform::new(Mock::new(items, vec![0]));
+        let compact = p.tree_view("Rows", false).unwrap();
+        assert_eq!(titles(&compact).iter().filter(|t| t.starts_with("Row ")).count(), 2, "{}", compact.render());
+        assert_eq!(compact.find("AXList", Some("Items")).unwrap().collapsed, 2, "the two rows that are not showing are counted: {}", compact.render());
+        assert_eq!(compact.find("AXWindow", Some("Win")).unwrap().collapsed, 0, "a closed menu and a hidden button stay out without a count");
+        // the full view is the "everything showing" view: not showing is out of it, with no count, as before
+        let full = p.tree("Rows").unwrap();
+        assert_eq!(full.find("AXList", Some("Items")).unwrap().collapsed, 0);
+        assert!(!full.render().contains("hidden"), "{}", full.render());
+        // ids are still the real positions
+        assert_eq!(compact.find("AXGroup", Some("Row 1")).unwrap().id, "0.0.1");
+    }
+
+    /// A Qt `QWidget` with no `QMainWindow` is exposed as a `filler` directly under the application (seen in CI on Qt 6).
+    #[test]
+    fn what_hangs_directly_under_an_application_is_a_window_whatever_its_role() {
+        let items = vec![
+            Item { name: "Qt".into(), role: "application".into(), children: vec![1], ..Default::default() },
+            at(item("Plain", "filler", &[2]), 0, 0, 300, 200),
+            at(item("Inner", "filler", &[]), 10, 10, 100, 100),
+        ];
+        let t = AtspiPlatform::new(Mock::new(items, vec![0])).tree("Qt").unwrap();
+        assert_eq!(t.find("AXWindow", Some("Plain")).unwrap().bounds, Some(Bounds::new(0, 0, 300, 200)));
+        assert!(t.find("AXGroup", Some("Inner")).is_some(), "only the top level is a window: {}", t.render());
+    }
+
+    /// GTK4 says plain `text` for a password entry and Qt's cache can too; what both return from `Text` is the bullets.
+    #[test]
+    fn a_field_that_reads_as_nothing_but_bullets_is_a_password_with_no_role_to_say_so() {
+        let field = |name: &str, text: &str| Item {
+            states: bits(&[STATE_SHOWING, STATE_EDITABLE]),
+            ifaces: vec!["Text".into(), "EditableText".into()],
+            text: Some(text.into()),
+            ..at(item(name, "text", &[]), 0, 0, 100, 20)
+        };
+        let items = vec![
+            Item { name: "Login".into(), role: "application".into(), children: vec![1], ..Default::default() },
+            at(item("Win", "frame", &[2, 3, 4]), 0, 0, 300, 200),
+            field("Name", "Ada"),
+            field("Password", "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}"),
+            field("Stars", "***"),
+        ];
+        let p = AtspiPlatform::new(Mock::new(items, vec![0]));
+        let t = p.tree("Login").unwrap();
+        assert_eq!(t.find("AXTextField", Some("Name")).unwrap().value.as_deref(), Some("Ada"));
+        assert_eq!(t.find("AXTextField", Some("Password")).unwrap().value, None, "the bullets are not read");
+        assert_eq!(t.find("AXTextField", Some("Stars")).unwrap().value, None);
+        let append = |id: &str| p.act("Login", &Action::AppendText(ElementId(id.into()), "x".into()));
+        assert_eq!(append("0.1").unwrap_err(), ErrorCode::Unsupported, "no typing into it");
+        assert_eq!(p.a11y.item(&("bus".into(), "/3".into())).unwrap().text.as_deref(), Some("\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}"), "unchanged");
+        assert!(append("0.0").unwrap().verified, "an ordinary field still takes text");
     }
 
     #[test]

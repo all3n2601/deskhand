@@ -159,6 +159,12 @@ jobs:
       - name: Qt6 (PyQt6)
         if: ${{ !cancelled() }}
         run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh qt6
+      # Electron: the real thing (npm's electron, a few seconds to fetch), a one-window app with the same page.
+      - name: Electron
+        if: ${{ !cancelled() }}
+        run: |
+          npm install --prefix ci/linux/toolkits/electron --no-save --no-audit --no-fund electron@33
+          dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh electron
 
   # The real UI Automation backend, against a real WinForms window.
   windows-uia:
