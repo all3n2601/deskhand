@@ -137,17 +137,43 @@ pub(crate) fn curl_args(body_file: &str, timeout_secs: u64) -> Vec<String> {
         .iter().map(|s| s.to_string()).collect()
 }
 
+/// A per-call value no other process can predict from the pid: the clock's nanoseconds and the address of a stack local.
+fn nonce() -> u64 {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    let here = 0u8;
+    t ^ ((&here as *const u8 as u64) << 17)
+}
+
 struct TempBody(std::path::PathBuf);
 
 impl TempBody {
     fn new(body: &str) -> Result<Self, String> {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!("deskhand-eval-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot make a temp dir: {e}"))?;
-        #[cfg(unix)]
-        { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)); }
+        // A directory only this process made: `create_dir` fails if the name exists (a symlink or a directory someone else
+        // pre-made in a shared temp dir), a fresh name is tried, and the file is opened with `create_new` inside it (`O_EXCL` also refuses to follow a symlink).
+        let mut dir = None;
+        for _ in 0..64 {
+            let d = std::env::temp_dir().join(format!("deskhand-eval-{}-{}-{:x}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed), nonce()));
+            let mut b = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            { use std::os::unix::fs::DirBuilderExt; b.mode(0o700); }
+            match b.create(&d) {
+                Ok(()) => { dir = Some(d); break; }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("cannot make a temp dir: {e}")),
+            }
+        }
+        let dir = dir.ok_or_else(|| "cannot make a temp dir: every name was taken".to_string())?;
         let file = dir.join("request.json");
-        std::fs::write(&file, body).map_err(|e| format!("cannot write the request: {e}"))?;
+        let write = || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut o = std::fs::OpenOptions::new();
+            o.write(true).create_new(true);
+            #[cfg(unix)]
+            { use std::os::unix::fs::OpenOptionsExt; o.mode(0o600); }
+            o.open(&file)?.write_all(body.as_bytes())
+        };
+        if let Err(e) = write() { let _ = std::fs::remove_dir_all(&dir); return Err(format!("cannot write the request: {e}")); }
         Ok(Self(file))
     }
 }

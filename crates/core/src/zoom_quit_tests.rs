@@ -1071,6 +1071,18 @@ fn the_policy_judges_an_instance_by_the_name_of_its_app() {
 }
 
 #[test]
+fn a_rule_for_one_instance_also_holds_the_bare_name_that_would_reach_it() {
+    // the bare name reaches whichever instance runs; it is not judged by a process nobody looked up, so it is refused
+    let mut e = Engine::new(FakePlatform::new("TextEdit").with_instances(&[101]), Policy::deny(vec!["TextEdit#101".into()]));
+    assert_eq!(e.tree("TextEdit").unwrap_err(), ErrorCode::PolicyBlocked);
+    assert_eq!(e.act("TextEdit", &Action::Activate).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert_eq!(e.tree("TextEdit#101").unwrap_err(), ErrorCode::PolicyBlocked);
+    // the other instance is still the one the rule does not name
+    let mut e = Engine::new(two_textedits(), Policy::deny(vec!["TextEdit#101".into()]));
+    assert!(e.tree("TextEdit#202").is_ok());
+}
+
+#[test]
 fn a_rule_written_for_one_instance_by_another_name_of_the_app_holds_it() {
     let p = || FakePlatform::new("MSTeams").with_alias("Microsoft Teams").with_instances(&[5, 6]);
     let mut e = Engine::new(p(), Policy::deny(vec!["Microsoft Teams#5".into()]));
