@@ -2207,9 +2207,10 @@
   const WAIT_SLICE_MS = 3000;
   const MAX_MATCHES_CHECKED = 500;
   function selectorState(selector) {
-    // A selector must not be a way to test a secret one guess at a time (`input[value^=a]`, `form:has(input[value^=a])`): a
-    // secret field is never counted, and `:has()` is refused when it speaks of a value, because it would count the form instead
-    if (/:has\s*\(/i.test(selector) && /value/i.test(selector)) return null;
+    // A selector must not be a way to test a secret one guess at a time (`input[value^=a]`, `input[value^=a] + button`,
+    // `form:has(input[value^=a])`): a secret field is never counted, and the selector is refused when it could read a value
+    // from anything else: no attribute test that names `value`, and no backslash (an escape could spell the name another way)
+    if (selector.includes("\\") || /\[[^\]]*value/i.test(selector)) return null;
     let list;
     try { list = openRoots(document).flatMap((r) => [...r.querySelectorAll(selector)]).filter((el) => !secretLike(el)); } catch (_) { return null; } // not a selector
     let visible = 0;

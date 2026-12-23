@@ -198,8 +198,10 @@ w = await wait("#pw", 0);
 check("a secret field is never counted: a selector cannot be used to test it", w.ok?.visible === 0 && w.ok.hidden === 0, JSON.stringify(w));
 w = await wait("sign-in input[type=password]", 0);
 check("...whatever the selector names about it", w.ok?.visible === 0 && w.ok.hidden === 0, JSON.stringify(w));
-w = await wait("form:has(input[value^=a])", 0);
-check("a :has() that speaks of a value is refused (it would count the form instead of the secret)", w.err === "invalid_input", JSON.stringify(w));
+for (const probe of ["form:has(input[value^=a])", "input[value^=a] + button", "input[ VALUE *= 'a' ] ~ *", ":is(input[value$=z])", "input[\\76 alue^=a]", "input[type=password][value]"]) {
+  w = await wait(probe, 0);
+  check(`a selector that could read a value is refused (${probe})`, w.err === "invalid_input", JSON.stringify(w));
+}
 const keys = Object.keys((await wait("#light", 0)).ok).sort().join(",");
 check("the answer is counts only: no text, no names, no values of the page", keys === "hidden,visible,waited_ms", keys);
 r = await run({ cmd: "wait_selector", selector: "#light", wait_ms: 0, expect_url: "https://elsewhere.test/" });
