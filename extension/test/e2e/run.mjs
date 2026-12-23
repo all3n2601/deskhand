@@ -30,8 +30,12 @@ if (why) {
 }
 
 const artifacts = resolve(process.env.DESKHAND_E2E_ARTIFACTS || join(e2eDir, "out"));
-rmSync(artifacts, { recursive: true, force: true });
+// the output directory may be one the person named (DESKHAND_E2E_ARTIFACTS): only what an earlier run wrote is removed from it, never the directory
 mkdirSync(artifacts, { recursive: true });
+for (const f of readdirSync(artifacts)) {
+  if (/^(daemon\.log|browser\.log|run\.log|results\.json|audit\.jsonl|mcp-transcript\.jsonl|native-host-manifest\.json|[a-z0-9-]+-(end|failed-\d+)\.png)$/.test(f)) rmSync(join(artifacts, f), { force: true });
+}
+rmSync(join(artifacts, "upload"), { recursive: true, force: true });
 const t0 = Date.now();
 const out = [];
 const say = (s) => { console.log(s); out.push(s); };

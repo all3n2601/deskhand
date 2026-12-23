@@ -42,6 +42,12 @@ export async function run(c) {
     assert((await c.inPage(url, `document.getElementById("start").value`)) === "12/31/2021", "the mask did not hold 12/31/2021");
     return r.text.split("\n").slice(0, 2).join(" | ").slice(0, 200);
   });
+  await check("type_text into a native date input is refused and writes nothing (a date input is set by browser_fill from its ISO value, below)", async () => {
+    await focus("Date of birth");
+    const r = await tool("type_text", { text: "04051990" });
+    assert(r.error && /unsupported/.test(r.text), r.text);
+    assert((await c.inPage(url, `document.getElementById("born").value`)) === "", "the date input took characters");
+  });
   await check("browser_fill sets date, time, datetime-local, month and week inputs from their ISO values; the page's input and change events fired", async () => {
     for (const [label, value] of [["Date of birth", "1990-04-05"], ["Interview time", "09:30"], ["Meeting", "2024-01-15T09:30"], ["Start month", "2024-01"], ["Week", "2024-W03"]]) {
       const r = await tool("browser_fill", { id: ref(label), text: value });
