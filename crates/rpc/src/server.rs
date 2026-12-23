@@ -73,11 +73,11 @@ pub fn serve_with<P: Platform + Send + 'static>(
                     let _ = connection(stream, &hub, &mut conn, ext.as_deref());
                     // however the connection ended, its session (and leases) end with it
                     if let Some(sid) = conn.session.take() {
-                        hub.lock().unwrap_or_else(|p| p.into_inner()).close_session(&sid);
+                        deskhand_core::hold(&hub, deskhand_core::lockhold::path::SESSION).close_session(&sid);
                     }
                     // an approver that is gone can no longer be asked (r4.2 approvals): `ask` fails closed again
                     if let Some(who) = conn.approver.take() {
-                        hub.lock().unwrap_or_else(|p| p.into_inner()).detach_approver(&who);
+                        deskhand_core::hold(&hub, deskhand_core::lockhold::path::APPROVALS).detach_approver(&who);
                     }
                     open.fetch_sub(1, Ordering::SeqCst);
                 });

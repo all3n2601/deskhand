@@ -3,6 +3,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use deskhand_core::lockhold::path;
 
 /// Wire protocol version (semver). A client whose major differs is refused.
 /// 0.2.0: every call except `hello` needs a session (`session.open`); `act` needs a lease.
@@ -312,7 +313,29 @@ fn tree_mode(a: &TreeParams) -> (bool, ReadMode) {
     (menus, if a.versioned == Some(true) || since.is_some() { ReadMode::Versioned(since) } else { ReadMode::View })
 }
 
-fn lock<P: Platform>(hub: &Mutex<Hub<P>>) -> std::sync::MutexGuard<'_, Hub<P>> { hub.lock().unwrap_or_else(|p| p.into_inner()) }
+/// The hub lock, timed and counted under `path` while held (`metrics.hub_lock`).
+fn lock<'a, P: Platform>(hub: &'a Mutex<Hub<P>>, path: &'static str) -> deskhand_core::HubHold<'a, P> { deskhand_core::hold(hub, path) }
+
+/// The name a request served under one hold is counted under: its method's, never anything it carries.
+fn whole_path(line: &str) -> &'static str {
+    #[derive(serde::Deserialize)]
+    struct Head<'a> { #[serde(borrow, default)] method: Option<std::borrow::Cow<'a, str>> }
+    let m = serde_json::from_str::<Head>(line).ok().and_then(|h| h.method);
+    match m.as_deref() {
+        Some("tree") => path::TREE_WHOLE,
+        Some("act") => path::ACT_WHOLE,
+        Some("capability") => path::CAPABILITY_WHOLE,
+        Some("plan") => path::PLAN_WHOLE,
+        Some("apps" | "app_infos") => path::APPS_WHOLE,
+        Some("subscribe" | "unsubscribe") => path::SUBSCRIBE_WHOLE,
+        Some("diagnostics") => path::DIAGNOSTICS,
+        Some("metrics") => path::METRICS,
+        Some("hello" | "session.open" | "session.close" | "resume" | "batch.begin" | "batch.end") => path::SESSION,
+        Some(m) if m.starts_with("lease.") => path::LEASE,
+        Some(m) if m.starts_with("approvals.") => path::APPROVALS,
+        _ => path::OTHER,
+    }
+}
 
 /// `handle_line` for a hub shared behind a mutex (R5.5, F5): the same answers, but the thread no longer holds the lock while it
 /// waits for the platform. A `tree` read and, on a backend that has a `LiveSource`, the platform call of an `act` are made without
@@ -332,7 +355,7 @@ pub fn handle_line_shared<P: Platform>(hub: &Mutex<Hub<P>>, conn: &mut ConnState
     // the person taking an app back: a call decided under the lease being taken has to have returned first (or the wait ends), so that
     // nothing decided under the old holder's lease lands after the answer. The wait holds no hub lock (the call needs it to finish).
     let _turn = take_back_turn(hub, conn, line);
-    handle_line(&mut *lock(hub), conn, line)
+    handle_line(&mut lock(hub, whole_path(line)), conn, line)
 }
 
 /// How long `lease.take_back` waits for the calls already in an app's lane: about the backend's own call timeout (macOS 2 s, UI
@@ -345,9 +368,9 @@ fn take_back_turn<P: Platform>(hub: &Mutex<Hub<P>>, conn: &ConnState, line: &str
     let v: Value = serde_json::from_str(line).ok()?;
     if v.get("method").and_then(Value::as_str) != Some("lease.take_back") { return None; }
     let app = v.get("params")?.get("app")?.as_str()?.to_string();
-    let (lanes, key) = lock(hub).lane_of_app(&app)?;
+    let (lanes, key) = lock(hub, path::LEASE).lane_of_app(&app)?;
     let turn = lanes.acquire_within(&key, TAKE_BACK_WAIT);
-    if turn.is_none() { lock(hub).note_take_back_overran(&app); }
+    if turn.is_none() { lock(hub, path::LEASE).note_take_back_overran(&app); }
     turn
 }
 
@@ -380,17 +403,17 @@ fn tree_outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, sid: &str, peer_pid: Opti
     let a: TreeParams = params(p).ok()?;
     let (menus, mode) = tree_mode(&a);
     let job = {
-        let mut h = lock(hub);
+        let mut h = lock(hub, path::TREE_DECIDE);
         h.live_source()?; // none: the plain path, which holds the lock for the whole read as it always did
         h.note_session_peer(sid, peer_pid); // zoom and quit_app: as `session_method` does first
         match h.read_start(sid, &a.app, menus, mode) {
             ReadStart::Done(r) => return Some(read_reply(&mut h, id, r)), // refused before the platform was asked: answered under this one hold
-            ReadStart::Fetch(job) if !job.is_unlocked() => { let r = h.read_run_here(job); return Some(read_reply(&mut h, id, r)); } // an app the backend routes elsewhere: the plain way
+            ReadStart::Fetch(job) if !job.is_unlocked() => { h.relabel(path::TREE_WHOLE); let r = h.read_run_here(job); return Some(read_reply(&mut h, id, r)); } // an app the backend routes elsewhere: the plain way
             ReadStart::Fetch(job) => job,
         }
     };
     let fetched = job.fetch(); // the wait: no lock held, so a hung app holds up this connection and nobody else
-    let mut h = lock(hub);
+    let mut h = lock(hub, path::TREE_RECORD);
     let r = h.read_finish(job, fetched);
     Some(read_reply(&mut h, id, r))
 }
@@ -399,11 +422,11 @@ fn act_probe_outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, sid: &str, id: Value
     let a: ActParams = params(p).ok()?;
     let app = a.app;
     let action = Action::try_from(a.action).ok()?;
-    let src = lock(hub).act_probe(sid, &app, &action)?;
+    let src = lock(hub, path::ACT_PROBE).act_probe(sid, &app, &action)?;
     if src.probe(&app) != Err(ErrorCode::Unavailable) {
         return None; // it answered (or said something else the engine will judge): the plain path takes it from here
     }
-    let mut h = lock(hub);
+    let mut h = lock(hub, path::ACT_PROBE);
     let code = h.refuse_unresponsive(sid, &app, &action);
     let detail = h.take_detail();
     Some(app_err_detail(id, code, detail, None))
@@ -423,7 +446,7 @@ fn act_outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, sid: &str, peer_pid: Optio
     let a: ActParams = params(p).ok()?;
     let ActParams { app, action, approval_id } = a;
     let action = Action::try_from(action).ok()?;
-    lock(hub).act_lane_for(sid, &app, &action)?;
+    lock(hub, path::ACT_QUEUE).act_lane_for(sid, &app, &action)?;
     Some(act_shared(
         hub, sid, &app, &action,
         |h| {
@@ -445,7 +468,7 @@ fn capability_outside_lock<P: Platform>(hub: &Mutex<Hub<P>>, sid: &str, peer_pid
     // the approval id rides next to the request's own fields; the request itself ignores it
     let approval_id = p.as_ref().and_then(|v| v.get("approval_id")).and_then(Value::as_str).map(String::from);
     let req: deskhand_core::Capability = params(p).ok()?;
-    lock(hub).live_source()?; // none: the plain path
+    lock(hub, path::CAPABILITY_QUEUE).live_source()?; // none: the plain path
     Some(capability_shared(
         hub, sid, &req,
         |h| {

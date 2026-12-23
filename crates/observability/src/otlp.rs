@@ -323,6 +323,32 @@ pub fn build_otlp_payload(snapshot: &TelemetrySnapshot) -> Value {
         }
     }));
 
+    // F5: how long each code path held the hub lock (`metrics.hub_lock`); the attribute is a path name, never an app or a session
+    let hold_points: Vec<Value> = snapshot
+        .metrics
+        .hub_lock
+        .iter()
+        .map(|(path, h)| {
+            json!({
+                "attributes": [ { "key": "deskhand.lock_path", "value": { "stringValue": path } } ],
+                "startTimeUnixNano": start_ns,
+                "timeUnixNano": time_ns,
+                "count": h.holds.to_string(),
+                "sum": h.total_us as f64 / 1000.0,
+                "max": h.max_us as f64 / 1000.0,
+                "explicitBounds": deskhand_core::HOLD_BOUNDS_US.iter().map(|us| *us as f64 / 1000.0).collect::<Vec<f64>>(),
+                "bucketCounts": h.buckets.iter().map(u64::to_string).collect::<Vec<String>>()
+            })
+        })
+        .collect();
+    if !hold_points.is_empty() {
+        metrics.push(json!({
+            "name": "deskhand.hub_lock.hold",
+            "unit": "ms",
+            "histogram": { "aggregationTemporality": 2, "dataPoints": hold_points }
+        }));
+    }
+
     json!({
         "resourceMetrics": [
             {

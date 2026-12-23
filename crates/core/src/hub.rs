@@ -97,6 +97,8 @@ pub struct Hub<P: Platform> {
     lanes: Arc<Lanes>,
     /// r7.8: privacy-safe action/latency telemetry for `metrics` and optional OTLP export.
     telemetry: crate::observability::Telemetry,
+    /// F5: how long each path held the hub lock (`lockhold`).
+    lock_holds: crate::LockHolds,
 }
 
 /// How a read is answered: the bare tree (`tree`) or numbered, with a delta when asked (`tree_read`).
@@ -129,6 +131,8 @@ pub struct Fetched {
     result: Result<Node, ErrorCode>,
     took: Duration,
     unlocked: bool,
+    /// The empty-tree fallback, read from the app's pixels right after the platform call (F5), when the answer called for it.
+    pixels: Option<crate::PixelAnswer>,
 }
 
 impl ReadJob {
@@ -140,8 +144,14 @@ impl ReadJob {
     pub fn fetch(&self) -> Fetched {
         let t0 = Instant::now();
         match self.source.as_ref() {
-            Some(src) => Fetched { result: src.tree_view(&self.app, self.menus), took: t0.elapsed(), unlocked: true },
-            None => Fetched { result: Err(ErrorCode::Unavailable), took: t0.elapsed(), unlocked: false },
+            Some(src) => {
+                let result = src.tree_view(&self.app, self.menus);
+                let took = t0.elapsed();
+                // an empty tree is read from the app's pixels here too, still without the lock (the recogniser can take seconds)
+                let pixels = self.ticket.read_pixels_for(&result);
+                Fetched { result, took, unlocked: true, pixels }
+            }
+            None => Fetched { result: Err(ErrorCode::Unavailable), took: t0.elapsed(), unlocked: false, pixels: None },
         }
     }
 
@@ -206,6 +216,7 @@ impl HubCapJob {
     /// The platform call, made on the calling thread without touching the hub. Only for a job whose `is_unlocked` is true.
     pub fn fetch(&mut self) -> CapRan {
         let Some(src) = self.source.clone() else { return CapRan { result: Err(ErrorCode::Unavailable), detail: None, unlocked: false } };
+        if self.job.is_pixel_read() { return self.job.read_pixels(false); } // the engine's pixel provider, handed over by the decision
         src.scope(&self.sid);
         let checked = self.job.request();
         let result = src.capability(checked);
@@ -301,6 +312,8 @@ pub struct PrefetchPlan {
     app: String,
     views: Vec<bool>,
     windows: bool,
+    /// The engine's pixel provider, for a pointer action aimed at text read from pixels.
+    pixels: Option<crate::PixelSource>,
 }
 
 impl PrefetchPlan {
@@ -309,7 +322,7 @@ impl PrefetchPlan {
         self.src.scope(&self.sid);
         let trees = self.views.iter().map(|m| (*m, self.src.tree_view(&self.app, *m))).collect();
         let windows = self.windows.then(|| self.src.capability(&crate::Capability::Windows { app: self.app.clone() }));
-        Prefetch::new(&self.app, trees, windows)
+        Prefetch::new(&self.app, trees, windows).with_pixels(self.pixels.as_ref().map(|p| p.read(&self.app)))
     }
 }
 
@@ -386,7 +399,7 @@ impl<P: Platform> Hub<P> {
     pub fn new(engine: Engine<P>, clock: Box<dyn Clock>, audit: Box<dyn AuditSink>) -> Self {
         let boot_ms = clock.now_ms();
         let live = engine.platform.live_source();
-        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), window_leases: Default::default(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None, recorder: None, open_batches: HashMap::new(), live, lanes: Lanes::new(), telemetry: crate::observability::Telemetry::new() }
+        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), window_leases: Default::default(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None, recorder: None, open_batches: HashMap::new(), live, lanes: Lanes::new(), telemetry: crate::observability::Telemetry::new(), lock_holds: Default::default() }
     }
 
     fn entry(&self, session: &str, event: &str, app: Option<&str>, detail: Option<String>, result: &str) -> NewEntry {
@@ -632,7 +645,7 @@ impl<P: Platform> Hub<P> {
     pub fn read_run_here(&mut self, job: ReadJob) -> Result<ReadAnswer, ErrorCode> {
         let t0 = Instant::now();
         let result = self.engine.platform.tree_view(&job.app, job.menus);
-        let f = Fetched { result, took: t0.elapsed(), unlocked: false };
+        let f = Fetched { result, took: t0.elapsed(), unlocked: false, pixels: None };
         self.read_finish(job, f)
     }
 
@@ -658,8 +671,9 @@ impl<P: Platform> Hub<P> {
     /// The second half: the platform's answer becomes the hub's. The calling session may have closed, and other calls
     /// have run in between, so what a read leaves behind (which session, which backend scope) is set again first.
     pub fn read_finish(&mut self, job: ReadJob, fetched: Fetched) -> Result<ReadAnswer, ErrorCode> {
-        let ReadJob { sid, app, menus, mode, ticket, .. } = job;
-        let Fetched { result, took, unlocked } = fetched;
+        let ReadJob { sid, app, menus, mode, mut ticket, .. } = job;
+        let Fetched { result, took, unlocked, pixels } = fetched;
+        ticket.set_pixel_read(pixels);
         let alive = self.session(&sid).is_ok();
         let result = if alive { result } else { Err(ErrorCode::NoSession) }; // the session closed meanwhile: nothing is kept for it
         self.engine.set_actor(&sid);
@@ -750,7 +764,9 @@ impl<P: Platform> Hub<P> {
         let reads = self.engine.decide_reads(app, action);
         if reads.is_empty() { return None; }
         let windows = reads.windows && src.can_capability(&crate::Capability::Windows { app: app.to_string() });
-        Some(PrefetchPlan { src, sid: sid.to_string(), app: app.to_string(), views: reads.views, windows })
+        let pixels = if reads.pixels { self.engine.pixels_for(app) } else { None };
+        if reads.views.is_empty() && !windows && pixels.is_none() { return None; }
+        Some(PrefetchPlan { src, sid: sid.to_string(), app: app.to_string(), views: reads.views, windows, pixels })
     }
 
     /// An action, whole: `act_start`, the platform call made here under the caller's lock, `act_finish`. What an in-process
@@ -1124,7 +1140,8 @@ impl<P: Platform> Hub<P> {
         let started = Instant::now();
         match self.capability_decide(sid, req) {
             Ok(job) => {
-                let source = self.live.clone().filter(|s| queued && job.is_platform_call() && s.can_capability(job.request()));
+                // a text read from pixels is the engine's own provider: made without the lock whenever the daemon makes calls that way
+                let source = self.live.clone().filter(|s| queued && (job.is_pixel_read() || (job.is_platform_call() && s.can_capability(job.request()))));
                 CapBegun::Run(HubCapJob { sid: sid.to_string(), req: req.clone(), job, source, started, browser_write: self.is_browser_write(req) })
             }
             Err(e) => {
@@ -1146,7 +1163,10 @@ impl<P: Platform> Hub<P> {
     pub fn capability_lane(&mut self, sid: &str, req: &crate::Capability) -> Option<ActLane> {
         self.sessions.get(sid)?;
         let src = self.live.clone()?;
-        let unlocked = !matches!(req, crate::Capability::Ocr { .. }) && src.can_capability(req);
+        // a text read from pixels changes nothing and reads no element: like a read of the tree it takes no turn (reads of pixels wait
+        // for each other in the provider, `PixelSource`)
+        if matches!(req, crate::Capability::Ocr { .. }) { return None; }
+        let unlocked = src.can_capability(req);
         // an app's own lane is taken whenever actions on it are made without the lock, even for a request made under it: it must not run in
         // the middle of one
         let key = req.app().filter(|a| src.serves(a) && (src.can_act(a) || unlocked)).map(|a| self.engine.lane_key(a));
@@ -1382,8 +1402,12 @@ impl<P: Platform> Hub<P> {
         m.uptime_ms = self.clock.now_ms().saturating_sub(self.boot_ms);
         m.last_action = self.telemetry.last_action().map(str::to_string);
         m.last_outcome = self.telemetry.last_outcome().map(str::to_string);
+        m.hub_lock = self.lock_holds.snapshot();
         m
     }
+
+    /// A hold of the hub lock on `path` ended after `held` (`lockhold::HubHold` calls this as it lets go).
+    pub fn note_lock_hold(&mut self, path: &'static str, held: Duration) { self.lock_holds.record(path, held); }
 
     pub fn metrics(&mut self, sid: &str) -> Result<Metrics, ErrorCode> {
         self.session(sid)?;
@@ -1410,19 +1434,19 @@ pub fn act_shared<P: Platform, T>(
     setup: impl FnOnce(&mut Hub<P>),
     done: impl FnOnce(&mut Hub<P>, Result<Outcome, ErrorCode>) -> T,
 ) -> T {
-    let lock = || hub.lock().unwrap_or_else(|p| p.into_inner());
-    let lane = lock().act_lane_for(sid, app, action);
+    use crate::lockhold::{hold, hold_noting_wait, path};
+    let lane = hold(hub, path::ACT_QUEUE).act_lane_for(sid, app, action);
     let turn = lane.map(|l| l.acquire()); // the wait for an earlier action on this app, and for the front when this one uses it: no hub lock held
     // what the decision is going to read of the app, read first without the lock (a hung app holds up this thread and nobody else)
-    let plan = lock().act_prefetch(sid, app, action);
+    let plan = hold(hub, path::ACT_QUEUE).act_prefetch(sid, app, action);
     let prefetched = plan.map(|p| p.fetch());
     // a decision that had to wait for the hub lock judges by a read taken before the wait: it is not used, the decision reads for itself
-    let (mut h, contended) = lock_noting_wait(hub);
+    let (mut h, contended) = hold_noting_wait(hub, path::ACT_DECIDE);
     let prefetched = prefetched.filter(|_| !contended);
     setup(&mut h);
     let r = match h.act_start_in(sid, app, action, prefetched, turn.is_some()) {
         ActBegun::Done(r) => r, // refused before the platform was asked: answered under this one hold
-        ActBegun::Run(job) if !job.is_unlocked() => { let ran = h.act_run_here(&job); h.act_finish(job, ran) } // the backend makes no such call without the lock: the whole hub, as always
+        ActBegun::Run(job) if !job.is_unlocked() => { h.relabel(path::ACT_WHOLE); let ran = h.act_run_here(&job); h.act_finish(job, ran) } // the backend makes no such call without the lock: the whole hub, as always
         ActBegun::Run(mut job) => {
             if turn.as_ref().is_some_and(|t| t.holds_front()) { job.hold_front(); }
             if !job.front_ok() {
@@ -1436,25 +1460,16 @@ pub fn act_shared<P: Platform, T>(
                     Ok(ran) => ran,
                     Err(panic) => {
                         let lost = job.lost();
-                        let _ = lock().act_finish(job, lost); // the intent line gets its closing line, the lane its turn back
+                        let _ = hold(hub, path::ACT_RECORD).act_finish(job, lost); // the intent line gets its closing line, the lane its turn back
                         std::panic::resume_unwind(panic)
                     }
                 };
-                h = lock();
+                h = hold(hub, path::ACT_RECORD);
                 h.act_finish(job, ran)
             }
         }
     };
     done(&mut h, r)
-}
-
-/// The hub lock, and whether it was held by someone else when it was asked for.
-fn lock_noting_wait<P: Platform>(hub: &std::sync::Mutex<Hub<P>>) -> (std::sync::MutexGuard<'_, Hub<P>>, bool) {
-    match hub.try_lock() {
-        Ok(g) => (g, false),
-        Err(std::sync::TryLockError::Poisoned(p)) => (p.into_inner(), false),
-        Err(std::sync::TryLockError::WouldBlock) => (hub.lock().unwrap_or_else(|p| p.into_inner()), true),
-    }
 }
 
 /// A `capability` on a hub shared between threads (F5): the same as `act_shared`. The request waits for its app's turn (and the front's for
@@ -1467,27 +1482,27 @@ pub fn capability_shared<P: Platform, T>(
     setup: impl FnOnce(&mut Hub<P>),
     done: impl FnOnce(&mut Hub<P>, Result<crate::CapResult, ErrorCode>) -> T,
 ) -> T {
-    let lock = || hub.lock().unwrap_or_else(|p| p.into_inner());
-    let lane = lock().capability_lane(sid, req);
+    use crate::lockhold::{hold, path};
+    let lane = hold(hub, path::CAPABILITY_QUEUE).capability_lane(sid, req);
     let turn = lane.map(|l| l.acquire()); // no hub lock held while waiting
-    let mut h = lock();
+    let mut h = hold(hub, path::CAPABILITY_DECIDE);
     setup(&mut h);
     // a request that needs a turn and holds none (the lane was skipped while the backend did not serve the app) is made under the lock
     let queued = turn.is_some() || h.capability_lane(sid, req).is_none();
     let r = match h.capability_start_in(sid, req, queued) {
         CapBegun::Done(r) => r,
-        CapBegun::Run(job) if !job.is_unlocked() => { let ran = h.capability_run_here(&job); h.capability_finish(job, ran) }
+        CapBegun::Run(job) if !job.is_unlocked() => { h.relabel(path::CAPABILITY_WHOLE); let ran = h.capability_run_here(&job); h.capability_finish(job, ran) }
         CapBegun::Run(mut job) => {
             drop(h);
             let ran = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.fetch())) {
                 Ok(ran) => ran,
                 Err(panic) => {
                     let lost = job.lost();
-                    let _ = lock().capability_finish(job, lost); // the intent line gets its closing line, the turn is given back
+                    let _ = hold(hub, path::CAPABILITY_RECORD).capability_finish(job, lost); // the intent line gets its closing line, the turn is given back
                     std::panic::resume_unwind(panic)
                 }
             };
-            h = lock();
+            h = hold(hub, path::CAPABILITY_RECORD);
             h.capability_finish(job, ran)
         }
     };

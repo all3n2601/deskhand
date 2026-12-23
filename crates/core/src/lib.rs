@@ -29,6 +29,8 @@ mod hub;
 mod input;
 mod keys;
 mod lanes;
+pub mod lockhold;
+pub mod pixels;
 #[cfg(test)]
 mod live_tests;
 pub mod menu;
@@ -97,6 +99,8 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use condition::{Cmp, Condition, Spec, Verdict, View};
 pub use engine::{ActCall, ActJob, ActRan, ActStart, CapJob, CapRan, CapStart, DecideReads, Prefetch, Activity, ActivityHook, BroughtForward, Engine, PointerKind, ReadTicket};
 pub use lanes::{LaneGuard, Lanes, FRONT_LANE};
+pub use pixels::{PixelAnswer, PixelSource};
+pub use lockhold::{hold, hold_noting_wait, HubHold, LockHold, LockHolds, HOLD_BOUNDS_US};
 pub use enumcache::{CacheCounters, CacheStats};
 pub use error::ErrorCode;
 pub use events::{Event, EventKind, EventQueue, EventSink, Item, Subscription};
@@ -254,7 +258,7 @@ impl Verb {
 /// (OCR, a vision model) is not part of the kernel. Provided nodes cannot be pressed or typed into (no
 /// accessibility action reaches them); a node with role `AXPixelText` can be aimed at by a pointer tool,
 /// which the engine does by reading again and finding it by its text and place (see `ocr`).
-pub trait PixelProvider: Send {
+pub trait PixelProvider: Send + Sync {
     fn read(&self, app: &str) -> Result<Vec<Node>, ErrorCode>;
     /// `read` with what else the provider knows: the region the nodes were read from, how many it left
     /// out, and what to tell the reader. The engine asks this one.
