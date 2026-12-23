@@ -216,10 +216,10 @@ fn b5_bridge_serve_enforces_connection_cap_and_releases_slots() {
     let auth = BridgeAuth::for_tests(&"a".repeat(64)).with_probe(|_| {
         // Hold valid peer facts so connections enter the handshake and stay open until we close them.
         let exe = std::env::current_exe().unwrap();
-        let md = std::fs::metadata(&exe).unwrap();
         #[cfg(unix)]
         let (uid, dev, ino) = {
             use std::os::unix::fs::MetadataExt;
+            let md = std::fs::metadata(&exe).unwrap();
             (deskhand_rpc::current_uid(), md.dev(), md.ino())
         };
         #[cfg(not(unix))]
