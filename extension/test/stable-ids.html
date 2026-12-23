@@ -1,0 +1,45 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Apply: your details</title></head>
+<body>
+  <h1>Job application (deskhand stable-ids fixture)</h1>
+  <!-- a three-step form in one document. Every upload, added row and step re-renders it: all its elements are new, the address stays,
+       and the container it is in is a role=region with no label, which a snapshot titles with everything inside it -->
+  <div role="region" id="wiz"></div>
+  <script>
+    const state = { step: 1, uploaded: false, employers: 1, v: {} };
+    window.submitted = false;
+    window.renders = 0;
+    const field = (k, label) => `<label>${label} <input data-k="${k}" value="${(state.v[k] ?? "").replace(/"/g, "&quot;")}"></label>`;
+    function render() {
+      window.renders++;
+      document.title = ["", "Apply: your details", "Apply: experience", "Apply: review"][state.step];
+      let h = `<h2>Step ${state.step} of 3</h2>`;
+      if (state.step === 1) {
+        if (state.uploaded) h += `<p>resume.pdf attached</p>`;
+        h += field("name", "Full name") + field("email", "Email") + field("phone", "Phone");
+        h += state.uploaded ? `<button data-a="unattach">Remove résumé</button>` : `<button data-a="attach">Attach résumé</button>`;
+        h += `<button data-a="next">Next</button>`;
+      } else if (state.step === 2) {
+        h += field("employer", "Employer") + field("role", "Role");
+        for (let n = 2; n <= state.employers; n++) h += field("employer" + n, "Employer " + n);
+        h += `<button data-a="add">Add another employer</button><button data-a="back">Back</button><button data-a="next">Next</button>`;
+      } else {
+        h += `<p>Check your answers, then send them</p><button data-a="back">Back</button><button data-a="submit">Submit application</button>`;
+      }
+      document.getElementById("wiz").innerHTML = h; // every element is new
+    }
+    document.getElementById("wiz").addEventListener("click", (e) => {
+      const a = e.target.dataset?.a;
+      if (!a) return;
+      for (const i of document.querySelectorAll("#wiz input")) state.v[i.dataset.k] = i.value;
+      if (a === "attach") state.uploaded = true;
+      else if (a === "unattach") state.uploaded = false;
+      else if (a === "add") state.employers++;
+      else if (a === "next") state.step++;
+      else if (a === "back") state.step--;
+      else if (a === "submit") { window.submitted = true; return; }
+      render();
+    });
+    render();
+  </script>
+</body></html>

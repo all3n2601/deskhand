@@ -16,6 +16,7 @@ mod clock;
 mod delta;
 mod condition;
 mod engine;
+pub mod enumcache;
 mod error;
 mod events;
 mod fake;
@@ -24,6 +25,8 @@ mod focus;
 mod hub;
 mod input;
 mod keys;
+#[cfg(test)]
+mod live_tests;
 pub mod menu;
 mod metrics;
 pub mod ocr;
@@ -63,6 +66,8 @@ mod shadow;
 mod taint;
 #[cfg(test)]
 mod guard_tests;
+#[cfg(test)]
+mod page_heal_tests;
 // ---- end taint guard and shadow policy ----
 #[cfg(test)]
 mod zoom_quit_tests;
@@ -79,13 +84,14 @@ pub use budget::{Budgets, Refusal, SessionBudget, TokenBucket};
 pub use delta::{diff, Gone, Moved, TreeDelta};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use condition::{Cmp, Condition, Spec, Verdict, View};
-pub use engine::{Activity, ActivityHook, BroughtForward, Engine, PointerKind};
+pub use engine::{Activity, ActivityHook, BroughtForward, Engine, PointerKind, ReadTicket};
+pub use enumcache::{CacheCounters, CacheStats};
 pub use error::ErrorCode;
 pub use events::{Event, EventKind, EventQueue, EventSink, Item, Subscription};
 pub use fake::{FakeBus, FakeMenu, FakePlatform, FakeWindow};
 pub use fingerprint::{defaults_for as app_defaults, lesson as app_lesson, Fingerprints, Lesson, Traits as AppTraits, MAX_HINT_CHARS};
 pub use focus::{FocusCommand, FocusEvent, FocusWatch, GRACE as FOCUS_GRACE};
-pub use hub::{Hub, StepSink, StepWho, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
+pub use hub::{Fetched, Hub, ReadAnswer, ReadJob, ReadMode, ReadStart, StepSink, StepWho, DEFAULT_LEASE_MS, MAX_LEASE_MS, MAX_SESSIONS, MIN_LEASE_MS};
 pub use metrics::Metrics;
 pub use ocr::PixelRead;
 pub use capability::{base64, CapResult, Capability, ClipboardMode, Image};
@@ -367,6 +373,11 @@ pub trait Platform {
     /// Why a call about `app` just failed `unavailable`, when the backend knows more than the code says (R6.6: a
     /// browser extension that stopped answering and is reconnecting). Default: nothing more to say.
     fn unavailable_detail(&self, _app: &str) -> Option<String> { None }
+    /// How many times the page `app` shows has changed shape since it was first read (a layout that has more, fewer or other
+    /// controls or words; typing into a field is not one): the page-change counter. A backend with pages counts it; the
+    /// engine keeps the count each read was served at, so that an id the page changed under is refused as stale and says by
+    /// how many changes. Default: none (a desktop app's ids are not about page versions).
+    fn page_epoch(&self, _app: &str) -> Option<u64> { None }
     // --- app fingerprints: begin
     /// Whether the app ships the Electron framework (so its accessibility tree needs the opt-in). Asked once
     /// per app per process, for the hint on its first read. Default: not known, so no.
@@ -375,6 +386,28 @@ pub trait Platform {
     /// was measured on macOS, so only that backend says yes; elsewhere a hint is built from what was learned.
     fn shipped_app_hints(&self) -> bool { false }
     // --- app fingerprints: end
+    // ---- r5.5: a read that does not hold the hub lock, and the event-id caches' counters ----
+    /// A handle that reads from any thread while other calls run, so the hub does not have to hold its lock for the
+    /// whole of a read (one hung app would otherwise freeze every session). It must be safe to use concurrently with
+    /// every other method of this backend. Default: none (every call is made under the hub lock, as before).
+    fn live_source(&self) -> Option<std::sync::Arc<dyn LiveSource>> { None }
+    /// How many window and element lookups made for change events were answered from a short-lived cache and how many
+    /// were asked for again (see `enumcache`). Default: no cache, nothing counted.
+    fn cache_stats(&self) -> CacheStats { CacheStats::default() }
+    // ---- end r5.5 ----
+}
+
+/// What a backend lets the hub use without the hub lock (see `Platform::live_source`).
+pub trait LiveSource: Send + Sync {
+    /// Whether this handle answers for `app`. A backend that routes some apps elsewhere (a browser's tabs go to its
+    /// extension) says no for those, and the hub then makes the call the old way, under its lock. Default: yes.
+    fn serves(&self, _app: &str) -> bool { true }
+    /// The same answer as `Platform::tree_view`.
+    fn tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode>;
+    /// A quick look at whether `app` answers at all, made before an action is let in: `Err(Unavailable)` says it does not
+    /// (the call timed out), and the action is refused without taking the lock. Any other answer, including other errors, lets the
+    /// action go on to the engine, which judges it as always. Default: no probe.
+    fn probe(&self, _app: &str) -> Result<(), ErrorCode> { Ok(()) }
 }
 
 #[cfg(test)]

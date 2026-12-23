@@ -11,12 +11,27 @@ pub struct SitePolicy {
 }
 
 pub use deskhand_core::sites::host_of;
-use deskhand_core::sites::{host_matches as matches, normalize_sites as normalize};
+use deskhand_core::sites::{clean_entry, host_matches as matches, normalize_site_entry, normalize_sites as normalize};
 
 impl SitePolicy {
     /// Allow exactly these sites (and their subdomains), minus anything in `deny`.
     pub fn new(allow: Option<Vec<String>>, deny: Vec<String>) -> Self {
         Self { allow: allow.map(normalize), deny: normalize(deny) }
+    }
+
+    /// Like `new`, but an entry that is not a host name or address (`https://bank.example`, `bank.example:8443`,
+    /// `127.1`, a path) is an error naming it, since such an entry can never equal a host and a deny entry that
+    /// quietly denies nothing is worse than no start. What the daemon uses for `--allow-sites` and `--deny-sites`.
+    pub fn try_new(allow: Option<Vec<String>>, deny: Vec<String>) -> Result<Self, String> {
+        let check = |list: &[String], which: &str| -> Result<(), String> {
+            for e in list.iter().map(|e| clean_entry(e)).filter(|e| !e.is_empty()) {
+                normalize_site_entry(&e).map_err(|why| format!("--{which}-sites: {why}"))?;
+            }
+            Ok(())
+        };
+        check(allow.as_deref().unwrap_or(&[]), "allow")?;
+        check(&deny, "deny")?;
+        Ok(Self::new(allow, deny))
     }
 
     /// Every http(s) site. An explicit, loud opt-in; never the default.
@@ -92,6 +107,127 @@ mod tests {
         }
     }
 
+    /// Every way found to write the same host as a deny entry in a URL. All of them must be refused, whether the
+    /// deny entry was written one way or another.
+    #[test]
+    fn a_deny_entry_cannot_be_dodged_by_another_spelling_of_the_same_host() {
+        // (deny entry, spellings of the address a browser would connect to that host by)
+        let table: &[(&str, &[&str])] = &[
+            ("[::1]", &[
+                "http://[::1]/", "http://[0:0:0:0:0:0:0:1]/", "http://[0000:0000:0000:0000:0000:0000:0000:0001]/",
+                "http://[0::1]/", "http://[::0001]/", "http://[0:0:0:0:0:0:0:1]:8080/x", "http://u:p@[::1]/",
+                "http://[::1]:80/", "https://[::1]?q", "https://[::1]#f", "http://[::1]\\x",
+            ]),
+            ("[0:0:0:0:0:0:0:1]", &["http://[::1]/", "http://[0::1]/", "http://[::0:1]/"]),
+            ("[2001:db8::1]", &["http://[2001:DB8::1]/", "http://[2001:0db8:0:0:0:0:0:1]/", "http://[2001:db8:0:0:0:0:0:1]/", "http://[2001:db8::0:1]/"]),
+            ("127.0.0.1", &[
+                "http://127.0.0.1/", "http://[::ffff:127.0.0.1]/", "http://[::ffff:7f00:1]/", "http://[::FFFF:7F00:1]/",
+                "http://[0:0:0:0:0:ffff:7f00:1]/", "http://[0:0:0:0:0:ffff:127.0.0.1]/", "http://[::ffff:7f00:0001]:8080/",
+                "http://127.0.0.1./", "http://u@127.0.0.1/", "http://127.0.0.1:80/",
+            ]),
+            ("[::ffff:127.0.0.1]", &["http://127.0.0.1/", "http://[::ffff:7f00:1]/"]),
+            ("169.254.169.254", &["http://[::ffff:a9fe:a9fe]/", "http://[::ffff:169.254.169.254]/", "http://169.254.169.254./latest/meta-data"]),
+            ("example.com", &[
+                "http://example.com/", "http://EXAMPLE.com/", "http://example.com./", "http://sub.Example.COM./", "http://allowed.com@example.com/",
+                "http://example.com:80/", "http://example.com:443@example.com/", "http://x:y@example.com:8080/", "http://example.com\\evil",
+                "http://evil.net%2f@example.com/", "http://xn--e1afmkfd.example.com/",
+            ]),
+        ];
+        let mut failures = vec![];
+        for (entry, urls) in table {
+            let p = SitePolicy::new(None, vec![(*entry).into()]);
+            for u in *urls {
+                if p.allows_url(u) { failures.push(format!("deny {entry} let {u} through")); }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// A URL the policy cannot read as one host is never allowed, whatever the lists say: a deny list cannot
+    /// name what it cannot parse, so the only safe answer is no.
+    #[test]
+    fn a_url_that_two_parsers_could_read_differently_is_refused_even_under_allow_all() {
+        let all = SitePolicy::allow_all();
+        for u in [
+            "http://[::1]evil.com/", "http://[::1]x/", "http://[::1]:/", "http://[::1]:99999/", "http://[::1]:80x/", "http://[::1/", "http://[::1]]/",
+            "http://[[::1]]/", "http://[]/", "http://[:]/", "http://[::1%25eth0]/", "http://[::1%eth0]/", "http://[fe80::1%25en0]/",
+            "http://[::g]/", "http://[1:2:3:4:5:6:7:8:9]/", "http://[1:2:3]/", "http://[:::1]/", "http://[1::2::3]/", "http://[::ffff:127.0.0.1.5]/",
+            "http://[::ffff:127.000.000.001]/", "http://[::ffff:0x7f.0.0.1]/", "http://[::ffff:127.1]/", "http://[v1.fe80::1]/", "http://[::1@evil]/",
+            "http://[example.com]/", "http://[::1 ]/", "http://[ ::1]/", "http://[\u{ff1a}\u{ff1a}1]/",
+            "http://::1/", "http://::1:80/", "http://1::/", "http://example.com:99999/", "http://example.com:65536/", "http://example.com:/",
+            "http://example.com:80:80/", "http://example.com../", "http://example.com.../", "http://./", "http://../",
+            "http://exa%6dple.com/", "http://example%2ecom/", "http://example.com%2f.evil.net/", "http://%65xample.com/", "http://example.com%00/",
+            "http://example.com%/", "http://ex%41mple.com/",
+            "http://ex\u{e4}mple.com/", "http://\u{ff45}xample.com/", "http://example\u{ff0e}com/", "http://example\u{3002}com/", "http://example\u{ad}.com/",
+            "http://example.com\u{200b}/", "http://\u{0435}xample.com/", "http://exam\tple.com/", "http://exam\nple.com/", "http://exam\rple.com/",
+            "http://exa mple.com/", "http:///example.com/", "http:////example.com/", "http:\\\\example.com/", "http:/example.com/", "http:example.com/",
+            "HTTP://example.com/", "Http://example.com/", " http://example.com/", "http ://example.com/",
+            "http://2130706433/", "http://0x7f000001/", "http://0177.0.0.1/", "http://127.1/", "http://127.0.1/", "http://0x7f.0.0.1/", "http://0X7F.0.0.1/",
+            "http://127.0.0.0x1/", "http://1.1.1.1.1/", "http://01.1.1.1/", "http://1.1.1.256/", "http://4294967296/", "http://0/", "http://0x/", "http://0x.0x/",
+            "http://00127.0.0.1/", "http://127.0.0.1.1/", "http://a.1/",
+        ] {
+            assert!(!all.allows_url(u), "{u:?} must not be allowed, not even by allow-all");
+            assert_eq!(host_of(u), None, "{u:?}");
+        }
+    }
+
+    /// An allow entry matches the host it names and nothing a browser reads differently.
+    #[test]
+    fn an_allow_entry_cannot_be_spoofed() {
+        let p = SitePolicy::new(Some(vec!["allowed.com".into()]), vec![]);
+        for u in [
+            "http://allowed.com@evil.com/", "http://allowed.com:80@evil.com/", "http://allowed.com:pw@evil.com:8080/", "http://allowed.com%40evil.com/",
+            "http://allowed.com%2f@evil.com/", "http://evil.com\\@allowed.com/", "http://evil.com/@allowed.com", "http://evil.com?@allowed.com", "http://evil.com#@allowed.com",
+            "http://allowed.com.evil.com/", "http://allowed.com.evil.com./", "http://xallowed.com/", "http://allowed.com-evil.com/", "http://allowed.comevil.com/",
+            "http://allowed.co/", "http://allowed.com\u{ff0e}evil.com/", "http://[::ffff:1.2.3.4]/", "http://evil.com:80/allowed.com",
+            "http://evil.com%00.allowed.com/", "http://allowed.com%00.evil.com/", "http://allowed.com%2eevil.com/", "http://evil.com%2eallowed.com/",
+            "http://evil.com.allowed.com.evil.com/", "http://allowed.com\u{200b}.evil.com/", "http://alIowed.com/", "http://allowed。com/", "http://allowed.com\t.evil.com/",
+            "http://allowed.com@evil.com@evil.com/", "http://x@allowed.com@evil.com/", "http://allowed.com:80@x@evil.com:80/",
+        ] {
+            assert!(!p.allows_url(u), "{u:?} must not match allowed.com");
+        }
+        for u in [
+            "http://allowed.com/", "http://ALLOWED.COM/", "http://allowed.com./", "http://www.allowed.com./", "http://a.b.allowed.com:8080/x?y#z",
+            "http://evil.com@allowed.com/", "http://evil.com:pw@allowed.com:8080/", "http://x%40y@allowed.com/", "http://allowed.com\\@evil.com/",
+            "http://allowed.com?@evil.com", "http://allowed.com#@evil.com",
+            "http://a@b@allowed.com/", "http://evil.com@evil.com@allowed.com:81/", // the last @ ends the userinfo, as in a browser
+        ] {
+            assert!(p.allows_url(u), "{u:?} is allowed.com");
+        }
+    }
+
+    /// Literal addresses: an allow or deny entry for one is matched against the address, never as text (a suffix rule
+    /// is for names), and every spelling of the same IPv6 address is the same entry.
+    #[test]
+    fn address_entries_match_the_address_and_never_as_a_suffix() {
+        for e in ["1", "0.1", "0.0.1", "1.1", "1]", "::1]", "0:1]"] {
+            let p = SitePolicy::new(Some(vec![e.into()]), vec![]);
+            for u in ["http://127.0.0.1/", "http://10.0.0.1/", "http://1.1.1.1/", "http://[::1]/", "http://[::ffff:7f00:1]/", "http://[2001:db8::1]/"] {
+                assert!(!p.allows_url(u), "allow entry {e:?} must not match {u}");
+            }
+        }
+        // `::1.0.0.1` (IPv4-compatible) is its own address, not ::1 and not 1.0.0.1
+        let p = SitePolicy::new(None, vec!["[::1]".into(), "1.0.0.1".into()]);
+        assert!(p.allows_url("http://[::1.0.0.1]/") || host_of("http://[::1.0.0.1]/").is_none());
+        let p = SitePolicy::new(Some(vec!["[0:0:0:0:0:0:0:1]".into(), "[2001:DB8:0:0::1]".into(), "[::ffff:10.0.0.5]".into()]), vec![]);
+        assert!(p.allows_url("http://[::1]/") && p.allows_url("http://[2001:db8::1]:81/") && p.allows_url("http://10.0.0.5/"));
+        assert!(!p.allows_url("http://[::2]/") && !p.allows_url("http://[2001:db8::2]/") && !p.allows_url("http://10.0.0.6/"));
+        // a subdomain of an IPv4-looking name is not that IPv4 address
+        let p = SitePolicy::new(None, vec!["127.0.0.1".into()]);
+        assert!(!p.allows_url("http://127.0.0.1/"));
+        assert!(p.allows_url("http://x.127.0.0.1.example.com/"));
+        assert!(p.allows_url("http://127.0.0.1x/"), "a name whose last label is not a number is a name, a different host");
+    }
+
+    #[test]
+    fn a_deny_beats_an_allow_in_every_spelling() {
+        let p = SitePolicy::new(Some(vec!["example.com".into(), "[::ffff:10.0.0.5]".into()]), vec!["Internal.Example.com.".into(), "10.0.0.5".into()]);
+        for u in ["http://internal.example.com/", "http://INTERNAL.example.com./", "http://a.internal.example.com/", "http://x@internal.example.com:81/", "http://10.0.0.5/", "http://[::ffff:a00:5]/", "http://[::ffff:10.0.0.5]/"] {
+            assert!(!p.allows_url(u), "{u}");
+        }
+        assert!(p.allows_url("http://www.example.com/"));
+    }
+
     #[test]
     fn allow_matches_the_site_and_its_subdomains_only() {
         let p = SitePolicy::new(Some(vec!["example.com".into()]), vec![]);
@@ -117,6 +253,20 @@ mod tests {
         assert!(all.allows_url("https://anything.test/"));
         assert!(!all.allows_url("file:///etc/passwd"), "even allow-all means http(s) only");
         assert!(!SitePolicy::new(None, vec!["evil.com".into()]).allows_url("https://evil.com/"));
+    }
+
+    #[test]
+    fn try_new_refuses_an_entry_that_could_never_match_a_host() {
+        for bad in ["https://bank.example", "http://127.0.0.1/", "bank.example:8443", "bank.example/login", "user@bank.example", "127.1", "2130706433", "[::1", "[::1]:80", "[bank.example]", "ba_nk.example", "[::1%25eth0]"] {
+            assert!(SitePolicy::try_new(None, vec![bad.into()]).is_err(), "deny {bad:?}");
+            assert!(SitePolicy::try_new(Some(vec![bad.into()]), vec![]).is_err(), "allow {bad:?}");
+        }
+        let err = SitePolicy::try_new(Some(vec!["ok.example".into()]), vec!["https://bank.example".into()]).unwrap_err();
+        assert!(err.contains("--deny-sites") && err.contains("https://bank.example"), "{err}");
+        // the forms `new` has always accepted still load
+        let p = SitePolicy::try_new(Some(vec!["  *.Example.COM. ".into(), "[0:0:0:0:0:0:0:1]".into(), "bücher.example".into(), "".into()]), vec!["10.0.0.1".into()]).unwrap();
+        assert!(p.allows_url("http://www.example.com/") && p.allows_url("http://[::1]/") && p.allows_url("http://xn--bcher-kva.example/"));
+        assert!(!p.allows_url("http://10.0.0.1/"));
     }
 
     #[test]

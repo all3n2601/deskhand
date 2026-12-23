@@ -16,6 +16,7 @@ pub mod host;
 pub mod install;
 pub mod liveness;
 mod forms;
+mod pageclock;
 mod pagetext;
 mod platform;
 pub mod site;

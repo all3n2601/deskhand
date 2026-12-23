@@ -1380,6 +1380,28 @@ await evaluate(`document.getElementById("kpbox").remove(); document.activeElemen
   await cdp("Target.closeTarget", { targetId: ct });
 }
 
+// ---- stable names for containers (R6.10): the daemon finds an element again by what is above it ----
+{
+  await evaluate(`document.body.innerHTML = ${JSON.stringify(`
+    <div role="region" id="wiz"><label>Email <input id="em"></label><p id="msg"></p><button>Next</button></div>
+    <div role="dialog" aria-label="Upload"><button>Choose file</button></div>
+    <div role="group" aria-labelledby="hd"><h2 id="hd">Billing</h2><input aria-label="Street"></div>
+    <div role="region" title="Notes"><button>Save</button></div>
+    <form><input aria-label="Plain"></form>`)}; true`);
+  const s1 = (await run({ cmd: "snapshot" })).ok;
+  const region = all(s1).find((x) => x.role === "AXGroup" && /^Email/.test(x.title ?? ""));
+  check("a role=region with no label is titled by its words and says it was given no name (anchor \"\")", !!region && region.anchor === "", JSON.stringify(region && { t: region.title, a: region.anchor }));
+  check("a container named on purpose needs no anchor: its title is its name", all(s1).filter((x) => ["Upload", "Billing", "Notes"].includes(x.title)).every((x) => x.anchor === undefined) && findNode(s1, "AXGroup", "Upload"));
+  check("a plain <form> and the controls carry no anchor", all(s1).filter((x) => x.role !== "AXGroup" || x.title === "").every((x) => x.anchor === undefined));
+  await evaluate(`document.getElementById("msg").textContent = "resume.pdf attached"; true`);
+  const s2 = (await run({ cmd: "snapshot" })).ok;
+  const region2 = all(s2).find((x) => x.role === "AXGroup" && /^Email/.test(x.title ?? ""));
+  check("the words inside change the container's title and not its anchor", region2.title !== region.title && /resume\.pdf/.test(region2.title) && region2.anchor === "", JSON.stringify(region2 && { t: region2.title, a: region2.anchor }));
+  check("an element inside it is still named the same, wherever it now sits", findNode(region2, "AXTextField", "Email")?.title === "Email" && findNode(region2, "AXButton", "Next"));
+  // the anchor is sent, never shown to the model by this file: only the daemon reads it
+  check("the page's own words in a long container title are cut as before", all(s2).every((x) => (x.title ?? "").length <= 120));
+}
+
 // ---- size guard ----
 await evaluate(`document.body.insertAdjacentHTML('beforeend', '<ul id="big">' + Array.from({length: 5000}, (_, i) => '<li><a href="/p' + i + '">link number ' + i + ' with some words</a></li>').join('') + '</ul>'); true`);
 const big = (await run({ cmd: "snapshot" })).ok;

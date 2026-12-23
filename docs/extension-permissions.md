@@ -18,6 +18,8 @@ Tool names below (`read_tree`, `browser_read`, `browser_page_errors`, and so on)
 
 Every permission declared in both manifests is referenced and used by the extension code above. No declared permission is dead or unused.
 
+The text to paste into the Chrome Web Store's per-permission justification fields (including the `debugger` one) and the AMO data-collection note is in [`extension/store/chrome-listing.md`](../extension/store/chrome-listing.md) and [`extension/store/firefox-listing.md`](../extension/store/firefox-listing.md); `node scripts/check-extension-store.mjs` fails when a declared permission is missing from this document.
+
 Other browser APIs used without an additional manifest permission:
 - `runtime` (`connectNative`, `getManifest`, `getURL`, `sendMessage`, `onMessage`, `lastError`, `id`) in `extension/background.js` and `extension/prompt.js`.
 - `windows` (`create`, `get`, `remove`, `getAll`, `getCurrent`, `update`, `onRemoved`) in `extension/background.js` and `extension/prompt.js` (to isolate agent-opened tabs in an unfocused window and open the local `prompt.html` window for credential entry).

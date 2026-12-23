@@ -50,6 +50,18 @@ impl PointerKind {
 /// What `Engine::with_activity` takes. It runs on the calling thread inside every call, so it must return at once.
 pub type ActivityHook = Box<dyn Fn(Activity<'_>) + Send>;
 
+/// A read that passed its checks and waits for the platform's answer (see `Engine::read_begin`).
+#[derive(Debug)]
+pub struct ReadTicket {
+    app: String,
+    menus: bool,
+}
+
+impl ReadTicket {
+    pub fn app(&self) -> &str { &self.app }
+    pub fn menus(&self) -> bool { self.menus }
+}
+
 pub struct Engine<P: Platform> {
     pub platform: P,
     /// Told when a call about an app starts and ends, so a person can be shown that an app is being used (see `Activity`).
@@ -77,6 +89,8 @@ pub struct Engine<P: Platform> {
     actor_host_saturated: bool,
     /// The last tree this engine served for each app: what an id was *supposed* to mean.
     served: HashMap<(String, String), (Node, bool)>,
+    /// The page version (`Platform::page_epoch`) each served tree was read at, when the backend counts them.
+    served_epoch: HashMap<(String, String), u64>,
     /// What each session was shown by versioned reads (`tree_read`), so a later read can be a delta.
     views: Views,
     /// Whose reads `served` keeps apart: the daemon sets this to the session before each call, so one
@@ -161,18 +175,70 @@ type TabCache = HashMap<(String, String), (u64, Result<Vec<crate::TabInfo>, Erro
 struct Expected {
     role: String,
     title: String,
-    /// (role, title) of each ancestor, root first. A look-alike in another window is not the element.
-    above: Vec<(String, String)>,
+    /// What is above it, root first. A look-alike in another window is not the element.
+    above: Vec<Above>,
     /// Which one of the `count` look-alikes (same role, title and ancestors), in tree order.
     nth: usize,
     count: usize,
 }
 
-/// Every node with this role and title, in tree order, each with the (role, title) of its ancestors.
-fn look_alikes<'a>(tree: &'a Node, role: &str, title: &str) -> Vec<(&'a Node, Vec<(String, String)>)> {
-    fn go<'a>(n: &'a Node, role: &str, title: &str, above: &mut Vec<(String, String)>, out: &mut Vec<(&'a Node, Vec<(String, String)>)>) {
+/// One ancestor, as much of it as says it is the same ancestor later. Its name is the page's stable name for it when the
+/// page gave one (`Node::anchor`: a container named by everything inside it has a title that changes with every word in it),
+/// else its title. A web area (one tab's page) is the same page when its title is the same or its address is: a step of a
+/// form changes the title and not the address, and a page that routes by address changes the address and not the title; when
+/// both changed it is another page, and nothing on it is the element the agent meant.
+#[derive(Clone, Debug)]
+struct Above {
+    role: String,
+    name: String,
+    /// Its title as it was shown.
+    title: String,
+    /// What else names the same ancestor: a web area's address.
+    alt: Option<String>,
+    /// For a container whose title is not its name (the page sent an `anchor`): the controls in it, (role, title). A name the
+    /// page gave nothing to (an empty anchor) is no name: two unlabelled dialogs have the same one. So such a container is the
+    /// same one only while half of what was in it is still in it (and at least two things were).
+    kit: Vec<(String, String)>,
+}
+
+/// The labelled controls under `n`, at most `KIT_MAX`.
+const KIT_MAX: usize = 64;
+fn kit_of(n: &Node) -> Vec<(String, String)> {
+    fn go(n: &Node, out: &mut Vec<(String, String)>) {
+        if out.len() >= KIT_MAX { return; }
+        if n.children.is_empty() && !n.title.is_empty() { out.push((n.role.clone(), n.title.clone())); }
+        for c in &n.children { go(c, out); }
+    }
+    let mut out = vec![];
+    go(n, &mut out);
+    out
+}
+
+impl Above {
+    fn of(n: &Node) -> Self {
+        let web = n.role == "AXWebArea" && n.value.is_some();
+        let unstable = n.anchor.as_ref().is_some_and(|a| *a != n.title);
+        Self { role: n.role.clone(), name: n.anchor.clone().unwrap_or_else(|| n.title.clone()), title: n.title.clone(), alt: web.then(|| n.value.clone()).flatten(), kit: if unstable { kit_of(n) } else { vec![] } }
+    }
+    fn same(&self, o: &Above) -> bool {
+        if self.role != o.role { return false; }
+        if self.alt.as_ref().is_some_and(|a| o.alt.as_ref() == Some(a)) { return true; }
+        if self.name != o.name { return false; }
+        if self.title == o.title { return true; }
+        // the title changed and the page's own name for it did not: the same container if most of it is still there
+        let mut left = o.kit.clone();
+        let kept = self.kit.iter().filter(|k| left.iter().position(|l| l == *k).map(|i| left.swap_remove(i)).is_some()).count();
+        self.kit.len() >= 2 && kept * 2 >= self.kit.len()
+    }
+}
+
+fn same_above(a: &[Above], b: &[Above]) -> bool { a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same(y)) }
+
+/// Every node with this role and title, in tree order, each with what is above it.
+fn look_alikes<'a>(tree: &'a Node, role: &str, title: &str) -> Vec<(&'a Node, Vec<Above>)> {
+    fn go<'a>(n: &'a Node, role: &str, title: &str, above: &mut Vec<Above>, out: &mut Vec<(&'a Node, Vec<Above>)>) {
         if n.role == role && n.title == title { out.push((n, above.clone())); }
-        above.push((n.role.clone(), n.title.clone()));
+        above.push(Above::of(n));
         for c in &n.children { go(c, role, title, above, out); }
         above.pop();
     }
@@ -182,12 +248,13 @@ fn look_alikes<'a>(tree: &'a Node, role: &str, title: &str) -> Vec<(&'a Node, Ve
 }
 
 /// Where the element `exp` describes is in `fresh` now: the same one of its look-alikes in order, or the
-/// only one if it was unique; `None` when there are several candidates and no way to tell which.
+/// only one if it was unique; `None` when there are several candidates and no way to tell which, and when
+/// nothing with its role and title is left under what it was under (never another control).
 fn heal_target<'a>(fresh: &'a Node, exp: &Expected) -> Option<&'a Node> {
     // only look-alikes under the same ancestors count: the same title in another window or
     // dialog is a different element
     let found: Vec<&Node> = look_alikes(fresh, &exp.role, &exp.title)
-        .into_iter().filter(|(_, a)| *a == exp.above).map(|(n, _)| n).collect();
+        .into_iter().filter(|(_, a)| same_above(a, &exp.above)).map(|(n, _)| n).collect();
     if found.len() == exp.count {
         found.get(exp.nth).copied() // the same set of look-alikes: take the same one in order
     } else if exp.count == 1 && found.len() == 1 {
@@ -261,7 +328,7 @@ fn plan_shows_app_text(action: &Action, p: &Plan) -> bool {
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
         let pixels = platform.pixel_provider(); // wave4/ocr: the backend's own fallback for an empty tree, if it has one
-        Self { platform, activity: None, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, keep_read: false, last_read: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default(), foreground_rule: ForegroundRule::Block, brought_forward: vec![] }
+        Self { platform, activity: None, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), served_epoch: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, keep_read: false, last_read: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default(), foreground_rule: ForegroundRule::Block, brought_forward: vec![] }
     }
 
     /// Whose calls follow. Keeps each session's last read separate for self-heal.
@@ -274,6 +341,7 @@ impl<P: Platform> Engine<P> {
     /// Forget what a session last read and any focus note it was owed (it closed).
     pub fn forget_actor(&mut self, who: &str) {
         self.served.retain(|(a, _), _| a != who);
+        self.served_epoch.retain(|(a, _), _| a != who);
         self.budget_state.remove(who); // a new session starts with a full budget (the daemon cannot tell it is the same agent)
         self.views.forget(who);
         self.fingerprints.forget_session(who);
@@ -407,7 +475,7 @@ impl<P: Platform> Engine<P> {
     fn activity_begin(&self, app: &str) { if let Some(h) = &self.activity { h(Activity::Begin(app)); } }
     fn activity_end<T>(&mut self, app: &str, r: &Result<T, ErrorCode>) {
         // R6.6: an `unavailable` the backend can explain (a browser extension that is reconnecting) says why, unless something already did
-        if matches!(r, Err(ErrorCode::Unavailable)) && self.last_detail.is_none() { self.last_detail = self.platform.unavailable_detail(app); }
+        if matches!(r, Err(ErrorCode::Unavailable | ErrorCode::NotFound)) && self.last_detail.is_none() { self.last_detail = self.platform.unavailable_detail(app); }
         if let Some(h) = &self.activity { h(Activity::End(app, r.as_ref().err().copied())); }
     }
     fn activity_pointer(&self, app: &str, action: &Action) {
@@ -461,6 +529,7 @@ impl<P: Platform> Engine<P> {
     /// The full tree of the last read, once; `None` when it failed or reads are not kept.
     pub fn take_last_read(&mut self) -> Option<Node> { self.last_read.take() }
     pub fn clear_detail(&mut self) { self.last_detail = None; }
+    pub fn set_detail(&mut self, d: String) { self.last_detail = Some(d); }
     pub fn peek_detail(&self) -> Option<&str> { self.last_detail.as_deref() }
 
     fn session_budget(&mut self) -> Option<&mut SessionBudget> {
@@ -877,7 +946,7 @@ impl<P: Platform> Engine<P> {
         let node = tree.find_by_id(id)?;
         let all = look_alikes(tree, &node.role, &node.title);
         let above = all.iter().find(|(n, _)| n.id == node.id)?.1.clone();
-        let same: Vec<_> = all.iter().filter(|(_, a)| *a == above).collect();
+        let same: Vec<_> = all.iter().filter(|(_, a)| same_above(a, &above)).collect();
         let nth = same.iter().position(|(n, _)| n.id == node.id)?;
         Some(Expected { role: node.role.clone(), title: node.title.clone(), above, nth, count: same.len() })
     }
@@ -897,12 +966,29 @@ impl<P: Platform> Engine<P> {
             Some(n) => Some(n.id.clone()),
             None => {
                 self.metrics.heal_refusals += 1;
+                let d = self.stale_detail(app, id, &exp);
+                self.last_detail = Some(d);
                 return Err(ErrorCode::NotFound);
             }
         };
         // `served` is deliberately left alone: it is what the *agent* last saw, and the agent keeps
         // using ids from that read until it reads again. Only a real `tree()` call moves that frame.
         Ok(result)
+    }
+
+    /// Why an id was refused as stale, said so the agent reads the page again instead of retrying: what the id named, which
+    /// version of the page it was read from and which one it is now (a backend that counts page changes says it; see
+    /// `Platform::page_epoch`). The label is the page's text and is quoted.
+    fn stale_detail(&mut self, app: &str, id: &str, exp: &Expected) -> String {
+        let then = self.served_epoch.get(&self.key(app)).copied();
+        let now = self.platform.page_epoch(app);
+        let page = match (then, now) {
+            (Some(t), Some(n)) if n > t => format!("it was read from page version {t} and the page is at version {n} now ({} change{} since)", n - t, if n - t == 1 { "" } else { "s" }),
+            (Some(t), Some(_)) => format!("it was read from page version {t}, which is still the page's version, but the control is not where it was"),
+            _ => "the page changed since it was read".to_string(),
+        };
+        let name = if exp.title.is_empty() { exp.role.clone() } else { format!("{} {}", exp.role, crate::quote_title(&exp.title)) };
+        format!("{} is stale: it named {name}, {page}, and no control with that role and label is left in the same place on the page. It was not aimed at anything else; read the page again", self.refs.name(app, id))
     }
 
     /// One line on what is known about how an app behaves (shipped facts and what this process has learned),
@@ -943,19 +1029,38 @@ impl<P: Platform> Engine<P> {
 
     /// The tree with menus closed unless `menus`.
     pub fn tree_view(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
+        let ticket = self.read_begin(app, menus)?;
+        let t0 = Instant::now();
+        let fetched = self.platform.tree_view(app, menus);
+        self.read_finish(ticket, fetched, t0.elapsed())
+    }
+
+    /// The first half of a read (R5.5): the checks (policy, budget) that must pass before the platform is asked
+    /// anything. A caller that can make the platform call without holding the engine (the hub, with a
+    /// `LiveSource`) does it between this and `read_finish`; `tree_view` is both halves with the call between them.
+    /// `Err` here has already ended the activity the begin announced, exactly as a failed `tree_view` did.
+    pub fn read_begin(&mut self, app: &str, menus: bool) -> Result<ReadTicket, ErrorCode> {
         self.activity_begin(app);
-        let r = self.tree_view_inner(app, menus);
-        self.activity_end(app, &r);
+        self.last_detail = None;
+        self.last_read = None;
+        match self.check(app).and_then(|()| self.check_read_budget()) {
+            Ok(()) => Ok(ReadTicket { app: app.to_string(), menus }),
+            Err(e) => { self.activity_end::<()>(app, &Err(e)); Err(e) }
+        }
+    }
+
+    /// The second half: what the platform answered (`fetched`, which took `platform_time`), turned into the engine's
+    /// own answer with every counter, note, hint and guard the read always had.
+    pub fn read_finish(&mut self, ticket: ReadTicket, fetched: Result<Node, ErrorCode>, platform_time: Duration) -> Result<Node, ErrorCode> {
+        let app = ticket.app.clone();
+        let r = self.tree_view_after(&ticket.app, ticket.menus, fetched, platform_time);
+        self.activity_end(&app, &r);
         r
     }
 
-    fn tree_view_inner(&mut self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
-        self.last_detail = None;
-        self.last_read = None;
-        self.check(app)?;
-        self.check_read_budget()?;
+    fn tree_view_after(&mut self, app: &str, menus: bool, fetched: Result<Node, ErrorCode>, platform_time: Duration) -> Result<Node, ErrorCode> {
         let t0 = Instant::now();
-        let mut node = self.platform.tree_view(app, menus)?;
+        let mut node = fetched?;
         // --- app fingerprints: begin (what this read says about the app; no content is looked at)
         if node.children.is_empty() { self.fingerprints.learn(app, Lesson::EmptyTree); }
         { let platform = &self.platform; self.fingerprints.probe_electron(app, || platform.is_electron(app)); }
@@ -983,10 +1088,14 @@ impl<P: Platform> Engine<P> {
         }
         if from_pixels { self.remember_pixels(app, &node.children[0], false); } else { self.forget_pixels(app, false); }
         // ---- end wave4/ocr
-        if self.keeps_served() { let k = self.key(app); self.served.insert(k, (node.clone(), menus)); }
+        if self.keeps_served() {
+            let k = self.key(app);
+            match self.platform.page_epoch(app) { Some(e) => { self.served_epoch.insert(k.clone(), e); } None => { self.served_epoch.remove(&k); } }
+            self.served.insert(k, (node.clone(), menus));
+        }
         let bytes = node.render().len();
         self.metrics.reads += 1;
-        self.metrics.read_ms += t0.elapsed().as_millis() as u64;
+        self.metrics.read_ms += (platform_time + t0.elapsed()).as_millis() as u64;
         self.metrics.read_bytes += bytes as u64;
         self.charge_read(bytes);
         self.after_read_of(app); // taint guard and shadow policy (wave 2)
@@ -999,6 +1108,11 @@ impl<P: Platform> Engine<P> {
     /// policy check and counters are `tree_view`'s; what is kept is what the caller is shown, per session.
     pub fn tree_read(&mut self, app: &str, menus: bool, since: Option<Base>) -> Result<TreeRead, ErrorCode> {
         let tree = self.tree_view(app, menus)?;
+        self.number_read(app, menus, tree, since)
+    }
+
+    /// `tree_read` after the read: the version, the delta against what the session was shown, the app hint.
+    pub fn number_read(&mut self, app: &str, menus: bool, tree: Node, since: Option<Base>) -> Result<TreeRead, ErrorCode> {
         let key = self.key(app);
         let mut read = self.views.read(key, menus, tree, since);
         // --- app fingerprints: the first full read of an app in a session (and a later one, if more has been
@@ -2769,7 +2883,11 @@ impl<P: Platform> Engine<P> {
     /// The counters, including focus events that arrived since the last call.
     pub fn metrics_now(&mut self) -> Metrics {
         self.absorb_focus();
-        self.metrics.clone()
+        let mut m = self.metrics.clone();
+        let c = self.platform.cache_stats(); // r5.5: the backend's event-id caches
+        m.window_cache_hits = c.hits;
+        m.window_cache_misses = c.misses;
+        m
     }
 
     /// The backend's running apps minus the ones the policy blocks, so an agent is never offered a

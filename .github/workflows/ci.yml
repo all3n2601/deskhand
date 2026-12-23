@@ -260,7 +260,9 @@ jobs:
         run: node --test scripts/test/*.test.mjs
 
   # Both extensions built with extension/build.sh and zipped (manifest.json at the root, the layout the
-  # browser stores take), after checking that every version in the tree is the workspace version.
+  # browser stores take), after checking that every version in the tree is the workspace version and that the
+  # store-submission facts hold (description length, icons, required manifest keys, listing text, assets).
+  # chrome-store.zip is the Chrome upload: the chrome package without the pinned key.
   package-extension:
     runs-on: ubuntu-24.04
     steps:
@@ -272,11 +274,15 @@ jobs:
           node-version: "22"
       - name: Every version matches the workspace version (crates, extension manifests, npm)
         run: node scripts/check-versions.mjs
-      - name: Build and zip the Chrome and Firefox extensions
+      - name: Store submission checks (description length, icons, required keys, listing text, assets)
+        run: node scripts/check-extension-store.mjs
+      - name: Packaging is deterministic and the zips hold only what the manifests reference
+        run: node extension/test/package.mjs
+      - name: Build and zip the Chrome, Chrome Web Store and Firefox extensions
         run: |
           version="$(node -p 'require("./extension/manifest.chrome.json").version')"
           mkdir -p dist/extension
-          for target in chrome firefox; do
+          for target in chrome chrome-store firefox; do
             # build.sh prints the unpacked directory, then "<zip>  sha256:<hash>"; it writes a deterministic <dir>.zip itself.
             dir="$(sh extension/build.sh "$target" "$PWD/dist/extension/$target" | head -n 1)"
             test -f "$dir/manifest.json"

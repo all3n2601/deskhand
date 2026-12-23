@@ -76,4 +76,30 @@ pub struct Metrics {
     pub approvals_expired: u64,
     pub approvals_used: u64,
     pub approval_refusals: u64,
+    // ---- r5.5: event-id caches and reads without the hub lock ----
+    /// Window and element lookups made to name the source of a change event: answered by the short-lived cache
+    /// (`window_cache_hits`) or asked of the OS again (`window_cache_misses`). One enumeration per event was the old cost.
+    pub window_cache_hits: u64,
+    pub window_cache_misses: u64,
+    /// Reads whose platform call was made without the hub lock, so a hung app could not hold it.
+    pub unlocked_reads: u64,
+    /// Actions refused because the app did not answer a quick probe, before the hub lock was taken (nothing was sent).
+    pub hung_app_refusals: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R5.5 added four counters. They are additive on the wire: a payload from before has none of them and still reads (as 0), and a
+    /// payload from now has all of them, so a client that wants them can find them by these names.
+    #[test]
+    fn the_r5_5_counters_are_additive_and_named_as_documented() {
+        let before: Metrics = serde_json::from_str(r#"{"reads":3,"approval_refusals":1}"#).unwrap();
+        assert_eq!((before.reads, before.window_cache_hits, before.window_cache_misses, before.unlocked_reads, before.hung_app_refusals), (3, 0, 0, 0, 0));
+        let now = serde_json::to_value(Metrics { window_cache_hits: 5, window_cache_misses: 2, unlocked_reads: 4, hung_app_refusals: 1, ..Metrics::default() }).unwrap();
+        for (k, v) in [("window_cache_hits", 5), ("window_cache_misses", 2), ("unlocked_reads", 4), ("hung_app_refusals", 1)] {
+            assert_eq!(now[k], v, "{k}");
+        }
+    }
 }

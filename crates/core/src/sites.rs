@@ -2,9 +2,16 @@
 //! (or not at all), and the suffix rule sites are matched by. The browser crate's site policy and the
 //! engine's `ask` rules for sites both use this, so one parser decides what "the same site" means.
 
-/// Extract the lower-case host of an `http`/`https` URL. `None` for anything else, and for
+/// Extract the canonical, lower-case host of an `http`/`https` URL. `None` for anything else, and for
 /// anything odd enough that two parsers could disagree about the host (control characters,
-/// spaces, empty or non-hostname characters). Backslash ends the authority, as browsers treat it as `/`.
+/// spaces, empty or non-hostname characters, a `%`, a port that is not a number up to 65535, anything after a
+/// `]` but a port). Backslash ends the authority, as browsers treat it as `/`.
+///
+/// Canonical means one text per host, so a rule written one way matches a URL written another:
+/// - a name loses one trailing dot and is lower-cased (`Example.COM.` is `example.com`; `example.com..` is no host);
+/// - an IPv6 literal is parsed as an address and printed in its shortest lower-case form in brackets
+///   (`[0:0:0:0:0:0:0:1]` and `[::0001]` are `[::1]`);
+/// - an IPv4-mapped IPv6 literal is the IPv4 address it connects to (`[::ffff:7f00:1]` is `127.0.0.1`).
 pub fn host_of(url: &str) -> Option<String> {
     let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
     if rest.chars().any(|c| c.is_control() || c.is_whitespace()) {
@@ -12,18 +19,11 @@ pub fn host_of(url: &str) -> Option<String> {
     }
     let authority = rest.split(['/', '\\', '?', '#']).next()?;
     let hostport = authority.rsplit('@').next()?; // anything before the last '@' is userinfo
-    let host = if let Some(v6) = hostport.strip_prefix('[') {
-        let end = v6.find(']')?;
-        return Some(format!("[{}]", v6[..end].to_ascii_lowercase()));
-    } else {
-        // strip a numeric port
-        match hostport.rsplit_once(':') {
-            Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h,
-            Some(_) => return None,
-            None => hostport,
-        }
-    };
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let (host, _port) = split_port(hostport)?;
+    if let Some(v6) = host.strip_prefix('[') {
+        return canonical_v6(v6.strip_suffix(']')?);
+    }
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
     let ok = !host.is_empty()
         && !host.starts_with(['.', '-'])
         && host.split('.').all(|l| !l.is_empty())
@@ -32,6 +32,37 @@ pub fn host_of(url: &str) -> Option<String> {
         return None;
     }
     Some(host)
+}
+
+/// Split `host`, `host:port`, `[v6]` or `[v6]:port` into the host (brackets kept) and the port digits.
+/// `None` if a bracket is not closed, if anything but a port follows the `]`, or if a port is empty, not
+/// digits, or above 65535: a browser would read such an address as something else, or refuse it.
+fn split_port(hostport: &str) -> Option<(&str, Option<&str>)> {
+    let port_ok = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.trim_start_matches('0').len() <= 5 && p.trim_start_matches('0').parse::<u32>().unwrap_or(0) <= 65535;
+    if hostport.starts_with('[') {
+        let end = hostport.find(']')?;
+        let (host, after) = hostport.split_at(end + 1);
+        return match after {
+            "" => Some((host, None)),
+            _ => after.strip_prefix(':').filter(|p| port_ok(p)).map(|p| (host, Some(p))),
+        };
+    }
+    match hostport.rsplit_once(':') {
+        Some((h, p)) if port_ok(p) => Some((h, Some(p))),
+        Some(_) => None,
+        None => Some((hostport, None)),
+    }
+}
+
+/// The text inside `[...]` as one canonical host: parsed as an IPv6 address (so `0:0::1`, `::0001` and `::1` are
+/// one host, a zone id (`%25eth0`) or anything else that is not an address is none), an IPv4-mapped address
+/// unwrapped to the IPv4 address it reaches, anything else as `[` shortest form `]`.
+fn canonical_v6(inner: &str) -> Option<String> {
+    let addr: std::net::Ipv6Addr = inner.parse().ok()?;
+    Some(match addr.to_ipv4_mapped() {
+        Some(v4) => v4.to_string(),
+        None => format!("[{addr}]"),
+    })
 }
 
 /// A browser reads a host whose last label is a number (`2130706433`, `127.1`, `0x7f.1`) as an IPv4
@@ -50,12 +81,30 @@ fn is_plain_ipv4(host: &str) -> bool {
     parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit()) && (*p == "0" || !p.starts_with('0')) && p.parse::<u16>().is_ok_and(|n| n <= 255))
 }
 
+/// Does `host` (as `host_of` gives it) fall under `entry` (as `normalize_site_entry` gives it)? A name matches itself
+/// and what is under it. An address is only ever itself: `1.1.1.1` is not under the entry `1.1`, and `127.0.0.1`
+/// is not under `0.1`, since a number is not a domain.
 pub fn host_matches(host: &str, entry: &str) -> bool {
-    host == entry || host.strip_suffix(entry).is_some_and(|p| p.ends_with('.'))
+    if host == entry {
+        return true;
+    }
+    if host.starts_with('[') || is_plain_ipv4(host) {
+        return false;
+    }
+    host.strip_suffix(entry).is_some_and(|p| p.ends_with('.'))
 }
 
+/// Entries of an allow or deny list in the form `host_matches` compares: what `normalize_site_entry` makes of them
+/// (after the forgiving clean-up of spaces, a `*.` and trailing dots), so `[0:0:0:0:0:0:0:1]` is `[::1]` and
+/// `bücher.example` is its `xn--` name. An entry that is not a host at all stays as typed: it can equal no host,
+/// and `SitePolicy::try_new` is the way to hear about it.
 pub fn normalize_sites(entries: Vec<String>) -> Vec<String> {
-    entries.into_iter().map(|e| e.trim().trim_start_matches("*.").trim_end_matches('.').to_ascii_lowercase()).filter(|e| !e.is_empty()).collect()
+    entries.into_iter().map(|e| clean_entry(&e)).filter(|e| !e.is_empty()).map(|e| normalize_site_entry(&e).unwrap_or(e)).collect()
+}
+
+/// The forgiving first step for a list entry: no spaces round it, no leading `*.`, no trailing dots, lower case.
+pub fn clean_entry(entry: &str) -> String {
+    entry.trim().trim_start_matches("*.").trim_end_matches('.').to_ascii_lowercase()
 }
 
 
@@ -67,10 +116,8 @@ pub fn origin_of(url: &str) -> Option<String> {
     let host = host_of(url)?;
     let authority = rest.split(['/', '\\', '?', '#']).next()?;
     let hostport = authority.rsplit('@').next()?;
-    let port = match hostport.rsplit_once(':') {
-        Some((_, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => p.trim_start_matches('0').to_string(),
-        _ => String::new(),
-    };
+    // port 0 is not the default port, whatever zeros are left once the leading ones are trimmed
+    let port = match split_port(hostport)?.1 { Some(p) => if p.trim_start_matches('0').is_empty() { "0".to_string() } else { p.trim_start_matches('0').to_string() }, None => String::new() };
     let default = if scheme == "https" { "443" } else { "80" };
     Some(if port.is_empty() || port == default { format!("{scheme}://{host}") } else { format!("{scheme}://{host}:{port}") })
 }
@@ -184,7 +231,9 @@ pub fn normalize_site_entry(entry: &str) -> Result<String, String> {
     if e.contains("://") || e.contains('/') || e.contains('\\') || e.contains('?') || e.contains('#') || e.contains('@') { return fail("is an address or a path, not a host name"); }
     let lowered = map_wide(e).to_lowercase();
     let host = if lowered.starts_with('[') {
-        lowered
+        // an address in any spelling is the one canonical host a URL with it would have (and no port after the bracket)
+        if !lowered.ends_with(']') { return fail("has a port or something else after the address (a rule is about the whole site)"); }
+        host_of(&format!("https://{lowered}/")).ok_or_else(|| format!("site entry {entry:?} is not an address a browser would read: use a bare host name such as bank.example or *.bank.example"))?
     } else {
         if lowered.contains(':') { return fail("has a port in it (a rule is about the whole site)"); }
         let mut labels = vec![];
@@ -224,6 +273,58 @@ mod tests {
     }
 
     #[test]
+    fn an_ip_address_has_one_text_whatever_the_spelling() {
+        let h = |u: &str| host_of(u);
+        for (u, want) in [
+            ("http://[::1]/", "[::1]"), ("http://[0:0:0:0:0:0:0:1]/", "[::1]"), ("http://[0000:0000:0000:0000:0000:0000:0000:0001]:8080/x", "[::1]"), ("http://[::0001]/", "[::1]"),
+            ("http://[2001:DB8:0:0:0:0:0:1]/", "[2001:db8::1]"), ("http://[2001:db8::0:1]/", "[2001:db8::1]"), ("http://[::]/", "[::]"), ("http://[fe80::1]/", "[fe80::1]"),
+            ("http://[::ffff:127.0.0.1]/", "127.0.0.1"), ("http://[::ffff:7f00:1]/", "127.0.0.1"), ("http://[0:0:0:0:0:FFFF:7F00:1]:81/", "127.0.0.1"), ("http://[::ffff:169.254.169.254]/", "169.254.169.254"),
+            ("http://[::1.0.0.1]/", "[::100:1]"), // IPv4-compatible is its own address: no stack connects it to 1.0.0.1
+            ("http://[64:ff9b::7f00:1]/", "[64:ff9b::7f00:1]"),
+        ] {
+            assert_eq!(h(u).as_deref(), Some(want), "{u}");
+        }
+        for u in ["http://[::1]evil/", "http://[::1]:/", "http://[::1]:65536/", "http://[::1%25eth0]/", "http://[1::2::3]/", "http://[::ffff:127.1]/", "http://[]/", "http://[::1]]/"] {
+            assert_eq!(h(u), None, "{u}");
+        }
+        assert_eq!(h("http://[::1]:65535/").as_deref(), Some("[::1]"));
+        assert_eq!(h("http://example.com:0080/").as_deref(), Some("example.com"));
+        assert_eq!(h("http://example.com:65536/"), None);
+        assert_eq!(h("http://example.com../"), None, "one trailing dot is the root, two are no host");
+    }
+
+    #[test]
+    fn an_address_is_only_ever_itself_never_under_a_shorter_one() {
+        assert!(host_matches("127.0.0.1", "127.0.0.1") && host_matches("[::1]", "[::1]"));
+        for (host, entry) in [("127.0.0.1", "0.1"), ("127.0.0.1", "1"), ("10.0.0.1", "0.0.1"), ("[::1]", "1]"), ("[2001:db8::1]", "db8::1]")] {
+            assert!(!host_matches(host, entry), "{host} is not under {entry}");
+        }
+        assert!(host_matches("www.example.com", "example.com") && !host_matches("notexample.com", "example.com"));
+    }
+
+    #[test]
+    fn list_entries_become_the_text_a_url_gives() {
+        let n = |e: &str| normalize_sites(vec![e.into()]);
+        assert_eq!(n("[0:0:0:0:0:0:0:1]"), ["[::1]"]);
+        assert_eq!(n("  *.Example.COM. "), ["example.com"]);
+        assert_eq!(n("[::FFFF:7F00:1]"), ["127.0.0.1"]);
+        assert_eq!(n("bücher.example"), ["xn--bcher-kva.example"]);
+        assert_eq!(n("https://bank.example"), ["https://bank.example"], "not a host: kept as typed, and it equals no host");
+        assert!(n("  ").is_empty());
+    }
+
+    #[test]
+    fn port_zero_is_not_the_default_port() {
+        assert_ne!(origin_of("http://h.example:0/"), origin_of("http://h.example/"));
+        assert_eq!(origin_of("http://h.example:0/").as_deref(), Some("http://h.example:0"));
+        assert_eq!(origin_of("http://h.example:0080/").as_deref(), Some("http://h.example"));
+        assert_eq!(origin_of("http://[::ffff:7f00:1]:8080/").as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(origin_of("http://[0:0:0:0:0:0:0:1]:8080/").as_deref(), Some("http://[::1]:8080"));
+        assert_eq!(origin_of("http://[::1]/").as_deref(), Some("http://[::1]"));
+        assert_eq!(origin_of("http://h.example:65536/"), None);
+    }
+
+    #[test]
     fn anything_ambiguous_or_non_web_has_no_host() {
         for u in ["", "file:///etc/passwd", "chrome://settings", "about:blank", "data:text/html,hi", "javascript:alert(1)",
                   "chrome-extension://abc/page.html", "ftp://example.com/", "https://", "https:///x", "https://exa mple.com/",
@@ -249,7 +350,7 @@ mod tests {
 
     #[test]
     fn a_site_entry_is_a_bare_host_or_star_dot_host_and_anything_else_is_an_error() {
-        for (given, want) in [("bank.example", "bank.example"), ("Bank.Example", "bank.example"), ("*.bank.example", "bank.example"), ("localhost", "localhost"), ("127.0.0.1", "127.0.0.1"), ("[::1]", "[::1]"), ("bücher.example", "xn--bcher-kva.example"), ("*.Bücher.example", "xn--bcher-kva.example"), ("xn--bcher-kva.example", "xn--bcher-kva.example"), ("日本語.jp", "xn--wgv71a119e.jp")] {
+        for (given, want) in [("bank.example", "bank.example"), ("Bank.Example", "bank.example"), ("*.bank.example", "bank.example"), ("localhost", "localhost"), ("127.0.0.1", "127.0.0.1"), ("[::1]", "[::1]"), ("[0:0:0:0:0:0:0:1]", "[::1]"), ("[::FFFF:7F00:1]", "127.0.0.1"), ("bücher.example", "xn--bcher-kva.example"), ("*.Bücher.example", "xn--bcher-kva.example"), ("xn--bcher-kva.example", "xn--bcher-kva.example"), ("日本語.jp", "xn--wgv71a119e.jp")] {
             assert_eq!(normalize_site_entry(given).as_deref(), Ok(want), "{given}");
         }
         for bad in ["https://bank.example", "http://bank.example/", "bank.example:8443", ".bank.example", "bank.example/login", "bank.example?x=1", "bank.example#f", "user@bank.example", "bank.example.", "", "  ", " bank.example", "bank .example", "*.", "*", "*.*.bank.example", "bank..example", "-bank.example", "ba_nk.example", "2130706433", "127.1", "bank.example\n", "bank.example\u{0}", "a\u{200b}b.example"] {

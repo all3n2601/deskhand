@@ -111,7 +111,7 @@ This page's tables are pinned to Munim 0.18.0 (42 tools). Munim 0.20.1 (19 Decem
 | risky-action gate (`--risky deny`), per-session budgets (`--max-actions-per-minute` and others) | `risky_blocked` and `rate_limited` errors that say why; off by default. See [trust.md](trust.md) |
 | taint guard (`--taint-guard warn\|enforce`) and shadow rules (`--shadow-risky`, `--shadow-taint`, `--shadow-allow`, `--shadow-deny`, `deskhand shadow-report`) | `tainted` errors that say why; a preview of what a stricter rule would block, never enforced; off by default. See [trust.md](trust.md) |
 | daemon: sessions, leases, audit log, per-session policy | several agents on one desktop without colliding, and a record of what each did |
-| self-heal | a stale id is re-found by role, title and ancestors, or refused |
+| self-heal | a stale id is re-found by role, title and ancestors, or refused; for a web page the ancestors are the page's stable names for its containers (`anchor`, sent by the extension) and the tab counts as the same page while its title or its address is, and a refusal says the id is stale and how many times the page changed since it was read (R6.10) |
 | focus protection | late steals detected, told to the session, handed back when safe ([focus.md](focus.md)) |
 | trace, replay, eval, workflows, watchers, plugins | deterministic replay and an extension point (see [plugins.md](plugins.md), [eval.md](eval.md)) |
 | `read_tree since`, `state_mode: delta` | every read says its `version N`; `since=N` (or `state_mode: delta` on an action's `return_state`) returns only the elements changed, added, removed or moved, by current id, per session ([R2.7](roadmap.md)) |

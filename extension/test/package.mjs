@@ -49,22 +49,26 @@ const uniqueVersions = [...new Set(crateVersions.values())];
 check("all workspace crates share one version", uniqueVersions.length === 1 && uniqueVersions[0].length > 0, JSON.stringify([...crateVersions]));
 const workspaceVersion = uniqueVersions[0] ?? "";
 
+const TARGETS = ["chrome", "chrome-store", "firefox"];
+const manifestOf = (target) => JSON.parse(readFileSync(resolve(here, `../manifest.${target === "chrome-store" ? "chrome" : target}.json`), "utf8"));
 for (const target of ["chrome", "firefox"]) {
-  const manifest = JSON.parse(readFileSync(resolve(here, `../manifest.${target}.json`), "utf8"));
+  const manifest = manifestOf(target);
   check(`${target} manifest version (${manifest.version}) matches workspace version (${workspaceVersion})`, manifest.version === workspaceVersion);
 }
 
 // 2. Build twice in separate temp dirs with >2s between passes (DOS zip mtimes have 2s granularity).
 const work = mkdtempSync(join(tmpdir(), "dh-ext-pkg-"));
 const sha256 = (p) => createHash("sha256").update(readFileSync(p)).digest("hex");
+const chromeFiles = ["background.js", "content.js", "icons/icon-128.png", "icons/icon-16.png", "icons/icon-32.png", "icons/icon-48.png", "manifest.json", "options.html", "options.js", "prompt.html", "prompt.js"];
 const expectedFiles = {
-  chrome: ["background.js", "content.js", "manifest.json", "options.html", "options.js", "prompt.html", "prompt.js"],
-  firefox: ["background.js", "content.js", "manifest.json", "prompt.html", "prompt.js"],
+  chrome: chromeFiles,
+  "chrome-store": chromeFiles,
+  firefox: ["background.js", "content.js", "icons/icon-48.png", "icons/icon-96.png", "manifest.json", "prompt.html", "prompt.js"],
 };
 
 try {
   const pass1 = {};
-  for (const target of ["chrome", "firefox"]) {
+  for (const target of TARGETS) {
     const out = join(work, `run1-${target}`);
     const r = spawnSync("sh", [buildScript, target, out], { encoding: "utf8" });
     check(`build 1 (${target}) exits 0`, r.status === 0, r.stderr || r.stdout);
@@ -73,7 +77,7 @@ try {
 
   await new Promise((r) => setTimeout(r, 2100));
 
-  for (const target of ["chrome", "firefox"]) {
+  for (const target of TARGETS) {
     const out = join(work, `run2-${target}`);
     const r = spawnSync("sh", [buildScript, target, out], { encoding: "utf8" });
     check(`build 2 (${target}) exits 0`, r.status === 0, r.stderr || r.stdout);
@@ -93,6 +97,19 @@ try {
 
     const builtManifest = JSON.parse(readFileSync(join(out, "manifest.json"), "utf8"));
     check(`${target} built manifest.json matches workspace version`, builtManifest.version === workspaceVersion);
+    check(`${target} manifest has ${target === "chrome" ? "" : "no "}pinned key`, ("key" in builtManifest) === (target === "chrome"));
+    if (target === "chrome-store") {
+      const { key: _key, ...rest } = manifestOf("chrome");
+      check("chrome-store manifest is the chrome manifest minus key", JSON.stringify(builtManifest) === JSON.stringify(rest));
+    }
+    // Every file the manifest points at is in the zip, and nothing is in the zip that the manifest does not need.
+    const referenced = new Set(["manifest.json", "content.js", "prompt.html", "prompt.js"]);
+    for (const f of Object.values(builtManifest.icons ?? {})) referenced.add(f);
+    if (builtManifest.background?.service_worker) referenced.add(builtManifest.background.service_worker);
+    for (const f of builtManifest.background?.scripts ?? []) referenced.add(f);
+    if (builtManifest.options_ui?.page) { referenced.add(builtManifest.options_ui.page); referenced.add("options.js"); }
+    const need = [...referenced].sort();
+    check(`${target} zip holds exactly what the manifest references`, JSON.stringify(need) === JSON.stringify(entries), JSON.stringify([need, entries]));
   }
 } finally {
   rmSync(work, { recursive: true, force: true });
