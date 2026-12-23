@@ -2,7 +2,7 @@
 #[cfg(windows)]
 mod live {
     use crate::input::{human_idle_ms, KeyCode, KeyEvent};
-    use crate::model::{CachedTree, El, RangeInfo, RawEvent, RawSink, Uia, UiaPlatform, MAX_DEPTH};
+    use crate::model::{CachedTree, El, RangeInfo, RawEvent, RawSink, Uia, UiaPlatform, WindowFacts, MAX_DEPTH};
     use crate::roles::{self, process_app_name, WINDOW};
     use deskhand_core::{Bounds, Check, ErrorCode};
     use std::cell::RefCell;
@@ -34,7 +34,8 @@ mod live {
         ExpandCollapseState_Expanded, IUIAutomationExpandCollapsePattern, IUIAutomationRangeValuePattern,
         IUIAutomationScrollItemPattern, IUIAutomationTextPattern, IUIAutomationTextRange, TextPatternRangeEndpoint_End,
         TextPatternRangeEndpoint_Start, TextUnit_Character, UIA_ExpandCollapsePatternId, UIA_RangeValuePatternId,
-        UIA_ScrollItemPatternId, UIA_TextPatternId,
+        UIA_ScrollItemPatternId, UIA_TextPatternId, IUIAutomationTransformPattern, IUIAutomationWindowPattern, UIA_TransformPatternId,
+        UIA_WindowPatternId, WindowVisualState_Minimized, WindowVisualState_Normal,
     };
     use windows::Win32::System::SystemInformation::GetTickCount;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -43,7 +44,7 @@ mod live {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-        MsgWaitForMultipleObjects, PeekMessageW, SetForegroundWindow, ShowWindow, GUITHREADINFO, SW_RESTORE, TranslateMessage, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_FOCUS, EVENT_OBJECT_NAMECHANGE,
+        GetWindow, MsgWaitForMultipleObjects, PeekMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, GUITHREADINFO, GW_HWNDPREV, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, TranslateMessage, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_FOCUS, EVENT_OBJECT_NAMECHANGE,
         EVENT_OBJECT_VALUECHANGE, GWL_STYLE, MSG, PM_REMOVE, QS_ALLINPUT, WINEVENT_OUTOFCONTEXT,
     };
 
@@ -655,6 +656,63 @@ mod live {
             Ok(())
         }
 
+        // NOT verified outside CI: the window patterns and `SetWindowPos` are exercised only by the `windows-uia` job.
+        fn window_facts(&self, el: &El) -> Option<WindowFacts> {
+            let el = self.element(el)?;
+            let w: IUIAutomationWindowPattern = unsafe { el.GetCurrentPatternAs(UIA_WindowPatternId) }.ok()?;
+            let (can_move, can_resize) = match unsafe { el.GetCurrentPatternAs::<IUIAutomationTransformPattern>(UIA_TransformPatternId) } {
+                Ok(t) => (unsafe { t.CurrentCanMove() }.map(|b| b.as_bool()).unwrap_or(false), unsafe { t.CurrentCanResize() }.map(|b| b.as_bool()).unwrap_or(false)),
+                Err(_) => (false, false),
+            };
+            let (mut top, mut foreground) = (false, false);
+            if let Ok(hwnd) = unsafe { el.CurrentNativeWindowHandle() } {
+                if !hwnd.is_invalid() {
+                    foreground = unsafe { GetForegroundWindow() } == hwnd;
+                    // the topmost of its process's windows: no visible, un-minimized window of the same process is above it
+                    let mut pid = 0u32;
+                    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+                    top = true;
+                    let mut above = unsafe { GetWindow(hwnd, GW_HWNDPREV) }.ok();
+                    while let Some(h) = above.filter(|h| !h.is_invalid()) {
+                        let mut other = 0u32;
+                        unsafe { GetWindowThreadProcessId(h, Some(&mut other)) };
+                        if other == pid && unsafe { IsWindowVisible(h) }.as_bool() && !unsafe { IsIconic(h) }.as_bool() { top = false; break; }
+                        above = unsafe { GetWindow(h, GW_HWNDPREV) }.ok();
+                    }
+                }
+            }
+            Some(WindowFacts {
+                minimized: unsafe { w.CurrentWindowVisualState() }.map(|s| s == WindowVisualState_Minimized).unwrap_or(false),
+                can_minimize: unsafe { w.CurrentCanMinimize() }.map(|b| b.as_bool()).unwrap_or(false),
+                can_move,
+                can_resize,
+                top,
+                foreground,
+            })
+        }
+
+        // NOT verified outside CI (see `window_facts`).
+        fn window_write(&self, el: &El, op: &deskhand_core::WindowOp) -> Result<(), ErrorCode> {
+            use deskhand_core::WindowOp as W;
+            let el = self.element(el).ok_or(ErrorCode::NotFound)?;
+            let pattern = || -> Result<IUIAutomationWindowPattern, ErrorCode> { unsafe { el.GetCurrentPatternAs(UIA_WindowPatternId) }.map_err(|_| ErrorCode::Unsupported) };
+            let transform = || -> Result<IUIAutomationTransformPattern, ErrorCode> { unsafe { el.GetCurrentPatternAs(UIA_TransformPatternId) }.map_err(|_| ErrorCode::Unsupported) };
+            match *op {
+                W::Minimize => unsafe { pattern()?.SetWindowVisualState(WindowVisualState_Minimized) }.map_err(unavailable),
+                W::Restore => unsafe { pattern()?.SetWindowVisualState(WindowVisualState_Normal) }.map_err(unavailable),
+                W::Close => unsafe { pattern()?.Close() }.map_err(unavailable),
+                W::Move { x, y } => unsafe { transform()?.Move(f64::from(x), f64::from(y)) }.map_err(unavailable),
+                W::Resize { w, h } => unsafe { transform()?.Resize(f64::from(w), f64::from(h)) }.map_err(unavailable),
+                W::Raise => {
+                    // z-order only: `SWP_NOACTIVATE` keeps the window from taking the foreground, and no input is sent
+                    let hwnd = unsafe { el.CurrentNativeWindowHandle() }.map_err(unavailable)?;
+                    if hwnd.is_invalid() { return Err(ErrorCode::Unsupported); }
+                    unsafe { SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }.map_err(unavailable)
+                }
+                W::Fullscreen | W::ExitFullscreen => Err(ErrorCode::Unsupported),
+            }
+        }
+
         fn spawn(&self, program: &str) -> Result<u32, ErrorCode> {
             // `CreateProcess` through std: a bare name is looked for in the system folders and `PATH`, never
             // in the current directory, and no shell is involved (the name was validated by `launch_name`)
@@ -1074,6 +1132,8 @@ mod live {
         fn send_keys(&self, events: &[KeyEvent]) -> Result<(), ErrorCode> { self.bus()?.send_keys(events) }
         fn activate_window(&self, el: &El) -> Result<(), ErrorCode> { self.bus()?.activate_window(el) }
         fn spawn(&self, program: &str) -> Result<u32, ErrorCode> { self.bus()?.spawn(program) }
+        fn window_facts(&self, el: &El) -> Option<WindowFacts> { self.bus().ok()?.window_facts(el) }
+        fn window_write(&self, el: &El, op: &deskhand_core::WindowOp) -> Result<(), ErrorCode> { self.bus()?.window_write(el, op) }
         fn unavailable_detail(&self, _app: &str) -> Option<String> { take_unavailable_detail() }
         fn empty_tree_cause(&self, app: &str) -> Option<deskhand_core::EmptyTreeCause> {
             let bus = self.bus().ok()?;

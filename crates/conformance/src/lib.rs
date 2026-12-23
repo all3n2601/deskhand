@@ -57,6 +57,13 @@ pub struct Caps {
     // ---- wave3/windows ----
     /// `list_windows` and `manage_window`: an app's windows can be listed and changed, each change read back.
     pub window_management: bool,
+    /// `fullscreen` and `exit_fullscreen` work, read back. Where false they are `unsupported` and change nothing (Windows has
+    /// no operating-system full-screen state to ask for). Only meaningful with `window_management`.
+    pub window_fullscreen: bool,
+    /// `raise` puts the window in front of other apps' windows, so it needs its app in front: `foreground_required` with
+    /// nothing written when it is not (as a key chord on Windows and X11). Where false, a raise stays inside the app and
+    /// works from the background (macOS). Only meaningful with `window_management`.
+    pub window_raise_needs_front: bool,
     // ---- end wave3/windows ----
     /// The backend watches the front while an action runs and for a moment after, so an app that comes forward late is
     /// reported (and counted) as a steal, handed back when the person has not touched the input, and left alone when they
@@ -81,7 +88,7 @@ pub enum Ocr {
 
 impl Caps {
     /// The capabilities as `(name, supported)` rows, for the table.
-    pub fn rows(&self) -> [(&'static str, bool); 19] {
+    pub fn rows(&self) -> [(&'static str, bool); 21] {
         [
             ("checkbox_state", self.checkbox_state),
             ("press_verified", self.press_verified),
@@ -100,6 +107,8 @@ impl Caps {
             ("offscreen_pruning", self.offscreen_pruning),
             ("dialog_scoping", self.dialog_scoping),
             ("window_management", self.window_management), // wave3/windows
+            ("window_fullscreen", self.window_fullscreen),
+            ("window_raise_needs_front", self.window_raise_needs_front),
             ("focus_watch", self.focus_watch),
             ("ocr", self.ocr == Ocr::Reads),
         ]

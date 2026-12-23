@@ -1,4 +1,4 @@
-use crate::{Action, Base, CapResult, Capability, Check, ErrorCode, Metrics, Node, Outcome, Plan, SettleConfig, SettleReport, TreeRead};
+use crate::{Action, Base, BatchSummary, CapResult, Capability, Check, ErrorCode, Metrics, Node, Outcome, Plan, SettleConfig, SettleReport, TreeRead};
 
 /// What a caller can ask of an engine. Implemented by the in-process `Engine`
 /// and by the RPC client, so the CLI (and later the SDKs) are written once.
@@ -51,6 +51,11 @@ pub trait Api {
     /// The typed answer behind the last `approval_required` (id, what would happen, when it lapses), once. No default,
     /// for the same reason.
     fn approval_notice(&mut self) -> Option<crate::ApprovalNotice>;
+    /// A `run_steps` batch of `planned` steps is about to begin. A daemon audits the bracket and a recording keeps the
+    /// batch as one segment instead of one entry per step; the steps themselves are ordinary calls. Default: nothing.
+    fn batch_begin(&mut self, _planned: usize, _rollback: bool) -> Result<(), ErrorCode> { Ok(()) }
+    /// The batch is over (it ran to the end, or stopped, or was rolled back): how it went. Default: nothing.
+    fn batch_end(&mut self, _summary: &BatchSummary) -> Result<(), ErrorCode> { Ok(()) }
     /// Clipboard and screenshots. Default: not supported.
     fn capability(&mut self, _req: &Capability) -> Result<CapResult, ErrorCode> { Err(ErrorCode::Unsupported) }
 }

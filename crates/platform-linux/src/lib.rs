@@ -7,6 +7,7 @@
 //! - `act`: `Perform`, `TypeText`, `Key`, `Launch` and `Activate`, on the same trait. AT-SPI interfaces work
 //!   on any session; keys (XTEST through `xdotool`) and activation (`_NET_ACTIVE_WINDOW`) are X11 only, and
 //!   Wayland, which has no safe synthetic input, says `unsupported`.
+//! - `window`: `list_windows` and `manage_window` (R3.6) as EWMH requests to the window manager (X11 only).
 //! - `input`: the pure rules for that (session, keysym names, launchable names).
 //! - `bus`: the real `A11y` over D-Bus (zbus), and the helper tools. Reads and `append` are exercised in CI
 //!   against a GTK app on a virtual display; the input calls are not.
@@ -24,6 +25,7 @@ pub mod input;
 pub mod model;
 pub mod ocr;
 pub mod roles;
+mod window;
 mod x11;
 
 pub use bus::LinuxPlatform;

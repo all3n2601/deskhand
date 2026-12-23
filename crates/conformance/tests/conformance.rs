@@ -50,6 +50,7 @@ suite!(
     a_late_front_steal_is_seen_and_handled_by_the_focus_watch,
     window_management, // wave3/windows
     ocr,
+    window_raise_follows_the_foreground_rule,
 );
 
 per_backend!(fake, Fake);
@@ -69,4 +70,22 @@ fn results_table() {
     let table = report(&[&Fake, &Linux, &LinuxX11, &Windows]);
     println!("{table}");
     assert!(!table.contains("FAIL"), "{table}");
+}
+
+/// Wayland has no way to list or move other apps' windows: `unsupported`, and the answer says why (not just the code), for the
+/// listing as well as for a change.
+#[test]
+fn wayland_says_why_window_management_is_unsupported() {
+    use deskhand_core::{Action, Capability, ErrorCode, WindowOp};
+    let mut s = Linux.subject(Default::default());
+    assert_eq!(s.capability(&Capability::Windows { app: deskhand_conformance::APP.into() }).unwrap_err(), ErrorCode::Unsupported);
+    let why = s.error_detail().unwrap_or_default();
+    assert!(why.contains("Wayland") && why.contains("list_windows and manage_window"), "{why:?}");
+    let a = Action::Window { id: "0".into(), title: None, op: WindowOp::Move { x: 1, y: 1 } };
+    assert_eq!(s.act(deskhand_conformance::APP, &a).unwrap_err(), ErrorCode::Unsupported);
+    let why = s.error_detail().unwrap_or_default();
+    assert!(why.contains("Wayland") && why.contains("on purpose"), "{why:?}");
+    // an X11 session does not blame Wayland for anything
+    let mut s = LinuxX11.subject(Default::default());
+    assert!(s.capability(&Capability::Windows { app: deskhand_conformance::APP.into() }).is_ok());
 }

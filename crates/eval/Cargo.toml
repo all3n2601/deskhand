@@ -11,3 +11,4 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 deskhand-browser = { path = "../browser" }
 deskhand-rpc = { path = "../rpc" }
+deskhand-mcp = { path = "../mcp" }

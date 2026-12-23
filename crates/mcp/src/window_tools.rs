@@ -18,14 +18,14 @@ pub(crate) fn list() -> Value {
         {
             "name": "list_windows",
             "title": "List an app's windows",
-            "description": "List the app's windows: id, title, position and size in points, and main, focused, minimized, fullscreen, off-screen. Ids are positions, so list again after a window opens or closes. This Space only. macOS.",
+            "description": "List the app's windows: id, title, position and size in points, and main, focused, minimized, fullscreen, off-screen. Ids are positions, so list again after a window opens or closes. macOS (this Space only), Windows, Linux X11.",
             "inputSchema": {"type": "object", "properties": {"app": app}, "required": ["app"]},
             "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false}
         },
         {
             "name": "manage_window",
             "title": "Move, resize, close or raise a window",
-            "description": "Change one window by `id` from list_windows, through accessibility (no keys), then read it back. raise does not activate the app. move needs x and y, resize w and h (50 to 20000). close presses its close button: it can lose unsaved work and deskhand does not check. Waits while the person uses the keyboard or mouse. macOS.",
+            "description": "Change one window by `id` from list_windows, (no keys), then read it back. raise does not activate the app (Windows and X11: the app must be in front). move needs x and y, resize w and h (50 to 20000). close presses its close button: it can lose unsaved work and deskhand does not check. Waits while the person uses the keyboard or mouse. macOS, Windows (no fullscreen), Linux X11.",
             "inputSchema": {"type": "object", "properties": {
                 "app": app,
                 "id": {"type": "string", "description": "Window id from list_windows"},
@@ -62,7 +62,7 @@ fn explain_window(code: ErrorCode, app: Option<&str>) -> String {
     let hint = match code {
         ErrorCode::NotFound => "no such window: it closed, its title changed, or its position (id) moved. Nothing was changed; list_windows for current ids",
         ErrorCode::Conflict => "the window's state does not allow this (in full screen or minimized, a close button that is off, or several windows with one title). Nothing was changed",
-        ErrorCode::Unsupported => "this platform has no window management (macOS only) or the app does not allow it for this window. Nothing was changed",
+        ErrorCode::Unsupported => "this platform or session has no window management for this (Wayland has none; Windows has no full screen) or the app does not allow it for this window. Nothing was changed",
         _ => return explain(code, app),
     };
     format!("error: {code}: {hint}")

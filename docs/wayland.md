@@ -27,7 +27,8 @@ On Wayland, deskhand **reads apps through AT-SPI and refuses synthetic input and
 | `press_key` | **Unsupported** (`error: unsupported`) | Wayland has no safe synthetic keyboard input; detail names Wayland and what still works |
 | Pointer input (`click_at`, `hover`, `drag`, coordinate `scroll`) | **Unsupported** (`error: unsupported`) | Wayland has no global coordinates or safe synthetic pointer input (note: pointer input is also not implemented on X11 yet) |
 | `activate_app` | **Unsupported** (`error: unsupported`) | Wayland compositors do not let a client take the front; detail names Wayland and what still works |
-| `set_value`, `menu_action`, `undo`, `manage_window`, `type_secret`, `quit_app` | Unsupported (all Linux sessions) | Not implemented on AT-SPI yet |
+| `list_windows`, `manage_window` | **Unsupported** on Wayland (`error: unsupported`); supported on X11 with an EWMH window manager | A Wayland client cannot list, move, resize, raise or close other clients' windows; the compositor owns them. The detail names Wayland and what still works |
+| `set_value`, `menu_action`, `undo`, `type_secret`, `quit_app` | Unsupported (all Linux sessions) | Not implemented on AT-SPI yet |
 
 ## Error code and message
 
@@ -35,6 +36,7 @@ Refusals use the stable error code `unsupported` (`ErrorCode::Unsupported`). `de
 
 - **`press_key`**: `Wayland session: press_key is unsupported on purpose (Wayland has no safe synthetic keyboard input). Reads, accessibility actions (press, append_text, perform), type_text (when the focused control exposes EditableText) and launch_app still work.`
 - **Pointer input**: `Wayland session: pointer input (click_at, hover, drag, coordinate scroll) is unsupported on purpose (Wayland has no global coordinates or safe synthetic pointer input). Reads, accessibility actions (press, append_text, perform), type_text (when the focused control exposes EditableText) and launch_app still work.`
+- **`list_windows` and `manage_window`**: `Wayland session: list_windows and manage_window are unsupported on purpose (a Wayland client cannot list, move, resize, raise or close other apps' windows; the compositor owns them). Reads, accessibility actions (press, append_text, perform), type_text (when the focused control exposes EditableText) and launch_app still work.`
 - **`activate_app`**: `Wayland session: activate_app is unsupported on purpose (Wayland compositors do not let a client take the front). Reads, accessibility actions (press, append_text, perform), type_text (when the focused control exposes EditableText) and launch_app still work.`
 
 On Wayland, `Platform::foreground` returns `Foreground::NotNeeded` for `press_key`, so even under `--foreground allow` or `ask` the engine does not try to bring the app forward and returns `unsupported` with the Wayland message directly instead of `foreground_required`.

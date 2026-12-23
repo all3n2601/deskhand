@@ -28,6 +28,7 @@ pub const ALL: &[Scenario] = &[
     Scenario { name: "a_late_front_steal_is_seen_and_handled_by_the_focus_watch", claim: "an app that comes to the front after the action returned is counted as a late steal and named in the next result; with restore on and the person idle the front is handed back, and a change of front the person made is neither counted nor undone, where the backend watches the front; nothing is watched elsewhere", run: a_late_front_steal_is_seen_and_handled_by_the_focus_watch },
     Scenario { name: "window_management", claim: "windows are listed and moved, resized and closed with a read-back where claimed, an unknown window is not_found and a bad size invalid_input; unsupported (and nothing changed) elsewhere", run: window_management },
     Scenario { name: "ocr", claim: "ocr lists the texts of the window with boxes in screen points in reading order, duplicates merged and unsure ones dropped, under ids a press refuses; a denied app is policy_blocked; a missing recogniser is unavailable and says what to install; where the picture of a window cannot be taken yet it is unsupported and says why", run: ocr },
+    Scenario { name: "window_raise_follows_the_foreground_rule", claim: "where a raise puts a window in front of other apps' windows (Windows, X11) it is refused with foreground_required, in the plan and in act, while its app is in the background, and other window operations are not; where it stays inside the app it works from the background", run: window_raise_follows_the_foreground_rule },
 ];
 
 fn id_of(t: &Node, role: &str, title: &str) -> Result<String, String> {
@@ -439,6 +440,31 @@ pub fn window_management(b: &dyn Backend) -> Check {
     ensure_eq!(moved[0].bounds.map(|b| (b.x, b.y)), Some((40, 60)), "the window is where it was moved");
     let o = s.act(APP, &Action::Window { id: w.id.clone(), title: None, op: WindowOp::Resize { w: 300, h: 200 } }).must("resize a window")?;
     ensure!(o.verified, "a resize is read back: {o:?}");
+    // minimize and restore, each read back, and a minimized window is not moved (refused before anything is written)
+    let on = |op| Action::Window { id: w.id.clone(), title: None, op };
+    let o = s.act(APP, &on(WindowOp::Minimize)).must("minimize a window")?;
+    ensure!(o.verified, "a minimize is read back: {o:?}");
+    let Ok(CapResult::Windows { windows: min }) = s.capability(&Capability::Windows { app: APP.into() }) else { return Err("list_windows after a minimize".into()) };
+    ensure!(min[0].minimized && !min[0].on_screen, "the window says it is minimized and not on screen: {:?}", min[0]);
+    s.act(APP, &move_to(&w.id, 5, 5)).must_fail(ErrorCode::Conflict, "move a minimized window")?;
+    let o = s.act(APP, &on(WindowOp::Restore)).must("restore a window")?;
+    ensure!(o.verified, "a restore is read back: {o:?}");
+    let Ok(CapResult::Windows { windows: back }) = s.capability(&Capability::Windows { app: APP.into() }) else { return Err("list_windows after a restore".into()) };
+    ensure!(!back[0].minimized, "the window is back: {:?}", back[0]);
+    // full screen is read back where the backend has it, and is unsupported (nothing changed) where it does not
+    if caps.window_fullscreen {
+        let o = s.act(APP, &on(WindowOp::Fullscreen)).must("put a window in full screen")?;
+        ensure!(o.verified, "full screen is read back: {o:?}");
+        s.act(APP, &move_to(&w.id, 5, 5)).must_fail(ErrorCode::Conflict, "move a window in full screen")?;
+        let o = s.act(APP, &on(WindowOp::ExitFullscreen)).must("take a window out of full screen")?;
+        ensure!(o.verified, "leaving full screen is read back: {o:?}");
+    } else {
+        s.act(APP, &on(WindowOp::Fullscreen)).must_fail(ErrorCode::Unsupported, "full screen where there is none")?;
+        let Ok(CapResult::Windows { windows: same }) = s.capability(&Capability::Windows { app: APP.into() }) else { return Err("list_windows after a refused full screen".into()) };
+        ensure!(!same[0].fullscreen && !same[0].minimized, "a refused full screen changed nothing: {:?}", same[0]);
+    }
+    // the fixture app is in front, so a raise is allowed everywhere; it does not move, resize or minimize anything
+    s.act(APP, &on(WindowOp::Raise)).must("raise a window of the app in front")?;
     ensure_eq!(s.plan(APP, &move_to(&w.id, 1, 1)).must("a dry run of a window move")?.verdict, deskhand_core::PlanVerdict::Would, "a window move can be planned");
     s.act(APP, &move_to("99", 0, 0)).must_fail(ErrorCode::NotFound, "move a window that does not exist")?;
     s.act(APP, &Action::Window { id: w.id.clone(), title: None, op: WindowOp::Resize { w: 1, h: 1 } }).must_fail(ErrorCode::InvalidInput, "resize to a size no window can have")?;
@@ -447,6 +473,30 @@ pub fn window_management(b: &dyn Backend) -> Check {
     ensure!(o.verified, "a close is read back: {o:?}");
     let Ok(CapResult::Windows { windows: left }) = s.capability(&Capability::Windows { app: APP.into() }) else { return Err("list_windows after a close".into()) };
     ensure!(left.is_empty(), "the closed window is gone: {left:?}");
+    Ok(())
+}
+
+/// A raise puts a window in front of other apps' windows on Windows and X11, so it follows the foreground rule: with its
+/// app in the background it is refused with `foreground_required`, nothing is written, and a dry run says so. Every other
+/// window operation needs no front. Where a raise stays inside the app (macOS, the fake) it works from the background.
+pub fn window_raise_follows_the_foreground_rule(b: &dyn Backend) -> Check {
+    let caps = b.caps();
+    if !caps.window_management { return Ok(()); } // nothing to raise: `window_management` already checks it is unsupported
+    let mut s = open(b);
+    let Ok(CapResult::Windows { windows }) = s.capability(&Capability::Windows { app: APP.into() }) else { return Err("list_windows".into()) };
+    let id = windows.first().ok_or("the fixture app lists no window")?.id.clone();
+    let on = |op| Action::Window { id: id.clone(), title: None, op };
+    s.put_in_background();
+    if caps.window_raise_needs_front {
+        let p = s.plan(APP, &on(WindowOp::Raise)).must("a dry run of a raise")?;
+        ensure_eq!((p.verdict, p.code.as_deref()), (deskhand_core::PlanVerdict::Refused, Some("foreground_required")), "a raise of a background app is refused in the plan");
+        s.act(APP, &on(WindowOp::Raise)).must_fail(ErrorCode::ForegroundRequired, "raise a window of an app in the background")?;
+        // nothing else needs the front
+        let o = s.act(APP, &on(WindowOp::Move { x: 30, y: 40 })).must("move a window of an app in the background")?;
+        ensure!(o.verified, "a move is read back: {o:?}");
+    } else {
+        s.act(APP, &on(WindowOp::Raise)).must("raise a window of an app in the background")?;
+    }
     Ok(())
 }
 
