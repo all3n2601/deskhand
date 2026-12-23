@@ -83,11 +83,19 @@ class McpServer:
         env.pop("DESKHAND_NO_CACHE", None)
         if env_extra:
             env.update(env_extra)
+        # With DESKHAND_CACHE_TRACE set, the server's stderr is kept so the cache-trace lines can be printed per size.
+        self.log_path = None
+        err = subprocess.DEVNULL
+        if os.environ.get("DESKHAND_CACHE_TRACE"):
+            import tempfile
+
+            fd, self.log_path = tempfile.mkstemp(prefix=f"cache-bench-{name}-", suffix=".log")
+            err = os.fdopen(fd, "w")
         self.p = subprocess.Popen(
             [dh, "mcp", "--allow", allow_app],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=err,
             env=env,
             text=True,
             encoding="utf-8",
@@ -146,6 +154,18 @@ class McpServer:
             self.p.wait(timeout=5)
         except Exception:  # noqa: BLE001
             self.p.kill()
+        if self.log_path:
+            try:
+                with open(self.log_path, encoding="utf-8", errors="replace") as f:
+                    seen = []
+                    for line in f:
+                        if "cache-trace" in line and line not in seen:
+                            seen.append(line)
+                for line in seen[:20]:
+                    print(f"  [{self.name}] {line.rstrip()}", flush=True)
+                os.unlink(self.log_path)
+            except OSError:
+                pass
 
 
 def wait_for_app(dh, app_re, proc, timeout_s=45):
@@ -238,6 +258,7 @@ def spawn_fixture(args, rows):
 
 
 def run_size(args, rows):
+    print(f"=== [{args.label}] {rows} rows", flush=True)
     proc = spawn_fixture(args, rows)
     cached_srv = None
     uncached_srv = None
