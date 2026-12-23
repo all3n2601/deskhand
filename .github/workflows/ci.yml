@@ -350,6 +350,12 @@ jobs:
   firefox-extension:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # the current release, and the ESR line (the manifest's strict_min_version is 115)
+        firefox: [latest, latest-esr]
+    name: firefox-extension (${{ matrix.firefox }})
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -363,7 +369,7 @@ jobs:
       - uses: browser-actions/setup-firefox@0bc507ddf224827e3b1af68e014d5e42ab93e795 # v1.7.2
         id: firefox
         with:
-          firefox-version: latest
+          firefox-version: ${{ matrix.firefox }}
       - name: Firefox
         run: |
           echo "path: ${{ steps.firefox.outputs.firefox-path }}"
