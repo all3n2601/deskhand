@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""Checks one toolkit fixture (ci/linux/toolkits/*) through the real `deskhand` CLI over AT-SPI.
+
+Usage: toolkit_check.py <label>      (run by ci/linux-atspi-toolkits.sh, inside a session with the fixture up)
+
+What it asserts, for every toolkit, with the same names in every fixture:
+  * the compact read lists the rows in view of a 300-row list and a 200-row table, leaves the rest out
+    and counts them (`collapsed`, shown as `(+N hidden)`), while the full read has them (when the toolkit
+    exposes them at all: a toolkit that builds only the visible rows has nothing to prune, and says so);
+  * every element carries bounds, and nothing in the compact read lies outside the window;
+  * after the fixture scrolls to the end, the rows read are the last ones;
+  * press works (a button changes a label), `append` into a field is verified, a password is neither read
+    nor writable, and a dialog opens, is read as a window with its button, and goes away when closed.
+
+Prints `ok`, `FAIL`, `skip` (with the reason, recorded in docs/conformance.md) and `info` lines; exits 1 on
+any FAIL. Every check runs even after a failure, so one CI run shows everything that is wrong.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+DH = os.environ.get("DH", "./target/debug/deskhand")
+APP = os.environ.get("FIXTURE_APP", "deskhand-fixture")
+LABEL = sys.argv[1] if len(sys.argv) > 1 else "toolkit"
+LIST_ROWS = 300
+TABLE_ROWS = 200
+
+# What a toolkit is known not to do, so a check that cannot hold says so (`skip`, with the reason) instead of failing.
+# GTK4 4.14 answers screen coordinates with 0,0 for every element: deskhand folds rows by window coordinates and offers no bounds.
+NO_SCREEN_POSITIONS = {"gtk4"}
+# Toolkits that build only the rows near the view: an off-screen row of these does not exist, so there is nothing to count.
+BUILDS_ONLY_VISIBLE_ROWS = {("gtk4", "table")}
+# Chromium's text inputs have no EditableText interface (only Text), so AT-SPI cannot write to them.
+NO_EDITABLE_TEXT = {"electron"}
+
+failed = 0
+
+
+def check(name, cond, detail=""):
+    global failed
+    if cond:
+        print(f"ok   {name}", flush=True)
+    else:
+        failed = 1
+        print(f"FAIL {name}" + (f": {detail}" if detail else ""), flush=True)
+    return bool(cond)
+
+
+def skip(name, why):
+    print(f"skip {name}: {why}", flush=True)
+
+
+def info(msg):
+    print(f"info {msg}", flush=True)
+
+
+def dh(*args, timeout=120):
+    p = subprocess.run([DH, *args], capture_output=True, text=True, timeout=timeout)
+    return p.returncode, p.stdout, p.stderr
+
+
+def read_tree(full=False):
+    t0 = time.time()
+    rc, out, err = dh("tree", APP, "--json", *(["--full"] if full else []))
+    try:
+        t = json.loads(out)
+    except ValueError:
+        print(f"FAIL could not read the tree (exit {rc}): {out[:300]!r} {err[:300]!r}", flush=True)
+        return None, time.time() - t0
+    return t, time.time() - t0
+
+
+def walk(n, parents=()):
+    yield n, parents
+    for c in n.get("children", []):
+        yield from walk(c, parents + (n,))
+
+
+def text_of(n):
+    return n.get("title") or n.get("value") or ""
+
+
+def find(t, role=None, title=None, pattern=None):
+    out = []
+    for n, parents in walk(t):
+        if role and n.get("role") != role:
+            continue
+        if title is not None and n.get("title") != title:
+            continue
+        if pattern is not None and not re.fullmatch(pattern, text_of(n)):
+            continue
+        out.append((n, parents))
+    return out
+
+
+def area(b):
+    return bool(b) and b.get("w", 0) > 0 and b.get("h", 0) > 0
+
+
+def overlaps(a, b):
+    return a["x"] < b["x"] + b["w"] and b["x"] < a["x"] + a["w"] and a["y"] < b["y"] + b["h"] and b["y"] < a["y"] + a["h"]
+
+
+def wait_for(fn, secs=8.0):
+    end = time.time() + secs
+    while True:
+        v = fn()
+        if v:
+            return v
+        if time.time() > end:
+            return None
+        time.sleep(0.5)
+
+
+def dump_atspi(tag):
+    """What the toolkit itself reports, to read next to deskhand's view (informational)."""
+    try:
+        import gi
+
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi
+    except Exception as e:  # noqa: BLE001
+        info(f"no python Atspi to dump the raw tree: {e}")
+        return
+    print(f"=== raw AT-SPI {tag} (a long list shows its first 3 and last 2 children and up to 10 that are showing)", flush=True)
+
+    def line(o, depth):
+        try:
+            showing = o.get_state_set().contains(Atspi.StateType.SHOWING)
+            comp = o.get_component_iface()
+            box = "no-component"
+            if comp:
+                e = comp.get_extents(Atspi.CoordType.SCREEN)
+                box = f"@{e.x},{e.y} {e.width}x{e.height}"
+                if e.x == 0 and e.y == 0 and depth > 1:  # a toolkit that cannot say where: ask the other ways
+                    w = comp.get_extents(Atspi.CoordType.WINDOW)
+                    pa = comp.get_extents(Atspi.CoordType.PARENT)
+                    box += f" window@{w.x},{w.y} parent@{pa.x},{pa.y}"
+            ifaces = ",".join(i for i in o.get_interfaces() if i in ("Action", "Text", "EditableText", "Value", "Selection", "Table", "Component"))
+            extra = ""
+            role = o.get_role_name()
+            if role in ("text", "entry", "password text"):
+                try:
+                    extra = f" text={Atspi.Text.get_text(o, 0, 12)!r}"
+                    extra += f" attrs={dict(o.get_attributes() or {})}"
+                except Exception as e:  # noqa: BLE001
+                    extra = f" text=<{e}>"
+            return f"{'  ' * depth}{role!r} name={o.get_name()!r} showing={showing} {box} [{ifaces}]{extra}"
+        except Exception as e:  # noqa: BLE001
+            return f"{'  ' * depth}<{e}>"
+
+    def showing(o):
+        try:
+            return o.get_state_set().contains(Atspi.StateType.SHOWING)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def go(o, depth):
+        if depth > 16:
+            return
+        print("atspi: " + line(o, depth), flush=True)
+        n = o.get_child_count()
+        if n <= 14:
+            idx = list(range(n))
+        else:
+            kids = [o.get_child_at_index(i) for i in range(n)]
+            idx = sorted(set(range(3)) | {n - 2, n - 1} | set([i for i, k in enumerate(kids) if k is not None and showing(k)][:10]))
+        last = -1
+        for i in idx:
+            if i != last + 1:
+                print(f"atspi: {'  ' * (depth + 1)}... (children {last + 1} to {i - 1} of {n} left out)", flush=True)
+            c = o.get_child_at_index(i)
+            if c is not None:
+                go(c, depth + 1)
+            last = i
+
+    desktop = Atspi.get_desktop(0)
+    for i in range(desktop.get_child_count()):
+        app = desktop.get_child_at_index(i)
+        if app is not None and app.get_name() == APP:
+            go(app, 0)
+
+
+def region(compact, full, label, pattern, total, first, last):
+    """Checks for one scrolling region (the list or the table)."""
+    vis = find(compact, pattern=pattern)
+    all_ = find(full, pattern=pattern)
+    titles = [text_of(n) for n, _ in vis]
+    info(f"{label}: compact read has {len(vis)} matching nodes, full read {len(all_)}; first {titles[:3]} last {titles[-2:]}")
+    check(f"{label}: the rows in view are read", 1 <= len(vis) <= 40, f"{len(vis)} rows read")
+    check(f"{label}: the first row is read", first in titles, f"{titles[:6]}")
+    check(f"{label}: the last row is not read", last not in titles)
+    if (LABEL, label) in BUILDS_ONLY_VISIBLE_ROWS:
+        skip(f"{label}: the rows left out are counted", f"{LABEL} builds only the rows near the view: the full read has {len(all_)} of {total}")
+    else:
+        hidden = 0
+        for n, parents in vis[:1]:
+            hidden = max([p.get("collapsed", 0) for p in parents] + [n.get("collapsed", 0)])
+        check(f"{label}: the rows left out are counted (+N hidden)", hidden + len(vis) >= total * 0.9, f"{len(vis)} read, largest count above them: {hidden}")
+    # bounds: each row read has some, and lies inside the scroll area it is in (or at least the window)
+    if vis:
+        n0, parents = vis[0]
+        scroll = [p for p in parents if p.get("role") == "AXScrollArea" and area(p.get("bounds"))]
+        box = scroll[-1]["bounds"] if scroll else None
+        no_bounds = [text_of(n) for n, _ in vis if not area(n.get("bounds"))]
+        if LABEL in NO_SCREEN_POSITIONS:
+            skip(f"{label}: every row read has bounds", f"{LABEL} cannot say where an element is on screen, so none is offered (rows are folded by window position)")
+        else:
+            check(f"{label}: every row read has bounds", not no_bounds, f"without: {no_bounds[:5]}")
+        if LABEL in NO_SCREEN_POSITIONS:
+            pass
+        elif box:
+            out = [text_of(n) for n, _ in vis if area(n.get("bounds")) and not overlaps(n["bounds"], box)]
+            check(f"{label}: every row read is inside the scroll area", not out, f"outside {box}: {out[:5]}")
+        else:
+            skip(f"{label}: rows inside the scroll area", "no scroll area with bounds above the rows (roles: " + ",".join(p.get("role", "?") for p in parents) + ")")
+
+
+def main():
+    t0 = time.time()
+    # a toolkit may still be laying out when it first shows up on the bus: wait for the last widget created
+    wait_for(lambda: (lambda t: t and find(t, role="AXTextField", title="Password"))(read_tree()[0]), 15)
+    compact, secs = read_tree()
+    full, fsecs = read_tree(full=True)
+    info(f"[{LABEL}] compact read {secs:.1f}s, full read {fsecs:.1f}s")
+    _, text, _ = dh("tree", APP)
+    print("=== compact tree (text)\n" + "\n".join(text.splitlines()[:150]), flush=True)
+    dump_atspi("before any action")
+    if compact is None or full is None:
+        print(f"SOME [{LABEL}] CHECKS FAILED")
+        return 1
+
+    # ---- structure ---------------------------------------------------------------------------------
+    wins = find(compact, role="AXWindow", title="fixture")
+    check("the fixture window is read", wins, f"windows: {[(n.get('title')) for n, _ in find(compact, role='AXWindow')]}")
+    win = wins[0][0] if wins else None
+    if LABEL in NO_SCREEN_POSITIONS:
+        anywhere = [text_of(n) or n.get("role") for n, _ in walk(compact) if n.get("bounds")]
+        check("no bounds are offered (the toolkit has no screen positions)", not anywhere, f"{anywhere[:5]}")
+    else:
+        check("the window has bounds", win and area(win.get("bounds")))
+    buttons = {n.get("title"): n for n, _ in find(compact, role="AXButton")}
+    for b in ("Save", "Scroll to end", "Open dialog"):
+        check(f"a button named {b} is found", b in buttons, f"buttons: {sorted(buttons)}")
+    check("the status label is static text", find(compact, role="AXStaticText", title="idle"))
+    check("the name field is a text field", find(compact, role="AXTextField", title="Name"))
+    check("the password is never read", "hunter2" not in json.dumps(compact) and "hunter2" not in json.dumps(full))
+    pw_nodes = [n for n, _ in find(compact, title="Password")]
+    check("and the password field has no value at all (not even its bullets)", pw_nodes and all(n.get("value") is None for n in pw_nodes), f"{[(n.get('role'), n.get('value')) for n in pw_nodes]}")
+
+    # ---- bounds and the visible area ----------------------------------------------------------------
+    if win and area(win.get("bounds")) and LABEL not in NO_SCREEN_POSITIONS:
+        wb = win["bounds"]
+        inside = [(n.get("role"), text_of(n)) for n, _ in walk(win) if n is not win and area(n.get("bounds")) and not overlaps(n["bounds"], wb)]
+        check("nothing read lies outside the window", not inside, f"{len(inside)} outside {wb}: {inside[:5]}")
+    if LABEL not in NO_SCREEN_POSITIONS:
+        for b in ("Save", "Open dialog"):
+            check(f"the {b} button has bounds", b in buttons and area(buttons[b].get("bounds")))
+        fields = [n for n, _ in find(compact, role="AXTextField")]
+        check("every text field has bounds", fields and all(area(n.get("bounds")) for n in fields), f"{[(n.get('title'), n.get('bounds')) for n in fields]}")
+
+    # ---- row folding --------------------------------------------------------------------------------
+    region(compact, full, "list", r"Row \d+", LIST_ROWS, "Row 0", f"Row {LIST_ROWS - 1}")
+    region(compact, full, "table", r"Table row \d+", TABLE_ROWS, "Table row 0", f"Table row {TABLE_ROWS - 1}")
+
+    # ---- press, append, passwords ---------------------------------------------------------------------
+    if "Save" in buttons:
+        rc, out, err = dh("press", APP, buttons["Save"]["id"])
+        info(f"press Save: {out.strip()} {err.strip()}")
+        check("pressing Save is accepted", rc == 0, out + err)
+        check("the click changed the label", wait_for(lambda: (lambda tt: tt and find(tt, role="AXStaticText", title="clicked"))(read_tree()[0])))
+    names = find(compact, role="AXTextField", title="Name")
+    if names and LABEL in NO_EDITABLE_TEXT:
+        rc, out, err = dh("append", APP, names[0][0]["id"], "Ada")
+        info(f"append Name: {out.strip()} {err.strip()}")
+        skip("append to the name field is verified", f"{LABEL} text inputs have no EditableText interface")
+        check("append is refused as unsupported, not pretended", rc != 0 and "unsupported" in (out + err), out + err)
+    elif names:
+        rc, out, err = dh("append", APP, names[0][0]["id"], "Ada")
+        info(f"append Name: {out.strip()} {err.strip()}")
+        check("append to the name field is verified", rc == 0 and "verified" in out and "NOT verified" not in out, out + err)
+        t, _ = read_tree()
+        check("the name field now holds Ada", t and any(n.get("value") == "Ada" for n, _ in find(t, role="AXTextField", title="Name")))
+    pws = find(compact, role="AXTextField", title="Password")
+    check("the password field is listed", pws, f"text fields: {[n.get('title') for n, _ in find(compact, role='AXTextField')]}")
+    if pws:
+        rc, out, err = dh("append", APP, pws[0][0]["id"], "x")
+        check("typing into the password field is refused", rc != 0, out + err)
+        t, _ = read_tree()
+        check("and the password is still not read", t and "hunter2" not in json.dumps(t))
+
+    # ---- scrolled to the end: the visible area follows the scroll position ------------------------------
+    if "Scroll to end" in buttons:
+        rc, out, err = dh("press", APP, buttons["Scroll to end"]["id"])
+        check("pressing Scroll to end is accepted", rc == 0, out + err)
+
+        def at_end():
+            t, _ = read_tree()
+            if not t:
+                return None
+            rows = {text_of(n) for n, _ in find(t, pattern=r"Row \d+")}
+            return t if f"Row {LIST_ROWS - 1}" in rows else None
+
+        t = wait_for(at_end, 10)
+        check("after scrolling, the last row of the list is read", t)
+        time.sleep(1)
+        dump_atspi("after Scroll to end")
+        t2, _ = read_tree()
+        if t2:
+            t = t2
+            print("=== compact tree after scrolling (text, first 60 lines)\n" + "\n".join(dh("tree", APP)[1].splitlines()[:60]), flush=True)
+        if t:
+            rows = {text_of(n) for n, _ in find(t, pattern=r"Row \d+")}
+            trows = {text_of(n) for n, _ in find(t, pattern=r"Table row \d+")}
+            check("and the first row is no longer read", "Row 0" not in rows, f"{sorted(rows)[:5]}")
+            check("the last row of the table is read too", f"Table row {TABLE_ROWS - 1}" in trows, f"{sorted(trows)[:5]}")
+            check("and the table's first row is not", "Table row 0" not in trows)
+            hidden = max([p.get("collapsed", 0) for n, ps in find(t, pattern=r"Row \d+")[:1] for p in ps] or [0])
+            check("the rows above are counted as hidden", hidden >= LIST_ROWS - 40, f"{hidden}")
+
+    # ---- a dialog -----------------------------------------------------------------------------------------
+    if "Open dialog" in buttons:
+        rc, out, err = dh("press", APP, buttons["Open dialog"]["id"])
+        check("pressing Open dialog is accepted", rc == 0, out + err)
+
+        def dialog():
+            t, _ = read_tree()
+            # Electron's dialog is the page's own <dialog>, not a window of its own
+            ws = (find(t, title="Confirm") if LABEL == "electron" else find(t, role="AXWindow", title="Confirm")) if t else []
+            return ws[0][0] if ws else None
+
+        d = wait_for(dialog, 10)
+        check("the dialog is read as a window", d)
+        if d:
+            ok = [n for n, _ in find(d, role="AXButton", title="OK")]
+            check("the dialog's OK button is found", ok)
+            if LABEL not in NO_SCREEN_POSITIONS:
+                check("the dialog has bounds", area(d.get("bounds")))
+            if ok:
+                rc, out, err = dh("press", APP, ok[0]["id"])
+                check("pressing OK is accepted", rc == 0, out + err)
+                gone = wait_for(lambda: not dialog(), 10)
+                check("the dialog is gone after OK", gone)
+
+    print(f"info [{LABEL}] checks took {time.time() - t0:.0f}s")
+    print(f"ALL [{LABEL}] CHECKS PASSED" if not failed else f"SOME [{LABEL}] CHECKS FAILED", flush=True)
+    return failed
+
+
+if __name__ == "__main__":
+    sys.exit(main())

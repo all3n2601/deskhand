@@ -136,6 +136,41 @@ jobs:
             -e DESKHAND_SMOKE_HARDENED=1 \
             deskhand-sandbox:ci smoke
 
+  # The same checks against more real toolkits (R2.10): GTK3, GTK4 and Qt 5 and 6 each show a long list and a
+  # table (rows folded off-screen, bounds, clipping to the scroll area), a dialog, a text field and buttons over
+  # AT-SPI. One build, one install, then one step per toolkit; every step runs even if an earlier one failed.
+  linux-atspi-toolkits:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install the accessibility stack and the GTK3, GTK4 and Qt6 runtimes
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends at-spi2-core dbus-x11 xvfb x11-utils openbox python3-gi gir1.2-gtk-3.0 gir1.2-gtk-4.0 gir1.2-atspi-2.0 libatk-adaptor python3-pyqt6 libxcb-cursor0
+      - run: cargo build -p deskhand-cli --locked
+      - name: GTK3
+        if: ${{ !cancelled() }}
+        run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh gtk3
+      - name: GTK4
+        if: ${{ !cancelled() }}
+        run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh gtk4
+      # Qt 5 (PyQt5 from apt) was tried and is not here: its accessibility bridge never registers with the registry in
+      # this session ("Not connected to D-Bus server"), so there is nothing to read; see docs/conformance.md.
+      - name: Qt6 (PyQt6)
+        if: ${{ !cancelled() }}
+        run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh qt6
+      # Electron: the real thing (npm's electron, a few seconds to fetch), a one-window app with the same page.
+      - name: Electron
+        if: ${{ !cancelled() }}
+        run: |
+          npm install --prefix ci/linux/toolkits/electron --no-save --no-audit --no-fund electron@33
+          dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh electron
+
   # The real UI Automation backend, against a real WinForms window.
   windows-uia:
     runs-on: windows-latest
