@@ -154,7 +154,8 @@ def dump_atspi(tag):
                     extra += f" attrs={dict(o.get_attributes() or {})}"
                 except Exception as e:  # noqa: BLE001
                     extra = f" text=<{e}>"
-            return f"{'  ' * depth}{role!r} name={o.get_name()!r} showing={showing} {box} [{ifaces}]{extra}"
+            modal = o.get_state_set().contains(Atspi.StateType.MODAL)
+            return f"{'  ' * depth}{role!r} name={o.get_name()!r} showing={showing} modal={modal} {box} [{ifaces}]{extra}"
         except Exception as e:  # noqa: BLE001
             return f"{'  ' * depth}<{e}>"
 
@@ -235,6 +236,7 @@ def scoping(ok_id):
     notes = [n.get("note") for n, _ in walk(compact) if n.get("note")]
     save_in_compact = bool(find(compact, role="AXButton", title="Save"))
     info(f"[{LABEL}] dialog open: compact read scoped={bool(notes)} (notes {notes[:1]}), Save listed in compact={save_in_compact}")
+    dump_atspi("with the dialog open (what the toolkit says about its roles and MODAL)")
     print("=== compact tree with the dialog open (text)\n" + "\n".join(dh("tree", APP)[1].splitlines()[:40]), flush=True)
     if LABEL not in SCOPES_A_MODAL_DIALOG:
         skip("R2.2: the compact read narrows to the dialog", f"{LABEL}: whether its dialog reaches AT-SPI as MODAL is not asserted; the info line above says what this run did")
