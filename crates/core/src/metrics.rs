@@ -107,4 +107,13 @@ mod tests {
             assert_eq!(now[k], v, "{k}");
         }
     }
+
+    /// F5 added two more, the same way: a payload from before has neither (read as 0), and a payload from now names them as documented.
+    #[test]
+    fn the_f5_counters_are_additive_and_named_as_documented() {
+        let before: Metrics = serde_json::from_str(r#"{"reads":3,"unlocked_reads":2}"#).unwrap();
+        assert_eq!((before.unlocked_actions, before.lane_waits), (0, 0));
+        let now = serde_json::to_value(Metrics { unlocked_actions: 7, lane_waits: 2, ..Metrics::default() }).unwrap();
+        assert_eq!((now["unlocked_actions"].as_u64(), now["lane_waits"].as_u64()), (Some(7), Some(2)));
+    }
 }

@@ -397,6 +397,19 @@ mod tests {
     }
 
     #[test]
+    fn the_first_action_returning_does_not_end_the_window_of_the_one_still_in_the_app() {
+        let t0 = Instant::now();
+        let mut w = FocusWatch::new(false);
+        w.begin(1, "Zen", Some("Notes"), t0);
+        w.begin(2, "Pages", Some("Notes"), t0 + MS(10)); // 2 is the latest, and parks in a hung app
+        w.end_seq(1, t0 + MS(20)); // 1 returns while 2 is still running
+        let late = t0 + MS(20) + GRACE + MS(500);
+        assert!(w.is_active(late), "2 has not returned: its window is still open (a `focus_end` for 1 must not have closed 2's)");
+        w.sample(late, Some("Pages"), Some(MS(60_000)));
+        assert!(w.take_events().iter().any(|e| matches!(e, FocusEvent::Stolen { seq: 2, .. })));
+    }
+
+    #[test]
     fn run_one_after_another_the_windows_behave_as_the_single_window_did() {
         let t0 = Instant::now();
         let mut w = FocusWatch::new(false);

@@ -329,6 +329,9 @@ impl<P: Platform> Hub<P> {
     pub(crate) fn session_host_pids(&self, sid: &str) -> Vec<u32> { self.sessions.get(sid).map(|s| s.host_pids.clone()).unwrap_or_default() }
 
     #[cfg(test)]
+    pub(crate) fn remembers_undo(&self, sid: &str, app: &str) -> bool { self.engine.remembers_undo(sid, app) }
+
+    #[cfg(test)]
     pub(crate) fn session_host_saturated(&self, sid: &str) -> bool { self.sessions.get(sid).is_some_and(|s| s.host_saturated) }
 
     /// Idempotent. Releases every lease the session holds.

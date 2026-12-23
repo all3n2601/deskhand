@@ -329,6 +329,7 @@ fn a_session_that_closed_in_the_gap_still_gets_its_action_audited_and_keeps_noth
     let acts: Vec<_> = w.log.records().into_iter().filter(|r| r.event == "act" && r.session == a).collect();
     assert_eq!(acts.len(), 1, "the intent line has its closing line");
     assert_eq!(acts[0].result, "ok");
+    assert!(!w.hub.remembers_undo(&a, "TextEdit"), "the closed session's change was kept for an undo nobody can ask for");
     // a new session on the same app has no undo from the closed one, and the lease is free
     w.open("c", deny_none());
     w.lease("c", "TextEdit");
@@ -341,14 +342,15 @@ fn a_lease_that_lapsed_and_was_taken_in_the_gap_is_not_renewed_by_the_old_holder
     w.lease("a", "TextEdit");
     let job = started(&mut w, "a", "TextEdit", &set("0.1", "slow"));
     w.clock.advance(DEFAULT_LEASE_MS + 1); // a's lease lapses while its action is in the app
-    w.lease("b", "TextEdit"); // and b takes the app
+    w.lease("b", "TextEdit"); // and b takes the app: its lease runs DEFAULT_LEASE_MS from now
     let b = w.sid("b");
     assert_eq!(w.hub.lease_holder("TextEdit").as_deref(), Some(b.as_str()));
-    run_job(&mut w, job).unwrap();
-    w.clock.advance(DEFAULT_LEASE_MS - 1_000); // b's own lease, un-renewed by a's late finish, is nearly at its end
+    w.clock.advance(10_000);
+    run_job(&mut w, job).unwrap(); // a's action ends ten seconds into b's lease
+    w.clock.advance(DEFAULT_LEASE_MS - 10_000 - 1); // one millisecond before b's own lease would end
     assert_eq!(w.hub.lease_holder("TextEdit").as_deref(), Some(b.as_str()));
-    w.clock.advance(2_000);
-    assert_eq!(w.hub.lease_holder("TextEdit"), None, "a's finish renewed b's lease: it would still be held");
+    w.clock.advance(2);
+    assert_eq!(w.hub.lease_holder("TextEdit"), None, "a's late finish renewed b's lease: it would still be held");
 }
 
 #[test]

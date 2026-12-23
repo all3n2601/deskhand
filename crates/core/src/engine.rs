@@ -394,6 +394,9 @@ impl<P: Platform> Engine<P> {
 
     fn key(&self, app: &str) -> (String, String) { (self.actor.clone(), app.to_string()) }
 
+    #[cfg(test)]
+    pub(crate) fn remembers_undo(&self, who: &str, app: &str) -> bool { self.undo.last(&(who.to_string(), app.to_string())).is_some() }
+
     /// Forget what a session last read and any focus note it was owed (it closed).
     pub fn forget_actor(&mut self, who: &str) {
         self.served.retain(|(a, _), _| a != who);
