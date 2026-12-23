@@ -308,16 +308,31 @@ impl<B: A11y> AtspiPlatform<B> {
         let mut budget = MAX_NODES;
         let cache = if self.a11y.use_cache() {
             self.calls.inc();
-            self.a11y
-                .cache_items(&root)
-                .ok()
-                // a cache past the limit is refused (the per-node path has its own budget), and only items on
-                // the app's own bus name are believed: a cached role or interface list from anywhere else could
-                // hide that an element is a password field
-                .filter(|items| items.len() <= MAX_CACHE_ITEMS)
-                .map(|items| items.into_iter().filter(|i| i.el.0 == root.0).collect::<Vec<_>>())
-                .map(TreeCache::new)
-                .filter(|c| c.by_el.contains_key(&root))
+            let trace = std::env::var_os("DESKHAND_CACHE_TRACE").is_some();
+            match self.a11y.cache_items(&root) {
+                Ok(items) => {
+                    let raw_len = items.len();
+                    if raw_len > MAX_CACHE_ITEMS {
+                        if trace { eprintln!("cache-trace[linux]: refused cache len={raw_len} > MAX_CACHE_ITEMS={MAX_CACHE_ITEMS}"); }
+                        None
+                    } else {
+                        let kept: Vec<_> = items.into_iter().filter(|i| i.el.0 == root.0).collect();
+                        let kept_len = kept.len();
+                        let tc = TreeCache::new(kept);
+                        if tc.by_el.contains_key(&root) {
+                            if trace { eprintln!("cache-trace[linux]: ok raw={raw_len} kept={kept_len} inconsistent={}", tc.inconsistent.len()); }
+                            Some(tc)
+                        } else {
+                            if trace { eprintln!("cache-trace[linux]: missing root={root:?} raw={raw_len} kept={kept_len} sample={:?}", tc.by_el.keys().take(3).collect::<Vec<_>>()); }
+                            None
+                        }
+                    }
+                }
+                Err(e) => {
+                    if trace { eprintln!("cache-trace[linux]: cache_items err={e:?} root={root:?}"); }
+                    None
+                }
+            }
         } else {
             None
         };
@@ -405,13 +420,19 @@ impl<B: A11y> AtspiPlatform<B> {
                 return Read::NotShowing { row: is_row(&role_name) };
             }
         }
-        let bounds = match cached {
-            _ if see_through => None,
-            Some(it) if it.bounds.is_some() => it.bounds.filter(Bounds::has_area),
-            Some(it) if !it.interfaces.is_empty() && !it.interfaces.iter().any(|i| i == "Component") => None,
-            _ => {
-                self.calls.inc();
-                self.a11y.bounds(el)
+        // In window-relative mode (GTK4), screen bounds are always (0,0) and discarded; skip calling `bounds(el)`
+        // below the window so we don't pay two `GetExtents` D-Bus calls per element.
+        let bounds = if relative && depth > 1 {
+            None
+        } else {
+            match cached {
+                _ if see_through => None,
+                Some(it) if it.bounds.is_some() => it.bounds.filter(Bounds::has_area),
+                Some(it) if !it.interfaces.is_empty() && !it.interfaces.iter().any(|i| i == "Component") => None,
+                _ => {
+                    self.calls.inc();
+                    self.a11y.bounds(el)
+                }
             }
         };
         // In a window of a toolkit that cannot say where it is on screen (GTK4 answers 0,0 for everything), the
@@ -512,6 +533,7 @@ impl<B: A11y> AtspiPlatform<B> {
                 None => {
                     let before_collapsed = node.collapsed;
                     let mut kept_non_header = 0usize;
+                    let mut hidden_rows = 0usize;
                     let mut forced_positions: Vec<usize> = Vec::new();
                     for (i, c) in kids.iter().enumerate() {
                         if *budget == 0 {
@@ -528,12 +550,18 @@ impl<B: A11y> AtspiPlatform<B> {
                                 }
                                 node.children.push(n);
                             }
-                            Read::ScrolledOut { .. } => node.collapsed += 1,
+                            Read::ScrolledOut { .. } => {
+                                node.collapsed += 1;
+                                hidden_rows += 1;
+                            }
                             // A row of a list, table or tree that is not showing has been scrolled out of view (GTK3 and Qt
                             // switch the state off for it instead of leaving it showing at a position outside the viewport),
                             // so in the compact view it is counted like one at such a position. Elsewhere not showing means
                             // closed or hidden, and is left out silently as before.
-                            Read::NotShowing { row } if clip.is_some() && (row || is_rows_container(&role_name)) => node.collapsed += 1,
+                            Read::NotShowing { row } if clip.is_some() && (row || is_rows_container(&role_name)) => {
+                                node.collapsed += 1;
+                                if row { hidden_rows += 1; }
+                            }
                             Read::NotShowing { .. } => {}
                         }
                     }
@@ -544,7 +572,10 @@ impl<B: A11y> AtspiPlatform<B> {
                             node.collapsed += 1;
                         }
                     }
-                    if is_long_rows && node.collapsed > before_collapsed {
+                    // Attach the visible-rows note on long row containers AND on row-group wrappers (e.g. Electron `<tbody>` panel)
+                    // that skipped scrolled-out rows so the note sits right beside `(+N hidden)`.
+                    let is_long_row_group = clip.is_some() && kids.len() > VISIBLE_ROW_THRESHOLD && hidden_rows > 0;
+                    if (is_long_rows && node.collapsed > before_collapsed) || is_long_row_group {
                         node.note = Some(deskhand_core::VISIBLE_ROWS_NOTE.into());
                     }
                 }
@@ -651,9 +682,10 @@ fn is_row(role_name: &str) -> bool {
     matches!(role_name, "list item" | "table row" | "table cell" | "tree item")
 }
 
-/// Roles that label columns/rows of a list or table (kept even when scrolled out, matching macOS `AXHeader`).
+/// Roles that label columns of a list or table (kept even when scrolled out, matching macOS `AXHeader`).
+/// Row headers are intentionally excluded because toolkits like Qt 6 emit one per row (200+ off-screen headers).
 fn is_header(role_name: &str) -> bool {
-    matches!(role_name, "header" | "column header" | "row header" | "table column header" | "table row header")
+    matches!(role_name, "header" | "column header" | "table column header")
 }
 
 /// Same rule as macOS `visible_children` (R2.11): keep only the visible rows and header(s), by their real
@@ -2649,5 +2681,67 @@ mod tests {
         }
         let p = AtspiPlatform::new(NoCache(app()));
         assert!(p.tree_view("Gedit", false).is_ok());
+    }
+
+    #[test]
+    fn row_headers_are_not_kept_when_scrolled_out() {
+        let mut items = vec![
+            Item { name: "QtTable".into(), role: "application".into(), ifaces: vec!["Accessible".into()], children: vec![1], ..Default::default() },
+            at(Item { ifaces: vec!["Accessible".into(), "Component".into()], ..item("Win", "frame", &[2]) }, 0, 0, 800, 600),
+            at(Item { ifaces: vec!["Accessible".into(), "Component".into()], ..item("Table", "table", &[]) }, 0, 100, 400, 200),
+        ];
+        let mut kids = Vec::new();
+        // 1 column header (kept) + 25 rows + 25 row headers (off-screen, must be pruned)
+        items.push(Item { states: bits(&[STATE_ACTIVE]), ifaces: vec!["Accessible".into(), "Component".into()], ..at(item("Col", "column header", &[]), 0, -40, 200, 20) });
+        kids.push(3);
+        for i in 0..25 {
+            let in_view = i < 5;
+            let st = if in_view { bits(&[STATE_SHOWING, STATE_ACTIVE]) } else { bits(&[STATE_ACTIVE]) };
+            let y = if in_view { 120 + i * 20 } else { 2000 };
+            let rh = items.len();
+            items.push(Item { states: st.clone(), ifaces: vec!["Accessible".into(), "Component".into()], ..at(item(&format!("{i}"), "row header", &[]), 0, y, 40, 20) });
+            kids.push(rh);
+            let r = items.len();
+            items.push(Item { states: st, ifaces: vec!["Accessible".into(), "Component".into()], ..at(item(&format!("Row {i}"), "table row", &[]), 40, y, 360, 20) });
+            kids.push(r);
+        }
+        items[2].children = kids;
+        let p = AtspiPlatform::new(Mock::new(items, vec![0]));
+        let t = p.tree_view("QtTable", false).unwrap();
+        let table = t.find("AXTable", Some("Table")).unwrap();
+        assert!(table.find("AXGroup", Some("Col")).is_some(), "column header kept");
+        assert!(table.find("AXGroup", Some("24")).is_none(), "off-screen row header pruned");
+        assert_eq!(table.children.len(), 11, "1 column header + 5 visible row headers + 5 visible rows");
+        assert_eq!(table.collapsed, 40, "20 hidden rows + 20 hidden row headers");
+    }
+
+    #[test]
+    fn electron_row_group_attaches_visible_rows_note_and_gtk4_skips_screen_bounds() {
+        // Electron <tbody> panel between AXTable and >20 rows gets VISIBLE_ROWS_NOTE when rows are hidden.
+        let mut items = vec![
+            Item { name: "Web".into(), role: "application".into(), children: vec![1], ..Default::default() },
+            item("fixture", "frame", &[2]),
+            item("Table", "table", &[3]),
+            item("", "panel", &[]),
+        ];
+        for i in 0..25 {
+            let idx = items.len();
+            let st = if i < 3 { bits(&[STATE_SHOWING]) } else { bits(&[STATE_ACTIVE]) };
+            items.push(Item { states: st, ..item(&format!("r{i}"), "table row", &[]) });
+            items[3].children.push(idx);
+        }
+        let mut m = Mock::new(items, vec![0]);
+        m.fail_cache = true;
+        let t = AtspiPlatform::new(m).tree_view("Web", false).unwrap();
+        let group = t.find("AXTable", Some("Table")).unwrap().children.first().unwrap();
+        assert_eq!((group.children.len(), group.collapsed), (3, 22));
+        assert_eq!(group.note.as_deref(), Some(deskhand_core::VISIBLE_ROWS_NOTE));
+
+        // In window-relative mode (GTK4), bounds() is not called for elements below the window.
+        let p = gtk4_like(false);
+        let _ = p.tree_view("G4", false).unwrap();
+        let ext = p.a11y.extents_calls.load(std::sync::atomic::Ordering::Relaxed);
+        // Only the window itself + the initial probe in positions_are_window_relative (<= 3), never per-row.
+        assert!(ext <= 5, "expected screen bounds() to be skipped in window-relative mode, got {ext}");
     }
 }

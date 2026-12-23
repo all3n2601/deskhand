@@ -284,10 +284,19 @@ try {
                 } catch {
                     Write-Host "uia-list dump skipped: $_"
                 }
-                $ltreeOut = & $dh tree $listApp --metrics 2>&1 | Out-String
+                $ltStdout = Join-Path $env:TEMP "dh-list-out.txt"
+                $ltStderr = Join-Path $env:TEMP "dh-list-err.txt"
+                Remove-Item $ltStdout, $ltStderr -ErrorAction SilentlyContinue
+                $env:DESKHAND_CACHE_TRACE = "1"
+                $lp = Start-Process -FilePath $dh -ArgumentList @("tree", $listApp, "--metrics") -RedirectStandardOutput $ltStdout -RedirectStandardError $ltStderr -Wait -PassThru -NoNewWindow
+                Remove-Item Env:DESKHAND_CACHE_TRACE -ErrorAction SilentlyContinue
+                $ltreeOut = if (Test-Path $ltStdout) { [string](Get-Content $ltStdout -Raw) } else { "" }
+                $ltreeErr = if (Test-Path $ltStderr) { [string](Get-Content $ltStderr -Raw) } else { "" }
                 Write-Host "=== list fixture compact tree (first 60 lines)"
                 Write-Host (($ltreeOut -split "`n" | Select-Object -First 60) -join "`n")
-                $mMatch = [regex]::Match($ltreeOut, 'metrics: (\{.*\})')
+                Write-Host "=== list fixture stderr"
+                Write-Host $ltreeErr
+                $mMatch = [regex]::Match($ltreeErr, 'metrics: (\{[^\r\n]+\})')
                 $calls = if ($mMatch.Success) { (ConvertFrom-Json $mMatch.Groups[1].Value).platform_calls } else { -1 }
                 Write-Host "=== list fixture (300 rows) platform_calls=$calls"
                 Check "list fixture reads Row 0" ($ltreeOut -match 'Row 0')

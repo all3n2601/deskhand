@@ -11,9 +11,11 @@ pub fn role_name_from_id(id: u32) -> &'static str {
         7 => "check box",
         8 => "check menu item",
         9 => "color chooser",
+        10 => "column header",
         11 => "combo box",
         16 => "dialog",
         19 => "file chooser",
+        20 => "filler",
         22 => "font chooser",
         23 => "frame",
         26 => "icon",
@@ -24,16 +26,21 @@ pub fn role_name_from_id(id: u32) -> &'static str {
         33 => "menu",
         34 => "menu bar",
         35 => "menu item",
+        39 => "panel",
         40 => "password text",
         41 => "popup menu",
         43 => "push button",
         44 => "radio button",
         45 => "radio menu item",
+        47 => "row header",
         48 => "scroll bar",
         49 => "scroll pane",
         51 => "slider",
         52 => "spin button",
         55 => "table",
+        56 => "table cell",
+        57 => "table column header",
+        58 => "table row header",
         59 => "tearoff menu item",
         60 => "terminal",
         61 => "text",
@@ -51,6 +58,8 @@ pub fn role_name_from_id(id: u32) -> &'static str {
         82 => "document frame",
         83 => "heading",
         88 => "link",
+        90 => "table row",
+        91 => "tree item",
         94 => "document text",
         96 => "document email",
         98 => "list box",
@@ -150,6 +159,16 @@ mod tests {
         assert_eq!(role_name_from_id(61), "text");
         assert_eq!(role_name_from_id(79), "entry");
         assert_eq!(role_name_from_id(49), "scroll pane");
+        // Verified against gi.repository.Atspi.Role on Ubuntu 24.04 CI.
+        assert_eq!(role_name_from_id(10), "column header");
+        assert_eq!(role_name_from_id(20), "filler");
+        assert_eq!(role_name_from_id(39), "panel");
+        assert_eq!(role_name_from_id(47), "row header");
+        assert_eq!(role_name_from_id(56), "table cell");
+        assert_eq!(role_name_from_id(57), "table column header");
+        assert_eq!(role_name_from_id(58), "table row header");
+        assert_eq!(role_name_from_id(90), "table row");
+        assert_eq!(role_name_from_id(91), "tree item");
         assert_eq!(ax_role(role_name_from_id(40), false), "AXTextField");
         assert_eq!(ax_role(role_name_from_id(61), true), "AXTextArea");
         assert_eq!(ax_role(role_name_from_id(9999), false), "AXGroup");

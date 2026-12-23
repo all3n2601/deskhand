@@ -21,7 +21,7 @@ mod live {
     };
     use windows::Win32::System::Ole::{SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData};
     use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
-    use windows::Win32::System::Variant::{VariantClear, VARENUM, VARIANT, VT_ARRAY, VT_I4};
+    use windows::Win32::System::Variant::{VariantClear, VARENUM, VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4};
     use windows::Win32::UI::Accessibility::{
         IUIAutomation2, IUIAutomationCacheRequest,
         CUIAutomation, HWINEVENTHOOK, IUIAutomation, IUIAutomationElement, IUIAutomationEventHandler, IUIAutomationEventHandler_Impl,
@@ -29,11 +29,11 @@ mod live {
         IUIAutomationFocusChangedEventHandler, IUIAutomationFocusChangedEventHandler_Impl, IUIAutomationInvokePattern,
         IUIAutomationPropertyChangedEventHandler, IUIAutomationPropertyChangedEventHandler_Impl,
         IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Children,
-        TreeScope_Element, TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
-        UIA_ControlTypePropertyId, UIA_EVENT_ID, UIA_FrameworkIdPropertyId, UIA_IsOffscreenPropertyId,
+        TreeScope_Element, TreeScope_Subtree, UIA_BoundingRectanglePropertyId,
+        UIA_ControlTypePropertyId, UIA_EVENT_ID, UIA_IsOffscreenPropertyId,
         UIA_IsPasswordPropertyId, UIA_IsValuePatternAvailablePropertyId, UIA_NamePropertyId,
         UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_RuntimeIdPropertyId,
-        UIA_ToggleToggleStatePropertyId, UIA_ValueValuePropertyId,
+        UIA_ValueValuePropertyId,
         UIA_Window_WindowClosedEventId, UIA_Window_WindowOpenedEventId, UIA_InvokePatternId,
         UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
         ExpandCollapseState_Expanded, IUIAutomationExpandCollapsePattern, IUIAutomationRangeValuePattern,
@@ -283,24 +283,21 @@ mod live {
             unsafe {
                 req.SetTreeScope(TreeScope_Subtree).map_err(unavailable)?;
                 req.SetTreeFilter(&cond).map_err(unavailable)?;
+                // Only request the properties `read_cached_node` actually reads (no dead AutomationId,
+                // FrameworkId, ToggleToggleState, or pattern COM wrappers).
                 for prop in [
                     UIA_RuntimeIdPropertyId,
                     UIA_ControlTypePropertyId,
                     UIA_NamePropertyId,
-                    UIA_AutomationIdPropertyId,
                     UIA_BoundingRectanglePropertyId,
                     UIA_IsPasswordPropertyId,
                     UIA_IsOffscreenPropertyId,
-                    UIA_FrameworkIdPropertyId,
                     UIA_NativeWindowHandlePropertyId,
-                    UIA_ValueValuePropertyId,
                     UIA_IsValuePatternAvailablePropertyId,
-                    UIA_ToggleToggleStatePropertyId,
+                    UIA_ValueValuePropertyId,
                 ] {
                     req.AddProperty(prop).map_err(unavailable)?;
                 }
-                req.AddPattern(UIA_ValuePatternId).map_err(unavailable)?;
-                req.AddPattern(UIA_TogglePatternId).map_err(unavailable)?;
             }
             Ok(req)
         }
@@ -308,10 +305,12 @@ mod live {
         // NOT verified outside CI: reads only cached properties and `GetCachedChildren` populated
         // by `BuildUpdatedCache`.
         fn read_cached_node(&self, el: &IUIAutomationElement, depth: usize, seen: &mut usize) -> Result<Option<CachedTree>, ErrorCode> {
+            let trace = std::env::var_os("DESKHAND_CACHE_TRACE").is_some();
             // Cap total cached elements so a hostile app cannot make us hold an unbounded tree, while
             // letting long lists (e.g. 5,000 rows where only the last 20 are on screen) reach the
             // visible-rows filter without earlier off-screen rows exhausting `MAX_NODES`.
             if *seen >= crate::model::MAX_CACHE_ITEMS {
+                if trace { eprintln!("cache-trace[windows]: seen={seen} >= MAX_CACHE_ITEMS={}", crate::model::MAX_CACHE_ITEMS); }
                 return Err(ErrorCode::Unavailable);
             }
             *seen += 1;
@@ -331,29 +330,66 @@ mod live {
                 let Some(key) = self.intern_cached(el) else { return Ok(None) };
                 key
             };
-            // SECURITY: never read ValuePattern or CachedValue for a password field.
+            // SECURITY: never read ValueValue for a password field.
             let (can_value, value) = if is_password || is_offscreen == Some(true) {
                 (false, None)
-            } else if let Ok(p) = unsafe { el.GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) } {
-                let val = unsafe { p.CachedValue() }.ok().map(|b| String::from_utf16_lossy(&b));
-                (true, val)
             } else {
-                (false, None)
+                let has_val = unsafe {
+                    match el.GetCachedPropertyValue(UIA_IsValuePatternAvailablePropertyId) {
+                        Ok(mut v) => {
+                            let b = v.Anonymous.Anonymous.vt == VT_BOOL
+                                && v.Anonymous.Anonymous.Anonymous.boolVal.as_bool();
+                            let _ = VariantClear(&mut v);
+                            b
+                        }
+                        Err(_) => false,
+                    }
+                };
+                let val = if has_val {
+                    unsafe {
+                        el.GetCachedPropertyValue(UIA_ValueValuePropertyId).ok().and_then(|mut v| {
+                            let s = if v.Anonymous.Anonymous.vt == VT_BSTR {
+                                Some(String::from_utf16_lossy(v.Anonymous.Anonymous.Anonymous.bstrVal.as_wide()))
+                            } else {
+                                None
+                            };
+                            let _ = VariantClear(&mut v);
+                            s
+                        })
+                    }
+                } else {
+                    None
+                };
+                (has_val, val)
             };
             let mut children = Vec::new();
             let mut child_count = 0usize;
             if is_offscreen != Some(true) {
-                let kids = unsafe { el.GetCachedChildren() }.map_err(unavailable)?;
-                let n = unsafe { kids.Length() }.map_err(unavailable)?.max(0) as usize;
-                child_count = n;
-                if depth < MAX_DEPTH {
-                    for i in 0..n as i32 {
-                        let child = unsafe { kids.GetElement(i) }.map_err(unavailable)?;
-                        if let Some(node) = self.read_cached_node(&child, depth + 1, seen)? {
-                            children.push(node);
+                match unsafe { el.GetCachedChildren() } {
+                    Ok(kids) => {
+                        let n = unsafe { kids.Length() }.map_err(|e| {
+                            if trace { eprintln!("cache-trace[windows]: kids.Length failed depth={depth} ct={control_type}: {e}"); }
+                            unavailable(e)
+                        })?.max(0) as usize;
+                        child_count = n;
+                        if depth < MAX_DEPTH {
+                            for i in 0..n as i32 {
+                                let child = unsafe { kids.GetElement(i) }.map_err(|e| {
+                                    if trace { eprintln!("cache-trace[windows]: kids.GetElement({i}) failed depth={depth} ct={control_type}: {e}"); }
+                                    unavailable(e)
+                                })?;
+                                if let Some(node) = self.read_cached_node(&child, depth + 1, seen)? {
+                                    children.push(node);
+                                }
+                            }
+                            child_count = children.len();
                         }
                     }
-                    child_count = children.len();
+                    Err(e) => {
+                        // Leaf nodes (or elements with no cached children) may return Err/null from GetCachedChildren.
+                        if trace { eprintln!("cache-trace[windows]: GetCachedChildren failed depth={depth} ct={control_type} seen={seen}: {e}"); }
+                        return Err(unavailable(e));
+                    }
                 }
             }
             Ok(Some(CachedTree {
@@ -426,8 +462,14 @@ mod live {
             if super::cache_disabled() {
                 return Err(ErrorCode::Unsupported);
             }
+            let trace = std::env::var_os("DESKHAND_CACHE_TRACE").is_some();
+            let t0 = std::time::Instant::now();
             self.trim_cache();
-            let windows = self.find_windows_cached(app)?;
+            let windows = self.find_windows_cached(app).map_err(|e| {
+                if trace { eprintln!("cache-trace[windows]: find_windows_cached failed: {e:?}"); }
+                e
+            })?;
+            let t_find = t0.elapsed();
             if windows.is_empty() {
                 return Ok(Vec::new());
             }
@@ -435,8 +477,16 @@ mod live {
             let mut out = Vec::with_capacity(windows.len());
             let mut seen = 0usize;
             for w in windows {
-                let cached = unsafe { w.BuildUpdatedCache(&req) }.map_err(unavailable)?;
-                if let Some(tree) = self.read_cached_node(&cached, 1, &mut seen)? {
+                let tb = std::time::Instant::now();
+                let cached = unsafe { w.BuildUpdatedCache(&req) }.map_err(|e| {
+                    if trace { eprintln!("cache-trace[windows]: BuildUpdatedCache failed after {:?}: {e}", tb.elapsed()); }
+                    unavailable(e)
+                })?;
+                let t_build = tb.elapsed();
+                let tr = std::time::Instant::now();
+                let node = self.read_cached_node(&cached, 1, &mut seen)?;
+                if trace { eprintln!("cache-trace[windows]: find={t_find:?} build={t_build:?} read={:?} seen={seen}", tr.elapsed()); }
+                if let Some(tree) = node {
                     out.push(tree);
                 }
             }

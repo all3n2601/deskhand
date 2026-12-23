@@ -64,6 +64,9 @@ PY
 fi
 sleep 2  # let the window map and lay out before the first read
 
+echo "=== cache trace probe [$TOOLKIT]"
+DESKHAND_CACHE_TRACE=1 $DH tree "$FIXTURE_APP" --metrics >/dev/null || true
+
 python3 -u ci/linux/toolkit_check.py "$TOOLKIT"
 rc=$?
 
@@ -74,7 +77,7 @@ sleep 1
 
 echo "=== cache timing benchmark [$TOOLKIT] (R5.3, R2.11)"
 mkdir -p artifacts
-python3 -u bench/cache_bench.py \
+DESKHAND_CACHE_TRACE=1 python3 -u bench/cache_bench.py \
   --label "$TOOLKIT" \
   --dh "$DH" \
   --app-regex "^($APPS_RE)\$" \
@@ -83,6 +86,8 @@ python3 -u bench/cache_bench.py \
   --passes "${CACHE_BENCH_PASSES:-5}" \
   --table-rows 0 \
   --settle-s 2 \
+  --settle-large-s 5 \
+  --wait-for-text "Row 0" \
   --report-only \
   --out "artifacts/cache-bench-$TOOLKIT.json" \
   --md "artifacts/cache-bench-$TOOLKIT.md"

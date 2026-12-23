@@ -243,9 +243,17 @@ def run_size(args, rows):
     uncached_srv = None
     try:
         app_name = wait_for_app(args.dh, args.app_regex, proc, timeout_s=args.startup_timeout)
-        time.sleep(args.settle_s)
+        settle = args.settle_large_s if (args.settle_large_s is not None and rows >= 5000) else args.settle_s
+        time.sleep(settle)
         cached_srv = McpServer("cached", args.dh, app_name)
         uncached_srv = McpServer("uncached", args.dh, app_name, {"DESKHAND_NO_CACHE": "1"})
+        if args.wait_for_text:
+            deadline = time.time() + args.wait_timeout
+            while time.time() < deadline:
+                text, err = cached_srv.call("read_tree", {"app": app_name}, timeout=args.read_timeout)
+                if not err and args.wait_for_text in text:
+                    break
+                time.sleep(0.5)
         servers = [cached_srv, uncached_srv]
         samples = {"cached": [], "uncached": []}
         last_body = {}
@@ -425,6 +433,9 @@ def main():
     ap.add_argument("--startup-timeout", type=float, default=45.0)
     ap.add_argument("--read-timeout", type=float, default=180.0)
     ap.add_argument("--settle-s", type=float, default=2.0)
+    ap.add_argument("--settle-large-s", type=float, default=None, help="Override settle time when rows >= 5000")
+    ap.add_argument("--wait-for-text", default=None, help="Poll read_tree until this text appears before timing passes")
+    ap.add_argument("--wait-timeout", type=float, default=20.0)
     ap.add_argument("--out", required=True)
     ap.add_argument("--md", required=True)
     ap.add_argument("--allow-mismatch", action="store_true")
