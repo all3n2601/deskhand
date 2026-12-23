@@ -51,6 +51,10 @@ fn a_real_window_is_listed_moved_resized_minimized_and_closed_through_the_window
     };
     let w = &list[0];
     println!("listed: {w:?}");
+    // R7.6: the listed id is the id the same window has in read_tree (matched by title), which a window lease relies on
+    let at = p.tree(APP).ok().and_then(|t| t.find_by_id(&w.id).map(|n| n.title.clone()));
+    println!("RESULT: window id {:?}; read_tree has at that id: {at:?}", w.id);
+    assert_eq!(at.as_deref(), Some(w.title.as_str()), "the listed window id {:?} is not the window's id in read_tree", w.id);
     assert_eq!(w.title, "fixture", "the title is the window's _NET_WM_NAME");
     assert!(w.bounds.is_some_and(|b| b.w > 0 && b.h > 0), "a mapped window has a place: {w:?}");
     assert!(!w.minimized && !w.fullscreen && w.on_screen);
@@ -70,7 +74,7 @@ fn a_real_window_is_listed_moved_resized_minimized_and_closed_through_the_window
     assert!(windows(&p).unwrap()[0].minimized, "the window manager iconified it");
     // restore, full screen and raise: what the window manager does is printed; a success is only claimed when it shows
     for op in [WindowOp::Restore, WindowOp::Fullscreen, WindowOp::ExitFullscreen, WindowOp::Raise] {
-        match manage(&p, "0", op) {
+        match manage(&p, &now.id, op) {
             Ok(o) => println!("RESULT: {}: {} (verified: {})", op.name(), o.summary, o.verified),
             Err(e) => println!("RESULT: {}: {e}", op.name()),
         }

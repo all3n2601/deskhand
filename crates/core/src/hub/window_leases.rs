@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 
 /// The owner a person's take-back is recorded under. A session id is `<hex>-<n>`, so it can never equal this.
 pub const PERSON: &str = "person";
+/// How a refusal names the person as the holder, in its detail. A client may look for it to tell "the person took this back"
+/// (do not retry, do not work around it) from another agent holding it (wait, or take something else).
+pub const TAKEN_BACK: &str = "the person (taken back)";
 /// How long a take-back holds when the person gives no time, and the longest it may hold.
 pub const DEFAULT_HOLD_MS: u64 = 300_000;
 pub const MAX_HOLD_MS: u64 = 3_600_000;
@@ -59,6 +62,10 @@ pub(super) struct WindowLeases {
     by_app: HashMap<String, Vec<WindowLease>>,
     /// The wording of the last refusal for the audit log (no window titles in it).
     audited: Option<String>,
+    /// The detail of the last refusal whose holder is the person (a take-back), exactly as it was set. The daemon marks a refusal as the
+    /// person's (`error.data.holder`) only when the detail it sends is this one: never by reading the words, which also carry a
+    /// session's self-chosen name and window titles.
+    person_detail: Option<String>,
 }
 
 impl WindowLeases {
@@ -169,7 +176,7 @@ pub(super) fn reconcile(leases: &mut Vec<WindowLease>, fresh: &[WindowInfo]) -> 
 }
 
 fn holder_text(owner: &str, name: Option<&str>) -> String {
-    if owner == PERSON { "the person (taken back)".to_string() } else { match name { Some(n) => format!("session {owner} ({n})"), None => format!("session {owner}") } }
+    if owner == PERSON { TAKEN_BACK.to_string() } else { match name { Some(n) => format!("session {owner} ({n})"), None => format!("session {owner}") } }
 }
 
 fn window_plain(id: &str) -> String { format!("window [{}]", crate::token(id)) }
@@ -266,7 +273,8 @@ impl<P: Platform> Hub<P> {
                     (None, Some(o)) => format!("{} holds the lease on {} (this action is the app's, not one window's)", h.holder_of(o), crate::shown(app)),
                     (None, None) => "this action is the app's, not one window's: it needs the app's lease".to_string(),
                 };
-                self.refuse(say(self, true), say(self, false));
+                let by = foreign.as_ref().map(|f| f.0.clone()).or(app_owner.clone());
+                self.refuse(say(self, true), say(self, false), by.as_deref());
                 Err(ErrorCode::NoLease)
             }
             Target::Windows(ids) => {
@@ -283,7 +291,8 @@ impl<P: Platform> Hub<P> {
                             _ => format!("this session holds no lease on {at}: take one (a lease with `window`), or the app's"),
                         }
                     };
-                    self.refuse(say(self, true), say(self, false));
+                    let by = foreign.clone().or(app_owner.clone().filter(|o| o != sid));
+                    self.refuse(say(self, true), say(self, false), by.as_deref());
                     return Err(ErrorCode::NoLease);
                 }
                 Ok(())
@@ -293,9 +302,24 @@ impl<P: Platform> Hub<P> {
 
     /// A refusal's reason: what the caller is told (a window's title is the app's own text, quoted), and what the audit log keeps (the
     /// window's id only; titles are never written to the log).
-    fn refuse(&mut self, shown: String, audited: String) {
+    /// `by` is the holder of what the action needed, when there is one.
+    fn refuse(&mut self, shown: String, audited: String, by: Option<&str>) {
+        self.window_leases.person_detail = (by == Some(PERSON)).then(|| shown.clone());
         self.engine.set_detail(shown);
         self.window_leases.audited = Some(audited);
+    }
+
+    /// A lease request refused because `owner` holds what it asked for: the detail, and whether that owner is the person.
+    pub(super) fn refuse_held_by(&mut self, detail: String, owner: &str) {
+        self.window_leases.person_detail = (owner == PERSON).then(|| detail.clone());
+        self.engine.set_detail(detail);
+    }
+
+    /// Whether the refusal whose detail is `detail` (the one just taken with `take_detail`) was the person's take-back. Once: it is
+    /// cleared by the asking. A detail that is not exactly the one recorded (a later refusal, or none) is not the person's.
+    pub fn take_person_refusal(&mut self, detail: Option<&str>) -> bool {
+        let p = self.window_leases.person_detail.take();
+        p.is_some() && p.as_deref() == detail
     }
 
     /// The audit wording of the last refusal `authorize` made, once.
@@ -308,7 +332,7 @@ impl<P: Platform> Hub<P> {
             Some(o) => format!("{} holds the lease on {}{}", self.holder_of(o), crate::shown(app), why.map(|w| format!(" ({w})")).unwrap_or_default()),
             None => match why { Some(w) => w.to_string(), None => return ErrorCode::NoLease },
         };
-        self.refuse(d.clone(), d);
+        self.refuse(d.clone(), d, app_owner);
         ErrorCode::NoLease
     }
 
@@ -342,8 +366,8 @@ impl<P: Platform> Hub<P> {
         if !self.window_leases.any(app) { return Ok(()); }
         if let Ok(fresh) = self.windows_now(Some(sid), full) { self.reconcile_app(app, &fresh); }
         if let Some(l) = self.foreign_window_holder(sid, app) {
-            let d = format!("{} is held by {}: the app cannot be leased while a window of it is", window_text(&l.window.id, &l.window.title), self.holder_of(&l.owner));
-            self.engine.set_detail(d);
+            let (d, owner) = (format!("{} is held by {}: the app cannot be leased while a window of it is", window_text(&l.window.id, &l.window.title), self.holder_of(&l.owner)), l.owner.clone());
+            self.refuse_held_by(d, &owner);
             return Err(ErrorCode::Locked);
         }
         Ok(())
@@ -373,12 +397,18 @@ impl<P: Platform> Hub<P> {
         let served = self.engine.served_window(full, window);
         let at = crate::resolve_window(window, served.as_ref(), &fresh).map_err(|(code, why)| { self.engine.set_detail(why); code })?;
         let w = fresh[at.index].clone();
+        // a window the platform could not place in the app's tree (an X11 window no top-level accessible carries the title of) has an id
+        // no element id lies under: a lease on it would cover nothing an agent can act on and still keep every other session off the app
+        if !is_position(&w.id) {
+            self.engine.set_detail(format!("{} has no place in the app's accessibility tree (no top-level element carries its title), so a lease on it would cover no element: lease the app instead", window_plain(&w.id)));
+            return Err(ErrorCode::Unsupported);
+        }
         let leased = LeasedWindow { id: w.id.clone(), title: w.title.clone() };
         let now = self.clock.now_ms();
         if let Some(l) = self.leases.get_mut(app) {
             if l.owner != sid {
-                let d = format!("{} cannot be leased: the app is held by {}", window_text(&w.id, &w.title), holder_text(&l.owner, self.sessions.get(&l.owner).map(|s| audit_name(&s.name)).as_deref()));
-                self.engine.set_detail(d);
+                let (d, owner) = (format!("{} cannot be leased: the app is held by {}", window_text(&w.id, &w.title), holder_text(&l.owner, self.sessions.get(&l.owner).map(|s| audit_name(&s.name)).as_deref())), l.owner.clone());
+                self.refuse_held_by(d, &owner);
                 return Err(ErrorCode::Locked);
             }
             // the app lease already covers the window: this renews that
@@ -387,8 +417,8 @@ impl<P: Platform> Hub<P> {
             return Ok(Granted { ttl_ms: ttl, window: Some(leased) });
         }
         if let Some(l) = self.window_leases.of(app).iter().find(|l| l.owner != sid && l.window.id == w.id) {
-            let d = format!("{} is held by {}", window_text(&w.id, &w.title), self.holder_of(&l.owner));
-            self.engine.set_detail(d);
+            let (d, owner) = (format!("{} is held by {}", window_text(&w.id, &w.title), self.holder_of(&l.owner)), l.owner.clone());
+            self.refuse_held_by(d, &owner);
             return Err(ErrorCode::Locked);
         }
         let held = self.window_leases.of_mut(app);
@@ -439,10 +469,9 @@ impl<P: Platform> Hub<P> {
         let apps: Vec<String> = match app { Some(a) => vec![lease_key(a).to_string()], None => { let mut v: Vec<String> = self.leases.keys().cloned().chain(self.window_leases.apps()).collect(); v.sort(); v.dedup(); v } };
         let mut out = vec![];
         for a in apps {
+            // bookkeeping only: no platform call here, which would hold the hub (and every other session) on a hung app. The window ids
+            // are as the last check that read the windows resolved them; a caller that has just listed the windows matches by title
             self.drop_if_expired(&a);
-            if self.window_leases.any(&a) {
-                if let Ok(fresh) = self.engine.platform.capability(&Capability::Windows { app: a.clone() }).map_err(|_| ()).and_then(|r| match r { CapResult::Windows { windows } => Ok(windows), _ => Err(()) }) { self.reconcile_app(&a, &fresh); }
-            }
             let now = self.clock.now_ms();
             if let Some(l) = self.leases.get(&a) {
                 out.push(LeaseView { app: a.clone(), scope: "app".into(), window: None, holder: l.owner.clone(), name: self.name_of(&l.owner).unwrap_or_default(), expires_in_ms: l.expires_ms.saturating_sub(now) });

@@ -455,3 +455,33 @@ fn another_sessions_lease_and_a_sessions_own_policy_hold_for_windows_too() {
     assert_eq!(h.plan(&denied, "App", &mv("0", 1, 1)).unwrap().code.as_deref(), Some("policy_blocked"));
     assert!(log.records().iter().all(|r| !(r.event == "act" && r.result == "ok")), "nothing was changed");
 }
+
+// ---------------------------------------------------------------- R7.6: the fake's listing and its tree agree
+
+/// A window lease names a window by its listed id and judges an element by whether its id is under that one, so the fake must
+/// list each window under the id the same window has in its tree: from `with_windows`, from `with_tree`, and after a close.
+#[test]
+fn the_fake_lists_each_window_under_its_id_in_the_tree() {
+    fn agree(e: &mut Engine<FakePlatform>) -> Vec<(String, String)> {
+        let ws = list(e, "App").unwrap();
+        let t = e.tree("App").unwrap();
+        for w in &ws {
+            let n = t.find_by_id(&w.id).unwrap_or_else(|| panic!("listed {w:?} is not in the tree:\n{}", t.render()));
+            assert_eq!((n.role.as_str(), n.title.as_str()), ("AXWindow", w.title.as_str()), "{}", t.render());
+        }
+        ws.into_iter().map(|w| (w.id, w.title)).collect()
+    }
+    let pairs = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+    let mut e = engine();
+    assert_eq!(agree(&mut e), pairs(&[("0", "Notes"), ("1", "Report"), ("2", "Delete everything?")]));
+    e.act("App", &op("0", WindowOp::Close)).unwrap();
+    assert_eq!(agree(&mut e), pairs(&[("0", "Report"), ("1", "Delete everything?")]), "positions moved up in both");
+    // a tree whose windows come after a menu bar: the listing says what the tree says, not a count from zero
+    let tree = Node::new("", "AXApplication").with_title("App").with_children(vec![
+        Node::new("0", "AXMenuBar"),
+        Node::new("1", "AXWindow").with_title("Doc").with_children(vec![Node::new("1.0", "AXTextArea").with_value("")]),
+    ]);
+    let mut e = Engine::new(FakePlatform::with_tree("App", tree), Policy::deny(vec![]));
+    assert_eq!(agree(&mut e), pairs(&[("1", "Doc")]));
+    assert!(e.act("App", &mv("1", 5, 5)).unwrap().verified, "the listed id is the one a window operation takes");
+}

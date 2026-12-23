@@ -23,6 +23,18 @@ pub trait Backend: Api {
     /// The tools this server advertises.
     fn tool_list(&self) -> Value { tools::with_data_note(tools::list()) }
 
+    /// R7.6: take (`take`) or let go of the lease on one window of `app`, by the id `list_windows` gave. Answers the window as the
+    /// daemon resolved it (a take only). `None`: this backend has no sessions, so nothing to lease (in-process).
+    fn window_lease(&mut self, _app: &str, _window: &str, _take: bool) -> Option<Result<Option<deskhand_core::LeasedWindow>, ErrorCode>> { None }
+
+    /// R7.6: the leases on `app` and this session's own id, for `list_windows` to say who holds what. `None`: nothing to say
+    /// (in-process, or a daemon too old to list leases).
+    fn lease_views(&mut self, _app: &str) -> Option<(Option<String>, Vec<deskhand_core::LeaseView>)> { None }
+
+    /// R7.6: the last failed call was refused because the person took the app or a window of it back, as the daemon says in a field of
+    /// its own (never from the words of the detail). Read right after the failed call. In-process there is no person's hold.
+    fn refused_by_person(&mut self) -> bool { false }
+
     /// Run a tool. `None` means no such tool.
     fn tool_call(&mut self, name: &str, arguments: &Value) -> Option<ToolResult> where Self: Sized {
         tools::call(self, name, arguments)
@@ -88,6 +100,14 @@ impl<P: Platform> Backend for Local<P> {
 
 impl Backend for Client {
     fn refs(&mut self) -> &mut RefTable { self.refs_mut() }
+    fn window_lease(&mut self, app: &str, window: &str, take: bool) -> Option<Result<Option<deskhand_core::LeasedWindow>, ErrorCode>> {
+        Some(if take { self.lease_window(app, window, None).map(|g| g.window) } else { self.release_window(app, window).map(|()| None) })
+    }
+    fn refused_by_person(&mut self) -> bool { Client::refused_by_person(self) }
+    fn lease_views(&mut self, app: &str) -> Option<(Option<String>, Vec<deskhand_core::LeaseView>)> {
+        let own = self.session_id().map(String::from);
+        self.leases(Some(app)).ok().map(|v| (own, v))
+    }
     fn watch(&mut self, app: &str, kinds: Option<Vec<EventKind>>, max: usize, window: Duration)
         -> Result<Vec<Event>, ErrorCode> {
         let sub = self.subscribe(app, kinds.as_deref())?;

@@ -4,10 +4,13 @@
 //! the in-memory mock in tests and the conformance suite, and over the real X server in `bus.rs`.
 //!
 //! The windows come from the window manager, not the accessibility tree: the X windows (`_NET_CLIENT_LIST`) whose
-//! `_NET_WM_PID` is the process behind the app's accessibility connection. Their ids are positions in that list, ordered by
-//! X window id, so they do not match the ids `read_tree` gives the app's windows; the engine tells windows apart by title
-//! before it acts. An app whose windows belong to another process than its accessibility connection (some sandboxed or
-//! launcher-started apps) lists none.
+//! `_NET_WM_PID` is the process behind the app's accessibility connection, ordered by X window id. An X window has no link to
+//! its accessible frame that AT-SPI gives, so each is matched to the app's top-level accessible by title (R7.6): a title that
+//! one X window and one top-level accessible carry gives the window that accessible's id, the id it has in `read_tree`, so a
+//! window lease judges an element by the window it is really in. A window that cannot be matched so (no accessible with its
+//! title, or two windows or two accessibles with it) is listed as `xN` (N its place in the window manager's list): an id no
+//! element id lies under, so a window lease on it covers no element, and a window operation still reaches it. An app whose
+//! windows belong to another process than its accessibility connection (some sandboxed or launcher-started apps) lists none.
 //!
 //! Every operation is the EWMH request an application sends the window manager, which decides (see `x11.rs`):
 //! `_NET_MOVERESIZE_WINDOW` (move, resize), `WM_CHANGE_STATE` (minimize), a map of the window (restore),
@@ -23,19 +26,38 @@
 //! neither list nor move other clients' windows, so there is nothing to attempt.
 use crate::input::Session;
 use crate::model::{A11y, AtspiPlatform, XWindow};
-use deskhand_core::{apply_window, child_id, parse_path, ErrorCode, Outcome, WindowInfo, WindowOp, WindowSystem};
+use deskhand_core::{apply_window, child_id, ErrorCode, Outcome, WindowInfo, WindowOp, WindowSystem};
 use std::time::Duration;
 
 struct XWin<'a, B: A11y + 'static> { p: &'a AtspiPlatform<B>, app: &'a str, pid: u32 }
 
 impl<B: A11y + 'static> XWin<'_, B> {
     fn x_windows(&self) -> Result<Vec<XWindow>, ErrorCode> { self.p.a11y.x_windows(self.pid) }
+
+    /// The window manager's windows of the app, each with the id it is listed under (see the module note).
+    fn listed(&self) -> Result<Vec<(String, XWindow)>, ErrorCode> {
+        let xs = self.x_windows()?;
+        // the names of the app's top-level accessibles, by position: what `read_tree` numbers `0`, `1`, ...
+        let tops: Vec<Option<String>> = match self.p.app_root(self.app) {
+            Ok(root) => self.p.a11y.children(&root).unwrap_or_default().iter().map(|c| self.p.a11y.name(c)).collect(),
+            Err(_) => vec![],
+        };
+        Ok(xs.iter().enumerate().map(|(i, x)| (tree_id(&x.title, &xs, &tops).unwrap_or_else(|| format!("x{i}")), x.clone())).collect())
+    }
+}
+
+/// The `read_tree` id of the one top-level accessible that carries `title`, when exactly one X window and exactly one accessible
+/// carry it (an empty title never matches).
+fn tree_id(title: &str, xs: &[XWindow], tops: &[Option<String>]) -> Option<String> {
+    if title.is_empty() || xs.iter().filter(|x| x.title == title).count() != 1 { return None; }
+    let mut at = tops.iter().enumerate().filter(|(_, n)| n.as_deref() == Some(title)).map(|(i, _)| i);
+    match (at.next(), at.next()) { (Some(i), None) => Some(child_id("", i)), _ => None }
 }
 
 impl<B: A11y + 'static> WindowSystem for XWin<'_, B> {
     fn windows(&self) -> Result<Vec<WindowInfo>, ErrorCode> {
-        Ok(self.x_windows()?.into_iter().enumerate().map(|(i, x)| {
-            let mut w = WindowInfo::new(child_id("", i), x.title);
+        Ok(self.listed()?.into_iter().map(|(id, x)| {
+            let mut w = WindowInfo::new(id, x.title);
             w.bounds = x.bounds;
             w.minimized = x.minimized;
             w.fullscreen = x.fullscreen;
@@ -47,9 +69,8 @@ impl<B: A11y + 'static> WindowSystem for XWin<'_, B> {
     }
 
     fn write(&self, id: &str, op: &WindowOp) -> Result<(), ErrorCode> {
-        // a window directly below the app, nothing deeper: a window write can never be a write to anything else
-        let path = parse_path(id).filter(|p| p.len() == 1).ok_or(ErrorCode::InvalidInput)?;
-        let window = self.x_windows()?.get(path[0]).ok_or(ErrorCode::NotFound)?.id;
+        // only a window the app's list names: a window write can never be a write to anything else
+        let window = self.listed()?.into_iter().find(|(listed, _)| listed == id).ok_or(ErrorCode::NotFound)?.1.id;
         // checked here, after the wait for the person and the window checks and right before the write, and not trusted from
         // before the wait: the front can change while deskhand waits
         if matches!(op, WindowOp::Raise) && self.p.front_app().as_deref() != Some(self.app) { return Err(ErrorCode::ForegroundRequired); }
@@ -110,7 +131,8 @@ mod tests {
 
     /// Gedit (pid 7, two windows) and Calc (pid 8, one), Gedit in front, the person away, on the given session.
     fn desk(session: Session) -> AtspiPlatform<Mock> {
-        let items = vec![app("Gedit", 7, 1), frame("Draft", GEDIT), app("Calc", 8, 3), frame("Sum", CALC)];
+        let mut items = vec![app("Gedit", 7, 1), frame("Draft", GEDIT), app("Calc", 8, 3), frame("Sum", CALC), frame("Notes", GEDIT2)];
+        items[0].children.push(4);
         let mut m = Mock::new(items, vec![0, 2]);
         m.session = session;
         m.x.name_window(GEDIT, "Gedit");
@@ -200,6 +222,37 @@ mod tests {
         *p.a11y.idle.lock().unwrap() = Some(0.0);
         assert_eq!(op(&p, "Gedit", "0", WindowOp::Minimize).unwrap_err(), ErrorCode::UserActive);
         assert_eq!(writes(&p), 0);
+    }
+
+    /// R7.6: a listed id is the id the same window has in `read_tree`, whatever order the window manager and the accessibility tree
+    /// keep, so a window lease covers the elements really in that window; a window with no accessible of its own title is `xN`,
+    /// under which no element lies, and can still be changed.
+    #[test]
+    fn a_listed_window_has_the_id_its_frame_has_in_the_tree_and_one_with_no_frame_cannot_cover_an_element() {
+        // the accessibility tree keeps Notes first, the window manager Draft first; Scratch has no accessible frame at all
+        let mut items = vec![app("Gedit", 7, 1), frame("Notes", GEDIT2), frame("Draft", GEDIT)];
+        items[0].children.push(2);
+        let mut m = Mock::new(items, vec![0]);
+        m.session = Session::X11;
+        m.x.name_window(GEDIT, "Gedit");
+        m.x.set_active(GEDIT);
+        m.x.add_window(GEDIT, 7, "Draft", Bounds::new(10, 20, 800, 600));
+        m.x.add_window(GEDIT2, 7, "Notes", Bounds::new(100, 120, 640, 480));
+        m.x.add_window(0x12, 7, "Scratch", Bounds::new(200, 220, 300, 200));
+        let p = AtspiPlatform::new(m);
+        let w = listed(&p, "Gedit");
+        assert_eq!(w.iter().map(|w| (w.id.as_str(), w.title.as_str())).collect::<Vec<_>>(), [("1", "Draft"), ("0", "Notes"), ("x2", "Scratch")]);
+        let tree = p.tree("Gedit").unwrap();
+        for w in &w[..2] { assert_eq!(tree.find_by_id(&w.id).map(|n| n.title.as_str()), Some(w.title.as_str()), "{}", tree.render()); }
+        assert!(!deskhand_core::element_in_window("1", "x2") && !deskhand_core::element_in_window("0.0", "x2"));
+        // each id reaches its own window and no other
+        assert!(op(&p, "Gedit", "1", WindowOp::Move { x: 5, y: 6 }).unwrap().verified);
+        assert!(op(&p, "Gedit", "x2", WindowOp::Move { x: 7, y: 8 }).unwrap().verified);
+        assert_eq!(*p.a11y.x.window_writes.lock().unwrap().iter().map(|(w, _)| w).collect::<Vec<_>>(), [&GEDIT, &0x12]);
+        // two windows with one title cannot be told apart by it: neither takes a frame's id
+        p.a11y.x.add_window(0x13, 7, "Draft", Bounds::new(0, 0, 100, 100));
+        let w = listed(&p, "Gedit");
+        assert!(w.iter().filter(|w| w.title == "Draft").all(|w| w.id.starts_with('x')), "{w:?}");
     }
 
     #[test]

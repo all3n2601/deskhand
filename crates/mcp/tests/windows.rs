@@ -183,7 +183,8 @@ fn the_tools_say_what_they_do_in_few_words_and_warn_about_closing() {
     assert!(d.contains("unsaved work") && d.contains("does not check") && d.contains("does not activate"), "{d}");
     for t in [&lw, &mw] { assert!(t["description"].as_str().unwrap().len() < 480, "{}: every byte is paid by every session", t["name"]); }
     let ops: Vec<&str> = mw["inputSchema"]["properties"]["op"]["enum"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-    assert_eq!(ops, ["raise", "move", "resize", "minimize", "restore", "close", "fullscreen", "exit_fullscreen"]);
+    assert_eq!(ops, ["raise", "move", "resize", "minimize", "restore", "close", "fullscreen", "exit_fullscreen", "lease", "release"]);
+    assert!(d.contains("lease/release: hold it for this session alone") && d.contains("daemon only"), "R7.6: {d}");
     assert_eq!(mw["inputSchema"]["required"], json!(["app", "id", "op"]));
 }
 

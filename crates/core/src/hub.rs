@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod window_leases; // R7.6: leases on one window of an app, and the person taking one back
-pub use window_leases::{element_in_window, target_of, Granted, LeaseView, LeasedWindow, Target, DEFAULT_HOLD_MS, MAX_HOLD_MS, PERSON};
+pub use window_leases::{element_in_window, target_of, Granted, LeaseView, LeasedWindow, Target, DEFAULT_HOLD_MS, MAX_HOLD_MS, PERSON, TAKEN_BACK};
 
 pub const DEFAULT_LEASE_MS: u64 = 30_000;
 pub const MIN_LEASE_MS: u64 = 1_000;
@@ -537,8 +537,8 @@ impl<P: Platform> Hub<P> {
         self.drop_if_expired(app);
         if let Some(l) = self.leases.get(lease_key(app)) {
             if l.owner != sid {
-                let d = format!("{} holds the lease on {}", self.holder_of(&l.owner), crate::shown(app));
-                self.engine.set_detail(d);
+                let (d, owner) = (format!("{} holds the lease on {}", self.holder_of(&l.owner), crate::shown(app)), l.owner.clone());
+                self.refuse_held_by(d, &owner); // R7.6: marks a take-back of the person's
                 return Err(ErrorCode::Locked);
             }
         }

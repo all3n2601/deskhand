@@ -16,6 +16,8 @@ pub struct Linux;
 /// The X windows of the two apps.
 const X_FIXTURE: u32 = 0x10;
 const X_OTHER: u32 = 0x20;
+/// The fixture's dialog, once `open_dialog` opened it.
+const X_DIALOG: u32 = 0x08;
 
 /// The same fixture in an X11 session.
 pub struct LinuxX11;
@@ -163,6 +165,10 @@ fn subject(opts: Opts, session: Session) -> Box<dyn Subject> {
             items.push(item("Confirm", "dialog", &[ok]));
             let dialog = items.len() - 1;
             items[0].children.push(dialog);
+            drop(items);
+            // a dialog is an X window of its own, here one the window manager lists before the main window (a lower X id), so a
+            // window id taken from the window manager's order would not be the id `read_tree` gives it (R7.6)
+            p.a11y.0.x.add_window(X_DIALOG, 1, "Confirm", Bounds::new(200, 150, 300, 120));
         },
         // another window is now the active one
         |p| p.a11y.0.x.set_active(X_OTHER),

@@ -235,3 +235,33 @@ Written when adding the offline mdBook build (`book.toml`, `docs/SUMMARY.md`, `c
   - Diagrams in `trust.html` (`assets/gates.svg`) and `vs-munim.html` (`assets/compare.svg`) render properly.
   - Rewritten repo links (e.g. `bench/results.json` in `benchmark.html`, `recipes` in `recipes.html`, `NOTICE` in `vs-munim.html`) point to `https://github.com/all3n2601/deskhand/...` instead of escaping the site root.
 - **GitHub Pages deploy (never run):** `.github/workflows/docs-deploy.yml` has **never** been dispatched and GitHub Pages is **not** enabled on the repository. Only when you want to publish the site, follow the steps in `docs/site.md` ("How the owner can enable GitHub Pages later"): enable Pages with Source = GitHub Actions, dispatch `docs-deploy` on `main` with `confirm` set to `deploy`, and verify the printed URL loads with zero console errors or external resource requests.
+
+## Window leases over MCP (R7.6, macOS, two TextEdit windows, two MCP sessions): NOT RUN YET, checklist for the person who runs it
+Built and tested on the fake platform only (`crates/mcp/tests/window_leases.rs`, `crates/core/src/window_lease_tests.rs`, the conformance scenario `window_ids_match_the_tree`); nothing has run against a real app with two live agents. The worker that built it was told never to drive a real app.
+
+**Set up (by hand, before anything runs):** open TextEdit yourself and make two new documents with nothing typed (`Untitled` and `Untitled 2`), side by side, then put another app in front. Then, in a terminal:
+```sh
+D=$(mktemp -d); S="$D/s.sock"
+deskhand daemon --socket "$S" --audit "$D/audit.jsonl" --allow TextEdit &   # Accessibility must be granted to this terminal
+mkfifo "$D/a.in" "$D/b.in"
+deskhand mcp --socket "$S" < "$D/a.in" > "$D/a.out" &     # agent A
+deskhand mcp --socket "$S" < "$D/b.in" > "$D/b.out" &     # agent B
+exec 3>"$D/a.in" 4>"$D/b.in"
+init='{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"manual","version":"0"}}}'
+echo "$init" >&3; echo "$init" >&4
+call() { echo "{\"jsonrpc\":\"2.0\",\"id\":$RANDOM,\"method\":\"tools/call\",\"params\":{\"name\":\"$2\",\"arguments\":$3}}" >&"$1"; sleep 1; tail -n 1 "$D/$( [ "$1" = 3 ] && echo a || echo b ).out"; }
+```
+**Checks** (`call 3 ...` is agent A, `call 4 ...` agent B; read each answer's `text`):
+1. **Ids agree with the tree.** `call 3 list_windows '{"app":"TextEdit"}'` lists both documents; then `call 3 read_tree '{"app":"TextEdit","max_depth":1}'` and check each window's listed id (`[0]`, `[1]`) is the id the window with the same title has in the tree (the compact read may print short names `eN`: compare the titles at those ids with `find` if needed). This is what a window lease relies on; it is the open question R7.6 left.
+2. **Each leases one window.** `call 3 manage_window '{"app":"TextEdit","id":"0","op":"lease"}'` and `call 4 manage_window '{"app":"TextEdit","id":"1","op":"lease"}'` (use the ids from step 1): both `leased window [...]`. `call 3 list_windows '{"app":"TextEdit"}'` shows `you, N s left` on A's and `session <id>` on B's.
+3. **They act side by side.** Read each window's text area id with `read_tree`; A `append_text` into its window and B into the other, a few times each, quickly one after the other: every call succeeds and each document holds only its own agent's text. Nothing is activated (the app you put in front stays in front: check with `lsappinfo front` before and after).
+4. **Isolation.** A `append_text` into B's text area: `error: no_lease` naming B's session; B's document unchanged. A `manage_window` `move` on B's window: `no_lease`. A `manage_window` `lease` on B's window: `error: locked`. B `undo`: `no_lease` (the app's action needs the app's lease).
+5. **The person takes a window back.** In another terminal: `deskhand leases take-back TextEdit 0 --socket "$S"` (A's window). A's next `append_text` there: `error: no_lease: the person has taken this back ... Do not retry`; its `lease` of it: `error: locked: the person has taken this back`. B keeps working in its own window. `deskhand leases list --socket "$S"` shows the person's hold. `deskhand leases give-back TextEdit 0 --socket "$S"`: A leases it again and goes on.
+5b. **Release twice.** `call 4 manage_window '{"app":"TextEdit","id":"1","op":"release"}'` answers `released`; the same again answers `nothing to release ... Nothing changed`; B's next `append_text` takes the app's lease as before (then `release` it with a fresh `lease` of its window, or let it lapse).
+6. **Disconnect.** `exec 3>&-` (closes A's input: its bridge exits). Within a moment `call 4 manage_window '{"app":"TextEdit","id":"0","op":"lease"}'` succeeds.
+7. **Lapse.** Leave B idle for more than 30 s: its next action in its window is `no_lease` (`lease` it again).
+8. **Audit.** Start the daemon with `--audit "$D/audit.jsonl"` to keep the log in the scratch folder. The log has `lease.acquire` / `lease.release` with `window <id>` under each session, `lease.take_back` / `lease.give_back` under `person`, the refused `act` lines as `no_lease`, and no window titles. `deskhand audit --verify --audit "$D/audit.jsonl"` says the chain is intact.
+Clean up: `exec 4>&-; kill %1`, close the two documents without saving.
+- **Also worth a look:** a window whose title changes while leased (save `Untitled` as a file): the lease is dropped as `lease.window_gone` (known limit in `docs/leases-windows.md`). Two documents with the same title cannot be told apart, so a lease on either may be dropped as ambiguous.
+- **Linux X11 (not run):** window ids are now matched to the app's top-level accessibles by title (one X window and one accessible per title), and a window that cannot be matched is listed as `xN`. The R3.6 checklist above says X11 ids are "not the read_tree ids": that was true before this change. Check with two gedit windows (`list_windows` ids against `read_tree` titles), and read the `RESULT: window id ...` line the `linux-atspi` CI job now prints from `window_live.rs`.
+- **Windows (not run):** the window list and the tree's top level are one UI Automation list, so ids should agree; check with two Notepad windows as in step 1.

@@ -51,6 +51,7 @@ suite!(
     window_management, // wave3/windows
     ocr,
     window_raise_follows_the_foreground_rule,
+    window_ids_match_the_tree, // R7.6
 );
 
 per_backend!(fake, Fake);

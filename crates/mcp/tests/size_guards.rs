@@ -100,7 +100,13 @@ const RUN_STEPS_ROLLBACK_BYTES: usize = 269;
 /// `browser_read` and `browser_form_snapshot` (what is marked), and the error text of `Unsupported` (a click, key or file in such a frame
 /// is refused): measured 277 bytes (54,124 before, 54,401 after), bound raised by exactly that.
 const THIRD_PARTY_FRAMES_BYTES: usize = 277;
-const TOOL_LIST_BYTES_MAX: usize = 33_600 + BROWSER_FILL_ENTRIES_BYTES + WINDOW_TOOLS_BYTES + OCR_TOOL_BYTES + ZOOM_QUIT_TOOLS_BYTES + BROWSER_READ_TOOL_BYTES + BROWSER_FORM_TOOL_BYTES + SELECT_OPTIONS_BYTES + TYPE_TEXT_BROWSER_BYTES + BROWSER_RELEASE_TAB_BYTES + BROWSER_ELEMENT_AT_BYTES + BROWSER_DEBUGGER_TOOLS_BYTES + BROWSER_UPLOAD_TOOL_BYTES + BROWSER_FRAMES_TOOL_BYTES + BROWSER_CREDENTIALS_TOOL_BYTES + OPEN_RESOURCE_TOOL_BYTES + DESKTOP_TOOLS_BYTES + MEDIA_TOOLS_BYTES + FOLDED_TOOLS_BYTES + CUSTOM_SELECT_BYTES + BROWSER_REAL_KEYS_BYTES + WAIT_FOR_SELECTOR_BYTES + ROLE_TARGET_BYTES + RUN_STEPS_ROLLBACK_BYTES + LIST_APPS_INSTANCES_BYTES + THIRD_PARTY_FRAMES_BYTES;
+/// R7.6: `manage_window`'s `lease` and `release` ops (two enum values and one short sentence; what a lease covers and when it lapses
+/// is said in the answer to `lease`, not in the list) and `list_windows`' "and who leases it", so an agent on the MCP server can hold one
+/// window of an app while another agent holds another: measured 97 bytes (54,971 before, 55,068 after), bound raised by exactly that.
+/// Folded into `manage_window` rather than a tool of its own, which would have repeated `app`, `id`, a title, annotations and a
+/// description; who holds what is printed by `list_windows` only when someone does.
+const WINDOW_LEASE_BYTES: usize = 97;
+const TOOL_LIST_BYTES_MAX: usize = WINDOW_LEASE_BYTES + 33_600 + BROWSER_FILL_ENTRIES_BYTES + WINDOW_TOOLS_BYTES + OCR_TOOL_BYTES + ZOOM_QUIT_TOOLS_BYTES + BROWSER_READ_TOOL_BYTES + BROWSER_FORM_TOOL_BYTES + SELECT_OPTIONS_BYTES + TYPE_TEXT_BROWSER_BYTES + BROWSER_RELEASE_TAB_BYTES + BROWSER_ELEMENT_AT_BYTES + BROWSER_DEBUGGER_TOOLS_BYTES + BROWSER_UPLOAD_TOOL_BYTES + BROWSER_FRAMES_TOOL_BYTES + BROWSER_CREDENTIALS_TOOL_BYTES + OPEN_RESOURCE_TOOL_BYTES + DESKTOP_TOOLS_BYTES + MEDIA_TOOLS_BYTES + FOLDED_TOOLS_BYTES + CUSTOM_SELECT_BYTES + BROWSER_REAL_KEYS_BYTES + WAIT_FOR_SELECTOR_BYTES + ROLE_TARGET_BYTES + RUN_STEPS_ROLLBACK_BYTES + LIST_APPS_INSTANCES_BYTES + THIRD_PARTY_FRAMES_BYTES;
 /// Measured: the read below is 1,710 bytes in 55 lines (R2.9: short `eN` names, no `AX`, one space of indent and
 /// closed menus folded into their menu bar item; it was 2,245 bytes in 57 lines). The Finder-shaped read in
 /// `finder_read.rs` is the guard that compares with Munim's.
