@@ -65,8 +65,8 @@ export async function run(c) {
   });
   await check("a password and a card number of the widget are refused and unchanged", async () => {
     for (const [name, el, secret] of [["Widget password", "pw", SECRET_PASSWORD], ["Card number", "cc", CARD]]) {
-      const r = await tool("browser_fill", { id: idIn(form, new RegExp(`"${name}"`)), text: "x" });
-      assert(r.error, `${name} was filled: ${r.text}`);
+      const r = await tool("browser_fill", { id: c.found(idIn(form, new RegExp(`"${name}"`)), name), text: "x" });
+      c.refused(r, "unsupported", `${name} was filled?`);
       assert((await c.inFrame(`${THIRD}/widget`, `document.getElementById("${el}").value`)) === secret, `${name} changed`);
     }
   });
@@ -74,16 +74,16 @@ export async function run(c) {
     const id = idIn(tree, /Button "Post comment"/);
     assert(id, tree);
     const r = await tool("press", { id });
-    assert(r.error && /unsupported/.test(r.text), r.text);
+    c.refused(r, "unsupported");
     assert((await c.inFrame(`${THIRD}/widget`, `window.posts ?? 0`)) === 0, "the button was pressed");
-    assert((await tool("browser_hover", { id })).error, "hover went through");
+    c.refused(await tool("browser_hover", { id }), "unsupported", "hover");
   });
   await check("a fill with an id the frame no longer has is refused and writes nothing; read again, the frame's new address is the one listed and a fill goes to it", async () => {
-    const id = idIn(form, /"Your comment"/);
+    const id = c.found(idIn(form, /"Your comment"/), "Your comment");
     await c.inFrame(`${THIRD}/widget`, `location.href = "/widget2"; true`);
     for (let i = 0; i < 60; i++) { try { if ((await c.inFrame(`${THIRD}/widget2`, "document.readyState")) === "complete") break; } catch {} await c.delay(250); }
     const r = await tool("browser_fill", { id, text: "after the move" });
-    assert(r.error, r.text);
+    c.refused(r, "not_found");
     assert((await c.inFrame(`${THIRD}/widget2`, `document.getElementById("c").value`)) === "hello", "the moved frame was written");
     const f = await tool("browser_frames");
     assert(f.text.includes(`${THIRD}/widget2 "Comments widget" entered`) && !f.text.includes(`${THIRD}/widget "Comments widget"`), f.text);
@@ -101,7 +101,7 @@ export async function run(c) {
     assert(!/Closed Shadow Only|Closed secret|closed-secret-value/.test(t.text), `the closed root's contents are in the tree:\n${t.text}`);
     const f = await tool("browser_form_snapshot");
     assert(/closed shadow root: its fields are not listed or filled/.test(f.text) && !/closed-secret-value/.test(f.text), f.text);
-    const r = await tool("browser_fill", { id: idIn(f.text, /closed shadow root/), text: "x" });
-    assert(r.error, `a fill into a closed root went through: ${r.text}`);
+    const r = await tool("browser_fill", { id: c.found(idIn(f.text, /closed shadow root/), "the closed shadow root"), text: "x" });
+    c.refused(r, "unsupported", "a fill into a closed root");
   });
 }

@@ -45,7 +45,7 @@ export async function run(c) {
   await check("type_text into a native date input is refused and writes nothing (a date input is set by browser_fill from its ISO value, below)", async () => {
     await focus("Date of birth");
     const r = await tool("type_text", { text: "04051990" });
-    assert(r.error && /unsupported/.test(r.text), r.text);
+    c.refused(r, "unsupported");
     assert((await c.inPage(url, `document.getElementById("born").value`)) === "", "the date input took characters");
   });
   await check("browser_fill sets date, time, datetime-local, month and week inputs from their ISO values; the page's input and change events fired", async () => {
@@ -57,13 +57,14 @@ export async function run(c) {
     for (const e of ["born input 1990-04-05", "at change 09:30", "when input 2024-01-15T09:30", "mon change 2024-01", "wk input 2024-W03"]) assert(log.some((l) => l.startsWith(e)), `${e} not in ${JSON.stringify(log)}`);
   });
   await check("card expiry (cc-exp) and the PIN field are refused: not filled, not typed into", async () => {
-    const e = await tool("browser_fill", { id: ref("Card expiry"), text: "2030-01" });
-    assert(e.error, e.text);
+    const e = await tool("browser_fill", { id: c.found(ref("Card expiry"), "Card expiry"), text: "2030-01" });
+    c.refused(e, "unsupported");
     const form = (await tool("browser_form_snapshot")).text;
     for (const label of ["Card expiry", "PIN", "Card number"]) assert(new RegExp(`password "${label}" \\[secret: value not shown\\]`).test(form), `${label} is not a secret in:\n${form}`);
-    const pin = await tool("press", { id: c.refOf(tree, "TextField", "PIN") });
+    const pin = await tool("press", { id: c.found(c.refOf(tree, "TextField", "PIN"), "PIN") });
+    assert(!pin.error, `the PIN field could not even be focused: ${pin.text}`);
     const t = await tool("type_text", { text: "1234" });
-    assert(t.error, `typed into the PIN: ${t.text}`);
+    c.refused(t, "unsupported", "typing into the PIN");
     assert((await c.inPage(url, `document.getElementById("pin").value`)) === "", "the PIN took characters");
     assert((await c.inPage(url, `document.getElementById("exp").value`)) === "", "the expiry took a value");
   });
@@ -97,12 +98,12 @@ export async function run(c) {
   await check("a password field takes no characters from type_text or press_key, with the switch on or off", async () => {
     const page = await c.navigate("/page");
     const t = (await tool("read_tree")).text;
-    const pw = c.refOf(t, "TextField", "Second password");
+    const pw = c.found(c.refOf(t, "TextField", "Second password"), "Second password");
     await tool("press", { id: pw });
     const a = await tool("type_text", { text: "abc" });
-    assert(a.error, `typed into a password: ${a.text}`);
+    c.refused(a, "unsupported", "typing into a password");
     const k = await tool("browser_press_key", { id: pw, key: "a" });
-    assert(k.error, `a character key was sent to a password: ${k.text}`);
+    c.refused(k, "unsupported", "a character key to a password");
     assert((await c.inPage(page, `document.getElementById("pw2").value`)) === "", "the password field took characters");
   });
 }

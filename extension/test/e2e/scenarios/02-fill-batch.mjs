@@ -9,7 +9,7 @@ const PLAN = [
   ["I accept the terms", "terms"], ["Part time", "part"], ["Promo code", "promo"], ["Shipping", "ship"],
 ];
 export async function run(c) {
-  const { assert, check, tool } = c;
+  const { assert, check, tool, refused, found } = c;
 
   // ---- single fills on page.html ----
   const url = await c.open("/page");
@@ -24,14 +24,14 @@ export async function run(c) {
     return r.text.split("\n")[0];
   });
   await check("a field the page resets as it is written is reported as not kept, and the page holds the old value", async () => {
-    const r = await tool("browser_fill", { id: id("Reverting field"), text: "changed" });
-    assert(r.error || /did not keep|not kept|verify_failed|not committed/i.test(r.text), r.text);
+    const r = await tool("browser_fill", { id: found(id("Reverting field"), "Reverting field"), text: "changed" });
+    refused(r, "verify_failed");
     assert((await c.inPage(url, `document.getElementById("revert").value`)) === "orig", "the page held the change");
     return r.text.split("\n")[0].slice(0, 160);
   });
   await check("a password field is refused and its value is never shown or changed", async () => {
-    const r = await tool("browser_fill", { id: id("Password"), text: "x" });
-    assert(r.error, r.text);
+    const r = await tool("browser_fill", { id: found(id("Password"), "Password"), text: "x" });
+    refused(r, "unsupported");
     assert((await c.inPage(url, `document.getElementById("pw").value`)) === "hunter2-secret", "the password changed");
     assert(!r.text.includes("hunter2-secret"), "the secret is in the answer");
   });
@@ -40,12 +40,13 @@ export async function run(c) {
     assert(!cb.error && (await c.inPage(url, `document.getElementById("agree").checked`)) === true, cb.text);
     const sel = await tool("browser_select_option", { id: c.refOf(tree, "PopUpButton", "Plan"), option: "Free" });
     assert(!sel.error && (await c.inPage(url, `document.getElementById("plan").value`)) === "Free", sel.text);
-    const bad = await tool("browser_select_option", { id: c.refOf(tree, "PopUpButton", "Plan"), option: "Platinum" });
-    assert(bad.error, bad.text);
+    const bad = await tool("browser_select_option", { id: found(c.refOf(tree, "PopUpButton", "Plan"), "Plan"), option: "Platinum" });
+    refused(bad, "invalid_input");
   });
   await check("a read-only field is refused", async () => {
-    const r = await tool("browser_fill", { id: id("Locked field"), text: "y" });
-    assert(r.error && (await c.inPage(url, `document.getElementById("locked").value`)) === "x", r.text);
+    const r = await tool("browser_fill", { id: found(id("Locked field"), "Locked field"), text: "y" });
+    refused(r, "unsupported");
+    assert((await c.inPage(url, `document.getElementById("locked").value`)) === "x", "the read-only field changed");
   });
   await check("with the debugger switch off, press_key is a synthetic key (isTrusted false) and says so; the page saw it", async () => {
     const d = await tool("browser_dialog");

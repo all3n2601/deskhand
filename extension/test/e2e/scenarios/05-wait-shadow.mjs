@@ -94,16 +94,16 @@ export async function run(c) {
     for (const label of ["Account password", "Card number", "Security code", "Code"]) {
       const line = form.split("\n").find((l) => l.includes(`"${label}"`));
       assert(line && /\[secret: value not shown\]/.test(line), `${label}: ${line}`);
-      const r = await tool("browser_fill", { id: formId(label), text: "1234" });
-      assert(r.error, `${label} was filled: ${r.text}`);
+      const r = await tool("browser_fill", { id: c.found(formId(label), label), text: "1234" });
+      c.refused(r, "unsupported", `${label} was filled?`);
     }
     assert((await c.inPage(sh, `document.getElementById("pay").shadowRoot.querySelector("card-number").shadowRoot.querySelector("input").value`)) === "", "the card number took a value");
   });
   await check("a closed shadow root is named and refused, never read or filled", async () => {
     const line = form.split("\n").find((l) => l.includes("closed-box"));
     assert(line && /closed shadow root: its fields are not listed or filled/.test(line), form);
-    const r = await tool("browser_fill", { id: formId("<closed-box>"), text: "x" });
-    assert(r.error, r.text);
+    const r = await tool("browser_fill", { id: c.found(formId("<closed-box>"), "<closed-box>"), text: "x" });
+    c.refused(r, "unsupported");
     const rd = await tool("browser_read");
     assert(/closed shadow root in <closed-box>: its words are not read/.test(rd.text), rd.text);
   });
