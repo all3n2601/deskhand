@@ -174,7 +174,7 @@ pub enum CapStart {
 
 /// How long a read made without the hub lock stays good for the decision it was made for. A decision that starts later asks the
 /// platform itself, as it always did.
-const PREFETCH_MAX_AGE: Duration = Duration::from_millis(2_000);
+const PREFETCH_MAX_AGE: Duration = Duration::from_millis(150);
 
 /// What an action's decision will read, as `Engine::decide_reads` guesses it: the views of the tree (`true`: everything, menus
 /// included; `false`: the compact view) and whether it lists the app's windows.
@@ -552,6 +552,16 @@ impl<P: Platform> Engine<P> {
         r.views.sort_unstable();
         r.views.dedup();
         r
+    }
+
+    /// Whether the decision of this action is going to refuse before it reads anything (the person stopped, the session is tainted and may
+    /// not act here, its action budget is spent), so that nothing is read for it. Spends and counts nothing but a stop, which the
+    /// decision would find and count all the same. The actor is set first.
+    pub fn refuses_before_reading(&mut self, app: &str) -> bool {
+        if self.is_stopped() { return true; }
+        if self.guards.tracks() && self.guards.taint.mode == TaintMode::Enforce && self.guards.state.check_act(&self.actor, &self.names_of(app)).is_some() { return true; }
+        let now = self.clock.now_ms();
+        self.session_budget().is_some_and(|b| b.would_refuse_action(now))
     }
 
     /// Hand the decision the reads made for it. Dropped by `clear_prefetch`, which says how many the decision used.

@@ -59,7 +59,7 @@ impl Platform for FakeDesktop {
 
 // ---- F5: a fake desktop whose calls can be made from any thread, for tests of the hub lock ----
 
-/// Called at the start of every platform call a `SharedDesktop` serves: what kind it is (`read`, `act`, `probe`, `quit`, `secret`, `capability`) and about which app.
+/// Called at the start of every platform call a `SharedDesktop` serves: what kind it is (`read`, `read.done` after a read of the live source, `act`, `probe`, `quit`, `secret`, `capability`) and about which app.
 /// A test parks a call here (on a gate it opens by hand), which is a call that never returns as far as the rest of the system can tell.
 pub type CallHook = std::sync::Arc<dyn Fn(&'static str, &str) + Send + Sync>;
 
@@ -75,6 +75,8 @@ pub struct SharedDesktop {
     caps: LiveCaps,
     /// Every session a `LiveSource` call was scoped to, in order, and on which thread (`scope`).
     scoped: std::sync::Arc<std::sync::Mutex<Vec<(std::thread::ThreadId, String)>>>,
+    /// Whether the `LiveSource` serves any app (a test flips it: the browser bridge stops serving an app in its reconnect gap).
+    serving: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What the `LiveSource` of a `SharedDesktop` says yes to (the kinds of call a backend may make from any thread), so a test can take
@@ -101,6 +103,7 @@ struct SharedLive {
     noted: Option<(String, String)>,
     caps: LiveCaps,
     scoped: std::sync::Arc<std::sync::Mutex<Vec<(std::thread::ThreadId, String)>>>,
+    serving: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 std::thread_local! {
@@ -118,12 +121,14 @@ fn take_note() -> Option<String> { NOTE.with(|n| n.borrow_mut().take()) }
 
 impl SharedDesktop {
     pub fn new(desk: FakeDesktop) -> Self {
-        Self { desk: std::sync::Arc::new(std::sync::Mutex::new(desk)), hook: None, live: true, stop: Default::default(), noted: None, caps: LiveCaps::default(), scoped: Default::default() }
+        Self { desk: std::sync::Arc::new(std::sync::Mutex::new(desk)), hook: None, live: true, stop: Default::default(), noted: None, caps: LiveCaps::default(), scoped: Default::default(), serving: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)) }
     }
     /// Change what the `LiveSource` says yes to.
     pub fn with_caps(mut self, f: impl FnOnce(&mut LiveCaps)) -> Self { f(&mut self.caps); self }
     /// The sessions the `LiveSource` was scoped to, with the thread each call was made on.
     pub fn scopes(&self) -> Vec<(std::thread::ThreadId, String)> { self.scoped.lock().unwrap_or_else(|p| p.into_inner()).clone() }
+    /// Whether the `LiveSource` serves the apps (default yes). Flip it between the lane and the decision to be the backend that stopped serving an app.
+    pub fn serving_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> { std::sync::Arc::clone(&self.serving) }
     pub fn with_hook(mut self, hook: CallHook) -> Self { self.hook = Some(hook); self }
     /// No `LiveSource`: every call is made under the hub lock.
     pub fn without_live(mut self) -> Self { self.live = false; self }
@@ -140,9 +145,12 @@ impl SharedDesktop {
 }
 
 impl crate::LiveSource for SharedLive {
+    fn serves(&self, _app: &str) -> bool { self.serving.load(std::sync::atomic::Ordering::SeqCst) }
     fn tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
         if let Some(h) = &self.hook { h("read", app); }
-        self.desk.lock().unwrap_or_else(|p| p.into_inner()).tree_view(app, menus)
+        let r = self.desk.lock().unwrap_or_else(|p| p.into_inner()).tree_view(app, menus);
+        if let Some(h) = &self.hook { h("read.done", app); } // after the read: what it saw is already taken when a test parks here
+        r
     }
     fn probe(&self, app: &str) -> Result<(), ErrorCode> {
         if let Some(h) = &self.hook { h("probe", app); }
@@ -205,6 +213,6 @@ impl Platform for SharedDesktop {
     fn frontmost(&self) -> Option<String> { self.d().frontmost() }
     fn diagnostics(&self) -> Vec<Check> { self.d().diagnostics() }
     fn live_source(&self) -> Option<std::sync::Arc<dyn crate::LiveSource>> {
-        self.live.then(|| std::sync::Arc::new(SharedLive { desk: std::sync::Arc::clone(&self.desk), hook: self.hook.clone(), noted: self.noted.clone(), caps: self.caps, scoped: std::sync::Arc::clone(&self.scoped) }) as std::sync::Arc<dyn crate::LiveSource>)
+        self.live.then(|| std::sync::Arc::new(SharedLive { desk: std::sync::Arc::clone(&self.desk), hook: self.hook.clone(), noted: self.noted.clone(), caps: self.caps, scoped: std::sync::Arc::clone(&self.scoped), serving: std::sync::Arc::clone(&self.serving) }) as std::sync::Arc<dyn crate::LiveSource>)
     }
 }

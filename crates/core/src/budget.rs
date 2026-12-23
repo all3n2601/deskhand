@@ -140,6 +140,12 @@ impl SessionBudget {
         Ok(())
     }
 
+    /// Whether `before_action` would refuse now, without spending anything.
+    pub fn would_refuse_action(&mut self, now_ms: u64) -> bool {
+        if self.limits.max_focus_steals.is_some_and(|max| self.steals >= max) { return true; }
+        self.actions.as_mut().is_some_and(|b| b.ready(now_ms).is_err())
+    }
+
     /// A read is about to run: refuse if the session is in debt for bytes read.
     pub fn before_read(&mut self, now_ms: u64) -> Result<(), Refusal> {
         if let (Some(b), Some(limit)) = (self.reads.as_mut(), self.limits.read_bytes_per_minute) {

@@ -313,7 +313,26 @@ pub fn handle_line_shared<P: Platform>(hub: &Mutex<Hub<P>>, conn: &mut ConnState
     if let Some(reply) = outside_lock(hub, conn, line) {
         return Some(reply.to_string());
     }
+    // the person taking an app back: a call decided under the lease being taken has to have returned first (or the wait ends), so that
+    // nothing decided under the old holder's lease lands after the answer. The wait holds no hub lock (the call needs it to finish).
+    let _turn = take_back_turn(hub, conn, line);
     handle_line(&mut *lock(hub), conn, line)
+}
+
+/// How long `lease.take_back` waits for the calls already in an app's lane: about the backend's own call timeout (macOS 2 s, UI
+/// Automation and AT-SPI 3 s). A hung app does not keep the person from their own machine: the lease is taken back when it ends.
+pub const TAKE_BACK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The app's turn, for a `lease.take_back` from the person's connection (one that never had a session), held while the lease is taken.
+fn take_back_turn<P: Platform>(hub: &Mutex<Hub<P>>, conn: &ConnState, line: &str) -> Option<deskhand_core::LaneGuard> {
+    if conn.opened.is_some() { return None; }
+    let v: Value = serde_json::from_str(line).ok()?;
+    if v.get("method").and_then(Value::as_str) != Some("lease.take_back") { return None; }
+    let app = v.get("params")?.get("app")?.as_str()?.to_string();
+    let (lanes, key) = lock(hub).lane_of_app(&app)?;
+    let turn = lanes.acquire_within(&key, TAKE_BACK_WAIT);
+    if turn.is_none() { lock(hub).note_take_back_overran(&app); }
+    turn
 }
 
 /// The requests `handle_line_shared` can serve without holding the lock across the platform: `None` for any other

@@ -732,3 +732,60 @@ fn the_new_unlocked_paths_answer_exactly_as_the_whole_lock_does() {
     assert!(shared.3 .0 >= 5 && shared.3 .1 == 2, "the new kinds went the unlocked way: {:?}", shared.3);
     assert!(!format!("{:?}", shared.2).contains(VAULT_VALUE));
 }
+
+// ---------------------------------------------------------------- the person taking an app back while a call is in it
+
+fn take_back(app: &str) -> Value { json!({"app": app, "ttl_ms": 60000}) }
+
+#[test]
+fn taking_an_app_back_waits_for_a_call_decided_under_the_old_lease_to_return() {
+    let r = act_rig(true);
+    let rig = &r.rig;
+    let mut a = session(&rig.hub, "a");
+    lease(rig, &mut a, "Hung");
+    let hung = spawn_call(rig, a, "act", append("Hung"));
+    assert_eq!(rig.entered.recv_timeout(WAIT), Ok("act"), "the action decided under a's lease is in the platform");
+    // the person takes the app back (a connection that never had a session): the answer waits for that call
+    let back = spawn_call(rig, ConnState::default(), "lease.take_back", take_back("Hung"));
+    assert!(back.recv_timeout(BLOCKED_FOR).is_err(), "the lease is not taken while the call decided under it is still in the app");
+    // ... and everything else is served meanwhile: the wait holds no hub lock
+    let mut b = session(&rig.hub, "b");
+    assert_eq!(served(rig, &mut b, "tree", json!({"app": "Fine"}))["result"]["role"], "AXApplication");
+    rig.gate.open();
+    let (_, answer) = back.recv_timeout(WAIT).expect("the take-back is answered once the call has returned");
+    assert_eq!(answer["result"]["dropped"][0]["scope"], "app", "{answer}");
+    let (mut a, done) = hung.recv_timeout(WAIT).unwrap();
+    assert!(done["result"].is_object(), "the call decided before the take-back finished as it was decided: {done}");
+    let records = rig.log.records();
+    let acted = records.iter().position(|x| x.event == "act" && x.app.as_deref() == Some("Hung")).expect("the action is audited");
+    let took = records.iter().position(|x| x.event == "lease.take_back").expect("the take-back is audited");
+    assert!(acted < took, "the action's result is written before the take-back's line");
+    // and nothing lands after: the session that had the app is refused now
+    let again = served(rig, &mut a, "act", append("Hung"));
+    assert_eq!(again["error"]["data"]["code"], "no_lease", "{again}");
+    assert_eq!(rig.log.records().iter().filter(|x| x.event == "lease.take_back.wait").count(), 0, "it did not have to give up waiting");
+}
+
+#[test]
+fn taking_an_app_back_does_not_wait_for_a_hung_call_for_ever() {
+    let r = act_rig(true);
+    let rig = &r.rig;
+    let mut a = session(&rig.hub, "a");
+    lease(rig, &mut a, "Hung");
+    let hung = spawn_call(rig, a, "act", append("Hung"));
+    assert_eq!(rig.entered.recv_timeout(WAIT), Ok("act"));
+    let t0 = std::time::Instant::now();
+    let back = spawn_call(rig, ConnState::default(), "lease.take_back", take_back("Hung"));
+    let (_, answer) = back.recv_timeout(WAIT).expect("the person gets their app back though the call never returns");
+    assert!(t0.elapsed() >= deskhand_rpc::TAKE_BACK_WAIT - Duration::from_millis(200), "it did wait for the bound first: {:?}", t0.elapsed());
+    assert_eq!(answer["result"]["dropped"][0]["scope"], "app", "{answer}");
+    let waits: Vec<_> = rig.log.records().into_iter().filter(|x| x.event == "lease.take_back.wait").collect();
+    assert_eq!(waits.len(), 1, "the log says the call was still in the app: {waits:?}");
+    // a session that never had a session, and takes back an app no call is in, does not wait at all
+    let t1 = std::time::Instant::now();
+    let idle = spawn_call(rig, ConnState::default(), "lease.take_back", take_back("Fine"));
+    assert!(idle.recv_timeout(WAIT).is_ok());
+    assert!(t1.elapsed() < Duration::from_secs(2), "an idle app is taken back at once");
+    rig.gate.open();
+    assert!(hung.recv_timeout(WAIT).is_ok());
+}

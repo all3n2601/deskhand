@@ -928,6 +928,8 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
         self.monitor().begin(app, seq, before);
     }
     fn focus_end(&self) { if let Some(m) = self.focus.get() { m.end(); } }
+    /// Each action has a window of its own (actions on different apps overlap, F5): one that returns closes its own and not another's.
+    fn focus_end_for(&self, seq: u64) { if let Some(m) = self.focus.get() { m.end_seq(seq); } }
     fn focus_events(&self) -> Vec<deskhand_core::FocusEvent> { self.focus.get().map(|m| m.take_events()).unwrap_or_default() }
     fn set_focus_restore(&self, on: bool) { if self.focus_supported() { self.monitor().set_restore(on); } }
     /// The same hand-back the focus watch does on X11; elsewhere the backend's own activate (which a Wayland session refuses).
@@ -2346,5 +2348,18 @@ mod tests {
         for a in [Action::Click(el()), Action::AppendText(el(), "x".into()), Action::SetValue(el(), "x".into()), Action::Perform(el(), Verb::Increment), Action::Undo] {
             assert!(!live.uses_front("Gedit", &a), "{a:?} is the element's own");
         }
+    }
+
+    #[test]
+    fn an_action_that_returns_closes_its_own_focus_window_and_not_another_actions() {
+        // actions on different apps are in the platform together (F5): the one that returns first must not end the other's window
+        let p = platform();
+        assert!(p.focus_supported(), "the mock is an X11 session");
+        p.focus_begin("Gedit", 1, Some("Other"));
+        p.focus_begin("Other", 2, Some("Gedit"));
+        p.focus_end_for(1);
+        assert_eq!(p.focus.get().unwrap().open_windows(), [(1, true), (2, false)], "window 1 ended, window 2 is still open");
+        p.focus_end_for(2);
+        assert_eq!(p.focus.get().unwrap().open_windows(), [(1, true), (2, true)]);
     }
 }

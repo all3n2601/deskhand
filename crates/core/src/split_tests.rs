@@ -684,3 +684,121 @@ fn a_call_made_on_another_thread_is_scoped_to_its_session_on_that_thread() {
     hub.capability_finish(cap, cap_ran.unwrap()).unwrap();
     hub.act_finish(act, act_ran.unwrap()).unwrap();
 }
+
+// ---------------------------------------------------------------- review fixes: stale reads, early refusals, lanes, leases
+
+use std::sync::{Arc, Mutex};
+
+fn mail_hub(shared: SharedDesktop, tune: impl FnOnce(Engine<SharedDesktop>) -> Engine<SharedDesktop>) -> (Mutex<Hub<SharedDesktop>>, String) {
+    let (mut hub, a) = hub_with(shared, tune);
+    hub.lease(&a, "Mail", None).unwrap();
+    (Mutex::new(hub), a)
+}
+
+#[test]
+fn a_read_taken_before_the_ui_changed_is_not_what_the_risky_gate_judges_by_once_it_is_stale() {
+    // "Archive" is read as harmless, then relabelled "Delete account" before the decision: a stale read must not carry the press through
+    let run = |age: Duration| {
+        let (mut hub, a) = hub_with(SharedDesktop::new(desk()), |e| e.with_risky(RiskyMode::Deny));
+        hub.lease(&a, "Mail", None).unwrap();
+        let plan = hub.act_prefetch(&a, "Mail", &click("0.2")).expect("the decision reads the target");
+        let mut p = plan.fetch();
+        p.taken = Instant::now().checked_sub(age).unwrap();
+        hub.platform().with_desk(|d| d.app("Mail").unwrap().edit_tree(|t| { t.find_by_id_mut("0.2").unwrap().title = "Delete account".into(); }));
+        match hub.act_start_with(&a, "Mail", &click("0.2"), Some(p)) { ActBegun::Done(r) => r.map(|_| ()), ActBegun::Run(_) => Ok(()) }
+    };
+    assert_eq!(run(Duration::from_millis(400)), Err(ErrorCode::RiskyBlocked), "a read older than the bound is not used: the decision reads the app as it is");
+    assert_eq!(run(Duration::ZERO), Ok(()), "(a read taken an instant before is still used: that is the bound's whole width, a few ms of scheduling)");
+}
+
+#[test]
+fn nothing_is_read_for_a_decision_that_is_going_to_refuse_first() {
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = |shared: SharedDesktop| { let r = Arc::clone(&reads); shared.with_hook(Arc::new(move |kind, _| { if kind == "read" { r.fetch_add(1, Ordering::SeqCst); } })) };
+    // stopped
+    let shared = counted(SharedDesktop::new(desk()));
+    let stop = shared.stop_flag();
+    let (hub, a) = mail_hub(shared, |e| e.with_risky(RiskyMode::Deny));
+    stop.store(true, Ordering::SeqCst);
+    assert_eq!(act_shared(&hub, &a, "Mail", &click("0.2"), |_| {}, |_, r| r).unwrap_err(), ErrorCode::Stopped);
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "a stopped session's decision read nothing");
+    // out of budget: the first click spends the one token, the second is refused before it reads
+    reads.store(0, Ordering::SeqCst);
+    let (hub, a) = mail_hub(counted(SharedDesktop::new(desk())), |e| e.with_risky(RiskyMode::Deny).with_budgets(Budgets { actions_per_minute: Some(1), ..Budgets::default() }));
+    assert!(act_shared(&hub, &a, "Mail", &click("0.2"), |_| {}, |_, r| r).is_ok());
+    let first = reads.swap(0, Ordering::SeqCst);
+    assert!(first >= 1, "the first, which is judged, did read the target");
+    assert_eq!(act_shared(&hub, &a, "Mail", &click("0.2"), |_| {}, |_, r| r).unwrap_err(), ErrorCode::RateLimited);
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "an empty budget read nothing");
+    // tainted: this session read an app that carries other people's text, so it may not act in another
+    reads.store(0, Ordering::SeqCst);
+    let (hub, a) = mail_hub(counted(SharedDesktop::new(desk())), |e| e.with_risky(RiskyMode::Deny).with_taint(TaintConfig { mode: TaintMode::Enforce, ..Default::default() }));
+    hub.lock().unwrap().tree(&a, "Mail").unwrap();
+    reads.store(0, Ordering::SeqCst);
+    assert_eq!(act_shared(&hub, &a, "TextEdit", &click("0.1"), |_| {}, |_, r| r).unwrap_err(), ErrorCode::Tainted);
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "a tainted session's refused action read nothing");
+}
+
+#[test]
+fn an_action_that_waited_for_the_hub_lock_does_not_judge_by_a_read_taken_before_the_wait() {
+    // the read is made (and sees "Archive"), then the lock is held by someone else while the UI changes: the decision reads again
+    let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let (parked_tx, go_rx) = (Mutex::new(parked_tx), Mutex::new(go_rx));
+    let shared = SharedDesktop::new(desk()).with_hook(Arc::new(move |kind, app| {
+        if kind == "read.done" && app == "Mail" { let _ = parked_tx.lock().unwrap().send(()); let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(10)); }
+    }));
+    let (hub, a) = mail_hub(shared, |e| e.with_risky(RiskyMode::Deny));
+    let hub = Arc::new(hub);
+    let t = { let (hub, a) = (Arc::clone(&hub), a.clone()); std::thread::spawn(move || act_shared(&hub, &a, "Mail", &click("0.2"), |_| {}, |_, r| r)) };
+    parked_rx.recv_timeout(Duration::from_secs(10)).expect("the decision's read is made and the thread waits after it");
+    let held = hub.lock().unwrap(); // someone else has the hub
+    held.platform().with_desk(|d| d.app("Mail").unwrap().edit_tree(|t| { t.find_by_id_mut("0.2").unwrap().title = "Delete account".into(); }));
+    go_tx.send(()).unwrap();
+    std::thread::sleep(Duration::from_millis(40)); // well inside the age bound: only the wait for the lock can tell the read is not to be trusted
+    drop(held);
+    assert_eq!(t.join().unwrap().unwrap_err(), ErrorCode::RiskyBlocked, "the press was judged by the app as it is");
+}
+
+#[test]
+fn an_unlocked_call_is_only_made_inside_a_turn_so_a_lane_skipped_while_the_app_was_not_served_means_the_lock() {
+    let shared = SharedDesktop::new(desk());
+    let serving = shared.serving_flag();
+    let (hub, a) = mail_hub(shared, |e| e);
+    serving.store(false, Ordering::SeqCst); // when the lane is asked for, the backend does not serve the app (a browser in its reconnect gap)
+    let flip = Arc::clone(&serving);
+    let r = act_shared(&hub, &a, "TextEdit", &set("0.1", "x"), move |_| flip.store(true, Ordering::SeqCst), |_, r| r); // ... and does by the time of the decision
+    assert!(r.is_ok());
+    let m = hub.lock().unwrap().metrics(&a).unwrap();
+    assert_eq!(m.unlocked_actions, 0, "no turn was held, so the call was made under the hub lock");
+    // the same for a capability that needs the app's lane
+    serving.store(false, Ordering::SeqCst);
+    let flip = Arc::clone(&serving);
+    let r = capability_shared(&hub, &a, &Capability::Windows { app: "TextEdit".into() }, move |_| flip.store(true, Ordering::SeqCst), |_, r| r);
+    assert!(r.is_ok());
+    assert_eq!(hub.lock().unwrap().metrics(&a).unwrap().unlocked_capabilities, 0);
+    // control: with a turn, the same call is made without the lock
+    let r = act_shared(&hub, &a, "TextEdit", &set("0.1", "y"), |_| {}, |_, r| r);
+    assert!(r.is_ok());
+    assert_eq!(hub.lock().unwrap().metrics(&a).unwrap().unlocked_actions, 1);
+}
+
+#[test]
+fn a_browser_call_that_comes_back_after_the_lease_changed_hands_renews_nothing_of_the_new_holders() {
+    let clock = ManualClock::new(1_000_000);
+    let desk = FakeDesktop::new().with("Chrome", FakePlatform::new("Chrome"));
+    let mut hub = Hub::new(Engine::new(SharedDesktop::new(desk), deny_nothing()).with_clock(Box::new(clock.clone())), Box::new(clock.clone()), Box::new(MemoryLog::new()));
+    let (s1, s2) = (hub.open_session("s1", deny_nothing()).unwrap(), hub.open_session("s2", deny_nothing()).unwrap());
+    hub.lease(&s1, "Chrome", Some(10_000)).unwrap();
+    let req = Capability::Browser { app: "Chrome".into(), op: BrowserOp::OpenTab { url: "https://x.test/".into() } };
+    let CapBegun::Run(job) = hub.capability_start(&s1, &req) else { panic!("a job") };
+    clock.advance(40_000); // s1's lease lapses while its call is in the browser, and s2 takes the app
+    hub.lease(&s2, "Chrome", Some(10_000)).unwrap();
+    let before = hub.leases_list(Some("Chrome"))[0].expires_in_ms;
+    clock.advance(3_000);
+    let tab = TabInfo { id: 7, title: Some("t".into()), url: Some("https://x.test/".into()), active: false, owner: Some(TabOwner::Created), loading: false, current: false };
+    let _ = hub.capability_finish(job, CapRan { result: Ok(CapResult::Tab(tab)), detail: None, unlocked: true });
+    let after = hub.leases_list(Some("Chrome"))[0].expires_in_ms;
+    assert_eq!(after, before - 3_000, "s1's late answer did not extend s2's lease");
+    assert_eq!(hub.leases_list(Some("Chrome"))[0].holder, s2);
+}

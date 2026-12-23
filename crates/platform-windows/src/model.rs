@@ -608,6 +608,8 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
     // ---- R5.2: the focus watch. The rules are `deskhand_core::FocusWatch`'s; the thread is `FocusMonitor`'s.
     fn focus_begin(&self, app: &str, seq: u64, before: Option<&str>) { self.monitor().begin(app, seq, before); }
     fn focus_end(&self) { if let Some(m) = self.focus.get() { m.end(); } }
+    /// Each action has a window of its own (actions on different apps overlap, F5): one that returns closes its own and not another's.
+    fn focus_end_for(&self, seq: u64) { if let Some(m) = self.focus.get() { m.end_seq(seq); } }
     fn focus_events(&self) -> Vec<deskhand_core::FocusEvent> { self.focus.get().map(|m| m.take_events()).unwrap_or_default() }
     fn set_focus_restore(&self, on: bool) { self.monitor().set_restore(on); }
     /// The same hand-back the focus watch does (`--foreground allow` gives the front back through it too).
@@ -2103,5 +2105,17 @@ mod tests {
         let live = p.live_source().unwrap();
         live.tree_view("Notepad", false).unwrap();
         assert!(p.platform_calls().unwrap() > before, "the call made through the handle is the platform's call");
+    }
+
+    #[test]
+    fn an_action_that_returns_closes_its_own_focus_window_and_not_another_actions() {
+        // actions on different apps are in the platform together (F5): the one that returns first must not end the other's window
+        let p = platform();
+        p.focus_begin("Notepad", 1, Some("Other"));
+        p.focus_begin("Other", 2, Some("Notepad"));
+        p.focus_end_for(1);
+        assert_eq!(p.focus.get().unwrap().open_windows(), [(1, true), (2, false)], "window 1 ended, window 2 is still open");
+        p.focus_end_for(2);
+        assert_eq!(p.focus.get().unwrap().open_windows(), [(1, true), (2, true)]);
     }
 }

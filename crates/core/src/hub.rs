@@ -743,6 +743,9 @@ impl<P: Platform> Hub<P> {
         self.drop_if_expired(app);
         if !self.holds_any(sid, app) { return None; }
         self.engine.set_actor(sid);
+        // nothing is read for a decision that is going to refuse first (stopped, tainted, out of budget): a read of an app has side effects
+        // of its own on some platforms (macOS turns accessibility on in Chromium and Electron)
+        if self.engine.refuses_before_reading(app) { return None; }
         let reads = self.engine.decide_reads(app, action);
         if reads.is_empty() { return None; }
         let windows = reads.windows && src.can_capability(&crate::Capability::Windows { app: app.to_string() });
@@ -782,6 +785,14 @@ impl<P: Platform> Hub<P> {
 
     fn expects_front(&self, src: &dyn LiveSource, app: &str, action: &Action) -> bool {
         action.wants_front() || matches!(action, Action::Quit) || src.uses_front(app, action)
+    }
+
+    /// The lane `app`'s unlocked calls are made in, when the backend makes any (`None`: every call about it is made under the hub lock,
+    /// which is a lane of its own). What the person's `lease.take_back` waits on, without the hub lock, so that a call decided under the
+    /// lease they take back has returned before the lease is taken.
+    pub fn lane_of_app(&self, app: &str) -> Option<(Arc<Lanes>, String)> {
+        self.live.as_ref().filter(|s| s.serves(app) && s.can_act(app))?;
+        Some((Arc::clone(&self.lanes), self.engine.lane_key(app)))
     }
 
     /// The lanes an `act` or a `capability` about `app` waits in before the hub lock (see `lane_busy`): the app's own, which every one
@@ -844,9 +855,16 @@ impl<P: Platform> Hub<P> {
     /// `act_start`, given the reads the decision is going to make, taken without the hub lock just before (`act_prefetch`): the decision
     /// uses them instead of reading while it holds the lock, for as long as they are fresh, and asks the platform for anything else.
     pub fn act_start_with(&mut self, sid: &str, app: &str, action: &Action, prefetched: Option<Prefetch>) -> ActBegun {
+        self.act_start_in(sid, app, action, prefetched, true)
+    }
+
+    /// `act_start_with`, told whether the caller holds the app's turn (`queued`). A caller that holds none (the lane was skipped because the
+    /// backend did not serve the app when the lane was asked for) gets a job whose call is made under the hub lock, where no other call
+    /// can be in the app: an unlocked call is only ever made inside a turn.
+    pub fn act_start_in(&mut self, sid: &str, app: &str, action: &Action, prefetched: Option<Prefetch>, queued: bool) -> ActBegun {
         let t0 = Instant::now();
         if let Some(p) = prefetched { self.engine.install_prefetch(p); }
-        let begun = self.act_decide(sid, app, action, t0);
+        let begun = self.act_decide(sid, app, action, t0, queued);
         self.engine.clear_prefetch();
         match begun {
             ActBegun::Done(r) => { self.record_act(sid, app, action, &r, t0); ActBegun::Done(r) }
@@ -872,7 +890,7 @@ impl<P: Platform> Hub<P> {
         if self.recorder.is_some() { let _ = self.engine.take_last_read(); } // an act's own reads are not recorded: do not hold the tree
     }
 
-    fn act_decide(&mut self, sid: &str, app: &str, action: &Action, started: Instant) -> ActBegun {
+    fn act_decide(&mut self, sid: &str, app: &str, action: &Action, started: Instant, queued: bool) -> ActBegun {
         macro_rules! done { ($e:expr) => { return ActBegun::Done(Err($e)) }; }
         if let Err(e) = self.session(sid) { done!(e); }
         self.engine.clear_detail();
@@ -910,7 +928,7 @@ impl<P: Platform> Hub<P> {
                 // shadow hits this decision made are this action's: taken now, so that no other call's log can write them as its own
                 let shadow = self.engine.take_shadow_hits();
                 // the call is made without the lock when the backend says it can make this kind of call for this app from any thread
-                let source = self.live.clone().filter(|s| s.serves(app) && match job.call() { ActCall::Plain => s.can_act(app), ActCall::Quit => s.can_quit(app), ActCall::Secret => s.can_type_secret(app) });
+                let source = self.live.clone().filter(|s| queued && s.serves(app) && match job.call() { ActCall::Plain => s.can_act(app), ActCall::Quit => s.can_quit(app), ActCall::Secret => s.can_type_secret(app) });
                 // a secret that is typed without the lock is loaded here, under it, for the one call (and never logged)
                 let secret = (source.is_some() && job.call() == ActCall::Secret).then(|| self.engine.load_secret(&mut job));
                 ActBegun::Run(HubActJob { sid: sid.to_string(), app: app.to_string(), action: action.clone(), what, job, source, shadow, started, secret, holds_front: false })
@@ -1097,11 +1115,15 @@ impl<P: Platform> Hub<P> {
 
     /// The first half of a `capability` (F5): the session's policy, the lease and the intent line for a change, and every check of the engine,
     /// audited as ever; nothing asked of the platform yet.
-    pub fn capability_start(&mut self, sid: &str, req: &crate::Capability) -> CapBegun {
+    pub fn capability_start(&mut self, sid: &str, req: &crate::Capability) -> CapBegun { self.capability_start_in(sid, req, true) }
+
+    /// `capability_start`, told whether the caller holds the turns the request needs (`queued`): one that needs a lane and holds none gets
+    /// a job whose call is made under the hub lock (see `act_start_in`).
+    pub fn capability_start_in(&mut self, sid: &str, req: &crate::Capability, queued: bool) -> CapBegun {
         let started = Instant::now();
         match self.capability_decide(sid, req) {
             Ok(job) => {
-                let source = self.live.clone().filter(|s| job.is_platform_call() && s.can_capability(job.request()));
+                let source = self.live.clone().filter(|s| queued && job.is_platform_call() && s.can_capability(job.request()));
                 CapBegun::Run(HubCapJob { sid: sid.to_string(), req: req.clone(), job, source, started, browser_write: self.is_browser_write(req) })
             }
             Err(e) => {
@@ -1216,9 +1238,10 @@ impl<P: Platform> Hub<P> {
     /// wave2/browser: keep the list of tabs this session must let go of, and renew its lease (activity does).
     fn note_browser_tabs(&mut self, sid: &str, req: &crate::Capability, answer: Option<&crate::CapResult>) {
         let crate::Capability::Browser { app, op } = req else { return };
-        if let Some(l) = self.leases.get_mut(lease_key(app)) {
-            l.expires_ms = self.clock.now_ms() + l.ttl_ms.max(DEFAULT_LEASE_MS);
-        }
+        // activity renews the holder's own lease and no one else's (another session, or the person taking the app back, may hold it now:
+        // this call may have been in the browser while that happened)
+        let now = self.clock.now_ms();
+        if let Some(l) = self.leases.get_mut(lease_key(app)).filter(|l| l.owner == sid) { l.expires_ms = now + l.ttl_ms.max(DEFAULT_LEASE_MS); }
         let mine = self.browser_tabs.entry(sid.to_string()).or_default();
         match (op, answer) {
             (crate::BrowserOp::OpenTab { .. } | crate::BrowserOp::SelectTab { .. }, Some(crate::CapResult::Tab(t))) if t.owner.is_some() => {
@@ -1392,9 +1415,11 @@ pub fn act_shared<P: Platform, T>(
     // what the decision is going to read of the app, read first without the lock (a hung app holds up this thread and nobody else)
     let plan = lock().act_prefetch(sid, app, action);
     let prefetched = plan.map(|p| p.fetch());
-    let mut h = lock();
+    // a decision that had to wait for the hub lock judges by a read taken before the wait: it is not used, the decision reads for itself
+    let (mut h, contended) = lock_noting_wait(hub);
+    let prefetched = prefetched.filter(|_| !contended);
     setup(&mut h);
-    let r = match h.act_start_with(sid, app, action, prefetched) {
+    let r = match h.act_start_in(sid, app, action, prefetched, turn.is_some()) {
         ActBegun::Done(r) => r, // refused before the platform was asked: answered under this one hold
         ActBegun::Run(job) if !job.is_unlocked() => { let ran = h.act_run_here(&job); h.act_finish(job, ran) } // the backend makes no such call without the lock: the whole hub, as always
         ActBegun::Run(mut job) => {
@@ -1422,6 +1447,15 @@ pub fn act_shared<P: Platform, T>(
     done(&mut h, r)
 }
 
+/// The hub lock, and whether it was held by someone else when it was asked for.
+fn lock_noting_wait<P: Platform>(hub: &std::sync::Mutex<Hub<P>>) -> (std::sync::MutexGuard<'_, Hub<P>>, bool) {
+    match hub.try_lock() {
+        Ok(g) => (g, false),
+        Err(std::sync::TryLockError::Poisoned(p)) => (p.into_inner(), false),
+        Err(std::sync::TryLockError::WouldBlock) => (hub.lock().unwrap_or_else(|p| p.into_inner()), true),
+    }
+}
+
 /// A `capability` on a hub shared between threads (F5): the same as `act_shared`. The request waits for its app's turn (and the front's for
 /// opening something) without the hub lock, is decided under it, made without it when the backend says it can make this request from any
 /// thread (a screenshot, the clipboard, a window or menu list, a file panel, a tab operation), and recorded under it again.
@@ -1434,10 +1468,12 @@ pub fn capability_shared<P: Platform, T>(
 ) -> T {
     let lock = || hub.lock().unwrap_or_else(|p| p.into_inner());
     let lane = lock().capability_lane(sid, req);
-    let _turn = lane.map(|l| l.acquire()); // no hub lock held while waiting
+    let turn = lane.map(|l| l.acquire()); // no hub lock held while waiting
     let mut h = lock();
     setup(&mut h);
-    let r = match h.capability_start(sid, req) {
+    // a request that needs a turn and holds none (the lane was skipped while the backend did not serve the app) is made under the lock
+    let queued = turn.is_some() || h.capability_lane(sid, req).is_none();
+    let r = match h.capability_start_in(sid, req, queued) {
         CapBegun::Done(r) => r,
         CapBegun::Run(job) if !job.is_unlocked() => { let ran = h.capability_run_here(&job); h.capability_finish(job, ran) }
         CapBegun::Run(mut job) => {

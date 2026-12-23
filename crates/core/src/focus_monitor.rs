@@ -73,6 +73,12 @@ impl FocusMonitor {
     /// The action returned.
     pub fn end(&self) { self.lock().end(Instant::now()); }
 
+    /// Action `seq` returned: its window and no other runs on for the grace period (actions on different apps overlap, F5).
+    pub fn end_seq(&self, seq: u64) { self.lock().end_seq(seq, Instant::now()); }
+
+    /// The open windows as (action number, returned), for a test.
+    pub fn open_windows(&self) -> Vec<(u64, bool)> { self.lock().open_windows() }
+
     pub fn take_events(&self) -> Vec<FocusEvent> { self.lock().take_events() }
 
     pub fn set_restore(&self, on: bool) { self.lock().set_restore(on); }

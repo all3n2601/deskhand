@@ -112,6 +112,9 @@ impl FocusWatch {
         if let Some(a) = self.active.iter_mut().find(|a| a.seq == seq) { a.returned = Some(now); }
     }
 
+    /// The windows that are open, as (action number, whether the action has returned): what a test looks at.
+    pub fn open_windows(&self) -> Vec<(u64, bool)> { self.active.iter().map(|a| (a.seq, a.returned.is_some())).collect() }
+
     /// Whether looking at the front is still worth doing.
     pub fn is_active(&self, now: Instant) -> bool {
         self.active.iter().any(|a| a.returned.is_none_or(|r| now <= r + self.grace))
