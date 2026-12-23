@@ -8,10 +8,10 @@ use deskhand_core::{Clock, ErrorCode, Event, EventKind, EventSink, Subscription,
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use deskhand_rpc::{Listener, Stream};
-use std::io::{BufRead, BufReader, Read, Write};
+use deskhand_rpc::{read_bounded_line, read_bounded_line_with_terminator, Listener, Stream};
+use std::io::{BufReader, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::cell::RefCell;
 use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -26,6 +26,68 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 pub const RECONNECT_GRACE_MS: u64 = 60_000;
 /// After this long without a connection `doctor` stops saying the extension is reconnecting by itself.
 pub const STALE_DETACHED_MS: u64 = 10 * 60_000;
+
+/// Maximum concurrent connections accepted by the browser bridge (audit B5).
+/// Bounds the threads spawned per connection (reader, writer, optional probe, handshake timer).
+pub const MAX_BRIDGE_CONNECTIONS: usize = 16;
+
+/// Parse the browser bridge `hello` line. Returns `(browser_name, supports_ping)`.
+/// Names are a closed set so a host cannot shadow non-browser desktop apps.
+pub fn parse_hello_line(line: &[u8]) -> Option<(&'static str, bool)> {
+    if line.len() as u64 > MAX_HELLO_LINE {
+        return None;
+    }
+    let hello: Value = serde_json::from_slice(line).ok()?;
+    if hello.get("type").and_then(Value::as_str) != Some("hello") {
+        return None;
+    }
+    let name = match hello.get("browser").and_then(Value::as_str) {
+        Some("chrome") => "Chrome",
+        Some("chromium") => "Chromium",
+        Some("firefox") => "Firefox",
+        _ => return None,
+    };
+    // R6.6: an extension that answers pings says so; one that does not is never pinged or judged by them
+    let pings = hello.get("ping").and_then(Value::as_u64).is_some_and(|v| v >= 1);
+    Some((name, pings))
+}
+
+/// Error returned when parsing a bridge message line from a native host.
+#[derive(Debug)]
+pub enum BridgeLineError {
+    Oversize { max: usize },
+    Json(serde_json::Error),
+}
+
+/// Parse one body line sent from the native host, rejecting oversize lines before JSON decoding.
+pub fn parse_message_line(line: &[u8]) -> Result<Value, BridgeLineError> {
+    if line.len() > crate::host::MAX_FROM_BROWSER {
+        return Err(BridgeLineError::Oversize { max: crate::host::MAX_FROM_BROWSER });
+    }
+    serde_json::from_slice(line).map_err(BridgeLineError::Json)
+}
+
+/// RAII slot guarding `MAX_BRIDGE_CONNECTIONS` so early returns and panics always free the slot.
+struct ConnSlot(Arc<AtomicUsize>);
+impl ConnSlot {
+    fn try_acquire(open: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let mut cur = open.load(Ordering::SeqCst);
+        loop {
+            if cur >= max {
+                return None;
+            }
+            match open.compare_exchange_weak(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Some(Self(Arc::clone(open))),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// How many lines may wait to be written to one browser. Commands are small and the extension is pinged every 2 s, so a
 /// queue this long means the host is not reading at all: the connection is closed (the extension reconnects).
@@ -668,11 +730,20 @@ impl BrowserBridge {
             return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the browser bridge has no peer authentication configured, so it accepts nobody (BrowserBridge::with_auth)"));
         }
         listener.set_nonblocking(true)?;
+        let open = Arc::new(AtomicUsize::new(0));
         while !stop.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok(stream) => {
+                    let Some(slot) = ConnSlot::try_acquire(&open, MAX_BRIDGE_CONNECTIONS) else {
+                        // Over the connection cap: close unanswered without spawning threads (audit B5).
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        continue;
+                    };
                     let me = self.clone();
-                    std::thread::spawn(move || me.connection(stream));
+                    std::thread::spawn(move || {
+                        let _slot = slot;
+                        me.connection(stream);
+                    });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
                 Err(e) => return Err(e),
@@ -720,36 +791,30 @@ impl BrowserBridge {
         };
 
         let mut reader = BufReader::new(stream);
-        // 3. the secret, on a bounded line
-        let mut first = String::new();
-        let got = (&mut reader).take(MAX_AUTH_LINE).read_line(&mut first).unwrap_or(0);
-        if got == 0 || !first.ends_with('\n') { return refuse_with(Refusal::NoSecret); }
-        if let Err(r) = auth.judge_line(&first) { return refuse_with(r); }
+        // 3. the secret, on a bounded line (audit B1/B5)
+        let first_bytes = match read_bounded_line_with_terminator(&mut reader, (MAX_AUTH_LINE as usize).saturating_sub(1)) {
+            Ok(Some((b, true))) => b,
+            _ => return refuse_with(Refusal::NoSecret),
+        };
+        let Ok(first) = std::str::from_utf8(&first_bytes) else { return refuse_with(Refusal::NoSecret) };
+        if let Err(r) = auth.judge_line(first) { return refuse_with(r); }
         // the process on the socket is still the one that was checked (a descriptor can be handed to another process)
         let again = auth.probe(reader.get_ref());
         if let Err(r) = auth.judge_peer(&again) { return refuse_with(r); }
         if again.cred != facts.cred && again.cred.pid.is_some() && facts.cred.pid.is_some() { return refuse_with(Refusal::PeerChanged); }
 
-        // 4. the hello
-        let mut first = String::new();
-        let got = (&mut reader).take(MAX_HELLO_LINE).read_line(&mut first).unwrap_or(0);
-        if got == 0 || !first.ends_with('\n') {
-            if timed_out.load(Ordering::Relaxed) { return refuse_with(Refusal::Timeout); }
-            done.store(true, Ordering::Relaxed);
-            return;
-        }
+        // 4. the hello, on a bounded line (audit B1/B5)
+        let hello_bytes = match read_bounded_line_with_terminator(&mut reader, (MAX_HELLO_LINE as usize).saturating_sub(1)) {
+            Ok(Some((b, true))) => b,
+            _ => {
+                if timed_out.load(Ordering::Relaxed) { return refuse_with(Refusal::Timeout); }
+                done.store(true, Ordering::Relaxed);
+                return;
+            }
+        };
         done.store(true, Ordering::Relaxed);
         if timed_out.load(Ordering::Relaxed) { return; }
-        let Ok(hello) = serde_json::from_str::<Value>(&first) else { return };
-        if hello.get("type").and_then(Value::as_str) != Some("hello") { return; }
-        let name = match hello.get("browser").and_then(Value::as_str) {
-            Some("chrome") => "Chrome",
-            Some("chromium") => "Chromium",
-            Some("firefox") => "Firefox",
-            _ => return,
-        };
-        // R6.6: an extension that answers pings says so; one that does not is never pinged or judged by them
-        let pings = hello.get("ping").and_then(Value::as_u64).is_some_and(|v| v >= 1);
+        let Some((name, pings)) = parse_hello_line(&hello_bytes) else { return };
         let conn = Arc::new(Conn {
             name: name.to_string(),
             out: spawn_writer(writer),
@@ -780,9 +845,8 @@ impl BrowserBridge {
             std::thread::spawn(move || while c.probe() { std::thread::sleep(tick) });
         }
 
-        for line in reader.lines() {
-            let Ok(line) = line else { break };
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+        while let Ok(Some(line)) = read_bounded_line(&mut reader, crate::host::MAX_FROM_BROWSER) {
+            if let Ok(v) = parse_message_line(&line) {
                 conn.handle(v);
             }
         }

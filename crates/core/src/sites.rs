@@ -260,8 +260,8 @@ fn punycode(label: &str) -> Option<String> {
                 h += 1;
             }
         }
-        delta += 1;
-        n += 1;
+        delta = delta.checked_add(1)?;
+        n = n.checked_add(1)?;
     }
     Some(out)
 }

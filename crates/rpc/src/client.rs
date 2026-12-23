@@ -3,7 +3,7 @@ use crate::transport::Stream;
 use deskhand_core::{Action, Api, ApprovalNotice, ApprovalView, Base, Check, ErrorCode, Event, EventKind, Metrics, Node, Outcome, Recv, SettleConfig, SettleReport, Settler, TreeRead, TreeReadWire};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::net::Shutdown;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
@@ -11,6 +11,8 @@ use std::time::Duration;
 
 /// How long a call waits for its response before giving up.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Largest accepted daemon response line (screenshots can carry up to 12 MiB of base64 PNG).
+const MAX_RESPONSE_LINE: usize = 32 << 20;
 
 thread_local! {
     /// Why the last `Client::connect*` on this thread could not reach the socket (the io error's kind and message).
@@ -133,9 +135,9 @@ impl Client {
         let (resp_tx, responses) = channel();
         let (ev_tx, events) = channel();
         std::thread::spawn(move || {
-            for line in BufReader::new(stream).lines() {
-                let Ok(line) = line else { break };
-                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            let mut reader = BufReader::new(stream);
+            while let Ok(Some(line)) = crate::framing::read_bounded_line(&mut reader, MAX_RESPONSE_LINE) {
+                let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
                 if v["method"] == "event" {
                     let sub = v["params"]["subscription"].as_str().unwrap_or("").to_string();
                     if let Ok(event) = serde_json::from_value::<Event>(v["params"]["event"].clone()) {

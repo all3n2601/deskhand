@@ -454,6 +454,9 @@ pub fn handle_line<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, line: &s
 }
 
 fn handle_value<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, line: &str) -> Option<Value> {
+    if line.len() > MAX_LINE {
+        return Some(err(Value::Null, INVALID_REQUEST, "request too large", None));
+    }
     let v: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(e) => return Some(err(Value::Null, PARSE_ERROR, &format!("parse error: {e}"), None)),

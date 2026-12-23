@@ -1,14 +1,18 @@
-use deskhand_core::sha256;
+use crate::framing::{read_bounded_line, LineError};
 use crate::transport::make_private;
+use deskhand_core::sha256;
 use deskhand_core::{AuditRecord, AuditSink, ErrorCode, NewEntry};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// The `prev` of the very first record in a log: 64 zeros.
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+/// Largest single JSONL record line accepted by the audit-log reader (1 MiB).
+pub const MAX_RECORD_LINE: usize = 1 << 20;
+
 /// Rotate once the file would grow past this many bytes (10 MB).
 pub const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024;
 /// Previous files kept beside the active one (`audit.jsonl.1` is the newest of them). 0 = keep every one:
@@ -103,25 +107,41 @@ fn scan(path: &Path, before: Option<Link>, from_start: bool) -> Result<Scan, Str
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Scan { last: before, ..Scan::default() }),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
+    scan_reader(&mut BufReader::new(f), path, before, from_start)
+}
+
+fn scan_reader(r: &mut impl BufRead, path: &Path, before: Option<Link>, from_start: bool) -> Result<Scan, String> {
     let mut out = Scan { last: before.clone(), ..Scan::default() };
     let mut prev: Option<Link> = before;
     let mut first = true;
-    let mut raw = Vec::new();
-    let mut r = BufReader::new(f);
     let mut n = 0usize;
     loop {
-        raw.clear();
-        if r.read_until(b'\n', &mut raw).map_err(|e| format!("line {}: {e}", n + 1))? == 0 { break; }
+        let raw = match read_bounded_line(r, MAX_RECORD_LINE) {
+            Ok(Some(b)) => b,
+            Ok(None) => break,
+            Err(LineError::Oversize { max }) => return Err(format!("line {}: record exceeds {max} byte limit", n + 1)),
+            Err(LineError::Io(e)) => return Err(format!("line {}: {e}", n + 1)),
+        };
         n += 1;
-        if raw.last() == Some(&b'\n') { raw.pop(); }
         let rec: AuditRecord = serde_json::from_slice(&raw).map_err(|e| format!("line {n}: not a valid record ({e})"))?;
+        if rec.seq == 0 {
+            return Err(format!("line {n}: invalid seq 0 (sequence numbers start at 1)"));
+        }
         if let Some(p) = &prev {
-            if rec.seq != p.seq + 1 {
-                if first {
+            match p.seq.checked_add(1) {
+                Some(want) if rec.seq == want => {}
+                Some(_) if first => {
                     // across a rotation: the previous file's end and this file's start do not meet
                     note(&mut out.broken, path, n, rec.seq, format!("follows seq {} of the previous file but is numbered {}: a file was removed or replaced", p.seq, rec.seq));
-                } else {
-                    return Err(format!("line {n}: expected seq {}, found {}", p.seq + 1, rec.seq));
+                }
+                Some(want) => {
+                    return Err(format!("line {n}: expected seq {want}, found {}", rec.seq));
+                }
+                None if first => {
+                    note(&mut out.broken, path, n, rec.seq, format!("follows seq {} of the previous file (overflow) and is numbered {}", p.seq, rec.seq));
+                }
+                None => {
+                    return Err(format!("line {n}: sequence number overflow after seq {}", p.seq));
                 }
             }
         }
@@ -165,17 +185,49 @@ fn note(slot: &mut Option<Break>, file: &Path, line: usize, seq: u64, reason: St
     }
 }
 
-/// The last record of the newest previous file, if any.
+/// Read at most the last `MAX_RECORD_LINE + 1` bytes of `f`, returning `(start_offset, bytes)`.
+fn read_tail(f: &mut File) -> std::io::Result<(u64, Vec<u8>)> {
+    let len = f.metadata()?.len();
+    let cap = (MAX_RECORD_LINE as u64).saturating_add(2);
+    let start = len.saturating_sub(cap);
+    f.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(f, cap), &mut buf)?;
+    Ok((start, buf))
+}
+
+/// The last record of the newest previous file, if any. Reads only the tail so a huge rotated file
+/// cannot exhaust memory.
 fn predecessor(path: &Path) -> Result<Option<Link>, String> {
     let prev = rotated(path, 1);
-    if !prev.exists() { return Ok(None); }
-    // only the last line is needed here; `verify_chain` is the full check of older files
-    let bytes = std::fs::read(&prev).map_err(|e| format!("cannot read {}: {e}", prev.display()))?;
+    let mut f = match File::open(&prev) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", prev.display())),
+    };
+    let (offset, bytes) = read_tail(&mut f).map_err(|e| format!("cannot read {}: {e}", prev.display()))?;
     let body = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
-    let Some(start) = body.iter().rposition(|&b| b == b'\n').map(|i| i + 1).or(if body.is_empty() { None } else { Some(0) }) else { return Ok(None) };
+    if body.is_empty() { return Ok(None); }
+    let start = match body.iter().rposition(|&b| b == b'\n') {
+        Some(i) => i + 1,
+        None if offset > 0 => return Err(format!("{}: last line exceeds {MAX_RECORD_LINE} byte limit", prev.display())),
+        None => 0,
+    };
     let line = &body[start..];
+    if line.len() > MAX_RECORD_LINE {
+        return Err(format!("{}: last line exceeds {MAX_RECORD_LINE} byte limit", prev.display()));
+    }
     let rec: AuditRecord = serde_json::from_slice(line).map_err(|e| format!("{}: last line is not a valid record ({e})", prev.display()))?;
     Ok(Some(Link { seq: rec.seq, hash: sha256::hex(line), chained: rec.prev.is_some() }))
+}
+
+/// Scan and verify an in-memory audit log (used by fuzzers and property tests).
+pub fn scan_audit_bytes(bytes: &[u8]) -> Result<Report, String> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    let s = scan_reader(&mut cursor, Path::new("<memory>"), None, true)?;
+    let last_seq = s.last.as_ref().map_or(0, |l| l.seq);
+    let head = s.last.map(|l| l.hash);
+    Ok(Report { files: vec![], records: s.records, legacy: s.legacy, last_seq, head, broken: s.broken })
 }
 
 /// Check the active log file: every line parses and `seq` runs on by one with no gaps. Returns the
@@ -254,25 +306,37 @@ pub fn default_audit_path() -> Option<PathBuf> {
     Some(dir.join("audit.jsonl"))
 }
 
-/// A crash in the middle of a write leaves a last line without its newline. That record never
-/// completed, so it is cut off (and said so) rather than leaving the daemon unable to start. Any
-/// other damage is still refused. Returns whether something was cut.
-fn cut_torn_tail(path: &Path) -> Result<bool, String> {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-    };
-    if bytes.is_empty() || bytes.ends_with(b"\n") { return Ok(false); }
+/// Decide whether an in-memory log ends with a torn `AuditRecord` tail that should be truncated.
+/// Returns `Some(keep_len)` when the last unterminated line looks like a truncated record.
+pub fn cut_torn_tail_bytes(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() || bytes.ends_with(b"\n") { return None; }
     let keep = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     let tail = String::from_utf8_lossy(&bytes[keep..]);
     if serde_json::from_str::<AuditRecord>(&tail).is_ok() || !tail.starts_with("{\"seq\":") {
         // a complete record that only lacks its newline, or something that is not one of our records
         // cut short: not a crash artifact, so leave it to `verify` to judge
-        return Ok(false);
+        return None;
     }
+    Some(keep)
+}
+
+/// A crash in the middle of a write leaves a last line without its newline. That record never
+/// completed, so it is cut off (and said so) rather than leaving the daemon unable to start. Any
+/// other damage is still refused. Returns whether something was cut.
+fn cut_torn_tail(path: &Path) -> Result<bool, String> {
+    let mut f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let (offset, bytes) = read_tail(&mut f).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if bytes.is_empty() || bytes.ends_with(b"\n") { return Ok(false); }
+    // If we started mid-file and saw no newline, the tail exceeds MAX_RECORD_LINE; leave it for verify.
+    if offset > 0 && !bytes.contains(&b'\n') { return Ok(false); }
+    let Some(rel_keep) = cut_torn_tail_bytes(&bytes) else { return Ok(false) };
+    let keep = offset + rel_keep as u64;
     let f = OpenOptions::new().write(true).open(path).map_err(|e| format!("cannot repair {}: {e}", path.display()))?;
-    f.set_len(keep as u64).map_err(|e| format!("cannot repair {}: {e}", path.display()))?;
+    f.set_len(keep).map_err(|e| format!("cannot repair {}: {e}", path.display()))?;
     Ok(true)
 }
 
@@ -332,7 +396,10 @@ impl FileLog {
         let file = open_active(path)?;
         let len = file.metadata().map_err(|e| format!("cannot read audit log {}: {e}", path.display()))?.len();
         let (next_seq, last_hash) = match &s.last {
-            Some(l) => (l.seq + 1, l.hash.clone()),
+            Some(l) => (
+                l.seq.checked_add(1).ok_or_else(|| format!("audit log {} sequence number overflow at seq {}", path.display(), l.seq))?,
+                l.hash.clone(),
+            ),
             None => (1, GENESIS.to_string()),
         };
         let chain_break = s.broken.map(|b| format!("the hash chain is broken at {b}"));
@@ -425,9 +492,8 @@ fn seq_of(line: &[u8]) -> Option<u64> {
 #[cfg(not(unix))]
 fn first_seq_of(path: &Path) -> Option<u64> {
     let f = File::open(path).ok()?;
-    let mut line = Vec::new();
-    let n = BufReader::new(f).read_until(b'\n', &mut line).ok()?;
-    if n == 0 || !line.ends_with(b"\n") { return None; }
+    let (line, terminated) = crate::framing::read_bounded_line_with_terminator(&mut BufReader::new(f), MAX_RECORD_LINE).ok()??;
+    if !terminated { return None; }
     seq_of(&line)
 }
 
@@ -477,7 +543,8 @@ fn gather(last_seq: u64, first: Option<u64>, passes: usize, mut scan: impl FnMut
             }
         }
         let want_to = first.map_or(last_seq, |f| f.saturating_sub(1));
-        if (last_seq + 1..=want_to).all(|q| found.contains_key(&q)) { break; }
+        let Some(start) = last_seq.checked_add(1) else { break };
+        if (start..=want_to).all(|q| found.contains_key(&q)) { break; }
         pause();
     }
     found
@@ -516,7 +583,11 @@ pub fn follow(path: &Path, last: usize, out: &mut dyn Write, stop: &AtomicBool, 
     let mut buf = Vec::new();
     let mut switching = false;
     while !stop.load(Ordering::Relaxed) {
-        let n = reader.read_until(b'\n', &mut buf)?;
+        let remaining = (MAX_RECORD_LINE as u64).saturating_add(1).saturating_sub(buf.len() as u64);
+        let n = std::io::Read::take(&mut reader, remaining).read_until(b'\n', &mut buf)?;
+        if buf.len() > MAX_RECORD_LINE && buf.last() != Some(&b'\n') {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("audit record exceeds {MAX_RECORD_LINE} byte limit")));
+        }
         if n > 0 && buf.last() == Some(&b'\n') {
             pos += buf.len() as u64;
             if first_seq.is_none() { first_seq = seq_of(&buf); }
