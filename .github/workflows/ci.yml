@@ -415,6 +415,49 @@ jobs:
           DESKHAND_REQUIRE_FIREFOX: "1"
         run: node extension/test/firefox.mjs
 
+  # The browser features end to end through the real chain (R6.2, R6.3, R6.7 to R6.12): headless Chrome for Testing with a
+  # throwaway profile and the extension loaded, the native host the browser starts, the daemon and `deskhand mcp` over stdio,
+  # driven against 127.0.0.1 fixture pages and checked in the real page (extension/test/e2e, docs/manual-tests.md). Chrome
+  # for Testing comes from Playwright's pinned build, not the runner's Chrome: branded Chrome 137 and later ignores
+  # --load-extension. Headless only, nothing is shown; a skip is a failure here (DESKHAND_REQUIRE_E2E). Logs, the tool-call
+  # transcript, the audit log and screenshots are uploaded whatever the result.
+  browser-e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Build deskhand and the native host
+        run: cargo build -p deskhand-cli --locked
+      - name: Chrome for Testing (Playwright's pinned build, into its own cache)
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then deps="--with-deps"; else deps=""; fi
+          npx --yes playwright@1.66.1 install $deps chromium
+      - name: Browser end to end (extension/test/e2e/run.mjs)
+        env:
+          DESKHAND_REQUIRE_E2E: "1"
+          DESKHAND_E2E_ARTIFACTS: ${{ github.workspace }}/e2e-out
+        run: node extension/test/e2e/run.mjs
+      - name: Keep the logs, transcript, audit log and screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: browser-e2e-${{ matrix.os }}
+          path: e2e-out/
+          if-no-files-found: warn
+          retention-days: 14
+
   # The npm launcher (npm/, unpublished) and the release scripts' tests: Node only, no network, no
   # dependencies, on the oldest and newest Node the launcher supports.
   node-scripts:
