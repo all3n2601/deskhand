@@ -10,6 +10,7 @@ mod prompt;
 mod recipecmd;
 mod recordcmd;
 mod schedulecmd;
+mod selftest;
 mod topcmd;
 mod triggercmd;
 mod viewcmd;
@@ -395,6 +396,11 @@ fn main() -> ExitCode {
     if argv.first().map(String::as_str) == Some(deskhand_platform_macos::indicator::HELPER_ARG) && argv.len() == 1 {
         return ExitCode::from(u8::try_from(deskhand_platform_macos::indicator::run_helper()).unwrap_or(1));
     }
+    // ---- live check kit: `selftest` has flags of its own (docs/live-checks.md) ----
+    if argv.first().map(String::as_str) == Some("selftest") {
+        return ExitCode::from(selftest::main(&argv[1..]));
+    }
+    // ---- end live check kit ----
     let cli = match args::parse(&argv) {
         Ok(c) => c,
         Err(e) if e.starts_with(args::POLICY_FILE_REFUSED) => {

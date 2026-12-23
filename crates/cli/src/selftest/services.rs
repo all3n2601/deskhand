@@ -1,0 +1,179 @@
+//! Everything a check needs besides its own session: the person, the clock, other sessions, subprocesses, the front app,
+//! and the scratch files. `live.rs` gives the real ones; the unit tests give scripted ones.
+use super::desk::Desk;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// What a subprocess did. `status` is `None` when it could not be started or was killed at its timeout.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CmdOut {
+    pub status: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+}
+
+impl CmdOut {
+    pub fn ok(&self) -> bool { self.status == Some(0) }
+    /// The last `n` characters of stdout then stderr, for evidence.
+    pub fn tail(&self, n: usize) -> String {
+        let all = format!("{}{}{}", self.stdout, if self.stderr.is_empty() { "" } else { "\n--- stderr ---\n" }, self.stderr);
+        let cut = all.chars().count().saturating_sub(n);
+        all.chars().skip(cut).collect()
+    }
+}
+
+pub trait Services {
+    /// The app in front now, by name (`None` when it cannot be read).
+    fn front_app(&mut self) -> Option<String>;
+    /// Whether an app of this name runs now.
+    fn app_running(&mut self, app: &str) -> bool;
+    /// Whether a person can answer (stdin is a terminal).
+    fn interactive(&self) -> bool;
+    /// A yes/no question; anything but `y`/`yes` is no.
+    fn ask(&mut self, question: &str) -> bool;
+    fn tell(&mut self, msg: &str);
+    fn sleep(&mut self, d: Duration);
+    /// A new session on the private daemon (dropped when the box is: its leases and undo history go with it).
+    fn session(&mut self, name: &str) -> Result<Box<dyn Desk>, String>;
+    /// A session on the second private daemon, the one started with `--foreground allow` (started the first time it is asked for).
+    fn foreground_session(&mut self, name: &str) -> Result<Box<dyn Desk>, String>;
+    /// Whether the `--foreground allow` daemon has been started this sitting.
+    fn foreground_running(&self) -> bool;
+    /// The person's `resume` after a stop, over a connection with no session.
+    fn resume(&mut self) -> Result<(), String>;
+    /// Run a command to the end. `argv[0] == "deskhand"` is this very binary; the daemon's socket is added by the caller.
+    fn run(&mut self, argv: &[String], timeout: Duration) -> CmdOut;
+    /// Start a command and come back at once; `wait` collects it.
+    fn spawn(&mut self, argv: &[String]) -> Result<usize, String>;
+    fn wait(&mut self, handle: usize, timeout: Duration) -> CmdOut;
+    /// The private daemon's socket.
+    fn socket(&self) -> PathBuf;
+    /// The repository root (for `extension/test`), when known.
+    fn repo(&self) -> Option<PathBuf>;
+    /// Create the scratch files and start the private daemon. Registers its own cleanup.
+    fn start_desktop(&mut self) -> Result<Scratch, String>;
+    /// Add a step to the cleanup list (run last-in first-out by `cleanup`).
+    fn on_cleanup(&mut self, step: CleanupStep);
+    /// Run every cleanup step once, and say what each did.
+    fn cleanup(&mut self) -> Vec<CleanupLine>;
+}
+
+/// The throwaway files of one sitting, all under one temp directory the kit made and removes, all named with one token.
+#[derive(Debug, Clone)]
+pub struct Scratch {
+    pub dir: PathBuf,
+    pub token: String,
+    pub doc: PathBuf,
+    pub folder: PathBuf,
+    pub pick: PathBuf,
+    pub traces: PathBuf,
+}
+
+/// What the scratch document says when it opens: a line for OCR to find, and the token that names its window.
+pub fn doc_seed(token: &str) -> String {
+    format!("deskhand selftest scratch {token}\nQUICK BROWN FOX OCR MARKER\n")
+}
+
+impl Scratch {
+    /// The names, without touching the disk.
+    pub fn plan(dir: &Path, token: &str) -> Scratch {
+        let folder = dir.join(format!("deskhand-selftest-{token}-folder"));
+        Scratch {
+            dir: dir.to_path_buf(),
+            token: token.to_string(),
+            doc: dir.join(format!("deskhand-selftest-{token}.txt")),
+            pick: folder.join(format!("pick-me-{token}.txt")),
+            folder,
+            traces: dir.join("traces"),
+        }
+    }
+
+    /// Make the directory (which must not exist yet) and the files in it.
+    pub fn create(dir: &Path, token: &str) -> std::io::Result<Scratch> {
+        let s = Scratch::plan(dir, token);
+        std::fs::create_dir(&s.dir)?;
+        std::fs::create_dir(&s.folder)?;
+        std::fs::create_dir(&s.traces)?;
+        std::fs::write(&s.doc, doc_seed(token))?;
+        std::fs::write(&s.pick, format!("picked by the deskhand selftest {token}\n"))?;
+        std::fs::write(s.folder.join("leave-me.txt"), "the selftest never opens this one\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // the traces hold what was typed: owner only, like the daemon's own --record directory
+            std::fs::set_permissions(&s.traces, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(s)
+    }
+
+    /// The document's window title as TextEdit shows it.
+    pub fn doc_title(&self) -> String { self.doc.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
+    pub fn folder_title(&self) -> String { self.folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
+}
+
+/// One thing to put back at the end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CleanupStep {
+    /// Close a window the kit opened, found by a title that holds the scratch token (never any other window).
+    CloseWindow { app: String, title_has: String },
+    /// Quit an app the kit itself launched (it was not running when the sitting started). Never forced.
+    QuitApp { app: String },
+    /// Stop a daemon the kit started.
+    StopDaemon { label: String, pid: u32 },
+    /// Remove the scratch directory.
+    RemoveDir { path: PathBuf },
+}
+
+impl CleanupStep {
+    pub fn describe(&self) -> String {
+        match self {
+            CleanupStep::CloseWindow { app, title_has } => format!("close the {app} window titled with {title_has:?}"),
+            CleanupStep::QuitApp { app } => format!("quit {app} (the selftest launched it)"),
+            CleanupStep::StopDaemon { label, pid } => format!("stop the {label} daemon (pid {pid})"),
+            CleanupStep::RemoveDir { path } => format!("remove {}", path.display()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupLine {
+    pub step: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// The cleanup list: last in, first out, each step once, and a failure never stops the steps after it.
+#[derive(Debug, Default)]
+pub struct Cleanup {
+    steps: Vec<CleanupStep>,
+}
+
+impl Cleanup {
+    pub fn push(&mut self, s: CleanupStep) {
+        if !self.steps.contains(&s) {
+            self.steps.push(s);
+        }
+    }
+    pub fn run(&mut self, mut exec: impl FnMut(&CleanupStep) -> Result<String, String>) -> Vec<CleanupLine> {
+        let mut out = vec![];
+        while let Some(s) = self.steps.pop() {
+            let r = exec(&s);
+            out.push(CleanupLine { step: s.describe(), ok: r.is_ok(), detail: r.unwrap_or_else(|e| e) });
+        }
+        out
+    }
+}
+
+/// Remove the scratch directory, refusing anything that is not one the kit made (a name it gives, under a temp root).
+pub fn remove_scratch_dir(path: &Path) -> Result<String, String> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if !name.starts_with("dh-selftest-") {
+        return Err(format!("refused to remove {}: not a directory the selftest made", path.display()));
+    }
+    if !path.exists() {
+        return Ok(format!("{} was already gone", path.display()));
+    }
+    std::fs::remove_dir_all(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+    Ok(format!("removed {}", path.display()))
+}
