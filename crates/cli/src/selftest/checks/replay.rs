@@ -9,6 +9,12 @@ use std::time::Duration;
 
 pub fn run(ctx: &mut Ctx) -> Verdict { done(go(ctx)) }
 
+/// The dry run, then the live replay, both through the private daemon (which applies its own policy: a client may not pass one).
+pub fn argvs(trace: &str, sock: &str) -> [Vec<String>; 2] {
+    let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    [v(&["deskhand", "replay", trace, "--dry-run", "--socket", sock]), v(&["deskhand", "replay", trace, "--socket", sock])]
+}
+
 fn go(ctx: &mut Ctx) -> Step<Verdict> {
     let s = ctx.scratch()?;
     let (token, traces) = (s.token.clone(), s.traces.clone());
@@ -28,8 +34,9 @@ fn go(ctx: &mut Ctx) -> Step<Verdict> {
     let Some(trace) = trace else { return Ok(Verdict::fail("no trace in the --record directory holds the source session's edit")) };
     let sock = ctx.svc.socket().to_string_lossy().into_owned();
     let file = trace.to_string_lossy().into_owned();
-    let dry = ctx.svc.run(&["deskhand".into(), "replay".into(), file.clone(), "--dry-run".into(), "--allow".into(), APP.into(), "--socket".into(), sock.clone()], Duration::from_secs(60));
-    let live = ctx.svc.run(&["deskhand".into(), "replay".into(), file, "--socket".into(), sock], Duration::from_secs(90));
+    let [dry, live] = argvs(&file, &sock);
+    let dry = ctx.svc.run(&dry, Duration::from_secs(60));
+    let live = ctx.svc.run(&live, Duration::from_secs(90));
     let _ = area(ctx)?;
     let text = doc_text(ctx)?;
     let n = text.matches(&marker).count();

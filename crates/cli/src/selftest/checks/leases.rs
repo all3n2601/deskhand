@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 
 pub fn run(ctx: &mut Ctx) -> Verdict { done(go(ctx)) }
 
+pub fn list_argv(sock: &str) -> Vec<String> { vec!["deskhand".into(), "leases".into(), "list".into(), "--socket".into(), sock.into()] }
+
 fn rpc(ctx: &mut Ctx, d: &mut dyn Desk, label: &str, method: &str, params: Value) -> Result<Value, String> {
     let r = d.rpc(method, params.clone());
     ctx.calls.push(json!({"session": label, "rpc": method, "args": params, "error": r.is_err(), "answer": match &r { Ok(v) => v.to_string(), Err(e) => e.clone() }}));
@@ -42,7 +44,7 @@ fn go(ctx: &mut Ctx) -> Step<Verdict> {
     let own = ctx.tool_on(&mut *a, "lease-a", "append_text", json!({"app": APP, "id": ida, "text": format!(" LEASE-A-{token}")}));
     let theirs = ctx.tool_on(&mut *b, "lease-b", "append_text", json!({"app": APP, "id": idb, "text": format!(" LEASE-B-{token}")}));
     let sock = ctx.svc.socket().to_string_lossy().into_owned();
-    let list = ctx.svc.run(&["deskhand".into(), "leases".into(), "list".into(), "--socket".into(), sock], std::time::Duration::from_secs(10));
+    let list = ctx.svc.run(&list_argv(&sock), std::time::Duration::from_secs(10));
     let text = ctx.doc_text().unwrap_or_default();
     let ok = clash.is_err() && !own.error && theirs.error && text.contains(&format!("LEASE-A-{token}")) && !text.contains(&format!("LEASE-B-{token}"));
     Ok(Verdict::check(ok, "both window leases granted side by side; the other's window was refused to each; only the holder's edit landed",

@@ -8,12 +8,18 @@ use std::time::Duration;
 
 pub fn run(ctx: &mut Ctx) -> Verdict { done(go(ctx)) }
 
+pub fn argv(out: &str, sock: &str) -> Vec<String> {
+    ["deskhand", "record", "--app", APP, "--out", out, "--duration", "8", "--socket", sock].iter().map(|s| s.to_string()).collect()
+}
+
+pub fn validate_argv(out: &str) -> Vec<String> { vec!["deskhand".into(), "recipe".into(), "validate".into(), out.into()] }
+
 fn go(ctx: &mut Ctx) -> Step<Verdict> {
     let s = ctx.scratch()?;
     let token = s.token.clone();
     let out = s.dir.join(format!("draft-{token}.toml")).to_string_lossy().into_owned();
     let sock = ctx.svc.socket().to_string_lossy().into_owned();
-    let argv: Vec<String> = ["deskhand", "record", "--app", APP, "--out", &out, "--duration", "8", "--socket", &sock].iter().map(|s| s.to_string()).collect();
+    let argv = argv(&out, &sock);
     let h = ctx.svc.spawn(&argv).map_err(Verdict::fail)?;
     ctx.svc.sleep(Duration::from_millis(2000));
     let id = area(ctx)?;
@@ -25,7 +31,7 @@ fn go(ctx: &mut Ctx) -> Step<Verdict> {
     if !done_rec.ok() || draft.is_empty() {
         return Ok(Verdict::fail(format!("record did not write a draft (exit {:?})", done_rec.status)).with("record_output", done_rec.tail(2000)));
     }
-    let val = ctx.svc.run(&["deskhand".into(), "recipe".into(), "validate".into(), out.clone()], Duration::from_secs(20));
+    let val = ctx.svc.run(&validate_argv(&out), Duration::from_secs(20));
     let ok = val.ok() && draft.contains(APP) && !draft.contains(secret_ish.trim());
     Ok(Verdict::check(ok, "the draft was written, names TextEdit, holds none of the typed text, and validates",
         format!("validate exit {:?}; names TextEdit {}; typed text kept out {}", val.status, draft.contains(APP), !draft.contains(secret_ish.trim())))

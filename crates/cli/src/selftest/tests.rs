@@ -638,3 +638,11 @@ fn the_secure_field_script_compiles() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn every_deskhand_command_line_a_check_runs_is_one_the_parser_takes() {
+    for argv in checks::subcommand_argvs("/tmp/dh-selftest-x/m.sock", "/tmp/dh-selftest-x/file") {
+        assert_eq!(argv[0], "deskhand");
+        if let Err(e) = crate::args::parse(&argv[1..]) { panic!("{argv:?}: {e}"); }
+    }
+}

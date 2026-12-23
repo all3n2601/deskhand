@@ -30,6 +30,15 @@ pub use yield_human::tally;
 #[cfg(all(test, target_os = "macos"))]
 pub use secret::FIELD_SCRIPT;
 
+/// Every `deskhand` command line a check runs, so a test can hold each to the real argument parser.
+#[cfg(test)]
+pub fn subcommand_argvs(sock: &str, file: &str) -> Vec<Vec<String>> {
+    let mut v = vec![record::argv(file, sock), record::validate_argv(file), leases::list_argv(sock)];
+    v.extend(replay::argvs(file, sock));
+    v.extend(top::argvs(sock));
+    v
+}
+
 /// Every script the browser checks run, in the order a sitting runs them.
 #[cfg(test)]
 pub fn browser_scripts() -> &'static [&'static str] { &browser::SCRIPTS }
