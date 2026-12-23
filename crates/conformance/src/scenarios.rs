@@ -29,6 +29,7 @@ pub const ALL: &[Scenario] = &[
     Scenario { name: "window_management", claim: "windows are listed and moved, resized and closed with a read-back where claimed, an unknown window is not_found and a bad size invalid_input; unsupported (and nothing changed) elsewhere", run: window_management },
     Scenario { name: "ocr", claim: "ocr lists the texts of the window with boxes in screen points in reading order, duplicates merged and unsure ones dropped, under ids a press refuses; a denied app is policy_blocked; a missing recogniser is unavailable and says what to install; where the picture of a window cannot be taken yet it is unsupported and says why", run: ocr },
     Scenario { name: "window_raise_follows_the_foreground_rule", claim: "where a raise puts a window in front of other apps' windows (Windows, X11) it is refused with foreground_required, in the plan and in act, while its app is in the background, and other window operations are not; where it stays inside the app it works from the background", run: window_raise_follows_the_foreground_rule },
+    Scenario { name: "window_ids_match_the_tree", claim: "every window list_windows names is the node with that id and title in read_tree, and an element read inside a window is in that window's scope (what a window lease checks), before and after a dialog opens; where windows cannot be listed, window_management checks the refusal", run: window_ids_match_the_tree },
 ];
 
 fn id_of(t: &Node, role: &str, title: &str) -> Result<String, String> {
@@ -606,5 +607,34 @@ pub fn ocr(b: &dyn Backend) -> Check {
     // an app with a tree is read from the tree, not from pixels
     let t = s.tree(APP).must("a read of the app")?;
     ensure!(t.find("AXPixelRegion", None).is_none(), "a tree with content is never read from pixels");
+    Ok(())
+}
+
+/// R7.6: a window lease names a window by the id `list_windows` gave and then judges an element by whether its id lies under
+/// that one (`element_in_window`). That only holds if the listing's ids are the ids the same windows have in `read_tree`:
+/// every listed window is found in a full read under its id with its title, and an element read inside a window is in that
+/// window's scope, before and after a dialog opens. Where windows cannot be listed, `window_management` checks the refusal.
+pub fn window_ids_match_the_tree(b: &dyn Backend) -> Check {
+    if !b.caps().window_management { return Ok(()); }
+    let mut s = open(b);
+    for dialog in [false, true] {
+        if dialog { s.open_dialog(); }
+        let Ok(CapResult::Windows { windows }) = s.capability(&Capability::Windows { app: APP.into() }) else { return Err(format!("list_windows (dialog open: {dialog})")) };
+        ensure!(!windows.is_empty(), "the fixture app lists no window (dialog open: {dialog})");
+        let t = s.tree_view(APP, true).must("read the whole tree")?;
+        for w in &windows {
+            let n = t.find_by_id(&w.id).ok_or_else(|| format!("listed window {:?} has id {:?}, which is not in the tree (dialog open: {dialog}):\n{}", w.title, w.id, t.render()))?;
+            ensure_eq!(n.title, w.title, "the tree's node at listed window id {:?} (dialog open: {dialog})", w.id);
+        }
+        let main = windows.iter().find(|w| w.title == "Main").ok_or_else(|| format!("no window titled Main in {windows:?}"))?;
+        let save = id_of(&t, "AXButton", "Save")?;
+        ensure!(deskhand_core::element_in_window(&save, &main.id), "Save ({save}) is read inside Main, so it is in Main's scope ({})", main.id);
+        for other in windows.iter().filter(|w| w.id != main.id && !deskhand_core::element_in_window(&w.id, &main.id)) {
+            ensure!(!deskhand_core::element_in_window(&save, &other.id), "Save ({save}) is not in window {:?} ({})", other.title, other.id);
+        }
+        if let (Some(ok), Some(confirm)) = (t.find("AXButton", Some("OK")), windows.iter().find(|w| w.title == "Confirm")) {
+            ensure!(deskhand_core::element_in_window(&ok.id, &confirm.id), "OK ({}) is in the Confirm window's scope ({})", ok.id, confirm.id);
+        }
+    }
     Ok(())
 }

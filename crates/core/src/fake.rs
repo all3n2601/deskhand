@@ -58,6 +58,9 @@ pub enum FakeQuit {
 }
 
 // ---- wave3/windows ----
+/// The tree's windows: the root's children with the role `AXWindow`, in order.
+fn window_nodes(tree: &Node) -> Vec<&Node> { tree.children.iter().filter(|c| c.role == "AXWindow").collect() }
+
 /// One window of the fake app, with the ways a real app limits what can be done to it.
 #[derive(Debug, Clone)]
 pub struct FakeWindow {
@@ -349,6 +352,14 @@ impl FakePlatform {
     /// A fake app with your own tree (for scenarios and perturbation tests).
     pub fn with_tree(app: &str, tree: Node) -> Self {
         let mut p = Self::new(app);
+        // R7.6: the windows `list_windows` gives are the tree's own (title, place), so a window id from the listing is the id
+        // the same window has in `read_tree`. A tree with no window keeps the one default window, as before.
+        let seeded: Vec<FakeWindow> = window_nodes(&tree).iter().enumerate().map(|(i, n)| {
+            let w = FakeWindow::new(&n.title);
+            let w = match n.bounds { Some(b) => w.at(b.x, b.y, b.w, b.h), None => w };
+            if i == 0 { w.main() } else { w }
+        }).collect();
+        if !seeded.is_empty() { *p.windows.borrow_mut() = seeded; }
         p.tree = RefCell::new(tree);
         p
     }
@@ -391,21 +402,49 @@ impl FakePlatform {
     }
 
     // ---- wave3/windows ----
-    /// Give the fake app these windows (ids are their positions, `0`, `1`, ...).
-    pub fn with_windows(self, windows: Vec<FakeWindow>) -> Self { *self.windows.borrow_mut() = windows; self }
+    /// Give the fake app these windows. The n-th is the tree's n-th window (a root child with the role `AXWindow`) and is listed
+    /// under that node's id; the node takes the window's title, and a window the tree has no node for gets an empty one at the
+    /// end of the root (R7.6: a listed window id is always the id of the same window in `read_tree`).
+    pub fn with_windows(self, windows: Vec<FakeWindow>) -> Self {
+        {
+            let mut t = self.tree.borrow_mut();
+            let at: Vec<usize> = t.children.iter().enumerate().filter(|(_, c)| c.role == "AXWindow").map(|(i, _)| i).collect();
+            for (k, w) in windows.iter().enumerate() {
+                match at.get(k) {
+                    Some(&i) => t.children[i].title = w.info.title.clone(),
+                    None => {
+                        let id = crate::tree::child_id(&t.id, t.children.len());
+                        t.children.push(Node::new(id, "AXWindow").with_title(&w.info.title));
+                    }
+                }
+            }
+        }
+        *self.windows.borrow_mut() = windows;
+        self
+    }
     /// A window operation shows in the read-back only from the n-th read of the windows after the write (an animation).
     pub fn with_window_lag(self, reads: u32) -> Self { self.window_lag.set(reads); self }
     /// The windows as the app has them now (for a test to check what an operation did).
     pub fn window_state(&self) -> Vec<crate::WindowInfo> { self.list_windows() }
     /// Change the app's windows from outside, as the person or the app would.
     pub fn edit_windows(&self, change: impl FnOnce(&mut Vec<FakeWindow>)) { change(&mut self.windows.borrow_mut()); }
+    /// The n-th window is listed under the id of the tree's n-th window node; one beyond the tree's windows (a test that took a
+    /// node away, or one that changed the windows behind the tree's back) keeps its position as its id.
     fn list_windows(&self) -> Vec<crate::WindowInfo> {
-        self.windows.borrow().iter().enumerate().map(|(i, w)| { let mut info = w.info.clone(); info.id = i.to_string(); info }).collect()
+        let t = self.tree.borrow();
+        let ids: Vec<String> = window_nodes(&t).iter().map(|n| n.id.clone()).collect();
+        self.windows.borrow().iter().enumerate().map(|(i, w)| { let mut info = w.info.clone(); info.id = ids.get(i).cloned().unwrap_or_else(|| i.to_string()); info }).collect()
     }
     fn apply_window_op(&self, i: usize, op: &crate::WindowOp) {
         use crate::WindowOp as Op;
+        if matches!(op, Op::Close) {
+            // the window's node goes from the tree with it, and the ids after it move up, as positions do on a real platform
+            let mut t = self.tree.borrow_mut();
+            if let Some(at) = t.children.iter().enumerate().filter(|(_, c)| c.role == "AXWindow").map(|(j, _)| j).nth(i) { t.children.remove(at); t.assign_ids(); }
+            self.windows.borrow_mut().remove(i);
+            return;
+        }
         let mut ws = self.windows.borrow_mut();
-        if matches!(op, Op::Close) { ws.remove(i); return; }
         if matches!(op, Op::Raise) {
             for (j, w) in ws.iter_mut().enumerate() { w.info.main = j == i; w.info.focused = j == i; }
             return;
@@ -835,7 +874,7 @@ impl crate::WindowSystem for FakePlatform {
         Ok(self.list_windows())
     }
     fn write(&self, id: &str, op: &crate::WindowOp) -> Result<(), ErrorCode> {
-        let i: usize = id.parse().map_err(|_| ErrorCode::NotFound)?;
+        let i = self.list_windows().iter().position(|w| w.id == id).ok_or(ErrorCode::NotFound)?;
         let (refused, ignored) = { let ws = self.windows.borrow(); let w = ws.get(i).ok_or(ErrorCode::NotFound)?; (w.refuses.contains(&op.name()), w.ignores.contains(&op.name())) };
         if refused { return Err(ErrorCode::Unsupported); }
         self.window_writes.borrow_mut().push((id.to_string(), *op));
