@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run_steps","arguments":{"app":"TextEdit","steps":[{"tool":"set_value","role":"TextArea","text":"hi"},{"tool":"press_key","key":"Return"}]}}}

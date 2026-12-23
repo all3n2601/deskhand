@@ -1,7 +1,7 @@
 //! Walking and acting on an accessibility tree, written against the `A11y` trait so it can be tested
 //! with an in-memory tree and run for real over D-Bus (`bus.rs`).
 use crate::input::{desktop_alias, desktop_id, entry_names, session_refusal_detail, EntryInfo, Session};
-use crate::roles::{ax_role, has_state, STATE_ACTIVE, STATE_CHECKED, STATE_EDITABLE, STATE_MULTI_LINE, STATE_SHOWING};
+use crate::roles::{ax_role, has_state, is_modal_dialog, STATE_ACTIVE, STATE_CHECKED, STATE_EDITABLE, STATE_MULTI_LINE, STATE_SHOWING};
 use deskhand_core::{
     child_id, clip_for_children, off_screen, parse_path, snippet, Action, Bounds, Check, ElementId, ErrorCode, Event, EventKind,
     EventSink, Foreground, Node, Outcome, Platform, Subscription,
@@ -338,8 +338,16 @@ impl<B: A11y> AtspiPlatform<B> {
         };
         // `build_node` numbers each child by its index among *all* of its parent's children on the bus,
         // including ones it then hides, so ids resolve by position even with gaps.
-        match self.build_node(&root, String::new(), 0, &mut budget, Scope { clip: prune.then_some(None), relative: false, keep_header: false }, cache.as_ref()) {
-            Read::Node { node, .. } => Ok(node),
+        let web = std::cell::Cell::new(false);
+        match self.build_node(&root, String::new(), 0, &mut budget, Scope { clip: prune.then_some(None), relative: false, keep_header: false, web: &web }, cache.as_ref()) {
+            Read::Node { node: mut n, .. } => {
+                // R2.2: an app that shows a web document (Chromium's `<dialog>.showModal()` arrives as a top-level `dialog` with
+                // MODAL, in the shape of a native one) has dialogs that belong to its page: they must not hide the application's own
+                // menus and other windows, which stay usable. The price: a native dialog of such an app (WebKit, Gecko, Electron's
+                // `showMessageBox`) is not scoped either; the full read has it and the page's own reader is the browser extension.
+                if web.get() { clear_modal(&mut n); }
+                Ok(n)
+            }
             _ => Err(ErrorCode::NotFound),
         }
     }
@@ -393,7 +401,7 @@ impl<B: A11y> AtspiPlatform<B> {
         scope: Scope,
         cache: Option<&TreeCache>,
     ) -> Read {
-        let Scope { clip, relative, keep_header } = scope;
+        let Scope { clip, relative, keep_header, web } = scope;
         let cached = cache.and_then(|c| c.by_el.get(el));
         let (states, role_name) = match cached {
             Some(it) => (it.states.clone(), it.role_name.clone()),
@@ -420,6 +428,7 @@ impl<B: A11y> AtspiPlatform<B> {
                 return Read::NotShowing { row: is_row(&role_name) };
             }
         }
+        if role_name == "document web" { web.set(true); }
         // In window-relative mode (GTK4), screen bounds are always (0,0) and discarded; skip calling `bounds(el)`
         // below the window so we don't pay two `GetExtents` D-Bus calls per element.
         let bounds = if relative && depth > 1 {
@@ -444,8 +453,11 @@ impl<B: A11y> AtspiPlatform<B> {
         } else {
             bounds
         };
-        // the windows themselves are never skipped; below them, what is outside the visible area is
-        if depth > 1 && clip.is_some_and(|c| off_screen(placed, c)) {
+        // the windows themselves are never skipped; below them, what is outside the visible area is. A modal dialog that a
+        // toolkit lists below the window that owns it is a window of its own, wherever it is: beside its owner or on
+        // another monitor it is still the thing the person has to answer (R2.2), so the owner's area does not judge it.
+        let modal = is_modal_dialog(&role_name, &states, depth);
+        if depth > 1 && !modal && clip.is_some_and(|c| off_screen(placed, c)) {
             if keep_header && header_node {
                 forced = true;
                 child_clip_override = true;
@@ -472,6 +484,7 @@ impl<B: A11y> AtspiPlatform<B> {
             None => &[],
         };
         let mut node = Node::new(id.clone(), role);
+        node.modal = modal;
         node.bounds = if relative || child_relative { None } else { bounds };
         node.title = match cached {
             Some(it) => it.name.clone(),
@@ -522,7 +535,7 @@ impl<B: A11y> AtspiPlatform<B> {
                             break;
                         }
                         let is_hdr = cache.and_then(|c| c.by_el.get(&kids[i])).is_some_and(|it| is_header(&it.role_name));
-                        let cscope = Scope { clip: if is_hdr { None } else { child_clip }, relative: child_relative, keep_header: is_hdr };
+                        let cscope = Scope { clip: if is_hdr { None } else { child_clip }, relative: child_relative, keep_header: is_hdr, web };
                         match self.build_node(&kids[i], child_id(&id, i), depth + 1, budget, cscope, cache) {
                             Read::Node { node: child, .. } => node.children.push(child),
                             Read::ScrolledOut { .. } => node.collapsed += 1,
@@ -540,7 +553,7 @@ impl<B: A11y> AtspiPlatform<B> {
                             node.collapsed += kids.len() - i; // siblings cut by the node budget
                             break;
                         }
-                        let cscope = Scope { clip: child_clip, relative: child_relative, keep_header: is_long_rows };
+                        let cscope = Scope { clip: child_clip, relative: child_relative, keep_header: is_long_rows, web };
                         match self.build_node(c, child_id(&id, i), depth + 1, budget, cscope, cache) {
                             Read::Node { node: n, forced: child_forced } => {
                                 if child_forced {
@@ -647,10 +660,18 @@ impl TreeCache {
 /// `None` until a window sets it). `relative`: positions below are read in window coordinates (see
 /// `positions_are_window_relative`). `keep_header`: direct child of a long list/table where a header is kept even if scrolled out.
 #[derive(Clone, Copy)]
-struct Scope {
+struct Scope<'a> {
     clip: Option<Option<Bounds>>,
     relative: bool,
     keep_header: bool,
+    /// Set when the read meets a web page's document (`document web`) anywhere in the app (R2.2: see `read`).
+    web: &'a std::cell::Cell<bool>,
+}
+
+/// Take the modal mark off every node of the tree.
+fn clear_modal(n: &mut Node) {
+    n.modal = false;
+    n.children.iter_mut().for_each(clear_modal);
 }
 
 /// What reading one element came to.
@@ -2743,5 +2764,161 @@ mod tests {
         let ext = p.a11y.extents_calls.load(std::sync::atomic::Ordering::Relaxed);
         // Only the window itself + the initial probe in positions_are_window_relative (<= 3), never per-row.
         assert!(ext <= 5, "expected screen bounds() to be skipped in window-relative mode, got {ext}");
+    }
+
+    // ---- dialog scoping (R2.2): a modal dialog, alert or file chooser narrows the compact read to itself ----
+
+    /// 0 app -> [1 frame "Doc" -> [2 "Bold", 3 group -> [4 "Italic"]], 5 <dialog role> "Confirm" -> [6 label, 7 "OK"]]
+    fn with_dialog(role: &str, dialog_states: &[u32]) -> AtspiPlatform<Mock> {
+        let items = vec![
+            Item { name: "Gedit".into(), role: "application".into(), children: vec![1, 5], ..Default::default() },
+            item("Doc", "frame", &[2, 3]),
+            item("Bold", "push button", &[]),
+            item("", "panel", &[4]),
+            item("Italic", "push button", &[]),
+            Item { states: bits(dialog_states), ..item("Confirm", role, &[6, 7]) },
+            item("Discard changes?", "label", &[]),
+            item("OK", "push button", &[]),
+        ];
+        AtspiPlatform::new(Mock::new(items, vec![0]))
+    }
+    const MODAL: u32 = crate::roles::STATE_MODAL;
+
+    #[test]
+    fn a_modal_dialog_alert_or_file_chooser_is_marked_modal_and_stays_a_window() {
+        for role in ["dialog", "alert", "file chooser", "color chooser", "font chooser"] {
+            let t = with_dialog(role, &[STATE_SHOWING, MODAL]).tree("Gedit").unwrap();
+            let d = t.find("AXWindow", Some("Confirm")).unwrap_or_else(|| panic!("{role} is a window: {}", t.render()));
+            assert!(d.modal, "{role}");
+            assert!(!t.find("AXWindow", Some("Doc")).unwrap().modal, "the main window is not");
+        }
+    }
+
+    #[test]
+    fn a_dialog_that_is_not_modal_is_not_marked_and_nothing_is_scoped() {
+        let p = with_dialog("dialog", &[STATE_SHOWING]);
+        let t = p.tree("Gedit").unwrap();
+        assert!(!t.find("AXWindow", Some("Confirm")).unwrap().modal);
+        let compact = p.tree_view("Gedit", false).unwrap();
+        assert!(compact.find("AXButton", Some("Bold")).is_some(), "the window under it can still be used, so it is listed");
+        assert!(compact.dialog_scoped().is_none());
+    }
+
+    #[test]
+    fn a_top_level_window_that_is_modal_is_scoped_even_when_the_toolkit_calls_it_a_window() {
+        // GTK4's plain modal Gtk.Window is a "window", not a "dialog"
+        for role in ["frame", "window"] {
+            let t = with_dialog(role, &[STATE_SHOWING, MODAL]).tree("Gedit").unwrap();
+            assert!(t.find("AXWindow", Some("Confirm")).unwrap().modal, "{role}");
+            assert_eq!(t.dialog_scoped().unwrap().children[0].title, "Confirm");
+        }
+    }
+
+    #[test]
+    fn an_app_that_shows_a_web_page_does_not_scope_to_a_dialog_so_its_menus_and_windows_stay_listed() {
+        // Electron as seen in CI: <dialog>.showModal() arrives as a top-level `dialog` with MODAL, beside the page window,
+        // a native menu bar and another window; the page's document is in the first window
+        let items = vec![
+            Item { name: "Web".into(), role: "application".into(), children: vec![1, 2, 6, 7], ..Default::default() },
+            item("fixture", "frame", &[3]),
+            item("", "menu bar", &[]),
+            item("", "panel", &[4]),
+            item("page", "document web", &[5]),
+            item("Save", "push button", &[]),
+            Item { states: bits(&[STATE_SHOWING, MODAL]), ..item("Confirm", "dialog", &[8]) },
+            item("Other", "frame", &[]),
+            item("OK", "push button", &[]),
+        ];
+        let t = AtspiPlatform::new(Mock::new(items, vec![0])).tree("Web").unwrap();
+        let d = t.find("AXWindow", Some("Confirm")).expect("the dialog is still read");
+        assert!(!d.modal, "it is taken for the page's");
+        assert!(t.dialog_scoped().is_none(), "so the compact read is not narrowed to it");
+        assert!(t.find("AXButton", Some("Save")).is_some() && t.find("AXMenuBar", None).is_some() && t.find("AXWindow", Some("Other")).is_some());
+    }
+
+    #[test]
+    fn an_app_with_no_web_page_scopes_as_before() {
+        let items = vec![
+            Item { name: "App".into(), role: "application".into(), children: vec![1, 3], ..Default::default() },
+            item("fixture", "frame", &[2]),
+            item("Save", "push button", &[]),
+            Item { states: bits(&[STATE_SHOWING, MODAL]), ..item("Open file", "file chooser", &[]) },
+        ];
+        let t = AtspiPlatform::new(Mock::new(items, vec![0])).tree("App").unwrap();
+        assert_eq!(t.dialog_scoped().unwrap().children[0].title, "Open file");
+    }
+
+    #[test]
+    fn a_window_below_the_top_level_that_is_marked_modal_is_not_scoped() {
+        // 0 app -> 1 frame -> 2 window (marked modal, but only a pane of the frame, not a window of the app)
+        let items = vec![
+            Item { name: "Gedit".into(), role: "application".into(), children: vec![1], ..Default::default() },
+            item("Doc", "frame", &[2, 3]),
+            Item { states: bits(&[STATE_SHOWING, MODAL]), ..item("Inner", "window", &[]) },
+            item("Bold", "push button", &[]),
+        ];
+        let t = AtspiPlatform::new(Mock::new(items, vec![0])).tree("Gedit").unwrap();
+        assert!(t.dialog_scoped().is_none());
+    }
+
+    #[test]
+    fn the_compact_read_lists_only_the_modal_dialog_and_counts_the_rest() {
+        let p = with_dialog("dialog", &[STATE_SHOWING, MODAL]);
+        let full = p.tree_view("Gedit", true).unwrap();
+        assert!(full.find("AXButton", Some("Bold")).is_some() && full.find("AXButton", Some("OK")).is_some(), "the full read shows everything:\n{}", full.render());
+        let scoped = p.tree_view("Gedit", false).unwrap().dialog_scoped().expect("a modal dialog is open");
+        assert!(scoped.find("AXButton", Some("OK")).is_some());
+        assert!(scoped.find("AXStaticText", Some("Discard changes?")).is_some());
+        assert!(scoped.find("AXButton", Some("Bold")).is_none() && scoped.find("AXButton", Some("Italic")).is_none());
+        assert_eq!(scoped.collapsed, 4, "the main window, its two buttons and the group");
+        assert_eq!(scoped.find("AXButton", Some("OK")).unwrap().id, full.find("AXButton", Some("OK")).unwrap().id, "ids are the full tree's");
+        assert!(scoped.render().contains("-- dialog open"), "{}", scoped.render());
+    }
+
+    #[test]
+    fn a_modal_dialog_that_is_not_showing_does_not_scope() {
+        // a dialog that was closed but is still in the tree (hidden, state set without SHOWING)
+        let p = with_dialog("dialog", &[STATE_ACTIVE, MODAL]);
+        let t = p.tree("Gedit").unwrap();
+        assert!(t.find("AXWindow", Some("Confirm")).is_none());
+        assert!(t.dialog_scoped().is_none());
+    }
+
+    /// 0 app -> 1 frame "Doc" (0,0 400x300) -> [2 "Bold", 3 `role` "Confirm" (`rect`) below the frame, MODAL or not -> [4 "OK" (`ok`)]]
+    fn owned_dialog_at(role: &str, rect: Bounds, ok: Bounds, modal: bool) -> AtspiPlatform<Mock> {
+        let at = |mut it: Item, b: Bounds| { it.extents = Some(b); it };
+        let states = if modal { bits(&[STATE_SHOWING, MODAL]) } else { bits(&[STATE_SHOWING]) };
+        let items = vec![
+            Item { name: "Gedit".into(), role: "application".into(), children: vec![1], ..Default::default() },
+            at(item("Doc", "frame", &[2, 3]), Bounds::new(0, 0, 400, 300)),
+            at(item("Bold", "push button", &[]), Bounds::new(10, 10, 60, 20)),
+            Item { states, ..at(item("Confirm", role, &[4]), rect) },
+            at(item("OK", "push button", &[]), ok),
+        ];
+        AtspiPlatform::new(Mock::new(items, vec![0]))
+    }
+
+    #[test]
+    fn a_modal_dialog_outside_or_half_outside_the_window_that_lists_it_keeps_its_controls_in_the_compact_read() {
+        for (name, rect, ok) in [
+            ("beside", Bounds::new(2000, 100, 300, 200), Bounds::new(2100, 250, 80, 30)),
+            ("half out", Bounds::new(300, 200, 400, 300), Bounds::new(600, 450, 80, 30)),
+        ] {
+            let p = owned_dialog_at("dialog", rect, ok, true);
+            let compact = p.tree_view("Gedit", false).unwrap();
+            assert!(compact.find("AXWindow", Some("Confirm")).is_some_and(|d| d.modal), "{name}: the dialog is kept:\n{}", compact.render());
+            assert!(compact.find("AXButton", Some("OK")).is_some(), "{name}: so is its OK button (judged against the dialog, not the window above it):\n{}", compact.render());
+            let scoped = compact.dialog_scoped().unwrap_or_else(|| panic!("{name}: scoping must apply"));
+            assert_eq!(scoped.find("AXButton", Some("OK")).unwrap().id, "0.1.0");
+            assert!(scoped.find("AXButton", Some("Bold")).is_none(), "{name}: the window's controls are hidden");
+        }
+    }
+
+    #[test]
+    fn a_dialog_that_is_not_modal_outside_the_window_above_it_is_still_counted_and_left_out() {
+        let p = owned_dialog_at("dialog", Bounds::new(2000, 100, 300, 200), Bounds::new(2100, 250, 80, 30), false);
+        let compact = p.tree_view("Gedit", false).unwrap();
+        assert!(compact.find("AXWindow", Some("Confirm")).is_none());
+        assert_eq!(compact.find("AXWindow", Some("Doc")).unwrap().collapsed, 1, "counted, as before");
     }
 }

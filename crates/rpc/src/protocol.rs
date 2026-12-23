@@ -31,6 +31,9 @@ use std::sync::{Arc, Mutex};
 /// "approve"|"deny", client?}), accepted only on a connection that has never opened a session. A peer that
 /// knows none of this sees the new codes as unknown ones and reads them as a refusal.
 ///
+/// R2.2 is additive on 0.13.0, with no version change: a tree node may carry `modal: true` (the platform says it is a modal
+/// dialog; the compact view is cut down to it and `note` says so). Absent means false; an older client ignores it.
+///
 /// R3.4 is additive on 0.12.0, with no version change: the methods `batch.begin` ({steps, rollback?}) and `batch.end` (a batch
 /// summary: planned, rollback, ran, failed_at?, rolled_back?, not_rolled_back?) bracket a `run_steps` batch (audited as
 /// `batch.begin` and `batch.end`, and kept as one segment in a live recording), and an `act` outcome may carry `undoable: true`
@@ -467,6 +470,9 @@ pub fn handle_line<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, line: &s
 }
 
 fn handle_value<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, line: &str) -> Option<Value> {
+    if line.len() > MAX_LINE {
+        return Some(err(Value::Null, INVALID_REQUEST, "request too large", None));
+    }
     let v: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(e) => return Some(err(Value::Null, PARSE_ERROR, &format!("parse error: {e}"), None)),

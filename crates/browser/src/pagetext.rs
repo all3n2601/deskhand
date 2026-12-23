@@ -7,6 +7,8 @@ pub const DEFAULT_CHARS: usize = 20_000;
 pub const MAX_CHARS: usize = 200_000;
 /// How many links `include_links` may add (the extension reads at most this many too).
 pub const MAX_LINKS: usize = 150;
+/// Maximum raw byte length accepted before cleaning page text (audit B9).
+pub const MAX_RAW_TEXT_BYTES: usize = 2_000_000;
 
 /// A character a person cannot see on a page but a model reads: format and bidi controls, zero-width characters,
 /// the "tag" block (U+E0000..E007F, which can spell out hidden instructions), private use, and control characters
@@ -18,6 +20,14 @@ fn invisible(c: char) -> bool {
 
 /// The page's words without the characters a person cannot see (see `invisible`).
 pub fn clean(text: &str) -> String { text.chars().filter(|c| !invisible(*c)).collect() }
+
+/// Reject raw page text over [`MAX_RAW_TEXT_BYTES`] before allocating a cleaned copy (audit B9).
+pub fn clean_bounded(text: &str) -> Option<String> {
+    if text.len() > MAX_RAW_TEXT_BYTES {
+        return None;
+    }
+    Some(clean(text))
+}
 
 /// The query as the page's lines are written: no invisible characters, runs of white space made one space.
 pub fn clean_query(q: &str) -> String { clean(q).split_whitespace().collect::<Vec<_>>().join(" ") }

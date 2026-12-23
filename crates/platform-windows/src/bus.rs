@@ -40,7 +40,7 @@ mod live {
         IUIAutomationScrollItemPattern, IUIAutomationTextPattern, IUIAutomationTextRange, TextPatternRangeEndpoint_End,
         TextPatternRangeEndpoint_Start, TextUnit_Character, UIA_ExpandCollapsePatternId, UIA_RangeValuePatternId,
         UIA_ScrollItemPatternId, UIA_TextPatternId, IUIAutomationTransformPattern, IUIAutomationWindowPattern, UIA_TransformPatternId,
-        UIA_WindowPatternId, WindowVisualState_Minimized, WindowVisualState_Normal,
+        UIA_WindowPatternId, UIA_WindowIsModalPropertyId, WindowVisualState_Minimized, WindowVisualState_Normal,
     };
     use windows::Win32::System::SystemInformation::GetTickCount;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -312,6 +312,18 @@ mod live {
             let is_multiline = hwnd_is_multiline(control_type, unsafe { el.CachedNativeWindowHandle() }.unwrap_or_default());
             let name = unsafe { el.CachedName() }.ok().map(|b| String::from_utf16_lossy(&b)).unwrap_or_default();
             let is_password = unsafe { el.CachedIsPassword() }.ok().is_some_and(|v| v.as_bool());
+            // R2.2: only a window can be modal; the property is read for nothing else
+            let is_modal = control_type == WINDOW
+                && unsafe {
+                    match el.GetCachedPropertyValue(UIA_WindowIsModalPropertyId) {
+                        Ok(mut v) => {
+                            let b = v.Anonymous.Anonymous.vt == VT_BOOL && v.Anonymous.Anonymous.Anonymous.boolVal.as_bool();
+                            let _ = VariantClear(&mut v);
+                            b
+                        }
+                        Err(_) => false,
+                    }
+                };
             let key = if is_offscreen == Some(true) {
                 // Off-screen items are never acted on, so don't bloat the element cache (or fall back to live GetRuntimeId).
                 cached_runtime_key(el).unwrap_or_default()
@@ -409,6 +421,7 @@ mod live {
                 bounds,
                 is_password,
                 is_multiline,
+                is_modal,
                 can_value,
                 value,
                 children,
@@ -419,7 +432,7 @@ mod live {
     }
 
     /// Every property `read_cached_node` reads.
-    const CACHED_PROPS: [UIA_PROPERTY_ID; 9] = [
+    const CACHED_PROPS: [UIA_PROPERTY_ID; 10] = [
         UIA_RuntimeIdPropertyId,
         UIA_ControlTypePropertyId,
         UIA_NamePropertyId,
@@ -429,6 +442,7 @@ mod live {
         UIA_NativeWindowHandlePropertyId,
         UIA_IsValuePatternAvailablePropertyId,
         UIA_ValueValuePropertyId,
+        UIA_WindowIsModalPropertyId,
     ];
 
     /// Where an element's children come from in a cached read.
@@ -754,6 +768,14 @@ mod live {
 
         fn is_multiline(&self, el: &El) -> bool {
             self.element(el).is_some_and(|el| multiline(&el))
+        }
+
+        // NOT verified outside CI: `WindowPattern.IsModal` of a live element (the per-node fallback of the cached read).
+        fn is_modal(&self, el: &El) -> bool {
+            self.element(el)
+                .and_then(|el| unsafe { el.GetCurrentPatternAs::<IUIAutomationWindowPattern>(UIA_WindowPatternId) }.ok())
+                .and_then(|w| unsafe { w.CurrentIsModal() }.ok())
+                .is_some_and(|b| b.as_bool())
         }
 
         fn children(&self, el: &El) -> Result<Vec<El>, ErrorCode> {
@@ -1430,6 +1452,7 @@ mod live {
         fn bounds(&self, el: &El) -> Option<Bounds> { self.bus().ok()?.bounds(el) }
         fn is_password(&self, el: &El) -> bool { self.bus().ok().is_some_and(|b| b.is_password(el)) }
         fn is_multiline(&self, el: &El) -> bool { self.bus().ok().is_some_and(|b| b.is_multiline(el)) }
+        fn is_modal(&self, el: &El) -> bool { self.bus().ok().is_some_and(|b| b.is_modal(el)) }
         fn children(&self, el: &El) -> Result<Vec<El>, ErrorCode> { self.bus()?.children(el) }
         fn value(&self, el: &El) -> Option<String> { self.bus().ok()?.value(el) }
         fn can_value(&self, el: &El) -> bool { self.bus().ok().is_some_and(|b| b.can_value(el)) }

@@ -1,0 +1,1 @@
+{"version":1,"allow":["TextEdit"],"deny":["Terminal"],"ask":{"apps":["Mail"],"sites":["*.Bank.example"],"actions":["type_text"],"risky":true},"foreground":"ask"}

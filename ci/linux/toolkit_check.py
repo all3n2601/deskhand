@@ -10,7 +10,10 @@ What it asserts, for every toolkit, with the same names in every fixture:
   * every element carries bounds, and nothing in the compact read lies outside the window;
   * after the fixture scrolls to the end, the rows read are the last ones;
   * press works (a button changes a label), `append` into a field is verified, a password is neither read
-    nor writable, and a dialog opens, is read as a window with its button, and goes away when closed.
+    nor writable, and a dialog opens, is read as a window with its button, and goes away when closed;
+  * R2.2, dialog-first scoping: while that modal dialog is open the compact read lists only the dialog (and the
+    path to it), counts what it left out, and says so; the full read still lists the window under it; ids are the
+    same in both; and once the dialog is closed the compact read lists the window again.
 
 Prints `ok`, `FAIL`, `skip` (with the reason, recorded in docs/conformance.md) and `info` lines; exits 1 on
 any FAIL. Every check runs even after a failure, so one CI run shows everything that is wrong.
@@ -33,6 +36,13 @@ TABLE_ROWS = 200
 NO_SCREEN_POSITIONS = {"gtk4"}
 # Toolkits that build only the rows near the view: an off-screen row of these does not exist, so there is nothing to count.
 BUILDS_ONLY_VISIBLE_ROWS = {("gtk4", "table")}
+# Toolkits whose modal dialog is a window of its own that says MODAL, so the compact read must narrow to it (seen in CI:
+# GTK3 a `dialog`, GTK4 a plain `frame`, both with MODAL). Not asserted: Qt 6, whose `QDialog.open()` window is a `dialog` with
+# MODAL false (its AT-SPI bridge does not send it, so a modal dialog cannot be told from a non-modal one and is not scoped),
+# and Chromium's `<dialog>.showModal()`, which does reach AT-SPI as MODAL, as a top-level `dialog` beside the page window: that is the page's
+# dialog and must NOT hide the application's own menus and windows, so for Electron the check is the opposite one (below).
+SCOPES_A_MODAL_DIALOG = {"gtk3", "gtk4"}
+KEEPS_THE_WINDOW_FOR_A_PAGE_DIALOG = {"electron"}
 # Chromium's text inputs have no EditableText interface (only Text), so AT-SPI cannot write to them.
 NO_EDITABLE_TEXT = {"electron"}
 
@@ -161,7 +171,8 @@ def dump_atspi(tag):
                     extra += f" attrs={dict(o.get_attributes() or {})}"
                 except Exception as e:  # noqa: BLE001
                     extra = f" text=<{e}>"
-            return f"{'  ' * depth}{role!r} name={o.get_name()!r} showing={showing} {box} [{ifaces}]{extra}"
+            modal = o.get_state_set().contains(Atspi.StateType.MODAL)
+            return f"{'  ' * depth}{role!r} name={o.get_name()!r} showing={showing} modal={modal} {box} [{ifaces}]{extra}"
         except Exception as e:  # noqa: BLE001
             return f"{'  ' * depth}<{e}>"
 
@@ -234,6 +245,43 @@ def region(compact, full, label, pattern, total, first, last):
             check(f"{label}: every row read is inside the scroll area", not out, f"outside {box}: {out[:5]}")
         else:
             skip(f"{label}: rows inside the scroll area", "no scroll area with bounds above the rows (roles: " + ",".join(p.get("role", "?") for p in parents) + ")")
+
+
+def scoping():
+    """R2.2, with the modal dialog open: the compact read is the dialog and the path to it, the full read is everything."""
+    compact, _ = read_tree()
+    full, _ = read_tree(full=True)
+    if compact is None or full is None:
+        check("R2.2: the compact and the full read were made with the dialog open", False)
+        return
+    notes = [n.get("note") for n, _ in walk(compact) if n.get("note")]
+    save_in_compact = bool(find(compact, role="AXButton", title="Save"))
+    info(f"[{LABEL}] dialog open: compact read scoped={bool(notes)} (notes {notes[:1]}), Save listed in compact={save_in_compact}")
+    dump_atspi("with the dialog open (what the toolkit says about its roles and MODAL)")
+    print("=== compact tree with the dialog open (text)\n" + "\n".join(dh("tree", APP)[1].splitlines()[:40]), flush=True)
+    if LABEL in KEEPS_THE_WINDOW_FOR_A_PAGE_DIALOG:
+        # a <dialog> inside the web document is the page's: the compact read still lists the rest of the app (and says nothing about a dialog)
+        check("R2.2: a dialog inside a web page is still read (it is in the compact read)", find(compact, title="Confirm") and find(compact, role="AXButton", title="OK"))
+        # (the page's own controls are not listed: Chromium makes the document behind a modal <dialog> inert, so they are not showing;
+        # what must stay listed is the application's own chrome, which a scope to the dialog would have cut)
+        check("R2.2: but does not narrow the read: the application's own menu buttons (File, Edit) are still listed", find(compact, role="AXButton", title="File") and find(compact, role="AXButton", title="Edit"))
+        check("R2.2: and the read does not claim a dialog scoped it", not any("dialog open" in n for n in notes), f"notes: {notes}")
+        return
+    if LABEL not in SCOPES_A_MODAL_DIALOG:
+        skip("R2.2: the compact read narrows to the dialog", f"{LABEL}: its dialog is reported MODAL false over AT-SPI (Qt 6), so it cannot be told from a non-modal one; the dump above shows what this run did")
+        return
+    check("R2.2: the compact read says a dialog is open", any("dialog open" in n for n in notes), f"notes: {notes}")
+    check("R2.2: the compact read lists the dialog's OK button", find(compact, role="AXButton", title="OK"))
+    check("R2.2: the compact read does not list the window under the dialog (its Save button)", not save_in_compact)
+    check("R2.2: nor its fields and rows", not find(compact, role="AXTextField", title="Name") and not find(compact, pattern=r"Row \d+"))
+    dialog_nodes = find(compact, title="Confirm")
+    counted = [p.get("collapsed", 0) for _, parents in dialog_nodes[:1] for p in parents]
+    check("R2.2: what was left out is counted as hidden above the dialog", counted and max(counted) > 0, f"collapsed above it: {counted}")
+    check("R2.2: the full read still lists the window under the dialog", find(full, role="AXButton", title="Save") and find(full, role="AXTextField", title="Name"))
+    check("R2.2: and carries no dialog note", not any("dialog open" in (n.get("note") or "") for n, _ in walk(full)))
+    full_ok = [n for n, _ in find(full, role="AXButton", title="OK")]
+    compact_ok = [n for n, _ in find(compact, role="AXButton", title="OK")]
+    check("R2.2: ids are the same in both reads", full_ok and compact_ok and full_ok[0]["id"] == compact_ok[0]["id"], f"{[n['id'] for n in full_ok]} vs {[n['id'] for n in compact_ok]}")
 
 
 def main():
@@ -358,11 +406,16 @@ def main():
             check("the dialog's OK button is found", ok)
             if LABEL not in NO_SCREEN_POSITIONS:
                 check("the dialog has bounds", area(d.get("bounds")))
+            scoping()
             if ok:
                 rc, out, err = dh("press", APP, ok[0]["id"])
                 check("pressing OK is accepted", rc == 0, out + err)
                 gone = wait_for(lambda: not dialog(), 10)
                 check("the dialog is gone after OK", gone)
+                after = wait_for(lambda: (lambda t: t and find(t, role="AXButton", title="Save"))(read_tree()[0]), 10)
+                check("R2.2: once the dialog is closed the compact read lists the window under it again", after)
+                t, _ = read_tree()
+                check("and carries no dialog note", t and not any("dialog open" in (n.get("note") or "") for n, _ in walk(t)))
 
     print(f"info [{LABEL}] checks took {time.time() - t0:.0f}s")
     print(f"ALL [{LABEL}] CHECKS PASSED" if not failed else f"SOME [{LABEL}] CHECKS FAILED", flush=True)

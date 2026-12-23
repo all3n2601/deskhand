@@ -62,6 +62,7 @@ pub fn role_name_from_id(id: u32) -> &'static str {
         90 => "table row",
         91 => "tree item",
         94 => "document text",
+        95 => "document web", // a web page: Chromium, WebKit, Gecko (R2.2 leaves apps that show one unscoped)
         96 => "document email",
         98 => "list box",
         100 => "image map",
@@ -101,6 +102,18 @@ pub fn ax_role(role_name: &str, multi_line: bool) -> &'static str {
     }
 }
 
+/// Whether this element is a modal dialog: one the rest of the application cannot be used under until it is dismissed
+/// (R2.2). That is a dialog, alert, file chooser or colour/font chooser whose `MODAL` state is on, wherever it sits (a web
+/// page's `<dialog>` is inside the page), and a top-level `frame` or `window` with `MODAL` on (`depth` 1, directly under the
+/// application: GTK4's plain modal `Gtk.Window` is a `window`, not a `dialog`). A dialog that is not modal (a find bar, a tool
+/// palette) leaves the window under it usable and is just another window; a `window` below the top level is never one. Menus and
+/// popup menus are not dialogs here: the compact read closes them (`include_menus` opens them), which is their scoping.
+pub fn is_modal_dialog(role_name: &str, states: &[u32], depth: usize) -> bool {
+    let like = matches!(role_name, "dialog" | "alert" | "file chooser" | "color chooser" | "font chooser")
+        || (depth == 1 && matches!(role_name, "frame" | "window"));
+    like && has_state(states, STATE_MODAL)
+}
+
 /// Test a bit of an AT-SPI state set (`GetState` returns the bits as an array of u32 words).
 pub fn has_state(words: &[u32], bit: u32) -> bool {
     words.get((bit / 32) as usize).is_some_and(|w| w & (1 << (bit % 32)) != 0)
@@ -110,6 +123,7 @@ pub fn has_state(words: &[u32], bit: u32) -> bool {
 pub const STATE_ACTIVE: u32 = 1;
 pub const STATE_DEFUNCT: u32 = 6;
 pub const STATE_FOCUSED: u32 = 12;
+pub const STATE_MODAL: u32 = 16;
 pub const STATE_MULTI_LINE: u32 = 17;
 pub const STATE_SHOWING: u32 = 25;
 pub const STATE_EDITABLE: u32 = 7;
@@ -141,6 +155,27 @@ mod tests {
     }
 
     #[test]
+    fn only_a_modal_dialog_like_window_is_a_modal_dialog() {
+        let modal = [1 << STATE_MODAL | 1 << STATE_SHOWING];
+        let plain = [1 << STATE_SHOWING];
+        for role in ["dialog", "alert", "file chooser", "color chooser", "font chooser"] {
+            for depth in [1, 3] {
+                assert!(is_modal_dialog(role, &modal, depth), "{role} at {depth}");
+            }
+            assert!(!is_modal_dialog(role, &plain, 1), "{role} that is not modal leaves the window under it usable");
+        }
+        for role in ["frame", "window"] {
+            assert!(is_modal_dialog(role, &modal, 1), "a top-level {role} that is modal blocks the app's other windows");
+            assert!(!is_modal_dialog(role, &modal, 2), "a {role} below the top level is never taken for a dialog");
+            assert!(!is_modal_dialog(role, &plain, 1));
+        }
+        for role in ["popup menu", "menu", "push button", "panel", ""] {
+            assert!(!is_modal_dialog(role, &modal, 1), "{role} is not a dialog even if something marks it modal");
+        }
+        assert!(!is_modal_dialog("dialog", &[], 1));
+    }
+
+    #[test]
     fn state_bits_span_two_words() {
         let s = [1 << 7 | 1 << 25, 1 << 1]; // EDITABLE, SHOWING, and bit 33
         assert!(has_state(&s, STATE_EDITABLE) && has_state(&s, STATE_SHOWING));
@@ -154,6 +189,8 @@ mod tests {
     fn role_ids_from_cache_match_role_names() {
         assert_eq!(role_name_from_id(40), "password text");
         assert_eq!(role_name_from_id(75), "application");
+        assert_eq!(role_name_from_id(95), "document web");
+        assert_eq!(role_name_from_id(94), "document text");
         assert_eq!(role_name_from_id(23), "frame");
         assert_eq!(role_name_from_id(43), "push button");
         assert_eq!(role_name_from_id(7), "check box");

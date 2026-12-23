@@ -44,6 +44,8 @@ pub struct CachedTree {
     pub bounds: Option<Bounds>,
     pub is_password: bool,
     pub is_multiline: bool,
+    /// `WindowPattern.IsModal`: false for what has no window pattern.
+    pub is_modal: bool,
     pub can_value: bool,
     /// `None` when `is_password` is true or there is no `ValuePattern`.
     pub value: Option<String>,
@@ -85,6 +87,9 @@ pub trait Uia: Send + Sync {
     fn bounds(&self, _el: &El) -> Option<Bounds> { None }
     fn is_password(&self, el: &El) -> bool;
     fn is_multiline(&self, el: &El) -> bool;
+    /// `WindowPattern.IsModal` of a window: the rest of the application cannot be used until it is dismissed (a `MessageBox`,
+    /// a `ShowDialog`). False without the pattern, and by default (a transport that cannot tell scopes nothing).
+    fn is_modal(&self, _el: &El) -> bool { false }
     fn children(&self, el: &El) -> Result<Vec<El>, ErrorCode>;
     /// Current value, already hiding passwords. `None` when there is no Value pattern.
     fn value(&self, el: &El) -> Option<String>;
@@ -323,7 +328,12 @@ impl<B: Uia> UiaPlatform<B> {
                         self.uia.control_type(el)
                     }
                 };
-                if depth > 1 && clip.is_some_and(|c| off_screen(bounds, c)) {
+                // a modal window UI Automation lists below its owner is what the person has to answer wherever it is
+                // (R2.2), so the owner's area does not judge it (only asked of what would be dropped)
+                if depth > 1 && clip.is_some_and(|c| off_screen(bounds, c)) && !(ct == crate::roles::WINDOW && {
+                    self.calls.inc();
+                    self.uia.is_modal(el)
+                }) {
                     if keep_header && is_header(ct) {
                         forced = true;
                         child_clip_override = true;
@@ -335,8 +345,9 @@ impl<B: Uia> UiaPlatform<B> {
                 (ct, self.uia.is_multiline(el))
             }
         };
-        // the windows themselves are never skipped; below them, what is outside the visible area is
-        if matches!(src, NodeSource::Cached(_)) && depth > 1 && clip.is_some_and(|c| off_screen(bounds, c)) {
+        // the windows themselves are never skipped; below them, what is outside the visible area is, except a modal window
+        // (R2.2, as above)
+        if matches!(src, NodeSource::Cached(_)) && depth > 1 && clip.is_some_and(|c| off_screen(bounds, c)) && !self.is_modal_window(src) {
             if keep_header && is_header(control) {
                 forced = true;
                 child_clip_override = true;
@@ -348,6 +359,14 @@ impl<B: Uia> UiaPlatform<B> {
         let role = ax_role(control, multiline);
         let child_clip = if child_clip_override { None } else { clip.map(|c| clip_for_children(depth, role, bounds, c)) };
         let mut node = Node::new(id.clone(), role);
+        // R2.2: only a window can be modal, so no other element costs the question
+        node.modal = role == "AXWindow" && match src {
+            NodeSource::Cached(c) => c.is_modal,
+            NodeSource::Live(el) => {
+                self.calls.inc();
+                self.uia.is_modal(el)
+            }
+        };
         node.bounds = bounds;
         node.title = match src {
             NodeSource::Cached(c) => c.name.clone(),
@@ -452,6 +471,19 @@ impl<B: Uia> UiaPlatform<B> {
             }
         }
         Read::Node { node, forced }
+    }
+
+    /// Whether `src` is a window whose `WindowPattern.IsModal` is true (R2.2).
+    fn is_modal_window(&self, src: NodeSource<'_>) -> bool {
+        match src {
+            NodeSource::Cached(c) => c.control_type == crate::roles::WINDOW && c.is_modal,
+            NodeSource::Live(el) => {
+                self.calls.inc();
+                if self.uia.control_type(el) != crate::roles::WINDOW { return false; }
+                self.calls.inc();
+                self.uia.is_modal(el)
+            }
+        }
     }
 
     fn read(&self, app: &str, prune: bool) -> Result<Node, ErrorCode> {
@@ -914,6 +946,8 @@ pub mod mock {
         pub password: bool,
         pub offscreen: Option<bool>,
         pub multiline: bool,
+        /// A window whose `WindowPattern.IsModal` is true.
+        pub modal: bool,
         pub value: Option<String>,
         pub can_value: bool,
         pub can_invoke: bool,
@@ -945,6 +979,7 @@ pub mod mock {
                 password: false,
                 offscreen: Some(false),
                 multiline: false,
+                modal: false,
                 value: None,
                 can_value: false,
                 can_invoke: false,
@@ -1226,6 +1261,7 @@ pub mod mock {
                     bounds: it.rect.filter(Bounds::has_area),
                     is_password: it.password,
                     is_multiline: it.multiline,
+                    is_modal: it.modal,
                     can_value: it.can_value,
                     value: if it.password { None } else { it.value.clone() },
                     children,
@@ -1278,6 +1314,10 @@ pub mod mock {
         fn is_multiline(&self, e: &El) -> bool {
             self.count();
             self.known(e) && self.item(idx(e)).is_some_and(|i| i.multiline)
+        }
+        fn is_modal(&self, e: &El) -> bool {
+            self.count();
+            self.known(e) && self.item(idx(e)).is_some_and(|i| i.modal)
         }
         fn children(&self, e: &El) -> Result<Vec<El>, ErrorCode> {
             self.count();
@@ -2180,6 +2220,7 @@ mod tests {
                     bounds: None,
                     is_password: false,
                     is_multiline: false,
+                    is_modal: false,
                     can_value: false,
                     value: None,
                     child_count: 1, cache_calls: 0,
@@ -2191,6 +2232,7 @@ mod tests {
                         bounds: None,
                         is_password: true,
                         is_multiline: false,
+                        is_modal: false,
                         can_value: true,
                         value: Some("not-a-secret".into()),
                         children: vec![],
@@ -2238,6 +2280,7 @@ mod tests {
                     children: vec![],
                     child_count: 0,
                     cache_calls: self.0,
+                    is_modal: false,
                 }])
             }
             fn app_names(&self) -> Result<Vec<String>, ErrorCode> { Ok(vec!["App".into()]) }
@@ -2466,5 +2509,138 @@ mod tests {
         }
         let p = UiaPlatform::new(NoCache(app()));
         assert!(p.tree_view("Notepad", false).is_ok());
+    }
+
+    // ---- dialog scoping (R2.2): a window whose WindowPattern.IsModal is true narrows the compact read to itself ----
+
+    /// 0 window "Doc" -> [1 "Bold", 2 pane -> [3 "Italic"], 4 window "Confirm" (owned by Doc) -> [5 text, 6 "OK"]]
+    fn with_owned_window(modal: bool) -> Mock {
+        let items = vec![
+            item("Doc", WINDOW, &[1, 2, 4]),
+            item("Bold", BUTTON, &[]),
+            item("", crate::roles::PANE, &[3]),
+            item("Italic", BUTTON, &[]),
+            Item { modal, ..item("Confirm", WINDOW, &[5, 6]) },
+            item("Discard changes?", TEXT, &[]),
+            item("OK", BUTTON, &[]),
+        ];
+        Mock::new(items, vec![("Word".into(), vec![0])])
+    }
+
+    #[test]
+    fn a_modal_window_is_marked_modal_and_stays_a_window_whether_read_cached_or_per_node() {
+        for cache in [true, false] {
+            let mut m = with_owned_window(true);
+            m.fail_cache = !cache;
+            let t = UiaPlatform::new(m).tree("Word").unwrap();
+            let d = t.find("AXWindow", Some("Confirm")).unwrap();
+            assert!(d.modal, "cache={cache}");
+            assert!(!t.find("AXWindow", Some("Doc")).unwrap().modal, "the owner is not modal");
+            assert!(!t.find("AXButton", Some("OK")).unwrap().modal, "only a window can be");
+        }
+    }
+
+    #[test]
+    fn an_owned_window_that_is_not_modal_is_just_a_window_and_scopes_nothing() {
+        for cache in [true, false] {
+            let mut m = with_owned_window(false);
+            m.fail_cache = !cache;
+            let p = UiaPlatform::new(m);
+            assert!(!p.tree("Word").unwrap().find("AXWindow", Some("Confirm")).unwrap().modal);
+            let compact = p.tree_view("Word", false).unwrap();
+            assert!(compact.find("AXButton", Some("Bold")).is_some(), "the owner can still be used, so it is listed");
+            assert!(compact.dialog_scoped().is_none());
+        }
+    }
+
+    #[test]
+    fn the_compact_read_lists_only_the_modal_window_and_the_path_to_it_and_counts_the_rest() {
+        let p = UiaPlatform::new(with_owned_window(true));
+        let full = p.tree_view("Word", true).unwrap();
+        assert!(full.find("AXButton", Some("Bold")).is_some() && full.find("AXButton", Some("OK")).is_some(), "the full read shows everything:\n{}", full.render());
+        let scoped = p.tree_view("Word", false).unwrap().dialog_scoped().expect("a modal window is open");
+        assert!(scoped.find("AXButton", Some("OK")).is_some() && scoped.find("AXStaticText", Some("Discard changes?")).is_some());
+        assert!(scoped.find("AXButton", Some("Bold")).is_none() && scoped.find("AXButton", Some("Italic")).is_none());
+        let owner = scoped.find("AXWindow", Some("Doc")).unwrap();
+        assert_eq!(owner.collapsed, 3, "Bold, the pane and Italic are counted: {}", scoped.render());
+        assert!(scoped.render().contains("AXWindow \"Doc\" (+3 hidden)") && scoped.render().contains("-- dialog open"), "{}", scoped.render());
+        assert_eq!(scoped.find("AXButton", Some("OK")).unwrap().id, full.find("AXButton", Some("OK")).unwrap().id, "ids are the full tree's");
+    }
+
+    #[test]
+    fn a_modal_window_at_the_top_is_scoped_the_same_when_ui_automation_lists_it_beside_its_owner() {
+        let items = vec![
+            item("Doc", WINDOW, &[1]),
+            item("Bold", BUTTON, &[]),
+            Item { modal: true, ..item("Confirm", WINDOW, &[3]) },
+            item("OK", BUTTON, &[]),
+        ];
+        let p = UiaPlatform::new(Mock::new(items, vec![("Word".into(), vec![0, 2])]));
+        let scoped = p.tree_view("Word", false).unwrap().dialog_scoped().unwrap();
+        assert_eq!(scoped.children.len(), 1);
+        assert_eq!((scoped.children[0].title.as_str(), scoped.collapsed), ("Confirm", 2), "the owner and its button are counted");
+    }
+
+    #[test]
+    fn a_transport_that_cannot_tell_scopes_nothing() {
+        struct Blind;
+        impl Uia for Blind {
+            fn windows(&self, _: &str) -> Result<Vec<El>, ErrorCode> { Ok(vec!["0".into()]) }
+            fn app_names(&self) -> Result<Vec<String>, ErrorCode> { Ok(vec!["App".into()]) }
+            fn name(&self, _: &El) -> Option<String> { Some("Win".into()) }
+            fn control_type(&self, _: &El) -> u32 { WINDOW }
+            fn is_offscreen(&self, _: &El) -> Option<bool> { None }
+            fn is_password(&self, _: &El) -> bool { false }
+            fn is_multiline(&self, _: &El) -> bool { false }
+            fn children(&self, _: &El) -> Result<Vec<El>, ErrorCode> { Ok(vec![]) }
+            fn value(&self, _: &El) -> Option<String> { None }
+            fn can_value(&self, _: &El) -> bool { false }
+            fn set_value(&self, _: &El, _: &str) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+            fn can_invoke(&self, _: &El) -> bool { false }
+            fn invoke(&self, _: &El) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+            fn foreground(&self) -> Option<String> { None }
+            fn diagnostics(&self) -> Vec<Check> { vec![] }
+        }
+        assert!(!UiaPlatform::new(Blind).tree("App").unwrap().children[0].modal);
+    }
+
+    /// 0 window "Doc" (0,0 400x300) -> [1 "Bold" (10,10), 2 window "Confirm" (`rect`) owned by Doc, modal or not -> [3 "OK" (`ok`)]]
+    fn owned_at(rect: Bounds, ok: Bounds, modal: bool) -> Mock {
+        let items = vec![
+            Item { rect: Some(Bounds::new(0, 0, 400, 300)), ..item("Doc", WINDOW, &[1, 2]) },
+            Item { rect: Some(Bounds::new(10, 10, 60, 20)), ..item("Bold", BUTTON, &[]) },
+            Item { rect: Some(rect), modal, ..item("Confirm", WINDOW, &[3]) },
+            Item { rect: Some(ok), ..item("OK", BUTTON, &[]) },
+        ];
+        Mock::new(items, vec![("Word".into(), vec![0])])
+    }
+
+    #[test]
+    fn a_modal_window_outside_or_half_outside_its_owner_keeps_its_controls_in_the_compact_read() {
+        // beside the owner (a second monitor) and sticking out of it, with OK outside the owner's rectangle either way
+        for (name, rect, ok) in [
+            ("beside", Bounds::new(2000, 100, 300, 200), Bounds::new(2100, 250, 80, 30)),
+            ("half out", Bounds::new(300, 200, 400, 300), Bounds::new(600, 450, 80, 30)),
+        ] {
+            for cache in [true, false] {
+                let mut m = owned_at(rect, ok, true);
+                m.fail_cache = !cache;
+                let p = UiaPlatform::new(m);
+                let compact = p.tree_view("Word", false).unwrap();
+                assert!(compact.find("AXWindow", Some("Confirm")).is_some_and(|d| d.modal), "{name} cache={cache}: the dialog is kept:\n{}", compact.render());
+                assert!(compact.find("AXButton", Some("OK")).is_some(), "{name} cache={cache}: so is its OK button (judged against the dialog, not the owner):\n{}", compact.render());
+                let scoped = compact.dialog_scoped().unwrap_or_else(|| panic!("{name} cache={cache}: scoping must apply"));
+                assert_eq!(scoped.find("AXButton", Some("OK")).unwrap().id, "0.1.0");
+                assert!(scoped.find("AXButton", Some("Bold")).is_none(), "{name}: the owner's controls are hidden");
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_that_is_not_modal_outside_its_owner_is_still_counted_and_left_out() {
+        let p = UiaPlatform::new(owned_at(Bounds::new(2000, 100, 300, 200), Bounds::new(2100, 250, 80, 30), false));
+        let compact = p.tree_view("Word", false).unwrap();
+        assert!(compact.find("AXWindow", Some("Confirm")).is_none());
+        assert_eq!(compact.find("AXWindow", Some("Doc")).unwrap().collapsed, 1, "counted, as before");
     }
 }

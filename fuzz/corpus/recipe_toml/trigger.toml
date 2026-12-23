@@ -1,0 +1,6 @@
+recipe = "textedit-append-text"
+watch = "Notes"
+on = ["value_changed"]
+contains = "urgent"
+cooldown = "30s"
+max_per_hour = 20
