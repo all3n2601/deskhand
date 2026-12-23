@@ -618,6 +618,9 @@ fn readback_difference(recorded: &serde_json::Value, got: &Outcome) -> Option<St
 
 /// Re-run `trace` through `api`. See the module docs for the rules.
 pub fn replay_trace<A: Api>(trace: &Trace, api: &mut A, opts: &ReplayOptions) -> ReplayReport {
+    // a batch segment (`run_steps`, R3.4) replays one call at a time, under every rule a lone call is under
+    let flat;
+    let trace = if trace.steps.iter().any(|s| matches!(s.op, Op::Batch(_))) { flat = trace.flattened(); &flat } else { trace };
     let mut report = ReplayReport {
         format: REPORT_FORMAT.into(),
         version: REPORT_VERSION,
@@ -675,6 +678,7 @@ pub fn replay_trace<A: Api>(trace: &Trace, api: &mut A, opts: &ReplayOptions) ->
             Op::Tree { app } => ("tree", app.as_str(), "read".to_string()),
             Op::Act { app, action } => ("act", app.as_str(), kind_of(action)),
             Op::Browser { app, request } => ("browser", app.as_str(), request.describe().split_whitespace().next().unwrap_or("browser").to_string()),
+            Op::Batch(_) => ("batch", "", "run_steps".to_string()), // flattened away above
         };
         let mut sr = blank(step.i, op, app, &action);
         let mut hard_stop = false;
@@ -688,6 +692,11 @@ pub fn replay_trace<A: Api>(trace: &Trace, api: &mut A, opts: &ReplayOptions) ->
             // tabs, navigation, dialogs and credentials are not repeated here: what they would do in a real browser (open,
             // navigate, answer for the person) is not something a recording should decide. `deskhand eval` replays its own
             // browser runs against its fake browser.
+            (_, Op::Batch(_)) => {
+                sr.status = StepStatus::Error;
+                sr.code = Some("unsupported".into());
+                sr.reason = Some("a batch segment that was not opened up; nothing was sent".into());
+            }
             (_, Op::Browser { .. }) => {
                 sr.status = StepStatus::Error;
                 sr.code = Some("unsupported".into());

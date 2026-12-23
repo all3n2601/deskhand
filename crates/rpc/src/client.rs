@@ -380,6 +380,21 @@ impl Api for Client {
         }
     }
 
+    /// The bracket around a `run_steps` batch (R3.4). The daemon audits it and keeps the batch as one segment in a recording.
+    /// A refusal or an older daemon that does not know the method changes nothing for the steps, which are audited and
+    /// recorded one by one as before, so neither is an error here.
+    fn batch_begin(&mut self, planned: usize, rollback: bool) -> Result<(), ErrorCode> {
+        if self.broken { return Ok(()); }
+        let _ = self.call("batch.begin", json!({"steps": planned, "rollback": rollback}));
+        Ok(())
+    }
+
+    fn batch_end(&mut self, summary: &deskhand_core::BatchSummary) -> Result<(), ErrorCode> {
+        if self.broken { return Ok(()); }
+        let _ = self.call("batch.end", serde_json::to_value(summary).unwrap_or(Value::Null));
+        Ok(())
+    }
+
     /// A dry run: reads, takes no lease and changes nothing.
     fn plan(&mut self, app: &str, action: &Action) -> Result<deskhand_core::Plan, ErrorCode> {
         self.typed("plan", json!({"app": app, "action": wire_action(action)}))

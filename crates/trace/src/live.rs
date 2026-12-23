@@ -13,7 +13,7 @@
 //! owner only (mode 0600) in a directory made for the owner only (0700); an existing directory is used as it is, and elsewhere
 //! the folder's own permissions are all there is, and `deskhand view` (redacting by default) removes typed text and
 //! values before a trace is shared.
-use crate::{Header, Op, Res, Step, TraceAction, MAX_STEPS, MAX_TRACE_BYTES};
+use crate::{Batch, Header, Op, Res, Step, TraceAction, MAX_STEPS, MAX_TRACE_BYTES};
 use deskhand_core::{Action, ErrorCode, Node, Outcome, StepSink, StepWho};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -23,9 +23,16 @@ use std::path::{Path, PathBuf};
 struct Live {
     file: Option<std::fs::File>,
     started_ms: u64,
+    /// Lines written (the index of the next step).
     steps: u64,
+    /// Calls written, a batch segment's nested calls counted one by one: what a replay counts against `MAX_STEPS`.
+    calls: u64,
     bytes: u64,
+    /// A `run_steps` batch that has begun and not ended (R3.4): the session's calls collect here and are written as one segment.
+    open: Option<OpenBatch>,
 }
+
+struct OpenBatch { planned: usize, rollback: bool, began_ms: u64, steps: Vec<Step> }
 
 /// One file per session in `dir`: `deskhand-<time>-<session id>.jsonl`, written line by line.
 pub struct LiveRecorder {
@@ -81,20 +88,37 @@ impl LiveRecorder {
         Ok(f)
     }
 
+    /// Make the session's file the first time it has something to write.
+    fn ensure(&mut self, who: &StepWho) {
+        if self.live.contains_key(who.sid) { return; }
+        let file = match self.open(who) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                let _ = writeln!(std::io::stderr(), "recording: cannot start the file for a session, nothing of it will be kept: {e}");
+                None
+            }
+        };
+        self.live.insert(who.sid.to_string(), Live { file, started_ms: who.now_ms, steps: 0, calls: 0, bytes: 1_024 /* the header, roughly */, open: None });
+    }
+
     fn push(&mut self, who: &StepWho, op: Op, result: Res) {
-        if !self.live.contains_key(who.sid) {
-            let file = match self.open(who) {
-                Ok(f) => Some(f),
-                Err(e) => {
-                    let _ = writeln!(std::io::stderr(), "recording: cannot start the file for a session, nothing of it will be kept: {e}");
-                    None
-                }
-            };
-            self.live.insert(who.sid.to_string(), Live { file, started_ms: who.now_ms, steps: 0, bytes: 1_024 /* the header, roughly */ });
-        }
+        self.ensure(who);
         let Some(l) = self.live.get_mut(who.sid) else { return };
-        let Some(f) = l.file.as_mut() else { return };
+        // inside a `run_steps` batch the call is part of the batch's segment, written when the batch ends
+        if let Some(o) = l.open.as_mut() {
+            let i = o.steps.len() as u64;
+            o.steps.push(Step { i, t_ms: who.now_ms.saturating_sub(l.started_ms), op, result });
+            return;
+        }
         let step = Step { i: l.steps, t_ms: who.now_ms.saturating_sub(l.started_ms), op, result };
+        self.write(who.sid, step);
+    }
+
+    /// Write one line (a call, or a whole batch segment) to the session's file, within the limits a replay accepts.
+    fn write(&mut self, sid: &str, step: Step) {
+        let calls = match &step.op { Op::Batch(b) => b.steps.len() as u64, _ => 1 };
+        let Some(l) = self.live.get_mut(sid) else { return };
+        let Some(f) = l.file.as_mut() else { return };
         let mut line = match serde_json::to_string(&step) { Ok(s) => s, Err(_) => return };
         line.push('\n');
         // a trace past these limits is refused by replay; what is written stops at the last step that fits
@@ -103,7 +127,7 @@ impl LiveRecorder {
             l.file = None;
             return;
         }
-        if l.steps >= MAX_STEPS as u64 || l.bytes + line.len() as u64 > MAX_TRACE_BYTES {
+        if l.calls + calls > MAX_STEPS as u64 || l.bytes + line.len() as u64 > MAX_TRACE_BYTES {
             let _ = writeln!(std::io::stderr(), "recording: a session passed the size a replay accepts ({MAX_STEPS} steps, {} MiB); the file stops here", MAX_TRACE_BYTES / (1024 * 1024));
             l.file = None;
             return;
@@ -114,17 +138,35 @@ impl LiveRecorder {
             return;
         }
         l.steps += 1;
+        l.calls += calls;
         l.bytes += line.len() as u64;
         self.total += line.len() as u64;
+    }
+
+    /// Write the open batch as one segment: how it ended if told, else as cut short.
+    fn close_batch(&mut self, sid: &str, summary: Option<&deskhand_core::BatchSummary>) {
+        let Some(l) = self.live.get_mut(sid) else { return };
+        let Some(o) = l.open.take() else { return };
+        let incomplete = summary.is_none_or(|s| s.cut_short);
+        let b = Batch {
+            planned: o.planned,
+            rollback: o.rollback,
+            failed_at: summary.and_then(|s| s.failed_at),
+            rolled_back: summary.map(|s| s.rolled_back.clone()).unwrap_or_default(),
+            not_rolled_back: summary.map(|s| s.not_rolled_back.clone()).unwrap_or_default(),
+            incomplete,
+            steps: o.steps,
+        };
+        let result = b.result();
+        let step = Step { i: l.steps, t_ms: o.began_ms, op: Op::Batch(b), result };
+        self.write(sid, step);
     }
 }
 
 fn res<T: Serialize>(r: Result<&T, ErrorCode>) -> Res {
     match r {
         Ok(v) => {
-            let mut v = serde_json::to_value(v).unwrap_or(serde_json::Value::Null);
-            if let Some(o) = v.as_object_mut() { if o.contains_key("elapsed_ms") { o.insert("elapsed_ms".into(), 0.into()); } }
-            Res::Ok(v)
+            Res::Ok(crate::normalize(serde_json::to_value(v).unwrap_or(serde_json::Value::Null)))
         }
         Err(e) => Res::Err(e.as_str().to_string()),
     }
@@ -143,7 +185,20 @@ impl StepSink for LiveRecorder {
         }
         self.push(who, Op::Act { app: app.into(), action: a }, res(result));
     }
-    fn closed(&mut self, sid: &str) { self.live.remove(sid); }
+    fn batch_begin(&mut self, who: &StepWho, planned: usize, rollback: bool) {
+        self.ensure(who);
+        self.close_batch(who.sid, None); // one still open is written as cut short, never lost
+        if let Some(l) = self.live.get_mut(who.sid) {
+            l.open = Some(OpenBatch { planned, rollback, began_ms: who.now_ms.saturating_sub(l.started_ms), steps: vec![] });
+        }
+    }
+    fn batch_end(&mut self, who: &StepWho, summary: &deskhand_core::BatchSummary) {
+        self.close_batch(who.sid, Some(summary));
+    }
+    fn closed(&mut self, sid: &str) {
+        self.close_batch(sid, None); // a session that closed in the middle of a batch keeps what it did, marked incomplete
+        self.live.remove(sid);
+    }
 }
 
 #[cfg(test)]

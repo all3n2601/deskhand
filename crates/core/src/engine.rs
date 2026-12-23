@@ -890,6 +890,10 @@ impl<P: Platform> Engine<P> {
         let app = req.app().map(str::to_string);
         if let Some(a) = &app { self.activity_begin(a); }
         let r = self.capability_inner(req);
+        // a listing the session cannot give says why when the backend knows (a Wayland session, R3.6), as an action does
+        if matches!(req, Capability::Windows { .. }) && matches!(r, Err(ErrorCode::Unsupported)) && self.last_detail.is_none() {
+            self.last_detail = self.platform.unsupported_detail(&Action::Window { id: String::new(), title: None, op: crate::WindowOp::Raise });
+        }
         match &app {
             Some(a) => self.activity_end(a, &r),
             None if matches!(r, Err(ErrorCode::Unavailable)) && self.last_detail.is_none() => {
@@ -1098,7 +1102,11 @@ impl<P: Platform> Engine<P> {
     /// Whether `policy` lets this app through, judged on every name the app goes by.
     pub fn permits(&self, policy: &Policy, app: &str) -> bool {
         let aliases = self.platform.aliases(app);
-        let deny: Vec<&str> = std::iter::once(app).chain(aliases.iter().map(String::as_str)).collect();
+        // `Name#pid` is one instance of `Name`: a deny of the app reaches it, whether or not that process is there to be looked up
+        let (base, pid) = crate::split_instance(app);
+        // and a rule written for one instance by another name of the app (`Microsoft Teams#5` for `MSTeams#5`) holds it too
+        let per_instance: Vec<String> = pid.map(|p| aliases.iter().map(|a| format!("{a}#{p}")).collect()).unwrap_or_default();
+        let deny: Vec<&str> = std::iter::once(app).chain((base != app).then_some(base)).chain(aliases.iter().map(String::as_str)).chain(per_instance.iter().map(String::as_str)).collect();
         // an allow reaches the name asked for and the app's own bundle name, not an outer app's or a helper's
         let own = self.platform.own_name(app);
         let allow: Vec<&str> = std::iter::once(app).chain(own.as_deref()).collect();
@@ -1538,7 +1546,7 @@ impl<P: Platform> Engine<P> {
                         self.undo.pop(&key);
                         o.summary = format!("undid the last change to {} ({}); {}", rec.id, rec.role, o.summary);
                     }
-                    None => if let Some(rec) = changed { let key = self.key(app); self.undo.keep(key, rec); },
+                    None => if let Some(rec) = changed { let key = self.key(app); o.undoable = self.undo.keep(key, rec); },
                 }
                 o.elapsed_ms = ms;
                 o.focus_stolen = stolen;
@@ -1813,7 +1821,11 @@ impl<P: Platform> Engine<P> {
     /// title it listed. A refusal carries the reason as the error detail.
     fn resolve_window(&mut self, app: &str, id: &str) -> Result<(String, String, Option<String>), ErrorCode> {
         self.metrics.heal_reads += 1;
-        let fresh = self.window_list(app)?;
+        let fresh = match self.window_list(app) {
+            // a session that has no window management says why, as it does for a listing (a Wayland session)
+            Err(ErrorCode::Unsupported) => { self.last_detail = self.platform.unsupported_detail(&Action::Window { id: id.to_string(), title: None, op: crate::WindowOp::Raise }); return Err(ErrorCode::Unsupported); }
+            r => r?,
+        };
         let listed = self.windows_served.get(&self.key(app)).and_then(|l| l.iter().find(|w| w.id == id)).cloned();
         match crate::resolve_window(id, listed.as_ref(), &fresh) {
             Ok(r) => { let w = &fresh[r.index]; Ok((w.id.clone(), w.title.clone(), r.healed_from)) }
@@ -1859,7 +1871,16 @@ impl<P: Platform> Engine<P> {
         p.target = Some(at);
         if let Some(from) = r.healed_from { p.healed_to = Some(w.id.clone()); p.notes.push(format!("{} now names another window: the one listed as {from} was found by its title", crate::token(&w.id))); }
         match op {
-            crate::WindowOp::Raise => p.notes.push("the app is not activated: the window comes forward inside the app, and the app may stay behind others".into()),
+            crate::WindowOp::Raise => {
+                // a backend that cannot raise inside an app (Windows, X11) needs the app in front: the same rule as a key chord
+                let front = self.platform.foreground(app, action);
+                if front == crate::Foreground::NotNeeded {
+                    p.notes.push("the app is not activated: the window comes forward inside the app, and the app may stay behind others".into());
+                }
+                let target = p.target.take();
+                p = plan::window_front(p, app, action, front, self.foreground_rule);
+                if p.target.is_none() { p.target = target; }
+            }
             crate::WindowOp::Close => p.notes.push("closing can lose unsaved work and deskhand does not check for it; the close button is pressed, never a key".into()),
             _ => {}
         }
@@ -2181,13 +2202,16 @@ impl<P: Platform> Engine<P> {
     fn keeps_served(&self) -> bool { self.self_heal || self.risky != RiskyMode::Allow || self.guards.tracks() || self.policy.has_ask() }
 
     fn names_of(&self, app: &str) -> AppNames {
-        AppNames { asked: app.to_string(), aliases: self.platform.aliases(app), own: self.platform.own_name(app) }
+        let mut aliases = self.platform.aliases(app);
+        let base = crate::split_instance(app).0;
+        if base != app { aliases.push(base.to_string()); } // an instance of `Name` is `Name` to the taint guard too
+        AppNames { asked: app.to_string(), aliases, own: self.platform.own_name(app) }
     }
 
     /// What names `app`'s lane (F5: one app takes one action at a time): the app's own name where the backend knows it, else the name
     /// asked for, in lower case, so two spellings of one app share a lane.
     pub fn lane_key(&self, app: &str) -> String {
-        self.platform.own_name(app).unwrap_or_else(|| app.to_string()).to_lowercase()
+        self.platform.own_name(app).unwrap_or_else(|| crate::split_instance(app).0.to_string()).to_lowercase()
     }
 
     /// A read of `app` succeeded.
@@ -2495,7 +2519,9 @@ impl<P: Platform> Engine<P> {
     fn ask_policy_why(&self, app: &str, kind: &str) -> Option<String> {
         if !self.judges().iter().any(|(_, p)| p.has_ask()) { return None; } // no rules, no cost: not even the app's aliases are looked up
         let aliases = self.platform.aliases(app);
-        let names: Vec<&str> = std::iter::once(app).chain(aliases.iter().map(String::as_str)).collect();
+        let (base, pid) = crate::split_instance(app);
+        let per_instance: Vec<String> = pid.map(|p| aliases.iter().map(|a| format!("{a}#{p}")).collect()).unwrap_or_default();
+        let names: Vec<&str> = std::iter::once(app).chain((base != app).then_some(base)).chain(aliases.iter().map(String::as_str)).chain(per_instance.iter().map(String::as_str)).collect();
         for (who, p) in self.judges() {
             if let Some(entry) = p.asks_app(&names) { return Some(format!("{who} asks about {}", shown(entry))); }
             if p.asks_kind(kind) { return Some(format!("{who} asks about {kind}")); }
@@ -3087,9 +3113,11 @@ impl<P: Platform> Engine<P> {
             }
         };
         let policy = self.policy.clone();
-        infos.retain(|i| self.permits(&policy, &i.name));
-        infos.sort_by(|a, b| a.name.cmp(&b.name));
-        infos.dedup_by(|a, b| a.name == b.name);
+        // judged by the name that reaches each instance, as a call would be (so a deny of one instance, or an alias the
+        // process is known by, holds in the listing as it does in a call)
+        infos.retain(|i| self.permits(&policy, &i.selector()));
+        infos.sort_by(|a, b| a.name.cmp(&b.name).then(a.pid.cmp(&b.pid)));
+        infos.dedup_by(|a, b| a.name == b.name && a.pid == b.pid);
         Ok(infos)
     }
 }

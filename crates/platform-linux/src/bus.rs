@@ -190,6 +190,25 @@ impl XState {
 
     pub fn window_viewable(&self, window: u32) -> bool { self.with_x(|x| x.viewable(window)).unwrap_or(false) }
 
+    // NOT verified outside CI: the EWMH window list and requests are exercised only by the `linux-atspi` job (`x11_live.rs`).
+    pub fn x_windows(&self, pid: u32) -> Result<Vec<crate::model::XWindow>, ErrorCode> {
+        match self.with_x(|x| x.client_windows(pid)) {
+            Some(Some(windows)) => Ok(windows),
+            Some(None) => {
+                note_unavailable("window management needs a window manager that publishes _NET_CLIENT_LIST (any EWMH one: openbox, mutter, kwin, xfwm4); none is running on this display");
+                Err(ErrorCode::Unavailable)
+            }
+            None => {
+                note_unavailable("window management could not reach the X display (DISPLAY)");
+                Err(ErrorCode::Unavailable)
+            }
+        }
+    }
+
+    pub fn x_window_write(&self, window: u32, op: &deskhand_core::WindowOp) -> Result<(), ErrorCode> {
+        self.with_x(|x| x.window_op(window, op)).ok_or(ErrorCode::Unavailable)
+    }
+
     fn note_own_input(&self) { *self.own_input.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now()); }
 }
 
@@ -609,6 +628,14 @@ impl A11y for LazyBus {
     fn focus_idle(&self) -> Option<std::time::Duration> { self.x.focus_idle() }
     fn request_active_window(&self, window: u32) -> Result<(), ErrorCode> { self.x.request_active_window(window) }
     fn window_viewable(&self, window: u32) -> bool { self.x.window_viewable(window) }
+    fn x_windows(&self, pid: u32) -> Result<Vec<crate::model::XWindow>, ErrorCode> {
+        if self.session() != Session::X11 { return Err(ErrorCode::Unsupported); }
+        self.x.x_windows(pid)
+    }
+    fn x_window_write(&self, window: u32, op: &deskhand_core::WindowOp) -> Result<(), ErrorCode> {
+        if self.session() != Session::X11 { return Err(ErrorCode::Unsupported); }
+        self.x.x_window_write(window, op)
+    }
     fn idle_secs(&self) -> Option<f64> { self.bus().ok()?.idle_secs() }
     fn send_chord(&self, spec: &str) -> Result<(), ErrorCode> {
         // the X server counts what XTEST sends as input like the person's, so the time is kept: see `XState::focus_idle`

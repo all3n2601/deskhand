@@ -117,7 +117,63 @@ pub enum Op {
     /// the page (`screenshot`) is never recorded. A credentials request holds field ids and a ticket only: the person types
     /// the secret into the browser, so it is in no step.
     Browser { app: String, request: deskhand_core::BrowserOp },
+    /// A `run_steps` batch kept as one segment (R3.4): the calls it made, in order, each with its own result, nested here
+    /// instead of written one by one. Replay, `recipe from-trace` and workflows read the nested steps as if they stood alone
+    /// (`Trace::flattened`); the segment adds how the batch ended.
+    Batch(Batch),
 }
+
+/// One `run_steps` batch (see `Op::Batch`). Step numbers are 1-based, as the answer to the model counts them; the nested
+/// steps are numbered from 0, as in a trace, and include the undos a rollback made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Batch {
+    /// Steps in the batch (all were checked before the first ran).
+    pub planned: usize,
+    #[serde(default)]
+    pub rollback: bool,
+    /// The step that failed, if one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_at: Option<usize>,
+    /// Steps whose value edit was put back, by the rollback or by an `undo` step of the batch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rolled_back: Vec<usize>,
+    /// Steps that could not be put back, or cannot be (a press, a key, a menu choice).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_rolled_back: Vec<usize>,
+    /// The session ended, or another batch began, before this one said it was over.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub incomplete: bool,
+    pub steps: Vec<Step>,
+}
+
+fn is_false(b: &bool) -> bool { !*b }
+
+impl Batch {
+    /// The segment's own result: ok if every step went through and nothing was cut short.
+    pub fn result(&self) -> Res {
+        if self.failed_at.is_some() { Res::Err("step_failed".into()) }
+        else if self.incomplete { Res::Err("incomplete".into()) }
+        else { Res::Ok(Value::Object(Default::default())) }
+    }
+
+    /// One line for a person reading a trace.
+    pub fn describe(&self) -> String {
+        let mut s = format!("run_steps: {} step(s) planned, {} call(s) recorded", self.planned, self.steps.len());
+        if let Some(f) = self.failed_at { s.push_str(&format!(", failed at step {f}")); }
+        if self.rollback { s.push_str(", rollback asked"); }
+        if !self.rolled_back.is_empty() { s.push_str(&format!(", rolled back: {}", join_steps(&self.rolled_back))); }
+        if !self.not_rolled_back.is_empty() { s.push_str(&format!(", not rolled back: {}", join_steps(&self.not_rolled_back))); }
+        if self.incomplete { s.push_str(", cut short"); }
+        s
+    }
+}
+
+fn join_steps(v: &[usize]) -> String { v.iter().map(usize::to_string).collect::<Vec<_>>().join(",") }
+
+/// Where a flattened step came from: the batch (counted from 1 in the trace) and its place in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchSeat { pub batch: usize, pub at: usize, pub of: usize, /// How the batch ended (`Batch::describe`).
+    pub outcome: String }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -204,6 +260,24 @@ fn redact_browser(op: &mut deskhand_core::BrowserOp) {
     }
 }
 
+/// `Trace::redacted` for a list of steps; a batch segment's nested steps are redacted the same way.
+fn redact_steps(steps: &[Step]) -> Vec<Step> {
+    steps.iter().map(|s| {
+        let mut s = s.clone();
+        if let Op::Act { action: TraceAction::AppendText { text, .. } | TraceAction::SetValue { text, .. } | TraceAction::TypeText { text }, .. } = &mut s.op {
+            *text = blank(text);
+        }
+        // one key at a time can spell anything, so a bare character is as private as typed text
+        if let Op::Act { action: TraceAction::Key { key }, .. } = &mut s.op {
+            if key.chars().count() == 1 { *key = "<redacted: 1 char>".into(); }
+        }
+        if let Op::Browser { request, .. } = &mut s.op { redact_browser(request); }
+        if let Op::Batch(b) = &mut s.op { b.steps = redact_steps(&b.steps); }
+        if let Res::Ok(v) = &mut s.result { redact_json(v); }
+        s
+    }).collect()
+}
+
 impl Trace {
     /// A copy with every typed text and every element value, before and after, removed (only their
     /// lengths stay). Titles and roles are kept, so the shape of the run is still readable. A recording of
@@ -211,20 +285,45 @@ impl Trace {
     /// A redacted trace is for reading, not for replay or for turning into a workflow.
     /// Redacting a redacted trace changes nothing.
     pub fn redacted(&self) -> Trace {
-        let steps = self.steps.iter().map(|s| {
-            let mut s = s.clone();
-            if let Op::Act { action: TraceAction::AppendText { text, .. } | TraceAction::SetValue { text, .. } | TraceAction::TypeText { text }, .. } = &mut s.op {
-                *text = blank(text);
+        Trace { header: self.header.clone(), steps: redact_steps(&self.steps) }
+    }
+
+    /// Every step in the order it ran, with the steps of a batch segment in place of the segment, numbered 0, 1, 2 ... from the
+    /// start. What replay and the importers read: a batch is one segment in the file and still replays one call at a time.
+    pub fn flattened(&self) -> Trace {
+        Trace { header: self.header.clone(), steps: self.flat().into_iter().map(|(s, _)| s).collect() }
+    }
+
+    /// `flattened`, saying for each step which batch it came from, if any.
+    pub fn flat(&self) -> Vec<(Step, Option<BatchSeat>)> {
+        fn walk(steps: &[Step], seat: Option<BatchSeat>, batches: &mut usize, out: &mut Vec<(Step, Option<BatchSeat>)>) {
+            for s in steps {
+                match &s.op {
+                    Op::Batch(b) => {
+                        *batches += 1;
+                        let batch = *batches;
+                        for (k, inner) in b.steps.iter().enumerate() {
+                            let here = Some(BatchSeat { batch, at: k + 1, of: b.steps.len(), outcome: b.describe() });
+                            walk(std::slice::from_ref(inner), here, batches, out);
+                        }
+                    }
+                    _ => {
+                        let mut s = s.clone();
+                        s.i = out.len() as u64;
+                        out.push((s, seat.clone()));
+                    }
+                }
             }
-            // one key at a time can spell anything, so a bare character is as private as typed text
-            if let Op::Act { action: TraceAction::Key { key }, .. } = &mut s.op {
-                if key.chars().count() == 1 { *key = "<redacted: 1 char>".into(); }
-            }
-            if let Op::Browser { request, .. } = &mut s.op { redact_browser(request); }
-            if let Res::Ok(v) = &mut s.result { redact_json(v); }
-            s
-        }).collect();
-        Trace { header: self.header.clone(), steps }
+        }
+        let mut out = vec![];
+        walk(&self.steps, None, &mut 0, &mut out);
+        out
+    }
+
+    /// How many calls the trace holds once batches are opened up (what a replay counts against its step limit).
+    pub fn flat_len(&self) -> usize {
+        fn count(steps: &[Step]) -> usize { steps.iter().map(|s| match &s.op { Op::Batch(b) => count(&b.steps), _ => 1 }).sum() }
+        count(&self.steps)
     }
 
     /// Write the trace to `path`, readable only by the current user (mode 0600 on Unix).
@@ -271,18 +370,26 @@ impl Trace {
             if s.i != n as u64 {
                 return Err(format!("step {}: index is {} (steps must run 0, 1, 2 ...)", n + 1, s.i));
             }
+            if let Op::Batch(b) = &s.op {
+                for (k, inner) in b.steps.iter().enumerate() {
+                    if inner.i != k as u64 { return Err(format!("step {}: the batch's step {} has index {} (they must run 0, 1, 2 ...)", n + 1, k + 1, inner.i)); }
+                    if matches!(inner.op, Op::Batch(_)) { return Err(format!("step {}: a batch cannot hold a batch", n + 1)); }
+                }
+            }
             steps.push(s);
         }
         Ok(Self { header, steps })
     }
 }
 
-/// Zero the fields that measure the run rather than describe it (timings).
-fn normalize(mut v: Value) -> Value {
+/// Zero the fields that measure the run rather than describe it (timings), and drop the one that is about this
+/// session's undo history (`undoable`): a recording from before it existed must still match a replay.
+pub(crate) fn normalize(mut v: Value) -> Value {
     if let Some(o) = v.as_object_mut() {
         if o.contains_key("elapsed_ms") {
             o.insert("elapsed_ms".into(), Value::from(0));
         }
+        o.remove("undoable");
     }
     v
 }
@@ -299,17 +406,41 @@ pub struct Recorder<A: Api> {
     inner: A,
     start: Instant,
     steps: Vec<Step>,
+    /// A `run_steps` batch that has begun and not ended: its calls collect here and are written as one segment (R3.4).
+    open: Option<OpenBatch>,
 }
 
+struct OpenBatch { planned: usize, rollback: bool, t_ms: u64, steps: Vec<Step> }
+
 impl<A: Api> Recorder<A> {
-    pub fn new(inner: A) -> Self { Self { inner, start: Instant::now(), steps: vec![] } }
+    pub fn new(inner: A) -> Self { Self { inner, start: Instant::now(), steps: vec![], open: None } }
+
+    /// Write the open batch, if there is one, as one segment: how it ended if the caller said, else as cut short.
+    fn close_batch(&mut self, summary: Option<&deskhand_core::BatchSummary>) {
+        let Some(o) = self.open.take() else { return };
+        let b = Batch {
+            planned: o.planned,
+            rollback: o.rollback,
+            failed_at: summary.and_then(|s| s.failed_at),
+            rolled_back: summary.map(|s| s.rolled_back.clone()).unwrap_or_default(),
+            not_rolled_back: summary.map(|s| s.not_rolled_back.clone()).unwrap_or_default(),
+            incomplete: summary.is_none(),
+            steps: o.steps,
+        };
+        let result = b.result();
+        let i = self.steps.len() as u64;
+        self.steps.push(Step { i, t_ms: o.t_ms, op: Op::Batch(b), result });
+    }
 
     pub fn steps(&self) -> &[Step] { &self.steps }
 
     /// The wrapped backend, e.g. to inspect the app's final state after a run.
     pub fn inner(&self) -> &A { &self.inner }
 
-    pub fn into_trace(self, header: Header) -> Trace { Trace { header, steps: self.steps } }
+    pub fn into_trace(mut self, header: Header) -> Trace {
+        self.close_batch(None); // a batch that never said it ended is kept, marked incomplete
+        Trace { header, steps: self.steps }
+    }
 
     /// The step for an action and what it got. A refused or failed action is recorded without its text: most failures put
     /// nothing anywhere (a password or card field refuses it, for one), but a timeout or a stop by the person can come after
@@ -325,8 +456,14 @@ impl<A: Api> Recorder<A> {
     }
 
     fn push(&mut self, op: Op, result: Res) {
+        let t_ms = self.start.elapsed().as_millis() as u64;
+        if let Some(o) = self.open.as_mut() {
+            let i = o.steps.len() as u64;
+            o.steps.push(Step { i, t_ms, op, result });
+            return;
+        }
         let i = self.steps.len() as u64;
-        self.steps.push(Step { i, t_ms: self.start.elapsed().as_millis() as u64, op, result });
+        self.steps.push(Step { i, t_ms, op, result });
     }
 }
 
@@ -352,6 +489,19 @@ impl<A: Api> Api for Recorder<A> {
     }
 
     fn settle(&mut self, app: &str, cfg: &deskhand_core::SettleConfig) -> Result<deskhand_core::SettleReport, ErrorCode> { self.inner.settle(app, cfg) }
+
+    /// A `run_steps` batch: the calls between the two marks are one segment of the trace (R3.4). The marks go on to the wrapped
+    /// backend too (a daemon audits them).
+    fn batch_begin(&mut self, planned: usize, rollback: bool) -> Result<(), ErrorCode> {
+        self.close_batch(None); // one still open is cut short, never lost
+        self.open = Some(OpenBatch { planned, rollback, t_ms: self.start.elapsed().as_millis() as u64, steps: vec![] });
+        self.inner.batch_begin(planned, rollback)
+    }
+
+    fn batch_end(&mut self, summary: &deskhand_core::BatchSummary) -> Result<(), ErrorCode> {
+        self.close_batch(Some(summary));
+        self.inner.batch_end(summary)
+    }
 
     // Not part of the observable agent<->app conversation, so not recorded.
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { self.inner.diagnostics() }
@@ -408,6 +558,7 @@ impl Report {
 /// Never stops at the first difference: the report lists them all.
 pub fn replay<A: Api>(trace: &Trace, api: &mut A) -> Report {
     let mut mismatches = vec![];
+    let trace = &trace.flattened(); // a batch segment replays one call at a time
     for s in &trace.steps {
         let got = match &s.op {
             Op::Tree { app } => to_res(&api.tree(app)),
@@ -416,6 +567,7 @@ pub fn replay<A: Api>(trace: &Trace, api: &mut A) -> Report {
                 Err(()) => Res::Err("unsupported".into()),
             },
             Op::Browser { app, request } => to_res(&api.capability(&deskhand_core::Capability::Browser { app: app.clone(), op: request.clone() })),
+            Op::Batch(_) => Res::Err("unsupported".into()), // flattened away above
         };
         if got != s.result {
             mismatches.push(Mismatch { step: s.i, expected: s.result.clone(), got });
@@ -524,6 +676,84 @@ mod tests {
         let _ = r.act("TextEdit", &Action::AppendText(ElementId("9.9".into()), "x".into())); // an error is data too
         r.tree("TextEdit").unwrap();
         r.into_trace(Header::new("fake", Some("default"), 0))
+    }
+
+    /// A batch the way `run_steps` makes it: begin, calls, end.
+    fn record_batch() -> Trace {
+        let mut r = Recorder::new(engine());
+        r.tree("TextEdit").unwrap();
+        r.batch_begin(3, true).unwrap();
+        r.act("TextEdit", &Action::AppendText(ElementId("0.1".into()), "secret-words".into())).unwrap();
+        let _ = r.act("TextEdit", &Action::Click(ElementId("9.9".into()))); // fails
+        r.act("TextEdit", &Action::Undo).unwrap();
+        r.batch_end(&deskhand_core::BatchSummary { planned: 3, rollback: true, ran: 2, failed_at: Some(2), rolled_back: vec![1], ..Default::default() }).unwrap();
+        r.tree("TextEdit").unwrap();
+        r.into_trace(Header::new("fake", Some("default"), 0))
+    }
+
+    #[test]
+    fn a_batch_is_one_segment_with_its_calls_and_results_nested_and_how_it_ended() {
+        let t = record_batch();
+        assert_eq!(t.steps.len(), 3, "a read, the batch, a read: {:?}", t.steps.iter().map(|s| &s.op).collect::<Vec<_>>());
+        let Op::Batch(b) = &t.steps[1].op else { panic!("{:?}", t.steps[1]) };
+        assert_eq!((b.planned, b.rollback, b.failed_at, b.rolled_back.clone(), b.incomplete), (3, true, Some(2), vec![1], false));
+        assert_eq!(b.steps.iter().map(|s| s.i).collect::<Vec<_>>(), [0, 1, 2], "the calls are numbered from 0 inside the segment");
+        assert!(matches!(&b.steps[0].op, Op::Act { action: TraceAction::AppendText { .. }, .. }) && matches!(b.steps[0].result, Res::Ok(_)));
+        assert_eq!(b.steps[1].result, Res::Err("not_found".into()), "a failed call keeps its own result");
+        assert_eq!(t.steps[1].result, Res::Err("step_failed".into()), "and the segment says it did not go through");
+        assert_eq!(t.steps.iter().map(|s| s.i).collect::<Vec<_>>(), [0, 1, 2]);
+        // the file format round-trips it
+        assert_eq!(Trace::from_jsonl(&t.to_jsonl()).unwrap(), t);
+        assert_eq!(t.to_jsonl().lines().filter(|l| l.contains("\"op\":\"batch\"")).count(), 1, "one line for the whole batch");
+    }
+
+    #[test]
+    fn a_batch_replays_as_the_calls_it_holds() {
+        let t = record_batch();
+        let flat = t.flattened();
+        assert_eq!(flat.steps.len(), 5, "{:?}", flat.steps.iter().map(|s| &s.op).collect::<Vec<_>>());
+        assert_eq!(flat.steps.iter().map(|s| s.i).collect::<Vec<_>>(), [0, 1, 2, 3, 4], "numbered as one run");
+        assert_eq!(t.flat_len(), 5);
+        assert!(flat.steps.iter().all(|s| !matches!(s.op, Op::Batch(_))));
+        // the same calls issued one by one against a fresh app give the same results as the recording has for them
+        let mut fresh = engine();
+        let report = replay(&t, &mut fresh);
+        assert!(report.identical(), "{:?}", report.mismatches);
+        assert_eq!(report.steps, 5);
+    }
+
+    #[test]
+    fn redacting_a_trace_reaches_into_a_batch() {
+        let t = record_batch();
+        assert!(t.to_jsonl().contains("secret-words"));
+        let r = t.redacted().to_jsonl();
+        assert!(!r.contains("secret-words"), "typed text nested in a batch is removed too: {r}");
+        assert!(r.contains("<redacted: 12 chars>") && r.contains("\"op\":\"batch\""), "{r}");
+    }
+
+    #[test]
+    fn a_batch_that_never_ended_is_kept_and_marked_incomplete() {
+        let mut r = Recorder::new(engine());
+        r.batch_begin(2, false).unwrap();
+        r.act("TextEdit", &Action::AppendText(ElementId("0.1".into()), "a".into())).unwrap();
+        let t = r.into_trace(Header::new("fake", None, 0));
+        let Op::Batch(b) = &t.steps[0].op else { panic!() };
+        assert!(b.incomplete && b.steps.len() == 1, "{b:?}");
+        assert_eq!(t.steps[0].result, Res::Err("incomplete".into()));
+    }
+
+    #[test]
+    fn a_batch_segment_with_wrong_numbering_or_a_batch_inside_it_is_refused_on_load() {
+        let t = record_batch();
+        let mut bad = t.clone();
+        let Op::Batch(b) = &mut bad.steps[1].op else { panic!() };
+        b.steps[1].i = 7;
+        assert!(Trace::from_jsonl(&bad.to_jsonl()).unwrap_err().contains("must run 0, 1, 2"), "numbering");
+        let mut nested = t.clone();
+        let inner = nested.steps[1].clone();
+        let Op::Batch(b) = &mut nested.steps[1].op else { panic!() };
+        b.steps[0] = Step { i: 0, ..inner };
+        assert!(Trace::from_jsonl(&nested.to_jsonl()).unwrap_err().contains("cannot hold a batch"));
     }
 
     /// A browser that opens tabs and takes pictures, counting what it was asked.
