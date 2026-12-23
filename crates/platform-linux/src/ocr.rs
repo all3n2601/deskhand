@@ -49,11 +49,10 @@ fn search_dirs(path: &OsStr) -> Vec<PathBuf> { std::env::split_paths(path).filte
 
 fn is_executable(p: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(p) else { return false };
-    if !meta.is_file() { return false; }
     #[cfg(unix)]
-    { use std::os::unix::fs::PermissionsExt; meta.permissions().mode() & 0o111 != 0 }
+    { use std::os::unix::fs::PermissionsExt; meta.is_file() && meta.permissions().mode() & 0o111 != 0 }
     #[cfg(not(unix))]
-    { true }
+    { meta.is_file() }
 }
 
 /// The lines of tesseract's TSV answer as observations, boxes in the picture's pixels (`pic_w` by `pic_h`). A row of
