@@ -1241,9 +1241,14 @@ fn a_window_list_made_before_the_lock_is_not_used_once_a_window_lease_changed() 
     assert_eq!(rig.entered.recv_timeout(WAIT), Ok("capability.done"), "the plan's window list is made before the lock (and parks once it has its answer)");
     armed.store(false, Ordering::SeqCst);
     // meanwhile a second window opens and c leases it: the list the plan made does not show it
-    rig.hub.lock().unwrap().platform().with_desk(|d| d.app("Hung").unwrap().edit_windows(|w| w.push(deskhand_core::FakeWindow::new("Second").at(600, 25, 500, 400))));
+    rig.hub.lock().unwrap().platform().with_desk(|d| {
+        let app = d.app("Hung").unwrap();
+        app.edit_tree(|t| { t.children.push(Node::new("", "AXWindow").with_title("Second")); t.assign_ids(); });
+        app.edit_windows(|w| w.push(deskhand_core::FakeWindow::new("Second").at(600, 25, 500, 400)));
+    });
     let second = list(&mut c).as_array().unwrap().iter().find(|w| w["title"] == "Second").expect("listed")["id"].as_str().unwrap().to_string();
-    assert_eq!(served(rig, &mut c, "lease.acquire", json!({"app": "Hung", "window": second}))["result"]["scope"], "window");
+    let got = served(rig, &mut c, "lease.acquire", json!({"app": "Hung", "window": second}));
+    assert_eq!(got["result"]["scope"], "window", "{got} {second}");
     rig.gate.open();
     let (_, answer) = plan.recv_timeout(WAIT).unwrap();
     assert_eq!(answer["result"]["code"], "locked", "{answer}");

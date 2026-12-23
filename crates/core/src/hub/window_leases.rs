@@ -50,6 +50,8 @@ pub struct LeaseView {
 }
 
 pub(super) struct WindowLease {
+    /// Given once, when the lease is granted (a renewal keeps it): a lease let go and taken again is another lease.
+    serial: u64,
     owner: String,
     window: LeasedWindow,
     expires_ms: u64,
@@ -66,7 +68,16 @@ pub(super) struct WindowLeases {
     /// person's (`error.data.holder`) only when the detail it sends is this one: never by reading the words, which also carry a
     /// session's self-chosen name and window titles.
     person_detail: Option<String>,
+    /// The last serial given to a lease.
+    serials: u64,
+    /// For each app, its leases as last seen by `generation` and the generation they were given.
+    seen: HashMap<String, (Vec<LeaseKey>, u64)>,
+    /// The last generation given.
+    generations: u64,
 }
+
+/// What a lease check depends on, of one lease: which lease (its serial), whose, and which window.
+type LeaseKey = (u64, String, String, String);
 
 impl WindowLeases {
     pub(super) fn any(&self, app: &str) -> bool { self.by_app.get(app).is_some_and(|v| !v.is_empty()) }
@@ -74,16 +85,24 @@ impl WindowLeases {
     fn of(&self, app: &str) -> &[WindowLease] { self.by_app.get(app).map_or(&[], Vec::as_slice) }
     fn of_mut(&mut self, app: &str) -> &mut Vec<WindowLease> { self.by_app.entry(app.to_string()).or_default() }
 
-    /// Which windows of the app are leased, and by whom, as one number: a window list made before the hub lock is used by a lease check
-    /// only if this is what it was when the list was planned (a lease taken since, on a window that list may not show, must not be
-    /// judged, or dropped as gone, by it). A renewal does not change it.
-    pub(super) fn fingerprint(&self, app: &str) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut held: Vec<(&str, &str)> = self.of(app).iter().map(|l| (l.owner.as_str(), l.window.id.as_str())).collect();
-        held.sort_unstable();
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        held.hash(&mut h);
-        h.finish()
+    /// A serial for a lease being granted.
+    fn next_serial(&mut self) -> u64 { self.serials += 1; self.serials }
+
+    /// A number that changes whenever the app's window leases do (one granted, let go, taken again, moved to another id or
+    /// title; not a renewal), and only then: compared exactly, never a hash. A window list made before the hub lock is used by a lease
+    /// check only if this is what it was when the list was planned (a lease taken since, on a window that list may not show, must not
+    /// be judged, or dropped as gone, by it).
+    pub(super) fn generation(&mut self, app: &str) -> u64 {
+        let mut now: Vec<LeaseKey> = self.of(app).iter().map(|l| (l.serial, l.owner.clone(), l.window.id.clone(), l.window.title.clone())).collect();
+        now.sort_unstable();
+        match self.seen.get(app) {
+            Some((was, g)) if *was == now => *g,
+            _ => {
+                self.generations += 1;
+                self.seen.insert(app.to_string(), (now, self.generations));
+                self.generations
+            }
+        }
     }
     fn tidy(&mut self, app: &str) { if self.by_app.get(app).is_some_and(Vec::is_empty) { self.by_app.remove(app); } }
 }
@@ -206,7 +225,7 @@ impl<P: Platform> Hub<P> {
         match sid { Some(sid) => self.scope(sid), None => self.engine.platform.set_session(None) }
         // an action's or a plan's lease check takes the list made before the hub lock for its decision, while it is fresh and no window
         // lease changed since it was made (F5)
-        let unchanged = self.engine.prefetch_tag(app) == Some(self.window_leases.fingerprint(lease_key(app)));
+        let unchanged = self.engine.prefetch_tag(app) == Some(self.window_leases.generation(lease_key(app)));
         let listed = match sid.filter(|_| unchanged).and_then(|_| self.engine.prefetched_windows(app)) {
             Some(r) => r,
             None => self.engine.platform.capability(&Capability::Windows { app: app.to_string() }),
@@ -440,10 +459,11 @@ impl<P: Platform> Hub<P> {
             self.refuse_held_by(d, &owner);
             return Err(ErrorCode::Locked);
         }
+        let serial = self.window_leases.next_serial();
         let held = self.window_leases.of_mut(app);
         match held.iter_mut().find(|l| l.owner == sid && l.window.id == w.id) {
             Some(l) => { l.expires_ms = now + ttl; l.ttl_ms = ttl; }
-            None => held.push(WindowLease { owner: sid.to_string(), window: leased.clone(), expires_ms: now + ttl, ttl_ms: ttl }),
+            None => held.push(WindowLease { serial, owner: sid.to_string(), window: leased.clone(), expires_ms: now + ttl, ttl_ms: ttl }),
         }
         Ok(Granted { ttl_ms: ttl, window: Some(leased) })
     }
@@ -536,9 +556,10 @@ impl<P: Platform> Hub<P> {
                 let w = fresh[at.index].clone();
                 let views = self.leases_list(Some(app));
                 dropped = views.into_iter().filter(|v| v.holder != PERSON && v.window.as_ref().is_some_and(|x| x.id == w.id)).collect();
+                let serial = self.window_leases.next_serial();
                 let held = self.window_leases.of_mut(app);
                 held.retain(|l| l.window.id != w.id);
-                held.push(WindowLease { owner: PERSON.to_string(), window: LeasedWindow { id: w.id.clone(), title: w.title.clone() }, expires_ms: now + hold, ttl_ms: hold });
+                held.push(WindowLease { serial, owner: PERSON.to_string(), window: LeasedWindow { id: w.id.clone(), title: w.title.clone() }, expires_ms: now + hold, ttl_ms: hold });
                 for v in &dropped { self.window_lease_ended(app, &v.holder); }
             }
         }
@@ -594,7 +615,34 @@ mod tests {
     use super::*;
 
     fn w(id: &str, title: &str) -> WindowInfo { WindowInfo::new(id, title).at(0, 0, 100, 100) }
-    fn lease(owner: &str, id: &str, title: &str) -> WindowLease { WindowLease { owner: owner.into(), window: LeasedWindow { id: id.into(), title: title.into() }, expires_ms: 10, ttl_ms: 10 } }
+    fn lease(owner: &str, id: &str, title: &str) -> WindowLease { WindowLease { serial: 0, owner: owner.into(), window: LeasedWindow { id: id.into(), title: title.into() }, expires_ms: 10, ttl_ms: 10 } }
+
+    #[test]
+    fn the_generation_moves_on_every_change_of_an_apps_leases_and_only_then() {
+        let mut w = WindowLeases::default();
+        let grant = |w: &mut WindowLeases, owner: &str, id: &str, title: &str| { let serial = w.next_serial(); w.of_mut("A").push(WindowLease { serial, ..lease(owner, id, title) }); };
+        let g0 = w.generation("A");
+        assert_eq!(w.generation("A"), g0, "asked again, nothing changed");
+        grant(&mut w, "s1", "0", "Notes");
+        let g1 = w.generation("A");
+        assert_ne!(g1, g0, "granted");
+        w.of_mut("A")[0].expires_ms = 99;
+        assert_eq!(w.generation("A"), g1, "a renewal is no change");
+        grant(&mut w, "s2", "1", "Other");
+        assert_eq!(w.generation("B"), w.generation("B"), "another app's own");
+        let g2 = w.generation("A");
+        assert_ne!(g2, g1);
+        // let go and taken again by the same session, on the same window: another lease
+        w.of_mut("A").retain(|l| l.owner != "s2");
+        grant(&mut w, "s2", "1", "Other");
+        let g3 = w.generation("A");
+        assert_ne!(g3, g2, "let go and taken again in between two looks");
+        w.of_mut("A")[0].window.id = "2".into();
+        let g4 = w.generation("A");
+        assert_ne!(g4, g3, "moved to another id");
+        w.of_mut("A")[0].window.title = "Renamed".into();
+        assert_ne!(w.generation("A"), g4, "another title");
+    }
 
     #[test]
     fn an_element_is_in_a_window_when_its_position_runs_through_the_windows() {

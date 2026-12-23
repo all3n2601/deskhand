@@ -316,7 +316,7 @@ pub struct PrefetchPlan {
     pixels: Option<crate::PixelSource>,
     /// For a plan: the id that, missing from the compact view, makes the plan read the whole tree too (so that read is made here too).
     look_for: Option<String>,
-    /// Which windows of the app were leased, and by whom, when these reads were planned (`WindowLeases::fingerprint`, `Prefetch::tag`).
+    /// Which windows of the app were leased, and by whom, when these reads were planned (`WindowLeases::generation`, `Prefetch::tag`).
     lease_gen: u64,
 }
 
@@ -777,7 +777,7 @@ impl<P: Platform> Hub<P> {
         let windows = (reads.windows || self.window_leases.any(lease_key(app))) && src.can_capability(&crate::Capability::Windows { app: app.to_string() });
         let pixels = if reads.pixels { self.engine.pixels_for(app) } else { None };
         if reads.views.is_empty() && !windows && pixels.is_none() { return None; }
-        Some(PrefetchPlan { src, sid: sid.to_string(), app: app.to_string(), views: reads.views, windows, pixels, look_for: None, lease_gen: self.window_leases.fingerprint(lease_key(app)) })
+        Some(PrefetchPlan { src, sid: sid.to_string(), app: app.to_string(), views: reads.views, windows, pixels, look_for: None, lease_gen: self.window_leases.generation(lease_key(app)) })
     }
 
     /// An action, whole: `act_start`, the platform call made here under the caller's lock, `act_finish`. What an in-process
@@ -1030,7 +1030,7 @@ impl<P: Platform> Hub<P> {
         let windows = (reads.windows || window_leased) && src.can_capability(&crate::Capability::Windows { app: app.to_string() });
         let pixels = if reads.pixels { self.engine.pixels_for(app) } else { None };
         if reads.views.is_empty() && !windows && pixels.is_none() { return None; }
-        Some(PrefetchPlan { src, sid: sid.to_string(), app: app.to_string(), views: reads.views, windows, pixels, look_for, lease_gen: self.window_leases.fingerprint(lease_key(app)) })
+        Some(PrefetchPlan { src, sid: sid.to_string(), app: app.to_string(), views: reads.views, windows, pixels, look_for, lease_gen: self.window_leases.generation(lease_key(app)) })
     }
 
     /// `plan`, judged with the reads `plan_prefetch` made without the lock (each used only while fresh, as an action's decision uses them).
