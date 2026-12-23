@@ -582,7 +582,9 @@ jobs:
   # The finished Windows zip, taken from the artifact: checksum matches and the .exe starts.
   smoke-windows:
     needs: [plan, package-windows]
-    if: needs.plan.outputs.build_windows == 'true'
+    # An explicit status check: package-windows hangs below sign-windows, which is skipped when nothing is signed,
+    # and a plain `if` would then skip this job too.
+    if: ${{ !cancelled() && needs.plan.outputs.build_windows == 'true' && needs.package-windows.result == 'success' }}
     runs-on: windows-latest
     defaults:
       run:
