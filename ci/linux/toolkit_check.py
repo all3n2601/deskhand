@@ -49,8 +49,9 @@ SCOPES_A_MODAL_DIALOG = {"gtk3", "gtk4", "winforms", "wpf", "winui"}
 KEEPS_THE_WINDOW_FOR_A_PAGE_DIALOG = {"electron"}
 # Chromium's text inputs have no EditableText interface (only Text), so AT-SPI cannot write to them.
 NO_EDITABLE_TEXT = {"electron"}
-# Toolkits whose modal dialog is not a window of its own but a node inside the main window (a page's <dialog>, a XAML ContentDialog).
-DIALOG_IN_PAGE = {"electron", "winui"}
+# Toolkits whose modal dialog is not a window at all but a node of the page (Electron's <dialog>). WinUI's ContentDialog is not here: it is
+# listed as a modal `Window` node inside the main window, so it is found by role like the others.
+DIALOG_IN_PAGE = {"electron"}
 # Windows toolkits (ci/windows-uia-toolkits.ps1). Their lists and tables are not inside a scroll-area node, so the rectangle of the nearest
 # list or table above a row stands in for the scroll area: that is the viewport on Windows, and it is what the live clipping is checked against.
 WINDOWS_TOOLKITS = {"winforms", "wpf", "winui"}
@@ -423,7 +424,7 @@ def main():
 
         def dialog(t=None):
             t = t or read_tree()[0]
-            # Electron's dialog is the page's own <dialog>, and WinUI's a popup in the window, not a window of its own
+            # Electron's dialog is the page's own <dialog>, not a window; every other toolkit's (WinUI's included) is an AXWindow
             ws = (find(t, title="Confirm") if LABEL in DIALOG_IN_PAGE else find(t, role="AXWindow", title="Confirm")) if t else []
             return ws[0][0] if ws else None
 
