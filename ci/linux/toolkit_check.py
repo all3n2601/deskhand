@@ -39,7 +39,7 @@ BUILDS_ONLY_VISIBLE_ROWS = {("gtk4", "table")}
 # Toolkits whose modal dialog is a window of its own that says MODAL, so the compact read must narrow to it (seen in CI:
 # GTK3 a `dialog`, GTK4 a plain `frame`, both with MODAL). Not asserted: Qt 6, whose `QDialog.open()` window is a `dialog` with
 # MODAL false (its AT-SPI bridge does not send it, so a modal dialog cannot be told from a non-modal one and is not scoped),
-# and Chromium's `<dialog>.showModal()`, which does reach AT-SPI as MODAL but sits inside the page's document: that is the page's
+# and Chromium's `<dialog>.showModal()`, which does reach AT-SPI as MODAL, as a top-level `dialog` beside the page window: that is the page's
 # dialog and must NOT hide the application's own menus and windows, so for Electron the check is the opposite one (below).
 SCOPES_A_MODAL_DIALOG = {"gtk3", "gtk4"}
 KEEPS_THE_WINDOW_FOR_A_PAGE_DIALOG = {"electron"}
