@@ -686,7 +686,10 @@ fn state_text<B: Backend>(b: &mut B, app: &str, state: State, redact: bool) -> S
             if redact { crate::conditions::blank_delta(&mut delta); }
             format!("version {version} (only what changed since version {base})\n{}", cut_lines(&delta_for_model(b, app, &delta), DEFAULT_MAX_LINES))
         }
-        Err(c) => format!("(could not re-read {}: {c})", shown(app)),
+        Err(c) => match b.error_detail() {
+            Some(d) => format!("(could not re-read {}: {c}: {d})", shown(app)),
+            None => format!("(could not re-read {}: {c})", shown(app)),
+        },
     }
 }
 
@@ -1542,13 +1545,13 @@ fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<Too
             match b.watch(&a.app, a.kinds, max, Duration::from_secs(secs)) {
                 Ok(evs) if evs.is_empty() => ToolResult::ok(format!("no changes in {secs}s")),
                 Ok(evs) => ToolResult::ok(evs.iter().map(event_line).collect::<Vec<_>>().join("\n")),
-                Err(c) => ToolResult::err(explain(c, Some(&a.app))),
+                Err(c) => fail(b, c, Some(&a.app)),
             }
         }
         "list_apps" => match b.app_infos() {
             Ok(a) if a.is_empty() => ToolResult::ok("no apps are available to this session".into()),
             Ok(a) => ToolResult::ok(deskhand_core::apps::render(&a)),
-            Err(c) => ToolResult::err(explain(c, None)),
+            Err(c) => fail(b, c, None),
         },
         "doctor" => match b.diagnostics() {
             Ok(cs) => ToolResult::ok(checks_text(&cs)),

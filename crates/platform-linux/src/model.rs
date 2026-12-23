@@ -120,7 +120,12 @@ pub trait A11y: Send + Sync {
     fn launch_entry(&self, _id: &str) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
     /// The desktop entry with this id (without `.desktop`), if one is installed: what it is called and what
     /// it runs. A launch starts what the entry runs, whatever its id says.
+    /// Entry's `Name=` and `Exec=` without opening a shell.
     fn entry_info(&self, _id: &str) -> Option<EntryInfo> { None }
+    /// Why a call failed `unavailable` (AT-SPI bus down, D-Bus timeout). Default: none.
+    fn unavailable_detail(&self, _app: &str) -> Option<String> { None }
+    /// Why an empty or near-empty tree happened (AT-SPI disabled, Electron/Chromium). Default: none.
+    fn empty_tree_cause(&self, _app: &str) -> Option<deskhand_core::EmptyTreeCause> { None }
     /// Wait; a mock does not.
     fn sleep(&self, d: Duration) { std::thread::sleep(d) }
 }
@@ -617,6 +622,27 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
             ),
         });
         d
+    }
+
+    fn unavailable_detail(&self, app: &str) -> Option<String> { self.a11y.unavailable_detail(app) }
+
+    fn empty_tree_cause(&self, app: &str) -> Option<deskhand_core::EmptyTreeCause> {
+        if let Some(c) = self.a11y.empty_tree_cause(app) {
+            return Some(c);
+        }
+        if deskhand_core::looks_like_chromium_app(app) {
+            return Some(deskhand_core::EmptyTreeCause::ElectronOptIn);
+        }
+        if let Ok(root) = self.app_root(app) {
+            let kids = self.a11y.children(&root).unwrap_or_default();
+            let wins: Vec<_> = kids.into_iter().filter(|k| {
+                matches!(self.a11y.role_name(k).as_deref(), Some("frame" | "window" | "dialog" | "alert"))
+            }).collect();
+            if !wins.is_empty() && wins.iter().all(|w| !has_state(&self.a11y.states(w), STATE_SHOWING)) {
+                return Some(deskhand_core::EmptyTreeCause::WindowMinimized);
+            }
+        }
+        None
     }
 }
 

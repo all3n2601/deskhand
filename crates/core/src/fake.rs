@@ -193,6 +193,12 @@ pub struct FakePlatform {
     focus_role: RefCell<String>,
     focus_hides_value: std::cell::Cell<bool>,
     // ---- end r4.5 secrets ----
+    // ---- r4.9 diagnostics ----
+    electron: bool,
+    empty_cause: Option<crate::EmptyTreeCause>,
+    unavailable: RefCell<Option<String>>,
+    visible_rows_limit: Option<usize>,
+    // ---- end r4.9 diagnostics ----
 }
 
 impl FakePlatform {
@@ -258,6 +264,10 @@ impl FakePlatform {
             zoom_error: std::cell::Cell::new(None),
             focus_role: RefCell::new("AXTextArea".into()),
             focus_hides_value: std::cell::Cell::new(false),
+            electron: false,
+            empty_cause: None,
+            unavailable: RefCell::new(None),
+            visible_rows_limit: None,
         }
     }
 
@@ -301,6 +311,17 @@ impl FakePlatform {
         self.focus_hides_value.set(hides_value);
     }
     // ---- end r4.5 secrets ----
+
+    // ---- r4.9 diagnostics ----
+    /// Report `app` as an Electron app (`Platform::is_electron`).
+    pub fn with_electron(mut self, on: bool) -> Self { self.electron = on; self }
+    /// Report why an empty/near-empty tree happened (`Platform::empty_tree_cause`).
+    pub fn with_empty_tree_cause(mut self, cause: crate::EmptyTreeCause) -> Self { self.empty_cause = Some(cause); self }
+    /// Fail reads, actions and capabilities with `ErrorCode::Unavailable` and this detail (`Platform::unavailable_detail`).
+    pub fn with_unavailable(self, detail: impl Into<String>) -> Self { *self.unavailable.borrow_mut() = Some(detail.into()); self }
+    /// Simulate the visible-rows rule in compact reads (`menus == false`): lists/tables keep at most `max_rows` children and count the rest in `collapsed`.
+    pub fn with_visible_rows_limit(mut self, max_rows: usize) -> Self { self.visible_rows_limit = Some(max_rows); self }
+    // ---- end r4.9 diagnostics ----
 
     /// A fake app with your own tree (for scenarios and perturbation tests).
     pub fn with_tree(app: &str, tree: Node) -> Self {
@@ -405,6 +426,7 @@ impl Platform for FakePlatform {
 
     fn capability(&self, req: &crate::Capability) -> Result<crate::CapResult, ErrorCode> {
         use crate::{CapResult, Capability, Image};
+        if self.unavailable.borrow().is_some() { return Err(ErrorCode::Unavailable); }
         match req {
             Capability::ClipboardRead => Ok(CapResult::Text { text: self.clipboard.borrow().clone() }),
             Capability::ClipboardWrite { text } => {
@@ -470,12 +492,37 @@ impl Platform for FakePlatform {
 
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> {
         if app != self.app || self.quit_done.get() { return Err(ErrorCode::NotFound); }
+        if self.unavailable.borrow().is_some() { return Err(ErrorCode::Unavailable); }
         self.reads_done.set(self.reads_done.get() + 1);
         let due = self.read_drift.borrow().as_ref().is_some_and(|(n, _)| self.reads_done.get() >= *n);
         if due {
             if let Some((_, change)) = self.read_drift.borrow_mut().take() { change(&mut self.tree.borrow_mut()); }
         }
         Ok(self.tree.borrow().clone())
+    }
+
+    fn tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
+        let t = self.tree(app)?;
+        if menus { return Ok(t); }
+        let mut t = t.compact();
+        if let Some(limit) = self.visible_rows_limit {
+            fn prune_rows(n: &mut Node, limit: usize) {
+                if matches!(n.role.as_str(), "AXOutline" | "AXTable" | "AXList") && n.children.len() > limit {
+                    let dropped = n.children.len() - limit;
+                    n.children.truncate(limit);
+                    n.collapsed += dropped;
+                }
+                for c in &mut n.children { prune_rows(c, limit); }
+            }
+            prune_rows(&mut t, limit);
+        }
+        Ok(t)
+    }
+
+    fn is_electron(&self, app: &str) -> bool { app == self.app && self.electron }
+    fn empty_tree_cause(&self, app: &str) -> Option<crate::EmptyTreeCause> { (app == self.app).then_some(self.empty_cause).flatten() }
+    fn unavailable_detail(&self, app: &str) -> Option<String> {
+        if app.is_empty() || app == self.app { self.unavailable.borrow().clone() } else { None }
     }
 
     fn act(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
@@ -495,6 +542,7 @@ impl Platform for FakePlatform {
 
     fn subscribe(&self, app: &str, sink: EventSink) -> Result<Subscription, ErrorCode> {
         if app != self.app { return Err(ErrorCode::NotFound); }
+        if self.unavailable.borrow().is_some() { return Err(ErrorCode::Unavailable); }
         if self.no_events { return Err(ErrorCode::Unsupported); }
         let id = { let mut n = self.bus.next.lock().unwrap_or_else(|p| p.into_inner()); *n += 1; *n };
         self.bus.sinks.lock().unwrap_or_else(|p| p.into_inner()).push((id, app.to_string(), sink));
@@ -504,10 +552,14 @@ impl Platform for FakePlatform {
         }))
     }
 
-    fn apps(&self) -> Result<Vec<String>, ErrorCode> { Ok(if self.quit_done.get() { vec![] } else { vec![self.app.clone()] }) }
+    fn apps(&self) -> Result<Vec<String>, ErrorCode> {
+        if self.unavailable.borrow().is_some() { return Err(ErrorCode::Unavailable); }
+        Ok(if self.quit_done.get() { vec![] } else { vec![self.app.clone()] })
+    }
 
     // ---- zoom and quit_app
     fn app_infos(&self) -> Result<Vec<crate::AppInfo>, ErrorCode> {
+        if self.unavailable.borrow().is_some() { return Err(ErrorCode::Unavailable); }
         if self.quit_done.get() { return Ok(vec![]); }
         Ok(vec![self.info.borrow().clone().unwrap_or_else(|| crate::AppInfo::named(self.app.clone()))])
     }
@@ -582,6 +634,7 @@ impl Platform for FakePlatform {
 impl FakePlatform {
     fn act_inner(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         if app != self.app || (self.quit_done.get() && !matches!(action, Action::Launch { .. })) { return Err(ErrorCode::NotFound); }
+        if self.unavailable.borrow().is_some() { return Err(ErrorCode::Unavailable); }
         if self.enforce_front && self.foreground(app, action) == Foreground::NotInFront { return Err(ErrorCode::ForegroundRequired); }
         if self.covered && matches!(action, Action::Pointer(_)) { return Err(ErrorCode::ForegroundRequired); }
         if self.steal_focus && !matches!(action, Action::Activate) {

@@ -124,6 +124,10 @@ pub trait Uia: Send + Sync {
     fn activate_window(&self, _el: &El) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
     /// Start a program by its (already validated) name and say its process id. `NotFound` if there is none.
     fn spawn(&self, _program: &str) -> Result<u32, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// Why a call failed `unavailable` (COM failure, UIPI elevation block). Default: none.
+    fn unavailable_detail(&self, _app: &str) -> Option<String> { None }
+    /// Why an empty or near-empty tree happened (window minimized, UIPI/elevation, Electron). Default: none.
+    fn empty_tree_cause(&self, _app: &str) -> Option<deskhand_core::EmptyTreeCause> { None }
     /// Wait; a mock does not.
     fn sleep(&self, d: Duration) { std::thread::sleep(d) }
 }
@@ -510,6 +514,23 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
     }
 
     fn cache_stats(&self) -> deskhand_core::CacheStats { self.cache_counters.stats() }
+
+    fn unavailable_detail(&self, app: &str) -> Option<String> { self.uia.unavailable_detail(app) }
+
+    fn empty_tree_cause(&self, app: &str) -> Option<deskhand_core::EmptyTreeCause> {
+        if let Some(c) = self.uia.empty_tree_cause(app) {
+            return Some(c);
+        }
+        if deskhand_core::looks_like_chromium_app(app) {
+            return Some(deskhand_core::EmptyTreeCause::ElectronOptIn);
+        }
+        if let Ok(wins) = self.uia.windows(app) {
+            if !wins.is_empty() && wins.iter().all(|w| self.uia.is_offscreen(w) == Some(true)) {
+                return Some(deskhand_core::EmptyTreeCause::WindowMinimized);
+            }
+        }
+        None
+    }
 
     fn diagnostics(&self) -> Vec<Check> {
         let mut d = self.uia.diagnostics();

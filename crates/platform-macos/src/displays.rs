@@ -55,7 +55,10 @@ mod live {
         let mut n = 0u32;
         // SAFETY: `ids` has room for `MAX` entries, which is what is passed; `n` receives how many were written.
         let err = unsafe { CGGetActiveDisplayList(MAX as u32, ids.as_mut_ptr(), &mut n) };
-        if err != 0 || n == 0 { return Err(ErrorCode::Unavailable); }
+        if err != 0 || n == 0 {
+            crate::note_unavailable("", "could not list active displays from CoreGraphics. Check that a graphical session is active.");
+            return Err(ErrorCode::Unavailable);
+        }
         let displays: Vec<Display> = ids[..(n as usize).min(MAX)].iter().map(|&id| {
             // SAFETY: `id` came from the system's own list a moment ago; both calls only read.
             let (r, main) = unsafe { (CGDisplayBounds(id), CGDisplayIsMain(id) != 0) };

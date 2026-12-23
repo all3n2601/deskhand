@@ -816,7 +816,13 @@ impl<P: Platform> Engine<P> {
         let app = req.app().map(str::to_string);
         if let Some(a) = &app { self.activity_begin(a); }
         let r = self.capability_inner(req);
-        if let Some(a) = &app { self.activity_end(a, &r); }
+        match &app {
+            Some(a) => self.activity_end(a, &r),
+            None if matches!(r, Err(ErrorCode::Unavailable)) && self.last_detail.is_none() => {
+                self.last_detail = self.platform.unavailable_detail("");
+            }
+            None => {}
+        }
         r
     }
 
@@ -1066,7 +1072,8 @@ impl<P: Platform> Engine<P> {
         { let platform = &self.platform; self.fingerprints.probe_electron(app, || platform.is_electron(app)); }
         // --- app fingerprints: end
         // reading with menus asks for everything; the compact view is the one that follows the dialog
-        if !menus { if let Some(d) = node.dialog_scoped() { node = d; self.metrics.dialog_scoped += 1; } }
+        let mut scoped = false;
+        if !menus { if let Some(d) = node.dialog_scoped() { node = d; self.metrics.dialog_scoped += 1; scoped = true; } }
         // ---- wave4/ocr: the platform sees nothing: ask the fallback, and say clearly where the answer came from.
         // A fallback that cannot read (no permission, no window) leaves the tree empty, with the reason in a note:
         // an empty tree was never an error, and it is not one now.
@@ -1088,6 +1095,18 @@ impl<P: Platform> Engine<P> {
         }
         if from_pixels { self.remember_pixels(app, &node.children[0], false); } else { self.forget_pixels(app, false); }
         // ---- end wave4/ocr
+        // ---- r4.9 diagnostics: attach likely cause + fix step on suspicious reads (never on healthy reads)
+        if crate::is_empty_or_near_empty(&node) {
+            let cause = self.platform.empty_tree_cause(app)
+                .or_else(|| self.fingerprints.learned_electron(app).then_some(crate::EmptyTreeCause::ElectronOptIn));
+            if let Some(c) = cause {
+                crate::append_note(&mut node, crate::empty_tree_note(c));
+            }
+        }
+        if !menus && !scoped {
+            crate::attach_visible_rows_notes(&mut node);
+        }
+        // ---- end r4.9 diagnostics
         if self.keeps_served() {
             let k = self.key(app);
             match self.platform.page_epoch(app) { Some(e) => { self.served_epoch.insert(k.clone(), e); } None => { self.served_epoch.remove(&k); } }
@@ -2181,7 +2200,15 @@ impl<P: Platform> Engine<P> {
             }
         }
         let mut forecast = None;
-        let mut p = self.plan_base(app, action, &mut forecast)?;
+        let mut p = match self.plan_base(app, action, &mut forecast) {
+            Ok(p) => p,
+            Err(e) => {
+                if e == ErrorCode::Unavailable && self.last_detail.is_none() {
+                    self.last_detail = self.platform.unavailable_detail(app);
+                }
+                return Err(e);
+            }
+        };
         let risky_ask = if self.risky == RiskyMode::Ask { forecast.clone() } else { None }; // r4.2 approvals
         // a plan shows labels and values from the app it read: that is a read of the app, however it ends
         let shows = plan_shows_app_text(action, &p); // (a refused plan names no element, so a blocked app shows nothing)
@@ -2893,7 +2920,15 @@ impl<P: Platform> Engine<P> {
     /// The backend's running apps minus the ones the policy blocks, so an agent is never offered a
     /// name it could not use.
     pub fn apps(&mut self) -> Result<Vec<String>, ErrorCode> {
-        let mut names = self.platform.apps()?;
+        let mut names = match self.platform.apps() {
+            Ok(n) => n,
+            Err(e) => {
+                if e == ErrorCode::Unavailable && self.last_detail.is_none() {
+                    self.last_detail = self.platform.unavailable_detail("");
+                }
+                return Err(e);
+            }
+        };
         let policy = self.policy.clone();
         names.retain(|n| self.permits(&policy, n)); // a listing is not an attempt, so no block is counted
         names.sort();
@@ -2904,7 +2939,15 @@ impl<P: Platform> Engine<P> {
     /// `apps`, each with what the backend knows of it (bundle id, pid, window count): the same apps, the same
     /// policy, the same order. A listing is not a read of any app, so it is not charged or counted as one.
     pub fn app_infos(&mut self) -> Result<Vec<crate::AppInfo>, ErrorCode> {
-        let mut infos = self.platform.app_infos()?;
+        let mut infos = match self.platform.app_infos() {
+            Ok(i) => i,
+            Err(e) => {
+                if e == ErrorCode::Unavailable && self.last_detail.is_none() {
+                    self.last_detail = self.platform.unavailable_detail("");
+                }
+                return Err(e);
+            }
+        };
         let policy = self.policy.clone();
         infos.retain(|i| self.permits(&policy, &i.name));
         infos.sort_by(|a, b| a.name.cmp(&b.name));
