@@ -1,0 +1,45 @@
+#!/bin/sh
+# Drives one real toolkit's fixture (ci/linux/toolkits/) through the real `deskhand` CLI over AT-SPI and
+# runs ci/linux/toolkit_check.py on it: the same checks for every toolkit (R2.10, docs/conformance.md).
+# Run inside:  dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh gtk3|gtk4|qt5|qt6
+set -u
+TOOLKIT=${1:?usage: linux-atspi-toolkits.sh gtk3|gtk4|qt5|qt6}
+DH=${DH:-./target/debug/deskhand}
+APP=deskhand-fixture
+export DH
+
+export NO_AT_BRIDGE=0 GNOME_ACCESSIBILITY=1 GTK_A11Y=atspi
+export QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 QT_ACCESSIBILITY=1 QT_QPA_PLATFORM=xcb
+# turn the accessibility stack on for this session (what a desktop's settings toggle does)
+dbus-send --session --print-reply --dest=org.a11y.Bus /org/a11y/bus \
+  org.freedesktop.DBus.Properties.Set string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 || true
+
+# a window manager, so a window can be "active"; the fixture must open after it is running
+openbox >/dev/null 2>&1 &
+WM=$!
+for i in $(seq 1 20); do
+  xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q "window id" && break
+  sleep 0.5
+done
+
+case "$TOOLKIT" in
+  gtk3) python3 ci/linux/toolkits/gtk3.py & ;;
+  gtk4) python3 ci/linux/toolkits/gtk4.py & ;;
+  qt5)  python3 ci/linux/toolkits/qt.py qt5 & ;;
+  qt6)  python3 ci/linux/toolkits/qt.py qt6 & ;;
+  *) echo "unknown toolkit $TOOLKIT"; exit 2 ;;
+esac
+FIX=$!
+trap 'kill $FIX $WM 2>/dev/null || true' EXIT
+
+up=0
+for i in $(seq 1 40); do
+  if $DH doctor 2>&1 | grep -q "$APP"; then up=1; break; fi
+  kill -0 $FIX 2>/dev/null || { echo "FAIL [$TOOLKIT] the fixture exited"; break; }
+  sleep 1
+done
+echo "=== doctor"; $DH doctor 2>&1 || true
+if [ "$up" != 1 ]; then echo "FAIL [$TOOLKIT] the fixture never appeared on the accessibility bus"; exit 1; fi
+sleep 2  # let the window map and lay out before the first read
+
+python3 -u ci/linux/toolkit_check.py "$TOOLKIT"
