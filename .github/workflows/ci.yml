@@ -185,6 +185,35 @@ jobs:
       - name: Drive the WinForms fixture through the deskhand CLI
         run: powershell -NoProfile -ExecutionPolicy Bypass -File ci/windows-uia-test.ps1
 
+  # R2.10 on Windows: the same checks as `linux-atspi-toolkits`, over UI Automation, against one fixture per toolkit (WinForms
+  # with a Win32 ListView and a DataGridView, WPF, WinUI 3) started on the runner's interactive session. Every step runs even
+  # if an earlier one failed; the raw UI Automation dumps and deskhand's trees are uploaded whatever happened.
+  windows-uia-toolkits:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build -p deskhand-cli --locked
+      - name: WinForms (Win32 ListView, DataGridView)
+        if: ${{ !cancelled() }}
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ci/windows-uia-toolkits.ps1 winforms
+      - name: WPF
+        if: ${{ !cancelled() }}
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ci/windows-uia-toolkits.ps1 wpf
+      - name: WinUI 3 (unpackaged, self-contained)
+        if: ${{ !cancelled() }}
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ci/windows-uia-toolkits.ps1 winui
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+        with:
+          name: windows-uia-toolkit-dumps
+          path: toolkit-dumps
+          if-no-files-found: warn
+
   # The Python SDK (sdk/python): unit tests against an in-process mock daemon, then (on one leg) an
   # integration test against the real daemon's fake backend. No real apps are touched.
   sdk-python:

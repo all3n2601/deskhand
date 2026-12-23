@@ -45,6 +45,12 @@ SCOPES_A_MODAL_DIALOG = {"gtk3", "gtk4"}
 KEEPS_THE_WINDOW_FOR_A_PAGE_DIALOG = {"electron"}
 # Chromium's text inputs have no EditableText interface (only Text), so AT-SPI cannot write to them.
 NO_EDITABLE_TEXT = {"electron"}
+# Toolkits whose modal dialog is not a window of its own but a node inside the main window (a page's <dialog>, a XAML ContentDialog).
+DIALOG_IN_PAGE = {"electron", "winui"}
+# On Windows the same driver runs (ci/windows-uia-toolkits.ps1): RAW_DUMP_CMD prints what the toolkit says through UI Automation,
+# and the trees are also written under TOOLKIT_DUMP_DIR for the job to upload.
+RAW_DUMP_CMD = os.environ.get("RAW_DUMP_CMD")
+DUMP_DIR = os.environ.get("TOOLKIT_DUMP_DIR")
 
 failed = 0
 
@@ -125,8 +131,20 @@ def wait_for(fn, secs=8.0):
         time.sleep(0.5)
 
 
+def save_dump(name, text):
+    if DUMP_DIR:
+        os.makedirs(DUMP_DIR, exist_ok=True)
+        with open(os.path.join(DUMP_DIR, name), "w", encoding="utf-8") as f:
+            f.write(text)
+
+
 def dump_atspi(tag):
     """What the toolkit itself reports, to read next to deskhand's view (informational)."""
+    if RAW_DUMP_CMD:
+        p = subprocess.run(RAW_DUMP_CMD + " " + subprocess.list2cmdline([tag]), capture_output=True, text=True, shell=True, timeout=300)
+        print(p.stdout + p.stderr, flush=True)
+        save_dump("raw-uia-" + re.sub(r"\W+", "-", tag) + ".txt", p.stdout + p.stderr)
+        return
     try:
         import gi
 
@@ -276,6 +294,9 @@ def main():
     info(f"[{LABEL}] compact read {secs:.1f}s, full read {fsecs:.1f}s")
     _, text, _ = dh("tree", APP)
     print("=== compact tree (text)\n" + "\n".join(text.splitlines()[:150]), flush=True)
+    save_dump("compact-tree.txt", text)
+    save_dump("compact-tree.json", json.dumps(compact, indent=1))
+    save_dump("full-tree.json", json.dumps(full, indent=1))
     dump_atspi("before any action")
     if compact is None or full is None:
         print(f"SOME [{LABEL}] CHECKS FAILED")
@@ -359,7 +380,10 @@ def main():
         t2, _ = read_tree()
         if t2:
             t = t2
-            print("=== compact tree after scrolling (text, first 60 lines)\n" + "\n".join(dh("tree", APP)[1].splitlines()[:60]), flush=True)
+            after = dh("tree", APP)[1]
+            print("=== compact tree after scrolling (text, first 60 lines)\n" + "\n".join(after.splitlines()[:60]), flush=True)
+            save_dump("compact-tree-after-scroll.txt", after)
+            save_dump("compact-tree-after-scroll.json", json.dumps(t2, indent=1))
         if t:
             rows = {text_of(n) for n, _ in find(t, pattern=r"Row \d+")}
             trows = {text_of(n) for n, _ in find(t, pattern=r"Table row \d+")}
@@ -376,8 +400,8 @@ def main():
 
         def dialog():
             t, _ = read_tree()
-            # Electron's dialog is the page's own <dialog>, not a window of its own
-            ws = (find(t, title="Confirm") if LABEL == "electron" else find(t, role="AXWindow", title="Confirm")) if t else []
+            # Electron's dialog is the page's own <dialog>, and WinUI's a popup in the window, not a window of its own
+            ws = (find(t, title="Confirm") if LABEL in DIALOG_IN_PAGE else find(t, role="AXWindow", title="Confirm")) if t else []
             return ws[0][0] if ws else None
 
         d = wait_for(dialog, 10)
