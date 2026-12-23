@@ -373,6 +373,9 @@ pub trait Platform {
     /// Why a call about `app` just failed `unavailable`, when the backend knows more than the code says (R6.6: a
     /// browser extension that stopped answering and is reconnecting). Default: nothing more to say.
     fn unavailable_detail(&self, _app: &str) -> Option<String> { None }
+    /// Why an action just failed `unsupported`, when the backend knows more than the code says (R5.4: a Linux
+    /// Wayland session refusing synthetic keys, pointer input or window activation). Default: nothing more to say.
+    fn unsupported_detail(&self, _action: &Action) -> Option<String> { None }
     /// How many times the page `app` shows has changed shape since it was first read (a layout that has more, fewer or other
     /// controls or words; typing into a field is not one): the page-change counter. A backend with pages counts it; the
     /// engine keeps the count each read was served at, so that an id the page changed under is refused as stale and says by

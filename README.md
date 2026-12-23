@@ -68,7 +68,7 @@ Around the tools: a **daemon** with sessions, leases and the audit log; **approv
 | | desktop apps | web pages (extension) |
 | --- | --- | --- |
 | macOS | Accessibility API: everything above. Checked on real apps | Chrome checked in a throwaway profile; Firefox and Zen written, not verified |
-| Linux | AT-SPI: tree, verified append, press, events, focus detection (CI, GTK3 on X11) | not tested |
+| Linux | AT-SPI: tree, verified append, press, events, focus detection (CI, GTK3 on X11). Wayland: reads and AT-SPI actions work, synthetic input and activation are explicitly unsupported ([docs/wayland.md](docs/wayland.md)) | not tested |
 | Windows | UI Automation: tree, verified append, press, events, focus detection (a local WinForms run; CI builds it) | installer written, not tested in a browser |
 
 ## Numbers
@@ -142,7 +142,7 @@ Live task check (21 December, on the build before the one-list change) on TextEd
 
 ## Credits
 
-deskhand is a separate project with its own design and its own code. It is compared with [munim-computer-use](https://github.com/munimtechnologies/munim-computer-use) by Munim Technologies (Apache-2.0), and of its fork `deskhand-mcp`, which deskhand replaces. **No code from either is included.** If any is ever added, it keeps its licence and NOTICE, changed files are marked, and it is named in the file header and in [NOTICE](NOTICE). The rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
+deskhand is a separate project with its own design and its own code. It is compared with [munim-computer-use](https://github.com/munimtechnologies/munim-computer-use) by Munim Technologies (Apache-2.0), and of its fork `deskhand-mcp`, which deskhand replaces. [docs/roadmap.md](docs/roadmap.md) also notes `arc-cua` (cited there and in commit `4a7d73a` via Munim Computer Use's README as MIT; its upstream URL, author and license text are not recorded in this repository). **No code from any of them is included.** If any is ever added, it keeps its licence and NOTICE, changed files are marked, and it is named in the file header and in [NOTICE](NOTICE). The rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

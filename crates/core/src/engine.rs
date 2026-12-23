@@ -1438,6 +1438,9 @@ impl<P: Platform> Engine<P> {
                     if let Some(d) = crate::quit::failure_detail(e) { self.last_detail = Some(d); }
                 }
                 // ---- end zoom and quit_app
+                if e == ErrorCode::Unsupported && self.last_detail.is_none() {
+                    if let Some(d) = self.platform.unsupported_detail(action) { self.last_detail = Some(d); }
+                }
                 Err(e)
             }
         }
