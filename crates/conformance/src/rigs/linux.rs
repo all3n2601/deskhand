@@ -6,12 +6,16 @@ use super::{engine, Rig};
 use crate::{Backend, Caps, Opts, Subject, APP};
 use deskhand_core::{Bounds, Check, ErrorCode};
 use deskhand_platform_linux::input::Session;
-use deskhand_platform_linux::model::mock::{bits, clear_bit, Item, Mock};
+use deskhand_platform_linux::model::mock::{bits, Item, Mock};
 use deskhand_platform_linux::model::{A11y, AtspiPlatform, CachedItem, El, RawSink, ValueRange};
 use deskhand_platform_linux::roles::{STATE_ACTIVE, STATE_CHECKED, STATE_EDITABLE, STATE_FOCUSED, STATE_MULTI_LINE, STATE_SHOWING};
 use std::time::Duration;
 
 pub struct Linux;
+
+/// The X windows of the two apps.
+const X_FIXTURE: u32 = 0x10;
+const X_OTHER: u32 = 0x20;
 
 /// The same fixture in an X11 session.
 pub struct LinuxX11;
@@ -53,6 +57,10 @@ impl A11y for Toggling {
     fn select_range(&self, el: &El, s: i32, e: i32) -> Result<bool, ErrorCode> { self.0.select_range(el, s, e) }
     fn text_range(&self, el: &El, s: i32, e: i32) -> Option<String> { self.0.text_range(el, s, e) }
     fn session(&self) -> Session { self.0.session() }
+    fn active_window(&self) -> Option<u32> { self.0.active_window() }
+    fn focus_idle(&self) -> Option<Duration> { self.0.focus_idle() }
+    fn request_active_window(&self, window: u32) -> Result<(), ErrorCode> { self.0.request_active_window(window) }
+    fn window_viewable(&self, window: u32) -> bool { self.0.window_viewable(window) }
     fn idle_secs(&self) -> Option<f64> { self.0.idle_secs() }
     fn send_chord(&self, spec: &str) -> Result<(), ErrorCode> { self.0.send_chord(spec) }
     fn app_pid(&self, app: &El) -> Option<u32> { self.0.app_pid(app) }
@@ -78,7 +86,7 @@ fn field(mut it: Item, text: &str, multi_line: bool) -> Item {
 fn fixture(lossy: bool, session: Session) -> AtspiPlatform<Toggling> {
     let items = vec![
         Item { name: APP.into(), role: "application".into(), children: vec![1], pid: Some(1), ..Default::default() }, // 0
-        Item { states: bits(&[STATE_SHOWING, STATE_ACTIVE]), ..at(item("Main", "frame", &[2, 3, 4, 5, 6, 7, 8, 12]), 0, 0, 800, 600) }, // 1
+        Item { states: bits(&[STATE_SHOWING, STATE_ACTIVE]), x_window: Some(X_FIXTURE), ..at(item("Main", "frame", &[2, 3, 4, 5, 6, 7, 8, 12]), 0, 0, 800, 600) }, // 1
         action(item("Save", "push button", &[])),                                                       // 2
         action(item("Enable", "check box", &[])),                                                       // 3
         Item { states: bits(&[STATE_SHOWING, STATE_EDITABLE, STATE_FOCUSED]), ..field(item("Name", "entry", &[]), "", false) }, // 4
@@ -92,8 +100,14 @@ fn fixture(lossy: bool, session: Session) -> AtspiPlatform<Toggling> {
         at(item("Files", "scroll pane", &[13, 14]), 0, 100, 400, 200),                                  // 12
         at(item("Row visible", "label", &[]), 10, 110, 100, 20),                                        // 13
         at(item("Row scrolled away", "label", &[]), 10, 900, 100, 20),                                  // 14
+        // another app on the desktop, with a window of its own the front can be in
+        Item { name: "Other".into(), role: "application".into(), children: vec![16], pid: Some(2), ..Default::default() }, // 15
+        Item { states: bits(&[STATE_SHOWING]), x_window: Some(X_OTHER), ..at(item("Other window", "frame", &[]), 0, 0, 800, 600) }, // 16
     ];
-    let mut m = Mock::new(items, vec![0]);
+    let mut m = Mock::new(items, vec![0, 15]);
+    m.x.name_window(X_FIXTURE, APP);
+    m.x.name_window(X_OTHER, "Other");
+    m.x.set_active(X_FIXTURE);
     m.swallow_inserts = lossy;
     m.session = session;
     AtspiPlatform::new(Toggling(m))
@@ -119,11 +133,12 @@ fn caps(x11: bool) -> Caps {
         offscreen_pruning: true,
         dialog_scoping: false,
         window_management: false, // wave3/windows: macOS only for now
+        focus_watch: x11, // an X11 session reads _NET_ACTIVE_WINDOW; Wayland has no focus watch, on purpose
     }
 }
 
 fn subject(opts: Opts, session: Session) -> Box<dyn Subject> {
-    Rig::boxed(
+    Rig::boxed_with_late_front(
         engine(fixture(opts.lossy_writes, session), &opts),
         |p| {
             let mut items = p.a11y.0.items.lock().unwrap();
@@ -140,9 +155,17 @@ fn subject(opts: Opts, session: Session) -> Box<dyn Subject> {
             items[0].children.push(dialog);
         },
         // another window is now the active one
-        |p| {
-            let mut items = p.a11y.0.items.lock().unwrap();
-            items[1].states = clear_bit(&items[1].states, STATE_ACTIVE);
+        |p| p.a11y.0.x.set_active(X_OTHER),
+        // the fixture's window comes to the front by itself after a while; the person's keyboard may have been touched then
+        |p, after_ms, by_person| {
+            if p.a11y.0.session() != Session::X11 { return false; } // nothing is watched under Wayland: there is nothing to stage
+            let m = std::sync::Arc::clone(&p.a11y);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(after_ms));
+                if by_person { m.0.x.set_idle(Some(Duration::from_millis(30))); }
+                m.0.x.set_active(X_FIXTURE);
+            });
+            true
         },
     )
 }

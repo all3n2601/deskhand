@@ -90,6 +90,18 @@ pub fn connect(path: &Path, tries: u32) -> io::Result<Stream> {
     Err(last)
 }
 
+/// [`connect`], then prove to the daemon that this is a host of its own user: the first line sent is the session
+/// secret, read from the `0600` file the daemon wrote next to its socket (see `peer`). The secret is read after the
+/// connection is made, so it is the one of the daemon that was reached. An unreadable, unsafe or missing secret is an
+/// error: the host does not fall back to an unauthenticated connection (the daemon would refuse it anyway).
+pub fn connect_authenticated(path: &Path, tries: u32) -> io::Result<Stream> {
+    let mut stream = connect(path, tries)?;
+    let secret = crate::peer::read_token(&crate::peer::token_path(path))?;
+    stream.write_all(crate::peer::auth_line(&secret).as_bytes())?;
+    stream.flush()?;
+    Ok(stream)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

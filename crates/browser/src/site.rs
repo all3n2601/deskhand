@@ -2,47 +2,77 @@
 //! "app" contains your bank, your mail and a throwaway form, so app-level policy is not enough.
 //!
 //! Fails closed: a URL we cannot parse as plain http(s) is never allowed, a deny entry always
-//! wins, and the default policy allows nothing.
+//! wins, the default policy allows nothing, and this machine and the local network (loopback, `localhost`,
+//! `0.0.0.0`, private ranges, link-local and cloud metadata addresses) are blocked even when every site is
+//! allowed, unless the person who starts the daemon opts in with `--allow-private-network`.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SitePolicy {
     allow: Option<Vec<String>>, // None = every http(s) site
     deny: Vec<String>,
+    /// `--allow-private-network`: this machine and the local network are sites like any other (still subject to the lists).
+    private: bool,
 }
 
 pub use deskhand_core::sites::host_of;
-use deskhand_core::sites::{clean_entry, host_matches as matches, normalize_site_entry, normalize_sites as normalize};
+use deskhand_core::sites::{clean_entry, host_matches as matches, normalize_site_entry, normalize_sites as normalize, private_network, same_machine};
 
 impl SitePolicy {
-    /// Allow exactly these sites (and their subdomains), minus anything in `deny`.
+    /// Allow exactly these sites (and their subdomains), minus anything in `deny`. This machine and the local network are
+    /// never among them (see `with_private_network`).
     pub fn new(allow: Option<Vec<String>>, deny: Vec<String>) -> Self {
-        Self { allow: allow.map(normalize), deny: normalize(deny) }
+        Self { allow: allow.map(normalize), deny: normalize(deny), private: false }
     }
 
     /// Like `new`, but an entry that is not a host name or address (`https://bank.example`, `bank.example:8443`,
     /// `127.1`, a path) is an error naming it, since such an entry can never equal a host and a deny entry that
-    /// quietly denies nothing is worse than no start. What the daemon uses for `--allow-sites` and `--deny-sites`.
-    pub fn try_new(allow: Option<Vec<String>>, deny: Vec<String>) -> Result<Self, String> {
-        let check = |list: &[String], which: &str| -> Result<(), String> {
+    /// quietly denies nothing is worse than no start. An allow entry that names this machine or the local network
+    /// is an error too, since the policy would never let it match (see `try_with`).
+    pub fn try_new(allow: Option<Vec<String>>, deny: Vec<String>) -> Result<Self, String> { Self::try_with(allow, deny, false) }
+
+    /// `try_new` with the private-network switch (`--allow-private-network`) decided: with it off, an allow entry for the
+    /// private network is an error that says to turn it on; with it on, such an entry is what lets the agent reach it. What the
+    /// daemon uses for `--allow-sites`, `--allow-all-sites` (`allow` `None`), `--deny-sites` and `--allow-private-network`.
+    pub fn try_with(allow: Option<Vec<String>>, deny: Vec<String>, private: bool) -> Result<Self, String> {
+        let check = |list: &[String], which: &str| -> Result<Vec<String>, String> {
+            let mut hosts = vec![];
             for e in list.iter().map(|e| clean_entry(e)).filter(|e| !e.is_empty()) {
-                normalize_site_entry(&e).map_err(|why| format!("--{which}-sites: {why}"))?;
+                hosts.push(normalize_site_entry(&e).map_err(|why| format!("--{which}-sites: {why}"))?);
             }
-            Ok(())
+            Ok(hosts)
         };
-        check(allow.as_deref().unwrap_or(&[]), "allow")?;
+        for host in check(allow.as_deref().unwrap_or(&[]), "allow")? {
+            if !private {
+                if let Some(kind) = private_network(&host) {
+                    return Err(format!("--allow-sites: {host:?} is {}, which no agent may reach unless the daemon is started with --allow-private-network (it is blocked even under --allow-all-sites)", kind.describe()));
+                }
+            }
+        }
         check(&deny, "deny")?;
-        Ok(Self::new(allow, deny))
+        Ok(Self::new(allow, deny).with_private_network(private))
     }
 
-    /// Every http(s) site. An explicit, loud opt-in; never the default.
-    pub fn allow_all() -> Self { Self { allow: None, deny: vec![] } }
+    /// Every http(s) site on the public internet. An explicit, loud opt-in; never the default.
+    pub fn allow_all() -> Self { Self { allow: None, deny: vec![], private: false } }
 
     /// Nothing. This is `Default`.
-    pub fn block_all() -> Self { Self { allow: Some(vec![]), deny: vec![] } }
+    pub fn block_all() -> Self { Self { allow: Some(vec![]), deny: vec![], private: false } }
+
+    /// Let this machine and the local network be sites like any other: loopback, `localhost`, `0.0.0.0`, `[::]`, the private
+    /// ranges, link-local and cloud metadata addresses, and names only a local resolver answers. Off in every constructor.
+    /// It opens nothing by itself (an allow list still names the sites) and a deny entry still wins.
+    pub fn with_private_network(mut self, on: bool) -> Self { self.private = on; self }
+
+    /// Whether this policy lets the agent reach this machine and the local network at all.
+    pub fn allows_private_network(&self) -> bool { self.private }
 
     pub fn allows_url(&self, url: &str) -> bool {
         let Some(host) = host_of(url) else { return false };
-        if self.deny.iter().any(|d| matches(&host, d)) {
+        if !self.private && private_network(&host).is_some() {
+            return false;
+        }
+        // a deny entry for this machine is a deny entry for every name it has: `localhost`, `127.0.0.2`, `0.0.0.0`, `[::1]`
+        if self.deny.iter().any(|d| matches(&host, d) || same_machine(&host, d)) {
             return false;
         }
         match &self.allow {
@@ -59,6 +89,82 @@ impl Default for SitePolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every way a browser reaches this machine, the local network or a metadata service by an address in the URL itself.
+    const PRIVATE_URLS: &[&str] = &[
+        "http://127.0.0.1/", "http://127.0.0.2:8080/x", "http://localhost/", "http://LOCALHOST./", "http://app.localhost:3000/", "http://0.0.0.0/", "http://[::]/", "http://[::1]/", "http://[0:0:0:0:0:0:0:1]/",
+        "http://[::ffff:127.0.0.1]/", "http://[::ffff:7f00:1]/", "http://[::7f00:1]/", "http://[64:ff9b::7f00:1]/", "http://[2002:7f00:1::]/",
+        "http://169.254.169.254/latest/meta-data/", "http://[::ffff:169.254.169.254]/", "http://[fe80::1]/", "http://metadata.google.internal/computeMetadata/v1/",
+        "http://10.0.0.1/", "http://172.16.0.1/", "http://192.168.1.1/admin", "http://100.64.0.1/", "http://[fd00::1]/", "http://printer.local/", "http://router/", "http://localtest.me:3000/", "http://app.lvh.me/", "http://10-0-0-1.nip.io/", "http://a.169.254.169.254.sslip.io/", "https://u:p@192.168.0.1:8443/",
+    ];
+
+    #[test]
+    fn the_private_network_is_blocked_even_when_every_site_is_allowed() {
+        let p = SitePolicy::allow_all();
+        for u in PRIVATE_URLS { assert!(!p.allows_url(u), "{u}"); }
+        for u in ["https://example.com/", "http://8.8.8.8/", "https://[2606:4700:4700::1111]/", "http://172.32.0.1/", "http://localhost.example.com/", "http://a.test/"] { assert!(p.allows_url(u), "{u}"); }
+    }
+
+    #[test]
+    fn an_allow_list_does_not_open_the_private_network_either() {
+        let p = SitePolicy::new(Some(vec!["127.0.0.1".into(), "localhost".into(), "10.0.0.5".into(), "printer.local".into(), "example.com".into()]), vec![]);
+        for u in ["http://127.0.0.1/", "http://localhost:3000/", "http://10.0.0.5/", "http://printer.local/"] { assert!(!p.allows_url(u), "{u}"); }
+        assert!(p.allows_url("https://example.com/"));
+    }
+
+    #[test]
+    fn the_flag_opens_the_private_network_and_a_deny_entry_still_wins() {
+        let p = SitePolicy::allow_all().with_private_network(true);
+        for u in PRIVATE_URLS { assert!(p.allows_url(u), "{u}"); }
+        let p = SitePolicy::new(Some(vec!["10.0.0.5".into(), "localhost".into()]), vec!["10.0.0.5".into()]).with_private_network(true);
+        assert!(!p.allows_url("http://10.0.0.5/") && p.allows_url("http://localhost/") && !p.allows_url("http://10.0.0.6/"), "an allow list still names what is allowed");
+        assert!(!SitePolicy::block_all().with_private_network(true).allows_url("http://localhost/"), "the flag opens nothing by itself");
+    }
+
+    #[test]
+    fn a_deny_entry_for_this_machine_denies_every_name_for_it() {
+        for entry in ["127.0.0.1", "localhost", "[::1]", "0.0.0.0", "[::]", "127.9.9.9", "dev.localhost"] {
+            let p = SitePolicy::new(None, vec![entry.into()]).with_private_network(true);
+            for u in ["http://127.0.0.1/", "http://127.0.0.2/", "http://localhost/", "http://x.localhost/", "http://[::1]/", "http://0.0.0.0/", "http://[::]/", "http://[::ffff:7f00:1]/", "http://0177.0.0.1/"] {
+                assert!(!p.allows_url(u), "denying {entry} must deny {u}");
+            }
+            for u in ["https://example.com/", "http://10.0.0.1/", "http://169.254.169.254/", "http://printer.local/"] { assert!(p.allows_url(u), "denying {entry} is not denying {u}"); }
+        }
+        // two private addresses that are not the same machine stay two entries
+        let p = SitePolicy::new(None, vec!["10.0.0.1".into()]).with_private_network(true);
+        assert!(!p.allows_url("http://10.0.0.1/") && p.allows_url("http://10.0.0.2/"));
+    }
+
+    #[test]
+    fn an_allow_entry_is_exact_and_never_widened_to_the_other_names_of_the_machine() {
+        let p = SitePolicy::new(Some(vec!["127.0.0.1".into()]), vec![]).with_private_network(true);
+        assert!(p.allows_url("http://127.0.0.1/") && !p.allows_url("http://localhost/") && !p.allows_url("http://127.0.0.2/") && !p.allows_url("http://[::1]/"));
+    }
+
+    #[test]
+    fn an_allow_entry_for_the_private_network_without_the_flag_stops_the_start_and_says_what_to_do() {
+        for entry in ["127.0.0.1", "localhost", "[::1]", "10.1.2.3", "192.168.0.0", "169.254.169.254", "printer.local", "*.localhost", "router"] {
+            let err = SitePolicy::try_with(Some(vec![entry.into()]), vec![], false).unwrap_err();
+            assert!(err.contains("--allow-private-network") && err.contains("--allow-sites") && err.contains(&clean_entry(entry)), "{entry}: {err}");
+            assert!(SitePolicy::try_with(Some(vec![entry.into()]), vec![], true).is_ok(), "{entry}");
+            assert!(SitePolicy::try_new(Some(vec![entry.into()]), vec![]).is_err(), "try_new is the one without the flag: {entry}");
+        }
+        // a deny entry for it is always fine (and the way to say "not this one" with the flag on), as are public entries
+        assert!(SitePolicy::try_with(Some(vec!["example.com".into()]), vec!["127.0.0.1".into(), "localhost".into()], false).is_ok());
+        assert!(SitePolicy::try_with(None, vec!["127.0.0.1".into()], false).is_ok());
+    }
+
+    #[test]
+    fn allow_all_with_a_deny_list_keeps_the_deny_list() {
+        let p = SitePolicy::try_with(None, vec!["bank.example".into()], false).unwrap();
+        assert!(!p.allows_url("https://bank.example/") && !p.allows_url("https://www.bank.example/") && p.allows_url("https://example.com/") && !p.allows_url("http://localhost/"));
+    }
+
+    #[test]
+    fn the_default_policy_and_the_private_flag_are_off() {
+        assert!(!SitePolicy::default().allows_url("https://example.com/"));
+        assert!(!SitePolicy::default().allows_private_network() && !SitePolicy::allow_all().allows_private_network() && SitePolicy::allow_all().with_private_network(true).allows_private_network());
+    }
 
     #[test]
     fn a_deny_entry_for_an_address_cannot_be_dodged_by_another_spelling() {
@@ -201,7 +307,7 @@ mod tests {
     #[test]
     fn address_entries_match_the_address_and_never_as_a_suffix() {
         for e in ["1", "0.1", "0.0.1", "1.1", "1]", "::1]", "0:1]"] {
-            let p = SitePolicy::new(Some(vec![e.into()]), vec![]);
+            let p = SitePolicy::new(Some(vec![e.into()]), vec![]).with_private_network(true); // the address text is what is under test
             for u in ["http://127.0.0.1/", "http://10.0.0.1/", "http://1.1.1.1/", "http://[::1]/", "http://[::ffff:7f00:1]/", "http://[2001:db8::1]/"] {
                 assert!(!p.allows_url(u), "allow entry {e:?} must not match {u}");
             }
@@ -209,7 +315,7 @@ mod tests {
         // `::1.0.0.1` (IPv4-compatible) is its own address, not ::1 and not 1.0.0.1
         let p = SitePolicy::new(None, vec!["[::1]".into(), "1.0.0.1".into()]);
         assert!(p.allows_url("http://[::1.0.0.1]/") || host_of("http://[::1.0.0.1]/").is_none());
-        let p = SitePolicy::new(Some(vec!["[0:0:0:0:0:0:0:1]".into(), "[2001:DB8:0:0::1]".into(), "[::ffff:10.0.0.5]".into()]), vec![]);
+        let p = SitePolicy::new(Some(vec!["[0:0:0:0:0:0:0:1]".into(), "[2001:DB8:0:0::1]".into(), "[::ffff:10.0.0.5]".into()]), vec![]).with_private_network(true);
         assert!(p.allows_url("http://[::1]/") && p.allows_url("http://[2001:db8::1]:81/") && p.allows_url("http://10.0.0.5/"));
         assert!(!p.allows_url("http://[::2]/") && !p.allows_url("http://[2001:db8::2]/") && !p.allows_url("http://10.0.0.6/"));
         // a subdomain of an IPv4-looking name is not that IPv4 address
@@ -264,7 +370,7 @@ mod tests {
         let err = SitePolicy::try_new(Some(vec!["ok.example".into()]), vec!["https://bank.example".into()]).unwrap_err();
         assert!(err.contains("--deny-sites") && err.contains("https://bank.example"), "{err}");
         // the forms `new` has always accepted still load
-        let p = SitePolicy::try_new(Some(vec!["  *.Example.COM. ".into(), "[0:0:0:0:0:0:0:1]".into(), "bücher.example".into(), "".into()]), vec!["10.0.0.1".into()]).unwrap();
+        let p = SitePolicy::try_with(Some(vec!["  *.Example.COM. ".into(), "[0:0:0:0:0:0:0:1]".into(), "bücher.example".into(), "".into()]), vec!["10.0.0.1".into()], true).unwrap();
         assert!(p.allows_url("http://www.example.com/") && p.allows_url("http://[::1]/") && p.allows_url("http://xn--bcher-kva.example/"));
         assert!(!p.allows_url("http://10.0.0.1/"));
     }

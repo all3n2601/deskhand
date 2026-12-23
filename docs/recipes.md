@@ -33,6 +33,7 @@ A recipe is not a language. It has no conditions, no loops and no way to call an
 | `deskhand recipe show <name>` | what the recipe is for, its parameters and rules, and its steps with the placeholders as written. |
 | `deskhand recipe validate <file>` | check a file by path (the only command that takes a path). Exit 1 and the reason if it is wrong. |
 | `deskhand recipe from-trace <trace> --name <name> [--app A] [--param name=text]... [--keep-ids] [--out file]` | turn a recording (see [replay.md](replay.md), `daemon --record`) into a recipe file, printed or written with `--out` (owner only, never over an existing file). See "From a recording" below. |
+| `deskhand record --app <name> --out <file> [--duration SECS]` | watch accessibility change events for one allowed app and write an unreviewed draft recipe (owner only, never over an existing file, never runs it). See "Record by watching" below. |
 | `deskhand recipe run <name> [--param k=v]... [--dry-run] [--trust-project-recipes] [--allow-quit]` | fill in the parameters and run the steps. `--dry-run` asks `run_steps` for its own plan and executes nothing. A recipe with a `quit_app` step (quitting can lose unsaved work; `replay` refuses it unless `--risky allow`) is not run without `--allow-quit`; a dry run needs no flag. |
 
 `--recipe-dir <dir>` (repeatable) adds directories at the front of the search path. `--json` works on `list`, `show` and `run`; `run --json` includes the `source` and `path` of the recipe it ran.
@@ -142,6 +143,26 @@ The result is an ordinary recipe, checked by the same loader as every other (it 
 - **A read that was only part of the app** (a dialog scoped it, or nodes were cut) never makes a role "unique": the run-time match takes the first one in whatever the app shows then. Closed menus, which every read folds, do not count as partial. The recording's last read of the app is what is used; an action that changed the window since (a menu, a new document) leaves it stale, which is another reason to run the result with `--dry-run` first.
 - **Privacy:** the recipe holds what was typed in the recording, a parameter's default included. Treat the file as private as the recording was.
 - **Checked live:** a scratch TextEdit session was recorded, converted and run again with another value (dry run, then for real). A real recording that touches several identical elements (a document window next to a few other text areas) is refused until you narrow it.
+
+## Record by watching
+
+```sh
+deskhand record --daemon --app TextEdit --out ~/.config/deskhand/recipes/draft.toml --duration 20
+deskhand recipe validate ~/.config/deskhand/recipes/draft.toml
+deskhand recipe run draft --daemon --param textarea="something" --dry-run
+```
+
+`deskhand record` subscribes to accessibility change events for the named app through the same daemon and policy gates as `deskhand watch` (and `watch_events`), maps what it observes conservatively into an **unreviewed draft** TOML recipe file, and writes it with owner-only permissions (`0600` on Unix) without ever overwriting an existing file or running the recipe.
+
+- **Opt-in and policy:** the person runs `deskhand record` explicitly each time, naming `--app <name>` and `--out <file>` (and optionally `--duration SECS` or `--name <name>`). With `--daemon` or `--socket`, the daemon's `--allow`, `--deny`, and audit log gate the subscription and tree reads.
+- **Conservative event mapping:**
+  - `focus_changed` on a focusable control -> `perform` with `role`, `title` (when present), and `verb = "focus"`.
+  - `value_changed` in a text control (`AXTextField`, `AXTextArea`, `AXComboBox`, `AXSearchField`) -> `set_value` with `role`, `title` (when present), and `text = "{{param}}"`, declaring `[params.<param>]` with **no `default`** (consecutive edits in the same field collapse into one step).
+  - `value_changed` on a pressable/toggle control (`AXButton`, `AXCheckBox`, `AXRadioButton`, `AXSwitch`, `AXMenuItem`, `AXTab`, `AXDisclosureTriangle`) -> `press` with `role` and `title` (when present).
+- **Never by recorded id, and never ambiguous:** recorded element `id`s are never written to the draft. Every step must uniquely resolve by `role`, `title`, and ancestors in the app's UI tree; anything ambiguous, missing, or informational (`window_created`, `title_changed`, `element_destroyed`, `overflow`) is dropped.
+- **No secrets or typed values on disk:** password and secure fields (`AXSecureTextField` or text controls titled `password`/`passcode`) are dropped entirely, clipboard text is never read, and recorded field values are replaced by `{{param}}` placeholders without defaults so secret-looking strings never reach the file.
+- **Reviewable header:** the file begins with a comment noting that it is an unreviewed draft and listing every dropped event and the reason it was dropped, then passes `Recipe::parse` so the output is guaranteed to pass `deskhand recipe validate`.
+- **Checked:** unit tests in `crates/recipes` and `crates/cli`, plus an end-to-end test against a `--fake` daemon (`crates/cli/tests/record_e2e.rs`), verifying policy refusals, password and secret omission, exact TOML output, and `deskhand recipe validate`. Not verified live on the real desktop.
 
 ## On a schedule
 

@@ -1,7 +1,7 @@
 //! BrowserPlatform against a scripted stand-in for the extension, over a real bridge socket.
 use deskhand_browser::{BrowserBridge, BrowserPlatform, Composite, SitePolicy};
 use deskhand_core::{
-    Action, ElementId, Engine, ErrorCode, Event, EventKind, EventSink, FakePlatform, Platform, Policy,
+    Action, BrowserOp, Capability, ElementId, Engine, ErrorCode, Event, EventKind, EventSink, FakePlatform, Platform, Policy,
 };
 use serde_json::{json, Value};
 use deskhand_rpc::Stream;
@@ -11,6 +11,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// The secret these test rigs' bridges are set up with; a "host" that knows it, and runs as the test program (the one
+/// host these bridges allow), is let in.
+const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn auth() -> deskhand_browser::BridgeAuth { deskhand_browser::BridgeAuth::for_tests(SECRET) }
+
+/// Connect the way the real host does: the session secret is the first line.
+fn connect_host(path: &std::path::Path) -> Stream {
+    let s = Stream::connect(path).unwrap();
+    writeln!(&s, "{}", deskhand_browser::peer::auth_line(SECRET).trim_end()).unwrap();
+    s
+}
+
 
 struct Rig {
     bridge: BrowserBridge,
@@ -25,7 +39,7 @@ impl Rig {
         let path = std::env::temp_dir().join(format!("dh-br-{name}-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = deskhand_rpc::bind(&path).unwrap();
-        let bridge = BrowserBridge::new(sites);
+        let bridge = BrowserBridge::new(sites).with_auth(auth());
         let stop = Arc::new(AtomicBool::new(false));
         let (b, s) = (bridge.clone(), Arc::clone(&stop));
         std::thread::spawn(move || { let _ = b.serve(listener, s); });
@@ -54,7 +68,7 @@ struct Page {
 /// Connect as a host, say hello, and answer commands until the socket closes.
 /// Returns a writer handle for pushing events, and the shared page state.
 fn fake_extension(rig: &Rig, browser: &str) -> (Stream, Arc<Page>) {
-    let s = Stream::connect(&rig.path).unwrap();
+    let s = connect_host(&rig.path);
     let mut w = s.try_clone().unwrap();
     writeln!(w, "{}", json!({"type": "hello", "browser": browser})).unwrap();
     let page = Arc::new(Page {
@@ -88,6 +102,7 @@ fn fake_extension(rig: &Rig, browser: &str) -> (Stream, Arc<Page>) {
                     n.push_str(v["text"].as_str().unwrap());
                     json!({"id": id, "ok": {"before": before, "after": n.clone(), "verified": true}})
                 }
+                "select" if v["tab"] == 9 => json!({"id": id, "ok": {"tab": 9, "url": p.url.lock().unwrap().clone(), "title": "Sign up", "loading": false}}),
                 "watch" => { p.watching.store(v["on"] == true, Ordering::SeqCst); json!({"id": id, "ok": {}}) }
                 _ => json!({"id": id, "err": "not_found"}),
             };
@@ -103,6 +118,11 @@ fn wait_attached(rig: &Rig, name: &str) {
         assert!(t0.elapsed() < Duration::from_secs(3), "{name} never attached");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// The session takes the active tab over: a write to a tab the person had open needs it (audit B3), a read does not.
+fn adopt_active(p: &BrowserPlatform) {
+    p.capability(&Capability::Browser { app: "Chrome".into(), op: BrowserOp::SelectTab { tab: 9, show: false } }).unwrap();
 }
 
 fn append(id: &str, t: &str) -> Action { Action::AppendText(ElementId(id.into()), t.into()) }
@@ -130,6 +150,9 @@ fn append_and_click_reach_the_right_tab_and_are_verified_or_not() {
     wait_attached(&rig, "Chrome");
     let mut e = Engine::new(rig.platform(), Policy::deny(vec![]));
     e.tree("Chrome").unwrap(); // ids are only meaningful after a read
+    assert_eq!(e.act("Chrome", &append("1.0", "Ada")).unwrap_err(), ErrorCode::NotFound, "the person's tab is written to only once the session has taken it");
+    e.capability(&Capability::Browser { app: "Chrome".into(), op: BrowserOp::SelectTab { tab: 9, show: false } }).unwrap();
+    e.tree("Chrome").unwrap();
     let o = e.act("Chrome", &append("1.0", "Ada")).unwrap();
     assert!(o.verified);
     assert_eq!((o.before.as_deref(), o.after.as_deref()), (Some(""), Some("Ada")));
@@ -148,6 +171,7 @@ fn ids_are_refused_until_the_tab_list_has_been_read() {
     let _ext = fake_extension(&rig, "chrome");
     wait_attached(&rig, "Chrome");
     let p = rig.platform();
+    adopt_active(&p);
     assert_eq!(p.act("Chrome", &append("1.0", "x")).unwrap_err(), ErrorCode::NotFound);
     p.tree("Chrome").unwrap();
     assert!(p.act("Chrome", &append("1.0", "x")).is_ok());
@@ -235,11 +259,11 @@ fn a_browser_that_is_closing_is_still_the_bridges_to_answer_for() {
 fn only_known_browsers_can_attach_and_a_newer_connection_replaces_an_older_one() {
     let rig = Rig::new("names");
     // a host may not register under a name of its choosing (it could shadow a desktop app)
-    let s = Stream::connect(&rig.path).unwrap();
+    let s = connect_host(&rig.path);
     writeln!(&s, "{}", json!({"type": "hello", "browser": "Finder"})).unwrap();
     std::thread::sleep(Duration::from_millis(150));
     assert!(rig.bridge.names().is_empty());
-    let s2 = Stream::connect(&rig.path).unwrap();
+    let s2 = connect_host(&rig.path);
     writeln!(&s2, "{}", json!({"type": "hello", "browser": "chrome", "name": "Finder"})).unwrap();
     wait_attached(&rig, "Chrome");
     assert_eq!(rig.bridge.names(), ["Chrome"], "the name comes from the closed list, not from the host");
@@ -318,6 +342,7 @@ fn navigating_to_a_forbidden_site_after_reading_stops_actions() {
     let (_ext, page) = fake_extension(&rig, "chrome");
     wait_attached(&rig, "Chrome");
     let p = rig.platform();
+    adopt_active(&p);
     p.tree("Chrome").unwrap();
     // the user (or a redirect) takes the tab to a site the policy forbids
     *page.url.lock().unwrap() = "https://bank.example/".into();
@@ -334,6 +359,7 @@ fn navigating_within_allowed_sites_invalidates_ids() {
     let (_ext, page) = fake_extension(&rig, "chrome");
     wait_attached(&rig, "Chrome");
     let p = rig.platform();
+    adopt_active(&p);
     p.tree("Chrome").unwrap();
     *page.url.lock().unwrap() = "https://b.test/other-page".into();
     assert_eq!(p.act("Chrome", &append("1.0", "x")).unwrap_err(), ErrorCode::NotFound, "those ids belong to a page that is gone");

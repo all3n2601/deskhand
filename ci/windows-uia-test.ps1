@@ -101,6 +101,7 @@ try {
     Write-Host "=== focus"
     Write-Host ($doc -split "`n" | Where-Object { $_ -match "focus" })
     Check "the active window is the fixture's" ($doc -match "active window belongs to $app")
+    Check "doctor says what the focus watch can do" ($doc -match "focus watch")
 
     $nameId = [regex]::Match($tree, '(?m)^\s*\[([0-9.]+)\] AXTextField "Name"').Groups[1].Value
     Write-Host "=== the Name field is [$nameId]"
@@ -188,6 +189,30 @@ try {
     $log = if (Test-Path $audit) { Get-Content $audit -Raw } else { "" }
     Check "the daemon wrote an audit log" ($log -match "act.request")
     Check "and it never recorded the text" ($log -notmatch "line one")
+
+    # R5.2: the focus watch on two real apps: the fixture and a second copy of it under another process name (so it is
+    # "another app"). The test prints SKIPPED, with why, if Windows's foreground lock does not let a steal be staged, and
+    # RESULT: lines saying whether the hand-back was allowed; read the log for which case this run was in.
+    Write-Host "=== focus watch"
+    $thiefExe = Join-Path $env:TEMP "deskhand-thief.exe"
+    & $csc /nologo /target:winexe /out:$thiefExe /r:System.Windows.Forms.dll /r:System.Drawing.dll "ci\windows\fixture.cs"
+    $thief = Start-Process -FilePath $thiefExe -PassThru
+    try {
+        for ($i = 0; $i -lt 20; $i++) {
+            $d = & $dh doctor 2>&1 | Out-String
+            if ($d -match "deskhand-thief") { break }
+            Start-Sleep -Seconds 1
+        }
+        Start-Sleep -Seconds 2
+        $env:DH_TARGET = $app
+        $env:DH_OTHER = "deskhand-thief"
+        $live = cargo test -p deskhand-platform-windows --locked --test focus_live -- --ignored --nocapture 2>&1 | Out-String
+        $liveRc = $LASTEXITCODE
+        Write-Host $live
+        Check "the focus watch's statements match the real front" ($liveRc -eq 0)
+    } finally {
+        if ($thief -and -not $thief.HasExited) { Stop-Process -Id $thief.Id -Force -ErrorAction SilentlyContinue }
+    }
 } finally {
     if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
 }
