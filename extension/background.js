@@ -1167,6 +1167,8 @@ async function closeOrphanPrompts() {
 }
 void closeOrphanPrompts();
 
+const SENDS_INPUT = new Set(["click", "key", "type", "set", "append"]);
+
 async function onCommand(msg, from = port) {
   if (msg.type === "ready") return;
   const { id, cmd } = msg;
@@ -1209,8 +1211,9 @@ async function onCommand(msg, from = port) {
     }
     if (["snapshot", "text", "form", "frames", "at", "wait_selector", "click", "append", "set", "hover", "key", "key_probe", "type", "focus", "scroll"].includes(cmd)) {
       const r = await unlessDialog(msg.tab, () => inPage(msg.tab, msg));
-      // a click whose handler opened a dialog (alert, confirm, prompt) happened: the page is held behind the dialog, not the click refused
-      if (cmd === "click" && r.err === "conflict" && r.opened) return reply(id, { ok: { dialog: true } });
+      // a click, key, text, value or append whose handler opened a dialog (alert, confirm, prompt) happened: the input arrived, the page is held
+      // behind the dialog, and nothing could be read back. That is not a refusal: the answer says so (the dialog came after the command was sent)
+      if (SENDS_INPUT.has(cmd) && r.err === "conflict" && r.opened) return reply(id, { ok: { dialog: true } });
       return reply(id, r.err ? { err: r.err } : { ok: r.ok });
     }
     reply(id, { err: "unsupported" });

@@ -73,6 +73,8 @@ struct Browser {
     log: Mutex<Vec<Value>>,
     /// Move the visible tab here the moment a picture has been taken.
     move_after_capture: Mutex<Option<String>>,
+    /// Every command that sends input (click, key, type, set, append) is answered as the extension answers one whose handler opened a dialog.
+    input_opens_dialog: Mutex<bool>,
     /// What the page answers to a `set`.
     set_reply: Mutex<Option<Value>>,
     /// An error code the page answers to a `set` with (a password field, a read-only field).
@@ -172,6 +174,7 @@ impl Browser {
         let err = |c: &str| json!({"id": id, "err": c});
         let landed = |t: &FakeTab| json!({"id": id, "ok": {"tab": t.id, "url": t.url, "title": t.title, "loading": false}});
         match v["cmd"].as_str().unwrap_or("") {
+            "click" | "key" | "type" | "set" | "append" if *self.input_opens_dialog.lock().unwrap() => json!({"id": id, "ok": {"dialog": true}}),
             "tabs" => json!({"id": id, "ok": self.tabs.lock().unwrap().iter().map(|t| json!({"tab": t.id, "title": t.title, "url": t.url, "active": t.active, "showing": t.active})).collect::<Vec<_>>()}),
             "snapshot" => match self.tabs.lock().unwrap().iter().find(|t| t.id == tab) {
                 Some(t) => {
@@ -1043,6 +1046,30 @@ fn real_typing_is_not_tried_where_it_cannot_be_and_a_dialog_stops_it() {
     let typed = s.br.cmds("type").len();
     assert_eq!(act(&s.p, Action::TypeText("hi".into())).unwrap_err(), ErrorCode::Conflict);
     assert_eq!(s.br.cmds("type").len(), typed);
+}
+
+#[test]
+fn input_whose_handler_opened_a_dialog_says_so_and_is_neither_verified_nor_refused() {
+    // regression (found by the end-to-end run, extension/test/e2e): a handler that calls alert() made the command a `conflict` whose text said
+    // nothing had changed, though the key, text or value had arrived. The extension now answers `ok.dialog`, and each action says where to look.
+    let s = setup("input-dialog", SitePolicy::allow_all());
+    tab_of(open(&s.p, "https://agent.test/")); // type_text and a key go to a tab the agent chose
+    s.p.tree("Chrome").unwrap();
+    *s.br.input_opens_dialog.lock().unwrap() = true;
+    for (what, r) in [
+        ("click", act(&s.p, Action::Click(id("2.1")))),
+        ("set_value", act(&s.p, Action::SetValue(id("2.0"), "Ada".into()))),
+        ("append_text", act(&s.p, Action::AppendText(id("2.0"), "x".into()))),
+        ("type_text", act(&s.p, Action::TypeText("hi".into()))),
+        ("press_key", act(&s.p, Action::Key("a".into()))),
+    ] {
+        let o = r.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(!o.verified && o.summary.contains("browser_dialog") && o.summary.contains("browser_handle_dialog"), "{what}: {}", o.summary);
+        assert!(!o.summary.contains("verified;") && !o.summary.contains("isTrusted"), "{what} claims more than it knows: {}", o.summary);
+    }
+    // the same commands without a dialog are what they were
+    *s.br.input_opens_dialog.lock().unwrap() = false;
+    assert!(act(&s.p, Action::SetValue(id("2.0"), "Ada".into())).unwrap().verified);
 }
 
 #[test]

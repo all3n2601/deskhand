@@ -65,7 +65,7 @@ export async function run(c) {
     for (let i = 0; i < 20 && !d; i++) { await c.delay(100); const s = await tool("browser_dialog"); if (/is open/.test(s.text)) d = await openDialog(); }
     assert(d && d.message === "Delayed notice", "a dialog that opens by a timer was not seen");
     const bad = await tool("browser_handle_dialog", { dialog: "d99", accept: true });
-    assert(bad.error, bad.text);
+    c.refused(bad, "not_found");
     assert(/is open/.test((await tool("browser_dialog")).text), "the dialog was closed by a made-up id");
     await tool("browser_handle_dialog", { dialog: d.id, accept: true });
   });
@@ -91,5 +91,42 @@ export async function run(c) {
     await c.navigate("/page");
     const r = await tool("browser_page_errors");
     assert(!/deskhand-e2e-boom|api\/missing/.test(r.text), r.text);
+  });
+
+  // last: these open dialogs of their own, and the checks above name dialogs by number
+  let evUrl;
+  const answerDialog = async (accept = true) => { const d = await openDialog(); const h = await tool("browser_handle_dialog", { dialog: d.id, accept }); assert(!h.error, h.text); return d; };
+  await check("a key whose handler opens a dialog: the press says the page opened one (not a refusal that claims nothing happened), and the key did arrive", async () => {
+    evUrl = await c.navigate("/e2e/events.html"); // an earlier check left the tab on another page
+    const t = (await tool("read_tree")).text;
+    const field = c.found(c.refOf(t, "TextField", "Alert on key"), `Alert on key in:\n${t.slice(0, 1500)}`);
+    const f = await tool("press", { id: field });
+    assert(!f.error, f.text);
+    const k = await tool("browser_press_key", { id: field, key: "x" }, 20_000);
+    assert(!k.error && /dialog/.test(k.text) && /browser_handle_dialog/.test(k.text), k.text);
+    assert((await openDialog()).message === "A key was pressed", "the dialog is not the key handler's");
+    await answerDialog();
+    assert(JSON.parse(await c.inPage(evUrl, "JSON.stringify(window.answers)")).includes("key-alert-done"), "the key handler did not run");
+    return k.text.split("\n")[0].slice(0, 160);
+  });
+  await check("text typed into, a value filled into, and an append to a field whose handler opens a dialog: each says the page opened one and that nothing was read back", async () => {
+    const t = (await tool("read_tree")).text;
+    const field = c.found(c.refOf(t, "TextField", "Alert on input"), `Alert on input in:\n${t.slice(0, 1500)}`);
+    const f = await tool("press", { id: field });
+    assert(!f.error, f.text);
+    const said = [];
+    for (const [name, call] of [
+      ["type_text", () => tool("type_text", { text: "ab" }, 20_000)],
+      ["browser_fill", () => tool("browser_fill", { id: field, text: "cd" }, 20_000)],
+      ["append_text", () => tool("append_text", { id: field, text: "ef" }, 20_000)],
+    ]) {
+      const r = await call();
+      assert(!r.error && /dialog/.test(r.text) && /browser_handle_dialog/.test(r.text) && !/verified;/.test(r.text.split("\n")[0]), `${name}: ${r.text}`);
+      assert((await openDialog()).message === "The field changed", `${name}: the dialog is not the input handler's`);
+      await answerDialog();
+      said.push(name);
+    }
+    assert(JSON.parse(await c.inPage(evUrl, "JSON.stringify(window.answers)")).filter((a) => a === "input-alert-done").length === 3, "a handler did not run");
+    return said.join(", ");
   });
 }

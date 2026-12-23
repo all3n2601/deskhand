@@ -413,6 +413,26 @@ async function ask(b, msg) {
   r = await ask(b, { cmd: "click", tab: t, el: "1.2", expect_url: "https://d.test/" });
   check("a click while a dialog is already open is refused conflict and never sent to the page", r.err === "conflict" && !r.ok, JSON.stringify(r));
   await ask(b, { cmd: "dialog", tab: t, dialog: (await ask(b, { cmd: "page_state", tab: t })).ok.dialog.id, accept: true });
+  // the same for every command that sends input: a key, typed text, a value, an append. The input arrived; the dialog came after it. A command
+  // that only reads still answers conflict when a dialog opens under it (checked above for a snapshot).
+  for (const [cmd, extra] of [["key", { key: { key: "a", code: "KeyA" } }], ["type", { text: "hi" }], ["set", { el: "1.2", value: "x" }], ["append", { el: "1.2", text: "x" }]]) {
+    b.pageAnswer = () => new Promise(() => {});
+    const sending = ask(b, { cmd, tab: t, expect_url: "https://d.test/", ...extra });
+    await sleep(20);
+    b.emit("Page.javascriptDialogOpening", { type: "confirm", message: "sure?" });
+    r = await sending;
+    check(`${cmd} whose handler opens a dialog is answered ok with dialog true, not conflict`, r.ok?.dialog === true && !r.err, JSON.stringify(r));
+    r = await ask(b, { cmd, tab: t, expect_url: "https://d.test/", ...extra });
+    check(`${cmd} while a dialog is already open is refused conflict`, r.err === "conflict" && !r.ok, JSON.stringify(r));
+    await ask(b, { cmd: "dialog", tab: t, dialog: (await ask(b, { cmd: "page_state", tab: t })).ok.dialog.id, accept: true });
+  }
+  b.pageAnswer = () => new Promise(() => {});
+  const reading = ask(b, { cmd: "text", tab: t, expect_url: "https://d.test/" });
+  await sleep(20);
+  b.emit("Page.javascriptDialogOpening", { type: "alert", message: "late" });
+  r = await reading;
+  check("a read whose page opens a dialog meanwhile is still a conflict (it sent nothing)", r.err === "conflict" && !r.ok, JSON.stringify(r));
+  await ask(b, { cmd: "dialog", tab: t, dialog: (await ask(b, { cmd: "page_state", tab: t })).ok.dialog.id, accept: true });
 
   // trusted keys
   const sentKeys = () => b.dbgLog.filter((l) => l[0] === "Input.dispatchKeyEvent");

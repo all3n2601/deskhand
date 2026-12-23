@@ -1012,8 +1012,24 @@ fn a_conflict_on_a_browser_tab_names_the_dialog_that_holds_the_page_and_the_tool
     // regression (found by the end-to-end run, extension/test/e2e): `press` and `read_tree` behind an open alert answered a generic
     // `conflict` text about disabled menu items and said nothing of the dialog or of browser_dialog and browser_handle_dialog
     let (mut b, _) = backend_with(Some(ErrorCode::Conflict), false);
-    for (name, args) in [("press", json!({"app": "Chrome", "id": "0.1"})), ("set_value", json!({"app": "Chrome", "id": "0.1", "text": "x"}))] {
-        let r = tool(&mut b, name, args);
-        assert!(r.is_error && r.text.contains("conflict") && r.text.contains("JavaScript dialog") && r.text.contains("browser_dialog") && r.text.contains("browser_handle_dialog"), "{name}: {}", r.text);
+    for app in ["Chrome", "Chromium", "Firefox"] {
+        for (name, args) in [("press", json!({"app": app, "id": "0.1"})), ("set_value", json!({"app": app, "id": "0.1", "text": "x"}))] {
+            let r = tool(&mut b, name, args);
+            assert!(r.is_error && r.text.contains("conflict") && r.text.contains("JavaScript dialog") && r.text.contains("browser_dialog") && r.text.contains("browser_handle_dialog"), "{app} {name}: {}", r.text);
+            assert!(!r.text.contains("nothing was changed"), "a key or text may have arrived before the dialog opened: {}", r.text);
+        }
+    }
+}
+
+#[test]
+fn a_conflict_on_a_native_app_never_mentions_javascript_dialogs() {
+    // the same code from an app that is not a browser keeps its own words: a disabled menu item, a value that changed since
+    let (mut b, _) = backend_with(Some(ErrorCode::Conflict), false);
+    for app in ["TextEdit", "Notes", "Safari"] {
+        for (name, args) in [("press", json!({"app": app, "id": "0.1"})), ("set_value", json!({"app": app, "id": "0.1", "text": "x"}))] {
+            let r = tool(&mut b, name, args);
+            assert!(r.is_error && r.text.contains("conflict") && r.text.contains("disabled menu item"), "{app} {name}: {}", r.text);
+            assert!(!r.text.contains("JavaScript") && !r.text.contains("browser_dialog") && !r.text.contains("browser_handle_dialog"), "{app} {name}: {}", r.text);
+        }
     }
 }
