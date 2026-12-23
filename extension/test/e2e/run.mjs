@@ -7,7 +7,8 @@
 //   DESKHAND_CHROME=<Chrome for Testing binary> DESKHAND_BIN=<deskhand> node extension/test/e2e/run.mjs
 //
 // Chrome for Testing comes from Playwright's cache (`npx playwright install chromium`); branded Chrome 137+ ignores --load-extension and is not used.
-// Logs, a transcript of every tool call, the audit log and screenshots go to extension/test/e2e/out/ (or DESKHAND_E2E_ARTIFACTS).
+// Logs, a transcript of every tool call, the audit log and screenshots go to extension/test/e2e/out/deskhand-e2e-out/ (or the same name inside
+// DESKHAND_E2E_ARTIFACTS): a folder the run owns, marked, and the only one it ever empties.
 // Exit 0 all passed, 1 something failed, 77 skipped (not macOS or Linux, no Chrome for Testing, no build, no Node WebSocket).
 // DESKHAND_REQUIRE_E2E=1 turns a skip into a failure (CI sets it).
 import { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync, readdirSync } from "node:fs";
@@ -29,13 +30,20 @@ if (why) {
   process.exit(process.env.DESKHAND_REQUIRE_E2E === "1" ? 1 : SKIP);
 }
 
-const artifacts = resolve(process.env.DESKHAND_E2E_ARTIFACTS || join(e2eDir, "out"));
-// the output directory may be one the person named (DESKHAND_E2E_ARTIFACTS): only what an earlier run wrote is removed from it, never the directory
-mkdirSync(artifacts, { recursive: true });
-for (const f of readdirSync(artifacts)) {
-  if (/^(daemon\.log|browser\.log|run\.log|results\.json|audit\.jsonl|mcp-transcript\.jsonl|native-host-manifest\.json|[a-z0-9-]+-(end|failed-\d+)\.png)$/.test(f)) rmSync(join(artifacts, f), { force: true });
+// Output goes to a folder this run owns, `deskhand-e2e-out` inside DESKHAND_E2E_ARTIFACTS (default extension/test/e2e/out). The folder
+// carries a marker file; a folder of that name WITHOUT the marker is never touched (the run stops instead), and only a marked one is
+// emptied, so naming a real directory (a Desktop, a home) in DESKHAND_E2E_ARTIFACTS cannot cost anyone a file.
+const MARKER = ".deskhand-e2e-output";
+const artifacts = join(resolve(process.env.DESKHAND_E2E_ARTIFACTS || join(e2eDir, "out")), "deskhand-e2e-out");
+if (existsSync(artifacts)) {
+  if (!existsSync(join(artifacts, MARKER))) {
+    console.error(`${artifacts} exists and was not made by this harness (no ${MARKER} in it): not touching it. Remove it yourself or name another DESKHAND_E2E_ARTIFACTS.`);
+    process.exit(1);
+  }
+  for (const f of readdirSync(artifacts)) if (f !== MARKER) rmSync(join(artifacts, f), { recursive: true, force: true });
 }
-rmSync(join(artifacts, "upload"), { recursive: true, force: true });
+mkdirSync(artifacts, { recursive: true });
+writeFileSync(join(artifacts, MARKER), "written by extension/test/e2e/run.mjs; a run empties this folder and nothing else\n");
 const t0 = Date.now();
 const out = [];
 const say = (s) => { console.log(s); out.push(s); };
@@ -53,19 +61,20 @@ process.on("uncaughtException", (e) => { say("uncaught: " + (e?.stack ?? e)); fi
 process.on("unhandledRejection", (e) => { say("unhandled rejection: " + (e?.stack ?? e)); finish(1); });
 setTimeout(() => { say("timed out after 12 minutes"); finish(1); }, 12 * 60_000).unref();
 
-const upload = join(artifacts, "upload");
-mkdirSync(upload, { recursive: true });
-writeFileSync(join(upload, "resume.txt"), "A plain text résumé used by the browser_upload_file check.\n");
 try {
-  stack = await createStack({ artifacts, log: say, fixtures: fixtureServer(), uploadDir: upload });
+  stack = await createStack({ artifacts, log: say, fixtures: fixtureServer(), register: (s) => { stack = s; } });
 } catch (e) {
   say("could not start the stack: " + (e?.stack ?? e));
-  await finish(1);
+  await finish(1); // createStack has already stopped what it had started
 }
 say(`stack up in ${stack.upMs} ms: ${stack.version}; extension ${stack.extensionId}; fixtures on 127.0.0.1:${stack.port}; artifacts in ${artifacts}`);
 
 const results = [];
 const assert = (c, m) => { if (!c) throw new Error(typeof m === "function" ? m() : m); };
+/** A refusal, not just any failure: the call failed and the error is the one code expected (the text starts `error: <code>:`). */
+const refused = (r, code, what = "") => assert(r.error && r.text.startsWith(`error: ${code}:`), () => `${what ? what + ": " : ""}wanted error: ${code}, got ${r.error ? "" : "an answer: "}${String(r.text).slice(0, 300)}`);
+/** The id a lookup found: a refusal check on an id that was never found would pass on the missing argument alone. */
+const found = (ref, what) => { assert(typeof ref === "string" && /^e\d+$/.test(ref), `no id found for ${what}`); return ref; };
 const idIn = (text, pattern) => {
   const line = text.split("\n").find((l) => pattern.test(l) && !l.includes("StaticText"));
   return line && /\b(e\d+)\b/.exec(line)?.[1];
@@ -86,7 +95,7 @@ for (let i = 0; i < scenarioFiles.length; i++) {
   }
   const sc = { name, started: Date.now() };
   const ctx = Object.assign(Object.create(stack), {
-    assert, idIn, refOf, delay, repoRoot, e2eDir,
+    assert, refused, found, idIn, refOf, delay, repoRoot, e2eDir,
     /** One check: a name and an async function that throws to fail; what it returns is printed. */
     async check(title, fn) {
       const t = Date.now();

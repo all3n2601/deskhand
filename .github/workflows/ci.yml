@@ -449,6 +449,10 @@ jobs:
           DESKHAND_REQUIRE_E2E: "1"
           DESKHAND_E2E_ARTIFACTS: ${{ github.workspace }}/e2e-out
         run: node extension/test/e2e/run.mjs
+      - name: The harness's own safety properties (a failed start cleans up; it only empties a folder it made)
+        env:
+          DESKHAND_REQUIRE_E2E: "1"
+        run: node extension/test/e2e/cleanup-check.mjs
       - name: Keep the logs, transcript, audit log and screenshots
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

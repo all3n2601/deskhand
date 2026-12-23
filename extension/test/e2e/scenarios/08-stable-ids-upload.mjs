@@ -21,7 +21,7 @@ export async function run(c) {
   });
   await check("browser_upload_file attaches a real file through the debugger: the page's change event fires, it re-renders around the file (every element replaced) and shows its name and size", async () => {
     const before = (await state()).renders;
-    const r = await tool("browser_upload_file", { id: held["Résumé"], paths: [join(c.artifacts, "upload/resume.txt")] });
+    const r = await tool("browser_upload_file", { id: held["Résumé"], paths: [join(c.uploadDir, "resume.txt")] });
     assert(!r.error && /selected 1 file/.test(r.text) && /resume\.txt/.test(r.text), r.text);
     const s = await state();
     assert(s.renders === before + 1 && s.file === "resume.txt" && s.uploads.length === 1 && /^resume\.txt:\d+$/.test(s.uploads[0]), JSON.stringify(s));
@@ -66,8 +66,8 @@ export async function run(c) {
   await check("an upload outside the folders the person allowed is refused (policy_blocked) and a file is never attached", async () => {
     await c.navigate("/e2e/apply.html");
     const t = await read();
-    const r = await tool("browser_upload_file", { id: c.refOf(t, "FileInput", "Résumé"), paths: [join(c.work, "audit.jsonl")] });
-    assert(r.error && /policy_blocked|not_found|invalid_input/.test(r.text), r.text);
+    const r = await tool("browser_upload_file", { id: c.found(c.refOf(t, "FileInput", "Résumé"), "Résumé"), paths: [join(c.work, "audit.jsonl")] });
+    c.refused(r, "policy_blocked");
     assert((await state()).uploads.length === 0, "a file was attached");
     return r.text.split("\n")[0].slice(0, 160);
   });
