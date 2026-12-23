@@ -309,6 +309,8 @@ impl Browser {
             }
             "credentials_cancel" => { self.credentials_open.lock().unwrap().remove(v["ticket"].as_str().unwrap_or_default()); json!({"id": id, "ok": {}}) }
             "page_errors" => json!({"id": id, "ok": self.errors_reply.lock().unwrap().clone().unwrap_or(json!({"entries": [], "dropped": 0}))}),
+            "click" => json!({"id": id, "ok": {}}),
+            "append" => json!({"id": id, "ok": {"before": "a", "after": format!("a{}", v["text"].as_str().unwrap_or("")), "verified": true}}),
             "hover" | "focus" => json!({"id": id, "ok": {"verified": true}}),
             "scroll" => json!({"id": id, "ok": {"verified": false}}), // like the page agent: a scroll is not read back
             _ => err("unsupported"),
@@ -360,6 +362,8 @@ fn tab_of(r: Result<CapResult, ErrorCode>) -> TabInfo { match r.unwrap() { CapRe
 fn tabs_of(p: &BrowserPlatform) -> Vec<TabInfo> { match cap(p, BrowserOp::Tabs).unwrap() { CapResult::Tabs { tabs } => tabs, o => panic!("{o:?}") } }
 fn act(p: &BrowserPlatform, a: Action) -> Result<deskhand_core::Outcome, ErrorCode> { p.act("Chrome", &a) }
 fn id(s: &str) -> ElementId { ElementId(s.into()) }
+/// The session takes the person's active tab over without changing what they see: a write to it needs this (audit B3), a read does not.
+fn take_mine(s: &Setup) { cap(&s.p, BrowserOp::SelectTab { tab: s.mine, show: false }).unwrap(); }
 
 // ---------------------------------------------------------------- policy before and after navigation
 
@@ -670,6 +674,7 @@ fn release_closes_what_the_agent_opened_and_only_lets_go_of_what_it_adopted() {
 #[test]
 fn fill_replaces_and_reports_before_and_after() {
     let s = setup("fill", SitePolicy::allow_all());
+    take_mine(&s);
     s.p.tree("Chrome").unwrap();
     let o = act(&s.p, Action::SetValue(id("0.0"), "Ada".into())).unwrap();
     assert!(o.verified);
@@ -681,6 +686,7 @@ fn fill_replaces_and_reports_before_and_after() {
 #[test]
 fn a_fill_the_page_did_not_keep_is_verify_failed() {
     let s = setup("fill-fail", SitePolicy::allow_all());
+    take_mine(&s);
     s.p.tree("Chrome").unwrap();
     *s.br.set_reply.lock().unwrap() = Some(json!({"before": "old", "after": "old", "verified": false, "kind": "text"}));
     assert_eq!(act(&s.p, Action::SetValue(id("0.0"), "x".into())).unwrap_err(), ErrorCode::VerifyFailed);
@@ -689,6 +695,7 @@ fn a_fill_the_page_did_not_keep_is_verify_failed() {
 #[test]
 fn a_fill_that_made_the_field_a_secret_never_shows_what_it_holds() {
     let s = setup("fill-secret-flip", SitePolicy::allow_all());
+    take_mine(&s);
     s.p.tree("Chrome").unwrap();
     // the page turned the date field into a password field while it was written: even a "verified" answer with values is
     // not shown, and is not a success
@@ -710,6 +717,7 @@ fn fill_is_refused_on_a_page_that_moved_to_a_forbidden_site_and_on_a_stale_page(
 #[test]
 fn fill_rejects_text_too_big_for_the_channel_and_never_sends_it() {
     let s = setup("fill-big", SitePolicy::allow_all());
+    take_mine(&s);
     s.p.tree("Chrome").unwrap();
     assert_eq!(act(&s.p, Action::SetValue(id("0.0"), "x".repeat(100_001))).unwrap_err(), ErrorCode::InvalidInput);
     assert!(act(&s.p, Action::SetValue(id("0.0"), "x".repeat(100_000))).is_ok());
@@ -720,6 +728,7 @@ fn fill_rejects_text_too_big_for_the_channel_and_never_sends_it() {
 fn a_refusal_from_the_page_comes_back_as_its_code_never_as_success() {
     // the page agent refuses password, read-only and disabled fields (extension/test/run.mjs); the daemon passes that on
     let s = setup("fill-refused", SitePolicy::allow_all());
+    take_mine(&s);
     s.p.tree("Chrome").unwrap();
     for (code, want) in [("unsupported", ErrorCode::Unsupported), ("not_found", ErrorCode::NotFound), ("invalid_input", ErrorCode::InvalidInput)] {
         *s.br.set_err.lock().unwrap() = Some(code.into());
@@ -732,6 +741,7 @@ fn a_refusal_from_the_page_comes_back_as_its_code_never_as_success() {
 #[test]
 fn hover_focus_and_scroll_go_to_the_element_and_nothing_else_is_pretended() {
     let s = setup("hover", SitePolicy::allow_all());
+    take_mine(&s);
     s.p.tree("Chrome").unwrap();
     let o = act(&s.p, Action::Pointer(Pointer::Hover { at: Spot::Element(id("0.1")) })).unwrap();
     assert!(!o.verified && o.summary.contains("isTrusted false"), "{}", o.summary);
@@ -989,6 +999,7 @@ fn real_typing_is_not_tried_where_it_cannot_be_and_a_dialog_stops_it() {
 #[test]
 fn a_key_press_goes_to_the_working_tab_as_dom_names_and_says_what_it_cannot_do() {
     let s = setup("key", SitePolicy::allow_all());
+    take_mine(&s);
     let o = act(&s.p, Action::Key("shift+a".into())).unwrap();
     assert!(!o.verified, "a key's effect is never read back");
     assert!(o.summary.contains("isTrusted false") && o.summary.contains("did not happen"), "{}", o.summary);
@@ -1018,6 +1029,7 @@ fn a_key_for_a_forbidden_page_is_never_sent() {
 fn page_text_in_the_answer_is_quoted_so_it_cannot_pose_as_an_instruction() {
     // the focused element's name comes from the page; the summary may carry it, but only inside quotes
     let s = setup("key-quote", SitePolicy::allow_all());
+    take_mine(&s);
     let o = act(&s.p, Action::Key("a".into())).unwrap();
     assert!(o.summary.contains("(focused: \"AXTextField Name\")"), "{}", o.summary);
 }
@@ -1332,11 +1344,17 @@ fn a_session_with_no_current_tab_is_never_pointed_at_another_sessions_active_tab
     let sent: Vec<String> = s.br.log.lock().unwrap()[before..].iter().map(|c| c["cmd"].as_str().unwrap().to_string()).collect();
     assert!(sent.iter().all(|c| c == "tabs"), "nothing but tab lists reached the extension: {sent:?}");
 
-    // the person's own (unowned) active tab is still readable and usable by B, as before
+    // the person's own (unowned) active tab is still readable by B; written to once B has taken it (audit B3)
     s.br.tabs.lock().unwrap().iter_mut().for_each(|t| t.active = t.id == s.mine);
     let tree = hub.tree(&b, "Chrome").unwrap();
     let mine = tree.children.iter().find(|c| c.value.as_deref() == Some("https://a.test/home")).unwrap();
     assert!(!mine.children.is_empty());
+    let el = format!("{}.0", mine.id);
+    assert_eq!(hub.act(&b, "Chrome", &Action::SetValue(id(&el), "ok".into())).unwrap_err(), ErrorCode::NotFound, "not B's yet");
+    assert_eq!(hub.act(&b, "Chrome", &Action::Key("Escape".into())).unwrap_err(), ErrorCode::NotFound, "not B's yet");
+    hub.capability(&b, &cap_req(BrowserOp::SelectTab { tab: s.mine, show: false })).unwrap();
+    let tree = hub.tree(&b, "Chrome").unwrap();
+    let mine = tree.children.iter().find(|c| c.value.as_deref() == Some("https://a.test/home")).unwrap();
     assert!(hub.act(&b, "Chrome", &Action::SetValue(id(&format!("{}.0", mine.id)), "ok".into())).is_ok());
     assert!(hub.act(&b, "Chrome", &Action::Key("Escape".into())).is_ok());
 }
@@ -2339,4 +2357,166 @@ fn frames_surface_challenge_frames_without_exposing_forbidden_frame_origins() {
     assert_eq!(list.len(), 1);
     assert_eq!((list[0].origin.as_str(), list[0].path.as_str(), list[0].title.as_str()), ("", "", ""));
     assert_eq!(list[0].challenge.as_ref().unwrap().kind, deskhand_core::ChallengeKind::RecaptchaV2);
+}
+
+// ---------------------------------------------------------------- B3: a write needs an adopted tab (audit-2026-12-browser)
+
+/// Every kind of write an agent can aim at a page with an element id or a key: the bypass table of B3.
+fn writes_to(el: &str) -> Vec<(&'static str, Action)> {
+    vec![
+        ("click", Action::Click(id(el))),
+        ("set_value / browser_fill", Action::SetValue(id(el), "x".into())),
+        ("append_text", Action::AppendText(id(el), "x".into())),
+        ("perform focus", Action::Perform(id(el), Verb::Focus)),
+        ("perform scroll", Action::Perform(id(el), Verb::ScrollToVisible)),
+        ("hover", Action::Pointer(Pointer::Hover { at: Spot::Element(id(el)) })),
+        ("press_key (a letter)", Action::Key("a".into())),
+        ("press_key (Enter)", Action::Key("Enter".into())),
+    ]
+}
+
+#[test]
+fn a_write_to_the_persons_active_tab_is_refused_until_the_session_adopts_it() {
+    let s = setup("adopt-gate", SitePolicy::allow_all());
+    let tree = s.p.tree("Chrome").unwrap();
+    let el = format!("{}.0", tree.children.iter().position(|c| c.value.as_deref() == Some("https://a.test/home")).unwrap());
+    assert!(tree.children[0].children.len() == 2, "reading the active tab needs no adoption");
+    for (what, a) in writes_to(&el) {
+        let before = s.br.log.lock().unwrap().len();
+        assert_eq!(act(&s.p, a.clone()).unwrap_err(), ErrorCode::NotFound, "{what}: refused");
+        let why = s.p.unavailable_detail("Chrome").unwrap_or_default();
+        assert!(why.contains("browser_select_tab") && why.contains(&s.mine.to_string()) && why.contains("has not taken"), "{what}: the refusal names what to do: {why:?}");
+        let sent: Vec<String> = s.br.log.lock().unwrap()[before..].iter().map(|c| c["cmd"].as_str().unwrap().to_string()).collect();
+        assert!(sent.iter().all(|c| c == "tabs"), "{what}: nothing but a tab list reached the extension: {sent:?}");
+    }
+    // the person's tab was never touched
+    for c in ["click", "set", "append", "focus", "scroll", "hover", "key", "trusted_key"] { assert!(s.br.cmds(c).is_empty(), "{c}"); }
+
+    // taking the tab over (the call an ask rule gates) is what opens it
+    cap(&s.p, BrowserOp::SelectTab { tab: s.mine, show: false }).unwrap();
+    s.p.tree("Chrome").unwrap();
+    for (what, a) in writes_to(&el) { assert!(act(&s.p, a).is_ok(), "{what}: allowed once adopted"); }
+
+    // and letting go closes it again
+    cap(&s.p, BrowserOp::ReleaseTab { tab: s.mine }).unwrap();
+    s.br.tabs.lock().unwrap().iter_mut().for_each(|t| t.active = t.id == s.mine);
+    s.p.tree("Chrome").unwrap();
+    for (what, a) in writes_to(&el) { assert_eq!(act(&s.p, a).unwrap_err(), ErrorCode::NotFound, "{what}: released, refused again"); }
+}
+
+#[test]
+fn reads_of_the_persons_active_tab_stay_open_without_adoption() {
+    let s = setup("adopt-reads", SitePolicy::allow_all());
+    s.p.tree("Chrome").unwrap();
+    assert!(read(&s.p, 0, None, None, false).unwrap().contains("# Hello"));
+    assert!(matches!(cap(&s.p, BrowserOp::FormSnapshot).unwrap(), CapResult::Form { .. } | CapResult::Text { .. }), "form snapshot");
+    assert!(cap(&s.p, BrowserOp::Frames).is_ok(), "frames");
+    assert!(waited(&s, "#go", 0).is_ok(), "wait_for_selector");
+    // a dropdown read goes to the extension (which has no dropdown here): reached, not refused by the daemon
+    let before = s.br.cmds("dropdown").len();
+    let _ = cap(&s.p, BrowserOp::Dropdown { id: "0.0".into(), wait_ms: 0, done: false, pin: None });
+    assert_eq!(s.br.cmds("dropdown").len(), before + 1, "a dropdown read is a read");
+}
+
+#[test]
+fn the_tab_the_session_opened_is_written_to_without_a_select() {
+    let s = setup("adopt-created", SitePolicy::allow_all());
+    let t = tab_of(open(&s.p, "https://made.test/"));
+    let tree = s.p.tree("Chrome").unwrap();
+    let idx = tree.children.iter().position(|c| c.value.as_deref() == Some("https://made.test/")).unwrap();
+    assert_eq!(t.owner, Some(TabOwner::Created));
+    for (what, a) in writes_to(&format!("{idx}.0")) { assert!(act(&s.p, a).is_ok(), "{what}"); }
+}
+
+#[test]
+fn through_the_hub_a_refused_write_carries_what_to_do_so_the_select_is_the_only_way_in() {
+    // the select is the call `--ask-actions browser_select_tab` parks: a write with no adopted tab is refused, never parked or run
+    let s = setup("adopt-ask", SitePolicy::allow_all());
+    let (mut hub, _) = hub_over(&s.rig, "");
+    let sid = hub.open_session("agent", Policy::deny(vec![])).unwrap();
+    hub.lease(&sid, "Chrome", None).unwrap();
+    let tree = hub.tree(&sid, "Chrome").unwrap();
+    let idx = tree.children.iter().position(|c| c.value.as_deref() == Some("https://a.test/home")).unwrap();
+    let el = format!("{idx}.0");
+    for (what, a) in writes_to(&el) {
+        assert_eq!(hub.act(&sid, "Chrome", &a).unwrap_err(), ErrorCode::NotFound, "{what}");
+        assert!(hub.take_detail().unwrap_or_default().contains("browser_select_tab"), "{what}: the detail says what to do");
+    }
+    assert!(s.br.cmds("set").is_empty() && s.br.cmds("click").is_empty() && s.br.cmds("key").is_empty());
+}
+
+// ---------------------------------------------------------------- B8 part 2: the private network (audit-2026-12-browser)
+
+const PRIVATE_TARGETS: &[&str] = &[
+    "http://127.0.0.1:8080/admin", "http://localhost/", "http://0.0.0.0/", "http://[::]/", "http://[::1]/", "http://[::ffff:7f00:1]/", "http://169.254.169.254/latest/meta-data/",
+    "http://10.0.0.1/", "http://192.168.1.1/", "http://printer.local/", "http://intranet/",
+];
+
+#[test]
+fn an_address_on_the_private_network_is_refused_before_anything_is_sent_even_when_every_site_is_allowed() {
+    let s = setup("private-open", SitePolicy::allow_all());
+    for u in PRIVATE_TARGETS {
+        assert_eq!(open(&s.p, u).unwrap_err(), ErrorCode::PolicyBlocked, "{u}");
+        assert_eq!(nav(&s.p, u).unwrap_err(), ErrorCode::PolicyBlocked, "{u}: judged before the missing agent tab is");
+    }
+    assert!(s.br.cmds("open_tab").is_empty() && s.br.cmds("navigate").is_empty(), "nothing reached the extension");
+    // a public address is untouched
+    assert!(open(&s.p, "https://example.com/").is_ok());
+    // and so is one handed to the system's opener
+    let c = Composite { inner: FakePlatform::new("TextEdit"), browser: s.rig.platform() };
+    for u in PRIVATE_TARGETS { assert_eq!(c.capability(&Capability::OpenResource { resource: (*u).into(), app: None, activate: false }).unwrap_err(), ErrorCode::PolicyBlocked, "{u}"); }
+}
+
+#[test]
+fn a_redirect_into_the_private_network_closes_an_agent_tab_and_blanks_an_adopted_one() {
+    let s = setup("private-redirect", SitePolicy::allow_all());
+    for (i, target) in PRIVATE_TARGETS.iter().enumerate() {
+        s.br.redirect(&format!("https://good.test/go{i}"), target);
+        assert_eq!(open(&s.p, &format!("https://good.test/go{i}")).unwrap_err(), ErrorCode::PolicyBlocked, "{target}");
+    }
+    let rev = s.br.cmds("revert");
+    assert_eq!(rev.len(), PRIVATE_TARGETS.len());
+    assert!(rev.iter().all(|r| r["close"] == true), "an agent-opened tab is closed");
+    assert_eq!(s.br.tabs.lock().unwrap().len(), 2, "no tab is left behind");
+    // the person's own tab, taken over, is blanked (never closed)
+    cap(&s.p, BrowserOp::SelectTab { tab: s.theirs, show: false }).unwrap();
+    s.br.redirect("https://good.test/meta", "http://169.254.169.254/latest/meta-data/iam/");
+    assert_eq!(nav(&s.p, "https://good.test/meta").unwrap_err(), ErrorCode::PolicyBlocked);
+    assert_eq!(s.br.url_of(s.theirs).as_deref(), Some("about:blank"));
+    assert_eq!(s.br.cmds("revert").last().unwrap()["close"], false);
+}
+
+#[test]
+fn a_tab_of_the_persons_on_the_private_network_is_a_number_and_nothing_else() {
+    let s = setup("private-tab", SitePolicy::allow_all());
+    s.br.tabs.lock().unwrap().iter_mut().find(|t| t.id == s.theirs).unwrap().url = "http://localhost:3000/admin".into();
+    let t = tabs_of(&s.p).into_iter().find(|t| t.id == s.theirs).unwrap();
+    assert_eq!((t.title, t.url), (None, None));
+    assert_eq!(cap(&s.p, BrowserOp::SelectTab { tab: s.theirs, show: false }).unwrap_err(), ErrorCode::PolicyBlocked);
+    s.br.tabs.lock().unwrap().iter_mut().for_each(|t| t.active = t.id == s.theirs);
+    let tree = s.p.tree("Chrome").unwrap();
+    assert!(tree.children.iter().any(|c| c.title == "[blocked by site policy]") && !format!("{tree:?}").contains("localhost"), "{tree:?}");
+    assert_eq!(read(&s.p, 0, None, None, false).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(s.br.cmds("snapshot").is_empty() && s.br.cmds("text").is_empty(), "no page of it was read");
+}
+
+#[test]
+fn the_private_network_flag_opens_it_and_a_deny_entry_still_wins() {
+    let s = {
+        let rig = Rig::new("private-flag", SitePolicy::allow_all().with_private_network(true));
+        let br = Arc::new(Browser::default());
+        let mine = br.add("Mine", "https://a.test/home", true);
+        let theirs = br.add("Theirs", "https://b.test/inbox", false);
+        let w = fake_extension(&rig, &br);
+        let p = rig.platform();
+        Setup { rig, br, p, mine, theirs, _w: w }
+    };
+    for u in PRIVATE_TARGETS { assert!(open(&s.p, u).is_ok(), "{u}"); }
+    let rig = Rig::new("private-flag-deny", SitePolicy::new(None, vec!["localhost".into(), "169.254.169.254".into()]).with_private_network(true));
+    let br = Arc::new(Browser::default());
+    br.add("Mine", "https://a.test/home", true);
+    let _w = fake_extension(&rig, &br);
+    let p = rig.platform();
+    for u in ["http://localhost/", "http://127.0.0.1/", "http://0.0.0.0/", "http://[::1]/", "http://169.254.169.254/"] { assert_eq!(open(&p, u).unwrap_err(), ErrorCode::PolicyBlocked, "{u}"); }
+    assert!(open(&p, "http://192.168.1.1/").is_ok(), "only what the deny list names");
 }

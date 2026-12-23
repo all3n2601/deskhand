@@ -44,8 +44,14 @@ pub(crate) fn note_gap(app: &str) {
         if matches!(app, "Chrome" | "Chromium") { ", usually within 30 s" } else { "" })));
 }
 /// An element action found no such element on its page (R6.10): the id is stale. The engine picks the note up like the other.
-pub(crate) fn note_stale(app: &str, detail: String) { note_unavailable(app, Some(detail)); }
-fn forget_unavailable() { LAST_UNAVAILABLE.with(|l| *l.borrow_mut() = None); }
+/// A call that already said why it failed (a write refused because the tab is not the session's) keeps its own words.
+pub(crate) fn note_stale(app: &str, detail: String) {
+    if LAST_UNAVAILABLE.with(|l| l.borrow().as_ref().is_some_and(|(a, d)| a == app && d.is_some())) { return; }
+    note_unavailable(app, Some(detail));
+}
+/// An action was refused because its tab is not one this session opened or took over (audit B3). The words are the refusal's.
+pub(crate) fn note_not_adopted(app: &str, detail: String) { note_unavailable(app, Some(detail)); }
+pub(crate) fn forget_unavailable() { LAST_UNAVAILABLE.with(|l| *l.borrow_mut() = None); }
 
 /// What the bridge can say about the browser call that just failed `unavailable` on this thread (and forgets it).
 /// `None` when the last call on this thread did not go to the browser `app`, or the bridge has nothing to add.
