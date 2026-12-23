@@ -37,3 +37,6 @@ deskhand-platform-linux = { path = "../platform-linux" }
 
 [target.'cfg(windows)'.dependencies]
 deskhand-platform-windows = { path = "../platform-windows" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

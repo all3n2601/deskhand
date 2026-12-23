@@ -45,8 +45,10 @@ impl Rig {
     /// Connect, say what a host says (`secret` first, then the hello), and return the stream.
     fn host(&self, secret: Option<&str>) -> Stream {
         let s = Stream::connect(&self.path).unwrap();
-        if let Some(sec) = secret { (&s).write_all(auth_line(sec).as_bytes()).unwrap(); }
-        writeln!(&s, "{}", json!({"type": "hello", "browser": "chrome"})).unwrap();
+        // A refused peer is closed at once, before it has said anything (the kernel names the uid first), so these writes can
+        // meet a closed socket: `BrokenPipe` is the refusal arriving early, not a failure of the rig.
+        if let Some(sec) = secret { let _ = (&s).write_all(auth_line(sec).as_bytes()); }
+        let _ = writeln!(&s, "{}", json!({"type": "hello", "browser": "chrome"}));
         s
     }
 

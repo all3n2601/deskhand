@@ -70,7 +70,7 @@ let r = spawnSync(deskhand, ["browser", "install", "--browser", "chrome", "--dir
 if (r.status !== 0) { console.log("cannot write the native host manifest:", r.stderr || r.stdout); await finish(1); }
 r = spawnSync("sh", [join(root, "extension/build.sh"), "chrome", extDir], { encoding: "utf8" });
 if (r.status !== 0) { console.log("extension build failed:", r.stderr || r.stdout); await finish(1); }
-const daemon = spawn(deskhand, ["daemon", "--socket", sock, "--audit", audit, "--browser-bridge", "--bridge", bridge, "--bridge-host", join(work, "host", "deskhand-browser-host"), "--allow", "Chrome", "--allow-sites", "127.0.0.1"], { stdio: ["ignore", "ignore", "pipe"] });
+const daemon = spawn(deskhand, ["daemon", "--socket", sock, "--audit", audit, "--browser-bridge", "--bridge", bridge, "--bridge-host", join(work, "host", "deskhand-browser-host"), "--allow", "Chrome", "--allow-sites", "127.0.0.1", "--allow-private-network"], { stdio: ["ignore", "ignore", "pipe"] });
 let daemonErr = "";
 daemon.stderr.on("data", (d) => { daemonErr += d; });
 cleanups.push(() => daemon.kill("SIGKILL"));

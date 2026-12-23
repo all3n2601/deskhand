@@ -245,6 +245,7 @@ dependencies = [
  "deskhand-recipes",
  "deskhand-rpc",
  "deskhand-trace",
+ "libc",
  "objc2",
  "objc2-foundation",
  "objc2-local-authentication",

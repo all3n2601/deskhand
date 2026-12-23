@@ -147,3 +147,97 @@ fn a_recording_becomes_a_recipe_that_runs_with_a_new_value() {
     assert_eq!(o.status.code(), Some(2));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn deskhand_record_writes_draft_through_daemon_policy_gates_and_validates() {
+    let id = format!("dh-rec-watch-{}", std::process::id());
+    let sock = std::env::temp_dir().join(format!("{id}.sock"));
+    let audit = std::env::temp_dir().join(format!("{id}.audit.jsonl"));
+    let dir = std::env::temp_dir().join(format!("{id}-out"));
+    let _ = (std::fs::remove_file(&sock), std::fs::remove_file(&audit), std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut child = bin()
+        .args(["daemon", "--fake", "--allow", "TextEdit", "--socket"])
+        .arg(&sock)
+        .arg("--audit")
+        .arg(&audit)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    stderr.read_line(&mut line).unwrap();
+    assert!(line.contains("listening"), "daemon said: {line}");
+
+    // Policy gate: disallowed app is refused before creating output file.
+    let denied_out = dir.join("denied.toml");
+    let denied = bin()
+        .args(["record", "--daemon", "--socket"])
+        .arg(&sock)
+        .args(["--app", "Notes", "--out"])
+        .arg(&denied_out)
+        .args(["--duration", "1"])
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("policy_blocked"), "{}", String::from_utf8_lossy(&denied.stderr));
+    assert!(!denied_out.exists());
+
+    // Allowed app: record a draft while another client acts on TextEdit.
+    let draft_out = dir.join("draft.toml");
+    let rec = bin()
+        .args(["record", "--daemon", "--socket"])
+        .arg(&sock)
+        .args(["--app", "TextEdit", "--out"])
+        .arg(&draft_out)
+        .args(["--duration", "3", "--count", "1"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Give the recorder a moment to subscribe, then act with a secret-looking string.
+    std::thread::sleep(Duration::from_millis(250));
+    let secret_looking = "sk-live-topsecret-value-42";
+    let mut actor = Client::connect_named(&sock, "actor").unwrap();
+    actor.tree("TextEdit").unwrap();
+    actor.act("TextEdit", &Action::SetValue(ElementId("0.1".into()), secret_looking.into())).unwrap();
+
+    let rec_out = rec.wait_with_output().unwrap();
+    assert!(rec_out.status.success(), "{}", String::from_utf8_lossy(&rec_out.stderr));
+    let toml = std::fs::read_to_string(&draft_out).unwrap();
+    assert!(toml.contains("UNREVIEWED DRAFT RECIPE"), "{toml}");
+    assert!(toml.contains("tool = \"set_value\"") && toml.contains("{{textarea}}"), "{toml}");
+    assert!(!toml.contains(secret_looking), "secret-looking value must be absent: {toml}");
+    assert!(!toml.contains("id ="), "draft must never contain recorded ids: {toml}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&draft_out).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    // Must validate with `deskhand recipe validate`.
+    let val = bin().args(["recipe", "validate"]).arg(&draft_out).output().unwrap();
+    assert!(val.status.success(), "{}", String::from_utf8_lossy(&val.stderr));
+
+    // Must never overwrite an existing draft file.
+    let again = bin()
+        .args(["record", "--daemon", "--socket"])
+        .arg(&sock)
+        .args(["--app", "TextEdit", "--out"])
+        .arg(&draft_out)
+        .args(["--duration", "1"])
+        .output()
+        .unwrap();
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("never overwritten"), "{}", String::from_utf8_lossy(&again.stderr));
+
+    // Audit log recorded the subscribe gate.
+    let audit_text = std::fs::read_to_string(&audit).unwrap();
+    assert!(audit_text.contains("\"event\":\"subscribe\"") && audit_text.contains("TextEdit"), "{audit_text}");
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = (std::fs::remove_file(&sock), std::fs::remove_file(&audit), std::fs::remove_dir_all(&dir));
+}
