@@ -1,6 +1,6 @@
 //! The Windows model over its UI Automation mock.
 use super::{engine, Rig};
-use crate::{Backend, Caps, Opts, Subject, APP};
+use crate::{Backend, Caps, Ocr, Opts, Subject, APP};
 use deskhand_core::Bounds;
 use deskhand_platform_windows::model::mock::{Item, Mock};
 use deskhand_platform_windows::model::UiaPlatform;
@@ -15,7 +15,7 @@ fn at(mut it: Item, x: i32, y: i32, w: i32, h: i32) -> Item { it.rect = Some(Bou
 fn field(mut it: Item, value: &str) -> Item { it.can_value = true; it.focusable = true; it.value = Some(value.into()); it }
 fn invokable(mut it: Item) -> Item { it.can_invoke = true; it }
 
-fn fixture(lossy: bool) -> UiaPlatform<Mock> {
+fn fixture(lossy: bool, ocr_language: bool) -> UiaPlatform<Mock> {
     let items = vec![
         at(item("Main", WINDOW, &[1, 2, 3, 4, 5, 6, 7, 11]), 0, 0, 800, 600),                          // 0
         invokable(item("Save", BUTTON, &[])),                                                          // 1
@@ -34,6 +34,7 @@ fn fixture(lossy: bool) -> UiaPlatform<Mock> {
     ];
     let mut m = Mock::new(items, vec![(APP.into(), vec![0])]);
     m.swallow_sets = lossy;
+    m.no_ocr_language = !ocr_language;
     // the fixture is the foreground app with its Name field focused, and the person is away from the keyboard
     *m.foreground.lock().unwrap() = Some(APP.into());
     *m.focus.lock().unwrap() = Some(3);
@@ -67,12 +68,13 @@ impl Backend for Windows {
             window_fullscreen: false, // Windows has no operating-system full screen
             window_raise_needs_front: true, // a raise is SetWindowPos in the z-order of every app's windows
             focus_watch: true,
+            ocr: Ocr::Reads, // Windows.Media.Ocr over a PrintWindow picture; the mock hands canned boxes
         }
     }
 
     fn subject(&self, opts: Opts) -> Box<dyn Subject> {
-        Rig::boxed_with_late_front(
-            engine(fixture(opts.lossy_writes), &opts),
+        Rig::boxed_with_screen(
+            engine(fixture(opts.lossy_writes, !opts.ocr_engine_missing), &opts),
             |p| {
                 let mut items = p.uia.items.lock().unwrap();
                 items.push(item("Banner", TEXT, &[]));
@@ -98,6 +100,8 @@ impl Backend for Windows {
                 });
                 true
             },
+            // what the OCR engine finds in the window
+            |p, words| *p.uia.screen.lock().unwrap() = words.iter().map(|(t, c, x, y, w, h)| ((*t).to_string(), *c, *x, *y, *w, *h)).collect(),
         )
     }
 }

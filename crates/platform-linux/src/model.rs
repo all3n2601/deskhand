@@ -15,7 +15,9 @@ pub type El = (String, String);
 const MAX_NODES: usize = 2000;
 /// The most items a `Cache.GetItems` answer may hold before it is refused and the per-node path is used.
 pub(crate) const MAX_CACHE_ITEMS: usize = 20_000;
-const MAX_DEPTH: usize = 12;
+/// Chromium (Electron, Chrome) wraps a page in about ten nameless panels before its first control, so a table row
+/// lands at depth 12 and its cells would be cut; the node budget, not this, is what bounds the cost of a wide tree.
+const MAX_DEPTH: usize = 24;
 
 /// A change the accessibility bus reported, before we turn it into an `Event`.
 /// `kind` is AT-SPI's own spelling, e.g. `object:text-changed:insert`, `window:create`.
@@ -75,6 +77,9 @@ pub trait A11y: Send + Sync {
     /// extent with no area (0x0, or the -1 some toolkits give for "unknown") is also `None`, so such an
     /// element is never judged off-screen. Default: not known.
     fn bounds(&self, _el: &El) -> Option<Bounds> { None }
+    /// Where the element is inside its top-level window (`Component.GetExtents` in window coordinates). Only asked
+    /// of a toolkit that cannot say where on screen (see `positions_are_window_relative`). Default: not known.
+    fn window_extents(&self, _el: &El) -> Option<Bounds> { None }
     fn diagnostics(&self) -> Vec<Check>;
     /// Deliver every event the application at `app` emits to `sink` until the returned function is
     /// called. Default: not supported.
@@ -150,6 +155,9 @@ pub trait A11y: Send + Sync {
     fn unavailable_detail(&self, _app: &str) -> Option<String> { None }
     /// Why an empty or near-empty tree happened (AT-SPI disabled, Electron/Chromium). Default: none.
     fn empty_tree_cause(&self, _app: &str) -> Option<deskhand_core::EmptyTreeCause> { None }
+    /// The reader of text from a window's pixels (R2.6), if this transport has one: the real bus gives tesseract with the
+    /// window capture it has (none yet), a mock gives canned answers. Default: none, and `ocr` is `unsupported`.
+    fn ocr_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> { None }
     /// Wait; a mock does not.
     fn sleep(&self, d: Duration) { std::thread::sleep(d) }
 }
@@ -297,23 +305,55 @@ impl<B: A11y> AtspiPlatform<B> {
             .filter(|c| c.by_el.contains_key(&root));
         // `build_node` numbers each child by its index among *all* of its parent's children on the bus,
         // including ones it then hides, so ids resolve by position even with gaps.
-        match self.build_node(&root, String::new(), 0, &mut budget, prune.then_some(None), cache.as_ref()) {
+        match self.build_node(&root, String::new(), 0, &mut budget, Scope { clip: prune.then_some(None), relative: false }, cache.as_ref()) {
             Read::Node(n) => Ok(n),
             _ => Err(ErrorCode::NotFound),
         }
     }
 
-    /// `clip`: `None` reads everything; `Some(area)` skips what lies outside `area` (itself `None` until a
-    /// window sets it).
+    /// Whether the toolkit puts every element at 0,0 on screen but places it correctly inside its window. A window
+    /// that is itself at 0,0 is asked; one that is anywhere else has screen positions that mean something. The window
+    /// must answer window coordinates at all, and some element must have a screen position of 0,0 and a window
+    /// position that is not: then every position below it is read in window coordinates (GTK4, seen in CI).
+    fn positions_are_window_relative(&self, window: &El, window_bounds: Option<Bounds>) -> bool {
+        if !window_bounds.is_some_and(|b| b.x == 0 && b.y == 0) {
+            return false;
+        }
+        if self.a11y.window_extents(window).is_none() {
+            return false;
+        }
+        self.calls.inc();
+        // look at the first few elements below the window, breadth first: one of them proves it
+        let mut queue = std::collections::VecDeque::from([window.clone()]);
+        let mut seen = 0;
+        while let Some(e) = queue.pop_front() {
+            if seen >= 48 { break; }
+            seen += 1;
+            self.calls.inc();
+            let kids = self.a11y.children(&e).unwrap_or_default();
+            for k in kids.into_iter().take(24) {
+                self.calls.inc();
+                let (screen, win) = (self.a11y.bounds(&k), self.a11y.window_extents(&k));
+                if screen.is_some_and(|b| b.x == 0 && b.y == 0) && win.is_some_and(|b| b.x != 0 || b.y != 0) {
+                    return true;
+                }
+                queue.push_back(k);
+            }
+        }
+        false
+    }
+
+    /// Reads one element and what is below it, under `scope`.
     fn build_node(
         &self,
         el: &El,
         id: String,
         depth: usize,
         budget: &mut usize,
-        clip: Option<Option<Bounds>>,
+        scope: Scope,
         cache: Option<&TreeCache>,
     ) -> Read {
+        let Scope { clip, relative } = scope;
         let cached = cache.and_then(|c| c.by_el.get(el));
         let (states, role_name) = match cached {
             Some(it) => (it.states.clone(), it.role_name.clone()),
@@ -326,10 +366,14 @@ impl<B: A11y> AtspiPlatform<B> {
         };
         // Anything not on screen (closed menus, hidden panes) is out of the agent's view. Some
         // toolkits report no state at all; then we cannot tell, and keep the element.
-        if !visible(&role_name, &states) {
-            return Read::NotShowing;
+        // GTK3 switches SHOWING off for a viewport once its scroll area has been scrolled (and gives it no position),
+        // while the rows inside it are in view: a viewport is only a frame around them, so it is looked through.
+        let see_through = role_name == "viewport" && !visible(&role_name, &states);
+        if !see_through && !visible(&role_name, &states) {
+            return Read::NotShowing { row: is_row(&role_name) };
         }
         let bounds = match cached {
+            _ if see_through => None,
             Some(it) if it.bounds.is_some() => it.bounds.filter(Bounds::has_area),
             Some(it) if !it.interfaces.is_empty() && !it.interfaces.iter().any(|i| i == "Component") => None,
             _ => {
@@ -337,13 +381,26 @@ impl<B: A11y> AtspiPlatform<B> {
                 self.a11y.bounds(el)
             }
         };
+        // In a window of a toolkit that cannot say where it is on screen (GTK4 answers 0,0 for everything), the
+        // position inside the window is what pruning compares, and what is read is not offered as bounds: they
+        // would send a click by position to the wrong place. `placed` is where the element is, for the walk only.
+        let placed = if relative && depth > 1 {
+            self.calls.inc();
+            self.a11y.window_extents(el)
+        } else {
+            bounds
+        };
         // the windows themselves are never skipped; below them, what is outside the visible area is
-        if depth > 1 && clip.is_some_and(|c| off_screen(bounds, c)) {
+        if depth > 1 && clip.is_some_and(|c| off_screen(placed, c)) {
             return Read::ScrolledOut;
         }
         *budget = budget.saturating_sub(1);
         let role = ax_role(&role_name, has_state(&states, STATE_MULTI_LINE));
-        let child_clip = clip.map(|c| clip_for_children(depth, role, bounds, c));
+        // What hangs directly under an application is a top-level window, whatever the toolkit calls it: a Qt
+        // `QWidget` with no `QMainWindow` around it is a `filler`, which would otherwise be a plain group.
+        let role = if depth == 1 && role == "AXGroup" { "AXWindow" } else { role };
+        let child_clip = clip.map(|c| clip_for_children(depth, role, placed, c));
+        let child_relative = relative || (depth == 1 && self.positions_are_window_relative(el, bounds));
         // only text fields need to know whether they implement `Text`: one call fewer for every other node
         let owned_ifaces;
         let ifaces: &[String] = match cached {
@@ -356,7 +413,7 @@ impl<B: A11y> AtspiPlatform<B> {
             None => &[],
         };
         let mut node = Node::new(id.clone(), role);
-        node.bounds = bounds;
+        node.bounds = if relative || child_relative { None } else { bounds };
         node.title = match cached {
             Some(it) => it.name.clone(),
             None => {
@@ -391,10 +448,15 @@ impl<B: A11y> AtspiPlatform<B> {
                     node.collapsed += kids.len() - i; // siblings cut by the node budget
                     break;
                 }
-                match self.build_node(c, child_id(&id, i), depth + 1, budget, child_clip, cache) {
+                match self.build_node(c, child_id(&id, i), depth + 1, budget, Scope { clip: child_clip, relative: child_relative }, cache) {
                     Read::Node(n) => node.children.push(n),
                     Read::ScrolledOut => node.collapsed += 1,
-                    Read::NotShowing => {} // left out silently, as before
+                    // A row of a list, table or tree that is not showing has been scrolled out of view (GTK3 and Qt
+                    // switch the state off for it instead of leaving it showing at a position outside the viewport),
+                    // so in the compact view it is counted like one at such a position. Elsewhere not showing means
+                    // closed or hidden, and is left out silently as before.
+                    Read::NotShowing { row } if clip.is_some() && (row || is_rows_container(&role_name)) => node.collapsed += 1,
+                    Read::NotShowing { .. } => {}
                 }
             }
         }
@@ -460,11 +522,24 @@ impl TreeCache {
     }
 }
 
+/// What a subtree is read under. `clip`: `None` reads everything; `Some(area)` skips what lies outside `area` (itself
+/// `None` until a window sets it). `relative`: positions below are read in window coordinates (see
+/// `positions_are_window_relative`).
+#[derive(Clone, Copy)]
+struct Scope {
+    clip: Option<Option<Bounds>>,
+    relative: bool,
+}
+
 /// What reading one element came to.
 enum Read {
     Node(Node),
     /// Not on screen at all (closed menus, hidden panes): out of the agent's view, not counted.
-    NotShowing,
+    NotShowing {
+        /// It is a row or a cell: not showing means scrolled out of view, whatever holds it (Chromium puts a row group between
+        /// a table and its rows).
+        row: bool,
+    },
     /// Showing, but outside the window or scrolled out of its scroll area, in the compact view: counted.
     ScrolledOut,
 }
@@ -472,6 +547,23 @@ enum Read {
 /// Whether the tree would show this element. Anything not on screen is out of the agent's view;
 /// some toolkits report no state at all, and then we cannot tell and keep it. One rule for the tree
 /// and for events, so an event can never say more than a read would.
+/// Roles whose children are rows or cells that a toolkit shows only while they are in view.
+fn is_rows_container(role_name: &str) -> bool {
+    matches!(role_name, "list" | "list box" | "table" | "tree table" | "tree")
+}
+
+/// Roles that are one row or cell of something long.
+fn is_row(role_name: &str) -> bool {
+    matches!(role_name, "list item" | "table row" | "table cell" | "tree item")
+}
+
+/// Text that is nothing but mask characters. GTK4 and Qt do not give a password field its own role in every path
+/// (GTK4 says plain `text`; Qt's cache can say so too), but what their `Text` interface returns for one is the
+/// bullets on screen, never the secret; a field that reads like that is treated as the password it is.
+fn is_masked(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| matches!(c, '\u{2022}' | '\u{25cf}' | '\u{2219}' | '\u{00b7}' | '\u{2217}' | '*'))
+}
+
 fn visible(role_name: &str, states: &[u32]) -> bool {
     states.is_empty() || role_name == "application" || has_state(states, STATE_SHOWING)
 }
@@ -484,7 +576,7 @@ fn readable_text<B: A11y>(a11y: &B, el: &El, role_name: &str, role: &str, ifaces
         return None;
     }
     if let Some(c) = calls { c.inc(); }
-    a11y.text(el)
+    a11y.text(el).filter(|t| role != "AXTextField" || !is_masked(t))
 }
 
 /// Find `target` below `root` and name it the way `tree` would, so an event's id matches the id an
@@ -627,6 +719,8 @@ impl<B: A11y + 'static> AtspiPlatform<B> {
 impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.read(app, false) }
 
+    fn pixel_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> { self.a11y.ocr_provider() }
+
     /// The compact view also leaves out what is scrolled out of view (counted in `collapsed`); with
     /// `menus` everything that is showing is read.
     fn tree_view(&self, app: &str, menus: bool) -> Result<Node, ErrorCode> {
@@ -666,6 +760,9 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
                     return Err(ErrorCode::Unsupported); // passwords are for the human, not the model
                 }
                 let before = self.a11y.text(&el).unwrap_or_default();
+                if !has_state(&states, STATE_MULTI_LINE) && is_masked(&before) {
+                    return Err(ErrorCode::Unsupported); // a field that shows only bullets is a password with no role to say so
+                }
                 let at = self.a11y.char_count(&el).unwrap_or_else(|| before.chars().count() as i32);
                 if !self.a11y.insert_text(&el, at, text)? {
                     return Err(ErrorCode::Unsupported);
@@ -872,6 +969,8 @@ pub mod mock {
         pub children: Vec<usize>,
         /// What `GetExtents` answers (screen coordinates); `None` for an element with no `Component`.
         pub extents: Option<Bounds>,
+        /// What `GetExtents` answers in window coordinates; `None`: the toolkit has no such thing.
+        pub window_extents: Option<Bounds>,
         /// `ScrollTo` works: it moves the extents to the top of the window.
         pub scrolls: bool,
         /// `GrabFocus` works: it gives this element the FOCUSED state and takes it from every other.
@@ -944,6 +1043,9 @@ pub mod mock {
         pub on_idle: Mutex<Option<Box<dyn FnMut(&Mock) + Send>>>,
         /// The X server and window manager, for the focus watch (R5.2).
         pub x: XDesk,
+        /// `ocr_provider` says the `tesseract` program is installed. It is composed as the real bus composes it, with no
+        /// window capture (Linux has none yet), so `ocr` is `unsupported`, or `unavailable` with the install hint when this is false.
+        pub tesseract_installed: bool,
     }
 
     /// The X11 side of the mock: which window is active, what the accessibility tree calls each window's app, the idle
@@ -1066,6 +1168,7 @@ pub mod mock {
                 slept: Mutex::new(Duration::ZERO),
                 on_idle: Mutex::new(None),
                 x: XDesk::default(),
+                tesseract_installed: true,
             }
         }
         /// Deliver a raw event to every live watcher.
@@ -1194,6 +1297,7 @@ pub mod mock {
             // like the real bus: no area (or no `Component`) is "not known"
             self.item(e).and_then(|i| i.extents).filter(Bounds::has_area)
         }
+        fn window_extents(&self, e: &El) -> Option<Bounds> { self.item(e).and_then(|i| i.window_extents).filter(Bounds::has_area) }
         fn diagnostics(&self) -> Vec<Check> { vec![Check::new("mock bus", true, "in-memory")] }
         fn grab_focus(&self, e: &El) -> Result<bool, ErrorCode> {
             if !self.item(e).is_some_and(|i| i.focusable) { return Ok(false); }
@@ -1330,6 +1434,15 @@ pub mod mock {
         }
         fn entry_info(&self, id: &str) -> Option<EntryInfo> { self.infos.iter().find(|(i, _)| i == id).map(|(_, e)| e.clone()) }
         fn sleep(&self, d: Duration) { *self.slept.lock().unwrap() += d; }
+        fn ocr_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> {
+            use deskhand_core::ocr::shot::{Failure, Recognizer, Shot, ShotOcr};
+            struct Stub(bool);
+            impl Recognizer for Stub {
+                fn check(&self) -> Result<(), Failure> { if self.0 { Ok(()) } else { Err(Failure::new(ErrorCode::Unavailable, crate::ocr::INSTALL_HINT)) } }
+                fn recognize(&self, _: &Shot) -> Result<Vec<deskhand_core::ocr::Observation>, Failure> { Ok(vec![]) }
+            }
+            Some(Box::new(ShotOcr::new(Arc::new(crate::ocr::NoWindowCapture), Arc::new(Stub(self.tesseract_installed)))))
+        }
         fn watch(&self, app: &El, sink: RawSink) -> Result<Box<dyn FnOnce() + Send>, ErrorCode> {
             if self.refuse_watch || self.item(app).is_none() {
                 return Err(ErrorCode::Unavailable);
@@ -1765,6 +1878,163 @@ mod tests {
         assert!(all.iter().any(|x| x == "Beyond"), "no window area, no verdict: {all:?}");
     }
 
+    /// What GTK3 (`list box`) and Qt (`list`, `table`) do with rows scrolled out of view: the state set loses SHOWING, so the
+    /// row is not "outside the viewport" by its extents but not showing at all (R2.10, seen in CI on both toolkits).
+    #[test]
+    fn rows_a_toolkit_marks_not_showing_are_counted_in_the_compact_view_not_dropped_without_a_word() {
+        let not_showing = |name: &str| Item { states: bits(&[STATE_ACTIVE]), ..at(item(name, "list item", &[]), 0, 5000, 400, 20) };
+        let items = vec![
+            Item { name: "Rows".into(), role: "application".into(), children: vec![1], ..Default::default() },
+            at(item("Win", "frame", &[2, 7, 8]), 0, 0, 800, 600),
+            at(item("Items", "list box", &[3, 4, 5, 6]), 0, 100, 400, 40),
+            at(item("Row 0", "list item", &[]), 0, 100, 400, 20),
+            at(item("Row 1", "list item", &[]), 0, 120, 400, 20),
+            not_showing("Row 2"),
+            not_showing("Row 3"),
+            Item { states: bits(&[STATE_ACTIVE]), ..item("File", "menu", &[]) }, // a closed menu: not a row
+            Item { states: bits(&[STATE_ACTIVE]), ..item("Ghost", "push button", &[]) },
+        ];
+        let p = AtspiPlatform::new(Mock::new(items, vec![0]));
+        let compact = p.tree_view("Rows", false).unwrap();
+        assert_eq!(titles(&compact).iter().filter(|t| t.starts_with("Row ")).count(), 2, "{}", compact.render());
+        assert_eq!(compact.find("AXList", Some("Items")).unwrap().collapsed, 2, "the two rows that are not showing are counted: {}", compact.render());
+        assert_eq!(compact.find("AXWindow", Some("Win")).unwrap().collapsed, 0, "a closed menu and a hidden button stay out without a count");
+        // the full view is the "everything showing" view: not showing is out of it, with no count, as before
+        let full = p.tree("Rows").unwrap();
+        assert_eq!(full.find("AXList", Some("Items")).unwrap().collapsed, 0);
+        assert!(!full.render().contains("hidden"), "{}", full.render());
+        // ids are still the real positions
+        assert_eq!(compact.find("AXGroup", Some("Row 1")).unwrap().id, "0.0.1");
+    }
+
+    /// A Qt `QWidget` with no `QMainWindow` is exposed as a `filler` directly under the application (seen in CI on Qt 6).
+    #[test]
+    fn what_hangs_directly_under_an_application_is_a_window_whatever_its_role() {
+        let items = vec![
+            Item { name: "Qt".into(), role: "application".into(), children: vec![1], ..Default::default() },
+            at(item("Plain", "filler", &[2]), 0, 0, 300, 200),
+            at(item("Inner", "filler", &[]), 10, 10, 100, 100),
+        ];
+        let t = AtspiPlatform::new(Mock::new(items, vec![0])).tree("Qt").unwrap();
+        assert_eq!(t.find("AXWindow", Some("Plain")).unwrap().bounds, Some(Bounds::new(0, 0, 300, 200)));
+        assert!(t.find("AXGroup", Some("Inner")).is_some(), "only the top level is a window: {}", t.render());
+    }
+
+    /// GTK4 says plain `text` for a password entry and Qt's cache can too; what both return from `Text` is the bullets.
+    #[test]
+    fn a_field_that_reads_as_nothing_but_bullets_is_a_password_with_no_role_to_say_so() {
+        let field = |name: &str, text: &str| Item {
+            states: bits(&[STATE_SHOWING, STATE_EDITABLE]),
+            ifaces: vec!["Text".into(), "EditableText".into()],
+            text: Some(text.into()),
+            ..at(item(name, "text", &[]), 0, 0, 100, 20)
+        };
+        let items = vec![
+            Item { name: "Login".into(), role: "application".into(), children: vec![1], ..Default::default() },
+            at(item("Win", "frame", &[2, 3, 4]), 0, 0, 300, 200),
+            field("Name", "Ada"),
+            field("Password", "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}"),
+            field("Stars", "***"),
+        ];
+        let p = AtspiPlatform::new(Mock::new(items, vec![0]));
+        let t = p.tree("Login").unwrap();
+        assert_eq!(t.find("AXTextField", Some("Name")).unwrap().value.as_deref(), Some("Ada"));
+        assert_eq!(t.find("AXTextField", Some("Password")).unwrap().value, None, "the bullets are not read");
+        assert_eq!(t.find("AXTextField", Some("Stars")).unwrap().value, None);
+        let append = |id: &str| p.act("Login", &Action::AppendText(ElementId(id.into()), "x".into()));
+        assert_eq!(append("0.1").unwrap_err(), ErrorCode::Unsupported, "no typing into it");
+        assert_eq!(p.a11y.item(&("bus".into(), "/3".into())).unwrap().text.as_deref(), Some("\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}"), "unchanged");
+        assert!(append("0.0").unwrap().verified, "an ordinary field still takes text");
+    }
+
+    /// GTK3 after a scroll: the viewport loses SHOWING and its position while the rows inside it are in view.
+    #[test]
+    fn a_scrolled_gtk3_viewport_that_is_not_showing_is_looked_through() {
+        let mut items = vec![
+            Item { name: "G3".into(), role: "application".into(), children: vec![1], ..Default::default() },
+            at(item("Win", "frame", &[2]), 0, 0, 800, 600),
+            at(item("Pane", "scroll pane", &[3]), 0, 100, 400, 100),
+            Item { states: bits(&[STATE_ACTIVE]), ..item("", "viewport", &[4]) }, // not showing, no position
+            at(item("Items", "list box", &[]), 0, -4000, 400, 6000),
+        ];
+        let rows: Vec<usize> = (5..5 + 12).collect();
+        items[4].children = rows.clone();
+        for (n, _) in rows.iter().enumerate() {
+            // rows 0..2 above the pane, 3 and 4 in it, the rest below
+            let y = 100 + (n as i32 - 3) * 25;
+            let mut r = at(item(&format!("Row {n}"), "list item", &[]), 0, y, 400, 20);
+            if !(3..=4).contains(&n) { r.states = bits(&[STATE_ACTIVE]); } // GTK3 also unmaps the ones out of view
+            items.push(r);
+        }
+        let p = AtspiPlatform::new(Mock::new(items, vec![0]));
+        let t = p.tree_view("G3", false).unwrap();
+        let all = titles(&t);
+        assert!(all.iter().any(|x| x == "Row 3") && all.iter().any(|x| x == "Row 4"), "the rows in view survive a viewport that is not showing: {}", t.render());
+        assert!(!all.iter().any(|x| x == "Row 0" || x == "Row 9"), "{all:?}");
+        assert_eq!(t.find("AXList", Some("Items")).unwrap().collapsed, 10, "the other ten are counted: {}", t.render());
+        // an ordinary hidden group is still hidden
+        let mut items = vec![
+            Item { name: "G3".into(), role: "application".into(), children: vec![1], ..Default::default() },
+            at(item("Win", "frame", &[2]), 0, 0, 800, 600),
+            Item { states: bits(&[STATE_ACTIVE]), ..item("Hidden", "panel", &[]) },
+        ];
+        items.truncate(3);
+        assert!(titles(&AtspiPlatform::new(Mock::new(items, vec![0])).tree_view("G3", false).unwrap()).iter().all(|x| x != "Hidden"));
+    }
+
+    /// GTK4 answers screen coordinates with 0,0 for every element and window coordinates correctly (seen in CI).
+    fn gtk4_like(screen_is_real: bool) -> AtspiPlatform<Mock> {
+        let both = |mut it: Item, win: Bounds| {
+            it.window_extents = Some(win);
+            // screen: 0,0 for all (GTK4), or the window's own place plus the window position (a window at the corner of the screen)
+            it.extents = Some(if screen_is_real { Bounds::new(win.x, win.y, win.w, win.h) } else { Bounds::new(0, 0, win.w, win.h) });
+            it
+        };
+        let mut items = vec![
+            Item { name: "G4".into(), role: "application".into(), children: vec![1], ..Default::default() },
+            both(item("Win", "frame", &[2, 3, 4]), Bounds::new(0, 0, 560, 760)),
+            both(item("Name", "text", &[]), Bounds::new(0, 0, 560, 34)),
+            both(item("Save", "button", &[]), Bounds::new(0, 40, 560, 34)),
+            both(item("Pane", "scroll pane", &[5]), Bounds::new(0, 222, 560, 150)),
+            both(item("Items", "list", &[]), Bounds::new(0, 222, 560, 6000)),
+        ];
+        let rows: Vec<usize> = (6..6 + 30).collect();
+        items[5].children = rows.clone();
+        for n in 0..30 {
+            items.push(both(item(&format!("Row {n}"), "list item", &[]), Bounds::new(0, 222 + 20 * n, 560, 20)));
+        }
+        AtspiPlatform::new(Mock::new(items, vec![0]))
+    }
+
+    #[test]
+    fn in_a_toolkit_that_puts_everything_at_0_0_on_screen_rows_fold_by_their_place_in_the_window_and_no_bounds_are_offered() {
+        let p = gtk4_like(false);
+        let t = p.tree_view("G4", false).unwrap();
+        let all = titles(&t);
+        // the pane shows y 222..372: rows 0 to 7 (row 7 starts at 362); the other 22 are counted
+        for n in 0..=7 { assert!(all.iter().any(|x| *x == format!("Row {n}")), "Row {n}: {}", t.render()); }
+        assert!(!all.iter().any(|x| x == "Row 8" || x == "Row 29"), "{}", t.render());
+        assert_eq!(t.find("AXList", Some("Items")).unwrap().collapsed, 22);
+        // a bounds of 0,0 would send a click by position to the corner of the screen
+        for n in [&t, t.find("AXWindow", Some("Win")).unwrap(), t.find("AXButton", Some("Save")).unwrap(), t.find("AXGroup", Some("Row 0")).unwrap()] {
+            assert_eq!(n.bounds, None, "{}", n.title);
+        }
+        // ids are the real positions
+        assert_eq!(t.find("AXGroup", Some("Row 1")).unwrap().id, "0.2.0.1");
+        // the full view has them all and the same missing bounds
+        let full = p.tree("G4").unwrap();
+        assert_eq!(titles(&full).iter().filter(|x| x.starts_with("Row ")).count(), 30);
+        assert_eq!(full.find("AXButton", Some("Save")).unwrap().bounds, None);
+    }
+
+    #[test]
+    fn a_window_in_the_corner_of_the_screen_with_real_positions_keeps_its_bounds() {
+        let t = gtk4_like(true).tree_view("G4", false).unwrap();
+        assert_eq!(t.find("AXButton", Some("Save")).unwrap().bounds, Some(Bounds::new(0, 40, 560, 34)));
+        assert_eq!(t.find("AXWindow", Some("Win")).unwrap().bounds, Some(Bounds::new(0, 0, 560, 760)));
+        assert_eq!(t.find("AXList", Some("Items")).unwrap().collapsed, 22, "folds the same way");
+    }
+
     #[test]
     fn pruning_saves_the_node_budget_and_the_budget_still_cuts_what_is_in_view() {
         // a window holding MAX_NODES + 100 labels below the screen, then 5 in view
@@ -1815,6 +2085,44 @@ mod tests {
         assert_eq!(depth, MAX_DEPTH + 1 - 1, "stopped at the depth limit");
         assert_eq!(n.collapsed, 1, "and the last node says something is below it, so the cut is not silent");
         assert_eq!(t.collapsed, 0, "nodes that were fully read say nothing");
+    }
+
+    /// Electron (seen in CI): window -> ten panels -> document -> table -> row -> cells put the cells at depth 15.
+    #[test]
+    fn the_cells_of_a_table_under_chromiums_wrapper_panels_are_read() {
+        let mut items = vec![Item { name: "Web".into(), role: "application".into(), children: vec![1], ..Default::default() }];
+        items.push(item("fixture", "frame", &[2]));
+        for i in 2..=11 { items.push(item("", "panel", &[i + 1])); } // ten wrappers: items 2..=11
+        items.push(item("page", "document web", &[13]));
+        items.push(item("Table", "table", &[14]));
+        items.push(item("", "table row", &[15, 16]));
+        items.push(item("Row 0", "table cell", &[]));
+        items.push(item("Value 0", "table cell", &[]));
+        let t = AtspiPlatform::new(Mock::new(items, vec![0])).tree("Web").unwrap();
+        assert!(t.find("AXGroup", Some("Value 0")).is_some(), "{}", t.render());
+        assert_eq!(t.render().matches("hidden").count(), 0, "{}", t.render());
+    }
+
+    /// Chromium puts an unnamed `panel` between a table and its rows; a row there that is not showing is still a row out of view.
+    #[test]
+    fn rows_under_a_row_group_that_are_not_showing_are_counted_too() {
+        let hidden = |name: &str| Item { states: bits(&[STATE_ACTIVE]), ..item(name, "table row", &[]) };
+        let items = vec![
+            Item { name: "Web".into(), role: "application".into(), children: vec![1], ..Default::default() },
+            item("fixture", "frame", &[2]),
+            item("Table", "table", &[3]),
+            item("", "panel", &[4, 5, 6, 7]),
+            item("r0", "table row", &[]),
+            item("r1", "table row", &[]),
+            hidden("r2"),
+            hidden("r3"),
+        ];
+        let p = AtspiPlatform::new(Mock::new(items, vec![0]));
+        let t = p.tree_view("Web", false).unwrap();
+        assert_eq!(t.find("AXGroup", None).map(|_| ()), Some(()));
+        let group = t.find("AXTable", Some("Table")).unwrap().children.first().unwrap();
+        assert_eq!((group.children.len(), group.collapsed), (2, 2), "{}", t.render());
+        assert_eq!(p.tree("Web").unwrap().render().matches("hidden").count(), 0, "the full view says nothing");
     }
 
     fn tree_with_n_elements(total: usize) -> Mock {

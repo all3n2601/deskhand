@@ -1,7 +1,7 @@
 //! The scenarios. Each one reads like the behaviour it protects; none of them knows which backend it runs
 //! on. Elements are found by role and title (never by a hard-coded id), because ids are positions and the
 //! backends' fixtures differ in what they hold.
-use crate::{ensure, ensure_eq, Backend, Caps, Check, Must, Opts, Scenario, Subject, APP};
+use crate::{ensure, ensure_eq, Backend, Caps, Check, Must, Ocr, Opts, Scenario, Subject, APP};
 use deskhand_core::{parse_path, Action, CapResult, Capability, ElementId, ErrorCode, Node, Policy, Verb, WindowOp};
 use std::collections::HashSet;
 
@@ -27,6 +27,7 @@ pub const ALL: &[Scenario] = &[
     Scenario { name: "apps_diagnostics_and_metrics", claim: "the app is listed by a name a read accepts; doctor answers; the counters count what happened", run: apps_diagnostics_and_metrics },
     Scenario { name: "a_late_front_steal_is_seen_and_handled_by_the_focus_watch", claim: "an app that comes to the front after the action returned is counted as a late steal and named in the next result; with restore on and the person idle the front is handed back, and a change of front the person made is neither counted nor undone, where the backend watches the front; nothing is watched elsewhere", run: a_late_front_steal_is_seen_and_handled_by_the_focus_watch },
     Scenario { name: "window_management", claim: "windows are listed and moved, resized and closed with a read-back where claimed, an unknown window is not_found and a bad size invalid_input; unsupported (and nothing changed) elsewhere", run: window_management },
+    Scenario { name: "ocr", claim: "ocr lists the texts of the window with boxes in screen points in reading order, duplicates merged and unsure ones dropped, under ids a press refuses; a denied app is policy_blocked; a missing recogniser is unavailable and says what to install; where the picture of a window cannot be taken yet it is unsupported and says why", run: ocr },
     Scenario { name: "window_raise_follows_the_foreground_rule", claim: "where a raise puts a window in front of other apps' windows (Windows, X11) it is refused with foreground_required, in the plan and in act, while its app is in the background, and other window operations are not; where it stays inside the app it works from the background", run: window_raise_follows_the_foreground_rule },
 ];
 
@@ -538,5 +539,72 @@ pub fn a_late_front_steal_is_seen_and_handled_by_the_focus_watch(b: &dyn Backend
     ensure!(!o.summary.contains("came to the front"), "and the result does not blame the action: {:?}", o.summary);
     let front = s.front();
     ensure_eq!(front.as_deref(), Some(APP), "the front stays where the person put it");
+    Ok(())
+}
+
+/// R2.6: text from pixels. The recogniser is canned in every mock (what it finds is set with `show_on_screen`); what is under
+/// test is everything the backend shares and does around it: the conversion to screen points, reading order, merging duplicates,
+/// the confidence floor, the ids, the refusals and what a missing piece says.
+pub fn ocr(b: &dyn Backend) -> Check {
+    let caps = b.caps();
+    let ask = Capability::Ocr { app: APP.into() };
+    // whatever the backend, a denied app is never read
+    let mut denied = b.subject(Opts { policy: Policy::deny(vec![APP.into()]), ..Opts::default() });
+    denied.capability(&ask).must_fail(ErrorCode::PolicyBlocked, "ocr of a denied app")?;
+    ensure_eq!(denied.metrics().must("metrics")?.pixel_reads, 0, "a refused read is not counted as a read");
+
+    if caps.ocr == Ocr::Unsupported {
+        let mut s = open(b);
+        s.capability(&ask).must_fail(ErrorCode::Unsupported, "ocr where there is no recogniser")?;
+        ensure!(s.detail().is_some_and(|d| d.contains("no way to read text from pixels")), "and it says so");
+        let mut s = b.subject(Opts { ocr_engine_missing: true, ..Opts::default() });
+        s.capability(&ask).must_fail(ErrorCode::Unsupported, "ocr where there is no recogniser, and none is missing")?;
+        return Ok(());
+    }
+
+    // the recogniser is missing: unavailable, with what to install, before any picture is taken
+    let mut s = b.subject(Opts { ocr_engine_missing: true, ..Opts::default() });
+    s.capability(&ask).must_fail(ErrorCode::Unavailable, "ocr with the recogniser missing")?;
+    let d = s.detail().unwrap_or_default();
+    ensure!(d.contains("install") || d.contains("Add-WindowsCapability"), "a missing recogniser says what to install: {d:?}");
+    ensure_eq!(s.metrics().must("metrics")?.pixel_reads, 0, "a read that failed is not counted");
+
+    if caps.ocr == Ocr::NeedsWindowCapture {
+        let mut s = open(b);
+        s.capability(&ask).must_fail(ErrorCode::Unsupported, "ocr where no window picture can be taken yet")?;
+        let d = s.detail().unwrap_or_default();
+        ensure!(d.contains("picture of a window"), "and it says what is missing: {d:?}");
+        // the tree read is untouched, and is not an error either
+        let t = s.tree(APP).must("a read of the app")?;
+        ensure!(t.find("AXPixelRegion", None).is_none(), "a tree with content is never read from pixels");
+        return Ok(());
+    }
+
+    let mut s = open(b);
+    ensure!(s.show_on_screen(&[
+        ("Options", 0.9, 100, 150, 80, 20),
+        ("Start", 0.9, 100, 100, 60, 20),
+        ("Start", 0.8, 100, 100, 60, 20),   // the same text over the same place: one
+        ("noise", 0.1, 300, 300, 50, 20),   // below the confidence floor
+        ("Right", 0.9, 400, 100, 40, 20),   // the same row as Start, to its right
+    ]), "the rig can feed the recogniser");
+    let CapResult::Pixels { tree } = s.capability(&ask).must("ocr")? else { return Err("ocr answers with pixels".into()) };
+    ensure_eq!(tree.role.as_str(), "AXPixelRegion", "the root of a read from pixels");
+    ensure!(tree.note.as_deref().is_some_and(|n| n.contains("OCR")), "the region says where it came from: {:?}", tree.note);
+    ensure!(tree.bounds.is_some_and(|r| r.w > 0 && r.h > 0), "the region is the window: {:?}", tree.bounds);
+    let texts: Vec<_> = tree.children.iter().map(|c| (c.id.as_str(), c.title.as_str(), c.bounds.map(|r| (r.x, r.y, r.w, r.h)))).collect();
+    ensure_eq!(texts, vec![
+        ("o0", "Start", Some((100, 100, 60, 20))),
+        ("o1", "Right", Some((400, 100, 40, 20))),
+        ("o2", "Options", Some((100, 150, 80, 20))),
+    ], "texts in reading order (rows from the top, each left to right) at the places they were drawn, in screen points, duplicate merged and noise dropped");
+    ensure!(tree.children.iter().all(|c| c.role == "AXPixelText"), "every text is a pixel text");
+    // an id of this read is not an accessibility element: nothing reaches the app
+    s.act(APP, &click("o0")).must_fail(ErrorCode::Unsupported, "press on a text read from pixels")?;
+    let m = s.metrics().must("metrics")?;
+    ensure_eq!(m.pixel_reads, 1, "one read counted");
+    // an app with a tree is read from the tree, not from pixels
+    let t = s.tree(APP).must("a read of the app")?;
+    ensure!(t.find("AXPixelRegion", None).is_none(), "a tree with content is never read from pixels");
     Ok(())
 }

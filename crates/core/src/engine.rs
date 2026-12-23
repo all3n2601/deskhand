@@ -1162,7 +1162,7 @@ impl<P: Platform> Engine<P> {
         // an empty tree was never an error, and it is not one now.
         let mut from_pixels = false;
         if node.children.is_empty() {
-            if let Some(read) = self.pixels.as_ref().filter(|_| self.platform.pixels_allowed(app)).map(|p| p.read_region(app)) {
+            if let Some((read, why)) = self.pixels.as_ref().filter(|_| self.platform.pixels_allowed(app)).map(|p| { let r = p.read_region(app); let why = if r.is_err() { p.failure_detail() } else { None }; (r, why) }) {
                 self.metrics.pixel_reads += 1;
                 match read {
                     Ok(read) => {
@@ -1172,7 +1172,10 @@ impl<P: Platform> Engine<P> {
                         from_pixels = true;
                     }
                     Err(ErrorCode::PermissionDenied) => node.note = Some("no accessibility tree, and reading the window's picture needs Screen Recording for the app that runs deskhand: the person can switch it on in System Settings > Privacy & Security > Screen Recording and restart that app (`deskhand doctor --fix` opens the page)".to_string()),
-                    Err(code) => node.note = Some(format!("no accessibility tree, and reading the pixels failed: {code}")),
+                    Err(code) => node.note = Some(match why {
+                        Some(why) => format!("no accessibility tree, and reading the pixels failed: {code}: {why}"),
+                        None => format!("no accessibility tree, and reading the pixels failed: {code}"),
+                    }),
                 }
             }
         }
@@ -1686,14 +1689,17 @@ impl<P: Platform> Engine<P> {
     /// (`o0`, `o1`, ...) so they cannot be taken for the ids of an accessibility tree.
     fn ocr_read(&mut self, app: &str) -> Result<CapResult, ErrorCode> {
         let Some(provider) = &self.pixels else {
-            self.last_detail = Some("this platform cannot read text from pixels (macOS can, with Vision; Windows.Media.Ocr and tesseract are later)".into());
+            self.last_detail = Some("this platform has no way to read text from pixels (macOS reads with Vision, Windows with Windows.Media.Ocr, Linux with tesseract)".into());
             return Err(ErrorCode::Unsupported);
         };
         if !self.platform.pixels_allowed(app) {
             self.last_detail = Some("this app is read through the browser tools (browser_snapshot, browser_read), where the site policy applies, not from a picture of its window".into());
             return Err(ErrorCode::Unsupported);
         }
-        let read = provider.read_region(app)?;
+        let read = match provider.read_region(app) {
+            Ok(r) => r,
+            Err(code) => { self.last_detail = provider.failure_detail(); return Err(code); }
+        };
         self.metrics.pixel_reads += 1;
         let tree = ocr::region(read, |i| format!("o{i}"));
         self.remember_pixels(app, &tree, true);

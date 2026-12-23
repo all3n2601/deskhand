@@ -43,7 +43,7 @@ mod live {
         KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, LASTINPUTINFO, VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+        DispatchMessageW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
         GetWindow, MsgWaitForMultipleObjects, PeekMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, GUITHREADINFO, GW_HWNDPREV, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, TranslateMessage, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_FOCUS, EVENT_OBJECT_NAMECHANGE,
         EVENT_OBJECT_VALUECHANGE, GWL_STYLE, MSG, PM_REMOVE, QS_ALLINPUT, WINEVENT_OUTOFCONTEXT,
     };
@@ -1113,7 +1113,46 @@ mod live {
         }
     }
 
+    /// The main window of `app` as a window handle: the largest of its visible, not minimised top-level windows (the first, which is
+    /// the front-most, when equal), or when it has none of those, any of its windows (the caller then learns why it cannot be pictured).
+    fn main_window(auto: &IUIAutomation, app: &str) -> Option<HWND> {
+        let (mut best, mut any): (Option<(i64, HWND)>, Option<HWND>) = (None, None);
+        for w in top_windows(auto, app) {
+            let Ok(h) = (unsafe { w.CurrentNativeWindowHandle() }) else { continue };
+            if h.is_invalid() { continue; }
+            any.get_or_insert(h);
+            if !unsafe { IsWindowVisible(h) }.as_bool() || unsafe { IsIconic(h) }.as_bool() { continue; }
+            let mut rc = RECT::default();
+            if unsafe { GetWindowRect(h, &mut rc) }.is_err() { continue; }
+            let area = i64::from(rc.right - rc.left) * i64::from(rc.bottom - rc.top);
+            if best.is_none_or(|(a, _)| area > a) { best = Some((area, h)); }
+        }
+        best.map(|(_, h)| h).or(any)
+    }
+
+    /// The picture of an app's main window, for `ocr`.
+    struct WindowCapture(LazyBus);
+
+    impl deskhand_core::ocr::shot::WindowPicture for WindowCapture {
+        fn capture(&self, app: &str) -> Result<deskhand_core::ocr::shot::Shot, deskhand_core::ocr::shot::Failure> {
+            let bus = self.0.bus()?;
+            let hwnd = main_window(&bus.auto, app).ok_or(ErrorCode::NotFound)?;
+            crate::ocr::winrt::capture(hwnd)
+        }
+    }
+
+    /// `Windows.Media.Ocr`.
+    struct WindowsOcr;
+
+    impl deskhand_core::ocr::shot::Recognizer for WindowsOcr {
+        fn check(&self) -> Result<(), deskhand_core::ocr::shot::Failure> { crate::ocr::winrt::check() }
+        fn recognize(&self, shot: &deskhand_core::ocr::shot::Shot) -> Result<Vec<deskhand_core::ocr::Observation>, deskhand_core::ocr::shot::Failure> { crate::ocr::winrt::recognize(shot) }
+    }
+
     impl Uia for LazyBus {
+        fn ocr_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> {
+            Some(Box::new(deskhand_core::ocr::shot::ShotOcr::new(Arc::new(WindowCapture(self.clone())), Arc::new(WindowsOcr))))
+        }
         fn windows(&self, app: &str) -> Result<Vec<El>, ErrorCode> { self.bus()?.windows(app) }
         fn cached_windows(&self, app: &str) -> Result<Vec<CachedTree>, ErrorCode> { self.bus()?.cached_windows(app) }
         fn app_names(&self) -> Result<Vec<String>, ErrorCode> { self.bus()?.app_names() }

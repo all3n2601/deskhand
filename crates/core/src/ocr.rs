@@ -7,6 +7,8 @@
 //! the pointer tools (see `Engine`), never through accessibility actions.
 use crate::{Bounds, Node};
 
+pub mod shot;
+
 /// Role of a piece of recognised text.
 pub const ROLE: &str = "AXPixelText";
 /// Role of the node that holds them (also the root of an explicit `ocr` read).
