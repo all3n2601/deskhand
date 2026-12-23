@@ -43,7 +43,9 @@ BUILDS_ONLY_VISIBLE_ROWS = {("gtk4", "table"), ("wpf", "list"), ("wpf", "table")
 # MODAL false (its AT-SPI bridge does not send it, so a modal dialog cannot be told from a non-modal one and is not scoped),
 # and Chromium's `<dialog>.showModal()`, which does reach AT-SPI as MODAL, as a top-level `dialog` beside the page window: that is the page's
 # dialog and must NOT hide the application's own menus and windows, so for Electron the check is the opposite one (below).
-SCOPES_A_MODAL_DIALOG = {"gtk3", "gtk4"}
+# On Windows a ShowDialog window (WinForms, WPF) is a `Window` whose `WindowPattern.IsModal` is true (R2.2); WinUI's ContentDialog is a popup node inside the
+# window, not a window, so there is nothing to narrow to (skipped with that reason).
+SCOPES_A_MODAL_DIALOG = {"gtk3", "gtk4", "winforms", "wpf"}
 KEEPS_THE_WINDOW_FOR_A_PAGE_DIALOG = {"electron"}
 # Chromium's text inputs have no EditableText interface (only Text), so AT-SPI cannot write to them.
 NO_EDITABLE_TEXT = {"electron"}
@@ -287,7 +289,8 @@ def scoping():
         check("R2.2: and the read does not claim a dialog scoped it", not any("dialog open" in n for n in notes), f"notes: {notes}")
         return
     if LABEL not in SCOPES_A_MODAL_DIALOG:
-        skip("R2.2: the compact read narrows to the dialog", f"{LABEL}: its dialog is reported MODAL false over AT-SPI (Qt 6), so it cannot be told from a non-modal one; the dump above shows what this run did")
+        why = "its dialog is a popup node inside the window, not a window, so it is no `Window` with IsModal" if LABEL == "winui" else "its dialog is reported MODAL false over AT-SPI (Qt 6), so it cannot be told from a non-modal one"
+        skip("R2.2: the compact read narrows to the dialog", f"{LABEL}: {why}; the dump above shows what this run did")
         return
     check("R2.2: the compact read says a dialog is open", any("dialog open" in n for n in notes), f"notes: {notes}")
     check("R2.2: the compact read lists the dialog's OK button", find(compact, role="AXButton", title="OK"))
