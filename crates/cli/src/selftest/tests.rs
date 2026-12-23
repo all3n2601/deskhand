@@ -26,7 +26,7 @@ fn tmp(name: &str) -> PathBuf {
 
 fn textedit_tree(text: &str) -> Node {
     Node::new("", "AXApplication").with_title(APP).with_children(vec![
-        Node::new("0", "AXWindow").with_title(&format!("deskhand-selftest-{TOKEN}.txt")).with_children(vec![
+        Node::new("0", "AXWindow").with_title(format!("deskhand-selftest-{TOKEN}.txt")).with_children(vec![
             Node::new("0.0", "AXScrollArea").with_children(vec![Node::new("0.0.0", "AXTextArea").with_value(text)]),
         ]),
         Node::new("1", "AXWindow").with_title("Untitled").with_children(vec![Node::new("1.0", "AXTextArea").with_value("")]),

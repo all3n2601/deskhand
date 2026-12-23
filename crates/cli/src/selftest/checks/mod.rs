@@ -27,7 +27,7 @@ pub const FOCUS_ID: &str = "s6-focus-steals";
 pub use file_picker::picker_id;
 #[cfg(test)]
 pub use yield_human::tally;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub use secret::FIELD_SCRIPT;
 
 /// Every script the browser checks run, in the order a sitting runs them.

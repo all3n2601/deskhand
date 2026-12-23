@@ -378,3 +378,22 @@ Run with `cargo build -p deskhand-cli && node extension/test/e2e/run.mjs` (CI jo
 2. Open `extension/test/e2e/out/deskhand-e2e-out/mcp-transcript.jsonl` and `audit.jsonl` from that run (or the CI artifact `browser-e2e-ubuntu-latest` / `browser-e2e-macos-latest`): every tool call with its answer, and the audit chain (`deskhand audit --audit extension/test/e2e/out/deskhand-e2e-out/audit.jsonl --verify`).
 3. Headed, real keys on a Mac (not covered): in a Chrome for Testing window of your own (never your everyday profile), load `extension/dist/chrome`, switch the debugger on in its options, serve `extension/test/masked.html` with `python3 -m http.server --bind 127.0.0.1` and run `deskhand mcp` against a daemon started as in the list above; type into the two masks and use `End`, `shift+Left`, `Delete`, `Home` and compare with the headless result.
 4. A real application site (a Greenhouse, BambooHR or Paylocity form): not run anywhere. Use a throwaway account, never submit, and compare `browser_form_snapshot`, `browser_fill` with `entries`, `browser_select_option` on its dropdowns and the CAPTCHA line with what the page shows.
+
+## Live check kit (`deskhand selftest`): NOT RUN ON A DESKTOP YET, run it in one sitting
+Built by a worker that was told never to take the front or drive real apps: the harness (registry, result schema, skip rule,
+refusals, cleanup, resume, the front-app watch) is unit-tested on fakes, and some checks (undo, rollback, the secret check's
+redaction, the pointer check's refusal path, the focus count) run against the fake platform or scripted daemons. Only the
+browser side ran for real: `node extension/test/gates-live.mjs` (new; R4.4 and the page side of R4.5) passed 11/11 in headless
+Chrome for Testing 160.0.8195.19 with a throwaway profile, failed 2/11 with `--risky deny` taken out (mutation check), and
+`deskhand selftest --no-desktop --only R4.4,R6.11` ran it and `captcha.mjs` through the kit (2 pass). Nothing native has run.
+- Quit TextEdit, bring your terminal forward, then: `scripts/live-check.sh` (asks before every foreground step), or
+  `scripts/live-check.sh --no-foreground` first and `scripts/live-check.sh --only R1.3` after.
+- Paste back `deskhand-selftest-results/summary.md`; keep the directory (evidence JSON per check, daemon logs) for questions.
+- Expected: every row in `docs/live-checks.md` PASS; `s6-focus-steals` 0 on the private daemon; the front app unchanged at the end;
+  the cleanup lines all `done`, the scratch directory gone, TextEdit quit.
+- Watch for, by hand: the pointer overlay on the foreground steps, the real pointer not moving, nothing else coming forward
+  during the background checks (the kit compares the front app, but not the window order), and that TextEdit's scratch windows
+  are the only ones it touched.
+- Things the kit cannot judge alone and records as evidence only: whether the `osascript` secure field accepts input while it is
+  not the active app (`r4.5-type-secret` fails with the answer if not), and whether TextEdit shows its Open panel from a
+  background menu choice (`r3.10-file-picker` is skipped, with the answer, if it needs the front).
