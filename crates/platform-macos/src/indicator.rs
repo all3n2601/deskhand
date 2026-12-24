@@ -12,13 +12,29 @@
 //! last one. It is never drawn for an accessibility action (`press`, `set_value`) or a refused call (the engine sends no `P` line
 //! for those), and draws no text at all.
 //!
-//! The pill never takes focus (an accessory process, a non-activating panel), never receives a click (the mouse passes through it),
+//! The pill never takes focus (a background-only process, a non-activating panel), never receives a click (the mouse passes through it),
 //! shows only the app's name and never any text from the app, and is not counted as a window covering the app the pointer tools aim
 //! at (`is_pill`). The pure parts, the line format, the name cleaning and the show/hide timing, are tested without a screen.
 use deskhand_core::{Activity, PointerKind};
 
 /// The argument that makes `deskhand` run as the helper (not listed in the usage text: it is not for people to call).
 pub const HELPER_ARG: &str = "indicator-helper";
+
+/// The helper's `NSApplicationActivationPolicy`: prohibited (2, Launch Services' "BackgroundOnly"), never accessory (1, "UIElement").
+/// Measured on macOS: an accessory helper spawned by the daemon was made the active, frontmost app as its first panel was ordered on
+/// screen (an AppKit-defined event arrived and `isActive` turned true within about 40 ms), and kept the front, and the keyboard, until
+/// it hid. A background-only process can never be activated, and its click-through panels are still drawn at their level.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const HELPER_ACTIVATION_POLICY: isize = 2;
+
+/// Whether the helper may draw, from what `setActivationPolicy:` answered and the `activationPolicy` read back after it: `None` to go
+/// on, or the exit code to stop with before any panel exists. No pill is better than a pill whose process could take the front. The
+/// read-back decides: measured on macOS, `setActivationPolicy:` answers NO for prohibited even though the policy is then prohibited
+/// (read back 2, Launch Services type "BackgroundOnly"), so its answer is only reported.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn policy_refusal(_accepted: bool, read_back: isize) -> Option<i32> {
+    if read_back == HELPER_ACTIVATION_POLICY { None } else { Some(3) }
+}
 
 /// How long the pill stays after the last call ended well.
 const LINGER_MS: u64 = 2_500;
@@ -455,7 +471,14 @@ mod mac {
         unsafe {
             let outer = objc_autoreleasePoolPush();
             let app = send!(Id; class!("NSApplication"), "sharedApplication");
-            send!(bool; app, "setActivationPolicy:", 1isize => isize); // accessory: no Dock icon, no menu bar, never the active app
+            // before any window exists: background only, so no Dock icon, no menu bar, and never the active app (see the constant)
+            let accepted = send!(bool; app, "setActivationPolicy:", HELPER_ACTIVATION_POLICY => isize);
+            let read_back = send!(isize; app, "activationPolicy");
+            if let Some(code) = policy_refusal(accepted, read_back) {
+                eprintln!("deskhand indicator-helper: the activation policy is {read_back} (the set answered {accepted}), not background only ({HELPER_ACTIVATION_POLICY}): no pill is drawn");
+                objc_autoreleasePoolPop(outer);
+                return code;
+            }
             send!((); app, "finishLaunching");
             let (sx, _sy, sw, main_h) = crate::displays::main_bounds();
             let initial = Rect { x: 0.0, y: 0.0, w: 320.0, h: 28.0 };
@@ -578,6 +601,17 @@ mod mac {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_helper_draws_only_when_it_is_background_only() {
+        // NSApplicationActivationPolicyProhibited; accessory (1) let the system activate the helper when its first panel went up
+        assert_eq!(HELPER_ACTIVATION_POLICY, 2);
+        assert_eq!(policy_refusal(true, 2), None, "set and read back as prohibited: draw");
+        assert_eq!(policy_refusal(false, 2), None, "macOS answers NO for prohibited yet applies it: the read-back decides");
+        assert_eq!(policy_refusal(true, 1), Some(3), "accessory read back: could be activated");
+        assert_eq!(policy_refusal(true, 0), Some(3), "regular read back");
+        assert_eq!(policy_refusal(false, 0), Some(3));
+    }
 
     #[test]
     fn a_name_is_made_safe_to_draw() {
