@@ -64,6 +64,19 @@ impl BrowserPlatform {
     }
 }
 
+/// What the page agent answers when a JavaScript dialog (alert, confirm, prompt) opened while a command that sends input was on its
+/// way (a click, a key, text, a value, an append): most likely the input's own handler opened it, so it took effect, but a dialog already
+/// due from the page looks the same; the dialog holds the page until it is answered, and nothing could be read back. Not a refusal, and not a verified change: the answer says where to look.
+fn dialog_opened(r: &Value) -> bool { r.get("dialog").and_then(Value::as_bool) == Some(true) }
+
+const DIALOG_NEXT: &str = "the page opened a dialog while this was being sent (usually its own handler, so it likely took effect, but that is not known): read it (browser_dialog) and answer it (browser_handle_dialog) before anything else, the page does not answer until then";
+
+/// What a click answers: that it was sent, or that its handler opened a JavaScript dialog.
+fn click_outcome(id: &str, r: &Value) -> Outcome {
+    if dialog_opened(r) { return Outcome::new(format!("clicked {id}; {DIALOG_NEXT}"), false); }
+    Outcome::new(format!("clicked {id}; effect not read back"), false)
+}
+
 impl BrowserPlatform {
     fn act_inner(&self, app: &str, action: &Action) -> Result<Outcome, ErrorCode> {
         let conn = self.conn(app)?;
@@ -72,9 +85,9 @@ impl BrowserPlatform {
                 let (i, el) = split_id(id)?;
                 let tab = tab_for(&conn, &self.session(), i, Use::Write)?;
                 xframes::refuse_inside(&conn, tab.tab, &el)?; // R6.2: a frame of another site is read and filled, never clicked
-                conn.call(json!({"cmd": "click", "tab": tab.tab, "el": el, "expect_url": tab.url}))?;
-                // a click's effect (navigation, a dialog, a toggle) is not generically readable back
-                Ok(Outcome::new(format!("clicked {id}; effect not read back"), false))
+                let r = conn.call(json!({"cmd": "click", "tab": tab.tab, "el": el, "expect_url": tab.url}))?;
+                // a click's effect (navigation, a toggle) is not generically readable back; a dialog is: the page is held behind it
+                Ok(click_outcome(id, &r))
             }
             // wave2/browser: fill (replace, verified), a key press, focus and hover; the rest has no meaning in a page
             Action::SetValue(ElementId(id), text) => set_value(&conn, &self.session(), id, text),
@@ -88,6 +101,7 @@ impl BrowserPlatform {
                 let tab = tab_for(&conn, &self.session(), i, Use::Write)?;
                 xframes::refuse_inside(&conn, tab.tab, &el)?;
                 let r = conn.call(json!({"cmd": "append", "tab": tab.tab, "el": el, "text": text, "expect_url": tab.url}))?;
+                if dialog_opened(&r) { return Ok(Outcome::new(format!("appended to {id}; the text was sent but not read back: {DIALOG_NEXT}, then read the field"), false)); }
                 let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
                 if r.get("verified").and_then(Value::as_bool) != Some(true) {
                     return Err(ErrorCode::VerifyFailed);
@@ -514,12 +528,14 @@ fn set_value(conn: &Conn, session: &str, id: &str, text: &str) -> Result<Outcome
         if !conn.sites().allows_url(&t.frame.url) { return Err(ErrorCode::PolicyBlocked); }
         xframes::still_current(conn, tab.tab, &tab.url, t.kids)?; // the page has the nodes it had when this id was handed out
         let r = conn.call(json!({"cmd": "set", "tab": tab.tab, "frame": t.frame.frame, "el": t.local, "value": text, "expect_url": t.frame.url}))?;
+        if dialog_opened(&r) { return Ok(Outcome::new(format!("set {id}; the value was sent but not read back: {DIALOG_NEXT}, then read the field"), false)); }
         if r.get("secret").and_then(Value::as_bool) == Some(true) || r.get("verified").and_then(Value::as_bool) != Some(true) { return Err(ErrorCode::VerifyFailed); }
         let kind = str_of(&r, "kind");
         // what the field held before is that site's word: it is not shown (what was written is the caller's own)
         return Ok(Outcome::new(format!("set {id} ({}) in a third-party frame {}; verified", if kind.is_empty() { "field" } else { &kind }, t.frame.shown()), true));
     }
     let r = conn.call(json!({"cmd": "set", "tab": tab.tab, "el": el, "value": text, "expect_url": tab.url}))?;
+    if dialog_opened(&r) { return Ok(Outcome::new(format!("set {id}; the value was sent but not read back: {DIALOG_NEXT}, then read the field"), false)); }
     // the page made the field a secret while it was written (a password flip): nothing it holds is shown, whatever came back
     if r.get("secret").and_then(Value::as_bool) == Some(true) || r.get("verified").and_then(Value::as_bool) != Some(true) {
         return Err(ErrorCode::VerifyFailed);
@@ -565,6 +581,7 @@ fn type_text(conn: &Conn, session: &str, text: &str) -> Result<Outcome, ErrorCod
     let real = real_typing(conn, &tab, text)?;
     if real == Some(true) { return type_real(conn, &tab, text, "the field listens for keys itself"); }
     let r = conn.call(json!({"cmd": "type", "tab": tab.tab, "text": text, "expect_url": tab.url}))?;
+    if dialog_opened(&r) { return Ok(Outcome::new(format!("typed into the focused field; the text was sent but not read back: {DIALOG_NEXT}, then read the field"), false)); }
     let unchanged = str_of(&r, "before") == str_of(&r, "after");
     if r.get("cancelled").and_then(Value::as_bool) == Some(true) {
         if r.get("changed").and_then(Value::as_bool) != Some(true) && real.is_some() {
@@ -721,6 +738,7 @@ fn press_key(conn: &Conn, session: &str, spec: &str) -> Result<Outcome, ErrorCod
     }
     let k = dom_key(&chord);
     let r = conn.call(json!({"cmd": "key", "tab": tab.tab, "key": k.to_json(), "text_key": chord.types_text(), "expect_url": tab.url}))?;
+    if dialog_opened(&r) { return Ok(Outcome::new(format!("sent {} to the page; {DIALOG_NEXT}", snippet(spec, 40)), false)); }
     let prevented = r.get("default_prevented").and_then(Value::as_bool) == Some(true);
     let target = str_of(&r, "target");
     Ok(Outcome::new(
@@ -1605,6 +1623,18 @@ mod tests {
             let o = real_outcome(4, 1, &r, "0115", "x");
             assert!(!o.verified && o.summary.contains("cannot be told"), "{o:?}");
         }
+    }
+
+    #[test]
+    fn a_click_whose_handler_opened_a_dialog_says_so_and_where_to_look() {
+        // regression (found by the end-to-end run, extension/test/e2e): a button that calls alert() answered `conflict` with a text about
+        // disabled menu items; the click had happened, and nothing said a dialog was holding the page
+        let o = click_outcome("1.2", &json!({"dialog": true}));
+        assert!(!o.verified && o.summary.contains("clicked 1.2") && o.summary.contains("browser_dialog") && o.summary.contains("browser_handle_dialog"), "{o:?}");
+        let o = click_outcome("1.2", &json!({}));
+        assert_eq!(o.summary, "clicked 1.2; effect not read back");
+        let o = click_outcome("1.2", &json!({"dialog": false}));
+        assert_eq!(o.summary, "clicked 1.2; effect not read back");
     }
 
     #[test]

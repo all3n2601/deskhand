@@ -440,6 +440,9 @@ pub(crate) fn screen_recording_needed() -> ToolResult {
     ToolResult::err("error: permission_denied: reading a window's picture (screenshot, zoom, ocr) needs Screen Recording for the app that runs deskhand. The person must switch it on in System Settings > Privacy & Security > Screen Recording and restart that app (`deskhand doctor --fix` opens the page). Accessibility is not the problem and the other tools still work. Do not retry until they say it is done".into())
 }
 
+/// The apps the browser bridge serves (a closed set, `deskhand_browser::bridge::parse_hello_line`): a native app never has one of these names.
+pub(crate) fn is_browser_app(app: &str) -> bool { matches!(app, "Chrome" | "Chromium" | "Firefox") }
+
 /// Tool errors the model can act on: the code plus what to do about it.
 pub(crate) fn explain(code: ErrorCode, app: Option<&str>) -> String {
     let hint = match code {
@@ -457,6 +460,8 @@ pub(crate) fn explain(code: ErrorCode, app: Option<&str>) -> String {
         ErrorCode::UserActive => "the person is using the keyboard or mouse, so nothing was typed or pressed. Nothing was sent; try again in a moment, or ask them to pause".to_string(),
         ErrorCode::Timeout => "the daemon did not answer in time. If you were acting, the action may or may not have happened: read the app and check before trying again".to_string(),
         ErrorCode::NoSession => "no session is open on the daemon".to_string(),
+        // a native app and a browser tab are refused for different reasons: only a page has JavaScript dialogs
+        ErrorCode::Conflict if app.is_some_and(is_browser_app) => "the page does not allow this right now: a JavaScript dialog (alert, confirm, prompt) holds it until it is answered (browser_dialog shows it, browser_handle_dialog answers it), or focus or the tab changed under the call. Read the page again before repeating the call; a call that sends input (a click, a key, text) says in its answer when the page opened a dialog while it was being sent".to_string(),
         ErrorCode::Conflict => "the app's state does not allow this right now (a disabled menu item, or a value that changed since the change being undone), so nothing was changed".to_string(),
         ErrorCode::Stopped => "the person pressed Escape twice to stop you. Nothing was done. Do not retry and do not look for another way to do it: there is no tool to continue, only the person can (`deskhand resume`). Tell the person you were stopped and wait for them to say to continue (reads still work)".to_string(),
         ErrorCode::RiskyBlocked => "the person has not allowed pressing controls like Send, Delete, Buy or Submit. Nothing was done. Do not retry or look for another way to press it: tell the person what you wanted to press and why, and let them do it or allow it".to_string(),

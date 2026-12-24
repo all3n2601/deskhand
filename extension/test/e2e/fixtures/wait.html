@@ -1,0 +1,32 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>deskhand readiness fixture</title></head>
+<body>
+  <!-- R6.3: a page that is not ready when it has loaded. Things appear after a delay, after a press, in an open shadow root, or never;
+       wait_for_selector waits in the page for a visible match and says so. -->
+  <h1>Late page</h1>
+  <p id="status">loading</p>
+  <button id="load-more" type="button">Load more</button>
+  <div id="area"></div>
+  <late-card id="card"></late-card>
+  <script>
+    window.log = [];
+    const add = (html) => { document.getElementById("area").insertAdjacentHTML("beforeend", html); };
+    // 900 ms after the page: a field, and the status changes
+    setTimeout(() => {
+      add('<label>Late name <input id="late-name" type="text"></label>');
+      document.getElementById("status").textContent = "ready";
+    }, 900);
+    // a press shows a panel 700 ms later (not at once: a press is not the end of the page changing)
+    document.getElementById("load-more").addEventListener("click", () => {
+      window.log.push("load-more");
+      setTimeout(() => add('<div id="after-click" role="region" aria-label="More results"><button id="open-row" type="button">Open row</button></div>'), 700);
+    });
+    // an open shadow root that fills in 1100 ms after the page
+    customElements.define("late-card", class extends HTMLElement {
+      constructor() { super(); this.root = this.attachShadow({ mode: "open" }); setTimeout(() => { this.root.innerHTML = '<label>Card holder <input id="holder" type="text"></label><button id="pay-later" type="button">Pay later</button>'; }, 1100); }
+    });
+    // an element that is in the document but not visible stays "not there" until it is shown
+    add('<div id="hidden-then-shown" style="display:none">Now visible</div>');
+    setTimeout(() => { document.getElementById("hidden-then-shown").style.display = "block"; }, 1300);
+  </script>
+</body></html>

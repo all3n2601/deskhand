@@ -377,7 +377,7 @@ function wireDebugger() {
     const st = dbg.get(src.tabId);
     dbg.delete(src.tabId);
     typeBinds.delete(src.tabId); // a judgement made with the debugger is not used without it
-    for (const w of st?.waiters ?? []) w();
+    for (const w of st?.waiters ?? []) w(false); // detached: no dialog opened, so the command is not claimed to have run into one
   });
   wired = true;
   return true;
@@ -405,7 +405,7 @@ function onDebugEvent(src, method, p) {
   switch (method) {
     case "Page.javascriptDialogOpening":
       st.dialog = { id: `d${++st.dialogs}`, kind: short(p.type, 20), message: short(p.message, 500) };
-      for (const w of [...st.waiters]) w();
+      for (const w of [...st.waiters]) w(true);
       break;
     case "Page.javascriptDialogClosed": st.dialog = null; break;
     // the worlds the browser runs scripts in: ours (the page agent's) is the one whose origin is this extension
@@ -488,17 +488,21 @@ function detach(tabId) {
   if (!st) return;
   dbg.delete(tabId);
   typeBinds.delete(tabId);
-  for (const w of st.waiters) w();
+  for (const w of st.waiters) w(false); // not a dialog (see unlessDialog)
   Promise.resolve(api.debugger.detach({ tabId })).catch(() => {});
 }
 
-// A page command that would hang behind an open dialog answers "conflict" instead (the daemon says a dialog is open).
+// A page command that would hang behind an open dialog answers "conflict" instead (the daemon says a dialog is open). A dialog that
+// opens while the command is on its way is marked `opened`: the command was sent, and the dialog came while it was on its way (a click whose
+// handler calls alert() is that: the click happened, it is not a refusal). That the dialog is the command's own is likely, not proved: a
+// dialog already due from the page (a timer) looks the same, which is why the daemon's answer says so and reads nothing back.
 async function unlessDialog(tabId, work) {
   const st = dbg.get(tabId);
   if (!st) return work();
   if (st.dialog) return { err: "conflict" };
   let wake;
-  const opened = new Promise((res) => { wake = () => res({ err: "conflict" }); st.waiters.add(wake); });
+  // woken by a dialog (`true`) or by the debugger going away (`false`): only the first is `opened`, the second is a plain conflict
+  const opened = new Promise((res) => { wake = (dialog) => res(dialog === true ? { err: "conflict", opened: true } : { err: "conflict" }); st.waiters.add(wake); });
   try { return await Promise.race([work(), opened]); } finally { st.waiters.delete(wake); }
 }
 
@@ -1165,6 +1169,8 @@ async function closeOrphanPrompts() {
 }
 void closeOrphanPrompts();
 
+const SENDS_INPUT = new Set(["click", "key", "type", "set", "append"]);
+
 async function onCommand(msg, from = port) {
   if (msg.type === "ready") return;
   const { id, cmd } = msg;
@@ -1207,6 +1213,9 @@ async function onCommand(msg, from = port) {
     }
     if (["snapshot", "text", "form", "frames", "at", "wait_selector", "click", "append", "set", "hover", "key", "key_probe", "type", "focus", "scroll"].includes(cmd)) {
       const r = await unlessDialog(msg.tab, () => inPage(msg.tab, msg));
+      // a click, key, text, value or append during which a dialog (alert, confirm, prompt) opened: most likely its own handler's, so it took effect,
+      // the page is held behind the dialog, and nothing could be read back. Not a refusal; the answer says so, and that it is not known (below)
+      if (SENDS_INPUT.has(cmd) && r.err === "conflict" && r.opened) return reply(id, { ok: { dialog: true } });
       return reply(id, r.err ? { err: r.err } : { ok: r.ok });
     }
     reply(id, { err: "unsupported" });

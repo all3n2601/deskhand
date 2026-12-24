@@ -401,6 +401,38 @@ async function ask(b, msg) {
   b.emit("Page.javascriptDialogOpening", { type: "alert", message: "hi" });
   check("a page command that is waiting when a dialog opens is answered conflict", (await waiting).err === "conflict");
   await ask(b, { cmd: "dialog", tab: t, dialog: "d3", accept: true });
+  // a click whose handler opens a dialog (alert, confirm, prompt) happened: it is answered ok with `dialog: true`, not refused (found by
+  // extension/test/e2e: press on such a button said `conflict`, a text about menu items, with the click already done)
+  b.pageAnswer = () => new Promise(() => {});
+  const clicking = ask(b, { cmd: "click", tab: t, el: "1.2", expect_url: "https://d.test/" });
+  await sleep(20);
+  b.emit("Page.javascriptDialogOpening", { type: "alert", message: "saved" });
+  r = await clicking;
+  check("a click whose handler opens a dialog is answered ok with dialog true, not conflict", r.ok?.dialog === true && !r.err, JSON.stringify(r));
+  b.pageAnswer = async () => { throw new Error("a page command ran behind an open dialog"); };
+  r = await ask(b, { cmd: "click", tab: t, el: "1.2", expect_url: "https://d.test/" });
+  check("a click while a dialog is already open is refused conflict and never sent to the page", r.err === "conflict" && !r.ok, JSON.stringify(r));
+  await ask(b, { cmd: "dialog", tab: t, dialog: (await ask(b, { cmd: "page_state", tab: t })).ok.dialog.id, accept: true });
+  // the same for every command that sends input: a key, typed text, a value, an append. A dialog opened while the input was on its way. A command
+  // that only reads still answers conflict when a dialog opens under it (checked above for a snapshot).
+  for (const [cmd, extra] of [["key", { key: { key: "a", code: "KeyA" } }], ["type", { text: "hi" }], ["set", { el: "1.2", value: "x" }], ["append", { el: "1.2", text: "x" }]]) {
+    b.pageAnswer = () => new Promise(() => {});
+    const sending = ask(b, { cmd, tab: t, expect_url: "https://d.test/", ...extra });
+    await sleep(20);
+    b.emit("Page.javascriptDialogOpening", { type: "confirm", message: "sure?" });
+    r = await sending;
+    check(`${cmd} whose handler opens a dialog is answered ok with dialog true, not conflict`, r.ok?.dialog === true && !r.err, JSON.stringify(r));
+    r = await ask(b, { cmd, tab: t, expect_url: "https://d.test/", ...extra });
+    check(`${cmd} while a dialog is already open is refused conflict`, r.err === "conflict" && !r.ok, JSON.stringify(r));
+    await ask(b, { cmd: "dialog", tab: t, dialog: (await ask(b, { cmd: "page_state", tab: t })).ok.dialog.id, accept: true });
+  }
+  b.pageAnswer = () => new Promise(() => {});
+  const reading = ask(b, { cmd: "text", tab: t, expect_url: "https://d.test/" });
+  await sleep(20);
+  b.emit("Page.javascriptDialogOpening", { type: "alert", message: "late" });
+  r = await reading;
+  check("a read whose page opens a dialog meanwhile is still a conflict (it sent nothing)", r.err === "conflict" && !r.ok, JSON.stringify(r));
+  await ask(b, { cmd: "dialog", tab: t, dialog: (await ask(b, { cmd: "page_state", tab: t })).ok.dialog.id, accept: true });
 
   // trusted keys
   const sentKeys = () => b.dbgLog.filter((l) => l[0] === "Input.dispatchKeyEvent");
@@ -534,7 +566,15 @@ async function ask(b, msg) {
   b.attachDelay = 0;
   const t = (await ask(b, { cmd: "open_tab", url: "https://r.test/" })).ok.tab;
   b.eventTab = t;
+  // a command overtaken by the debugger going away (not by a dialog) is a plain conflict: nothing is claimed about a dialog
+  const keepAnswer = b.pageAnswer;
+  b.pageAnswer = () => new Promise(() => {});
+  const overtaken = ask(b, { cmd: "click", tab: t, el: "1.2", expect_url: "https://r.test/" });
+  await sleep(20);
   b.detachListeners.forEach((f) => f({ tabId: t }, "canceled_by_user"));
+  const got = await overtaken;
+  check("a click overtaken by the debugger going away is a plain conflict, not an ok that claims a dialog", got.err === "conflict" && !got.ok, JSON.stringify(got));
+  b.pageAnswer = keepAnswer;
   b.attached.delete(t);
   check("after the person cancels the debugging bar the tab is not attached again behind their back", (await ask(b, { cmd: "page_errors", tab: t })).err === "unavailable" && (await ask(b, { cmd: "page_state", tab: t })).ok.attached === false && !b.attached.has(t));
   b.storageListeners.forEach((f) => f({ debugger: { newValue: true } }, "local"));

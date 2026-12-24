@@ -1,0 +1,35 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>deskhand dialogs and errors fixture</title></head>
+<body>
+  <h1>Dialogs and errors</h1>
+  <!-- R6.3: JavaScript dialogs (alert, confirm, prompt) that block the page, and the page's own errors: an uncaught exception, a console error
+       and failed requests. Both need the extension's debugger switch. -->
+  <button id="alert" type="button">Show notice</button>
+  <button id="confirm" type="button">Keep draft</button>
+  <button id="risky" type="button">Remove account</button>
+  <button id="prompt" type="button">Ask my name</button>
+  <button id="late-alert" type="button">Notice later</button>
+  <button id="throw" type="button">Break the page</button>
+  <button id="console" type="button">Log a problem</button>
+  <button id="fetch404" type="button">Load missing data</button>
+  <button id="fetch200" type="button">Load data</button>
+  <input id="key-alert" aria-label="Alert on key" type="text">
+  <input id="input-alert" aria-label="Alert on input" type="text">
+  <p id="result">idle</p>
+  <script>
+    const say = (s) => { document.getElementById("result").textContent = s; };
+    window.answers = [];
+    document.getElementById("alert").onclick = () => { alert("Your draft was saved"); window.answers.push("alert-done"); say("alert closed"); };
+    document.getElementById("confirm").onclick = () => { const v = confirm("Keep the draft?"); window.answers.push("confirm:" + v); say("confirm " + v); };
+    document.getElementById("risky").onclick = () => { const v = confirm("Delete your account and all its data?"); window.answers.push("risky:" + v); say("risky " + v); };
+    document.getElementById("prompt").onclick = () => { const v = prompt("What is your name?", "nobody"); window.answers.push("prompt:" + v); say("prompt " + v); };
+    // input that arrives and then opens a dialog (a key, typed text, a filled value): the command was done when the dialog came
+    document.getElementById("key-alert").onkeydown = () => { alert("A key was pressed"); window.answers.push("key-alert-done"); };
+    document.getElementById("input-alert").oninput = () => { alert("The field changed"); window.answers.push("input-alert-done"); };
+    document.getElementById("late-alert").onclick = () => { setTimeout(() => alert("Delayed notice"), 50); };
+    document.getElementById("throw").onclick = () => { setTimeout(() => { throw new Error("deskhand-e2e-boom"); }, 0); };
+    document.getElementById("console").onclick = () => { console.error("deskhand-e2e-console-problem " + location.search); };
+    document.getElementById("fetch404").onclick = () => { fetch("/api/missing?token=SECRET-IN-QUERY").then((r) => say("status " + r.status)); };
+    document.getElementById("fetch200").onclick = () => { fetch("/api/ok").then((r) => say("status " + r.status)); };
+  </script>
+</body></html>
