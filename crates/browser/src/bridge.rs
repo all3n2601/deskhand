@@ -740,6 +740,16 @@ impl BrowserBridge {
         noted && lock(&self.shared.browsers).get(name).is_none_or(|c| !c.alive())
     }
 
+    /// Whether the end of `name`'s connection is fully on record: it is out of the map and its detach time is noted.
+    /// `recently_detached` is also true in the moment before that (a dead connection still in the map), so a test that
+    /// moves a manual clock by the grace waits for this, or the detach time would be stamped after the move.
+    #[doc(hidden)]
+    pub fn detach_noted(&self, name: &str) -> bool {
+        // the close path removes the connection and notes it under the map's lock: once it is out of the map, the note is in
+        // Both locks are held at once on purpose (`browsers` then `gone`, the close path's order): do not split this into two checks.
+        lock(&self.shared.browsers).get(name).is_none() && lock(&self.shared.gone).contains_key(name)
+    }
+
     pub fn names(&self) -> Vec<String> {
         let mut v: Vec<_> = lock(&self.shared.browsers).iter().filter(|(_, c)| c.alive()).map(|(n, _)| n.clone()).collect();
         v.sort();
