@@ -310,6 +310,16 @@ fn deskhands_own_files_cannot_be_opened_chosen_or_uploaded_by_the_agent() {
             assert!(!d.contains(&dir.display().to_string()), "the refusal names no path: {d}");
         }
     }
+    // a protected path that does not exist (a rotation to come, a recording to come) gets the very same answer as one that does: no
+    // oracle for which exist (mutation check: put `judge_file` back before `refuse_protected` in `resolve_file_picker` and this fails)
+    for (f, what) in [("audit.jsonl.9", "audit log"), ("rec/new.jsonl", "recording folder")] {
+        assert!(!dir.join(f).exists());
+        for (tool, req) in [("open_resource", open(p(f))), ("file_picker_choose", pick(p(f))), ("browser_upload_file", upload(p(f)))] {
+            assert_eq!(e.capability(&req).err(), Some(ErrorCode::PolicyBlocked), "{tool} {f} (missing)");
+            let d = e.take_detail().unwrap_or_default();
+            assert!(d.starts_with(tool) && d.contains(what), "{tool} {f}: {d}");
+        }
+    }
     // an ordinary file is not refused by this check (whatever the fake does with it after)
     for req in [open(p("notes.txt")), pick(p("notes.txt"))] {
         let _ = e.capability(&req);

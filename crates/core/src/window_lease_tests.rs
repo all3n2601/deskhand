@@ -317,15 +317,23 @@ fn a_lease_follows_its_window_when_another_window_closes_before_it() {
 
 #[test]
 fn windows_titled_alike_that_cannot_be_told_apart_any_more_are_nobodys() {
-    let (mut h, _, log) = world_with(vec![FakeWindow::new("Untitled").at(0, 25, 500, 400), FakeWindow::new("Untitled").at(600, 25, 500, 400)]);
+    // two windows of one title: neither can be leased (a lease could not tell them apart later); the app can
+    let (mut h, _, _) = world_with(vec![FakeWindow::new("Untitled").at(0, 25, 500, 400), FakeWindow::new("Untitled").at(600, 25, 500, 400)]);
+    let a = open(&mut h, "agent-a");
+    assert_eq!(lease_w(&mut h, &a, "0").unwrap_err(), ErrorCode::Conflict);
+    assert!(detail(&mut h).contains("same title"));
+    assert!(h.leases_list(Some(APP)).is_empty());
+    // a lease on a window whose title another window comes to carry is dropped (fail closed for the agent): by position alone it may be
+    // another window now. Review fix: it used to stay on whichever window was at its id
+    let (mut h, _, log) = world_with(vec![FakeWindow::new("Untitled").at(0, 25, 500, 400), FakeWindow::new("Report").at(600, 25, 500, 400)]);
     let (a, b) = (open(&mut h, "agent-a"), open(&mut h, "agent-b"));
     lease_w(&mut h, &a, "0").unwrap();
     lease_w(&mut h, &b, "1").unwrap();
-    h.platform().edit_windows(|ws| { ws.remove(0); });
-    // one window left, named by both leases: neither may act in it
+    h.platform().edit_windows(|ws| { ws[1].info.title = "Untitled".into(); }); // the report saved as "Untitled"
     assert_eq!(h.act(&a, APP, &append("0.1")).unwrap_err(), ErrorCode::NoLease);
-    assert_eq!(h.act(&b, APP, &append("0.1")).unwrap_err(), ErrorCode::NoLease);
-    assert_eq!(events(&log).iter().filter(|(_, ev, _, _)| ev == "lease.window_ambiguous").count(), 2);
+    assert_eq!(h.act(&b, APP, &append("1.1")).unwrap_err(), ErrorCode::NoLease, "b's title changed: its lease is gone too");
+    assert!(events(&log).iter().any(|(s, ev, d, _)| *s == a && ev == "lease.window_ambiguous" && d.as_deref() == Some("window 0")), "{:?}", events(&log));
+    assert!(h.leases_list(Some(APP)).is_empty());
 }
 
 #[test]
@@ -500,6 +508,10 @@ fn listing_the_leases_reads_nothing_from_the_platform_so_a_hung_app_cannot_stall
     h.platform().armed.set(true);
     assert_eq!(h.leases_list(Some(APP)).len(), 2);
     assert_eq!(h.leases_list(None).len(), 2);
+    // a release by a session that holds no window of the app reads nothing either (review: it is no way to list an app it may not read).
+    // Mutation check: take the early `NoLease` out of `release_window_inner` and the tripwire fires.
+    let c = h.open_session("agent-c", Policy::deny(vec![])).unwrap();
+    assert_eq!(h.release_scoped(&c, APP, Some("0")), Err(ErrorCode::NoLease));
 }
 
 // ---- audit fixes: a lease is judged as a read; the person's hold is never dropped on an ambiguous title ----
@@ -584,9 +596,10 @@ fn the_persons_hold_on_a_window_whose_title_comes_to_be_shared_is_widened_and_an
     assert_eq!(widened.len(), 1, "written down once: {e:?}");
     assert!(widened[0].2.as_deref().is_some_and(|d| d.contains("window 0") && !d.contains("Untitled")), "{widened:?}");
     assert!(!e.iter().any(|(s, ev, _, _)| s == PERSON && ev == "lease.window_gone"), "the hold was not dropped: {e:?}");
-    // the person gives it back: all of it goes
-    h.give_back(APP, None).unwrap();
-    assert!(h.leases_list(Some(APP)).is_empty());
+    // the person gives back one of the windows: the widened hold is one take-back, so all of it goes (review fix: only that window went,
+    // and the copy on the other window stayed. Mutation check: drop the `serials` clause in `give_back_inner` and this fails)
+    h.give_back(APP, Some("1")).unwrap();
+    assert!(h.leases_list(Some(APP)).is_empty(), "{:?}", h.leases_list(Some(APP)));
     h.lease(&a, APP, None).unwrap();
 }
 

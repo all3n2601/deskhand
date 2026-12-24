@@ -225,9 +225,11 @@ with `read_tree`) or give them to a page. `open_resource`, `file_picker_choose` 
 | The policy file | `--policy-file` | the file |
 | The secrets file | `--secrets-file` | the file (JSON of the secret values `type_secret` types) |
 | The audit log | `--audit`, else the default place | the log, `<log>.<n>` (rotated files, and the names a rotation will use) and `.<log>.lock`, in the log's folder; a hard link to any of them that exists (Unix) |
-| The recording folder | `--record` | the folder and everything under it |
+| The recording folder | `--record` | the folder and everything under it, by path (a hard link to a recording made outside the folder is not caught, on any platform) |
 
-Each path is compared by its real place (links and `..` followed; a file that does not exist yet, by its folder's real place)
+A protected path is refused before the platform looks at it (`file_picker_choose` asks the platform whether the file is usable only
+after), so a protected file that does not exist yet (a rotation or a recording to come) gets the same answer as one that does: the
+refusal says nothing about which of them exist. Each path is compared by its real place (links and `..` followed; a file that does not exist yet, by its folder's real place)
 and, on Unix, by device and inode, so another spelling, a symbolic link or a hard link reaches the same refusal. Each protected
 path is made real again at every check, so a link retargeted since startup is followed where it points now. **Windows:** there
 is no inode to compare, so a hard link to a protected file is not caught there (another spelling or a symbolic link is).

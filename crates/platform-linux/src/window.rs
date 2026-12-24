@@ -29,7 +29,9 @@ use crate::model::{A11y, AtspiPlatform, XWindow};
 use deskhand_core::{apply_window, child_id, ErrorCode, Outcome, WindowInfo, WindowOp, WindowSystem};
 use std::time::Duration;
 
-struct XWin<'a, B: A11y + 'static> { p: &'a AtspiPlatform<B>, app: &'a str, pid: u32 }
+/// `seen`: the X window each id named, with its title, in the last `windows()` (the listing `apply` checks the window against), so the
+/// write goes to that X window and not to whichever one is at the same place in the list by the time of the write.
+struct XWin<'a, B: A11y + 'static> { p: &'a AtspiPlatform<B>, app: &'a str, pid: u32, seen: std::cell::RefCell<Vec<(String, u32, String)>> }
 
 impl<B: A11y + 'static> XWin<'_, B> {
     fn x_windows(&self) -> Result<Vec<XWindow>, ErrorCode> { self.p.a11y.x_windows(self.pid) }
@@ -56,7 +58,9 @@ fn tree_id(title: &str, xs: &[XWindow], tops: &[Option<String>]) -> Option<Strin
 
 impl<B: A11y + 'static> WindowSystem for XWin<'_, B> {
     fn windows(&self) -> Result<Vec<WindowInfo>, ErrorCode> {
-        Ok(self.listed()?.into_iter().map(|(id, x)| {
+        let listed = self.listed()?;
+        *self.seen.borrow_mut() = listed.iter().map(|(id, x)| (id.clone(), x.id, x.title.clone())).collect();
+        Ok(listed.into_iter().map(|(id, x)| {
             let mut w = WindowInfo::new(id, x.title);
             w.bounds = x.bounds;
             w.minimized = x.minimized;
@@ -75,10 +79,20 @@ impl<B: A11y + 'static> WindowSystem for XWin<'_, B> {
     fn pause(&self, ms: u64) { self.p.a11y.sleep(Duration::from_millis(ms)); }
 }
 
-/// The X window to write to: the one listed under `id` now, which must still carry `title` when one is given (`apply` read the windows
-/// and checked the title, then this reads them again: an `xN` id is a place in the window manager's list, so a window that closed in
-/// between moves the others up, and the write would land on a neighbour). `Conflict` when the window at `id` carries another title.
-fn pick(listed: Vec<(String, XWindow)>, id: &str, title: Option<&str>) -> Result<u32, ErrorCode> {
+/// The X window to write to. `apply` read the windows and checked the title, then this reads them again: an `xN` id is a place in the
+/// window manager's list, so a window that closed in between moves the others up, and the write would land on a neighbour (one with the
+/// same title too: duplicate titles are exactly what makes a window `xN`). So with a title given, the write goes to the X window that
+/// listing (`seen`) named under `id`, provided it carried `title` then and is still one of the app's windows now, with that title;
+/// `NotFound` when it is gone, `Conflict` when its title changed. With no earlier listing (a bare `write`), the window listed under `id`
+/// now, which must carry `title` when one is given.
+fn pick(listed: Vec<(String, XWindow)>, seen: &[(String, u32, String)], id: &str, title: Option<&str>) -> Result<u32, ErrorCode> {
+    if let Some(t) = title {
+        if let Some((_, xid, was)) = seen.iter().find(|(s, _, _)| s == id) {
+            if was != t { return Err(ErrorCode::Conflict); }
+            let (_, now) = listed.into_iter().find(|(_, x)| x.id == *xid).ok_or(ErrorCode::NotFound)?;
+            return if now.title == t { Ok(*xid) } else { Err(ErrorCode::Conflict) };
+        }
+    }
     let (_, x) = listed.into_iter().find(|(listed, _)| listed == id).ok_or(ErrorCode::NotFound)?;
     if title.is_some_and(|t| t != x.title) { return Err(ErrorCode::Conflict); }
     Ok(x.id)
@@ -87,7 +101,7 @@ fn pick(listed: Vec<(String, XWindow)>, id: &str, title: Option<&str>) -> Result
 impl<B: A11y + 'static> XWin<'_, B> {
     fn write_to(&self, id: &str, title: Option<&str>, op: &WindowOp) -> Result<(), ErrorCode> {
         // only a window the app's list names: a window write can never be a write to anything else
-        let window = pick(self.listed()?, id, title)?;
+        let window = pick(self.listed()?, &self.seen.borrow(), id, title)?;
         // checked here, after the wait for the person and the window checks and right before the write, and not trusted from
         // before the wait: the front can change while deskhand waits
         if matches!(op, WindowOp::Raise) && self.p.front_app().as_deref() != Some(self.app) { return Err(ErrorCode::ForegroundRequired); }
@@ -109,12 +123,12 @@ impl<B: A11y + 'static> AtspiPlatform<B> {
 
     /// The windows of `app`, as `list_windows` reports them.
     pub(crate) fn list_windows(&self, app: &str) -> Result<Vec<WindowInfo>, ErrorCode> {
-        XWin { p: self, app, pid: self.window_pid(app)? }.windows()
+        XWin { p: self, app, pid: self.window_pid(app)?, seen: Default::default() }.windows()
     }
 
     /// One window operation. The person's keyboard and mouse come first: every operation changes what is on their screen.
     pub(crate) fn manage_window(&self, app: &str, id: &str, title: Option<&str>, op: &WindowOp) -> Result<Outcome, ErrorCode> {
-        let sys = XWin { p: self, app, pid: self.window_pid(app)? };
+        let sys = XWin { p: self, app, pid: self.window_pid(app)?, seen: Default::default() };
         apply_window(&sys, id, title, op, || self.wait_for_human())
     }
 
@@ -316,29 +330,39 @@ mod tests {
     }
 
     /// Audit (C): `apply` lists the windows and checks the title, then `write` lists them again to find the X window. An `xN` id is a place
-    /// in the window manager's list, so a window that closes in between moves the others up and the write would land on a neighbour.
-    /// The second listing is checked against the title too. Mutation check: make `pick` ignore `title` and both asserts fail.
+    /// in the window manager's list, so a window that closes in between moves the others up and the write would land on a neighbour, one
+    /// of the same title too (duplicate titles are what make a window `xN`). The write goes to the X window the checked listing named.
+    /// Mutation checks: make `pick` ignore `seen` (the same-title case fails), or ignore `title` (the bare-listing case fails).
     #[test]
     fn a_window_that_closed_between_the_check_and_the_write_never_turns_the_write_onto_a_neighbour() {
         let x = |t: &str, id: u32| (format!("x{id}"), XWindow { id, title: t.into(), bounds: None, minimized: false, fullscreen: false, active: false, on_top: false });
-        assert_eq!(pick(vec![x("A", 0), x("B", 1)], "x1", Some("B")), Ok(1));
-        assert_eq!(pick(vec![x("A", 0), x("C", 1)], "x1", Some("B")), Err(ErrorCode::Conflict), "another title at the place: refused");
-        assert_eq!(pick(vec![x("A", 0)], "x1", Some("B")), Err(ErrorCode::NotFound));
-        assert_eq!(pick(vec![x("C", 1)], "x1", None), Ok(1), "no title to check (a bare write)");
-        // through the X window list: three windows with no accessible frame (listed x0, x1, x2); the person closes x0 after the check
+        let at = |slot: usize, t: &str, id: u32| (format!("x{slot}"), x(t, id).1);
+        // no earlier listing: the window at the place, which must carry the title
+        assert_eq!(pick(vec![x("A", 0), x("B", 1)], &[], "x1", Some("B")), Ok(1));
+        assert_eq!(pick(vec![x("A", 0), x("C", 1)], &[], "x1", Some("B")), Err(ErrorCode::Conflict), "another title at the place: refused");
+        assert_eq!(pick(vec![x("A", 0)], &[], "x1", Some("B")), Err(ErrorCode::NotFound));
+        assert_eq!(pick(vec![x("C", 1)], &[], "x1", None), Ok(1), "no title to check (a bare write)");
+        // three windows titled "Doc" (all `xN`); the checked listing named 0x31 under x1. x0 closes: x1 is now 0x32, also "Doc"
+        let seen = vec![("x0".to_string(), 0x30, "Doc".to_string()), ("x1".to_string(), 0x31, "Doc".to_string()), ("x2".to_string(), 0x32, "Doc".to_string())];
+        let now = vec![at(0, "Doc", 0x31), at(1, "Doc", 0x32)];
+        assert_eq!(pick(now.clone(), &seen, "x1", Some("Doc")), Ok(0x31), "the window checked, not the same-title neighbour now at its place");
+        assert_eq!(pick(now.clone(), &seen, "x0", Some("Doc")), Err(ErrorCode::NotFound), "the window checked closed");
+        assert_eq!(pick(vec![at(0, "Other", 0x31)], &seen, "x1", Some("Doc")), Err(ErrorCode::Conflict), "its title changed");
+        assert_eq!(pick(now, &seen, "x1", Some("Else")), Err(ErrorCode::Conflict), "not the title it was listed with");
+        // through the X window list: three "Doc" windows with no accessible frame (x0, x1, x2); the person closes x0 after the check
         let items = vec![app("Gedit", 7, 1), frame("Other", GEDIT)];
         let mut m = Mock::new(items, vec![0]);
         m.session = Session::X11;
-        for (id, t) in [(0x30, "One"), (0x31, "Two"), (0x32, "Three")] { m.x.add_window(id, 7, t, Bounds::new(0, 0, 100, 100)); }
+        for id in [0x30, 0x31, 0x32] { m.x.add_window(id, 7, "Doc", Bounds::new(0, 0, 100, 100)); }
         let p = AtspiPlatform::new(m);
-        let sys = XWin { p: &p, app: "Gedit", pid: 7 };
+        let sys = XWin { p: &p, app: "Gedit", pid: 7, seen: Default::default() };
         let before = sys.windows().unwrap();
-        assert_eq!(before.iter().map(|w| (w.id.as_str(), w.title.as_str())).collect::<Vec<_>>(), [("x0", "One"), ("x1", "Two"), ("x2", "Three")]);
+        assert_eq!(before.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), ["x0", "x1", "x2"]);
         p.a11y.x.wins.lock().unwrap().retain(|w| w.id != 0x30);
-        assert_eq!(sys.write_checked("x1", "Two", &WindowOp::Close), Err(ErrorCode::Conflict), "x1 is now Three");
+        assert_eq!(sys.write_checked("x0", "Doc", &WindowOp::Close), Err(ErrorCode::NotFound), "x0 was the window that closed");
         assert_eq!(writes(&p), 0, "nothing reached the window manager");
-        assert_eq!(sys.write_checked("x0", "Two", &WindowOp::Close), Ok(()), "Two is at x0 now");
-        assert_eq!(*p.a11y.x.window_writes.lock().unwrap().iter().map(|(w, _)| w).collect::<Vec<_>>(), [&0x31]);
+        assert_eq!(sys.write_checked("x1", "Doc", &WindowOp::Close), Ok(()));
+        assert_eq!(*p.a11y.x.window_writes.lock().unwrap().iter().map(|(w, _)| w).collect::<Vec<_>>(), [&0x31], "the window checked, not 0x32");
     }
 
     #[test]

@@ -202,8 +202,9 @@ pub(super) struct Reconciled {
 
 /// Re-point `leases` at the windows as they are now, and say which cannot be kept, with why.
 /// Ids are positions: a lease follows its title (the rule `manage_window` uses), and a lease whose window is gone is dropped.
-/// An agent's lease that can no longer be told from another window (two windows with its title and neither at its id) is dropped
-/// (fail closed for the agent), as are agents' leases of different holders that now name one window.
+/// An agent's lease that can no longer be told from another window is dropped (fail closed for the agent): two windows with its title and
+/// neither at its id (`Gone`), or the window at its id carrying the title while another does too (`Ambiguous`: a match by position
+/// alone). So are agents' leases of different holders that now name one window.
 /// The person's hold is never let go on a guess: when its title is now on two windows or more (whether or not the window at its id still
 /// carries it), it is widened to every window with that title, and an agent's lease on any of them gives way to it.
 pub(super) fn reconcile(leases: &mut Vec<WindowLease>, fresh: &[WindowInfo]) -> Reconciled {
@@ -213,7 +214,7 @@ pub(super) fn reconcile(leases: &mut Vec<WindowLease>, fresh: &[WindowInfo]) -> 
         let listed = WindowInfo::new(l.window.id.clone(), l.window.title.clone());
         let person = l.owner == PERSON;
         match crate::resolve_window(&l.window.id, Some(&listed), fresh) {
-            Ok(r) if !(person && r.ambiguous) => { l.window.id = fresh[r.index].id.clone(); resolved.push((l, r.index)); }
+            Ok(r) if !r.ambiguous => { l.window.id = fresh[r.index].id.clone(); resolved.push((l, r.index)); }
             Ok(_) | Err((ErrorCode::Conflict, _)) if person => {
                 let same: Vec<usize> = fresh.iter().enumerate().filter(|(_, w)| w.title == l.window.title).map(|(i, _)| i).collect();
                 // written down once, when the hold first widens (a hold already widened stays so, and takes in a new window of the title)
@@ -223,7 +224,10 @@ pub(super) fn reconcile(leases: &mut Vec<WindowLease>, fresh: &[WindowInfo]) -> 
                     resolved.push((WindowLease { serial: l.serial, owner: PERSON.to_string(), window, expires_ms: l.expires_ms, ttl_ms: l.ttl_ms, widened: true }, i));
                 }
             }
-            Ok(_) | Err(_) => out.dropped.push((l, Dropped::Gone)), // (never an `Ok`: the two arms above take every one)
+            // an agent's lease matched by position alone (another window carries its title too) is dropped as it is on `Conflict`: it
+            // must never drift onto a same-title window that slid into its place (fail closed for the agent)
+            Ok(_) => out.dropped.push((l, Dropped::Ambiguous)),
+            Err(_) => out.dropped.push((l, Dropped::Gone)),
         }
     }
     let snapshot: Vec<(String, usize)> = resolved.iter().map(|(l, i)| (l.owner.clone(), *i)).collect();
@@ -508,6 +512,13 @@ impl<P: Platform> Hub<P> {
             self.refuse_held_by(d, &owner);
             return Err(ErrorCode::Locked);
         }
+        // a window whose title another window of the app carries too could not be told from it at a later check (ids are positions, and
+        // the title is what a lease is checked against): such a lease would be dropped as ambiguous at once, or drift. Refused up front,
+        // as Linux X11 refuses an `xN` window
+        if fresh.iter().filter(|o| o.title == w.title).count() > 1 {
+            self.engine.set_detail(format!("another window of the app has the same title as {}, so a lease on it could not be told from that window later: lease the app instead, or give the window a title of its own", window_plain(&w.id)));
+            return Err(ErrorCode::Conflict);
+        }
         let serial = self.window_leases.next_serial();
         let held = self.window_leases.of_mut(app);
         match held.iter_mut().find(|l| l.owner == sid && l.window.id == w.id) {
@@ -530,9 +541,10 @@ impl<P: Platform> Hub<P> {
         let full = app; let app = lease_key(app);
         self.session(sid)?;
         self.drop_if_expired(app);
-        if self.window_leases.any(app) {
-            if let Ok(fresh) = self.windows_now(Some(sid), full) { self.reconcile_app(app, &fresh); }
-        }
+        // nothing of this session's to let go: answered without reading the app's windows (a release is no way to list an app the
+        // session may not read)
+        if !self.window_leases.of(app).iter().any(|l| l.owner == sid) { return Err(ErrorCode::NoLease); }
+        if let Ok(fresh) = self.windows_now(Some(sid), full) { self.reconcile_app(app, &fresh); }
         self.engine.set_actor(sid);
         let served = self.engine.served_window(full, window);
         let id = match self.windows_now(Some(sid), full).ok().and_then(|f| crate::resolve_window(window, served.as_ref(), &f).ok().map(|r| f[r.index].id.clone())) {
@@ -659,7 +671,10 @@ impl<P: Platform> Hub<P> {
                 let id = crate::resolve_window(window, None, &fresh).map(|r| fresh[r.index].id.clone()).unwrap_or_else(|_| window.to_string());
                 let held = self.window_leases.of_mut(app);
                 let before = held.len();
-                held.retain(|l| !(l.owner == PERSON && l.window.id == id));
+                // a hold widened over every window of a shared title is one take-back: giving back any of its windows gives back all of
+                // them (its copies share the serial of the hold they came from)
+                let serials: Vec<u64> = held.iter().filter(|l| l.owner == PERSON && l.window.id == id && l.widened).map(|l| l.serial).collect();
+                held.retain(|l| !(l.owner == PERSON && (l.window.id == id || (l.widened && serials.contains(&l.serial)))));
                 let found = held.len() != before;
                 self.window_leases.tidy(app);
                 if found { Ok(()) } else { Err(ErrorCode::NotFound) }
@@ -795,11 +810,13 @@ mod tests {
         let r = reconcile(&mut ls, &[w("0.1", "Untitled"), w("0.2", "Untitled")]);
         assert_eq!(r.widened, vec![("0.1".to_string(), 2)]);
         assert_eq!(held(&ls), vec![(PERSON.into(), "0.1".into(), true), (PERSON.into(), "0.2".into(), true)]);
-        // an agent's lease in the same place keeps its id (its holder listed the windows and leased that id)
+        // an agent's lease in the same place is dropped: by position alone it may be another window now (fail closed for the agent).
+        // Three windows of one title: the first closed and the others moved up, so `0.1` now carries the title but is not the window leased.
+        // Mutation check: keep an ambiguous agent match (`Ok(r) if !(person && r.ambiguous)`) and this fails.
         let mut ls = vec![lease("a", "0.1", "Untitled")];
-        let r = reconcile(&mut ls, &[w("0.1", "Untitled"), w("0.2", "Untitled")]);
-        assert!(r.dropped.is_empty() && r.widened.is_empty());
-        assert_eq!(held(&ls), vec![("a".into(), "0.1".into(), false)]);
+        let r = reconcile(&mut ls, &[w("0.1", "Untitled"), w("0.2", "Untitled"), w("0.3", "Untitled")]);
+        assert_eq!(r.dropped.iter().map(|d| (d.0.owner.as_str(), d.1)).collect::<Vec<_>>(), vec![("a", Dropped::Ambiguous)]);
+        assert!(ls.is_empty() && r.widened.is_empty());
     }
 
     #[test]

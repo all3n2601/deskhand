@@ -1169,10 +1169,13 @@ impl<P: Platform> Engine<P> {
         self.check_actor(app)?;
         // R4.1: the files capability before the file is looked at, so a refusal never says whether it exists
         self.refuse_denied_caps(Some(app), &crate::caps::caps_of_capability(req))?;
+        // one of deskhand's own files is refused before the platform looks at the path, so the answer is the same whether it exists or
+        // not (a rotation to come, a recording to come): never an oracle for which of them exist. The real place is judged again after.
+        if let Some(p) = path { self.refuse_protected("file_picker_choose", p)?; }
         let path = match path {
             None => None,
             Some(p) => match self.platform.judge_file(p) {
-                Ok(real) => { self.refuse_protected("file_picker_choose", p)?; self.refuse_protected("file_picker_choose", &real)?; Some(real) }
+                Ok(real) => { self.refuse_protected("file_picker_choose", &real)?; Some(real) }
                 Err(c) => {
                     if c == ErrorCode::PolicyBlocked { self.metrics.policy_blocks += 1; self.last_detail = Some("file_picker_choose: that file may not be handed to an app: the person allows the folders files may come from (--upload-dirs, which needs the daemon started with --browser-bridge), and never a key or a credential".into()); }
                     else { self.last_detail = Some("file_picker_choose: that file is not usable (it is missing, a folder, a link to another kind of thing, or too large): the picker_id is not the problem".into()); }
