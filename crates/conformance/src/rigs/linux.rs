@@ -70,7 +70,7 @@ impl A11y for Toggling {
     fn app_pid(&self, app: &El) -> Option<u32> { self.0.app_pid(app) }
     fn activate_pid(&self, pid: u32) -> Result<(), ErrorCode> { self.0.activate_pid(pid) }
     fn launch_entry(&self, id: &str) -> Result<(), ErrorCode> { self.0.launch_entry(id) }
-    fn x_capture(&self, area: deskhand_core::Bounds) -> Result<deskhand_platform_linux::model::Picture, ErrorCode> { self.0.x_capture(area) }
+    fn x_capture(&self, window: u32, area: deskhand_core::Bounds) -> Result<deskhand_platform_linux::model::Picture, ErrorCode> { self.0.x_capture(window, area) }
     fn ocr_recognizer(&self) -> Option<std::sync::Arc<dyn deskhand_core::ocr::shot::Recognizer>> { self.0.ocr_recognizer() }
     fn sleep(&self, d: Duration) { self.0.sleep(d) }
 }

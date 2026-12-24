@@ -164,10 +164,11 @@ pub trait A11y: Send + Sync {
     fn concurrent(&self) -> bool { false }
     /// Why an empty or near-empty tree happened (AT-SPI disabled, Electron/Chromium). Default: none.
     fn empty_tree_cause(&self, _app: &str) -> Option<deskhand_core::EmptyTreeCause> { None }
-    /// What is on the screen in `area` (root coordinates; X11 only), as BGRA rows from the top, with the part of `area` that
-    /// was on the screen (see `x11::X11::capture`). It reads the screen and sends nothing to any window. Default:
-    /// `Unsupported` (Wayland: a client cannot read other clients' pixels without the person's consent through a portal).
-    fn x_capture(&self, _area: Bounds) -> Result<Picture, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// What is on the screen in `area` (root coordinates; X11 only), the client area of X window `window`, as BGRA rows from
+    /// the top, with the part of `area` that was on the screen; whatever window is stacked above `window` is painted black
+    /// (see `x11::X11::capture`). It reads the screen and sends nothing to any window. Default: `Unsupported` (Wayland: a
+    /// client cannot read other clients' pixels without the person's consent through a portal).
+    fn x_capture(&self, _window: u32, _area: Bounds) -> Result<Picture, ErrorCode> { Err(ErrorCode::Unsupported) }
     /// The recogniser that reads text from a window's pixels (R2.6), if this transport has one: the real bus gives tesseract,
     /// a mock canned answers. The picture it reads is the one `x_capture` takes (see `shot`). Default: none, and `ocr` is
     /// `unsupported`.
@@ -1300,8 +1301,8 @@ pub mod mock {
         /// What the canned recogniser finds in a window picture: `(text, confidence, x, y, w, h)`, the box in the picture's
         /// pixels (which `x_capture` makes one to a point, so they are also points from the window's corner).
         pub screen: Arc<Mutex<Vec<ScreenText>>>,
-        /// Every area `x_capture` was asked for.
-        pub captured: Mutex<Vec<Bounds>>,
+        /// Every window and area `x_capture` was asked for.
+        pub captured: Mutex<Vec<(u32, Bounds)>>,
     }
 
     /// The X11 side of the mock: which window is active, what the accessibility tree calls each window's app, the idle
@@ -1697,9 +1698,9 @@ pub mod mock {
         fn entry_info(&self, id: &str) -> Option<EntryInfo> { self.infos.iter().find(|(i, _)| i == id).map(|(_, e)| e.clone()) }
         fn sleep(&self, d: Duration) { *self.slept.lock().unwrap() += d; }
         /// A picture of the area, white, one pixel to a point, on an X11 session (as the real one, `Unsupported` elsewhere).
-        fn x_capture(&self, area: Bounds) -> Result<crate::model::Picture, ErrorCode> {
+        fn x_capture(&self, window: u32, area: Bounds) -> Result<crate::model::Picture, ErrorCode> {
             if self.session != Session::X11 { return Err(ErrorCode::Unsupported); }
-            self.captured.lock().unwrap().push(area);
+            self.captured.lock().unwrap().push((window, area));
             let (w, h) = (area.w.max(0) as u32, area.h.max(0) as u32);
             Ok(crate::model::Picture { bounds: area, width: w, height: h, bgra: vec![255; (w * h * 4) as usize] })
         }

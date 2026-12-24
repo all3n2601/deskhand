@@ -216,6 +216,31 @@ pub(crate) fn bgrx_to_bgra(mut data: Vec<u8>, w: u16, h: u16) -> Option<Vec<u8>>
     Some(data)
 }
 
+/// Rectangles (root coordinates) of `area` that other windows cover, as `(x, y, w, h)` relative to `area`'s corner: what
+/// `blank` paints over. `above` are the outer rectangles of the windows stacked above the pictured one.
+pub(crate) fn covered(area: (i16, i16, u16, u16), above: &[Bounds]) -> Vec<(u32, u32, u32, u32)> {
+    let (ax, ay, aw, ah) = (i64::from(area.0), i64::from(area.1), i64::from(area.2), i64::from(area.3));
+    above.iter().filter_map(|b| {
+        let x0 = i64::from(b.x).max(ax);
+        let y0 = i64::from(b.y).max(ay);
+        let x1 = (i64::from(b.x) + i64::from(b.w.max(0))).min(ax + aw);
+        let y1 = (i64::from(b.y) + i64::from(b.h.max(0))).min(ay + ah);
+        (x1 > x0 && y1 > y0).then(|| ((x0 - ax) as u32, (y0 - ay) as u32, (x1 - x0) as u32, (y1 - y0) as u32))
+    }).collect()
+}
+
+/// Paint the rectangles opaque black in a `w`-pixel-wide BGRA picture, so another window's pixels never leave `capture`.
+pub(crate) fn blank(bgra: &mut [u8], w: u32, rects: &[(u32, u32, u32, u32)]) {
+    let w = w as usize;
+    for &(x, y, rw, rh) in rects {
+        for row in y as usize..(y + rh) as usize {
+            let (a, b) = ((row * w + x as usize) * 4, (row * w + (x + rw) as usize) * 4);
+            if b > bgra.len() { break; }
+            for px in bgra[a..b].as_chunks_mut::<4>().0 { *px = [0, 0, 0, 0xff]; }
+        }
+    }
+}
+
 impl X11 {
     /// The screen's pixel layout, from the connection setup and the root window's visual.
     fn layout(&self) -> Option<PixelLayout> {
@@ -227,19 +252,56 @@ impl X11 {
         Some(PixelLayout { depth, bits_per_pixel, lsb_first: setup.image_byte_order == ImageOrder::LSB_FIRST, masks: (visual.red_mask, visual.green_mask, visual.blue_mask) })
     }
 
-    /// What is on the screen in `area` (root coordinates, the client area `client_windows` gives), as BGRA rows from the
-    /// top: `(bounds actually pictured, width, height, pixels)`. It reads the root window, so it is what the person would
-    /// see there, a window on top included (an X server without a compositing manager keeps no pixels for the covered part of a window, so the window alone cannot be read). Nothing is sent to any
-    /// window and nothing changes on the screen. `Err(Unsupported)`: a pixel layout this does not read; `Err(NotFound)`:
-    /// the area is off the screen; `Err(Unavailable)`: the connection failed.
-    pub fn capture(&self, area: Bounds) -> Result<(Bounds, u16, u16, Vec<u8>), deskhand_core::ErrorCode> {
+    /// The child of the root window that holds `window` (the frame a reparenting window manager puts it in, or the window).
+    fn top_level(&self, window: u32) -> Result<Option<u32>, ()> {
+        let mut w = window;
+        for _ in 0..32 {
+            let t = match self.conn.query_tree(w).map_err(|_| ())?.reply() { Ok(t) => t, Err(ReplyError::X11Error(_)) => return Ok(None), Err(_) => return Err(()) };
+            if t.parent == self.root || t.parent == 0 { return Ok(Some(w)); }
+            w = t.parent;
+        }
+        Ok(None)
+    }
+
+    /// The outer rectangles of every mapped window stacked above `top` (a child of the root), override-redirect ones (menus,
+    /// tooltips, notifications) included: everything that can lie over the pictured window. `None`: `top` is not there.
+    fn windows_above(&self, top: u32) -> Result<Option<Vec<Bounds>>, ()> {
+        let kids = self.conn.query_tree(self.root).map_err(|_| ())?.reply().map_err(|_| ())?.children; // bottom to top
+        let Some(at) = kids.iter().position(|k| *k == top) else { return Ok(None) };
+        let mut out = vec![];
+        for &k in &kids[at + 1..] {
+            if !self.viewable(k)? { continue; }
+            let g = match self.conn.get_geometry(k).map_err(|_| ())?.reply() { Ok(g) => g, Err(ReplyError::X11Error(_)) => continue, Err(_) => return Err(()) };
+            let border = i32::from(g.border_width) * 2;
+            out.push(Bounds::new(i32::from(g.x), i32::from(g.y), i32::from(g.width) + border, i32::from(g.height) + border));
+        }
+        Ok(Some(out))
+    }
+
+    /// What is on the screen in `area` (root coordinates: the client area of `window`, as `client_windows` gives it), as
+    /// BGRA rows from the top: `(bounds actually pictured, width, height, pixels)`. It reads the root window, because an X
+    /// server without a compositing manager keeps no pixels for the covered part of a window, so the window alone cannot
+    /// be read. What lies over it is therefore taken out: every window stacked above `window`'s frame (another app's, a
+    /// menu, a dialog of its own) is painted black where it overlaps, as found before and again after the read, so the
+    /// picture never carries pixels of a window the policy did not judge. Nothing is sent to any window and nothing changes
+    /// on the screen. `Err(Unsupported)`: a pixel layout this does not read; `Err(NotFound)`: the window is gone or the area
+    /// is off the screen; `Err(Unavailable)`: the connection failed.
+    pub fn capture(&self, window: u32, area: Bounds) -> Result<(Bounds, u16, u16, Vec<u8>), deskhand_core::ErrorCode> {
         use deskhand_core::ErrorCode;
         let layout = self.layout().ok_or(ErrorCode::Unsupported)?;
         if !layout.is_bgrx() { return Err(ErrorCode::Unsupported); }
         let screen = self.conn.setup().roots.get(self.screen).ok_or(ErrorCode::Unavailable)?;
-        let (x, y, w, h) = clip_to_screen(area, screen.width_in_pixels, screen.height_in_pixels).ok_or(ErrorCode::NotFound)?;
+        let clip = clip_to_screen(area, screen.width_in_pixels, screen.height_in_pixels).ok_or(ErrorCode::NotFound)?;
+        let top = self.top_level(window).map_err(|_| ErrorCode::Unavailable)?.ok_or(ErrorCode::NotFound)?;
+        let before = self.windows_above(top).map_err(|_| ErrorCode::Unavailable)?.ok_or(ErrorCode::NotFound)?;
+        let (x, y, w, h) = clip;
         let reply = self.conn.get_image(ImageFormat::Z_PIXMAP, self.root, x, y, w, h, !0).map_err(|_| ErrorCode::Unavailable)?.reply().map_err(|_| ErrorCode::Unavailable)?;
-        let bgra = bgrx_to_bgra(reply.data, w, h).ok_or(ErrorCode::Unavailable)?;
+        // what came over the window while it was read is taken out too; a window that went away cannot be told apart
+        let after = self.windows_above(top).map_err(|_| ErrorCode::Unavailable)?.ok_or(ErrorCode::NotFound)?;
+        let mut bgra = bgrx_to_bgra(reply.data, w, h).ok_or(ErrorCode::Unavailable)?;
+        let mut over = covered(clip, &before);
+        over.extend(covered(clip, &after));
+        blank(&mut bgra, u32::from(w), &over);
         Ok((Bounds::new(i32::from(x), i32::from(y), i32::from(w), i32::from(h)), w, h, bgra))
     }
 }
@@ -267,6 +329,18 @@ mod tests {
         assert_eq!(clip_to_screen(Bounds::new(2000, 10, 300, 200), 1280, 800), None, "wholly off it");
         assert_eq!(clip_to_screen(Bounds::new(10, 10, 0, 200), 1280, 800), None, "no width");
         assert_eq!(clip_to_screen(Bounds::new(10, 10, -5, 200), 1280, 800), None, "a negative width");
+    }
+
+    #[test]
+    fn what_lies_over_the_window_is_cut_to_the_picture_and_painted_black() {
+        let area = (100i16, 50i16, 200u16, 100u16);
+        // one window over the right half and below the picture, one wholly elsewhere, one with no size
+        let above = [Bounds::new(250, 120, 300, 300), Bounds::new(900, 900, 10, 10), Bounds::new(120, 60, 0, 40)];
+        assert_eq!(covered(area, &above), vec![(150, 70, 50, 30)]);
+        assert_eq!(covered(area, &[Bounds::new(0, 0, 1000, 1000)]), vec![(0, 0, 200, 100)], "covered all over");
+        let mut px = vec![9u8; 3 * 2 * 4];
+        blank(&mut px, 3, &[(1, 0, 2, 1)]);
+        assert_eq!(px, [[9, 9, 9, 9], [0, 0, 0, 255], [0, 0, 0, 255], [9, 9, 9, 9], [9, 9, 9, 9], [9, 9, 9, 9]].concat());
     }
 
     #[test]

@@ -1,28 +1,30 @@
 //! Pictures of a window on Linux X11 (R2.5) and the OCR that reads them (R2.6).
 //!
-//! The window is the one `list_windows` (R3.6) calls the app's: the focused one, else the main one (the top of the app's
-//! windows), else the first that is on the screen. Its client area is read from the screen with the X server's `GetImage`
-//! on the root window (`A11y::x_capture`), so the picture is what the person would see there, a window on top of it
-//! included (unlike macOS, which pictures the window on its own: without a compositing manager X11 keeps no pixels for the covered part of a window), and nothing is sent to the window: no key, no pointer, no
-//! raise. On X11 a pixel is a point, so `scale` is 1 unless the picture was shrunk to `max_side`.
+//! The window is one of the app's windows as the window manager lists them (`_NET_CLIENT_LIST`, the same list as
+//! `list_windows`, R3.6): the active one, else the top one of the app's, else the first that is on the screen. Its client
+//! area is read from the screen with the X server's `GetImage` on the root window (`A11y::x_capture`): an X server without a
+//! compositing manager keeps no pixels for the covered part of a window, so the window alone cannot be read (macOS pictures
+//! the window on its own). Whatever is stacked above the window (another app's window, a menu, a dialog) is painted black
+//! in the picture, so it never carries pixels of a window the policy did not judge. Nothing is sent to the window: no key,
+//! no pointer, no raise. On X11 a pixel is a point, so `scale` is 1 unless the picture was shrunk to `max_side`.
 //!
 //! Wayland has no such read (a client cannot see other clients' pixels without asking the person through a portal), so
 //! both tools say `unsupported` there, with the reason.
 use crate::input::Session;
-use crate::model::{A11y, AtspiPlatform};
+use crate::model::{A11y, AtspiPlatform, XWindow};
 use deskhand_core::ocr::shot::{Failure, Shot, ShotOcr, WindowPicture};
 use deskhand_core::ocr::WindowRect;
-use deskhand_core::{ErrorCode, Image, WindowInfo};
+use deskhand_core::{ErrorCode, Image};
 use std::sync::Arc;
 
 /// Why there is no picture on a Wayland session.
 pub const WAYLAND_NO_PICTURE: &str = "a Wayland session does not let a program take a picture of another program's window (only the desktop's own screenshot portal can, after asking the person), so there is no picture of a window to read text from; run the app in an X11 session (Xwayland, or a virtual display such as the deskhand sandbox)";
 
-/// The window a picture is taken of: the focused one, else the main one, else the first on the screen with a place.
-pub(crate) fn pick_window(windows: &[WindowInfo]) -> Option<&WindowInfo> {
-    let placed = |w: &&WindowInfo| w.on_screen && !w.minimized && w.bounds.is_some_and(|b| b.w > 0 && b.h > 0);
-    windows.iter().filter(placed).find(|w| w.focused)
-        .or_else(|| windows.iter().filter(placed).find(|w| w.main))
+/// The window a picture is taken of: the active one, else the top one of the app's, else the first on the screen with a place.
+pub(crate) fn pick_window(windows: &[XWindow]) -> Option<&XWindow> {
+    let placed = |w: &&XWindow| !w.minimized && w.bounds.is_some_and(|b| b.w > 0 && b.h > 0);
+    windows.iter().filter(placed).find(|w| w.active)
+        .or_else(|| windows.iter().filter(placed).find(|w| w.on_top))
         .or_else(|| windows.iter().find(placed))
 }
 
@@ -61,11 +63,11 @@ impl<B: A11y + 'static> AtspiPlatform<B> {
     /// The app's window and its pixels: `(title, picture)`.
     fn window_picture(&self, app: &str) -> Result<(String, crate::model::Picture), ErrorCode> {
         if self.a11y.session() != Session::X11 { return Err(ErrorCode::Unsupported); }
-        let windows = self.list_windows(app)?;
+        let windows = self.a11y.x_windows(self.window_pid(app)?)?;
         // an app with windows, none of them on the screen (all minimized): nothing to picture now
         let w = pick_window(&windows).ok_or(ErrorCode::Unavailable)?;
         let area = w.bounds.ok_or(ErrorCode::Unavailable)?;
-        Ok((w.title.clone(), self.a11y.x_capture(area)?))
+        Ok((w.title.clone(), self.a11y.x_capture(w.id, area)?))
     }
 
     /// `screenshot` (R2.5): the app's window as a PNG, its longer side at most `max_side` (see `deskhand_core::zoom::max_side`).
@@ -108,26 +110,20 @@ mod tests {
     use super::*;
     use deskhand_core::Bounds;
 
-    fn win(id: &str, focused: bool, main: bool, minimized: bool, bounds: Option<Bounds>) -> WindowInfo {
-        let mut w = WindowInfo::new(id.to_string(), id.to_string());
-        w.focused = focused;
-        w.main = main;
-        w.minimized = minimized;
-        w.on_screen = !minimized;
-        w.bounds = bounds;
-        w
+    fn win(id: u32, active: bool, on_top: bool, minimized: bool, bounds: Option<Bounds>) -> XWindow {
+        XWindow { id, title: format!("w{id}"), bounds, minimized, fullscreen: false, active, on_top }
     }
 
     #[test]
-    fn the_focused_window_is_pictured_then_the_main_one_then_any_on_the_screen() {
+    fn the_active_window_is_pictured_then_the_top_one_then_any_on_the_screen() {
         let b = Some(Bounds::new(0, 0, 100, 100));
-        let ws = [win("a", false, false, false, b), win("b", false, true, false, b), win("c", true, false, false, b)];
-        assert_eq!(pick_window(&ws).unwrap().id, "c");
-        assert_eq!(pick_window(&ws[..2]).unwrap().id, "b");
-        assert_eq!(pick_window(&ws[..1]).unwrap().id, "a");
-        // a minimized window, or one with no place, is never pictured, even when it is the focused or main one
-        let ws = [win("m", true, true, true, None), win("z", false, false, false, Some(Bounds::new(0, 0, 0, 10))), win("ok", false, false, false, b)];
-        assert_eq!(pick_window(&ws).unwrap().id, "ok");
+        let ws = [win(1, false, false, false, b), win(2, false, true, false, b), win(3, true, false, false, b)];
+        assert_eq!(pick_window(&ws).unwrap().id, 3);
+        assert_eq!(pick_window(&ws[..2]).unwrap().id, 2);
+        assert_eq!(pick_window(&ws[..1]).unwrap().id, 1);
+        // a minimized window, or one with no place, is never pictured, even when it is the active or top one
+        let ws = [win(4, true, true, true, None), win(5, false, false, false, Some(Bounds::new(0, 0, 0, 10))), win(6, false, false, false, b)];
+        assert_eq!(pick_window(&ws).unwrap().id, 6);
         assert!(pick_window(&ws[..2]).is_none());
         assert!(pick_window(&[]).is_none());
     }

@@ -214,8 +214,8 @@ impl XState {
 
     /// The pixels of `area` on the screen (see `X11::capture`). A failed connection is dropped like any other.
     // NOT verified outside CI: exercised only by the `docker-sandbox` job's smoke test (docker/smoke.sh), on Xvfb.
-    pub fn capture(&self, area: Bounds) -> Result<crate::model::Picture, ErrorCode> {
-        let r = self.with_x(|x| match x.capture(area) { Err(ErrorCode::Unavailable) => Err(()), r => Ok(r) });
+    pub fn capture(&self, window: u32, area: Bounds) -> Result<crate::model::Picture, ErrorCode> {
+        let r = self.with_x(|x| match x.capture(window, area) { Err(ErrorCode::Unavailable) => Err(()), r => Ok(r) });
         let (bounds, w, h, bgra) = r.unwrap_or(Err(ErrorCode::Unavailable))?;
         Ok(crate::model::Picture { bounds, width: u32::from(w), height: u32::from(h), bgra })
     }
@@ -705,9 +705,9 @@ impl A11y for LazyBus {
     fn process_name(&self, app: &El) -> Option<String> { self.bus().ok()?.process_name(app) }
     fn entry_info(&self, id: &str) -> Option<EntryInfo> { read_entry(id) }
     fn unavailable_detail(&self, _app: &str) -> Option<String> { take_unavailable_detail() }
-    fn x_capture(&self, area: Bounds) -> Result<crate::model::Picture, ErrorCode> {
+    fn x_capture(&self, window: u32, area: Bounds) -> Result<crate::model::Picture, ErrorCode> {
         if self.session() != Session::X11 { return Err(ErrorCode::Unsupported); }
-        self.x.capture(area)
+        self.x.capture(window, area)
     }
     fn ocr_recognizer(&self) -> Option<Arc<dyn deskhand_core::ocr::shot::Recognizer>> {
         // tesseract if it is installed (it says what to install if not), over the window picture `x_capture` takes: see `ocr`

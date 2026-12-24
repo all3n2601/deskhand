@@ -86,7 +86,7 @@ impl<B: A11y + 'static> AtspiPlatform<B> {
 
     /// The app's process, found through its accessibility connection. `NotFound`: no such app; `Unsupported`: nothing can be
     /// asked of the windows of any app in this session (Wayland, or no display session), whichever app it is.
-    fn window_pid(&self, app: &str) -> Result<u32, ErrorCode> {
+    pub(crate) fn window_pid(&self, app: &str) -> Result<u32, ErrorCode> {
         if self.a11y.session() != Session::X11 { return Err(ErrorCode::Unsupported); }
         let root = self.app_root(app)?;
         self.a11y.app_pid(&root).ok_or(ErrorCode::Unavailable)
@@ -160,6 +160,39 @@ mod tests {
         assert!(!w[0].main && w[1].main, "the last of the app's windows in the stacking order is the top one (Notes was added last)");
         assert_eq!(listed(&p, "Calc").len(), 1);
         assert_eq!(p.capability(&Capability::Windows { app: "Nope".into() }).unwrap_err(), ErrorCode::NotFound);
+    }
+
+    /// The bytes of standard base64 text (no padding expected inside), for reading a PNG header in a test.
+    fn unbase64(t: &str) -> Vec<u8> {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let v: Vec<u32> = t.bytes().take_while(|b| *b != b'=').map(|b| T.iter().position(|c| *c == b).unwrap() as u32).collect();
+        v.chunks(4).flat_map(|c| { let n = c.iter().enumerate().fold(0u32, |a, (i, x)| a | (x << (18 - 6 * i))); [(n >> 16) as u8, (n >> 8) as u8, n as u8].into_iter().take(c.len() - 1) }).collect()
+    }
+
+    /// R2.5: `screenshot` pictures the app's active window (by its X window id, so `capture` can paint over what lies above
+    /// it), else its top one, at the window's place, one pixel to a point; nothing is written to any window. Wayland and an
+    /// unknown app are refused before anything is read.
+    #[test]
+    fn a_screenshot_is_of_the_apps_own_window_by_its_x_id_at_its_place() {
+        let p = desk(Session::X11);
+        let CapResult::Image(i) = p.capability(&Capability::Screenshot { app: "Gedit".into(), max_side: None }).unwrap() else { panic!("an image") };
+        assert_eq!((i.width_px, i.height_px, i.origin_x, i.origin_y, i.width_pt, i.height_pt, i.scale), (800, 600, 10.0, 20.0, 800.0, 600.0, 1.0));
+        assert_eq!(i.title, "Draft", "the active window");
+        assert_eq!(*p.a11y.captured.lock().unwrap(), vec![(GEDIT, Bounds::new(10, 20, 800, 600))]);
+        // Calc is not active: its only window is its top one
+        let CapResult::Image(i) = p.capability(&Capability::Screenshot { app: "Calc".into(), max_side: Some(200) }).unwrap() else { panic!("an image") };
+        assert_eq!((i.width_px, i.height_px, i.title.as_str()), (200, 150, "Sum"), "shrunk to max_side, proportions kept");
+        assert!((i.scale - 0.5).abs() < 1e-9, "pixels per point after the shrink: {}", i.scale);
+        assert_eq!(p.a11y.captured.lock().unwrap().last(), Some(&(CALC, Bounds::new(300, 300, 400, 300))));
+        // the picture is a PNG of that size
+        let png = unbase64(&i.png_b64[..32]);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!((u32::from_be_bytes(png[16..20].try_into().unwrap()), u32::from_be_bytes(png[20..24].try_into().unwrap())), (200, 150));
+        assert_eq!(writes(&p), 0, "nothing was sent to any window");
+        assert_eq!(p.capability(&Capability::Screenshot { app: "Nope".into(), max_side: None }).unwrap_err(), ErrorCode::NotFound);
+        let w = desk(Session::Wayland);
+        assert_eq!(w.capability(&Capability::Screenshot { app: "Gedit".into(), max_side: None }).unwrap_err(), ErrorCode::Unsupported);
+        assert!(w.a11y.captured.lock().unwrap().is_empty());
     }
 
     #[test]
