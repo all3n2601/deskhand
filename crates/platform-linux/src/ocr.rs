@@ -8,11 +8,13 @@
 //! nothing from the picture or the app reaches the command line. The run is bounded: it is killed after
 //! `RUN_LIMIT`, its answer is read up to `MAX_OUTPUT` bytes (more kills it) and its error text up to `MAX_STDERR`.
 //!
-//! What is missing: a picture of a window. Linux has no screenshot yet (R2.5), so [`NoWindowCapture`] says so and the
-//! `ocr` tool answers `unsupported` with that reason; the recogniser is checked first, so an install hint is given
-//! even before capture exists. The recognition is exercised for real in CI (`tests` below, `--ignored`, on a picture
-//! with known text) and everything around it on fakes.
-use deskhand_core::ocr::shot::{Failure, Recognizer, Shot, WindowPicture};
+//! The picture is the one `screenshot` takes on X11 (`shot`, R2.5); a Wayland session has none and says so. The recogniser
+//! is checked first, so an install hint is given before any picture is taken. The recognition is exercised for real in CI
+//! (`tests` below, `--ignored`, on a picture with known text), end to end through the MCP `ocr` tool in the `docker-sandbox`
+//! job (docker/smoke.sh, text the fixture app draws on Xvfb), and everything around it on fakes.
+use deskhand_core::ocr::shot::{Failure, Recognizer, Shot};
+#[cfg(test)]
+use deskhand_core::ocr::shot::WindowPicture;
 use deskhand_core::ocr::Observation;
 use deskhand_core::ErrorCode;
 use std::ffi::OsStr;
@@ -191,12 +193,14 @@ impl Recognizer for Tesseract {
     }
 }
 
-/// What Linux has for a picture of a window today: nothing.
+/// A window picture that cannot be taken (what a Wayland session gives), for the tests of the order of the checks.
+#[cfg(test)]
 pub struct NoWindowCapture;
 
+#[cfg(test)]
 impl WindowPicture for NoWindowCapture {
     fn capture(&self, _app: &str) -> Result<Shot, Failure> {
-        Err(Failure::new(ErrorCode::Unsupported, "Linux cannot take a picture of a window yet (screenshots are not built on this backend), so there is nothing to read text from; the tesseract recogniser is in place and works once a window picture exists"))
+        Err(Failure::new(ErrorCode::Unsupported, crate::shot::WAYLAND_NO_PICTURE))
     }
 }
 
@@ -307,7 +311,7 @@ mod tests {
             let p = ShotOcr::new(Arc::new(NoWindowCapture), Arc::new(Tesseract::in_path(dir.clone())));
             assert_eq!(p.read_region("App").unwrap_err(), ErrorCode::Unsupported);
             let d = p.failure_detail().unwrap();
-            assert!(d.contains("cannot take a picture of a window"), "{d}");
+            assert!(d.contains("picture of another program's window"), "{d}");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

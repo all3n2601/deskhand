@@ -140,7 +140,7 @@ Left out of the descriptions because they do not change how a tool is chosen or 
 - `launch_app`: starting an app that is already running just reports it.\n\
 - `type_text`: the accessibility route keeps undo and is read back exactly; the key-event route is the fallback.\n\
 - `type_secret`: the value is never in the result. `return_state` and `expect` on that call show lengths instead of values.\n\
-- `screenshot`: the picture is taken of the window on its own, so what is in front of it or behind it is not in it.\n\
+- `screenshot`: on macOS the picture is taken of the window on its own, so what is in front of it or behind it is not in it; on Linux X11 it is read from the screen where the window is, so a window on top of it is in it.\n\
 - `set_value`: not every platform can do it; an unsupported platform says so.\n\n";
 
 /// The whole page, from a `tools/list` array.

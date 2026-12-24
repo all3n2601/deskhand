@@ -8,7 +8,7 @@ use x11rb::connection::Connection;
 use x11rb::protocol::screensaver::ConnectionExt as _;
 use crate::model::XWindow;
 use deskhand_core::{Bounds, WindowOp};
-use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, MapState};
+use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, ImageFormat, ImageOrder, MapState};
 use x11rb::rust_connection::{ReplyError, RustConnection};
 use std::time::Duration;
 
@@ -19,6 +19,8 @@ const SOURCE_APPLICATION: u32 = 1;
 pub struct X11 {
     conn: RustConnection,
     root: u32,
+    /// Which of the server's screens `root` is (the one `DISPLAY` names).
+    screen: usize,
     active_atom: u32,
 }
 
@@ -28,7 +30,7 @@ impl X11 {
         let (conn, screen) = RustConnection::connect(None).ok()?;
         let root = conn.setup().roots.get(screen)?.root;
         let active_atom = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
-        Some(Self { conn, root, active_atom })
+        Some(Self { conn, root, screen, active_atom })
     }
 
     /// The window the window manager says is active: `Ok(Some(0))` none is, `Ok(None)` the property is not there (no window
@@ -173,5 +175,103 @@ impl X11 {
             }
         }
         Ok(())
+    }
+}
+
+/// How the screen's pixels are laid out, from the connection setup: what `capture` checks before it reads any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PixelLayout {
+    pub depth: u8,
+    pub bits_per_pixel: u8,
+    pub lsb_first: bool,
+    pub masks: (u32, u32, u32),
+}
+
+impl PixelLayout {
+    /// The one layout `capture` reads: 24 (or 32) bit true colour, four bytes a pixel, least significant byte first, red in
+    /// the third byte. That is what Xvfb, Xorg and Xwayland give on every little-endian machine; anything else (a 16-bit
+    /// display, a big-endian server) is refused rather than guessed at.
+    pub fn is_bgrx(&self) -> bool {
+        matches!(self.depth, 24 | 32) && self.bits_per_pixel == 32 && self.lsb_first && self.masks == (0x00ff_0000, 0x0000_ff00, 0x0000_00ff)
+    }
+}
+
+/// The part of `area` (root coordinates) that is on a screen of `screen_w` x `screen_h` pixels, as `(x, y, w, h)`; `None`
+/// when none of it is. A window partly off the screen is pictured as far as it is on it.
+pub(crate) fn clip_to_screen(area: Bounds, screen_w: u16, screen_h: u16) -> Option<(i16, i16, u16, u16)> {
+    let (sw, sh) = (i64::from(screen_w), i64::from(screen_h));
+    let x0 = i64::from(area.x).clamp(0, sw);
+    let y0 = i64::from(area.y).clamp(0, sh);
+    let x1 = (i64::from(area.x) + i64::from(area.w.max(0))).clamp(0, sw);
+    let y1 = (i64::from(area.y) + i64::from(area.h.max(0))).clamp(0, sh);
+    if x1 <= x0 || y1 <= y0 { return None; }
+    Some((x0 as i16, y0 as i16, (x1 - x0) as u16, (y1 - y0) as u16))
+}
+
+/// A `GetImage` answer in the BGRX layout as BGRA with every pixel opaque (the fourth byte of a 24-bit pixel is
+/// whatever the server left there). `None` when the bytes are not `w * h * 4`.
+pub(crate) fn bgrx_to_bgra(mut data: Vec<u8>, w: u16, h: u16) -> Option<Vec<u8>> {
+    if data.len() != usize::from(w) * usize::from(h) * 4 { return None; }
+    for px in data.as_chunks_mut::<4>().0 { px[3] = 0xff; }
+    Some(data)
+}
+
+impl X11 {
+    /// The screen's pixel layout, from the connection setup and the root window's visual.
+    fn layout(&self) -> Option<PixelLayout> {
+        let setup = self.conn.setup();
+        let screen = setup.roots.get(self.screen)?;
+        let depth = screen.root_depth;
+        let bits_per_pixel = setup.pixmap_formats.iter().find(|f| f.depth == depth)?.bits_per_pixel;
+        let visual = screen.allowed_depths.iter().filter(|d| d.depth == depth).flat_map(|d| d.visuals.iter()).find(|v| v.visual_id == screen.root_visual)?;
+        Some(PixelLayout { depth, bits_per_pixel, lsb_first: setup.image_byte_order == ImageOrder::LSB_FIRST, masks: (visual.red_mask, visual.green_mask, visual.blue_mask) })
+    }
+
+    /// What is on the screen in `area` (root coordinates, the client area `client_windows` gives), as BGRA rows from the
+    /// top: `(bounds actually pictured, width, height, pixels)`. It reads the root window, so it is what the person would
+    /// see there, a window on top included (an X server without a compositing manager keeps no pixels for the covered part of a window, so the window alone cannot be read). Nothing is sent to any
+    /// window and nothing changes on the screen. `Err(Unsupported)`: a pixel layout this does not read; `Err(NotFound)`:
+    /// the area is off the screen; `Err(Unavailable)`: the connection failed.
+    pub fn capture(&self, area: Bounds) -> Result<(Bounds, u16, u16, Vec<u8>), deskhand_core::ErrorCode> {
+        use deskhand_core::ErrorCode;
+        let layout = self.layout().ok_or(ErrorCode::Unsupported)?;
+        if !layout.is_bgrx() { return Err(ErrorCode::Unsupported); }
+        let screen = self.conn.setup().roots.get(self.screen).ok_or(ErrorCode::Unavailable)?;
+        let (x, y, w, h) = clip_to_screen(area, screen.width_in_pixels, screen.height_in_pixels).ok_or(ErrorCode::NotFound)?;
+        let reply = self.conn.get_image(ImageFormat::Z_PIXMAP, self.root, x, y, w, h, !0).map_err(|_| ErrorCode::Unavailable)?.reply().map_err(|_| ErrorCode::Unavailable)?;
+        let bgra = bgrx_to_bgra(reply.data, w, h).ok_or(ErrorCode::Unavailable)?;
+        Ok((Bounds::new(i32::from(x), i32::from(y), i32::from(w), i32::from(h)), w, h, bgra))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_four_byte_little_endian_true_colour_layout_is_read() {
+        let bgrx = PixelLayout { depth: 24, bits_per_pixel: 32, lsb_first: true, masks: (0xff0000, 0xff00, 0xff) };
+        assert!(bgrx.is_bgrx());
+        assert!(PixelLayout { depth: 32, ..bgrx }.is_bgrx());
+        assert!(!PixelLayout { depth: 16, bits_per_pixel: 16, masks: (0xf800, 0x7e0, 0x1f), ..bgrx }.is_bgrx(), "a 16-bit display");
+        assert!(!PixelLayout { lsb_first: false, ..bgrx }.is_bgrx(), "a big-endian server");
+        assert!(!PixelLayout { masks: (0xff, 0xff00, 0xff0000), ..bgrx }.is_bgrx(), "red and blue the other way round");
+        assert!(!PixelLayout { bits_per_pixel: 24, ..bgrx }.is_bgrx(), "three bytes a pixel");
+    }
+
+    #[test]
+    fn an_area_is_cut_to_the_screen_and_one_off_it_is_none() {
+        assert_eq!(clip_to_screen(Bounds::new(10, 20, 300, 200), 1280, 800), Some((10, 20, 300, 200)));
+        assert_eq!(clip_to_screen(Bounds::new(-50, -10, 300, 200), 1280, 800), Some((0, 0, 250, 190)), "partly above and left of the screen");
+        assert_eq!(clip_to_screen(Bounds::new(1200, 700, 300, 200), 1280, 800), Some((1200, 700, 80, 100)), "partly below and right of it");
+        assert_eq!(clip_to_screen(Bounds::new(2000, 10, 300, 200), 1280, 800), None, "wholly off it");
+        assert_eq!(clip_to_screen(Bounds::new(10, 10, 0, 200), 1280, 800), None, "no width");
+        assert_eq!(clip_to_screen(Bounds::new(10, 10, -5, 200), 1280, 800), None, "a negative width");
+    }
+
+    #[test]
+    fn every_pixel_comes_out_opaque_and_a_short_answer_is_refused() {
+        assert_eq!(bgrx_to_bgra(vec![1, 2, 3, 0, 4, 5, 6, 7], 2, 1), Some(vec![1, 2, 3, 255, 4, 5, 6, 255]));
+        assert_eq!(bgrx_to_bgra(vec![1, 2, 3, 0], 2, 1), None);
     }
 }

@@ -164,9 +164,14 @@ pub trait A11y: Send + Sync {
     fn concurrent(&self) -> bool { false }
     /// Why an empty or near-empty tree happened (AT-SPI disabled, Electron/Chromium). Default: none.
     fn empty_tree_cause(&self, _app: &str) -> Option<deskhand_core::EmptyTreeCause> { None }
-    /// The reader of text from a window's pixels (R2.6), if this transport has one: the real bus gives tesseract with the
-    /// window capture it has (none yet), a mock gives canned answers. Default: none, and `ocr` is `unsupported`.
-    fn ocr_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> { None }
+    /// What is on the screen in `area` (root coordinates; X11 only), as BGRA rows from the top, with the part of `area` that
+    /// was on the screen (see `x11::X11::capture`). It reads the screen and sends nothing to any window. Default:
+    /// `Unsupported` (Wayland: a client cannot read other clients' pixels without the person's consent through a portal).
+    fn x_capture(&self, _area: Bounds) -> Result<Picture, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// The recogniser that reads text from a window's pixels (R2.6), if this transport has one: the real bus gives tesseract,
+    /// a mock canned answers. The picture it reads is the one `x_capture` takes (see `shot`). Default: none, and `ocr` is
+    /// `unsupported`.
+    fn ocr_recognizer(&self) -> Option<Arc<dyn deskhand_core::ocr::shot::Recognizer>> { None }
     /// Wait; a mock does not.
     fn sleep(&self, d: Duration) { std::thread::sleep(d) }
 }
@@ -185,6 +190,17 @@ pub struct XWindow {
     pub active: bool,
     /// No other window of the same process is above it in `_NET_CLIENT_LIST_STACKING`.
     pub on_top: bool,
+}
+
+/// Pixels read from the screen by `A11y::x_capture`: BGRA, four bytes a pixel, rows from the top, no padding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picture {
+    /// The part of the asked area that was on the screen, in root coordinates (pixels, which are also the points
+    /// accessibility positions use on X11).
+    pub bounds: Bounds,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
 }
 
 /// What the `Value` interface reports for a slider or spin button.
@@ -234,7 +250,7 @@ impl<B: A11y + 'static> AtspiPlatform<B> {
 
 impl<B: A11y> AtspiPlatform<B> {
     /// A second handle on the same platform: everything it holds is shared, so a call made through it is a call of this one.
-    fn handle(&self) -> Self {
+    pub(crate) fn handle(&self) -> Self {
         Self { a11y: Arc::clone(&self.a11y), cache_counters: Arc::clone(&self.cache_counters), front: Arc::clone(&self.front), focus: Arc::clone(&self.focus), calls: Arc::clone(&self.calls) }
     }
 
@@ -944,7 +960,7 @@ fn uses_front(action: &Action) -> bool {
 impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
     fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.read(app, false) }
 
-    fn pixel_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> { self.a11y.ocr_provider() }
+    fn pixel_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> { self.ocr_provider() }
 
     /// The compact view also leaves out what is scrolled out of view (counted in `collapsed`); with
     /// `menus` everything that is showing is read.
@@ -1032,6 +1048,7 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
     fn capability(&self, req: &deskhand_core::Capability) -> Result<deskhand_core::CapResult, ErrorCode> {
         match req {
             deskhand_core::Capability::Windows { app } => self.list_windows(app).map(|windows| deskhand_core::CapResult::Windows { windows }),
+            deskhand_core::Capability::Screenshot { app, max_side } => self.screenshot(app, *max_side).map(deskhand_core::CapResult::Image),
             _ => Err(ErrorCode::Unsupported),
         }
     }
@@ -1221,6 +1238,9 @@ pub mod mock {
         pub x_window: Option<u32>,
     }
 
+    /// A text the canned recogniser finds: `(text, confidence, x, y, w, h)`.
+    pub type ScreenText = (String, f32, i32, i32, i32, i32);
+
     pub struct Mock {
         pub items: Mutex<Vec<Item>>,
         pub apps: Vec<usize>,
@@ -1275,9 +1295,13 @@ pub mod mock {
         pub on_idle: Mutex<Option<Box<dyn FnMut(&Mock) + Send>>>,
         /// The X server and window manager, for the focus watch (R5.2).
         pub x: XDesk,
-        /// `ocr_provider` says the `tesseract` program is installed. It is composed as the real bus composes it, with no
-        /// window capture (Linux has none yet), so `ocr` is `unsupported`, or `unavailable` with the install hint when this is false.
+        /// `ocr_recognizer` says the `tesseract` program is installed; when false it is `unavailable` with the install hint.
         pub tesseract_installed: bool,
+        /// What the canned recogniser finds in a window picture: `(text, confidence, x, y, w, h)`, the box in the picture's
+        /// pixels (which `x_capture` makes one to a point, so they are also points from the window's corner).
+        pub screen: Arc<Mutex<Vec<ScreenText>>>,
+        /// Every area `x_capture` was asked for.
+        pub captured: Mutex<Vec<Bounds>>,
     }
 
     /// The X11 side of the mock: which window is active, what the accessibility tree calls each window's app, the idle
@@ -1401,6 +1425,8 @@ pub mod mock {
                 on_idle: Mutex::new(None),
                 x: XDesk::default(),
                 tesseract_installed: true,
+                screen: Default::default(),
+                captured: Default::default(),
             }
         }
         /// Deliver a raw event to every live watcher.
@@ -1670,14 +1696,24 @@ pub mod mock {
         }
         fn entry_info(&self, id: &str) -> Option<EntryInfo> { self.infos.iter().find(|(i, _)| i == id).map(|(_, e)| e.clone()) }
         fn sleep(&self, d: Duration) { *self.slept.lock().unwrap() += d; }
-        fn ocr_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> {
-            use deskhand_core::ocr::shot::{Failure, Recognizer, Shot, ShotOcr};
-            struct Stub(bool);
+        /// A picture of the area, white, one pixel to a point, on an X11 session (as the real one, `Unsupported` elsewhere).
+        fn x_capture(&self, area: Bounds) -> Result<crate::model::Picture, ErrorCode> {
+            if self.session != Session::X11 { return Err(ErrorCode::Unsupported); }
+            self.captured.lock().unwrap().push(area);
+            let (w, h) = (area.w.max(0) as u32, area.h.max(0) as u32);
+            Ok(crate::model::Picture { bounds: area, width: w, height: h, bgra: vec![255; (w * h * 4) as usize] })
+        }
+        fn ocr_recognizer(&self) -> Option<Arc<dyn deskhand_core::ocr::shot::Recognizer>> {
+            use deskhand_core::ocr::shot::{Failure, Recognizer, Shot};
+            use deskhand_core::ocr::Observation;
+            struct Stub(bool, Arc<Mutex<Vec<ScreenText>>>);
             impl Recognizer for Stub {
                 fn check(&self) -> Result<(), Failure> { if self.0 { Ok(()) } else { Err(Failure::new(ErrorCode::Unavailable, crate::ocr::INSTALL_HINT)) } }
-                fn recognize(&self, _: &Shot) -> Result<Vec<deskhand_core::ocr::Observation>, Failure> { Ok(vec![]) }
+                fn recognize(&self, shot: &Shot) -> Result<Vec<Observation>, Failure> {
+                    Ok(self.1.lock().unwrap().iter().filter_map(|(t, c, x, y, w, h)| Observation::from_pixels(t.clone(), *c, [f64::from(*x), f64::from(*y), f64::from(*w), f64::from(*h)], (shot.width, shot.height))).collect())
+                }
             }
-            Some(Box::new(ShotOcr::new(Arc::new(crate::ocr::NoWindowCapture), Arc::new(Stub(self.tesseract_installed)))))
+            Some(Arc::new(Stub(self.tesseract_installed, Arc::clone(&self.screen))))
         }
         fn watch(&self, app: &El, sink: RawSink) -> Result<Box<dyn FnOnce() + Send>, ErrorCode> {
             if self.refuse_watch || self.item(app).is_none() {

@@ -212,6 +212,14 @@ impl XState {
         self.with_x(|x| x.window_op(window, op)).ok_or(ErrorCode::Unavailable)
     }
 
+    /// The pixels of `area` on the screen (see `X11::capture`). A failed connection is dropped like any other.
+    // NOT verified outside CI: exercised only by the `docker-sandbox` job's smoke test (docker/smoke.sh), on Xvfb.
+    pub fn capture(&self, area: Bounds) -> Result<crate::model::Picture, ErrorCode> {
+        let r = self.with_x(|x| match x.capture(area) { Err(ErrorCode::Unavailable) => Err(()), r => Ok(r) });
+        let (bounds, w, h, bgra) = r.unwrap_or(Err(ErrorCode::Unavailable))?;
+        Ok(crate::model::Picture { bounds, width: u32::from(w), height: u32::from(h), bgra })
+    }
+
     fn note_own_input(&self) { *self.own_input.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now()); }
 }
 
@@ -697,9 +705,13 @@ impl A11y for LazyBus {
     fn process_name(&self, app: &El) -> Option<String> { self.bus().ok()?.process_name(app) }
     fn entry_info(&self, id: &str) -> Option<EntryInfo> { read_entry(id) }
     fn unavailable_detail(&self, _app: &str) -> Option<String> { take_unavailable_detail() }
-    fn ocr_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> {
-        // tesseract if it is installed, with the window capture Linux has (none yet): see `ocr`
-        Some(Box::new(deskhand_core::ocr::shot::ShotOcr::new(Arc::new(crate::ocr::NoWindowCapture), Arc::new(crate::ocr::Tesseract::on_path()))))
+    fn x_capture(&self, area: Bounds) -> Result<crate::model::Picture, ErrorCode> {
+        if self.session() != Session::X11 { return Err(ErrorCode::Unsupported); }
+        self.x.capture(area)
+    }
+    fn ocr_recognizer(&self) -> Option<Arc<dyn deskhand_core::ocr::shot::Recognizer>> {
+        // tesseract if it is installed (it says what to install if not), over the window picture `x_capture` takes: see `ocr`
+        Some(Arc::new(crate::ocr::Tesseract::on_path()))
     }
     fn empty_tree_cause(&self, app: &str) -> Option<deskhand_core::EmptyTreeCause> {
         let enabled = Connection::session().ok().and_then(|s| A11yStatusProxyBlocking::new(&s).ok()).and_then(|p| p.is_enabled().ok());
