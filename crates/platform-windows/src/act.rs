@@ -30,6 +30,14 @@ impl<B: Uia + 'static> UiaPlatform<B> {
         yield_to_human_with(|| self.uia.idle_secs(), || waited.get(), |d| { self.uia.sleep(d); waited.set(waited.get() + d); })
     }
 
+    /// Write a whole new value into a control and say how it was delivered. A classic Win32 edit control gets a window
+    /// message, which reaches it in the background; the pattern is for everything else, and for a control that did not take the
+    /// message. (UI Automation's proxy for a classic control brings its window forward on a pattern write: `Uia::set_text_quiet`.)
+    pub(crate) fn write_value(&self, el: &El, text: &str) -> Result<&'static str, ErrorCode> {
+        if self.uia.set_text_quiet(el, text).is_ok() { return Ok("message"); }
+        self.uia.set_value(el, text).map(|()| "ax")
+    }
+
     /// The control of `app` that has the keyboard focus, unless it is a password.
     fn typing_target(&self, app: &str) -> Result<El, ErrorCode> {
         let el = self.uia.focused(app).ok_or(ErrorCode::NotFound)?;
@@ -199,11 +207,11 @@ impl<B: Uia + 'static> UiaPlatform<B> {
                 // an empty control has its caret at 0 whatever it says
                 let caret = self.uia.selection(&el).or_else(|| old.is_empty().then_some((0, 0)));
                 if let Some(want) = caret.and_then(|(at, len)| splice_utf16(&old, at, len, text)) {
-                    if self.uia.set_value(&el, &want).is_ok() {
+                    if let Ok(delivery) = self.write_value(&el, &want) {
                         match self.uia.value(&el) {
                             Some(v) if v == want => {
                                 return Ok(Outcome::new(format!("typed {n} characters at the caret; verified"), true)
-                                    .with_diff(snippet(&old, 200), snippet(&v, 200)).with_delivery("ax"));
+                                    .with_diff(snippet(&old, 200), snippet(&v, 200)).with_delivery(delivery));
                             }
                             Some(v) if v != old => return Err(ErrorCode::VerifyFailed), // it changed, but not as asked
                             _ => {} // ignored: fall through to key events
@@ -539,6 +547,135 @@ mod tests {
         let o = typed(&p, "x").unwrap();
         assert_eq!(o.delivery.as_deref(), Some("event"), "the ignored write fell back to key events");
         assert_eq!(value(&p, NAME).as_deref(), Some("x"));
+    }
+
+    // ---- R5.2: a background action must not take the front ----
+    //
+    // UI Automation's proxy for a classic Win32 control (a plain edit, a WinForms text box or button) brings the control's window
+    // forward when a pattern writes or invokes it (seen live: a raw UI Automation client does the same, with no deskhand code
+    // in the call). The mock models that with `proxy_activates`; a quiet path (a window message) is what keeps the front.
+
+    const NATIVE_EDIT: usize = 1;
+    const NATIVE_BUTTON: usize = 2;
+    const PLAIN_EDIT: usize = 3;
+    const NATIVE_PASSWORD: usize = 4;
+
+    /// The app is behind `Other`, and the proxy would bring it forward if a pattern were called on a classic control.
+    fn background_mock() -> Mock {
+        let items = vec![
+            Item { children: vec![1, 2, 3, 4], ..item("Doc", WINDOW) },
+            Item { native: true, selection: Some((0, 0)), ..edit("Name", "ab") },
+            Item { native: true, can_invoke: true, focusable: true, ..item("Save", BUTTON) },
+            edit("Plain", "xy"),
+            Item { native: true, password: true, ..edit("Password", "not-a-secret") },
+            item("OtherWin", WINDOW),
+        ];
+        let mut m = Mock::new(items, vec![(APP.into(), vec![0]), ("Other".into(), vec![5])]);
+        *m.foreground.lock().unwrap() = Some("Other".into());
+        m.proxy_activates = Some(APP.into());
+        m
+    }
+    fn front(p: &UiaPlatform<Mock>) -> Option<String> { p.uia.foreground.lock().unwrap().clone() }
+    fn quiet(p: &UiaPlatform<Mock>) -> Vec<&'static str> { p.uia.quiet_calls.lock().unwrap().clone() }
+    fn append(p: &UiaPlatform<Mock>, i: usize, t: &str) -> Result<Outcome, ErrorCode> { p.act(APP, &Action::AppendText(deskhand_core::ElementId(id(i)), t.into())) }
+    fn set(p: &UiaPlatform<Mock>, i: usize, t: &str) -> Result<Outcome, ErrorCode> { p.act(APP, &Action::SetValue(deskhand_core::ElementId(id(i)), t.into())) }
+    fn click(p: &UiaPlatform<Mock>, i: usize) -> Result<Outcome, ErrorCode> { p.act(APP, &Action::Click(deskhand_core::ElementId(id(i)))) }
+
+    #[test]
+    fn an_append_to_a_classic_edit_in_the_background_goes_by_message_and_leaves_the_front() {
+        let p = UiaPlatform::new(background_mock());
+        let o = append(&p, NATIVE_EDIT, "cd").unwrap();
+        assert!(o.verified, "{o:?}");
+        assert_eq!(value(&p, NATIVE_EDIT).as_deref(), Some("abcd"));
+        assert_eq!(o.delivery.as_deref(), Some("message"));
+        assert_eq!(front(&p).as_deref(), Some("Other"), "the proxy was never asked, so the app did not come forward");
+        assert_eq!(quiet(&p), vec!["set_text"]);
+    }
+
+    #[test]
+    fn a_set_value_on_a_classic_edit_in_the_background_goes_by_message_and_leaves_the_front() {
+        let p = UiaPlatform::new(background_mock());
+        let o = set(&p, NATIVE_EDIT, "new").unwrap();
+        assert!(o.verified, "{o:?}");
+        assert_eq!(value(&p, NATIVE_EDIT).as_deref(), Some("new"));
+        assert_eq!(front(&p).as_deref(), Some("Other"));
+    }
+
+    #[test]
+    fn typing_at_the_caret_into_a_classic_edit_in_the_background_goes_by_message_and_leaves_the_front() {
+        let p = UiaPlatform::new(background_mock());
+        focus(&p, NATIVE_EDIT);
+        let o = typed(&p, "Z").unwrap();
+        assert!(o.verified, "{o:?}");
+        assert_eq!(value(&p, NATIVE_EDIT).as_deref(), Some("Zab"), "the caret is at the start");
+        assert_eq!(o.delivery.as_deref(), Some("message"));
+        assert_eq!(front(&p).as_deref(), Some("Other"));
+        assert_eq!(sent(&p), 0, "no key went anywhere");
+    }
+
+    #[test]
+    fn a_press_on_a_classic_button_in_the_background_goes_by_message_and_leaves_the_front() {
+        let p = UiaPlatform::new(background_mock());
+        let o = click(&p, NATIVE_BUTTON).unwrap();
+        assert_eq!(o.delivery.as_deref(), Some("message"));
+        assert_eq!(front(&p).as_deref(), Some("Other"));
+        assert_eq!(quiet(&p), vec!["click"]);
+        assert!(p.uia.invokes.lock().unwrap().is_empty(), "Invoke was not called");
+    }
+
+    #[test]
+    fn a_control_without_a_quiet_path_is_still_written_through_its_pattern() {
+        let p = UiaPlatform::new(background_mock());
+        let o = append(&p, PLAIN_EDIT, "z").unwrap();
+        assert_eq!(value(&p, PLAIN_EDIT).as_deref(), Some("xyz"));
+        assert_eq!(o.delivery.as_deref(), Some("ax"));
+        assert!(quiet(&p).is_empty());
+    }
+
+    #[test]
+    fn a_window_that_did_not_take_the_message_is_written_through_the_pattern_and_the_result_is_still_true() {
+        let mut m = background_mock();
+        m.refuse_quiet = true;
+        let p = UiaPlatform::new(m);
+        let o = append(&p, NATIVE_EDIT, "cd").unwrap();
+        assert!(o.verified && o.delivery.as_deref() == Some("ax"), "{o:?}");
+        assert_eq!(value(&p, NATIVE_EDIT).as_deref(), Some("abcd"));
+        let o = click(&p, NATIVE_BUTTON).unwrap();
+        assert_eq!(o.delivery.as_deref(), Some("ax"));
+        assert_eq!(p.uia.invokes.lock().unwrap().values().sum::<u32>(), 1, "Invoke ran once");
+    }
+
+    #[test]
+    fn a_message_write_is_read_back_like_any_other() {
+        let mut m = background_mock();
+        m.corrupt_sets = true;
+        let p = UiaPlatform::new(m);
+        assert_eq!(append(&p, NATIVE_EDIT, "cd").unwrap_err(), ErrorCode::VerifyFailed);
+        let mut m = background_mock();
+        m.swallow_sets = true;
+        let p = UiaPlatform::new(m);
+        assert_eq!(set(&p, NATIVE_EDIT, "new").unwrap_err(), ErrorCode::VerifyFailed, "a message the control ignored is not claimed");
+    }
+
+    #[test]
+    fn a_password_is_not_written_by_message_either() {
+        let p = UiaPlatform::new(background_mock());
+        assert_eq!(append(&p, NATIVE_PASSWORD, "x").unwrap_err(), ErrorCode::Unsupported);
+        assert_eq!(set(&p, NATIVE_PASSWORD, "x").unwrap_err(), ErrorCode::Unsupported);
+        assert!(quiet(&p).is_empty());
+        assert_eq!(value(&p, NATIVE_PASSWORD).as_deref(), Some("not-a-secret"));
+    }
+
+    #[test]
+    fn a_focus_in_a_background_app_needs_the_front_because_set_focus_brings_it_forward() {
+        let p = UiaPlatform::new(background_mock());
+        let focus_it = Action::Perform(deskhand_core::ElementId(id(NATIVE_EDIT)), Verb::Focus);
+        assert_eq!(p.foreground(APP, &focus_it), Foreground::NotInFront);
+        *p.uia.foreground.lock().unwrap() = Some(APP.into());
+        assert_eq!(p.foreground(APP, &focus_it), Foreground::InFront);
+        // the rest of the verbs are pattern calls that move nothing
+        let inc = Action::Perform(deskhand_core::ElementId(id(NATIVE_EDIT)), Verb::Increment);
+        assert_eq!(p.foreground(APP, &inc), Foreground::NotNeeded);
     }
 
     // ---- type_text: key events ----

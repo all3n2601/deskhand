@@ -13,8 +13,10 @@
 //! - `bus`: the real `IUIAutomation` and `SendInput` transport. Only built on Windows.
 //!
 //! An app's name is the process image name without `.exe` (`notepad`, not `notepad.exe`),
-//! compared as a plain string. `doctor` lists those names. Click uses Invoke, then Toggle,
-//! then SelectionItem — never a synthesized mouse move. Append reads the value, sets
+//! compared as a plain string. `doctor` lists those names. Click presses a classic Win32 button with `BM_CLICK`
+//! (a pattern call on one brings its window forward); otherwise it uses Invoke, then Toggle,
+//! then SelectionItem — never a synthesized mouse move. A write to a classic Win32 edit control is a
+//! `WM_SETTEXT` for the same reason (see `Uia::set_text_quiet`). Append reads the value, sets
 //! `before + text` (SetValue replaces the whole value), and reads it back.
 mod act;
 pub mod bus;

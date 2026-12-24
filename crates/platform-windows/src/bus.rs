@@ -15,7 +15,7 @@ mod live {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use windows::core::{implement, Interface, BSTR, Ref};
-    use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, SAFEARRAY,
     };
@@ -49,11 +49,24 @@ mod live {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-        GetWindow, MsgWaitForMultipleObjects, PeekMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, GUITHREADINFO, GW_HWNDPREV, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, TranslateMessage, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_FOCUS, EVENT_OBJECT_NAMECHANGE,
+        GetClassNameW, GetWindow, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_SETTEXT, BM_CLICK, SetForegroundWindow, SetWindowPos, ShowWindow, GUITHREADINFO, GW_HWNDPREV, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, TranslateMessage, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_FOCUS, EVENT_OBJECT_NAMECHANGE,
         EVENT_OBJECT_VALUECHANGE, GWL_STYLE, MSG, PM_REMOVE, QS_ALLINPUT, WINEVENT_OUTOFCONTEXT,
     };
 
     const ES_MULTILINE: isize = 0x4;
+    const ES_PASSWORD: u32 = 0x20;
+    const ES_READONLY: u32 = 0x800;
+    const WS_DISABLED: u32 = 0x0800_0000;
+
+    /// The window of a UI Automation element that is one of the classic Win32 controls `accept` names by class, or `Unsupported`.
+    fn classic_window(el: &IUIAutomationElement, accept: fn(&str) -> bool) -> Result<HWND, ErrorCode> {
+        let hwnd = unsafe { el.CurrentNativeWindowHandle() }.map_err(|_| ErrorCode::Unsupported)?;
+        if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() { return Err(ErrorCode::Unsupported); }
+        let mut class = [0u16; 128];
+        let n = unsafe { GetClassNameW(hwnd, &mut class) };
+        if n <= 0 || !accept(&String::from_utf16_lossy(&class[..n as usize])) { return Err(ErrorCode::Unsupported); }
+        Ok(hwnd)
+    }
 
     fn ensure_com() {
         std::thread_local! {
@@ -830,6 +843,29 @@ mod live {
             unsafe { pattern.SetValue(&value) }.map_err(unavailable)
         }
 
+        // NOT verified in CI (it needs another app in front of a classic control): checked on a real desktop, see
+        // docs/manual-tests.md "Manual checks: background focus".
+        fn set_text_quiet(&self, el: &El, text: &str) -> Result<(), ErrorCode> {
+            let el = self.element(el).ok_or(ErrorCode::NotFound)?;
+            let hwnd = classic_window(&el, crate::input::quiet_edit_class)?;
+            if text.contains('\0') || unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32 & (ES_READONLY | ES_PASSWORD | WS_DISABLED) != 0 {
+                return Err(ErrorCode::Unsupported); // a message would write where the pattern refuses (or into a password)
+            }
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut result = 0usize;
+            // sent with a limit: a hung app gives up after two seconds and the caller falls back
+            let sent = unsafe { SendMessageTimeoutW(hwnd, WM_SETTEXT, WPARAM(0), LPARAM(wide.as_ptr() as isize), SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, Some(&mut result)) };
+            if sent.0 != 0 && result == 1 { Ok(()) } else { Err(ErrorCode::Unavailable) }
+        }
+
+        fn click_quiet(&self, el: &El) -> Result<(), ErrorCode> {
+            let el = self.element(el).ok_or(ErrorCode::NotFound)?;
+            let hwnd = classic_window(&el, crate::input::quiet_button_class)?;
+            if unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32 & WS_DISABLED != 0 { return Err(ErrorCode::Unsupported); }
+            // posted, not sent: a click handler that opens a dialog must not hold this call
+            unsafe { PostMessageW(Some(hwnd), BM_CLICK, WPARAM(0), LPARAM(0)) }.map_err(|_| ErrorCode::Unavailable)
+        }
+
         fn can_invoke(&self, el: &El) -> bool {
             let Some(el) = self.element(el) else { return false };
             unsafe {
@@ -1473,6 +1509,8 @@ mod live {
         fn value(&self, el: &El) -> Option<String> { self.bus().ok()?.value(el) }
         fn can_value(&self, el: &El) -> bool { self.bus().ok().is_some_and(|b| b.can_value(el)) }
         fn set_value(&self, el: &El, text: &str) -> Result<(), ErrorCode> { self.bus()?.set_value(el, text) }
+        fn set_text_quiet(&self, el: &El, text: &str) -> Result<(), ErrorCode> { self.bus()?.set_text_quiet(el, text) }
+        fn click_quiet(&self, el: &El) -> Result<(), ErrorCode> { self.bus()?.click_quiet(el) }
         fn can_invoke(&self, el: &El) -> bool { self.bus().ok().is_some_and(|b| b.can_invoke(el)) }
         fn invoke(&self, el: &El) -> Result<(), ErrorCode> { self.bus()?.invoke(el) }
         fn foreground(&self) -> Option<String> { self.bus().ok()?.foreground() }

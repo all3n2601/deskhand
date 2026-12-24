@@ -220,6 +220,21 @@ pub fn splice_utf16(old: &str, at: usize, len: usize, ins: &str) -> Option<Strin
     Some(format!("{head}{ins}{tail}"))
 }
 
+/// Whether a window class is a classic Win32 edit control that takes `WM_SETTEXT`: the system `Edit`, a rich edit (`RichEdit20W`,
+/// `RICHEDIT50W`, ...) and WinForms' own names for them (`WindowsForms10.EDIT.app.0.<hash>`, `WindowsForms10.RichEdit20W.app...`).
+/// Anything else (a WPF or XAML control, a browser field, a custom class) is written through its UI Automation pattern.
+pub fn quiet_edit_class(class: &str) -> bool {
+    let c = class.to_ascii_lowercase();
+    if c == "edit" || c.starts_with("richedit") { return true; }
+    c.strip_prefix("windowsforms10.").is_some_and(|rest| rest.starts_with("edit.") || rest.starts_with("richedit"))
+}
+
+/// Whether a window class is a classic Win32 button that takes `BM_CLICK`: `Button` and WinForms' `WindowsForms10.BUTTON.app...`.
+pub fn quiet_button_class(class: &str) -> bool {
+    let c = class.to_ascii_lowercase();
+    c == "button" || c.strip_prefix("windowsforms10.").is_some_and(|rest| rest.starts_with("button."))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,5 +421,24 @@ mod tests {
         assert_eq!(splice_utf16("a\u{1F600}b", 2, 0, "-"), None, "inside the emoji");
         assert_eq!(splice_utf16("abc", 2, 5, "x"), None, "past the end");
         assert_eq!(splice_utf16("", 0, 0, "hi").as_deref(), Some("hi"));
+    }
+    #[test]
+    fn the_classes_that_take_a_text_message_are_the_classic_edits_and_nothing_else() {
+        for c in ["Edit", "EDIT", "RichEdit20W", "RICHEDIT50W", "WindowsForms10.EDIT.app.0.34f5582_r6_ad1", "WindowsForms10.RichEdit20W.app.0.34f5582_r6_ad1"] {
+            assert!(quiet_edit_class(c), "{c}");
+        }
+        for c in ["", "Button", "ComboBox", "Static", "Chrome_RenderWidgetHostHWND", "Windows.UI.Core.CoreWindow", "WindowsForms10.BUTTON.app.0.1", "WindowsForms10.Window.8.app.0.1", "Editor", "WindowsForms10.EDITOR.app.0.1", "SysTreeView32"] {
+            assert!(!quiet_edit_class(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn the_classes_that_take_a_click_message_are_the_classic_buttons_and_nothing_else() {
+        for c in ["Button", "BUTTON", "WindowsForms10.BUTTON.app.0.34f5582_r6_ad1"] {
+            assert!(quiet_button_class(c), "{c}");
+        }
+        for c in ["", "Edit", "ButtonBar", "WindowsForms10.EDIT.app.0.1", "WindowsForms10.Window.8.app.0.1", "Windows.UI.Core.CoreWindow", "Chrome_WidgetWin_1"] {
+            assert!(!quiet_button_class(c), "{c}");
+        }
     }
 }

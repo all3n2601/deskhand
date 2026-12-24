@@ -660,3 +660,16 @@ WPF and WinUI (no .NET SDK, A3, A4, E); the web-document dialog case in B; typin
 10. Stop only the scratch fixture process you started.
 
 Run on 24 December 2026, Windows 11 build 26300, release build of this branch: steps 3 to 9 gave the results above. Not run: the old binary against the same fixture (the unit tests reproduce the old behaviour instead: `cargo test -p deskhand-platform-windows window::tests` on the test-only commit fails three tests).
+
+## Manual checks: background focus (Windows)
+
+Run on 24 December 2026, Windows 11 build 26300, release build of branch `fix/windows-background-focus`, owner present. Scratch windows only: a copy of `ci/windows/fixture.cs` (`deskhand-fixture`), a second copy named `dh-spectator` that is put in front before every step, and a Calculator started for the test. Nobody's Notepad was touched. The person's keyboard and mouse were never used by the check (the idle time was read first; the front is staged with `ShowWindow`, never a key or the pointer).
+
+1. Put `dh-spectator` in front, then `deskhand append deskhand-fixture --role AXTextField "Ada"`. Expect `verified`, no `FOCUS STOLEN`, the fixture still behind. **Before** this change: `FOCUS STOLEN`, the fixture in front. **After**: verified, no steal.
+2. The same into the multi-line notes box (`--role AXTextArea`). Same result.
+3. `deskhand press deskhand-fixture <Save id>` with the spectator in front. After: no steal and the label changed from `idle` to `clicked` (a `BM_CLICK` was posted).
+4. `deskhand press ApplicationFrameHost <One button id>` (Calculator, a XAML app) with the spectator in front. **Still steals** (the app brings itself forward when invoked: a raw UI Automation client does the same); the result now says so: `[focus: ApplicationFrameHost came to the front while the action ran (it had been dh-spectator); this was an accessibility call: deskhand sent no focus request, key or pointer event, so the app (or the accessibility provider in it) brought its window forward itself]`.
+5. The cause was taken apart with a raw managed UI Automation client (no deskhand code) against the same staged fixture: `ValuePattern.SetValue` and `InvokePattern.Invoke` bring the fixture forward after about 20 ms; `SetFocus` does too; `WM_SETTEXT`, `EM_REPLACESEL` and `BM_CLICK` do not.
+6. `ci\windows-uia-test.ps1` once with `DH` set to the release binary: every check passed except the cache benchmark's 100-row guard (1.49x against 1.6x, the known flaky guard). `the append did not steal focus` passed, **but the fixture was already in front on that run** (the foreground lock let it activate itself), so that pass is not evidence by itself; steps 1 to 4 are.
+
+Not run: Notepad (WinUI; its window holds the person's tabs, so no probe), the `focus` verb live (it is only a rule now: `foreground_required` for a background app, unit-tested), a high integrity or hung target (the fallback to the pattern is unit-tested), any app other than WinForms and Calculator.
