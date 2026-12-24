@@ -348,7 +348,8 @@ impl<P: Platform> Hub<P> {
                     (None, None) => "this action is the app's, not one window's: it needs the app's lease".to_string(),
                 };
                 let by = foreign.as_ref().map(|f| f.0.clone()).or(app_owner.clone());
-                self.refuse(say(self, true), say(self, false), by.as_deref());
+                let titles = self.may_see_leases(sid, full); // a window's title only to a session that may read the app
+                self.refuse(say(self, titles), say(self, false), by.as_deref());
                 Err(ErrorCode::NoLease)
             }
             Target::Windows(ids) => {
@@ -366,7 +367,8 @@ impl<P: Platform> Hub<P> {
                         }
                     };
                     let by = foreign.clone().or(app_owner.clone().filter(|o| o != sid));
-                    self.refuse(say(self, true), say(self, false), by.as_deref());
+                    let titles = self.may_see_leases(sid, full);
+                    self.refuse(say(self, titles), say(self, false), by.as_deref());
                     return Err(ErrorCode::NoLease);
                 }
                 Ok(())
@@ -423,11 +425,13 @@ impl<P: Platform> Hub<P> {
         if !self.window_leases.any(app) { return None; }
         let fresh = self.windows_now(Some(sid), full).ok()?;
         self.reconcile_app(app, &fresh);
+        let titles = self.may_see_leases(sid, full);
+        let at = |id: &str, title: &str| if titles { window_text(id, title) } else { window_plain(id) };
         match target_of(action, &fresh) {
-            Target::App => self.foreign_window_holder(sid, app).map(|l| format!("{} is held by {}", window_text(&l.window.id, &l.window.title), self.holder_of(&l.owner))),
+            Target::App => self.foreign_window_holder(sid, app).map(|l| format!("{} is held by {}", at(&l.window.id, &l.window.title), self.holder_of(&l.owner))),
             Target::Windows(ids) => ids.iter().find_map(|id| {
                 let l = self.window_leases.of(app).iter().find(|l| l.owner != sid && l.window.id == *id)?;
-                Some(format!("{} is held by {}", window_text(id, &l.window.title), self.holder_of(&l.owner)))
+                Some(format!("{} is held by {}", at(id, &l.window.title), self.holder_of(&l.owner)))
             }),
         }
     }
@@ -439,8 +443,11 @@ impl<P: Platform> Hub<P> {
         let full = app; let app = lease_key(app);
         if !self.window_leases.any(app) { return Ok(()); }
         if let Ok(fresh) = self.windows_now(Some(sid), full) { self.reconcile_app(app, &fresh); }
+        // the whole-app lease needs no read capability, so a window's title is told only to a session that may read the app
+        let titles = self.may_see_leases(sid, full);
         if let Some(l) = self.foreign_window_holder(sid, app) {
-            let (d, owner) = (format!("{} is held by {}: the app cannot be leased while a window of it is", window_text(&l.window.id, &l.window.title), self.holder_of(&l.owner)), l.owner.clone());
+            let at = if titles { window_text(&l.window.id, &l.window.title) } else { window_plain(&l.window.id) };
+            let (d, owner) = (format!("{at} is held by {}: the app cannot be leased while a window of it is", self.holder_of(&l.owner)), l.owner.clone());
             self.refuse_held_by(d, &owner);
             return Err(ErrorCode::Locked);
         }

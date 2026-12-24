@@ -326,7 +326,7 @@ mod tests {
         assert_eq!(pick(vec![x("A", 0)], "x1", Some("B")), Err(ErrorCode::NotFound));
         assert_eq!(pick(vec![x("C", 1)], "x1", None), Ok(1), "no title to check (a bare write)");
         // through the X window list: three windows with no accessible frame (listed x0, x1, x2); the person closes x0 after the check
-        let mut items = vec![app("Gedit", 7, 1), frame("Other", GEDIT)];
+        let items = vec![app("Gedit", 7, 1), frame("Other", GEDIT)];
         let mut m = Mock::new(items, vec![0]);
         m.session = Session::X11;
         for (id, t) in [(0x30, "One"), (0x31, "Two"), (0x32, "Three")] { m.x.add_window(id, 7, t, Bounds::new(0, 0, 100, 100)); }

@@ -589,3 +589,17 @@ fn the_persons_hold_on_a_window_whose_title_comes_to_be_shared_is_widened_and_an
     assert!(h.leases_list(Some(APP)).is_empty());
     h.lease(&a, APP, None).unwrap();
 }
+
+/// The whole-app lease needs no read capability, so its refusal (and an action's) names a held window by id alone to a session that may
+/// not read the app. Mutation check: pass `true` for the titles in `window_conflict_for_app` and this fails.
+#[test]
+fn a_session_that_may_not_read_the_app_is_not_told_a_held_windows_title() {
+    let rules = CapRules { global: CapSet::default(), apps: vec![(APP.to_string(), CapSet::default().with(Cap::Read, Decision::Deny))] };
+    let (mut h, _) = world_denying(Policy::deny(vec![]).with_capabilities(rules));
+    let b = open(&mut h, "agent-b");
+    h.take_back(APP, Some("0"), None).unwrap();
+    assert_eq!(h.lease(&b, APP, None).unwrap_err(), ErrorCode::Locked);
+    let d = detail(&mut h);
+    assert!(d.contains("window [0]") && !d.contains("Notes"), "{d}");
+    assert!(d.contains(TAKEN_BACK), "still says who holds it: {d}");
+}
