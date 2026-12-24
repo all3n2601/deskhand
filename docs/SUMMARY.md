@@ -42,6 +42,7 @@
 - [Linux Wayland](wayland.md)
 - [Windows notes](WINDOWS.md)
 - [Windows UI Automation handoff](WINDOWS-handback.md)
+- [Windows and Linux live tests: handoff](handoff-windows-linux-tests.md)
 
 # Project & Releases
 
