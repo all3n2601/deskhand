@@ -295,7 +295,7 @@ impl X11 {
         Ok(self.conn.get_selection_owner(atom).map_err(|_| ())?.reply().map_err(|_| ())?.owner != 0)
     }
 
-    /// What of the screen `window` really shows, as masks for `blank_outside`: the rectangle of the window and of each of its
+    /// What of the screen `window` really shows, as masks for `keep_mask`: the rectangle of the window and of each of its
     /// ancestors up to `top` (a frame smaller than its client, as when it is shaded, cuts it), and the SHAPE bounding region
     /// of any of them that has one (rounded corners and the like, through which a window below would show).
     fn visible_masks(&self, window: u32, top: u32) -> Result<Vec<Vec<Bounds>>, ()> {
