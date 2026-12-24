@@ -48,6 +48,8 @@ impl<B: Uia> WindowSystem for Win<'_, B> {
             // Windows parks a minimized window far off screen: a position that says nothing is left out
             w.bounds = if facts.minimized { None } else { self.uia.bounds(el) };
             w.minimized = facts.minimized;
+            // the element key is the window's runtime id (its HWND): it stays with the window while the list reorders
+            w.handle = Some(el.clone());
             w.main = facts.top && !facts.minimized;
             w.focused = facts.foreground;
             w.on_screen = !facts.minimized && self.uia.is_offscreen(el) != Some(true);
