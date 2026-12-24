@@ -10,12 +10,12 @@ What is in the image (`docker/Dockerfile`):
 | Window manager | openbox, so a window can be the active one |
 | Buses | a session D-Bus and the AT-SPI accessibility bus, switched on as a desktop's screen-reader setting would |
 | App | the GTK3 fixture CI already drives (`ci/linux/fixture.py`: a name field, a password field, a notes view, a Save button): one copy, shared with the `linux-atspi` job |
-| Second app | the GTK4 fixture of the toolkit matrix (`ci/linux/toolkits/gtk4.py`: a 300-row list, a dialog), shared with the `linux-atspi-toolkits` job; the smoke test starts it, the default entrypoint does not |
+| Second app | the GTK4 fixture of the toolkit matrix (`ci/linux/toolkits/gtk4.py`: a 300-row list, a dialog), shared with the `linux-atspi-toolkits` job; the smoke test starts it, the default entrypoint does not. With bookworm's GTK 4.8 only its window is published over AT-SPI (see the smoke test) |
 | OCR | `tesseract-ocr` 5.3.0 with its English data, pinned to the bookworm package versions: the program the `ocr` tool runs on Linux |
 | deskhand | the `deskhand` binary built from the same checkout, with `Cargo.lock` as reviewed |
 | User | `agent` (uid 10001), no login shell, never root |
 
-The base images are pinned by digest. The image was about 770 MB before GTK4 and tesseract were added; the `docker-sandbox` job prints its size on every run. **Nothing is published:** no job in this repository pushes it to a registry, so you build it yourself.
+The base images are pinned by digest. The `docker-sandbox` job prints its size on every run (`docker image inspect`: 208 MB on the run that added GTK4 and tesseract). **Nothing is published:** no job in this repository pushes it to a registry, so you build it yourself.
 
 ## Build
 
@@ -122,7 +122,7 @@ Then `docker/mcp_smoke.py` speaks MCP to `deskhand mcp --socket` (the path a cli
 | another window never shows in a picture | `smoke-other`, which the policy does not allow, is moved over the fixture; in the fixture's picture that rectangle is black (and was not before), and a `screenshot` or `ocr` of `smoke-other` itself is `policy_blocked` |
 | `ocr` | the tesseract in the image reads `SANDBOX` from a test window that shows `DESKHAND SANDBOX` in 28-point type, as `AXPixelText` entries. What it reads from the fixture's own 13-pixel text is printed, not checked |
 | `press_key` | `activate_app` and `perform focus` on the Name field (which holds `Ada`), then `End`, `BackSpace` and `z`: `read_tree` reads `Adz` back. The keys go to the container's own Xvfb, through XTEST |
-| a second toolkit | the GTK4 fixture is read (its Save button, the list's first row), `press` on Open dialog shows the dialog with its OK button, `press` on OK closes it, and the window is pictured | With `DESKHAND_SMOKE_HARDENED=1` it also checks that the container is not root, that its root is mounted read-only and that no network interface but loopback is up. It prints `ALL SANDBOX CHECKS PASSED` and exits 0, or names what failed. The `docker-sandbox` job in `.github/workflows/ci.yml` builds the image and runs exactly this, with these flags. In `smoke` mode, and only there, three extra test windows are allowed: `smoke-risky` (so the risky gate can be seen), `smoke-ocr` and `deskhand-fixture-gtk4`.
+| a second toolkit | the GTK4 fixture is listed, its window is read and pictured. **Known gap:** Debian bookworm's GTK 4.8 publishes only the window over AT-SPI in the box (no children, even in a full read; seen in the `docker-sandbox` job), so its Save button, list and dialog are printed as `info` lines, not checked. The GTK 4.14 of the `linux-atspi-toolkits` job (Ubuntu) publishes the whole fixture. A newer GTK4 in the image (a later Debian base) should close this | With `DESKHAND_SMOKE_HARDENED=1` it also checks that the container is not root, that its root is mounted read-only and that no network interface but loopback is up. It prints `ALL SANDBOX CHECKS PASSED` and exits 0, or names what failed. The `docker-sandbox` job in `.github/workflows/ci.yml` builds the image and runs exactly this, with these flags. In `smoke` mode, and only there, three extra test windows are allowed: `smoke-risky` (so the risky gate can be seen), `smoke-ocr` and `deskhand-fixture-gtk4`.
 
 ## What this does and does not give you
 
