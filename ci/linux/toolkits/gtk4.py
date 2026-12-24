@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """GTK4 fixture for the toolkit matrix: the same widgets and names as gtk3.py, in GTK4 terms
 (Gtk.ListBox for the list, Gtk.ColumnView for the table, a plain Gtk.Window for the dialog)."""
+import os
 import sys
 
 import gi
@@ -11,8 +12,8 @@ from gi.repository import Gio, GLib, GObject, Gtk  # noqa: E402
 GLib.set_prgname("deskhand-fixture")
 GLib.set_application_name("deskhand-fixture")
 
-LIST_ROWS = 300
-TABLE_ROWS = 200
+LIST_ROWS = int(os.environ.get("LIST_ROWS", "300"))
+TABLE_ROWS = int(os.environ.get("TABLE_ROWS", "200"))
 
 
 class Row(GObject.Object):
@@ -91,7 +92,8 @@ def on_activate(app):
     opener = Gtk.Button(label="Open dialog")
     opener.connect("clicked", open_dialog)
 
-    for w in (name, pw, status, save, scroll, opener, list_sw, table_sw):
+    widgets = (name, pw, status, save, scroll, opener, list_sw) + ((table_sw,) if TABLE_ROWS > 0 else ())
+    for w in widgets:
         box.append(w)
     win.set_child(box)
     win.present()

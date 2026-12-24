@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Qt 6 fixture for the toolkit matrix: the same widgets and names as gtk3.py, with QListWidget for the
 list and QTableWidget for the table (PyQt6 from apt). Qt 5 was tried and does not register on the bus in CI."""
+import os
 import sys
 
 from PyQt6.QtWidgets import (QApplication, QDialog, QLabel, QLineEdit, QListWidget, QPushButton, QTableWidget,
@@ -8,8 +9,8 @@ from PyQt6.QtWidgets import (QApplication, QDialog, QLabel, QLineEdit, QListWidg
 
 PASSWORD = QLineEdit.EchoMode.Password
 
-LIST_ROWS = 300
-TABLE_ROWS = 200
+LIST_ROWS = int(os.environ.get("LIST_ROWS", "300"))
+TABLE_ROWS = int(os.environ.get("TABLE_ROWS", "200"))
 
 app = QApplication(sys.argv[:1])
 app.setApplicationName("deskhand-fixture")
@@ -70,7 +71,8 @@ def open_dialog():
 opener = QPushButton("Open dialog")
 opener.clicked.connect(open_dialog)
 
-for w in (name, pw, status, save, scroll, opener, items, table):
+widgets = (name, pw, status, save, scroll, opener, items) + ((table,) if TABLE_ROWS > 0 else ())
+for w in widgets:
     lay.addWidget(w)
 win.show()
 sys.exit(app.exec())

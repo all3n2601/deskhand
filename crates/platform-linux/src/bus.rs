@@ -27,6 +27,7 @@ trait A11yStatus {
 trait Accessible {
     fn get_children(&self) -> zbus::Result<Vec<(String, OwnedObjectPath)>>;
     fn get_role_name(&self) -> zbus::Result<String>;
+    fn get_role(&self) -> zbus::Result<u32>;
     fn get_state(&self) -> zbus::Result<Vec<u32>>;
     fn get_interfaces(&self) -> zbus::Result<Vec<String>>;
     #[zbus(property)]
@@ -138,6 +139,8 @@ const CACHE_PATH: &str = "/org/a11y/atspi/cache";
 pub struct Bus {
     conn: Connection,
     address: String,
+    /// `Cache.GetItems` only, made on first use: the same bus with `CACHE_CALL_TIMEOUT`.
+    cache_conn: std::sync::OnceLock<Connection>,
 }
 
 /// The X side of the focus watch (R5.2): one connection to the display, made on first use, and the time this process last sent
@@ -288,6 +291,10 @@ fn take_unavailable_detail() -> Option<String> {
 /// How long one call to an application may take. zbus waits forever by default, so a hung app would
 /// block the caller (and everything queued behind it) indefinitely.
 const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long the one `Cache.GetItems` call of a read may take: it stands for thousands of per-node calls. GTK4 takes 3 to
+/// 3.7 s on CI for a 5,000-row list, so under `CALL_TIMEOUT` it timed out in some runs, after which the read paid
+/// for the per-node walk as well (0.60x of uncached, runs 51440360212 and 51442273821).
+const CACHE_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Bus {
     /// Find the accessibility bus through the session bus, as AT-SPI clients do, and connect to it.
@@ -301,7 +308,18 @@ impl Bus {
             .method_timeout(CALL_TIMEOUT)
             .build()
             .map_err(|e| format!("cannot connect to the accessibility bus: {e}"))?;
-        Ok(Self { conn, address })
+        Ok(Self { conn, address, cache_conn: std::sync::OnceLock::new() })
+    }
+
+    /// The connection `Cache.GetItems` is asked on; the ordinary one if a second cannot be made.
+    fn cache_conn(&self) -> &Connection {
+        if let Some(c) = self.cache_conn.get() {
+            return c;
+        }
+        match Builder::address(self.address.as_str()).and_then(|b| b.method_timeout(CACHE_CALL_TIMEOUT).build()) {
+            Ok(c) => self.cache_conn.get_or_init(|| c),
+            Err(_) => &self.conn,
+        }
     }
 
     /// The session this process runs in, from its environment (which is the session's: the daemon is started in it).
@@ -325,7 +343,14 @@ macro_rules! iface {
     };
 }
 
+/// Environment switch that disables `Cache.GetItems` so benchmarks can compare cached vs uncached reads.
+pub fn cache_disabled() -> bool {
+    matches!(std::env::var("DESKHAND_NO_CACHE").as_deref(), Ok("1") | Ok("true") | Ok("TRUE"))
+}
+
 impl A11y for Bus {
+    fn use_cache(&self) -> bool { !cache_disabled() }
+
     fn applications(&self) -> Result<Vec<El>, ErrorCode> {
         let root = (REGISTRY.0.to_string(), REGISTRY.1.to_string());
         self.children(&root)
@@ -334,7 +359,10 @@ impl A11y for Bus {
     // NOT verified outside CI: `org.a11y.atspi.Cache.GetItems` is exercised only by the
     // `linux-atspi` CI job against a real accessibility bus.
     fn cache_items(&self, root: &El) -> Result<Vec<CachedItem>, ErrorCode> {
-        let proxy = CacheProxyBlocking::builder(&self.conn)
+        if cache_disabled() {
+            return Err(ErrorCode::Unsupported);
+        }
+        let proxy = CacheProxyBlocking::builder(self.cache_conn())
             .cache_properties(CacheProperties::No)
             .destination(root.0.clone())
             .map_err(unavailable)?
@@ -342,12 +370,22 @@ impl A11y for Bus {
             .map_err(unavailable)?
             .build()
             .map_err(unavailable)?;
-        let raw = proxy.get_items().map_err(unavailable)?;
+        let raw = proxy.get_items().map_err(|e| {
+            if std::env::var_os("DESKHAND_CACHE_TRACE").is_some() {
+                eprintln!("cache-trace[linux]: GetItems D-Bus call failed: {e}");
+            }
+            unavailable(e)
+        })?;
         // An app's cache can be huge or lie about other applications' objects. Refuse a cache past the limit (the
         // per-node path reads with its own budget) and keep only items on the app's own bus name, so a
         // cached role, state or interface list is never taken from somewhere else (the password guard relies on
         // the role of the element being the one the app reports for it).
-        if raw.len() > crate::model::MAX_CACHE_ITEMS { return Err(ErrorCode::Unavailable); }
+        if raw.len() > crate::model::MAX_CACHE_ITEMS {
+            if std::env::var_os("DESKHAND_CACHE_TRACE").is_some() {
+                eprintln!("cache-trace[linux]: GetItems returned {} items > MAX_CACHE_ITEMS={}", raw.len(), crate::model::MAX_CACHE_ITEMS);
+            }
+            return Err(ErrorCode::Unavailable);
+        }
         Ok(raw
             .into_iter()
             .map(|(obj, _app, parent, index_in_parent, child_count, ifaces, name, role, _desc, states)| {
@@ -370,7 +408,16 @@ impl A11y for Bus {
     }
 
     fn name(&self, el: &El) -> Option<String> { self.accessible(el)?.name().ok() }
-    fn role_name(&self, el: &El) -> Option<String> { self.accessible(el)?.get_role_name().ok() }
+    // The numeric role first, as libatspi reads it and as `Cache.GetItems` carries it, so a cached and a per-node read
+    // name an element alike. GTK4's `GetRoleName` answers GTK's own names ("text box" for an entry, seen in CI), which
+    // read as a group; an id the table does not know still asks for the name.
+    fn role_name(&self, el: &El) -> Option<String> {
+        let a = self.accessible(el)?;
+        match a.get_role().ok().map(role_name_from_id) {
+            Some(name) if !name.is_empty() => Some(name.to_string()),
+            _ => a.get_role_name().ok(),
+        }
+    }
     fn states(&self, el: &El) -> Vec<u32> { self.accessible(el).and_then(|a| a.get_state().ok()).unwrap_or_default() }
 
     fn interfaces(&self, el: &El) -> Vec<String> {
@@ -600,6 +647,7 @@ impl LazyBus {
 
 impl A11y for LazyBus {
     fn concurrent(&self) -> bool { true }
+    fn use_cache(&self) -> bool { !cache_disabled() }
     fn applications(&self) -> Result<Vec<El>, ErrorCode> { self.bus()?.applications() }
     fn cache_items(&self, root: &El) -> Result<Vec<CachedItem>, ErrorCode> { self.bus()?.cache_items(root) }
     fn name(&self, el: &El) -> Option<String> { self.bus().ok()?.name(el) }

@@ -5,6 +5,8 @@ One window with a name field, a password field, a status label, three buttons, a
 (Gtk.ListBox) and a 200-row table (Gtk.TreeView) that are both much taller than their scroll areas,
 and a modal dialog. Every toolkit's fixture exposes the same names, so one driver checks them all.
 """
+import os
+
 import gi
 
 gi.require_version("Gtk", "3.0")
@@ -13,8 +15,8 @@ from gi.repository import GLib, Gtk  # noqa: E402
 GLib.set_prgname("deskhand-fixture")
 GLib.set_application_name("deskhand-fixture")
 
-LIST_ROWS = 300
-TABLE_ROWS = 200
+LIST_ROWS = int(os.environ.get("LIST_ROWS", "300"))
+TABLE_ROWS = int(os.environ.get("TABLE_ROWS", "200"))
 
 win = Gtk.Window(title="fixture")
 win.set_default_size(560, 760)
@@ -77,7 +79,8 @@ opener.connect("clicked", open_dialog)
 for w in (name, pw, status, save, scroll, opener):
     box.pack_start(w, False, False, 0)
 box.pack_start(list_sw, False, False, 0)
-box.pack_start(table_sw, False, False, 0)
+if TABLE_ROWS > 0:
+    box.pack_start(table_sw, False, False, 0)
 win.add(box)
 win.connect("destroy", Gtk.main_quit)
 win.show_all()

@@ -9,7 +9,9 @@ app.commandLine.appendSwitch("disable-gpu");
 app.whenReady().then(() => {
   app.setAccessibilitySupportEnabled(true);
   const win = new BrowserWindow({ width: 560, height: 760, title: "fixture", webPreferences: { sandbox: true } });
-  win.loadFile("index.html");
+  const listRows = process.env.LIST_ROWS || "300";
+  const tableRows = process.env.TABLE_ROWS || "200";
+  win.loadFile("index.html", { query: { list: listRows, table: tableRows } });
   // the page title would replace the window title; the fixture is always called "fixture"
   win.on("page-title-updated", (e) => e.preventDefault());
 });

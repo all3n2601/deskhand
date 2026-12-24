@@ -23,13 +23,20 @@
 </div>
 <dialog id="dlg" aria-label="Confirm"><p>Really?</p><button id="ok">OK</button></dialog>
 <script>
+  const params = new URLSearchParams(location.search);
+  const listRows = parseInt(params.get("list") || "300", 10);
+  const tableRows = parseInt(params.get("table") || "200", 10);
   const items = document.getElementById("items");
-  for (let i = 0; i < 300; i++) { const li = document.createElement("li"); li.textContent = "Row " + i; items.appendChild(li); }
+  for (let i = 0; i < listRows; i++) { const li = document.createElement("li"); li.textContent = "Row " + i; items.appendChild(li); }
   const rows = document.getElementById("rows");
-  for (let i = 0; i < 200; i++) {
-    const tr = document.createElement("tr");
-    tr.innerHTML = "<td>Table row " + i + "</td><td>Value " + i + "</td>";
-    rows.appendChild(tr);
+  if (tableRows <= 0) {
+    document.getElementById("tablearea").style.display = "none";
+  } else {
+    for (let i = 0; i < tableRows; i++) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = "<td>Table row " + i + "</td><td>Value " + i + "</td>";
+      rows.appendChild(tr);
+    }
   }
   document.getElementById("save").onclick = () => { document.getElementById("status").textContent = "clicked"; };
   document.getElementById("scroll").onclick = () => {

@@ -1,6 +1,7 @@
 //! AT-SPI role *names* (what `GetRoleName` returns, e.g. "push button") to our roles.
-//! Names, not numbers: the names are part of the AT-SPI specification and we never have to trust
-//! a hand-copied numeric table.
+//! The bus is asked for the numeric role first (`GetRole`, what libatspi and `Cache.GetItems` use) and the
+//! number is turned into the specification's name by `role_name_from_id`; a number the table does not know
+//! falls back to `GetRoleName`. GTK4 answers `GetRoleName` with GTK's own names, not the specification's.
 
 /// Map an AT-SPI2 `AtspiRole` enum value (returned as `u32` by `org.a11y.atspi.Cache.GetItems`)
 /// to the role name string used by `ax_role` and `model.rs`.
@@ -11,9 +12,11 @@ pub fn role_name_from_id(id: u32) -> &'static str {
         7 => "check box",
         8 => "check menu item",
         9 => "color chooser",
+        10 => "column header",
         11 => "combo box",
         16 => "dialog",
         19 => "file chooser",
+        20 => "filler",
         22 => "font chooser",
         23 => "frame",
         26 => "icon",
@@ -24,20 +27,33 @@ pub fn role_name_from_id(id: u32) -> &'static str {
         33 => "menu",
         34 => "menu bar",
         35 => "menu item",
+        37 => "page tab",
+        38 => "page tab list",
+        39 => "panel",
         40 => "password text",
         41 => "popup menu",
+        42 => "progress bar",
         43 => "push button",
         44 => "radio button",
         45 => "radio menu item",
+        47 => "row header",
         48 => "scroll bar",
         49 => "scroll pane",
+        50 => "separator",
         51 => "slider",
         52 => "spin button",
+        53 => "split pane",
+        54 => "status bar",
         55 => "table",
+        56 => "table cell",
+        57 => "table column header",
+        58 => "table row header",
         59 => "tearoff menu item",
         60 => "terminal",
         61 => "text",
         62 => "toggle button",
+        63 => "tool bar",
+        64 => "tool tip",
         65 => "tree",
         66 => "tree table",
         68 => "viewport",
@@ -50,7 +66,11 @@ pub fn role_name_from_id(id: u32) -> &'static str {
         81 => "caption",
         82 => "document frame",
         83 => "heading",
+        85 => "section",
+        87 => "form",
         88 => "link",
+        90 => "table row",
+        91 => "tree item",
         94 => "document text",
         95 => "document web", // a web page: Chromium, WebKit, Gecko (R2.2 leaves apps that show one unscoped)
         96 => "document email",
@@ -185,8 +205,22 @@ mod tests {
         assert_eq!(role_name_from_id(43), "push button");
         assert_eq!(role_name_from_id(7), "check box");
         assert_eq!(role_name_from_id(61), "text");
+        // the AT-SPI2 enum (atspi-constants.h), checked against `ax_role`'s names
+        for (id, name) in [(37, "page tab"), (38, "page tab list"), (42, "progress bar"), (50, "separator"), (63, "tool bar"), (64, "tool tip")] {
+            assert_eq!(role_name_from_id(id), name);
+        }
         assert_eq!(role_name_from_id(79), "entry");
         assert_eq!(role_name_from_id(49), "scroll pane");
+        // Verified against gi.repository.Atspi.Role on Ubuntu 24.04 CI.
+        assert_eq!(role_name_from_id(10), "column header");
+        assert_eq!(role_name_from_id(20), "filler");
+        assert_eq!(role_name_from_id(39), "panel");
+        assert_eq!(role_name_from_id(47), "row header");
+        assert_eq!(role_name_from_id(56), "table cell");
+        assert_eq!(role_name_from_id(57), "table column header");
+        assert_eq!(role_name_from_id(58), "table row header");
+        assert_eq!(role_name_from_id(90), "table row");
+        assert_eq!(role_name_from_id(91), "tree item");
         assert_eq!(ax_role(role_name_from_id(40), false), "AXTextField");
         assert_eq!(ax_role(role_name_from_id(61), true), "AXTextArea");
         assert_eq!(ax_role(role_name_from_id(9999), false), "AXGroup");

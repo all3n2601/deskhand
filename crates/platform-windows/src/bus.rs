@@ -1,4 +1,9 @@
 //! UI Automation transport. Compiled on every OS; the COM calls exist only on Windows.
+/// Environment switch that disables UI Automation `CacheRequest` so benchmarks can compare cached vs uncached reads.
+pub fn cache_disabled() -> bool {
+    matches!(std::env::var("DESKHAND_NO_CACHE").as_deref(), Ok("1") | Ok("true") | Ok("TRUE"))
+}
+
 #[cfg(windows)]
 mod live {
     use crate::input::{human_idle_ms, KeyCode, KeyEvent};
@@ -16,7 +21,7 @@ mod live {
     };
     use windows::Win32::System::Ole::{SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData};
     use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
-    use windows::Win32::System::Variant::{VariantClear, VARENUM, VARIANT, VT_ARRAY, VT_I4};
+    use windows::Win32::System::Variant::{VariantClear, VARENUM, VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4};
     use windows::Win32::UI::Accessibility::{
         IUIAutomation2, IUIAutomationCacheRequest,
         CUIAutomation, HWINEVENTHOOK, IUIAutomation, IUIAutomationElement, IUIAutomationEventHandler, IUIAutomationEventHandler_Impl,
@@ -24,11 +29,11 @@ mod live {
         IUIAutomationFocusChangedEventHandler, IUIAutomationFocusChangedEventHandler_Impl, IUIAutomationInvokePattern,
         IUIAutomationPropertyChangedEventHandler, IUIAutomationPropertyChangedEventHandler_Impl,
         IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Children,
-        TreeScope_Element, TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
-        UIA_ControlTypePropertyId, UIA_EVENT_ID, UIA_FrameworkIdPropertyId, UIA_IsOffscreenPropertyId,
+        TreeScope, TreeScope_Element, TreeScope_Subtree, UIA_BoundingRectanglePropertyId,
+        UIA_ControlTypePropertyId, UIA_EVENT_ID, UIA_IsOffscreenPropertyId,
         UIA_IsPasswordPropertyId, UIA_IsValuePatternAvailablePropertyId, UIA_NamePropertyId,
         UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_RuntimeIdPropertyId,
-        UIA_ToggleToggleStatePropertyId, UIA_ValueValuePropertyId,
+        UIA_ValueValuePropertyId,
         UIA_Window_WindowClosedEventId, UIA_Window_WindowOpenedEventId, UIA_InvokePatternId,
         UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
         ExpandCollapseState_Expanded, IUIAutomationExpandCollapsePattern, IUIAutomationRangeValuePattern,
@@ -272,43 +277,25 @@ mod live {
             of_instance(app, out)
         }
 
-        fn subtree_cache_request(&self) -> Result<IUIAutomationCacheRequest, ErrorCode> {
+        /// A cache request for every property `read_cached_node` reads, over `scope` of the control view.
+        fn cache_request(&self, scope: TreeScope) -> Result<IUIAutomationCacheRequest, ErrorCode> {
             let req = unsafe { self.auto.CreateCacheRequest() }.map_err(unavailable)?;
             let cond = unsafe { self.auto.ControlViewCondition() }.map_err(unavailable)?;
             unsafe {
-                req.SetTreeScope(TreeScope_Subtree).map_err(unavailable)?;
+                req.SetTreeScope(scope).map_err(unavailable)?;
                 req.SetTreeFilter(&cond).map_err(unavailable)?;
-                for prop in [
-                    UIA_RuntimeIdPropertyId,
-                    UIA_ControlTypePropertyId,
-                    UIA_NamePropertyId,
-                    UIA_AutomationIdPropertyId,
-                    UIA_BoundingRectanglePropertyId,
-                    UIA_IsPasswordPropertyId,
-                    UIA_IsOffscreenPropertyId,
-                    UIA_FrameworkIdPropertyId,
-                    UIA_NativeWindowHandlePropertyId,
-                    UIA_ValueValuePropertyId,
-                    UIA_IsValuePatternAvailablePropertyId,
-                    UIA_ToggleToggleStatePropertyId,
-                    UIA_WindowIsModalPropertyId,
-                ] {
+                for prop in CACHED_PROPS {
                     req.AddProperty(prop).map_err(unavailable)?;
                 }
-                req.AddPattern(UIA_ValuePatternId).map_err(unavailable)?;
-                req.AddPattern(UIA_TogglePatternId).map_err(unavailable)?;
-                req.AddPattern(UIA_WindowPatternId).map_err(unavailable)?; // IsModal (R2.2)
             }
             Ok(req)
         }
 
-        // NOT verified outside CI: reads only cached properties and `GetCachedChildren` populated
-        // by `BuildUpdatedCache`.
-        fn read_cached_node(&self, el: &IUIAutomationElement, depth: usize, budget: &mut usize) -> Result<Option<CachedTree>, ErrorCode> {
-            // a hostile or huge app must not make us hold an unbounded tree: stop reading and interning at the same limit the model applies
-            if *budget == 0 { return Ok(None); }
-            *budget -= 1;
-            let Some(key) = self.intern_cached(el) else { return Ok(None) };
+        // NOT verified outside CI: reads only cached properties, and children from `GetCachedChildren` of a
+        // `BuildUpdatedCache` made for this element or one above it (see `Kids`).
+        fn read_cached_node(&self, el: &IUIAutomationElement, kids: Kids, depth: usize, walk: &mut CacheWalk) -> Result<Option<CachedTree>, ErrorCode> {
+            let trace = walk.trace;
+            walk.held += 1;
             let is_offscreen = match unsafe { el.CachedIsOffscreen() } {
                 Ok(v) => Some(v.as_bool()),
                 Err(_) => None,
@@ -318,38 +305,120 @@ mod live {
             let is_multiline = hwnd_is_multiline(control_type, unsafe { el.CachedNativeWindowHandle() }.unwrap_or_default());
             let name = unsafe { el.CachedName() }.ok().map(|b| String::from_utf16_lossy(&b)).unwrap_or_default();
             let is_password = unsafe { el.CachedIsPassword() }.ok().is_some_and(|v| v.as_bool());
-            // R2.2: only a window can be modal; the pattern is asked for nothing else
+            // R2.2: only a window can be modal; the property is read for nothing else
             let is_modal = control_type == WINDOW
-                && unsafe { el.GetCachedPatternAs::<IUIAutomationWindowPattern>(UIA_WindowPatternId) }
-                    .ok()
-                    .and_then(|w| unsafe { w.CachedIsModal() }.ok())
-                    .is_some_and(|b| b.as_bool());
-            // SECURITY: never read ValuePattern or CachedValue for a password field.
-            let (can_value, value) = if is_password {
-                (false, None)
-            } else if let Ok(p) = unsafe { el.GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) } {
-                let val = unsafe { p.CachedValue() }.ok().map(|b| String::from_utf16_lossy(&b));
-                (true, val)
+                && unsafe {
+                    match el.GetCachedPropertyValue(UIA_WindowIsModalPropertyId) {
+                        Ok(mut v) => {
+                            let b = v.Anonymous.Anonymous.vt == VT_BOOL && v.Anonymous.Anonymous.Anonymous.boolVal.as_bool();
+                            let _ = VariantClear(&mut v);
+                            b
+                        }
+                        Err(_) => false,
+                    }
+                };
+            let key = if is_offscreen == Some(true) {
+                // Off-screen items are never acted on, so don't bloat the element cache (or fall back to live GetRuntimeId).
+                cached_runtime_key(el).unwrap_or_default()
             } else {
+                let Some(key) = self.intern_cached(el) else { return Ok(None) };
+                key
+            };
+            // SECURITY: never read ValueValue for a password field.
+            let (can_value, value) = if is_password || is_offscreen == Some(true) {
                 (false, None)
+            } else {
+                let has_val = unsafe {
+                    match el.GetCachedPropertyValue(UIA_IsValuePatternAvailablePropertyId) {
+                        Ok(mut v) => {
+                            let b = v.Anonymous.Anonymous.vt == VT_BOOL
+                                && v.Anonymous.Anonymous.Anonymous.boolVal.as_bool();
+                            let _ = VariantClear(&mut v);
+                            b
+                        }
+                        Err(_) => false,
+                    }
+                };
+                let val = if has_val {
+                    unsafe {
+                        el.GetCachedPropertyValue(UIA_ValueValuePropertyId).ok().and_then(|mut v| {
+                            let s = if v.Anonymous.Anonymous.vt == VT_BSTR {
+                                Some(String::from_utf16_lossy(&v.Anonymous.Anonymous.Anonymous.bstrVal))
+                            } else {
+                                None
+                            };
+                            let _ = VariantClear(&mut v);
+                            s
+                        })
+                    }
+                } else {
+                    None
+                };
+                (has_val, val)
             };
             let mut children = Vec::new();
             let mut child_count = 0usize;
-            if is_offscreen != Some(true) {
-                let kids = unsafe { el.GetCachedChildren() }.map_err(unavailable)?;
-                let n = unsafe { kids.Length() }.map_err(unavailable)?.max(0) as usize;
-                child_count = n;
-                if depth < MAX_DEPTH {
-                    let mut cut = false;
-                    for i in 0..n as i32 {
-                        if *budget == 0 { cut = true; break; }
-                        let child = unsafe { kids.GetElement(i) }.map_err(unavailable)?;
-                        if let Some(node) = self.read_cached_node(&child, depth + 1, budget)? {
-                            children.push(node);
+            let reads_below = crate::model::cache_reads_below(is_offscreen, control_type);
+            if reads_below {
+                walk.seen += 1;
+            }
+            if reads_below {
+                // Nothing below an off-screen element is ever fetched (a header excepted): the cost of a cached read follows what is on
+                // screen, not the length of a list (a subtree request fetched every cell of every row, ~0.5 ms each
+                // on the CI WinForms list, and lost to the per-node walk from 1,000 rows).
+                let (holder, below) = match kids {
+                    Kids::InSubtree => (el.clone(), Kids::InSubtree),
+                    Kids::Cached => (el.clone(), Kids::Fetch),
+                    Kids::Fetch => {
+                        let small = small_subtree(control_type);
+                        walk.calls += 1;
+                        let req = if small { &walk.subtree } else { &walk.children };
+                        let h = unsafe { el.BuildUpdatedCache(req) }.map_err(|e| {
+                            if trace { eprintln!("cache-trace[windows]: BuildUpdatedCache failed depth={depth} ct={control_type}: {e}"); }
+                            unavailable(e)
+                        })?;
+                        (h, if small { Kids::InSubtree } else { Kids::Fetch })
+                    }
+                };
+                match unsafe { holder.GetCachedChildren() } {
+                    Ok(kids) => {
+                        let n = unsafe { kids.Length() }.map_err(|e| {
+                            if trace { eprintln!("cache-trace[windows]: kids.Length failed depth={depth} ct={control_type}: {e}"); }
+                            unavailable(e)
+                        })?.max(0) as usize;
+                        child_count = n;
+                        if depth < MAX_DEPTH {
+                            let mut cut = false;
+                            for i in 0..n as i32 {
+                                // A hostile or huge app must not make us hold an unbounded tree: past the limits the read is
+                                // cut, not abandoned (the per-node walk would pay for it all again), and the parent keeps its
+                                // real count so the model reports what was left out.
+                                if walk.seen >= crate::model::MAX_CACHE_ITEMS || walk.held >= MAX_CACHE_HELD {
+                                    if trace { eprintln!("cache-trace[windows]: cut at on-screen={} held={}", walk.seen, walk.held); }
+                                    cut = true;
+                                    break;
+                                }
+                                let child = unsafe { kids.GetElement(i) }.map_err(|e| {
+                                    if trace { eprintln!("cache-trace[windows]: kids.GetElement({i}) failed depth={depth} ct={control_type}: {e}"); }
+                                    unavailable(e)
+                                })?;
+                                if let Some(node) = self.read_cached_node(&child, below, depth + 1, walk)? {
+                                    children.push(node);
+                                }
+                            }
+                            if !cut {
+                                child_count = children.len();
+                            }
                         }
                     }
-                    // a cut keeps the real count so the model can say how much was left out
-                    if !cut { child_count = children.len(); }
+                    // A leaf: UI Automation answers S_OK with a NULL array, which windows-rs turns into an error
+                    // whose code is S_OK. It has no children; treating it as a failure threw the whole snapshot
+                    // away and paid for the per-node walk on top (the cached read measured ~2x slower in CI).
+                    Err(e) if is_null_result(&e) => {}
+                    Err(e) => {
+                        if trace { eprintln!("cache-trace[windows]: GetCachedChildren failed depth={depth} ct={control_type} seen={}: {e}", walk.seen); }
+                        return Err(unavailable(e));
+                    }
                 }
             }
             Ok(Some(CachedTree {
@@ -365,7 +434,184 @@ mod live {
                 value,
                 children,
                 child_count,
+                cache_calls: 0,
             }))
+        }
+    }
+
+    /// Every property `read_cached_node` reads.
+    const CACHED_PROPS: [UIA_PROPERTY_ID; 10] = [
+        UIA_RuntimeIdPropertyId,
+        UIA_ControlTypePropertyId,
+        UIA_NamePropertyId,
+        UIA_BoundingRectanglePropertyId,
+        UIA_IsPasswordPropertyId,
+        UIA_IsOffscreenPropertyId,
+        UIA_NativeWindowHandlePropertyId,
+        UIA_IsValuePatternAvailablePropertyId,
+        UIA_ValueValuePropertyId,
+        UIA_WindowIsModalPropertyId,
+    ];
+
+    /// Where an element's children come from in a cached read.
+    #[derive(Clone, Copy)]
+    enum Kids {
+        /// Its own cached children, and theirs, all the way down (it came from a `Subtree` request).
+        InSubtree,
+        /// Its own cached children; theirs still have to be fetched (the window, from an `Element | Children` request).
+        Cached,
+        /// One `BuildUpdatedCache` for this element: `Subtree` when `small_subtree`, else `Children`.
+        Fetch,
+    }
+
+    /// One cached read of a window: its two requests and what it has spent.
+    /// Most elements one cached read holds in all, off-screen ones included (they have no children read below them);
+    /// `MAX_CACHE_ITEMS` bounds the ones on screen. Past either the read is cut (R5.3).
+    const MAX_CACHE_HELD: usize = 200_000;
+
+    struct CacheWalk {
+        children: IUIAutomationCacheRequest,
+        subtree: IUIAutomationCacheRequest,
+        /// Elements read whose children are read too (on screen, or a header).
+        seen: usize,
+        /// Every element read.
+        held: usize,
+        calls: u64,
+        trace: bool,
+    }
+
+    /// Controls whose whole subtree is small (a row's cells, a button's label, a header's items): one `Subtree` request
+    /// reads all of it. Anything that can hold a long list or a closed menu (windows, panes, groups, lists, trees, tree
+    /// items, combo boxes, menus) is read a level at a time, so that nothing below an off-screen element is fetched.
+    fn small_subtree(control: u32) -> bool {
+        matches!(
+            control,
+            roles::LIST_ITEM
+                | roles::DATA_ITEM
+                | roles::BUTTON
+                | roles::TEXT
+                | roles::IMAGE
+                | roles::HYPERLINK
+                | roles::CHECKBOX
+                | roles::RADIO_BUTTON
+                | roles::EDIT
+                | roles::HEADER
+                | roles::HEADER_ITEM
+                | roles::SCROLL_BAR
+                | roles::SLIDER
+        )
+    }
+
+    /// A COM call that answered S_OK with a NULL out-pointer: windows-rs reports it as an error whose code is S_OK.
+    /// `GetCachedChildren` answers that way for an element with no children.
+    fn is_null_result(e: &windows::core::Error) -> bool {
+        e.code().is_ok()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn a_null_out_pointer_is_told_apart_from_a_failure() {
+            // what windows-rs returns for S_OK + NULL (`Type::from_abi` on a null interface pointer)
+            assert!(super::is_null_result(&windows::core::Error::empty()));
+            assert!(!super::is_null_result(&windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)));
+        }
+
+        /// Diagnostic for R5.3, not a check: times `BuildUpdatedCache` variants on one live window so the cost of the
+        /// cache request can be told apart from the walk. `ci/windows-uia-test.ps1` runs it against the large-list
+        /// fixture; the owner can run it on a desktop with `DESKHAND_TIMING_APP=<process name> cargo test -p
+        /// deskhand-platform-windows --lib -- --ignored cache_request_variants --nocapture`.
+        #[test]
+        #[ignore]
+        fn cache_request_variants() {
+            use super::*;
+            use windows::Win32::Foundation::VARIANT_FALSE;
+            use windows::Win32::UI::Accessibility::{AutomationElementMode_None, IUIAutomationCondition, IUIAutomationTreeWalker};
+            let Ok(app) = std::env::var("DESKHAND_TIMING_APP") else { return };
+            let bus = Bus::connect().expect("UI Automation");
+            let w = bus.find_windows_cached(&app).expect("windows").into_iter().next().expect("a window of the app");
+            let auto = &bus.auto;
+            let view = unsafe { auto.ControlViewCondition() }.unwrap();
+            let on_screen: IUIAutomationCondition = unsafe {
+                let mut v = VARIANT::default();
+                (*v.Anonymous.Anonymous).vt = VT_BOOL;
+                (*v.Anonymous.Anonymous).Anonymous.boolVal = VARIANT_FALSE;
+                let c = auto.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &v).unwrap();
+                auto.CreateAndCondition(&view, &c).unwrap()
+            };
+            fn count(el: &IUIAutomationElement) -> usize {
+                let mut n = 1;
+                if let Ok(kids) = unsafe { el.GetCachedChildren() } {
+                    for i in 0..unsafe { kids.Length() }.unwrap_or(0) {
+                        if let Ok(k) = unsafe { kids.GetElement(i) } { n += count(&k); }
+                    }
+                }
+                n
+            }
+            let all = [
+                UIA_RuntimeIdPropertyId, UIA_ControlTypePropertyId, UIA_NamePropertyId, UIA_BoundingRectanglePropertyId,
+                UIA_IsPasswordPropertyId, UIA_IsOffscreenPropertyId, UIA_NativeWindowHandlePropertyId,
+                UIA_IsValuePatternAvailablePropertyId, UIA_ValueValuePropertyId,
+            ];
+            let five = [UIA_RuntimeIdPropertyId, UIA_ControlTypePropertyId, UIA_NamePropertyId, UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId];
+            let two = [UIA_ControlTypePropertyId, UIA_IsOffscreenPropertyId];
+            let run = |label: &str, props: &[UIA_PROPERTY_ID], cond: &IUIAutomationCondition, none: bool| {
+                let req = unsafe { auto.CreateCacheRequest() }.unwrap();
+                unsafe {
+                    req.SetTreeScope(TreeScope_Subtree).unwrap();
+                    req.SetTreeFilter(cond).unwrap();
+                    for p in props { req.AddProperty(*p).unwrap(); }
+                    if none { req.SetAutomationElementMode(AutomationElementMode_None).unwrap(); }
+                }
+                let mut ms = Vec::new();
+                let mut n = 0;
+                for _ in 0..5 {
+                    let t = std::time::Instant::now();
+                    let c = unsafe { w.BuildUpdatedCache(&req) }.unwrap();
+                    ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                    n = count(&c);
+                }
+                ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                println!("uia-variant: {label:<34} median={:>8.1} ms  elements={n}", ms[2]);
+            };
+            run("9 props, control view", &all, &view, false);
+            run("9 props, control view, mode none", &all, &view, true);
+            run("5 props, control view", &five, &view, false);
+            run("5 props, control view, mode none", &five, &view, true);
+            run("2 props, control view, mode none", &two, &view, true);
+            run("9 props, on-screen only", &all, &on_screen, false);
+            run("5 props, on-screen only, mode none", &five, &on_screen, true);
+            // the per-node baseline: every control-view child of every element, one property read each
+            let walker = unsafe { auto.ControlViewWalker() }.unwrap();
+            fn walk(wk: &IUIAutomationTreeWalker, el: &IUIAutomationElement, n: &mut usize) {
+                *n += 1;
+                if unsafe { el.CurrentIsOffscreen() }.is_ok_and(|v| v.as_bool()) { return; }
+                let mut c = unsafe { wk.GetFirstChildElement(el) }.ok();
+                while let Some(k) = c {
+                    walk(wk, &k, n);
+                    c = unsafe { wk.GetNextSiblingElement(&k) }.ok();
+                }
+            }
+            let mut ms = Vec::new();
+            let mut n = 0;
+            for _ in 0..5 {
+                n = 0;
+                let t = std::time::Instant::now();
+                walk(&walker, &w, &mut n);
+                ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("uia-variant: {:<34} median={:>8.1} ms  elements={n}", "live walk, IsOffscreen each", ms[2]);
+            let mut ms = Vec::new();
+            let mut calls = 0;
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                let trees = bus.cached_windows(&app).expect("cached read");
+                ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                calls = trees.iter().map(|t| t.cache_calls).sum::<u64>();
+            }
+            ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("uia-variant: {:<34} median={:>8.1} ms  calls={calls}", "cached_windows (level walk)", ms[2]);
         }
     }
 
@@ -415,20 +661,46 @@ mod live {
             Ok(out)
         }
 
+        fn use_cache(&self) -> bool { !super::cache_disabled() }
+
         // NOT verified outside CI: UI Automation `CacheRequest` (`FindAllBuildCache` +
         // `BuildUpdatedCache`) is exercised only by the `windows-uia` job.
         fn cached_windows(&self, app: &str) -> Result<Vec<CachedTree>, ErrorCode> {
+            if super::cache_disabled() {
+                return Err(ErrorCode::Unsupported);
+            }
+            let trace = std::env::var_os("DESKHAND_CACHE_TRACE").is_some();
+            let t0 = std::time::Instant::now();
             self.trim_cache();
-            let windows = self.find_windows_cached(app)?;
+            let windows = self.find_windows_cached(app).inspect_err(|e| {
+                if trace { eprintln!("cache-trace[windows]: find_windows_cached failed: {e:?}"); }
+            })?;
+            let t_find = t0.elapsed();
             if windows.is_empty() {
                 return Ok(Vec::new());
             }
-            let req = self.subtree_cache_request()?;
+            let root = self.cache_request(TreeScope(TreeScope_Element.0 | TreeScope_Children.0))?;
+            let mut walk = CacheWalk {
+                children: self.cache_request(TreeScope_Children)?,
+                subtree: self.cache_request(TreeScope_Subtree)?,
+                seen: 0,
+                held: 0,
+                calls: 0,
+                trace,
+            };
             let mut out = Vec::with_capacity(windows.len());
-            let mut budget = crate::model::MAX_NODES;
             for w in windows {
-                let cached = unsafe { w.BuildUpdatedCache(&req) }.map_err(unavailable)?;
-                if let Some(tree) = self.read_cached_node(&cached, 1, &mut budget)? {
+                let tb = std::time::Instant::now();
+                let before = walk.calls;
+                walk.calls += 1;
+                let cached = unsafe { w.BuildUpdatedCache(&root) }.map_err(|e| {
+                    if trace { eprintln!("cache-trace[windows]: BuildUpdatedCache failed after {:?}: {e}", tb.elapsed()); }
+                    unavailable(e)
+                })?;
+                let node = self.read_cached_node(&cached, Kids::Cached, 1, &mut walk)?;
+                if trace { eprintln!("cache-trace[windows]: find={t_find:?} read={:?} calls={} seen={}", tb.elapsed(), walk.calls - before, walk.seen); }
+                if let Some(mut tree) = node {
+                    tree.cache_calls = walk.calls - before;
                     out.push(tree);
                 }
             }
@@ -1184,6 +1456,7 @@ mod live {
         fn ocr_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> {
             Some(Box::new(deskhand_core::ocr::shot::ShotOcr::new(Arc::new(WindowCapture(self.clone())), Arc::new(WindowsOcr))))
         }
+        fn use_cache(&self) -> bool { !super::cache_disabled() }
         fn windows(&self, app: &str) -> Result<Vec<El>, ErrorCode> { self.bus()?.windows(app) }
         fn cached_windows(&self, app: &str) -> Result<Vec<CachedTree>, ErrorCode> { self.bus()?.cached_windows(app) }
         fn app_names(&self) -> Result<Vec<String>, ErrorCode> { self.bus()?.app_names() }
