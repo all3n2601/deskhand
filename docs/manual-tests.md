@@ -535,3 +535,111 @@ What ran: `cargo test` for deskhand-core, deskhand-rpc, deskhand-mcp, deskhand-c
 6. **A retargeted policy-file link (D).** `ln -s p1.json ~/scratch/policy.json`, start with `--policy-file ~/scratch/policy.json`, then `ln -sfn p2.json ~/scratch/policy.json`: `open_resource` of `~/scratch/p2.json` and of `~/scratch/p1.json` are both refused.
 
 Not run: everything above.
+
+## Live pass on Windows, 24 December 2026 (real desktop, owner present, scratch windows only)
+
+Run by a Claude Code session on the owner's own Windows machine, in the order of `docs/handoff-windows-linux-tests.md` section 4 (phases 0 and A to J). This is the first run of these checks on a real Windows desktop with a person at the machine: a hosted CI runner does not count for "live" credit, this does.
+
+**Environment.** Windows 11 Pro, build 26300, one display (1920x1080, scaling not read). Release binary (`cargo build --release -p deskhand-cli -j 4`, rustc/cargo 1.100.1, 3m20s from cold on the first build). Repo HEAD for the runs: `7ed0fbb` (phase 0, A), `08fa78e` (B to F), `4e9fcb3` (G to J). Python 3.12.10, Node 26.13.1, `csc.exe` from `C:\Windows\Microsoft.NET\Framework64\v4.0.30319`. **No .NET SDK** (the `dotnet` host only), so WPF and WinUI were not run. Notepad was the Store build 11.2609.11.0. Windows OCR languages: en-GB, en-US. Only scratch windows were driven: the repo's fixtures (`ci/windows/fixture.cs`, `ci/windows/list_fixture.cs`), Calculator, a throwaway two-window WinForms program written for the lease checks, and Notepad for B and C (see "Notepad" below). No browser, profile or native-messaging registration was touched; no step used `--foreground allow`; every dialog was answered with Cancel except one error box that has only OK.
+
+### Results
+
+| Check | Result | Evidence |
+|---|---|---|
+| 0 build and `doctor` | PASS | all four `doctor` lines `[ok]`; focus watch line says one read costs 49 us |
+| A1 `ci/windows-uia-test.ps1` | **FAIL** (exit 1, 5m50s) | two failures: `the append did not steal focus` (the first `append` answered `verified ... FOCUS STOLEN`; explorer was in front before) and, inside the cache benchmark, `n=100: cached at least 1.6x faster` (1.57x). Every other check passed, including `Windows.Media.Ocr` reading the fixture and the thread-leak check (13, then 14 and 14 threads) |
+| A2 `windows-uia-toolkits.ps1 winforms` | PASS (29 s) | `ALL [winforms] CHECKS PASSED`, including the R2.2 dialog checks on the fixture's modal `Confirm` box |
+| A3 `... wpf` | SKIPPED | no .NET SDK installed (not installed for this) |
+| A4 `... winui` | SKIPPED | downloads the Windows App SDK package and needs the .NET SDK |
+| B R2.2 File > Open | PASS | `Open` is a `#32770` window with `WindowPattern.IsModal = True`; the compact `read_tree` lists only it (`-- dialog open: only it is shown ...`), the main window shows `(+48 hidden)`, `include_menus=true` lists everything with no note, the Cancel id is the same in both views, after Cancel the note is gone; `dialog_scoped` counted |
+| B R2.2 "save changes" box | PASS | closing a window with an edited document shows "Do you want to save changes ...?": a `Popup` window with `IsModal = True`, narrowed to it (Save / Don't save / Cancel); answered Cancel |
+| B R2.2 an error box | PASS | "The system cannot find the path specified." (OK only) is also `IsModal = True` and narrows |
+| B R2.2 Find (non-modal) | PASS | Notepad 11's Find is an inline bar, not a window; the compact read is unchanged, no note |
+| B R2.2 a second window of the same app | known limit confirmed | with Open up in one Notepad window, the compact read drops the other Notepad window; `include_menus=true` lists both |
+| B R2.2 web document (Electron / WebView2) | SKIPPED | no scratch page of that kind (the only ones on the machine are the person's apps) |
+| C R3.6 list, move, resize | PASS | `list_windows` bounds equal `read_tree include_bounds`; `move` to (200,150) and `resize` to 900x600 verified; -30000 and 20x20 refused `invalid_input`; a dry run says what it would do |
+| C R3.6 `minimize` / `restore` | **BUG** | both really happened (the list shows `minimized`, then the window back) but both answered `verify_failed` |
+| C R3.6 `fullscreen` | PASS | `unsupported`, nothing changed |
+| C R3.6 `raise` with another app in front | PASS | `foreground_required`, dry run says so, nothing moved |
+| C R3.6 `raise` with Notepad in front | PARTIAL | answers `raised ... effect not confirmed (NOT verified)`; the window order did not change |
+| C R3.6 `close` an untouched window | PASS | `closed ... verified` |
+| C R3.6 `close` a window with unsaved text | **BUG** | answered `closed window ... verified` while the window stayed open with a save prompt in front of it (answered Cancel) |
+| D R5.2 step 1 and 5 | PASS | `doctor` focus watch line; one read 49 us |
+| D R5.2 step 2 (background action, another app in front) | **FAIL** | Calculator in front, `append_text` into a scratch Notepad window: result `focus was stolen`, `focus_steals` 1, `focus_restored` 0, `focus_restore_failures` 1; Notepad ended in front |
+| D R5.2 step 3 (an app that pulls itself forward) | PARTIAL | the repo fixture with Calculator in front: `append` result `focus was stolen`, `focus_steals` 1, `late_focus_steals` 0 (the steal came during the action, not after), hand-back failed (`focus_restore_failures` 1). Whether the old app's taskbar button flashed was not observable from the session |
+| D R5.2 step 4 (typing in a third app) | SKIPPED | needs real keystrokes into a third app; no safe way here |
+| E R5.3 `cache_bench.py`, handoff flags (12 passes) | PARTIAL | no guard failed; speedup 1.54x / 1.65x / 1.89x / 1.98x at 100 / 300 / 1,000 / 5,000 rows; cached `platform_calls` 32 at every size; `Match` yes. Hosted CI: 2.21x to 2.92x |
+| E the `n=100` 1.6x guard, three reruns (5 passes) | FLAKY | 1.48x (fail), 1.53x (fail), 1.63x (pass); with the 1.57x of A1 and 1.54x above, 4 of 5 runs were under 1.6 |
+| E `cache_request_variants` | PASS | ran inside A1 (69.5 s): on-screen only 755 ms for 79 elements, live walk 1,336 ms for 1,058, `cached_windows` 1,228 ms for 31 calls, control view 2,275 ms for 3,016 |
+| E 5,000 rows `--scroll-end` | PASS | `Row 4999` present, `Row 0` absent, `(+4978 hidden)`, the visible-rows note present, `platform_calls` 3 |
+| E WPF / WinUI cache speed | SKIPPED | no .NET SDK |
+| F R5.5 hub lock, default | PASS, with a note | paths seen: `tree`, `apps`, `plan`, `capability`, `subscribe` `.decide` / `.record`, `capability.queue`, `plan.queue`, `session`, `unsubscribe`. Every `.decide` and `.queue` is 1 to 51 us; the `.record` paths, `plan.decide` and `unsubscribe` are 16.4 to 19.4 ms (about one 15.6 ms Windows timer tick: probably clock granularity, not time under the lock). `deskhand top --once`: `hub lock longest 19.4 ms on=apps.record` |
+| F R5.5 `DESKHAND_HUB_LOCK=whole` | PASS | the paths become `*.whole`; longest hold 757 ms (`subscribe.whole`), `plan.decide` 532 ms, `tree.whole` 368 ms; `top` names `subscribe.whole` |
+| F cold OCR, two sessions at once, empty tree to pixels, hung app | SKIPPED | single desktop session; Windows OCR was not cold-slow; no canvas app, no hung app |
+| G R2.6 Windows OCR | PASS (see checklist) | `ocr` on the fixture and on Calculator with `777` typed by button presses: 280 to 330 ms warm, `AXPixelText "777" @839,215 114x51` |
+| H R4.2 Windows toast approver | PARTIAL | the toast is posted and held; it cannot approve; `deskhand approvals approve` does; XML characters are escaped (below). Banner visibility on screen was not confirmed |
+| H `deskhand audit export` | PASS, ACL note | jsonl and csv exports, proof file, chain intact, `audit --verify` passes; export files grant only the current user (the temp folder's own files look the same, so this does not show whether the tool sets it) |
+| I R7.6 window leases | PASS, one finding | see "Window lease checklist" and finding 5 |
+| I R4.1 policy hot reload | PASS | atomic replace, in-place edit, invalid edit, delete and re-create all behave as documented (below). Symlink refusal not run |
+| I #181: a window lease is judged as a read | PASS | with `read` denied for the app, `manage_window lease` answers `policy_blocked` naming `capabilities.apps[...].read`; with only `input` denied it is granted |
+| I #181: protected files, `file_picker_choose` | PASS, one gap | the audit log, its non-existing rotated name `audit.jsonl.9` and the policy file give the same refusal ("that is deskhand's audit log ..."), as do other-case, trailing dot, trailing space, 8.3 short name, `::$DATA`, `\\?\` prefix, forward slashes and `a\.\b\..\` spellings. A hard link to the audit log is **not** refused (finding 7) |
+| I #181: protected files, `open_resource` | PASS | `audit.jsonl` and `audit.jsonl.9` give the same refusal; `policy.json` is refused; `policy.json.9` (not a rotated name) and an unprotected missing file answer `not_found` |
+| I #181: protected files, `browser_upload_file` | SKIPPED | needs a real browser tab element; with a fixture the element-id check answers first |
+| I #181: lease list filtered per session | SKIPPED | no MCP tool lists leases; only the person's CLI view was checked (it shows every hold) |
+| J hard links to protected files | still reproduces | not detected, as documented |
+| J 8.3 short names, trailing dots | does not reproduce | refused (see above) |
+| J `audit export --out` reserved name / case | does not reproduce | `--out` as the same file in another case, or with a trailing dot, is refused; `NUL.csv` and `aux.txt` are written as ordinary files on this build (no device name) |
+| J risky gate against a real `Send` button | PASS | a scratch window with `Send` and `Save` buttons, `--risky deny`: `Send` answers `risky_blocked` and the text box stays empty, a dry run says the label matches the rule `send`; `Save` is pressed |
+| J `type_secret` into a real password box | SKIPPED | not attempted: needs a secrets vault setup |
+
+### Findings
+
+1. **A background action steals focus when another app is in front, and the hand-back fails.** Seen with `append_text` into Notepad (Calculator in front), `append` into the repo fixture, `press` in Calculator and in the scratch window, and the first `append` of A1 (explorer in front). Counters: `focus_steals` 1, `focus_restored` 0, `focus_restore_failures` 1; `late_focus_steals` stays 0 because the steal happens during the action. The R5.2 checklist expects no steal for an app that stays in the background. This is the same FOCUS STOLEN as the earlier M8 pass, now with the counters.
+2. **Cache speedup at 100 rows is under the 1.6x guard on this desktop**: 1.57 (A1), 1.54, 1.48, 1.53, 1.63 against a limit of 1.6. 300 rows gave 1.65, 1,000 rows 1.89, 5,000 rows 1.98 (CI: 2.21 to 2.92). The guard was set on the hosted runners; on this machine it fails about four runs in five.
+3. **Window management has four defects.** (a) `minimize` and `restore` do happen but answer `verify_failed`: window ids are positions in the z-order and a minimized or restored window moves in it, so the read-back looks at another window. (b) `close` of a window with unsaved text answers `closed ... verified` while the window is still open and a save prompt is up. (c) `raise` with the app already in front answers "raised ... not confirmed" and changes nothing. (d) `list_windows` reports the outer rectangle (`GetWindowRect`, 900x600) and not the visible frame (DWM extended frame bounds, 890x595, 5 px of invisible border on the left, right and bottom), so a `move` to x lands the visible edge 5 px further right.
+4. **Dialogs.** `IsModal` is true for the file dialog, the save-changes box and the error box, so the compact read narrows for all three. The known cost is visible: the narrowing also hides the other top-level windows of the same app.
+5. **A window lease protects, but an agent's own element ids go stale after a focus change.** Two sessions, two windows of one app: after session B's first `append` brought its window to the front (a focus steal), windows moved in the z-order, B's element id then pointed at the other window, and the lease refused it with a named holder (nothing was written to A's window). Safe, but B must read the tree again after any focus change.
+6. **Hub lock `.record` paths show 16 to 19 ms.** Everything else under the lock is microseconds; these look like one Windows timer tick, not time spent under the lock. Worth a finer clock before anyone reads them as a bound.
+7. **Hard links to protected files are not detected** (documented). A hard link to the audit log passes the protected-file check in `file_picker_choose`.
+8. **`screenshot` answers `unsupported` on Windows** in this build (`this element does not support that action`); `ocr` works. `read_text` on a `StaticText` says it has no readable text (the value is empty).
+9. **Windows OCR reads only part of a window.** In Calculator it read the title, "Standard", "History Memory", "There's no history yet.", `777` and `CE`, not the digit or operator buttons; in the fixture only the title bar text.
+
+### Notepad (B and C)
+
+Notepad 11 restores its earlier tabs when it starts, including tabs with unsaved changes that were not typed for these checks. Those tabs were left alone: nothing was typed in, saved or closed in them, and the Notepad process was left running afterwards. Its behaviour differs from the older Notepad the checklists were written for: `menu_action` and `menu_list` answer `unsupported` on its menu bar (dialogs were opened with Ctrl+O and Ctrl+F instead), Ctrl+W on a file-backed tab closes it with no prompt, a tab whose file is gone shows an error box when it becomes the active tab, and keystrokes need Notepad in front (otherwise `foreground_required`, which is correct). A later pass should prefer a fixture over Notepad.
+
+### Window lease checklist on Windows (written from what was run)
+
+A daemon with `--allow <app> --audit <scratch>/audit.jsonl --socket <scratch>/s.sock`; two `deskhand mcp --socket` sessions; a scratch program with two windows (titles `Scratch A` and `Scratch B`, one text box each). Ids are per session: each session reads the tree itself.
+1. `list_windows` shows both windows with ids that agree with the tree's top level. Expect: ids by position, `main` on the top one.
+2. Each session leases one window (`manage_window ... op lease`); `list_windows` shows `you, N s left` on its own and `session <id>` on the other.
+3. Each appends into its own window; both succeed and each text box holds only its own text. Re-read the tree after any focus change (finding 5).
+4. Isolation: A appending into B's box, moving B's window, leasing B's window, or B using `undo`: `no_lease` / `locked`, nothing changes.
+5. `deskhand leases take-back <app> 0 --socket ...`: A's next action there is `no_lease: the person has taken this back`, its `lease` is `locked`; B is unaffected; `leases list` shows the person's hold; `give-back` lets A lease it again.
+6. `release` twice: `released`, then `nothing to release ... Nothing changed`.
+7. Close A's session: B can lease A's window. Leave B idle over 30 s: its next action is `no_lease`.
+8. Same-title windows: start the program with both titles equal. A `lease` of one is refused as `conflict` (cannot tell them apart); the person's `take-back` is widened to both windows (`lease.window_widened` in the audit log) and a session's `lease` of either is `locked`.
+9. `deskhand audit --verify --audit ...` says the chain is intact; the log has `lease.acquire`, `lease.release`, `lease.take_back`, `lease.give_back`, `lease.window_widened` and no window titles.
+10. Policy: with `capabilities.apps[<app>].read` denied, `lease` is `policy_blocked`; with only `input` denied it is granted (a lease is judged as a read).
+
+Result on this machine: all as expected; the one deviation is finding 5.
+
+### Windows OCR checklist (written from what was run)
+
+1. `Windows.Media.Ocr` languages installed: in PowerShell, load `[Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime]` and print `AvailableRecognizerLanguages` (here: en-GB, en-US). `ocr` uses the user's profile languages.
+2. Start the repo fixture (compile `ci/windows/fixture.cs`) and run `ocr` on it through `deskhand mcp --allow deskhand-fixture` three times: the answer is `AXPixelRegion` with the window's rectangle and `AXPixelText` lines with approximate positions; time each call (here 301, 280, 289 ms, no cold-start penalty).
+3. Start Calculator (its app name for deskhand is the host process, `ApplicationFrameHost`: check `list_windows` shows only Calculator before reading it). Press `Seven` three times with `press` (background UI Automation, the display becomes `777`), then `ocr`: expect `AXPixelText "777"` near the display with a plausible size (here `@839,215 114x51`, 312/328/279 ms). Note which labels were not read.
+4. `screenshot` is `unsupported` on Windows here; `read_text` of a static text element has nothing to read. Record both.
+5. Clear Calculator with the `Clear` button; close it.
+
+### Toast approver (H), what was seen
+
+`deskhand daemon --ask <app> --approver notify --socket ... --audit ...` with the repo fixture. `append_text` answered `approval_required` and nothing was typed; `deskhand approvals list` showed the request (`lapses in 110 s`). The posted toast was read back from the notification history of the PowerShell app id (`ToastNotificationManager.History.GetHistory`): title `deskhand: approval needed in deskhand-fixture`, body `ap-1-... (lapses in 120 s) — append 5 characters ("…") to [0.0] AXTextField "…" in deskhand-fixture — run: deskhand approvals approve ap-1-...`: the typed text and the element title are replaced by an ellipsis. With a copy of the fixture named `deskhand-a&b'c.exe`, the XML carried `deskhand-a&amp;b'c` (escaped, shown literally). `deskhand approvals approve ap-1-... --yes` then let the repeated `append_text` through (`verified`). The front window did not change because of the toast. Not covered: seeing the banner on screen (a UI Automation scan did not find it in 9 s), the characters `<`, `>` and `"` (a Windows file name cannot hold them, so a process name cannot carry them; unit tests cover them), MCP elicitation.
+
+### Policy hot reload (I), what was seen
+
+`deskhand daemon --policy-file <scratch>/p.json` with `{"deny":[]}`: `read_tree` works. Replacing the file atomically (write a sibling, `os.replace`) with a `read` deny for the app: `policy_blocked` within 1.8 s. An in-place write of `{"deny":[` (cut off): everything blocked and the daemon's `doctor` check says `[FAIL] policy: ... is not valid`. `{}` written in place: reads work. File deleted: blocked (`new=missing`). File re-created: reads work. The daemon printed `policy: reloaded ...` and `error: policy: ...` lines, and the audit log has five `policy.reload` lines with old and new hashes. `deskhand policy check --policy-file <plain file>` is `ok`. A symlinked policy file was not tried: creating a symlink needs a privilege this account does not hold (`WinError 1314`).
+
+### Not run, and what is left
+
+WPF and WinUI (no .NET SDK, A3, A4, E); the web-document dialog case in B; typing in a third app during the focus-watch window (D4); the cold OCR, two-session and hung-app items of F; `browser_upload_file` and the per-session lease listing of I; `type_secret` into a real password box; a symlinked policy file; a second monitor, high DPI scaling, Windows 10; MCP elicitation; seeing the toast banner. Everything above was run once; the cache numbers are single runs on one machine.
