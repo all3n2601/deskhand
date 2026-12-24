@@ -56,6 +56,8 @@ mod live {
     const ES_MULTILINE: isize = 0x4;
     const EM_SETSEL: u32 = 0x00B1;
     const EM_REPLACESEL: u32 = 0x00C2;
+    const EM_GETLIMITTEXT: u32 = 0x00D5;
+    const WM_GETTEXTLENGTH: u32 = 0x000E;
 
     /// Whether the element and its window and every window above it, up to the top-level one, are enabled. A control in a disabled
     /// panel, or in the owner of an open modal dialog, still reports its own window enabled; a message would write into it where
@@ -875,6 +877,14 @@ mod live {
             if !crate::input::quiet_edit_allowed(style, text, enabled_chain(&el, hwnd)) {
                 return Err(ErrorCode::Unsupported); // a message would write where the pattern refuses (or into a password)
             }
+            // `EM_REPLACESEL` obeys the edit's text limit (and cuts the text, with the old text selected: lost); `WM_SETTEXT`, which the
+            // pattern's proxy sends, does not. A write that would not fit goes through the pattern.
+            let mut current = 0usize;
+            let mut limit = 0usize;
+            let sent = unsafe { SendMessageTimeoutW(hwnd, WM_GETTEXTLENGTH, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, Some(&mut current)) };
+            let asked = unsafe { SendMessageTimeoutW(hwnd, EM_GETLIMITTEXT, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, Some(&mut limit)) };
+            if sent.0 == 0 || asked.0 == 0 || limit == 0 { return Err(ErrorCode::Unsupported); }
+            if !crate::input::fits_edit_limit(current, start, len, text.encode_utf16().count(), limit) { return Err(ErrorCode::Unsupported); }
             let end = match len { Some(l) => LPARAM((start + l) as isize), None => LPARAM(-1) };
             let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
             let mut result = 0usize;

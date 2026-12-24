@@ -242,6 +242,16 @@ pub fn quiet_edit_allowed(style: u32, text: &str, enabled_chain: bool) -> bool {
     enabled_chain && style & (ES_PASSWORD | ES_READONLY | WS_DISABLED) == 0 && !text.contains('\0')
 }
 
+/// Whether replacing `len` UTF-16 units from `start` (`None`: to the end) of an edit holding `current` units with `new` units stays
+/// within the control's text limit (`EM_GETLIMITTEXT`). `WM_SETTEXT` ignores the limit; `EM_REPLACESEL` obeys it and may cut the
+/// text, and with the old text selected that would lose it, so a write that does not fit goes through the pattern instead.
+pub fn fits_edit_limit(current: usize, start: usize, len: Option<usize>, new: usize, limit: usize) -> bool {
+    let replaced = len.unwrap_or_else(|| current.saturating_sub(start));
+    let Some(end) = start.checked_add(replaced) else { return false };
+    if end > current { return false; }
+    current - replaced + new <= limit
+}
+
 /// Whether a click message may be posted to a button with this style: not a disabled one, nor one in a disabled window or panel.
 pub fn quiet_click_allowed(style: u32, enabled_chain: bool) -> bool {
     enabled_chain && style & WS_DISABLED == 0
@@ -479,5 +489,20 @@ mod tests {
         for c in ["RichEdit20W", "RichEdit20A", "RICHEDIT50W", "RichEditD2DPT", "WindowsForms10.RichEdit20W.app.0.34f5582_r6_ad1", "WindowsForms10.RICHEDIT50W.app.0.1"] {
             assert!(!quiet_edit_class(c), "{c}");
         }
+    }
+    #[test]
+    fn a_write_that_would_pass_the_edit_limit_is_not_made_by_message() {
+        // whole text replaced: only the new text counts
+        assert!(fits_edit_limit(4, 0, None, 10, 10));
+        assert!(!fits_edit_limit(4, 0, None, 11, 10));
+        // an append (nothing replaced at the end): old plus new
+        assert!(fits_edit_limit(4, 4, Some(0), 6, 10));
+        assert!(!fits_edit_limit(4, 4, Some(0), 7, 10));
+        // a selection replaced in the middle: the selection goes
+        assert!(fits_edit_limit(8, 2, Some(3), 5, 10));
+        assert!(!fits_edit_limit(8, 2, Some(3), 6, 10));
+        // a range past the end is not trusted
+        assert!(!fits_edit_limit(4, 9, Some(0), 1, 100));
+        assert!(!fits_edit_limit(4, 2, Some(5), 1, 100));
     }
 }

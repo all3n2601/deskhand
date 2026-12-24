@@ -36,8 +36,19 @@ impl<B: Uia + 'static> UiaPlatform<B> {
     /// and for a control that did not take the messages. (UI Automation's proxy for a classic control brings its window forward on a
     /// pattern write: `Uia::replace_text_quiet`.) A fallback after a message that timed out can write the text twice if the window
     /// was only slow; the read-back then fails rather than claiming the wrong value.
-    pub(crate) fn write_range(&self, el: &El, at: usize, len: Option<usize>, text: &str, want: &str) -> Result<&'static str, ErrorCode> {
-        if self.uia.replace_text_quiet(el, at, len, text).is_ok() { return Ok("message"); }
+    pub(crate) fn write_range(&self, el: &El, old: &str, at: usize, len: Option<usize>, text: &str, want: &str) -> Result<&'static str, ErrorCode> {
+        if self.uia.replace_text_quiet(el, at, len, text).is_ok() {
+            // a message cannot be taken back, and an edit that cut the text (or took it wrongly) must not be left without the old
+            // one: if what it holds is neither the new value nor the old, put the old back (by message, else by the pattern)
+            match self.uia.value(el) {
+                Some(v) if v != want && v != old => {
+                    let back = self.uia.replace_text_quiet(el, 0, None, old).is_ok() && self.uia.value(el).as_deref() == Some(old);
+                    if !back { let _ = self.uia.set_value(el, old); }
+                }
+                _ => {}
+            }
+            return Ok("message");
+        }
         self.uia.set_value(el, want).map(|()| "ax")
     }
 
@@ -213,7 +224,7 @@ impl<B: Uia + 'static> UiaPlatform<B> {
                 // an empty control has its caret at 0 whatever it says
                 let caret = self.uia.selection(&el).or_else(|| old.is_empty().then_some((0, 0)));
                 if let Some((want, at, len)) = caret.and_then(|(at, len)| splice_utf16(&old, at, len, text).map(|w| (w, at, len))) {
-                    if let Ok(delivery) = self.write_range(&el, at, Some(len), text, &want) {
+                    if let Ok(delivery) = self.write_range(&el, &old, at, Some(len), text, &want) {
                         match self.uia.value(&el) {
                             Some(v) if v == want => {
                                 return Ok(Outcome::new(format!("typed {n} characters at the caret; verified"), true)
@@ -653,6 +664,46 @@ mod tests {
         assert_eq!(value(&p, NATIVE_EDIT).as_deref(), Some("aXYc"), "the selected `b` is replaced");
         typed(&p, "Z").unwrap();
         assert_eq!(value(&p, NATIVE_EDIT).as_deref(), Some("aXYZc"), "and the caret is after what was typed");
+    }
+
+    #[test]
+    fn a_write_longer_than_the_edit_limit_goes_through_the_pattern_and_the_old_text_stays_whole() {
+        let m = background_mock_with(vec![Item { native: true, limit: Some(10), ..edit("Short", "abcd") }]); // 5
+        let p = UiaPlatform::new(m);
+        let o = append(&p, 5, "0123456789ABCDEFGHIJ").unwrap();
+        assert_eq!(o.delivery.as_deref(), Some("ax"), "{o:?}");
+        assert_eq!(value(&p, 5).as_deref(), Some("abcd0123456789ABCDEFGHIJ"));
+        assert!(quiet(&p).is_empty(), "no message was sent: it would have cut the text");
+        // one that fits still goes by message
+        let o = set(&p, 5, "0123456789").unwrap();
+        assert_eq!(o.delivery.as_deref(), Some("message"));
+        assert_eq!(set(&p, 5, "0123456789A").unwrap().delivery.as_deref(), Some("ax"), "one over the limit does not");
+    }
+
+    #[test]
+    fn a_message_write_that_lands_wrong_leaves_the_old_text_in_the_control() {
+        let m = background_mock();
+        m.quiet_empties_once.store(true, std::sync::atomic::Ordering::SeqCst); // the write emptied the control
+        let p = UiaPlatform::new(m);
+        assert_eq!(append(&p, NATIVE_EDIT, "cd").unwrap_err(), ErrorCode::VerifyFailed);
+        assert_eq!(value(&p, NATIVE_EDIT).as_deref(), Some("ab"), "restored, not left empty");
+        assert_eq!(quiet(&p), vec!["replace_text", "replace_text"], "the write, then the restore");
+        let m = background_mock();
+        m.quiet_empties_once.store(true, std::sync::atomic::Ordering::SeqCst);
+        let p = UiaPlatform::new(m);
+        assert_eq!(set(&p, NATIVE_EDIT, "new").unwrap_err(), ErrorCode::VerifyFailed);
+        assert_eq!(value(&p, NATIVE_EDIT).as_deref(), Some("ab"));
+    }
+
+    #[test]
+    fn a_message_write_that_emptied_the_control_is_undone_through_the_pattern_when_the_window_takes_no_more_messages() {
+        let m = background_mock();
+        m.quiet_empties_once.store(true, std::sync::atomic::Ordering::SeqCst);
+        m.quiet_dies_after_empty.store(true, std::sync::atomic::Ordering::SeqCst);
+        let p = UiaPlatform::new(m);
+        assert_eq!(append(&p, NATIVE_EDIT, "cd").unwrap_err(), ErrorCode::VerifyFailed);
+        assert_eq!(value(&p, NATIVE_EDIT).as_deref(), Some("ab"));
+        assert_eq!(quiet(&p), vec!["replace_text"]);
     }
 
     #[test]
