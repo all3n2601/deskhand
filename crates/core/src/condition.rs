@@ -16,6 +16,9 @@ pub struct Spec {
     /// node and its name is a field inside it, so `{role: AXTextField, text: name, selected: true}` is "the selected
     /// row's name". Narrows the others; on its own it selects nothing.
     pub selected: Option<bool>,
+    /// `text` must be the whole title or the whole value, case included, not a part of it: `notes.txt` then does not
+    /// match `old-notes.txt`. Used where a name picks what a destructive step acts on.
+    pub exact: bool,
 }
 
 impl Spec {
@@ -28,6 +31,7 @@ impl Spec {
             && self.title.as_deref().is_none_or(|t| n.title == t)
             && self.selected.is_none_or(|s| in_selected == s)
             && self.text.as_deref().filter(|t| !t.is_empty()).is_none_or(|t| {
+                if self.exact { return n.title == t || n.value.as_deref() == Some(t); }
                 let t = t.to_lowercase();
                 n.title.to_lowercase().contains(&t) || n.value.as_ref().is_some_and(|v| v.to_lowercase().contains(&t))
             })
@@ -52,7 +56,7 @@ impl Spec {
         if let Some(i) = &self.id { p.push(format!("[{}]", snippet(i, 40))); }
         if let Some(r) = &self.role { p.push(snippet(r, 40)); }
         if let Some(t) = &self.title { p.push(quote(&snippet(t, 80))); }
-        if let Some(t) = self.text.as_deref().filter(|t| !t.is_empty()) { p.push(format!("containing {}", quote(&snippet(t, 80)))); }
+        if let Some(t) = self.text.as_deref().filter(|t| !t.is_empty()) { p.push(format!("{} {}", if self.exact { "exactly" } else { "containing" }, quote(&snippet(t, 80)))); }
         if let Some(s) = self.selected { p.push(if s { "selected".into() } else { "not selected".into() }); }
         p.join(" ")
     }
@@ -256,6 +260,22 @@ mod tests {
         assert!(Spec { role: Some("AXRow".into()), selected: Some(true), ..Spec::default() }.find(&t).len() == 1);
         assert!(Spec { selected: Some(true), ..Spec::default() }.is_empty(), "on its own it selects nothing");
         assert!(spec("other.txt", Some(true)).describe().ends_with("selected"));
+    }
+
+    #[test]
+    fn exact_text_is_the_whole_title_or_value_case_included() {
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXRow").with_selected(true).with_children(vec![
+            Node::new("", "AXTextField").with_value("old-notes.txt"),
+            Node::new("", "AXStaticText").with_title("Notes.TXT"),
+        ])]);
+        t.assign_ids();
+        let spec = |text: &str, exact: bool| Spec { text: Some(text.into()), selected: Some(true), exact, ..Spec::default() };
+        assert_eq!(spec("notes.txt", false).find(&t).len(), 2, "a part of either, any case");
+        assert!(spec("notes.txt", true).find(&t).is_empty(), "neither is exactly notes.txt");
+        assert_eq!(spec("old-notes.txt", true).find(&t).len(), 1, "the whole value");
+        assert_eq!(spec("Notes.TXT", true).find(&t).len(), 1, "the whole title");
+        assert!(spec("notes.TXT", true).find(&t).is_empty(), "case counts");
+        assert!(spec("notes.txt", true).describe().contains("exactly"));
     }
 
     #[test]

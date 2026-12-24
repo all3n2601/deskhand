@@ -554,10 +554,29 @@ fn a_finder_recipe_stops_before_its_menu_choice_unless_go_to_folder_closed_and_s
                 _ => p,
             }
         };
+        // (d) the field closed and the selected item's name only contains the one named: only the exact name check stops it
+        let lookalike_closed = {
+            let mut t = scripted_tree(stem, "Finder");
+            finder_rows(&mut t)[1] = finder_row("old-notes.txt", true);
+            t.assign_ids();
+            let p = FakePlatform::with_tree("Finder", t).with_menus(menus()).also_drift_after(4, go_to_folder_done(None));
+            match stem {
+                "finder-move-to-trash" => p.also_drift_after(5, |t| {
+                    finder_rows(t).retain(|r| !r.selected);
+                    t.assign_ids();
+                }),
+                "finder-duplicate" => p.also_drift_after(5, |t| {
+                    finder_rows(t).push(finder_row("old-notes copy.txt", false));
+                    t.assign_ids();
+                }),
+                _ => p,
+            }
+        };
         for (case, platform, before) in [
             ("field stays", field_stays, ["notes.txt", "other.txt"]),
             ("wrong item selected", wrong_selection, ["notes.txt", "other.txt"]),
             ("field stays, a look-alike is selected", lookalike, ["notes.txt", "old-notes.txt"]),
+            ("field gone, a look-alike is selected", lookalike_closed, ["notes.txt", "old-notes.txt"]),
         ] {
             let mut b = Local(Engine::new(FakeDesktop::new().with("Finder", platform), Policy::deny(vec![])).with_risky(RiskyMode::Allow));
             let out = run(&mut b, &r, &args(stem), false).unwrap();
