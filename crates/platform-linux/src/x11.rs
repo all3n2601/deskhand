@@ -285,8 +285,9 @@ impl X11 {
     /// menu, a dialog of its own) is painted black where it overlaps, as found before and again after the read, so the
     /// picture never carries pixels of a window the policy did not judge. Nothing is sent to any window and nothing changes
     /// on the screen. `Err(Unsupported)`: a pixel layout this does not read; `Err(NotFound)`: the window is gone or the area
-    /// is off the screen; `Err(Conflict)`: the window's client area is not `area` before or after the read (it moved);
-    /// `Err(Unavailable)`: the connection failed.
+    /// is off the screen; `Err(Conflict)`: the window is not mapped or its client area is not `area` (it moved);
+    /// `Err(Unavailable)`: the connection failed. The server is grabbed for the checks and the read, so nothing on the screen
+    /// changes in between.
     ///
     /// Known limit: what lies BELOW the window is not taken out. On a server without a compositing manager (Xvfb, the
     /// sandbox) nothing below shows except through a shaped window's cut-outs (the SHAPE extension, for example rounded
@@ -297,18 +298,33 @@ impl X11 {
         let layout = self.layout().ok_or(ErrorCode::Unsupported)?;
         if !layout.is_bgrx() { return Err(ErrorCode::Unsupported); }
         let screen = self.conn.setup().roots.get(self.screen).ok_or(ErrorCode::Unavailable)?;
-        // the window must still be where the caller saw it, before and after the read: a window that moved or was resized in
-        // between would make the rectangle someone else's pixels
-        let here = |e| move |b: Option<Bounds>| if b == Some(area) { Ok(()) } else { Err(e) };
-        self.client_area(window).map_err(|_| ErrorCode::Unavailable).and_then(here(ErrorCode::Conflict))?;
-        let clip = clip_to_screen(area, screen.width_in_pixels, screen.height_in_pixels).ok_or(ErrorCode::NotFound)?;
+        // Nothing on the screen may change between the checks and the read: the server is grabbed (other clients wait, for one
+        // image) and let go on every path.
+        self.conn.grab_server().map_err(|_| ErrorCode::Unavailable)?;
+        let r = self.capture_grabbed(window, area, screen.width_in_pixels, screen.height_in_pixels);
+        let _ = self.conn.ungrab_server();
+        let _ = self.conn.flush();
+        r
+    }
+
+    fn capture_grabbed(&self, window: u32, area: Bounds, sw: u16, sh: u16) -> Result<(Bounds, u16, u16, Vec<u8>), deskhand_core::ErrorCode> {
+        use deskhand_core::ErrorCode;
+        // the window must be on the screen (mapped, its frame too) and where the caller saw it, before and after the read: a
+        // window that was unmapped, moved or resized would make the rectangle someone else's pixels
+        let here = || -> Result<(), ErrorCode> {
+            if !self.viewable(window).map_err(|_| ErrorCode::Unavailable)? { return Err(ErrorCode::Conflict); }
+            if self.client_area(window).map_err(|_| ErrorCode::Unavailable)? != Some(area) { return Err(ErrorCode::Conflict); }
+            Ok(())
+        };
+        here()?;
+        let clip = clip_to_screen(area, sw, sh).ok_or(ErrorCode::NotFound)?;
         let top = self.top_level(window).map_err(|_| ErrorCode::Unavailable)?.ok_or(ErrorCode::NotFound)?;
         let before = self.windows_above(top).map_err(|_| ErrorCode::Unavailable)?.ok_or(ErrorCode::NotFound)?;
         let (x, y, w, h) = clip;
         let reply = self.conn.get_image(ImageFormat::Z_PIXMAP, self.root, x, y, w, h, !0).map_err(|_| ErrorCode::Unavailable)?.reply().map_err(|_| ErrorCode::Unavailable)?;
         // what came over the window while it was read is taken out too; a window that went away cannot be told apart
         let after = self.windows_above(top).map_err(|_| ErrorCode::Unavailable)?.ok_or(ErrorCode::NotFound)?;
-        self.client_area(window).map_err(|_| ErrorCode::Unavailable).and_then(here(ErrorCode::Conflict))?;
+        here()?;
         let mut bgra = bgrx_to_bgra(reply.data, w, h).ok_or(ErrorCode::Unavailable)?;
         let mut over = covered(clip, &before);
         over.extend(covered(clip, &after));
