@@ -5,7 +5,8 @@
 //! area is read from the screen with the X server's `GetImage` on the root window (`A11y::x_capture`): an X server without a
 //! compositing manager keeps no pixels for the covered part of a window, so the window alone cannot be read (macOS pictures
 //! the window on its own). Whatever is stacked above the window (another app's window, a menu, a dialog) is painted black
-//! in the picture, so it never carries pixels of a window the policy did not judge. Nothing is sent to the window: no key,
+//! in the picture, and so is whatever lies outside the window's own frame and SHAPE region, so it never carries pixels of a
+//! window the policy did not judge. With a compositing manager running the read is refused (translucency). Nothing is sent to the window: no key,
 //! no pointer, no raise. On X11 a pixel is a point, so `scale` is 1 unless the picture was shrunk to `max_side`.
 //!
 //! Wayland has no such read (a client cannot see other clients' pixels without asking the person through a portal), so

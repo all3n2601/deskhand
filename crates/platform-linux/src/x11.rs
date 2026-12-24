@@ -6,6 +6,7 @@
 //! take the front, so none of this is attempted there (see `docs/focus.md`).
 use x11rb::connection::Connection;
 use x11rb::protocol::screensaver::ConnectionExt as _;
+use x11rb::protocol::shape::{ConnectionExt as _, SK};
 use crate::model::XWindow;
 use deskhand_core::{Bounds, WindowOp};
 use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, ImageFormat, ImageOrder, MapState};
@@ -241,6 +242,25 @@ pub(crate) fn blank(bgra: &mut [u8], w: u32, rects: &[(u32, u32, u32, u32)]) {
     }
 }
 
+/// Paint black every pixel of a `clip`-sized BGRA picture (root coordinates `clip`) that is outside any of `masks`: each mask
+/// is a union of rectangles (root coordinates) and a pixel is kept only if every mask holds it. A mask that holds the whole
+/// picture costs nothing.
+pub(crate) fn blank_outside(bgra: &mut [u8], clip: (i16, i16, u16, u16), masks: &[Vec<Bounds>]) {
+    let (cx, cy, cw, ch) = (i32::from(clip.0), i32::from(clip.1), i32::from(clip.2), i32::from(clip.3));
+    let holds = |r: &Bounds, x: i32, y: i32| x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h;
+    let whole = |m: &Vec<Bounds>| m.iter().any(|r| r.x <= cx && r.y <= cy && r.x + r.w >= cx + cw && r.y + r.h >= cy + ch);
+    let masks: Vec<&Vec<Bounds>> = masks.iter().filter(|m| !whole(m)).collect();
+    if masks.is_empty() { return; }
+    for py in 0..ch {
+        for px in 0..cw {
+            let (x, y) = (cx + px, cy + py);
+            if masks.iter().all(|m| m.iter().any(|r| holds(r, x, y))) { continue; }
+            let i = ((py * cw + px) * 4) as usize;
+            if let Some(p) = bgra.get_mut(i..i + 4) { p.copy_from_slice(&[0, 0, 0, 0xff]); }
+        }
+    }
+}
+
 impl X11 {
     /// The screen's pixel layout, from the connection setup and the root window's visual.
     fn layout(&self) -> Option<PixelLayout> {
@@ -261,6 +281,35 @@ impl X11 {
             w = t.parent;
         }
         Ok(None)
+    }
+
+    /// Whether a compositing manager runs on this screen (it owns `_NET_WM_CM_Sn`). Under one a window can be translucent,
+    /// so what is below it would show in a read of the root window.
+    fn compositing(&self) -> Result<bool, ()> {
+        let atom = self.atom(&format!("_NET_WM_CM_S{}", self.screen))?;
+        Ok(self.conn.get_selection_owner(atom).map_err(|_| ())?.reply().map_err(|_| ())?.owner != 0)
+    }
+
+    /// What of the screen `window` really shows, as masks for `blank_outside`: the rectangle of the window and of each of its
+    /// ancestors up to `top` (a frame smaller than its client, as when it is shaded, cuts it), and the SHAPE bounding region
+    /// of any of them that has one (rounded corners and the like, through which a window below would show).
+    fn visible_masks(&self, window: u32, top: u32) -> Result<Vec<Vec<Bounds>>, ()> {
+        let shape = x11rb::connection::RequestConnection::extension_information(&self.conn, x11rb::protocol::shape::X11_EXTENSION_NAME).map_err(|_| ())?.is_some();
+        let mut masks = vec![];
+        let mut w = window;
+        for _ in 0..32 {
+            let g = self.conn.get_geometry(w).map_err(|_| ())?.reply().map_err(|_| ())?;
+            let t = self.conn.translate_coordinates(w, self.root, 0, 0).map_err(|_| ())?.reply().map_err(|_| ())?;
+            let (ox, oy) = (i32::from(t.dst_x), i32::from(t.dst_y));
+            masks.push(vec![Bounds::new(ox, oy, i32::from(g.width), i32::from(g.height))]);
+            if shape && self.conn.shape_query_extents(w).map_err(|_| ())?.reply().map_err(|_| ())?.bounding_shaped {
+                let rects = self.conn.shape_get_rectangles(w, SK::BOUNDING).map_err(|_| ())?.reply().map_err(|_| ())?.rectangles;
+                masks.push(rects.iter().map(|r| Bounds::new(ox + i32::from(r.x), oy + i32::from(r.y), i32::from(r.width), i32::from(r.height))).collect());
+            }
+            if w == top { return Ok(masks); }
+            w = self.conn.query_tree(w).map_err(|_| ())?.reply().map_err(|_| ())?.parent;
+        }
+        Err(())
     }
 
     /// The outer rectangles of every mapped window stacked above `top` (a child of the root), override-redirect ones (menus,
@@ -289,10 +338,10 @@ impl X11 {
     /// `Err(Unavailable)`: the connection failed. The server is grabbed for the checks and the read, so nothing on the screen
     /// changes in between.
     ///
-    /// Known limit: what lies BELOW the window is not taken out. On a server without a compositing manager (Xvfb, the
-    /// sandbox) nothing below shows except through a shaped window's cut-outs (the SHAPE extension, for example rounded
-    /// corners); under a compositing manager a translucent window would show what is beneath it. Reading the window's own
-    /// pixmap through the Composite extension would close both, and is not built.
+    /// What lies BELOW the window cannot show: everything outside the window's and its frame's rectangles and SHAPE bounding
+    /// regions is painted black too (a shaded window, rounded corners), and with a compositing manager running, where a
+    /// translucent window would show what is beneath it, the read is refused (`Unsupported`). Reading the window's own
+    /// pixmap through the Composite extension would allow it there, and is not built.
     pub fn capture(&self, window: u32, area: Bounds) -> Result<(Bounds, u16, u16, Vec<u8>), deskhand_core::ErrorCode> {
         use deskhand_core::ErrorCode;
         let layout = self.layout().ok_or(ErrorCode::Unsupported)?;
@@ -316,6 +365,9 @@ impl X11 {
             if self.client_area(window).map_err(|_| ErrorCode::Unavailable)? != Some(area) { return Err(ErrorCode::Conflict); }
             Ok(())
         };
+        // under a compositing manager a translucent window shows what is below it, which nothing here can take out: refused
+        // until the window's own pixmap is read through the Composite extension
+        if self.compositing().map_err(|_| ErrorCode::Unavailable)? { return Err(ErrorCode::Unsupported); }
         here()?;
         let clip = clip_to_screen(area, sw, sh).ok_or(ErrorCode::NotFound)?;
         let top = self.top_level(window).map_err(|_| ErrorCode::Unavailable)?.ok_or(ErrorCode::NotFound)?;
@@ -329,6 +381,8 @@ impl X11 {
         let mut over = covered(clip, &before);
         over.extend(covered(clip, &after));
         blank(&mut bgra, u32::from(w), &over);
+        let masks = self.visible_masks(window, top).map_err(|_| ErrorCode::Unavailable)?;
+        blank_outside(&mut bgra, clip, &masks);
         Ok((Bounds::new(i32::from(x), i32::from(y), i32::from(w), i32::from(h)), w, h, bgra))
     }
 }
@@ -368,6 +422,20 @@ mod tests {
         let mut px = vec![9u8; 3 * 2 * 4];
         blank(&mut px, 3, &[(1, 0, 2, 1)]);
         assert_eq!(px, [[9, 9, 9, 9], [0, 0, 0, 255], [0, 0, 0, 255], [9, 9, 9, 9], [9, 9, 9, 9], [9, 9, 9, 9]].concat());
+    }
+
+    #[test]
+    fn what_is_outside_the_windows_own_region_is_painted_black() {
+        let px = |b: &[u8], x: usize, y: usize| b[(y * 4 + x) * 4];
+        // a 4x2 picture at (10, 20); the frame is the left three columns, and a shape keeps only the top row of those
+        let mut b = vec![9u8; 4 * 2 * 4];
+        blank_outside(&mut b, (10, 20, 4, 2), &[vec![Bounds::new(10, 20, 3, 2)], vec![Bounds::new(0, 0, 13, 21)], vec![Bounds::new(0, 0, 100, 100)]]);
+        assert_eq!((px(&b, 0, 0), px(&b, 2, 0), px(&b, 3, 0)), (9, 9, 0), "outside the frame");
+        assert_eq!((px(&b, 0, 1), px(&b, 2, 1)), (0, 0), "outside the shape");
+        // masks that hold the whole picture change nothing
+        let mut b = vec![9u8; 4 * 2 * 4];
+        blank_outside(&mut b, (10, 20, 4, 2), &[vec![Bounds::new(0, 0, 100, 100)], vec![Bounds::new(5, 5, 2, 2), Bounds::new(10, 20, 4, 2)]]);
+        assert!(b.iter().all(|v| *v == 9));
     }
 
     #[test]
