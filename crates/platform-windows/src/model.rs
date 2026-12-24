@@ -1115,6 +1115,13 @@ pub mod mock {
         pub top_window: Mutex<HashMap<String, usize>>,
         /// `window_write` says yes and changes nothing, like an app that keeps its size or will not close.
         pub ignore_window_writes: std::sync::atomic::AtomicBool,
+        /// Like Windows, which lists top-level windows in z-order: a minimize sends the window to the bottom of the list and a
+        /// restore brings it to the top, so the positions (the window ids) of the others change under the caller.
+        pub z_moves: std::sync::atomic::AtomicBool,
+        /// Item index -> where it sits in the z-order (negative: above the rest, positive: below), set by `z_moves`.
+        pub z_rank: Mutex<HashMap<usize, i64>>,
+        /// A close that opens a "save changes?" prompt: the window stays open, but its title and place are not what they were.
+        pub close_prompts: std::sync::atomic::AtomicBool,
         /// Every `window_write`, in order, as (item index, operation).
         pub window_writes: Mutex<Vec<(usize, deskhand_core::WindowOp)>>,
         /// `activate_window` does nothing, like a foreground lock.
@@ -1179,6 +1186,9 @@ pub mod mock {
                 closed_windows: Default::default(),
                 top_window: Default::default(),
                 ignore_window_writes: Default::default(),
+                z_moves: Default::default(),
+                z_rank: Default::default(),
+                close_prompts: Default::default(),
                 window_writes: Default::default(),
                 refuse_activate: false,
                 activated: Default::default(),
@@ -1247,6 +1257,10 @@ pub mod mock {
             w.extend(self.started.lock().unwrap().iter().filter(|(n, _)| n == app).map(|(_, i)| el(*i)));
             let closed = self.closed_windows.lock().unwrap();
             w.retain(|e| !closed.contains(&idx(e)));
+            if self.z_moves.load(std::sync::atomic::Ordering::SeqCst) {
+                let rank = self.z_rank.lock().unwrap();
+                w.sort_by_key(|e| rank.get(&idx(e)).copied().unwrap_or(0)); // stable: untouched windows keep their order
+            }
             w.iter().for_each(|e| self.see(e));
             Ok(w)
         }
@@ -1520,8 +1534,18 @@ pub mod mock {
             self.window_writes.lock().unwrap().push((idx(e), *op));
             if self.ignore_window_writes.load(std::sync::atomic::Ordering::SeqCst) { return Ok(()); }
             let app = self.app_of(idx(e)).ok_or(ErrorCode::NotFound)?;
+            if self.z_moves.load(std::sync::atomic::Ordering::SeqCst) {
+                let mut rank = self.z_rank.lock().unwrap();
+                let step = rank.len() as i64 + 1;
+                match *op { W::Minimize => { rank.insert(idx(e), step); } W::Restore => { rank.insert(idx(e), -step); } _ => {} }
+            }
             let mut items = self.items.lock().unwrap();
             let it = items.get_mut(idx(e)).ok_or(ErrorCode::NotFound)?;
+            if matches!(*op, W::Close) && self.close_prompts.load(std::sync::atomic::Ordering::SeqCst) {
+                it.name = "Do you want to save changes?".into();
+                if let Some(r) = it.rect.as_mut() { r.x += 30; r.y += 30; }
+                return Ok(());
+            }
             match *op {
                 W::Move { x, y } => if let Some(r) = it.rect.as_mut() { r.x = x; r.y = y; },
                 W::Resize { w, h } => if let Some(r) = it.rect.as_mut() { r.w = w; r.h = h; },
