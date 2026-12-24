@@ -24,6 +24,7 @@ pub const HELPER_ARG: &str = "indicator-helper";
 /// Measured on macOS: an accessory helper spawned by the daemon was made the active, frontmost app as its first panel was ordered on
 /// screen (an AppKit-defined event arrived and `isActive` turned true within about 40 ms), and kept the front, and the keyboard, until
 /// it hid. A background-only process can never be activated, and its click-through panels are still drawn at their level.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const HELPER_ACTIVATION_POLICY: isize = 2;
 
 /// How long the pill stays after the last call ended well.
