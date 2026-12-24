@@ -603,3 +603,14 @@ fn a_session_that_may_not_read_the_app_is_not_told_a_held_windows_title() {
     assert!(d.contains("window [0]") && !d.contains("Notes"), "{d}");
     assert!(d.contains(TAKEN_BACK), "still says who holds it: {d}");
 }
+
+/// The title is withheld when the app may not be read under the name its leases are kept by, though the instance asked for may be.
+#[test]
+fn a_request_naming_another_instance_is_not_told_titles_the_bare_name_may_not_read() {
+    let (mut h, _) = world_denying(Policy::deny(vec![format!("{APP}#412")]));
+    let b = open(&mut h, "agent-b");
+    h.take_back(APP, Some("0"), None).unwrap();
+    let _ = h.lease(&b, &format!("{APP}#7"), None);
+    let d = detail(&mut h);
+    assert!(!d.contains("Notes"), "{d}");
+}

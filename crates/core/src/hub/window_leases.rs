@@ -278,6 +278,10 @@ impl<P: Platform> Hub<P> {
         self.leases.get(app).is_some_and(|l| l.owner == sid) || self.window_leases.of(app).iter().any(|l| l.owner == sid)
     }
 
+    /// Whether a refusal may quote a held window's title to `sid`: it may read the app under the name it asked for and under the name the
+    /// leases are kept by (`App#412` and `App`: a deny on any one instance refuses the bare name, so titles are withheld then too).
+    fn titles_for(&mut self, sid: &str, full: &str) -> bool { self.may_see_leases(sid, full) && self.may_see_leases(sid, lease_key(full)) }
+
     /// Let go of what has lapsed on `app`. Called wherever the app's lease was dropped if it lapsed.
     pub(super) fn expire_window_leases(&mut self, app: &str) {
         let app = lease_key(app);
@@ -348,7 +352,7 @@ impl<P: Platform> Hub<P> {
                     (None, None) => "this action is the app's, not one window's: it needs the app's lease".to_string(),
                 };
                 let by = foreign.as_ref().map(|f| f.0.clone()).or(app_owner.clone());
-                let titles = self.may_see_leases(sid, full); // a window's title only to a session that may read the app
+                let titles = self.titles_for(sid, full); // a window's title only to a session that may read the app
                 self.refuse(say(self, titles), say(self, false), by.as_deref());
                 Err(ErrorCode::NoLease)
             }
@@ -367,7 +371,7 @@ impl<P: Platform> Hub<P> {
                         }
                     };
                     let by = foreign.clone().or(app_owner.clone().filter(|o| o != sid));
-                    let titles = self.may_see_leases(sid, full);
+                    let titles = self.titles_for(sid, full);
                     self.refuse(say(self, titles), say(self, false), by.as_deref());
                     return Err(ErrorCode::NoLease);
                 }
@@ -425,7 +429,7 @@ impl<P: Platform> Hub<P> {
         if !self.window_leases.any(app) { return None; }
         let fresh = self.windows_now(Some(sid), full).ok()?;
         self.reconcile_app(app, &fresh);
-        let titles = self.may_see_leases(sid, full);
+        let titles = self.titles_for(sid, full);
         let at = |id: &str, title: &str| if titles { window_text(id, title) } else { window_plain(id) };
         match target_of(action, &fresh) {
             Target::App => self.foreign_window_holder(sid, app).map(|l| format!("{} is held by {}", at(&l.window.id, &l.window.title), self.holder_of(&l.owner))),
@@ -444,7 +448,7 @@ impl<P: Platform> Hub<P> {
         if !self.window_leases.any(app) { return Ok(()); }
         if let Ok(fresh) = self.windows_now(Some(sid), full) { self.reconcile_app(app, &fresh); }
         // the whole-app lease needs no read capability, so a window's title is told only to a session that may read the app
-        let titles = self.may_see_leases(sid, full);
+        let titles = self.titles_for(sid, full);
         if let Some(l) = self.foreign_window_holder(sid, app) {
             let at = if titles { window_text(&l.window.id, &l.window.title) } else { window_plain(&l.window.id) };
             let (d, owner) = (format!("{at} is held by {}: the app cannot be leased while a window of it is", self.holder_of(&l.owner)), l.owner.clone());
