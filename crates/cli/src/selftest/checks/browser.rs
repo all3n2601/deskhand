@@ -1,6 +1,6 @@
 //! The browser checks: each runs a named script under `extension/test`, which starts its own private daemon and a throwaway,
 //! headless Chrome for Testing (or Chromium) with its own profile, serves its fixture on 127.0.0.1, and cleans up after
-//! itself. Exit 0 pass, 1 fail, 77 skipped. Never `firefox.mjs` (it starts the installed Zen), and never a glob of tests.
+//! itself. Exit 0 pass, 1 fail, 77 skipped. Never `firefox.mjs` (it can start an installed Firefox or Zen), and never a glob of tests.
 use crate::selftest::model::Verdict;
 use crate::selftest::Ctx;
 use std::time::Duration;

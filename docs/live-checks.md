@@ -55,7 +55,7 @@ and runs `target/debug/deskhand selftest --results deskhand-selftest-results --r
 - **Only `y` or `yes` is yes** (any case, spaces around). An empty line, end of input, Ctrl-C or anything else is no. Whatever you
   typed before a question appeared is thrown away, so an early Enter cannot answer it. With no terminal on stdin, every check that
   needs you is skipped.
-- **Browser checks** run only the named scripts under `extension/test` (never `firefox.mjs`, which starts the installed Zen, and
+- **Browser checks** run only the named scripts under `extension/test` (never `firefox.mjs`, which can start an installed Firefox or Zen (see R6.5 in `docs/manual-tests.md` for running it by hand), and
   never a glob): each starts its own private daemon and a headless Chrome for Testing with a throwaway `--user-data-dir`, serves
   its fixture on 127.0.0.1, writes the native-messaging manifest into that throwaway profile only, and removes everything after.
   `--repo` (or the checkout the binary was built from) says where the scripts are; the kit never guesses from the current directory.
