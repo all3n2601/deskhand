@@ -412,7 +412,7 @@ handling or its terminal prompt (flush, poll) has run against a real terminal: t
   background menu choice (`r3.10-file-picker` is skipped, with the answer, if it needs the front).
 
 ### R3.10 and R7.7: file-picker, Finder, Calculator, System Settings, Calendar and Mail recipes (macOS): NOT RUN LIVE, checklist for the owner
-Written without launching, activating or typing into any real app. What ran: `cargo test` on the fake platform (every built-in plans, runs to the end on a scripted tree per recipe, and passes `deskhand recipe validate`; the risky marker, `--allow-risky`, Move to Trash, Calendar's `confirm` and Mail's missing Send each have tests, mutation-checked). Everything below is for the owner, against a scratch folder, with the stop key (Escape twice) ready. Each recipe launches its app without activating it; a `cmd` chord (the pickers' `cmd+shift+G`) needs the app in front.
+Written without launching, activating or typing into any real app. What ran: `cargo test` on the fake platform (every built-in plans, runs to the end on a scripted tree per recipe, and passes `deskhand recipe validate`; the risky marker, `--allow-risky`, Move to Trash, Rename, Calendar's `confirm`, Mail's missing Send and the Finder selected-row check each have tests; each such rule was also broken by hand once, on a throwaway edit, to see its test fail (no script repeats that)). Everything below is for the owner, against a scratch folder, with the stop key (Escape twice) ready. Each recipe launches its app without activating it; a `cmd` chord (the pickers' `cmd+shift+G`) needs the app in front.
 
 Setup (a scratch folder, nothing of yours):
 ```sh
@@ -439,7 +439,8 @@ deskhand recipe list | grep -c built-in                              # 15
    deskhand recipe run finder-reveal --allow Finder --param folder=$S --param name=notes.txt          # expected: the folder opens with notes.txt selected (confirm)
    deskhand recipe run finder-new-folder --allow Finder --param folder=$S --param name=new-dir && ls -d $S/new-dir
    deskhand recipe run finder-duplicate --allow Finder --param folder=$S --param name=notes.txt && ls $S   # "notes copy.txt"
-   deskhand recipe run finder-rename --allow Finder --param folder=$S --param name="notes copy.txt" --param new_name=renamed.txt && ls $S
+   deskhand recipe run finder-rename --allow Finder --param folder=$S --param name="notes copy.txt" --param new_name=renamed.txt              # refused: names --allow-risky, nothing runs
+   deskhand recipe run finder-rename --allow Finder --param folder=$S --param name="notes copy.txt" --param new_name=renamed.txt --allow-risky && ls $S
    ```
    Move to Trash, the risky one, in this order:
    ```sh
@@ -454,9 +455,10 @@ deskhand recipe list | grep -c built-in                              # 15
    The precondition (do these first, in **list view**, before any of the runs above that change a file). Each must stop at step 4 with `expect: FAIL` and never reach step 5:
    ```sh
    deskhand recipe run finder-move-to-trash --allow Finder --param folder=$S --param name=no-such-file.txt --allow-risky   # Go to Folder cannot find it: stops at step 4, nothing trashed
-   deskhand recipe run finder-rename --allow Finder --param folder=$S/no-such-dir --param name=notes.txt --param new_name=x.txt   # stops at step 4; ls $S unchanged
+   deskhand recipe run finder-rename --allow Finder --param folder=$S/no-such-dir --param name=notes.txt --param new_name=x.txt --allow-risky   # stops at step 4; ls $S unchanged
    ```
    Then, with Finder's window for `$S` in **icon view**, run `finder-reveal` for `notes.txt`: it is expected to stop at step 4 (icons are not rows, so no selection is seen). Record whether it does. The list-view `finder-reveal` run above is the check that macOS reports `AXSelected` on Finder's rows as the recipes assume (the tree's text does not show selection): if it stops at step 4 there, every Finder recipe that acts on an item will stop at step 4 too (safe, but useless), so record it.
+   Keep only one Finder window open for all of these (a selected row of the same name in another window would also satisfy the check; see docs/recipes.md). Record the role of a list row's name in `read_tree Finder` (the recipes assume `TextField` inside the row's cell) and of a sidebar item's name (assumed `StaticText`). Sidebar case: add `$S` to the sidebar yourself, then `deskhand recipe run finder-reveal --allow Finder --param folder=$(dirname $S) --param name=$(basename $S)`: Go to Folder opens the folder, the sidebar row is selected and the file list is not, so it is expected to stop at step 4. Record whether it does.
 3. **Calculator.**
    ```sh
    deskhand recipe run calculator-compute --allow Calculator --param expression="12*(3+4)" --return-state   # the state shows 84
@@ -482,6 +484,6 @@ deskhand recipe list | grep -c built-in                              # 15
    deskhand recipe run mail-compose-draft --allow Mail --risky deny --param to=nobody@example.invalid --param subject="deskhand scratch" --param body="draft only"
    ```
    Check the message is in Drafts and not in Sent, then delete the draft. Record whether the body is an `AXTextArea` (Mail's body may be a web view, and then the body step fails its check; the draft is still never sent).
-7. **Unattended.** A schedule naming `finder-move-to-trash` (any parameters) or `calendar-create-event` with `confirm = true` must be refused by `deskhand schedule validate` (`marked risky ... not run unattended`).
+7. **Unattended.** A schedule naming `finder-move-to-trash` or `finder-rename` (any parameters) or `calendar-create-event` with `confirm = true` must be refused by `deskhand schedule validate` (`marked risky ... not run unattended`).
 
 Not run: everything above. Not covered by any test: a live daemon answering `risky_mode` (only the fake hub over a real socket, `crates/rpc/tests/socket.rs`).

@@ -572,11 +572,32 @@ fn a_finder_recipe_stops_before_its_menu_choice_unless_go_to_folder_closed_and_s
                 _ => p,
             }
         };
+        // (e) the field closed, nothing is selected in the file list, and a sidebar row of the same name is selected (a
+        // favourite): its name is static text, not a file-list name field, so the role check stops it
+        let sidebar = {
+            let mut t = scripted_tree(stem, "Finder");
+            for r in finder_rows(&mut t) {
+                r.selected = false;
+            }
+            t.children[0].children.push(Node::new("", "AXOutline").with_title("Sidebar").with_children(vec![Node::new("", "AXRow")
+                .with_selected(true)
+                .with_children(vec![Node::new("", "AXCell").with_children(vec![Node::new("", "AXStaticText").with_title("notes.txt")])])]));
+            t.assign_ids();
+            let p = FakePlatform::with_tree("Finder", t).with_menus(menus()).also_drift_after(4, go_to_folder_done(None));
+            match stem {
+                "finder-duplicate" => p.also_drift_after(5, |t| {
+                    finder_rows(t).push(finder_row("notes copy.txt", false));
+                    t.assign_ids();
+                }),
+                _ => p,
+            }
+        };
         for (case, platform, before) in [
             ("field stays", field_stays, ["notes.txt", "other.txt"]),
             ("wrong item selected", wrong_selection, ["notes.txt", "other.txt"]),
             ("field stays, a look-alike is selected", lookalike, ["notes.txt", "old-notes.txt"]),
             ("field gone, a look-alike is selected", lookalike_closed, ["notes.txt", "old-notes.txt"]),
+            ("field gone, only a sidebar row of that name is selected", sidebar, ["notes.txt", "other.txt"]),
         ] {
             let mut b = Local(Engine::new(FakeDesktop::new().with("Finder", platform), Policy::deny(vec![])).with_risky(RiskyMode::Allow));
             let out = run(&mut b, &r, &args(stem), false).unwrap();
@@ -629,7 +650,7 @@ fn finder_move_to_trash_is_marked_risky_and_the_gate_refuses_it_before_anything_
 
 #[test]
 fn the_other_finder_recipes_and_the_picker_recipes_mark_nothing_risky() {
-    for stem in ["finder-new-folder", "finder-rename", "finder-duplicate", "finder-reveal", "finder-open-folder", "open-file-in-app", "save-file-as", "calculator-compute", "system-settings-open-pane"] {
+    for stem in ["finder-new-folder", "finder-duplicate", "finder-reveal", "finder-open-folder", "open-file-in-app", "save-file-as", "calculator-compute", "system-settings-open-pane"] {
         let r = recipe(stem);
         assert!(r.steps.iter().all(|s| !s.risky), "{stem}");
         // and none chooses a menu item or presses a control the risky gate would refuse
@@ -639,6 +660,26 @@ fn the_other_finder_recipes_and_the_picker_recipes_mark_nothing_risky() {
             assert!(all.iter().all(|t| deskhand_core::risky_title(t).is_none()), "{stem}: {all:?}");
         }
     }
+}
+
+#[test]
+fn finder_rename_marks_the_return_that_renames_and_the_gate_refuses_it_before_the_name_changes() {
+    let r = recipe("finder-rename");
+    let mut a = finder_args();
+    a.insert("new_name".into(), "final.txt".into());
+    let marked: Vec<_> = r.steps.iter().enumerate().filter(|(_, s)| s.risky).map(|(i, s)| (i + 1, s.tool.as_str(), s.fields.get("key").cloned())).collect();
+    assert_eq!(marked, vec![(7, "press_key", Some(serde_json::json!("Return")))], "exactly the committing Return is marked");
+    assert!(r.steps.iter().all(|s| s.when.is_none()), "no parameter can drop the marked step");
+    assert_eq!(r.expand(&a).unwrap().risky_steps(), vec![7]);
+    for (mode, code) in [(RiskyMode::Deny, "risky_blocked"), (RiskyMode::Ask, "approval_denied")] {
+        let mut b = Local(Engine::new(FakeDesktop::new().with("Finder", scripted_platform("finder-rename", "Finder")), Policy::deny(vec![])).with_risky(mode));
+        let out = run(&mut b, &r, &a, false).unwrap();
+        assert!(out.is_error && out.text.contains(code) && out.text.contains("stopped at step 7 of 7"), "{mode:?}: {}", out.text);
+        // (the fake edits the name field as it is typed; Finder renames only on the Return refused here)
+    }
+    let mut b = Local(Engine::new(FakeDesktop::new().with("Finder", scripted_platform("finder-rename", "Finder")), Policy::deny(vec![])).with_risky(RiskyMode::Allow));
+    let out = run(&mut b, &r, &a, false).unwrap();
+    assert!(!out.is_error, "{}", out.text);
 }
 
 #[test]

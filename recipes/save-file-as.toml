@@ -1,5 +1,5 @@
 name = "save-file-as"
-description = "Save the front TextEdit document via File > Save, Go to Folder (cmd+shift+G), filename entry, confirm, and verify the dialog closes."
+description = "Save the front, never-saved TextEdit document via File > Save, Go to Folder (cmd+shift+G), filename entry, confirm, and verify the dialog closes."
 app = "TextEdit"
 
 [params.folder]
@@ -22,7 +22,8 @@ path = ["File", "Save…"]
 [[steps]]
 tool = "press_key"
 key = "cmd+shift+g"
-expect = { element_exists = { role = "AXTextField" } }
+# the Save panel itself is up (File > Save… opens it only for a document never saved); the next step checks the Go to Folder field
+expect = { element_exists = { role = "AXButton", title = "Save" } }
 
 [[steps]]
 tool = "set_value"
