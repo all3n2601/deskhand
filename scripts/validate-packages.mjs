@@ -258,12 +258,13 @@ function stepBrew(ctx) {
     if (audit.status !== 0) status = "fail";
     if (status === "pass") {
       // Mutation check: formulae broken on purpose must be REFUSED by the same audit, or a green audit proves nothing. In
-      // a third-party tap Homebrew skips some core-only checks, so several breakages are tried and the result of each is
-      // printed; the audit must refuse at least one, and the list says which kinds of mistake it can see.
+      // a third-party tap Homebrew skips some core-only checks (CI showed that a missing `license` line is NOT refused), so
+      // several breakages are tried and the result of each is printed. Every one but the license must be refused; the
+      // generator's own --check (step gen) is what holds the license line.
       const f = join(dir, "Formula/deskhand.rb");
       const good = readFileSync(f, "utf8");
       const MUTANTS = [
-        ["no license line", (t) => t.split("\n").filter((l) => !/^\s*license /.test(l)).join("\n")],
+        ["no license line", (t) => t.split("\n").filter((l) => !/^\s*license /.test(l)).join("\n"), false],
         ["no desc line", (t) => t.split("\n").filter((l) => !/^\s*desc /.test(l)).join("\n")],
         ["description that starts with an article and ends with a full stop", (t) => t.replace(/desc "([^"]*)"/, 'desc "A $1."')],
         ["download URL over plain http", (t) => t.replace(/url "https:/, 'url "http:')],
@@ -271,17 +272,15 @@ function stepBrew(ctx) {
         ["no test block", (t) => t.replace(/\n  test do[\s\S]*?\n  end\n/, "\n")],
         ["class name that does not match the file", (t) => t.replace("class Deskhand < Formula", "class Deskhandx < Formula")],
       ];
-      let caught = 0;
-      for (const [name, edit] of MUTANTS) {
+      for (const [name, edit, mustRefuse = true] of MUTANTS) {
         const bad = edit(good);
         if (bad === good) { status = "fail"; lines.push(`mutation check '${name}' changed nothing: the check is stale`); continue; }
         writeFileSync(f, bad);
         const r = run("brew", ["audit", "--strict", "--formula", formula], { env });
-        lines.push(`mutation check, ${name}  ->  brew audit exit ${r.status}${r.status === 0 ? " (NOT refused)" : " (refused)"}`);
-        if (r.status !== 0) caught++;
+        lines.push(`mutation check, ${name}  ->  brew audit exit ${r.status}${r.status === 0 ? (mustRefuse ? " (NOT refused: FAIL)" : " (not refused: a known blind spot of the offline audit in a third-party tap)") : " (refused)"}`);
+        if (r.status === 0 && mustRefuse) status = "fail";
       }
       writeFileSync(f, good);
-      if (caught === 0) { status = "fail"; lines.push("brew audit refused none of the broken formulae: its answer cannot be trusted"); }
     }
   } finally {
     const un = run("brew", ["untap", BREW_TAP], { env });

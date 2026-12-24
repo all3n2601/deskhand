@@ -29,21 +29,18 @@ not for publishing. Add `--checksums DIR` to use the `.sha256` files of a real d
 
 Three read-only jobs in `.github/workflows/ci.yml` (they run on every pull request, never in `release.yml`):
 
-- **package-npm**: Ubuntu (Node 18 and 22), macOS and Windows (Node 22): `--only npm`.
+- **package-npm**: Ubuntu (Node 18 and 22), macOS and Windows (Node 22), each with the npm the runner ships (10.x), plus an Ubuntu leg with npm pinned to 11.20.0 (the install-scripts block, below): `--only npm`.
 - **package-brew**: `macos-latest`: `--only brew`. It makes the tap with `brew tap-new --no-git deskhand-ci/validate`
   (no git repository, so it cannot be pushed), copies the generated `deskhand.rb` in, runs `brew trust --formula` on
   it (current Homebrew refuses to load a formula from a tap it was not told to trust; the trust list is a file under
   `$XDG_CONFIG_HOME`, which the script points into its temp folder, so `~/.homebrew/trust.json` is never written),
   runs `brew style` and `brew audit --strict --formula`, and removes the tap. It installs no package. The script refuses to touch a tap of
   that name it did not make (a marker file inside it says so).
-- **package-winget**: `windows-latest`: `--only gen,schema`, and `--only winget` when the runner has `winget.exe`.
-  A probe step prints which tools are there. Whether the runner has winget is stated in the job log and in the
-  pull request that added the job; if it does not, the winget manifests were checked **only** against the pinned
-  schemas, not by `winget validate`.
+- **package-winget**: `windows-latest`: `--only gen,schema,winget`. The runner has `winget.exe` (v1.11.510 on the first run) and `winget validate --manifest` accepts the generated folder; the step **fails** if a future image lacks winget, it does not skip. A copy of the manifest without `InstallerUrl` and `InstallerSha256` must be refused by `winget validate` too (a mutation check, so a green result means the validator looked). The pinned-schema check runs in the same job and in the `node-scripts` job's tests.
 
 The Linux leg of the formula (`on_linux`) is not audited: the job runs on macOS only.
 
-## The schema check is a stand-in
+## The schema check: a second opinion, and the fallback
 
 `scripts/lib/json-schema.mjs` is a small draft-07 checker that knows the keywords the three pinned schemas use
 (`type`, `enum`, `const`, `not`, `oneOf`, `$ref`, `properties`, `required`, `items`, the length, size and pattern
@@ -55,8 +52,18 @@ schemas are Microsoft's, MIT licensed, copied byte for byte from `microsoft/wing
 `packaging/winget/schemas/README.md`; `SHA256SUMS` makes an edit fail a test. `.gitattributes` marks them `-text`
 so a Windows checkout does not change the bytes.
 
-`winget validate` also applies semantic rules that no JSON schema holds (for example that the installer URL's
-manifest is consistent with its type). Where a runner lacks winget those rules are not checked here.
+`winget validate` applies rules of its own that a JSON schema does not express. On a machine without winget (a
+Mac, Linux, an image without it) only the schema check runs and those rules are **not** checked; the schema check
+is a different program from `winget validate` and passing it is not the same as passing it.
+
+## What the offline audit can and cannot see
+
+After the audit passes, the job audits seven deliberately broken copies of the formula and requires six of them to
+be **refused** (exit 1): no `desc`, a description that starts with an article and ends with a full stop, a plain
+`http://` download URL, a too-short `sha256`, no `test do` block, a class name that does not match the file. The
+seventh, a formula with **no `license` line, is not refused** by `brew audit --strict` in a third-party tap (observed on CI, Homebrew 7.0.21):
+that check is a core-tap one. The generator's own `--check` (step `gen`) is what holds the license line, and
+`brew audit --online` / the core rules are the owner's run on the real tap.
 
 ## Audit checks that cannot apply to an unpublished formula
 
