@@ -50,4 +50,5 @@
 - [Versioning](versioning.md)
 - [Docs site](site.md)
 - [Manual tests](manual-tests.md)
+- [Live check kit](live-checks.md)
 - [One tool list: compat gap audit](superpowers/specs/2026-12-21-one-tool-list-gaps.md)

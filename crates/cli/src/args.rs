@@ -406,6 +406,7 @@ USAGE:
                   [--secrets-file path] [--secret-bind name=App1,App2] [--fake | --daemon | --socket <path>]
   deskhand view <trace.jsonl|audit.jsonl> [--out file.html] [--include-text]
   deskhand doctor [--fix]
+  deskhand selftest [--list] [--results <dir>] [--only ids] [--rerun] [--no-foreground] [--no-browser] ...   (live check kit, macOS; docs/live-checks.md)
   deskhand resume (--daemon | --socket <path>)
   deskhand approvals (list | approve <id> [--yes] | deny <id> | --watch) (--daemon | --socket <path>) [--json] [--count N] [--for SECONDS]
   deskhand policy (explain <app|-> <capability|all> | check) [--policy-file p] [--allow ..] [--deny ..] [--ask ..] [--json]
