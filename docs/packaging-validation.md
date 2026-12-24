@@ -1,0 +1,93 @@
+# Package validation (R8.2, R8.3)
+
+The Homebrew formula, the winget manifests and the npm launcher are prepared but **not published**. This page says
+how they are checked anyway, by what, and what that does not prove. Nothing here publishes, submits, tags or pushes;
+no job has a secret.
+
+```sh
+node scripts/validate-packages.mjs              # gen, schema, npm: needs node and ruby only
+node scripts/validate-packages.mjs --only npm
+node scripts/validate-packages.mjs --all        # also brew and winget (fails if a tool is missing)
+node scripts/validate-packages.mjs --all --skip-missing   # a missing tool becomes a loud SKIP
+```
+
+The input is `scripts/test/fixtures/dry-run-checksums/`: the file names a release dry run produces, with made-up
+hashes. The generated formula and manifests start with a line saying they are generated from unsigned files and are
+not for publishing. Add `--checksums DIR` to use the `.sha256` files of a real dry run or release instead.
+
+## What each step does
+
+| Step | Needs | What it proves | What it does not prove |
+|---|---|---|---|
+| `gen` | node, ruby | The generator runs on the file names a release makes; the formula parses as Ruby; the three YAML files parse and carry the keys the generator requires | That Homebrew or winget accept them |
+| `schema` | node, ruby | The three winget files satisfy Microsoft's published **1.6.0** `version`, `installer` and `defaultLocale` JSON schemas, pinned in `packaging/winget/schemas/` (hash-checked), and have no key the schema does not list | That `winget validate` agrees: it is a different program (see below) |
+| `npm` | node, npm | `npm pack` holds exactly `package.json`, `README.md`, `bin/`, `lib/` (no tests); the tarball installs into a throwaway prefix, npm links `deskhand`, the postinstall runs (download skipped); the installed launcher exits 127 with the fix when no binary is there (on macOS: the missing file and `npm rebuild deskhand`; on Linux and Windows, where no release binary exists yet, the "no prebuilt deskhand" text), passes `--version`, arguments, exit codes (0, 7), stdin and stdout through to the binary it finds, and exits 126 for a `DESKHAND_BIN` that does not exist | That the real download, SHA-256 check and unzip work (they need a published release), or that a registry install behaves like a tarball install |
+| `brew` (opt-in) | Homebrew | In a throwaway local tap: `brew style` is clean and `brew audit --strict --formula` passes, offline | `brew audit --online` (URL answers, checksum matches, repository notable), `brew install`, `brew test` |
+| `winget` (opt-in) | `winget.exe` | `winget validate --manifest` accepts the generated folder | `winget install --manifest`, the winget-pkgs validation bot |
+
+## CI
+
+Three read-only jobs in `.github/workflows/ci.yml` (they run on every pull request, never in `release.yml`):
+
+- **package-npm**: Ubuntu (Node 18 and 22), macOS and Windows (Node 22): `--only npm`.
+- **package-brew**: `macos-latest`: `--only brew`. It makes the tap with `brew tap-new --no-git deskhand-ci/validate`
+  (no git repository, so it cannot be pushed), copies the generated `deskhand.rb` in, runs `brew trust --formula` on
+  it (current Homebrew refuses to load a formula from a tap it was not told to trust; the trust list is a file under
+  `$XDG_CONFIG_HOME`, which the script points into its temp folder, so `~/.homebrew/trust.json` is never written),
+  runs `brew style` and `brew audit --strict --formula`, and removes the tap. It installs no package. The script refuses to touch a tap of
+  that name it did not make (a marker file inside it says so).
+- **package-winget**: `windows-latest`: `--only gen,schema`, and `--only winget` when the runner has `winget.exe`.
+  A probe step prints which tools are there. Whether the runner has winget is stated in the job log and in the
+  pull request that added the job; if it does not, the winget manifests were checked **only** against the pinned
+  schemas, not by `winget validate`.
+
+The Linux leg of the formula (`on_linux`) is not audited: the job runs on macOS only.
+
+## The schema check is a stand-in
+
+`scripts/lib/json-schema.mjs` is a small draft-07 checker that knows the keywords the three pinned schemas use
+(`type`, `enum`, `const`, `not`, `oneOf`, `$ref`, `properties`, `required`, `items`, the length, size and pattern
+keywords, `uniqueItems`) and **throws on any other keyword**, so a schema it cannot judge fails instead of passing.
+On top of the schemas it rejects unknown keys in an object that declares its keys (winget does; the schemas alone
+would not). The tests in `scripts/test/validate-packages.test.mjs` break a generated manifest twelve ways (bad hash,
+bad URL, unknown type, misspelt key, missing keys, over-long text, wrong shapes) and need each to be reported. The
+schemas are Microsoft's, MIT licensed, copied byte for byte from `microsoft/winget-cli` at the commit named in
+`packaging/winget/schemas/README.md`; `SHA256SUMS` makes an edit fail a test. `.gitattributes` marks them `-text`
+so a Windows checkout does not change the bytes.
+
+`winget validate` also applies semantic rules that no JSON schema holds (for example that the installer URL's
+manifest is consistent with its type). Where a runner lacks winget those rules are not checked here.
+
+## Audit checks that cannot apply to an unpublished formula
+
+`brew audit --strict` is run **offline and without `--new`**: nothing is filtered or skipped by the script, and a
+failure of `brew style` or `brew audit` fails the job with Homebrew's own output in the log. The checks that need a
+published project are the ones behind `--online` and `--new` (the download URL answers, the SHA-256 matches the file,
+the GitHub repository is old and notable enough for core, the version is not already in a tap); they would fail on
+the fixture's made-up hashes and non-existent URLs. They are left to the owner on the signed release
+(`brew audit --strict --online all3n2601/deskhand/deskhand`, [releasing.md](releasing.md)). `--online` can be
+passed to the script for that run.
+
+## npm 11 and install scripts
+
+Found while building the check: npm 11.20 (current at the time of writing) **blocks a dependency's install scripts by
+default**; a project must list the package under `allowScripts` in its `package.json`. The launcher gets its binary
+in a `postinstall` script, so on such an npm:
+
+- installing the tarball without an approval skips the postinstall (npm warns "install scripts not yet covered by
+  allowScripts"), and the installed `deskhand` then prints the "no deskhand binary" text and exits 127;
+- the launcher's own advice, `npm rebuild deskhand`, does not run it either unless the package is approved;
+- `--allow-scripts` is refused for a project-scoped install (`EALLOWSCRIPTS`) and works for `npm install -g` and
+  `npx`/`npm exec`. A package installed from a tarball is approved by its `file:` spec, not by name; a registry
+  package by name (`deskhand` or `deskhand@0.0.1`).
+
+The check therefore writes the approval into the throwaway prefix's `package.json` (older npm ignores the field).
+What this means for `npx deskhand mcp` once the package is published is **not tested** (no registry copy exists):
+see the manual checks in [manual-tests.md](manual-tests.md). A launcher that downloads the binary on its first run
+instead of in `postinstall` would not depend on this; that is a design decision for the owner, not made here.
+
+## Still needs the owner
+
+A signed release, a real tap, a winget-pkgs pull request and a real install on a clean machine: the list is in
+[manual-tests.md](manual-tests.md#package-validation-r82-r83-checks-that-ran-in-ci-and-what-still-needs-the-owner)
+and the publishing steps are in [releasing.md](releasing.md).

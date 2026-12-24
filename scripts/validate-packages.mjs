@@ -34,6 +34,9 @@ import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { parseYaml, rubyAvailable, DEFAULT_WINGET_ID } from "./gen-package-manifests.mjs";
 import { validate } from "./lib/json-schema.mjs";
+import { createRequire } from "node:module";
+
+const { targetFor } = createRequire(import.meta.url)("../npm/lib/targets.js");
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 export const FIXTURE_CHECKSUMS = join(ROOT, "scripts/test/fixtures/dry-run-checksums");
@@ -191,13 +194,17 @@ function stepNpm(ctx) {
     const prob = [];
     if (r.error) prob.push(`could not run: ${r.error.message}`);
     if (r.status !== code) prob.push(`exit ${r.status}${r.signal ? ` (${r.signal})` : ""}, want ${code}`);
-    if (stdout !== undefined && r.stdout !== stdout) prob.push(`stdout ${JSON.stringify(r.stdout)}, want ${JSON.stringify(stdout)}`);
+    if (stdout !== undefined && r.stdout.replace(/\r\n/g, "\n") !== stdout) prob.push(`stdout ${JSON.stringify(r.stdout)}, want ${JSON.stringify(stdout)}`);
     for (const s of [].concat(stderr ?? [])) if (!r.stderr.includes(s)) prob.push(`stderr lacks ${JSON.stringify(s)}: ${JSON.stringify(tail(r.stderr, 5))}`);
     if (prob.length) fails.push(`${label}: ${prob.join("; ")}`);
     else lines.push(`launcher ${label}: ok`);
   };
-  // 1. No binary downloaded and no DESKHAND_BIN: the launcher says so and exits 127, printing nothing on stdout.
-  expect("without a binary exits 127 and says how to get one", launcher(["--version"]), { code: 127, stdout: "", stderr: ["deskhand: no deskhand binary at", "npm rebuild deskhand", "DESKHAND_BIN"] });
+  // 1. No binary downloaded and no DESKHAND_BIN: the launcher says so and exits 127, printing nothing on stdout. Only macOS
+  // has a release binary (npm/lib/targets.js): there the text names the missing file and `npm rebuild deskhand`, on any
+  // other platform it says there is no prebuilt binary and points at the source build.
+  const supported = (() => { try { targetFor(process.platform, process.arch); return true; } catch { return false; } })();
+  expect(`without a binary exits 127 and says what to do (${supported ? "a supported platform" : `no release binary for ${process.platform}/${process.arch}`})`, launcher(["--version"]),
+    { code: 127, stdout: "", stderr: supported ? ["deskhand: no deskhand binary at", "npm rebuild deskhand", "DESKHAND_BIN"] : ["deskhand: no prebuilt deskhand for", "cargo build --release -p deskhand-cli"] });
   // 2-4. node stands in for the binary (the launcher only has to start it with the same arguments, stdio and exit code).
   const asNode = { env: { DESKHAND_BIN: process.execPath } };
   expect("`--version` reaches the binary (stdout and exit 0)", launcher(["--version"], asNode), { code: 0, stdout: `${process.version}\n` });
@@ -220,7 +227,9 @@ function stepBrew(ctx) {
   const out = join(ctx.work, "brew-out");
   const g = generate(out, ctx.checksums, "brew");
   if (!g.ok) return { status: "fail", lines: ["the generator failed:", g.log] };
-  const env = brewEnv();
+  // Homebrew refuses to load a formula from a tap it has not been told to trust (`brew trust`). The trust list is a file in
+  // $XDG_CONFIG_HOME/homebrew, so it is pointed at the work folder: the real ~/.homebrew/trust.json is never written.
+  const env = { ...brewEnv(), XDG_CONFIG_HOME: join(ctx.work, "brew-config") };
   const repo = (tap) => run("brew", ["--repository", tap], { env });
   const tapDir = repo(BREW_TAP).stdout.trim();
   if (tapDir && existsSync(tapDir)) {
@@ -237,8 +246,11 @@ function stepBrew(ctx) {
     cpSync(join(out, "Formula/deskhand.rb"), join(dir, "Formula/deskhand.rb"));
     lines.push(`local tap ${BREW_TAP} at ${dir} (no git, never pushed); formula copied in`);
     const formula = `${BREW_TAP}/deskhand`;
+    const trust = run("brew", ["trust", "--formula", formula], { env });
+    lines.push(`$ brew trust --formula ${formula}  (trust list kept in the work folder)  ->  exit ${trust.status}`);
+    if (trust.status !== 0) { status = "fail"; lines.push(tail(`${trust.stdout}${trust.stderr}`)); return { status, lines }; }
     const style = run("brew", ["style", formula], { env });
-    lines.push(`$ brew style ${formula}  ->  exit ${style.status}`, tail(`${style.stdout}${style.stderr}`));
+    lines.push(`$ brew style ${formula}  ->  exit ${style.status}`, style.status === 0 ? "(output left out: brew style installs rubocop gems first, and prints no offenses)" : tail(`${style.stdout}${style.stderr}`, 60));
     if (style.status !== 0) status = "fail";
     const auditArgs = ["audit", "--strict", ...(ctx.online ? ["--online"] : []), "--formula", formula];
     const audit = run("brew", auditArgs, { env });
