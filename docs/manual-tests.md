@@ -436,7 +436,7 @@ deskhand recipe list | grep -c built-in                              # 15
 2. **Finder (R7.7).**
    ```sh
    deskhand recipe run finder-open-folder --allow Finder --param path=$S
-   deskhand recipe run finder-reveal --allow Finder --param folder=$S --param name=notes.txt          # notes.txt selected
+   deskhand recipe run finder-reveal --allow Finder --param folder=$S --param name=notes.txt          # expected: the folder opens with notes.txt selected (confirm)
    deskhand recipe run finder-new-folder --allow Finder --param folder=$S --param name=new-dir && ls -d $S/new-dir
    deskhand recipe run finder-duplicate --allow Finder --param folder=$S --param name=notes.txt && ls $S   # "notes copy.txt"
    deskhand recipe run finder-rename --allow Finder --param folder=$S --param name="notes copy.txt" --param new_name=renamed.txt && ls $S
@@ -449,7 +449,14 @@ deskhand recipe list | grep -c built-in                              # 15
    deskhand recipe run finder-move-to-trash --allow Finder --param folder=$S --param name=renamed.txt --allow-risky --risky ask    # approval_denied at step 5; renamed.txt still there
    deskhand recipe run finder-move-to-trash --allow Finder --param folder=$S --param name=renamed.txt --allow-risky                # ran all 6; renamed.txt is in the Trash (Put Back to undo)
    ```
-   Record: the menu titles `Rename` and `Move to Trash`, and whether the last check (`AXRow` containing the name is absent) holds in list view and in icon view.
+   Record: the menu titles `Rename` and `Move to Trash`, and whether the last check (no element shows the name) holds in list view.
+
+   The precondition (do these first, in **list view**, before any of the runs above that change a file). Each must stop at step 4 with `expect: FAIL` and never reach step 5:
+   ```sh
+   deskhand recipe run finder-move-to-trash --allow Finder --param folder=$S --param name=no-such-file.txt --allow-risky   # Go to Folder cannot find it: stops at step 4, nothing trashed
+   deskhand recipe run finder-rename --allow Finder --param folder=$S/no-such-dir --param name=notes.txt --param new_name=x.txt   # stops at step 4; ls $S unchanged
+   ```
+   Then, with Finder's window for `$S` in **icon view**, run `finder-reveal` for `notes.txt`: it is expected to stop at step 4 (icons are not rows, so no selection is seen). Record whether it does. The list-view `finder-reveal` run above is the check that macOS reports `AXSelected` on Finder's rows as the recipes assume (the tree's text does not show selection): if it stops at step 4 there, every Finder recipe that acts on an item will stop at step 4 too (safe, but useless), so record it.
 3. **Calculator.**
    ```sh
    deskhand recipe run calculator-compute --allow Calculator --param expression="12*(3+4)" --return-state   # the state shows 84

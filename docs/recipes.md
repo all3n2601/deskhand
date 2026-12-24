@@ -23,7 +23,7 @@ deskhand recipe run textedit-append-text --param text="Meeting at 3"
 deskhand recipe run textedit-append-text --param text="Meeting at 3" --dry-run
 ```
 
-A recipe is not a language. It has no conditions, no loops and no way to call anything, including another recipe. If you need that, drive deskhand from an SDK or a [workflow](plugins.md).
+A recipe is not a language. It has no loops, no branches on what the app shows and no way to call anything, including another recipe. Its one condition is a step's `when`, which leaves a step in or out by a `bool` parameter the person gives before the run (see Steps); an `expect` can only stop the run, never choose another path. If you need that, drive deskhand from an SDK or a [workflow](plugins.md).
 
 ## Commands
 
@@ -88,6 +88,8 @@ Two optional step fields, neither of which adds a condition or a loop:
 - `risky = true` marks a step that saves, sends or removes something whose label the risky-action gate would not catch (Calendar's `Save`), or one it would and that the recipe wants to say out loud (Finder's `Move to Trash`). A marked step needs two say-sos, and each is checked with the parameters filled in, so a marked step that a `when` leaves out needs neither:
   1. **The person's, for this run:** `recipe run` refuses a recipe that would run a marked step unless `--allow-risky` is given (as `--allow-quit` is for a quit; a dry run needs no flag and says which steps are marked). A schedule or a trigger never runs one (see "On a schedule").
   2. **The engine's gate, at the step:** `run_steps` asks the engine for the risky-action mode that applies to this session at that moment (`--risky`, raised to `deny` while `--taint-guard enforce` holds a tainted session; over a daemon, method `risky_mode`) and runs the step only under `allow`. Under `deny` it is refused with `risky_blocked`; under `ask` with `approval_denied`, because a marker has no approval to hold (the person can do it themselves, or run it under `--risky allow`); and a backend that cannot say its mode (an older daemon) refuses it too. A refused step is never sent, and the batch stops there. The dry run forecasts the same refusal.
+
+  Where a refusal shows: in the tool result (and `recipe run`'s output), as the stopping step with its code and reason. Against a daemon, the audit log holds the batch's `batch.end` line with `failed_at=<step>`, but no line for the refused step itself, because it never reached the engine; for the same reason it is not counted in the engine's `risky_blocks` metric, which counts only actions the gate itself refused.
 
 `return_state`, `state_mode` and `dry_run` are not allowed in a step: the person asks for a dry run or state read (`--dry-run`, `--return-state`), a recipe cannot.
 
@@ -281,17 +283,21 @@ Built into the binary from [`recipes/`](../recipes) (a project or user recipe of
 | `open-file-in-app` | TextEdit | **file picker (R3.10):** `File > Open…`, `cmd+shift+G` (Go to Folder), set the path, Return, check the panel's `Open` button is there, press it, check the panel is gone |
 | `save-file-as` | TextEdit | **file picker (R3.10):** `File > Save…` on an untitled document, `cmd+shift+G`, set the folder, Return, set `Save As:`, press `Save`, check the panel is gone |
 | `finder-open-folder` | Finder | `Go > Go to Folder…`, type a path (checked), Return: opens a window, changes no file |
-| `finder-reveal` | Finder | Go to Folder with `folder/name`: the folder opens with the item selected; checks the item is shown. Changes no file |
+| `finder-reveal` | Finder | Go to Folder with `folder/name`; checks the Go to Folder field is gone and a selected row shows `name`. Finder is expected to open the folder with the item selected (to confirm live). Changes no file |
 | `finder-new-folder` | Finder | open `folder`, `File > New Folder`, type the name, Return, check it is shown |
-| `finder-rename` | Finder | select `folder/name` (Go to Folder), `File > Rename`, type `new_name`, Return, check it is shown |
-| `finder-duplicate` | Finder | select `folder/name`, `File > Duplicate`, check a copy is shown |
-| `finder-move-to-trash` | Finder | **risky:** select `folder/name`, `File > Move to Trash` (marked `risky`, and `move to trash` is also a rule of the risky gate), check it is gone. Needs `--allow-risky`; refused under `--risky deny` or `ask`. Finder's Put Back takes it out of the Trash |
+| `finder-rename` | Finder | select `folder/name` (Go to Folder, checked as below), `File > Rename`, type `new_name`, Return, check it is shown |
+| `finder-duplicate` | Finder | select `folder/name` (checked as below), `File > Duplicate`, check a copy is shown |
+| `finder-move-to-trash` | Finder | **risky:** select `folder/name` (checked as below), `File > Move to Trash` (marked `risky`, and `move to trash` is also a rule of the risky gate), check it is gone. Needs `--allow-risky`; refused under `--risky deny` or `ask`. Finder's Put Back takes it out of the Trash |
 | `calculator-compute` | Calculator | clear (`Escape`), type a sum (only digits, `+ - * / . % ( )` and spaces), Return; `--return-state` reads the result |
 | `system-settings-open-pane` | System Settings | **read-only:** `View > <pane>`, the pane one of a fixed list (`choices`); `--return-state` reads its values. No step types, presses or sets anything |
 | `calendar-create-event` | Calendar | `File > New Event`, set title, date and time (each checked); stops before Save unless `--param confirm=true`, and the Save step is marked `risky` (so it also needs `--allow-risky`, and the gate applies) |
 | `mail-compose-draft` | Mail | `File > New Message`, set To, Subject and body (each checked). **Never sends:** the recipe has no press and no key step at all (Send is a button, and `cmd+shift+D`); a test refuses any step text containing "send" or a label the risky gate matches |
 
 None uses `quit_app` or a pointer action, none runs a shell, types a secret or moves a window, and every step that changes something has an `expect`, or (a menu choice, which takes none) is followed by a step that has one; the one exception is `textedit-append-text`, kept as it was (its `append_text` reads its result back itself). Two steps exist only to carry a check: `press_key Escape` after Finder's Duplicate and Move to Trash changes nothing there.
+
+**Finder: the item must be selected before the menu choice.** `finder-reveal`, `finder-rename`, `finder-duplicate` and `finder-move-to-trash` act on whatever Finder has selected, so the Return that closes Go to Folder carries two checks, and the run stops there unless both hold: the Go to Folder field (an `AXTextField` holding `folder/name`) is gone, and an element whose text contains `name` is selected or inside a selected row (`element_exists` with `selected = true`; on macOS this reads `AXSelected` on rows). If Go to Folder fails (no such path, the field stays open, the wrong item is selected), the menu step is never sent. Two limits: the name check is a substring (`notes.txt` would also match a selected `old-notes.txt`, which is why the field-gone check comes with it), and only rows report selection, so in icon view (no rows) the check fails and the recipe stops without acting. Use list or column view. `finder-new-folder` checks that the field is gone and a window is shown before `File > New Folder`.
+
+**Why `save-file-as`'s Save is not marked risky.** It writes a new file under a name and folder the person gives, which is what they asked for, and it cannot overwrite: when the name is taken the panel asks to Replace, the recipe never presses that, and its last check (the panel is gone) fails. So it needs no `--allow-risky`, and the risky gate's own rules still apply to its steps as to any call.
 
 **Picker flows (R3.10).** Each step works on the panel through the engine's dialog scoping (a sheet in front scopes what a `role` finds), so `set_value` with `role = "AXTextField"` lands in the Go to Folder field. `cmd+shift+G` is a `cmd` chord: on an app that is not in front it is refused with `foreground_required` (the in-process `recipe run` has no `--foreground`), so either bring TextEdit forward yourself before the run, or run through a daemon started with `--foreground allow` (or `ask`) and `recipe run --daemon`. `save-file-as` stops at its last check, without pressing anything more, if the name is taken (the panel asks to Replace) or the folder does not exist. For a web page's file field use `browser_upload_file`; `file_picker_state` / `file_picker_choose` are the agent's tools for one Open panel and are not steps.
 
