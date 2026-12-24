@@ -528,8 +528,9 @@ jobs:
       - name: Generate the formula and run brew style and brew audit --strict on it
         run: node scripts/validate-packages.mjs --only brew
 
-  # The winget manifests: generated, then checked against the pinned Microsoft 1.6.0 schemas, then `winget validate`
-  # if this runner has winget (GitHub's Windows Server images are not guaranteed to; the probe step says which).
+  # The winget manifests: generated, checked against the pinned Microsoft 1.6.0 schemas, then `winget validate
+  # --manifest` (windows-latest has winget.exe; the step FAILS if a future image does not, instead of skipping),
+  # then a copy with its installer URL and hash removed, which winget validate must refuse.
   package-winget:
     runs-on: windows-latest
     timeout-minutes: 20
@@ -540,28 +541,13 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
-      - name: Which tools does this runner have?
-        id: probe
+      - name: Tool versions
         shell: pwsh
         run: |
-          $winget = Get-Command winget -ErrorAction SilentlyContinue
-          if ($winget) { winget --version; "winget=true" >> $env:GITHUB_OUTPUT }
-          else { Write-Output "::warning::winget is not on this runner: only the schema check runs, not winget validate"; "winget=false" >> $env:GITHUB_OUTPUT }
-          $ruby = Get-Command ruby -ErrorAction SilentlyContinue
-          if ($ruby) { ruby --version; "ruby=true" >> $env:GITHUB_OUTPUT }
-          else { Write-Output "::warning::ruby is not on this runner"; "ruby=false" >> $env:GITHUB_OUTPUT }
-      - name: Generate the manifests and check them against the pinned schemas
-        if: steps.probe.outputs.ruby == 'true'
-        run: node scripts/validate-packages.mjs --only gen,schema
-      - name: winget validate --manifest
-        if: steps.probe.outputs.winget == 'true'
-        run: node scripts/validate-packages.mjs --only winget
-      - name: Fail if nothing could be checked
-        if: steps.probe.outputs.ruby != 'true'
-        shell: pwsh
-        run: |
-          Write-Output "::error::this runner has no ruby, so the manifests could not even be read; nothing was checked"
-          exit 1
+          ruby --version
+          winget --version
+      - name: Generate, check against the pinned schemas, winget validate
+        run: node scripts/validate-packages.mjs --only gen,schema,winget
 
   # Both extensions built with extension/build.sh and zipped (manifest.json at the root, the layout the
   # browser stores take), after checking that every version in the tree is the workspace version and that the

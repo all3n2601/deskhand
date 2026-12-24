@@ -276,7 +276,16 @@ function stepWinget(ctx) {
   const dir = wingetDir(ctx.out, ctx.version);
   const r = run("winget", ["validate", "--manifest", dir]);
   const lines = [`winget ${v.stdout.trim()}`, `$ winget validate --manifest ${dir}  ->  exit ${r.status}`, tail(`${r.stdout}${r.stderr}`)];
-  return { status: r.status === 0 ? "pass" : "fail", lines };
+  if (r.status !== 0) return { status: "fail", lines };
+  // Mutation check: a copy with the installer's URL and hash removed must be REFUSED, or `winget validate` here proves nothing.
+  const broken = join(ctx.work, "winget-broken");
+  cpSync(dir, broken, { recursive: true });
+  const inst = join(broken, `${DEFAULT_WINGET_ID}.installer.yaml`);
+  writeFileSync(inst, readFileSync(inst, "utf8").split("\n").filter((l) => !/InstallerUrl:|InstallerSha256:/.test(l)).join("\n"));
+  const b = run("winget", ["validate", "--manifest", broken]);
+  lines.push(`mutation check: the same folder without InstallerUrl and InstallerSha256  ->  exit ${b.status} (must not be 0)`);
+  if (b.status === 0) return { status: "fail", lines: [...lines, "winget validate accepted a manifest with no installer URL or hash: its answer cannot be trusted"] };
+  return { status: "pass", lines };
 }
 
 const RUNNERS = { gen: stepGen, schema: stepSchema, npm: stepNpm, brew: stepBrew, winget: stepWinget };
