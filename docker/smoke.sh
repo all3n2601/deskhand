@@ -2,7 +2,9 @@
 # The sandbox self-test: runs inside the image, started by `deskhand-sandbox smoke` (see entrypoint.sh), with the
 # desktop up and a deskhand daemon running under the image's default policy (plus one extra allowed window, see
 # entrypoint.sh). It lists the fixture app, reads its tree, performs a verified action through the daemon, and
-# checks that the policy holds: an app that is not allowed is hidden and a risky press is refused.
+# checks that the policy holds: an app that is not allowed is hidden and a risky press is refused. Then
+# docker/mcp_smoke.py, through the MCP tools: screenshots (size, a change after the app changed, another app's window
+# painted out), OCR of known text, press_key into a focused field, and a second toolkit (the GTK4 fixture).
 #
 #   docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 -e DESKHAND_SMOKE_HARDENED=1 deskhand-sandbox smoke
 #
@@ -33,6 +35,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk
 prog, label = sys.argv[1], sys.argv[2]
+big = sys.argv[3] if len(sys.argv) > 3 else None
 GLib.set_prgname(prog)
 GLib.set_application_name(prog)
 win = Gtk.Window(title=prog)
@@ -42,6 +45,10 @@ button = Gtk.Button(label=label)
 button.connect("clicked", lambda _b: status.set_text("pressed"))
 box.pack_start(status, False, False, 0)
 box.pack_start(button, False, False, 0)
+if big:  # large known text for the OCR check
+    text = Gtk.Label()
+    text.set_markup('<span font_desc="DejaVu Sans Bold 28">' + GLib.markup_escape_text(big) + "</span>")
+    box.pack_start(text, False, False, 12)
 win.add(box)
 win.connect("destroy", Gtk.main_quit)
 win.show_all()
@@ -49,11 +56,12 @@ Gtk.main()
 PY
 python3 /tmp/smoke-window.py "$RISKY" Delete >/dev/null 2>&1 </dev/null &
 python3 /tmp/smoke-window.py "$OTHER" Hello >/dev/null 2>&1 </dev/null &
+python3 /tmp/smoke-window.py smoke-ocr Hello "DESKHAND SANDBOX" >/dev/null 2>&1 </dev/null &
 
 # `doctor` reads the accessibility bus in this process (no policy), so it shows every window that is there.
 for _ in $(seq 1 60); do
   DOC=$($DH doctor 2>&1)
-  if echo "$DOC" | grep -q "$APP" && echo "$DOC" | grep -q "$RISKY" && echo "$DOC" | grep -q "$OTHER"; then break; fi
+  if echo "$DOC" | grep -q "$APP" && echo "$DOC" | grep -q "$RISKY" && echo "$DOC" | grep -q "$OTHER" && echo "$DOC" | grep -q smoke-ocr; then break; fi
   sleep 0.5
 done
 echo "=== doctor"; echo "$DOC"
@@ -88,6 +96,10 @@ check "and the window did not change"                 holds RTREE 'AXStaticText 
 # ---- the daemon wrote an audit log without the typed text ----
 check "the daemon wrote an audit log"                 sh -c "grep -q act.request '$DESKHAND_AUDIT'"
 check "and it never recorded the text"                sh -c "! grep -q Ada '$DESKHAND_AUDIT'"
+
+# ---- pixels, OCR, keys and a second toolkit, through the MCP tools (docker/mcp_smoke.py) ----
+echo "=== MCP: screenshot, ocr, press_key, GTK4"
+if python3 -u /usr/local/lib/deskhand/mcp_smoke.py; then echo "ok   the MCP checks"; else echo "FAIL the MCP checks"; fail=1; fi
 
 # ---- the container runs the way docs/sandbox.md says ----
 if [ "${DESKHAND_SMOKE_HARDENED:-0}" = 1 ]; then

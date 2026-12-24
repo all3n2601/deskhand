@@ -285,12 +285,22 @@ impl X11 {
     /// menu, a dialog of its own) is painted black where it overlaps, as found before and again after the read, so the
     /// picture never carries pixels of a window the policy did not judge. Nothing is sent to any window and nothing changes
     /// on the screen. `Err(Unsupported)`: a pixel layout this does not read; `Err(NotFound)`: the window is gone or the area
-    /// is off the screen; `Err(Unavailable)`: the connection failed.
+    /// is off the screen; `Err(Conflict)`: the window's client area is not `area` before or after the read (it moved);
+    /// `Err(Unavailable)`: the connection failed.
+    ///
+    /// Known limit: what lies BELOW the window is not taken out. On a server without a compositing manager (Xvfb, the
+    /// sandbox) nothing below shows except through a shaped window's cut-outs (the SHAPE extension, for example rounded
+    /// corners); under a compositing manager a translucent window would show what is beneath it. Reading the window's own
+    /// pixmap through the Composite extension would close both, and is not built.
     pub fn capture(&self, window: u32, area: Bounds) -> Result<(Bounds, u16, u16, Vec<u8>), deskhand_core::ErrorCode> {
         use deskhand_core::ErrorCode;
         let layout = self.layout().ok_or(ErrorCode::Unsupported)?;
         if !layout.is_bgrx() { return Err(ErrorCode::Unsupported); }
         let screen = self.conn.setup().roots.get(self.screen).ok_or(ErrorCode::Unavailable)?;
+        // the window must still be where the caller saw it, before and after the read: a window that moved or was resized in
+        // between would make the rectangle someone else's pixels
+        let here = |e| move |b: Option<Bounds>| if b == Some(area) { Ok(()) } else { Err(e) };
+        self.client_area(window).map_err(|_| ErrorCode::Unavailable).and_then(here(ErrorCode::Conflict))?;
         let clip = clip_to_screen(area, screen.width_in_pixels, screen.height_in_pixels).ok_or(ErrorCode::NotFound)?;
         let top = self.top_level(window).map_err(|_| ErrorCode::Unavailable)?.ok_or(ErrorCode::NotFound)?;
         let before = self.windows_above(top).map_err(|_| ErrorCode::Unavailable)?.ok_or(ErrorCode::NotFound)?;
@@ -298,6 +308,7 @@ impl X11 {
         let reply = self.conn.get_image(ImageFormat::Z_PIXMAP, self.root, x, y, w, h, !0).map_err(|_| ErrorCode::Unavailable)?.reply().map_err(|_| ErrorCode::Unavailable)?;
         // what came over the window while it was read is taken out too; a window that went away cannot be told apart
         let after = self.windows_above(top).map_err(|_| ErrorCode::Unavailable)?.ok_or(ErrorCode::NotFound)?;
+        self.client_area(window).map_err(|_| ErrorCode::Unavailable).and_then(here(ErrorCode::Conflict))?;
         let mut bgra = bgrx_to_bgra(reply.data, w, h).ok_or(ErrorCode::Unavailable)?;
         let mut over = covered(clip, &before);
         over.extend(covered(clip, &after));

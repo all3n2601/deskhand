@@ -129,6 +129,9 @@ jobs:
           persist-credentials: false
       - name: Build the image
         run: docker build -f docker/Dockerfile -t deskhand-sandbox:ci .
+      - name: Image size
+        run: docker image inspect deskhand-sandbox:ci --format '{{.Size}}' | awk '{ printf "deskhand-sandbox:ci is %.0f MB\n", $1 / 1000000 }'
+      # Screenshots, OCR, press_key and the GTK4 fixture are checked here too (docker/mcp_smoke.py), with the same flags.
       - name: Smoke test inside the container
         run: |
           docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 \

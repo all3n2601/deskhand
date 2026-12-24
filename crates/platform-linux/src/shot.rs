@@ -100,6 +100,7 @@ impl<B: A11y + 'static> WindowPicture for AppWindow<B> {
             Ok((_, p)) => Shot::new(rect(&p.bounds), p.width, p.height, p.bgra).map_err(Failure::from),
             Err(ErrorCode::Unsupported) if self.0.a11y.session() != Session::X11 => Err(Failure::new(ErrorCode::Unsupported, WAYLAND_NO_PICTURE)),
             Err(ErrorCode::Unavailable) => Err(Failure::new(ErrorCode::Unavailable, "the app has no window on the screen to take a picture of (minimized, or not mapped yet)")),
+            Err(ErrorCode::Conflict) => Err(Failure::new(ErrorCode::Conflict, "the window moved or changed size while its picture was taken; try again")),
             Err(c) => Err(c.into()),
         }
     }

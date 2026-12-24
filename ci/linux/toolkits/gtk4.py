@@ -9,8 +9,10 @@ import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gio, GLib, GObject, Gtk  # noqa: E402
 
-GLib.set_prgname("deskhand-fixture")
-GLib.set_application_name("deskhand-fixture")
+# another name lets it run beside the GTK3 fixture (the sandbox smoke test, docker/smoke.sh); CI keeps the default
+NAME = os.environ.get("DH_FIXTURE_NAME", "deskhand-fixture")
+GLib.set_prgname(NAME)
+GLib.set_application_name(NAME)
 
 LIST_ROWS = int(os.environ.get("LIST_ROWS", "300"))
 TABLE_ROWS = int(os.environ.get("TABLE_ROWS", "200"))
