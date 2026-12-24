@@ -135,7 +135,7 @@ impl X11 {
         for &w in &clients {
             let claimed = self.prop32(w, pid_atom, AtomEnum::CARDINAL, 1)?.first().copied();
             let known = if xres { self.client_pid(w)? } else { None };
-            if owner_pid(known, claimed) == Some(pid) { mine.push(w); }
+            if owner_pid(xres, known, claimed) == Some(pid) { mine.push(w); }
         }
         let top = stack.iter().rev().copied().find(|w| mine.contains(w));
         let mut out = Vec::with_capacity(mine.len());
@@ -153,7 +153,7 @@ impl X11 {
 
     /// The process of the X client that created `window`, as the server knows it from the client's local connection
     /// (X-Resource `LOCAL_CLIENT_PID`); `None` when the server cannot tell (a remote client, an old server).
-    fn client_pid(&self, window: u32) -> Result<Option<u32>, ()> {
+    pub fn client_pid(&self, window: u32) -> Result<Option<u32>, ()> {
         let spec = [ClientIdSpec { client: window, mask: ClientIdMask::LOCAL_CLIENT_PID }];
         match self.conn.res_query_client_ids(&spec).map_err(|_| ())?.reply() {
             Ok(r) => Ok(r.ids.iter().find(|i| i.spec.mask == ClientIdMask::LOCAL_CLIENT_PID).and_then(|i| i.value.first().copied())),
@@ -254,10 +254,10 @@ pub(crate) fn children_above(kids: &[u32], top: u32) -> Result<Option<&[u32]>, (
     Ok(Some(above))
 }
 
-/// Which process a window belongs to: what the X server knows of the client that made it (X-Resource), else what the window
-/// says of itself (`_NET_WM_PID`, which any client can set to any number). A window whose two answers disagree goes by the
-/// server's.
-pub(crate) fn owner_pid(known: Option<u32>, claimed: Option<u32>) -> Option<u32> { known.or(claimed) }
+/// Which process a window belongs to. Where the server has X-Resource, only what it knows of the client that made the window
+/// counts: a window it cannot tell about belongs to no process, whatever it says of itself. Only on a server without
+/// X-Resource is the window's own word taken (`_NET_WM_PID`, which any client can set to any number).
+pub(crate) fn owner_pid(xres: bool, known: Option<u32>, claimed: Option<u32>) -> Option<u32> { if xres { known } else { claimed } }
 
 /// The most rectangles a picture is cut by (the windows above it, or one SHAPE region): more is refused rather than processed,
 /// so a window with a pathological shape cannot make a capture slow.
@@ -530,10 +530,12 @@ mod tests {
 
     #[test]
     fn a_window_belongs_to_the_process_the_server_knows_not_the_one_it_names() {
-        assert_eq!(owner_pid(Some(7), Some(9)), Some(7), "a window claiming another app's pid");
-        assert_eq!(owner_pid(None, Some(9)), Some(9), "the server cannot tell: the window's own word");
-        assert_eq!(owner_pid(Some(7), None), Some(7));
-        assert_eq!(owner_pid(None, None), None);
+        assert_eq!(owner_pid(true, Some(7), Some(9)), Some(7), "a window claiming another app's pid");
+        assert_eq!(owner_pid(true, None, Some(9)), None, "the server has X-Resource but cannot tell: no process, not the window's word");
+        assert_eq!(owner_pid(true, Some(7), None), Some(7));
+        assert_eq!(owner_pid(false, None, Some(9)), Some(9), "no X-Resource: the window's own word");
+        assert_eq!(owner_pid(false, Some(7), Some(9)), Some(9));
+        assert_eq!(owner_pid(false, None, None), None);
     }
 
     #[test]

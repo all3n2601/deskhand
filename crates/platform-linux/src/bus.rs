@@ -143,6 +143,9 @@ pub struct Bus {
     cache_conn: std::sync::OnceLock<Connection>,
 }
 
+/// A window id, the process the server says owns it, and where it is: `(x, y, w, h)`.
+type SeenKey = (u32, Option<u32>, (i32, i32, i32, i32));
+
 /// The X side of the focus watch (R5.2): one connection to the display, made on first use, and the time this process last sent
 /// input of its own. Kept apart from the accessibility bus so reading the front does not depend on it.
 #[derive(Default)]
@@ -152,7 +155,9 @@ pub struct XState {
     /// from the person's.
     own_input: Mutex<Option<std::time::Instant>>,
     /// When this process first saw each window it was asked to picture (see `capture`).
-    first_seen: Mutex<HashMap<u32, std::time::Instant>>,
+    /// Keyed by the window, the process the server says owns it and where it is, so a window id reused by another client, or a
+    /// window moved or resized, starts its wait again.
+    first_seen: Mutex<HashMap<SeenKey, std::time::Instant>>,
     /// Why the last capture was refused, beyond its code (taken by `take_capture_detail`).
     capture_detail: Mutex<Option<&'static str>>,
 }
@@ -232,14 +237,16 @@ impl XState {
     /// Pixels the window has not painted yet are whatever was on the screen there before (X keeps no picture of a window
     /// without a compositing manager, and a toolkit window has no background of its own): right after it is mapped, or right
     /// after another window over it went away, they can be another app's. Two things make that unlikely, neither makes it
-    /// impossible: a window this process has not pictured before is given `NEW_WINDOW_SETTLE` from its first sighting, and
+    /// impossible: a window this process has not pictured before (by id, owner and place: one moved, resized or now another client's counts as new) is given `NEW_WINDOW_SETTLE` from its first sighting, and
     /// every capture first asks the window to paint itself again (`X11::request_repaint`) and waits `REPAINT_WAIT`. An app
     /// that does not paint in that time (hung, slow) can still show stale pixels.
     pub fn capture(&self, window: u32, area: Bounds) -> Result<crate::model::Picture, ErrorCode> {
+        let owner = self.with_x(|x| x.client_pid(window)).flatten();
+        let key = (window, owner, (area.x, area.y, area.w, area.h));
         let age = {
             let mut seen = self.first_seen.lock().unwrap_or_else(|p| p.into_inner());
-            if seen.len() >= FIRST_SEEN_MAX && !seen.contains_key(&window) { seen.clear(); }
-            seen.entry(window).or_insert_with(std::time::Instant::now).elapsed()
+            if seen.len() >= FIRST_SEEN_MAX && !seen.contains_key(&key) { seen.clear(); }
+            seen.entry(key).or_insert_with(std::time::Instant::now).elapsed()
         };
         std::thread::sleep(settle_wait(age));
         if self.with_x(|x| x.request_repaint(window)).is_none() { return Err(ErrorCode::Unavailable); }
