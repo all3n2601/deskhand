@@ -1081,9 +1081,30 @@ fn undo<B: Backend>(b: &mut B, app: &str, after: &After, dry: bool) -> ToolResul
     r
 }
 
+/// One step of a batch, ready to run: its tool, the tool's arguments, and whether the recipe it came from marked it
+/// `risky` (a step that saves, sends or removes something whose label the risky-action gate would not match).
+struct PlannedStep {
+    tool: String,
+    args: Value,
+    risky: bool,
+}
+
+/// Why a step marked `risky` may not run under `mode`, the risky-action mode that applies now (`Api::risky_mode`), or
+/// `None` when it may. The marker counts as a match of the gate: it runs only under `allow`. Under `ask` there is no
+/// approval to hold for a marker, so it is refused (fail closed), and so it is when the backend cannot say its mode.
+fn marked_risky_refusal(mode: Option<deskhand_core::RiskyMode>) -> Option<(ErrorCode, &'static str)> {
+    use deskhand_core::RiskyMode;
+    match mode {
+        Some(RiskyMode::Allow) => None,
+        Some(RiskyMode::Deny) => Some((ErrorCode::RiskyBlocked, "this step is marked risky by its recipe (it saves, sends or removes something) and the risky-action gate is on (--risky deny, or the taint guard raised it)")),
+        Some(RiskyMode::Ask) => Some((ErrorCode::ApprovalDenied, "this step is marked risky by its recipe and the risky-action gate asks first (--risky ask), but a marked step cannot be held for approval, so it is refused; the person can do it themselves, or run it under --risky allow")),
+        None => Some((ErrorCode::RiskyBlocked, "this step is marked risky by its recipe and this server cannot say whether its risky-action gate is on, so it is refused")),
+    }
+}
+
 /// One step as the arguments of its tool: the step's own `app`, else the batch's, and never a per-step
 /// `return_state`.
-fn step_arguments(step: &Value, default_app: Option<&str>) -> Result<(String, Value), String> {
+fn step_arguments(step: &Value, default_app: Option<&str>) -> Result<PlannedStep, String> {
     let obj = step.as_object().ok_or("is not an object")?;
     let tool = obj.get("tool").and_then(Value::as_str).ok_or("has no `tool`")?;
     if !STEP_TOOLS.contains(&tool) { return Err(format!("`{tool}` cannot be used in run_steps (allowed: {})", STEP_TOOLS.join(", "))); }
@@ -1092,6 +1113,11 @@ fn step_arguments(step: &Value, default_app: Option<&str>) -> Result<(String, Va
     a.remove("return_state");
     a.remove("state_mode");
     a.remove("dry_run"); // a batch is planned as a whole (`dry_run` on run_steps), never step by step
+    let risky = match a.remove("risky") {
+        None => false,
+        Some(Value::Bool(b)) => b,
+        Some(_) => return Err("`risky` must be true or false".into()),
+    };
     if !a.contains_key("app") {
         match default_app { Some(d) => { a.insert("app".into(), Value::String(d.into())); } None => return Err("names no `app` and the batch has none".into()) }
     }
@@ -1139,23 +1165,31 @@ fn step_arguments(step: &Value, default_app: Option<&str>) -> Result<(String, Va
         }
         _ => if a.get("expect").is_some() { Err(format!("`expect` cannot be used with `{tool}`")) } else { Ok(()) },
     });
-    ok.map(|_| (tool.to_string(), a))
+    ok.map(|_| PlannedStep { tool: tool.to_string(), args: a, risky })
 }
 
 /// The per-step forecast for `run_steps` with `dry_run`: every step is planned against the app as it is now,
 /// none is run.
-fn plan_steps<B: Backend>(b: &mut B, plan: &[(String, Value)]) -> ToolResult {
+fn plan_steps<B: Backend>(b: &mut B, plan: &[PlannedStep]) -> ToolResult {
     let mut lines = vec![];
     let mut kinds = [0usize; 4];
-    for (i, (tool, step)) in plan.iter().enumerate() {
-        let mut step = step.clone();
+    for (i, ps) in plan.iter().enumerate() {
+        let mut step = ps.args.clone();
         step["dry_run"] = Value::Bool(true);
-        let r = call(b, tool, &step).unwrap_or_else(|| ToolResult::err("error: unsupported".into()));
+        let r = call(b, &ps.tool, &step).unwrap_or_else(|| ToolResult::err("error: unsupported".into()));
         let body = r.text.strip_prefix(DRY).unwrap_or(&r.text);
+        // a step refused anyway says why on its own; any other step marked risky is judged as the run would judge it
+        if ps.risky && !r.is_error && plan_kind(&r.text) != 2 {
+            if let Some((code, why)) = marked_risky_refusal(b.risky_mode()) {
+                kinds[2] += 1;
+                lines.push(format!("{}. {}: would be REFUSED ({code}): {why}", i + 1, ps.tool));
+                continue;
+            }
+        }
         // a step that could not even be planned (an unreadable app, say) counts as refused
         kinds[if r.is_error { 2 } else { plan_kind(&r.text) as usize }] += 1;
         let mut ls = body.trim_end().lines();
-        lines.push(format!("{}. {tool}: {}", i + 1, ls.next().unwrap_or("")));
+        lines.push(format!("{}. {}: {}", i + 1, ps.tool, ls.next().unwrap_or("")));
         lines.extend(ls.map(String::from));
     }
     let n = plan.len();
@@ -1187,10 +1221,10 @@ const MAX_BATCH_WAIT_SECS: f64 = 60.0;
 
 /// Refuse a batch whose steps would wait longer than `MAX_BATCH_WAIT_SECS` in all, counting each wait as the step itself
 /// would (capped at 30 s).
-fn batch_wait(plan: &[(String, Value)]) -> Result<(), String> {
+fn batch_wait(plan: &[PlannedStep]) -> Result<(), String> {
     let waits: f64 = plan.iter()
-        .filter(|(t, _)| t == "launch_app")
-        .filter_map(|(_, a)| a.get("wait_for_window_ms").and_then(Value::as_u64))
+        .filter(|ps| ps.tool == "launch_app")
+        .filter_map(|ps| ps.args.get("wait_for_window_ms").and_then(Value::as_u64))
         .map(window_wait_seconds)
         .sum();
     if waits > MAX_BATCH_WAIT_SECS {
@@ -1225,8 +1259,8 @@ fn run_steps<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
     if a.dry_run == Some(true) { return plan_steps(b, &plan); }
     let mut lines = vec![];
     // a batch that ends by quitting the app has nothing left to read: say so instead of trying (zoom and quit_app)
-    let quit_last = plan.last().filter(|(t, _)| t == "quit_app").and_then(|(_, v)| v.get("app").and_then(Value::as_str)).map(String::from);
-    let last_app = plan.last().filter(|(t, _)| t != "quit_app").and_then(|(_, v)| v.get("app").and_then(Value::as_str)).map(String::from);
+    let quit_last = plan.last().filter(|ps| ps.tool == "quit_app").and_then(|ps| ps.args.get("app").and_then(Value::as_str)).map(String::from);
+    let last_app = plan.last().filter(|ps| ps.tool != "quit_app").and_then(|ps| ps.args.get("app").and_then(Value::as_str)).map(String::from);
     let rollback = a.rollback == Some(true);
     // R3.4: the bracket around the batch. A daemon audits it and keeps the whole batch as one trace segment; the steps in
     // between are ordinary calls. A refusal to take the mark does not stop the batch (the steps are audited one by one anyway).
@@ -1234,8 +1268,15 @@ fn run_steps<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
     let mut journal = rollback::Journal::default();
     // what stopped the batch: the step, and whether it is held for the person's approval (not a failure) or the page was not ready
     let mut stopped: Option<(usize, Stop)> = None;
-    for (i, (tool, step)) in plan.iter().enumerate() {
-        let r = call(b, tool, step).unwrap_or_else(|| ToolResult::err("error: unsupported".into()));
+    for (i, ps) in plan.iter().enumerate() {
+        let (tool, step) = (&ps.tool, &ps.args);
+        // a step marked risky is judged against the mode that applies now (the taint guard can raise it mid-batch), and a
+        // refused one is never sent
+        let refused = if ps.risky { marked_risky_refusal(b.risky_mode()) } else { None };
+        let r = match refused {
+            Some((code, why)) => ToolResult::err(explain_with(code, None, Some(why.into()))),
+            None => call(b, tool, step).unwrap_or_else(|| ToolResult::err("error: unsupported".into())),
+        };
         journal.note(i, tool, step, &r);
         if r.is_error {
             lines.push(format!("{}. {tool}: FAILED {}", i + 1, r.text));
@@ -1301,7 +1342,7 @@ fn run_steps<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
                 if let Some(l) = r.line() { text.push_str(&format!("\n{l}")); }
             }
             text.push_str("\n\n");
-            text.push_str(&state_text(b, &app, state, plan.iter().any(|(t, _)| t == "type_secret")));
+            text.push_str(&state_text(b, &app, state, plan.iter().any(|ps| ps.tool == "type_secret")));
         } else if let Some(app) = quit_last {
             text.push_str(&format!("\n\n(no state to return: the last step, quit_app, has quit {}; list_apps shows what is running)", shown(&app)));
         }

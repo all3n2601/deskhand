@@ -33,6 +33,8 @@
 //!   [`LATE_GRACE`] late (the machine woke at 09:40 for a 09:00 schedule) is skipped and logged as missed.
 //! - **No quitting and no project recipes.** A recipe with a `quit_app` step can lose unsaved work, so it is not
 //!   run unattended; a recipe from `./recipes` is only ever the working directory's, so a schedule never uses one.
+//! - **No risky steps.** A step its recipe marked `risky` (a Save, a Move to Trash) needs a person's say-so each time
+//!   (`recipe run --allow-risky`), so a recipe that would run one with the schedule's parameters is not run unattended.
 use crate::localtime::{local_time_supported, At};
 use crate::recipe::{valid_recipe_name, Recipe, RecipeError};
 use crate::text::safe_inline;
@@ -208,8 +210,8 @@ impl Schedule {
     }
 }
 
-/// What an unattended run needs of a recipe (a schedule or a trigger): the parameters fill it in, and it cannot quit
-/// an app. Judged as it will run, parameters filled in: a menu path or a key could name a quit.
+/// What an unattended run needs of a recipe (a schedule or a trigger): the parameters fill it in, it cannot quit
+/// an app, and no step that will run is marked `risky`. Judged as it will run, parameters filled in: a menu path or a key could name a quit.
 pub fn check_unattended(what: &str, name: &str, recipe: &Recipe, params: &BTreeMap<String, String>) -> Result<(), RecipeError> {
     let expanded = recipe.expand(params).map_err(|e| RecipeError::new(format!("{what} {name}: {}", safe_inline(&e.to_string()))))?;
     let quits = expanded.steps.iter().any(|s| {
@@ -221,6 +223,10 @@ pub fn check_unattended(what: &str, name: &str, recipe: &Recipe, params: &BTreeM
     });
     if quits {
         return fail(format!("{what} {name}: recipe {} can quit an app (a quit_app step, a cmd+q key or a Quit menu item), which can lose unsaved work, so it is not run unattended", safe_inline(&recipe.name)));
+    }
+    // a step its recipe marked risky (it saves, sends or removes something) needs a person's say-so each time it runs
+    if let Some(n) = expanded.risky_steps().first() {
+        return fail(format!("{what} {name}: recipe {} has a step marked risky (step {n}: it saves, sends or removes something) with these parameters, so it is not run unattended", safe_inline(&recipe.name)));
     }
     Ok(())
 }
@@ -467,8 +473,26 @@ mod tests {
         assert!(extra.check(&ok).is_err(), "an unknown parameter is refused");
         let mut quits = ok.clone();
         quits.steps.push(quits.steps[0].clone());
-        quits.steps.last_mut().unwrap().tool = "quit_app".into();
+        let last = quits.steps.last_mut().unwrap();
+        last.tool = "quit_app".into();
+        last.fields.clear();
         assert!(s.check(&quits).unwrap_err().to_string().contains("not run unattended"));
+    }
+
+    #[test]
+    fn a_recipe_that_would_run_a_step_marked_risky_is_not_run_unattended() {
+        let builtin = |n: &str| Recipe::parse(crate::builtin_recipes().iter().find(|(m, _)| *m == n).unwrap().1).unwrap();
+        let trash = builtin("finder-move-to-trash");
+        let params: BTreeMap<String, String> = [("folder".to_string(), "~/x".to_string()), ("name".to_string(), "a.txt".to_string())].into();
+        let e = check_unattended("schedule", "nightly", &trash, &params).unwrap_err().to_string();
+        assert!(e.contains("marked risky") && e.contains("step 5") && e.contains("not run unattended"), "{e}");
+        // judged as it will run: Calendar's Save is marked but only runs with confirm=true
+        let cal = builtin("calendar-create-event");
+        let mut p: BTreeMap<String, String> =
+            [("title", "T"), ("date", "2026-12-25"), ("time", "10:00")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        check_unattended("trigger", "t", &cal, &p).unwrap();
+        p.insert("confirm".into(), "true".into());
+        assert!(check_unattended("trigger", "t", &cal, &p).unwrap_err().to_string().contains("marked risky"));
     }
 
     #[test]

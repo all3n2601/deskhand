@@ -29,6 +29,10 @@ pub struct Node {
     /// platform calls it (a dialog is a window there, and still counts as one); `dialog_scoped` treats it like a sheet.
     #[serde(default, skip_serializing_if = "is_false")]
     pub modal: bool,
+    /// The platform says this row is selected (macOS `AXSelected`, read for rows only). Not shown in the text; what an
+    /// `expect` with `selected` checks, so a recipe can make sure the item it is about to act on is the one selected.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub selected: bool,
     /// For finding the node again, never shown: the part of its name that does not change while the page works. A
     /// container a page names by everything inside it (`<div role="dialog">` with no label) has a `title` that changes
     /// with every word that does, so it cannot say whether the container is the same one; the page then sends the name it
@@ -212,11 +216,12 @@ impl<'a> Fmt<'a> {
 
 impl Node {
     pub fn new(id: impl Into<String>, role: impl Into<String>) -> Self {
-        Self { id: id.into(), role: role.into(), title: String::new(), value: None, children: vec![], collapsed: 0, bounds: None, note: None, modal: false, anchor: None }
+        Self { id: id.into(), role: role.into(), title: String::new(), value: None, children: vec![], collapsed: 0, bounds: None, note: None, modal: false, anchor: None, selected: false }
     }
 
     pub fn with_title(mut self, t: impl Into<String>) -> Self { self.title = t.into(); self }
     pub fn with_value(mut self, v: impl Into<String>) -> Self { self.value = Some(v.into()); self }
+    pub fn with_selected(mut self, s: bool) -> Self { self.selected = s; self }
     pub fn with_children(mut self, c: Vec<Node>) -> Self { self.children = c; self }
     pub fn with_anchor(mut self, a: impl Into<String>) -> Self { self.anchor = Some(a.into()); self }
     /// Mark this element as a modal dialog (see `modal`).

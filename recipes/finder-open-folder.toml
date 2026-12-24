@@ -17,7 +17,9 @@ path = ["Go", "Go to Folder…"]
 [[steps]]
 tool = "type_text"
 text = "{{path}}"
+expect = { value_contains = { role = "AXTextField", text = "{{path}}" } }
 
 [[steps]]
 tool = "press_key"
 key = "Return"
+expect = { element_exists = { role = "AXWindow" } }

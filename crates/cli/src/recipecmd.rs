@@ -4,7 +4,7 @@ use crate::exec;
 use deskhand_core::FakePlatform;
 use deskhand_mcp::{Backend, Local};
 use deskhand_recipes::{
-    load_file, run as run_recipe, safe_inline, Entry, Recipe, SearchPath, Source,
+    load_file, run_with_options, safe_inline, Entry, Recipe, SearchPath, Source,
 };
 use deskhand_rpc::Client;
 use std::collections::BTreeMap;
@@ -154,6 +154,19 @@ fn run_named(cli: &Cli, name: &str) -> Result<bool, String> {
     for (k, v) in &cli.params {
         params.insert(k.clone(), v.clone());
     }
+    // a step the recipe marks risky (it saves, sends or removes something) needs the person's own say-so, as a quit does;
+    // judged as it will run, so Calendar's Save counts only with confirm=true. A dry run asks nothing and needs none.
+    let risky = found.recipe.expand(&params).map_err(|e| e.to_string())?.risky_steps();
+    if !risky.is_empty() {
+        let which = risky.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
+        if cli.dry_run {
+            eprintln!("note: step(s) {which} of this recipe are marked risky; running it for real needs --allow-risky");
+        } else if !cli.allow_risky {
+            return Err(format!(
+                "`{name}` would run step(s) {which}, which the recipe marks risky (it saves, sends or removes something), so it is not run without your say-so. Read it with `deskhand recipe show {name}`, then run it with --allow-risky (or look at what it would do with --dry-run). The engine's --risky gate still applies"
+            ));
+        }
+    }
     eprintln!(
         "recipe {} from {}{}: {} step(s) on {}{}",
         found.recipe.name,
@@ -175,13 +188,14 @@ fn run_named(cli: &Cli, name: &str) -> Result<bool, String> {
             Client::connect_named(&crate::socket_path(cli), "cli-recipe").map_err(|code| {
                 deskhand_rpc::unreachable_message(code, &crate::socket_path(cli))
             })?;
-        run_on(&mut c, &found.recipe, &params, cli.dry_run)
+        run_on(&mut c, &found.recipe, &params, cli.dry_run, cli.return_state)
     } else if cli.fake {
         run_on(
             &mut Local(exec::engine_for(FakePlatform::new("TextEdit"), cli)),
             &found.recipe,
             &params,
             cli.dry_run,
+            cli.return_state,
         )
     } else {
         run_on(
@@ -189,6 +203,7 @@ fn run_named(cli: &Cli, name: &str) -> Result<bool, String> {
             &found.recipe,
             &params,
             cli.dry_run,
+            cli.return_state,
         )
     }?;
     if cli.json {
@@ -212,8 +227,9 @@ fn run_on<B: Backend>(
     recipe: &Recipe,
     params: &BTreeMap<String, String>,
     dry_run: bool,
+    return_state: bool,
 ) -> Result<deskhand_recipes::RunResult, String> {
-    run_recipe(b, recipe, params, dry_run).map_err(|e| e.to_string())
+    run_with_options(b, recipe, params, dry_run, return_state).map_err(|e| e.to_string())
 }
 
 /// `recipe from-trace`: a recording becomes a recipe file (printed, or written with `--out`, for its owner only).

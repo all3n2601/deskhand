@@ -955,3 +955,14 @@ fn a_connection_that_drops_frees_its_window_leases_and_an_old_client_sees_the_ol
     let reply = wire(&mut s, &mut r, 3, "lease.acquire", serde_json::json!({"app": "TextEdit", "ttl_ms": 5000}));
     assert_eq!(reply["error"]["data"]["code"], "locked", "b holds window 0: the app cannot be leased, and the old peer is told so as it was told of a held app");
 }
+
+#[test]
+fn the_client_asks_the_daemon_for_the_risky_mode_over_the_socket() {
+    let d = Daemon::start("risky-mode", Policy::deny(vec![]));
+    let mut c = Client::connect(&d.path).unwrap();
+    assert_eq!(c.risky_mode(), Some(deskhand_core::RiskyMode::Allow));
+    assert_eq!(c.risky_mode(), Some(deskhand_core::RiskyMode::Allow), "asked again, not cached");
+    // a connection with no session (an approver's) gets no answer: `None`, and a marked step is refused
+    let mut bare = Client::connect_bare(&d.path).unwrap();
+    assert_eq!(bare.risky_mode(), None);
+}

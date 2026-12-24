@@ -1,0 +1,46 @@
+name = "mail-compose-draft"
+description = "Compose an email draft in Mail (To, Subject, body) without ever sending; no Send step exists."
+app = "Mail"
+
+[params.to]
+type = "string"
+description = "Recipient email address"
+max_len = 320
+
+[params.subject]
+type = "string"
+description = "Email subject line"
+max_len = 200
+
+[params.body]
+type = "string"
+description = "Draft body text"
+max_len = 2000
+multiline = true
+
+[[steps]]
+tool = "launch_app"
+
+[[steps]]
+tool = "menu_action"
+path = ["File", "New Message"]
+
+[[steps]]
+tool = "set_value"
+role = "AXTextField"
+title = "To:"
+text = "{{to}}"
+expect = { value_contains = { role = "AXTextField", title = "To:", text = "{{to}}" } }
+
+[[steps]]
+tool = "set_value"
+role = "AXTextField"
+title = "Subject:"
+text = "{{subject}}"
+expect = { value_contains = { role = "AXTextField", title = "Subject:", text = "{{subject}}" } }
+
+[[steps]]
+tool = "set_value"
+role = "AXTextArea"
+text = "{{body}}"
+expect = { value_contains = { role = "AXTextArea", text = "{{body}}" } }

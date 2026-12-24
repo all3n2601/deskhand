@@ -44,7 +44,7 @@ pub use recipe::{
 };
 pub use localtime::{local_offset_secs, local_time_supported, At};
 pub use record::{derive_recipe_name, draft_from_events, DraftRecorder, RecordedDraft};
-pub use run::{run, RunResult};
+pub use run::{run, run_with_options, RunResult};
 pub use schedule::{
     check_unattended, classify, parse_duration, valid_schedule_name, Next, OnFailure, Outcome, Persisted, Schedule, State,
     MAX_SCHEDULE_BYTES,

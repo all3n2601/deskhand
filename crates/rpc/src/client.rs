@@ -585,4 +585,10 @@ impl Api for Client {
         if let deskhand_core::Capability::Ocr { app } = req { self.read_since_reconnect.insert(app.clone()); }
         Ok(r)
     }
+    /// Asked of the daemon each time, so a session the taint guard has since raised to `deny` is seen as such. An older
+    /// daemon has no `risky_mode` method, and any failure (a dropped connection too) is `None`: the step is refused.
+    fn risky_mode(&mut self) -> Option<deskhand_core::RiskyMode> {
+        let v = self.call("risky_mode", Value::Null).ok()?;
+        v.get("risky").and_then(Value::as_str).and_then(deskhand_core::RiskyMode::parse)
+    }
 }

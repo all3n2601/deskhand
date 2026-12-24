@@ -802,6 +802,13 @@ impl<P: Platform> Engine<P> {
     /// A heuristic on the label, not a security boundary: see `risky`.
     pub fn with_risky(mut self, mode: RiskyMode) -> Self { self.risky = mode; self }
 
+    /// The risky-action mode that applies to the current actor now: the configured one, raised to `Deny` while the
+    /// taint guard enforces on a tainted session (the rule `act` applies to a matched label). `run_steps` reads it to
+    /// judge a step a recipe marked `risky`, whose label the gate would not have matched.
+    pub fn effective_risky(&self) -> RiskyMode {
+        if self.guards.escalated(&self.actor) { RiskyMode::Deny } else { self.risky }
+    }
+
     /// What a pointer action or a `cmd` chord on an app that is not in front does (default `Block`: refused with
     /// `foreground_required`, exactly as before the rule existed). See `ForegroundRule`.
     pub fn with_foreground(mut self, rule: ForegroundRule) -> Self { self.foreground_rule = rule; self }
@@ -3710,6 +3717,7 @@ impl<P: Platform> Api for Engine<P> {
     fn resume(&mut self) -> Result<(), ErrorCode> { Engine::resume(self); Ok(()) }
     fn error_detail(&mut self) -> Option<String> { self.take_detail() }
     fn set_approval_id(&mut self, id: Option<String>) { Engine::set_approval_id(self, id) }
+    fn risky_mode(&mut self) -> Option<RiskyMode> { Some(self.effective_risky()) }
     fn approval_notice(&mut self) -> Option<ApprovalNotice> { self.take_approval_notice() }
     fn diagnostics(&mut self) -> Result<Vec<Check>, ErrorCode> { Ok(self.diagnostics_now()) }
 }

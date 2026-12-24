@@ -1,0 +1,55 @@
+name = "finder-rename"
+description = "Rename one item: Go to Folder with its full path selects it, then File > Rename, the new name and Return, and check the new name is shown. RISKY: the Return that renames is marked, so it needs --allow-risky."
+app = "Finder"
+
+[params.folder]
+type = "string"
+description = "The folder that holds the item, for example ~/Desktop/scratch"
+max_len = 500
+
+[params.name]
+type = "string"
+description = "The item's current name, for example draft.txt"
+max_len = 255
+
+[params.new_name]
+type = "string"
+description = "The new name, for example final.txt"
+max_len = 255
+
+[[steps]]
+tool = "launch_app"
+
+[[steps]]
+tool = "menu_action"
+path = ["Go", "Go to Folder…"]
+
+[[steps]]
+tool = "type_text"
+text = "{{folder}}/{{name}}"
+expect = { value_contains = { role = "AXTextField", text = "{{folder}}/{{name}}" } }
+
+# the Go to Folder field is gone (Finder took the path) and a selected file-list row's name field (AXTextField: a sidebar row's name is not one) is exactly this name; otherwise stop here
+[[steps]]
+tool = "press_key"
+key = "Return"
+expect = { element_absent = { role = "AXTextField", text = "{{folder}}/{{name}}" }, element_exists = { role = "AXTextField", text = "{{name}}", selected = true, exact = true } }
+
+# marked as well as the Return: a refusal here comes before Finder is in rename mode (a typed but uncommitted name
+# would be committed by Finder when focus moves away)
+[[steps]]
+tool = "menu_action"
+path = ["File", "Rename"]
+risky = true
+
+[[steps]]
+tool = "type_text"
+text = "{{new_name}}"
+expect = { value_contains = { role = "AXTextField", text = "{{new_name}}" } }
+
+# Return is what renames the file: marked risky, so it needs --allow-risky and the engine's gate at allow
+[[steps]]
+tool = "press_key"
+key = "Return"
+risky = true
+expect = { element_exists = { text = "{{new_name}}" } }

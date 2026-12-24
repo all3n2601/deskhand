@@ -1,0 +1,41 @@
+name = "finder-duplicate"
+description = "Duplicate one item: Go to Folder with its full path selects it, then File > Duplicate, and check a copy is shown."
+app = "Finder"
+
+[params.folder]
+type = "string"
+description = "The folder that holds the item, for example ~/Desktop/scratch"
+max_len = 500
+
+[params.name]
+type = "string"
+description = "The item's name, for example notes.txt"
+max_len = 255
+
+[[steps]]
+tool = "launch_app"
+
+[[steps]]
+tool = "menu_action"
+path = ["Go", "Go to Folder…"]
+
+[[steps]]
+tool = "type_text"
+text = "{{folder}}/{{name}}"
+expect = { value_contains = { role = "AXTextField", text = "{{folder}}/{{name}}" } }
+
+# the Go to Folder field is gone (Finder took the path) and a selected file-list row's name field (AXTextField: a sidebar row's name is not one) is exactly this name; otherwise stop here
+[[steps]]
+tool = "press_key"
+key = "Return"
+expect = { element_absent = { role = "AXTextField", text = "{{folder}}/{{name}}" }, element_exists = { role = "AXTextField", text = "{{name}}", selected = true, exact = true } }
+
+[[steps]]
+tool = "menu_action"
+path = ["File", "Duplicate"]
+
+# Escape changes nothing here: the step is where the check goes (menu_action takes no expect)
+[[steps]]
+tool = "press_key"
+key = "Escape"
+expect = { element_exists = { text = " copy" } }

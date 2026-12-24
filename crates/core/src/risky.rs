@@ -39,6 +39,10 @@ impl RiskyMode {
     pub fn parse(s: &str) -> Option<Self> {
         match s { "allow" => Some(Self::Allow), "ask" => Some(Self::Ask), "deny" => Some(Self::Deny), _ => None }
     }
+    /// The word `parse` reads.
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Allow => "allow", Self::Ask => "ask", Self::Deny => "deny" }
+    }
 }
 
 /// The rules, already folded: each is a phrase of lower-case ASCII words (or, for CJK, a fragment).
@@ -47,7 +51,7 @@ const RULES: &[&str] = &[
     // English
     "send", "delete", "erase", "purchase", "buy", "pay", "submit", "post", "transfer", "checkout",
     "confirm payment", "confirm order", "place order",
-    "empty trash", "empty bin",
+    "empty trash", "empty bin", "move to trash", "move to bin",
     "format disk", "format drive", "format volume", "format card", "format partition", "format usb", "format storage",
     // Spanish, French, German, Italian, Portuguese, Dutch (accents folded)
     "enviar", "eliminar", "borrar", "comprar", "pagar", "publicar",
@@ -280,7 +284,7 @@ mod tests {
             ("Delete", "delete"), ("Delete All", "delete"), ("Move to Trash / Delete", "delete"), ("Erase Disk", "erase"),
             ("Purchase", "purchase"), ("Buy Now", "buy"), ("Pay $4.99", "pay"), ("Submit Review", "submit"),
             ("Post", "post"), ("Transfer funds", "transfer"), ("Confirm Payment", "confirm payment"),
-            ("Place order", "place order"), ("Empty Trash…", "empty trash"), ("Format Disk…", "format disk"),
+            ("Place order", "place order"), ("Empty Trash…", "empty trash"), ("Move to Trash", "move to trash"), ("Move to Bin", "move to bin"), ("Format Disk…", "format disk"),
             ("Format USB drive", "format usb"),
         ] {
             assert_eq!(rule(label), Some(expect), "{label:?}");

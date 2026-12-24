@@ -131,6 +131,8 @@ pub struct FakePlatform {
     named_effects: Vec<(String, String, String)>,
     /// After this many successful actions, change the UI once: (acts to wait for, change).
     drift: RefCell<Option<Drift>>,
+    /// More changes like `drift`, each once, for a scripted app that changes at several steps (`also_drift_after`).
+    more_drifts: RefCell<Vec<Drift>>,
     /// Like `drift`, but counted in tree reads: the change happens as the n-th read is served (so that
     /// read already shows it). For tests of waiting on a UI that changes by itself.
     read_drift: RefCell<Option<Drift>>,
@@ -245,6 +247,7 @@ impl FakePlatform {
             click_effects: vec![],
             named_effects: vec![],
             drift: RefCell::new(None),
+            more_drifts: RefCell::new(vec![]),
             read_drift: RefCell::new(None),
             page_epoch: std::cell::Cell::new(None),
             reads_done: std::cell::Cell::new(0),
@@ -374,6 +377,12 @@ impl FakePlatform {
     /// The change should end with `assign_ids` if it moves nodes.
     pub fn drift_after(self, n: usize, change: impl Fn(&mut Node) + Send + 'static) -> Self {
         *self.drift.borrow_mut() = Some((n, Box::new(change)));
+        self
+    }
+
+    /// Another change after `n` successful actions, besides the one `drift_after` sets (each runs once).
+    pub fn also_drift_after(self, n: usize, change: impl Fn(&mut Node) + Send + 'static) -> Self {
+        self.more_drifts.borrow_mut().push((n, Box::new(change)));
         self
     }
 
@@ -606,6 +615,14 @@ impl Platform for FakePlatform {
                     change(&mut self.tree.borrow_mut());
                 }
             }
+            let done = self.acts_done.get();
+            let due: Vec<Drift> = {
+                let mut all = self.more_drifts.borrow_mut();
+                let (now, later): (Vec<Drift>, Vec<Drift>) = all.drain(..).partition(|(n, _)| done >= *n);
+                *all = later;
+                now
+            };
+            for (_, change) in due { change(&mut self.tree.borrow_mut()); }
         }
         r
     }
@@ -814,13 +831,14 @@ impl FakePlatform {
             Action::TypeSecret { .. } => Err(ErrorCode::Unsupported),
             // ---- end r4.5 secrets ----
             Action::TypeText(text) => {
-                // the fake's "caret" is the end of the first text area
-                let id = tree.find_first_role("AXTextArea").map(|n| n.id.clone()).ok_or(ErrorCode::NotFound)?;
+                // the fake's "caret" is the end of the first text area (or text field when no text area is present)
+                let id = tree.find_first_role("AXTextArea").or_else(|| tree.find_first_role("AXTextField")).map(|n| n.id.clone()).ok_or(ErrorCode::NotFound)?;
                 let node = tree.find_by_id_mut(&id).ok_or(ErrorCode::NotFound)?;
                 let old = node.value.clone().unwrap_or_default();
+                let role = node.role.clone();
                 node.value = Some(format!("{old}{text}"));
-                self.bus.emit(Event::new(&self.app, EventKind::ValueChanged).with_id(id.clone()).with_role("AXTextArea").with_value(snippet(&format!("{old}{text}"), 80)));
-                let rec = UndoRecord::new(id.clone(), node.role.clone(), node.title.clone(), old.clone(), format!("{old}{text}"));
+                self.bus.emit(Event::new(&self.app, EventKind::ValueChanged).with_id(id.clone()).with_role(&role).with_value(snippet(&format!("{old}{text}"), 80)));
+                let rec = UndoRecord::new(id.clone(), role, node.title.clone(), old.clone(), format!("{old}{text}"));
                 Ok(Outcome::new(format!("typed {} characters at the caret; verified", text.chars().count()), true).with_delivery("ax").with_undo(rec))
             }
             Action::Key(spec) => {

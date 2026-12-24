@@ -1,0 +1,37 @@
+name = "open-file-in-app"
+description = "Open a file in TextEdit via File > Open, Go to Folder (cmd+shift+G), confirm, and verify the dialog closes."
+app = "TextEdit"
+
+[params.path]
+type = "string"
+description = "Absolute or ~ path to open (for example ~/Documents/scratch.txt)"
+max_len = 500
+
+[[steps]]
+tool = "launch_app"
+
+[[steps]]
+tool = "menu_action"
+path = ["File", "Open…"]
+
+[[steps]]
+tool = "press_key"
+key = "cmd+shift+g"
+expect = { element_exists = { role = "AXTextField" } }
+
+[[steps]]
+tool = "set_value"
+role = "AXTextField"
+text = "{{path}}"
+expect = { value_contains = { role = "AXTextField", text = "{{path}}" } }
+
+[[steps]]
+tool = "press_key"
+key = "Return"
+expect = { element_exists = { role = "AXButton", title = "Open" } }
+
+[[steps]]
+tool = "press"
+role = "AXButton"
+title = "Open"
+expect = { element_absent = { role = "AXButton", title = "Open" } }

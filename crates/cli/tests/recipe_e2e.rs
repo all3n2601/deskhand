@@ -520,6 +520,52 @@ fn a_project_recipe_is_listed_and_shown_but_runs_only_when_trusted_and_run_names
 }
 
 #[test]
+fn every_built_in_recipe_passes_deskhand_recipe_validate() {
+    let d = scratch("validate-all");
+    let repo_recipes = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("recipes");
+    let mut count = 0;
+    for entry in std::fs::read_dir(&repo_recipes).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "toml") {
+            count += 1;
+            let o = deskhand(&d, &["recipe", "validate", path.to_str().unwrap()]);
+            assert!(
+                o.status.success(),
+                "{}: {}{}",
+                path.display(),
+                out(&o),
+                err(&o)
+            );
+            assert!(out(&o).starts_with("ok: "), "{}: {}", path.display(), out(&o));
+        }
+    }
+    assert_eq!(count, deskhand_recipes::builtin_recipes().len());
+}
+
+#[test]
+fn recipe_run_accepts_return_state_and_reads_back_on_fake() {
+    let d = scratch("return-state");
+    let o = deskhand(
+        &d,
+        &[
+            "recipe",
+            "run",
+            "textedit-append-text",
+            "--fake",
+            "--param",
+            "text=returned",
+            "--return-state",
+        ],
+    );
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    let t = out(&o);
+    assert!(t.contains("ran all 1 steps") && t.contains("returned"), "{t}");
+}
+
+#[test]
 fn a_project_recipe_with_a_built_in_name_is_refused_even_when_trusted_unless_the_directory_is_named(
 ) {
     let d = scratch("shadow");
@@ -696,7 +742,7 @@ fn run_from_a_directory_whose_recipes_are_copies_of_the_built_ins_works_without_
         "{}",
         out(&o)
     );
-    assert_eq!(out(&o).lines().count(), 5, "{}", out(&o));
+    assert_eq!(out(&o).lines().count(), deskhand_recipes::builtin_recipes().len(), "{}", out(&o));
     let o = deskhand(
         &d,
         &[
@@ -729,4 +775,36 @@ fn run_from_a_directory_whose_recipes_are_copies_of_the_built_ins_works_without_
     );
     assert_eq!(o.status.code(), Some(1));
     assert!(err(&o).contains("would take the place of"), "{}", err(&o));
+}
+
+const SAVES: &str = "name = \"saves\"\ndescription = \"type, then press a button marked risky when confirm is true\"\napp = \"TextEdit\"\n[params.confirm]\ntype = \"bool\"\ndefault = false\n[[steps]]\ntool = \"append_text\"\nid = \"0.1\"\ntext = \"x\"\n[[steps]]\ntool = \"press\"\nid = \"0.0\"\nwhen = \"confirm\"\nrisky = true\n";
+
+#[test]
+fn a_step_marked_risky_runs_only_with_allow_risky_and_the_engine_gate_still_applies() {
+    let d = scratch("risky");
+    let dir = d.join("mine");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("saves.toml"), SAVES).unwrap();
+    let base = ["recipe", "run", "saves", "--fake", "--recipe-dir", dir.to_str().unwrap()];
+    let with = |extra: &[&str]| {
+        let mut v = base.to_vec();
+        v.extend_from_slice(extra);
+        deskhand(&d, &v)
+    };
+    // confirm=false (the default) drops the marked step: nothing needs a say-so
+    let o = with(&[]);
+    assert!(o.status.success() && out(&o).contains("ran all 1 steps"), "{}{}", out(&o), err(&o));
+    // confirm=true keeps it: refused before anything runs, and the refusal names the flag
+    let o = with(&["--param", "confirm=true"]);
+    assert_eq!(o.status.code(), Some(1), "{}{}", out(&o), err(&o));
+    assert!(err(&o).contains("--allow-risky") && err(&o).contains("step(s) 2") && out(&o).is_empty(), "{}", err(&o));
+    // a dry run asks nothing and says a real run needs the flag
+    let o = with(&["--param", "confirm=true", "--dry-run"]);
+    assert!(o.status.success() && err(&o).contains("--allow-risky"), "{}{}", out(&o), err(&o));
+    // with the flag it runs
+    let o = with(&["--param", "confirm=true", "--allow-risky"]);
+    assert!(o.status.success() && out(&o).contains("ran all 2 steps"), "{}{}", out(&o), err(&o));
+    // the flag is the recipe's say-so, not the engine's: under --risky deny the marked step is still refused
+    let o = with(&["--param", "confirm=true", "--allow-risky", "--risky", "deny"]);
+    assert!(!o.status.success() && out(&o).contains("risky_blocked") && out(&o).contains("stopped at step 2 of 2"), "{}{}", out(&o), err(&o));
 }

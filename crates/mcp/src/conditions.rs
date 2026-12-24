@@ -18,7 +18,7 @@ pub struct ValueExpect { text: String, id: Option<String>, role: Option<String>,
 
 #[derive(Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
-pub struct ElementExpect { id: Option<String>, role: Option<String>, title: Option<String>, text: Option<String> }
+pub struct ElementExpect { id: Option<String>, role: Option<String>, title: Option<String>, text: Option<String>, selected: Option<bool>, exact: Option<bool> }
 
 /// The `expect` argument of an action.
 #[derive(Deserialize, Clone, Debug)]
@@ -30,7 +30,7 @@ pub struct Expect {
 }
 
 impl ElementExpect {
-    fn spec(&self) -> Spec { Spec { id: self.id.clone(), role: self.role.clone(), title: self.title.clone(), text: self.text.clone() } }
+    fn spec(&self) -> Spec { Spec { id: self.id.clone(), role: self.role.clone(), title: self.title.clone(), text: self.text.clone(), selected: self.selected, exact: self.exact == Some(true) } }
 }
 
 /// The conditions an `expect` asks for. `target` is the element the action itself was aimed at, which
@@ -39,9 +39,12 @@ pub fn conditions(expect: &Option<Expect>, target: Option<Spec>) -> Result<Vec<C
     let Some(e) = expect else { return Ok(vec![]) };
     let mut out = vec![];
     if let Some(v) = &e.value_contains {
-        let own = Spec { id: v.id.clone(), role: v.role.clone(), title: v.title.clone(), text: None };
+        let own = Spec { id: v.id.clone(), role: v.role.clone(), title: v.title.clone(), text: None, selected: None, exact: false };
         let spec = if own.is_empty() { target.filter(|t| !t.is_empty()).ok_or("`expect.value_contains` needs an `id`, or a `role` (and optionally `title`): this action has no element of its own to check")? } else { own };
         out.push(Condition::ValueContains(spec, v.text.clone()));
+    }
+    for x in [&e.element_exists, &e.element_absent].into_iter().flatten() {
+        if x.exact == Some(true) && x.text.as_deref().is_none_or(str::is_empty) { return Err("`exact` applies to `text`: give a `text` with it".into()); }
     }
     if let Some(x) = &e.element_exists { out.push(Condition::Exists(x.spec())); }
     if let Some(x) = &e.element_absent { out.push(Condition::Absent(x.spec())); }
@@ -177,7 +180,7 @@ pub struct WaitArgs {
 enum Wait { Tree(Condition), Idle { quiet_ms: u64 } }
 
 fn parse(a: &WaitArgs) -> Result<Wait, String> {
-    let spec = Spec { id: a.id.clone(), role: a.role.clone(), title: a.title.clone(), text: a.text.clone() };
+    let spec = Spec { id: a.id.clone(), role: a.role.clone(), title: a.title.clone(), text: a.text.clone(), selected: None, exact: false };
     let need_spec = |what: &str| if spec.is_empty() { Err(format!("`{what}` needs an element: give `role`, `title`, `text` or `id`")) } else { Ok(spec.clone()) };
     let need_value = || a.value.clone().ok_or_else(|| format!("`{}` needs `value`", a.condition));
     Ok(match a.condition.as_str() {
@@ -300,6 +303,16 @@ mod tests {
         assert!(serde_json::from_value::<Expect>(json!({"value_contain": {"text": "x"}})).is_err(), "typos are errors, not silently ignored");
         assert!(serde_json::from_value::<Expect>(json!({"element_exists": {"rol": "AXButton"}})).is_err());
         assert_eq!(conditions(&None, None).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn exact_and_selected_reach_the_spec_and_exact_needs_a_text() {
+        let c = conditions(&exp(json!({"element_exists": {"text": "notes.txt", "selected": true, "exact": true}})), None).unwrap();
+        assert!(matches!(&c[0], Condition::Exists(s) if s.exact && s.selected == Some(true) && s.text.as_deref() == Some("notes.txt")));
+        let c = conditions(&exp(json!({"element_exists": {"text": "notes.txt"}})), None).unwrap();
+        assert!(matches!(&c[0], Condition::Exists(s) if !s.exact && s.selected.is_none()));
+        assert!(conditions(&exp(json!({"element_exists": {"role": "AXRow", "exact": true}})), None).unwrap_err().contains("`exact` applies to `text`"));
+        assert!(conditions(&exp(json!({"element_absent": {"role": "AXRow", "text": "", "exact": true}})), None).is_err());
     }
 
     #[test]

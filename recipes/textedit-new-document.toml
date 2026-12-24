@@ -18,3 +18,4 @@ path = ["File", "New"]
 [[steps]]
 tool = "type_text"
 text = "{{text}}"
+expect = { value_contains = { role = "AXTextArea", text = "{{text}}" } }

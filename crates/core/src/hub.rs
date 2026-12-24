@@ -510,6 +510,14 @@ impl<P: Platform> Hub<P> {
         Ok(sid)
     }
 
+    /// The risky-action mode that applies to `sid`'s next action now (taint escalation included): method `risky_mode`,
+    /// which `run_steps` asks before a step a recipe marked `risky`.
+    pub fn risky_mode(&mut self, sid: &str) -> Result<crate::RiskyMode, ErrorCode> {
+        self.session(sid)?;
+        self.engine.set_actor(sid);
+        Ok(self.engine.effective_risky())
+    }
+
     /// The kernel names this process as the one on the other end of the session's socket now. `LOCAL_PEERPID` is the
     /// last process to operate on the socket and the socket can be handed on, so it is read for every request, and a
     /// process not seen before is added to the ones this session is protected by (never one removed: a peer that is gone
